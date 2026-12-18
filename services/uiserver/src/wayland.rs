@@ -156,7 +156,11 @@ const MAX_WAYLAND_DISPATCH_LOGS: usize = 16;
 const MAX_WAYLAND_CALLBACK_ID_LOGS: usize = 32;
 const MAX_WAYLAND_SLOW_TICK_LOGS: usize = 8;
 const SLOW_WAYLAND_TICK_MS: u128 = 16;
-const WAYLAND_POINTER_FRAME_INTERVAL: Duration = Duration::from_millis(15);
+// Coalesce high-rate pointer motion independently of display pacing. A
+// Wayland client should not wait a full refresh period just to see the event;
+// focus transitions and button/axis ordering still flush as before.
+// timing(pace): cap pointer-motion deferral for compositor clients; buttons and axes flush before delivery.
+const WAYLAND_POINTER_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 const WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT: usize = 8;
 const WAYLAND_READINESS_RETRY_DELAY: Duration = Duration::from_millis(1);
 
@@ -164,6 +168,16 @@ static WAYLAND_DISPATCH_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_CALLBACK_ID_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_SLOW_TICK_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_READINESS_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn take_callback_id_log_slot(counter: &AtomicUsize) -> bool {
+    // The limit is lifetime-wide for both creation and completion. Once it
+    // is reached, leave the counter untouched on the hot frame path.
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            (used < MAX_WAYLAND_CALLBACK_ID_LOGS).then(|| used + 1)
+        })
+        .is_ok()
+}
 
 /// Observe the backend epoll descriptor without removing a client event.
 /// The dispatch owner is the only consumer of the backend ready list.
@@ -788,8 +802,8 @@ impl WaylandCompositor {
         }
     }
 
-    pub(crate) fn pending_frame_callback_work(&self) -> Option<Rect> {
-        self.state.pending_frame_callback_work()
+    pub(crate) fn pending_frame_callback_work(&self, collect_geometry: bool) -> Option<Rect> {
+        self.state.pending_frame_callback_work(collect_geometry)
     }
 
     /// Earliest compositor-side input timer: the batched pointer motion flush

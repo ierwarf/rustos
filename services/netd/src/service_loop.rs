@@ -2,6 +2,66 @@
 
 use super::*;
 use crate::receive_turn::{init_udp_tx_region, service_compact_request};
+use std::{io, sync::mpsc};
+
+/// A mandatory worker acknowledges local initialization, then waits for its
+/// private start token. Dropping the token on startup failure cancels it; no
+/// worker can drive the network or the heartbeat before publication succeeds.
+struct StagedWorker {
+    name: String,
+    ready: mpsc::Receiver<()>,
+    start: mpsc::Sender<()>,
+}
+
+impl StagedWorker {
+    fn spawn(
+        name: String,
+        prepare: impl FnOnce() + Send + 'static,
+        run: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        let (prepared, ready) = mpsc::channel();
+        let (start, admitted) = mpsc::channel();
+        thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                prepare();
+                if prepared.send(()).is_ok() && admitted.recv().is_ok() {
+                    run();
+                }
+            })
+            .map_err(|error| io::Error::new(error.kind(), format!("spawn {name}: {error}")))?;
+        Ok(Self { name, ready, start })
+    }
+}
+
+fn publish_after_workers_ready(
+    workers: impl IntoIterator<Item = io::Result<StagedWorker>>,
+    deadline: StdInstant,
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let workers = workers.into_iter().collect::<io::Result<Vec<_>>>()?;
+    for worker in &workers {
+        // One startup expiry for all worker handshakes, not one per shard.
+        let remaining = deadline.saturating_duration_since(StdInstant::now());
+        worker.ready.recv_timeout(remaining).map_err(|error| {
+            let kind = match error {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+            };
+            io::Error::new(kind, format!("wait for {} setup: {error}", worker.name))
+        })?;
+    }
+    if StdInstant::now() >= deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "worker startup expired"));
+    }
+    publish()?;
+    for worker in workers {
+        worker.start.send(()).map_err(|error| {
+            io::Error::new(io::ErrorKind::BrokenPipe, format!("release {}: {error}", worker.name))
+        })?;
+    }
+    Ok(())
+}
 
 /// Creates and registers the service endpoint, then serves it forever.
 pub(super) fn run() {
@@ -16,72 +76,76 @@ pub(super) fn run() {
         return;
     }
 
-    // Registration atomically retires predecessor transport authority before
-    // publishing the rootd-authorized owner. A pre-registration packet-broker
-    // call cannot hold NetPolicy; a post-registration reset races new work.
-    let register =
-        rustos_svc_runtime::ipc::register_service_endpoint(IPC_SERVICE_NETD, endpoint as u64);
-    if register < 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "netd: endpoint register failed errno={}",
-            -register
-        );
+    let endpoint = endpoint as u64;
+    let cluster = global_cluster();
+    // This thread owns Shard 0 (Control/Ingress/DVM + listeners + ARP/ND/ICMP).
+    become_shard_owner(&cluster.shards[0], endpoint);
+    let workers = std::iter::once_with(stage_service_health_worker)
+        .chain((1..cluster.shard_count()).map(|id| stage_shard_worker(cluster, id)));
+    let deadline = StdInstant::now() + Duration::from_millis(
+        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS,
+    );
+    if let Err(error) = publish_after_workers_ready(workers, deadline, || {
+        // Registration atomically retires predecessor transport authority.
+        // Arena registration also requires that live NetPolicy publication,
+        // so initialize the optional fast rails before starting receivers.
+        let register = rustos_svc_runtime::ipc::register_service_endpoint(IPC_SERVICE_NETD, endpoint);
+        if register < 0 {
+            return Err(io::Error::from_raw_os_error((-register).try_into().unwrap_or(libc::EIO)));
+        }
+        readiness_arena::init();
+        socket_options_arena::init();
+        init_udp_tx_region();
+        // Failed deferred-pool admission is explicitly refused (EAGAIN),
+        // unlike a missing shard owner. Preserve that pool's existing policy.
+        start_blocking_workers();
+        Ok(())
+    }) {
+        debug_line(&format!("netd: startup failed error={error}"));
         return;
     }
 
     debug_line("netd: network policy endpoint registered");
-    if let Err(error)=start_service_health_worker() {
-        debug_line(&format!("netd: heartbeat worker creation failed error={error}"));
-        return;
-    }
-    serve(endpoint as u64);
+    start_extra_request_workers(endpoint, request_worker_count(cluster.shard_count()));
+    serve_request_loop(endpoint, true);
 }
 
 /// Own health proof independently of socket traffic. Slow rootd control IPC
 /// cannot be allowed to wait for a NetState, poll-waiter or deferred-reply lock.
-pub(super) fn start_service_health_worker()->Result<(),std::io::Error>{
-    thread::Builder::new()
-        .name("netd-health".into())
-        .spawn(||{
-            let mut health=rustos_svc_runtime::heartbeat::Heartbeat::new(IPC_SERVICE_NETD);
-            loop {
-                let now=rustos_svc_runtime::syscall::monotonic_nanos();
-                let _=health.poll(now);
-                // timing(heartbeat): watchdog liveness proof at a fixed cadence independent of socket traffic
-                thread::sleep(Duration::from_millis(1_000));
-            }
-        }).map(|_|())
+fn stage_service_health_worker() -> io::Result<StagedWorker> {
+    StagedWorker::spawn("netd-health".into(), || {}, || {
+        let mut health = rustos_svc_runtime::heartbeat::Heartbeat::new(IPC_SERVICE_NETD);
+        loop {
+            let now = rustos_svc_runtime::syscall::monotonic_nanos();
+            let _ = health.poll(now);
+            // timing(heartbeat): watchdog proof at a fixed cadence independent of socket traffic.
+            thread::sleep(Duration::from_millis(1_000));
+        }
+    })
 }
 
-pub(super) fn serve(endpoint: u64) {
-    init_udp_tx_region();
-    start_blocking_workers();
-    let cluster = global_cluster();
-    let shards = cluster.shard_count();
-    let workers = request_worker_count(shards);
-    for shard_id in 1..shards {
-        let ep_res = rustos_svc_runtime::ipc::endpoint_create_with_limits(
-            size_of::<NetdIpcRequest>() as u64,
-            0,
-        );
-        let shard_ep = if ep_res >= 0 { ep_res as u64 } else { 0 };
-        if shard_ep != 0 {
-            cluster.shards[shard_id].work_signal.bind(shard_ep);
-            let mut state = cluster.lock_shard_quiet(shard_id);
-            state.stream_tx.set_shard_endpoint(shard_ep);
-            state.udp_rx.set_shard_endpoint(shard_ep);
-        }
-        let name = format!("netd-shard-{shard_id}");
-        if let Err(error) = thread::Builder::new()
-            .name(name)
-            .spawn(move || shard_worker_loop(cluster, shard_id, shard_ep))
-        {
-            debug_line(&format!(
-                "netd: shard worker unavailable shard={shard_id} error={error}"
-            ));
-        }
-    }
+fn stage_shard_worker(cluster: &'static ShardCluster, shard_id: usize) -> io::Result<StagedWorker> {
+    let ep_res = rustos_svc_runtime::ipc::endpoint_create_with_limits(size_of::<NetdIpcRequest>() as u64, 0);
+    // The real shard owner can still wait on its local condition variable
+    // without a kernel endpoint. There is no analogous fallback for no owner.
+    let shard_ep = if ep_res > 0 { ep_res as u64 } else { 0 };
+    StagedWorker::spawn(
+        format!("netd-shard-{shard_id}"),
+        move || {
+            become_shard_owner(&cluster.shards[shard_id], shard_ep);
+            if shard_ep != 0 {
+                let mut state = cluster.lock_shard_quiet(shard_id);
+                state.stream_tx.set_shard_endpoint(shard_ep);
+                state.udp_rx.set_shard_endpoint(shard_ep);
+            }
+        },
+        move || shard_worker_loop(cluster, shard_id, shard_ep),
+    )
+}
+
+fn start_extra_request_workers(endpoint: u64, workers: usize) {
+    // These threads are additional consumers of the shared RPC endpoint, not
+    // unique owners of any shard, token, or wait source. Shard 0 still serves it.
     for worker_index in 1..workers {
         let name = format!("netd-rpc-{worker_index}");
         if let Err(error) = thread::Builder::new()
@@ -93,9 +157,6 @@ pub(super) fn serve(endpoint: u64) {
             ));
         }
     }
-    // This thread owns Shard 0 (Control/Ingress/DVM + listeners + ARP/ND/ICMP).
-    become_shard_owner(&cluster.shards[0], endpoint);
-    serve_request_loop(endpoint, true);
 }
 
 /// Only an explicitly polling-only attachment gets a polling cadence. The
@@ -166,8 +227,14 @@ pub(super) fn run_readiness_turn_in(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 for _ in 0..INET_READINESS_POLL_BUDGET {
-                    let Some(frame_len) = queue.front().map(Vec::len) else {
+                    let Some(frame) = queue.front() else {
                         break;
+                    };
+                    // Shard 0 holds the state lock also used by grant/revoke.
+                    // Reject stale producer tokens before any DVM batch staging.
+                    let Some(frame_len) = frame.len_if_live(generation) else {
+                        let _ = queue.pop_front();
+                        continue;
                     };
                     if frame_len
                         > NET_BROKER_BATCH_BUFFER_BYTES
@@ -194,8 +261,8 @@ pub(super) fn run_readiness_turn_in(
                         }
                     }
                     let frame = queue.pop_front().unwrap();
-                    dvm.tx.stage(frame.len(), |buf: &mut [u8]| {
-                        buf.copy_from_slice(&frame);
+                    dvm.tx.stage(frame_len, |buf: &mut [u8]| {
+                        buf.copy_from_slice(&frame.bytes);
                         ((), true)
                     });
                 }
@@ -383,7 +450,6 @@ pub(super) fn run_shard_readiness_turn_in(
 }
 
 fn shard_worker_loop(cluster: &'static ShardCluster, shard_id: usize, shard_ep: u64) {
-    become_shard_owner(&cluster.shards[shard_id], shard_ep);
     let mut seq = u64::MAX;
     let mut due = true;
     let mut wait: Option<Duration> = None;
@@ -895,6 +961,90 @@ pub(super) fn reply_netd_response(reply_cap: u64, response: &NetdIpcResponse) ->
 #[cfg(test)]
 mod owner_wait_tests {
     use super::*;
+
+    fn startup_deadline() -> StdInstant {
+        StdInstant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn mandatory_spawn_failure_never_publishes_or_starts_prepared_shards() {
+        let (started, observed_start) = mpsc::channel();
+        let first = StagedWorker::spawn("test-shard-1".into(), || {}, move || {
+            started.send(()).unwrap();
+        });
+        assert!(first.is_ok());
+        // Tie the test to the startup driver, not to exhausting host threads.
+        let failed_spawn = Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        let result = publish_after_workers_ready([first, failed_spawn], startup_deadline(), || {
+            panic!("endpoint published without the second shard owner");
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+        assert_eq!(observed_start.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn missing_ready_ack_prevents_publication() {
+        let (prepared, ready) = mpsc::channel();
+        let (start, receive_start) = mpsc::channel();
+        drop(prepared);
+        let unready = StagedWorker { name: "test-shard-1".into(), ready, start };
+        let result = publish_after_workers_ready([Ok(unready)], startup_deadline(), || {
+            panic!("a spawn result is not proof that the owner initialized");
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(receive_start.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn expired_startup_does_not_publish_even_with_a_ready_ack() {
+        let (prepared, ready) = mpsc::channel();
+        let (start, receive_start) = mpsc::channel();
+        prepared.send(()).unwrap();
+        let worker = StagedWorker { name: "test-shard-1".into(), ready, start };
+        let result = publish_after_workers_ready([Ok(worker)], StdInstant::now(), || {
+            panic!("startup expired before publication");
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(receive_start.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn all_workers_ack_setup_then_wait_for_endpoint_publication() {
+        let (prepared, observed_prepare) = mpsc::channel();
+        let (started, observed_start) = mpsc::channel();
+        let workers = (1..=2).map(|id| {
+            let prepared = prepared.clone();
+            let started = started.clone();
+            StagedWorker::spawn(
+                format!("test-shard-{id}"),
+                move || prepared.send(id).unwrap(),
+                move || started.send(id).unwrap(),
+            )
+        });
+        publish_after_workers_ready(workers, startup_deadline(), || {
+            let mut seen = observed_prepare.try_iter().collect::<Vec<_>>();
+            seen.sort_unstable();
+            assert_eq!(seen, [1, 2]);
+            assert_eq!(observed_start.try_recv(), Err(mpsc::TryRecvError::Empty));
+            Ok(())
+        }).unwrap();
+        let mut seen = [(); 2].map(|_| observed_start.recv_timeout(Duration::from_secs(2)).unwrap());
+        seen.sort_unstable();
+        assert_eq!(seen, [1, 2]);
+    }
+
+    #[test]
+    fn denied_endpoint_publication_cancels_the_ready_worker() {
+        let (started, observed_start) = mpsc::channel();
+        let worker = StagedWorker::spawn("test-shard-1".into(), || {}, move || {
+            started.send(()).unwrap();
+        });
+        let result = publish_after_workers_ready([worker], startup_deadline(), || {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(observed_start.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
 
     #[test]
     fn drained_doorbell_waits_for_an_event_or_protocol_timer() {

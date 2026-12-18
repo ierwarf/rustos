@@ -1,0 +1,8 @@
+# Immediate netd epoll shares the exact payload and bounded validation with the harness.
+source	netd_immediate	lane_waitset	0	loom,shuttle	libs/rustos-user-abi/src/netd_readiness.rs	netd immediate snapshot ABI and seqlock
+rule	netd_immediate	[const { AtomicU64::new(0) }; SHARDS]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	netd_immediate	const _: () = assert!(size_of::<Slot>() == 32 && 4096 % size_of::<Slot>() == 0);	const _: () = ();
+mirror	netd_immediate	kernel/compat/src/user/syscall/linux/stream_tx/readiness.rs	let (level, stamp) = slot.load(token)?;\n        let revision = hdr.stable(level.shard())?;
+mirror	netd_immediate	kernel/compat/src/user/syscall/linux/stream_tx/readiness.rs	if hdr.stable(level.shard()) != Some(revision) || !slot.matches(stamp)
+proof	netd-immediate-collision	loom+shuttle	netd_immediate	netd_immediate_collision_does_not_retarget_a_level	collision replacement never pairs the old token with the new generation or event mask
+proof	netd-immediate-ring	loom+shuttle	netd_immediate	netd_immediate_ring_transfer_cannot_hide_a_live_level	a level cannot validate a mixture of old and new shard state during stack to ring transfer

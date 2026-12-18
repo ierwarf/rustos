@@ -29,31 +29,51 @@ use super::colors::{
 use super::glass::apply_window_alpha;
 use super::glass::{
     Backdrop, GlassStyle, WindowAlpha, apply_window_alpha_region, draw_glass_chip,
-    draw_glass_panel, mix, paint_glass_shape,
+    mix, paint_glass_shape, panel_surface,
 };
 use super::icons::{draw_app_icon, stroke_line};
 use super::{wayland_window_client_rect_for, wayland_window_outer_rect};
 
 // ---- top-level rails (topbar / dock) ----
 
-/// The frosted glass rail used by the topbar and the dock. `backdrop` is the
-/// unblurred wallpaper the canvas was restored from.
-pub(super) fn draw_rail_panel(canvas: &mut SurfaceCanvas<'_>, backdrop: Backdrop<'_>, rect: Rect) {
+/// Wallpaper-derived premultiplied rail pixels. Geometry and radius are
+/// checked at install/use because configured scale can arrive after bootstrap.
+pub(crate) struct RailSurface {
+    rect: Rect,
+    radius: usize,
+    pixels: Vec<u32>,
+}
+
+pub(super) fn prepare_rail_surface(backdrop: Backdrop<'_>, rect: Rect) -> Option<RailSurface> {
+    let rect = rect.intersect(backdrop.bounds());
+    if rect.width < 4 || rect.height < 4 {
+        return None;
+    }
+    let radius = rail_radius().min(rect.width / 2).min(rect.height / 2);
+    let style = GlassStyle { radius, shade_alpha: 46, tint_alpha: 34, edge_alpha: 150 };
+    Some(RailSurface { rect, radius, pixels: panel_surface(backdrop, rect, radius, style) })
+}
+
+/// The wallpaper owner invalidates this cache whenever the wallpaper changes.
+/// A late scale change can miss once, but launcher/title changes do not blur the
+/// same wallpaper again.
+pub(super) fn draw_rail_panel(
+    canvas: &mut SurfaceCanvas<'_>, backdrop: Backdrop<'_>, rect: Rect,
+    retained: &mut Option<RailSurface>,
+) {
     if rect.is_empty() {
         return;
     }
     draw_panel_shadow(canvas, rect);
-    draw_glass_panel(
-        canvas,
-        backdrop,
-        rect,
-        GlassStyle {
-            radius: rail_radius(),
-            shade_alpha: 46,
-            tint_alpha: 34,
-            edge_alpha: 150,
-        },
-    );
+    let clipped = rect.intersect(backdrop.bounds());
+    let radius = rail_radius().min(clipped.width / 2).min(clipped.height / 2);
+    if retained.as_ref().is_none_or(|rail| rail.rect != clipped || rail.radius != radius) {
+        *retained = prepare_rail_surface(backdrop, rect);
+    }
+    if let Some(rail) = retained {
+        canvas.draw_surface(&rail.pixels, rail.rect.width, rail.rect.height, rail.rect.width,
+                            rail.rect.x, rail.rect.y);
+    }
 }
 
 fn draw_panel_shadow(canvas: &mut SurfaceCanvas<'_>, rect: Rect) {
@@ -929,5 +949,41 @@ mod shadow_cache_tests {
         let second = cache.insert((40, 50, 200), mask(40, 50));
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(cache.entries.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod rail_cache_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_rail_matches_previous_path_and_can_be_reused() {
+        let mut background = vec![0x00112233; 64 * 32];
+        for (i, pixel) in background.iter_mut().enumerate() {
+            *pixel ^= (i as u32 * 7) & 0xff;
+        }
+        let rect = Rect { x: 3, y: 12, width: 57, height: 8 };
+        let backdrop = || Backdrop { pixels: &background, stride: 64 };
+        let mut reference = background.clone();
+        let mut canvas = SurfaceCanvas::new(&mut reference, 64, 32, 64);
+        draw_panel_shadow(&mut canvas, rect);
+        super::super::glass::draw_glass_panel(
+            &mut canvas, backdrop(), rect,
+            GlassStyle { radius: rail_radius(), shade_alpha: 46, tint_alpha: 34, edge_alpha: 150 },
+        );
+        let mut retained = prepare_rail_surface(backdrop(), rect);
+        let ptr = retained.as_ref().unwrap().pixels.as_ptr();
+        for _ in 0..2 {
+            let mut pixels = background.clone();
+            let mut canvas = SurfaceCanvas::new(&mut pixels, 64, 32, 64);
+            draw_rail_panel(&mut canvas, backdrop(), rect, &mut retained);
+            assert_eq!(pixels, reference);
+            assert_eq!(retained.as_ref().unwrap().pixels.as_ptr(), ptr);
+        }
+        let moved = Rect { y: 14, ..rect };
+        let mut pixels = background.clone();
+        draw_rail_panel(&mut SurfaceCanvas::new(&mut pixels, 64, 32, 64),
+                        backdrop(), moved, &mut retained);
+        assert_eq!(retained.unwrap().rect, moved);
     }
 }

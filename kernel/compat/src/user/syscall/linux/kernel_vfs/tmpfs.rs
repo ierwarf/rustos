@@ -8,6 +8,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -16,7 +17,7 @@ use super::super::{
 };
 use super::types::{
     check_errno_exist, check_errno_isdir, check_errno_nospc, check_errno_notdir,
-    check_errno_notempty, VfsDirEntry, VfsIdentity, VfsMeta, VfsNodeKind, VfsStatFs,
+    check_errno_notempty, VfsIdentity, VfsMeta, VfsNodeKind, VfsStatFs,
     VfsTimestamp, LINUX_EMLINK, LINUX_ENODEV, NAME_MAX_BYTES, S_ISGID, S_ISUID, TMPFS_MAGIC, W_OK,
     X_OK,
 };
@@ -47,9 +48,78 @@ enum FileStorage {
 
 enum TmpNodePayload {
     Regular(FileStorage),
-    Directory(BTreeMap<String, u64>),
+    Directory(TmpDirChildren),
     Symlink(String),
     Special,
+}
+
+/// Namespace lookups are by name; directory reads resume by name-entry cookie.
+/// A hard link owns a distinct cookie; deleting a name never renumbers another.
+/// Both indexes are mutated together under the same TmpFs state lock.
+struct TmpDirChildren {
+    names: BTreeMap<Arc<str>, (u64, u64)>, // inode, cookie
+    // Inode number and kind are immutable, so rendering the emitted entries
+    // does not need an extra lookup into the mount-wide inode tree.
+    cookies: BTreeMap<u64, (Arc<str>, u64, VfsNodeKind)>,
+    next_cookie: u64,
+}
+
+impl TmpDirChildren {
+    fn new() -> Self {
+        Self {
+            names: BTreeMap::new(),
+            cookies: BTreeMap::new(),
+            next_cookie: 2, // 0/1 are . and ..
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&u64> {
+        self.names.get(name).map(|(ino, _)| ino)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &u64> {
+        self.names.values().map(|(ino, _)| ino)
+    }
+
+    fn check_new_cookie(&self) -> Result<(), i64> {
+        // The continuation past the last emitted record must fit in d_off.
+        if self.next_cookie >= i64::MAX as u64 {
+            return Err(super::LINUX_EOVERFLOW);
+        }
+        Ok(())
+    }
+
+    fn insert_checked(&mut self, name: &str, ino: u64, kind: VfsNodeKind) {
+        // An exchange or a replacement keeps the slot of the destination name.
+        if let Some((slot, cookie)) = self.names.get_mut(name) {
+            *slot = ino;
+            let record = self.cookies.get_mut(cookie).expect("name and cookie indexes agree");
+            record.1 = ino;
+            record.2 = kind;
+            return;
+        }
+        let cookie = self.next_cookie;
+        // New slots are preflighted before any inode or namespace mutation.
+        debug_assert!(cookie < i64::MAX as u64);
+        self.next_cookie += 1;
+        let name: Arc<str> = Arc::from(name);
+        self.names.insert(name.clone(), (ino, cookie));
+        self.cookies.insert(cookie, (name, ino, kind));
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some((_, cookie)) = self.names.remove(name) {
+            self.cookies.remove(&cookie);
+        }
+    }
 }
 
 struct TmpInode {
@@ -174,7 +244,7 @@ impl TmpFs {
                 atime: now,
                 mtime: now,
                 ctime: now,
-                payload: TmpNodePayload::Directory(BTreeMap::new()),
+                payload: TmpNodePayload::Directory(TmpDirChildren::new()),
             },
         );
         Self {
@@ -287,23 +357,26 @@ impl TmpFs {
         }
     }
 
-    pub fn readdir(&self, dir_ino: u64) -> Result<Vec<VfsDirEntry>, i64> {
+    /// Copies only entries that fit the caller's bounded kernel staging buffer.
+    /// No allocation or user-memory access occurs while holding the fs lock.
+    pub(super) fn encode_dirents(
+        &self, dir_ino: u64, start: u64, dst: &mut [u8],
+    ) -> Result<(usize, u64), i64> {
         let st = self.state.lock();
         let dir = st.inodes.get(&dir_ino).ok_or(LINUX_ENOENT)?;
         let TmpNodePayload::Directory(children) = &dir.payload else {
             return Err(check_errno_notdir());
         };
-        let mut out = Vec::with_capacity(children.len());
-        for (name, &child_ino) in children {
-            if let Some(child) = st.inodes.get(&child_ino) {
-                out.push(VfsDirEntry {
-                    name: name.clone(),
-                    ino: child.ino,
-                    kind: child.kind,
-                });
+        let mut out = super::Dirent64Encoder::new(dst, start);
+        if !out.emit_dots(dir_ino)? {
+            return Ok(out.finish());
+        }
+        for (&cookie, (name, ino, kind)) in children.cookies.range(start.max(2)..) {
+            if !out.emit(*ino, *kind, name.as_bytes(), cookie + 1)? {
+                break;
             }
         }
-        Ok(out)
+        Ok(out.finish())
     }
 
     pub fn create_regular(
@@ -321,17 +394,14 @@ impl TmpFs {
             return Err(super::types::LINUX_ENAMETOOLONG);
         }
         let mut st = self.state.lock();
-        let parent_meta = {
+        let (parent_meta, existing, cookie_admission) = {
             let parent = st.inodes.get(&parent_ino).ok_or(LINUX_ENOENT)?;
-            if parent.kind != VfsNodeKind::Directory {
+            let TmpNodePayload::Directory(children) = &parent.payload else {
                 return Err(check_errno_notdir());
-            }
-            parent.meta(self.mount_id)
+            };
+            (parent.meta(self.mount_id), children.get(name).copied(), children.check_new_cookie())
         };
-        if let Some(&existing_ino) = match &st.inodes[&parent_ino].payload {
-            TmpNodePayload::Directory(children) => children.get(name),
-            _ => unreachable!(),
-        } {
+        if let Some(existing_ino) = existing {
             if excl {
                 return Err(check_errno_exist());
             }
@@ -347,6 +417,7 @@ impl TmpFs {
         if !ident.permits(&parent_meta, W_OK | X_OK) {
             return Err(LINUX_EACCES);
         }
+        cookie_admission?;
         let ino = Self::alloc_ino(&mut st, self.max_inodes)?;
         let now = VfsTimestamp::now();
         let child_gid = if (parent_meta.mode & S_ISGID) != 0 {
@@ -378,7 +449,7 @@ impl TmpFs {
             parent.mtime = now;
             parent.ctime = now;
             if let TmpNodePayload::Directory(children) = &mut parent.payload {
-                children.insert(String::from(name), ino);
+                children.insert_checked(name, ino, VfsNodeKind::Regular);
             }
         }
         let meta = st.inodes[&ino].meta(self.mount_id);
@@ -441,7 +512,7 @@ impl TmpFs {
             return Err(super::types::LINUX_ENAMETOOLONG);
         }
         let mut st = self.state.lock();
-        let parent_meta = {
+        let (parent_meta, cookie_admission) = {
             let parent = st.inodes.get(&parent_ino).ok_or(LINUX_ENOENT)?;
             let TmpNodePayload::Directory(children) = &parent.payload else {
                 return Err(check_errno_notdir());
@@ -449,11 +520,12 @@ impl TmpFs {
             if children.contains_key(name) {
                 return Err(check_errno_exist());
             }
-            parent.meta(self.mount_id)
+            (parent.meta(self.mount_id), children.check_new_cookie())
         };
         if !ident.permits(&parent_meta, W_OK | X_OK) {
             return Err(LINUX_EACCES);
         }
+        cookie_admission?;
         let ino = Self::alloc_ino(&mut st, self.max_inodes)?;
         let now = VfsTimestamp::now();
         let sgid = parent_meta.mode & S_ISGID;
@@ -472,7 +544,7 @@ impl TmpFs {
                 atime: now,
                 mtime: now,
                 ctime: now,
-                payload: TmpNodePayload::Directory(BTreeMap::new()),
+                payload: TmpNodePayload::Directory(TmpDirChildren::new()),
             },
         );
         if let Some(parent) = st.inodes.get_mut(&parent_ino) {
@@ -480,7 +552,7 @@ impl TmpFs {
             parent.mtime = now;
             parent.ctime = now;
             if let TmpNodePayload::Directory(children) = &mut parent.payload {
-                children.insert(String::from(name), ino);
+                children.insert_checked(name, ino, VfsNodeKind::Directory);
             }
         }
         Ok(st.inodes[&ino].meta(self.mount_id))
@@ -499,6 +571,12 @@ impl TmpFs {
                 cur = child_ino;
                 continue;
             }
+            let TmpNodePayload::Directory(children) = &st.inodes[&cur].payload else {
+                return;
+            };
+            if children.check_new_cookie().is_err() {
+                return;
+            }
             let Ok(ino) = Self::alloc_ino(&mut st, self.max_inodes) else {
                 return;
             };
@@ -515,13 +593,13 @@ impl TmpFs {
                     atime: now,
                     mtime: now,
                     ctime: now,
-                    payload: TmpNodePayload::Directory(BTreeMap::new()),
+                    payload: TmpNodePayload::Directory(TmpDirChildren::new()),
                 },
             );
             if let Some(parent) = st.inodes.get_mut(&cur) {
                 parent.nlink = parent.nlink.saturating_add(1);
                 if let TmpNodePayload::Directory(children) = &mut parent.payload {
-                    children.insert(String::from(seg), ino);
+                    children.insert_checked(seg, ino, VfsNodeKind::Directory);
                 }
             }
             cur = ino;
@@ -542,7 +620,7 @@ impl TmpFs {
             return Err(super::types::LINUX_ENAMETOOLONG);
         }
         let mut st = self.state.lock();
-        let parent_meta = {
+        let (parent_meta, cookie_admission) = {
             let parent = st.inodes.get(&parent_ino).ok_or(LINUX_ENOENT)?;
             let TmpNodePayload::Directory(children) = &parent.payload else {
                 return Err(check_errno_notdir());
@@ -550,11 +628,12 @@ impl TmpFs {
             if children.contains_key(name) {
                 return Err(check_errno_exist());
             }
-            parent.meta(self.mount_id)
+            (parent.meta(self.mount_id), children.check_new_cookie())
         };
         if !ident.permits(&parent_meta, W_OK | X_OK) {
             return Err(LINUX_EACCES);
         }
+        cookie_admission?;
         let ino = Self::alloc_ino(&mut st, self.max_inodes)?;
         let now = VfsTimestamp::now();
         st.inodes.insert(
@@ -577,7 +656,7 @@ impl TmpFs {
             parent.mtime = now;
             parent.ctime = now;
             if let TmpNodePayload::Directory(children) = &mut parent.payload {
-                children.insert(String::from(name), ino);
+                children.insert_checked(name, ino, VfsNodeKind::Symlink);
             }
         }
         Ok(st.inodes[&ino].meta(self.mount_id))
@@ -601,7 +680,7 @@ impl TmpFs {
             return Err(super::types::LINUX_ENAMETOOLONG);
         }
         let mut st = self.state.lock();
-        let parent_meta = {
+        let (parent_meta, cookie_admission) = {
             let parent = st.inodes.get(&parent_ino).ok_or(LINUX_ENOENT)?;
             let TmpNodePayload::Directory(children) = &parent.payload else {
                 return Err(check_errno_notdir());
@@ -609,11 +688,12 @@ impl TmpFs {
             if children.contains_key(name) {
                 return Err(check_errno_exist());
             }
-            parent.meta(self.mount_id)
+            (parent.meta(self.mount_id), children.check_new_cookie())
         };
         if !ident.permits(&parent_meta, W_OK | X_OK) {
             return Err(LINUX_EACCES);
         }
+        cookie_admission?;
         let ino = Self::alloc_ino(&mut st, self.max_inodes)?;
         let now = VfsTimestamp::now();
         let child_gid = if (parent_meta.mode & S_ISGID) != 0 {
@@ -648,7 +728,7 @@ impl TmpFs {
             parent.mtime = now;
             parent.ctime = now;
             if let TmpNodePayload::Directory(children) = &mut parent.payload {
-                children.insert(String::from(name), ino);
+                children.insert_checked(name, ino, kind);
             }
         }
         Ok(st.inodes[&ino].meta(self.mount_id))
@@ -668,7 +748,7 @@ impl TmpFs {
             return Err(super::types::LINUX_ENAMETOOLONG);
         }
         let mut st = self.state.lock();
-        let dst_meta = {
+        let (dst_meta, cookie_admission) = {
             let dst_parent = st.inodes.get(&dst_parent_ino).ok_or(LINUX_ENOENT)?;
             let TmpNodePayload::Directory(children) = &dst_parent.payload else {
                 return Err(check_errno_notdir());
@@ -676,7 +756,7 @@ impl TmpFs {
             if children.contains_key(dst_name) {
                 return Err(check_errno_exist());
             }
-            dst_parent.meta(self.mount_id)
+            (dst_parent.meta(self.mount_id), children.check_new_cookie())
         };
         if !ident.permits(&dst_meta, W_OK | X_OK) {
             return Err(LINUX_EACCES);
@@ -694,6 +774,7 @@ impl TmpFs {
         if !ident.hardlink_source_allowed(&src_meta) && !ident.permits(&src_meta, W_OK) {
             return Err(LINUX_EPERM);
         }
+        cookie_admission?;
         let now = VfsTimestamp::now();
         if let Some(src) = st.inodes.get_mut(&src_ino) {
             src.nlink = src.nlink.saturating_add(1);
@@ -703,7 +784,7 @@ impl TmpFs {
             dst_parent.mtime = now;
             dst_parent.ctime = now;
             if let TmpNodePayload::Directory(children) = &mut dst_parent.payload {
-                children.insert(String::from(dst_name), src_ino);
+                children.insert_checked(dst_name, src_ino, src_meta.kind);
             }
         }
         Ok(())
@@ -907,10 +988,10 @@ impl TmpFs {
             }
             let now = VfsTimestamp::now();
             if let Some(TmpNodePayload::Directory(c)) = st.inodes.get_mut(&src_parent_ino).map(|n| &mut n.payload) {
-                c.insert(String::from(src_name), dst_ino);
+                c.insert_checked(src_name, dst_ino, dst_meta.kind);
             }
             if let Some(TmpNodePayload::Directory(c)) = st.inodes.get_mut(&dst_parent_ino).map(|n| &mut n.payload) {
-                c.insert(String::from(dst_name), src_ino);
+                c.insert_checked(dst_name, src_ino, src_meta.kind);
             }
             if let Some(s) = st.inodes.get_mut(&src_ino) {
                 s.ctime = now;
@@ -950,6 +1031,12 @@ impl TmpFs {
             return Err(LINUX_EINVAL);
         }
 
+        if dst_existing.is_none() {
+            let TmpNodePayload::Directory(children) = &st.inodes[&dst_parent_ino].payload else {
+                return Err(check_errno_notdir());
+            };
+            children.check_new_cookie()?;
+        }
         let now = VfsTimestamp::now();
         if let Some(TmpNodePayload::Directory(c)) = st.inodes.get_mut(&src_parent_ino).map(|n| &mut n.payload) {
             c.remove(src_name);
@@ -975,7 +1062,7 @@ impl TmpFs {
             Self::reap_if_unreferenced(&mut st, dst_ino);
         }
         if let Some(TmpNodePayload::Directory(c)) = st.inodes.get_mut(&dst_parent_ino).map(|n| &mut n.payload) {
-            c.insert(String::from(dst_name), src_ino);
+            c.insert_checked(dst_name, src_ino, src_meta.kind);
         }
         if let Some(sp) = st.inodes.get_mut(&src_parent_ino) {
             sp.mtime = now;
@@ -1392,4 +1479,59 @@ impl TmpFs {
 
 fn dst_meta_kind(st: &TmpFsState, ino: u64) -> Option<VfsNodeKind> {
     st.inodes.get(&ino).map(|n| n.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmpfs_getdents_exchange_and_replace_keep_name_slots() {
+        let fs = TmpFs::new(4, "/tmp", TMP_QUOTA_BYTES, TMP_MAX_INODES, 0o777);
+        let who = VfsIdentity::root();
+        let dir = fs.root_ino();
+        let TmpOpenTarget::Ino { ino: left, .. } =
+            fs.create_regular(dir, "left", 0o600, &who, true).unwrap() else { panic!() };
+        let right = fs.symlink(dir, "right", "target", &who).unwrap().ino;
+        fs.rename(dir, "left", dir, "right", false, true, &who).unwrap();
+        {
+            let st = fs.state.lock();
+            let TmpNodePayload::Directory(children) = &st.inodes[&dir].payload else { panic!() };
+            assert_eq!(children.names["left"], (right, 2));
+            assert_eq!(children.names["right"], (left, 3));
+            assert_eq!((children.cookies[&2].1, children.cookies[&2].2), (right, VfsNodeKind::Symlink));
+            assert_eq!((children.cookies[&3].1, children.cookies[&3].2), (left, VfsNodeKind::Regular));
+        }
+        fs.rename(dir, "left", dir, "right", false, false, &who).unwrap();
+        let st = fs.state.lock();
+        let TmpNodePayload::Directory(children) = &st.inodes[&dir].payload else { panic!() };
+        assert_eq!(children.names["right"], (right, 3));
+        assert!(!children.cookies.contains_key(&2));
+        assert_eq!((children.cookies[&3].1, children.cookies[&3].2), (right, VfsNodeKind::Symlink));
+    }
+
+    #[test]
+    fn tmpfs_getdents_exhausted_cookie_space_rejects_new_name_before_mutation() {
+        let fs = TmpFs::new(4, "/tmp", TMP_QUOTA_BYTES, TMP_MAX_INODES, 0o777);
+        let who = VfsIdentity::root();
+        let dir = fs.root_ino();
+        assert!(fs.create_regular(dir, "existing", 0o600, &who, true).is_ok());
+        {
+            let mut st = fs.state.lock();
+            let TmpNodePayload::Directory(children) =
+                &mut st.inodes.get_mut(&dir).unwrap().payload else { panic!() };
+            children.next_cookie = i64::MAX as u64;
+        }
+        assert!(matches!(
+            fs.create_regular(dir, "new", 0o600, &who, true),
+            Err(super::super::LINUX_EOVERFLOW)
+        ));
+        assert_eq!(
+            fs.rename(dir, "existing", dir, "new", false, false, &who),
+            Err(super::super::LINUX_EOVERFLOW),
+        );
+        assert!(fs.lookup_child(dir, "existing").unwrap().is_some());
+        assert!(fs.lookup_child(dir, "new").unwrap().is_none());
+        assert_eq!(fs.state.lock().inodes.len(), 2);
+    }
 }

@@ -109,8 +109,17 @@ impl Reconciler {
     }
 }
 
+/// The receive owner resolves this from the kernel-attested service owner,
+/// never from a wire-supplied role.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WatchOwner {
+    UiServer,
+    SessionRuntime,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Subscriber {
+    owner: WatchOwner,
     pid: u64,
     endpoint: u64,
 }
@@ -148,17 +157,20 @@ impl Board {
         true
     }
 
-    /// Register `(pid, endpoint)` and sample the verdict under one lock.
-    /// Re-enrolling the same pair is a read; a new endpoint of the same pid is a
-    /// distinct subscriber (uiserver runs two independent watches).
-    pub fn enrol(&mut self, pid: u64, endpoint: u64) -> Result<Published, i32> {
-        let wanted = Subscriber { pid, endpoint };
+    /// Register and sample under one lock. Only an exact current role owner
+    /// from the single receiving thread may enrol; it supersedes subscribers
+    /// for earlier PIDs of that role even if the mount verdict has not changed.
+    /// Two endpoints of the same process remain independent subscriptions.
+    pub fn enrol(&mut self, owner: WatchOwner, pid: u64, endpoint: u64) -> Result<Published, i32> {
+        let wanted = Subscriber { owner, pid, endpoint };
+        for slot in &mut self.subscribers {
+            if slot.is_some_and(|s| s.owner == owner && s.pid != pid) {
+                *slot = None;
+            }
+        }
         if self.subscribers.iter().flatten().any(|s| *s == wanted) {
             return Ok(self.published);
         }
-        // A restarted consumer reuses nothing; a dead process's endpoint is
-        // dropped when its notification is refused, so a stale entry only
-        // costs a slot until the next publish.
         let slot = self.subscribers.iter_mut().find(|slot| slot.is_none()).ok_or(ENOSPC)?;
         *slot = Some(wanted);
         Ok(self.published)
@@ -253,7 +265,7 @@ mod tests {
     fn enrolment_samples_the_verdict_it_registered_against() {
         let mut board = Board::new();
         board.publish(VFS_MOUNT_READY_ROOT, 2);
-        let seen = board.enrol(10, 100).unwrap();
+        let seen = board.enrol(WatchOwner::UiServer, 10, 100).unwrap();
         assert_eq!(seen, board.snapshot());
         // Registered before the next publish: it is a target of that publish.
         board.publish(0, 3);
@@ -266,7 +278,7 @@ mod tests {
         let mut board = Board::new();
         board.publish(VFS_MOUNT_READY_ROOT, 2);
         assert_eq!(board.take_targets(), Vec::<u64>::new(), "nobody enrolled");
-        let sample = board.enrol(10, 100).unwrap();
+        let sample = board.enrol(WatchOwner::UiServer, 10, 100).unwrap();
         assert_eq!(sample.flags, VFS_MOUNT_READY_ROOT);
         assert!(board.take_targets().is_empty());
     }
@@ -274,15 +286,33 @@ mod tests {
     #[test]
     fn same_pair_is_idempotent_distinct_endpoints_coexist_and_a_full_table_refuses() {
         let mut board = Board::new();
-        board.enrol(10, 100).unwrap();
-        board.enrol(10, 100).unwrap();
-        board.enrol(10, 101).unwrap();
+        board.enrol(WatchOwner::UiServer, 10, 100).unwrap();
+        board.enrol(WatchOwner::UiServer, 10, 100).unwrap();
+        board.enrol(WatchOwner::UiServer, 10, 101).unwrap();
         assert_eq!(board.subscriber_count(), 2);
         for endpoint in 0..(MAX_SUBSCRIBERS as u64 - 2) {
-            board.enrol(11, 200 + endpoint).unwrap();
+            board.enrol(WatchOwner::SessionRuntime, 11, 200 + endpoint).unwrap();
         }
-        assert_eq!(board.enrol(12, 300), Err(ENOSPC));
+        assert_eq!(board.enrol(WatchOwner::UiServer, 10, 300), Err(ENOSPC));
         board.forget(100);
-        assert!(board.enrol(12, 300).is_ok(), "a forgotten (dead) subscriber frees its slot");
+        assert!(board.enrol(WatchOwner::UiServer, 10, 300).is_ok(), "a forgotten (dead) subscriber frees its slot");
     }
+    #[test]
+    fn restarted_owner_recovers_slots_without_a_mount_transition() {
+        let mut board = Board::new();
+        board.enrol(WatchOwner::SessionRuntime, 9, 900).unwrap();
+        let epoch = board.snapshot().epoch;
+        for pid in 20..(20 + MAX_SUBSCRIBERS as u64 * 3) {
+            for endpoint in [pid * 2, pid * 2 + 1] {
+                assert_eq!(board.enrol(WatchOwner::UiServer, pid, endpoint).unwrap().epoch, epoch);
+            }
+            assert_eq!(board.subscriber_count(), 3);
+        }
+        let last = 20 + MAX_SUBSCRIBERS as u64 * 3 - 1;
+        assert!(board.publish(VFS_MOUNT_READY_ROOT, 2));
+        let mut targets = board.take_targets();
+        targets.sort_unstable();
+        assert_eq!(targets, [last * 2, last * 2 + 1, 900]);
+    }
+
 }

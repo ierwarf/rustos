@@ -1,7 +1,60 @@
 // SPDX-License-Identifier: MIT
 
+use super::state_storage::path_metadata;
+use super::{
+    bulk_read_worker, commercial_request_path, fill_handle_descriptors, linux_response_for_op,
+    poll_ready_bits, validate_commercial_request, vfs_capability, vfs_descriptor, volume_watch,
+    RemoteKind, VfsState, EACCES, EINVAL, ENOENT, EOPNOTSUPP, ESTALE,
+};
+use alloc::string::String;
+use core::mem::size_of;
+use core::str;
+use rustos_svc_runtime::ipc;
+use rustos_user_abi::linux as linux_abi;
+use rustos_user_abi::syscall::{
+    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, VfsIpcRequest, VfsIpcResponse,
+    WaitSetSignalBrokerArgs, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+    COMMERCIAL_MAX_VFSD_OP_DIRECTORY_CURSOR, COMMERCIAL_MAX_VFSD_OP_FD_TABLE_PLAN,
+    COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR, COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY,
+    COMMERCIAL_MAX_VFSD_OP_MOUNT_GRAPH, COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH,
+    COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE, IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER,
+    LINUX_STATX_SIZE, LINUX_STAT_SIZE, SYSCALL_OFFLOAD_OP_LINUX_ACCESS,
+    SYSCALL_OFFLOAD_OP_LINUX_CHDIR, SYSCALL_OFFLOAD_OP_LINUX_CLOSE, SYSCALL_OFFLOAD_OP_LINUX_DUP,
+    SYSCALL_OFFLOAD_OP_LINUX_FCNTL, SYSCALL_OFFLOAD_OP_LINUX_GETCWD,
+    SYSCALL_OFFLOAD_OP_LINUX_GETDENTS64, SYSCALL_OFFLOAD_OP_LINUX_MKDIR,
+    SYSCALL_OFFLOAD_OP_LINUX_MOUNT, SYSCALL_OFFLOAD_OP_LINUX_NEWFSTATAT,
+    SYSCALL_OFFLOAD_OP_LINUX_OPENAT, SYSCALL_OFFLOAD_OP_LINUX_READLINKAT,
+    SYSCALL_OFFLOAD_OP_LINUX_STATX, SYSCALL_OFFLOAD_OP_LINUX_UMOUNT2,
+    SYSCALL_OFFLOAD_OP_LINUX_UNLINKAT, SYS_RUSTOS_WAITSET_SIGNAL_BROKER, VFS_IPC_OP_ACCESS,
+    VFS_IPC_OP_CHDIR, VFS_IPC_OP_CHECKPOINT_ACK, VFS_IPC_OP_CHECKPOINT_ACK_BATCH, VFS_IPC_OP_CHMOD,
+    VFS_IPC_OP_CHOWN, VFS_IPC_OP_CLOSE, VFS_IPC_OP_CURSOR_SETTLE, VFS_IPC_OP_DUP,
+    VFS_IPC_OP_FALLOCATE, VFS_IPC_OP_FCHMOD, VFS_IPC_OP_FCHOWN, VFS_IPC_OP_FCNTL,
+    VFS_IPC_OP_FILE_IDENTITY, VFS_IPC_OP_FILE_LOCK, VFS_IPC_OP_FSTAT, VFS_IPC_OP_FSYNC,
+    VFS_IPC_OP_FTRUNCATE, VFS_IPC_OP_GETCWD, VFS_IPC_OP_GETDENTS64, VFS_IPC_OP_INOTIFY_ADD_WATCH,
+    VFS_IPC_OP_INOTIFY_INIT, VFS_IPC_OP_INOTIFY_RM_WATCH, VFS_IPC_OP_LIBRARY_READ,
+    VFS_IPC_OP_LINKAT, VFS_IPC_OP_LSEEK, VFS_IPC_OP_MKDIR, VFS_IPC_OP_MKNOD, VFS_IPC_OP_MOUNT,
+    VFS_IPC_OP_NEWFSTATAT, VFS_IPC_OP_OPENAT, VFS_IPC_OP_POLL_QUERY, VFS_IPC_OP_PREAD64,
+    VFS_IPC_OP_PWRITE64, VFS_IPC_OP_READ, VFS_IPC_OP_READLINKAT, VFS_IPC_OP_RENAMEAT2,
+    VFS_IPC_OP_SET_ATTRS, VFS_IPC_OP_SHARED_BACKING, VFS_IPC_OP_STATFS, VFS_IPC_OP_STATX,
+    VFS_IPC_OP_SYMLINKAT, VFS_IPC_OP_UMOUNT2, VFS_IPC_OP_UNLINKAT,
+    VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL, VFS_IPC_OP_WRITE, VFS_POLL_BATCH_MAX,
+    VFS_POLL_KEYED_BATCH_MAX, VFS_POLL_QUERY_EPOLL_CLAIM, VFS_POLL_QUERY_EPOLL_CREATE,
+    VFS_POLL_QUERY_EPOLL_CTL, VFS_POLL_QUERY_EPOLL_PURGE_OBJECT, VFS_POLL_QUERY_EPOLL_RETIRE,
+    VFS_POLL_QUERY_EPOLL_SNAPSHOT, VFS_POLL_QUERY_POLL, VFS_POLL_QUERY_POLL_KEYED,
+    WAITSET_ABI_VERSION, WAITSET_PROVIDER_VFSD,
+};
+use super::storage_owner::lock_vfs_storage;
+use super::util::{
+    build_linux_stat, build_linux_statx, linux_request_path, normalize_absolute_path,
+    write_payload_bytes,
+};
+use vfsd::linux_types::{
+    validate_linux_request, validate_vfs_request, LinuxSyscallOffloadRequest,
+    LinuxSyscallOffloadResponse,
+};
+
 impl VfsState {
-    fn handle_linux_request(
+    pub(super) fn handle_linux_request(
         &mut self,
         request: &LinuxSyscallOffloadRequest,
     ) -> LinuxSyscallOffloadResponse {
@@ -38,7 +91,7 @@ impl VfsState {
         response
     }
 
-    fn handle_commercial_request(
+    pub(super) fn handle_commercial_request(
         &mut self,
         request: &CommercialMaxProtocolRequest,
     ) -> CommercialMaxProtocolResponse {
@@ -68,14 +121,15 @@ impl VfsState {
                 // sender is already proven to be `subject_pid`. The reply is the
                 // per-mount ready snapshot sampled under the enrolment.
                 let pid = request.header.subject_pid;
-                let admitted = rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_UISERVER, pid)
-                    >= 0
-                    || rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, pid) >= 0;
-                if !admitted {
+                let owner = if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_UISERVER, pid) >= 0 {
+                    vfsd::mount_ready::WatchOwner::UiServer
+                } else if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, pid) >= 0 {
+                    vfsd::mount_ready::WatchOwner::SessionRuntime
+                } else {
                     response.status = EACCES;
                     return response;
-                }
-                match volume_watch::enrol(pid, request.arg0) {
+                };
+                match volume_watch::enrol(owner, pid, request.arg0) {
                     Ok(snapshot) => {
                         response.value0 = snapshot.epoch;
                         response.value1 = snapshot.flags;
@@ -153,7 +207,7 @@ impl VfsState {
         response
     }
 
-    fn handle_vfs_bulk_read(&mut self, reply_cap: u64, request: &VfsIpcRequest) -> i64 {
+    pub(super) fn handle_vfs_bulk_read(&mut self, reply_cap: u64, request: &VfsIpcRequest) -> i64 {
         if let Err(errno) = validate_vfs_request(request) {
             return bulk_read_worker::reply_bulk_read_status(reply_cap, errno, 0, 0);
         }
@@ -176,7 +230,7 @@ impl VfsState {
         }
     }
 
-    fn handle_vfs_request(
+    pub(super) fn handle_vfs_request(
         &mut self,
         request: &VfsIpcRequest,
         large_write_data: Option<&[u8]>,
@@ -372,7 +426,7 @@ impl VfsState {
         response.payload_len = len as u32;
     }
 
-    fn advance_readiness_generation(&mut self, object_ids: &[u64]) {
+    pub(super) fn advance_readiness_generation(&mut self, object_ids: &[u64]) {
         self.readiness_generation = self
             .readiness_generation
             .checked_add(1)

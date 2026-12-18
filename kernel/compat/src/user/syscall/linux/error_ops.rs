@@ -29,6 +29,7 @@ pub(super) const LINUX_EOVERFLOW: i64 = 75;
 pub(super) const LINUX_ENOTSOCK: i64 = 88;
 pub(super) const LINUX_EMSGSIZE: i64 = 90;
 pub(super) const LINUX_EOPNOTSUPP: i64 = 95;
+pub(super) const LINUX_EAFNOSUPPORT: i64 = 97;
 pub(in crate::user::syscall) const LINUX_ENOTCONN: i64 = 107;
 pub(super) const LINUX_ETIMEDOUT: i64 = 110;
 pub(in crate::user::syscall) const LINUX_EINPROGRESS: i64 = 115;

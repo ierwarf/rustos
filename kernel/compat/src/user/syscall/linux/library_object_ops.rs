@@ -97,6 +97,10 @@ fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
         return Err(LINUX_EPERM);
     }
     let req = fault.request;
+    let expired = || crate::arch::clock::monotonic_nanos() >= req.deadline_ns;
+    if expired() {
+        return Err(LINUX_ETIMEDOUT);
+    }
     let group = multitask::fault_charge_group(req).ok_or(LINUX_ESTALE)?;
     let query = args.op == LIBRARY_OBJECT_OP_FAULT_QUERY;
     let mut plan = LibraryFaultReadWire {
@@ -108,6 +112,9 @@ fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
         bytes.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)?;
         bytes.resize(count, 0);
         read_user_bytes(args.payload_ptr, &mut bytes)?;
+        if expired() {
+            return Err(LINUX_ETIMEDOUT);
+        }
         frame_source::reclaim_frame_sources(32);
     }
     // Snapshot the live pager lease briefly, then drop the global service
@@ -117,8 +124,12 @@ fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
         FrameSourceOwner { service_slot: slot, service_generation: generation }
     })
     .ok_or(LINUX_EPERM)?;
-    let token = (|| {
+    let token = {
         let mut registry = REGISTRY.lock();
+        if expired() {
+            return Err(LINUX_ETIMEDOUT);
+        }
+        (|| {
         let (object, hit, file, path) = registry.fault_source(&req, owner)?;
         if query {
             if hit == 0 {
@@ -144,13 +155,20 @@ fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
         if hit != 0 { return Ok(hit); }
         let mut cursor = supply_first;
         let limit = supply_first + supply_pages;
-        while cursor < limit {
+        while cursor < limit && !expired() {
             match registry.claim_gap(&KernelSources, object, cursor, limit, limit - cursor)? {
                 GapClaim::Done => break,
                 GapClaim::Wait { .. } => break,
                 GapClaim::Run { start, pages, .. } => {
                     let mut filled_all = true;
                     for i in 0..pages {
+                        if expired() {
+                            // Keep completed shared pages, but never strand
+                            // the remainder of the run in claimed state.
+                            registry.unclaim(object, start + i, pages - i);
+                            filled_all = false;
+                            break;
+                        }
                         let rel_page = (start + i - supply_first) as usize;
                         let byte_start = rel_page * PAGE_BYTES as usize;
                         let byte_end = (byte_start + PAGE_BYTES as usize).min(bytes.len());
@@ -179,7 +197,12 @@ fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
             return Err(LibraryError::Incomplete);
         }
         Ok(resolved)
-    })().map_err(library_errno)?;
+        })()
+    };
+    if expired() {
+        return Err(LINUX_ETIMEDOUT);
+    }
+    let token = token.map_err(library_errno)?;
     if query && token == 0 { write_user_struct(args.payload_ptr, &plan)?; }
     Ok(token)
 }

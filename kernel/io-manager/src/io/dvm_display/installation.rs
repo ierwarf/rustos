@@ -334,6 +334,15 @@ unsafe fn unmask_msix_entry(entry: *mut u8) {
 }
 
 pub(super) fn find_ivshmem_gui_pool() -> Option<MappedGuiDvmPool> {
+    let pixel_phys = gui_dvm_pixel_region_phys_addr()?;
+    // The cacheable, compositor-writable alias must only cover the exact
+    // VMM-described pmem aperture, never ordinary PMM RAM or a PCI register.
+    // This scan is outside the per-device callback and before any mapping.
+    if kernel_mm::api::phys::range_overlaps_boot_usable(pixel_phys, GUI_DVM_PIXEL_REGION_BYTES)
+        || !pmem_config::has_exact_range(pixel_phys, GUI_DVM_PIXEL_REGION_BYTES)
+    {
+        return None;
+    }
     let mut found = None;
     crate::arch::pci::visit_devices(|device| {
         if device.vendor_id() != IVSHMEM_VENDOR_ID || device.device_id() != IVSHMEM_DEVICE_ID {
@@ -383,10 +392,6 @@ pub(super) fn find_ivshmem_gui_pool() -> Option<MappedGuiDvmPool> {
             release_gui_mappings(control, doorbell);
             return false;
         }
-        let Some(pixel_phys) = gui_dvm_pixel_region_phys_addr() else {
-            release_gui_mappings(control, doorbell);
-            return false;
-        };
         let pixels = crate::memory::higher_half_addr(pixel_phys) as *mut u8;
         let Some(pixel_header) = read_pool_header(pixels) else {
             release_gui_mappings(control, doorbell);

@@ -92,7 +92,7 @@ pub(crate) const LINUX_FIONREAD: u64 = libc::FIONREAD;
 pub(crate) const CONSOLE_SESSION_STATE_RUNNING: u16 = console_abi::CONSOLE_SESSION_STATE_RUNNING;
 pub(crate) const UI_SERVER_DESKTOP_FILE_ID: &str = "uiserver.desktop";
 pub(crate) const UI_SERVER_DISPLAY_NAME: &str = "UI Server";
-pub(crate) const UI_SERVER_EXEC_PATH: &str = "services/uiserver/uiserver.elf";
+pub(crate) const UI_SERVER_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::UISERVER;
 pub(crate) const UI_SERVER_BOOTSTRAP_ENV: [&str; 2] =
     ["RUSTOS_UI_PROFILE=0", "RUSTOS_UI_BOOT_TRACE=0"];
 pub(crate) const UI_SERVER_APPLICATION_REQUEST: runtime_control::ApplicationRequest =

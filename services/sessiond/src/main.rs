@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use runtime_control::protocol::{DESKTOP_FILE_ID_CAPACITY, RUNTIME_WATCH_MAX_WAIT_MS};
 use runtime_control::{
-    decode_c_string, load_autostart_program_entries, load_startup_entries, DesktopProgramEntry,
+    decode_c_string, load_autostart_program_entries, load_runtime_launch_program_entries,
+    load_startup_entries, DesktopProgramEntry,
     MutationOutcome, RuntimeClient, RuntimeRunningProgram, RuntimeTransaction, StartupMode, DEFAULT_APPLICATIONS_DIR,
-    DEFAULT_AUTOSTART_DIR, RUNNING_PROGRAMS_DIGEST_UNKNOWN,
+    DEFAULT_AUTOSTART_DIR, DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH, RUNNING_PROGRAMS_DIGEST_UNKNOWN,
 };
 /// Floor of one watch park. A pending launch's settle and start-timeout
 /// deadlines shorten the park (see `watch_wait`); this floor only keeps an
@@ -137,6 +138,29 @@ impl RunningMembership {
 }
 
 fn main() {
+    // The packaged binary remains a compatibility client for entries from a
+    // legacy view absent from the signed runtime automatic catalog. It does
+    // not register SESSIOND; runtimed owns that endpoint and its policy.
+    let registry = match load_runtime_launch_program_entries(DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH) {
+        Ok(registry) => registry,
+        Err(error) => {
+            observability_client::error!("sessiond", service, "cannot establish automatic launch custody: {error}");
+            std::process::exit(1);
+        }
+    };
+    let mut launch_entries = load_launch_entries();
+    // Include owned entries for cross-catalog package dependency resolution,
+    // even though this client must not issue their launches.
+    let package_by_desktop_id = launch_entries
+        .iter()
+        .map(|entry| (entry.desktop_file_id.clone(), entry.package_id.clone()))
+        .chain(registry.iter().map(|entry| (entry.desktop_file_id.clone(), entry.package_id.clone())))
+        .collect::<BTreeMap<_, _>>();
+    retain_legacy_launch_entries(&mut launch_entries, &registry);
+    if launch_entries.is_empty() {
+        return;
+    }
+
     let runtime = match RuntimeClient::open_default() {
         Ok(client) => client,
         Err(err) => {
@@ -149,11 +173,6 @@ fn main() {
             return;
         }
     };
-    let launch_entries = load_launch_entries();
-    let package_by_desktop_id = launch_entries
-        .iter()
-        .map(|entry| (entry.desktop_file_id.clone(), entry.package_id.clone()))
-        .collect::<BTreeMap<_, _>>();
     observability_client::info!(
         "sessiond",
         service,
@@ -501,6 +520,20 @@ fn watch_wait(pending: Option<&PendingLaunch>, retry_after: &BTreeMap<String, In
         .clamp(WATCH_WAIT_FLOOR, IDLE_WATCH_WAIT)
 }
 
+fn retain_legacy_launch_entries(
+    entries: &mut Vec<LaunchEntry>,
+    signed: &[DesktopProgramEntry],
+) {
+    let mut desktop_ids = BTreeSet::new();
+    let mut packages = BTreeSet::new();
+    for entry in signed.iter().filter(|entry| entry.runtime_owns_automatic_launch()) {
+        desktop_ids.insert(entry.desktop_file_id.as_str());
+        packages.insert(entry.package_id.as_str());
+    }
+    entries.retain(|entry| !desktop_ids.contains(entry.desktop_file_id.as_str())
+        && !packages.contains(entry.package_id.as_str()));
+}
+
 fn load_launch_entries() -> Vec<LaunchEntry> {
     let mut entries = BTreeSet::new();
 
@@ -583,6 +616,36 @@ fn package_id_from_desktop_id(desktop_id: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_legacy_automatic_ids_and_packages_not_owned_by_runtime_are_left() {
+        use super::{retain_legacy_launch_entries, LaunchEntry, StartupMode};
+        let signed = |desktop_id: &str, package: &str, startup, autostart_enabled, hidden| {
+            runtime_control::DesktopProgramEntry {
+                desktop_file_id: desktop_id.into(), package_id: package.into(),
+                display_name: desktop_id.into(), exec: "apps/test/test.elf".into(),
+                startup, autostart_enabled, hidden, terminal: false, weight_micros: 100,
+                logical_admin: false, console_hosted: false, args: Vec::new(), env: Vec::new(),
+                runtime_deps: Vec::new(), no_display: false, application_request: Default::default(),
+            }
+        };
+        let legacy = |desktop_id: &str, package: &str| LaunchEntry {
+            desktop_file_id: desktop_id.into(), package_id: package.into(),
+            runtime_deps: Vec::new(), restart: false,
+        };
+        let mut entries = vec![
+            legacy("shared.desktop", "other"),
+            legacy("alias.desktop", "shared"),
+            legacy("only-legacy.desktop", "legacy"),
+            legacy("hidden.desktop", "hidden"),
+        ];
+        retain_legacy_launch_entries(&mut entries, &[
+            signed("shared.desktop", "shared", StartupMode::Desktop, false, false),
+            signed("hidden.desktop", "hidden", StartupMode::None, true, true),
+        ]);
+        assert_eq!(entries.iter().map(|e| e.desktop_file_id.as_str()).collect::<Vec<_>>(),
+                   vec!["only-legacy.desktop", "hidden.desktop"]);
+    }
 
     #[test]
     fn running_membership_reuses_unchanged_ids_and_refreshes_real_membership() {

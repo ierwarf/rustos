@@ -1,29 +1,53 @@
 //! Serial loader receive-owner state, with bulk collection delegated to vfsd.
-//! Only primary-image staging crosses turns; PE caches and process construction
-//! remain on this one actor. No spawn reply capability is retained by a job.
-use super::*;
+//! The main image and optional ELF interpreter are prepared by the exact
+//! receiver. Process construction and reply custody still require an exact POLL.
+use super::{application_launch, authorize_loader_operation, debug_line, read_exact_at, snapshot_client,
+    spawn_response, syscall1, HandledLoaderRequest, ImmutableFileSnapshot, LoaderReply, StagedImage,
+    EACCES, EINVAL, EOVERFLOW, ETIMEDOUT, SYS_CLOSE};
+use super::elf::validate_executable_fd;
+use super::wire::request_text;
+use alloc::{format, string::String, vec::Vec};
+use loaderd::LoaderOperation;
+use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 use sha2::{Digest, Sha256};
 use core::fmt::Write;
 use loaderd::launch_leases::{LaunchLeases, LeaseError};
-use loaderd::staging::{after_main, snapshot_stage_end, AfterMain, StageStats};
-use rustos_user_abi::syscall::{LOADER_OP_POLL_WORK, LOADER_OP_CANCEL_WORK,
+use loaderd::staging::{after_main, preparation_due, receiver_completion_endpoint, snapshot_stage_end, AfterMain, StageStats};
+use rustos_user_abi::syscall::{LoaderSpawnRequest, LoaderSpawnResponse, EXECUTABLE_IMAGE_TRANSFER_WINDOW_BYTES,
+    IPC_SERVICE_SESSIOND, LOADER_REQUEST_ABI_VERSION, LOADER_OP_SPAWN_EXEC, LOADER_OP_POLL_WORK, LOADER_OP_CANCEL_WORK,
     LOADER_OP_VALIDATE_IMAGE, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
-    LOADER_APPLICATION_WORK_MAX_LEASE_MS};
+    LOADER_APPLICATION_WORK_MAX_LEASE_MS, LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER};
+use rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS;
 
 const SLOTS: usize = 2;
 struct PlacementFd(i32);
 impl Drop for PlacementFd { fn drop(&mut self) { let _ = syscall1(SYS_CLOSE, self.0 as u64); } }
-/// PREPARE stages of one image. Every wait on vfsd/storaged lives in a stage and
-/// advances by one short POLL per receive turn; the commit turn waits on none.
+/// One short VFS control POLL advances an active PREPARE stage. A prepared
+/// image holds only local sealed descriptors; it cannot publish a process.
 enum Stage {
     Main(snapshot_client::Ticket),
     /// The main image is admitted and resident; the dynamic linker is being
     /// staged. Progress is reported against the main image (the wire's byte
     /// counters are the primary image's, monotonic across stages).
     Interpreter { staged: StagedImage, ticket: snapshot_client::Ticket },
+    Prepared(Result<PreparedImage, i32>),
 }
-struct PendingImage { request: LoaderSpawnRequest, stage: Stage, placement: Option<PlacementFd> }
-pub(super) struct ImageStaging { leases: LaunchLeases<PendingImage, SLOTS>, stats: StageStats }
+enum PreparedImage { Spawn(StagedImage), Validated(u16) }
+struct PendingImage {
+    request: LoaderSpawnRequest,
+    stage: Option<Stage>,
+    placement: Option<PlacementFd>,
+    /// Nonzero only if both sides support the receiver-owned notification path.
+    receiver_endpoint: u64,
+    next_probe: u64,
+    completed: u64,
+    total: u64,
+}
+pub(super) struct ImageStaging {
+    leases: LaunchLeases<PendingImage, SLOTS>,
+    stats: StageStats,
+    notify_endpoint: u64,
+}
 fn errno(error: LeaseError) -> i32 {
     match error { LeaseError::Full => LOADER_WORK_BUSY, LeaseError::Exhausted => EOVERFLOW,
         LeaseError::Unknown => 2, LeaseError::Owner => EACCES, LeaseError::Lease => ETIMEDOUT }
@@ -49,8 +73,118 @@ fn digest_snapshot(snapshot: &ImmutableFileSnapshot, end_ns: u64) -> Result<Stri
 fn response(op: u16, status: i32) -> LoaderSpawnResponse {
     LoaderSpawnResponse { version: LOADER_REQUEST_ABI_VERSION, op, status, pid: -1, ..LoaderSpawnResponse::default() }
 }
+fn now_ns() -> u64 { rustos_svc_runtime::syscall::monotonic_nanos() }
+
+impl PendingImage {
+    fn stage_endpoint(&self) -> u64 {
+        if self.receiver_endpoint != 0 { self.receiver_endpoint } else { self.request.completion_endpoint }
+    }
+
+    fn probe_deadline(&self) -> Option<u64> {
+        if self.receiver_endpoint == 0 { return None; }
+        match self.stage.as_ref()? {
+            Stage::Main(ticket) | Stage::Interpreter { ticket, .. } => {
+                Some(self.next_probe.min(ticket.deadline_ns()))
+            }
+            Stage::Prepared(_) => None,
+        }
+    }
+
+    /// Takes one active stage and either keeps it pending, installs its
+    /// successor, or publishes a terminal result in the same caller lease.
+    /// The job, sealed fds and optional placement are still receiver local.
+    fn prepare_one(&mut self, id: u64, pid: u64, stats: &mut StageStats) {
+        let Some(stage) = self.stage.take() else { return };
+        self.stage = Some(match stage {
+            Stage::Main(mut ticket) => {
+                let outcome = ticket.poll();
+                (self.completed, self.total) = ticket.progress();
+                stats.note_poll(matches!(outcome, Ok(snapshot_client::Poll::Pending)));
+                match outcome {
+                    Ok(snapshot_client::Poll::Pending) => Stage::Main(ticket),
+                    Ok(snapshot_client::Poll::Ready(snapshot)) => {
+                        drop(ticket);
+                        self.prepare_main(snapshot, pid, stats)
+                            .unwrap_or_else(|status| Stage::Prepared(Err(status)))
+                    }
+                    Err(status) => {
+                        debug_line(&format!("loaderd: staged snapshot failed work={id} errno={status} interpreter=false completed={} total={}", self.completed, self.total));
+                        Stage::Prepared(Err(status))
+                    }
+                }
+            }
+            Stage::Interpreter { mut staged, mut ticket } => {
+                let outcome = ticket.poll();
+                stats.note_poll(matches!(outcome, Ok(snapshot_client::Poll::Pending)));
+                match outcome {
+                    Ok(snapshot_client::Poll::Pending) => Stage::Interpreter { staged, ticket },
+                    Ok(snapshot_client::Poll::Ready(snapshot)) => {
+                        staged.interpreter = Some(snapshot);
+                        Stage::Prepared(Ok(PreparedImage::Spawn(staged)))
+                    }
+                    Err(status) => {
+                        debug_line(&format!("loaderd: staged snapshot failed work={id} errno={status} interpreter=true completed={} total={}", self.completed, self.total));
+                        Stage::Prepared(Err(status))
+                    }
+                }
+            }
+            ready @ Stage::Prepared(_) => { self.stage = Some(ready); return; }
+        });
+        self.next_probe = now_ns().saturating_add(COMPLETION_WAIT_BACKSTOP_MS * NANOS_PER_MILLI);
+        if self.receiver_endpoint != 0 && matches!(self.stage, Some(Stage::Prepared(_))) {
+            // Publish first. The client's bounded wait covers a refused or
+            // lost notify, and the client's exact POLL consumes the result.
+            let _ = rustos_svc_runtime::ipc::notify_endpoint(self.request.completion_endpoint);
+        }
+    }
+
+    fn prepare_main(&self, snapshot: ImmutableFileSnapshot, pid: u64, stats: &mut StageStats) -> Result<Stage, i32> {
+        authorize_loader_operation(self.request.op, pid)?;
+        if now_ns() >= self.request.deadline_ns { return Err(ETIMEDOUT); }
+        let admission = validate_executable_fd(snapshot.fd)?;
+        if self.request.op == LOADER_OP_VALIDATE_IMAGE {
+            // Independent readback of the sealed object, not the input bytes
+            // acknowledged by the writer. Validate-only cannot spawn.
+            let digest = digest_snapshot(&snapshot, self.request.deadline_ns)?;
+            debug_line(&format!("loaderd: staged-image digest exec={} bytes={} sha256={digest}", snapshot.resolved_path, snapshot.file_bytes));
+            return Ok(Stage::Prepared(Ok(PreparedImage::Validated(admission.format()))));
+        }
+        let format_allowed = LoaderOperation::from_op(self.request.op)
+            .is_ok_and(|operation| operation.allows_format(admission.format()));
+        let interpreter = match after_main(self.request.op, format_allowed, admission.interpreter_path()) {
+            AfterMain::Complete => None,
+            AfterMain::StageInterpreter(path) => {
+                let end = snapshot_stage_end(now_ns(), self.request.deadline_ns);
+                let ticket = snapshot_client::Ticket::begin(path, 0, 0, self.stage_endpoint(), AbsoluteDeadline::at(end))?;
+                stats.note_interpreter_stage();
+                Some(ticket)
+            }
+        };
+        let staged = StagedImage { main: snapshot, admission, interpreter: None };
+        Ok(match interpreter {
+            Some(ticket) => Stage::Interpreter { staged, ticket },
+            None => Stage::Prepared(Ok(PreparedImage::Spawn(staged))),
+        })
+    }
+}
+
 impl ImageStaging {
-    pub(super) const fn new() -> Self { Self { leases: LaunchLeases::new(), stats: StageStats::new() } }
+    pub(super) const fn new(notify_endpoint: u64) -> Self {
+        Self { leases: LaunchLeases::new(), stats: StageStats::new(), notify_endpoint }
+    }
+    pub(super) fn next_probe(&self) -> Option<u64> {
+        self.leases.entries().filter_map(|entry| entry.value.probe_deadline()).min()
+    }
+    /// The single VFS latch may coalesce completions from both slots. Poll
+    /// each enabled slot once on a hint, and only due slots on timer turns.
+    pub(super) fn pump(&mut self, hinted: bool) {
+        let stats = &mut self.stats;
+        self.leases.for_each_value_mut(|id, owner, end, pending| {
+            if preparation_due(now_ns(), end, pending.probe_deadline(), hinted) {
+                pending.prepare_one(id, owner.0, stats);
+            }
+        });
+    }
     pub(super) fn oldest_expiry(&self) -> Option<u64> { self.leases.oldest_expiry() }
     pub(super) fn full(&self) -> bool { self.leases.check_available() == Err(LeaseError::Full) }
     pub(super) fn reap(&mut self) {
@@ -97,8 +231,19 @@ impl ImageStaging {
         if application && (placement.is_some() || !applications.realm_configured()) { return Err(EACCES); }
         let path = request_text(&request.exec_path, request.exec_path_len as usize)?;
         let end = snapshot_stage_end(now, request.deadline_ns);
-        let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd, request.completion_endpoint, AbsoluteDeadline::at(end))?;
-        let pending = PendingImage { request: *request, stage: Stage::Main(ticket), placement };
+        let receiver_endpoint = receiver_completion_endpoint(
+            request.flags & LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER != 0,
+            self.notify_endpoint,
+        );
+        let mut pending = PendingImage {
+            request: *request, stage: None, placement, receiver_endpoint,
+            next_probe: now.saturating_add(COMPLETION_WAIT_BACKSTOP_MS * NANOS_PER_MILLI),
+            completed: 0, total: 0,
+        };
+        pending.request.flags &= !LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
+        let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd,
+            pending.stage_endpoint(), AbsoluteDeadline::at(end))?;
+        pending.stage = Some(Stage::Main(ticket));
         match self.leases.insert(owner, request.deadline_ns, pending) {
             Ok(id) => { self.stats.note_begun(self.leases.in_use()); Ok(id) }
             Err((error, pending)) => { drop(pending); Err(errno(error)) }
@@ -118,115 +263,38 @@ impl ImageStaging {
         let pending = match self.leases.get_mut(request.work_id, owner, request.deadline_ns) {
             Ok(pending) => pending, Err(error) => return spawn_response(response(request.op, errno(error))),
         };
-        // One POLL advances the current stage by one short control RPC.
-        let (outcome, completed, total, in_interpreter) = match &mut pending.stage {
-            Stage::Main(ticket) => {
-                let outcome = ticket.poll();
-                let (completed, total) = ticket.progress();
-                (outcome, completed, total, false)
-            }
-            Stage::Interpreter { staged, ticket } => {
-                let outcome = ticket.poll();
-                let bytes = staged.main.file_bytes;
-                (outcome, bytes, bytes, true)
-            }
-        };
-        let pending = matches!(outcome, Ok(snapshot_client::Poll::Pending));
-        self.stats.note_poll(pending);
-        if pending {
-            return spawn_response(LoaderSpawnResponse { work_id: request.work_id, completed_bytes: completed,
-                file_bytes: total, ..response(request.op, LOADER_WORK_PENDING) });
+        if now_ns() >= request.deadline_ns { return spawn_response(response(request.op, ETIMEDOUT)); }
+        // Compatibility: old callers and a loader without its VFSD grant
+        // still drive each snapshot by POLL. The receiver-owned mode only
+        // reaps the published state here; PREPARE progresses independently.
+        if pending.receiver_endpoint == 0 {
+            pending.prepare_one(request.work_id, owner.0, &mut self.stats);
         }
-        let entry = match self.leases.take(request.work_id, owner, request.deadline_ns) {
-            Ok(entry) => entry, Err(error) => return spawn_response(response(request.op, errno(error))),
+        let (completed, total) = (pending.completed, pending.total);
+        let entry = match self.leases.take_ready(request.work_id, owner, request.deadline_ns,
+            |pending| matches!(pending.stage, Some(Stage::Prepared(_)))) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return spawn_response(LoaderSpawnResponse { work_id: request.work_id, completed_bytes: completed,
+                file_bytes: total, ..response(request.op, LOADER_WORK_PENDING) }),
+            Err(error) => return spawn_response(response(request.op, errno(error))),
         };
-        let reply_with = |status: i32| spawn_response(LoaderSpawnResponse {
-            completed_bytes: completed, file_bytes: total, ..response(request.op, status) });
-        let snapshot = match outcome {
-            Ok(snapshot_client::Poll::Ready(snapshot)) => snapshot,
-            Err(status) => {
-                self.stats.note_undone();
-                debug_line(&format!("loaderd: staged snapshot failed work={} errno={status} interpreter={in_interpreter} completed={completed} total={total}", request.work_id));
-                return reply_with(status);
+        let PendingImage { request: pending_request, stage, placement, completed, total, .. } = entry.value;
+        let reply_with = |status: i32, image_format: u16| spawn_response(LoaderSpawnResponse {
+            completed_bytes: completed, file_bytes: total, image_format, ..response(request.op, status) });
+        let staged = match (|| {
+            authorize_loader_operation(pending_request.op, owner.0)?;
+            if now_ns() >= pending_request.deadline_ns { return Err(ETIMEDOUT); }
+            match stage {
+                Some(Stage::Prepared(result)) => result,
+                _ => Err(EINVAL),
             }
-            Ok(snapshot_client::Poll::Pending) => unreachable!(),
+        })() {
+            Ok(PreparedImage::Validated(format)) => return reply_with(0, format),
+            Ok(PreparedImage::Spawn(staged)) => staged,
+            Err(status) => { self.stats.note_undone(); return reply_with(status, 0); }
         };
-        let (id, end_ns) = (entry.id, entry.end_ns);
-        let PendingImage { request: pending_request, stage, placement } = entry.value;
-        let staged = match stage {
-            // Terminal tickets: the vfsd job has already ended and is not cancelled.
-            Stage::Interpreter { mut staged, ticket } => {
-                drop(ticket);
-                staged.interpreter = Some(snapshot);
-                staged
-            }
-            Stage::Main(ticket) => {
-                drop(ticket);
-                if let Err(status) = authorize_loader_operation(pending_request.op, owner.0) { return reply_with(status); }
-                if rustos_svc_runtime::syscall::monotonic_nanos() >= pending_request.deadline_ns { return reply_with(ETIMEDOUT); }
-                if pending_request.op == LOADER_OP_VALIDATE_IMAGE {
-                    let mut reply = response(request.op, 0);
-                    reply.completed_bytes = completed; reply.file_bytes = total;
-                    let admission = validate_executable_fd(snapshot.fd).and_then(|image| {
-                        // Independent readback of the transferred sealed object, not
-                        // merely the input bytes acknowledged by the writer.
-                        let digest = digest_snapshot(&snapshot, pending_request.deadline_ns)?;
-                        debug_line(&format!("loaderd: staged-image digest exec={} bytes={} sha256={digest}", snapshot.resolved_path, snapshot.file_bytes));
-                        Ok(image.format())
-                    });
-                    match admission { Ok(format) => reply.image_format = format, Err(status) => reply.status = status }
-                    return spawn_response(reply); // snapshot Drop closes the only local fd.
-                }
-                // Admission reads only the sealed local snapshot. Doing it here lets
-                // PREPARE know whether a second snapshot (the dynamic linker) must
-                // become resident before the commit turn, which waits on no storage.
-                let admission = match validate_executable_fd(snapshot.fd) {
-                    Ok(admission) => admission,
-                    Err(status) => {
-                        debug_line("loaderd: validate executable failed");
-                        return reply_with(status);
-                    }
-                };
-                let format_allowed = LoaderOperation::from_op(pending_request.op)
-                    .is_ok_and(|operation| operation.allows_format(admission.format()));
-                let interpreter_ticket = match after_main(pending_request.op, format_allowed, admission.interpreter_path()) {
-                    AfterMain::Complete => None,
-                    AfterMain::StageInterpreter(path) => {
-                        // Spends only what the request deadline has left.
-                        let end = snapshot_stage_end(rustos_svc_runtime::syscall::monotonic_nanos(), pending_request.deadline_ns);
-                        match snapshot_client::Ticket::begin(path, 0, 0, pending_request.completion_endpoint, AbsoluteDeadline::at(end)) {
-                            Ok(ticket) => Some(ticket),
-                            Err(status) => {
-                                self.stats.note_undone();
-                                debug_line(&format!("loaderd: interpreter stage refused work={id} errno={status}"));
-                                return reply_with(status);
-                            }
-                        }
-                    }
-                };
-                let staged = StagedImage { main: snapshot, admission, interpreter: None };
-                if let Some(ticket) = interpreter_ticket {
-                    // Prepared stays in the same record: identity, owner and the
-                    // absolute lease are unchanged, so the caller keeps polling
-                    // the same ticket and no budget is renewed.
-                    let bytes = staged.main.file_bytes;
-                    let restored = loaderd::launch_leases::Entry { id, owner, end_ns, value: PendingImage {
-                        request: pending_request, stage: Stage::Interpreter { staged, ticket }, placement } };
-                    return match self.leases.restore(restored) {
-                        Ok(()) => {
-                            self.stats.note_interpreter_stage();
-                            spawn_response(LoaderSpawnResponse { work_id: id, completed_bytes: bytes,
-                                file_bytes: bytes, ..response(request.op, LOADER_WORK_PENDING) })
-                        }
-                        Err(entry) => { self.stats.note_undone(); drop(entry); reply_with(EOVERFLOW) }
-                    };
-                }
-                staged
-            }
-        };
-        if let Err(status) = authorize_loader_operation(pending_request.op, owner.0) { return reply_with(status); }
-        if rustos_svc_runtime::syscall::monotonic_nanos() >= pending_request.deadline_ns { return reply_with(ETIMEDOUT); }
-        // Commit: every snapshot is already resident; this turn waits on no storage.
+        // Only this exact, live POLL is allowed to commit. The entry and its
+        // fds are consumed once; process/reply custody remains unchanged.
         self.stats.note_committed();
         if self.stats.committed.is_power_of_two() {
             debug_line(&format!("loaderd: staging polls={} pending_polls={} committed={} begun={}",

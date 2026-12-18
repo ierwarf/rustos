@@ -50,9 +50,6 @@ const SYS_RUSTOS_IPC_RECV_WITH_SENDER: usize =
 const SYS_RUSTOS_IPC_REPLY: usize = syscall_abi::SYS_RUSTOS_IPC_REPLY as usize;
 const SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT: usize =
     syscall_abi::SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT as usize;
-const SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT: usize =
-    syscall_abi::SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT as usize;
-const SYS_RUSTOS_IPC_CALL_BOUNDED: usize = syscall_abi::SYS_RUSTOS_IPC_CALL_BOUNDED as usize;
 const SYS_RUSTOS_SCHED_DEMOTE_SELF: usize = syscall_abi::SYS_RUSTOS_SCHED_DEMOTE_SELF as usize;
 
 const AT_FDCWD: isize = -100;
@@ -165,76 +162,6 @@ pub(crate) fn publish_display_policy_metadata(display: DisplayInfo) {
     });
 }
 
-pub(crate) fn publish_input_pointer_surface(display: DisplayInfo) -> Result<(), i32> {
-    let request = syscall_abi::InputdPointerSurfaceRequest {
-        version: syscall_abi::INPUTD_IPC_ABI_VERSION,
-        op: syscall_abi::INPUTD_IPC_OP_SET_POINTER_SURFACE,
-        width: display.width,
-        height: display.height,
-        generation: display.generation,
-        ..syscall_abi::InputdPointerSurfaceRequest::default()
-    };
-    use std::time::{Duration, Instant};
-
-    // timing(expiry): cap the optional startup handshake even if inputd is absent.
-    let deadline = Instant::now() + Duration::from_millis(100);
-    let remaining_ms = || {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        remaining.as_nanos().div_ceil(1_000_000) as u64
-    };
-    let mut last_errno = libc::ETIMEDOUT;
-    loop {
-        let timeout_ms = remaining_ms();
-        if timeout_ms == 0 {
-            return Err(last_errno);
-        }
-        let wait = syscall_abi::RustosIpcWaitServiceEndpointArgs {
-            abi_version: syscall_abi::IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
-            flags: syscall_abi::IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER,
-            service_id: syscall_abi::IPC_SERVICE_INPUTD,
-            timeout_ms,
-            ..Default::default()
-        };
-        let endpoint = unsafe { syscall1(SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT, (&wait as *const _) as usize) };
-        if is_syscall_error(endpoint) {
-            return Err(errno_from_result(endpoint));
-        }
-        let timeout_ms = remaining_ms();
-        if timeout_ms == 0 {
-            return Err(libc::ETIMEDOUT);
-        }
-        let mut response = syscall_abi::InputdIpcResponse::default();
-        let call = unsafe {
-            syscall6(
-                SYS_RUSTOS_IPC_CALL_BOUNDED,
-                endpoint as usize,
-                (&request as *const syscall_abi::InputdPointerSurfaceRequest) as usize,
-                size_of::<syscall_abi::InputdPointerSurfaceRequest>(),
-                (&mut response as *mut syscall_abi::InputdIpcResponse) as usize,
-                size_of::<syscall_abi::InputdIpcResponse>(),
-                timeout_ms as usize,
-            )
-        };
-        if is_syscall_error(call) {
-            last_errno = errno_from_result(call);
-            // timing(backoff): only after a failed call, e.g. inputd's endpoint
-            // was retired between grant and send. The next wait re-resolves it.
-            thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
-            continue;
-        }
-        if call as usize != size_of::<syscall_abi::InputdIpcResponse>()
-            || response.version != syscall_abi::INPUTD_IPC_ABI_VERSION
-            || response.op != syscall_abi::INPUTD_IPC_OP_SET_POINTER_SURFACE
-            || response.flags != 0
-        {
-            return Err(EINVAL);
-        }
-        if response.status != 0 {
-            return Err(response.status.unsigned_abs().min(i32::MAX as u32) as i32);
-        }
-        return Ok(());
-    }
-}
 
 pub(crate) fn mark_display_policy_ready() {
     DISPLAY_POLICY.mark_ready();
@@ -484,6 +411,12 @@ pub(crate) struct SurfaceMapping {
 unsafe impl Send for SurfaceMapping {}
 
 impl SurfaceMapping {
+    /// Read a published immutable slot. The caller must not request a
+    /// mutable view while the DVM owns a read lease on its pixels.
+    pub(crate) fn pixels(&self) -> &[u32] {
+        unsafe { slice::from_raw_parts(self.base.as_ptr(), self.len_bytes / size_of::<u32>()) }
+    }
+
     pub(crate) fn pixels_mut(&mut self) -> &mut [u32] {
         unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.len_bytes / size_of::<u32>()) }
     }
@@ -1092,26 +1025,6 @@ unsafe fn syscall0(number: usize) -> isize {
         asm!(
             "syscall",
             inlateout("rax") number as isize => result,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    result
-}
-
-unsafe fn syscall1(number: usize, arg0: usize) -> isize {
-    if let Some(result) = unsafe {
-        rustos_svc_runtime::syscall::try_fast_ipc(number as u64, [arg0 as u64, 0, 0, 0, 0, 0])
-    } {
-        return result as isize;
-    }
-    let result: isize;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") number as isize => result,
-            in("rdi") arg0 as isize,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),

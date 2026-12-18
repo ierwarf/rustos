@@ -1,5 +1,6 @@
 use super::{
-    EpollCandidate, EpollScanMode, EpollTargetGuard, PollReadinessState, epoll_provider_events,
+    EpollCandidate, EpollScanMode, EpollTargetGuard, PollReadinessState, ProviderObservation,
+    WaitObservations, WAITSET_MAX_OBSERVATIONS, epoll_provider_events,
     epoll_report_events, select_epoll_events, acknowledge_epoll_wait_block, acquire_epoll_target_guard,
     console_ready_events, decode_select_queries, encode_select_results,
     epoll_ctl_requires_live_provider_epoch, linux_abi, multitask,
@@ -7,7 +8,6 @@ use super::{
     sanitize_wait_signal_mask, waitset_provider_query_timeout_ms_from_remaining,
     SELECT_POLLIN_EVENTS, SELECT_POLLOUT_EVENTS, SELECT_POLLEX_EVENTS,
 };
-use alloc::vec::Vec;
 use rustos_user_abi::linux::{SIGKILL, SIGSTOP};
 use rustos_user_abi::syscall::{WAITSET_PROVIDER_INPUTD, WAITSET_PROVIDER_NETD, WaitSetClaimWire};
 
@@ -48,19 +48,68 @@ fn object_observations_are_deduplicated_and_keep_the_newest_generation() {
         ready: 0,
         provider_timed_out: false,
         console: super::ConsoleReadinessScan::default(),
-        observations: Vec::new(),
+        observations: WaitObservations::new(0),
     };
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 7);
     note_poll_observation(&mut state, WAITSET_PROVIDER_INPUTD, 1, 11);
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 7);
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 42, 7);
-    assert_eq!(state.observations.len(), 3);
-    assert_eq!(state.observations[0].provider, WAITSET_PROVIDER_NETD);
-    assert_eq!(state.observations[0].object_id, 41);
-    assert_eq!(state.observations[1].object_id, 42);
-    assert_eq!(state.observations[2].provider, WAITSET_PROVIDER_INPUTD);
+    state.observations.normalize();
+    assert_eq!(state.observations.entries.len(), 3);
+    assert_eq!(state.observations.entries[0].provider, WAITSET_PROVIDER_NETD);
+    assert_eq!(state.observations.entries[0].object_id, 41);
+    assert_eq!(state.observations.entries[1].object_id, 42);
+    assert_eq!(state.observations.entries[2].provider, WAITSET_PROVIDER_INPUTD);
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 8);
-    assert_eq!(state.observations[0].generation, 8);
+    state.observations.normalize();
+    assert_eq!(state.observations.entries[0].generation, 8);
+}
+
+fn observation(id: usize, generation: u64) -> ProviderObservation {
+    ProviderObservation {
+        provider: WAITSET_PROVIDER_NETD,
+        object_id: id as u64,
+        generation,
+    }
+}
+
+#[test]
+fn observation_buffer_compacts_duplicates_across_batches() {
+    let mut scan = WaitObservations::new(WAITSET_MAX_OBSERVATIONS);
+    // More than two scratch buffers, with duplicates occurring both before
+    // and after each compaction and newer generations in less recent scans.
+    for generation in [4, 2, 6, 3, 5] {
+        for id in (1..=WAITSET_MAX_OBSERVATIONS).rev() {
+            scan.push(observation(id, generation));
+        }
+    }
+    scan.normalize();
+    assert!(!scan.overflowed);
+    assert_eq!(scan.entries.len(), WAITSET_MAX_OBSERVATIONS);
+    for (index, entry) in scan.entries.iter().enumerate() {
+        assert_eq!(*entry, observation(index + 1, 6));
+    }
+}
+
+#[test]
+fn observation_buffer_rejects_only_distinct_overflow_after_compaction() {
+    let mut scan = WaitObservations::new(0);
+    for id in (1..=2 * WAITSET_MAX_OBSERVATIONS).rev() {
+        scan.push(observation(id, 1));
+    }
+    assert!(scan.overflowed);
+    assert_eq!(scan.entries.len(), 2 * WAITSET_MAX_OBSERVATIONS);
+    scan.push(observation(1, 2));
+    scan.normalize();
+    assert!(scan.overflowed);
+    assert_eq!(scan.entries.len(), 2 * WAITSET_MAX_OBSERVATIONS);
+
+    let mut late = WaitObservations::new(0);
+    for id in 1..=WAITSET_MAX_OBSERVATIONS + 1 {
+        late.push(observation(id, 1));
+    }
+    late.normalize();
+    assert!(late.overflowed);
 }
 
 #[test]

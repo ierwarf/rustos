@@ -42,6 +42,7 @@ mod activation_owner;
 mod service_updates;
 mod supervision_watch;
 use rustos_user_abi::syscall::COMMERCIAL_MAX_ROOTD_OP_SUPERVISION_WATCH;
+use rustos_user_abi::syscall::COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH;
 mod update_journal;
 mod loader_realm;
 mod loader_transaction;
@@ -1338,17 +1339,33 @@ fn serve_rootd_once_with_watch(
             tid: sender_tid,
         },
     );
-    // Compact checkpoint/billing operations change no lease/update fields
-    // watched by initd. Endpoint liveness can still change independently,
-    // so the post-init loop reconciles it at its next bounded pass, and all
-    // bootstrap/nested paths and non-checkpoint requests publish as before.
-    let defer_watch = compact && main_pass_publishes_watch
-        && option_env!("RUSTOS_ROOTD_EAGER_CHECKPOINT_WATCH").is_none();
+    // Standalone accounting does not mutate the published supervision
+    // fields, irrespective of transport width. The bounded post-init pass
+    // publishes again after reconciling lifecycle events; do not defer in
+    // bootstrap or nested serving, which do not own that publication.
+    let defer_watch = defer_request_watch(
+        request.header, compact, main_pass_publishes_watch,
+        option_env!("RUSTOS_ROOTD_EAGER_CHECKPOINT_WATCH").is_some(),
+        option_env!("RUSTOS_ROOTD_EAGER_PROVIDER_WATCH") == Some("1"),
+    );
     if !defer_watch {
         service_checkpoints.supervision_watch.publish(leases, post_init_leases, &service_checkpoints.updates);
     }
     checkpoint_journal::maintain(service_checkpoints);
     true
+}
+
+fn defer_request_watch(
+    header: CommercialMaxProtocolHeader, compact: bool, main_pass_publishes_watch: bool,
+    eager_checkpoint: bool, eager_provider: bool,
+) -> bool {
+    if !main_pass_publishes_watch || header.protocol != COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR {
+        return false;
+    }
+    if RootdCheckpointRequestPrefix::standalone_provider_op(header.op) {
+        return !eager_provider && !(compact && eager_checkpoint);
+    }
+    compact && !eager_checkpoint
 }
 
 fn send_checkpoint_response(reply_cap: u64, response: &RootdCheckpointResponse) -> i64 {
@@ -1499,6 +1516,7 @@ fn validate_commercial_max_request(
             }
             COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL
             | COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL
+            | COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH
             | COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE
             | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
@@ -1746,6 +1764,11 @@ fn fill_commercial_max_response(
             response.payload_len = write_payload_struct(&authority, &mut response.payload);
             response.value0 = authority.token;
             Ok(())
+        }
+        COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH => {
+            fill_post_init_lease_snapshot_batch(
+                leases, post_init_leases, request, response, sender,
+            )
         }
         COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL => {
             if request.path_len != 0
@@ -2651,6 +2674,62 @@ fn register_post_init_service_lease_with_provenance(
     lease.orphan_deadline_ns = 0;
     lease.state = ROOTD_LEASE_STATE_RUNNING;
     lease.exit_status = 0;
+    Ok(())
+}
+
+/// One receiver turn and one exact caller authorization for the entire set.
+/// Validate and populate the complete response before transferring any orphan
+/// custody. Keep the existing single-row path for protocol compatibility.
+fn fill_post_init_lease_snapshot_batch(
+    leases: &[Lease],
+    post_init_leases: &mut [PostInitLease],
+    request: &CommercialMaxProtocolRequest,
+    response: &mut CommercialMaxProtocolResponse,
+    sender: IpcSenderIdentity,
+) -> Result<(), i32> {
+    use rustos_component_model::lease_snapshot::batch;
+    use core::sync::atomic::AtomicU64;
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    if request.path_len != 0 || request.arg0 != 0 || request.arg1 != 0
+        || request.arg2 != 0 || request.arg3 != 0
+    {
+        return Err(22);
+    }
+    let query = batch::decode_query(&request.payload[..request.payload_len as usize])
+        .map_err(|_| 22)?;
+    authorize_current_initd(leases, sender)?;
+    // Demand the same live endpoint owner admitted by watch registration.
+    if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_INITD, sender.pid) < 0 {
+        return Err(13);
+    }
+    let mut rows = [batch::Row::default(); batch::MAX_ROWS];
+    let output = &mut rows[..query.services().len()];
+    for (row, &service) in output.iter_mut().zip(query.services()) {
+        if !initd_manages_post_init_service(service) {
+            return Err(13);
+        }
+        let lease = post_init_leases.iter().find(|lease| lease.service_id == service)
+            .ok_or(22)?;
+        *row = batch::Row { service, pid: lease.pid, state: lease.state };
+    }
+    let rootd_pid = u64::try_from(syscall0(SYS_GETPID)).map_err(|_| 22)?;
+    let generation = GENERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| 75)?;
+    let len = batch::encode_reply(&mut response.payload, &query, batch::Stamp { rootd_pid, generation }, output)
+        .map_err(|_| 22)?;
+    // After response admission it is safe to make the same orphan adoption
+    // as the legacy query. The single broker serializes both with lease
+    // mutation; adoption changes neither the observed PID nor its state.
+    let mut adopted = false;
+    for &service in query.services() {
+        adopted |= adopt_orphaned_post_init_lease(post_init_leases, service, sender.pid);
+    }
+    if adopted {
+        debug_line(b"rootd: orphaned service batch rebound to current initd\n");
+    }
+    response.payload_len = len as u32;
+    response.value0 = 0;
+    response.value1 = 0;
     Ok(())
 }
 
@@ -4297,6 +4376,25 @@ mod tests {
     use rustos_user_abi::syscall::{
         IPC_SERVICE_DEVMGRD, IPC_SERVICE_INPUTD, IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
     };
+
+    #[test]
+    fn only_main_pass_defers_full_provider_watch_without_delaying_other_opcodes() {
+        let provider = CommercialMaxProtocolHeader {
+            protocol: COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+            op: COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE,
+            ..CommercialMaxProtocolHeader::default()
+        };
+        assert!(defer_request_watch(provider, false, true, false, false));
+        assert!(!defer_request_watch(provider, false, false, false, false));
+        assert!(!defer_request_watch(provider, false, true, false, true));
+        assert!(!defer_request_watch(provider, true, true, true, false));
+        assert!(!defer_request_watch(CommercialMaxProtocolHeader {
+            protocol: COMMERCIAL_MAX_PROTOCOL_CAPABILITY, ..provider
+        }, false, true, false, false));
+        assert!(!defer_request_watch(CommercialMaxProtocolHeader {
+            op: COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL, ..provider
+        }, false, true, false, false));
+    }
 
     #[test]
     fn refused_mutate_batch_reports_zero_committed_records() {

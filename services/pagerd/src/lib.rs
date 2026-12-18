@@ -5,6 +5,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+pub mod cold_vfs_read;
 mod page_cache;
 pub mod library_custody;
 pub mod library_warm;

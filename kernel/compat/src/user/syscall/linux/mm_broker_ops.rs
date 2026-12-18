@@ -113,36 +113,9 @@ pub(super) fn syscall_linux_rustos_mm_broker(args_ptr: u64) -> u64 {
         match mm_request_lease::begin_apply(args.ticket, args.target_pid) {
             Err(mm_request_lease::LeaseRefusal::NoRequest) => Err(LINUX_ESRCH),
             Err(mm_request_lease::LeaseRefusal::WrongProcess) => Err(LINUX_EPERM),
-            Ok(apply) => {
-                let t = apply.target();
-                let outcome = match args.op {
-                    MM_BROKER_OP_QUERY_LAYOUT => broker_query_layout(&args, t),
-                    MM_BROKER_OP_QUERY_CONFLICT => broker_query_conflict(&args, t),
-                    MM_BROKER_OP_DESCRIBE_FD => broker_describe_fd(&args, t),
-                    MM_BROKER_OP_BIND_LIBRARY => broker_bind_library(&args, t),
-                    MM_BROKER_OP_PREPARE_RESIDENT => broker_prepare_resident(&args, t),
-                    MM_BROKER_OP_MAP_ANON => broker_map_anon(&args, t),
-                    MM_BROKER_OP_MAP_FILE_PRIVATE => broker_map_file_private(&args, t),
-                    MM_BROKER_OP_MAP_MEMFD_SHARED => broker_map_memfd_shared(&args, t),
-                    MM_BROKER_OP_MAP_FILE_SHARED => file_shared::broker_map_file_shared(&args, t),
-                    MM_BROKER_OP_MAP_DEVICE_SHARED => broker_map_device_shared(&args, t),
-                    MM_BROKER_OP_PROTECT => broker_protect(&args, t),
-                    MM_BROKER_OP_UNMAP => broker_unmap(&args, t),
-                    MM_BROKER_OP_MOVE => broker_move(&args, t),
-                    _ => Err(LINUX_EINVAL),
-                };
-                match (outcome, args.op) {
-                    (
-                        Ok(()),
-                        MM_BROKER_OP_MAP_ANON
-                        | MM_BROKER_OP_MAP_FILE_PRIVATE
-                        | MM_BROKER_OP_MAP_FILE_SHARED
-                        | MM_BROKER_OP_MAP_MEMFD_SHARED
-                        | MM_BROKER_OP_MAP_DEVICE_SHARED,
-                    ) => lock_new_mapping_for_mlockall(&args, t),
-                    (outcome, _) => outcome,
-                }
-            }
+            // Keep the apply guard alive through the effect and mlock
+            // settlement; expiry cannot race the direct implementation.
+            Ok(apply) => execute_mm_broker_op(&args, apply.target()),
         }
     };
 
@@ -1602,16 +1575,13 @@ fn broker_map_device_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<()
         if !process_state.admit_mapping_records(1) {
             return Err(LINUX_ENOMEM);
         }
-        let region = if external_mapping.is_some() {
-            process_state
-                .address_space_mut()
-                .map_existing_user_pages_at_write_combine(VirtAddr::new(start), &frames, page_flags)
-        } else {
-            process_state
-                .address_space_mut()
-                .map_existing_user_pages_at(VirtAddr::new(start), &frames, page_flags)
-        }
-        .map_err(address_space_error_to_linux_errno)?;
+        // Both service-owned RAM and exact DVM atlas frames are WB. The
+        // atlas's kernel alias was admitted by the shared-memory registry;
+        // this does not expose command pages or any device register.
+        let region = process_state
+            .address_space_mut()
+            .map_existing_user_pages_at(VirtAddr::new(start), &frames, page_flags)
+            .map_err(address_space_error_to_linux_errno)?;
         if let Some(hold) = shared_region_hold {
             process_state.record_shared_region_mapping(region.start.as_u64(), args.len, hold);
         }
@@ -2477,7 +2447,12 @@ mod tests {
             .next()
             .unwrap();
         assert!(dispatch.contains("mm_request_lease::begin_apply(args.ticket, args.target_pid)"));
-        // Every non-policy operation sits behind the lease guard.
+        // Every remote non-policy operation reaches the common dispatcher
+        // only through the in-flight lease guard.
+        assert_eq!(dispatch.matches("execute_mm_broker_op(").count(), 1);
+        assert!(dispatch.contains("Ok(apply) => execute_mm_broker_op(&args, apply.target())"));
+        let effects = production.split_once("pub(super) fn execute_mm_broker_op")
+            .unwrap().1.split_once("/// Names a refused mapping operation").unwrap().0;
         for op in [
             "MM_BROKER_OP_QUERY_LAYOUT",
             "MM_BROKER_OP_QUERY_CONFLICT",
@@ -2492,11 +2467,7 @@ mod tests {
             "MM_BROKER_OP_UNMAP",
             "MM_BROKER_OP_MOVE",
         ] {
-            let at = dispatch.find(op).unwrap_or_else(|| panic!("{op} not dispatched"));
-            assert!(
-                at > dispatch.find("begin_apply").unwrap(),
-                "{op} must be dispatched only after the lease is validated"
-            );
+            assert!(effects.contains(op), "{op} not dispatched");
         }
     }
 

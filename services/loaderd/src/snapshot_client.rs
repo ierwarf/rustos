@@ -1,9 +1,17 @@
 //! Short snapshot control RPCs and an explicitly thread-bound job ticket.
 //! The receive owner may advance one poll per turn; convenience callers can
 //! await the same ticket without resetting its absolute lease.
-use super::*;
+use super::{debug_line, syscall0, syscall1, ImmutableFileSnapshot, EACCES, EINVAL, EOVERFLOW,
+    ETIMEDOUT, SYS_CLOSE, SYS_GETPID, SYS_GETTID};
+use alloc::{format, string::String};
+use core::mem::size_of;
+use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
+use rustos_user_abi::performance::EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS;
 use loaderd::snapshot_protocol::{validate_response, SnapshotReply};
-use rustos_user_abi::syscall::{VFS_EXECUTABLE_SNAPSHOT_OP_POLL, VFS_EXECUTABLE_SNAPSHOT_OP_CANCEL};
+use rustos_user_abi::syscall::{IpcCallWithHandlesArgs, VfsExecutableSnapshotRequest,
+    VfsExecutableSnapshotResponse, IPC_SERVICE_VFSD, SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED,
+    VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES, VFS_EXECUTABLE_SNAPSHOT_OP_POLL,
+    VFS_EXECUTABLE_SNAPSHOT_OP_CANCEL, VFS_IPC_PATH_CAPACITY};
 
 struct Reply { response: VfsExecutableSnapshotResponse, fds: [u64; 1], count: u16 }
 impl Drop for Reply {
@@ -112,6 +120,7 @@ impl Ticket {
         }
     }
     pub(super) fn progress(&self) -> (u64, u64) { (self.completed, self.total) }
+    pub(super) fn deadline_ns(&self) -> u64 { self.deadline.end_ns() }
 }
 pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
     // vfsd notifies the pacer's endpoint when the job ends: park for that, then

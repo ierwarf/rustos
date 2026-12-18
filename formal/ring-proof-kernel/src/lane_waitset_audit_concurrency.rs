@@ -21,9 +21,9 @@ macro_rules! waitset_tests {
                     let state = Arc::new(Mutex::new(false));
                     let w = table.clone(); let ws = state.clone();
                     let waiter = thread::spawn(move || {
-                        w.lock().unwrap().replace(1, 2, &[observation(7)]).unwrap();
+                        let arm = w.lock().unwrap().replace(1, 2, &[observation(7)]).unwrap();
                         let changed = *ws.lock().unwrap();
-                        let still_armed = w.lock().unwrap().matches(1, 2, &[observation(7)]);
+                        let still_armed = w.lock().unwrap().arm_is_live(arm);
                         (changed, still_armed)
                     });
                     let r = table.clone(); let rs = state.clone();
@@ -36,6 +36,38 @@ macro_rules! waitset_tests {
                     let removed = revoker.join().unwrap();
                     assert!(changed || !armed || removed == 1);
                     table.lock().unwrap().remove_for_task(1);
+                });
+            }
+
+            #[test]
+            fn waitset_arm_anchor_cannot_alias_replacement_or_survive_non_anchor_wake() {
+                $run(|| {
+                    let table = Arc::new(Mutex::new(WaiterTable::boxed()));
+                    let other = |generation| ProviderObservation {
+                        object_id: 18,
+                        ..observation(generation)
+                    };
+                    let old = table.lock().unwrap().replace(1, 2, &[observation(7), other(7)]).unwrap();
+                    let replace = table.clone();
+                    let publisher = table.clone();
+                    let successor = thread::spawn(move || {
+                        let mut table = replace.lock().unwrap();
+                        let next = table.replace(1, 2, &[observation(9), other(9)]).unwrap();
+                        assert!(!table.arm_is_live(old));
+                        next
+                    });
+                    let wake = thread::spawn(move || {
+                        let mut batch = [0_u64; 1];
+                        publisher.lock().unwrap().take_matching_batch(2, Some(17), Some(8), &mut batch);
+                    });
+                    let next = successor.join().unwrap();
+                    wake.join().unwrap();
+                    let mut table = table.lock().unwrap();
+                    assert!(!table.arm_is_live(old));
+                    assert!(table.arm_is_live(next));
+                    let mut batch = [0_u64; 1];
+                    assert_eq!(table.take_matching_batch(2, Some(17), Some(10), &mut batch).0, 1);
+                    assert!(!table.arm_is_live(next));
                 });
             }
 

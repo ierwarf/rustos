@@ -43,6 +43,52 @@ pub(super) fn mint_socket_token() -> Result<u64, i32> {
     Err(libc::EAGAIN)
 }
 
+/// Debug-image-only sampling: measure disjoint phases without putting a
+/// console write inside a state lock or paying clocks in production builds.
+/// Compare traced images only with other traced images; the console emit is
+/// outside these intervals but still adds to the sampled app round trip.
+struct CreatePhases {
+    times: [u64; 6],
+    install_times: [u64; 6],
+    next: usize,
+    pid: u64,
+    base_type: u64,
+}
+impl CreatePhases {
+    fn start(pid: u64, base_type: u64) -> Option<Self> {
+        static CREATES: AtomicUsize = AtomicUsize::new(0);
+        if option_env!("RUSTOS_NETD_SOCKET_PHASE_PROFILE") != Some("1")
+            || CREATES.fetch_add(1, Ordering::Relaxed) % 64 != 0
+        {
+            return None;
+        }
+        let mut trace = Self { times: [0; 6], install_times: [0; 6], next: 0, pid, base_type };
+        trace.mark();
+        Some(trace)
+    }
+
+    fn mark(&mut self) {
+        self.times[self.next] = rustos_svc_runtime::syscall::monotonic_nanos();
+        self.next += 1;
+    }
+
+    fn finish(mut self, status: i32) {
+        self.mark();
+        let [start, provider, token, charge, install, publish] = self.times;
+        let [dir, shard, mutation, settle, dir_released, signals] = self.install_times;
+        debug_line(&format!(
+            "netd: socket-phases pid={} type={} status={} provider_ns={} token_ns={} job_ns={} install_ns={} publish_ns={} dir_wait_ns={} shard_wait_ns={} state_ns={} settle_ns={} outer_release_ns={} signals_ns={}",
+            self.pid, self.base_type, status,
+            provider.saturating_sub(start), token.saturating_sub(provider),
+            charge.saturating_sub(token), install.saturating_sub(charge),
+            publish.saturating_sub(install),
+            dir.saturating_sub(charge), shard.saturating_sub(dir),
+            mutation.saturating_sub(shard), settle.saturating_sub(mutation),
+            dir_released.saturating_sub(settle), signals.saturating_sub(dir_released),
+        ));
+    }
+}
+
 pub(super) fn handle_socket(
     request: &NetdIpcRequest,
     response: &mut NetdIpcResponse,
@@ -61,25 +107,15 @@ pub(super) fn handle_socket_in(
     let socket_type = request.arg1;
     let base_type = socket_type & linux_abi::SOCK_TYPE_MASK;
     if domain == linux_abi::AF_INET || domain == linux_abi::AF_INET6 {
-        if !rustos_user_abi::syscall::net_broker_inet_socket_shape_valid(
-            domain,
-            socket_type,
-            request.arg2,
+        let mut phases = CreatePhases::start(request.pid, base_type);
+        if let Err(errno) = admit_inet_create(
+            request,
+            rustos_svc_runtime::syscall::monotonic_nanos,
+            await_authenticated_packet_provider,
         ) {
-            return libc::EPROTONOSUPPORT;
-        }
-        // The provider gate is the final fallible step before publication of
-        // a new socket token. It receives the admitted request end directly,
-        // so expiration cannot mint or publish a socket identity.
-        if let Err(errno) = await_authenticated_packet_provider(request) {
             return errno;
         }
-        // The successful broker observation can age out before this local
-        // publication turn. Recheck the same admitted end before minting any
-        // externally usable socket identity.
-        if let Err(errno) = request_deadline_remaining_ns(request) {
-            return errno;
-        }
+        if let Some(trace) = phases.as_mut() { trace.mark(); }
         if !cluster.directory.inet_capacity_available() {
             return libc::ENFILE;
         }
@@ -87,13 +123,20 @@ pub(super) fn handle_socket_in(
             Ok(token) => token,
             Err(errno) => return errno,
         };
+        if let Some(trace) = phases.as_mut() { trace.mark(); }
         // Charge the *calling process Job* before publishing a socket
         // identity. No NetState lock is held over the rootd IPC.
-        if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid) {
+        if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid, request.deadline_ns) {
             return errno;
         }
-        let result = cluster.directory.with_write(|dir| {
-            let mut state = cluster.lock_shard(0);
+        if let Some(trace) = phases.as_mut() { trace.mark(); }
+        let initial_token = (request.arg2 != libc::IPPROTO_ICMP as u64
+            && option_env!("RUSTOS_NETD_SEEDED_SOCKET_PUBLICATION") != Some("0")).then_some(token);
+        let (result, initial_generation) = cluster.install_unpublished_inet(initial_token, |step| {
+            if let Some(trace) = phases.as_mut() {
+                trace.install_times[step] = rustos_svc_runtime::syscall::monotonic_nanos();
+            }
+        }, |dir, state| {
             if !dir.inet_capacity_available() {
                 return Err(libc::ENFILE);
             }
@@ -105,7 +148,7 @@ pub(super) fn handle_socket_in(
                 || {
                     state
                         .inet_stack()
-                        .map(|stack| inet_datagram::add_socket(stack, base_type, request.arg2))
+                        .map(|stack| inet_datagram::add_unbound_socket(stack, base_type, request.arg2))
                 },
             )?;
             dir.insert_inet(token, 0);
@@ -134,8 +177,16 @@ pub(super) fn handle_socket_in(
             let _ = provider_accounting::retire_final(token);
             return errno;
         }
-        notify_inet_worker();
-        return prepare_socket_publication(request, response, reply_cap, token, domain, 0, true);
+        // The mutable Shard 0 guard already captured its owner wake.
+        // A duplicate here adds a second remote notify to each socket().
+        if let Some(trace) = phases.as_mut() { trace.mark(); }
+        let status = prepare_socket_publication_impl(
+            request, response, reply_cap, token, domain, 0, true, initial_generation,
+        );
+        if let Some(phases) = phases {
+            phases.finish(status);
+        }
+        return status;
     }
     if let Err(errno) = netlink_socket_admission(domain, socket_type, request.arg2) {
         return errno;
@@ -147,7 +198,7 @@ pub(super) fn handle_socket_in(
         Ok(token) => token,
         Err(errno) => return errno,
     };
-    if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid) {
+    if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid, request.deadline_ns) {
         return errno;
     }
     let result = cluster.directory.with_write(|dir| {
@@ -218,14 +269,20 @@ pub(super) fn handle_close_in(
                     }
                     let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
                     let transport = socket.transport;
-                    if matches!(transport, InetTransport::Udp(_)) {
-                        let flushed = state.with_paused_udp_tx(token, false, |state| {
-                            if let Some(stack) = state.inet.as_mut() {
-                                let _ = stack.flush_stream_egress(smol_instant_at(StdInstant::now()));
-                            }
-                            state.udp_rx.retire(token)
+                    if let InetTransport::Udp(handle) = transport {
+                        let has_backing = state.inet.as_ref().is_some_and(|stack| {
+                            stack.sockets.get::<udp::Socket>(handle).packet_send_capacity() != 0
                         });
-                        flushed?;
+                        // A shell cannot have queued writes or a bound route.
+                        // Keep the conservative fence for any attached ring.
+                        if has_backing || state.udp_rx.contains(token) {
+                            state.with_paused_udp_tx(token, false, |state| {
+                                if let Some(stack) = state.inet.as_mut() {
+                                    let _ = stack.flush_stream_egress(smol_instant_at(StdInstant::now()));
+                                }
+                                state.udp_rx.retire(token)
+                            })?;
+                        }
                     }
                     let ShardState {
                         inet,
@@ -363,6 +420,28 @@ pub(super) fn handle_close_in(
 /// observation and clears its generation when it stamps the final close.
 pub(super) fn retire_netlink_socket(state: &mut NetState, token: u64) -> Option<NetlinkSocket> {
     state.netlink_sockets.remove(&token)
+}
+
+/// A TCP/UDP open description does not yield packet-provider authority.
+/// Ordinary socket shape, Job debit, and exact reply custody still gate the
+/// FD; actual external RX/TX still requires a live DVM lease. ICMP keeps the
+/// existing eager-provider admission contract.
+pub(super) fn admit_inet_create(
+    request: &NetdIpcRequest,
+    now_ns: impl FnOnce() -> u64,
+    wait_for_icmp_provider: impl FnOnce(&NetdIpcRequest) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if !rustos_user_abi::syscall::net_broker_inet_socket_shape_valid(
+        request.arg0,
+        request.arg1,
+        request.arg2,
+    ) {
+        return Err(libc::EPROTONOSUPPORT);
+    }
+    if request.arg2 == libc::IPPROTO_ICMP as u64 {
+        wait_for_icmp_provider(request)?;
+    }
+    request_deadline_remaining_ns_at(request, now_ns()).map(|_| ())
 }
 
 /// Performs the final under-lock admission immediately before smoltcp gains a
@@ -568,7 +647,7 @@ pub(super) fn handle_accept_in(
         Ok(target) => target,
         Err(errno) => return errno,
     };
-    if let Err(errno) = provider_accounting::charge_before_publish(accepted_token, request.pid) {
+    if let Err(errno) = provider_accounting::charge_before_publish(accepted_token, request.pid, request.deadline_ns) {
         cleanup_rejected_accept(cluster, accepted_token, target_shard);
         return errno;
     }
@@ -613,6 +692,23 @@ pub(super) fn prepare_socket_publication(
     accepted_type: u64,
     discard_on_failure: bool,
 ) -> i32 {
+    prepare_socket_publication_impl(
+        request, response, reply_cap, socket_token, accepted_domain, accepted_type,
+        discard_on_failure, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_socket_publication_impl(
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+    reply_cap: u64,
+    socket_token: u64,
+    accepted_domain: u64,
+    accepted_type: u64,
+    discard_on_failure: bool,
+    initial_generation: Option<u64>,
+) -> i32 {
     let discard = |token| {
         if discard_on_failure {
             discard_unpublished_socket_token(token)
@@ -646,11 +742,15 @@ pub(super) fn prepare_socket_publication(
     };
     let args = RustosNetBrokerArgs {
         process_id: request.pid,
-        op: NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
+        op: if initial_generation.is_some() {
+            rustos_user_abi::syscall::NET_BROKER_OP_PREPARE_SOCKET_SEEDED
+        } else {
+            NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION
+        },
         reserved0: 0,
         reserved1: 0,
         arg0: (&publication as *const NetBrokerPrepareSocketPublication) as u64,
-        arg1: 0,
+        arg1: initial_generation.unwrap_or(0),
         arg2: 0,
         arg3: 0,
         arg4: 0,

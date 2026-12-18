@@ -254,11 +254,12 @@ pub(crate) enum DvmGpuSubmitOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DvmGpuCompletionOutcome {
+pub(crate) enum DvmGpuCompletionOutcome<E> {
     Completed,
     Pending,
     Unavailable,
     Invalid,
+    DeliveryFailed(E),
 }
 
 struct GpuSubmitGuard;
@@ -401,7 +402,10 @@ pub(crate) fn gpu_atlas_slot_mapping(slot: u32) -> Option<(u64, *mut u8, usize)>
     if cached != 0 {
         return Some((phys_start, cached as *mut u8, len));
     }
-    let mapping = crate::driver::mmio::map_write_combining(phys_start, len).cast::<u8>();
+    // The validated pixel aperture is dedicated, shared virtio-pmem RAM,
+    // not PCI MMIO. Keep its direct map and compositor aliases coherent WB,
+    // matching the DVM exporter. The registry rejects conflicting aliases.
+    let mapping = crate::driver::mmio::map_shared_write_back(phys_start, len).cast::<u8>();
     if mapping.is_null() {
         return None;
     }
@@ -610,10 +614,12 @@ fn gpu_redoorbell_due(now: u64, last: u64, ticks_per_second: u64) -> bool {
     now.saturating_sub(last) >= interval
 }
 
-pub(crate) fn query_gpu_atlas_completion(
+/// Deliver while retaining the exclusive slot and epoch claims. The callback
+/// must be bounded resident copyout, never a provider call or page-fault IPC.
+pub(crate) fn query_gpu_atlas_completion<E>(
     binding_slot: u32,
-    result: &mut [u8; driver_domain_protocol::DVM_GPU_ATLAS_COMPLETION_SLOT_BYTES],
-) -> DvmGpuCompletionOutcome {
+    deliver: impl FnOnce(&[u8; driver_domain_protocol::DVM_GPU_ATLAS_COMPLETION_SLOT_BYTES]) -> Result<(), E>,
+) -> DvmGpuCompletionOutcome<E> {
     service_gpu_epoch_reset();
     // ORDERING: Acquire gate loads, as in try_submit_gpu_atlas.
     if !install_gate::is_active(&INSTALLED, &TRANSPORT_REVOKED) {
@@ -735,6 +741,15 @@ pub(crate) fn query_gpu_atlas_completion(
         restore_submitted();
         return DvmGpuCompletionOutcome::Invalid;
     };
+    if let Err(error) = GPU_SLOTS[slot].try_deliver_retirement(|| deliver(&bytes)) {
+        return DvmGpuCompletionOutcome::DeliveryFailed(error);
+    }
+    // Copyout wrote only to the caller's address space. A transport drain
+    // that raced it is still an ioctl failure, not a successful old receipt.
+    if !lifecycle_claim.validate_current() {
+        restore_submitted();
+        return DvmGpuCompletionOutcome::Unavailable;
+    }
     write_u64(ack_offset, expected_sequence);
     // ORDERING: retirement is under the exclusive SUBMITTED -> WRITING claim. The
     // capability words are cleared first and the Release FREE store last, so a
@@ -745,7 +760,6 @@ pub(crate) fn query_gpu_atlas_completion(
     // ORDERING: Release FREE is last; pairs with the next submitter's AcqRel claim CAS on FREE.
     GPU_SLOTS[slot].release();
     drop(retired_primes);
-    *result = bytes;
     DvmGpuCompletionOutcome::Completed
 }
 

@@ -157,15 +157,36 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   back to one copy operation per scanline for that common case is a failed
   cold-frame latency gate; partial or padded rows retain the checked row-wise
   copy.
-- Uiserver owns one page-aligned mapping for each exact DVM atlas slot. It
-  copies only the slot-reconstruction damage into that slot, then commits a
-  pointer-free ABI v5 record. Ring0 revalidates the slot capability and command
-  bounds but performs no per-frame pixel copy or user-page walk. The atlas
-  pages use one write-combine memory type across user and kernel aliases;
-  command pages and sibling slots are not mapped into the service. Large rows
-  use aligned non-temporal stores followed by one publication fence; ordinary
-  cache-polluting memcpy into the write-combine aperture is forbidden for a
-  full-slot reconstruction.
+- Uiserver owns one page-aligned capability per DVM atlas slot. The verified
+  pixel aperture is file-backed virtio-pmem RAM, not a register BAR; the
+  kernel and user aliases are coherent WB, as is the DVM reader. The cold
+  scene initializes and renders directly in the selected slot, then
+  publishes the same full-atlas ABI v5 record. If the latest slot has fully
+  retired, active frames patch its pixels in place. If a different released
+  slot wins selection, use the CPU fallback and the bounded damage history
+  to rebase the private snapshot and repair the target slot; fallback
+  non-temporal stores still precede one publication fence. Never write to an
+  in-flight slot, and invalidate the edited slot's predecessor identity on
+  rejection. Ring0 validates capability, geometry and damage without a
+  frame copy; a user mapping cannot cover the command or sibling pages.
+  This removes the full CPU transport copy on the cold path, not all frame
+  work. The staged virtio-gpu texture is populated only to the highest
+  potentially sampled row, with a conservative sampling halo. The runtime
+  refreshes damage in all resident rows even if they are currently hidden,
+  and initializes every newly reached row in full from the accepted snapshot.
+  This handles metadata-only draws into previously unused rows without sampling
+  stale pixels. The transport still requires a full initial snapshot and the
+  GPU operation still requires its render and present fences. The separately
+  qualified physical amdgpu renderer instead samples imported DMA-BUFs.
+
+  `staged_upload_pixels` counts actual texels passed to GLES and
+  `staged_upload_us` measures the CPU-side GL upload calls, not a GPU-only copy
+  throughput or physical scanout time. See the Linux
+  [DMA-BUF synchronization contract](https://docs.kernel.org/driver-api/dma-buf.html),
+  the [Virtio GPU blob protocol](https://github.com/oasis-tcs/virtio-spec/blob/master/device-types/gpu/description.tex)
+  and [EGL format/modifier compatibility](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import_modifiers.txt)
+  before enabling a distinct virtual DMA-BUF backend. A staged upload is
+  never reported as zero-copy.
 - A `wl_shm` client that redraws a static surface under pointer motion must
   damage only the clipped union of the previous and current pointer marks.
   Switching between fully redrawn buffers does not justify full-surface
@@ -204,6 +225,11 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   admission. Its sustained gate uses exact aggregate counts across contiguous
   windows, requires every window to retain at least 80% of the target, and
   rejects any callback gap over 50 ms.
+- The background worker prepares the wallpaper's premultiplied glass rail
+  together with each wallpaper generation. The UI owner retains the prepared
+  surface across launcher repaints and recomputes only if clipped geometry
+  or radius changes. Replacing/invalidation of the wallpaper also replaces
+  or drops its rail. The fixed blur radius preserves integer rounding.
 - A layer-topology change (for example the first Wayland surface) rebuilds the
   service-owned atlas description, but an already-active compositor compares
   the rebuilt pixels with the retained atlas and copies only the exact changed

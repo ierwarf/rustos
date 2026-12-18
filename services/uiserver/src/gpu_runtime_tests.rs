@@ -7,7 +7,7 @@ use super::{
     copy_atlas_damage_to_slot, diff_and_commit_incremental_rebuild, difference_bounds,
     difference_damage_into, gpu_completion_timed_out, gpu_provider_admission,
     gpu_ready_retry_backoff, next_frame_deadline, reconstruction_damage_within_budget,
-    snapshot_damage_for_slot,
+    rebase_private_atlas, snapshot_damage_for_slot,
 };
 use crate::sys::DisplayInfo;
 use rustos_user_abi::device::{DISPLAY_INFO_FLAG_DVM_SCANOUT, DISPLAY_INFO_FLAG_GPU_COMPOSITOR};
@@ -768,4 +768,46 @@ fn incremental_diff_collapses_per_region_without_spanning_distant_regions() {
         "distant untouched atlas rows must not be collapsed into a single full-atlas box: {damage:?}"
     );
     assert_eq!(atlas, scratch);
+}
+
+
+#[test]
+fn wide_streaming_copy_preserves_unaligned_prefix_tail_and_guards() {
+    for skip in 0..8 {
+        for len in [63, 64, 255, 256, 257, 319, 4097] {
+            let source: Vec<u32> = (0..len).map(|i| i as u32 ^ 0x52bc_790d).collect();
+            let mut pixels = vec![0xaaaaaaaa; len + skip + 8];
+            super::copy_row_to_atlas(&mut pixels[skip..skip + len], &source);
+            super::finish_atlas_streaming_stores(true);
+            assert_eq!(&pixels[skip..skip + len], source.as_slice());
+            assert!(pixels[..skip].iter().chain(&pixels[skip + len..]).all(|&p| p == 0xaaaaaaaa));
+        }
+    }
+}
+
+#[test]
+fn private_atlas_rebase_only_reads_validated_dirty_pixels() {
+    let mut previous = vec![0; 18];
+    let latest: Vec<u32> = (0..18).map(|i| i + 1).collect();
+    let damage = [
+        DvmGpuAtlasDamage { x: 1, y: 0, width: 2, height: 2 },
+        DvmGpuAtlasDamage { x: 0, y: 2, width: 6, height: 1 },
+    ];
+    rebase_private_atlas(&mut previous, &latest, 6, &damage);
+    assert_eq!(previous, [0, 2, 3, 0, 0, 0, 0, 8, 9, 0, 0, 0, 13, 14, 15, 16, 17, 18]);
+}
+
+#[test]
+fn cold_zero_credit_is_single_use_and_failed_scene_is_scrubbed() {
+    let mut atlas = [0; 12];
+    let mut worker_cleared_exact_slot = true;
+    super::clear_atlas_for_rebuild(
+        &mut atlas, 12, core::mem::take(&mut worker_cleared_exact_slot),
+    );
+    // Simulate a scene that writes a high row and fails before submission.
+    atlas[10] = 0xa3;
+    super::clear_atlas_for_rebuild(
+        &mut atlas, 12, core::mem::take(&mut worker_cleared_exact_slot),
+    );
+    assert_eq!(atlas, [0; 12]);
 }

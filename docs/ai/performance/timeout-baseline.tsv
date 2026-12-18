@@ -87,7 +87,6 @@ services/uiserver/src/profile.rs	literal	if elapsed < Duration::from_secs(1) {
 services/uiserver/src/render.rs	literal	const SLOW_DESKTOP_REFRESH_THRESHOLD: Duration = Duration::from_millis(8);
 services/uiserver/src/runtime_sync.rs	literal	const RUNTIME_SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 services/uiserver/src/wayland.rs	const	const SLOW_WAYLAND_TICK_MS: u128 = 16;
-services/uiserver/src/wayland.rs	literal	const WAYLAND_POINTER_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 services/uiserver/src/wayland.rs	literal	const WAYLAND_READINESS_RETRY_DELAY: Duration = Duration::from_millis(1);
 services/uiserver/src/wayland/snapshot.rs	literal	pub(super) const SNAPSHOT_JOB_BUDGET: Duration = Duration::from_secs(12);
 services/uiserver/src/wayland/state.rs	literal	if ui_profile_enabled() && profile_elapsed >= Duration::from_secs(1) {

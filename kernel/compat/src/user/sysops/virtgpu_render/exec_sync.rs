@@ -19,8 +19,9 @@
 //!   or a transfer whose extent cannot be computed falls back to the previous
 //!   whole-object upload and readback for exactly the objects concerned (all
 //!   listed objects for an unknown command).
-//! - **Invariant:** every readback range is also uploaded first, so the
-//!   post-fence delta compares against bytes the provider really had.
+//! - **Invariant:** preserving readbacks compare against the exact uploaded bytes.
+//!   Only audited tight 2D render-target writes into otherwise untouched staging
+//!   backing can skip that upload and publish the exact fenced output span.
 
 use alloc::vec::Vec;
 
@@ -80,6 +81,8 @@ pub(super) struct Known {
     pub(super) res_handle: u32,
     pub(super) target: u32,
     pub(super) bytes_per_element: Option<u32>,
+    /// Base-level width:height packed into a u64; zero for unaudited targets.
+    pub(super) tight_rgba_2d: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -88,6 +91,8 @@ pub(super) struct Sync {
     pub(super) upload: Vec<(u64, u64)>,
     /// Sorted, disjoint ranges fetched after the fence; always inside `upload`.
     pub(super) readback: Vec<(u64, u64)>,
+    /// Exact GPU-overwritten spans; no pre-submit upload or delta comparison.
+    pub(super) direct_readback: Vec<(u64, u64)>,
 }
 
 impl Sync {
@@ -95,7 +100,7 @@ impl Sync {
         if size == 0 {
             Self::default()
         } else {
-            Self { upload: alloc::vec![(0, size)], readback: alloc::vec![(0, size)] }
+            Self { upload: alloc::vec![(0, size)], readback: alloc::vec![(0, size)], direct_readback: Vec::new() }
         }
     }
 }
@@ -104,12 +109,14 @@ impl Sync {
 pub(super) fn plan(commands: &[u8], listed: &[Listed], known: &[Known]) -> Vec<Sync> {
     let mut upload: Vec<Vec<(u64, u64)>> = listed.iter().map(|_| Vec::new()).collect();
     let mut readback: Vec<Vec<(u64, u64)>> = listed.iter().map(|_| Vec::new()).collect();
+    let mut direct: Vec<Vec<(u64, u64)>> = listed.iter().map(|_| Vec::new()).collect();
     let mut whole: Vec<bool> = listed
         .iter()
         .map(|object| object.mapped && object.bind.is_none_or(|bind| bind & VIRGL_BIND_CUSTOM != 0))
         .collect();
     let valid = visit_transfers(commands, listed, known, |index, effect| match effect {
         Effect::Whole => whole[index] = true,
+        Effect::Overwrite { start, end } => direct[index].push((start, end)),
         Effect::Range { start, end, from_host } => {
             upload[index].push((start, end));
             if from_host {
@@ -123,17 +130,24 @@ pub(super) fn plan(commands: &[u8], listed: &[Listed], known: &[Known]) -> Vec<S
         } else if !valid || whole[index] {
             Sync::whole(object.size)
         } else {
-            // Every readback was also pushed to upload at the same point.
-            Sync {
-                upload: merge(core::mem::take(&mut upload[index])),
-                readback: merge(core::mem::take(&mut readback[index])),
+            let mut up = core::mem::take(&mut upload[index]);
+            let mut down = core::mem::take(&mut readback[index]);
+            let mut overwrite = core::mem::take(&mut direct[index]);
+            // Any other access to this staging object keeps the conservative
+            // snapshot, regardless of command order. In particular a later
+            // upload may read backing that an earlier command just wrote.
+            if !up.is_empty() && !overwrite.is_empty() {
+                up.extend_from_slice(&overwrite);
+                down.append(&mut overwrite);
             }
+            Sync { upload: merge(up), readback: merge(down), direct_readback: merge(overwrite) }
         }
     }).collect()
 }
 
 pub(super) enum Effect {
     Whole,
+    Overwrite { start: u64, end: u64 },
     Range { start: u64, end: u64, from_host: bool },
 }
 
@@ -164,7 +178,7 @@ fn visit_transfers(
         }
         let body = |field: usize| dword(at + field);
         match command {
-            VIRGL_CCMD_COPY_TRANSFER3D if len >= 14 => {
+            VIRGL_CCMD_COPY_TRANSFER3D if len == 14 => {
                 let dst = body(1);
                 let src = body(12);
                 let from_host = body(14) & VIRGL_COPY_TRANSFER3D_FLAGS_READ_FROM_HOST != 0;
@@ -178,13 +192,26 @@ fn visit_transfers(
                 if let Some(index) = index_of(src) {
                     let size = listed[index].size;
                     let start = u64::from(body(13)).min(size);
-                    let extent = known
-                        .iter()
-                        .find(|object| object.res_handle == dst)
-                        .and_then(|object| copy_extent(object, body(4), body(5), body(9), body(10), body(11)));
-                    let end = extent.map_or(size, |bytes| start.saturating_add(bytes).min(size));
-                    if start < end {
-                        emit(index, Effect::Range { start, end, from_host });
+                    let image = known.iter().find(|object| object.res_handle == dst);
+                    if from_host
+                        && body(14) & !3 == 0  // only SYNCHRONIZED and READ_FROM_HOST
+                        && dst != src
+                        && listed[index].bind == Some(VIRGL_BIND_STAGING)
+                        && body(2) == 0 && body(8) == 0 && body(11) == 1
+                        && let Some(image) = image.filter(|o| o.tight_rgba_2d != 0)
+                        && let Some(end) = tight_readback_end(
+                            start, size, ((image.tight_rgba_2d >> 32) as u32, image.tight_rgba_2d as u32),
+                            (body(6), body(7), body(9), body(10)), body(4), body(5),
+                        )
+                    {
+                        emit(index, Effect::Overwrite { start, end });
+                    } else {
+                        let extent = image
+                            .and_then(|object| copy_extent(object, body(4), body(5), body(9), body(10), body(11)));
+                        let end = extent.map_or(size, |bytes| start.saturating_add(bytes).min(size));
+                        if start < end {
+                            emit(index, Effect::Range { start, end, from_host });
+                        }
                     }
                 }
             }
@@ -235,6 +262,28 @@ fn visit_transfers(
         at += 1 + len;
     }
     true
+}
+
+/// Exact output for a packed, uncompressed, single-layer 32-bit read.
+fn tight_readback_end(
+    start: u64, size: u64, image: (u32, u32), rect: (u32, u32, u32, u32),
+    stride: u32, layer_stride: u32,
+) -> Option<u64> {
+    let (x, y, width, height) = rect;
+    if width == 0 || height == 0
+        || x.checked_add(width)? > image.0 || y.checked_add(height)? > image.1
+    {
+        return None;
+    }
+    let row = width.checked_mul(4)?;
+    if if stride == 0 { width != image.0 } else { stride != row } {
+        return None; // no padding or implicit larger mip pitch
+    }
+    let bytes = u64::from(row) * u64::from(height);
+    let end = start.checked_add(bytes)?;
+    // The renderer's IOV size and computed offsets are unsigned 32-bit.
+    (size <= u64::from(u32::MAX) && end <= size
+        && (layer_stride == 0 || u64::from(layer_stride) >= bytes)).then_some(end)
 }
 
 /// Upper bound of guest bytes one copy transfer reads from its source offset.
@@ -307,7 +356,7 @@ mod tests {
     }
 
     fn texture(res_handle: u32) -> Known {
-        Known { res_handle, target: TEXTURE_2D, bytes_per_element: Some(R8) }
+        Known { res_handle, target: TEXTURE_2D, bytes_per_element: Some(R8), tight_rgba_2d: 0 }
     }
 
     #[test]
@@ -317,7 +366,7 @@ mod tests {
         stream.extend(cmd(8, &[0; 12])); // DRAW_VBO
         let listed = [staging(30, 1 << 20), Listed { res_handle: 20, bind: Some(1 << 3), size: 1 << 23, mapped: false }];
         let plan = plan(&bytes(&stream), &listed, &[texture(20)]);
-        assert_eq!(plan[0], Sync { upload: alloc::vec![(4096, 4096 + 3840 * 100)], readback: Vec::new() });
+        assert_eq!(plan[0], Sync { upload: alloc::vec![(4096, 4096 + 3840 * 100)], readback: Vec::new(), direct_readback: Vec::new() });
         assert_eq!(plan[1], Sync::default());
     }
 
@@ -325,7 +374,35 @@ mod tests {
     fn host_readback_destination_is_uploaded_and_read_back() {
         let stream = copy_transfer(20, 64, 64 * 4, 64, 4, 30, 0, VIRGL_COPY_TRANSFER3D_FLAGS_READ_FROM_HOST);
         let plan = plan(&bytes(&stream), &[staging(30, 4096)], &[texture(20)]);
-        assert_eq!(plan[0], Sync { upload: alloc::vec![(0, 256)], readback: alloc::vec![(0, 256)] });
+        assert_eq!(plan[0], Sync { upload: alloc::vec![(0, 256)], readback: alloc::vec![(0, 256)], direct_readback: Vec::new() });
+    }
+
+    #[test]
+    fn packed_readback_skips_upload_and_does_not_cover_neighbors() {
+        let texture = Known {
+            bytes_per_element: Some(4), tight_rgba_2d: (64_u64 << 32) | 64, ..texture(20)
+        };
+        let list = [staging(30, 4096)];
+        let stream = copy_transfer(20, 256, 0, 64, 4, 30, 128, 2);
+        let result = plan(&bytes(&stream), &list, &[texture]);
+        assert_eq!(result[0].direct_readback, [(128, 1152)]);
+        assert!(result[0].upload.is_empty() && result[0].readback.is_empty());
+
+        // A second operation reads the staging object; preserve the old plan.
+        let mut mixed = stream.clone();
+        mixed.extend(copy_transfer(20, 256, 0, 64, 4, 30, 128, 0));
+        let result = plan(&bytes(&mixed), &list, &[texture]);
+        assert_eq!(result[0].upload, [(128, 1152)]);
+        assert_eq!(result[0].readback, [(128, 1152)]);
+        assert!(result[0].direct_readback.is_empty());
+
+        // Stride padding, out-of-object coverage, and unknown flags never qualify.
+        for (stride, offset, flags) in [(260, 128, 2), (256, 3600, 2), (256, 128, 6)] {
+            let stream = copy_transfer(20, stride, 0, 64, 4, 30, offset, flags);
+            let result = plan(&bytes(&stream), &list, &[texture]);
+            assert!(result[0].direct_readback.is_empty());
+            assert!(!result[0].upload.is_empty());
+        }
     }
 
     #[test]
@@ -381,7 +458,7 @@ mod tests {
     fn encoded_buffer_transfers_touch_only_their_byte_range() {
         let vertex = 1 << 4;
         let listed = [Listed { res_handle: 9, bind: Some(vertex), size: 1 << 20, mapped: true }];
-        let known = [Known { res_handle: 9, target: PIPE_BUFFER, bytes_per_element: None }];
+        let known = [Known { res_handle: 9, target: PIPE_BUFFER, bytes_per_element: None, tight_rgba_2d: 0 }];
         // res, level, usage, stride, layer_stride, x, y, z, w, h, d, data_offset, direction
         let mut stream = cmd(VIRGL_CCMD_TRANSFER3D, &[9, 0, 0, 0, 0, 4096, 0, 0, 512, 1, 1, 4096, VIRGL_TRANSFER_TO_HOST]);
         stream.extend(cmd(VIRGL_CCMD_TRANSFER3D, &[9, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1, 65536, VIRGL_TRANSFER_FROM_HOST]));
@@ -389,7 +466,7 @@ mod tests {
         assert_eq!(plan[0].upload, alloc::vec![(4096, 4608), (65536, 65600)]);
         assert_eq!(plan[0].readback, alloc::vec![(65536, 65600)]);
         // A texture, an unknown direction or an unknown layout stays whole.
-        let texture_known = [Known { res_handle: 9, target: TEXTURE_2D, bytes_per_element: Some(4) }];
+        let texture_known = [Known { res_handle: 9, target: TEXTURE_2D, bytes_per_element: Some(4), tight_rgba_2d: 0 }];
         assert_eq!(super::plan(&bytes(&stream), &listed, &texture_known)[0], Sync::whole(1 << 20));
         let odd = cmd(VIRGL_CCMD_TRANSFER3D, &[9, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1, 0, 3]);
         assert_eq!(super::plan(&bytes(&odd), &listed, &known)[0], Sync::whole(1 << 20));
@@ -431,7 +508,7 @@ mod tests {
         assert_eq!(plan[1], Sync::whole(256));
 
         let stream = copy_transfer(20, 0, 0, 16, 4, 31, 32, 0);
-        let bad_known = [Known { res_handle: 20, target: TEXTURE_2D, bytes_per_element: Some(0) }];
+        let bad_known = [Known { res_handle: 20, target: TEXTURE_2D, bytes_per_element: Some(0), tight_rgba_2d: 0 }];
         let plan = super::plan(&bytes(&stream), &[staging(31, 256)], &bad_known);
         assert_eq!(plan[0].upload, alloc::vec![(32, 256)]);
     }

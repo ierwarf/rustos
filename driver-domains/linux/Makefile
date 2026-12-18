@@ -17,6 +17,13 @@ selftest-net:
 		$${CC:-cc} -std=c11 -Wall -Wextra -Werror \
 		"$(ROOT)/package/rustos-dvm-net/src/rustos-dvm-net-test.c" -o "$$tmp/test" && "$$tmp/test"
 
+# Validate that discarding damage to nonresident rows never stales sampled pixels.
+.PHONY: selftest-atlas-upload
+selftest-atlas-upload:
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		$${CC:-cc} -std=c11 -Wall -Wextra -Werror \
+		"$(ROOT)/../../formal/dvm-atlas-upload-test.c" -o "$$tmp/test" && "$$tmp/test"
+
 # Rebuild exactly one local DVM relay without discarding the Buildroot host
 # toolchain. The normal `build` target detects source changes automatically.
 rebuild-agent:

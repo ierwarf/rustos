@@ -39,7 +39,8 @@ static void test_realtime_admission_requires_confirmed_presentation(void)
     /* An idle worker exits without requiring RT privileges or touching the
      * parent's scheduler. Keep an alias to model a forked backing worker. */
     int original_policy = sched_getscheduler(0);
-    assert(original_policy >= 0 && gpu_completion_start(&worker) == 0);
+    struct shared_display shared = {.pci_bdf = "0000:00:00.0"};
+    assert(original_policy >= 0 && gpu_completion_start(&worker, &shared) == 0);
     int alias = dup(worker.client_fd);
     assert(alias >= 0);
     assert(gpu_completion_stop(&worker) == 0 && worker.client_fd == -1);

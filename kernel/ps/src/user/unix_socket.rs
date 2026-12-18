@@ -424,6 +424,9 @@ struct UnixEndpointState {
     bound_key: Option<UnixNamespaceKey>,
     creds: SocketCredentials,
     options: UnixSocketOptions,
+    // A connecting client can temporarily have a channel before the accept
+    // enqueue commits. Only committed channels have stable notification routes.
+    connection_committed: bool,
     role: EndpointRole,
 }
 
@@ -630,6 +633,7 @@ fn new_endpoint(
             bound_key: None,
             creds,
             options: UnixSocketOptions::new(),
+            connection_committed: matches!(&role, EndpointRole::Connected { .. }),
             role,
         }),
     }))
@@ -769,6 +773,14 @@ impl UnixSocketHandle {
 
     pub fn socket_type(&self) -> UnixSocketType {
         self.endpoint.socket_type
+    }
+
+    /// Read-side readiness transitions of a committed stream are published by
+    /// peer send, shutdown and close. The receiver may consume a level without
+    /// a self wake; epoll rechecks candidate levels before reporting them.
+    pub fn has_epoll_read_notifications(&self) -> bool {
+        self.endpoint.socket_type == UnixSocketType::Stream
+            && self.endpoint.state.lock().connection_committed
     }
 
     pub fn status_flags(&self) -> u64 {
@@ -1155,6 +1167,14 @@ impl UnixSocketHandle {
                 }
             }
         };
+        {
+            let mut state = self.endpoint.state.lock();
+            if let EndpointRole::Connected { channel: own, .. } = &state.role
+                && Arc::ptr_eq(own, &channel)
+            {
+                state.connection_committed = true;
+            }
+        }
         Ok(Some(listener_wake))
     }
 

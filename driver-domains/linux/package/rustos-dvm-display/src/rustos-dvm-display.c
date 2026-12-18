@@ -2654,7 +2654,8 @@ static void rttime_soft_limit_exceeded(int signal_number) {
 }
 
 struct gpu_completion_request {
-    int fd;
+    uint64_t atlas_generation;
+    uint32_t context_epoch;
     uint8_t bytes[GPU_ATLAS_COMPLETION_BYTES];
 };
 
@@ -2663,6 +2664,7 @@ struct gpu_completion_worker {
     int client_fd;
     int server_fd;
     int restore_errno; /* Read only after pthread_join. */
+    char path[PATH_MAX]; /* Initialized before starting the worker. */
 };
 
 static ssize_t completion_recv(int fd, void *data, size_t len) {
@@ -2685,34 +2687,65 @@ static int completion_send(int fd, const void *data, size_t len) {
     return -1;
 }
 
-/* One synchronous handoff at a time; the caller owns the open sysfs fd until
- * reply or join. This thread blocks in recv between completions, rather than
- * relying on scheduling-class transitions to reset Linux's RT CPU counter. */
+/* One synchronous handoff at a time. Only this worker owns its cached
+ * capability fd, scoped to the exact atlas generation and compositor epoch.
+ * Blocking between completions preserves Linux's RT runtime accounting. */
 static void *gpu_completion_main(void *arg) {
     struct gpu_completion_worker *worker = arg;
     struct display_scheduler_guard scheduler = {0};
     struct gpu_completion_request request;
+    int publication_fd = -1;
+    uint64_t atlas_generation = 0U;
+    uint32_t context_epoch = 0U;
     while (completion_recv(worker->server_fd, &request, sizeof(request)) ==
            (ssize_t)sizeof(request)) {
         int result = 0;
         if (!scheduler.active && display_scheduler_enter(&scheduler) != 0) {
             result = errno;
+        } else if (request.atlas_generation == 0U || request.context_epoch == 0U) {
+            result = EINVAL;
         } else {
-            ssize_t n = write(request.fd, request.bytes, sizeof(request.bytes));
-            if (n != (ssize_t)sizeof(request.bytes))
-                result = n < 0 ? errno : EIO;
+            if (publication_fd < 0 || atlas_generation != request.atlas_generation ||
+                context_epoch != request.context_epoch) {
+                if (publication_fd >= 0)
+                    close(publication_fd);
+                publication_fd = open(worker->path, O_WRONLY | O_CLOEXEC);
+                if (publication_fd < 0) {
+                    result = errno;
+                } else {
+                    atlas_generation = request.atlas_generation;
+                    context_epoch = request.context_epoch;
+                }
+            }
+            if (result == 0) {
+                /* Each fixed-size message is one sysfs transaction at offset
+                 * zero. Never replay a failed/ambiguous publication. */
+                ssize_t n = pwrite(publication_fd, request.bytes, sizeof(request.bytes), 0);
+                if (n != (ssize_t)sizeof(request.bytes))
+                    result = n < 0 ? errno : EIO;
+            }
         }
         if (completion_send(worker->server_fd, &result, sizeof(result)) != 0 || result != 0)
             break;
     }
+    if (publication_fd >= 0)
+        close(publication_fd);
     if (display_scheduler_leave(&scheduler) != 0)
         worker->restore_errno = errno != 0 ? errno : EIO;
     close(worker->server_fd);
     return NULL;
 }
 
-static int gpu_completion_start(struct gpu_completion_worker *worker) {
+static int gpu_completion_start(struct gpu_completion_worker *worker,
+                                const struct shared_display *shared) {
     int fds[2];
+    int path_len = snprintf(worker->path, sizeof(worker->path),
+                            "/sys/bus/pci/devices/%s/%s", shared->pci_bdf,
+                            RUSTOS_DVM_GPU_COMPLETION_ATTRIBUTE);
+    if (path_len < 0 || (size_t)path_len >= sizeof(worker->path)) {
+        errno = EINVAL;
+        return -1;
+    }
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0)
         return -1;
     worker->server_fd = fds[1];
@@ -2750,7 +2783,6 @@ static int publish_gpu_completion(struct gpu_completion_worker *worker,
                                   int peer_confirmed,
                                   uint64_t render_time_ns, uint64_t presented_ns,
                                   uint64_t previous_submit_value) {
-    char path[PATH_MAX];
     struct gpu_completion_request request = {0};
     uint8_t *completion = request.bytes;
     int result;
@@ -2762,9 +2794,7 @@ static int publish_gpu_completion(struct gpu_completion_worker *worker,
     if (shared == NULL || frame == NULL || frame->context_id == 0U ||
         frame->context_epoch == 0U || frame->submit_value == 0U ||
         frame->generation == 0U || frame->sequence == 0U || render_time_ns == 0U ||
-        previous_submit_value >= frame->submit_value ||
-        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", shared->pci_bdf,
-                 RUSTOS_DVM_GPU_COMPLETION_ATTRIBUTE) >= (int)sizeof(path)) {
+        previous_submit_value >= frame->submit_value) {
         errno = EINVAL;
         return -1;
     }
@@ -2802,10 +2832,9 @@ static int publish_gpu_completion(struct gpu_completion_worker *worker,
     write_le64(completion + 168U, frame->submit_value);
     write_le64(completion + 176U, previous_submit_value);
     write_le64(completion + 184U, presented_ns);
-    if (worker->client_fd < 0 && gpu_completion_start(worker) != 0)
-        return -1;
-    request.fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (request.fd < 0)
+    request.atlas_generation = frame->generation;
+    request.context_epoch = frame->context_epoch;
+    if (worker->client_fd < 0 && gpu_completion_start(worker, shared) != 0)
         return -1;
     if (completion_send(worker->client_fd, &request, sizeof(request)) != 0) {
         error = errno;
@@ -2821,7 +2850,6 @@ static int publish_gpu_completion(struct gpu_completion_worker *worker,
         if (restore_errno != 0)
             error = restore_errno;
     }
-    close(request.fd);
     if (error != 0) {
         errno = error;
         return -1;
@@ -3119,6 +3147,22 @@ static int serve_gpu_display(struct shared_display *shared) {
                               (unsigned long long)(render_time_ns / 1000ULL),
                               (unsigned long long)frame.sequence,
                               count_pending_gpu_submissions(shared));
+                    if (frame.draw_issued_ns >= frame.render_started_ns &&
+                        frame.fence_exported_ns >= frame.draw_issued_ns &&
+                        frame.output_locked_ns >= frame.fence_exported_ns &&
+                        presented_ns >= frame.output_locked_ns &&
+                        frame_finished_ns >= presented_ns) {
+                        relay_log("rustos-dvm-display: slow-frame-phases seq=%llu draw_issue_us=%llu "
+                                  "fence_export_us=%llu swap_lock_us=%llu after_output_us=%llu "
+                                  "completion_relay_us=%llu upload_us=%llu\n",
+                                  (unsigned long long)frame.sequence,
+                                  (unsigned long long)((frame.draw_issued_ns - frame.render_started_ns) / 1000ULL),
+                                  (unsigned long long)((frame.fence_exported_ns - frame.draw_issued_ns) / 1000ULL),
+                                  (unsigned long long)((frame.output_locked_ns - frame.fence_exported_ns) / 1000ULL),
+                                  (unsigned long long)((presented_ns - frame.output_locked_ns) / 1000ULL),
+                                  (unsigned long long)((frame_finished_ns - presented_ns) / 1000ULL),
+                                  (unsigned long long)(frame.staged_upload_ns / 1000ULL));
+                    }
                 }
             }
             if (gpu_metrics.render_time_ns > UINT64_MAX - render_time_ns ||
@@ -3155,12 +3199,15 @@ static int serve_gpu_display(struct shared_display *shared) {
                 presented_frames % GPU_FRAME_LOG_INTERVAL == 0U) {
                 relay_log("rustos-dvm-display: gpu-frame sequence=%llu submit=%llu "
                           "output=%u render_us=%llu source-path=%s zero-copy=%u "
-                          "gpu-fence=1 present-fence=1\n",
+                          "gpu-fence=1 present-fence=1 "
+                          "staged_upload_us=%llu staged_upload_pixels=%llu\n",
                           (unsigned long long)frame.sequence,
                           (unsigned long long)frame.submit_value, frame.output_index,
                           (unsigned long long)((render_time_ns + 999U) / 1000U),
                           dmabuf_sources ? "dmabuf" : "staged-copy",
-                          dmabuf_sources ? 1U : 0U);
+                          dmabuf_sources ? 1U : 0U,
+                          (unsigned long long)(frame.staged_upload_ns / 1000ULL),
+                          (unsigned long long)frame.staged_uploaded_pixels);
             }
             if (active_logged && recovery_generation != 0U &&
                 ready_marker_generation != recovery_generation) {

@@ -1,4 +1,76 @@
 // SPDX-License-Identifier: MIT
+//! Windows startup memory layout and PE runtime mapping helpers.
+
+use super::LoadedPeModule;
+use crate::{
+    ENOEXEC, EOVERFLOW, ETIMEDOUT, open_immutable_file_snapshot_until, read_exact_at,
+    syscall1,
+};
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::mem::size_of;
+use rustos_user_abi::deadline::AbsoluteDeadline;
+use rustos_user_abi::syscall::{
+    PROC_BROKER_ABI_VERSION, PROC_BROKER_DATA_PAYLOAD_CAPACITY, PROC_BROKER_MAP_EXEC,
+    PROC_BROKER_MAP_PRIVATE, PROC_BROKER_MAP_READ, PROC_BROKER_MAP_WRITE,
+    RustosProcMapDataBrokerArgs, RustosProcMapZeroedBrokerArgs,
+    RustosProcSetWindowsRuntimeBrokerArgs, SYS_RUSTOS_PROC_MAP_DATA_BROKER,
+    SYS_RUSTOS_PROC_MAP_ZEROED_BROKER,
+};
+
+const WINDOWS_DLL_REGISTRY_PATH: &str = "system/registry/compat/windows-system-dlls.txt";
+const WINDOWS_RUNTIME_STRING_LIMIT: usize = 64 * 1024;
+const WINDOWS_FILE_STRUCT_SIZE: usize = 0x30;
+const WINDOWS_LOCALE_UNSPECIFIED_CHAR: i8 = 127;
+const HANDLE_PROCESS_HEAP: u64 = 0xffff_ffff_ffff_fff0;
+
+pub(super) const BUILTIN_SYSTEM_DLL_ALIASES: &[(&str, &str)] = &[
+    ("ntdll", "ntdll.dll"),
+    ("kernelbase", "kernelbase.dll"),
+    ("kernel32", "kernel32.dll"),
+    ("msvcrt", "msvcrt.dll"),
+    ("ucrtbase", "ucrtbase.dll"),
+    ("vcruntime140", "vcruntime140.dll"),
+    ("vcruntime140_1", "vcruntime140_1.dll"),
+    ("nsi", "nsi.dll"),
+    ("ws2_32", "ws2_32.dll"),
+    ("wsock32", "ws2_32.dll"),
+    ("user32", "user32.dll"),
+    ("gdi32", "gdi32.dll"),
+    ("imm32", "imm32.dll"),
+    ("api-ms-win-core-console-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-errorhandling-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-file-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-handle-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-heap-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-libraryloader-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-libraryloader-l1-2-0", "kernelbase.dll"),
+    ("api-ms-win-core-memory-l1-1-0", "kernelbase.dll"),
+    (
+        "api-ms-win-core-processenvironment-l1-1-0",
+        "kernelbase.dll",
+    ),
+    ("api-ms-win-core-processthreads-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-string-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-synch-l1-1-0", "kernelbase.dll"),
+    ("api-ms-win-core-synch-l1-2-0", "kernelbase.dll"),
+    ("api-ms-win-crt-convert-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-environment-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-heap-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-locale-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-math-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-runtime-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-stdio-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-string-l1-1-0", "ucrtbase.dll"),
+    ("api-ms-win-crt-utility-l1-1-0", "ucrtbase.dll"),
+];
+const PE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const PE_SCN_MEM_READ: u32 = 0x4000_0000;
+const PE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+/// Longest NUL-terminated name read from an untrusted PE image.
+const PE_MAX_C_STRING_BYTES: usize = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -205,7 +277,7 @@ impl RuntimeBlobBuilder {
     }
 }
 
-fn build_windows_runtime_blob(
+pub(super) fn build_windows_runtime_blob(
     prepare_handle: u64,
     main: &LoadedPeModule,
     modules: &[LoadedPeModule],
@@ -797,12 +869,12 @@ fn build_and_map_wine_peb_teb(
 }
 
 #[derive(Clone)]
-struct SystemDllEntry {
-    path: String,
-    base_name: String,
+pub(super) struct SystemDllEntry {
+    pub(super) path: String,
+    pub(super) base_name: String,
 }
 
-fn load_system_dll_registry(deadline: AbsoluteDeadline) -> Result<Vec<SystemDllEntry>, i32> {
+pub(super) fn load_system_dll_registry(deadline: AbsoluteDeadline) -> Result<Vec<SystemDllEntry>, i32> {
     let bytes = read_file_to_vec(WINDOWS_DLL_REGISTRY_PATH, deadline)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| ENOEXEC)?;
     let mut entries = Vec::new();
@@ -842,7 +914,7 @@ fn read_file_to_vec(path: &str, deadline: AbsoluteDeadline) -> Result<Vec<u8>, i
     Ok(out) // RAII closes the snapshot on every exit, including allocation error.
 }
 
-fn open_readonly(path: &str, deadline: AbsoluteDeadline) -> Result<i32, i32> {
+pub(super) fn open_readonly(path: &str, deadline: AbsoluteDeadline) -> Result<i32, i32> {
     open_immutable_file_snapshot_until(path, 0, 0, deadline).map(|snapshot| snapshot.into_fd())
 }
 
@@ -850,7 +922,7 @@ fn as_bytes<T>(value: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
-fn read_c_string_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
+pub(super) fn read_c_string_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
     // Bounded scan: the untrusted table may point thousands of entries at one
     // long unterminated run, so an unbounded scan multiplies into a CPU DoS.
     let (start, end) = loaderd::pe_runtime_bounds::rva_c_string_window(
@@ -866,20 +938,20 @@ fn read_c_string_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
     }
 }
 
-fn read_import_name_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
+pub(super) fn read_import_name_at_rva(image: &[u8], rva: u32) -> Result<&[u8], i32> {
     let name_rva =
         loaderd::pe_runtime_bounds::rva_import_name_rva(image.len(), rva).map_err(pe_runtime_errno)?;
     read_c_string_at_rva(image, name_rva)
 }
 
-fn write_u64_at_rva(image: &mut [u8], rva: u32, value: u64) -> Result<(), i32> {
+pub(super) fn write_u64_at_rva(image: &mut [u8], rva: u32, value: u64) -> Result<(), i32> {
     let (offset, end) =
         loaderd::pe_runtime_bounds::rva_u64_span(image.len(), rva).ok_or(ENOEXEC)?;
     image[offset..end].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
-fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+pub(super) fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     let mut value = 0_u32;
     for byte in bytes {
         if !byte.is_ascii_digit() {
@@ -891,7 +963,7 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     Some(value)
 }
 
-fn canonical_system_dll_name_bytes(name: &[u8]) -> Option<&'static str> {
+pub(super) fn canonical_system_dll_name_bytes(name: &[u8]) -> Option<&'static str> {
     let trimmed = trim_dll_suffix(name);
     for (alias, target) in BUILTIN_SYSTEM_DLL_ALIASES {
         if dll_name_eq(trimmed, alias.as_bytes()) {
@@ -901,7 +973,7 @@ fn canonical_system_dll_name_bytes(name: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn dll_name_eq(actual: &[u8], expected_ascii_lower: &[u8]) -> bool {
+pub(super) fn dll_name_eq(actual: &[u8], expected_ascii_lower: &[u8]) -> bool {
     let actual = trim_dll_suffix(actual);
     let expected = trim_dll_suffix(expected_ascii_lower);
     actual.len() == expected.len()
@@ -925,7 +997,7 @@ fn trim_dll_suffix(name: &[u8]) -> &[u8] {
     }
 }
 
-fn file_name_from_path(path: &str) -> &str {
+pub(super) fn file_name_from_path(path: &str) -> &str {
     let mut last = path;
     for (index, byte) in path.bytes().enumerate() {
         if matches!(byte, b'/' | b'\\') {
@@ -953,7 +1025,7 @@ fn directory_name_from_path(path: &str) -> &str {
     }
 }
 
-fn map_data_pages_from_image(
+pub(super) fn map_data_pages_from_image(
     prepare_handle: u64,
     image: &[u8],
     image_offset: u64,
@@ -1039,7 +1111,7 @@ fn map_zeroed_pages(prepare_handle: u64, target_addr: u64, mem_len: u64, flags: 
     Ok(())
 }
 
-fn pe_map_flags(characteristics: u32) -> Result<u64, i32> {
+pub(super) fn pe_map_flags(characteristics: u32) -> Result<u64, i32> {
     let executable = characteristics & PE_SCN_MEM_EXECUTE != 0;
     let writable = characteristics & PE_SCN_MEM_WRITE != 0;
     let readable = characteristics & PE_SCN_MEM_READ != 0;

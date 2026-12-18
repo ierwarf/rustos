@@ -150,6 +150,19 @@ impl GpuSlot {
             .compare_exchange(WRITING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// Try delivering the receipt while the caller owns the exact retirement
+    /// and transport claims. A copyout failure cannot spend the submission.
+    /// Success still leaves the slot in WRITING for checked ack and release.
+    pub(super) fn try_deliver_retirement<E>(
+        &self,
+        deliver: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        deliver().map_err(|error| {
+            self.restore_submitted();
+            error
+        })
+    }
+
     pub(super) fn sequence(&self) -> u64 {
         // ORDERING: Acquire pairs with the Release store of the staged sequence.
         self.sequence.load(Ordering::Acquire)

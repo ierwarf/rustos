@@ -863,6 +863,30 @@ pub(crate) fn submit_for_generation(
     payload: &[u8],
     response_capacity: usize,
 ) -> Result<GpuRpcCall, GpuRpcError> {
+    submit_with_credit_policy(expected_generation, context, op, args, payload, response_capacity, true)?
+        .ok_or(GpuRpcError::Protocol)
+}
+
+pub(crate) fn try_submit_for_generation(
+    expected_generation: u64,
+    context: u32,
+    op: u16,
+    args: [u64; 12],
+    payload: &[u8],
+    response_capacity: usize,
+) -> Result<Option<GpuRpcCall>, GpuRpcError> {
+    submit_with_credit_policy(expected_generation, context, op, args, payload, response_capacity, false)
+}
+
+fn submit_with_credit_policy(
+    expected_generation: u64,
+    context: u32,
+    op: u16,
+    args: [u64; 12],
+    payload: &[u8],
+    response_capacity: usize,
+    wait_for_credit: bool,
+) -> Result<Option<GpuRpcCall>, GpuRpcError> {
     flush_prime_releases();
     let slot_bytes = DVM_GPU_RPC_TRANSPORT_SLOT_BYTES as usize;
     if context == 0 || payload.len() > slot_bytes || response_capacity > slot_bytes {
@@ -929,12 +953,15 @@ pub(crate) fn submit_for_generation(
                 break (index, ticket, slot, active_generation);
             }
         }
+        if !wait_for_credit {
+            return Ok(None);
+        }
         if deadline.reached() {
             return Err(GpuRpcError::Timeout);
         }
         sleep_slice(|| false);
     };
-    Ok(GpuRpcCall { index, ticket, slot, op, generation: active_generation, deadline, owned: true })
+    Ok(Some(GpuRpcCall { index, ticket, slot, op, generation: active_generation, deadline, owned: true }))
 }
 
 /// Wait for a submitted operation and copy its response.

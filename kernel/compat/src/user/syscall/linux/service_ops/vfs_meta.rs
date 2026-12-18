@@ -447,6 +447,20 @@ pub fn syscall_linux_vfs_getdents64(fd: u64, user_ptr: u64, user_len: u64) -> u6
             let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(&kv)
                 .ok_or(LINUX_EBADF)?;
             let mut stack = [0_u8; 4096];
+            if desc.is_tmpfs_directory() {
+                let copy_out = |bytes: &[u8]| write_user_bytes(user_ptr, bytes);
+                if user_len > stack.len() {
+                    let cap = user_len.min(super::super::kernel_vfs::TMPFS_GETDENTS_MAX_BYTES);
+                    let mut stage = alloc::vec::Vec::new();
+                    if stage.try_reserve_exact(cap).is_ok() {
+                        stage.resize(cap, 0);
+                        return desc.tmpfs_getdents64_with(&mut stage, copy_out).map(|n| n as u64);
+                    }
+                    // Memory pressure preserves the old working 4 KiB batch.
+                }
+                let cap = user_len.min(stack.len());
+                return desc.tmpfs_getdents64_with(&mut stack[..cap], copy_out).map(|n| n as u64);
+            }
             let cap = user_len.min(stack.len());
             let n = desc.getdents64_into(&mut stack[..cap])?;
             if n > 0 {
@@ -1699,6 +1713,12 @@ pub fn syscall_linux_net6_with_timeout(
     arg5: u64,
     timeout_ms: Option<u64>,
 ) -> u64 {
+    if timeout_ms.is_none() && op == SYSCALL_OFFLOAD_OP_LINUX_GETSOCKOPT
+        && arg1 == linux_abi::SOL_SOCKET && arg2 == linux_abi::SO_RCVBUF
+        && let Some(result) = try_inet_recv_buffer(arg0, arg3, arg4)
+    {
+        return linux_result(result);
+    }
     if timeout_ms.is_none() && super::super::stream_tx::udp::enabled() {
         if let Some(result) = try_udp_receive(op, arg0, arg1, arg2, arg3, arg4, arg5) {
             return linux_result(result);
@@ -1780,6 +1800,30 @@ pub fn syscall_linux_net6_with_timeout(
         });
     }
     result
+}
+
+/// Pin descriptor identity under the same lock used by close. The snapshot
+/// read is scalar and completes before the potentially faulting user copy.
+fn try_inet_recv_buffer(fd: u64, value: u64, len: u64) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::{pin_netd_socket_ref, release_netd_socket_ref};
+
+    let (token, epoch) = multitask::with_current_user_process_state(|_, _, state| {
+        let entry = state.handles().get_entry(fd)?;
+        let multitask::KernelHandle::InetSocket(socket) = entry.handle() else {
+            return None;
+        };
+        if !matches!(socket.domain(), linux_abi::AF_INET | linux_abi::AF_INET6)
+            || !matches!(socket.type_(), linux_abi::SOCK_STREAM | linux_abi::SOCK_DGRAM)
+        {
+            return None;
+        }
+        let token = socket.token_id();
+        Some((token, pin_netd_socket_ref(token).ok()?))
+    }).flatten()?;
+    let buffer = super::super::stream_tx::socket_options::recv_buffer(token, epoch);
+    release_netd_socket_ref(token);
+    let buffer = buffer?;
+    Some(write_current_sockopt_payload(value, len, &buffer.to_ne_bytes()).map(|()| 0))
 }
 
 fn pin_stream_socket(

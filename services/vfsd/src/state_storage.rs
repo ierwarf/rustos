@@ -1,5 +1,50 @@
 // SPDX-License-Identifier: MIT
 
+use super::state_checkpoint::VfsCheckpointMirror;
+use super::{
+    block, call_rootd_charge_and_checkpoint_batch, checkpoint_handle_key, checkpoint_handle_record,
+    checkpoint_suboperation, clean_cache, close_fd, debug_line, devmgrd, duplicate_snapshot_fd,
+    early_system, format_kernel_proc_snapshot, insert_proc_snapshot, is_input_device_node,
+    online_cpu_mask, read_proc_snapshot_range, shared_frames, tmpfs_clock, volume_watch,
+    AttrTarget, DirEntry, ExecutableSnapshot, Metadata, RemoteHandle, RemoteKind,
+    RootdCheckpointTransport, VfsState, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR,
+    ELOOP, ENODEV, ENOENT, ENOEXEC, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EROFS,
+    ESTALE, EXDEV, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES, O_DIRECTORY,
+};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use super::block::BootBlockDevice;
+use core::str;
+use super::devmgrd::devmgrd_dir_entries;
+use rustos_svc_runtime::ipc;
+use rustos_user_abi::linux as linux_abi;
+use rustos_user_abi::syscall::{
+    VfsExecutableSnapshotRequest, VfsFileIdentityWire, VfsIpcRequest, VfsStatFsWire,
+    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
+    VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
+    VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
+    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64,
+    VFS_IPC_PATH_CAPACITY,
+};
+use super::snapshot_output::ExecutableSnapshotOpen;
+use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
+use super::storage_owner::{
+    lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
+    ExecutableSnapshotPlan, ReadResolveEntry, VfsStorage,
+};
+use super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
+use vfsd::checkpoint_wire::copy_file_cache_range;
+use vfsd::mount_table::{
+    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, OpenNodeState,
+    SharedBlockDevice,
+};
+use vfsd::{
+    cacheable_metadata_errno, executable_snapshot_marker, executable_snapshot_resolution_base,
+    should_materialize_file_cache, ExecutableSnapshotBacking, FILE_BYTES_CACHE_BUDGET_BYTES,
+    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_OPEN,
+};
+
 use rustos_user_abi::syscall::{
     ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
     VFS_PREAD_HINT_SEQUENTIAL,
@@ -18,9 +63,9 @@ fn on_admitted_data_drive(path: &str) -> bool {
         || vfsd::drive_letters::on_lettered_data_drive(path)
 }
 
-static SHARED_PATH_FILES: spin::Mutex<vfsd::tmpfs::SharedPathStore<CacheKey>> =
+pub(super) static SHARED_PATH_FILES: spin::Mutex<vfsd::tmpfs::SharedPathStore<CacheKey>> =
     spin::Mutex::new(vfsd::tmpfs::SharedPathStore::new());
-fn map_range_error(error: storage_core::file_io::RangeError) -> i32 {
+pub(super) fn map_range_error(error: storage_core::file_io::RangeError) -> i32 {
     use storage_core::file_io::RangeError;
     match error {
         RangeError::Stale => EAGAIN,
@@ -43,28 +88,72 @@ fn open_metadata_errno_is_routine(errno: i32) -> bool {
     errno == ENOENT || block::is_transient_storage_not_ready(errno)
 }
 
-fn credentials(request: &VfsIpcRequest, real: bool) -> vfsd::permissions::Credentials {
+pub(super) fn credentials(request: &VfsIpcRequest, real: bool) -> vfsd::permissions::Credentials {
     if real { vfsd::permissions::Credentials { uid: request.uid, gid: request.gid } }
     else { vfsd::permissions::Credentials { uid: request.euid, gid: request.egid } }
 }
-fn check_metadata_permission(metadata: Metadata, request: &VfsIpcRequest, bits: u32, real: bool) -> Result<(), i32> {
+pub(super) fn check_metadata_permission(metadata: Metadata, request: &VfsIpcRequest, bits: u32, real: bool) -> Result<(), i32> {
     if metadata.fs.is_some_and(|fs| !vfsd::permissions::permits(fs, credentials(request, real), bits)) { Err(EACCES) } else { Ok(()) }
 }
-fn check_owner(metadata: Metadata, request: &VfsIpcRequest) -> Result<(), i32> {
+pub(super) fn check_owner(metadata: Metadata, request: &VfsIpcRequest) -> Result<(), i32> {
     if metadata.fs.is_some_and(|fs| !vfsd::permissions::owner(fs, credentials(request, false))) { Err(EPERM) } else { Ok(()) }
 }
-fn check_parent(storage: &mut VfsStorage, path: &str, request: &VfsIpcRequest, victim: bool) -> Result<(), i32> {
+fn parent_for_permission(path: &str) -> &str {
     let end = path.rfind('/').unwrap_or(0);
-    let parent = if end == 0 { "/" } else { &path[..end] };
+    if end == 0 { "/" } else { &path[..end] }
+}
+
+fn writable_parent(storage: &mut VfsStorage, parent: &str, request: &VfsIpcRequest) -> Result<Metadata, i32> {
     let dir = storage.metadata(parent)?;
-    if dir.kind != RemoteKind::Directory { return Err(ENOTDIR); }
+    if dir.kind != RemoteKind::Directory {
+        return Err(ENOTDIR);
+    }
     check_metadata_permission(dir, request, 3, false)?;
-    if victim {
-        if let (Some(dir), Some(child)) = (dir.fs, storage.metadata(path)?.fs) {
-            if !vfsd::permissions::sticky_allows(dir, child, credentials(request, false)) { return Err(EPERM); }
+    Ok(dir)
+}
+
+fn check_sticky_victim(dir: Metadata, child: Metadata, request: &VfsIpcRequest) -> Result<(), i32> {
+    if let (Some(dir), Some(child)) = (dir.fs, child.fs) {
+        if !vfsd::permissions::sticky_allows(dir, child, credentials(request, false)) {
+            return Err(EPERM);
         }
     }
     Ok(())
+}
+
+pub(super) fn check_parent(storage: &mut VfsStorage, path: &str, request: &VfsIpcRequest, victim: bool) -> Result<(), i32> {
+    let dir = writable_parent(storage, parent_for_permission(path), request)?;
+    if victim {
+        let child = storage.metadata(path)?;
+        check_sticky_victim(dir, child, request)?;
+    }
+    Ok(())
+}
+
+/// Both paths were resolved with the normal traversal and credentials. The
+/// receive owner holds the storage gate across these checks and the mutation,
+/// so the exact same parent and its checked mode cannot change between them.
+pub(super) fn check_rename_permissions(
+    storage: &mut VfsStorage,
+    old: &str,
+    new: &str,
+    request: &VfsIpcRequest,
+) -> Result<(), i32> {
+    let old_parent = parent_for_permission(old);
+    let new_parent = parent_for_permission(new);
+    let old_dir = writable_parent(storage, old_parent, request)?;
+    let old_victim = storage.metadata(old)?;
+    check_sticky_victim(old_dir, old_victim, request)?;
+    let new_dir = if old_parent == new_parent {
+        old_dir
+    } else {
+        writable_parent(storage, new_parent, request)?
+    };
+    match storage.metadata(new) {
+        Ok(victim) => check_sticky_victim(new_dir, victim, request),
+        Err(ENOENT) => Ok(()),
+        Err(errno) => Err(errno),
+    }
 }
 
 impl VfsState {
@@ -72,7 +161,7 @@ impl VfsState {
     /// the namespace receive owner has exclusive access to cwd state. The
     /// worker receives only this resolved request and therefore cannot invent
     /// a second cwd authority while performing bulk I/O.
-    fn resolve_executable_snapshot_request(
+    pub(super) fn resolve_executable_snapshot_request(
         &mut self,
         mut request: VfsExecutableSnapshotRequest,
     ) -> Result<VfsExecutableSnapshotRequest, i32> {
@@ -106,14 +195,14 @@ impl VfsState {
         Ok(request)
     }
 
-    fn cwd_for_pid(&mut self, pid: u64) -> String {
+    pub(super) fn cwd_for_pid(&mut self, pid: u64) -> String {
         self.cwd
             .entry(pid)
             .or_insert_with(|| String::from("/"))
             .clone()
     }
 
-    fn chdir(&mut self, pid: u64, path: &str) -> i32 {
+    pub(super) fn chdir(&mut self, pid: u64, path: &str) -> i32 {
         match lock_vfs_storage().metadata(path) {
             Ok(metadata) if metadata.kind == RemoteKind::Directory => {
                 self.cwd.insert(pid, path.to_string());
@@ -125,7 +214,7 @@ impl VfsState {
     }
 
     /// Preserve the raw component order until after symlink expansion.
-    fn resolve_path_follow(
+    pub(super) fn resolve_path_follow(
         &mut self,
         request: &VfsIpcRequest,
         dirfd: u64,
@@ -152,13 +241,7 @@ impl VfsState {
         let raw = if path.starts_with('/') {
             Cow::Borrowed(path)
         } else {
-            // Only the authenticated netd socket-namespace shape may delegate
-            // cwd selection; normal requests always use their stamped PID.
-            let pid = if request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
-                if request.arg3 == 0 { return Err(EACCES); }
-                request.arg3
-            } else { request.pid };
-            let base = self.resolve_path_with_base(pid, dirfd, request.remote_id, ".")?;
+            let base = self.resolve_path_with_base(request.pid, dirfd, request.remote_id, ".")?;
             Cow::Owned(if base == "/" { format!("/{path}") } else { format!("{base}/{path}") })
         };
         // Check search at every step, including before `..` and on each
@@ -272,7 +355,7 @@ impl VfsState {
 
     /// Only fresh admission from the boot-image branch carries a length
     /// proof. A path name or replayed description is not provenance.
-    fn open_remote_checkpointed(
+    pub(super) fn open_remote_checkpointed(
         &mut self,
         request: &VfsIpcRequest,
         path: &str,
@@ -547,7 +630,7 @@ impl VfsState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn publish_open_handle(
+    pub(super) fn publish_open_handle(
         &mut self,
         request: &VfsIpcRequest,
         id: u64,
@@ -705,7 +788,7 @@ impl VfsState {
         Ok(())
     }
 
-    fn read_remote_into(
+    pub(super) fn read_remote_into(
         &self,
         request: &VfsIpcRequest,
         offset: Option<u64>,
@@ -770,7 +853,7 @@ impl VfsState {
 }
 
 impl VfsStorage {
-    fn proc_virtual_file_bytes(&self, node: vfsd::proc_fs::ProcNode) -> Result<Vec<u8>, i32> {
+    pub(super) fn proc_virtual_file_bytes(&self, node: vfsd::proc_fs::ProcNode) -> Result<Vec<u8>, i32> {
         use vfsd::proc_fs::{self, MemInfoSnapshot, ProcNode};
         match node {
             ProcNode::MeminfoFile => {
@@ -832,7 +915,7 @@ impl VfsStorage {
         Ok(vfsd::proc_fs::format_cpulist(mask))
     }
 
-    fn read_proc_file_into(
+    pub(super) fn read_proc_file_into(
         &self,
         node: vfsd::proc_fs::ProcNode,
         start: u64,
@@ -842,7 +925,7 @@ impl VfsStorage {
         Ok(copy_file_cache_range(&bytes, start, dest))
     }
 
-    fn read_sys_file_into(
+    pub(super) fn read_sys_file_into(
         &self,
         file: vfsd::proc_fs::SysFile,
         path: &str,
@@ -853,7 +936,7 @@ impl VfsStorage {
         Ok(copy_file_cache_range(&bytes, start, dest))
     }
 
-    fn read_file_slice_into(
+    pub(super) fn read_file_slice_into(
         &mut self,
         path: &str,
         file_len: u64,
@@ -1080,7 +1163,7 @@ impl VfsStorage {
     /// Plans and caches the on-volume read map of `path` (bounded; evicts the
     /// whole set when full). The map is the storage layer's identity of the
     /// file: its volume/object/generation never alias a different file.
-    fn ensure_read_map(
+    pub(super) fn ensure_read_map(
         &mut self,
         rel_path: &str,
         key: &CacheKey,
@@ -1145,7 +1228,7 @@ impl VfsStorage {
 
     /// Attests the backing file of an open description for the shared library
     /// cache.
-    fn file_identity(&mut self, path: &str, len: u64) -> Result<VfsFileIdentityWire, i32> {
+    pub(super) fn file_identity(&mut self, path: &str, len: u64) -> Result<VfsFileIdentityWire, i32> {
         self.invalidate_caches_if_remounted();
         if let Some(image_len) = early_system::file_len(path)? {
             if image_len != len {
@@ -1248,6 +1331,73 @@ impl VfsStorage {
             len,
             flags: VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
         })
+    }
+
+    /// Resolve an already-admitted cold fault without mounting, attesting,
+    /// or acquiring a device lock under the VFS namespace lock.
+    pub(super) fn resolve_cold_library_mount(&self, path: &str) -> Result<ReadResolveEntry, i32> {
+        if let Some(errno) = self.mounts.data_mount_error(path) {
+            return Err(errno);
+        }
+        let (entry, rel_path) = self.mounts.resolve(path).ok_or(EAGAIN)?;
+        let caps = entry.volume.capabilities();
+        let key = cache_key_for_mount(entry.id, caps.case_policy, rel_path);
+        Ok(ReadResolveEntry {
+            mount_id: entry.id,
+            path: path.to_string(),
+            rel_path: rel_path.to_string(),
+            key,
+            // Unlike ordinary reads, the fault does not propagate a parent
+            // metadata-cache miss or mutate directory cache state.
+            parent_key: None,
+            caps,
+            is_immutable: entry.volume.is_immutable(),
+            volume: entry.volume.clone(),
+            read_map_source: entry.read_map_source.clone(),
+        })
+    }
+
+    /// Before and after detached cold-fault bytes, check the same mounted
+    /// source and exact map. A mutable map may serve only while all higher
+    /// level overlays remain excluded, as at the original VFS attestation.
+    pub(super) fn validate_cold_library_map(
+        &self,
+        resolved: &ReadResolveEntry,
+        map: Option<&storage_core::file_io::FileReadMap>,
+        expected: VfsFileIdentityWire,
+    ) -> Result<(), i32> {
+        if self.mount_generation != expected.mount_generation
+            || self.dvm_storage_epoch != expected.storage_epoch
+            || resolved.is_immutable != expected.is_immutable()
+            || map.is_some_and(|map| {
+                let id = map.identity();
+                id.volume != expected.volume || id.object != expected.object
+                    || id.generation != expected.generation || map.len() != expected.len
+            })
+        {
+            return Err(EAGAIN);
+        }
+        let (mount, _) = self.mounts.resolve(resolved.path.as_str()).ok_or(EAGAIN)?;
+        let source = resolved.read_map_source.as_ref().ok_or(EAGAIN)?;
+        if mount.id != resolved.mount_id
+            || !mount.read_map_source.as_ref().is_some_and(|live| alloc::sync::Arc::ptr_eq(live, source))
+            || map.is_some_and(|map| source.try_read_map_is_current(map) != Some(true))
+        {
+            return Err(EAGAIN);
+        }
+        if !resolved.is_immutable {
+            if self.dirty_keys.contains_key(&resolved.key)
+                || self.open_nodes.get(&resolved.key).is_some_and(|node| node.writable_refs != 0 || node.pending_unlink)
+            {
+                return Err(EAGAIN);
+            }
+            let mut shared = SHARED_PATH_FILES.lock();
+            shared.sync_generation(self.mount_generation);
+            if shared.contains(&resolved.key) {
+                return Err(EAGAIN);
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1370,7 +1520,7 @@ impl VfsStorage {
     /// storage owner across a multi-megabyte volume read would block every
     /// namespace request behind it, which is the head-of-line stall this
     /// service is required not to have.
-    fn plan_executable_snapshot(
+    pub(super) fn plan_executable_snapshot(
         &mut self,
         request: &VfsExecutableSnapshotRequest,
     ) -> Result<ExecutableSnapshotAdmission, i32> {
@@ -1475,7 +1625,7 @@ impl VfsStorage {
 
     /// Only the epoch check requires namespace ownership; detached device I/O
     /// occurs after the caller releases it.
-    fn validate_executable_snapshot_plan(
+    pub(super) fn validate_executable_snapshot_plan(
         &mut self,
         plan: &ExecutableSnapshotPlan,
     ) -> Result<(), i32> {
@@ -1493,7 +1643,7 @@ impl VfsStorage {
     /// would place an image from the previous volume into the current
     /// generation's cache where no invalidation would ever reach it. The caller
     /// re-plans instead; that is a transient condition, not a failed open.
-    fn commit_executable_snapshot(
+    pub(super) fn commit_executable_snapshot(
         &mut self,
         plan: &ExecutableSnapshotPlan,
         snapshot: &ExecutableSnapshotOpen,
@@ -1601,7 +1751,7 @@ impl VfsStorage {
                 break;
             };
             if let Some(evicted) = self.executable_snapshot_cache.remove(&oldest_key) {
-                close_fd(evicted.fd);
+                self.retire_snapshot_fd(evicted.fd);
                 self.executable_snapshot_cache_bytes = self
                     .executable_snapshot_cache_bytes
                     .saturating_sub(evicted.file_bytes as usize);
@@ -1622,7 +1772,7 @@ impl VfsStorage {
 }
 
 impl VfsState {
-    fn render_getdents_payload(
+    pub(super) fn render_getdents_payload(
         &mut self,
         id: u64,
         caller_pid: u64,
@@ -1662,7 +1812,7 @@ impl VfsState {
 /// Metadata-only callers can classify a delegated `/dev` path while holding
 /// storage, then release the gate before waiting for devmgrd. The tmpfs
 /// overlay (e.g. `/dev/shm`) keeps precedence and is observed under that gate.
-fn path_metadata(path: &str) -> Result<Metadata, i32> {
+pub(super) fn path_metadata(path: &str) -> Result<Metadata, i32> {
     let mut storage = lock_vfs_storage();
     if devmgrd::owns_virtual_path(path) && !storage.tmpfs_owns(path) {
         drop(storage);
@@ -1674,7 +1824,7 @@ fn path_metadata(path: &str) -> Result<Metadata, i32> {
 impl VfsStorage {
     /// Mounts the boot-time memory filesystems (`/tmp`, `/dev/shm`, `/run`).
     /// They need no storage device, so they exist before the boot disk does.
-    fn ensure_tmpfs_mounts(&mut self) {
+    pub(super) fn ensure_tmpfs_mounts(&mut self) {
         if self.tmpfs_ready {
             return;
         }
@@ -1699,7 +1849,7 @@ impl VfsStorage {
 
     /// Whether `abs_path` lies on a memory-filesystem mount (and therefore is
     /// never one of the virtual `/dev`, `/proc`, `/sys` trees or boot FAT).
-    fn tmpfs_owns(&mut self, abs_path: &str) -> bool {
+    pub(super) fn tmpfs_owns(&mut self, abs_path: &str) -> bool {
         self.ensure_tmpfs_mounts();
         // Until the disk is admitted `/drives/<x>` would resolve to the empty
         // `/drives` carrier and a request would land in it instead of on the
@@ -1727,7 +1877,7 @@ impl VfsStorage {
         }
     }
 
-    fn node_volume(
+    pub(super) fn node_volume(
         &self,
         mount_id: u64,
     ) -> Result<alloc::sync::Arc<dyn storage_core::fs::FsVolume>, i32> {
@@ -1744,7 +1894,7 @@ impl VfsStorage {
         self.mounts.by_id(mount_id).map(|entry| entry.volume.as_ref()).ok_or(ESTALE)
     }
 
-    fn node_metadata(&self, mount_id: u64, node: u64) -> Result<Metadata, i32> {
+    pub(super) fn node_metadata(&self, mount_id: u64, node: u64) -> Result<Metadata, i32> {
         let meta = self
             .node_volume_ref(mount_id)?
             .metadata_node(node)
@@ -1752,7 +1902,7 @@ impl VfsStorage {
         Ok(Self::posix_metadata(mount_id, meta))
     }
 
-    fn node_len(&self, mount_id: u64, node: u64) -> Option<u64> {
+    pub(super) fn node_len(&self, mount_id: u64, node: u64) -> Option<u64> {
         self.node_metadata(mount_id, node).ok().map(|m| m.len)
     }
 
@@ -1761,7 +1911,7 @@ impl VfsStorage {
     /// same identity `file_identity` reports for a mutable volume: the volume's
     /// node id, or the path hash when the volume has none. The read-only
     /// early-system image has no mount and uses mount `0` with the path hash.
-    fn lock_identity(&mut self, path: &str) -> Result<(u64, u64), i32> {
+    pub(super) fn lock_identity(&mut self, path: &str) -> Result<(u64, u64), i32> {
         if early_system::file_len(path)?.is_some() {
             return Ok((0, path_inode(path.as_bytes())));
         }
@@ -1774,13 +1924,13 @@ impl VfsStorage {
         Ok((mount_id, node))
     }
 
-    fn read_node(&self, mount_id: u64, node: u64, start: u64, dest: &mut [u8]) -> Result<usize, i32> {
+    pub(super) fn read_node(&self, mount_id: u64, node: u64, start: u64, dest: &mut [u8]) -> Result<usize, i32> {
         self.node_volume_ref(mount_id)?
             .read_node_at(node, start, dest)
             .map_err(vfsd::map_fs_error)
     }
 
-    fn write_node(
+    pub(super) fn write_node(
         &self,
         mount_id: u64,
         node: u64,
@@ -1800,13 +1950,13 @@ impl VfsStorage {
         Ok((start, written, new_len))
     }
 
-    fn unpin_node(&self, mount_id: u64, node: u64) {
+    pub(super) fn unpin_node(&self, mount_id: u64, node: u64) {
         if let Ok(volume) = self.node_volume_ref(mount_id) {
             volume.release_node(node);
         }
     }
 
-    fn ensure_mounted(&mut self) -> Result<(), i32> {
+    pub(super) fn ensure_mounted(&mut self) -> Result<(), i32> {
         if !self.mounts.has_root() {
             let device = BootBlockDevice::open_disk(0).inspect_err(|&errno| {
                 if !block::is_transient_storage_not_ready(errno) {
@@ -1935,7 +2085,7 @@ impl VfsStorage {
     /// (`ESTALE`: the mount id no longer resolves) and every cache and shared
     /// mapping keyed to the old generation is purged by the generation bump.
     /// Memory filesystems are untouched.
-    fn invalidate_volume_mounts(&mut self) {
+    pub(super) fn invalidate_volume_mounts(&mut self) {
         DATA_FAT_MOUNTED.store(false, core::sync::atomic::Ordering::Release);
         let had_volume = self.dvm_storage_epoch != 0 || self.mounts.has_root();
         let removed = self.mounts.remove_volume_backed();
@@ -1962,7 +2112,7 @@ impl VfsStorage {
     }
 
     #[allow(clippy::type_complexity)]
-    fn resolve_mount(
+    pub(super) fn resolve_mount(
         &mut self,
         abs_path: &str,
     ) -> Result<
@@ -2012,6 +2162,28 @@ impl VfsStorage {
         key: &CacheKey,
         parent_key: Option<&CacheKey>,
     ) {
+        self.invalidate_path_exact(key);
+        // A node change can also change cached negative answers below it
+        // (e.g. ENOENT becomes ENOTDIR).
+        if !key.1.is_empty() {
+            for k in vfsd::mount_table::descendant_keys(&self.metadata_cache, key) {
+                self.metadata_cache.remove(&k);
+                self.metadata_cache_lru.remove(&k);
+            }
+        }
+        if let Some(parent_key) = parent_key {
+            self.invalidate_parent_metadata(parent_key);
+        }
+    }
+
+    fn invalidate_parent_metadata(&mut self, key: &CacheKey) {
+        self.dir_entries_cache.remove(key);
+        self.dir_entries_cache_lru.remove(key);
+        self.metadata_cache.remove(key);
+        self.metadata_cache_lru.remove(key);
+    }
+
+    fn invalidate_path_exact(&mut self, key: &CacheKey) {
         self.metadata_cache.remove(key);
         self.metadata_cache_lru.remove(key);
         self.dir_entries_cache.remove(key);
@@ -2031,54 +2203,32 @@ impl VfsStorage {
         }
         self.remove_write_map(key);
         if let Some(snapshot) = self.executable_snapshot_cache.remove(key) {
-            close_fd(snapshot.fd);
+            self.retire_snapshot_fd(snapshot.fd);
             self.executable_snapshot_cache_bytes = self
                 .executable_snapshot_cache_bytes
                 .saturating_sub(snapshot.file_bytes as usize);
         }
-        // A node appearing or disappearing at `key` changes what a cached
-        // answer *below* it means (`key/x` flips between `ENOENT` and
-        // `ENOTDIR` when a file replaces a missing or removed directory), and
-        // negative answers are cached.
-        if !key.1.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.metadata_cache, key) {
-                self.metadata_cache.remove(&k);
-                self.metadata_cache_lru.remove(&k);
-            }
-        }
-        if let Some(pk) = parent_key {
-            self.dir_entries_cache.remove(pk);
-            self.dir_entries_cache_lru.remove(pk);
-            self.metadata_cache.remove(pk);
-            self.metadata_cache_lru.remove(pk);
-        }
     }
 
-    /// `key` itself plus everything below it.
-    fn subtree_keys<V>(map: &BTreeMap<CacheKey, V>, key: &CacheKey) -> Vec<CacheKey> {
-        let mut keys = vfsd::mount_table::descendant_keys(map, key);
-        if map.contains_key(key) {
-            keys.push(key.clone());
-        }
-        keys
-    }
-
+    // Parent metadata is invalidated by the caller. Walk strict descendants
+    // once per cache; exact entries (including dirty custody) are handled here.
     fn invalidate_subtree_caches(&mut self, key: &CacheKey) {
-        for k in Self::subtree_keys(&self.metadata_cache, key) {
+        self.invalidate_path_exact(key);
+        for k in vfsd::mount_table::descendant_keys(&self.metadata_cache, key) {
             self.metadata_cache.remove(&k);
             self.metadata_cache_lru.remove(&k);
         }
-        for k in Self::subtree_keys(&self.dir_entries_cache, key) {
+        for k in vfsd::mount_table::descendant_keys(&self.dir_entries_cache, key) {
             self.dir_entries_cache.remove(&k);
             self.dir_entries_cache_lru.remove(&k);
         }
-        for k in Self::subtree_keys(&self.file_bytes_cache, key) {
+        for k in vfsd::mount_table::descendant_keys(&self.file_bytes_cache, key) {
             self.file_bytes_cache_lru.remove(&k);
             if let Some(bytes) = self.file_bytes_cache.remove(&k) {
                 self.file_bytes_cache_bytes = self.file_bytes_cache_bytes.saturating_sub(bytes.len());
             }
         }
-        for k in Self::subtree_keys(&self.read_maps, key) {
+        for k in vfsd::mount_table::descendant_keys(&self.read_maps, key) {
             self.read_maps_lru.remove(&k);
             if self.last_read_map_key.as_ref() == Some(&k) {
                 self.last_read_map_key = None;
@@ -2089,12 +2239,12 @@ impl VfsStorage {
                 clean_cache::retire_hook(id.volume, id.object, id.generation);
             }
         }
-        for k in Self::subtree_keys(&self.write_maps, key) {
+        for k in vfsd::mount_table::descendant_keys(&self.write_maps, key) {
             self.write_maps.remove(&k);
         }
-        for k in Self::subtree_keys(&self.executable_snapshot_cache, key) {
+        for k in vfsd::mount_table::descendant_keys(&self.executable_snapshot_cache, key) {
             if let Some(snapshot) = self.executable_snapshot_cache.remove(&k) {
-                close_fd(snapshot.fd);
+                self.retire_snapshot_fd(snapshot.fd);
                 self.executable_snapshot_cache_bytes = self
                     .executable_snapshot_cache_bytes
                     .saturating_sub(snapshot.file_bytes as usize);
@@ -2364,7 +2514,7 @@ impl VfsStorage {
         }
     }
 
-    fn note_close_node(&mut self, abs_path: &str, writable: bool) {
+    pub(super) fn note_close_node(&mut self, abs_path: &str, writable: bool) {
         if let Ok(resolved) = self.resolve_mount_for_read(abs_path) {
             let key = &resolved.key;
             let mut should_unlink = false;
@@ -2399,7 +2549,7 @@ impl VfsStorage {
         }
     }
 
-    fn live_len_for_path(&mut self, abs_path: &str, fallback: u64) -> u64 {
+    pub(super) fn live_len_for_path(&mut self, abs_path: &str, fallback: u64) -> u64 {
         if let Ok((_mid, _rel, key, _pk, _caps, _imm, _vol, _rms)) = self.resolve_mount(abs_path) {
             {
                 let mut shared = SHARED_PATH_FILES.lock();
@@ -2415,7 +2565,7 @@ impl VfsStorage {
         fallback
     }
 
-    fn live_stat_for_path(&mut self, abs_path: &str, fallback_len: u64) -> (u64, u64) {
+    pub(super) fn live_stat_for_path(&mut self, abs_path: &str, fallback_len: u64) -> (u64, u64) {
         if let Ok((_mid, _rel, key, _pk, caps, _imm, _vol, _rms)) = self.resolve_mount(abs_path) {
             let len = {
                 let mut shared = SHARED_PATH_FILES.lock();
@@ -2448,7 +2598,7 @@ impl VfsStorage {
             self.read_map_bytes = self.read_map_bytes.saturating_sub(map.metadata_bytes());
         }
         if let Some(snapshot) = self.executable_snapshot_cache.remove(key) {
-            close_fd(snapshot.fd);
+            self.retire_snapshot_fd(snapshot.fd);
             self.executable_snapshot_cache_bytes = self
                 .executable_snapshot_cache_bytes
                 .saturating_sub(snapshot.file_bytes as usize);
@@ -2588,7 +2738,7 @@ impl VfsStorage {
             clean_cache::retire_hook(id.volume, id.object, id.generation);
         }
         if let Some(snapshot) = self.executable_snapshot_cache.remove(key) {
-            close_fd(snapshot.fd);
+            self.retire_snapshot_fd(snapshot.fd);
             self.executable_snapshot_cache_bytes = self
                 .executable_snapshot_cache_bytes
                 .saturating_sub(snapshot.file_bytes as usize);
@@ -2599,7 +2749,7 @@ impl VfsStorage {
     /// path). Admission is per mount: a read-only mount is `EROFS`, a writable
     /// FAT volume mutates in place. FAT has no journal, so durability is only
     /// what `flush_path`/`fsync` (volume flush plus device barrier) establishes.
-    fn write_at_path(&mut self, abs_path: &str, offset: u64, data: &[u8]) -> Result<(usize, u64), i32> {
+    pub(super) fn write_at_path(&mut self, abs_path: &str, offset: u64, data: &[u8]) -> Result<(usize, u64), i32> {
         let resolved = self.resolve_mount_for_read(abs_path)?;
         if resolved.caps.read_only {
             return Err(EROFS);
@@ -2663,7 +2813,7 @@ impl VfsStorage {
         Ok((written, new_len))
     }
 
-    fn truncate_path(&mut self, abs_path: &str, new_len: u64) -> Result<u64, i32> {
+    pub(super) fn truncate_path(&mut self, abs_path: &str, new_len: u64) -> Result<u64, i32> {
         let (_mid, rel_path, key, _parent_key, caps, _imm, volume, _rms) =
             self.resolve_mount(abs_path)?;
         if caps.read_only {
@@ -2688,7 +2838,7 @@ impl VfsStorage {
         Ok(actual_len)
     }
 
-    fn flush_path(&mut self, abs_path: &str) -> Result<(), i32> {
+    pub(super) fn flush_path(&mut self, abs_path: &str) -> Result<(), i32> {
         let owned = self.tmpfs_owns(abs_path);
         if !owned
             && (abs_path == "/proc"
@@ -2727,7 +2877,7 @@ impl VfsStorage {
                 || p.starts_with("/sys/"))
     }
 
-    fn mkdir_path(&mut self, abs_path: &str, attrs: FsCreateAttrs, request: &VfsIpcRequest) -> i32 {
+    pub(super) fn mkdir_path(&mut self, abs_path: &str, attrs: FsCreateAttrs, request: &VfsIpcRequest) -> i32 {
         if self.tmpfs_owns(abs_path) {
             let end = abs_path.rfind('/').unwrap_or(0);
             let parent = if end == 0 { "/" } else { &abs_path[..end] };
@@ -2775,7 +2925,7 @@ impl VfsStorage {
         }
     }
 
-    fn unlink_path(&mut self, abs_path: &str, remove_dir: bool) -> i32 {
+    pub(super) fn unlink_path(&mut self, abs_path: &str, remove_dir: bool) -> i32 {
         if self.is_virtual_path(abs_path) {
             return EROFS;
         }
@@ -2797,8 +2947,10 @@ impl VfsStorage {
             let _ = self.drain_dirty_all(false);
             return match volume.rmdir(&rel_path) {
                 Ok(()) => {
-                    self.invalidate_path_caches(&key, parent_key.as_ref());
                     self.invalidate_subtree_caches(&key);
+                    if let Some(parent) = parent_key.as_ref() {
+                        self.invalidate_parent_metadata(parent);
+                    }
                     0
                 }
                 Err(err) => vfsd::map_fs_error(err),
@@ -2831,7 +2983,7 @@ impl VfsStorage {
         }
     }
 
-    fn rename_paths(&mut self, old_abs: &str, new_abs: &str, no_replace: bool) -> i32 {
+    pub(super) fn rename_paths(&mut self, old_abs: &str, new_abs: &str, no_replace: bool) -> i32 {
         if self.is_virtual_path(old_abs) || self.is_virtual_path(new_abs) {
             return EROFS;
         }
@@ -2876,25 +3028,40 @@ impl VfsStorage {
         {
             return EBUSY;
         }
-        let _ = self.drain_dirty_all(false);
-        match volume.rename(&old_rel, &new_rel, !no_replace, no_replace) {
+        // FAT 8.3 aliases are distinct vfsd path keys. A path-only drain
+        // could miss dirty data for the same directory entry, so keep the
+        // global writeback barrier until rename can fence physical identities.
+        let renamed = vfsd::rename_after_dirty_drain(
+            || self.drain_dirty_all(false),
+            || volume.rename(&old_rel, &new_rel, !no_replace, no_replace)
+                .map_err(vfsd::map_fs_error),
+        );
+        match renamed {
             Ok(()) => {
                 {
                     let mut shared = SHARED_PATH_FILES.lock();
                     shared.sync_generation(self.mount_generation);
                     shared.rename(&old_key, new_key.clone(), new_rel);
                 }
-                self.invalidate_path_caches(&old_key, old_pk.as_ref());
                 self.invalidate_subtree_caches(&old_key);
-                self.invalidate_path_caches(&new_key, new_pk.as_ref());
-                self.invalidate_subtree_caches(&new_key);
+                if old_key != new_key {
+                    self.invalidate_subtree_caches(&new_key);
+                }
+                if let Some(parent) = old_pk.as_ref() {
+                    self.invalidate_parent_metadata(parent);
+                }
+                if new_pk != old_pk {
+                    if let Some(parent) = new_pk.as_ref() {
+                        self.invalidate_parent_metadata(parent);
+                    }
+                }
                 0
             }
-            Err(err) => vfsd::map_fs_error(err),
+            Err(errno) => errno,
         }
     }
 
-    fn statfs_path(&mut self, abs_path: &str) -> Result<VfsStatFsWire, i32> {
+    pub(super) fn statfs_path(&mut self, abs_path: &str) -> Result<VfsStatFsWire, i32> {
         if self.is_virtual_path(abs_path) {
             return Ok(VfsStatFsWire {
                 f_type: 0x0102_1994,
@@ -2923,7 +3090,7 @@ impl VfsStorage {
         })
     }
 
-    fn symlink_path(&mut self, target: &str, link_abs: &str, attrs: FsCreateAttrs) -> i32 {
+    pub(super) fn symlink_path(&mut self, target: &str, link_abs: &str, attrs: FsCreateAttrs) -> i32 {
         if self.is_virtual_path(link_abs) {
             return EROFS;
         }
@@ -2944,7 +3111,7 @@ impl VfsStorage {
         }
     }
 
-    fn readlink_path(&mut self, abs_path: &str) -> Result<String, i32> {
+    pub(super) fn readlink_path(&mut self, abs_path: &str) -> Result<String, i32> {
         let (_mid, rel_path, _key, _pk, caps, _imm, volume, _rms) = self.resolve_mount(abs_path)?;
         if !caps.supports_symlinks {
             // Existing non-link nodes are EINVAL, missing ones ENOENT.
@@ -2956,7 +3123,7 @@ impl VfsStorage {
         volume.readlink(&rel_path).map_err(vfsd::map_fs_error)
     }
 
-    fn mknod_path(
+    pub(super) fn mknod_path(
         &mut self,
         abs_path: &str,
         mode: u64,
@@ -2997,7 +3164,7 @@ impl VfsStorage {
         Ok(socket)
     }
 
-    fn chmod_path(&mut self, abs_path: &str, mode: u32) -> i32 {
+    pub(super) fn chmod_path(&mut self, abs_path: &str, mode: u32) -> i32 {
         if self.is_virtual_path(abs_path) {
             return EROFS;
         }
@@ -3018,7 +3185,7 @@ impl VfsStorage {
         }
     }
 
-    fn chmod_node(&mut self, mount_id: u64, node: u64, mode: u32) -> i32 {
+    pub(super) fn chmod_node(&mut self, mount_id: u64, node: u64, mode: u32) -> i32 {
         match self
             .node_volume(mount_id)
             .and_then(|volume| volume.chmod_node(node, mode).map_err(vfsd::map_fs_error))
@@ -3036,7 +3203,7 @@ impl VfsStorage {
     /// no-op when it asks for exactly that and is `EPERM` otherwise, which is
     /// what Linux vfat does for a request that differs from the mount's own
     /// owner. Read-only mounts and virtual trees are `EROFS`.
-    fn chown_target(
+    pub(super) fn chown_target(
         &mut self,
         target: AttrTarget<'_>,
         cred: vfsd::permissions::OwnerCredentials,
@@ -3107,7 +3274,7 @@ impl VfsStorage {
 
     /// `link(2)` of two resolved paths. Hard links exist on volumes with POSIX
     /// nodes only (`EPERM` on FAT, as Linux vfat); two mounts are `EXDEV`.
-    fn link_paths(&mut self, old_abs: &str, new_abs: &str) -> i32 {
+    pub(super) fn link_paths(&mut self, old_abs: &str, new_abs: &str) -> i32 {
         if self.is_virtual_path(old_abs) || self.is_virtual_path(new_abs) {
             return EPERM;
         }
@@ -3139,7 +3306,7 @@ impl VfsStorage {
 
     /// Gives the pinned node of an open description a new name
     /// (`O_TMPFILE`, `linkat` through `/proc/self/fd`).
-    fn link_node_path(&mut self, mount_id: u64, node: u64, new_abs: &str) -> i32 {
+    pub(super) fn link_node_path(&mut self, mount_id: u64, node: u64, new_abs: &str) -> i32 {
         if self.is_virtual_path(new_abs) {
             return EPERM;
         }
@@ -3177,7 +3344,7 @@ impl VfsStorage {
         }
     }
 
-    fn fallocate_node(
+    pub(super) fn fallocate_node(
         &mut self,
         mount_id: u64,
         node: u64,
@@ -3194,7 +3361,7 @@ impl VfsStorage {
     /// names them for the mapping broker. A volume without shared frames
     /// (the early-system image) is `ENODEV`: the caller keeps its
     /// existing private-copy policy.
-    fn shared_backing_node(
+    pub(super) fn shared_backing_node(
         &mut self,
         mount_id: u64,
         node: u64,
@@ -3207,7 +3374,7 @@ impl VfsStorage {
             })
     }
 
-    fn supports_shared_backing_path(&mut self, abs_path: &str) -> bool {
+    pub(super) fn supports_shared_backing_path(&mut self, abs_path: &str) -> bool {
         if self.is_virtual_path(abs_path)
             || matches!(early_system::file_len(abs_path), Ok(Some(_)))
         {
@@ -3219,7 +3386,7 @@ impl VfsStorage {
         )
     }
 
-    fn shared_backing_path(
+    pub(super) fn shared_backing_path(
         &mut self,
         abs_path: &str,
         writable: bool,
@@ -3279,7 +3446,7 @@ impl VfsStorage {
         ).map_err(vfsd::map_fs_error)
     }
 
-    fn sync_shared_backing_by_object(&mut self, object_id: u64) -> Result<(), i32> {
+    pub(super) fn sync_shared_backing_by_object(&mut self, object_id: u64) -> Result<(), i32> {
         let mut shared = SHARED_PATH_FILES.lock();
         shared.sync_generation(self.mount_generation);
         let mounts = &self.mounts;
@@ -3288,14 +3455,14 @@ impl VfsStorage {
             .map_err(vfsd::map_fs_error)
     }
 
-    fn truncate_node(&mut self, mount_id: u64, node: u64, new_len: u64) -> Result<u64, i32> {
+    pub(super) fn truncate_node(&mut self, mount_id: u64, node: u64, new_len: u64) -> Result<u64, i32> {
         self.node_volume(mount_id)?
             .truncate_node(node, new_len)
             .map_err(vfsd::map_fs_error)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set_attrs_path(
+    pub(super) fn set_attrs_path(
         &mut self,
         target: AttrTarget<'_>,
         mask: u64,
@@ -3359,7 +3526,7 @@ impl VfsStorage {
         }
     }
 
-    fn metadata(&mut self, path: &str) -> Result<Metadata, i32> {
+    pub(super) fn metadata(&mut self, path: &str) -> Result<Metadata, i32> {
         let owned = self.tmpfs_owns(path);
         if !owned && (path == "/" || path == "/proc") {
             return Ok(Metadata::plain(RemoteKind::Directory, 0, path_inode(path.as_bytes())));
@@ -3485,7 +3652,7 @@ impl VfsStorage {
         self.metadata_cache.insert(key, result);
     }
 
-    fn inotify_target_for_path(
+    pub(super) fn inotify_target_for_path(
         &mut self,
         path: &str,
         only_dir: bool,
@@ -3510,7 +3677,7 @@ impl VfsStorage {
     }
 
     /// Returns `(mount_id, mount_generation, node, parent_node, is_dir)` for `path`.
-    fn inotify_path_context_locked(&mut self, path: &str) -> (u64, u64, u64, u64, bool) {
+    pub(super) fn inotify_path_context_locked(&mut self, path: &str) -> (u64, u64, u64, u64, bool) {
         let meta = self.metadata(path).ok();
         let is_dir = meta.is_some_and(|m| m.kind == RemoteKind::Directory);
         let node = meta.and_then(|m| m.fs.map(|f| f.node_id)).unwrap_or(0);

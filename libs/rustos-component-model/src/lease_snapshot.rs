@@ -8,6 +8,8 @@ use crate::generated_idl::POST_INIT_LEASE_SNAPSHOT;
 use crate::idl::{Builder, IdlError, Message};
 use alloc::vec::Vec;
 
+pub mod batch;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Query {
     pub service: u64,

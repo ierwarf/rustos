@@ -3,6 +3,7 @@
 
 #include "rustos-dvm-gpu-runtime.h"
 #include "rustos-dvm-gpu-deadline.h"
+#include "rustos-dvm-atlas-upload.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -124,9 +125,16 @@ struct gpu_command {
     int32_t perspective;
 };
 
+struct gpu_framebuffer_cache {
+    struct gbm_bo *bo;
+    int drm_fd;
+    uint32_t framebuffer_id;
+};
+
 struct gpu_output {
     struct gbm_bo *bo;
     uint32_t framebuffer_id;
+    struct gpu_framebuffer_cache *cache;
 };
 
 struct rustos_gpu_runtime {
@@ -167,6 +175,7 @@ struct rustos_gpu_runtime {
     uint32_t atlas_width;
     uint32_t atlas_height;
     uint32_t atlas_stride_bytes;
+    uint32_t staged_atlas_rows;
     uint64_t expected_submit;
     uint64_t completed_acquire;
     const char *stage;
@@ -176,6 +185,10 @@ struct rustos_gpu_runtime {
     uint32_t context_id;
     uint32_t context_epoch;
     struct gpu_output outputs[GPU_OUTPUT_COUNT];
+    /* GBM owns retired BO lifetimes. Only BOs carrying the exact destructor
+     * provenance can retain a KMS framebuffer. The bound is independent of
+     * the number of frames and of the negotiated driver. */
+    struct gpu_framebuffer_cache framebuffers[GPU_OUTPUT_COUNT];
     uint32_t front_output;
     char driver[64];
     char renderer[160];
@@ -392,6 +405,57 @@ static int add_framebuffer(struct rustos_gpu_runtime *runtime, struct gbm_bo *bo
                          framebuffer_id, 0U);
 }
 
+static void destroy_framebuffer_cache(struct gbm_bo *bo, void *data) {
+    struct gpu_framebuffer_cache *cache = data;
+    if (cache->bo != bo)
+        return;
+    if (cache->framebuffer_id != 0U)
+        (void)drmModeRmFB(cache->drm_fd, cache->framebuffer_id);
+    *cache = (struct gpu_framebuffer_cache){0};
+}
+
+static int acquire_output_framebuffer(struct rustos_gpu_runtime *runtime,
+                                      struct gpu_output *output,
+                                      struct gbm_bo *bo) {
+    void *userdata = gbm_bo_get_user_data(bo);
+    struct gpu_framebuffer_cache *free_cache = NULL;
+    for (uint32_t i = 0U; i < GPU_OUTPUT_COUNT; i++) {
+        struct gpu_framebuffer_cache *item = &runtime->framebuffers[i];
+        if ((void *)item == userdata && item->bo == bo && item->framebuffer_id != 0U) {
+            output->framebuffer_id = item->framebuffer_id;
+            output->cache = item;
+            return 0;
+        }
+        if (free_cache == NULL && item->bo == NULL)
+            free_cache = item;
+    }
+    if (add_framebuffer(runtime, bo, &output->framebuffer_id) != 0)
+        return -1;
+    // Existing library userdata or a full cache uses the old one-flip
+    // ownership path. Never replace somebody else's destructor.
+    if (userdata == NULL && free_cache != NULL) {
+        *free_cache = (struct gpu_framebuffer_cache){
+            .bo = bo, .drm_fd = runtime->drm_fd, .framebuffer_id = output->framebuffer_id,
+        };
+        output->cache = free_cache;
+        gbm_bo_set_user_data(bo, free_cache, destroy_framebuffer_cache);
+    }
+    return 0;
+}
+
+static void release_output(struct rustos_gpu_runtime *runtime, uint32_t index, bool closing) {
+    struct gpu_output *output = &runtime->outputs[index];
+    if (output->bo == NULL)
+        return;
+    if ((closing || output->cache == NULL) && output->framebuffer_id != 0U) {
+        (void)drmModeRmFB(runtime->drm_fd, output->framebuffer_id);
+        if (output->cache != NULL)
+            output->cache->framebuffer_id = 0U; // already removed before BO rundown
+    }
+    gbm_surface_release_buffer(runtime->gbm_surface, output->bo);
+    *output = (struct gpu_output){0};
+}
+
 static int lock_output(struct rustos_gpu_runtime *runtime, struct rustos_gpu_frame *frame) {
     struct gbm_bo *bo = gbm_surface_lock_front_buffer(runtime->gbm_surface);
     uint32_t index;
@@ -417,7 +481,7 @@ static int lock_output(struct rustos_gpu_runtime *runtime, struct rustos_gpu_fra
             errno = EBUSY;
             return -1;
         }
-        if (add_framebuffer(runtime, bo, &runtime->outputs[index].framebuffer_id) != 0) {
+        if (acquire_output_framebuffer(runtime, &runtime->outputs[index], bo) != 0) {
             int saved = errno == 0 ? EIO : errno;
             gbm_surface_release_buffer(runtime->gbm_surface, bo);
             errno = saved;
@@ -853,9 +917,11 @@ static void unpack_color(uint32_t rgba, GLfloat color[4]) {
 static int finish_frame(struct rustos_gpu_runtime *runtime, struct rustos_gpu_frame *frame) {
     int fence_fd;
     runtime->stage = "gpu-render-native-fence";
+    (void)monotonic_ns(&frame->draw_issued_ns);
     fence_fd = native_fence(runtime);
     if (fence_fd < 0)
         return -1;
+    (void)monotonic_ns(&frame->fence_exported_ns);
     runtime->stage = "gpu-render-egl-swap";
     if (!eglSwapBuffers(runtime->egl_display, runtime->egl_surface)) {
         close(fence_fd);
@@ -868,6 +934,7 @@ static int finish_frame(struct rustos_gpu_runtime *runtime, struct rustos_gpu_fr
         return -1;
     }
     frame->in_fence_fd = fence_fd;
+    (void)monotonic_ns(&frame->output_locked_ns);
     runtime->stage = "gpu-render-ready";
     return 0;
 }
@@ -1259,6 +1326,67 @@ fail:
     return -1;
 }
 
+/* Full transport damage is still mandatory on a new context. The staged
+ * GL texture is a cache: only populate rows sampled by a validated batch.
+ * Any growth reads the full new rows from this submission's immutable
+ * snapshot, regardless of the damage list. Existing rows receive all damage
+ * even when not sampled by this frame, so hiding a layer cannot stale it. */
+static int staged_atlas_sample_extent(struct rustos_gpu_runtime *runtime,
+                                      const uint8_t *batch,
+                                      const struct gpu_batch_header *header,
+                                      uint32_t *rows)
+{
+    uint32_t extent = runtime->staged_atlas_rows;
+    bool has_texture = false;
+    for (uint32_t i = 0U; i < header->command_count; i++) {
+        struct gpu_command command;
+        const uint8_t *encoded = batch + GPU_HEADER_BYTES +
+            (size_t)header->source_count * GPU_SOURCE_BYTES +
+            (size_t)i * GPU_COMMAND_BYTES;
+        if (parse_command(runtime, header->source_count, encoded, i, &command) != 0)
+            return -1;
+        if (command.kind == GPU_COMMAND_TEXTURED_QUAD) {
+            has_texture = true;
+            if (command.source_index == 0U) {
+                uint32_t needed = rustos_atlas_sample_rows(
+                    (uint32_t)command.source_v + command.source_height, runtime->atlas_height);
+                if (needed > extent)
+                    extent = needed;
+            }
+        }
+    }
+    if (!has_texture) {
+        errno = EPROTO;
+        return -1;
+    }
+    *rows = extent;
+    return 0;
+}
+
+static void upload_staged_atlas_rect(const struct rustos_gpu_runtime *runtime,
+                                     const uint8_t *atlas_pixels, uint32_t x,
+                                     uint32_t y, uint32_t width, uint32_t height)
+{
+    uint32_t row_offset = 0U;
+    /* Preserve the bounded strip submission / RT-time yield. */
+    while (row_offset < height) {
+        uint32_t strip_height = height - row_offset;
+        if (strip_height > 256U)
+            strip_height = 256U;
+        const uint8_t *pixels = atlas_pixels +
+            (size_t)(y + row_offset) * runtime->atlas_stride_bytes + (size_t)x * 4U;
+        glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)x, (GLint)(y + row_offset),
+                        (GLsizei)width, (GLsizei)strip_height, GL_BGRA_EXT,
+                        GL_UNSIGNED_BYTE, pixels);
+        row_offset += strip_height;
+        if (row_offset < height) {
+            const struct timespec rttime_yield = {.tv_sec = 0, .tv_nsec = 1000};
+            glFlush();
+            (void)nanosleep(&rttime_yield, NULL);
+        }
+    }
+}
+
 int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                                     const uint8_t *atlas_pixels, size_t atlas_bytes,
                                     const struct rustos_gpu_damage *damage,
@@ -1274,6 +1402,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     GLuint bound_textures[GPU_MAX_SOURCES] = {0};
     GLuint active_texture = 0U;
     uint32_t index;
+    uint32_t staged_rows = 0U;
     bool external_source_drawn = false;
     int source_referenced = 0;
     uint64_t now_ns, remaining_ns;
@@ -1346,6 +1475,11 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         runtime->stage = "gpu-batch-initial-damage";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
+    if (!runtime->dmabuf_sources_ready &&
+        staged_atlas_sample_extent(runtime, batch, &header, &staged_rows) != 0) {
+        runtime->stage = "gpu-batch-staged-sample-extent";
+        return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
+    }
     memset(frame, 0, sizeof(*frame));
     if (runtime->expected_submit == 0U) {
         runtime->context_id = header.context_id;
@@ -1401,35 +1535,28 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
             return -1;
         source_acquire_fence_fd = -1;
     } else {
+        uint64_t upload_started_ns, upload_finished_ns;
+        uint32_t old_rows = runtime->staged_atlas_rows;
+        if (monotonic_ns(&upload_started_ns) != 0)
+            return -1;
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH,
-                      (GLint)(runtime->atlas_stride_bytes / 4U));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(runtime->atlas_stride_bytes / 4U));
         for (index = 0U; index < damage_count; index++) {
-            uint32_t row_offset = 0U;
-            /* Strips with a blocking yield keep full-atlas uploads under the
-             * RLIMIT_RTTIME soft limit (SIGXCPU) on a loaded host. */
-            while (row_offset < damage[index].height) {
-                uint32_t strip_height = damage[index].height - row_offset;
-                const uint8_t *pixels;
-                if (strip_height > 256U)
-                    strip_height = 256U;
-                pixels = atlas_pixels +
-                    (size_t)(damage[index].y + row_offset) * runtime->atlas_stride_bytes +
-                    (size_t)damage[index].x * 4U;
-                glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)damage[index].x,
-                                (GLint)(damage[index].y + row_offset),
-                                (GLsizei)damage[index].width,
-                                (GLsizei)strip_height, GL_BGRA_EXT,
-                                GL_UNSIGNED_BYTE, pixels);
-                row_offset += strip_height;
-                if (row_offset < damage[index].height) {
-                    const struct timespec rttime_yield = {.tv_sec = 0, .tv_nsec = 1000};
-                    glFlush();
-                    (void)nanosleep(&rttime_yield, NULL);
-                }
-            }
+            uint32_t rows = rustos_atlas_dirty_rows(damage[index].y, damage[index].height, old_rows);
+            upload_staged_atlas_rect(runtime, atlas_pixels, damage[index].x,
+                                    damage[index].y, damage[index].width, rows);
+            frame->staged_uploaded_pixels += (uint64_t)rows * damage[index].width;
+        }
+        if (staged_rows > old_rows) {
+            upload_staged_atlas_rect(runtime, atlas_pixels, 0U, old_rows,
+                                    runtime->atlas_width, staged_rows - old_rows);
+            frame->staged_uploaded_pixels +=
+                (uint64_t)(staged_rows - old_rows) * runtime->atlas_width;
         }
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (monotonic_ns(&upload_finished_ns) != 0)
+            return -1;
+        frame->staged_upload_ns = upload_finished_ns - upload_started_ns;
     }
     runtime->completed_acquire = header.acquire_value;
     runtime->last_content_epoch = sources[0].content_epoch;
@@ -1524,6 +1651,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         runtime->logged_virgl_draw = true;
     }
     runtime->expected_submit = header.submit_value;
+    runtime->staged_atlas_rows = staged_rows;
     runtime->atlas_generation = generation;
     runtime->last_sequence = sequence;
     return 0;
@@ -1537,15 +1665,8 @@ void rustos_gpu_runtime_presented(struct rustos_gpu_runtime *runtime,
         return;
     previous = runtime->front_output;
     runtime->front_output = output_index;
-    if (previous != UINT32_MAX && previous != output_index &&
-        runtime->outputs[previous].bo != NULL) {
-        if (runtime->outputs[previous].framebuffer_id != 0U)
-            (void)drmModeRmFB(runtime->drm_fd,
-                              runtime->outputs[previous].framebuffer_id);
-        gbm_surface_release_buffer(runtime->gbm_surface, runtime->outputs[previous].bo);
-        runtime->outputs[previous].bo = NULL;
-        runtime->outputs[previous].framebuffer_id = 0U;
-    }
+    if (previous != UINT32_MAX && previous != output_index)
+        release_output(runtime, previous, false);
 }
 
 void rustos_gpu_runtime_close(struct rustos_gpu_runtime *runtime) {
@@ -1584,11 +1705,11 @@ void rustos_gpu_runtime_close(struct rustos_gpu_runtime *runtime) {
         close(runtime->prime_sock_fd);
     if (runtime->program != 0U)
         glDeleteProgram(runtime->program);
-    for (index = 0U; index < GPU_OUTPUT_COUNT; index++) {
-        if (runtime->outputs[index].framebuffer_id != 0U)
-            (void)drmModeRmFB(runtime->drm_fd, runtime->outputs[index].framebuffer_id);
-        if (runtime->outputs[index].bo != NULL && runtime->gbm_surface != NULL)
-            gbm_surface_release_buffer(runtime->gbm_surface, runtime->outputs[index].bo);
+    if (runtime->gbm_surface != NULL) {
+        // Drop scanout custody before the EGL/GBM teardown. Cached but
+        // unlocked BOs run their own destructors while DRM is still open.
+        for (index = 0U; index < GPU_OUTPUT_COUNT; index++)
+            release_output(runtime, index, true);
     }
     if (runtime->egl_display != EGL_NO_DISPLAY)
         (void)eglMakeCurrent(runtime->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,

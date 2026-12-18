@@ -3,15 +3,16 @@
 //! - **Owner:** loaderd. These are the pure decisions of the prepare phase that
 //!   `image_staging` executes: which waits belong to PREPARE, what budget each
 //!   spends, and what the bounded record table reports about its occupancy.
-//! - **Boundary:** every wait on vfsd/storaged (main snapshot, ELF
-//!   interpreter snapshot) happens in a PREPARE stage that advances one short
-//!   `POLL` per receive turn. The turn that finally commits (prepare broker,
-//!   segment map, commit broker) waits on no storage. PE import snapshots,
-//!   release staging and image probes are not converted; see
+//! - **Boundary:** the main and ELF interpreter snapshot waits are PREPARE
+//!   stages, driven by the receive owner's wake or bounded timer. A caller
+//!   POLL only drives VFS in compatibility mode. COMMIT does not open these
+//!   two snapshots. PE import snapshots, release staging and image probes
+//!   are not converted; see
 //!   `docs/ai/abi/loader-scheduling.md`.
-//! - **Lifecycle:** `Prepared` = a table record holding sealed snapshot fds and
-//!   the thread-bound vfsd job lease. It becomes `Committed` only in the turn
-//!   that takes the record out of the table; every other exit (timeout,
+//! - **Lifecycle:** an active record holds the thread-bound VFS ticket, whereas
+//!   `Prepared` holds the sealed results or terminal error with no active
+//!   ticket. An image can only commit in the exact caller POLL that takes the
+//!   prepared record out of the table; every other exit (timeout,
 //!   CANCEL, owner reply failure, loader restart, refusal) drops the record,
 //!   which closes the fds and cancels the vfsd job, so undo is exact and
 //!   idempotent.
@@ -29,6 +30,18 @@ use rustos_user_abi::syscall::{
 };
 
 const NANOS_PER_MILLI: u64 = 1_000_000;
+
+/// PREPARE completion is receiver-owned only when both clients and the
+/// loader enabled their authenticated notification path.
+pub fn receiver_completion_endpoint(requested: bool, loader_endpoint: u64) -> u64 {
+    if requested { loader_endpoint } else { 0 }
+}
+
+/// A coalesced wake prompts a pass over active records; a timer probes only
+/// due records. Neither hint can advance an expired or already terminal lease.
+pub fn preparation_due(now: u64, lease_end: u64, poll_at: Option<u64>, hinted: bool) -> bool {
+    now < lease_end && poll_at.is_some_and(|end| hinted || end <= now)
+}
 
 /// Absolute end instant of one snapshot PREPARE stage started at `now_ns`.
 ///
@@ -75,7 +88,7 @@ pub struct StageStats {
     pub interpreter_stages: u64,
     pub committed: u64,
     pub undone: u64,
-    /// `POLL_WORK` turns that reached a vfsd ticket, and how many of those found
+    /// PREPARE probes that reached a vfsd ticket, and how many of those found
     /// the job still running. The second is the empty-poll count of the wake
     /// design: it should stay near zero when vfsd's completion wake is wired.
     pub polls: u64,
@@ -117,6 +130,23 @@ mod tests {
     use rustos_user_abi::syscall::{LOADER_OP_EXEC_TARGET, LOADER_OP_SPAWN_EXEC};
 
     const MS: u64 = NANOS_PER_MILLI;
+
+    #[test]
+    fn absent_opt_in_or_loader_grant_preserves_direct_wake() {
+        assert_eq!(receiver_completion_endpoint(false, 23), 0);
+        assert_eq!(receiver_completion_endpoint(true, 0), 0);
+        assert_eq!(receiver_completion_endpoint(true, 23), 23);
+    }
+
+    #[test]
+    fn only_hints_or_due_timers_probe_live_waiting_records() {
+        assert!(preparation_due(12, 100, Some(50), true));
+        assert!(preparation_due(12, 100, Some(55), true)); // same hint, second slot
+        assert!(!preparation_due(12, 100, Some(50), false));
+        assert!(preparation_due(50, 100, Some(50), false));
+        assert!(!preparation_due(100, 100, Some(50), true));
+        assert!(!preparation_due(12, 100, None, true)); // terminal or legacy
+    }
 
     #[test]
     fn a_stage_never_outlives_the_request_deadline() {

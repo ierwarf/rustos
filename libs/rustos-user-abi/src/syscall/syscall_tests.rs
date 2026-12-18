@@ -43,6 +43,48 @@ fn compact_rootd_checkpoint_requires_exact_payload_length_and_allowed_op() {
     assert_eq!(reply.wire_len(), None);
 }
 
+#[test]
+fn compact_rootd_provider_ops_only_add_the_five_standalone_accounting_frames() {
+    use super::*;
+    let mut request = RootdCheckpointRequest::new(CommercialMaxProtocolHeader {
+        version: COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+        protocol: COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+        ..CommercialMaxProtocolHeader::default()
+    }, 0);
+    request.prefix.payload_len = 4;
+    request.payload[..4].copy_from_slice(b"body");
+    let exact = request.wire_len().unwrap();
+    let decode = |req: &RootdCheckpointRequest, len| {
+        // SAFETY: `len` covers only the initialized wire object.
+        RootdCheckpointRequestPrefix::decode(unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(req).cast::<u8>(), len)
+        }).is_some()
+    };
+    for op in [
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE,
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_RELEASE,
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CANCEL,
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK,
+        COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH,
+    ] {
+        request.prefix.header.op = op;
+        assert!(decode(&request, exact));
+        assert!(!decode(&request, exact - 1));
+        assert!(!decode(&request, exact + 1));
+        request.prefix.service = IPC_SERVICE_NETD;
+        assert!(!decode(&request, exact));
+        request.prefix.service = 0;
+        request.prefix.cursor = 1;
+        assert!(!decode(&request, exact));
+        request.prefix.cursor = 0;
+    }
+    request.prefix.header.op = COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE;
+    assert!(!decode(&request, exact));
+    request.prefix.header.op = COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE;
+    request.prefix.header.protocol = COMMERCIAL_MAX_PROTOCOL_CAPABILITY;
+    assert!(!decode(&request, exact));
+}
+
 use super::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, IPC_ABI_VERSION,
     IPC_MAX_INLINE_BYTES, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_PROCD,
@@ -782,6 +824,28 @@ fn prepared_socket_publication_wire_is_versioned_and_address_free() {
     assert_eq!(NetBrokerPrepareSocketPublication::default().reserved1, 0);
     assert_eq!(NetBrokerPrepareSocketPublication::default().reserved2, 0);
     assert_eq!(NetBrokerPrepareSocketPublication::default().reserved3, 0);
+}
+
+#[test]
+fn prepared_socket_readiness_seed_is_nonzero_bounded_and_tcp_udp_only() {
+    let mut envelope = super::NetBrokerPrepareSocketPublication {
+        domain: 2, // AF_INET
+        socket_type: 1, // SOCK_STREAM
+        protocol: 6, // TCP
+        ..Default::default()
+    };
+    assert!(super::net_broker_socket_seed_valid(&envelope, 1));
+    assert!(!super::net_broker_socket_seed_valid(&envelope, 0));
+    assert!(!super::net_broker_socket_seed_valid(&envelope, 1 << 63));
+    envelope.domain = 10; // AF_INET6
+    envelope.socket_type = 2; // SOCK_DGRAM
+    envelope.protocol = 17; // UDP
+    assert!(super::net_broker_socket_seed_valid(&envelope, (1 << 63) - 1));
+    envelope.protocol = 1; // ICMP
+    assert!(!super::net_broker_socket_seed_valid(&envelope, 5));
+    envelope.domain = 16; // AF_NETLINK
+    envelope.protocol = 0;
+    assert!(!super::net_broker_socket_seed_valid(&envelope, 5));
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! - **Owner:** `netd` owns the accounting book; rootd owns the Job charge and refund authority.
 //! - **Boundary:** rootd replies are untrusted frames, validated by nonce, token and receipt before they settle custody.
 //! - **Lifecycle:** reserve custody, CHARGE, publish; close or failed publication marks a refund that one worker settles and ACKs.
-//! - **Concurrency:** one bounded custody book behind a mutex that never crosses rootd IPC; charges run only on the lifecycle pool.
+//! - **Concurrency:** a single first-CHARGE lane orders nonces for rootd; no ledger, admission or shard mutex crosses IPC.
 //! - **Failure:** a lost, denied or malformed charge cancels by its original nonce; a failed refund rotates and keeps its slot; a full book denies new charges.
 //! - **Forbidden:** no lock held across rootd IPC, no second charge identity for one token, no refund dropped on error.
 //! - **Evidence:** the accounting cases in `tests/hardening_tests.rs` and this module's tests.
@@ -15,23 +15,89 @@ use rustos_component_model::provider_wire::Frame;
 use rustos_svc_runtime::provider_client::{self, Error, ProviderClient, Receipt, State};
 use rustos_user_abi::syscall::IPC_SERVICE_NETD;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::epoch_wake::EpochWake;
 
 type RefundWake = EpochWake<false>;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 const RETRIES: usize = 3;
 const ACK_BATCH: usize = 8;
+// timing(backoff): a brief collection window for already settled refunds;
+// a sparse/idle stream still sends each terminal receipt after the deadline.
+const ACK_COALESCE: Duration = Duration::from_millis(2);
+fn batch_acks() -> bool {
+    option_env!("RUSTOS_NETD_BATCH_RECEIPT_ACKS") != Some("0")
+}
 static CLIENT: OnceLock<Result<Mutex<Accounting>, i32>> = OnceLock::new();
 static REFUND_WORKER: OnceLock<()> = OnceLock::new();
 static REFUND_WAKE: RefundWake = RefundWake::new();
+static CHARGE_LANE: ChargeLane = ChargeLane::new();
 /// Failure backoff of the refund worker: doubles from the first value to the cap.
 // timing(backoff): first pause after a refused refund or ACK.
 const REFUND_BACKOFF_FIRST: Duration = Duration::from_millis(10);
 // timing(backoff): cap of the refund/ACK retry backoff.
 const REFUND_BACKOFF_CAP: Duration = Duration::from_secs(1);
+
+/// A provider lease has one rootd nonce watermark. Two lifecycle workers may
+/// run concurrently except for this turn: from nonce allocation through a
+/// validated receipt or the transfer of the exact nonce to cancellation custody.
+/// A permit is logical ownership; it does not retain the mutex across IPC.
+struct ChargeLane {
+    state: Mutex<ChargeLaneState>,
+    available: Condvar,
+}
+
+struct ChargeLaneState {
+    occupied: bool,
+    waiters: usize,
+}
+
+struct ChargeTurn<'a>(&'a ChargeLane);
+
+impl ChargeLane {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ChargeLaneState { occupied: false, waiters: 0 }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn enter(&self, deadline_ns: u64, now_ns: impl Fn() -> u64) -> Result<ChargeTurn<'_>, i32> {
+        let mut state = self.state.lock().map_err(|_| libc::EIO)?;
+        loop {
+            let remaining = deadline_ns
+                .checked_sub(now_ns())
+                .filter(|remaining| *remaining != 0)
+                .ok_or(libc::ETIMEDOUT)?;
+            if !state.occupied {
+                state.occupied = true;
+                return Ok(ChargeTurn(self));
+            }
+            state.waiters += 1;
+            let (next, _) = self.available
+                .wait_timeout(state, Duration::from_nanos(remaining))
+                .map_err(|_| libc::EIO)?;
+            state = next;
+            state.waiters -= 1;
+        }
+    }
+}
+
+impl Drop for ChargeTurn<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.occupied = false;
+        let waiting = state.waiters != 0;
+        drop(state);
+        if waiting {
+            // An eligible waiter must not be stranded if another wakes with
+            // an expired deadline. Today the two-worker pool has at most one.
+            self.0.available.notify_all();
+        }
+    }
+}
 
 struct Accounting {
     client: ProviderClient,
@@ -73,17 +139,21 @@ impl Accounting {
     fn finish_charge(&mut self, token: u64, reply: Result<Frame, i32>) -> Result<Receipt, i32> {
         let result = reply.and_then(|ack| self.client.charged(token, ack).map_err(errno));
         if result.is_err() {
-            self.retire(token)
+            self.retire(token);
         }
         result
     }
-    fn retire(&mut self, token: u64) {
-        if let Some(marked) = self.custody.get_mut(&token) {
-            if !*marked {
-                *marked = true;
-                self.refunds.push_back(token);
-            }
+    /// Returns true only when this turn creates new worker-visible work.
+    fn retire(&mut self, token: u64) -> bool {
+        let Some(marked) = self.custody.get_mut(&token) else {
+            return false;
+        };
+        if *marked {
+            return false;
         }
+        *marked = true;
+        self.refunds.push_back(token);
+        true
     }
     fn settle(&mut self, token: u64, success: bool) {
         if self.custody.get(&token) != Some(&true) {
@@ -109,51 +179,93 @@ fn start_refund_worker() {
             .expect("netd: refund worker required for exact session custody");
     });
 }
+struct AckSchedule {
+    deadline: Option<Instant>,
+    retrying: bool,
+    backoff: Duration,
+}
+
+impl AckSchedule {
+    fn new() -> Self {
+        Self { deadline: None, retrying: false, backoff: REFUND_BACKOFF_FIRST }
+    }
+
+    fn ready(&mut self, now: Instant, queued: usize, batched: bool) -> bool {
+        if queued == 0 {
+            *self = Self::new();
+            return false;
+        }
+        let deadline = *self.deadline.get_or_insert_with(|| {
+            now + if batched { ACK_COALESCE } else { Duration::ZERO }
+        });
+        // Backoff takes precedence over batch size after a failed/no-progress
+        // acknowledgment; continued refunds must not cause an ACK retry spin.
+        (!self.retrying && batched && queued >= ACK_BATCH) || now >= deadline
+    }
+
+    fn settled(&mut self, now: Instant, retired: usize) {
+        if retired != 0 {
+            *self = Self::new();
+        } else {
+            self.retrying = true;
+            self.deadline = Some(now + self.backoff);
+            self.backoff = (self.backoff * 2).min(REFUND_BACKOFF_CAP);
+        }
+    }
+}
+
 fn refund_worker() {
-    let mut backoff = REFUND_BACKOFF_FIRST;
+    let batched = batch_acks();
+    let mut ack = AckSchedule::new();
+    let mut refund_due = None;
+    let mut refund_backoff = REFUND_BACKOFF_FIRST;
     loop {
         let seen = REFUND_WAKE.snapshot();
-        // In-flight refunds keep their reserved slot and block token reuse.
-        let token = lock()
-            .expect("netd accounting lock")
-            .refunds
-            .front()
-            .copied();
-        let mut stuck = false;
-        if let Some(token) = token {
-            let success = release_if_funded(token).is_ok();
-            lock().expect("netd accounting lock").settle(token, success);
-            if !success {
-                flush_acks();
-                stuck = true;
+        let now = Instant::now();
+        let mut refund_attempted = false;
+        if refund_due.is_none_or(|deadline| now >= deadline) {
+            // In-flight refunds keep their reserved slot and block token reuse.
+            let token = lock()
+                .expect("netd accounting lock")
+                .refunds
+                .front()
+                .copied();
+            refund_due = None;
+            if let Some(token) = token {
+                let success = release_if_funded(token).is_ok();
+                lock().expect("netd accounting lock").settle(token, success);
+                refund_attempted = true;
+                if success {
+                    refund_backoff = REFUND_BACKOFF_FIRST;
+                } else {
+                    refund_due = Some(Instant::now() + refund_backoff);
+                    refund_backoff = (refund_backoff * 2).min(REFUND_BACKOFF_CAP);
+                }
             }
-        } else if flush_acks() != 0 {
-            backoff = REFUND_BACKOFF_FIRST;
+        }
+        let queued = lock().expect("netd accounting lock").client.ack_pending();
+        let ack_attempted = ack.ready(Instant::now(), queued, batched);
+        if ack_attempted {
+            // At most one batched RPC between refunds, with its own backoff
+            // independent of refund success. Both operations drop the lock
+            // before calling rootd.
+            let retired = if batched { flush_ack_batch() } else { flush_scalar_acks() };
+            ack.settled(Instant::now(), retired);
+        }
+        if refund_attempted || ack_attempted {
             continue;
-        } else {
-            // A receipt ACK left queued by a transport failure is retried on
-            // the failure backoff; an empty outbox parks on the wake epoch.
-            stuck = lock().expect("netd accounting lock").client.next_ack().is_some();
         }
-        if stuck {
-            // timing(backoff): rootd refused or lost a refund/ACK; retry with
-            // exponential growth so a stuck token cannot spin the worker, and
-            // wake early for new custody work.
-            REFUND_WAKE.wait(seen, Some(backoff));
-            backoff = (backoff * 2).min(REFUND_BACKOFF_CAP);
-        } else if token.is_some() {
-            backoff = REFUND_BACKOFF_FIRST;
-        } else {
-            backoff = REFUND_BACKOFF_FIRST;
-            REFUND_WAKE.wait(seen, None);
-        }
+        let next = refund_due.into_iter().chain(ack.deadline).min();
+        REFUND_WAKE.wait(seen, next.map(|deadline| deadline.saturating_duration_since(Instant::now())));
     }
 }
 /// Local-only handoff. An unfunded internal endpoint has no custody entry;
 /// funded and ambiguous charges already own their bounded refund capacity.
 pub(super) fn retire_final(token: u64) -> Result<(), i32> {
-    lock()?.retire(token);
-    REFUND_WAKE.signal();
+    let queued = lock()?.retire(token);
+    if queued {
+        REFUND_WAKE.signal();
+    }
     Ok(())
 }
 
@@ -192,9 +304,16 @@ fn lock() -> Result<std::sync::MutexGuard<'static, Accounting>, i32> {
     ledger()?.lock().map_err(|_| libc::EIO)
 }
 fn rpc_retry(request: Frame) -> Result<Frame, i32> {
+    rpc_retry_with(request, provider_client::call_rootd)
+}
+
+fn rpc_retry_with(
+    request: Frame,
+    mut call: impl FnMut(Frame) -> Result<Frame, i32>,
+) -> Result<Frame, i32> {
     let mut last = libc::ETIMEDOUT;
     for _ in 0..RETRIES {
-        match provider_client::call_rootd(request) {
+        match call(request) {
             Ok(value) => return Ok(value),
             Err(err)
                 if matches!(
@@ -209,21 +328,42 @@ fn rpc_retry(request: Frame) -> Result<Frame, i32> {
     }
     Err(last)
 }
-pub(super) fn charge_before_publish(token: u64, client_pid: u64) -> Result<Receipt, i32> {
+pub(super) fn charge_before_publish(
+    token: u64, client_pid: u64, deadline_ns: u64,
+) -> Result<Receipt, i32> {
+    use rustos_svc_runtime::syscall::monotonic_nanos;
+
     // A ledger that cannot initialise must fail the charge, not start a refund
     // worker whose `expect` on the same ledger would abort the whole service.
     ledger()?;
     start_refund_worker();
     // Reservation and charge preparation are one local transaction. Existing
     // custody (including a queued failed accept) is NOT a new charge attempt.
-    let req = lock()?.prepare_charge(token, client_pid)?;
-    let reply = rpc_retry(req);
+    let turn = CHARGE_LANE.enter(deadline_ns, monotonic_nanos)?;
+    let req = {
+        let mut book = lock()?;
+        if monotonic_nanos() >= deadline_ns {
+            return Err(libc::ETIMEDOUT);
+        }
+        book.prepare_charge(token, client_pid)?
+    };
+    let reply = rpc_retry_with(req, |request| {
+        provider_client::call_rootd_charge_until(request, deadline_ns)
+    });
     // An error marks the already-reserved cancellation slot atomically with
     // the local result. Existing custody never receives a new charge nonce.
     let result = lock()?.finish_charge(token, reply);
-    // A failed charge marked a refund; a funded one may have queued a receipt
-    // ACK. Both are published under the ledger lock released above.
-    REFUND_WAKE.signal();
+    // A successful CHARGE creates neither a refund nor a terminal receipt
+    // ACK. A failed CHARGE enqueues cancellation under the lock above, so it
+    // must advance the worker's epoch after publishing the queue entry.
+    if result.is_err() {
+        REFUND_WAKE.signal();
+    }
+    // If the call was ambiguous, the caller has failed and the original
+    // nonce remains in refund custody. A newer charge may fence a late
+    // first arrival of this abandoned request; an already applied ticket
+    // stays exactly refundable even after rootd advances its watermark.
+    drop(turn);
     result
 }
 
@@ -260,7 +400,6 @@ fn cancel_unpublished(token: u64) -> Result<(), i32> {
         let mut book = lock()?;
         book.client.cancelled(token, ack).map_err(errno)?;
     }
-    flush_acks();
     Ok(())
 }
 fn release_after_final_close(token: u64) -> Result<(), i32> {
@@ -289,12 +428,25 @@ fn release_after_final_close(token: u64) -> Result<(), i32> {
     // On ACK loss the rootd tombstone stays, but the kernel refund is final.
     // The receipt ACK stays in the client's bounded outbox and is retried by
     // the control worker; it is never another socket close.
-    flush_acks();
     Ok(())
 }
-/// Drain the receipt-ACK outbox without holding the ledger lock across IPC.
-/// Bounded per call; a transport failure leaves the receipt queued.
-fn flush_acks() -> usize {
+/// One bounded rootd turn; a partial mask retires only the corresponding
+/// byte-for-byte outbox frames. This never changes kernel Job accounting.
+fn flush_ack_batch() -> usize {
+    let frames = match lock() {
+        Ok(book) => book.client.next_ack_batch(ACK_BATCH),
+        Err(_) => return 0,
+    };
+    if frames.is_empty() {
+        return 0;
+    }
+    let Ok(mask) = provider_client::acknowledge_batch(&frames) else { return 0 };
+    lock().and_then(|mut book| book.client.ack_batch_done(&frames, mask).map_err(errno))
+        .unwrap_or(0)
+}
+
+/// Unbatched reference transport for measuring and older rootd builds.
+fn flush_scalar_acks() -> usize {
     let mut done = 0;
     while done < ACK_BATCH {
         let frame = {
@@ -319,6 +471,62 @@ fn flush_acks() -> usize {
 mod tests {
     use super::*;
     #[test]
+    fn ordered_charge_lane_does_not_let_a_second_worker_mint_early() {
+        use std::sync::mpsc;
+        let lane = ChargeLane::new();
+        let book = Mutex::new(Accounting::new(ProviderClient::new(3, 12, 7).unwrap()));
+        std::thread::scope(|scope| {
+            let first_turn = lane.enter(u64::MAX, || 1).unwrap();
+            let older = book.lock().unwrap().prepare_charge(71, 20).unwrap();
+
+            let (waiting, observed_wait) = mpsc::channel();
+            let (finished, observed_finish) = mpsc::channel();
+            let (lane_ref, book_ref) = (&lane, &book);
+            scope.spawn(move || {
+                let announced = std::cell::Cell::new(false);
+                let _second_turn = lane_ref.enter(u64::MAX, || {
+                    if !announced.replace(true) {
+                        waiting.send(()).unwrap();
+                    }
+                    1
+                }).unwrap();
+                let newer = book_ref.lock().unwrap().prepare_charge(72, 21).unwrap();
+                finished.send(newer).unwrap();
+            });
+            observed_wait.recv().unwrap();
+            assert_eq!(observed_finish.try_recv(), Err(mpsc::TryRecvError::Empty));
+            // First RPC failed ambiguously. Queue exact-nonce cleanup before
+            // making progress available; cleanup itself does not own the lane.
+            {
+                let mut b = book.lock().unwrap();
+                assert_eq!(b.finish_charge(71, Err(libc::ETIMEDOUT)), Err(libc::ETIMEDOUT));
+            }
+            drop(first_turn);
+            let newer = observed_finish.recv().unwrap();
+            assert_eq!(newer.token_nonce, older.token_nonce + 1);
+            let mut b = book.lock().unwrap();
+            let cancellation = b.client.begin_cancel(71).unwrap();
+            assert_eq!(cancellation.token_nonce, older.token_nonce);
+        });
+    }
+
+    #[test]
+    fn ordered_charge_lane_never_admits_an_expired_waiter() {
+        use std::cell::Cell;
+        let lane = ChargeLane::new();
+        let turn = lane.enter(3, || 1).unwrap();
+        let now = Cell::new(1);
+        assert!(matches!(lane.enter(2, || {
+            let tick = now.get();
+            now.set(tick + 1);
+            tick
+        }), Err(libc::ETIMEDOUT)));
+        drop(turn);
+        assert!(matches!(lane.enter(1, || 1), Err(libc::ETIMEDOUT)));
+        assert!(lane.enter(2, || 1).is_ok());
+    }
+
+    #[test]
     fn refund_backoff_wait_expires_without_new_work() {
         let wake = RefundWake::new();
         let started = std::time::Instant::now();
@@ -328,14 +536,44 @@ mod tests {
     }
 
     #[test]
+    fn ack_coalesces_on_full_batch_but_idle_receipts_have_a_bounded_wait() {
+        let start = Instant::now();
+        let mut schedule = AckSchedule::new();
+        assert!(!schedule.ready(start, 0, true));
+        assert!(!schedule.ready(start, 1, true));
+        assert!(!schedule.ready(start + ACK_COALESCE / 2, ACK_BATCH - 1, true));
+        assert!(schedule.ready(start + ACK_COALESCE / 2, ACK_BATCH, true));
+        schedule.settled(start, ACK_BATCH);
+        assert!(!schedule.ready(start, 1, true));
+        assert!(schedule.ready(start + ACK_COALESCE, 1, true));
+        schedule.settled(start + ACK_COALESCE, 1);
+        assert!(schedule.ready(start + ACK_COALESCE, 1, false));
+    }
+
+    #[test]
+    fn failed_ack_backoff_is_not_bypassed_by_a_refund_burst() {
+        let start = Instant::now();
+        let mut schedule = AckSchedule::new();
+        assert!(schedule.ready(start, ACK_BATCH, true));
+        schedule.settled(start, 0);
+        assert!(!schedule.ready(start + REFUND_BACKOFF_FIRST / 2, 4 * ACK_BATCH, true));
+        let retry = start + REFUND_BACKOFF_FIRST;
+        assert!(schedule.ready(retry, 4 * ACK_BATCH, true));
+        schedule.settled(retry, 0);
+        assert_eq!(schedule.deadline, Some(retry + 2 * REFUND_BACKOFF_FIRST));
+        schedule.settled(retry, 1);
+        assert!(schedule.ready(retry, 2 * ACK_BATCH, true));
+    }
+
+    #[test]
     fn refund_custody_is_reserved_before_charge_and_survives_failed_retry() {
         let mut book = Accounting::new(ProviderClient::new(3, 12, 7).unwrap());
         for token in 1..=provider_client::MAX_LOCAL_SESSIONS as u64 {
             book.reserve(token).unwrap();
         }
         assert_eq!(book.reserve(9000), Err(libc::ENOSPC));
-        book.retire(1); // Cannot need another slot even at capacity.
-        book.retire(1); // Idempotent, including while IPC is in flight.
+        assert!(book.retire(1)); // First retirement needs one worker wake.
+        assert!(!book.retire(1)); // Repeated CLOSE creates no new work.
         book.settle(1, false);
         assert_eq!(book.custody.len(), provider_client::MAX_LOCAL_SESSIONS);
         assert_eq!(book.reserve(1), Err(libc::EAGAIN));
@@ -347,7 +585,7 @@ mod tests {
         book.reserve(1).unwrap();
         assert_eq!(book.custody.get(&1), Some(&false));
         assert!(book.refunds.is_empty());
-        book.retire(0); // Unfunded internal endpoint is a no-op.
+        assert!(!book.retire(0)); // An unfunded internal endpoint needs no wake.
     }
     #[test]
     fn delayed_charge_and_rejected_reply_never_leave_an_unowned_socket_or_charge() {
@@ -369,6 +607,8 @@ mod tests {
                 }),
             )
             .unwrap();
+            assert!(book.refunds.is_empty(), "successful CHARGE does not schedule refund work");
+            assert_eq!(book.client.ack_pending(), 0, "CHARGE has no terminal receipt to ACK");
             let mut state = NetState::new();
             state
                 .netlink_sockets

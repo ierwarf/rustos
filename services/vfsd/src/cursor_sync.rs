@@ -12,6 +12,40 @@ use crate::{
 };
 
 const EBUSY: i32 = 16;
+const EOVERFLOW: i32 = 75;
+
+/// Where to record an already-completed sequential write. Kernel-custodied
+/// non-append writes carry an exact cursor and only need live replay state;
+/// append uses server-chosen EOF and must checkpoint its reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteReplay {
+    LiveOperation,
+    Checkpoint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteCommit {
+    pub next_cursor: u64,
+    pub replay: WriteReplay,
+}
+
+pub fn plan_write_commit(
+    base_cursor: u64,
+    start: u64,
+    requested: usize,
+    written: usize,
+    append: bool,
+    sync_cursor: bool,
+) -> Result<WriteCommit, i32> {
+    let next_cursor =
+        crate::cursor_after_write(base_cursor, start, requested, written).ok_or(EOVERFLOW)?;
+    let replay = if !append && sync_cursor {
+        WriteReplay::LiveOperation
+    } else {
+        WriteReplay::Checkpoint
+    };
+    Ok(WriteCommit { next_cursor, replay })
+}
 
 /// Outcome of validating a `VFS_CURSOR_SETTLE_SYNC` request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -627,13 +661,15 @@ mod tests {
             }
             file[start as usize..end].copy_from_slice(data);
             let new_len = file.len() as u64;
+            let commit = plan_write_commit(base_cursor, start, len, len, handle.append, sync_cursor)
+                .expect("write cursor was admitted before copying");
             let mut candidate = handle;
-            candidate.cursor = cursor_after_write(base_cursor, start, len, len).unwrap();
+            candidate.cursor = commit.next_cursor;
             candidate.len = new_len;
             candidate.last_mutation = VFSD_OPEN_MUTATION_STABLE;
             candidate.last_start = start;
             candidate.last_result = len as u64;
-            if !candidate.append && sync_cursor {
+            if commit.replay == WriteReplay::LiveOperation {
                 self.ops
                     .insert(req.remote_id, (req.operation_hi, req.operation_lo));
             } else {
@@ -664,6 +700,22 @@ mod tests {
             operation_lo: op_lo,
             ..VfsIpcRequest::default()
         }
+    }
+
+    #[test]
+    fn actual_write_commit_policy_keeps_the_exact_cursor_and_replay_owner() {
+        let commit = |append, sync| plan_write_commit(20, 100, 8, 3, append, sync).unwrap();
+        assert_eq!(commit(false, true), WriteCommit {
+            next_cursor: 103, replay: WriteReplay::LiveOperation,
+        });
+        assert_eq!(commit(false, false), WriteCommit {
+            next_cursor: 103, replay: WriteReplay::Checkpoint,
+        });
+        assert_eq!(commit(true, true), WriteCommit {
+            next_cursor: 103, replay: WriteReplay::Checkpoint,
+        });
+        assert_eq!(plan_write_commit(20, 100, 8, 0, true, true).unwrap().next_cursor, 20);
+        assert_eq!(plan_write_commit(20, u64::MAX, 8, 1, false, true), Err(EOVERFLOW));
     }
 
     #[test]

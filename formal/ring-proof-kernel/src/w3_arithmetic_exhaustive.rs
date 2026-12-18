@@ -92,6 +92,7 @@ fn w3_exec_sync_full_planner_and_sort() {
         res_handle: 1,
         target: 0,
         bytes_per_element: None,
+        tight_rgba_2d: 0,
     }];
     for mapped in [false, true] {
         let listed = [exec::Listed {
@@ -144,6 +145,7 @@ fn w3_exec_sync_strides_and_overflow() {
             res_handle: 1,
             target: 2,
             bytes_per_element: Some(bpe),
+            tight_rgba_2d: 0,
         };
         for w in values {
             for h in values {

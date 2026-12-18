@@ -38,7 +38,7 @@ use runtime_control::{
 use rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
-    COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL, COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL,
+    COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH, COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL,
     COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL, COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT,
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse,
     IPC_SERVICE_INITD, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
@@ -75,15 +75,15 @@ use bootstrap_barrier::{
     consumer_requires_bootstrap_barrier, endpoint_admission_may_overlap,
 };
 
-const INITD_EXEC_PATH: &str = "services/initd/initd.elf";
-const SYSCALLD_EXEC_PATH: &str = "services/syscalld/syscalld.elf";
-const VFSD_EXEC_PATH: &str = "services/vfsd/vfsd.elf";
-const NETD_EXEC_PATH: &str = "services/netd/netd.elf";
-const DEVMGRD_EXEC_PATH: &str = "services/devmgrd/devmgrd.elf";
-const LOADERD_EXEC_PATH: &str = "services/loaderd/loaderd.elf";
-const RUNTIMED_EXEC_PATH: &str = "services/runtimed/runtimed.elf";
-const STORAGED_EXEC_PATH: &str = "services/storaged/storaged.elf";
-const INPUTD_EXEC_PATH: &str = "services/inputd/inputd.elf";
+const INITD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::INITD;
+const SYSCALLD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::SYSCALLD;
+const VFSD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::VFSD;
+const NETD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::NETD;
+const DEVMGRD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::DEVMGRD;
+const LOADERD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::LOADERD;
+const RUNTIMED_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::RUNTIMED;
+const STORAGED_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::STORAGED;
+const INPUTD_EXEC_PATH: &str = rustos_component_model::service_catalog::exec::INPUTD;
 /// Child exits reach the supervisor through this hub (`child_events`); the
 /// loop sleeps on it until an exit or the nearest deadline it owns.
 static CHILD_HUB: child_events::ChildHub = child_events::ChildHub::new();
@@ -918,22 +918,27 @@ fn endpoint_wait_args(
     }))
 }
 
-fn rootd_post_init_lease_query(service_id: u64, timeout_ms: u64) -> Result<(u64, u16), i32> {
-    // Refuse rollover: a reused challenge could validate an older reply.
+fn rootd_post_init_lease_batch(
+    service_ids: &[u64],
+    timeout_ms: u64,
+) -> Result<rustos_component_model::lease_snapshot::batch::Reply, i32> {
+    use rustos_component_model::lease_snapshot::batch;
+    // Refuse rollover: a reused challenge could admit an older reply.
     let challenge = LEASE_SNAPSHOT_REQUEST_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| libc::EOVERFLOW)?;
-    let frame = rustos_component_model::lease_snapshot::encode_query(service_id, challenge)
+    let mut frame = [0; batch::MAX_QUERY_BYTES];
+    let len = batch::encode_query(&mut frame, challenge, service_ids)
         .map_err(|_| libc::EINVAL)?;
     let response = call_rootd_supervisor_with_payload(
-        COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL, 0, 0, timeout_ms, &frame,
+        COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH,
+        0, 0, timeout_ms, &frame[..len],
     )?;
     if response.value0 != 0 || response.value1 != 0 {
         return Err(libc::EINVAL);
     }
-    rustos_component_model::lease_snapshot::decode_reply(
-        &response.payload[..response.payload_len as usize], service_id, challenge,
-    ).map_err(|_| libc::EINVAL)
+    batch::decode_reply(&response.payload[..response.payload_len as usize], challenge, service_ids)
+        .map_err(|_| libc::EPROTO)
 }
 
 fn reclaim_rootd_post_init_lease(service_id: u64, pid: u64, deadline: Option<Instant>) -> Result<(), i32> {

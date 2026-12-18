@@ -11,6 +11,89 @@ const END: &str = "uiserver: input-completion END samples=128 failed=0";
 const PREFIX: &str = "uiserver: input-completion sample ";
 const COUNT: usize = 128;
 
+const HANDOFF_PREFIX: &str = "uiserver: input-handoff ";
+const HANDOFF_BEGIN: &str =
+    "BEGIN v=1 samples=128 warmup=8 endpoint=epoll-return-to-ui-dequeue";
+const HANDOFF_END: &str = "uiserver: input-handoff END samples=128 failed=0";
+const HANDOFF_COUNT: usize = 128;
+
+type Handoff = [u64; 5];
+
+fn parse_handoff(log: &str) -> Result<Vec<Handoff>> {
+    let mut begun = false;
+    let mut ended = false;
+    let mut rows = Vec::with_capacity(HANDOFF_COUNT);
+    for line in payload_lines(log) {
+        let Some(body) = line.strip_prefix(HANDOFF_PREFIX) else {
+            continue;
+        };
+        if body == HANDOFF_BEGIN {
+            ensure!(!begun && !ended, "duplicate input handoff begin");
+            begun = true;
+        } else if line == HANDOFF_END {
+            ensure!(
+                begun && !ended && rows.len() == HANDOFF_COUNT,
+                "invalid input handoff end"
+            );
+            ended = true;
+        } else if let Some(body) = body.strip_prefix("sample ") {
+            ensure!(
+                begun && !ended && rows.len() < HANDOFF_COUNT,
+                "input handoff row outside collection"
+            );
+            let expected = [
+                "id", "kind", "select_ns", "read_ns", "prepare_ns", "handoff_ns", "total_ns",
+            ];
+            let mut values = [0_u64; 7];
+            let mut fields = body.split_whitespace();
+            for (key, value) in expected.into_iter().zip(&mut values) {
+                let (actual, raw) = fields.next().and_then(|item| item.split_once('='))
+                    .context("missing/malformed input handoff field")?;
+                ensure!(
+                    actual == key && raw.bytes().all(|byte| byte.is_ascii_digit()),
+                    "unknown, reordered or invalid input handoff field"
+                );
+                *value = raw.parse().context("invalid input handoff duration/identity")?;
+            }
+            ensure!(fields.next().is_none(), "duplicate input handoff field");
+            let [id, kind, select, read, prepare, handoff, total] = values;
+            ensure!(
+                id == rows.len() as u64 && (1..=5).contains(&kind),
+                "missing/duplicate input handoff identity or unknown event kind"
+            );
+            ensure!(
+                u128::from(select) + u128::from(read) + u128::from(prepare) + u128::from(handoff)
+                    == u128::from(total),
+                "inconsistent input handoff stage intervals"
+            );
+            rows.push([select, read, prepare, handoff, total]);
+        } else {
+            bail!("failed, clipped or unknown input handoff record: {line}");
+        }
+    }
+    ensure!(ended && rows.len() == HANDOFF_COUNT, "missing complete input handoff batch");
+    Ok(rows)
+}
+
+fn report_handoff(rows: &[Handoff]) {
+    println!("input handoff endpoint=RustOS-epoll-return-to-UI-dequeue (one RustOS monotonic clock; prior inputd queue residence, dispatch, GPU and scanout excluded)");
+    for (i, label) in ["ready_to_read", "read_call", "read_return_to_publish_attempt",
+        "publish_attempt_to_dequeue", "ready_to_dequeue"].into_iter().enumerate() {
+        let mut values: Vec<_> = rows.iter().map(|row| row[i]).collect();
+        values.sort_unstable();
+        let percentile = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
+        println!("input handoff {label}: n={} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+            values.len(), percentile(50), percentile(95), percentile(99),
+            values[values.len() - 1]);
+        if i == 4 {
+            const TARGET_NS: u64 = 1_000_000;
+            println!("input handoff p99 < 1 ms: {} (at_or_over_1ms={}/{})",
+                if percentile(99) < TARGET_NS { "PASS" } else { "FAIL" },
+                values.iter().filter(|&&value| value >= TARGET_NS).count(), values.len());
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Sample {
     first: u64,
@@ -186,6 +269,8 @@ pub(super) fn bench(config: &Config, vcpus: u8) -> Result<()> {
         super::END_MARKER,
         "--expect",
         END,
+        "--expect",
+        HANDOFF_END,
     ]
     .map(str::to_owned);
     let launch = crate::kvm::kvm_benchmark_command(config, args.into_iter());
@@ -197,6 +282,8 @@ pub(super) fn bench(config: &Config, vcpus: u8) -> Result<()> {
     let run = parse_log(&log)?;
     let anchors = validate_anchors(&run)?;
     let samples = parse(&log)?;
+    let handoff = parse_handoff(&log)?;
+    report_handoff(&handoff);
     println!(
         "GUI endpoint=cursor-moving-UI-drain-to-observed-validated-DVM-completion (poll delay included; not physical scanout)"
     );
@@ -261,6 +348,27 @@ pub(super) fn bench(config: &Config, vcpus: u8) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handoff_requires_full_sequential_and_arithmetically_consistent_samples() {
+        let mut log = format!("{HANDOFF_PREFIX}{HANDOFF_BEGIN}\n");
+        for id in 0..HANDOFF_COUNT {
+            log.push_str(&format!("{HANDOFF_PREFIX}sample id={id} kind=2 select_ns=10 read_ns=20 prepare_ns=30 handoff_ns=40 total_ns=100\n"));
+        }
+        log.push_str(HANDOFF_END);
+        assert_eq!(parse_handoff(&log).unwrap(), vec![[10, 20, 30, 40, 100]; HANDOFF_COUNT]);
+        for broken in [
+            log.replace("id=1 ", "id=0 "),
+            log.replace("total_ns=100", "total_ns=101"),
+            log.replace("kind=2", "kind=65536"),
+            log.replace("kind=2", "kind=2 kind=2"),
+            log.replace(HANDOFF_END, ""),
+            log.replace("END samples=128 failed=0", "FAIL invalid-or-incomplete"),
+            format!("{log}\n{HANDOFF_PREFIX}{HANDOFF_BEGIN}"),
+        ] {
+            assert!(parse_handoff(&broken).is_err());
+        }
+    }
+
     fn fixture() -> String {
         let mut log = format!("{BEGIN}\n");
         for id in 0..COUNT {

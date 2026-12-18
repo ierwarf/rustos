@@ -228,24 +228,21 @@ fn compact_input_read_replies_require_exact_framing() {
         ..InputdIpcRequest::default()
     };
     let mut header = InputdReadHeader {
-        version: INPUTD_IPC_ABI_VERSION,
-        op: request.op,
-        status: 0,
-        flags: 0,
-        payload_len: 2,
+        copied_len: 2,
+        ..InputdReadHeader::default()
     };
-    let encode = |header: &InputdReadHeader, payload: &[u8]| {
-        let mut bytes = as_bytes(header).to_vec();
-        bytes.extend_from_slice(payload);
-        bytes
-    };
-    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3, 5])), Ok(&[3, 5][..]));
-    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3])), Err(LINUX_EINVAL));
-    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3, 5, 7])), Err(LINUX_EINVAL));
+    assert_eq!(decode_inputd_read(&request, as_bytes(&header)), Ok(2));
+    assert_eq!(decode_inputd_read(&request, &as_bytes(&header)[1..]), Err(LINUX_EINVAL));
+    let mut extra = as_bytes(&header).to_vec();
+    extra.push(0);
+    assert_eq!(decode_inputd_read(&request, &extra), Err(LINUX_EINVAL));
+    header.copied_len = 5;
+    assert_eq!(decode_inputd_read(&request, as_bytes(&header)), Err(LINUX_EINVAL));
+    header.copied_len = 2;
     header.status = i32::try_from(LINUX_EBADF).unwrap();
-    assert_eq!(decode_inputd_read(&request, &encode(&header, &[3, 5])), Err(LINUX_EINVAL));
-    header.payload_len = 0;
-    assert_eq!(decode_inputd_read(&request, &encode(&header, &[])), Err(LINUX_EBADF));
+    assert_eq!(decode_inputd_read(&request, as_bytes(&header)), Err(LINUX_EINVAL));
+    header.copied_len = 0;
+    assert_eq!(decode_inputd_read(&request, as_bytes(&header)), Err(LINUX_EBADF));
 }
 
 #[test]

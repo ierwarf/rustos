@@ -822,16 +822,24 @@ mod tests {
         assert!(request.find("authorize_loader_operation(request.op, sender_pid)").unwrap()
             < request.find("image_work.begin(request").unwrap());
         let staging = include_str!("image_staging.rs");
-        assert!(staging.find("ticket.poll()").unwrap()
-            < staging.find("application_launch::spawn(&pending_request").unwrap());
-        assert!(staging.find("authorize_loader_operation(pending_request.op").unwrap()
-            < staging.find("application_launch::spawn(&pending_request").unwrap());
+        // A provider wake advances PREPARE, but cannot construct a process.
+        // A residual/legacy POLL may prepare, yet only the exact caller's
+        // terminal POLL removes the prepared value and reaches commit.
+        let (prepare, advance) = staging.split_once("pub(super) fn advance(").unwrap();
+        assert!(prepare.contains("ticket.poll()"));
+        assert!(prepare.contains("pending.prepare_one(id, owner.0, stats)"));
+        assert!(!prepare.contains("application_launch::spawn("));
+        let commit = advance.split_once("// Only this exact, live POLL").unwrap();
+        assert!(commit.0.contains("self.leases.get_mut(request.work_id, owner, request.deadline_ns)"));
+        assert!(commit.0.contains("authorize_loader_operation(pending_request.op"));
+        assert!(commit.0.contains("Some(Stage::Prepared(result))"));
+        assert!(commit.1.contains("application_launch::spawn(&pending_request"));
         let placed = main.split_once("fn handle_placed_request(").unwrap().1;
         let placed = placed.split_once("fn authorize_loader_operation(").unwrap().0;
         assert!(!placed.contains("open_immutable_file_snapshot("));
         assert!(placed.contains("main_snapshot.take_fd()"));
-        // Commit never waits on storage: admission and the interpreter arrive
-        // staged, so the commit turn neither validates a path nor opens one.
+        // The main image and ELF interpreter reach commit without reopening
+        // their paths. This source witness does not cover PE DLL/registry reads.
         assert!(!placed.contains("validate_executable_fd("));
         assert!(!include_str!("elf.rs").split_once("fn map_elf_interpreter(").unwrap().1
             .split_once("fn program_header_table_addr_from_phdrs").unwrap().0

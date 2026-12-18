@@ -7,7 +7,7 @@
 use super::*;
 use alloc::vec::Vec;
 use rustos_component_model::provider_wire::{self, Frame, Operation, Phase};
-use rustos_component_model::provider_sessions::{Client, Owner, ProviderKind, Ticket, Token};
+use rustos_component_model::provider_sessions::{Client, Owner, ProviderKind, Token};
 use rustos_component_model::policy_ops::SlowBrokerOperation;
 
 fn kind(service:u64)->Result<ProviderKind,i32>{
@@ -134,37 +134,24 @@ pub(super) fn execute_authorized_frame(
     let receipt;
     let (job, gen);
     if req.operation == Operation::Charge {
-        // An in-flight kernel charge may already have succeeded when the
-        // client process exits. A retry MUST reuse the originally verified
-        // JobId rather than querying the now-stale client PID and treating
-        // the lost ACK as permission to invent a new token.
-        let client = if let Some((prior, session, prior_kind, _, _)) =
-            book.find_ticket(owner, token)
-        {
-            if prior.pid != req.client_pid || session != req.session || prior_kind != kind {
-                return Err(13);
-            }
-            prior
-        } else {
-            let actual = jobs::process_job(req.client_pid).map_err(|_| 13i32)?;
-            if actual == 0 || actual as u32 == 0 {
-                return Err(116);
-            }
-            Client { pid: req.client_pid, job: actual, job_generation: actual as u32 }
-        };
+        let (client, charge_id) = book.charge_for_client(
+            owner, token, req.client_pid, req.session, kind, sender_pid,
+            |client_pid| {
+                let actual = jobs::process_job(client_pid).map_err(|_| 13i32)?;
+                if actual == 0 || actual as u32 == 0 {
+                    return Err(116);
+                }
+                Ok(Client { pid: client_pid, job: actual, job_generation: actual as u32 })
+            },
+            |c, pid, kernel_token| {
+                jobs::charge_client_session(c.pid, c.job, pid, kernel_token)
+                    .map(|_| kernel_token)
+                    .map_err(|e| e as i32)
+            },
+        )?;
         job = client.job;
         gen = client.job_generation;
-        let ticket = Ticket { token, provider: owner, client, kind, session: req.session };
-        let kernel_charge = |c: Client, pid: u64, t: u64| {
-            jobs::charge_client_session(c.pid, c.job, pid, t)
-                .map(|_| t)
-                .map_err(|e| e as i32)
-        };
-        receipt = if book.unknown(owner, token) {
-            book.reconcile_charge(owner, token, client, req.session, kind, sender_pid, kernel_charge)?
-        } else {
-            book.charge(ticket, sender_pid, true, kernel_charge)?
-        };
+        receipt = charge_id;
     } else if req.operation == Operation::Cancel {
         // A failed or ambiguous CHARGE is canceled with expected_job=0;
         // the kernel's per-provider token watermark fences delayed retries.
@@ -279,6 +266,7 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustos_component_model::provider_sessions::Ticket;
     fn ack_frame(nonce:u64,session:u64)->Frame{
         Frame{operation:Operation::Release,phase:Phase::Accepted,request_id:nonce,
             provider_service:IPC_SERVICE_VFSD,provider_pid:50,provider_lease:7,
@@ -360,6 +348,53 @@ mod tests {
         let many:Vec<Frame>=(1..=17).map(|n|ack_frame(n,100+n)).collect();
         assert_eq!(decode_ack_batch(&batch_request(&many)),Err(22));
     }
+    /// The two netd lifecycle workers serialize nonce allocation, not the
+    /// first RPC arrival. Exercise both first-arrival orders against the real
+    /// provider client and rootd ledger without changing the replay fence.
+    #[test]
+    fn concurrent_netd_first_arrivals_are_currently_order_sensitive() {
+        use rustos_svc_runtime::provider_client::ProviderClient;
+
+        const PROVIDER_PID: u64 = 50;
+        let mut provider = ProviderClient::new(IPC_SERVICE_NETD, PROVIDER_PID, 7).unwrap();
+        provider.begin_charge(101, 301).unwrap();
+        let earlier = provider.dispatch_charge(101).unwrap();
+        provider.begin_charge(102, 302).unwrap();
+        let later = provider.dispatch_charge(102).unwrap();
+        assert!(earlier.token_nonce < later.token_nonce);
+
+        let job = 0x100000001;
+        let mut in_order = provider_billing::ProviderBilling::new();
+        let mut reversed = provider_billing::ProviderBilling::new();
+        let debits = core::cell::Cell::new(0);
+        let charge = |book: &mut provider_billing::ProviderBilling, frame: Frame| {
+            validate_control_frame(frame, PROVIDER_PID, IPC_SERVICE_NETD).unwrap();
+            book.charge_for_client(
+                Owner { service: IPC_SERVICE_NETD, pid: PROVIDER_PID, lease: frame.provider_lease },
+                Token { epoch: frame.token_epoch, nonce: frame.token_nonce },
+                frame.client_pid,
+                frame.session,
+                ProviderKind::Socket,
+                PROVIDER_PID,
+                |pid| Ok(Client { pid, job, job_generation: 1 }),
+                |client, provider, token| {
+                    assert_eq!(client.pid, frame.client_pid);
+                    assert_eq!(provider, PROVIDER_PID);
+                    debits.set(debits.get() + 1);
+                    Ok(token)
+                },
+            )
+        };
+        assert!(charge(&mut in_order, earlier).is_ok());
+        assert!(charge(&mut in_order, later).is_ok());
+        assert_eq!(debits.get(), 2);
+        let ack = charge(&mut reversed, later).unwrap();
+        assert_eq!(charge(&mut reversed, earlier), Err(116)); // ESTALE on first arrival
+        assert_eq!(charge(&mut reversed, later), Ok(ack)); // exact retry is idempotent
+        assert_eq!(debits.get(), 3); // no duplicate charge or substituted caller
+        assert_eq!(reversed.count(), 1);
+    }
+
     #[test]
     fn exact_shape_denies_scalar_and_wrong_operation(){
         let mut request=CommercialMaxProtocolRequest::default();

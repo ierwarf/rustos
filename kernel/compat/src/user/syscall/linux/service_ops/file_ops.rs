@@ -745,8 +745,7 @@ impl CopyEnd {
                 let desc = super::super::kernel_vfs::KernelVfsDescription::as_desc(kv)
                     .ok_or(LINUX_EBADF)?;
                 let end = start.checked_add(copied).ok_or(LINUX_EOVERFLOW)?;
-                desc.set_cursor(end);
-                Ok(())
+                desc.set_cursor(end)
             }
             CopyEnd::Memfd(memfd) => {
                 let end = start

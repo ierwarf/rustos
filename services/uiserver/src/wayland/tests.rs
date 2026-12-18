@@ -24,6 +24,24 @@ fn new_wayland_window_continues_the_console_cascade() {
 }
 
 #[test]
+fn pointer_motion_coalesces_for_four_ms_but_forced_events_do_not_wait() {
+    use std::time::{Duration, Instant};
+    let mut state = super::WaylandState::new(1024, 768);
+    let now = Instant::now();
+    state.pointer_motion_pending = true;
+    state.flush_pointer_motion_at(now, true);
+    assert_eq!(state.next_pointer_motion_flush, now + Duration::from_millis(4));
+    state.pointer_motion_pending = true;
+    state.flush_pointer_motion_at(now + Duration::from_millis(3), false);
+    assert!(state.pointer_motion_pending);
+    state.flush_pointer_motion_at(now + Duration::from_millis(4), false);
+    assert!(!state.pointer_motion_pending);
+    state.pointer_motion_pending = true;
+    state.flush_pointer_motion_at(now + Duration::from_millis(5), true);
+    assert!(!state.pointer_motion_pending);
+}
+
+#[test]
 fn wayland_readiness_requires_one_dispatch_before_rearm() {
     let edge = crate::ui_wake::WaylandReadinessEdge::new();
     assert!(edge.claim().is_none());
@@ -3970,4 +3988,19 @@ mod budgeted_dispatch {
         assert_eq!(harness.clients.len(), 1);
         assert_eq!(harness.done[0].len(), 3, "surviving client unaffected");
     }
+}
+
+#[test]
+fn callback_id_log_budget_stays_saturated() {
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..super::MAX_WAYLAND_CALLBACK_ID_LOGS {
+        assert!(super::take_callback_id_log_slot(&counter));
+    }
+    for _ in 0..10 {
+        assert!(!super::take_callback_id_log_slot(&counter));
+    }
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::Relaxed),
+        super::MAX_WAYLAND_CALLBACK_ID_LOGS
+    );
 }

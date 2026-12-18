@@ -30,6 +30,7 @@ use std::time::{Duration, Instant as StdInstant};
 mod sharding;
 use sharding::*;
 mod readiness;
+mod readiness_arena;
 use readiness::{NetStateGuard, SocketTable};
 
 use rustos_user_abi::linux as linux_abi;
@@ -112,6 +113,7 @@ use ref_replay::*;
 mod service_loop;
 use service_loop::*;
 mod socket_info;
+mod socket_options_arena;
 use socket_info::*;
 mod socket_lifecycle;
 use socket_lifecycle::*;
@@ -163,9 +165,9 @@ static READINESS_GENERATION: work_signal::ReadinessRevision = work_signal::Readi
 #[cfg(test)]
 static BLOCKING_PROVIDER_STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn dvm_session_epoch() -> &'static Mutex<u32> {
-    static EPOCH: OnceLock<Mutex<u32>> = OnceLock::new();
-    EPOCH.get_or_init(|| Mutex::new(0))
+fn dvm_session_state() -> &'static Mutex<dispatch::DvmSessionState> {
+    static SESSION: OnceLock<Mutex<dispatch::DvmSessionState>> = OnceLock::new();
+    SESSION.get_or_init(|| Mutex::new(dispatch::DvmSessionState::default()))
 }
 
 #[derive(Clone)]
@@ -351,6 +353,8 @@ struct InetReadiness {
     /// The peer's FIN was received: reads return EOF and `POLLRDHUP` is set.
     rx_closed: bool,
     error: bool,
+    /// Netd-owned immediate level; attached rings contribute live bits in compat.
+    immediate: Option<u32>,
     /// Attached TCP stream cursors (`(rx_head << 32) | tx_tail`) or the UDP RX
     /// published head, zero without a ring. Progress must be observable even
     /// if a reader already drained the batch or a writer filled the ring.
@@ -371,6 +375,9 @@ struct SocketOptions {
     linger: (bool, i32),
     send_buffer: i32,
     recv_buffer: i32,
+    /// The UDP queue has a stack-specific default, independent of the reported
+    /// SO_RCVBUF. A pre-bind setter overrides that queue at materialization.
+    udp_recv_buffer_set: bool,
     passcred: bool,
     /// `SO_RCVTIMEO` as `(seconds, microseconds)`; zero waits forever. The
     /// kernel's blocking local receive reads it back through `getsockopt`.
@@ -418,6 +425,7 @@ impl Default for SocketOptions {
             linger: (false, 0),
             send_buffer: SOCKET_BUFFER_CAPACITY as i32,
             recv_buffer: SOCKET_BUFFER_CAPACITY as i32,
+            udp_recv_buffer_set: false,
             passcred: false,
             recv_timeout: (0, 0),
             snd_timeout: (0, 0),
@@ -495,7 +503,7 @@ impl ShardState {
             stream_tx: stream_tx::StreamTx::default(),
             udp_rx: udp_rx::RxRings::default(),
             netlink_sockets: SocketTable::new(),
-            inet_sockets: SocketTable::new(),
+            inet_sockets: SocketTable::with_recv_buffer(|socket: &InetSocket| socket.options.recv_buffer),
             inet: None,
             netlink_view: None,
             terminations: HashMap::new(),
@@ -522,7 +530,7 @@ impl ShardState {
             stream_tx: stream_tx::StreamTx::with_pool(stream_pool),
             udp_rx: udp_rx::RxRings::with_pool(udp_pool),
             netlink_sockets: SocketTable::new(),
-            inet_sockets: SocketTable::new(),
+            inet_sockets: SocketTable::with_recv_buffer(|socket: &InetSocket| socket.options.recv_buffer),
             inet: None,
             netlink_view: None,
             terminations: HashMap::new(),

@@ -426,6 +426,20 @@ pub mod gpu_rpc {
         )
     }
 
+    /// Try once for transport credit; a miss owns no ticket or payload slot.
+    pub fn try_submit_for_generation(
+        expected_generation: u64,
+        context: u32,
+        op: u16,
+        args: [u64; 12],
+        payload: &[u8],
+        response_capacity: usize,
+    ) -> Result<Option<GpuRpcCall>, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::try_submit_for_generation(
+            expected_generation, context, op, args, payload, response_capacity,
+        )
+    }
+
     pub fn wait_for_generation(call: GpuRpcCall, response: &mut [u8]) -> Result<(GpuRpcReply, u64), GpuRpcError> {
         crate::io::dvm_gpu_rpc::wait_for_generation(call, response)
     }

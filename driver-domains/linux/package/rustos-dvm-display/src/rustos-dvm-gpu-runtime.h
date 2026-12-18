@@ -31,8 +31,13 @@ struct rustos_gpu_frame {
     uint64_t generation;
     uint64_t sequence;
     uint64_t render_started_ns;
+    uint64_t draw_issued_ns;
+    uint64_t fence_exported_ns;
+    uint64_t output_locked_ns;
     uint64_t render_deadline_ns;
     uint64_t operation_deadline_ns;
+    uint64_t staged_upload_ns;
+    uint64_t staged_uploaded_pixels;
     uint32_t budget_us;
 };
 

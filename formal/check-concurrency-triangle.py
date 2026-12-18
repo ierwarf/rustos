@@ -85,10 +85,95 @@ def valid_source_path(value: object) -> bool:
     )
 
 
-def check_anchors(ident: str, text: str, anchors: object) -> None:
+RUST_RAW_START = re.compile(r'(?:br|cr|r)(#*)\"')
+RUST_QUOTED = re.compile(r"(?:[bc]?\"(?:\\.|[^\"\\])*\"|b?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n])|[^'\\\n])')", re.S)
+RUST_WORD = re.compile(r"(?:r#)?[A-Za-z_]\w*|[0-9][A-Za-z0-9_]*")
+
+
+def rust_anchor_tokens(source: str) -> list[str]:
+    """Token-level glue locator, not a parser or a proof of reachability.
+
+    Preserve literal contents as one token so an example inside a string
+    cannot satisfy executable-code anchors. Nested Rust block comments are
+    skipped. Lifetime apostrophes are punctuation, not whole quoted literals.
+    """
+    tokens = []
+    i = 0
+    while i < len(source):
+        if source[i].isspace():
+            i += 1
+            continue
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            i = len(source) if end < 0 else end + 1
+            continue
+        if source.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth and i < len(source):
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            require(depth == 0, "unterminated Rust block comment")
+            continue
+        raw = RUST_RAW_START.match(source, i)
+        if raw:
+            close = '"' + raw[1]
+            end = source.find(close, raw.end())
+            require(end >= 0, "unterminated Rust raw string")
+            end += len(close)
+        else:
+            matched = RUST_QUOTED.match(source, i) or RUST_WORD.match(source, i)
+            end = matched.end() if matched else i + 1
+        tokens.append(source[i:end])
+        i = end
+    return tokens
+
+
+def has_token_sequence(haystack: list[str], needle: list[str]) -> bool:
+    return bool(needle) and any(
+        token == needle[0] and haystack[i:i + len(needle)] == needle
+        for i, token in enumerate(haystack)
+    )
+
+
+def anchor_syntax(path: pathlib.Path) -> str:
+    # The reviewed C evidence is unchanged; it needs a separate lexer.
+    return "rust-tokens" if path.suffix == ".rs" else "literal"
+
+
+def check_anchors(ident: str, text: str, anchors: object, syntax: str = "literal") -> None:
     require(isinstance(anchors, list) and anchors and all(isinstance(anchor, str) and anchor.strip() for anchor in anchors), f"{ident}: invalid source_anchors")
+    require(syntax in {"literal", "rust-tokens"}, f"{ident}: unknown anchor syntax {syntax!r}")
+    tokens = rust_anchor_tokens(text) if syntax == "rust-tokens" else None
     for anchor in anchors:
-        require(anchor in text, f"{ident}: stale source ordering anchor: {anchor}")
+        found = anchor in text if tokens is None else has_token_sequence(tokens, rust_anchor_tokens(anchor))
+        require(found, f"{ident}: stale source ordering anchor: {anchor}")
+
+
+def check_rust_anchor_lexer() -> None:
+    target = ["write(); admission.publish_ready();"]
+    good = "fn helper<'a>() { write ( ); /* nested /* blocks */ work */ admission . publish_ready ( ); }"
+    check_anchors("lexer-selftest", good, target, "rust-tokens")
+    missing = [
+        "// write(); admission.publish_ready();\nfn helper() {}",
+        "/* write(); /* inner */ admission.publish_ready(); */",
+        'let x = "write(); admission.publish_ready();";',
+        'let x = r##"write(); admission.publish_ready(); // still literal"##;',
+        "fn helper() { rewrite(); admission.publish_ready(); }",
+        "fn helper() { admission.publish_ready(); write(); }",
+    ]
+    for example in missing:
+        try:
+            check_anchors("lexer-selftest", example, target, "rust-tokens")
+        except ValueError:
+            continue
+        fail("lexer-selftest: accepted an anchor absent from executable token sequence")
 
 
 def check_herd_pair(ident: str, entry: dict, seen: set[str], allowed_models: set[str]) -> None:
@@ -114,6 +199,7 @@ def check_herd_pair(ident: str, entry: dict, seen: set[str], allowed_models: set
 
 
 def main() -> None:
+    check_rust_anchor_lexer()
     try:
         with REGISTRY.open("rb") as handle:
             data = tomllib.load(handle)
@@ -161,7 +247,7 @@ def main() -> None:
             require(source_path.is_file(), f"{ident}: missing source {entry['source']}")
             source_text = source_path.read_text(encoding="utf-8")
             require(function_exists(source_text, entry["source_symbol"]), f"{ident}: missing source symbol {entry['source_symbol']}")
-            check_anchors(ident, source_text, entry.get("source_anchors"))
+            check_anchors(ident, source_text, entry.get("source_anchors"), anchor_syntax(source_path))
             require(
                 any(row.get("flow_id") == entry["flow"] and row.get("model") == entry["model"] and row.get("source") == entry["source"] for row in flow_rows),
                 f"{ident}: no matching system-flow row",
@@ -194,7 +280,8 @@ def main() -> None:
                 require(isinstance(anchor, dict), f"{ident}: source anchor must be a table")
                 file = anchor.get("source")
                 require(valid_source_path(file), f"{ident}: invalid source {file!r}")
-                check_anchors(ident, (ROOT / file).read_text(encoding="utf-8"), anchor.get("text"))
+                source_path = ROOT / file
+                check_anchors(ident, source_path.read_text(encoding="utf-8"), anchor.get("text"), anchor_syntax(source_path))
             check_herd_pair(ident, edge, herd_seen, set(HERD_MODELS))
         require(edge_ids == sorted(set(edge_ids)), "atomic edge ids must be unique and sorted")
         discovered = {path.relative_to(ROOT).as_posix() for path in LITMUS.rglob("*.litmus")}

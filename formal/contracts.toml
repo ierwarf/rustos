@@ -2771,6 +2771,26 @@ models = [
 ]
 
 [[source_mappings]]
+path = "services/loaderd/src/wire.rs"
+models = ["loader-request-authority/LoaderRequestAuthority", "ipc-reply-recv-transaction/IpcReplyRecvTransaction"]
+
+[[source_mappings]]
+path = "services/loaderd/src/launch_leases.rs"
+models = ["loader-request-authority/LoaderRequestAuthority"]
+
+[[source_mappings]]
+path = "services/loaderd/src/image_staging.rs"
+models = ["loader-request-authority/LoaderRequestAuthority", "remote-file-mapping/RemoteFileMapping"]
+
+[[source_mappings]]
+path = "services/vfsd/src/cursor_sync.rs"
+models = ["vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[source_mappings]]
+path = "libs/rustos-user-abi/src/syscall/vfs_library_read.rs"
+models = ["remote-file-mapping/RemoteFileMapping"]
+
+[[source_mappings]]
 path = "services/loaderd/src/lib.rs"
 models = [
     "ipc-reply-recv-transaction/IpcReplyRecvTransaction",

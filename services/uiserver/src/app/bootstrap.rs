@@ -18,7 +18,7 @@ use crate::sys::{
     DisplayInfo, DisplaySurfaceCreate, EAGAIN, ENODEV, ESTALE, PIXEL_FORMAT_BGRA8888,
     SurfaceMapping, UiThreadRole, boot_line, debug_line, diag_line, display_create_surface,
     display_get_info, display_present, display_present_rect, map_surface, open_console,
-    open_display, open_input, publish_input_pointer_surface, spawn_ui_thread,
+    open_display, open_input, spawn_ui_thread,
 };
 const SURFACE_CREATE_RETRIES: usize = 4;
 // The wait for a primary display provider (for example the DVM display
@@ -395,28 +395,6 @@ impl AppState {
         diag_line("uiserver: init fetch_surface done");
         boot_line("uiserver: init fetch_surface done");
         crate::startup::global().succeed(crate::startup::Dependency::Display);
-        boot_line("uiserver: input pointer surface publish begin");
-        match publish_input_pointer_surface(surface_state.display) {
-            Ok(()) => {
-                boot_line("uiserver: input pointer surface publish done");
-                diag_line(
-                    format!(
-                        "uiserver: input pointer surface published width={} height={} gen={}",
-                        surface_state.display.width,
-                        surface_state.display.height,
-                        surface_state.display.generation,
-                    )
-                    .as_str(),
-                );
-            }
-            Err(errno) => {
-                boot_line("uiserver: input pointer surface publish failed");
-                diag_line(
-                    format!("uiserver: input pointer surface publish failed errno={errno}")
-                        .as_str(),
-                );
-            }
-        }
         diag_line(
             format!(
                 "uiserver: init surface meta display={}x{} stride={} gen={} surface={}x{} stride={} handle={} map_len={} gen={}",

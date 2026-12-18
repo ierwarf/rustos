@@ -547,6 +547,16 @@ impl StreamTx {
         rx_head != rx_tail || (rx_flags & (STREAM_RX_FLAG_EOF | STREAM_RX_FLAG_RESET) != 0)
     }
 
+    pub(super) fn immediate_rx_pending(&self, token: u64) -> bool {
+        self.pending_rx.get(&token).is_some_and(|q| !q.is_empty())
+    }
+
+    pub(super) fn immediate_tx_allowed(&self, token: u64, socket: &tcp::Socket) -> bool {
+        socket.may_send()
+            && !self.pending_shutdown.contains_key(&token)
+            && !self.pending_tx.get(&token).is_some_and(|q| !q.is_empty())
+    }
+
     pub(super) fn tx_has_space(&self, token: u64, socket: &tcp::Socket) -> bool {
         if self.pending_shutdown.contains_key(&token)
             || self.pending_tx.get(&token).is_some_and(|q| !q.is_empty())

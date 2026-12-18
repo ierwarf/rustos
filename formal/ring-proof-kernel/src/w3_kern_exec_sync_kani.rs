@@ -10,6 +10,7 @@ fn w3_kern_exec_sync_copy_extent_total_and_exact() {
     let dst = Known {
         res_handle: 1,
         target: kani::any(),
+        tight_rgba_2d: 0,
         bytes_per_element: match kani::any::<u8>() & 3 {
             0 => None,
             1 => Some(0),
@@ -124,6 +125,7 @@ fn w3_kern_exec_sync_plan_transfer_commands_are_total_and_safe() {
     let known = listed.map(|o| Known {
         res_handle: o.res_handle,
         target: if kani::any() { 0 } else { 2 },
+        tight_rgba_2d: 0,
         bytes_per_element: [None, Some(0), Some(1), Some(4)][usize::from(kani::any::<u8>() & 3)],
     });
     let copy: bool = kani::any();

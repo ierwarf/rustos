@@ -17,6 +17,7 @@ use crate::handlers::{self, Ctx};
 use crate::wire::{self, Frame};
 
 pub const MAX_OUT_BYTES: usize = 4 << 20;
+const OUT_COMPACT_HEAD: usize = MAX_OUT_BYTES / 4;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Close {
@@ -29,52 +30,110 @@ pub struct Conn {
     pub pid: u32,
     pub tid: Option<u32>,
     input: Vec<u8>,
-    pub output: Vec<u8>,
+    input_head: usize,
+    output: Vec<u8>,
+    output_head: usize,
 }
 
 impl Conn {
     pub fn new(pid: u32) -> Self {
-        Self { pid, tid: None, input: Vec::new(), output: Vec::new() }
+        Self {
+            pid,
+            tid: None,
+            input: Vec::new(),
+            input_head: 0,
+            output: Vec::new(),
+            output_head: 0,
+        }
     }
 
-    /// Consumes `bytes` from the socket; decodes every complete frame.
-    pub fn feed(&mut self, bytes: &[u8], ctx: &mut Ctx) -> Result<(), Close> {
+    pub fn append_input(&mut self, bytes: &[u8]) {
+        // Called only once the buffered prefix is incomplete. Compact then,
+        // not every bounded dispatch slice of a burst already in memory.
+        if self.input_head != 0 {
+            self.input.drain(..self.input_head);
+            self.input_head = 0;
+        }
         self.input.extend_from_slice(bytes);
-        let mut consumed = 0;
-        loop {
-            let rest = &self.input[consumed..];
-            if self.tid.is_none() {
-                if rest.len() < wire::HELLO_LEN {
-                    break;
+    }
+
+    pub fn has_input_work(&self) -> bool {
+        let rest = &self.input[self.input_head..];
+        if self.tid.is_none() {
+            rest.len() >= wire::HELLO_LEN
+        } else {
+            // Invalid is work too; retire it even if the socket is now idle.
+            !matches!(wire::frame_request(rest), Frame::Incomplete)
+        }
+    }
+
+    pub fn pending_output(&self) -> &[u8] {
+        &self.output[self.output_head..]
+    }
+
+    pub fn consume_output(&mut self, count: usize) {
+        debug_assert!(count <= self.pending_output().len());
+        self.output_head += count;
+        if self.output_head == self.output.len() {
+            self.output.clear();
+            self.output_head = 0;
+        }
+    }
+
+    /// Dispatches at most `budget` buffered frames (counting the hello).
+    /// A partial frame stays buffered until more socket bytes arrive.
+    pub fn dispatch(&mut self, ctx: &mut Ctx, budget: usize) -> Result<usize, Close> {
+        let mut dispatched = 0;
+        while dispatched < budget {
+            let rest = &self.input[self.input_head..];
+            let consumed = match self.tid {
+                None => {
+                    let Some(raw) = rest.first_chunk::<{ wire::HELLO_LEN }>() else { break; };
+                    let Some(hello) = wire::parse_hello(raw) else {
+                        self.output.extend_from_slice(&wire::hello_reply(wire::STATUS_INVALID_PARAMETER));
+                        return Err(Close::BadHello);
+                    };
+                    self.tid = Some(hello.tid);
+                    ctx.thread_attached(self.pid, hello.tid);
+                    self.output.extend_from_slice(&wire::hello_reply(wire::STATUS_SUCCESS));
+                    wire::HELLO_LEN
                 }
-                let raw: &[u8; wire::HELLO_LEN] = rest[..wire::HELLO_LEN].try_into().unwrap();
-                let Some(hello) = wire::parse_hello(raw) else {
-                    self.output.extend_from_slice(&wire::hello_reply(wire::STATUS_INVALID_PARAMETER));
-                    return Err(Close::BadHello);
-                };
-                self.tid = Some(hello.tid);
-                ctx.thread_attached(self.pid, hello.tid);
-                self.output.extend_from_slice(&wire::hello_reply(wire::STATUS_SUCCESS));
-                consumed += wire::HELLO_LEN;
-                continue;
-            }
-            match wire::frame_request(rest) {
-                Frame::Incomplete => break,
-                Frame::Invalid => return Err(Close::BadFrame),
-                Frame::Complete(total) => {
-                    let request = wire::decode_request(&rest[..total]);
-                    let reply_size = request.reply_size;
-                    let reply = handlers::dispatch(ctx, self.pid, self.tid.unwrap(), &request);
-                    reply.encode(reply_size, &mut self.output);
-                    consumed += total;
-                }
-            }
-            if self.output.len() > MAX_OUT_BYTES {
+                Some(tid) => match wire::frame_request(rest) {
+                    Frame::Incomplete => break,
+                    Frame::Invalid => return Err(Close::BadFrame),
+                    Frame::Complete(total) => {
+                        let request = wire::decode_request(&rest[..total]);
+                        let reply_size = request.reply_size;
+                        let reply = handlers::dispatch(ctx, self.pid, tid, &request);
+                        // Keep prefix slack bounded even for a connection
+                        // that never quite drains. Normal short writes only
+                        // advance the head, without copying their tail.
+                        if self.output_head >= OUT_COMPACT_HEAD {
+                            self.output.drain(..self.output_head);
+                            self.output_head = 0;
+                        }
+                        reply.encode(reply_size, &mut self.output);
+                        total
+                    }
+                },
+            };
+            self.input_head += consumed;
+            dispatched += 1;
+            if self.pending_output().len() > MAX_OUT_BYTES {
                 return Err(Close::OutputOverflow);
             }
         }
-        self.input.drain(..consumed);
-        Ok(())
+        if self.input_head == self.input.len() {
+            self.input.clear();
+            self.input_head = 0;
+        }
+        Ok(dispatched)
+    }
+
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8], ctx: &mut Ctx) -> Result<(), Close> {
+        self.append_input(bytes);
+        self.dispatch(ctx, usize::MAX).map(|_| ())
     }
 
     /// Releases what this connection owned.
@@ -140,6 +199,21 @@ mod tests {
             stream.extend(request(g::REQ_get_desktop_window, 0));
         }
         assert_eq!(conn.feed(&stream, &mut ctx), Err(Close::OutputOverflow));
+    }
+
+    #[test]
+    fn incomplete_frame_is_not_runnable_but_buffered_invalid_frame_is() {
+        let mut ctx = Ctx::for_test();
+        let mut conn = Conn::new(9);
+        let mut stream = hello(3);
+        let bad = request(u32::MAX, 0);
+        stream.extend_from_slice(&bad[..bad.len() - 1]);
+        conn.append_input(&stream);
+        assert_eq!(conn.dispatch(&mut ctx, 1), Ok(1));
+        assert!(!conn.has_input_work());
+        conn.append_input(&bad[bad.len() - 1..]);
+        assert!(conn.has_input_work());
+        assert_eq!(conn.dispatch(&mut ctx, 1), Err(Close::BadFrame));
     }
 
     #[test]

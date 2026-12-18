@@ -16,11 +16,13 @@
 //!   object and per-epoll interest caps fail explicitly with `EpollError::Capacity`.
 //! - **Accounting:** each instance owns a `PageLease` on the creating Job's charge
 //!   group: 1 object page plus 1 page per 16 interests, resized on ctl ADD/DEL and
-//!   purge, refunded when `retire` drops the instance. A refused charge is
-//!   `Capacity` (`ENOSPC` on ADD, `EMFILE` on create) and changes nothing.
+//!   purge, refunded when `retire` drops the instance. An optional additional
+//!   page per 32 notified interests covers their preallocated queue and stamps;
+//!   failure to reserve that optimization storage retains baseline scanning.
+//!   Base charge refusal is `Capacity` (ENOSPC on ADD, EMFILE on create).
 //! - **Forbidden:** No vfsd call per epoll op, zero resurrection, or token aliasing.
 //! - **Evidence:** `userspace-wait-set`, requirements REQ-VFS-016/017.
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +31,7 @@ use crate::user::page_lease::PageLease;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::performance::{WAITSET_MAX_EPOLL_OBJECTS, WAITSET_MAX_GLOBAL_INTERESTS};
-use rustos_user_abi::syscall::WAITSET_MAX_INTERESTS;
+use rustos_user_abi::syscall::{WAITSET_MAX_INTERESTS, WAITSET_PROVIDER_KERNEL};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum EpollError {
@@ -84,6 +86,127 @@ fn epoll_pages(interests: usize) -> u64 {
     1 + interests.div_ceil(EPOLL_INTERESTS_PER_PAGE) as u64
 }
 
+/// Sample a possible LT event after releasing the epoll registry lock. A
+/// delayed negative sample may only clear the exact publication it observed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EpollReadyProbe {
+    pub record: EpollInterestRecord,
+    stamp: u64,
+}
+
+#[derive(Debug)]
+pub enum EpollProbeBatch {
+    Empty,
+    One(EpollReadyProbe),
+    Many(Vec<EpollReadyProbe>),
+}
+
+#[derive(Debug)]
+pub struct EpollReadySnapshot {
+    pub generation: u64,
+    pub probes: EpollProbeBatch,
+}
+
+/// Charge additional reverse-wake candidate storage separately. Only admitted
+/// local read interests pay; producer notifications never allocate queue storage.
+const EPOLL_NOTIFIED_PER_PAGE: usize = 32;
+
+fn epoll_charged_pages(interests: usize, notified: usize) -> u64 {
+    epoll_pages(interests) + notified.div_ceil(EPOLL_NOTIFIED_PER_PAGE) as u64
+}
+
+#[derive(Debug, Default)]
+struct NotifiedInterests {
+    /// A zero stamp denotes a dormant registration. Each positive stamp
+    /// appears exactly once in the candidate FIFO.
+    stamps: BTreeMap<EpollInterestKey, u64>,
+    candidates: VecDeque<EpollInterestKey>,
+    next_stamp: u64,
+    exhausted: bool,
+}
+
+impl NotifiedInterests {
+    /// Reserve before modifying the interest table. Later wake publication has
+    /// capacity for every admitted interest, even if all become ready at once.
+    fn reserve_one(&mut self) -> bool {
+        let capacity = (self.stamps.len() + 1).next_multiple_of(EPOLL_NOTIFIED_PER_PAGE);
+        self.candidates.try_reserve_exact(capacity - self.candidates.len()).is_ok()
+    }
+
+    fn insert(&mut self, key: EpollInterestKey) {
+        assert!(self.stamps.insert(key, 0).is_none());
+        self.notify(key);
+    }
+
+    fn remove(&mut self, key: EpollInterestKey) {
+        let Some(stamp) = self.stamps.remove(&key) else { return; };
+        if stamp != 0 {
+            self.candidates.retain(|candidate| *candidate != key);
+        }
+        // Refund the extra pages only after queue capacity has been reduced
+        // to the new charged band. Avoid reallocating for every close.
+        let capacity = self.stamps.len().div_ceil(EPOLL_NOTIFIED_PER_PAGE)
+            * EPOLL_NOTIFIED_PER_PAGE;
+        if self.candidates.capacity() > capacity {
+            self.candidates.shrink_to(capacity);
+        }
+    }
+
+    fn notify(&mut self, key: EpollInterestKey) {
+        if self.exhausted { return; }
+        let Some(stamp) = self.stamps.get_mut(&key) else { return; };
+        let Some(next) = self.next_stamp.checked_add(1) else {
+            // Never allow a version to alias an old in-flight observation.
+            self.exhausted = true;
+            return;
+        };
+        self.next_stamp = next;
+        if *stamp == 0 {
+            assert!(self.candidates.len() < self.candidates.capacity());
+            self.candidates.push_back(key);
+        }
+        *stamp = next;
+    }
+
+    fn snapshot(
+        &mut self,
+        interests: &BTreeMap<EpollInterestKey, EpollInterestRecord>,
+    ) -> Option<EpollProbeBatch> {
+        if self.exhausted || self.stamps.len() != interests.len() {
+            return None;
+        }
+        let lookup = |key: &EpollInterestKey| EpollReadyProbe {
+            record: interests[key],
+            stamp: self.stamps[key],
+        };
+        Some(match self.candidates.len() {
+            0 => EpollProbeBatch::Empty,
+            1 => EpollProbeBatch::One(lookup(&self.candidates[0])),
+            _ => {
+                let probes = self.candidates.iter().map(lookup).collect();
+                // Keep persistent LT entries fair when the ABI output fills.
+                self.candidates.rotate_left(1);
+                EpollProbeBatch::Many(probes)
+            }
+        })
+    }
+
+    fn clear_stale(&mut self, negative: &[EpollReadyProbe]) {
+        let mut removed = false;
+        for probe in negative {
+            if let Some(stamp) = self.stamps.get_mut(&probe.record.key)
+                && *stamp == probe.stamp
+            {
+                *stamp = 0;
+                removed = true;
+            }
+        }
+        if removed {
+            self.candidates.retain(|key| self.stamps[key] != 0);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct EpollInstance {
     /// Object and interest-set pages billed to the creating Job; refunded
@@ -93,8 +216,26 @@ struct EpollInstance {
     /// Entries exist only for interests that reported; removing or modifying
     /// an interest removes its entry, so this map never outgrows `interests`.
     report: BTreeMap<EpollInterestKey, EpollReportState>,
+    notified: NotifiedInterests,
     cursor: usize,
     generation: u64,
+}
+
+impl EpollInstance {
+    /// Notifying a registration is an optimization, not new authority or a
+    /// reason to fail a previously affordable ADD/MOD. The base interest is
+    /// already funded before charging and reserving the optional FIFO state.
+    fn try_subscribe(&mut self, key: EpollInterestKey, interest_count: usize) {
+        if self.notified.exhausted { return; }
+        let notified = self.notified.stamps.len();
+        let extra = epoll_charged_pages(interest_count, notified + 1);
+        if !self.lease.resize(extra) { return; }
+        if !self.notified.reserve_one() {
+            assert!(self.lease.resize(epoll_charged_pages(interest_count, notified)));
+            return;
+        }
+        self.notified.insert(key);
+    }
 }
 
 /// Kernel-local registry of all live epoll instances, their interests, report
@@ -164,6 +305,7 @@ impl EpollRegistry {
                 lease,
                 interests: BTreeMap::new(),
                 report: BTreeMap::new(),
+                notified: NotifiedInterests::default(),
                 cursor: 0,
                 generation: 1,
             },
@@ -177,6 +319,17 @@ impl EpollRegistry {
         op: u64,
         record: EpollInterestRecord,
     ) -> Result<u64, EpollError> {
+        self.ctl_with_notifications(token, op, record, false)
+    }
+
+    pub fn ctl_with_notifications(
+        &mut self,
+        token: u64,
+        op: u64,
+        record: EpollInterestRecord,
+        notified: bool,
+    ) -> Result<u64, EpollError> {
+        debug_assert!(!notified || record.key.provider == WAITSET_PROVIDER_KERNEL);
         match op {
             linux_abi::EPOLL_CTL_ADD => {
                 let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
@@ -189,8 +342,12 @@ impl EpollRegistry {
                 if epoll.interests.len() >= WAITSET_MAX_INTERESTS {
                     return Err(EpollError::Capacity);
                 }
-                if !epoll.lease.resize(epoll_pages(epoll.interests.len() + 1)) {
+                let count = epoll.interests.len() + 1;
+                if !epoll.lease.resize(epoll_charged_pages(count, epoll.notified.stamps.len())) {
                     return Err(EpollError::Capacity);
+                }
+                if notified {
+                    epoll.try_subscribe(record.key, count);
                 }
                 epoll.interests.insert(record.key, record);
                 epoll.generation = epoll.generation.saturating_add(1);
@@ -212,6 +369,17 @@ impl EpollRegistry {
                 {
                     return Err(EpollError::InvalidArgument);
                 }
+                let previously_notified = epoll.notified.stamps.contains_key(&record.key);
+                if notified && !previously_notified {
+                    epoll.try_subscribe(record.key, epoll.interests.len());
+                } else if notified {
+                    epoll.notified.notify(record.key);
+                } else if previously_notified {
+                    epoll.notified.remove(record.key);
+                    assert!(epoll.lease.resize(epoll_charged_pages(
+                        epoll.interests.len(), epoll.notified.stamps.len(),
+                    )));
+                }
                 // Modification re-arms: clear one-shot and edge history so the
                 // current readiness is reported again.
                 epoll.report.remove(&record.key);
@@ -226,7 +394,10 @@ impl EpollRegistry {
                     .remove(&record.key)
                     .ok_or(EpollError::NotFound)?;
                 epoll.report.remove(&record.key);
-                let shrunk = epoll.lease.resize(epoll_pages(epoll.interests.len()));
+                epoll.notified.remove(record.key);
+                let shrunk = epoll.lease.resize(epoll_charged_pages(
+                    epoll.interests.len(), epoll.notified.stamps.len(),
+                ));
                 debug_assert!(shrunk, "shrinking a lease never fails");
                 if epoll.interests.is_empty() {
                     epoll.cursor = 0;
@@ -240,6 +411,41 @@ impl EpollRegistry {
             }
             _ => Err(EpollError::InvalidArgument),
         }
+    }
+
+    /// Only reverse-index members of this exact local object are dirtied. No
+    /// provider lock or user memory is touched under the epoll registry lock.
+    pub fn notify_local_object(&mut self, object_id: u64) {
+        if let Some(members) = self.object_interests.get(&(WAITSET_PROVIDER_KERNEL, object_id)) {
+            for &(token, key) in members {
+                self.epolls.get_mut(&token).expect("live epoll").notified.notify(key);
+            }
+        }
+    }
+
+    pub fn ready_snapshot(
+        &mut self,
+        token: u64,
+    ) -> Result<Option<EpollReadySnapshot>, EpollError> {
+        let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
+        Ok(epoll.notified.snapshot(&epoll.interests).map(|probes| EpollReadySnapshot {
+            generation: epoll.generation,
+            probes,
+        }))
+    }
+
+    pub fn validate_ready_snapshot(
+        &mut self,
+        token: u64,
+        generation: u64,
+        negative: &[EpollReadyProbe],
+    ) -> Result<bool, EpollError> {
+        let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
+        if epoll.generation != generation || epoll.notified.exhausted {
+            return Ok(false);
+        }
+        epoll.notified.clear_stale(negative);
+        Ok(true)
     }
 
     pub fn snapshot(
@@ -333,7 +539,10 @@ impl EpollRegistry {
                 "epoll reverse index references a missing interest"
             );
             epoll.report.remove(&key);
-            let shrunk = epoll.lease.resize(epoll_pages(epoll.interests.len()));
+            epoll.notified.remove(key);
+            let shrunk = epoll.lease.resize(epoll_charged_pages(
+                epoll.interests.len(), epoll.notified.stamps.len(),
+            ));
             debug_assert!(shrunk, "shrinking a lease never fails");
             if epoll.interests.is_empty() {
                 epoll.cursor = 0;
@@ -369,6 +578,31 @@ pub fn epoll_ctl(
     record: EpollInterestRecord,
 ) -> Result<u64, EpollError> {
     EPOLL_REGISTRY.lock().ctl(token, op, record)
+}
+
+pub fn epoll_ctl_with_notifications(
+    token: u64,
+    op: u64,
+    record: EpollInterestRecord,
+    notified: bool,
+) -> Result<u64, EpollError> {
+    EPOLL_REGISTRY.lock().ctl_with_notifications(token, op, record, notified)
+}
+
+pub fn epoll_notify_local_object(object_id: u64) {
+    EPOLL_REGISTRY.lock().notify_local_object(object_id);
+}
+
+pub fn epoll_ready_snapshot(token: u64) -> Result<Option<EpollReadySnapshot>, EpollError> {
+    EPOLL_REGISTRY.lock().ready_snapshot(token)
+}
+
+pub fn epoll_validate_ready_snapshot(
+    token: u64,
+    generation: u64,
+    negative: &[EpollReadyProbe],
+) -> Result<bool, EpollError> {
+    EPOLL_REGISTRY.lock().validate_ready_snapshot(token, generation, negative)
 }
 
 pub fn epoll_snapshot(
@@ -498,12 +732,13 @@ impl Default for EpollHandle {
 #[cfg(test)]
 mod tests {
     use super::{
-        EpollError, EpollHandle, EpollInterestKey, EpollInterestRecord, EpollRegistry,
-        EpollReportState, epoll_ctl, epoll_retire, epoll_snapshot,
+        EpollError, EpollHandle, EpollInterestKey, EpollInterestRecord, EpollProbeBatch,
+        EpollReadyProbe, EpollRegistry, EpollReportState, epoll_ctl, epoll_retire, epoll_snapshot,
     };
+    use alloc::vec::Vec;
     use rustos_user_abi::linux as linux_abi;
     use rustos_user_abi::performance::WAITSET_MAX_EPOLL_OBJECTS;
-    use rustos_user_abi::syscall::WAITSET_MAX_INTERESTS;
+    use rustos_user_abi::syscall::{WAITSET_MAX_INTERESTS, WAITSET_PROVIDER_KERNEL};
 
     fn record(
         target_fd: u64,
@@ -743,6 +978,110 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(epoll_retire(token), Some(3));
         assert_eq!(epoll_snapshot(token, 8), Err(EpollError::NotFound));
+    }
+
+    fn ready_probes(reg: &mut EpollRegistry, epoll: u64) -> (u64, Vec<EpollReadyProbe>) {
+        let snapshot = reg.ready_snapshot(epoll).unwrap().unwrap();
+        let probes = match snapshot.probes {
+            EpollProbeBatch::Empty => Vec::new(),
+            EpollProbeBatch::One(probe) => alloc::vec![probe],
+            EpollProbeBatch::Many(probes) => probes,
+        };
+        (snapshot.generation, probes)
+    }
+
+    fn subscribed_record(fd: u64, object: u64) -> EpollInterestRecord {
+        record(fd, WAITSET_PROVIDER_KERNEL, object, 1, linux_abi::EPOLLIN, fd)
+    }
+
+    #[test]
+    fn ready_notification_fans_out_only_to_its_live_members() {
+        let mut reg = EpollRegistry::new();
+        for epoll in 1..=2 {
+            reg.create(epoll, None).unwrap();
+            for fd in 0..2 {
+                reg.ctl_with_notifications(
+                    epoll, linux_abi::EPOLL_CTL_ADD, subscribed_record(fd, 11 + fd), true,
+                ).unwrap();
+            }
+            let (generation, initial) = ready_probes(&mut reg, epoll);
+            assert_eq!(initial.len(), 2);
+            assert_eq!(reg.validate_ready_snapshot(epoll, generation, &initial), Ok(true));
+            assert!(ready_probes(&mut reg, epoll).1.is_empty());
+        }
+        for _ in 0..10 { reg.notify_local_object(11); }
+        for epoll in 1..=2 {
+            let (_, fresh) = ready_probes(&mut reg, epoll);
+            assert_eq!(fresh.len(), 1, "duplicate wakes are coalesced");
+            assert_eq!(fresh[0].record.key.object_id, 11);
+        }
+        reg.purge_object(WAITSET_PROVIDER_KERNEL, 11);
+        reg.notify_local_object(11);
+        assert!(ready_probes(&mut reg, 1).1.is_empty());
+        assert!(ready_probes(&mut reg, 2).1.is_empty());
+    }
+
+    #[test]
+    fn stale_negative_cannot_clear_a_racing_notification_or_rebind() {
+        let mut reg = EpollRegistry::new();
+        reg.create(1, None).unwrap();
+        let old = subscribed_record(2, 11);
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, old, true).unwrap();
+        let (generation, observed) = ready_probes(&mut reg, 1);
+        reg.notify_local_object(old.key.object_id);
+        assert_eq!(reg.validate_ready_snapshot(1, generation, &observed), Ok(true));
+        let (_, still_pending) = ready_probes(&mut reg, 1);
+        assert_eq!(still_pending.len(), 1);
+        assert_ne!(observed[0].stamp, still_pending[0].stamp);
+        let changed = EpollInterestRecord { data: 99, ..old };
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_MOD, changed, true).unwrap();
+        assert_eq!(reg.validate_ready_snapshot(1, generation, &observed), Ok(false));
+        assert_eq!(ready_probes(&mut reg, 1).1[0].record.data, 99);
+    }
+
+    #[test]
+    fn ready_local_set_rotates_and_mixed_registration_forces_fallback() {
+        let mut reg = EpollRegistry::new();
+        reg.create(1, None).unwrap();
+        let left = subscribed_record(0, 11);
+        let right = subscribed_record(1, 12);
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, left, true).unwrap();
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, right, true).unwrap();
+        assert_eq!(ready_probes(&mut reg, 1).1[0].record, left);
+        assert_eq!(ready_probes(&mut reg, 1).1[0].record, right);
+        let slow = record(2, WAITSET_PROVIDER_KERNEL, 13, 1, linux_abi::EPOLLONESHOT, 2);
+        reg.ctl(1, linux_abi::EPOLL_CTL_ADD, slow).unwrap();
+        assert!(reg.ready_snapshot(1).unwrap().is_none());
+        reg.ctl(1, linux_abi::EPOLL_CTL_DEL, slow).unwrap();
+        assert_eq!(ready_probes(&mut reg, 1).1.len(), 2);
+    }
+
+    #[test]
+    fn optional_notification_capacity_preserves_baseline_add_and_mod() {
+        use kernel_mm::api::charge;
+        // Private charge group for the notified-interest storage test.
+        let group = 57;
+        charge::init_group(group, None);
+        charge::set_limit(group, 2);
+        let mut reg = EpollRegistry::new();
+        reg.create(1, Some(group)).unwrap();
+        let item = subscribed_record(0, 11);
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, item, true).unwrap();
+        assert!(reg.ready_snapshot(1).unwrap().is_none());
+        assert_eq!(charge::usage(group), 2);
+        let rearmed = EpollInterestRecord { data: 77, ..item };
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_MOD, rearmed, true).unwrap();
+        assert!(reg.ready_snapshot(1).unwrap().is_none());
+        assert_eq!(reg.snapshot(1, 1).unwrap().1[0].0, rearmed);
+        assert_eq!(charge::usage(group), 2);
+        charge::set_limit(group, 3);
+        reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_MOD, rearmed, true).unwrap();
+        assert_eq!(charge::usage(group), 3);
+        assert_eq!(ready_probes(&mut reg, 1).1[0].record, rearmed);
+        reg.ctl(1, linux_abi::EPOLL_CTL_DEL, item).unwrap();
+        assert_eq!(charge::usage(group), 1);
+        assert!(reg.retire(1).is_some());
+        assert_eq!(charge::usage(group), 0);
     }
 
     #[test]

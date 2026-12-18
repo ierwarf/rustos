@@ -2,10 +2,13 @@
 
 use rustos_component_model::personality::{Personality, SlowRequest};
 use rustos_component_model::policy_ops::SlowBrokerOperation as Op;
+use rustos_component_model::service_catalog::exec_nul;
+
+const _: () = assert!(IPC_SERVICE_SESSION_RUNTIME == rustos_component_model::service_catalog::SESSION_RUNTIME_SERVICE_ID);
 use rustos_user_abi::syscall::{
     RustosSchedulingContextPolicy, ServiceCapability, IPC_SERVICE_ROOTD, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_INPUTD,
     IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD, IPC_SERVICE_NETD, IPC_SERVICE_PAGERD,
-    IPC_SERVICE_PROCD, IPC_SERVICE_SESSIOND, IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
+    IPC_SERVICE_PROCD, IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
     IPC_SERVICE_VFSD, TASK_WEIGHT_INTERACTIVE_FLAG,
 };
 
@@ -13,18 +16,6 @@ pub(super) const CORE_SERVICE_WEIGHT_MICROS: u64 = TASK_WEIGHT_INTERACTIVE_FLAG 
 pub(super) const INITD_WEIGHT_MICROS: u64 = 4_000;
 const _: () = assert!(CORE_SERVICE_WEIGHT_MICROS & TASK_WEIGHT_INTERACTIVE_FLAG != 0);
 const _: () = assert!(INITD_WEIGHT_MICROS & TASK_WEIGHT_INTERACTIVE_FLAG == 0);
-const SYSCALLD_EXEC: &[u8] = b"services/syscalld/syscalld.elf\0";
-const PAGERD_EXEC: &[u8] = b"services/pagerd/pagerd.elf\0";
-const VFSD_EXEC: &[u8] = b"services/vfsd/vfsd.elf\0";
-const LOADERD_EXEC: &[u8] = b"services/loaderd/loaderd.elf\0";
-const PROCD_EXEC: &[u8] = b"services/procd/procd.elf\0";
-const INITD_EXEC: &[u8] = b"services/initd/initd.elf\0";
-const NETD_EXEC: &[u8] = b"services/netd/netd.elf\0";
-const DEVMGRD_EXEC: &[u8] = b"services/devmgrd/devmgrd.elf\0";
-const INPUTD_EXEC: &[u8] = b"services/inputd/inputd.elf\0";
-const STORAGED_EXEC: &[u8] = b"services/storaged/storaged.elf\0";
-const RUNTIMED_EXEC: &[u8] = b"services/runtimed/runtimed.elf\0";
-const UISERVER_EXEC: &[u8] = b"services/uiserver/uiserver.elf\0";
 pub(super) const INITD_LEASE_ID: u64 = IPC_SERVICE_INITD;
 pub(super) const INITD_LEASE_INDEX: usize = 5;
 pub(super) const DEP_SYSCALLD: u16 = 1 << 0;
@@ -79,7 +70,7 @@ pub(super) struct BootstrapServiceSpec {
 pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_LINUX_SYSCALLD,
-        exec_path: SYSCALLD_EXEC,
+        exec_path: exec_nul::SYSCALLD,
         weight_micros: CORE_SERVICE_WEIGHT_MICROS,
         dependency_mask: 0,
         bootstrap_direct: true,
@@ -88,7 +79,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_VFSD,
-        exec_path: VFSD_EXEC,
+        exec_path: exec_nul::VFSD,
         weight_micros: CORE_SERVICE_WEIGHT_MICROS,
         dependency_mask: 0,
         bootstrap_direct: true,
@@ -97,7 +88,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_LOADERD,
-        exec_path: LOADERD_EXEC,
+        exec_path: exec_nul::LOADERD,
         weight_micros: CORE_SERVICE_WEIGHT_MICROS,
         dependency_mask: DEP_VFSD,
         bootstrap_direct: true,
@@ -106,7 +97,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_PROCD,
-        exec_path: PROCD_EXEC,
+        exec_path: exec_nul::PROCD,
         weight_micros: CORE_SERVICE_WEIGHT_MICROS,
         dependency_mask: 0,
         bootstrap_direct: true,
@@ -115,7 +106,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_PAGERD,
-        exec_path: PAGERD_EXEC,
+        exec_path: exec_nul::PAGERD,
         weight_micros: CORE_SERVICE_WEIGHT_MICROS,
         dependency_mask: 0,
         bootstrap_direct: true,
@@ -126,7 +117,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
     },
     BootstrapServiceSpec {
         service_id: INITD_LEASE_ID,
-        exec_path: INITD_EXEC,
+        exec_path: exec_nul::INITD,
         weight_micros: INITD_WEIGHT_MICROS,
         dependency_mask: DEP_SYSCALLD | DEP_VFSD | DEP_LOADERD | DEP_PROCD | DEP_PAGERD,
         bootstrap_direct: false,
@@ -148,38 +139,38 @@ pub(super) struct PostInitServiceSpec {
 pub(super) const POST_INIT_MANIFEST: [PostInitServiceSpec; 6] = [
     PostInitServiceSpec {
         service_id: IPC_SERVICE_NETD,
-        exec_path: NETD_EXEC,
+        exec_path: exec_nul::NETD,
         reporter_service_id: INITD_LEASE_ID,
         scheduling: scheduling_policy(IPC_SERVICE_NETD, 4_000_000, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_DEVMGRD,
-        exec_path: DEVMGRD_EXEC,
+        exec_path: exec_nul::DEVMGRD,
         reporter_service_id: INITD_LEASE_ID,
         scheduling: scheduling_policy(IPC_SERVICE_DEVMGRD, 4_000_000, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_INPUTD,
-        exec_path: INPUTD_EXEC,
+        exec_path: exec_nul::INPUTD,
         reporter_service_id: INITD_LEASE_ID,
         scheduling: scheduling_policy(IPC_SERVICE_INPUTD, 4_000_000, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_STORAGED,
-        exec_path: STORAGED_EXEC,
+        exec_path: exec_nul::STORAGED,
         reporter_service_id: INITD_LEASE_ID,
         scheduling: scheduling_policy(IPC_SERVICE_STORAGED, 4_000_000, 1),
     },
     PostInitServiceSpec {
-        service_id: IPC_SERVICE_SESSIOND,
-        exec_path: RUNTIMED_EXEC,
+        service_id: IPC_SERVICE_SESSION_RUNTIME,
+        exec_path: exec_nul::RUNTIMED,
         reporter_service_id: INITD_LEASE_ID,
-        scheduling: scheduling_policy(IPC_SERVICE_SESSIOND, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_SESSION_RUNTIME, 4_000_000, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_UISERVER,
-        exec_path: UISERVER_EXEC,
-        reporter_service_id: IPC_SERVICE_SESSIOND,
+        exec_path: exec_nul::UISERVER,
+        reporter_service_id: IPC_SERVICE_SESSION_RUNTIME,
         scheduling: scheduling_policy(IPC_SERVICE_UISERVER, 6_000_000, 2),
     },
 ];
@@ -196,7 +187,7 @@ pub(super) struct ServiceRouteSpec {
 /// One source of truth for named post-init and cross-service lookup routes.
 /// These offers are checked during bootstrap and evaluated without allocation
 /// at lookup time. Bootstrap dependency offers remain in dependency_mask.
-pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 19] = [
+pub(super) const SERVICE_ROUTING_MANIFEST: &[ServiceRouteSpec] = &[
     ServiceRouteSpec {
         subject: INITD_LEASE_ID,
         target: IPC_SERVICE_NETD,
@@ -215,7 +206,7 @@ pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 19] = [
     },
     ServiceRouteSpec {
         subject: INITD_LEASE_ID,
-        target: IPC_SERVICE_SESSIOND,
+        target: IPC_SERVICE_SESSION_RUNTIME,
     },
     ServiceRouteSpec {
         subject: IPC_SERVICE_VFSD,
@@ -232,13 +223,6 @@ pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 19] = [
         subject: IPC_SERVICE_PAGERD,
         target: IPC_SERVICE_VFSD,
     },
-    // netd creates, stats and (on rollback) unlinks the `S_IFSOCK` node of an
-    // AF_UNIX `bind(path)`. netd is post-init, so this is a lookup route, not a
-    // bootstrap dependency; vfsd still admits only the live netd owner.
-    ServiceRouteSpec {
-        subject: IPC_SERVICE_NETD,
-        target: IPC_SERVICE_VFSD,
-    },
     ServiceRouteSpec {
         subject: IPC_SERVICE_PROCD,
         target: IPC_SERVICE_LOADERD,
@@ -248,20 +232,16 @@ pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 19] = [
         target: IPC_SERVICE_NETD,
     },
     ServiceRouteSpec {
-        subject: IPC_SERVICE_SESSIOND,
+        subject: IPC_SERVICE_SESSION_RUNTIME,
         target: IPC_SERVICE_LOADERD,
     },
     ServiceRouteSpec {
-        subject: IPC_SERVICE_SESSIOND,
+        subject: IPC_SERVICE_SESSION_RUNTIME,
         target: IPC_SERVICE_DEVMGRD,
     },
     ServiceRouteSpec {
-        subject: IPC_SERVICE_SESSIOND,
+        subject: IPC_SERVICE_SESSION_RUNTIME,
         target: IPC_SERVICE_UISERVER,
-    },
-    ServiceRouteSpec {
-        subject: IPC_SERVICE_UISERVER,
-        target: IPC_SERVICE_INPUTD,
     },
     // Boot-volume readiness: the two consumers that used to retry file reads
     // enrol a notify-only endpoint with vfsd (`COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH`).
@@ -271,12 +251,12 @@ pub(super) const SERVICE_ROUTING_MANIFEST: [ServiceRouteSpec; 19] = [
         target: IPC_SERVICE_VFSD,
     },
     ServiceRouteSpec {
-        subject: IPC_SERVICE_SESSIOND,
+        subject: IPC_SERVICE_SESSION_RUNTIME,
         target: IPC_SERVICE_VFSD,
     },
     ServiceRouteSpec {
         subject: IPC_SERVICE_DEVMGRD,
-        target: IPC_SERVICE_SESSIOND,
+        target: IPC_SERVICE_SESSION_RUNTIME,
     },
     ServiceRouteSpec {
         subject: IPC_SERVICE_DEVMGRD,
@@ -362,7 +342,7 @@ pub(super) const SERVICE_POLICY_MANIFEST: [ServicePolicy; 13] = [
     policy(IPC_SERVICE_PROCD, ServiceCapability::ProcessPolicy, &[Op::SignalForeignProcess]),
     policy(IPC_SERVICE_ROOTD, ServiceCapability::RootSupervisor, &Op::ALL),
     policy(
-        IPC_SERVICE_SESSIOND,
+        IPC_SERVICE_SESSION_RUNTIME,
         ServiceCapability::SessionPolicy,
         &[Op::CreateSession, Op::RouteSession, Op::ChargeClientSession],
     ),

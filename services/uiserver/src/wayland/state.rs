@@ -439,9 +439,7 @@ impl WaylandState {
                     self.callback_profile_max_wait_micros.max(wait_micros);
                 completed = completed.saturating_add(1);
                 max_wait_micros = max_wait_micros.max(wait_micros);
-                if WAYLAND_CALLBACK_ID_LOG_COUNT.fetch_add(1, Ordering::Relaxed)
-                    < MAX_WAYLAND_CALLBACK_ID_LOGS
-                {
+                if take_callback_id_log_slot(&WAYLAND_CALLBACK_ID_LOG_COUNT) {
                     crate::sys::debug_line(&format!(
                         "uiserver: wayland frame callback done frame_seq={frame_seq} id={:?}",
                         pending.callback.id()
@@ -632,14 +630,18 @@ impl WaylandState {
     }
 
     /// Some(empty) is valid protocol work, e.g. a frame callback requested
-    /// before the first attach. Geometry is only for the diagnostic sampler.
-    pub(super) fn pending_frame_callback_work(&self) -> Option<Rect> {
+    /// before the first attach. Without diagnostic geometry, stop at the
+    /// first eligible surface; draining callbacks still visits all surfaces.
+    pub(super) fn pending_frame_callback_work(&self, collect_geometry: bool) -> Option<Rect> {
         let mut work = None::<Rect>;
         for surface in &self.surfaces {
             let Ok(surface) = surface.shared.lock() else {
                 continue;
             };
             if surface.has_serviceable_frame_callbacks() {
+                if !collect_geometry {
+                    return Some(Rect::empty());
+                }
                 let rect = work.get_or_insert_with(Rect::empty);
                 if surface.has_committed_content() {
                     *rect = rect.union(surface.frame);

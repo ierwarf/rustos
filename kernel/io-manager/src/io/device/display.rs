@@ -256,18 +256,23 @@ pub(crate) fn ioctl(
             }
             let surface = gpu_atlas_surface(process_state, query.surface_handle)?;
             let slot = surface.binding_slot().ok_or(DeviceError::InvalidArgument)?;
-            match crate::io::dvm_display::query_gpu_atlas_completion(slot, &mut query.completion) {
-                crate::io::dvm_display::DvmGpuCompletionOutcome::Completed => {
-                    write_user_struct(process_state.address_space(), arg, &query)?;
-                    Ok(0)
-                }
-                crate::io::dvm_display::DvmGpuCompletionOutcome::Pending => {
+            use crate::io::dvm_display::DvmGpuCompletionOutcome;
+            match crate::io::dvm_display::query_gpu_atlas_completion(slot, |completion| {
+                query.completion.copy_from_slice(completion);
+                // This process-state borrow pins the current address-space
+                // identity. The fixed-size copy uses resident translations
+                // and cannot invoke a blocking pager or offload.
+                write_user_struct(process_state.address_space(), arg, &query)
+            }) {
+                DvmGpuCompletionOutcome::Completed => Ok(0),
+                DvmGpuCompletionOutcome::DeliveryFailed(error) => Err(error),
+                DvmGpuCompletionOutcome::Pending => {
                     Err(DeviceError::TryAgain)
                 }
-                crate::io::dvm_display::DvmGpuCompletionOutcome::Unavailable => {
+                DvmGpuCompletionOutcome::Unavailable => {
                     Err(DeviceError::DisplayUnavailable)
                 }
-                crate::io::dvm_display::DvmGpuCompletionOutcome::Invalid => {
+                DvmGpuCompletionOutcome::Invalid => {
                     Err(DeviceError::InvalidArgument)
                 }
             }

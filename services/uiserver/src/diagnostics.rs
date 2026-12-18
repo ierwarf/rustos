@@ -228,12 +228,18 @@ pub(super) fn log_cursor_pipeline_sample(
     ));
 }
 
+pub(super) fn wayland_callback_only_log_pending() -> bool {
+    profile::enabled()
+        && WAYLAND_CALLBACK_ONLY_LOG_COUNT.load(Ordering::Relaxed) < MAX_WAYLAND_CALLBACK_ONLY_LOGS
+}
+
 pub(super) fn log_wayland_callback_only(state: &AppState, rect: canvas::Rect) {
-    if !profile::enabled() {
+    if !wayland_callback_only_log_pending() {
         return;
     }
-    let log_index = WAYLAND_CALLBACK_ONLY_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
-    if log_index >= MAX_WAYLAND_CALLBACK_ONLY_LOGS {
+    if WAYLAND_CALLBACK_ONLY_LOG_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        (used < MAX_WAYLAND_CALLBACK_ONLY_LOGS).then(|| used + 1)
+    }).is_err() {
         return;
     }
     diag_line(format!(

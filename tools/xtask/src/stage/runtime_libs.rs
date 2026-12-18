@@ -424,6 +424,16 @@ pub(super) fn stage_prebuilt_app_runtime_libraries(
     ensure!(!gconv_to.exists(), "refusing to overwrite staged gconv modules");
     super::copy_tree_files(&gconv_from, &gconv_to)?;
 
+    if apps.iter().any(|app| app.starts_with("/apps/mesavirgl")) {
+        // Mesa's provider .so does not have a DT_NEEDED edge to the public
+        // GLVND EGL entry point, which the standalone probe opens by name.
+        apps.extend(stage_dlopen_roots(
+            &config.image_dir,
+            &source,
+            &[PathBuf::from("/usr/lib/x86_64-linux-gnu/libEGL.so.1")],
+            "Mesa EGL loader",
+        )?);
+    }
     if apps.iter().any(|app| app == Path::new("/apps/chrome/chrome")) {
         // Qt loads these via its plugin directories, not Chrome's DT_NEEDED.
         // Admit each as an explicit relocation root before final cache checks.

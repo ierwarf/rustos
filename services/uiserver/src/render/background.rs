@@ -21,15 +21,29 @@ pub(crate) struct DesktopBackground {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Vec<u32>,
+    pub(crate) composite_seed: Vec<u32>,
+    pub(crate) rail: Option<super::RailSurface>,
 }
 
 impl DesktopBackground {
+    fn with_prepared_rail(width: usize, height: usize, pixels: Vec<u32>) -> Self {
+        let rail = super::chrome::prepare_rail_surface(
+            super::glass::Backdrop { pixels: &pixels, stride: width },
+            crate::layout::taskbar_rail_rect(width, height),
+        );
+        // Clone/page-in on the producer, not while the input owner is
+        // painting its first frame or swapping to the final wallpaper.
+        let composite_seed = pixels.clone();
+        Self { width, height, pixels, composite_seed, rail }
+    }
+
     pub(crate) fn fits(&self, width: usize, height: usize) -> bool {
         width != 0
             && height != 0
             && self.width == width
             && self.height == height
             && width.checked_mul(height) == Some(self.pixels.len())
+            && self.composite_seed.len() == self.pixels.len()
     }
 }
 
@@ -266,11 +280,10 @@ mod tests {
 
     #[test]
     fn bootstrap_scene_is_complete_without_waiting_for_optional_worker() {
-        let bootstrap = DesktopBackground {
-            width: 16,
-            height: 10,
-            pixels: build_fast_desktop_background(16, 10),
-        };
+        let bootstrap = DesktopBackground::with_prepared_rail(
+            16, 10, build_fast_desktop_background(16, 10),
+        );
+        assert_eq!(bootstrap.composite_seed, bootstrap.pixels);
         assert!(bootstrap.fits(16, 10));
         assert!(bootstrap.pixels.iter().any(|pixel| *pixel != 0));
         assert!(!bootstrap.fits(16, 11));
@@ -344,11 +357,7 @@ pub(crate) fn start_desktop_background_loader(
             let fast_pixels = build_fast_desktop_background(width, height);
             crate::sys::debug_line("uiserver: first desktop seed built");
             if sender
-                .send(DesktopBackground {
-                    width,
-                    height,
-                    pixels: fast_pixels,
-                })
+                .send(DesktopBackground::with_prepared_rail(width, height, fast_pixels))
                 .is_err()
             {
                 return;
@@ -359,11 +368,7 @@ pub(crate) fn start_desktop_background_loader(
             // bilinear pass is background work, not boot authority.
             require_background_thread_class();
             let pixels = build_desktop_background(width, height);
-            let _ = sender.send(DesktopBackground {
-                width,
-                height,
-                pixels,
-            });
+            let _ = sender.send(DesktopBackground::with_prepared_rail(width, height, pixels));
             crate::input_loop::wake_main_loop();
         },
     )

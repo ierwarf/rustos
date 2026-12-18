@@ -72,9 +72,9 @@ and the KVM release-probe wait for a late-mounting volume (`hardware`).
    and 250 ms idle timer are gone. Only a 250 ms failure backoff remains,
    armed after a REAP that failed or ran out of budget.
 4. **Any-owner service-endpoint wait (connected)**: pagerd's warm worker
-   parks for vfsd within its existing 60-second budget, and uiserver uses
-   the same wait for its inputd pointer-surface handshake. Both routes were
-   already authorized by rootd. `IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER`
+   parks for vfsd within its existing 60-second budget. Uiserver's former
+   inputd pointer-surface handshake used the same wait before the now-removed
+   geometry mirror. `IPC_WAIT_SERVICE_ENDPOINT_FLAG_ANY_OWNER`
    requires `expected_pid == 0`; publication wakes both exact matching PID
    and any-owner waiters. The recheck and grant still bind to the exact live
    endpoint and owner; the grant is published for its service epoch. An

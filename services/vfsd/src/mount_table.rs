@@ -196,6 +196,7 @@ impl<D: BlockDevice> BlockDevice for SharedBlockDevice<D> {
 pub trait ReadMapSupport: Send + Sync {
     fn plan_read(&self, path: &str, max_map_bytes: usize) -> Result<FileReadMap, RangeError>;
     fn read_map_is_current(&self, map: &FileReadMap) -> bool;
+    fn try_read_map_is_current(&self, map: &FileReadMap) -> Option<bool>;
     fn read_source(
         &self,
         map: Arc<FileReadMap>,
@@ -240,6 +241,10 @@ impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
 
     fn read_map_is_current(&self, map: &FileReadMap) -> bool {
         FatVolume::read_map_is_current(self, map)
+    }
+
+    fn try_read_map_is_current(&self, map: &FileReadMap) -> Option<bool> {
+        FatVolume::try_read_map_is_current(self, map)
     }
 
     fn read_source(

@@ -479,6 +479,33 @@ pub(in crate::user::syscall::linux) fn control(
     Err(LINUX_EBUSY)
 }
 
+/// Caller holds the exact netd publication but not the TCP stream lock.
+pub(super) fn immediate_read_level(epoch: u64, token: u64, attached: bool) -> Option<bool> {
+    let mut slots = UDP.lock();
+    let slot = match (find(&mut slots, epoch, token), attached) {
+        (None, false) => return Some(false),
+        (Some(slot), true) if !slot.frozen => slot,
+        _ => return None,
+    };
+    let hdr = header(&slot.backing);
+    let tail = hdr.released_tail();
+    if wire::used(hdr.published_head(), tail)? == 0 {
+        return Some(false);
+    }
+    let offset = wire::cell_offset(tail);
+    let mut meta = [0; wire::META_BYTES];
+    // SAFETY: Acquire of the published head observes the complete record.
+    // The UDP lock prevents a kernel consumer from releasing this cell;
+    // netd may only consume after FREEZE, which also takes this lock.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            slot.backing.pages[offset / wire::PAGE_BYTES].add(offset % wire::PAGE_BYTES),
+            meta.as_mut_ptr(), meta.len(),
+        );
+    }
+    Some(wire::decode_meta(&meta).is_some())
+}
+
 pub(super) fn space_ready_for_endpoint(epoch: u64, endpoint: u64) -> bool {
     UDP.lock().iter().flatten().any(|slot| {
         if slot.epoch != epoch || slot.token == 0 || slot.frozen {
@@ -504,14 +531,7 @@ pub(in crate::user::syscall::linux) fn poll_read(token: u64, events: u32) -> Opt
         return None;
     }
     let binding = with_publication(|p| p)?;
-    if !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2) {
-        return None;
-    }
-    let generation = broker_ops::waitset_broker_ops::published_provider_readiness(
-        rustos_user_abi::syscall::WAITSET_PROVIDER_NETD,
-        token,
-    )
-    .map_or(1, |(_, generation)| generation);
+    let generation = service_ops::vfs_socket::netd_wait_generation(token, binding.2)?;
     bound(binding, |slots| {
         let slot = find(slots, binding.2, token)
             .filter(|s| !s.frozen)
@@ -568,9 +588,7 @@ fn wait_for_udp_event(
     let Some(process_id) = multitask::current_user_process_id() else {
         return Err(LINUX_EINVAL);
     };
-    let generation =
-        broker_ops::waitset_broker_ops::published_provider_readiness(WAITSET_PROVIDER_NETD, token)
-            .map_or(1, |(_, generation)| generation);
+    let generation = service_ops::vfs_socket::netd_wait_generation(token, epoch).unwrap_or(1);
     let observation = [ProviderObservation {
         provider: WAITSET_PROVIDER_NETD,
         object_id: token,

@@ -40,6 +40,7 @@ mod glass;
 mod icons;
 
 pub(crate) use background::{DesktopBackground, start_desktop_background_loader};
+pub(crate) use chrome::RailSurface;
 pub(crate) use fragments::WaylandOpaqueCacheEntry;
 
 const SLOW_DESKTOP_REFRESH_THRESHOLD: Duration = Duration::from_millis(8);
@@ -3149,10 +3150,12 @@ fn refresh_desktop_surface(state: &mut AppState) {
         // rebuilds. Restoring only the chrome's own strips left every pixel
         // outside them at its initial zero, which showed up as black bands
         // between the desktop and the dock.
-        reset_desktop_pixels(
-            &mut state.desktop_cache.pixels,
-            &state.desktop_cache.background_pixels,
-        );
+        if !core::mem::take(&mut state.desktop_cache.clean_substrate) {
+            reset_desktop_pixels(
+                &mut state.desktop_cache.pixels,
+                &state.desktop_cache.background_pixels,
+            );
+        }
         let taskbar = taskbar_rail_rect(width, height);
 
         let strips_elapsed = refresh_started.elapsed();
@@ -3168,7 +3171,7 @@ fn refresh_desktop_surface(state: &mut AppState) {
             pixels: state.desktop_cache.background_pixels.as_slice(),
             stride: width,
         };
-        chrome::draw_rail_panel(&mut canvas, backdrop, taskbar);
+        chrome::draw_rail_panel(&mut canvas, backdrop, taskbar, &mut state.desktop_cache.rail);
         let rails_elapsed = rails_started.elapsed();
 
         let launchers_started = Instant::now();

@@ -20,6 +20,7 @@ pub mod proc_exit_watch;
 pub mod platform;
 pub mod winsrv;
 mod vfs_executable_snapshot;
+mod vfs_library_read;
 mod vfs_shared_backing;
 pub use activation_batch::*;
 pub use affinity::*;
@@ -43,6 +44,7 @@ pub use proc_exit_watch::*;
 pub use platform::*;
 pub use winsrv::*;
 pub use vfs_executable_snapshot::*;
+pub use vfs_library_read::*;
 pub use vfs_shared_backing::*;
 pub const SYS_RUSTOS_DEBUG_PRINT: u64 = 0x5255_0001;
 /// Rootd-only pre-loader launch using `RustosBootstrapSpawnArgs` ABI v1.
@@ -365,8 +367,8 @@ pub const SYS_RUSTOS_SCHEDULING_CONTEXT_GRANT_BROKER: u64 = 0x5255_004d;
 pub const SYS_RUSTOS_PRODUCT_MILESTONE: u64 = 0x5255_0046;
 /// VfsPolicy-only bounded pull of kernel-attested raw `/proc/<pid>` facts.
 pub const SYS_RUSTOS_PROC_FACTS_BROKER: u64 = 0x5255_0066;
-/// InputPolicy-only proof of the received READ request's live subject and fd.
-pub const SYS_RUSTOS_INPUT_READ_CHECK_BROKER: u64 = 0x5255_0068;
+/// InputPolicy-only copyout of a staged prefix through an exact live READ permit.
+pub const SYS_RUSTOS_INPUT_READ_COMMIT_BROKER: u64 = 0x5255_0068;
 /// VfsPolicy-only custody of the Ring 0 clean file-page cache data plane.
 ///
 /// Ring 3 `vfsd` owns namespace resolution, permissions, FAT extent maps,
@@ -657,7 +659,10 @@ pub const IPC_SERVICE_STORAGED: u64 = 7;
 pub const IPC_SERVICE_INPUTD: u64 = 8;
 pub const IPC_SERVICE_PROCD: u64 = 9;
 pub const IPC_SERVICE_ROOTD: u64 = 10;
-pub const IPC_SERVICE_SESSIOND: u64 = 11;
+/// Session policy endpoint published by runtimed, not the legacy sessiond binary.
+pub const IPC_SERVICE_SESSION_RUNTIME: u64 = 11;
+/// Historical name retained for source and wire compatibility.
+pub const IPC_SERVICE_SESSIOND: u64 = IPC_SERVICE_SESSION_RUNTIME;
 pub const IPC_SERVICE_PAGERD: u64 = 12;
 // Service identity 13 is permanently unassigned.
 pub const IPC_SERVICE_UISERVER: u64 = 14;
@@ -1109,9 +1114,12 @@ pub const VFS_IPC_OP_CHECKPOINT_ACK: u16 = 25;
 pub const VFS_IPC_OP_FILE_IDENTITY: u16 = 26;
 /// Pager-service-only whole-file read for the shared library cache. `path` names
 /// an absolute file; `arg0` is a page-aligned offset and `arg1` the byte count
-/// (at most `VFS_LIBRARY_READ_MAX_BYTES`). The reply payload is one
-/// `VfsFileIdentityWire` (all zero when the file is not on the immutable volume,
-/// `aux == 0`) followed by the bytes read; `value` is the file length.
+/// (at most `VFS_LIBRARY_READ_MAX_BYTES`). Background warm reads use zero
+/// `arg2` and no payload. Fault fills set `arg2` to the exact CLOCK_MONOTONIC
+/// request end and carry the expected `VfsFileIdentityWire` as their entire
+/// payload. `arg3` remains reserved. The reply payload is a file identity
+/// (all zero when not attested, `aux == 0`) followed by the bytes read;
+/// `value` is the file length.
 pub const VFS_IPC_OP_LIBRARY_READ: u16 = 27;
 pub const VFS_IPC_OP_PWRITE64: u16 = 28;
 pub const VFS_IPC_OP_FSYNC: u16 = 29;
@@ -1149,11 +1157,8 @@ pub const VFS_IPC_OP_FCHMOD: u16 = 36;
 pub const VFS_IPC_OP_FALLOCATE: u16 = 37;
 pub const VFS_FALLOC_FL_KEEP_SIZE: u64 = 0x01;
 pub const VFS_FALLOC_FL_PUNCH_HOLE: u64 = 0x02;
-/// `VfsIpcRequest::flags` marker of a request netd sends for the AF_UNIX path
-/// namespace (`MKNOD(S_IFSOCK)`, `NEWFSTATAT`/`STATX`, non-directory
-/// `UNLINKAT`) with the binding caller's `euid`/`egid`. vfsd honours it only
-/// from the live netd owner and only for those shapes; any other sender is
-/// `EACCES`. See `vfsd::netd_namespace_admission`.
+/// Retired VFS IPC AF_UNIX delegation marker. Reserved, never reinterpreted;
+/// vfsd rejects requests carrying this bit. Kernel compat now owns AF_UNIX.
 pub const VFS_REQUEST_FLAG_NETD_SOCKET_NODE: u32 = 0x8000_0000;
 pub const VFS_MKNOD_S_IFMT: u64 = 0o170000;
 pub const VFS_MKNOD_S_IFSOCK: u64 = 0o140000;
@@ -1900,6 +1905,14 @@ pub const NET_BROKER_OP_UDP_RX_MAP: u16 = 0x801c;
 pub const NET_BROKER_OP_UDP_RX_ATTACH: u16 = 0x801d;
 pub const NET_BROKER_OP_UDP_RX_CONTROL: u16 = 0x801e;
 pub const NET_BROKER_OP_UDP_LOCAL_ROUTE: u16 = 0x8021;
+/// Installs netd's exact-epoch, size-sealed immediate epoll levels.
+pub const NET_BROKER_OP_READINESS_MAP: u16 = 0x8022;
+/// Installs netd's size-sealed exact-epoch socket option projection.
+pub const NET_BROKER_OP_SOCKET_OPTIONS_MAP: u16 = 0x8023;
+/// Prepare an unbound TCP/UDP socket and publish its initial waitset
+/// generation in the same broker turn. The normal version-2 descriptor
+/// request is in arg0 and arg1 holds the nonzero initial generation.
+pub const NET_BROKER_OP_PREPARE_SOCKET_SEEDED: u16 = 0x8024;
 pub const UDP_RX_FREEZE: u64 = 0;
 pub const UDP_RX_THAW: u64 = 1;
 pub const UDP_RX_RETIRE: u64 = 2;
@@ -2113,6 +2126,9 @@ pub const LOADER_SPAWN_MAX_ARG_COUNT: usize = 32;
 pub const LOADER_SPAWN_MAX_ENV_COUNT: usize = 64;
 pub const LOADER_SPAWN_FLAG_IMMEDIATE_HANDOFF: u32 = 1 << 1;
 pub const LOADER_SPAWN_FLAG_DEFER_START: u32 = 1 << 2;
+/// BEGIN-only transport hint: the caller also allowed loaderd to notify its
+/// completion endpoint. This bit is never passed to the process broker.
+pub const LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER: u32 = 1 << 3;
 pub const IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION: u16 = 1;
 /// Wait for an authorized service publication without pinning a starting PID.
 /// Requires `expected_pid == 0`; the resulting call grant is still tied to the
@@ -2139,11 +2155,10 @@ pub const PROCD_OP_SELECT_SIGNAL: u16 = 9;
 /// (`PROCD_NOT_ACCEPTED_*`) and the fork-completion epoch observed at refusal
 /// time in `result`.
 pub const PROCD_STATUS_NOT_ACCEPTED: i32 = 1 << 16;
-/// Whether a procd operation is in the SLOW work class: it can wait on the
-/// kernel process broker or on loaderd for milliseconds to seconds. Procd runs
-/// SLOW requests on executor threads (the receiver hands off the reply
-/// capability), so compat sends them with detachable reply authority; every
-/// other operation is SHORT and is answered on the receiving thread.
+/// Whether a procd operation always needs a SLOW executor (kernel process
+/// broker or loaderd waits). This is not a transport selector: an otherwise
+/// SHORT request can still park behind fork inheritance and be resumed by
+/// another thread. Compat always supplies detachable reply authority.
 pub const fn procd_op_is_slow(op: u16) -> bool {
     matches!(op, PROCD_OP_EXECVE | PROCD_OP_EXECVEAT | PROCD_OP_FORK)
 }
@@ -2476,6 +2491,9 @@ pub const COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK: u16 = 28;
 pub const COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH: u16 = 31;
 /// Exact live initd registers an endpoint it has granted rootd permission to notify.
 pub const COMMERCIAL_MAX_ROOTD_OP_SUPERVISION_WATCH: u16 = 32;
+/// Exact initd reads/adopts a bounded generation-stamped set of direct leases
+/// (component-model lease_snapshot batch wire; all scalar args zero).
+pub const COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH: u16 = 36;
 /// Upper bound on frames per `PROVIDER_RECEIPT_ACK_BATCH` (the 4 KiB request
 /// payload would hold 23; 16 keeps the retired mask and latency bounded).
 pub const PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES: usize = 16;
@@ -2586,7 +2604,7 @@ pub const COMMERCIAL_MAX_INPUTD_OP_EVDEV_TRANSLATE: u16 = 3;
 pub const COMMERCIAL_MAX_INPUTD_OP_LAYOUT_POLICY: u16 = 4;
 pub const COMMERCIAL_MAX_INPUTD_OP_DROP_POLICY: u16 = 5;
 pub const COMMERCIAL_MAX_INPUTD_OP_INPUT_STATS: u16 = 6;
-pub const COMMERCIAL_MAX_INPUTD_OP_POINTER_SURFACE_POLICY: u16 = 11;
+// Inputd operation 11 (POINTER_SURFACE_POLICY) is retired.
 pub const COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY: u16 = 1;
 pub const COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN: u16 = 2;
 pub const COMMERCIAL_MAX_STORAGED_OP_ROOT_VOLUME_SELECT: u16 = 3;
@@ -3038,8 +3056,8 @@ impl CommercialMaxProtocolResponse {
     }
 }
 
-/// Short rootd checkpoint frames are distinguished from the legacy envelope
-/// by their exact wire length. They carry no path, descriptors or capabilities.
+/// Short rootd checkpoint/provider frames are distinguished from the legacy
+/// envelope by their exact wire length. They carry no path, descriptors or capabilities.
 /// Only the prefix through the declared payload is transmitted.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -3052,16 +3070,25 @@ pub struct RootdCheckpointRequestPrefix {
 }
 
 impl RootdCheckpointRequestPrefix {
+    pub const fn standalone_provider_op(op: u16) -> bool {
+        matches!(op,
+            COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE
+            | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_RELEASE
+            | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CANCEL
+            | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK
+            | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH)
+    }
+
     pub fn allows(header: CommercialMaxProtocolHeader) -> bool {
         header.protocol == COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR
-            && matches!(header.op,
+            && (Self::standalone_provider_op(header.op) || matches!(header.op,
                 COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH
                 | COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN
                 | COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH
-                | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE)
+                | COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE))
     }
 
     pub fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
@@ -3071,6 +3098,10 @@ impl RootdCheckpointRequestPrefix {
         let prefix = unsafe { bytes.as_ptr().cast::<Self>().read_unaligned() };
         (Self::allows(prefix.header)
             && prefix.reserved == 0
+            // For standalone accounting the canonical IDL payload, not
+            // checkpoint addressing fields, carries the exact ticket.
+            && (!Self::standalone_provider_op(prefix.header.op)
+                || (prefix.service == 0 && prefix.cursor == 0))
             && checkpoint_frame_len(core::mem::size_of::<Self>(), prefix.payload_len)
                 == Some(bytes.len()))
             .then_some((prefix, payload))
@@ -3394,14 +3425,14 @@ pub const INPUT_STATS_FLAG_PENDING_POINTER_POSITION: u32 = 1 << 1;
 /// and can no longer advance the DVM ring. The kernel broker transfers only
 /// fixed, generation-stamped transport records. Mixed images fail closed at
 /// the broker version gate.
-pub const INPUTD_IPC_ABI_VERSION: u16 = 6;
+pub const INPUTD_IPC_ABI_VERSION: u16 = 7;
 pub const INPUTD_IPC_OP_PING: u16 = 1;
 pub const INPUTD_IPC_OP_STATS: u16 = 2;
 // Operation 3 (AUTHORIZE_READ) was retired in v6. READ is one transaction.
 /// Retired in ABI v5; stale requests receive `EINVAL`.
 pub const INPUTD_IPC_OP_DRAIN_INGEST: u16 = 4;
 pub const INPUTD_IPC_OP_READ: u16 = 5;
-pub const INPUTD_IPC_OP_SET_POINTER_SURFACE: u16 = 6;
+// Operation 6 (SET_POINTER_SURFACE) is retired; display geometry belongs to the compositor.
 pub const INPUTD_ACCESS_NATIVE: u16 = 1;
 pub const INPUTD_ACCESS_EVDEV: u16 = 2;
 pub const INPUTD_READ_PAYLOAD_CAPACITY: usize = 32 * 1024;
@@ -3520,18 +3551,18 @@ pub struct InputdIpcRequest {
     pub reserved0: u16,
     pub reserved1: u32,
     pub requested_len: u64,
+    /// One exact kernel-issued READ attempt. Zero for non-READ operations.
+    pub read_permit: u64,
 }
 
+/// Inputd stages this source prefix in its own memory. The destination,
+/// descriptor identity and deadline never come from the daemon.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct InputdPointerSurfaceRequest {
-    pub version: u16,
-    pub op: u16,
-    pub flags: u32,
-    pub width: u32,
-    pub height: u32,
-    pub reserved0: u32,
-    pub generation: u64,
+pub struct InputdReadCommitArgs {
+    pub request: InputdIpcRequest,
+    pub source_ptr: u64,
+    pub source_len: u64,
 }
 
 #[repr(C)]
@@ -3552,31 +3583,20 @@ pub struct InputdReadHeader {
     pub op: u16,
     pub status: i32,
     pub flags: u32,
-    pub payload_len: u32,
+    /// Already copied into the calling process by the READ commit broker.
+    pub copied_len: u32,
 }
 
 pub const INPUTD_READ_HEADER_BYTES: usize = core::mem::size_of::<InputdReadHeader>();
 
-/// Staging buffer, not a fixed IPC length: only the header and live payload
-/// are transmitted; a refused read has no payload.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InputdReadResponse {
-    pub header: InputdReadHeader,
-    pub payload: [u8; INPUTD_READ_PAYLOAD_CAPACITY],
-}
-
-impl Default for InputdReadResponse {
+impl Default for InputdReadHeader {
     fn default() -> Self {
         Self {
-            header: InputdReadHeader {
-                version: INPUTD_IPC_ABI_VERSION,
-                op: INPUTD_IPC_OP_READ,
-                status: 0,
-                flags: 0,
-                payload_len: 0,
-            },
-            payload: [0; INPUTD_READ_PAYLOAD_CAPACITY],
+            version: INPUTD_IPC_ABI_VERSION,
+            op: INPUTD_IPC_OP_READ,
+            status: 0,
+            flags: 0,
+            copied_len: 0,
         }
     }
 }
@@ -4535,6 +4555,17 @@ pub const fn net_broker_socket_publication_shape_valid(
             || net_broker_netlink_socket_shape_valid(publication.domain, publication.socket_type, publication.protocol))
 }
 
+/// Additional shape of the seeded prepare operation. The base reply-bound
+/// descriptor shape and live authority must also be checked separately.
+pub const fn net_broker_socket_seed_valid(
+    publication: &NetBrokerPrepareSocketPublication, generation: u64,
+) -> bool {
+    generation != 0 && generation >> 63 == 0
+        && net_broker_inet_socket_shape_valid(
+            publication.domain, publication.socket_type, publication.protocol)
+        && publication.protocol != 1 // ICMP remains on the legacy path.
+}
+
 #[cfg(kani)]
 mod net_broker_socket_publication_verification {
     use super::*;
@@ -5329,12 +5360,12 @@ pub struct LoaderSpawnRequest {
     /// against the capacity it observes at launch, exactly or by refusal.
     pub application_request: crate::application_request::ApplicationRequest,
     pub scheduling_context: RustosSchedulingContextAuthority,
-    /// Begin requests only (zero on POLL_WORK/CANCEL_WORK): an endpoint the
-    /// requester owns and opened to vfsd with `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`.
-    /// loaderd forwards it on the vfsd snapshot OPEN, so vfsd ends the
-    /// requester's bounded wait when the image is staged instead of the
-    /// requester sleeping a fixed interval between POLL_WORKs. A hint only:
-    /// zero, or an endpoint that did not allow vfsd, leaves the poll cadence.
+    /// Begin requests only (zero on POLL_WORK/CANCEL_WORK): a requester-owned
+    /// endpoint opened to vfsd. With COMPLETION_AT_LOADER the requester also
+    /// allows loaderd; loaderd may then wake it once PREPARE ends, forwarding
+    /// the vfsd wake directly only if its own receive grant was unavailable.
+    /// A hint, never completion or process authority: checked POLL/CANCEL and
+    /// the absolute lease still apply.
     pub completion_endpoint: u64,
     pub exec_path: [u8; LOADER_SPAWN_EXEC_PATH_CAPACITY],
     pub argv_bytes: [u8; LOADER_SPAWN_ARG_BYTES],

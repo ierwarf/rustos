@@ -129,6 +129,15 @@ impl<T, P: Park> ParkMutex<T, P> {
         ParkGuard { lock: self, data: PhantomData }
     }
 
+    /// Takes the lock only if immediately available. A refused attempt
+    /// must not mark the lock contended or arm a waiter.
+    pub fn try_lock(&self) -> Option<ParkGuard<'_, T, P>> {
+        self.word
+            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| ParkGuard { lock: self, data: PhantomData })
+    }
+
     #[cold]
     fn lock_contended(&self) {
         for _ in 0..SPINS_BEFORE_PARK {
@@ -191,5 +200,28 @@ impl<T, P: Park> DerefMut for ParkGuard<'_, T, P> {
 impl<T, P: Park> Drop for ParkGuard<'_, T, P> {
     fn drop(&mut self) {
         self.lock.unlock();
+    }
+}
+
+#[cfg(test)]
+mod try_lock_tests {
+    use super::*;
+
+    #[test]
+    fn refused_try_lock_does_not_park_or_mark_waiters() {
+        fn unexpected_wait(_: &AtomicU32, _: u32) {
+            panic!("nonblocking check registered a waiter");
+        }
+        fn unexpected_wake(_: &AtomicU32) {
+            panic!("failed try_lock must not mark a holder contended");
+        }
+        // SAFETY: callbacks inspect/mutate no shared state and never retain addresses.
+        let park = unsafe { FnPark::new(unexpected_wait, unexpected_wake) };
+        let lock = ParkMutex::new(1, park);
+        let mut guard = lock.lock();
+        assert!(lock.try_lock().is_none());
+        *guard = 2;
+        drop(guard);
+        assert_eq!(*lock.try_lock().unwrap(), 2);
     }
 }

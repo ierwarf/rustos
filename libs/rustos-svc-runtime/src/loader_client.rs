@@ -130,10 +130,16 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
         || request.deadline_ns == 0 || request.work_id != 0 || request.requester_pid == 0
     { return Err(22); }
     let deadline = AbsoluteDeadline::at(request.deadline_ns);
-    // vfsd ends the wait below the moment the image is staged. `None` (no free
-    // slot, grant refused) keeps the fixed poll delay.
+    // Loaderd normally wakes us only when its complete PREPARE is resident.
+    // Authorize VFSD too: older callers and a loader whose own grant failed
+    // keep the direct per-snapshot wake. Missing grants use the fixed delay.
     let mut pacer = crate::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
+    let loader_notify = pacer.allow_fallback_notifier(IPC_SERVICE_LOADERD);
     let mut begin_request = *request;
+    begin_request.flags &= !LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
+    if loader_notify {
+        begin_request.flags |= LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
+    }
     begin_request.completion_endpoint = pacer.endpoint();
     let request = &begin_request;
     let (response, state) = begin_work(
@@ -161,8 +167,8 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
     let mut completed = response.completed_bytes;
     let mut total = response.file_bytes;
     loop {
-        // A pending reply means loaderd is waiting on one vfsd job, and vfsd
-        // notifies this pacer when it ends: park for that, then read once.
+        // Park for the prepared image (or a legacy per-snapshot wake). Only
+        // an authenticated terminal POLL can commit or return child custody.
         if pacer.event_driven() {
             let remaining = deadline.remaining_ns(crate::syscall::monotonic_nanos()).ok_or(110)?;
             let remaining_ms = remaining / NANOS_PER_MILLI;

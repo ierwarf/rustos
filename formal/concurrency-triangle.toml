@@ -870,7 +870,7 @@ herd_test = "formal/litmus/rc11/dvm_block_completion_consumer.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_block_completion_consumer.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["completion_record(self, self.completion_consumer).ok_or(DvmBlockError::Protocol)?;\n            let record = read_record(source);", "COMPLETION_CONSUMER_OFFSET,\n                self.completion_consumer,", "it stays reserved by `pending` until finish).\n                Ordering::Release,"] },
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["completion_record(self, self.completion_consumer).ok_or(DvmBlockError::Protocol)?;\n            let record = read_record(source);", "COMPLETION_CONSUMER_OFFSET, self.completion_consumer, Ordering::Release,"] },
   { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["COMPLETION_CONSUMER_OFFSET,\n                            __ATOMIC_ACQUIRE);", "completion_producer - completion_consumer >=\n                    DVM_BLOCK_QUEUE_DEPTH"] },
 ]
 
@@ -903,7 +903,7 @@ herd_test = "formal/litmus/rc11/dvm_block_request_producer.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_block_request_producer.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["write_record(request_destination, &record);\n        self.request_producer += 1;", "REQUEST_PRODUCER_OFFSET,\n            self.request_producer,", "the single producer (this STATE holder) writes it.\n            Ordering::Release,"] },
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["write_record(request_destination, &record);\n        self.request_producer += 1;", "REQUEST_PRODUCER_OFFSET, self.request_producer, Ordering::Release,"] },
   { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["load_cursor(state->transport.base, REQUEST_PRODUCER_OFFSET,\n                        __ATOMIC_ACQUIRE);", "while (request_consumer < request_producer) {", "decode_request(request_record, &request)"] },
 ]
 
@@ -925,7 +925,7 @@ herd_test = "formal/litmus/rc11/dvm_display_gpu_slot_publish.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_display_gpu_slot_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(capability.generation, Ordering::Release);", "self.submit_value.store(capability.submit_value, Ordering::Release);", "// ORDERING: AcqRel publishes SUBMITTED after the staged Release stores;", "// ORDERING: AcqRel pairs with the publication CAS so the staged words are visible"] },
+  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(capability.generation, Ordering::Release);", "self.submit_value.store(capability.submit_value, Ordering::Release);", ".compare_exchange(WRITING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire,)", ".compare_exchange(SUBMITTED, WRITING, Ordering::AcqRel, Ordering::Acquire,)"] },
   { source = "kernel/io-manager/src/io/dvm_display.rs", text = ["|| !GPU_SLOTS[slot].publish_submitted()", "match GPU_SLOTS[slot].claim_retire() {", "let staged = GPU_SLOTS[slot].capability();"] },
 ]
 
@@ -936,7 +936,7 @@ herd_test = "formal/litmus/rc11/dvm_display_gpu_slot_release.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_display_gpu_slot_release.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(0, Ordering::Release);", "self.submit_value.store(0, Ordering::Release);", "// ORDERING: Release FREE is last; pairs with the next submitter's AcqRel claim CAS.", "// ORDERING: the AcqRel CAS claims the slot; Acquire pairs with the Release"] },
+  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(0, Ordering::Release);", "self.submit_value.store(0, Ordering::Release);", "self.state.store(FREE, Ordering::Release);", ".compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Acquire,)"] },
   { source = "kernel/io-manager/src/io/dvm_display.rs", text = ["GPU_SLOTS[slot].clear_capability();", "GPU_SLOTS[slot].release();", "if !GPU_SLOTS[slot].claim_write() {"] },
 ]
 

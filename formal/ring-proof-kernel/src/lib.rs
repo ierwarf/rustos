@@ -378,6 +378,10 @@ mod lane_waitset_audit_concurrency;
 #[cfg(test)]
 mod b_waitset_epoch_concurrency;
 #[cfg(test)]
+mod netd_immediate_concurrency;
+#[cfg(test)]
+mod netd_socket_options_concurrency;
+#[cfg(test)]
 mod lane_hal_cpu_concurrency;
 #[cfg(test)]
 mod lane_pager_epoch_concurrency;

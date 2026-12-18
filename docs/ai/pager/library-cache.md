@@ -23,6 +23,15 @@ file is in the early-system authenticated allowlist. The warm worker reads
 this policy once VFS is available. Allowlist membership alone does not prove
 that a particular library was selected or its contents published.
 
+The ABI library-read decoder shares one opcode/deadline discriminator
+between native request fields and exact-size frame bytes. Compat treats a
+full-size library request with a nonzero deadline as queued, even when vfsd
+later rejects its fields; transport is not read authority. Vfsd still owns
+generic VFS framing, sender validation and backing policy. The cold payload
+check rejects a wrong reserved field or declared identity length before
+checking expiry, then accepts only one canonical demand-eligible identity.
+A warm request has a zero deadline and stays on the receive owner.
+
 The warm worker must send the current `VFS_IPC_ABI_VERSION` on every library
 read. A zero-initialized/version-zero request is rejected by vfsd's ordinary
 wire validation with `EINVAL` before the manifest or file is read; retrying
@@ -112,7 +121,7 @@ Implemented design (differs from the earlier memfd-record plan; no memfd exists)
    generation, length, immutable flag) from the storage layer's read map, never
    from a path hash. `VFS_IPC_OP_FILE_IDENTITY` (26) answers by `remote_id`;
    `VFS_IPC_OP_LIBRARY_READ` (27) is pagerd-only (`validate_service_owner`) and
-   returns identity plus a page-aligned chunk (at most 8 pages). Early-system
+   returns identity plus bytes at a page-aligned offset (at most 15 pages). Early-system
    image files (libc, libgcc_s) have no storage read map, so vfsd attests them
    as volume `VFS_EARLY_SYSTEM_VOLUME_ID`, object = SHA-256 prefix of the
    image-relative path, generation/epoch/mount_gen 1, immutable; the image
@@ -120,6 +129,13 @@ Implemented design (differs from the earlier memfd-record plan; no memfd exists)
    client's pid: only syscalld may send it naming another pid (tid must match),
    because the mapping broker asks on behalf of the guest that owns the handle.
    rootd routes PAGERD to VFSD for the library read op only.
+   Cold reads carry the exact attested identity and fault's absolute end.
+   The kernel forces that wire shape onto its process-owned queued reply lane;
+   vfsd validates the live pager sender and hands the one-shot reply to bounded
+   file workers. No worker consumes a receive-thread rendezvous reply. The
+   warm path retains its old request/reply contract. Cold workers check the
+   mounted source and generation again after reading; only an exact immutable
+   map may reuse the existing sealed executable snapshot, without storage IPC.
 2. **Registry.** `kernel/compat/src/library_cache.rs` holds at most 128 sealed
    objects, 1024 pages each, 12288 reserved pages total, built through
    `SYS_RUSTOS_LIBRARY_OBJECT` (create / supply_page / seal / retire), which
@@ -226,29 +242,21 @@ larger first) until the shortfall is covered, logging
 `pagerd: library cache reclaimed objects= pages= free= kept=`. Retirement is
 permanent for the lease (no re-warm). See the bounded reclaim proof below.
 
-Not done:
-- Fault-driven serving of a post-mmap miss is not built (not needed under the
-  invariant above).
-- Re-warming a retired object after pressure subsides.
-- Phase 2 (large/rare lazy files through pagerd miss I/O, read-ahead capped at
-  16 pages) is not started, deliberately. Precise blockers found by reading the
-  code (2026-11-13), each a prerequisite, none scaffolded:
-  1. pagerd's fault resolver answers only anonymous first touch
-     (`resolve_anonymous_first_touch` -> `PAGER_ACTION_MAP_ZEROED`); the
-     `FILE_PRIVATE` fault path has no reply action that installs a pager-owned
-     frame, and `main.rs` returns `NotManaged` for everything else.
-  2. The kernel publishes a `FILE_PRIVATE` VMA only together with fully
-     installed leaves (`map_library_alias`); a demand-populated VMA needs a new
-     publish mode, per-page miss state, and fork/unmap/quota rules for
-     unpopulated pages (today none exists, which is what makes fork safe).
-  3. pagerd has no general immutable-volume range read: `VFS_IPC_OP_LIBRARY_READ`
-     answers by a client `remote_id` that pagerd cannot name, so a new vfsd op
-     keyed by an attested identity (with forged-identity and stale-generation
-     checks) is required, plus quota charging to the faulting process.
-  4. Timeout-late-apply for a miss reply needs the fixed-rendezvous adoption
-     (`file_source.rs`) extended from anonymous to file pages.
-  Doing this as one connected slice needs a KVM-verified kernel+pagerd+vfsd
-  change; without KVM in this stage it would be unverifiable scaffolding.
+**Cold demand faults (current path).** A resident page can be mapped without
+VFS. On a cold file/image fault, the kernel dispatches an exact VMA/fault token;
+pagerd asks for its attested file identity and reads up to 15 pages. Its request
+to vfsd carries that identity and the original fault's monotonic deadline.
+Neither the IPC nor downstream storage read renews it. vfsd rejects an overdue
+request before read admission and requires the exact bytes before publishing.
+Bootstrap-image reads are detached. FAT data reads use an owned read map outside
+the global namespace lock, verifying the mounted provider, map generation, length
+and absence of mutable overlays before and after I/O. A replaced source may not
+fall back to a path read. Kernel supply still validates the fault token and
+rights and owns frame publication; pagerd returns the COW grant, not a PTE.
+The background warmer still uses its own bounded path-based request. The cold
+read's receive turn is still synchronous; detaching it from the receive owner
+is separate from detaching the global storage lock. Re-warming retired objects
+after pressure remains unsupported.
 
 Reclaim proof (runtime-proven, 1 vCPU; the probe maps before the hog's 3 s start delay):
 `pagerd: library cache reclaimed objects=6 pages=1438 free=107552 kept=0`,

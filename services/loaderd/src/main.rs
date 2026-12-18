@@ -25,59 +25,58 @@ extern crate alloc;
 
 use alloc::ffi::CString;
 use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::{size_of, MaybeUninit};
 #[cfg(not(test))]
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rustos_image_admission::{
-    admit_elf64_image, admit_native_abi_stamp, admit_pe64_image_headers,
-    apply_pe64_base_relocations, validate_pe64_import_table, ByteAdmissionError,
-    NativeAbiRefusal,
-};
 use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 use rustos_user_abi::performance::EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
-    loader_service_role_allows_operation, CommercialMaxCapabilityLeaseWire,
-    CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
-    CommercialMaxProtocolResponse, IpcCallWithHandlesArgs, LoaderActivateBatchRequest,
+    loader_service_role_allows_operation, CommercialMaxProtocolRequest,
+    CommercialMaxProtocolResponse, LoaderActivateBatchRequest,
     LoaderActivateBatchResponse, LoaderSpawnRequest, LoaderSpawnResponse,
-    RustosProcAbortBrokerArgs, RustosProcActivateBatchBrokerArgs, RustosProcActivateBrokerArgs,
-    RustosProcMapDataBrokerArgs, RustosProcMapFileBatchBrokerArgs, RustosProcMapFileBatchEntry,
-    RustosProcMapZeroedBrokerArgs, RustosProcPrepareBrokerArgs,
-    RustosProcSetLinuxRuntimeBrokerArgs, RustosProcSetWindowsRuntimeBrokerArgs,
-    VfsExecutableSnapshotRequest, VfsExecutableSnapshotResponse,
-    COMMERCIAL_MAX_LOADERD_OP_AUXV_PLAN, COMMERCIAL_MAX_LOADERD_OP_ELF_RUNTIME_PLAN,
-    COMMERCIAL_MAX_LOADERD_OP_IMAGE_PROBE, COMMERCIAL_MAX_LOADERD_OP_IMPORT_POLICY,
-    COMMERCIAL_MAX_LOADERD_OP_INTERPRETER_PLAN, COMMERCIAL_MAX_LOADERD_OP_MAP_PLAN,
-    COMMERCIAL_MAX_LOADERD_OP_PE_RUNTIME_PLAN, COMMERCIAL_MAX_LOADERD_OP_STAGE_RELEASE, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
-    COMMERCIAL_MAX_PROTOCOL_LOADERD, IPC_SERVICE_INITD, IPC_SERVICE_LOADERD, IPC_SERVICE_PROCD,
-    IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND, IPC_SERVICE_VFSD, LOADER_ACTIVATE_BATCH_ABI_VERSION,
+    RustosProcAbortBrokerArgs, RustosProcActivateBatchBrokerArgs,
+    RustosProcActivateBrokerArgs, RustosProcPrepareBrokerArgs,
+    RustosProcSetWindowsRuntimeBrokerArgs,
+    COMMERCIAL_MAX_LOADERD_OP_AUXV_PLAN,
+    COMMERCIAL_MAX_LOADERD_OP_ELF_RUNTIME_PLAN, COMMERCIAL_MAX_LOADERD_OP_IMAGE_PROBE,
+    COMMERCIAL_MAX_LOADERD_OP_IMPORT_POLICY, COMMERCIAL_MAX_LOADERD_OP_INTERPRETER_PLAN,
+    COMMERCIAL_MAX_LOADERD_OP_MAP_PLAN, COMMERCIAL_MAX_LOADERD_OP_PE_RUNTIME_PLAN,
+    COMMERCIAL_MAX_LOADERD_OP_STAGE_RELEASE, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+    IPC_SERVICE_INITD, IPC_SERVICE_LOADERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD,
+    IPC_SERVICE_SESSIOND, IPC_SERVICE_VFSD, LOADER_ACTIVATE_BATCH_ABI_VERSION,
     LOADER_ACTIVATE_BATCH_MAX_TARGETS, LOADER_OP_ACTIVATE, LOADER_OP_ACTIVATE_BATCH,
     LOADER_OP_EXEC_TARGET, LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION,
-    LOADER_SPAWN_ARG_BYTES, LOADER_SPAWN_ENV_BYTES, LOADER_SPAWN_EXEC_PATH_CAPACITY,
     LOADER_SPAWN_MAX_ARG_COUNT, LOADER_SPAWN_MAX_ENV_COUNT, PROC_BROKER_ABI_VERSION,
-    PROC_BROKER_BATCH_CAPACITY, PROC_BROKER_DATA_PAYLOAD_CAPACITY, PROC_BROKER_FORMAT_ELF64,
-    PROC_BROKER_FORMAT_PE64, PROC_BROKER_LINUX_INTERP_PATH_CAPACITY, PROC_BROKER_MAP_EXEC,
-    PROC_BROKER_MAP_PRIVATE, PROC_BROKER_MAP_READ, PROC_BROKER_MAP_WRITE,
-    PROC_BROKER_USER_SPACE_BASE, PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
-    SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED, SYS_RUSTOS_PROC_ABORT_BROKER,
-    SYS_RUSTOS_PROC_ACTIVATE_BATCH_BROKER, SYS_RUSTOS_PROC_ACTIVATE_BROKER,
-    SYS_RUSTOS_PROC_MAP_DATA_BROKER, SYS_RUSTOS_PROC_MAP_FILE_BATCH_BROKER,
-    SYS_RUSTOS_PROC_MAP_ZEROED_BROKER, SYS_RUSTOS_PROC_PREPARE_BROKER,
-    SYS_RUSTOS_PROC_SET_LINUX_RUNTIME_BROKER, SYS_RUSTOS_PROC_SET_WINDOWS_RUNTIME_BROKER,
-    SYS_RUSTOS_SCHED_DEMOTE_SELF, VFS_IPC_PATH_CAPACITY,
+    PROC_BROKER_FORMAT_ELF64, PROC_BROKER_FORMAT_PE64,
+    PROC_BROKER_LINUX_INTERP_PATH_CAPACITY, PROC_BROKER_USER_SPACE_BASE,
+    PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
+    SYS_RUSTOS_PROC_ABORT_BROKER, SYS_RUSTOS_PROC_ACTIVATE_BATCH_BROKER,
+    SYS_RUSTOS_PROC_ACTIVATE_BROKER, SYS_RUSTOS_PROC_PREPARE_BROKER,
+    SYS_RUSTOS_PROC_SET_WINDOWS_RUNTIME_BROKER, SYS_RUSTOS_SCHED_DEMOTE_SELF,
 };
 
-mod commit;
 mod application_launch;
-mod snapshot_client;
+mod commit;
+mod elf;
 mod image_staging;
+mod pe_loader;
+mod snapshot_client;
+mod wire;
 
 use commit::{commit_prepared_executable, LoaderOperation};
+use elf::{
+    map_executable_segments, set_linux_runtime_broker, validate_executable_fd, ExecutableAdmission,
+    ELF_INTERP_LOAD_OFFSET, ELF_MAIN_DYN_LOAD_OFFSET,
+};
+use pe_loader::{PE_LOAD_OFFSET, PE_MAX_FORWARDER_DEPTH, PE_MAX_IMAGE_BYTES, PE_MAX_IMPORT_MODULES};
+use wire::{
+    commercial_request_path, loader_capability, loader_descriptor, request_text,
+    sender_owns_any_loader_role, validate_commercial_request, validate_request,
+};
 use loaderd::application_jobs::UI_SERVER_EXEC_PATH;
 use loaderd::{
     activate_batch_targets_valid, prepare_authority, classify_loader_wire_size,
@@ -106,96 +105,7 @@ const EACCES: i32 = 13;
 const ENOEXEC: i32 = 8;
 const EOVERFLOW: i32 = 75;
 const ETIMEDOUT: i32 = 110;
-use rustos_user_abi::syscall::{
-    EXECUTABLE_IMAGE_TRANSFER_WINDOW_BYTES, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-};
-const ELF_HEADER_SIZE: usize = 64;
-const ELF_PROGRAM_HEADER_SIZE: usize = 56;
-const ELF_MAX_PROGRAM_HEADERS: u16 = 128;
-const ELF_PT_LOAD: u32 = 1;
-const ELF_PT_INTERP: u32 = 3;
-const ELF_PT_PHDR: u32 = 6;
-const ELF_PF_X: u32 = 1;
-const ELF_PF_W: u32 = 2;
-const ELF_PF_R: u32 = 4;
-const ELF_MAIN_DYN_LOAD_OFFSET: u64 = loaderd::aslr::MAIN_START;
-const ELF_INTERP_LOAD_OFFSET: u64 = loaderd::aslr::INTERPRETER_START;
-const PE_DOS_HEADER_SIZE: usize = 64;
-const PE_SIGNATURE_SIZE: usize = 4;
-const PE_FILE_HEADER_SIZE: usize = 20;
-const PE_SECTION_HEADER_SIZE: usize = 40;
-const PE_OPTIONAL_MAGIC_PE32_PLUS: u16 = 0x20b;
-const PE_MACHINE_AMD64: u16 = 0x8664;
-const PE_FILE_DLL: u16 = 0x2000;
-const PE_DIRECTORY_EXPORT: usize = 0;
-const PE_DIRECTORY_IMPORT: usize = 1;
-const PE_DIRECTORY_BASERELOC: usize = 5;
-const PE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-const PE_SCN_MEM_READ: u32 = 0x4000_0000;
-const PE_SCN_MEM_WRITE: u32 = 0x8000_0000;
-const PE_LOAD_OFFSET: u64 = loaderd::aslr::MAIN_START;
-const PE_MAX_SECTIONS: u16 = 128;
-const PE_MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
-const PE_MAX_IMPORT_MODULES: usize = 64;
-const PE_MAX_IMPORTS: usize = 65_536;
-const PE_MAX_FORWARDER_DEPTH: usize = 8;
 const ENOMEM: i32 = 12;
-/// Longest NUL-terminated name read from an untrusted PE image.
-const PE_MAX_C_STRING_BYTES: usize = 4096;
-/// Longest import DLL name that can still match a built-in system DLL alias.
-const PE_MAX_DLL_NAME_BYTES: usize = 256;
-/// Largest function table accepted from an untrusted export directory.
-const PE_MAX_EXPORTS: u32 = 65_536;
-/// Total bytes copied out of an image into name tables (imports or exports).
-const PE_MAX_NAME_TABLE_BYTES: usize = 8 * 1024 * 1024;
-const WINDOWS_DLL_REGISTRY_PATH: &str = "system/registry/compat/windows-system-dlls.txt";
-const WINDOWS_RUNTIME_STRING_LIMIT: usize = 64 * 1024;
-const WINDOWS_FILE_STRUCT_SIZE: usize = 0x30;
-const WINDOWS_LOCALE_UNSPECIFIED_CHAR: i8 = 127;
-const HANDLE_PROCESS_HEAP: u64 = 0xffff_ffff_ffff_fff0;
-
-const BUILTIN_SYSTEM_DLL_ALIASES: &[(&str, &str)] = &[
-    ("ntdll", "ntdll.dll"),
-    ("kernelbase", "kernelbase.dll"),
-    ("kernel32", "kernel32.dll"),
-    ("msvcrt", "msvcrt.dll"),
-    ("ucrtbase", "ucrtbase.dll"),
-    ("vcruntime140", "vcruntime140.dll"),
-    ("vcruntime140_1", "vcruntime140_1.dll"),
-    ("nsi", "nsi.dll"),
-    ("ws2_32", "ws2_32.dll"),
-    ("wsock32", "ws2_32.dll"),
-    ("user32", "user32.dll"),
-    ("gdi32", "gdi32.dll"),
-    ("imm32", "imm32.dll"),
-    ("api-ms-win-core-console-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-errorhandling-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-file-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-handle-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-heap-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-libraryloader-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-libraryloader-l1-2-0", "kernelbase.dll"),
-    ("api-ms-win-core-memory-l1-1-0", "kernelbase.dll"),
-    (
-        "api-ms-win-core-processenvironment-l1-1-0",
-        "kernelbase.dll",
-    ),
-    ("api-ms-win-core-processthreads-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-string-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-synch-l1-1-0", "kernelbase.dll"),
-    ("api-ms-win-core-synch-l1-2-0", "kernelbase.dll"),
-    ("api-ms-win-crt-convert-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-environment-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-heap-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-locale-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-math-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-runtime-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-stdio-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-string-l1-1-0", "ucrtbase.dll"),
-    ("api-ms-win-crt-utility-l1-1-0", "ucrtbase.dll"),
-];
-
-
 
 #[inline]
 fn boot_trace_enabled() -> bool {
@@ -206,14 +116,6 @@ fn trace_line(message: &str) {
     if boot_trace_enabled() {
         debug_line(message);
     }
-}
-
-macro_rules! trace_log {
-    ($($arg:tt)*) => {
-        if boot_trace_enabled() {
-            trace_line(&format!($($arg)*));
-        }
-    };
 }
 
 rustos_svc_runtime::entry!(service_main);
@@ -251,7 +153,15 @@ struct ParkedBegin {
 fn serve(endpoint: u64) {
     const MAX_PARKED: usize = 16;
     let mut parked = loaderd::begin_queue::BeginQueue::<ParkedBegin>::new(MAX_PARKED);
-    let mut image_work = image_staging::ImageStaging::new();
+    // The exact receiver owns the VFS tickets, so VFS wakes its public
+    // endpoint with a one-bit hint, not a second thread or a request.
+    let notify_endpoint = if rustos_svc_runtime::ipc::allow_notify_service(endpoint, IPC_SERVICE_VFSD) >= 0 {
+        endpoint
+    } else {
+        debug_line("loaderd: snapshot completion grant unavailable; retaining direct wake and backstop");
+        0
+    };
+    let mut image_work = image_staging::ImageStaging::new(notify_endpoint);
     let mut applications = loaderd::application_jobs::ApplicationJobs::default();
     let mut request = MaybeUninit::<LoaderdRecvBuffer>::uninit();
     let mut reply_cap = 0_u64;
@@ -262,6 +172,7 @@ fn serve(endpoint: u64) {
     loop {
         rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_LOADERD);
         image_work.reap();
+        image_work.pump(false);
         let now = rustos_svc_runtime::syscall::monotonic_nanos();
         let received = if let Some(received) = fused_receive.take() {
             received
@@ -275,7 +186,7 @@ fn serve(endpoint: u64) {
             size_of::<LoaderSpawnRequest>() as i64
         } else {
             let next = image_work.oldest_expiry().into_iter()
-                .chain(parked.oldest_expiry()).min();
+                .chain(image_work.next_probe()).chain(parked.oldest_expiry()).min();
             let timeout = next.map(|end| {
                 let ns = end.saturating_sub(now);
                 ns.saturating_add(NANOS_PER_MILLI - 1).saturating_div(NANOS_PER_MILLI)
@@ -285,7 +196,13 @@ fn serve(endpoint: u64) {
                 &mut sender_tid, &mut handles, timeout)
         };
         if received < 0 {
-            if received != -11 { debug_line("loaderd: recv failed"); }
+            match received {
+                // Bounded receive uses EAGAIN for both a consumed latch and
+                // an empty deadline. One bounded scan is safe for either.
+                -11 => image_work.pump(true),
+                -110 => {} // deadline; handled on the next owner turn
+                _ => debug_line("loaderd: recv failed"),
+            }
             continue;
         }
         // SAFETY: receive or the parked copy initialized exactly these bytes.
@@ -690,8 +607,8 @@ fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, 
     if boot_trace_enabled() {
         trace_line(&format!("loaderd: open done exec={exec_path}"));
     }
-    // The image was admitted (and any interpreter made resident) by PREPARE;
-    // nothing here reads a path or waits on vfsd.
+    // PREPARE admitted the primary image and staged any ELF interpreter.
+    // The PE mapping path still opens its separate registry/DLL snapshots.
     let executable_format = executable_admission.format();
     response.image_format = executable_format;
     if boot_trace_enabled() {
@@ -705,7 +622,8 @@ fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, 
     // Rootd's personality policy must grant this loader the right to launch
     // this image's personality; a refusal or an unreachable rootd fails the
     // spawn before any process state is prepared.
-    if let Err(errno) = loaderd::personality_gate::authorize_launch(executable_format) {
+    let deadline = AbsoluteDeadline::at(request.deadline_ns);
+    if let Err(errno) = loaderd::personality_gate::authorize_launch(executable_format, deadline) {
         debug_line("loaderd: personality policy refused the launch");
         let _ = syscall1(SYS_CLOSE, fd as u64);
         response.status = errno;
@@ -786,7 +704,7 @@ fn handle_placed_request(request: &LoaderSpawnRequest, job_handle: Option<u64>, 
         &executable_admission,
         &argv,
         &env,
-        AbsoluteDeadline::at(request.deadline_ns),
+        deadline,
         interpreter,
     ) {
         Ok(prepared) => prepared,
@@ -1174,70 +1092,12 @@ fn abort_prepare(prepare_handle: u64, reason: u64) {
     );
 }
 
-fn set_linux_runtime_broker(prepare_handle: u64, result: &ElfMapResult) -> Result<(), i32> {
-    let brk_start = align_up(result.max_loaded_end, 4096)?;
-    let mut args = RustosProcSetLinuxRuntimeBrokerArgs {
-        abi_version: PROC_BROKER_ABI_VERSION,
-        has_tls: 0,
-        interp_path_len: 0,
-        reserved0: 0,
-        prepare_handle,
-        entry: result.entry,
-        actual_entry: result.actual_entry,
-        phdr_addr: result.phdr_addr,
-        phnum: result.phnum,
-        phent: result.phent,
-        brk_start,
-        interpreter_base: result.interpreter_base,
-        ..RustosProcSetLinuxRuntimeBrokerArgs::default()
-    };
-    if let Some(path) = result.interpreter_path.as_deref() {
-        let bytes = path.as_bytes();
-        let len = bytes.len().min(PROC_BROKER_LINUX_INTERP_PATH_CAPACITY);
-        args.interp_path[..len].copy_from_slice(&bytes[..len]);
-        args.interp_path_len = len as u16;
+fn byte_admission_errno(error: rustos_image_admission::ByteAdmissionError) -> i32 {
+    use rustos_image_admission::ByteAdmissionError;
+    match error {
+        ByteAdmissionError::AddressOverflow => EOVERFLOW,
+        _ => ENOEXEC,
     }
-    let status = syscall1(
-        SYS_RUSTOS_PROC_SET_LINUX_RUNTIME_BROKER,
-        (&args as *const RustosProcSetLinuxRuntimeBrokerArgs) as u64,
-    );
-    syscall_unit_result(status)
-}
-
-// Large bounded reads amortize the per-syscall IPC round-trip to vfsd and the
-// generation-bound DVM block transport. Small fixed-page chunks would turn one
-// image load into hundreds of cross-service storage commands.
-
-include!("elf.rs");
-include!("pe_loader.rs");
-include!("pe_runtime.rs");
-
-fn validate_pe_fd(fd: i32, dos_header_prefix: &[u8]) -> Result<(), i32> {
-    let mut dos_header = [0_u8; PE_DOS_HEADER_SIZE];
-    dos_header[..dos_header_prefix.len()].copy_from_slice(dos_header_prefix);
-    if dos_header_prefix.len() < PE_DOS_HEADER_SIZE {
-        read_exact_at(fd, 0, &mut dos_header)?;
-    }
-    let pe_offset = read_u32(&dos_header, 0x3c) as u64;
-    if pe_offset < PE_DOS_HEADER_SIZE as u64 || pe_offset > i32::MAX as u64 {
-        return Err(ENOEXEC);
-    }
-    let mut header = [0_u8; PE_SIGNATURE_SIZE + PE_FILE_HEADER_SIZE + 2];
-    read_exact_at(fd, pe_offset, &mut header)?;
-    if header[..PE_SIGNATURE_SIZE] != *b"PE\0\0" {
-        return Err(ENOEXEC);
-    }
-    if read_u16(&header, 4) != PE_MACHINE_AMD64 {
-        return Err(ENOEXEC);
-    }
-    let optional_header_size = read_u16(&header, 20);
-    if optional_header_size < 2 {
-        return Err(ENOEXEC);
-    }
-    if read_u16(&header, PE_SIGNATURE_SIZE + PE_FILE_HEADER_SIZE) != PE_OPTIONAL_MAGIC_PE32_PLUS {
-        return Err(ENOEXEC);
-    }
-    Ok(())
 }
 
 fn read_exact_at(fd: i32, offset: u64, dest: &mut [u8]) -> Result<(), i32> {

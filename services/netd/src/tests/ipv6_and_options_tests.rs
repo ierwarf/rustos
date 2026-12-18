@@ -28,7 +28,7 @@ fn loopback_test_state() -> NetState {
 }
 
 fn insert_inet_sock(state: &mut NetState, token: u64, domain: u64, type_: u64) {
-    let transport = inet_datagram::add_socket(state.inet.as_mut().unwrap(), type_, 0);
+    let transport = inet_datagram::add_unbound_socket(state.inet.as_mut().unwrap(), type_, 0);
     state.inet_sockets.insert(
         token,
         InetSocket {
@@ -402,6 +402,89 @@ fn buffer_resize_keeps_tcp_nodelay_keepalive_and_ttl() {
     assert!(!sock.nagle_enabled(), "SO_RCVBUF resize must not reset TCP_NODELAY");
     assert_eq!(sock.hop_limit(), Some(17));
     assert!(sock.keep_alive().is_some());
+}
+
+fn set_inet_int_option(state: &mut NetState, token: u64, level: u64, name: u64, value: i32) -> i32 {
+    let mut req = NetdIpcRequest {
+        socket_token: token,
+        arg1: level,
+        arg2: name,
+        payload_len: 4,
+        ..NetdIpcRequest::default()
+    };
+    req.payload[..4].copy_from_slice(&value.to_ne_bytes());
+    socket_info::handle_setsockopt_in_state(state, &req)
+}
+
+#[test]
+fn lazy_udp_queues_preserve_poll_and_materialize_on_first_bind() {
+    // A separately compiled eager reference image intentionally has no shells.
+    if option_env!("RUSTOS_NETD_EAGER_INET_BACKING") == Some("1") {
+        return;
+    }
+    let (plain, tuned) = (0x80_0028, 0x80_0029);
+    let mut state = loopback_test_state();
+    for token in [plain, tuned] {
+        insert_inet_sock(&mut state, token, linux_abi::AF_INET, linux_abi::SOCK_DGRAM);
+    }
+    let queue = |state: &NetState, token| {
+        let InetTransport::Udp(handle) = state.inet_sockets[&token].transport else { panic!() };
+        let queue = state.inet.as_ref().unwrap().sockets.get::<udp::Socket>(handle);
+        (queue.packet_recv_capacity(), queue.packet_send_capacity(), queue.payload_recv_capacity())
+    };
+    assert_eq!(queue(&state, plain), (0, 0, 0));
+    let events = (linux_abi::POLLIN | linux_abi::POLLOUT) as u32;
+    assert_eq!(inet_datagram::revents(&mut state, plain, events), Ok(linux_abi::POLLOUT as u32));
+    let opts = NetdIpcRequest {
+        socket_token: plain, arg1: linux_abi::SOL_SOCKET, arg2: linux_abi::SO_RCVBUF,
+        ..NetdIpcRequest::default()
+    };
+    let mut resp = NetdIpcResponse::default();
+    assert_eq!(socket_info::handle_getsockopt_in_state(&mut state, &opts, &mut resp), 0);
+    let default_opt = i32::from_ne_bytes(resp.payload[..4].try_into().unwrap());
+    assert_eq!(default_opt, 512 * 1024);
+    // An explicit request equal to the exposed default is nevertheless
+    // distinct from the default physical UDP queue.
+    assert_eq!(set_inet_int_option(&mut state, tuned, linux_abi::SOL_SOCKET,
+        linux_abi::SO_RCVBUF, default_opt), 0);
+    assert_eq!(queue(&state, tuned), (0, 0, 0));
+    assert_eq!(inet_datagram::bind_request_in_state(&mut state,
+        &sockaddr_in4_req(tuned, [127, 0, 0, 1], 80)), libc::EACCES);
+    assert_eq!(queue(&state, tuned), (0, 0, 0));
+    assert_eq!(inet_datagram::bind_request_in_state(&mut state,
+        &sockaddr_in4_req(plain, [127, 0, 0, 1], 18280)), 0);
+    assert_eq!(inet_datagram::bind_request_in_state(&mut state,
+        &sockaddr_in4_req(tuned, [127, 0, 0, 1], 18281)), 0);
+    assert_eq!(queue(&state, plain).2, 208 * 1024);
+    assert_eq!(queue(&state, tuned).2, default_opt as usize);
+}
+
+#[test]
+fn lazy_tcp_buffers_wait_past_bind_and_apply_options_on_listen() {
+    if option_env!("RUSTOS_NETD_EAGER_INET_BACKING") == Some("1") {
+        return;
+    }
+    let token = 0x80_002a;
+    let mut state = loopback_test_state();
+    insert_inet_sock(&mut state, token, linux_abi::AF_INET, linux_abi::SOCK_STREAM);
+    let InetTransport::Tcp(handle) = state.inet_sockets[&token].transport else { panic!() };
+    let sizes = |state: &NetState| {
+        let tcp = state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle);
+        (tcp.recv_capacity(), tcp.send_capacity())
+    };
+    assert_eq!(sizes(&state), (0, 0));
+    assert_eq!(inet_tcp::inet_socket_revents(&mut state, token,
+        (linux_abi::POLLIN | linux_abi::POLLOUT) as u32), Ok(linux_abi::POLLHUP as u32));
+    assert_eq!(set_inet_int_option(&mut state, token, linux_abi::SOL_SOCKET, linux_abi::SO_RCVBUF, 125_000), 0);
+    assert_eq!(set_inet_int_option(&mut state, token, linux_abi::SOL_SOCKET, linux_abi::SO_SNDBUF, 225_000), 0);
+    assert_eq!(set_inet_int_option(&mut state, token, linux_abi::SOL_TCP, libc::TCP_NODELAY as u64, 1), 0);
+    assert_eq!(inet_tcp::bind_tcp_in_state(&mut state, &sockaddr_in4_req(token, [127, 0, 0, 1], 18282)), 0);
+    assert_eq!(sizes(&state), (0, 0));
+    assert_eq!(inet_tcp::listen_tcp_in_state(&mut state, token, 1), 0);
+    assert_eq!(sizes(&state), (125_000, 225_000));
+    let tcp = state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle);
+    assert!(!tcp.nagle_enabled());
+    assert_eq!(tcp.state(), tcp::State::Listen);
 }
 
 #[test]

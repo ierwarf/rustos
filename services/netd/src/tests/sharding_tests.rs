@@ -19,29 +19,91 @@ fn create_test_socket(
 ) {
     cluster.directory.with_write(|dir| {
         let mut state = cluster.lock_shard_quiet(0);
-        state.inet_stack().expect("shard 0 inet_stack");
-        let transport = inet_datagram::add_socket(state.inet.as_mut().unwrap(), sock_type, protocol);
-        dir.insert_inet(token, 0);
-        state.inet_sockets.insert(
-            token,
-            InetSocket {
-                domain,
-                refs: 1,
-                options: SocketOptions::inet_default(),
-                transport,
-                tcp_listener: None,
-                local: None,
-                peer: None,
-                received: None,
-                errors: None,
-                connect_deadline: None,
-                connect_started: None,
-                connect_budget: None,
-                flow_keys: Vec::new(),
-                port_registered: false,
-            },
-        );
+        insert_test_socket(dir, &mut state, token, domain, sock_type, protocol);
     });
+}
+
+fn insert_test_socket(
+    dir: &mut crate::sharding::DirectoryWrite<'_>,
+    state: &mut NetStateGuard<'_>,
+    token: u64,
+    domain: u64,
+    sock_type: u64,
+    protocol: u64,
+) {
+    state.inet_stack().expect("shard 0 inet_stack");
+    let transport = inet_datagram::add_unbound_socket(state.inet.as_mut().unwrap(), sock_type, protocol);
+    dir.insert_inet(token, 0);
+    state.inet_sockets.insert(
+        token,
+        InetSocket {
+            domain,
+            refs: 1,
+            options: SocketOptions::inet_default(),
+            transport,
+            tcp_listener: None,
+            local: None,
+            peer: None,
+            received: None,
+            errors: None,
+            connect_deadline: None,
+            connect_started: None,
+            connect_budget: None,
+            flow_keys: Vec::new(),
+            port_registered: false,
+        },
+    );
+}
+
+#[test]
+fn create_signals_follow_directory_commit_even_with_an_error_result() {
+    let cluster = ShardCluster::new_for_test(1);
+    let token = 0x49b;
+    let mut saw_commit = false;
+    let (result, seed): (Result<(), i32>, _) = cluster.install_unpublished_inet(Some(token), |step| {
+        if step < 4 {
+            assert!(!cluster.directory.writer_is_unlocked());
+            assert!(readiness::test_publications_for(token).is_empty());
+        }
+        if step == 4 {
+            assert!(cluster.directory.writer_is_unlocked());
+            assert_eq!(cluster.directory.lookup(token), Some(SocketLocation::Inet(0)));
+            let state = cluster.lock_shard_quiet(0);
+            assert!(state.observed_readiness_generation(token) > 0);
+            assert!(readiness::test_publications_for(token).is_empty());
+            saw_commit = true;
+        }
+    }, |dir, state| {
+        insert_test_socket(dir, state, token, linux_abi::AF_INET, linux_abi::SOCK_DGRAM, 0);
+        // The lock-splitting helper must settle staged side effects even
+        // if its caller is returning an error from the installation turn.
+        Err(libc::EAGAIN)
+    });
+    assert!(saw_commit);
+    assert_eq!(result, Err(libc::EAGAIN));
+    assert_eq!(seed, None);
+    let publication = readiness::test_publications_for(token);
+    assert_eq!(publication.as_slice(),
+        &[cluster.lock_shard_quiet(0).observed_readiness_generation(token)]);
+}
+
+#[test]
+fn create_folds_only_its_initial_generation_into_reply_prepare() {
+    let cluster = ShardCluster::new_for_test(1);
+    let token = 0x49c;
+    let different = 0x49d;
+    let (result, seed): (Result<(), i32>, _) = cluster.install_unpublished_inet(Some(token),
+        |_| {},
+        |dir, state| {
+            insert_test_socket(dir, state, token, linux_abi::AF_INET, linux_abi::SOCK_DGRAM, 0);
+            insert_test_socket(dir, state, different, linux_abi::AF_INET, linux_abi::SOCK_DGRAM, 0);
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(seed, Some(cluster.lock_shard_quiet(0).observed_readiness_generation(token)));
+    assert!(readiness::test_publications_for(token).is_empty());
+    assert_eq!(readiness::test_publications_for(different).len(), 1);
 }
 
 fn ipv4_sockaddr_request(op: u16, token: u64, addr: [u8; 4], port: u16) -> NetdIpcRequest {

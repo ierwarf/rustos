@@ -1,7 +1,33 @@
 // SPDX-License-Identifier: MIT
 
+use super::{
+    call_rootd_checkpoint, checkpoint_handle_record, checkpoint_handle_tombstone,
+    checkpoint_revision_key, checkpoint_suboperation, remote_kind_from_u16, CheckpointRevisionKey,
+    RemoteHandle, RemoteKind, RootdCheckpointTransport, VfsState, EINVAL, EIO, EOVERFLOW,
+};
+use alloc::collections::BTreeMap;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::str;
+use rustos_user_abi::linux as linux_abi;
+use rustos_user_abi::syscall::{
+    ServiceCheckpointRecordWire, VfsIpcRequest, COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT,
+    COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
+    COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_SCAN, SERVICE_CHECKPOINT_FLAG_TOMBSTONE,
+    SERVICE_CHECKPOINT_VALUE_CAPACITY, VFS_IPC_PATH_CAPACITY,
+};
+use super::storage_owner::VfsStorage;
+use super::util::path_inode;
+use vfsd::{
+    checkpoint_path_key, valid_checkpoint_record, OpenDescriptionCheckpointWire,
+    VFSD_CHECKPOINT_HANDLE_TAG, VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_GETDENTS,
+    VFSD_OPEN_MUTATION_OPEN, VFSD_OPEN_MUTATION_STAGING,
+};
+
+use super::state_delegated::{decode_description_checkpoint, delegated_update};
+
 impl VfsState {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             billing: None,
             delegated: false,
@@ -18,7 +44,7 @@ impl VfsState {
         }
     }
 
-    fn restore_checkpoints(&mut self) -> Result<(), i32> {
+    pub(super) fn restore_checkpoints(&mut self) -> Result<(), i32> {
         // Rootd's checkpoint stream is untrusted until every parent, child,
         // and capacity check succeeds. Build a new state and publish it only
         // after the complete replay.
@@ -122,7 +148,7 @@ impl VfsState {
         Ok(())
     }
 
-    fn restore_description_handle(
+    pub(super) fn restore_description_handle(
         &mut self, id: u64, wire: OpenDescriptionCheckpointWire, path_bytes: &[u8],
     ) -> Result<(), i32> {
         let path = str::from_utf8(path_bytes).map_err(|_| EIO)?.to_string();
@@ -155,7 +181,7 @@ impl VfsState {
         Ok(())
     }
 
-    fn compact_checkpoint_proof(&mut self, proof: ServiceCheckpointRecordWire) -> Result<(), i32> {
+    pub(super) fn compact_checkpoint_proof(&mut self, proof: ServiceCheckpointRecordWire) -> Result<(), i32> {
         call_rootd_checkpoint(
             COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT,
             0,
@@ -165,7 +191,7 @@ impl VfsState {
         Ok(())
     }
 
-    fn forget_compacted_record(&mut self, proof: ServiceCheckpointRecordWire) {
+    pub(super) fn forget_compacted_record(&mut self, proof: ServiceCheckpointRecordWire) {
         let parent_key = checkpoint_revision_key(&proof);
         self.forget_checkpoint_key(parent_key);
         // Restrict lookup to this parent's contiguous child range, without scanning unrelated
@@ -179,7 +205,7 @@ impl VfsState {
         }
     }
 
-    fn forget_checkpoint_key(&mut self, key: CheckpointRevisionKey) {
+    pub(super) fn forget_checkpoint_key(&mut self, key: CheckpointRevisionKey) {
         self.volatile_checkpoint_operations.remove(&key);
         self.checkpoint_records.remove(&key);
     }
@@ -192,7 +218,7 @@ impl VfsState {
         self.checkpoint_mutate_with_operation(record, request.operation_hi, request.operation_lo)
     }
 
-    fn prepare_checkpoint_mutate(
+    pub(super) fn prepare_checkpoint_mutate(
         &self,
         mut record: ServiceCheckpointRecordWire,
         operation_hi: u64,
@@ -218,7 +244,7 @@ impl VfsState {
         Ok(Ok(record))
     }
 
-    fn publish_checkpoint_record(&mut self, record: ServiceCheckpointRecordWire) {
+    pub(super) fn publish_checkpoint_record(&mut self, record: ServiceCheckpointRecordWire) {
         let key = checkpoint_revision_key(&record);
         self.volatile_checkpoint_operations.remove(&key);
         self.checkpoint_records.insert(key, record);
@@ -251,7 +277,7 @@ impl VfsState {
         Ok(response.value1 == 1)
     }
 
-    fn checkpoint_operation_replayed(
+    pub(super) fn checkpoint_operation_replayed(
         &self,
         request: &VfsIpcRequest,
         key: CheckpointRevisionKey,
@@ -259,13 +285,13 @@ impl VfsState {
         self.checkpoint_operation(key) == Some((request.operation_hi, request.operation_lo))
     }
 
-    fn checkpoint_operation(&self, key: CheckpointRevisionKey) -> Option<(u64, u64)> {
+    pub(super) fn checkpoint_operation(&self, key: CheckpointRevisionKey) -> Option<(u64, u64)> {
         self.volatile_checkpoint_operations.get(&key).copied().or_else(|| {
             self.checkpoint_records.get(&key).map(|r| (r.operation_hi, r.operation_lo))
         })
     }
 
-    fn checkpoint_open_items(
+    pub(super) fn checkpoint_open_items(
         &self,
         request: &VfsIpcRequest,
         remote_id: u64,
@@ -293,7 +319,7 @@ impl VfsState {
         )
     }
 
-    fn checkpoint_open_description(
+    pub(super) fn checkpoint_open_description(
         &mut self,
         request: &VfsIpcRequest,
         remote_id: u64,
@@ -311,7 +337,7 @@ impl VfsState {
         vfsd::checkpoint_batch::commit_ordered(&mut mirror, &mut RootdCheckpointTransport, &items)
     }
 
-    fn checkpoint_handle_state(
+    pub(super) fn checkpoint_handle_state(
         &mut self,
         request: &VfsIpcRequest,
         remote_id: u64,
@@ -325,7 +351,7 @@ impl VfsState {
         self.checkpoint_mutate(request, record)
     }
 
-    fn checkpoint_close_description(
+    pub(super) fn checkpoint_close_description(
         &mut self,
         request: &VfsIpcRequest,
         remote_id: u64,
@@ -340,9 +366,9 @@ impl VfsState {
 
 /// vfsd's acknowledged-checkpoint mirror, advanced only by rootd-confirmed
 /// records (see `vfsd::checkpoint_batch`).
-struct VfsCheckpointMirror<'a> {
-    volatile_operations: &'a mut BTreeMap<CheckpointRevisionKey, (u64, u64)>,
-    records: &'a mut BTreeMap<CheckpointRevisionKey, ServiceCheckpointRecordWire>,
+pub(super) struct VfsCheckpointMirror<'a> {
+    pub(super) volatile_operations: &'a mut BTreeMap<CheckpointRevisionKey, (u64, u64)>,
+    pub(super) records: &'a mut BTreeMap<CheckpointRevisionKey, ServiceCheckpointRecordWire>,
 }
 
 impl vfsd::checkpoint_batch::CheckpointMirror for VfsCheckpointMirror<'_> {
@@ -358,7 +384,7 @@ impl vfsd::checkpoint_batch::CheckpointMirror for VfsCheckpointMirror<'_> {
 }
 
 impl VfsStorage {
-    fn invalidate_caches_if_remounted(&mut self) {
+    pub(super) fn invalidate_caches_if_remounted(&mut self) {
         if self.cache_generation != self.mount_generation {
             self.metadata_cache.clear();
             self.metadata_cache_lru.clear();
@@ -371,10 +397,9 @@ impl VfsStorage {
             self.read_maps_lru.clear();
             self.read_map_bytes = 0;
             self.write_maps.clear();
-            for snapshot in self.executable_snapshot_cache.values() {
-                close_fd(snapshot.fd);
+            for snapshot in core::mem::take(&mut self.executable_snapshot_cache).into_values() {
+                self.retire_snapshot_fd(snapshot.fd);
             }
-            self.executable_snapshot_cache.clear();
             self.executable_snapshot_cache_bytes = 0;
             self.read_resolve_cache = [const { None }; 16];
             self.read_resolve_next = 0;

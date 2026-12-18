@@ -18,14 +18,15 @@ impl<T, const N: usize> LaunchLeases<T, N> {
     }
     /// Records currently held (the occupancy the stage counters report).
     pub fn in_use(&self) -> u32 { self.slots.iter().filter(|e| e.is_some()).count() as u32 }
-    /// Puts back a record previously removed by `take`, keeping its identity,
-    /// owner and absolute lease: a multi-stage PREPARE advances one stage per
-    /// turn without renewing or re-minting the ticket. Refused (value returned)
-    /// when the table is full, which cannot follow the `take` it undoes.
-    pub fn restore(&mut self, entry: Entry<T>) -> Result<(), Entry<T>> {
-        match self.slots.iter().position(Option::is_none) {
-            Some(index) => { self.slots[index] = Some(entry); Ok(()) }
-            None => Err(entry),
+    pub fn entries(&self) -> impl Iterator<Item = &Entry<T>> {
+        self.slots.iter().flatten()
+    }
+    /// Updates each occupied slot in place without granting mutation of its
+    /// identity, owner or lease. The receiver never unpublishes a live ticket
+    /// while it installs the next stage.
+    pub fn for_each_value_mut(&mut self, mut f: impl FnMut(u64, (u64, u64), u64, &mut T)) {
+        for entry in self.slots.iter_mut().flatten() {
+            f(entry.id, entry.owner, entry.end_ns, &mut entry.value);
         }
     }
     pub fn insert(&mut self, owner: (u64, u64), end_ns: u64, value: T) -> Result<u64, (LeaseError, T)> {
@@ -49,6 +50,22 @@ impl<T, const N: usize> LaunchLeases<T, N> {
     pub fn take(&mut self, id: u64, owner: (u64, u64), end_ns: u64) -> Result<Entry<T>, LeaseError> {
         let i = self.index(id, owner, end_ns)?;
         Ok(self.slots[i].take().unwrap())
+    }
+    /// Claims a prepared result only for the exact original sender and lease.
+    /// An early POLL observes pending without taking custody or renewing it.
+    pub fn take_ready(
+        &mut self,
+        id: u64,
+        owner: (u64, u64),
+        end_ns: u64,
+        ready: impl FnOnce(&T) -> bool,
+    ) -> Result<Option<Entry<T>>, LeaseError> {
+        let i = self.index(id, owner, end_ns)?;
+        if ready(&self.slots[i].as_ref().unwrap().value) {
+            Ok(self.slots[i].take())
+        } else {
+            Ok(None)
+        }
     }
     pub fn oldest_expiry(&self) -> Option<u64> {
         self.slots.iter().flatten().map(|entry| entry.end_ns).min()
@@ -87,9 +104,11 @@ mod tests {
         let other = leases.insert((1, 2), 60, 8).unwrap();
         assert_eq!(leases.in_use(), 2);
         assert_eq!(leases.oldest_expiry(), Some(50));
-        let mut entry = leases.take(id, (1, 2), 50).unwrap();
-        entry.value = 70;
-        assert!(leases.restore(entry).is_ok());
+        leases.for_each_value_mut(|work, owner, end, value| {
+            assert_eq!(owner, (1, 2));
+            if work == id { assert_eq!(end, 50); *value = 70; }
+            else { assert_eq!((work, end, *value), (other, 60, 8)); }
+        });
         assert_eq!(leases.get_mut(id, (1, 2), 50), Ok(&mut 70));
         assert_eq!(leases.get_mut(id, (1, 3), 50), Err(LeaseError::Owner));
         assert_eq!(leases.get_mut(id, (1, 2), 99), Err(LeaseError::Lease));
@@ -101,13 +120,26 @@ mod tests {
         assert_eq!(leases.in_use(), 0);
     }
     #[test]
-    fn restore_into_a_full_table_returns_the_record() {
-        let mut leases = LaunchLeases::<u32, 1>::new();
-        let id = leases.insert((1, 2), 50, 7).unwrap();
-        let entry = leases.take(id, (1, 2), 50).unwrap();
-        leases.insert((1, 2), 60, 8).unwrap();
-        assert_eq!(leases.restore(entry).unwrap_err().value, 7);
+    fn only_the_exact_terminal_poll_can_take_the_prepared_image_once() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum Prepare { Main, Interpreter, Ready(u32) }
+        let mut leases = LaunchLeases::<Prepare, 1>::new();
+        let owner = (17, 42);
+        let end = 80;
+        let id = leases.insert(owner, end, Prepare::Main).unwrap();
+        let ready = |stage: &Prepare| matches!(stage, Prepare::Ready(_));
+
+        assert!(leases.take_ready(id, owner, end, ready).unwrap().is_none());
+        leases.for_each_value_mut(|_, _, _, stage| *stage = Prepare::Interpreter);
+        assert!(leases.take_ready(id, owner, end, ready).unwrap().is_none());
+        leases.for_each_value_mut(|_, _, _, stage| *stage = Prepare::Ready(4000));
+
+        assert!(matches!(leases.take_ready(id, (17, 43), end, ready), Err(LeaseError::Owner)));
+        assert!(matches!(leases.take_ready(id, owner, end + 1, ready), Err(LeaseError::Lease)));
+        assert_eq!(leases.take_ready(id, owner, end, ready).unwrap().unwrap().value, Prepare::Ready(4000));
+        assert!(matches!(leases.take_ready(id, owner, end, ready), Err(LeaseError::Unknown)));
     }
+
     #[test]
     fn admission_failure_returns_ownership_and_counter_never_wraps() {
         let mut leases = LaunchLeases::<u32, 1>::new();

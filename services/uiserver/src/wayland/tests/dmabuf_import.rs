@@ -209,10 +209,12 @@ fn first_frame_callback_is_due_even_before_any_buffer_attach() {
     wire::send(&mut f.peer, &wire::message(surface, 6, &[]));
     assert!(!is_event(&f.events(), callback, 0));
     assert!(f.state.window_snapshots().is_empty());
-    assert_eq!(f.state.pending_frame_callback_work(), Some(super::super::Rect::empty()));
+    assert_eq!(f.state.pending_frame_callback_work(true), Some(super::super::Rect::empty()));
+    assert_eq!(f.state.pending_frame_callback_work(false), Some(super::super::Rect::empty()));
     f.state.send_frame_callbacks();
     assert!(is_event(&f.events(), callback, 0));
-    assert_eq!(f.state.pending_frame_callback_work(), None);
+    assert_eq!(f.state.pending_frame_callback_work(true), None);
+    assert_eq!(f.state.pending_frame_callback_work(false), None);
 }
 
 #[test]
@@ -234,10 +236,12 @@ fn committed_virgl_buffer_without_cpu_pixels_is_frame_callback_eligible() {
     assert_eq!(windows.len(), 1);
     assert!(windows[0].pixels.is_empty());
     assert!(windows[0].virgl_dmabuf.is_some());
-    assert_eq!(f.state.pending_frame_callback_work(), Some(windows[0].frame));
+    assert_eq!(f.state.pending_frame_callback_work(true), Some(windows[0].frame));
+    assert_eq!(f.state.pending_frame_callback_work(false), Some(super::super::Rect::empty()));
     f.state.send_frame_callbacks();
     assert!(is_event(&f.events(), callback, 0));
-    assert_eq!(f.state.pending_frame_callback_work(), None);
+    assert_eq!(f.state.pending_frame_callback_work(true), None);
+    assert_eq!(f.state.pending_frame_callback_work(false), None);
 }
 
 #[test]

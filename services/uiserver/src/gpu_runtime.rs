@@ -135,6 +135,12 @@ enum GpuProviderAdmission {
     Invalid,
 }
 
+fn clear_atlas_for_rebuild(atlas: &mut [u32], clear_len: usize, already_zero: bool) {
+    if !already_zero {
+        atlas[..clear_len].fill(0);
+    }
+}
+
 fn gpu_provider_admission(display: DisplayInfo) -> GpuProviderAdmission {
     match (
         display.flags & DISPLAY_INFO_FLAG_DVM_SCANOUT != 0,
@@ -163,6 +169,9 @@ struct GpuAtlasSlot {
     /// Last complete atlas snapshot retained by this specific backing slot.
     /// Zero means the slot has never carried a submitted snapshot.
     content_epoch: u64,
+    // The initialization worker prepared this exact, never-submitted mapping.
+    // Consume the fact before the first writer, even on a failed build.
+    cold_clear_credit: bool,
     external_holds: Vec<VirglSurfaceSnapshot>,
 }
 
@@ -206,6 +215,11 @@ pub(crate) struct GpuCompositor {
     slots: Vec<GpuAtlasSlot>,
     compiler: GpuSceneCompiler,
     atlas: Vec<u32>,
+    /// The live atlas can reside directly in one coherent shared slot.
+    /// It is writable only after that exact slot has retired.
+    mapped_atlas_slot: Option<usize>,
+    /// Epoch of the private fallback when it is not the live atlas.
+    private_atlas_epoch: u64,
     scratch_atlas: Vec<u32>,
     atlas_used_height: usize,
     scratch_used_height: usize,
@@ -631,6 +645,7 @@ impl GpuCompositor {
                 _surface_fd: surface_fd,
                 mapping,
                 content_epoch: 0,
+                cold_clear_credit: false,
                 external_holds: Vec::new(),
             });
         }
@@ -696,6 +711,10 @@ impl GpuCompositor {
                 errno
             })?;
         let atlas_pixels = logical_bytes / size_of::<u32>();
+        // The activation path selects slot zero first. It is still private
+        // to this worker and cannot be leased to the DVM before submit.
+        slots[0].mapping.pixels_mut()[..atlas_pixels].fill(0);
+        slots[0].cold_clear_credit = true;
         let atlas = vec![0_u32; atlas_pixels];
         let scratch_atlas = vec![0_u32; atlas_pixels];
         debug_line("uiserver: GPU initialization stage=atlas-buffers done");
@@ -707,6 +726,8 @@ impl GpuCompositor {
                 slots,
                 compiler,
                 atlas,
+                mapped_atlas_slot: None,
+                private_atlas_epoch: 0,
                 scratch_atlas,
                 atlas_used_height: info.atlas_height as usize,
                 scratch_used_height: info.atlas_height as usize,
@@ -757,6 +778,12 @@ impl GpuCompositor {
         scene_dirty: bool,
     ) -> Result<Option<GpuPresentStats>, i32> {
         let total_started = Instant::now();
+        // The owner already polls completions at the start of every turn.
+        // Do not query a second time from a pacing-blocked presentation.
+        // The boot path still polls and checks its activation deadline.
+        if self.active && total_started < self.next_submission_at {
+            return Err(EAGAIN);
+        }
         crate::note_present_step(crate::PRESENT_STEP_RETIRE);
         while self.retire_oldest()? {}
         if !self.active && !self.pending.is_empty() {
@@ -770,11 +797,60 @@ impl GpuCompositor {
         if submission_started < self.next_submission_at {
             return Err(EAGAIN);
         }
+        // refresh_desktop_surface cannot build valid chrome without a
+        // background. Avoid consuming the worker's clean slot (or clearing
+        // the whole atlas on every retry) before a wallpaper is installed.
+        if !self.active && !state.desktop_cache.background_valid {
+            return self.initial_scene_pending(submission_started);
+        }
         let Some(slot_index) = self.select_submission_slot()? else {
             // Steady-state completion waits never own the UI thread. The
             // retained update is retried after the next input/Wayland turn.
             return Err(EAGAIN);
         };
+        let direct = !self.active || self.mapped_atlas_slot == Some(slot_index);
+        let result = self.submit_selected(
+            state, scene_dirty, slot_index, direct, total_started, submission_started, retire_elapsed,
+        );
+        if result.is_err() {
+            // Pixel edits can precede encode or ioctl failure. The DVM never
+            // accepted them; do not reuse the modified slot as a predecessor.
+            if direct {
+                self.slots[slot_index].content_epoch = 0;
+                self.mapped_atlas_slot = None;
+            } else {
+                self.private_atlas_epoch = 0;
+            }
+            self.force_full_snapshot = true;
+            self.retained_regions.clear();
+        }
+        result
+    }
+
+    fn initial_scene_pending(&mut self, now: Instant) -> Result<Option<GpuPresentStats>, i32> {
+        if now >= self.activation_deadline {
+            debug_line("uiserver: first GPU frame readiness timed out");
+            return Err(ETIMEDOUT);
+        }
+        if !self.scene_wait_logged {
+            debug_line("uiserver: first GPU frame waiting for retained scene");
+            self.scene_wait_logged = true;
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_selected(
+        &mut self,
+        state: &mut AppState,
+        scene_dirty: bool,
+        slot_index: usize,
+        direct: bool,
+        total_started: Instant,
+        submission_started: Instant,
+        retire_elapsed: Duration,
+    ) -> Result<Option<GpuPresentStats>, i32> {
+        let following_epoch = self.next_content_epoch.checked_add(1).ok_or(EINVAL)?;
         let prepare_started = Instant::now();
         let cpu_before = crate::input_completion::thread_cpu_ns();
         let mut rebuild_allocate_elapsed = Duration::ZERO;
@@ -794,7 +870,7 @@ impl GpuCompositor {
         } else {
             self.retained_dock_signature
         };
-        let mut full_rebuild = !self.active
+        let mut full_rebuild = !self.active || self.force_full_snapshot
             || (scene_dirty
                 && ((self.cropped && !self.cropped_reusable)
                     || self.retained_regions.is_empty()
@@ -816,10 +892,47 @@ impl GpuCompositor {
         let stride_pixels = self.info.atlas_stride_bytes as usize / size_of::<u32>();
         let mut patch_kind = 0;
         let mut virgl_updated = false;
+        let cold_direct = !self.active;
+        let atlas_len = self.atlas.len();
+        if let Some(old_index) = self.mapped_atlas_slot.filter(|_| !direct) {
+            // A different slot won admission while the canonical slot still
+            // has read authority in the DVM. Bring the private snapshot
+            // forward by replaying the bounded damage history. When the
+            // history has expired, rebase in full, but never write to the
+            // in-flight slot.
+            if !self.force_full_snapshot {
+                snapshot_damage_for_slot_into(
+                    self.private_atlas_epoch,
+                    self.next_content_epoch,
+                    &[],
+                    &self.damage_history,
+                    self.info.atlas_width,
+                    self.info.atlas_height,
+                    &mut self.submission_damage,
+                )?;
+                rebase_private_atlas(
+                    &mut self.atlas,
+                    &self.slots[old_index].mapping.pixels()[..atlas_len],
+                    stride_pixels,
+                    &self.submission_damage,
+                );
+            }
+            self.mapped_atlas_slot = None;
+        }
+        let capability = self.capability_for_slot(slot_index, self.next_content_epoch)?;
+        let skip_cold_clear =
+            cold_direct && core::mem::take(&mut self.slots[slot_index].cold_clear_credit);
+        let shared = direct.then(|| &mut self.slots[slot_index].mapping.pixels_mut()[..atlas_len]);
+        let mut swap_private_buffers = false;
+        let (atlas, scratch) = if cold_direct {
+            (self.atlas.as_mut_slice(), shared.ok_or(EINVAL)?)
+        } else {
+            (shared.unwrap_or(self.atlas.as_mut_slice()), self.scratch_atlas.as_mut_slice())
+        };
         if scene_dirty && !full_rebuild {
             match update_wayland_gpu_textures_ext(
                 state,
-                self.atlas.as_mut_slice(),
+                &mut *atlas,
                 self.info.atlas_width as usize,
                 self.info.atlas_height as usize,
                 stride_pixels,
@@ -838,7 +951,7 @@ impl GpuCompositor {
             if !full_rebuild && self.cropped {
                 match update_cropped_wayland_textures(
                     state,
-                    self.atlas.as_mut_slice(),
+                    &mut *atlas,
                     stride_pixels,
                     self.cropped_wayland_bindings.as_mut_slice(),
                 )
@@ -858,7 +971,7 @@ impl GpuCompositor {
             if !full_rebuild && self.cropped {
                 match update_cropped_console_textures(
                     state,
-                    self.atlas.as_mut_slice(),
+                    &mut *atlas,
                     stride_pixels,
                     self.cropped_console_bindings.as_mut_slice(),
                 )
@@ -871,7 +984,7 @@ impl GpuCompositor {
             if !full_rebuild {
                 match update_console_gpu_textures(
                     state,
-                    self.atlas.as_mut_slice(),
+                    &mut *atlas,
                     stride_pixels,
                     self.console_bindings.as_mut_slice(),
                 )
@@ -889,7 +1002,7 @@ impl GpuCompositor {
                 if let Some(dock_rect) = self.dock_source_rect {
                     if update_dock_gpu_texture(
                         state,
-                        self.atlas.as_mut_slice(),
+                        &mut *atlas,
                         self.info.atlas_width as usize,
                         self.info.atlas_height as usize,
                         stride_pixels,
@@ -905,7 +1018,7 @@ impl GpuCompositor {
                 } else if self.cropped {
                     match update_cropped_dock_texture(
                         state,
-                        self.atlas.as_mut_slice(),
+                        &mut *atlas,
                         self.info.atlas_width as usize,
                         self.info.atlas_height as usize,
                         stride_pixels,
@@ -930,7 +1043,7 @@ impl GpuCompositor {
             if !full_rebuild {
                 match update_gpu_desktop_clock(
                     state,
-                    self.atlas.as_mut_slice(),
+                    &mut *atlas,
                     stride_pixels,
                     self.retained_regions.as_mut_slice(),
                 )
@@ -968,19 +1081,20 @@ impl GpuCompositor {
                 self.active && !self.force_full_snapshot && !self.retained_regions.is_empty();
             let allocate_started = Instant::now();
             if !incremental {
-                let clear_len = self
-                    .scratch_used_height
+                // Host backing may contain an old session's pixels. A cold
+                // direct build initializes every texel before full publication.
+                let clear_height = if cold_direct { self.info.atlas_height as usize } else { self.scratch_used_height };
+                let clear_len = clear_height
                     .min(self.info.atlas_height as usize)
                     .saturating_mul(stride_pixels)
-                    .min(self.scratch_atlas.len());
-                self.scratch_atlas[..clear_len].fill(0);
+                    .min(scratch.len());
+                clear_atlas_for_rebuild(scratch, clear_len, skip_cold_clear);
                 // A rejected build can leave partially placed regions anywhere in
                 // the scratch atlas; only a completed build (below) knows the
                 // true extent, so assume the whole atlas is dirty until then.
                 self.scratch_used_height = self.info.atlas_height as usize;
             }
             rebuild_allocate_elapsed = allocate_started.elapsed();
-            let capability = self.capability_for_slot(slot_index, self.next_content_epoch)?;
             let scene_started = Instant::now();
             let mut used_incremental = incremental;
             let GpuAtlasScene {
@@ -1002,7 +1116,7 @@ impl GpuCompositor {
                 border_only_rects,
             } = match build_gpu_atlas_scene(
                 state,
-                self.scratch_atlas.as_mut_slice(),
+                &mut *scratch,
                 self.info.atlas_width as usize,
                 self.info.atlas_height as usize,
                 stride_pixels,
@@ -1015,15 +1129,7 @@ impl GpuCompositor {
                     scene
                 }
                 Err(GpuSceneError::SceneNotReady) if !self.active => {
-                    if Instant::now() >= self.activation_deadline {
-                        debug_line("uiserver: first GPU frame readiness timed out");
-                        return Err(ETIMEDOUT);
-                    }
-                    if !self.scene_wait_logged {
-                        debug_line("uiserver: first GPU frame waiting for retained scene");
-                        self.scene_wait_logged = true;
-                    }
-                    return Ok(None);
+                    return self.initial_scene_pending(Instant::now());
                 }
                 Err(error @ (GpuSceneError::AtlasFull | GpuSceneError::CommandLimit)) => {
                     let has_external = crate::render::has_visible_virgl_window(state);
@@ -1032,8 +1138,8 @@ impl GpuCompositor {
                             .scratch_used_height
                             .min(self.info.atlas_height as usize)
                             .saturating_mul(stride_pixels)
-                            .min(self.scratch_atlas.len());
-                        self.scratch_atlas[..clear_len].fill(0);
+                            .min(scratch.len());
+                        scratch[..clear_len].fill(0);
                     }
                     used_incremental = false;
                     let now = Instant::now();
@@ -1057,7 +1163,7 @@ impl GpuCompositor {
                     }
                     match crate::render::build_composited_gpu_atlas_scene(
                         state,
-                        self.scratch_atlas.as_mut_slice(),
+                        &mut *scratch,
                         self.info.atlas_width as usize,
                         self.info.atlas_height as usize,
                         stride_pixels,
@@ -1081,8 +1187,8 @@ impl GpuCompositor {
             damage.clear();
             if used_incremental {
                 diff_and_commit_incremental_rebuild(
-                    self.atlas.as_mut_slice(),
-                    self.scratch_atlas.as_slice(),
+                    &mut *atlas,
+                    &*scratch,
                     self.info.atlas_width as usize,
                     self.info.atlas_height as usize,
                     stride_pixels,
@@ -1099,8 +1205,8 @@ impl GpuCompositor {
                     .min(self.info.atlas_height as usize);
                 if self.active && !self.force_full_snapshot {
                     difference_damage_into(
-                        self.atlas.as_slice(),
-                        self.scratch_atlas.as_slice(),
+                        &*atlas,
+                        &*scratch,
                         self.info.atlas_width as usize,
                         scan_height,
                         stride_pixels,
@@ -1109,8 +1215,16 @@ impl GpuCompositor {
                 } else {
                     full_atlas_damage(&mut damage, self.info.atlas_width, self.info.atlas_height);
                 }
-                core::mem::swap(&mut self.atlas, &mut self.scratch_atlas);
-                self.scratch_used_height = self.atlas_used_height;
+                if !cold_direct {
+                    if direct {
+                        // The selected mapping itself cannot be swapped.
+                        atlas.copy_from_slice(scratch);
+                        self.scratch_used_height = next_used_height;
+                    } else {
+                        swap_private_buffers = true;
+                        self.scratch_used_height = self.atlas_used_height;
+                    }
+                }
                 self.atlas_used_height = next_used_height;
             }
             rebuild_difference_elapsed = difference_started.elapsed();
@@ -1136,7 +1250,7 @@ impl GpuCompositor {
         } else if cursor_changed {
             let cursor_source_rect = self.cursor_source_rect.ok_or(EINVAL)?;
             update_gpu_cursor_texture(
-                self.atlas.as_mut_slice(),
+                &mut *atlas,
                 self.info.atlas_stride_bytes as usize / size_of::<u32>(),
                 cursor_source_rect,
                 state.cursor_motion,
@@ -1158,6 +1272,10 @@ impl GpuCompositor {
                     entry.kind = next_cursor_kind;
                 }
             }
+        }
+        if swap_private_buffers {
+            // The completed private rebuild was rendered in scratch.
+            core::mem::swap(&mut self.atlas, &mut self.scratch_atlas);
         }
         // An empty changed rectangle carries no pixels; the wire contract
         // rejects it, and one such rectangle would end the whole present.
@@ -1235,17 +1353,19 @@ impl GpuCompositor {
         let surface_handle = self.slots[slot_index].surface.handle;
         crate::note_present_step(crate::PRESENT_STEP_COPY);
         let copy_started = Instant::now();
-        if let Err(err) = copy_atlas_damage_to_slot(
-            self.slots[slot_index].mapping.pixels_mut(),
-            self.atlas.as_slice(),
-            self.info.atlas_stride_bytes as usize / size_of::<u32>(),
-            submit_damage.as_slice(),
-            self.info.atlas_width,
-            self.info.atlas_height,
-        ) {
-            self.compiler.restore_rejected_submit(compiler_checkpoint);
-            self.force_full_snapshot = true;
-            return Err(err);
+        if !direct {
+            if let Err(err) = copy_atlas_damage_to_slot(
+                self.slots[slot_index].mapping.pixels_mut(),
+                self.atlas.as_slice(),
+                self.info.atlas_stride_bytes as usize / size_of::<u32>(),
+                submit_damage.as_slice(),
+                self.info.atlas_width,
+                self.info.atlas_height,
+            ) {
+                self.compiler.restore_rejected_submit(compiler_checkpoint);
+                self.force_full_snapshot = true;
+                return Err(err);
+            }
         }
         let copy_elapsed = copy_started.elapsed();
         let mut ext_sources = Vec::new();
@@ -1320,7 +1440,7 @@ impl GpuCompositor {
             let history_first = self.damage_history.front().map_or(0, |entry| entry.epoch);
             let history_last = self.damage_history.back().map_or(0, |entry| entry.epoch);
             diag_line(format!(
-                "uiserver: slow gpu submit total_us={} retire_us={} prepare_us={} rebuild_allocate_us={} rebuild_scene_us={} rebuild_difference_us={} copy_us={} ioctl_us={} damage_rects={} damage_pixels={} source_damage_pixels={} full_rebuild={} slot={} retained_epoch={} current_epoch={} history={}..{} batch_bytes={} pending={}",
+                "uiserver: slow gpu submit total_us={} retire_us={} prepare_us={} rebuild_allocate_us={} rebuild_scene_us={} rebuild_difference_us={} copy_us={} direct_atlas={} ioctl_us={} damage_rects={} damage_pixels={} source_damage_pixels={} full_rebuild={} slot={} retained_epoch={} current_epoch={} history={}..{} batch_bytes={} pending={}",
                 total_elapsed.as_micros(),
                 retire_elapsed.as_micros(),
                 prepare_elapsed.as_micros(),
@@ -1328,6 +1448,7 @@ impl GpuCompositor {
                 rebuild_scene_elapsed.as_micros(),
                 rebuild_difference_elapsed.as_micros(),
                 copy_elapsed.as_micros(),
+                u8::from(direct),
                 submit_elapsed.as_micros(),
                 submit_damage.len(),
                 damage_pixels,
@@ -1358,6 +1479,10 @@ impl GpuCompositor {
                 damage_pixels: source_damage_pixels,
             }
         };
+        if !direct {
+            self.private_atlas_epoch = self.next_content_epoch;
+        }
+        self.mapped_atlas_slot = Some(slot_index);
         self.slots[slot_index].content_epoch = self.next_content_epoch;
         self.pending.push(PendingGpuFrame {
             slot_index,
@@ -1400,7 +1525,7 @@ impl GpuCompositor {
             self.activation_damage_rects = submit_damage.len();
         }
         self.next_slot = (slot_index + 1) % self.slots.len();
-        self.next_content_epoch = self.next_content_epoch.checked_add(1).ok_or(EINVAL)?;
+        self.next_content_epoch = following_epoch;
         Ok(Some(stats))
     }
 
@@ -1421,7 +1546,7 @@ impl GpuCompositor {
                 return Ok(Some(slot_index));
             }
         }
-        if !self.active {
+        if !self.active || self.force_full_snapshot {
             return Ok((0..self.slots.len())
                 .map(|offset| (self.next_slot + offset) % self.slots.len())
                 .find(|&slot_index| !is_pending(slot_index)));
@@ -1540,7 +1665,11 @@ impl GpuCompositor {
                     self.completion_stall_logged = false;
                     self.stall_requery_at = None;
                     // Both exact render and present receipts validated above.
-                    crate::input_completion::completed(frame.input_completion);
+                    crate::input_completion::completed(frame.input_completion, crate::input_completion::DvmReceipt {
+                        sequence: completion.sequence,
+                        present_ns: completion.present.present_time_ns,
+                        render_ns: completion.render.render_time_ns,
+                    });
                     if !self.active {
                         self.complete_activation()?;
                     }
@@ -1968,6 +2097,29 @@ fn reconstruction_damage_within_budget(pixels: u64, atlas_width: u32, atlas_heig
         <= atlas_pixels.saturating_mul(MAX_RECONSTRUCTION_DAMAGE_NUMERATOR)
 }
 
+/// Rebase an equal-sized private atlas using checked transport damage from
+/// snapshot_damage_for_slot_into. The source mapping is only read here.
+fn rebase_private_atlas(
+    destination: &mut [u32],
+    source: &[u32],
+    stride: usize,
+    damage: &[DvmGpuAtlasDamage],
+) {
+    for rect in damage {
+        let start = rect.y as usize * stride + rect.x as usize;
+        let width = rect.width as usize;
+        if width == stride {
+            let range = start..start + width * rect.height as usize;
+            destination[range.clone()].copy_from_slice(&source[range]);
+        } else {
+            for y in 0..rect.height as usize {
+                let at = start + y * stride;
+                destination[at..at + width].copy_from_slice(&source[at..at + width]);
+            }
+        }
+    }
+}
+
 fn copy_atlas_damage_to_slot(
     destination: &mut [u32],
     source: &[u32],
@@ -2002,7 +2154,7 @@ fn copy_atlas_damage_to_slot(
         let start = rect.y as usize * stride_pixels + x;
         if width == stride_pixels {
             let end = start + rect.height as usize * stride_pixels;
-            copy_row_to_write_combining_mapping(
+            copy_row_to_atlas(
                 &mut destination[start..end],
                 &source[start..end],
             );
@@ -2011,25 +2163,31 @@ fn copy_atlas_damage_to_slot(
         for row in 0..rect.height as usize {
             let row_start = start + row * stride_pixels;
             let row_end = row_start + width;
-            copy_row_to_write_combining_mapping(
+            copy_row_to_atlas(
                 &mut destination[row_start..row_end],
                 &source[row_start..row_end],
             );
         }
     }
-    finish_write_combining_copy(!damage.is_empty());
+    finish_atlas_streaming_stores(!damage.is_empty());
     Ok(())
 }
 
-fn copy_row_to_write_combining_mapping(destination: &mut [u32], source: &[u32]) {
+fn copy_row_to_atlas(destination: &mut [u32], source: &[u32]) {
     debug_assert_eq!(destination.len(), source.len());
     #[cfg(target_arch = "x86_64")]
     {
         // SSE2 is mandatory on x86-64. Streaming stores avoid the read-for-
-        // ownership traffic and cache pollution caused by a normal memcpy into
-        // the write-combine atlas aperture. Keep tiny damage on the compiler's
-        // scalar/vector copy path; setup and the final fence cost more there.
+        // ownership traffic and cache pollution on a large shared WB target.
+        // Keep tiny damage on the compiler's ordinary copy path.
         const STREAMING_STORE_MIN_PIXELS: usize = 64;
+        if destination.len() >= 256 && crate::simd::avx2_enabled() {
+            // SAFETY: The runtime feature probe verifies OS XSAVE support.
+            // The helper aligns only the destination prefix and bounds each
+            // unrolled write; publication remains the caller's single sfence.
+            unsafe { copy_wc_avx2(destination, source) };
+            return;
+        }
         if destination.len() >= STREAMING_STORE_MIN_PIXELS {
             use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
 
@@ -2075,13 +2233,42 @@ fn copy_row_to_write_combining_mapping(destination: &mut [u32], source: &[u32]) 
     destination.copy_from_slice(source);
 }
 
-fn finish_write_combining_copy(wrote_pixels: bool) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_avx2(destination: &mut [u32], source: &[u32]) {
+    use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+
+    let prefix = (((32 - (destination.as_mut_ptr() as usize & 31)) & 31)
+        / size_of::<u32>()).min(destination.len());
+    destination[..prefix].copy_from_slice(&source[..prefix]);
+    let mut i = prefix;
+    while i + 32 <= destination.len() {
+        // SAFETY: Four vectors are in both ranges; the destination is aligned
+        // to 32 bytes and source loads explicitly allow unaligned addresses.
+        unsafe {
+            let from = source.as_ptr().add(i).cast::<__m256i>();
+            let to = destination.as_mut_ptr().add(i).cast::<__m256i>();
+            let a = _mm256_loadu_si256(from);
+            let b = _mm256_loadu_si256(from.add(1));
+            let c = _mm256_loadu_si256(from.add(2));
+            let d = _mm256_loadu_si256(from.add(3));
+            _mm256_stream_si256(to, a);
+            _mm256_stream_si256(to.add(1), b);
+            _mm256_stream_si256(to.add(2), c);
+            _mm256_stream_si256(to.add(3), d);
+        }
+        i += 32;
+    }
+    destination[i..].copy_from_slice(&source[i..]);
+}
+
+fn finish_atlas_streaming_stores(wrote_pixels: bool) {
     #[cfg(target_arch = "x86_64")]
     if wrote_pixels {
         // SAFETY: SSE2 is part of the x86-64 baseline. The fence makes all
         // slot writes globally visible before the commit ioctl publishes the
         // generation and signals the DVM. Small scalar tails also target a
-        // write-combining mapping, so they need the same publication fence.
+        // same destination, so keep the one publication fence.
         unsafe {
             core::arch::x86_64::_mm_sfence();
         }

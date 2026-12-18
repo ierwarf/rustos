@@ -56,17 +56,26 @@ impl CompletionWait {
             endpoint = created as u64;
             ENDPOINT[slot].store(endpoint, Ordering::Relaxed);
         }
+        waiter.allow_notifier(notifier_service).then_some(waiter)
+    }
+
+    /// Allows a fallback producer to notify the same private wait endpoint.
+    /// Grants persist in the pool; notification conveys no result or authority.
+    fn allow_notifier(&self, notifier_service: u64) -> bool {
+        if notifier_service >= 64 { return false; }
+        let slot = self.slot;
+        let endpoint = self.endpoint();
         let bit = 1u64 << notifier_service;
         let allowed = ALLOWED[slot].load(Ordering::Relaxed);
         if allowed & bit == 0 {
             if ipc::allow_notify_service(endpoint, notifier_service) < 0 {
-                return None;
+                return false;
             }
             // BUSY grants exclusive access to this slot until Drop; the
             // release/acquire handoff publishes the updated grant mask.
             ALLOWED[slot].store(allowed | bit, Ordering::Relaxed);
         }
-        Some(waiter)
+        true
     }
 
     /// The endpoint a provider is asked to notify.
@@ -160,6 +169,12 @@ impl CompletionPacer {
             notifier_service,
             audit: WakeAudit::new(),
         }
+    }
+
+    /// Tries to also authorize a fallback producer. A refused extra grant does
+    /// not discard the first; callers can select their compatible wake path.
+    pub fn allow_fallback_notifier(&self, service: u64) -> bool {
+        self.wait.as_ref().is_some_and(|wait| wait.allow_notifier(service))
     }
 
     /// The endpoint to hand the provider; zero when degraded or unavailable.

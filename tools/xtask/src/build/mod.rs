@@ -271,7 +271,9 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
     }
     for token in [
         "return completion_worker.restore_errno != 0 ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;",
-        "ssize_t n = write(request.fd, request.bytes, sizeof(request.bytes));",
+        "ssize_t n = pwrite(publication_fd, request.bytes, sizeof(request.bytes), 0);",
+        "context_epoch != request.context_epoch) {",
+        "atlas_generation = request.atlas_generation;",
         "#define RUSTOS_DVM_DISPLAY_OWNER_NAME \"display-owner.lock\"",
         "#define RUSTOS_DVM_DISPLAY_READY_CANDIDATE \".display-ready.next\"",
         "#define RUSTOS_DVM_DMABUF_DEVICE \"/dev/rustos-dvm-display-dmabuf\"",
@@ -1257,7 +1259,14 @@ fn build_windows_system_dlls(config: &Config, manifest: &PackageManifest) -> Res
     tooldeps_cmd
         .current_dir(&wine_build_dir)
         .arg(format!("-j{jobs}"))
-        .arg("__tooldeps__");
+        // RustOS adds these archives to x86_64_LDFLAGS below. Wine's
+        // generated link rules don't infer prerequisites from that flag
+        // string: cold build dirs must build them before any DLL link.
+        .args([
+            "__tooldeps__",
+            "libs/compiler-rt/x86_64-windows/libcompiler-rt.a",
+            "dlls/ntdll/x86_64-windows/libntdll.a",
+        ]);
     run_command(&mut tooldeps_cmd)?;
 
     let mut dlls_cmd = Command::new("make");

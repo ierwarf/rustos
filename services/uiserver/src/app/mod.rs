@@ -336,10 +336,13 @@ pub(crate) struct DesktopSurfaceCache {
     // launcher list change only repaints the topbar strip on top of a clean
     // background copy instead of regenerating ~5 MiB of alpha blends.
     pub(crate) background_pixels: Vec<u32>,
+    pub(crate) rail: Option<crate::render::RailSurface>,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) background_valid: bool,
     pub(crate) chrome_valid: bool,
+    /// Fresh worker-prepared exact wallpaper; consumed before the first repaint.
+    pub(crate) clean_substrate: bool,
     pub(crate) content_version: u64,
     /// The last full repaint. Later versions of the same chrome differ only
     /// in the clock block and do not affect atlas layout or the dock backdrop.
@@ -356,8 +359,10 @@ pub(crate) struct DesktopSurfaceCache {
 
 impl DesktopSurfaceCache {
     pub(crate) fn invalidate_all(&mut self) {
+        self.rail = None;
         self.background_valid = false;
         self.chrome_valid = false;
+        self.clean_substrate = false;
     }
 
     pub(crate) fn invalidate_chrome(&mut self) {

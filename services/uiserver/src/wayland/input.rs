@@ -214,11 +214,13 @@ impl WaylandState {
     }
 
     pub(super) fn flush_pointer_motion(&mut self, force: bool) {
-        if !self.pointer_motion_pending {
-            return;
+        if self.pointer_motion_pending {
+            self.flush_pointer_motion_at(Instant::now(), force);
         }
-        let now = Instant::now();
-        if !force && now < self.next_pointer_motion_flush {
+    }
+
+    pub(super) fn flush_pointer_motion_at(&mut self, now: Instant, force: bool) {
+        if !self.pointer_motion_pending || (!force && now < self.next_pointer_motion_flush) {
             return;
         }
         let time = self.event_time_ms();

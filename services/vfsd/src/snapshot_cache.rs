@@ -1,5 +1,5 @@
 //! Bounded 1-entry cache of the most recent sealed immutable-volume executable
-//! snapshot for zero-storage-I/O `VFS_IPC_OP_BULK_READ` sharing.
+//! snapshot for zero-storage-I/O bulk reads and cold pager runs.
 //!
 //! - **Owner:** `vfsd` owns the cached read-only sealed memfd descriptor and
 //!   all eviction/invalidation closes; callers receive an independent `dup`ed
@@ -149,19 +149,27 @@ impl SnapshotCacheSlot {
         if let Some(evicted) = self.invalidate_if_stale(mount_generation, dvm_storage_epoch) {
             return (None, Some(evicted));
         }
-        let Some(entry) = self.entry.as_ref() else {
-            return (None, None);
-        };
-        if !entry.key.matches_mapped(
-            mount_id,
-            file_identity,
-            file_len,
-            mount_generation,
-            dvm_storage_epoch,
-        ) {
-            return (None, None);
-        }
-        (duplicate(entry.fd).ok(), None)
+        (self.duplicate_exact_map_with(
+            mount_id, file_identity, file_len, mount_generation, dvm_storage_epoch, duplicate,
+        ), None)
+    }
+
+    fn duplicate_exact_map_with<F>(
+        &self,
+        mount_id: u64,
+        file_identity: FileIdentity,
+        file_len: u64,
+        mount_generation: u64,
+        dvm_storage_epoch: u64,
+        duplicate: F,
+    ) -> Option<i32>
+    where
+        F: FnOnce(i32) -> Result<i32, i32>,
+    {
+        let entry = self.entry.as_ref()?;
+        entry.key.matches_mapped(
+            mount_id, file_identity, file_len, mount_generation, dvm_storage_epoch,
+        ).then(|| duplicate(entry.fd).ok()).flatten()
     }
 
     /// Looks up a path-backed read by canonical path, length, and epochs,
@@ -302,6 +310,21 @@ pub(crate) fn lookup_mapped(
     dup_fd.map(CachedSnapshotFd)
 }
 
+/// Exact immutable-map lookup for a detached reader whose generation was
+/// sampled before it dropped the namespace lock. A miss must never evict a
+/// replacement published between that sample and this lookup.
+pub(crate) fn duplicate_exact_map(
+    mount_id: u64,
+    file_identity: FileIdentity,
+    file_len: u64,
+    mount_generation: u64,
+    dvm_storage_epoch: u64,
+) -> Option<CachedSnapshotFd> {
+    SEALED_SNAPSHOT_CACHE.lock().duplicate_exact_map_with(
+        mount_id, file_identity, file_len, mount_generation, dvm_storage_epoch, duplicate_snapshot_fd,
+    ).map(CachedSnapshotFd)
+}
+
 /// Looks up a canonical path in the 1-entry sealed snapshot cache, returning
 /// an owned duplicate fd on hit.
 pub(crate) fn lookup_path(
@@ -346,6 +369,18 @@ mod tests {
             mount_generation,
             dvm_storage_epoch,
         }
+    }
+
+    #[test]
+    fn detached_exact_lookup_cannot_evict_a_replacement() {
+        let mut slot = SnapshotCacheSlot::new();
+        let newest = chrome_key(4, 10);
+        let len = newest.file_len;
+        assert_eq!(slot.insert(newest, 44), Ok(None));
+        assert_eq!(slot.duplicate_exact_map_with(2, CHROME_ID, len, 3, 9, |_| panic!()), None);
+        let another_file = FileIdentity { generation: 2, ..CHROME_ID };
+        assert_eq!(slot.duplicate_exact_map_with(2, another_file, len, 4, 10, |_| panic!()), None);
+        assert_eq!(slot.duplicate_exact_map_with(2, CHROME_ID, len, 4, 10, |fd| Ok(fd + 1)), Some(45));
     }
 
     #[test]

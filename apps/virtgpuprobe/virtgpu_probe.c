@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <limits.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../common/rustos_debug.h"
@@ -140,6 +141,7 @@ _Static_assert(RAW_BYTES > RPC_SLOT_BYTES && RAW_BYTES % RPC_SLOT_BYTES != 0,
 
 static int checks;
 static int failures;
+static const char *linux_render_node;
 
 /* Lines go to the kernel debug channel: a session program has no console, and
  * `kvm-smoke --dvm-gpu-rpc` matches these lines in the debugcon log. */
@@ -156,7 +158,9 @@ static void say(const char *fmt, ...) {
         len = (int)sizeof(line) - 2;
     }
     line[len++] = '\n';
-    (void)rustos_debug_write(line, (unsigned long)len);
+    line[len] = '\0';
+    if (linux_render_node) fputs(line, stdout);
+    else (void)rustos_debug_write(line, (unsigned long)len);
 }
 
 /* 0: no contract; 1: raw render-node ioctls only; 2: also the Mesa EGL cases. */
@@ -273,6 +277,9 @@ GLFN(void, glGenTextures, (int, unsigned *));
 GLFN(void, glBindTexture, (unsigned, unsigned));
 GLFN(void, glTexParameteri, (unsigned, unsigned, int));
 GLFN(void, glTexImage2D, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *));
+GLFN(void, glTexSubImage2D, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *));
+GLFN(void, glCopyTexSubImage2D, (unsigned, int, int, int, int, int, int, int));
+GLFN(void, glDeleteTextures, (int, const unsigned *));
 GLFN(void, glGenFramebuffers, (int, unsigned *));
 GLFN(void, glBindFramebuffer, (unsigned, unsigned));
 GLFN(void, glFramebufferTexture2D, (unsigned, unsigned, unsigned, unsigned, int));
@@ -295,6 +302,8 @@ GLFN(void, glVertexAttribPointer, (unsigned, int, unsigned, unsigned char, int, 
 GLFN(void, glDrawArrays, (unsigned, int, int));
 GLFN(void, glReadPixels, (int, int, int, int, unsigned, unsigned, void *));
 GLFN(void, glFinish, (void));
+GLFN(int, glGetUniformLocation, (unsigned, const char *));
+GLFN(void, glUniform1f, (int, float));
 GLFN(void, glGenBuffers, (int, unsigned *));
 GLFN(void, glBindBuffer, (unsigned, unsigned));
 GLFN(void, glBufferData, (unsigned, long, const void *, unsigned));
@@ -303,6 +312,7 @@ GLFN(unsigned, glGetError, (void));
 static int load_gl(proc_t get) {
 #define LOAD(name) do { name = (void *)get(#name); if (!name) { return -1; } } while (0)
     LOAD(glGetString); LOAD(glGenTextures); LOAD(glBindTexture); LOAD(glTexParameteri); LOAD(glTexImage2D);
+    LOAD(glTexSubImage2D); LOAD(glCopyTexSubImage2D); LOAD(glDeleteTextures);
     LOAD(glGenFramebuffers); LOAD(glBindFramebuffer); LOAD(glFramebufferTexture2D);
     LOAD(glCheckFramebufferStatus); LOAD(glViewport); LOAD(glClearColor); LOAD(glClear);
     LOAD(glCreateShader); LOAD(glShaderSource); LOAD(glCompileShader); LOAD(glGetShaderiv);
@@ -310,6 +320,7 @@ static int load_gl(proc_t get) {
     LOAD(glUseProgram); LOAD(glGetAttribLocation); LOAD(glEnableVertexAttribArray);
     LOAD(glVertexAttribPointer); LOAD(glDrawArrays); LOAD(glReadPixels); LOAD(glFinish);
     LOAD(glGenBuffers); LOAD(glBindBuffer); LOAD(glBufferData); LOAD(glGetError);
+    LOAD(glGetUniformLocation); LOAD(glUniform1f);
 #undef LOAD
     return 0;
 }
@@ -403,7 +414,269 @@ static int mesa_cases(void) {
     return result;
 }
 
+/* Match the Chrome workload's byte count without depending on Chrome startup.
+ * Alternate colors to expose a stale read and check both ends and the middle
+ * on every iteration, then validate both complete images outside timing. */
+static int mesa_readback_bench(unsigned texture, unsigned framebuffer) {
+    enum { SIDE = 1024, BYTE_COUNT = SIDE * SIDE * 4, WARMUP = 12, SAMPLES = 64 };
+    static unsigned char pixels[BYTE_COUNT];
+    uint64_t times[SAMPLES];
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SIDE, SIDE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return fail("mesa-readback", "framebuffer is incomplete");
+    for (unsigned i = 0; i < WARMUP + SAMPLES; ++i) {
+        const unsigned char red = (i & 1) ? 255 : 0;
+        struct timespec before, after;
+        glClearColor(red ? 1.0f : 0.0f, 1.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (clock_gettime(CLOCK_MONOTONIC, &before) != 0)
+            return fail("mesa-readback", "clock before read failed");
+        glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (clock_gettime(CLOCK_MONOTONIC, &after) != 0)
+            return fail("mesa-readback", "clock after read failed");
+        const int64_t elapsed = (int64_t)(after.tv_sec - before.tv_sec) * 1000000000
+                              + after.tv_nsec - before.tv_nsec;
+        if (elapsed < 0 || glGetError() != 0)
+            return fail("mesa-readback", "invalid timing or GL error");
+        const size_t probes[] = { 0, BYTE_COUNT / 2, BYTE_COUNT - 4 };
+        for (unsigned j = 0; j < sizeof(probes) / sizeof(probes[0]); ++j) {
+            const unsigned char *p = &pixels[probes[j]];
+            if (p[0] != red || p[1] != 255 || p[2] != 0 || p[3] != 255)
+                return fail("mesa-readback", "stale or incorrect pixel");
+        }
+        if (i == WARMUP || i == WARMUP + SAMPLES - 1) {
+            for (size_t j = 0; j < BYTE_COUNT; j += 4) {
+                if (pixels[j] != red || pixels[j + 1] != 255 ||
+                    pixels[j + 2] != 0 || pixels[j + 3] != 255)
+                    return fail("mesa-readback", "full image mismatch");
+            }
+        }
+        if (i >= WARMUP)
+            times[i - WARMUP] = (uint64_t)elapsed;
+    }
+    for (unsigned i = 1; i < SAMPLES; ++i) {
+        const uint64_t at = times[i];
+        unsigned j = i;
+        while (j && times[j - 1] > at) {
+            times[j] = times[j - 1];
+            --j;
+        }
+        times[j] = at;
+    }
+    say("virtgpu: mesa-readback ok size=%dx%d samples=%d p50_us=%llu p95_us=%llu p99_us=%llu",
+        SIDE, SIDE, SAMPLES, (unsigned long long)(times[31] / 1000),
+        (unsigned long long)(times[60] / 1000), (unsigned long long)(times[63] / 1000));
+    return 0;
+}
+
+static int compare_ns(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int mesa_shader_bench(int location) {
+    enum { SIDE = 1024, EDGE = SIDE * SIDE * 4, WARMUP = 12, SAMPLES = 48 };
+    static unsigned char reference[EDGE], actual[EDGE];
+    static const char *const fragments[] = {
+        "precision highp float; uniform float t;\n"
+        "void main(){ vec2 u=gl_FragCoord.xy/1024.0; float a=0.0;"
+        "for(int i=0;i<48;i++){ a+=sin(u.x*float(i)+t)*cos(u.y*float(i)-t); }"
+        "gl_FragColor=vec4(fract(a),u,1.0); }",
+        "precision highp float; uniform float t;\n"
+        "float sumSin(float step, float phase){ float h=0.5*step;"
+        "float ratio=abs(h)<0.0001 ? 48.0 : sin(48.0*h)/sin(h);"
+        "return ratio*sin(phase+47.0*h); }"
+        "void main(){ vec2 u=gl_FragCoord.xy/1024.0;"
+        "float a=0.5*(sumSin(u.x+u.y,0.0)+sumSin(u.x-u.y,2.0*t));"
+        "float f=fract(a);"
+        // The modulo discontinuity can turn a small float error into a very
+        // different red channel. Re-evaluate this narrow interval exactly.
+        "if(f<0.002 || f>0.998){ a=0.0; for(int i=0;i<48;i++){"
+        "a+=sin(u.x*float(i)+t)*cos(u.y*float(i)-t); } f=fract(a); }"
+        "gl_FragColor=vec4(f,u,1.0); }",
+    };
+    uint64_t submit[2][SAMPLES], done[2][SAMPLES];
+    unsigned programs[2];
+    unsigned vs = compile(GL_VERTEX_SHADER, "attribute vec2 p; void main(){gl_Position=vec4(p,0.0,1.0);}");
+    if (!vs)
+        return fail("mesa-shader", "vertex shader compile");
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        const unsigned fs = compile(GL_FRAGMENT_SHADER, fragments[mode]);
+        programs[mode] = glCreateProgram();
+        if (!fs)
+            return fail("mesa-shader", "fragment shader compile");
+        glAttachShader(programs[mode], vs);
+        glAttachShader(programs[mode], fs);
+        glLinkProgram(programs[mode]);
+        int ok = 0;
+        glGetProgramiv(programs[mode], GL_LINK_STATUS, &ok);
+        if (!ok || glGetAttribLocation(programs[mode], "p") != location)
+            return fail("mesa-shader", "shader link or attribute mismatch");
+    }
+    glViewport(0, 0, SIDE, SIDE);
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        glUseProgram(programs[mode]);
+        const int t = glGetUniformLocation(programs[mode], "t");
+        if (t < 0)
+            return fail("mesa-shader", "missing uniform");
+        for (unsigned i = 0; i < WARMUP + SAMPLES; ++i) {
+            struct timespec a,b,c;
+            if (clock_gettime(CLOCK_MONOTONIC, &a) != 0)
+                return fail("mesa-shader", "before draw clock");
+            glUniform1f(t, i * 0.03125f);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (clock_gettime(CLOCK_MONOTONIC, &b) != 0)
+                return fail("mesa-shader", "after draw clock");
+            glFinish();
+            if (clock_gettime(CLOCK_MONOTONIC, &c) != 0 || glGetError() != 0)
+                return fail("mesa-shader", "finish error");
+            if (i >= WARMUP) {
+                submit[mode][i-WARMUP] = (uint64_t)((b.tv_sec-a.tv_sec)*1000000000LL+b.tv_nsec-a.tv_nsec);
+                done[mode][i-WARMUP] = (uint64_t)((c.tv_sec-a.tv_sec)*1000000000LL+c.tv_nsec-a.tv_nsec);
+            }
+        }
+    }
+    unsigned max_delta = 0;
+    const float phases[] = { -8.0f, 0.0f, 0.625f, 1.25f, 1.875f, 4.0f, 8.0f };
+    for (unsigned phase = 0; phase < sizeof(phases) / sizeof(phases[0]); ++phase) {
+        for (unsigned mode = 0; mode < 2; ++mode) {
+            glUseProgram(programs[mode]);
+            glUniform1f(glGetUniformLocation(programs[mode], "t"), phases[phase]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, mode ? actual : reference);
+            if (glGetError() != 0)
+                return fail("mesa-shader", "pixel capture error");
+        }
+        for (size_t i = 0; i < EDGE; ++i) {
+            unsigned d = (unsigned)abs((int)reference[i] - (int)actual[i]);
+            if (d > max_delta)
+                max_delta = d;
+            if (d > (i % 4 == 0 ? 1U : 0U))
+                return fail("mesa-shader", "variant pixel mismatch");
+        }
+    }
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        qsort(submit[mode], SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(done[mode], SAMPLES, sizeof(uint64_t), compare_ns);
+        say("virtgpu: mesa-shader ok variant=%s size=1024x1024 samples=%d draw_p50_us=%llu wall_p50_us=%llu wall_p95_us=%llu max_delta=%u",
+            mode ? "closed-form" : "reference", SAMPLES,
+            (unsigned long long)(submit[mode][23]/1000),
+            (unsigned long long)(done[mode][23]/1000),
+            (unsigned long long)(done[mode][45]/1000), max_delta);
+    }
+    return 0;
+}
+
+static uint64_t gpu_elapsed_ns(struct timespec a, struct timespec b) {
+    return (uint64_t)((int64_t)(b.tv_sec - a.tv_sec) * 1000000000 +
+                      (int64_t)b.tv_nsec - a.tv_nsec);
+}
+
+static int gpu_pixel_matches(const unsigned char *pixel, unsigned red) {
+    return pixel[0] == red && pixel[1] == 255 && pixel[2] == 0 && pixel[3] == 255;
+}
+
+static void paint_gpu_bench_frame(unsigned red) {
+    glClearColor(red ? 1.0f : 0.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+/* Same EGL / GLES2 stream on native Linux and through the RustOS virgl
+ * channel. Await completion for uploads and copies; distinguish API return
+ * from completion. Color preparation and result verification are not timed. */
+static int mesa_transport_matrix(unsigned source, unsigned framebuffer) {
+    enum { MAX_SIDE = 1024, MAX_BYTES = MAX_SIDE * MAX_SIDE * 4, WARM = 12, N = 100 };
+    static unsigned char images[2][MAX_BYTES], observed[MAX_BYTES];
+    static const unsigned sizes[] = {64, 512, 1024};
+    static const char *const operations[] = {"clear", "upload", "copy", "read"};
+    unsigned target = 0;
+    glGenTextures(1, &target);
+    for (unsigned variant = 0; variant < 2; ++variant) {
+        for (size_t b = 0; b < MAX_BYTES; b += 4) {
+            images[variant][b] = variant ? 255 : 0;
+            images[variant][b + 1] = 255;
+            images[variant][b + 2] = 0;
+            images[variant][b + 3] = 255;
+        }
+    }
+    for (unsigned k = 0; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+        unsigned n = sizes[k];
+        size_t bytes = (size_t)n * n * 4;
+        glBindTexture(GL_TEXTURE_2D, source);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glBindTexture(GL_TEXTURE_2D, target);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glViewport(0, 0, n, n);
+        for (unsigned op = 0; op < sizeof(operations) / sizeof(operations[0]); ++op) {
+            uint64_t call_times[N], done_times[N];
+            for (unsigned i = 0; i < WARM + N; ++i) {
+                struct timespec a, b, c;
+                unsigned variant = i & 1, red = variant ? 255 : 0;
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                       op == 1 ? target : source, 0);
+                if (op >= 2) paint_gpu_bench_frame(red);
+                if (op == 1 || op == 2) glBindTexture(GL_TEXTURE_2D, target);
+                glFinish(); /* start with an idle GPU; a GPU result cannot leak across samples */
+                if (clock_gettime(CLOCK_MONOTONIC, &a) != 0)
+                    return fail("mesa-transport", "start clock");
+                switch (op) {
+                case 0: paint_gpu_bench_frame(red); break;
+                case 1: glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, n, n, GL_RGBA,
+                                        GL_UNSIGNED_BYTE, images[variant]); break;
+                case 2: glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, n, n); break;
+                case 3: glReadPixels(0, 0, n, n, GL_RGBA, GL_UNSIGNED_BYTE, observed); break;
+                }
+                if (clock_gettime(CLOCK_MONOTONIC, &b) != 0)
+                    return fail("mesa-transport", "API clock");
+                if (op != 3) {
+                    glFinish();
+                    if (clock_gettime(CLOCK_MONOTONIC, &c) != 0)
+                        return fail("mesa-transport", "completion clock");
+                } else c = b;
+                if (op != 3) {
+                    if (op == 2) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                          GL_TEXTURE_2D, target, 0);
+                    if (i == WARM || i == WARM + N - 1)
+                        glReadPixels(0, 0, n, n, GL_RGBA, GL_UNSIGNED_BYTE, observed);
+                    else
+                        glReadPixels(n / 2, n / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, observed);
+                }
+                if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+                    glGetError() || !gpu_pixel_matches(observed, red))
+                    return fail("mesa-transport", operations[op]);
+                if (i == WARM || i == WARM + N - 1) {
+                    if (memcmp(images[variant], observed, bytes) != 0)
+                        return fail("mesa-transport", "full pixel check");
+                } else if (op == 3 &&
+                           (!gpu_pixel_matches(observed + bytes / 2, red) ||
+                            !gpu_pixel_matches(observed + bytes - 4, red))) {
+                    return fail("mesa-transport", "stale readback");
+                }
+                if (i >= WARM) {
+                    call_times[i - WARM] = gpu_elapsed_ns(a, b);
+                    done_times[i - WARM] = gpu_elapsed_ns(a, c);
+                }
+            }
+            qsort(call_times, N, sizeof(uint64_t), compare_ns);
+            qsort(done_times, N, sizeof(uint64_t), compare_ns);
+            say("virtgpu: matrix op=%s side=%u bytes=%zu n=%d call_p50_ns=%llu done_p50_ns=%llu done_p95_ns=%llu done_p99_ns=%llu",
+                operations[op], n, bytes, N, (unsigned long long)call_times[49],
+                (unsigned long long)done_times[49], (unsigned long long)done_times[94],
+                (unsigned long long)done_times[98]);
+        }
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+    glDeleteTextures(1, &target);
+    pass("mesa-transport");
+    return 0;
+}
+
 static int mesa_cases_inner(void) {
+    if (!linux_render_node) {
     setenv("GBM_BACKENDS_PATH", MESA_LIB "gbm", 1);
     const char *const preload[] = { MESA_LIB "libgallium-26.1.2.so", MESA_LIB "libgbm.so.1",
                                     MESA_LIB "libEGL_mesa.so.0" };
@@ -415,13 +688,14 @@ static int mesa_cases_inner(void) {
     }
     /* glvnd resolves its vendor library by soname, which is now already loaded. */
     setenv("__EGL_VENDOR_LIBRARY_DIRS", "/apps/mesavirgl/share/glvnd/egl_vendor.d", 1);
+    }
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (!egl) {
         say("virtgpu: mesa dlopen libEGL.so.1: %s", dlerror());
         return fail("mesa-load", "glvnd libEGL.so.1 did not load");
     }
     pass("mesa-load");
-    sysfs_diag();
+    if (!linux_render_node) sysfs_diag();
 
     proc_t get = (proc_t)dlsym(egl, "eglGetProcAddress");
     void *(*get_platform_display)(unsigned, void *, const int *) =
@@ -442,9 +716,9 @@ static int mesa_cases_inner(void) {
     /* Device enumeration (libdrm's drmGetDevices2) reads sysfs, which RustOS does
      * not model, so hand Mesa the render node explicitly through GBM, as Chrome's
      * Ozone GBM path does. */
-    void *gbm_lib = dlopen(MESA_LIB "libgbm.so.1", RTLD_NOW | RTLD_GLOBAL);
+    void *gbm_lib = dlopen(linux_render_node ? "libgbm.so.1" : MESA_LIB "libgbm.so.1", RTLD_NOW | RTLD_GLOBAL);
     void *(*gbm_create_device)(int) = gbm_lib ? (void *(*)(int))dlsym(gbm_lib, "gbm_create_device") : NULL;
-    int render_fd = open(RENDER_NODE, O_RDWR | O_CLOEXEC);
+    int render_fd = open(linux_render_node ? linux_render_node : RENDER_NODE, O_RDWR | O_CLOEXEC);
     void *gbm = (gbm_create_device && render_fd >= 0) ? gbm_create_device(render_fd) : NULL;
     if (!gbm) {
         return fail("mesa-egl", "gbm_create_device failed on the render node");
@@ -472,8 +746,10 @@ static int mesa_cases_inner(void) {
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     say("virtgpu: mesa EGL %d.%d vendor=%s renderer=%s", major, minor, query_string(display, EGL_VENDOR),
         renderer ? renderer : "(null)");
-    if (!renderer || !strstr(renderer, "virgl")) {
-        return fail("mesa-egl", "GL_RENDERER is not virgl");
+    if (!renderer || (!linux_render_node && !strstr(renderer, "virgl")) ||
+        (linux_render_node && (strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe") ||
+                               strstr(renderer, "virgl") || strstr(renderer, "swrast")))) {
+        return fail("mesa-egl", "GL_RENDERER does not match the native/virgl lane");
     }
     pass("mesa-egl");
 
@@ -546,7 +822,9 @@ static int mesa_cases_inner(void) {
         return fail("mesa-draw", "readback differs from the shader-drawn triangle");
     }
     pass("mesa-draw");
-    return 0;
+    if (mesa_readback_bench(texture, framebuffer) != 0) return 1;
+    if (mesa_shader_bench(location) != 0) return 1;
+    return mesa_transport_matrix(texture, framebuffer);
 }
 
 static int many_shadow_maps(int fd) {
@@ -590,7 +868,12 @@ static int many_shadow_maps(int fd) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--linux-baseline") == 0) {
+        linux_render_node = argv[2];
+        return mesa_cases_inner();
+    }
+    if (argc != 1) return 2;
     int mode = contract_mode();
     if (mode == 0) {
         return 0;

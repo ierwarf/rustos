@@ -40,6 +40,13 @@ struct IndexedDirEntry {
     snapshot: Option<alloc::boxed::Box<fatfs::DirEntrySnapshot>>,
 }
 
+#[derive(Default, Eq, PartialEq)]
+enum DirNameCoverage {
+    #[default]
+    Ascii,
+    NeedsMediaCheck,
+}
+
 #[derive(Default)]
 struct CachedDirIndex {
     entries: BTreeMap<String, IndexedDirEntry>,
@@ -50,6 +57,7 @@ struct CachedDirIndex {
     stamp: u64,
     snapshot_proof: Option<u64>,
     scan_only: bool,
+    name_coverage: DirNameCoverage,
 }
 
 impl CachedDirIndex {
@@ -69,6 +77,11 @@ impl CachedDirIndex {
         begin_offset: u64,
         snapshot: Option<alloc::boxed::Box<fatfs::DirEntrySnapshot>>,
     ) {
+        // For negative mutation proofs, FAT's Unicode uppercase fold can
+        // otherwise make a non-ASCII LFN match an ASCII spelling.
+        if !file_name.is_ascii() || !short_name_str.is_ascii() || !short_name.is_ascii() {
+            self.name_coverage = DirNameCoverage::NeedsMediaCheck;
+        }
         // A non-ASCII long name can still have an ASCII 8.3 alias.
         let lower = file_name.to_ascii_lowercase();
         let alias = short_name_str.is_ascii().then(|| short_name_str.to_ascii_lowercase())
@@ -92,6 +105,34 @@ impl CachedDirIndex {
         if self.entries.insert(lower, IndexedDirEntry { begin_offset, snapshot }).is_some() {
             self.disable_index();
         }
+    }
+
+    fn proves_ascii_absence(&self, name: &str) -> bool {
+        !self.scan_only
+            && self.name_coverage == DirNameCoverage::Ascii
+            && name.is_ascii()
+            && self.find(&name.to_ascii_lowercase()).is_none()
+    }
+
+    fn has_sfn_collision(&self, candidate: &[u8; 11]) -> bool {
+        // The raw short-name generator resolves bit-level collision, but a
+        // logical alias must also avoid every long name and existing alias.
+        if self.short_names.contains(candidate) || !candidate.is_ascii() {
+            return true;
+        }
+        let base = candidate[..8].iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+        let ext = candidate[8..].iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1);
+        let mut lower = [0_u8; 12];
+        lower[..base].copy_from_slice(&candidate[..base]);
+        let len = if ext == 0 {
+            base
+        } else {
+            lower[base] = b'.';
+            lower[base + 1..base + 1 + ext].copy_from_slice(&candidate[8..8 + ext]);
+            base + 1 + ext
+        };
+        lower[..len].make_ascii_lowercase();
+        core::str::from_utf8(&lower[..len]).map_or(true, |name| self.find(name).is_some())
     }
 
     fn find(&self, lower: &str) -> Option<&IndexedDirEntry> {
@@ -908,8 +949,38 @@ impl<D: BlockDevice> FatVolume<D> {
         fatfs::DirEntry<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>,
         FatError,
     > {
+        self.lookup_in_dir_with_authority(dir, name, false)
+    }
+
+    pub(crate) fn lookup_rename_entry_in_dir<'a>(
+        &self,
+        dir: &InnerDir<'a, D>,
+        name: &str,
+    ) -> Result<
+        fatfs::DirEntry<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>,
+        FatError,
+    > {
+        self.lookup_in_dir_with_authority(dir, name, true)
+    }
+
+    fn lookup_in_dir_with_authority<'a>(
+        &self,
+        dir: &InnerDir<'a, D>,
+        name: &str,
+        for_rename: bool,
+    ) -> Result<
+        fatfs::DirEntry<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>,
+        FatError,
+    > {
+        let scan = || {
+            if for_rename {
+                dir.find_entry_bounded(name, self.max_dir_entries())
+            } else {
+                find_entry_case_insensitive(dir, name, self.max_dir_entries())
+            }
+        };
         if !name.is_ascii() {
-            return find_entry_case_insensitive(dir, name, self.max_dir_entries());
+            return scan();
         }
         let cluster_key = dir.dir_cluster_key();
         self.ensure_dir_indexed(dir, cluster_key)?;
@@ -923,7 +994,8 @@ impl<D: BlockDevice> FatVolume<D> {
                 return Err(fatfs::Error::Io(StorageError::WouldBlock));
             }
             match dev.dir_index.get(&cluster_key) {
-                Some(index) if !index.scan_only => Some(index.find(&lower).map(|entry| {
+                Some(index) if !index.scan_only
+                    && (!for_rename || index.name_coverage == DirNameCoverage::Ascii) => Some(index.find(&lower).map(|entry| {
                     let cached = entry.snapshot.as_deref().map(|snapshot| dir.cached_entry(snapshot));
                     (entry.begin_offset, cached)
                 })),
@@ -931,7 +1003,7 @@ impl<D: BlockDevice> FatVolume<D> {
             }
         };
         let Some(begin_opt) = loc else {
-            return find_entry_case_insensitive(dir, name, self.max_dir_entries());
+            return scan();
         };
         let Some((begin_offset, cached)) = begin_opt else {
             return Err(fatfs::Error::NotFound);
@@ -945,7 +1017,7 @@ impl<D: BlockDevice> FatVolume<D> {
             }
         }
         self.device.lock().dir_index.remove(&cluster_key);
-        find_entry_case_insensitive(dir, name, self.max_dir_entries())
+        scan()
     }
 
     pub(crate) fn create_file_in_dir<'a>(
@@ -955,9 +1027,11 @@ impl<D: BlockDevice> FatVolume<D> {
     ) -> Result<(), FatError> {
         let cluster_key = dir.dir_cluster_key();
         if !child.is_ascii() {
+            // Drop the proof before the fallback mutates media; even an error
+            // can leave a partially landed directory change.
+            self.device.lock().dir_index.remove(&cluster_key);
             let mut file = dir.create_file(child)?;
             file.flush()?;
-            self.device.lock().dir_index.remove(&cluster_key);
             return Ok(());
         }
         self.ensure_dir_indexed(dir, cluster_key)?;
@@ -981,9 +1055,11 @@ impl<D: BlockDevice> FatVolume<D> {
             }
         };
         let Some((short_name, free_run_idx, start_pos)) = plan else {
+            // Drop the proof before the fallback mutates media; even an error
+            // can leave a partially landed directory change.
+            self.device.lock().dir_index.remove(&cluster_key);
             let mut file = dir.create_file(child)?;
             file.flush()?;
-            self.device.lock().dir_index.remove(&cluster_key);
             return Ok(());
         };
         let entry = match dir.write_new_file_at(child, short_name, start_pos) {
@@ -1223,16 +1299,21 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn create_dir(&self, path: &str) -> Result<(), FatError> {
-        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
-        self.lock_fs().root_dir().create_dir(normalized.as_ref())?;
+        let fs = self.lock_fs();
+        self.device.lock().dir_index.clear();
+        fs.root_dir().create_dir(normalized.as_ref())?;
         Ok(())
     }
 
     pub fn remove_file(&self, path: &str) -> Result<(), FatError> {
-        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
         let fs = self.lock_fs();
+        {
+            let mut dev = self.device.lock();
+            dev.dir_index.clear();
+            dev.dir_cache.clear();
+        }
         let root = fs.root_dir();
         let entry = root.open_file(normalized.as_ref())?;
         drop(entry);
@@ -1240,9 +1321,13 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn remove_dir(&self, path: &str) -> Result<(), FatError> {
-        self.device.lock().dir_index.clear();
         let normalized = normalize_fat_path_cow(path);
         let fs = self.lock_fs();
+        {
+            let mut dev = self.device.lock();
+            dev.dir_index.clear();
+            dev.dir_cache.clear();
+        }
         let root = fs.root_dir();
         let dir = root.open_dir(normalized.as_ref())?;
         drop(dir);
@@ -1250,12 +1335,16 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn rename(&self, src: &str, dst: &str) -> Result<(), FatError> {
-        self.device.lock().dir_index.clear();
         let src = normalize_fat_path_cow(src);
         let dst = normalize_fat_path_cow(dst);
         let (dst_parent, dst_name) =
             split_parent_child(dst.as_ref()).ok_or(fatfs::Error::InvalidInput)?;
         let fs = self.lock_fs();
+        {
+            let mut dev = self.device.lock();
+            dev.dir_index.clear();
+            dev.dir_cache.clear();
+        }
         let root = fs.root_dir();
         let dst_dir = if dst_parent.is_empty() {
             root.clone()

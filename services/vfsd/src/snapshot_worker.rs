@@ -7,8 +7,7 @@ use core::cell::UnsafeCell;
 use core::mem::{size_of, MaybeUninit};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-#[path = "snapshot_handoff.rs"]
-mod snapshot_handoff;
+use super::snapshot_handoff;
 
 use rustos_svc_runtime::ipc;
 use rustos_user_abi::linux as linux_abi;

@@ -423,12 +423,11 @@ impl Inner {
         }
     }
 
-    /// Evicts the least recently used `Ready` window when the cache is full.
-    /// Returns whether a new window may be admitted; demand fetches are admitted
-    /// regardless because a reader is blocked on them.
-    fn make_room(&mut self, demand: bool) -> bool {
+    /// Plan one eviction without changing cache state. Demand fetches may
+    /// overcommit when every resident window is still in flight.
+    fn eviction_candidate(&self, demand: bool) -> Result<Option<u64>, i32> {
         if self.windows.len() < WINDOW_LIMIT {
-            return true;
+            return Ok(None);
         }
         let victim = self
             .windows
@@ -436,22 +435,24 @@ impl Inner {
             .filter(|(_, w)| matches!(w.state, State::Ready(_) | State::Failed(_)))
             .min_by_key(|(_, w)| w.stamp)
             .map(|(index, _)| *index);
-        match victim {
-            Some(index) => {
-                if let Some(Window {
-                    state: State::Ready(bytes),
-                    ahead,
-                    ..
-                }) = self.windows.remove(&index)
-                {
-                    if ahead {
-                        self.resolve_ahead(0, 1);
-                    }
-                    self.release(bytes);
-                }
-                true
+        if victim.is_none() && !demand {
+            return Err(libc::EAGAIN);
+        }
+        Ok(victim)
+    }
+
+    /// Commit the candidate while holding the same guard as its selection.
+    fn evict_window(&mut self, index: u64) {
+        if let Some(Window {
+            state: State::Ready(bytes),
+            ahead,
+            ..
+        }) = self.windows.remove(&index)
+        {
+            if ahead {
+                self.resolve_ahead(0, 1);
             }
-            None => demand,
+            self.release(bytes);
         }
     }
 
@@ -595,8 +596,13 @@ impl Engine {
         let geometry = inner.geometry.ok_or(libc::ESTALE)?;
         let (start, blocks) = geometry.window_extent(index);
         let byte_len = blocks as usize * geometry.block_size;
-        inner.make_room(demand);
+        let victim = inner.eviction_candidate(demand)?;
         let ticket = transport.submit_read(geometry.generation, start, blocks, byte_len)?;
+        // Transport admission can refuse under pressure. Keep cached data
+        // and read-ahead feedback intact unless the request was accepted.
+        if let Some(victim) = victim {
+            inner.evict_window(victim);
+        }
         let buf = inner.take_buffer(byte_len);
         let stamp = inner.next_stamp();
         let submitted_seq = inner.next_submit_seq();
@@ -659,7 +665,7 @@ impl Engine {
         let mut submitted = 0usize;
         while next <= target && inner.in_flight < IN_FLIGHT_LIMIT && submitted < budget {
             if !inner.windows.contains_key(&next) {
-                if !inner.make_room(false) || self.submit(inner, transport, next, false).is_err() {
+                if self.submit(inner, transport, next, false).is_err() {
                     break;
                 }
                 submitted += 1;
@@ -1245,6 +1251,7 @@ mod tests {
         submitted: Vec<(u64, u64)>,
         tickets: BTreeMap<u64, (u64, u64)>,
         cancelled: Vec<u64>,
+        fail_submit: Option<i32>,
         fail_collect: Option<i32>,
         timed_out: Vec<u64>,
     }
@@ -1273,6 +1280,9 @@ mod tests {
         ) -> Result<DvmBlockTicketWire, i32> {
             assert_eq!(byte_len, block_count as usize * BLOCK);
             let mut state = self.state.lock().unwrap();
+            if let Some(errno) = state.fail_submit.take() {
+                return Err(errno);
+            }
             state.next += 1;
             let id = state.next;
             state.submitted.push((lba, block_count));
@@ -1726,11 +1736,37 @@ mod tests {
         {
             let mut inner = engine.lock();
             // The pinned window is the least recently used: it is the victim.
-            assert!(inner.make_room(true));
+            let victim = inner.eviction_candidate(true).unwrap().expect("cache is full");
+            inner.evict_window(victim);
             assert!(!inner.windows.contains_key(&0));
             assert!(inner.free_buffers.is_empty());
         }
         assert!(segments.iter().next().unwrap().bytes.iter().all(|b| *b == 0x77));
+    }
+
+    #[test]
+    fn refused_speculation_preserves_the_lru_and_success_evicts_only_one_window() {
+        let engine = Engine::new();
+        let fake = Fake::default();
+        let limit = WINDOW_LIMIT as u64;
+        let geo = geometry((limit + 2) * WINDOW_BLOCKS);
+        for index in 0..limit {
+            engine.seed_ready(geo, index, vec![0; 1]);
+        }
+        let mut inner = engine.lock();
+        inner.windows.get_mut(&0).unwrap().ahead = true;
+        fake.state.lock().unwrap().fail_submit = Some(libc::EAGAIN);
+        assert_eq!(engine.submit(&mut inner, &fake, limit, false), Err(libc::EAGAIN));
+        assert!(inner.windows.contains_key(&0));
+        assert_eq!(inner.ahead_wasted_total, 0);
+        assert_eq!(inner.in_flight, 0);
+
+        assert_eq!(engine.submit(&mut inner, &fake, limit, false), Ok(()));
+        assert!(!inner.windows.contains_key(&0));
+        assert!(inner.windows.contains_key(&1));
+        assert_eq!(inner.windows.len(), WINDOW_LIMIT);
+        assert_eq!(inner.ahead_wasted_total, 1);
+        assert_eq!(inner.in_flight, 1);
     }
 
     #[test]

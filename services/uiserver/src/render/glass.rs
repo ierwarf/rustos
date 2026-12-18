@@ -18,7 +18,7 @@ pub(super) struct Backdrop<'a> {
 }
 
 impl Backdrop<'_> {
-    fn bounds(&self) -> Rect {
+    pub(super) fn bounds(&self) -> Rect {
         Rect {
             x: 0,
             y: 0,
@@ -48,6 +48,7 @@ const SHEEN_ALPHA: u8 = 26;
 
 /// Paints a frosted glass panel over `rect`. `canvas` must be the surface
 /// that `backdrop` describes, with the panel area still showing the wallpaper.
+#[cfg(test)]
 pub(super) fn draw_glass_panel(
     canvas: &mut SurfaceCanvas<'_>,
     backdrop: Backdrop<'_>,
@@ -359,7 +360,7 @@ fn premultiply(rgb: u32, alpha: u32) -> u32 {
 }
 
 /// Blur, tint, sheen and outline share a single final coverage mask.
-fn panel_surface(backdrop: Backdrop<'_>, rect: Rect, radius: usize, style: GlassStyle) -> Vec<u32> {
+pub(super) fn panel_surface(backdrop: Backdrop<'_>, rect: Rect, radius: usize, style: GlassStyle) -> Vec<u32> {
     let mut surface = blurred_rect(backdrop, rect);
     let (width, height) = (rect.width, rect.height);
     let span = height as u32 * 2;
@@ -467,14 +468,7 @@ fn blurred_rect(backdrop: Backdrop<'_>, rect: Rect) -> Vec<u32> {
     let mut scratch = vec![0_u32; buffer.len()];
     let mut columns = vec![[0_u32; 3]; width];
     for _ in 0..BLUR_PASSES {
-        box_blur(
-            &mut buffer,
-            &mut scratch,
-            &mut columns,
-            width,
-            height,
-            BLUR_RADIUS,
-        );
+        box_blur::<BLUR_RADIUS>(&mut buffer, &mut scratch, &mut columns, width, height);
     }
 
     let mut out = Vec::with_capacity(rect.width * rect.height);
@@ -485,22 +479,23 @@ fn blurred_rect(backdrop: Backdrop<'_>, rect: Rect) -> Vec<u32> {
     out
 }
 
-fn box_blur(
+// The shipped radius is fixed. Specialize it so integer channel division
+// becomes constant multiplication/shift without changing pixel rounding.
+fn box_blur<const RADIUS: usize>(
     buffer: &mut [u32],
     scratch: &mut [u32],
     columns: &mut [[u32; 3]],
     width: usize,
     height: usize,
-    radius: usize,
 ) {
+    let radius = RADIUS;
     if width == 0 || height == 0 {
         return;
     }
     for y in 0..height {
         let row = y * width;
-        blur_line(
+        blur_line::<RADIUS>(
             width,
-            radius,
             |x| buffer[row + x],
             |x, v| scratch[row + x] = v,
         );
@@ -548,9 +543,8 @@ fn box_blur(
 }
 
 /// One-dimensional box blur with edge replication, using a sliding window.
-fn blur_line(
+fn blur_line<const RADIUS: usize>(
     len: usize,
-    radius: usize,
     load: impl Fn(usize) -> u32,
     mut store: impl FnMut(usize, u32),
 ) {
@@ -559,7 +553,7 @@ fn blur_line(
     }
     let last = len as isize - 1;
     let sample = |index: isize| load(index.clamp(0, last) as usize);
-    let r = radius as isize;
+    let r = RADIUS as isize;
     let window = (2 * r + 1) as u32;
     let (mut red, mut green, mut blue) = (0_u32, 0_u32, 0_u32);
     for index in -r..=r {
@@ -806,16 +800,15 @@ mod tests {
 
     #[test]
     fn row_major_blur_matches_column_sliding_windows_at_all_edges() {
-        for (width, height, radius) in [(1, 1, 10), (7, 3, 10), (13, 17, 0), (97, 61, 10)] {
+        fn check<const RADIUS: usize>(width: usize, height: usize) {
             let source: Vec<u32> = (0..width * height)
                 .map(|index| (index as u32).wrapping_mul(2_654_435_761) & 0x00ff_ffff)
                 .collect();
             let mut reference = source.clone();
             let mut horizontal = vec![0; source.len()];
             for y in 0..height {
-                blur_line(
+                blur_line::<RADIUS>(
                     width,
-                    radius,
                     |x| source[y * width + x],
                     |x, value| {
                         horizontal[y * width + x] = value;
@@ -823,9 +816,8 @@ mod tests {
                 );
             }
             for x in 0..width {
-                blur_line(
+                blur_line::<RADIUS>(
                     height,
-                    radius,
                     |y| horizontal[y * width + x],
                     |y, value| {
                         reference[y * width + x] = value;
@@ -835,16 +827,13 @@ mod tests {
             let mut actual = source;
             let mut scratch = vec![0; actual.len()];
             let mut columns = vec![[0; 3]; width];
-            box_blur(
-                &mut actual,
-                &mut scratch,
-                &mut columns,
-                width,
-                height,
-                radius,
-            );
-            assert_eq!(actual, reference, "{width}x{height}, radius {radius}");
+            box_blur::<RADIUS>(&mut actual, &mut scratch, &mut columns, width, height);
+            assert_eq!(actual, reference, "{width}x{height}, radius={RADIUS}");
         }
+        check::<10>(1, 1);
+        check::<10>(7, 3);
+        check::<0>(13, 17);
+        check::<10>(97, 61);
     }
 
     #[test]

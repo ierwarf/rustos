@@ -77,6 +77,22 @@ const MAX_UDP_PAYLOAD_IPV4: usize = NET_BROKER_PACKET_MTU - 14 - 20 - 8;
 const MAX_UDP_PAYLOAD_IPV6: usize = NET_BROKER_PACKET_MTU - 14 - 40 - 8;
 const MAX_ICMP_PAYLOAD: usize = NET_BROKER_PACKET_MTU - 14 - 20;
 
+/// Publish the same typed handle and logical socket state as before, without
+/// reserving network buffers which an unbound socket cannot use. ICMP is not
+/// part of this optimization and retains its original eager backing.
+pub(super) fn add_unbound_socket(stack: &mut InetStack, type_: u64, protocol: u64) -> InetTransport {
+    if option_env!("RUSTOS_NETD_EAGER_INET_BACKING") == Some("1")
+        || protocol == libc::IPPROTO_ICMP as u64
+    {
+        return add_socket(stack, type_, protocol);
+    }
+    if type_ == linux_abi::SOCK_STREAM {
+        return InetTransport::Tcp(stack.sockets.add(new_tcp_socket(0, 0)));
+    }
+    let empty_queue = || udp::PacketBuffer::new(Vec::new(), Vec::new());
+    InetTransport::Udp(stack.sockets.add(udp::Socket::new(empty_queue(), empty_queue())))
+}
+
 pub(super) fn add_socket(stack: &mut InetStack, type_: u64, protocol: u64) -> InetTransport {
     if type_ == linux_abi::SOCK_STREAM {
         return InetTransport::Tcp(stack.add_tcp_socket());
@@ -203,8 +219,9 @@ pub(super) fn readiness(stack: &InetStack, socket: &InetSocket, datagram_ready: 
         }
         InetTransport::Udp(h) => {
             let s = stack.sockets.get::<udp::Socket>(h);
-            // An unbound datagram socket can autobind on its first send.
-            (datagram_ready, s.can_send(), true, false)
+            // The bufferless shell is logically writable: a valid first send
+            // autobinds and materializes it before touching the TX queue.
+            (datagram_ready, s.packet_send_capacity() == 0 || s.can_send(), true, false)
         }
         InetTransport::Icmp(h) => {
             let s = stack.sockets.get::<icmp::Socket>(h);
@@ -217,6 +234,7 @@ pub(super) fn readiness(stack: &InetStack, socket: &InetSocket, datagram_ready: 
         open,
         rx_closed,
         error: socket.errors.as_ref().is_some_and(ErrorState::has_error),
+        immediate: None,
         ring_progress: 0,
     }
 }
@@ -462,14 +480,11 @@ pub(super) fn bind_in_cluster(
                     } else {
                         Some(local.addr)
                     };
-                    stack
-                        .sockets
-                        .get_mut::<udp::Socket>(h)
-                        .bind(smoltcp::wire::IpListenEndpoint {
-                            addr: address,
-                            port: local.port,
-                        })
-                        .map_err(|_| libc::EINVAL)?;
+                    bind_udp_socket(
+                        stack.sockets.get_mut::<udp::Socket>(h),
+                        smoltcp::wire::IpListenEndpoint { addr: address, port: local.port },
+                        opts,
+                    )?;
                 }
                 InetTransport::Icmp(h) => {
                     stack
@@ -504,6 +519,7 @@ pub(super) fn bind_in_cluster(
                 else {
                     unreachable!("non-udp handle on udp socket");
                 };
+                readiness_arena::publish(token, 0, None, state.shard_id);
                 state.readiness_observations.remove(&token);
                 state.readiness_generations.remove(&token);
                 inet_sock.local = Some(local);
@@ -578,6 +594,30 @@ pub(super) fn bind_in_cluster(
             });
         }
     }
+    Ok(())
+}
+
+/// A bound UDP socket can be observed by packet ingress and ring consumers
+/// as soon as routes are published. Install the initialized queues and bind
+/// under the same owner lock, before any of those publication points. A
+/// rejected bind leaves the original shell and its options available to retry.
+fn bind_udp_socket(
+    socket: &mut udp::Socket<'static>,
+    endpoint: smoltcp::wire::IpListenEndpoint,
+    options: SocketOptions,
+) -> Result<(), i32> {
+    if socket.packet_send_capacity() != 0 {
+        return socket.bind(endpoint).map_err(|_| libc::EINVAL);
+    }
+    let recv_bytes = if options.udp_recv_buffer_set {
+        options.recv_buffer as usize
+    } else {
+        UDP_DEFAULT_RX_BYTES
+    };
+    let mut backed = udp::Socket::new(udp_rx_buffer(recv_bytes), udp_tx_buffer());
+    backed.set_hop_limit(socket.hop_limit());
+    backed.bind(endpoint).map_err(|_| libc::EINVAL)?;
+    *socket = backed;
     Ok(())
 }
 
@@ -702,14 +742,11 @@ fn bind_in_state(state: &mut NetState, token: u64, mut local: IpEndpoint) -> Res
             } else {
                 Some(local.addr)
             };
-            stack
-                .sockets
-                .get_mut::<udp::Socket>(h)
-                .bind(smoltcp::wire::IpListenEndpoint {
-                    addr: address,
-                    port: local.port,
-                })
-                .map_err(|_| libc::EINVAL)?;
+            bind_udp_socket(
+                stack.sockets.get_mut::<udp::Socket>(h),
+                smoltcp::wire::IpListenEndpoint { addr: address, port: local.port },
+                opts,
+            )?;
         }
         InetTransport::Icmp(h) => {
             stack

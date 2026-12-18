@@ -587,8 +587,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
             Err(fatfs::Error::NotFound) => {}
             Err(err) => return Err(map_fat_error(err)),
         }
-        dir.create_dir(child).map_err(map_fat_error)?;
         self.device.lock().dir_index.remove(&dir.dir_cluster_key());
+        dir.create_dir(child).map_err(map_fat_error)?;
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -615,7 +615,10 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let short_name = entry.short_name_raw();
         let cluster_key = dir.dir_cluster_key();
         drop(entry);
-        dir.remove(child).map_err(map_fat_error)?;
+        if let Err(err) = dir.remove(child) {
+            self.device.lock().dir_index.remove(&cluster_key);
+            return Err(map_fat_error(err));
+        }
         self.remove_indexed_entry(cluster_key, child, start_off, end_off, short_name);
         self.device.lock().dir_cache.clear();
         fs.flush_disk().map_err(map_fat_error)?;
@@ -640,12 +643,12 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
             return Err(FsError::NotADirectory);
         }
         drop(entry);
-        dir.remove(child).map_err(map_fat_error)?;
         {
             let mut dev = self.device.lock();
             dev.dir_cache.clear();
             dev.dir_index.clear();
         }
+        dir.remove(child).map_err(map_fat_error)?;
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -672,13 +675,22 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let fs = self.lock_fs();
         let (src_dir, src_parent_canon) = self.open_dir_checked(&fs, src_parent)?;
         let src_entry = self
-            .lookup_entry_in_dir(&src_dir, src_name)
+            .lookup_rename_entry_in_dir(&src_dir, src_name)
             .map_err(map_fat_error)?;
         let src_is_dir = src_entry.is_dir();
-        let src_canon = append_canonical(&src_parent_canon, &src_entry.file_name());
+        let src_exact = src_entry.file_name();
+        let src_canon = append_canonical(&src_parent_canon, &src_exact);
+        let src_slot = src_entry.dir_stream_start();
+        let src_sfn = src_entry.short_name_raw();
+        let src_alias = src_entry.short_file_name();
         drop(src_entry);
 
-        let (dst_dir, dst_parent_canon) = self.open_dir_checked(&fs, dst_parent)?;
+        let same_parent = src_parent == dst_parent;
+        let (dst_dir, dst_parent_canon) = if same_parent {
+            (src_dir.clone(), src_parent_canon)
+        } else {
+            self.open_dir_checked(&fs, dst_parent)?
+        };
         // Moving a directory below itself would detach the subtree into an
         // unreachable cycle that fatfs does not detect.
         if src_is_dir
@@ -689,7 +701,23 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         {
             return Err(FsError::InvalidInput);
         }
-        match self.lookup_entry_in_dir(&dst_dir, dst_name) {
+        let src_cluster = src_dir.dir_cluster_key();
+        let dst_cluster = dst_dir.dir_cluster_key();
+        let invalidate_mutation = || {
+            let mut dev = self.device.lock();
+            if src_is_dir {
+                // A moved directory can change path-cache keys and parent
+                // relationships of entries reached through independent aliases.
+                dev.dir_cache.clear();
+                dev.dir_index.clear();
+            } else {
+                // File moves change directory slots only in the two parents;
+                // ancestor directory names and other directory indices stand.
+                dev.dir_index.remove(&src_cluster);
+                dev.dir_index.remove(&dst_cluster);
+            }
+        };
+        match self.lookup_rename_entry_in_dir(&dst_dir, dst_name) {
             Ok(dst_entry) => {
                 let dst_canon = append_canonical(&dst_parent_canon, &dst_entry.file_name());
                 if dst_canon == src_canon {
@@ -709,21 +737,71 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
                 if !dst_is_dir && src_is_dir {
                     return Err(FsError::NotADirectory);
                 }
-                dst_dir.remove(dst_name).map_err(map_fat_error)?;
+                if let Err(err) = dst_dir.remove(dst_name) {
+                    // The media may have changed before an I/O error.
+                    invalidate_mutation();
+                    return Err(map_fat_error(err));
+                }
             }
             Err(fatfs::Error::NotFound) => {
+                if same_parent && !src_is_dir && src_name.is_ascii() && dst_name.is_ascii() {
+                    // Use the negative lookup only if this complete index
+                    // can reproduce the media lookup's ASCII fold exactly.
+                    // Source slot identity is still verified in the adapter.
+                    let verified_sfn = {
+                        let dev = self.device.lock();
+                        dev.dir_index.get(&src_cluster).and_then(|index| {
+                            if !index.proves_ascii_absence(dst_name) {
+                                return None;
+                            }
+                            src_dir.generate_short_name_with(dst_name, |candidate| {
+                                index.has_sfn_collision(candidate)
+                            }).ok()
+                        })
+                    };
+                    match src_dir.rewrite_file_name_in_place(src_slot, src_name, dst_name, verified_sfn) {
+                        Ok(Some(entry)) => {
+                            if let Err(err) = fs.flush_disk() {
+                                invalidate_mutation();
+                                return Err(map_fat_error(err));
+                            }
+                            let mut dev = self.device.lock();
+                            if let Some(index) = dev.dir_index.get_mut(&src_cluster)
+                                && !index.scan_only
+                            {
+                                let key = src_exact.to_ascii_lowercase();
+                                if index.entries.remove(&key).is_some_and(|old| old.begin_offset == src_slot) {
+                                    if src_alias.is_ascii() {
+                                        index.short_aliases.remove(&src_alias.to_ascii_lowercase());
+                                    }
+                                    index.short_names.remove(&src_sfn);
+                                    index.insert_entry(
+                                        &entry.file_name(),
+                                        &entry.short_file_name(),
+                                        entry.short_name_raw(),
+                                        src_slot,
+                                        None,
+                                    );
+                                } else {
+                                    dev.dir_index.remove(&src_cluster);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            invalidate_mutation();
+                            return Err(map_fat_error(err));
+                        }
+                    }
+                }
             }
             Err(err) => return Err(map_fat_error(err)),
         }
 
-        src_dir
-            .rename(src_name, &dst_dir, dst_name)
-            .map_err(map_fat_error)?;
-        {
-            let mut dev = self.device.lock();
-            dev.dir_cache.clear();
-            dev.dir_index.clear();
-        }
+        let renamed = src_dir.rename(src_name, &dst_dir, dst_name);
+        invalidate_mutation();
+        renamed.map_err(map_fat_error)?;
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -1328,6 +1406,168 @@ mod tests {
         let high_days = i64::from(crate::civil_date::days_from_civil(2204, 2, 29));
         let high = timestamp_to_date(FsTimestamp { secs: high_days * 86_400, nanos: 0 });
         assert_eq!((high.year, high.month, high.day), (2107, 12, 31));
+    }
+
+    #[test]
+    fn same_slot_rename_keeps_parent_indexes_and_revokes_old_read_map() {
+        let vol = FatVolume::new(format_disk(512, 8192, 0x3982_6765)).unwrap();
+        let fs: &dyn FsVolume = &vol;
+        fs.mkdir("data").unwrap();
+        fs.mkdir("nearby").unwrap();
+        let create = FsOpenOptions {
+            create: true,
+            create_new: true,
+            write: true,
+            ..Default::default()
+        };
+        let old_name = "long_left_name.bin";
+        let new_name = "long_rightname.bin";
+        let old_path = "data/long_left_name.bin";
+        let new_path = "data/long_rightname.bin";
+        fs.open_prepare(old_path, create).unwrap();
+        fs.write_at(old_path, 0, &[0xa5; 4096]).unwrap();
+        fs.open_prepare("nearby/untouched.bin", create).unwrap();
+        let (data_cluster, nearby_cluster, slot, old_alias) = {
+            let guard = vol.lock_fs();
+            let (data, _) = vol.open_dir_checked(&guard, "data").unwrap();
+            let (nearby, _) = vol.open_dir_checked(&guard, "nearby").unwrap();
+            vol.lookup_entry_in_dir(&nearby, "untouched.bin").unwrap();
+            let entry = vol.lookup_entry_in_dir(&data, old_name).unwrap();
+            let dev = vol.device.lock();
+            let index = dev.dir_index.get(&data.dir_cluster_key()).unwrap();
+            assert!(index.proves_ascii_absence(new_name));
+            assert!(!index.proves_ascii_absence(old_name));
+            assert!(!index.proves_ascii_absence(&entry.short_file_name()));
+            (data.dir_cluster_key(), nearby.dir_cluster_key(), entry.dir_stream_start(),
+             entry.short_file_name())
+        };
+        let old_map = vol.plan_read(old_path, 4096).unwrap();
+        fs.rename(old_path, new_path, false, true).unwrap();
+
+        // The same slot and warm index are observably retained. Invalidate
+        // the old alias mapping even though the first cluster didn't change.
+        {
+            let dev = vol.device.lock();
+            let data = dev.dir_index.get(&data_cluster).unwrap();
+            assert_eq!(data.find(new_name).unwrap().begin_offset, slot);
+            assert!(data.find(old_name).is_none());
+            assert!(data.find(&old_alias.to_ascii_lowercase()).is_none());
+            assert!(dev.dir_index.contains_key(&nearby_cluster));
+            assert!(dev.dir_cache.contains_key("data"));
+            assert!(dev.dir_cache.contains_key("nearby"));
+        }
+        assert!(!vol.read_map_is_current(&old_map));
+        assert_eq!(fs.metadata(old_path).err(), Some(FsError::NotFound));
+        let mut out = [0_u8; 4096];
+        assert_eq!(fs.read_at(new_path, 0, &mut out).unwrap(), out.len());
+        assert_eq!(out, [0xa5; 4096]);
+
+        // A different slot count takes the normal rename path; an existing
+        // destination is not overwritten when NOREPLACE is requested.
+        fs.open_prepare("data/x.txt", create).unwrap();
+        assert_eq!(fs.rename(new_path, "data/x.txt", false, true), Err(FsError::AlreadyExists));
+        fs.rename(new_path, "data/x.txt", true, false).unwrap();
+        vol.device.lock().dir_index.clear();
+        assert_eq!(fs.metadata(new_path).err(), Some(FsError::NotFound));
+        assert_eq!(fs.read_at("data/x.txt", 0, &mut out).unwrap(), out.len());
+        assert_eq!(out, [0xa5; 4096]);
+    }
+
+    #[test]
+    fn same_slot_rename_packed_max_lfn_crosses_sectors_and_persists() {
+        let vol = FatVolume::new(format_disk(512, 8192, 0x2297_5621)).unwrap();
+        let fs: &dyn FsVolume = &vol;
+        let old = "a".repeat(255);
+        let new = "b".repeat(255);
+        let create = FsOpenOptions {
+            create: true,
+            create_new: true,
+            write: true,
+            ..Default::default()
+        };
+        fs.open_prepare(&old, create).unwrap();
+        fs.write_at(&old, 0, b"long name").unwrap();
+        fs.open_prepare("following.txt", create).unwrap();
+        fs.write_at("following.txt", 0, b"following").unwrap();
+        fs.rename(&old, &new, false, true).unwrap();
+        fs.flush().unwrap();
+        vol.device.lock().dir_index.clear();
+
+        // A maximum LFN needs 21 slots: on 512-byte sectors it cannot fit
+        // in one sector. Decode it back from storage with no index witness.
+        assert_eq!(fs.metadata(&old).err(), Some(FsError::NotFound));
+        let mut out = [0_u8; 9];
+        assert_eq!(fs.read_at(&new, 0, &mut out).unwrap(), 9);
+        assert_eq!(&out, b"long name");
+        assert_eq!(fs.read_at("following.txt", 0, &mut out).unwrap(), 9);
+        assert_eq!(&out, b"following");
+    }
+
+    #[test]
+    fn same_slot_rename_does_not_overwrite_folded_lfn_or_sfn_alias() {
+        let vol = FatVolume::new(format_disk(512, 8192, 0x6c25_1d88)).unwrap();
+        let fs: &dyn FsVolume = &vol;
+        fs.mkdir("data").unwrap();
+        let create = FsOpenOptions {
+            create: true,
+            create_new: true,
+            write: true,
+            ..Default::default()
+        };
+        let source = "data/src.txt";
+        let folded = "data/ſpec.txt"; // Unicode uppercase ſ is ASCII S
+        let occupied = "data/occupied-long-name.txt";
+        for (path, bytes) in [(source, b"src"), (folded, b"lfn"), (occupied, b"sfn")] {
+            fs.open_prepare(path, create).unwrap();
+            fs.write_at(path, 0, bytes).unwrap();
+        }
+        let (alias_path, folds_to_ascii) = {
+            let guard = vol.lock_fs();
+            let (data, _) = vol.open_dir_checked(&guard, "data").unwrap();
+            let folds_to_ascii = data.open_file("spec.txt").is_ok();
+            let alias = vol.lookup_entry_in_dir(&data, "occupied-long-name.txt")
+                .unwrap().short_file_name();
+            let dev = vol.device.lock();
+            let index = dev.dir_index.get(&data.dir_cluster_key()).unwrap();
+            assert!(index.find("spec.txt").is_none(), "the ASCII index doesn't encode Unicode folds");
+            assert!(!index.proves_ascii_absence("spec.txt"), "mixed names require checking media");
+            assert!(index.has_sfn_collision(
+                b"SRC     TXT",
+            ));
+            (alloc::format!("data/{alias}"), folds_to_ascii)
+        };
+
+        let success = fs.rename(source, "data/spec.txt", false, true);
+        if folds_to_ascii {
+            assert_eq!(success, Err(FsError::AlreadyExists));
+        } else {
+            // The default vendor build folds ASCII only; using the optional
+            // Unicode feature flips the authoritative on-media answer.
+            assert_eq!(success, Ok(()));
+            fs.rename("data/spec.txt", source, false, true).unwrap();
+        }
+        assert_eq!(fs.rename(source, folded, false, true), Err(FsError::AlreadyExists));
+        assert_eq!(fs.rename(source, &alias_path, false, true), Err(FsError::AlreadyExists));
+        for (path, bytes) in [(source, b"src"), (folded, b"lfn"), (&alias_path, b"sfn")] {
+            let mut output = [0_u8; 3];
+            assert_eq!(fs.read_at(path, 0, &mut output).unwrap(), 3);
+            assert_eq!(&output, bytes);
+        }
+
+        // With Unicode matching this is an overwrite of a differently
+        // spelled entry. A false negative in the ASCII index would instead
+        // cause the vendor's final rename to reject the existing victim.
+        fs.rename(source, "data/spec.txt", true, false).unwrap();
+        let mut output = [0_u8; 3];
+        assert_eq!(fs.read_at("data/spec.txt", 0, &mut output).unwrap(), 3);
+        assert_eq!(&output, b"src");
+        assert_eq!(fs.metadata(source).err(), Some(FsError::NotFound));
+        if folds_to_ascii {
+            assert_eq!(fs.metadata(folded).err(), Some(FsError::NotFound));
+        } else {
+            assert_eq!(fs.read_at(folded, 0, &mut output).unwrap(), 3);
+            assert_eq!(&output, b"lfn");
+        }
     }
 
     #[test]

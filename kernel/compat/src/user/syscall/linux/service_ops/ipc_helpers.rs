@@ -14,6 +14,9 @@
 //!   fabricated success, or stale provider replay.
 //! - **Evidence:** `vfs-open-description`.
 use super::*;
+use super::super::broker_ops::input_broker_ops::{
+    InputReadAttempt, InputReadDescription, InputReadOutcome, input_read_description,
+};
 use alloc::string::String;
 use nucleus_core::util::{
     lockdep::{LockClass, TrackedSpinLock},
@@ -368,7 +371,12 @@ pub fn procd_exec(
         Ok(path) => path,
         Err(errno) => return linux_errno(errno),
     };
-    let mut request = new_procd_request(op);
+    let control = match op {
+        PROCD_OP_EXECVE => ProcdControlOp::Execve,
+        PROCD_OP_EXECVEAT => ProcdControlOp::ExecveAt,
+        _ => return linux_errno(LINUX_EINVAL),
+    };
+    let mut request = new_procd_control_request(control);
     request.dirfd = (linux_abi::AT_FDCWD as i64) as u64;
     request.flags = flags;
     if exec_path.len() > request.path.len() {
@@ -415,7 +423,7 @@ pub fn procd_fork(
     ctid_ptr: u64,
     tls: u64,
 ) -> u64 {
-    let mut request = new_procd_request(PROCD_OP_FORK);
+    let mut request = new_procd_control_request(ProcdControlOp::Fork);
     request.arg0 = clone_flags;
     request.arg1 = stack_ptr;
     request.arg2 = ptid_ptr;
@@ -517,21 +525,37 @@ fn frame_to_user_registers(frame: &SyscallFrame) -> RustosUserRegisters {
     }
 }
 
-pub fn new_procd_request(op: u16) -> alloc::boxed::Box<ProcdIpcRequest> {
+/// Operations that never seed procd's thread signal-mask state. Signal
+/// operations construct their own request with the snapshot they need.
+enum ProcdControlOp {
+    Execve,
+    ExecveAt,
+    Fork,
+    Wait4,
+}
+
+pub fn new_procd_wait4_request() -> alloc::boxed::Box<ProcdIpcRequest> {
+    new_procd_control_request(ProcdControlOp::Wait4)
+}
+
+fn new_procd_control_request(op: ProcdControlOp) -> alloc::boxed::Box<ProcdIpcRequest> {
     let stamp = CallerStamp::current_ids_only();
     let mut request = alloc_box_zeroed::<ProcdIpcRequest>();
     request.version = rustos_user_abi::syscall::PROCD_IPC_ABI_VERSION;
-    request.op = op;
+    request.op = match op {
+        ProcdControlOp::Execve => PROCD_OP_EXECVE,
+        ProcdControlOp::ExecveAt => PROCD_OP_EXECVEAT,
+        ProcdControlOp::Fork => PROCD_OP_FORK,
+        ProcdControlOp::Wait4 => PROCD_OP_WAIT4,
+    };
     request.pid = stamp.pid;
     request.tid = stamp.tid;
+    // Keep the parent identity used by procd's fork-inheritance gate.
     request.parent_pid = if stamp.pid != 0 {
         multitask::parent_process_id_of(stamp.pid).unwrap_or(0)
     } else {
         0
     };
-    if let Some(thread_state) = multitask::current_linux_thread_state() {
-        request.arg5 = thread_state.signal_mask;
-    }
     request
 }
 
@@ -1837,36 +1861,19 @@ pub fn current_fd_status_flags(fd: u64) -> Option<u64> {
     .flatten()
 }
 
-fn input_read_identity(fd: u64, access: u16) -> Option<(bool, u64)> {
+fn input_read_identity(fd: u64, access: u16) -> Option<InputReadDescription> {
     multitask::with_current_user_process_state(|_, _, state| {
-        let entry = state.handles().get_entry(fd)?;
-        if !entry.rights().allows_read() { return None; }
-        match entry.handle() {
-            multitask::KernelHandle::Device(device)
-                if device.device_id() == kernel_object::api::device::DeviceId::Input =>
-            {
-                let kind = match device.access_kind() {
-                    kernel_object::api::device::DeviceAccessKind::Native => INPUTD_ACCESS_NATIVE,
-                    kernel_object::api::device::DeviceAccessKind::Evdev => INPUTD_ACCESS_EVDEV,
-                };
-                (kind == access).then_some((false, device.token_id()))
-            }
-            multitask::KernelHandle::RemoteVfs(remote)
-                if remote.kind() == multitask::RemoteVfsHandleKind::Device && remote.device_access() == access =>
-            {
-                Some((true, remote.remote_id()))
-            }
-            _ => None,
-        }
+        input_read_description(state, fd, access)
     }).flatten()
 }
 
-pub fn read_input_device_via_inputd(
+pub(in crate::user::syscall::linux::service_ops) fn read_input_device_via_inputd(
     fd: u64,
     user_ptr: u64,
     user_len: u64,
     inputd_access: u16,
     status_flags: u64,
+    original: InputReadDescription,
 ) -> u64 {
     linux_result((|| {
         let user_len = usize::try_from(user_len).map_err(|_| LINUX_EINVAL)?;
@@ -1874,40 +1881,61 @@ pub fn read_input_device_via_inputd(
             return Ok(0);
         }
         let nonblocking = status_flags & linux_abi::O_NONBLOCK != 0;
-        let binding = if nonblocking { None } else {
-            Some((input_read_identity(fd, inputd_access).ok_or(LINUX_EBADF)?,
-                ipc_ops::service_endpoint_epoch(IPC_SERVICE_INPUTD).ok_or(LINUX_ENODEV)?))
-        };
+        let provider = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_INPUTD)
+            .ok_or(LINUX_ENODEV)?;
         let mut request = new_inputd_request(INPUTD_IPC_OP_READ, inputd_access);
         // Inputd always performs one bounded, nonblocking queue operation.
         // Only the caller may park on input readiness, never the service.
         request.flags = INPUTD_READ_FLAG_NONBLOCK;
         request.fd = fd;
         request.requested_len = user_len.min(INPUTD_READ_PAYLOAD_CAPACITY) as u64;
+        let timeout_ms = rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
+        let mut prepared = false;
         loop {
-            // A consuming timeout must propagate: only an acknowledged empty
-            // reply is safe to repeat after a readiness wait.
-            let response = if let Some((identity, epoch)) = binding {
-                if input_read_identity(fd, inputd_access) != Some(identity) {
+            let deadline = crate::arch::rtc::Deadline::after_millis(timeout_ms);
+            let attempt = InputReadAttempt::register(&mut request, original, provider, user_ptr, deadline)?;
+            let response = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+                IPC_SERVICE_INPUTD, provider.1, as_bytes(&request),
+                ipc_ops::ServiceIpcClass::InteractiveControl, timeout_ms,
+            );
+            let outcome = attempt.retire();
+            drop(attempt);
+            if let InputReadOutcome::Copied(len) = outcome
+                && len != 0
+            {
+                // Bytes are already in the caller's MM. A delayed/broken
+                // reply must not turn that write into a repeatable read error.
+                return Ok(len as u64);
+            }
+            if let InputReadOutcome::PrepareWritable(len) = outcome
+                && !prepared
+            {
+                // No bytes or queue ownership changed. Populate/split COW in
+                // the reader, outside the queue guard and only for that prefix.
+                // Reissue at most once through a new single-use permit.
+                let response = response?;
+                if decode_inputd_read(&request, &response) != Err(LINUX_EFAULT) {
+                    return Err(LINUX_EINVAL);
+                }
+                let mm = multitask::snapshot::current_user_address_space().ok_or(LINUX_ESRCH)?;
+                if mm.try_with_process_state(|state| input_read_description(state, fd, inputd_access))
+                    != Some(Some(original))
+                {
                     return Err(LINUX_EBADF);
                 }
-                ipc_ops::call_service_endpoint_at_epoch_with_deadline(
-                    IPC_SERVICE_INPUTD, epoch, as_bytes(&request),
-                    ipc_ops::ServiceIpcClass::InteractiveControl,
-                    rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS,
-                )?
-            } else {
-                call_inputd_read_request(&request)?
-            };
-            let payload = decode_inputd_read(&request, &response)?;
-            if !payload.is_empty() {
-                user_ptr.checked_add(payload.len() as u64).ok_or(LINUX_EINVAL)?;
-                write_user_bytes_as(user_ptr, payload)?;
-                return Ok(payload.len() as u64);
+                validate_user_write_as(user_ptr, len)?;
+                prepared = true;
+                continue;
             }
-            let Some((identity, epoch)) = binding else { return Err(LINUX_EAGAIN); };
-            super::poll_epoll::wait_input_readable(inputd_access, epoch, || {
-                input_read_identity(fd, inputd_access) == Some(identity)
+            let copied = decode_inputd_read(&request, &response?)?;
+            if copied != 0 || outcome != InputReadOutcome::Copied(0) {
+                return Err(LINUX_EINVAL);
+            }
+            if nonblocking {
+                return Err(LINUX_EAGAIN);
+            }
+            super::poll_epoll::wait_input_readable(inputd_access, provider.1, || {
+                input_read_identity(fd, inputd_access) == Some(original)
             })?;
         }
     })())
@@ -2860,38 +2888,22 @@ fn apply_devmgrd_ioctl_payload(
     }
 }
 
-fn call_inputd_read_request(request: &InputdIpcRequest) -> Result<Vec<u8>, i64> {
-    // A nonblocking read cannot legitimately need the bulk-data rail. Its
-    // contract is to answer now or report that there is nothing, so a caller
-    // that waits 30 seconds for one is not waiting on data - it is waiting on a
-    // wedged service, and `EAGAIN` is a complete answer.
-    //
-    // The rail mattered: uiserver's input reader panics its own process at
-    // 3,000 ms, ten times sooner than this deadline can return anything, so the
-    // read had no path to report the stall it was in. Measured at 8 vCPU it
-    // took exactly that route - "read_input blocked elapsed_ms=3106
-    // read_attempts=507 completed_reads=506" - and the compositor teardown that
-    // followed ended the FPS proof at ten windows.
-    //
-    ipc_ops::call_service_endpoint_with_class(
-        IPC_SERVICE_INPUTD, as_bytes(request), ipc_ops::ServiceIpcClass::InteractiveControl,
-    )
-}
-
-fn decode_inputd_read<'a>(request: &InputdIpcRequest, bytes: &'a [u8]) -> LinuxResult<&'a [u8]> {
+fn decode_inputd_read(request: &InputdIpcRequest, bytes: &[u8]) -> LinuxResult<usize> {
     use rustos_user_abi::syscall::INPUTD_READ_HEADER_BYTES;
-    let (head, payload) = bytes.split_at_checked(INPUTD_READ_HEADER_BYTES).ok_or(LINUX_EINVAL)?;
-    let header = read_unaligned::<InputdReadHeader>(head);
+    if bytes.len() != INPUTD_READ_HEADER_BYTES {
+        return Err(LINUX_EINVAL);
+    }
+    let header = read_unaligned::<InputdReadHeader>(bytes);
     validate_inputd_header(header.version, header.op, header.flags, request.op)?;
-    if payload.len() != header.payload_len as usize
-        || payload.len() > INPUTD_READ_PAYLOAD_CAPACITY
-        || payload.len() as u64 > request.requested_len
-        || header.status != 0 && !payload.is_empty()
+    let len = header.copied_len as usize;
+    if len > INPUTD_READ_PAYLOAD_CAPACITY
+        || len as u64 > request.requested_len
+        || header.status != 0 && len != 0
     {
         return Err(LINUX_EINVAL);
     }
     check_ipc_status(header.status)?;
-    Ok(payload)
+    Ok(len)
 }
 
 #[repr(C)]

@@ -1,5 +1,44 @@
 // SPDX-License-Identifier: MIT
 
+use super::state_storage::{
+    check_metadata_permission, check_owner, check_parent, check_rename_permissions, credentials,
+    map_range_error, path_metadata, SHARED_PATH_FILES,
+};
+use super::{
+    block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
+    checkpoint_handle_key, checkpoint_handle_tombstone, checkpoint_suboperation, clean_cache,
+    control_profile, cursor_mutation_prepared, debug_line, device_access_for_path, early_system,
+    has_proc_snapshot, operation_end, remove_proc_snapshot, snapshot_cache, storage_owner, util,
+    AttrTarget, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES, EAGAIN,
+    EBADF, EBUSY, EINVAL, EIO, EISDIR, EMFILE, ENODEV, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENXIO,
+    EOPNOTSUPP, EOVERFLOW, EPERM, EPROTO, ESPIPE, ESTALE, ETIMEDOUT,
+};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::str;
+use rustos_user_abi::linux as linux_abi;
+use rustos_user_abi::syscall::{
+    decode_two_path_payload, ServiceCheckpointRecordWire, VfsFileIdentityWire, VfsIpcRequest,
+    VfsIpcResponse, IPC_SERVICE_PAGERD, LINUX_STATX_SIZE, LINUX_STAT_SIZE,
+    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY, VFS_BULK_READ_MAX_BYTES,
+    VFS_CURSOR_SETTLE_CANCEL, VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC,
+    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_CLOSE, VFS_IPC_OP_STATX,
+    VFS_IPC_PAYLOAD_CAPACITY, VFS_LIBRARY_READ_MAX_BYTES,
+};
+use storage_core::fs::FsCreateAttrs;
+use super::storage_owner::lock_vfs_storage;
+use super::util::{
+    build_linux_stat, build_linux_statx, device_rdev_for_path, handle_kind_u16, is_at_fdcwd,
+    normalize_absolute_path, path_inode, vfs_request_path, write_vfs_payload_bytes,
+};
+use vfsd::linux_types::validate_vfs_request;
+use vfsd::{
+    checked_seek_position, SeekPositionError, VFSD_CHECKPOINT_HANDLE_TAG,
+    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS,
+    VFSD_OPEN_MUTATION_LSEEK, VFSD_OPEN_MUTATION_STABLE,
+};
+
 impl VfsState {
     fn emit_inotify_with_ctx(
         &mut self,
@@ -57,7 +96,7 @@ impl VfsState {
         self.emit_inotify_with_ctx(path, ctx, event_mask, is_dir, 0, None);
     }
 
-    fn vfs_win32_dir_notify_poll(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_win32_dir_notify_poll(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
             return;
@@ -107,7 +146,7 @@ impl VfsState {
         response.status = -EAGAIN;
     }
 
-    fn vfs_inotify_init(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_inotify_init(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let id = request.arg3;
         if id == 0 || request.arg0 & !(linux_abi::IN_NONBLOCK | linux_abi::IN_CLOEXEC) != 0 {
             response.status = EINVAL;
@@ -159,7 +198,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_inotify_add_watch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_inotify_add_watch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -218,7 +257,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_inotify_rm_watch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_inotify_rm_watch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -243,7 +282,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_openat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_openat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -352,7 +391,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_close(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_close(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let key = checkpoint_handle_key(request.remote_id);
         let Some(handle) = self.handles.get(&request.remote_id) else {
             let Some(record) = self.checkpoint_records.get(&key).copied() else {
@@ -457,7 +496,7 @@ impl VfsState {
         }
     }
 
-    fn retire_closed_handle(&mut self, remote_id: u64) {
+    pub(super) fn retire_closed_handle(&mut self, remote_id: u64) {
         if let Some(closed) = self.handles.remove(&remote_id) {
             let had_proc_snap = has_proc_snapshot(remote_id);
             remove_proc_snapshot(remote_id);
@@ -494,7 +533,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_read(
+    pub(super) fn vfs_read(
         &mut self,
         request: &VfsIpcRequest,
         response: &mut VfsIpcResponse,
@@ -550,7 +589,7 @@ impl VfsState {
     /// Validates and plans a `VFS_IPC_OP_BULK_READ` on the receive owner under
     /// one short `VFS_STORAGE` hold so the transient worker can execute the
     /// multi-hundred-KiB transfer without head-of-line blocking `serve()`.
-    fn plan_bulk_read(
+    pub(super) fn plan_bulk_read(
         &mut self,
         reply_cap: u64,
         request: &VfsIpcRequest,
@@ -673,7 +712,7 @@ impl VfsState {
         // description pins its inode (even after unlink) until the last close.
     }
 
-    fn vfs_lseek(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_lseek(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let mut profile = control_profile::Span::new(control_profile::Kind::Seek, request.pid);
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
@@ -785,7 +824,7 @@ impl VfsState {
     /// current pager service owner may ask, so a path alone never grants read
     /// access to anyone else; vfsd, not the pager, decides which files are on
     /// the immutable volume (`aux == 1`).
-    fn vfs_library_read(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_library_read(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_PAGERD, request.pid) < 0 {
             response.status = EACCES;
             return;
@@ -814,6 +853,15 @@ impl VfsState {
                 return;
             }
         };
+        if request.arg3 != 0 {
+            response.status = EINVAL;
+            return;
+        }
+        // Only the exact queued receive shape may enter the cold lane.
+        if request.arg2 != 0 || request.payload_len != 0 {
+            response.status = EINVAL;
+            return;
+        }
         let mut storage = lock_vfs_storage();
         let metadata = match storage.metadata(path.as_str()) {
             Ok(metadata) if metadata.kind == RemoteKind::File => metadata,
@@ -866,7 +914,7 @@ impl VfsState {
     /// Reports which immutable-volume file this open description names. Pure
     /// metadata: no cursor, checkpoint or charge state changes, so a lost or
     /// repeated request is harmless.
-    fn vfs_file_identity(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_file_identity(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -914,7 +962,7 @@ impl VfsState {
     /// a writable backing here as well as in the kernel. When
     /// `VFS_SHARED_BACKING_FLAG_SYNC` is set (`remote_id == 0`), flushes the
     /// shared-backed FAT file identified by `arg1` (memfd object id) to disk.
-    fn vfs_shared_backing(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_shared_backing(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         use rustos_user_abi::syscall::{
             VFS_SHARED_BACKING_FLAG_SYNC, VFS_SHARED_BACKING_FLAG_WRITE,
         };
@@ -961,7 +1009,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_fstat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_fstat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -1017,7 +1065,7 @@ impl VfsState {
         response.payload[..LINUX_STAT_SIZE].copy_from_slice(&stat);
     }
 
-    fn vfs_getdents64(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_getdents64(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let mut profile = control_profile::Span::new(control_profile::Kind::Getdents, request.pid);
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
@@ -1107,7 +1155,7 @@ impl VfsState {
         response.value = written as u64;
     }
 
-    fn vfs_fcntl(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_fcntl(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         const F_SETFL_MUTABLE_MASK: u64 = linux_abi::O_APPEND | linux_abi::O_NONBLOCK;
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
@@ -1252,7 +1300,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_cursor_settle(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_cursor_settle(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
             response.status = EBADF;
             return;
@@ -1341,7 +1389,7 @@ impl VfsState {
         self.handles.insert(request.remote_id, candidate);
     }
 
-    fn vfs_checkpoint_ack(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_checkpoint_ack(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Ok(original_op) = u16::try_from(request.arg2) else {
             response.status = EINVAL;
             return;
@@ -1379,7 +1427,7 @@ impl VfsState {
         })
     }
 
-    fn vfs_checkpoint_ack_batch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_checkpoint_ack_batch(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         use rustos_user_abi::syscall::{VFS_CLOSE_ACK_BATCH_MAX, VfsCloseAck};
         let len = request.payload_len as usize;
         let count = len / VfsCloseAck::BYTES;
@@ -1439,7 +1487,7 @@ impl VfsState {
         response.value = settled;
     }
 
-    fn vfs_path_stat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_path_stat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(raw) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -1453,7 +1501,7 @@ impl VfsState {
         let require_dir = request.arg2 == 1 || linux_abi::stat_path_requires_directory(raw);
         let follow = require_dir || request.flags & linux_abi::AT_SYMLINK_NOFOLLOW as u32 == 0;
         let statx = request.op == VFS_IPC_OP_STATX;
-        let cacheable = path_reply_cacheable(request, raw);
+        let cacheable = path_reply_cacheable(raw);
         let path = match self.resolve_path_follow(request, request.dirfd, raw, follow) {
             Ok(path) => path,
             Err(errno) => {
@@ -1487,18 +1535,12 @@ impl VfsState {
                     response.payload_len = LINUX_STAT_SIZE as u32;
                     response.payload[..LINUX_STAT_SIZE].copy_from_slice(&build_linux_stat(metadata));
                 }
-                if let Some(fs) = metadata.fs.filter(|_| {
-                    request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0
-                }) {
-                    response.value = metadata.dev;
-                    response.aux = fs.node_id;
-                }
             }
             Err(errno) => response.status = errno,
         }
     }
 
-    fn vfs_lookup_unix_socket(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_lookup_unix_socket(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         const ECONNREFUSED: i32 = 111;
         let result = (|| {
             if request.flags != 0 || request.remote_id != 0 || !is_at_fdcwd(request.dirfd)
@@ -1541,7 +1583,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_access(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_access(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(path) = vfs_request_path(request) else { response.status = EINVAL; return; };
         const AT_EMPTY_PATH: u32 = 0x1000;
         if request.arg0 & !7 != 0 || request.flags & !(0x200 | 0x100 | AT_EMPTY_PATH) != 0 { response.status = EINVAL; return; }
@@ -1584,7 +1626,7 @@ impl VfsState {
                 let raw = vfs_request_path(request).unwrap_or("");
                 mark_path_reply_cacheable(
                     response,
-                    path_reply_cacheable(request, raw) && !path_has_dynamic_metadata(&path),
+                    path_reply_cacheable(raw) && !path_has_dynamic_metadata(&path),
                 );
             }
         }
@@ -1688,7 +1730,7 @@ impl VfsState {
     }
 
     /// `readlinkat` on `/proc` nodes; every other path is not a symlink.
-    fn vfs_readlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_readlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -1712,7 +1754,7 @@ impl VfsState {
                 // Memory-filesystem symlinks are read through the volume;
                 // anything else that exists is not a link (EINVAL).
                 let cacheable = vfs_request_path(request)
-                    .is_some_and(|raw| path_reply_cacheable(request, raw))
+                    .is_some_and(|raw| path_reply_cacheable(raw))
                     && !path_has_dynamic_metadata(&path);
                 let mut storage = lock_vfs_storage();
                 if storage.tmpfs_owns(path.as_str()) {
@@ -1761,12 +1803,12 @@ impl VfsState {
         }
     }
 
-    fn vfs_getcwd(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_getcwd(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let cwd = self.cwd_for_pid(request.pid);
         write_vfs_payload_bytes(response, cwd.as_bytes());
     }
 
-    fn vfs_chdir(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_chdir(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -1783,7 +1825,7 @@ impl VfsState {
         response.status = self.chdir(request.pid, path.as_str());
     }
 
-    fn vfs_mkdir(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_mkdir(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -1804,15 +1846,15 @@ impl VfsState {
         }
     }
 
-    fn linux_mount_vfs(&mut self, response: &mut VfsIpcResponse) {
+    pub(super) fn linux_mount_vfs(&mut self, response: &mut VfsIpcResponse) {
         response.status = EOPNOTSUPP;
     }
 
-    fn linux_umount_vfs(&mut self, response: &mut VfsIpcResponse) {
+    pub(super) fn linux_umount_vfs(&mut self, response: &mut VfsIpcResponse) {
         response.status = EOPNOTSUPP;
     }
 
-    fn vfs_unlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_unlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(path) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -1834,7 +1876,7 @@ impl VfsState {
         let remove_dir = (request.flags & linux_abi::AT_REMOVEDIR as u32) != 0;
         let mut storage = lock_vfs_storage();
         if let Err(e) = check_parent(&mut storage, &path, request, true) { response.status = e; return; }
-        if rollback || request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE != 0 {
+        if rollback {
             // A delayed bind rollback may not unlink a replacement inode.
             if request.arg1 == 0 || request.arg2 == 0 {
                 response.status = EINVAL;
@@ -1864,7 +1906,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_write(
+    pub(super) fn vfs_write(
         &mut self,
         request: &VfsIpcRequest,
         large_data: Option<&[u8]>,
@@ -2002,29 +2044,22 @@ impl VfsState {
                 }
             }
         };
-        let mut candidate = handle;
-        candidate.cursor = match vfsd::cursor_sync::resolve_write_base_cursor(
-            request.flags,
-            request.arg0,
-            candidate.cursor,
-        )
-        .and_then(|base| {
-            vfsd::cursor_after_write(base, start, len, written).ok_or(EOVERFLOW)
-        }) {
-            Ok(c) => c,
+        let commit = match vfsd::cursor_sync::plan_write_commit(
+            base_cursor, start, len, written, handle.append, sync_cursor,
+        ) {
+            Ok(commit) => commit,
             Err(errno) => {
                 response.status = errno;
                 return;
             }
         };
+        let mut candidate = handle;
+        candidate.cursor = commit.next_cursor;
         candidate.len = new_len;
         candidate.last_mutation = VFSD_OPEN_MUTATION_STABLE;
         candidate.last_start = start;
         candidate.last_result = written as u64;
-        // For non-O_APPEND regular-file writes driven by kernel-owned cursor sync,
-        // Ring 0 already retains `kernelCursor` and passes `arg0` on every write/seek/settle.
-        // Only O_APPEND (server-selected EOF) and legacy callers checkpoint every chunk to rootd.
-        if !candidate.append && sync_cursor {
+        if commit.replay == vfsd::cursor_sync::WriteReplay::LiveOperation {
             self.volatile_checkpoint_operations.insert(
                 checkpoint_handle_key(request.remote_id),
                 (request.operation_hi, request.operation_lo),
@@ -2050,7 +2085,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_pwrite64(
+    pub(super) fn vfs_pwrite64(
         &mut self,
         request: &VfsIpcRequest,
         large_data: Option<&[u8]>,
@@ -2122,7 +2157,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_ftruncate(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_ftruncate(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -2156,7 +2191,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_fsync(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_fsync(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -2176,7 +2211,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_renameat2(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_renameat2(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let payload = &request.payload[..(request.payload_len as usize).min(request.payload.len())];
         let Some((old_bytes, new_bytes)) = decode_two_path_payload(payload) else {
             response.status = EINVAL;
@@ -2207,12 +2242,7 @@ impl VfsState {
         } else {
             None
         };
-        let check = check_parent(&mut storage, &old_path, request, true)
-            .and_then(|()| check_parent(&mut storage, &new_path, request, false))
-            .and_then(|()| match storage.metadata(&new_path) {
-                Ok(_) => check_parent(&mut storage, &new_path, request, true),
-                Err(ENOENT) => Ok(()), Err(e) => Err(e),
-            });
+        let check = check_rename_permissions(&mut storage, &old_path, &new_path, request);
         response.status = match check { Ok(()) => storage.rename_paths(&old_path, &new_path, no_replace), Err(e) => e };
         let new_ctx = if response.status == 0 && pre_old_ctx.is_some() {
             Some(storage.inotify_path_context_locked(&new_path))
@@ -2244,7 +2274,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_statfs(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_statfs(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let path = match request.arg0 {
             0 => {
                 let Some(raw) = vfs_request_path(request) else {
@@ -2276,7 +2306,7 @@ impl VfsState {
             let raw = vfs_request_path(request).unwrap_or("");
             mark_path_reply_cacheable(
                 response,
-                path_reply_cacheable(request, raw) && !path_has_dynamic_metadata(&path),
+                path_reply_cacheable(raw) && !path_has_dynamic_metadata(&path),
             );
         }
         match lock_vfs_storage().statfs_path(path.as_str()) {
@@ -2289,7 +2319,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_symlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_symlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let payload = &request.payload[..(request.payload_len as usize).min(request.payload.len())];
         let Some((target_bytes, link_bytes)) = decode_two_path_payload(payload) else {
             response.status = EINVAL;
@@ -2315,7 +2345,7 @@ impl VfsState {
         }
     }
 
-    fn vfs_set_attrs(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_set_attrs(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         use rustos_user_abi::syscall::{VFS_ATTR_ATIME, VFS_ATTR_MTIME, VFS_ATTR_ATIME_NOW, VFS_ATTR_MTIME_NOW};
         let mask = request.arg0;
         if mask & !0x3f != 0
@@ -2408,7 +2438,7 @@ impl VfsState {
     }
 
     /// `VFS_IPC_OP_MKNOD`: create a socket (or empty regular) inode at a path.
-    fn vfs_mknod(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_mknod(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(raw) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -2436,7 +2466,7 @@ impl VfsState {
     }
 
     /// `VFS_IPC_OP_CHMOD`: permission bits of the node at a path.
-    fn vfs_chmod(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_chmod(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(raw) = vfs_request_path(request) else {
             response.status = EINVAL;
             return;
@@ -2470,7 +2500,7 @@ impl VfsState {
     }
 
     /// `VFS_IPC_OP_FCHMOD`: permission bits of an open description's node.
-    fn vfs_fchmod(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_fchmod(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -2514,7 +2544,7 @@ impl VfsState {
     }
 
     /// `VFS_IPC_OP_CHOWN`: owner and group of the node at a path.
-    fn vfs_chown(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_chown(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some((uid, gid)) = Self::chown_ids(request) else {
             response.status = EINVAL;
             return;
@@ -2550,7 +2580,7 @@ impl VfsState {
     }
 
     /// `VFS_IPC_OP_FCHOWN`: owner and group of an open description's node.
-    fn vfs_fchown(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_fchown(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some((uid, gid)) = Self::chown_ids(request) else {
             response.status = EINVAL;
             return;
@@ -2579,7 +2609,7 @@ impl VfsState {
     }
 
     /// `VFS_IPC_OP_LINKAT`: a new hard link to a path or to an open description.
-    fn vfs_linkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_linkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         use rustos_user_abi::syscall::VFS_LINKAT_FLAG_SOURCE_DESCRIPTION;
         let payload = &request.payload[..(request.payload_len as usize).min(request.payload.len())];
         let Some((old_bytes, new_bytes)) = decode_two_path_payload(payload) else {
@@ -2666,7 +2696,7 @@ impl VfsState {
 
     /// `VFS_IPC_OP_FALLOCATE`: mode 0 and `KEEP_SIZE` on a memory-filesystem
     /// file; reply `value` is the resulting length.
-    fn vfs_fallocate(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_fallocate(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
@@ -2707,12 +2737,104 @@ impl VfsState {
 
 }
 
+/// Cold file faults already name an exact backing. Unlike the path-based
+/// background warmer, they may not read a replacement path or materialize a
+/// fresh whole-file cache entry. A FAT lease owns the map and its device, not
+/// the namespace lock; mutable sources must stay clear of VFS write overlays.
+pub(super) fn read_cold_library(request: &VfsIpcRequest, response: &mut VfsIpcResponse) -> Result<(), i32> {
+    const IDENTITY: usize = VfsFileIdentityWire::WIRE_BYTES;
+    validate_vfs_request(request)?;
+    let wanted = usize::try_from(request.arg1).map_err(|_| EINVAL)?;
+    if wanted > VFS_LIBRARY_READ_MAX_BYTES || request.arg0 % 4096 != 0 {
+        return Err(EINVAL);
+    }
+    let path = vfs_request_path(request).filter(|raw| raw.starts_with('/')).ok_or(EINVAL)?;
+    let path = normalize_absolute_path("/", path)?;
+    let path = path.as_str();
+    let end_ns = request.arg2;
+    let check_end = || -> Result<(), i32> {
+        let now = rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)?;
+        if now >= end_ns { return Err(ETIMEDOUT); }
+        Ok(())
+    };
+    let now_ns = rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)?;
+    let identity = vfsd::linux_types::cold_library_identity(request, now_ns)?;
+    let count = wanted.min(
+        usize::try_from(identity.len.saturating_sub(request.arg0)).unwrap_or(usize::MAX),
+    );
+    if count == 0 {
+        return Err(EINVAL);
+    }
+    let _end = operation_end::enter(block::current_tid(), end_ns).ok_or(EAGAIN)?;
+    let dest = &mut response.payload[IDENTITY..IDENTITY + count];
+    let bytes = if let Some(file_len) = early_system::file_len(path)? {
+        if vfsd::early_system_identity(path, file_len) != identity {
+            return Err(EAGAIN);
+        }
+        early_system::read_before(path, request.arg0, dest, end_ns)?.ok_or(EIO)?
+    } else {
+        let (resolved, map) = {
+            let storage = storage_owner::lock_vfs_storage_before(end_ns)?;
+            let resolved = storage.resolve_cold_library_mount(path)?;
+            let map = storage.read_maps.get(&resolved.key).cloned();
+            // The initial check only takes namespace custody. A map currency
+            // check here would contend with active media I/O; the backing
+            // operation and the late commit both validate the exact source.
+            storage.validate_cold_library_map(&resolved, None, identity)?;
+            (resolved, map)
+        };
+        check_end()?;
+        let rms = resolved.read_map_source.as_ref().ok_or(EAGAIN)?;
+        let map = match map {
+            Some(map) => map,
+            None => alloc::sync::Arc::new(
+                rms.plan_read(&resolved.rel_path, vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES)
+                    .map_err(map_range_error)?,
+            ),
+        };
+        let map_id = map.identity();
+        if map_id.volume != identity.volume || map_id.object != identity.object
+            || map_id.generation != identity.generation || map.len() != identity.len
+        {
+            return Err(EAGAIN);
+        }
+        check_end()?;
+        // Reuse an already-sealed immutable executable snapshot only when
+        // every storage identity field matches. No path-only/mutable reuse.
+        let cached = identity.is_immutable().then(|| snapshot_cache::duplicate_exact_map(
+            resolved.mount_id, map.identity(), identity.len, identity.mount_generation,
+            identity.storage_epoch,
+        )).flatten();
+        let n = if let Some(fd) = cached {
+            fd.pread_at(request.arg0, dest)?
+        } else {
+            // The FAT device owner verifies the exact map again before the I/O,
+            // holding its own serialization across raw reads, not VFS_STORAGE.
+            rms.read_mapped_at(&map, request.arg0, dest).map_err(map_range_error)?
+        };
+        // Retire/remount/overlay changes win over publication even if the old
+        // device can still finish reading through the owned Arc.
+        let storage = storage_owner::lock_vfs_storage_before(end_ns)?;
+        // Never park for the FAT device while holding VFS_STORAGE.
+        // Busy or stale both reject the unpublished fault run.
+        storage.validate_cold_library_map(&resolved, Some(&map), identity)?;
+        n
+    };
+    check_end()?;
+    if bytes != count {
+        return Err(EIO);
+    }
+    response.payload[..IDENTITY].copy_from_slice(&identity.to_bytes());
+    response.payload_len = (IDENTITY + bytes) as u32;
+    response.aux = 1;
+    response.value = identity.len;
+    Ok(())
+}
+
 /// Whether a path-metadata reply depends only on what the kernel keys its
-/// cache by (path, flags, arguments, credentials): an absolute request path,
-/// no netd socket-namespace delegation.
-fn path_reply_cacheable(request: &VfsIpcRequest, raw: &str) -> bool {
+/// cache by (path, flags, arguments, credentials): an absolute request path.
+fn path_reply_cacheable(raw: &str) -> bool {
     raw.starts_with('/')
-        && request.flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE == 0
 }
 
 /// Synthetic trees whose metadata changes without a VFS request.

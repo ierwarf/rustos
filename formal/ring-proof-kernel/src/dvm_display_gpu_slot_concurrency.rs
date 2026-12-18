@@ -136,6 +136,26 @@ macro_rules! cases {
             }
 
             #[test]
+            fn dvm_gpu_slot_failed_delivery_keeps_the_exact_submission_retryable() {
+                $run(|| {
+                    let shared = Arc::new(Shared { slot: GpuSlot::new(), payload: Payload(($new)(0)) });
+                    assert!(submit(&shared, 1));
+                    let bad_output = shared.clone();
+                    let other = thread::spawn(move || {
+                        if bad_output.slot.claim_retire() == RetireClaim::Claimed {
+                            assert_eq!(($read)(&bad_output.payload.0), 1);
+                            assert_eq!(bad_output.slot.try_deliver_retirement(|| Err(17)), Err(17));
+                        }
+                    });
+                    let concurrent = retire(&shared);
+                    other.join().unwrap();
+                    let retried = retire(&shared);
+                    assert_eq!(concurrent.into_iter().chain(retried).collect::<Vec<_>>(), vec![1]);
+                    assert_eq!(shared.slot.state(), FREE);
+                });
+            }
+
+            #[test]
             fn dvm_gpu_slot_reset_waits_for_every_lifecycle_claim() {
                 $run(|| {
                     struct Table {

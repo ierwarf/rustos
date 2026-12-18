@@ -537,13 +537,7 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
                     rsi, rdx, r10,
                 )
             } else {
-                syscall_linux_net4(
-                    SYSCALL_OFFLOAD_OP_LINUX_SOCKETPAIR,
-                    rdi,
-                    rsi,
-                    rdx,
-                    r10,
-                )
+                linux_errno(unsupported_socketpair_errno(rdi))
             }
         }
         linux_abi::SYS_BIND => {
@@ -757,6 +751,26 @@ fn syscall_process_exit(status: u64, exit_group: bool) -> u64 {
     } else {
         multitask::exit_current_user_task()
     }
+}
+
+// Non-UNIX socketpair has no provider operation: retain the former netd
+// admission result without making a feature probe depend on netd readiness.
+fn unsupported_socketpair_errno(domain: u64) -> i64 {
+    match domain {
+        linux_abi::AF_INET | linux_abi::AF_INET6
+        | rustos_user_abi::syscall::NET_BROKER_PUBLICATION_AF_NETLINK => LINUX_EOPNOTSUPP,
+        _ => LINUX_EAFNOSUPPORT,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn non_unix_socketpair_rejection_is_independent_of_netd() {
+    assert_eq!(unsupported_socketpair_errno(linux_abi::AF_INET), 95);
+    assert_eq!(unsupported_socketpair_errno(linux_abi::AF_INET6), 95);
+    assert_eq!(unsupported_socketpair_errno(16), 95); // AF_NETLINK
+    assert_eq!(unsupported_socketpair_errno(0), 97); // AF_UNSPEC
+    assert_eq!(unsupported_socketpair_errno(u64::MAX), 97);
 }
 
 #[cfg(test)]

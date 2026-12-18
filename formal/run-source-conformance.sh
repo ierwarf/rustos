@@ -978,11 +978,11 @@ if [[ "$raw_high_window_callers" != "kernel/mm/src/memory/kernel_vm.rs" ]] \
     || ! grep -Fq 'update_direct_map_range_flags_batched(' <<<"$permanent_boot_mmio_body" \
     || ! grep -Fq 'crate::memory::paging::direct_map_cache_flags_for_phys(phys_page)' <<<"$mmio_direct_override_body" \
     || ! grep -Fq 'if existing_mode != MmioCacheMode::SharedWriteBack && existing_mode != cache_mode {' <<<"$mmio_direct_override_body" \
-    || ! grep -Fq 'crate::driver::mmio::map_write_combining(phys_start, len).cast::<u8>();' <<<"$dvm_display_cache_source" \
+    || ! grep -Fq 'crate::driver::mmio::map_shared_write_back(phys_start, len).cast::<u8>();' <<<"$dvm_display_cache_source" \
     || grep -Fq 'update_direct_map_range_flags' <<<"$dvm_display_cache_source" \
     || [[ -z "$apic_permanent_map_line" || -z "$apic_configure_line" || -z "$apic_pic_line" ]] \
     || (( apic_permanent_map_line >= apic_configure_line || apic_configure_line >= apic_pic_line )); then
-    echo 'direct-map cache aliases must use only the whitelisted owners: permanent APIC UC retyping precedes APIC/PIC use, high-window maps reject direct-map physical addresses, and display WC routes through io-manager' >&2
+    echo 'direct-map cache aliases must use only the whitelisted owners: permanent APIC UC retyping precedes APIC/PIC use, high-window maps reject direct-map physical addresses, and coherent display RAM routes through the io-manager WB registry' >&2
     static_failures=$((static_failures + 1))
 fi
 if ! grep -Fq 'compare_exchange(' <<<"$bsp_cache_capture_body" \
@@ -1619,6 +1619,7 @@ dvm-network-ring/DvmNetworkRing|kernel-io-manager|io::dvm_network::tests::networ
 dvm-network-ring/DvmNetworkRing|kernel-io-manager|io::dvm_network::tests::network_shared_ring_requires_exact_prefetchable_write_back_memory
 dvm-network-ring/DvmNetworkRing|kernel-io-manager|io::dvm_network::tests::stale_cleanup_cannot_revoke_replaced_control_lease
 dvm-network-ring/DvmNetworkRing|netd|dvm_session_policy_tests::netd_session_policy_is_exact_idempotent_and_stale_safe
+dvm-network-ring/DvmNetworkRing|netd|dvm_session_policy_tests::lost_revoke_ack_is_only_replayed_for_exact_sender_epoch_and_transaction
 dvm-network-ring/DvmNetworkRing|rootd|tests::inputd_lookup_authority_is_only_the_netd_lifecycle_handoff|host-test
 dvm-display-readiness/DvmDisplayReadiness|kernel-io-manager|io::dvm_display::tests::damage_bounds_reject_overflow_and_accept_full_frame
 dvm-display-readiness/DvmDisplayReadiness|driver-domain-protocol|tests::rejects_unready_or_truncated_regions
@@ -1669,9 +1670,11 @@ deferred-process-activation/DeferredProcessActivation|kernel-compat|user::syscal
 deferred-process-activation/DeferredProcessActivation|kernel-compat|user::syscall::linux::proc_broker_ops::deferred_activation::tests::cleanup_winning_before_the_transfer_refuses_without_consuming_the_survivor
 deferred-process-activation/DeferredProcessActivation|kernel-ps|multitask::scheduler::activation::publication::tests::actual_fallible_original_grant_refuses_before_effects_and_survives_final_batch_publication
 loader-request-authority/LoaderRequestAuthority|rustos-user-abi|syscall::syscall_tests::privileged_loader_operations_have_an_explicit_service_role_matrix
+loader-request-authority/LoaderRequestAuthority|loaderd|launch_leases::tests::only_the_exact_terminal_poll_can_take_the_prepared_image_once
 loader-request-authority/LoaderRequestAuthority|initd|tests::init_identity_is_published_before_any_loader_request_and_is_marked_requestless
 loader-request-authority/LoaderRequestAuthority|kernel-compat|user::syscall::linux::proc_broker_ops::tests::loader_commit_revalidates_live_requester_role_before_consuming_authority
 remote-file-mapping/RemoteFileMapping|rustos-user-abi|syscall::syscall_tests::statx_offload_messages_fit_inline_ipc_v1
+remote-file-mapping/RemoteFileMapping|rustos-user-abi|syscall::vfs_library_read::tests::cold_identity_is_exact_little_endian_and_keeps_error_order
 remote-file-mapping/RemoteFileMapping|vfsd|tests::early_system_reads_chunk_larger_vfs_buffers_to_the_broker_bound
 remote-file-mapping/RemoteFileMapping|kernel-compat|user::syscall::linux::proc_broker_ops::tests::truncated_file_mapping_never_commits_zero_filled_tail
 syscall-simd-lifecycle/SyscallSimdLifecycle|kernel-compat|user::syscall::tests::the_entry_stub_is_the_whole_of_the_syscall_paths_fpu_custody
@@ -2287,6 +2290,7 @@ input-ingestion-worker/InputIngestionWorker|inputd|tests::ingestion_handoff_prev
 input-ingestion-worker/InputIngestionWorker|inputd|tests::full_dvm_ingest_batch_retries_without_requiring_another_irq
 input-ingestion-worker/InputIngestionWorker|inputd|tests::readiness_generation_closes_empty_queue_lost_wake_window
 input-ingestion-worker/InputIngestionWorker|inputd|dvm_session_sync::tests::session_authority_sync_never_holds_the_policy_queue_lock
+input-ingestion-worker/InputIngestionWorker|inputd|dvm_session_sync::tests::ordinary_batch_never_starts_a_peer_transaction
 input-ingestion-worker/InputIngestionWorker|inputd|dvm_session_sync::tests::failed_session_authority_sync_resets_without_killing_ring_progress
 input-ingestion-worker/InputIngestionWorker|inputd|dvm_session_sync::tests::failed_session_grant_is_retryable_without_losing_following_input
 input-ingestion-worker/InputIngestionWorker|inputd|dvm_session_sync::tests::session_authority_retry_deadline_is_bounded
@@ -2338,6 +2342,7 @@ service-mutation-recovery/ServiceMutationRecovery|rootd|tests::service_lookup_us
 service-mutation-recovery/ServiceMutationRecovery|vfsd|tests::checkpoint_wire_rejects_unknown_or_noncanonical_state
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|vfsd|tests::open_description_wire_is_one_checkpoint_value_and_strictly_bounded
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|vfsd|tests::seek_position_never_wraps_signed_linux_off_t
+vfs-open-description-recovery/VfsOpenDescriptionRecovery|vfsd|cursor_sync::tests::actual_write_commit_policy_keeps_the_exact_cursor_and_replay_owner
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|rustos-user-abi|syscall::syscall_tests::vfs_cursor_sync_constants_are_distinct_and_nonzero
 vfs-open-description-recovery/VfsOpenDescriptionRecovery|kernel-ps|user::handles::table::tests::remote_vfs_cursor_shared_across_dup_and_transfer_but_not_fresh_open
 vfs-delegated-description/VfsDelegatedDescription|kernel-ps|multitask::process_table::jobs::vfs_description::tests::delegated_description_survives_replacement_and_refunds_original_job_once

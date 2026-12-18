@@ -1,6 +1,6 @@
 use anyhow::{Context, bail};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::Result;
@@ -151,6 +151,7 @@ fn classify_changes(root: &Path, paths: &[PathBuf]) -> DevPlan {
     let mut formal_source_changed = false;
     let mut dvm_paths = Vec::new();
     let mut needs_rust_check = false;
+    let mut service_manifests = BTreeSet::new();
     let mut needs_kvm_dry_run = false;
     let mut only_docs = true;
 
@@ -193,6 +194,9 @@ fn classify_changes(root: &Path, paths: &[PathBuf]) -> DevPlan {
 
         plan.scopes.insert("rustos");
         needs_rust_check = true;
+        if let Some(manifest) = service_manifest_for_source(path) {
+            service_manifests.insert(manifest);
+        }
         if path.starts_with("libs/runtime-control")
             || path.starts_with("libs/rustos-image-admission")
             || path.starts_with("libs/driver-domain-protocol")
@@ -233,6 +237,14 @@ fn classify_changes(root: &Path, paths: &[PathBuf]) -> DevPlan {
         plan.push_now("cargo xtask check");
     }
 
+    for manifest in service_manifests {
+        match service_test_command(&root.join(manifest)) {
+            Some(command) => plan.push_now(command),
+            None => plan.push_note("a changed service has no readable Cargo package; inspect its host-test target manually"),
+        }
+        plan.push_note("service host tests do not prove the signed binary or inter-service recovery; check mapped runtime/formal gates separately");
+    }
+
     if !dvm_paths.is_empty() {
         add_dvm_plan(&mut plan, &dvm_paths);
     }
@@ -247,6 +259,38 @@ fn classify_changes(root: &Path, paths: &[PathBuf]) -> DevPlan {
     }
     plan.push_note("dev-plan selects commands but never counts as validation evidence by itself");
     plan
+}
+
+fn service_manifest_for_source(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.strip_prefix("services").ok()?.components();
+    let Component::Normal(service) = parts.next()? else { return None };
+    let relative = parts.as_path();
+    if relative.starts_with("src") || relative.starts_with("tests")
+        || relative == Path::new("Cargo.toml") || relative == Path::new("build.rs")
+        || relative == Path::new("RUSTOS.package.toml")
+    {
+        Some(Path::new("services").join(service).join("Cargo.toml"))
+    } else {
+        None
+    }
+}
+
+fn service_test_command(path: &Path) -> Option<String> {
+    let source = std::fs::read_to_string(path).ok()?;
+    let manifest: toml::Value = toml::from_str(&source).ok()?;
+    let name = manifest.get("package")?.get("name")?.as_str()?;
+    // Never interpolate arbitrary shell syntax from a manifest. Cargo names
+    // here are normal identifiers with optional hyphens/underscores.
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return None;
+    }
+    let mut command = format!("cargo test -p {name}");
+    if manifest.get("features").and_then(|features| features.get("host-test")).is_some() {
+        command.push_str(" --features host-test");
+    }
+    Some(command)
 }
 
 fn add_dvm_plan(plan: &mut DevPlan, paths: &[PathBuf]) {
@@ -405,6 +449,35 @@ mod tests {
         assert_eq!(plan.now, vec!["git diff --check"]);
         assert!(plan.stable_batch.is_empty());
         assert!(plan.scopes.contains("docs"));
+    }
+
+    #[test]
+    fn service_plan_uses_each_manifest_once_with_its_own_host_features() {
+        let root = tempfile::tempdir().unwrap();
+        for (service, manifest) in [
+            ("procd", "[package]\nname = 'procd'\n[features]\nhost-test = []"),
+            ("loaderd", "[package]\nname = 'loaderd'"),
+        ] {
+            let dir = root.path().join("services").join(service);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        }
+        let plan = classify_changes(root.path(), &[
+            PathBuf::from("services/procd/src/main.rs"),
+            PathBuf::from("services/procd/Cargo.toml"),
+            PathBuf::from("services/loaderd/src/main.rs"),
+        ]);
+        let tests: Vec<_> = plan.now.iter().filter(|cmd| cmd.starts_with("cargo test -p ")).map(String::as_str).collect();
+        assert_eq!(tests, ["cargo test -p loaderd", "cargo test -p procd --features host-test"]);
+        assert!(plan.notes.iter().any(|note| note.contains("do not prove the signed binary")));
+    }
+
+    #[test]
+    fn malformed_package_name_is_never_a_suggested_command() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("Cargo.toml");
+        fs::write(&manifest, "[package]\nname = '; other-command'").unwrap();
+        assert!(service_test_command(&manifest).is_none());
     }
 
     #[test]

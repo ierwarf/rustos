@@ -454,6 +454,13 @@ impl<D: BlockDevice> FatVolume<D> {
         map_is_current(&self.device.lock(), map)
     }
 
+    /// Nonblocking currency check for a caller also holding its namespace
+    /// lock. None means another owner holds the device so no check ran.
+    pub fn try_read_map_is_current(&self, map: &FileReadMap) -> Option<bool> {
+        let dev = self.device.inner.try_lock()?;
+        Some(map_is_current(&dev, map))
+    }
+
     pub fn read_source(&self, map: Arc<FileReadMap>) -> Result<FatReadSource<D>, RangeError> {
         {
             let dev = self.device.lock();

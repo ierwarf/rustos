@@ -13,6 +13,7 @@ mod gpu_runtime;
 mod gpu_scene;
 mod input_loop;
 mod input_completion;
+mod input_handoff;
 mod keytrace;
 mod layout;
 mod loop_timing;
@@ -308,6 +309,9 @@ fn install_desktop_background(state: &mut AppState, background: render::DesktopB
     state.desktop_cache.width = background.width;
     state.desktop_cache.height = background.height;
     state.desktop_cache.background_pixels = background.pixels;
+    state.desktop_cache.pixels = background.composite_seed;
+    state.desktop_cache.clean_substrate = true;
+    state.desktop_cache.rail = background.rail;
     state.desktop_cache.background_valid = true;
     state.desktop_cache.chrome_valid = false;
     true
@@ -805,9 +809,12 @@ fn run() -> Result<(), i32> {
                 update.add_partial_rect(focus_dirty);
                 pending_update.absorb(update);
             }
-            let frame_callback_work = wayland.pending_frame_callback_work();
+            let collect_geometry = display_presented
+                && pending_update.is_empty()
+                && diagnostics::wayland_callback_only_log_pending();
+            let frame_callback_work = wayland.pending_frame_callback_work(collect_geometry);
             wayland_callback_pending = frame_callback_work.is_some();
-            if display_presented && pending_update.is_empty() {
+            if collect_geometry {
                 if let Some(rect) = frame_callback_work.filter(|rect| !rect.is_empty()) {
                     log_wayland_callback_only(&state, rect);
                 }
@@ -1021,7 +1028,9 @@ fn run() -> Result<(), i32> {
 
         // The batch is frozen before synchronous export; no debug-port writes
         // from this benchmark occur inside any collected input/frame interval.
-        input_completion::maybe_emit();
+        if input_completion::maybe_emit(input_events.handoff_ready()) {
+            input_events.emit_handoff();
+        }
         let summary_now = Instant::now();
         if summary_now >= next_loop_summary {
             let heartbeat_elapsed_ms = summary_now

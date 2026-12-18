@@ -720,6 +720,49 @@ fn restore_mmap_next_in(ps: &mut multitask::UserProcessState, mmap_next: u64) {
     }
 }
 
+type ProtectSegments = InlineList<(u64, u64), 8>;
+
+/// One ordered scan of the Linux record map. The broker still owns the
+/// generation-bound PTE/VMA edits and authoritative backing/exec checks.
+fn mprotect_plan<'a>(
+    overlapping: impl Iterator<Item = &'a UserVma>,
+    start: u64,
+    end: u64,
+    prot: u64,
+) -> Result<(bool, ProtectSegments, ProtectSegments), i64> {
+    let writable = prot & linux_abi::PROT_WRITE != 0;
+    let executable = prot & linux_abi::PROT_EXEC != 0;
+    let mut reserved = ProtectSegments::new((0, 0));
+    let mut protect = ProtectSegments::new((0, 0));
+    let mut covered = true;
+    let mut cursor = start;
+    for vma in overlapping {
+        let sharing = vma.mmap_flags & linux_abi::MAP_TYPE;
+        if writable
+            && ((executable
+                && (!matches!(
+                    vma.kind,
+                    UserVmaKind::Anonymous | UserVmaKind::Reserved | UserVmaKind::FilePrivate
+                ) || sharing == linux_abi::MAP_SHARED))
+                || (vma.kind == UserVmaKind::FilePrivate && sharing == linux_abi::MAP_SHARED)
+                || (vma.kind == UserVmaKind::MemfdShared && sharing == linux_abi::MAP_PRIVATE))
+        {
+            return Err(LINUX_EACCES);
+        }
+        covered &= vma.start <= cursor;
+        cursor = cursor.max(vma.end);
+        let segment = (vma.start.max(start), vma.end.min(end));
+        if vma.kind == UserVmaKind::Reserved {
+            if prot != 0 {
+                reserved.push(segment);
+            }
+        } else if covered {
+            protect.push(segment);
+        }
+    }
+    Ok((covered && cursor >= end, reserved, protect))
+}
+
 pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<(), i64> {
     if start == 0 || !start.is_multiple_of(PAGE_SIZE) {
         return Err(LINUX_EINVAL);
@@ -728,61 +771,13 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
     validate_prot(prot)?;
     let end = start.checked_add(map_len).ok_or(LINUX_EINVAL)?;
 
-    #[derive(Clone, Copy)]
-    enum EditCheck {
-        Uncovered,
-        AllProtected,
-    }
-    let (guard, (check, reserved_segments, protect_segments)) =
+    let (guard, (covered, reserved_segments, protect_segments)) =
         MmOpGuard::acquire_with(|_, ps| {
             let vmas = ps.vmas();
             if vmas.len().saturating_add(USER_VMA_SPLIT_HEADROOM) > MAX_USER_VMA_RECORDS {
                 return Err(LINUX_ENOMEM);
             }
-            if prot & linux_abi::PROT_WRITE != 0
-                && prot & linux_abi::PROT_EXEC != 0
-                && vmas.overlapping(start, end).any(|vma| {
-                    !matches!(
-                        vma.kind,
-                        UserVmaKind::Anonymous | UserVmaKind::Reserved | UserVmaKind::FilePrivate
-                    ) || (vma.mmap_flags & linux_abi::MAP_TYPE) == linux_abi::MAP_SHARED
-                })
-            {
-                return Err(LINUX_EACCES);
-            }
-            if prot & linux_abi::PROT_WRITE != 0
-                && vmas.overlapping(start, end).any(|vma| {
-                    (vma.kind == UserVmaKind::FilePrivate
-                        && (vma.mmap_flags & linux_abi::MAP_TYPE) == linux_abi::MAP_SHARED)
-                        || (vma.kind == UserVmaKind::MemfdShared
-                            && (vma.mmap_flags & linux_abi::MAP_TYPE) == linux_abi::MAP_PRIVATE)
-                })
-            {
-                return Err(LINUX_EACCES);
-            }
-            let mut reserved = InlineList::<(u64, u64), 8>::new((0, 0));
-            if prot != 0 {
-                for vma in vmas.overlapping(start, end) {
-                    if vma.kind == UserVmaKind::Reserved {
-                        reserved.push((vma.start.max(start), vma.end.min(end)));
-                    }
-                }
-            }
-            if !vmas.is_covered(start, end) {
-                Ok((
-                    EditCheck::Uncovered,
-                    reserved,
-                    InlineList::<(u64, u64), 8>::new((0, 0)),
-                ))
-            } else {
-                let mut protect = InlineList::<(u64, u64), 8>::new((0, 0));
-                for vma in vmas.overlapping(start, end) {
-                    if vma.kind != UserVmaKind::Reserved {
-                        protect.push((vma.start.max(start), vma.end.min(end)));
-                    }
-                }
-                Ok((EditCheck::AllProtected, reserved, protect))
-            }
+            mprotect_plan(vmas.overlapping(start, end), start, end, prot)
         })?;
     let target = guard.target();
 
@@ -800,27 +795,23 @@ pub(super) fn direct_mprotect(start: u64, user_len: u64, prot: u64) -> Result<()
         execute_mm_broker_op(&args, target)?;
     }
 
-    match check {
-        EditCheck::Uncovered => {
-            let args =
-                broker_args(target, MM_BROKER_OP_PROTECT, start, map_len, prot, 0, u64::MAX, 0);
+    if covered {
+        for &(seg_start, seg_end) in protect_segments.as_slice() {
+            let args = broker_args(
+                target,
+                MM_BROKER_OP_PROTECT,
+                seg_start,
+                seg_end - seg_start,
+                prot,
+                0,
+                u64::MAX,
+                0,
+            );
             execute_mm_broker_op(&args, target)?;
         }
-        EditCheck::AllProtected => {
-            for &(seg_start, seg_end) in protect_segments.as_slice() {
-                let args = broker_args(
-                    target,
-                    MM_BROKER_OP_PROTECT,
-                    seg_start,
-                    seg_end - seg_start,
-                    prot,
-                    0,
-                    u64::MAX,
-                    0,
-                );
-                execute_mm_broker_op(&args, target)?;
-            }
-        }
+    } else {
+        let args = broker_args(target, MM_BROKER_OP_PROTECT, start, map_len, prot, 0, u64::MAX, 0);
+        execute_mm_broker_op(&args, target)?;
     }
 
     guard.finish_with(|ps| {
@@ -1196,4 +1187,47 @@ pub(super) fn execute_direct_mremap(
         ps.advance_linux_mmap_next(destination + total);
     });
     Ok(destination)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vma(start: u64, end: u64, kind: UserVmaKind, mmap_flags: u64) -> UserVma {
+        UserVma { start, end, kind, mmap_flags, prot: linux_abi::PROT_READ }
+    }
+
+    #[test]
+    fn protect_plan_clips_and_partitions_contiguous_records() {
+        let vm = [
+            vma(4096, 8192, UserVmaKind::Anonymous, linux_abi::MAP_PRIVATE),
+            vma(8192, 12288, UserVmaKind::Reserved, linux_abi::MAP_PRIVATE),
+            vma(12288, 16384, UserVmaKind::FilePrivate, linux_abi::MAP_PRIVATE),
+        ];
+        let (covered, reserved, protect) =
+            mprotect_plan(vm.iter(), 6144, 14336, linux_abi::PROT_READ).unwrap();
+        assert!(covered);
+        assert_eq!(reserved.as_slice(), &[(8192, 12288)]);
+        assert_eq!(protect.as_slice(), &[(6144, 8192), (12288, 14336)]);
+        let (covered, reserved, _) = mprotect_plan(vm.iter(), 6144, 14336, 0).unwrap();
+        assert!(covered);
+        assert!(reserved.as_slice().is_empty(), "PROT_NONE does not materialize a reservation");
+    }
+
+    #[test]
+    fn protect_plan_preserves_hole_fallback_and_checks_later_rights() {
+        let vm = [
+            vma(4096, 8192, UserVmaKind::Anonymous, linux_abi::MAP_PRIVATE),
+            vma(12288, 16384, UserVmaKind::Reserved, linux_abi::MAP_PRIVATE),
+            vma(16384, 20480, UserVmaKind::MemfdShared, linux_abi::MAP_PRIVATE),
+        ];
+        let (covered, reserved, _) =
+            mprotect_plan(vm.iter(), 4096, 20480, linux_abi::PROT_READ).unwrap();
+        assert!(!covered);
+        assert_eq!(reserved.as_slice(), &[(12288, 16384)]);
+        assert_eq!(mprotect_plan(vm.iter(), 4096, 20480, linux_abi::PROT_WRITE).err(), Some(LINUX_EACCES));
+        let rwx = linux_abi::PROT_WRITE | linux_abi::PROT_EXEC;
+        assert_eq!(mprotect_plan(vm.iter(), 4096, 20480, rwx).err(), Some(LINUX_EACCES));
+    }
 }

@@ -1,6 +1,50 @@
 // SPDX-License-Identifier: MIT
+//! Executable admission and ELF segment mapping.
 
-struct ElfMapResult {
+use super::pe_loader::{PE_DOS_HEADER_SIZE, map_pe_segments_fd, validate_pe_fd};
+use super::{
+    EINVAL, ENOEXEC, EOVERFLOW, ImmutableFileSnapshot, align_down, boot_trace_enabled,
+    close_fds, byte_admission_errno, trace_line, SYS_PREAD64, syscall4, align_up,
+    debug_line, read_exact_at, read_u16, read_u32, read_u64, syscall1, syscall_unit_result,
+};
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+use rustos_image_admission::{NativeAbiRefusal, admit_elf64_image, admit_native_abi_stamp};
+use rustos_user_abi::deadline::AbsoluteDeadline;
+use rustos_user_abi::syscall::{
+    LOADER_SPAWN_EXEC_PATH_CAPACITY, PROC_BROKER_ABI_VERSION, PROC_BROKER_BATCH_CAPACITY,
+    PROC_BROKER_FORMAT_ELF64, PROC_BROKER_FORMAT_PE64,
+    PROC_BROKER_LINUX_INTERP_PATH_CAPACITY, PROC_BROKER_MAP_EXEC, PROC_BROKER_MAP_PRIVATE,
+    PROC_BROKER_MAP_READ, PROC_BROKER_MAP_WRITE, PROC_BROKER_USER_SPACE_BASE,
+    PROC_BROKER_USER_SPACE_END_EXCLUSIVE, RustosProcMapFileBatchBrokerArgs,
+    RustosProcMapFileBatchEntry, RustosProcMapZeroedBrokerArgs,
+    RustosProcSetLinuxRuntimeBrokerArgs, RustosProcSetWindowsRuntimeBrokerArgs,
+    SYS_RUSTOS_PROC_MAP_FILE_BATCH_BROKER, SYS_RUSTOS_PROC_MAP_ZEROED_BROKER,
+    SYS_RUSTOS_PROC_SET_LINUX_RUNTIME_BROKER,
+};
+
+macro_rules! trace_log {
+    ($($arg:tt)*) => {
+        if boot_trace_enabled() {
+            trace_line(&format!($($arg)*));
+        }
+    };
+}
+
+const ELF_HEADER_SIZE: usize = 64;
+const ELF_PROGRAM_HEADER_SIZE: usize = 56;
+const ELF_MAX_PROGRAM_HEADERS: u16 = 128;
+const ELF_PT_LOAD: u32 = 1;
+const ELF_PT_INTERP: u32 = 3;
+const ELF_PT_PHDR: u32 = 6;
+const ELF_PF_X: u32 = 1;
+const ELF_PF_W: u32 = 2;
+const ELF_PF_R: u32 = 4;
+pub(super) const ELF_MAIN_DYN_LOAD_OFFSET: u64 = loaderd::aslr::MAIN_START;
+pub(super) const ELF_INTERP_LOAD_OFFSET: u64 = loaderd::aslr::INTERPRETER_START;
+
+pub(super) struct ElfMapResult {
     load_bias: u64,
     entry: u64,
     actual_entry: u64,
@@ -13,13 +57,13 @@ struct ElfMapResult {
     backing_fds: Vec<i32>,
 }
 
-struct PreparedExecutable {
-    windows_runtime: Option<RustosProcSetWindowsRuntimeBrokerArgs>,
-    linux_runtime: Option<ElfMapResult>,
-    cleanup_fds: Vec<i32>,
+pub(super) struct PreparedExecutable {
+    pub(super) windows_runtime: Option<RustosProcSetWindowsRuntimeBrokerArgs>,
+    pub(super) linux_runtime: Option<ElfMapResult>,
+    pub(super) cleanup_fds: Vec<i32>,
 }
 
-enum ExecutableAdmission {
+pub(super) enum ExecutableAdmission {
     Elf64 {
         header: [u8; ELF_HEADER_SIZE],
         program_headers: Vec<u8>,
@@ -30,7 +74,7 @@ enum ExecutableAdmission {
 }
 
 impl ExecutableAdmission {
-    fn format(&self) -> u16 {
+    pub(super) fn format(&self) -> u16 {
         match self {
             Self::Elf64 { .. } => PROC_BROKER_FORMAT_ELF64,
             Self::Pe64 => PROC_BROKER_FORMAT_PE64,
@@ -38,7 +82,7 @@ impl ExecutableAdmission {
     }
 
     /// The PT_INTERP path PREPARE must make resident before commit.
-    fn interpreter_path(&self) -> Option<&str> {
+    pub(super) fn interpreter_path(&self) -> Option<&str> {
         match self {
             Self::Elf64 { interpreter_path, .. } => interpreter_path.as_deref(),
             Self::Pe64 => None,
@@ -46,7 +90,7 @@ impl ExecutableAdmission {
     }
 }
 
-fn map_executable_segments(
+pub(super) fn map_executable_segments(
     fd: i32,
     exec_path: &str,
     prepare_handle: u64,
@@ -106,192 +150,7 @@ fn map_executable_segments(
     }
 }
 
-fn validate_request(received: usize, request: &LoaderSpawnRequest) -> Result<(), i32> {
-    if received != size_of::<LoaderSpawnRequest>()
-        || request.version != LOADER_REQUEST_ABI_VERSION
-        || request.requester_pid == 0
-        || request.argv_count as usize > LOADER_SPAWN_MAX_ARG_COUNT
-        || request.env_count as usize > LOADER_SPAWN_MAX_ENV_COUNT
-        || request.argv_bytes_len as usize > LOADER_SPAWN_ARG_BYTES
-        || request.env_bytes_len as usize > LOADER_SPAWN_ENV_BYTES
-    {
-        return Err(EINVAL);
-    }
-    if request.op == LOADER_OP_ACTIVATE {
-        if request.deadline_ns != 0 || request.work_id != 0 || request.flags != 0
-            || request.console_session != 0
-            || request.weight_micros != 0
-            || request.target_pid == 0
-            || request.target_tid != 0
-            || request.exec_ticket != 0
-            || request.exec_dirfd != 0
-            || request.exec_path_len != 0
-            || request.argv_count != 0
-            || request.env_count != 0
-            || request.argv_bytes_len != 0
-            || request.env_bytes_len != 0
-            || request.application_request.is_declared()
-            || request.scheduling_context != Default::default()
-        {
-            return Err(EINVAL);
-        }
-        return Ok(());
-    }
-    if request.op == rustos_user_abi::syscall::LOADER_OP_VALIDATE_IMAGE {
-        let mut expected = LoaderSpawnRequest {
-            op: request.op, requester_pid: request.requester_pid,
-            deadline_ns: request.deadline_ns, exec_path_len: request.exec_path_len,
-            ..LoaderSpawnRequest::default()
-        };
-        if request.exec_path_len == 0 || request.exec_path_len as usize > request.exec_path.len() { return Err(EINVAL); }
-        expected.exec_path[..request.exec_path_len as usize].copy_from_slice(&request.exec_path[..request.exec_path_len as usize]);
-        if request.deadline_ns == 0 || *request != expected { return Err(EINVAL); }
-        return Ok(());
-    }
-    if request.deadline_ns == 0 || request.work_id != 0 { return Err(EINVAL); }
-    if !matches!(request.op, LOADER_OP_SPAWN_EXEC | LOADER_OP_EXEC_TARGET)
-        || request.exec_path_len == 0
-        || request.exec_path_len as usize > LOADER_SPAWN_EXEC_PATH_CAPACITY
-    {
-        return Err(EINVAL);
-    }
-    if request.op == LOADER_OP_SPAWN_EXEC
-        && (request.target_pid != 0
-            || request.target_tid != 0
-            || request.exec_ticket != 0
-            || request.exec_dirfd != 0
-            || request.scheduling_context.token == 0
-            || !request.scheduling_context.policy.is_canonical())
-    {
-        return Err(EINVAL);
-    }
-    if request.op == LOADER_OP_EXEC_TARGET
-        && (request.target_pid == 0
-            || request.application_request.is_declared()
-            || request.target_tid == 0
-            || request.exec_ticket == 0
-            || request.exec_dirfd != (-100_i64 as u64)
-            || request.scheduling_context != Default::default())
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result<(), i32> {
-    if !request.has_valid_envelope() || request.header.protocol != COMMERCIAL_MAX_PROTOCOL_LOADERD {
-        return Err(EINVAL);
-    }
-    match request.header.op {
-        COMMERCIAL_MAX_LOADERD_OP_IMAGE_PROBE => {
-            if request.path_len == 0
-                || request.payload_len != 0
-                || request.arg0 != 0
-                || request.arg1 != 0
-                || request.arg2 != 0
-                || request.arg3 != 0
-            {
-                Err(EINVAL)
-            } else {
-                Ok(())
-            }
-        }
-        COMMERCIAL_MAX_LOADERD_OP_STAGE_RELEASE => {
-            // arg0 service, arg1 epoch, arg2 absolute deadline, arg3 floor.
-            if request.path_len == 0
-                || request.payload_len != 0
-                || request.arg0 == 0
-                || request.arg1 == 0
-                || request.arg2 == 0
-            {
-                Err(EINVAL)
-            } else {
-                Ok(())
-            }
-        }
-        COMMERCIAL_MAX_LOADERD_OP_ELF_RUNTIME_PLAN
-        | COMMERCIAL_MAX_LOADERD_OP_PE_RUNTIME_PLAN
-        | COMMERCIAL_MAX_LOADERD_OP_INTERPRETER_PLAN
-        | COMMERCIAL_MAX_LOADERD_OP_IMPORT_POLICY
-        | COMMERCIAL_MAX_LOADERD_OP_MAP_PLAN
-        | COMMERCIAL_MAX_LOADERD_OP_AUXV_PLAN => {
-            if request.path_len != 0
-                || request.payload_len != 0
-                || request.arg0 != 0
-                || request.arg1 != 0
-                || request.arg2 != 0
-                || request.arg3 != 0
-            {
-                Err(EINVAL)
-            } else {
-                Ok(())
-            }
-        }
-        _ => Err(EINVAL),
-    }
-}
-
-fn sender_owns_any_loader_role(sender_pid: u64) -> bool {
-    sender_pid != 0
-        && [
-            IPC_SERVICE_ROOTD,
-            IPC_SERVICE_INITD,
-            IPC_SERVICE_SESSIOND,
-            IPC_SERVICE_PROCD,
-        ]
-        .into_iter()
-        .any(|service_id| {
-            rustos_svc_runtime::ipc::validate_service_owner(service_id, sender_pid) >= 0
-        })
-}
-
-fn commercial_request_path(request: &CommercialMaxProtocolRequest) -> Result<&str, i32> {
-    let len = request.path_len as usize;
-    if len == 0 {
-        return Err(EINVAL);
-    }
-    core::str::from_utf8(&request.path[..len]).map_err(|_| EINVAL)
-}
-
-fn loader_descriptor(label: &str, op: u16, value0: u64) -> CommercialMaxProtocolDescriptorWire {
-    let mut descriptor = CommercialMaxProtocolDescriptorWire {
-        protocol: COMMERCIAL_MAX_PROTOCOL_LOADERD,
-        op,
-        flags: 0,
-        service_id: IPC_SERVICE_LOADERD,
-        value0,
-        value1: 0,
-        ..CommercialMaxProtocolDescriptorWire::default()
-    };
-    copy_label(label, &mut descriptor.name, &mut descriptor.name_len);
-    descriptor
-}
-
-fn loader_capability(label: &str, op: u16) -> CommercialMaxCapabilityLeaseWire {
-    let mut capability = CommercialMaxCapabilityLeaseWire {
-        lease_id: ((COMMERCIAL_MAX_PROTOCOL_LOADERD as u64) << 32) | u64::from(op),
-        service_id: IPC_SERVICE_LOADERD,
-        ..CommercialMaxCapabilityLeaseWire::default()
-    };
-    copy_label(label, &mut capability.label, &mut capability.label_len);
-    capability
-}
-
-fn copy_label(label: &str, target: &mut [u8], len: &mut u16) {
-    let bytes = label.as_bytes();
-    let count = bytes.len().min(target.len());
-    target[..count].copy_from_slice(&bytes[..count]);
-    *len = count as u16;
-}
-
-fn request_text(bytes: &[u8], len: usize) -> Result<&str, i32> {
-    if len == 0 || len > bytes.len() || bytes[..len].contains(&0) {
-        return Err(EINVAL);
-    }
-    core::str::from_utf8(&bytes[..len]).map_err(|_| EINVAL)
-}
-
-fn validate_executable_fd(fd: i32) -> Result<ExecutableAdmission, i32> {
+pub(super) fn validate_executable_fd(fd: i32) -> Result<ExecutableAdmission, i32> {
     let mut header = [0_u8; ELF_HEADER_SIZE];
     read_exact_at(fd, 0, &mut header)?;
     if header[..4] == *b"\x7fELF" {
@@ -763,4 +622,34 @@ fn validate_elf_interp(fd: i32, ph: &[u8]) -> Result<(), i32> {
 fn read_elf_interp_path(fd: i32, ph: &[u8]) -> Result<String, i32> {
     let mut buf = [0_u8; LOADER_SPAWN_EXEC_PATH_CAPACITY];
     read_elf_interp_str(fd, ph, &mut buf).map(String::from)
+}
+
+pub(super) fn set_linux_runtime_broker(prepare_handle: u64, result: &ElfMapResult) -> Result<(), i32> {
+    let brk_start = align_up(result.max_loaded_end, 4096)?;
+    let mut args = RustosProcSetLinuxRuntimeBrokerArgs {
+        abi_version: PROC_BROKER_ABI_VERSION,
+        has_tls: 0,
+        interp_path_len: 0,
+        reserved0: 0,
+        prepare_handle,
+        entry: result.entry,
+        actual_entry: result.actual_entry,
+        phdr_addr: result.phdr_addr,
+        phnum: result.phnum,
+        phent: result.phent,
+        brk_start,
+        interpreter_base: result.interpreter_base,
+        ..RustosProcSetLinuxRuntimeBrokerArgs::default()
+    };
+    if let Some(path) = result.interpreter_path.as_deref() {
+        let bytes = path.as_bytes();
+        let len = bytes.len().min(PROC_BROKER_LINUX_INTERP_PATH_CAPACITY);
+        args.interp_path[..len].copy_from_slice(&bytes[..len]);
+        args.interp_path_len = len as u16;
+    }
+    let status = syscall1(
+        SYS_RUSTOS_PROC_SET_LINUX_RUNTIME_BROKER,
+        (&args as *const RustosProcSetLinuxRuntimeBrokerArgs) as u64,
+    );
+    syscall_unit_result(status)
 }

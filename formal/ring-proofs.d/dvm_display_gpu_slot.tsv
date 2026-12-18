@@ -12,3 +12,5 @@ proof	dvm-display-gpu-slot-publish	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slo
 proof	dvm-display-gpu-slot-reuse	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_reuse_cannot_see_or_lose_to_stale_retirement	a reclaimed slot sees cleared words and payload, and stale retirement cannot wipe the new submission
 proof	dvm-display-gpu-slot-single-retirer	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_two_retirers_claim_once	two completion queriers retire a SUBMITTED slot at most once and a lost claim leaks nothing
 proof	dvm-display-gpu-slot-reset	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_reset_waits_for_every_lifecycle_claim	epoch reset runs only after every submit/query lifecycle claim dropped and leaves a cleared FREE slot
+mirror	dvm_display_gpu_slot	kernel/io-manager/src/io/dvm_display.rs	GPU_SLOTS[slot].try_deliver_retirement(|| deliver(&bytes))
+proof	dvm-display-gpu-slot-delivery-retry	loom+shuttle	dvm_display_gpu_slot	dvm_gpu_slot_failed_delivery_keeps_the_exact_submission_retryable	failed output leaves exact retirement retryable, never exposing FREE before successful delivery

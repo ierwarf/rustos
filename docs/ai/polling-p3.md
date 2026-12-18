@@ -25,9 +25,8 @@
   digest. Runtimed publishes the terminal result before servicing the held
   reply. Expiring a reply lease permits re-enrollment, not re-submission;
   only failed transport or watch admission gets client-side backoff.
-- uiserver's initial pointer-surface handshake parks for the authenticated
-  inputd publication. Both the wait and the RPC share one startup deadline;
-  a failed call can re-resolve a replacement, but absence is not polled.
+- The initial uiserver/inputd pointer-surface handshake was removed. Only
+  uiserver owns desktop geometry; inputd forwards device coordinates.
 - inputd's initial DVM aperture admission parks in `SYS_RUSTOS_INPUT_WAIT_BROKER`
   (argument: startup expiry in ns) on the transport's admission-readiness epoch.
   The kernel snapshots the epoch before inspecting admission state, registers on

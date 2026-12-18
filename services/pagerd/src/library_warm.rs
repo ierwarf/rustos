@@ -13,7 +13,7 @@
 //! - **Forbidden:** path authority for guests, unverified publication, and
 //!   any frame or mapping decision.
 use rustos_library_cache_policy::{Entry, Plan, MAX_MANIFEST_BYTES, MANIFEST_PATH};
-use rustos_user_abi::syscall::{LibraryIdentityWire, VfsFileIdentityWire};
+use rustos_user_abi::syscall::{LibraryIdentityWire, VfsFileIdentityWire, VfsIpcResponse};
 use sha2::{Digest, Sha256};
 
 pub const PAGE: usize = 4096;
@@ -27,6 +27,38 @@ pub struct ReadChunk {
     pub file_len: u64,
     pub attested: bool,
     pub identity: VfsFileIdentityWire,
+}
+
+/// Decode a complete VFS library-read response without staging its contents.
+/// The caller must first check the transport returned the entire wire, and
+/// keep the response exclusively owned until its synchronous consumer returns.
+pub fn decode_vfs_read_reply(
+    response: &VfsIpcResponse,
+    wanted: usize,
+) -> Result<(ReadChunk, &[u8]), i32> {
+    if response.status != 0 {
+        return Err(response.status.unsigned_abs() as i32);
+    }
+    let payload = response
+        .payload
+        .get(..response.payload_len as usize)
+        .ok_or(71)?;
+    let (identity, bytes) = payload
+        .split_at_checked(VfsFileIdentityWire::WIRE_BYTES)
+        .ok_or(71)?;
+    if bytes.len() > wanted {
+        return Err(71);
+    }
+    let identity = VfsFileIdentityWire::from_bytes(identity).ok_or(71)?;
+    Ok((
+        ReadChunk {
+            len: bytes.len(),
+            file_len: response.value,
+            attested: response.aux == 1,
+            identity,
+        },
+        bytes,
+    ))
 }
 
 pub trait WarmHost {
@@ -294,6 +326,48 @@ mod tests {
     use std::collections::BTreeMap;
     use std::string::String;
     use std::vec::Vec;
+
+    #[test]
+    fn library_read_reply_borrows_exact_payload_and_preserves_attestation() {
+        let identity = VfsFileIdentityWire {
+            volume: 1,
+            object: 7,
+            generation: 2,
+            storage_epoch: 3,
+            mount_generation: 4,
+            len: 12345,
+            flags: 1,
+        };
+        let mut response = VfsIpcResponse::default();
+        let header = VfsFileIdentityWire::WIRE_BYTES;
+        response.payload[..header].copy_from_slice(&identity.to_bytes());
+        response.payload[header..header + 4].copy_from_slice(b"cold");
+        response.payload_len = (header + 4) as u32;
+        response.value = identity.len;
+        response.aux = 1;
+        let (chunk, bytes) = decode_vfs_read_reply(&response, 4).unwrap();
+        assert_eq!(chunk, ReadChunk { len: 4, file_len: identity.len, attested: true, identity });
+        assert_eq!(bytes, b"cold");
+        assert_eq!(bytes.as_ptr(), response.payload[header..].as_ptr());
+
+        response.aux = 0;
+        assert!(!decode_vfs_read_reply(&response, 4).unwrap().0.attested);
+    }
+
+    #[test]
+    fn library_read_reply_refuses_invalid_lengths_and_reports_status_first() {
+        let mut response = VfsIpcResponse::default();
+        for len in [
+            VfsFileIdentityWire::WIRE_BYTES - 1,
+            VfsFileIdentityWire::WIRE_BYTES + 2,
+            response.payload.len() + 1,
+        ] {
+            response.payload_len = len as u32;
+            assert_eq!(decode_vfs_read_reply(&response, 1), Err(71));
+        }
+        response.status = -110;
+        assert_eq!(decode_vfs_read_reply(&response, 1), Err(110));
+    }
 
     #[derive(Default)]
     struct Fake {

@@ -97,9 +97,10 @@ pub use crate::multitask::{
 pub use crate::multitask::{ProcessIdentity, SpawnReservation};
 pub use crate::user::abi::UserAbi;
 pub use crate::user::epoll::{
-    epoll_claim, epoll_create, epoll_ctl, epoll_purge_object, epoll_retire, epoll_snapshot,
-    EpollError, EpollHandle, EpollInterestKey, EpollInterestRecord,
-    EpollRegistry, EpollReportState,
+    epoll_claim, epoll_create, epoll_ctl, epoll_ctl_with_notifications, epoll_notify_local_object,
+    epoll_purge_object, epoll_ready_snapshot, epoll_retire, epoll_snapshot,
+    epoll_validate_ready_snapshot, EpollError, EpollHandle, EpollInterestKey, EpollInterestRecord,
+    EpollProbeBatch, EpollReadyProbe, EpollReadySnapshot, EpollRegistry, EpollReportState,
 };
 pub use crate::user::handles::{
     bind_ipc_transfer_receiver_by_tickets, bind_ipc_transfer_tickets,

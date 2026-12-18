@@ -325,7 +325,7 @@ fn blend_premultiplied_bgr_scalar(src: &[u32], dst: &mut [u32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn avx2_enabled() -> bool {
+pub(crate) fn avx2_enabled() -> bool {
     static AVX2_ENABLED: OnceLock<bool> = OnceLock::new();
     *AVX2_ENABLED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }

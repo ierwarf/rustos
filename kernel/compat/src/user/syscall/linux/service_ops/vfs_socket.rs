@@ -45,6 +45,8 @@ pub(super) use netd_refs::{pin as pin_netd_socket_ref, release as release_netd_s
 pub(in crate::user::syscall::linux) use netd_refs::{
     cancel_initial as cancel_initial_netd_socket_ref,
     is_live as live_netd_socket_ref,
+    note_wait_generation as note_netd_wait_generation,
+    wait_generation as netd_wait_generation,
     reserve_initial as reserve_initial_netd_socket_ref,
 };
 
@@ -992,6 +994,7 @@ pub fn syscall_linux_vfs_read(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                     user_len,
                     access,
                     status_flags,
+                    super::super::broker_ops::input_broker_ops::InputReadDescription::Native(device.token_id()),
                 ))
             }
             multitask::KernelHandle::KernelVfs(kv) => {
@@ -1014,6 +1017,7 @@ pub fn syscall_linux_vfs_read(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                                 user_len,
                                 access,
                                 status_flags,
+                                super::super::broker_ops::input_broker_ops::InputReadDescription::Remote(remote.token_id()),
                             ));
                         }
                         access => {
@@ -1177,7 +1181,7 @@ fn kvfs_read_to_user(
         let count = len.min(slice.len() - off);
         write_user_bytes_as(user_ptr, &slice[off..off + count])?;
         if fixed_offset.is_none() {
-            desc.set_cursor(offset.saturating_add(count as u64));
+            desc.set_cursor(offset.saturating_add(count as u64))?;
         }
         return Ok(count as u64);
     }
@@ -1201,7 +1205,9 @@ fn kvfs_read_to_user(
         };
         if let Err(e) = write_user_bytes_as(dst, &stack[..n]) {
             if fixed_offset.is_none() {
-                desc.set_cursor(desc.cursor().saturating_sub(n as u64));
+                if let Err(rewind) = desc.set_cursor(desc.cursor().saturating_sub(n as u64)) {
+                    return partial_or_err(total, rewind);
+                }
             }
             return partial_or_err(total, e);
         }

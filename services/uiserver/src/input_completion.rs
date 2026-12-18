@@ -67,10 +67,20 @@ pub(crate) fn thread_cpu_ns() -> Option<u64> {
     u64::try_from(ts.tv_sec).ok()?.checked_mul(1_000_000_000)?.checked_add(ns)
 }
 
+/// Audit the exact input-bearing frame in the DVM clock domain, without
+/// mixing its monotonic timestamp with a RustOS Instant.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DvmReceipt {
+    pub(crate) sequence: u64,
+    pub(crate) present_ns: u64,
+    pub(crate) render_ns: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Completed {
     ticket: Ticket,
     completed: Instant,
+    receipt: DvmReceipt,
 }
 
 struct Collector {
@@ -81,6 +91,7 @@ struct Collector {
     issued: usize,
     completed: usize,
     failed: u64,
+    last_receipt: Option<DvmReceipt>,
     exported: bool,
     entries: [Option<Completed>; SAMPLES],
 }
@@ -95,6 +106,7 @@ impl Collector {
             issued: 0,
             completed: 0,
             failed: 0,
+            last_receipt: None,
             exported: false,
             entries: [None; SAMPLES],
         }
@@ -174,8 +186,12 @@ impl Collector {
         })
     }
 
-    fn complete(&mut self, ticket: Ticket, now: Instant) {
-        if now < ticket.work.accepted {
+    fn complete(&mut self, ticket: Ticket, now: Instant, receipt: DvmReceipt) {
+        if now < ticket.work.accepted || receipt.sequence == 0 || receipt.render_ns == 0
+            || receipt.present_ns == 0 || self.last_receipt.is_some_and(|previous| {
+                receipt.sequence <= previous.sequence || receipt.present_ns <= previous.present_ns
+            })
+        {
             self.failed += 1;
             return;
         }
@@ -185,6 +201,7 @@ impl Collector {
                 self.failed += 1;
                 return;
             }
+            self.last_receipt = Some(receipt);
             self.warmup_completed += 1;
             return;
         }
@@ -198,7 +215,9 @@ impl Collector {
         self.entries[ticket.id] = Some(Completed {
             ticket,
             completed: now,
+            receipt,
         });
+        self.last_receipt = Some(receipt);
         self.completed += 1;
     }
 
@@ -239,9 +258,9 @@ pub(crate) fn submitted(
         .submit(work, generation, epoch, surface)
 }
 
-pub(crate) fn completed(ticket: Option<Ticket>) {
+pub(crate) fn completed(ticket: Option<Ticket>, receipt: DvmReceipt) {
     if let Some(ticket) = ticket {
-        COLLECTOR.lock().unwrap().complete(ticket, Instant::now());
+        COLLECTOR.lock().unwrap().complete(ticket, Instant::now(), receipt);
     }
 }
 
@@ -260,14 +279,14 @@ pub(crate) fn health(drops: u64, errors: u64) {
 /// Called outside submit/retire timing. The immutable complete batch is copied
 /// under the lock, then exported outside the measurement window. The host
 /// rejects a lost/truncated debug record instead of accepting a partial batch.
-pub(crate) fn maybe_emit() {
-    if !crate::acceptance_profile::input_completion_enabled() {
-        return;
+pub(crate) fn maybe_emit(handoff_ready: bool) -> bool {
+    if !handoff_ready || !crate::acceptance_profile::input_completion_enabled() {
+        return false;
     }
     let snapshot = {
         let mut collector = COLLECTOR.lock().unwrap();
         if !collector.ready() {
-            return;
+            return false;
         }
         collector.exported = true;
         (
@@ -282,11 +301,11 @@ pub(crate) fn maybe_emit() {
         crate::sys::debug_line(&format!(
             "uiserver: input-completion FAIL completed={completed} failed={failed}"
         ));
-        return;
+        return true;
     }
     let origin = origin.expect("completed input frames have an origin");
     crate::sys::debug_line("uiserver: input-completion BEGIN v=2 samples=128 warmup=16 endpoint=consume-to-observed-dvm-completion");
-    for entry in entries.into_iter().flatten() {
+    for entry in entries.iter().flatten() {
         let t = entry.ticket;
         let micros = |stamp: Instant| stamp.duration_since(origin).as_micros();
         crate::sys::debug_line(&format!(
@@ -298,8 +317,31 @@ pub(crate) fn maybe_emit() {
             t.work.cpu_ns.expect("only valid CPU stamps are exported"), t.work.kind,
             t.work.upload_pixels,
         ));
+        space_export(t.id);
+    }
+    // Export the auxiliary stream after the primary batch: additional fence
+    // telemetry should not crowd out the existing per-input latency records.
+    // Both streams are independently checked by exact id/generation/epoch.
+    for entry in entries.iter().flatten() {
+        let t = entry.ticket;
+        crate::sys::debug_line(&format!(
+            "uiserver: input-frame receipt id={} gen={} epoch={} seq={} dvm_present_ns={} dvm_render_ns={}",
+            t.id, t.generation, t.epoch, entry.receipt.sequence, entry.receipt.present_ns,
+            entry.receipt.render_ns,
+        ));
+        space_export(t.id);
     }
     crate::sys::debug_line("uiserver: input-completion END samples=128 failed=0");
+    true
+}
+
+/// Outside the frozen window: let the shared debug ring drain between bursts
+/// so a valid batch is not rejected because of its own debug traffic.
+fn space_export(index: usize) {
+    if index % 8 == 7 {
+        // timing(pace): after freezing the cohort, pace diagnostic export so the bounded sink can drain.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 #[cfg(test)]
@@ -316,12 +358,21 @@ mod tests {
             kind: 0, upload_pixels: 0 }
     }
 
+    fn receipt(sequence: u64) -> DvmReceipt {
+        DvmReceipt { sequence, present_ns: sequence * 1_000 + 1, render_ns: 1 }
+    }
+
+    fn finish_next(collector: &mut Collector, ticket: Ticket, now: Instant) {
+        let sequence = collector.last_receipt.map_or(1, |last| last.sequence + 1);
+        collector.complete(ticket, now, receipt(sequence));
+    }
+
     fn warmed(now: Instant) -> Collector {
         let mut collector = Collector::new();
         for _ in 0..WARMUP {
             collector.input(now, 1, 2, 3);
             let ticket = collector.submit(stamps(now), 1, 1, 7).unwrap();
-            collector.complete(ticket, now);
+            finish_next(&mut collector, ticket, now);
         }
         collector
     }
@@ -336,7 +387,7 @@ mod tests {
         assert_eq!(ticket.burst.first, now);
         assert_eq!((ticket.burst.events, ticket.burst.drains), (5, 2));
         assert_eq!((ticket.burst.x, ticket.burst.y), (30, 40));
-        collector.complete(ticket, advance(now, 50));
+        finish_next(&mut collector, ticket, advance(now, 50));
         assert_eq!(collector.completed, 1);
         assert!(!collector.ready());
     }
@@ -360,7 +411,7 @@ mod tests {
             let ticket = collector.submit(stamps(now), 1, id as u64 + 1, 7).unwrap();
             assert_eq!(ticket.id, id);
             assert_eq!(collector.completed, id);
-            collector.complete(ticket, now);
+            finish_next(&mut collector, ticket, now);
         }
         assert!(collector.ready());
         collector.input(now, 1, 2, 3);
@@ -379,7 +430,7 @@ mod tests {
             if ticket.id == SAMPLES - 1 {
                 pending = Some(ticket);
             } else {
-                collector.complete(ticket, now);
+                finish_next(&mut collector, ticket, now);
             }
         }
         assert_eq!(collector.issued, SAMPLES);
@@ -409,18 +460,34 @@ mod tests {
     }
 
     #[test]
+    fn dvm_present_sequence_and_timestamp_must_progress() {
+        let now = Instant::now();
+        for next in [
+            DvmReceipt { sequence: WARMUP as u64, ..receipt(WARMUP as u64 + 1) },
+            DvmReceipt { present_ns: receipt(WARMUP as u64).present_ns, ..receipt(WARMUP as u64 + 1) },
+        ] {
+            let mut collector = warmed(now);
+            collector.input(now, 1, 2, 3);
+            let ticket = collector.submit(stamps(now), 1, 1, 7).unwrap();
+            collector.complete(ticket, now, next);
+            assert_eq!(collector.failed, 1);
+            assert_eq!(collector.completed, 0);
+        }
+    }
+
+    #[test]
     fn duplicate_and_reversed_receipts_fail_closed() {
         let now = Instant::now();
         let mut collector = warmed(now);
         collector.input(now, 1, 2, 3);
         let ticket = collector.submit(stamps(advance(now, 1)), 1, 1, 7).unwrap();
-        collector.complete(ticket, now);
+        finish_next(&mut collector, ticket, now);
         assert_eq!(collector.failed, 1);
         let mut collector = warmed(now);
         collector.input(now, 1, 2, 3);
         let ticket = collector.submit(stamps(now), 1, 1, 7).unwrap();
-        collector.complete(ticket, now);
-        collector.complete(ticket, now);
+        finish_next(&mut collector, ticket, now);
+        finish_next(&mut collector, ticket, now);
         assert_eq!(collector.failed, 1);
         assert_eq!(collector.completed, 1);
     }

@@ -440,7 +440,7 @@ rg -Uq 'let reply = unsafe \{[\s\S]{0,1400}if ui_bootstrap_snapshot_reply_comple
     exit 1
 }
 rg -Fq '_mm_stream_si128' services/uiserver/src/gpu_runtime.rs || {
-    echo "large DVM atlas reconstruction lost its write-combine streaming store path" >&2
+    echo "large DVM atlas reconstruction lost its non-temporal streaming store path" >&2
     exit 1
 }
 rg -Fq 'copy_xrgb_opaque_row(' services/uiserver/src/gpu_scene.rs || {
@@ -455,13 +455,22 @@ rg -Fq 'gpu_atlas_slot_mapping' kernel/io-manager/src/io/dvm_display.rs || {
     echo "DVM atlas slots are not exposed as exact service capabilities" >&2
     exit 1
 }
-rg -Fq 'map_existing_user_pages_at_write_combine' \
-    kernel/compat/src/user/syscall/linux/mm_broker_ops.rs || {
-    echo "DVM atlas user mapping lost write-combine alias consistency" >&2
+rg -Fq 'map_shared_write_back(phys_start, len)' kernel/io-manager/src/io/dvm_display.rs &&
+rg -Fq '.map_existing_user_pages_at(VirtAddr::new(start), &frames, page_flags)' \
+    kernel/compat/src/user/syscall/linux/mm_broker_ops.rs &&
+! rg -Fq 'map_existing_user_pages_at_write_combine' kernel/compat/src/user/syscall/linux/mm_broker_ops.rs || {
+    echo "DVM atlas user and kernel mappings must both be coherent WB" >&2
+    exit 1
+}
+rg -Fq 'if !direct {' services/uiserver/src/gpu_runtime.rs &&
+rg -Fq 'self.mapped_atlas_slot == Some(slot_index)' services/uiserver/src/gpu_runtime.rs &&
+rg -Fq '!is_pending(slot_index) && self.slots[slot_index].content_epoch == predecessor' \
+    services/uiserver/src/gpu_runtime.rs || {
+    echo "DVM atlas must author directly only in the cold or exact retired slot" >&2
     exit 1
 }
 rg -Fq 'preserve_4k_leaf_pat' kernel/mm/src/memory/address_space.rs || {
-    echo "mprotect can erase the 4-KiB PAT selector from DVM atlas mappings" >&2
+    echo "mprotect can erase the 4-KiB PAT selector from physical mappings" >&2
     exit 1
 }
 if rg -n 'visit_user_read_spans|source_ptr' \
@@ -654,7 +663,7 @@ for witness in \
         exit 1
     }
 done
-rg -Uq 'difference_damage_into\(\s*self\.atlas\.as_slice\(\),' \
+rg -Uq 'difference_damage_into\(\s*[&]*\*atlas,' \
     services/uiserver/src/gpu_runtime.rs || {
     echo "uiserver topology rebuild lost retained-atlas differential damage" >&2
     exit 1

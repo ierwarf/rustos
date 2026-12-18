@@ -29,9 +29,9 @@ as many subsystems as that takes.
 | SMP/AP/IPI/per-CPU/TLB | `smp-contract.md` | relevant API/infra contract and measured owner |
 | Paging/page fault/pagerd/VMA | search the owning heading in `pager-protocol-contract.md` | exact pager/MM/compat/service symbol |
 | Logging/fault injection | search the owning heading in `contracts-infra.md` | exact config/source owner; `commands.md` only if invocation detail matters |
-| Runtime launch/session | search the owning heading in `contracts-infra.md` | runtime protocol/service symbol; search `contracts-abi.md` only for crossed IPC boundaries |
+| Runtime launch/session | search the owning heading in `contracts-infra.md` | live `IPC_SERVICE_SESSIOND` endpoint: `services/runtimed/src/session.rs`; `services/sessiond` is an optional legacy launch client |
 | Windows NT syscalls (waits, user APCs, tokens, info classes, `nt-probe`) | `abi/win32-nt.md` | `kernel/compat/src/user/syscall/windows/{nt_dispatch,token,sync}.rs`, `apps/windows/nt-probe` |
-| Windows window/message server (`winsrvd`, `wine_server_call`, Wine session shm) | `abi/winsrvd.md` (design only) | `abi/winui.md`, `vendor/wine/include/wine/server_protocol.h`, `kernel/compat/src/user/syscall/windows/sync/objects.rs` |
+| Windows window/message server (`winsrvd`, `wine_server_call`, Wine session shm) | `abi/winsrvd.md` (running service and known unfinished cases) | `abi/winui.md`, `vendor/wine/include/wine/server_protocol.h`, `kernel/compat/src/user/syscall/windows/sync/objects.rs` |
 | UI/rendering | scoped search in `services/uiserver/src` | `repo-map.md` only if ownership is unclear |
 | Performance optimization/profiling | `.agents/skills/rustos-performance-optimization/SKILL.md` | search `performance-hardening.md`, then measured owner and exact hot symbol |
 | Service waits on another service / overload / timeout-retry / mutation outcome after a lost reply | `service-concurrency-contract.md` | owning per-service doc named in its work-class table; `timeout-recovery.md` for recovery ownership |
@@ -39,6 +39,7 @@ as many subsystems as that takes.
 | Hardening/security review | relevant section of `core-engineering-contract.md`, then highest-risk owner contract | add ABI/API/system-flow ranges only for crossed boundaries |
 | Add or change an ABI/syscall/handle/protocol identifier, or kernel scope question | `../architecture/evolution-rules.md` | owning `abi/*.md` section and `libs/rustos-user-abi` constants |
 | Ring0/ring3 ownership | search the owning heading in `contracts-abi.md` | exact broker/service/API owner |
+| Ring 3 change across a service boundary | [Ring 3 change guide](ring3-change-guide.md) | canonical wire producer, receive owner, reply/commit custody and matching behavioral witness |
 | Add service/app/driver | `workflows.md` | closest manifest/source and target files |
 | Docs update | target doc | `docs/SUMMARY.md` only when navigation changes |
 | Agent policy | `AGENTS.md` | exact active skill/hook/config |

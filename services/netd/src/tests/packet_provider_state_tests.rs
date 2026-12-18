@@ -6,6 +6,37 @@ use super::{
 };
 
 #[test]
+fn tcp_and_udp_create_admit_without_a_packet_lease_but_keep_the_deadline() {
+    use rustos_user_abi::linux as abi;
+    use super::admit_inet_create;
+    for (domain, kind, protocol) in [
+        (abi::AF_INET, abi::SOCK_STREAM, 0),
+        (abi::AF_INET6, abi::SOCK_STREAM, 6),
+        (abi::AF_INET, abi::SOCK_DGRAM, 17),
+        (abi::AF_INET6, abi::SOCK_DGRAM, 0),
+    ] {
+        let request = NetdIpcRequest {
+            arg0: domain, arg1: kind, arg2: protocol, deadline_ns: 100,
+            ..NetdIpcRequest::default()
+        };
+        let never_wait = |_: &NetdIpcRequest| panic!("logical socket attempted to wait for DVM");
+        assert_eq!(admit_inet_create(&request, || 99, never_wait), Ok(()));
+        assert_eq!(admit_inet_create(&request, || 100, never_wait), Err(libc::ETIMEDOUT));
+    }
+    let icmp = NetdIpcRequest {
+        arg0: abi::AF_INET, arg1: abi::SOCK_DGRAM, arg2: 1, deadline_ns: 100,
+        ..NetdIpcRequest::default()
+    };
+    assert_eq!(admit_inet_create(&icmp, || 99, |_| Err(libc::ENODEV)), Err(libc::ENODEV));
+    assert_eq!(admit_inet_create(&icmp, || 100, |_| Ok(())), Err(libc::ETIMEDOUT));
+    let invalid_shape = NetdIpcRequest { arg2: 255, ..icmp };
+    assert_eq!(
+        admit_inet_create(&invalid_shape, || 99, |_| panic!("unsupported protocol initialized")),
+        Err(libc::EPROTONOSUPPORT),
+    );
+}
+
+#[test]
 fn inet_readiness_poll_is_bounded_without_one_millisecond_churn() {
     assert_eq!(PACKET_POLLING_ONLY_CADENCE.as_millis(), 10);
 }

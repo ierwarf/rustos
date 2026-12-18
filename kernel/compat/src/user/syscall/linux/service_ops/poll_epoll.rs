@@ -19,6 +19,10 @@ mod control;
 use super::*;
 use crate::arch::rtc::Deadline;
 use alloc::vec;
+use core::cmp::Reverse;
+use super::super::broker_ops::waitset_broker_ops::{
+    ProviderObservation, WAITSET_MAX_OBSERVATIONS, waitset_arm_is_live,
+};
 
 // Every provider-backed descriptor in one poll arm must fit in the exact
 // object observation set installed in ring0.  Reject larger scans instead of
@@ -94,7 +98,7 @@ pub(super) fn monotonic_deadline_from_ns(deadline_ns: u64) -> Deadline {
 
 fn effective_sleep_deadline(
     caller_deadline: Option<Deadline>,
-    observations: &[super::super::broker_ops::waitset_broker_ops::ProviderObservation],
+    observations: &[ProviderObservation],
 ) -> Option<Deadline> {
     let mut effective = caller_deadline;
     for obs in observations {
@@ -147,13 +151,15 @@ fn wait_until_poll_ready(
         let Some(process_id) = multitask::current_user_process_id() else {
             return Err(LINUX_EINVAL);
         };
-        if !first.observations.is_empty() {
-            super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
+        let arm = if first.observations.entries.is_empty() {
+            None
+        } else {
+            Some(super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
                 task_id,
                 process_id,
-                &first.observations,
-            )?;
-        }
+                &first.observations.entries,
+            )?)
+        };
 
         let second = match collect() {
             Ok(state) => state,
@@ -177,7 +183,7 @@ fn wait_until_poll_ready(
             }
         };
         if second.ready != 0
-            || second.observations != first.observations
+            || second.observations.entries != first.observations.entries
             || deadline_at.is_some_and(|deadline| deadline.reached())
         {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
@@ -194,11 +200,7 @@ fn wait_until_poll_ready(
             multitask::cond_resched();
             continue;
         }
-        if !super::super::broker_ops::waitset_broker_ops::waitset_waiters_match(
-            task_id,
-            process_id,
-            &second.observations,
-        ) {
+        if arm.is_some_and(|arm| !waitset_arm_is_live(arm)) {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
             let _ = multitask::cancel_block_current_task();
             continue;
@@ -211,7 +213,7 @@ fn wait_until_poll_ready(
             }
             continue;
         }
-        if let Some(deadline) = effective_sleep_deadline(deadline_at, &second.observations)
+        if let Some(deadline) = effective_sleep_deadline(deadline_at, &second.observations.entries)
             && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
         {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
@@ -281,7 +283,7 @@ impl ConsoleReadinessScan {
 struct PollReadinessState {
     ready: u64,
     provider_timed_out: bool,
-    observations: Vec<super::super::broker_ops::waitset_broker_ops::ProviderObservation>,
+    observations: WaitObservations,
     console: ConsoleReadinessScan,
 }
 
@@ -317,11 +319,14 @@ pub(super) fn wait_input_readable(
             ready: u64::from(ready),
             provider_timed_out: false,
             console: ConsoleReadinessScan::default(),
-            observations: alloc::vec![super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                provider: WAITSET_PROVIDER_INPUTD,
-                object_id: waitset_input_object_id(access),
-                generation,
-            }],
+            observations: WaitObservations {
+                entries: alloc::vec![ProviderObservation {
+                    provider: WAITSET_PROVIDER_INPUTD,
+                    object_id: waitset_input_object_id(access),
+                    generation,
+                }],
+                overflowed: false,
+            },
         })
     })?;
     Ok(())
@@ -339,7 +344,7 @@ fn collect_poll_readiness(
     let mut state = PollReadinessState {
         ready: 0,
         provider_timed_out: false,
-        observations: Vec::with_capacity(nfds.min(WAITSET_MAX_INTERESTS)),
+        observations: WaitObservations::new(nfds),
         console: ConsoleReadinessScan::default(),
     };
     let mut entries = Vec::with_capacity(nfds);
@@ -464,9 +469,8 @@ fn evaluate_poll_entries(
     resolve_poll_netd_batch(entries, netd_slots, netd_queries, deadline_at, state)?;
     resolve_poll_vfs_batch(entries, vfs_slots, deadline_at, state)?;
     resolve_poll_vfs_keyed_batch(entries, vfs_keyed_slots, vfs_keyed_queries, deadline_at, state)?;
-    if state.observations.len()
-        > super::super::broker_ops::waitset_broker_ops::WAITSET_MAX_OBSERVATIONS
-    {
+    state.observations.normalize();
+    if state.observations.overflowed {
         return Err(LINUX_EINVAL);
     }
     let has_ready = entries.iter().any(|entry| entry.revents != 0);
@@ -614,6 +618,7 @@ fn route_one_poll_fd(
                 1,
                 deadline_at,
                 EpollScanMode::Peek,
+                false,
             )?;
             for observation in nested.observations {
                 note_poll_observation_for_provider(state, observation);
@@ -747,7 +752,7 @@ fn note_poll_observation(
 ) {
     note_poll_observation_for_provider(
         state,
-        super::super::broker_ops::waitset_broker_ops::ProviderObservation {
+        ProviderObservation {
             provider,
             object_id,
             generation,
@@ -757,25 +762,48 @@ fn note_poll_observation(
 
 fn note_poll_observation_for_provider(
     state: &mut PollReadinessState,
-    observation: super::super::broker_ops::waitset_broker_ops::ProviderObservation,
+    observation: ProviderObservation,
 ) {
-    merge_provider_observation(&mut state.observations, observation);
+    state.observations.push(observation);
 }
 
-fn merge_provider_observation(
-    observations: &mut Vec<super::super::broker_ops::waitset_broker_ops::ProviderObservation>,
-    observation: super::super::broker_ops::waitset_broker_ops::ProviderObservation,
-) {
-    // The vector is kept sorted by (provider, object); a binary search keeps a
-    // scan of n descriptors O(n log n) instead of re-sorting on every insert.
-    let key = (observation.provider, observation.object_id);
-    match observations.binary_search_by_key(&key, |entry| (entry.provider, entry.object_id)) {
-        Ok(index) => {
-            if observation.generation > observations[index].generation {
-                observations[index] = observation;
-            }
+/// Canonical exact-object observations for arm/recheck. A scan can encounter
+/// many dup fds or overlapping epoll peeks. Buffer at most twice the distinct
+/// key cap and normalize in place instead of moving the vector tail for each
+/// observation. Exceeding the distinct cap is irreversible within this scan.
+#[derive(Debug)]
+struct WaitObservations {
+    entries: Vec<ProviderObservation>,
+    overflowed: bool,
+}
+
+impl WaitObservations {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            overflowed: false,
         }
-        Err(index) => observations.insert(index, observation),
+    }
+
+    fn push(&mut self, observation: ProviderObservation) {
+        if self.overflowed {
+            return;
+        }
+        self.entries.push(observation);
+        if self.entries.len() == 2 * WAITSET_MAX_OBSERVATIONS {
+            self.normalize();
+        }
+    }
+
+    fn normalize(&mut self) {
+        if self.overflowed {
+            return;
+        }
+        self.entries.sort_unstable_by_key(|entry| {
+            (entry.provider, entry.object_id, Reverse(entry.generation))
+        });
+        self.entries.dedup_by_key(|entry| (entry.provider, entry.object_id));
+        self.overflowed = self.entries.len() > WAITSET_MAX_OBSERVATIONS;
     }
 }
 
@@ -1210,7 +1238,7 @@ fn collect_select_readiness(
     let mut state = PollReadinessState {
         ready: 0,
         provider_timed_out: false,
-        observations: Vec::with_capacity(requests.len().min(WAITSET_MAX_INTERESTS)),
+        observations: WaitObservations::new(requests.len().min(WAITSET_MAX_INTERESTS)),
         console: ConsoleReadinessScan::default(),
     };
     let mut entries = Vec::with_capacity(requests.len());
@@ -1460,7 +1488,9 @@ pub fn syscall_linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> u
         } else {
             None
         };
-        let result = multitask::epoll_ctl(epoll.token_id(), op, record);
+        let notified = op != linux_abi::EPOLL_CTL_DEL
+            && local_read_notification_interest(&target.handle, events);
+        let result = multitask::epoll_ctl_with_notifications(epoll.token_id(), op, record, notified);
         if result.is_ok() && op != linux_abi::EPOLL_CTL_DEL {
             super::local_fd::note_epoll_registered(&target.handle);
         }
@@ -1531,6 +1561,11 @@ pub fn syscall_linux_epoll_wait(
         let maxevents = parse_epoll_maxevents(maxevents)?;
         validate_user_write(events_ptr, maxevents * EPOLL_EVENT_SIZE)?;
         let epoll = epoll_handle_or_errno(epfd)?;
+        if timeout_ms == 0
+            && let Some(result) = try_epoll_ready_now(epoll.token_id(), events_ptr, maxevents)?
+        {
+            return Ok(result);
+        }
         let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
 
         loop {
@@ -1540,6 +1575,7 @@ pub fn syscall_linux_epoll_wait(
                 maxevents,
                 deadline_at,
                 EpollScanMode::Consume,
+                timeout_ms == 0,
             ) {
                 Ok(state) => state,
                 Err(LINUX_ETIMEDOUT)
@@ -1574,13 +1610,12 @@ pub fn syscall_linux_epoll_wait(
 
             let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
             let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
-            if let Err(errno) = super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
+            let arm = super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
                 task_id,
                 process_id,
                 &first.observations,
-            ) {
-                return Err(epoll_wait_failed(2, errno));
-            }
+            )
+            .map_err(|errno| epoll_wait_failed(2, errno))?;
 
             // If no waitset signal or provider revocation occurred between the
             // epoch sample before `first` and the `SeqCst` fence closing
@@ -1600,6 +1635,7 @@ pub fn syscall_linux_epoll_wait(
                     maxevents,
                     deadline_at,
                     EpollScanMode::Consume,
+                    false,
                 ) {
                     Ok(state) => state,
                     Err(LINUX_ETIMEDOUT)
@@ -1649,11 +1685,7 @@ pub fn syscall_linux_epoll_wait(
                 multitask::cond_resched();
                 continue;
             }
-            if !super::super::broker_ops::waitset_broker_ops::waitset_waiters_match(
-                task_id,
-                process_id,
-                &armed_observations,
-            ) {
+            if !waitset_arm_is_live(arm) {
                 super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                 let _ = multitask::cancel_block_current_task();
                 continue;
@@ -1693,7 +1725,7 @@ pub fn syscall_linux_epoll_wait(
 #[derive(Debug)]
 struct EpollReadinessState {
     ready: Vec<(u32, u64)>,
-    observations: Vec<super::super::broker_ops::waitset_broker_ops::ProviderObservation>,
+    observations: Vec<ProviderObservation>,
 }
 
 fn epoll_ctl_requires_live_provider_epoch(op: u64) -> bool {
@@ -1867,29 +1899,115 @@ fn epoll_report_events(provider_revents: u32, requested: u32) -> u32 {
     out
 }
 
+/// Fail closed to the ordinary scan for any interest whose positive readiness
+/// transitions are not covered by the local wake path. In particular write
+/// readiness can change via socket options without a corresponding wake.
+fn local_read_notification_interest(handle: &multitask::KernelHandle, events: u32) -> bool {
+    const READ_BITS: u32 = linux_abi::EPOLLIN | linux_abi::EPOLLRDNORM;
+    if events & READ_BITS == 0
+        || events & !(READ_BITS | linux_abi::EPOLLERR | linux_abi::EPOLLHUP) != 0
+    {
+        return false;
+    }
+    match handle {
+        multitask::KernelHandle::EventFd(_) => true,
+        multitask::KernelHandle::UnixSocket(socket) => socket.has_epoll_read_notifications(),
+        _ => false,
+    }
+}
+
+fn probe_notified_readiness(probe: multitask::EpollReadyProbe) -> u32 {
+    let provider_events = kernel_ps::api::local_fd_readiness_of(probe.record.key.object_id)
+        .map_or(linux_abi::EPOLLERR | linux_abi::EPOLLHUP, |level| level.events);
+    epoll_report_events(provider_events, probe.record.events)
+}
+
+fn epoll_snapshot_errno(err: multitask::EpollError) -> i64 {
+    if err == multitask::EpollError::NotFound {
+        LINUX_EIO
+    } else {
+        epoll_error_to_linux_errno(err)
+    }
+}
+
+/// For an immediate wait we need no waiter observations. A fully subscribed
+/// set may consult only the reverse-wake candidates; the fast path does not
+/// consume or expose ET, ONESHOT, nested-peek or provider state.
+fn try_epoll_ready_now(
+    token: u64,
+    events_ptr: u64,
+    maxevents: usize,
+) -> LinuxResult<Option<u64>> {
+    let Some(snapshot) = multitask::epoll_ready_snapshot(token)
+        .map_err(epoll_snapshot_errno)?
+    else {
+        return Ok(None);
+    };
+    match snapshot.probes {
+        multitask::EpollProbeBatch::Empty => Ok(Some(0)),
+        multitask::EpollProbeBatch::One(probe) => {
+            let events = probe_notified_readiness(probe);
+            let negative = if events == 0 { core::slice::from_ref(&probe) } else { &[] };
+            if !multitask::epoll_validate_ready_snapshot(token, snapshot.generation, negative)
+                .map_err(epoll_snapshot_errno)?
+            {
+                return Ok(None);
+            }
+            if events == 0 {
+                return Ok(Some(0));
+            }
+            write_epoll_ready_events(events_ptr, &[(events, probe.record.data)]).map(Some)
+        }
+        multitask::EpollProbeBatch::Many(mut probes) => {
+            let mut ready = Vec::with_capacity(probes.len().min(maxevents));
+            let mut negative = 0;
+            for i in 0..probes.len() {
+                let probe = probes[i];
+                let events = probe_notified_readiness(probe);
+                if events == 0 {
+                    probes[negative] = probe;
+                    negative += 1;
+                } else {
+                    ready.push((events, probe.record.data));
+                    if ready.len() == maxevents { break; }
+                }
+            }
+            if !multitask::epoll_validate_ready_snapshot(token, snapshot.generation, &probes[..negative])
+                .map_err(epoll_snapshot_errno)?
+            {
+                return Ok(None);
+            }
+            write_epoll_ready_events(events_ptr, &ready).map(Some)
+        }
+    }
+}
+
 fn collect_epoll_readiness(
     epoll_token: u64,
     maxevents: usize,
     deadline_at: Option<Deadline>,
     mode: EpollScanMode,
+    immediate: bool,
 ) -> Result<EpollReadinessState, i64> {
     let (snapshot_generation, entries) =
-        multitask::epoll_snapshot(epoll_token, WAITSET_MAX_INTERESTS).map_err(|err| {
-            if err == multitask::EpollError::NotFound {
-                LINUX_EIO
-            } else {
-                epoll_error_to_linux_errno(err)
-            }
-        })?;
+        multitask::epoll_snapshot(epoll_token, WAITSET_MAX_INTERESTS).map_err(epoll_snapshot_errno)?;
 
-    let mut observations = Vec::with_capacity(entries.len().saturating_add(1));
-    observations.push(
-        super::super::broker_ops::waitset_broker_ops::ProviderObservation {
+    // Timeout zero cannot arm any waiter. Avoid allocating, sorting or
+    // publishing observations even on the fallback provider scan.
+    let mut observations = (!immediate).then(|| {
+        let mut observations = WaitObservations::new(entries.len() + 1);
+        observations.push(ProviderObservation {
             provider: WAITSET_PROVIDER_KERNEL,
             object_id: epoll_token,
             generation: snapshot_generation,
-        },
-    );
+        });
+        observations
+    });
+    let mut observe = |observation| {
+        if let Some(observations) = &mut observations {
+            observations.push(observation);
+        }
+    };
     let revoke_events = linux_abi::EPOLLERR | linux_abi::EPOLLHUP;
     let mut scans = Vec::with_capacity(entries.len());
     let mut console = ConsoleReadinessScan::default();
@@ -1923,20 +2041,26 @@ fn collect_epoll_readiness(
         let provider_events = epoll_provider_events(record.events);
         if record.key.provider == WAITSET_PROVIDER_NETD {
             let token = record.key.object_id;
+            let level = if immediate && record.events & (linux_abi::EPOLLET | linux_abi::EPOLLONESHOT) == 0 {
+                super::super::stream_tx::readiness::immediate_level(token, record.provider_epoch, provider_events)
+            } else {
+                None
+            };
+            if let Some((revents, generation)) = level {
+                scans.push(InterestScan::Ready { revents, generation });
+                continue; // No waiter will be armed with an immediate-only level.
+            }
             if epoll_can_read_stream_level(record.events)
                 && super::super::stream_tx::enabled()
                 && let Some((revents, generation)) = super::super::stream_tx::epoll_ready_attached(
                     token, provider_events, record.provider_epoch,
                 )
             {
-                merge_provider_observation(
-                    &mut observations,
-                    super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                        provider: WAITSET_PROVIDER_NETD,
-                        object_id: token,
-                        generation,
-                    },
-                );
+                observe(ProviderObservation {
+                    provider: WAITSET_PROVIDER_NETD,
+                    object_id: token,
+                    generation,
+                });
                 scans.push(InterestScan::Ready { revents, generation });
                 continue;
             }
@@ -1965,14 +2089,11 @@ fn collect_epoll_readiness(
                         .ok_or(LINUX_EBADF)?;
                     let (is_ready, generation) =
                         input_readiness_for_access(access, Some(record.provider_epoch))?;
-                    merge_provider_observation(
-                        &mut observations,
-                        super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                            provider: WAITSET_PROVIDER_INPUTD,
-                            object_id: waitset_input_object_id(access),
-                            generation,
-                        },
-                    );
+                    observe(ProviderObservation {
+                        provider: WAITSET_PROVIDER_INPUTD,
+                        object_id: waitset_input_object_id(access),
+                        generation,
+                    });
                     let revents = if is_ready {
                         provider_events & (linux_abi::EPOLLIN | linux_abi::EPOLLPRI)
                     } else {
@@ -1988,14 +2109,11 @@ fn collect_epoll_readiness(
                         .raw();
                     let (is_ready, live, generation) =
                         console.sample(session, record.provider_epoch, deadline_at)?;
-                    merge_provider_observation(
-                        &mut observations,
-                        super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                            provider: WAITSET_PROVIDER_SESSIOND,
-                            object_id: session,
-                            generation,
-                        },
-                    );
+                    observe(ProviderObservation {
+                        provider: WAITSET_PROVIDER_SESSIOND,
+                        object_id: session,
+                        generation,
+                    });
                     (
                         console_ready_events(stream, live, is_ready, provider_events),
                         generation,
@@ -2005,14 +2123,11 @@ fn collect_epoll_readiness(
                     record.key.object_id,
                 ) {
                     Some(readiness) => {
-                        merge_provider_observation(
-                            &mut observations,
-                            super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                                provider: WAITSET_PROVIDER_KERNEL,
-                                object_id: record.key.object_id,
-                                generation: readiness.generation,
-                            },
-                        );
+                        observe(ProviderObservation {
+                            provider: WAITSET_PROVIDER_KERNEL,
+                            object_id: record.key.object_id,
+                            generation: readiness.generation,
+                        });
                         (readiness.events, readiness.edge_generation(provider_events))
                     }
                     // The object closed while an interest survived (a purge
@@ -2059,14 +2174,11 @@ fn collect_epoll_readiness(
                 {
                     scans[*slot] = match outcome {
                         Ok((revents, generation)) => {
-                            merge_provider_observation(
-                                &mut observations,
-                                super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                                    provider: WAITSET_PROVIDER_NETD,
-                                    object_id: *token,
-                                    generation,
-                                },
-                            );
+                            observe(ProviderObservation {
+                                provider: WAITSET_PROVIDER_NETD,
+                                object_id: *token,
+                                generation,
+                            });
                             InterestScan::Ready { revents, generation }
                         }
                         Err(errno) if provider_revoke_events(errno).is_some() => {
@@ -2107,14 +2219,11 @@ fn collect_epoll_readiness(
                     for ((slot, &(_, _, remote_id)), revents) in
                         slot_chunk.iter().zip(query_chunk.iter()).zip(outcomes)
                     {
-                        merge_provider_observation(
-                            &mut observations,
-                            super::super::broker_ops::waitset_broker_ops::ProviderObservation {
-                                provider: WAITSET_PROVIDER_VFSD,
-                                object_id: remote_id,
-                                generation,
-                            },
-                        );
+                        observe(ProviderObservation {
+                            provider: WAITSET_PROVIDER_VFSD,
+                            object_id: remote_id,
+                            generation,
+                        });
                         scans[*slot] = InterestScan::Ready { revents, generation };
                     }
                 }
@@ -2173,6 +2282,13 @@ fn collect_epoll_readiness(
 
     let ready = select_epoll_events(epoll_token, snapshot_generation, &candidates, maxevents, mode)?;
     require_completed_provider_scan(provider_timed_out, !ready.is_empty())?;
+    let observations = observations.map_or_else(Vec::new, |mut observations| {
+        observations.normalize();
+        // Each interest emits at most one observation. Including the
+        // instance itself, the exact keys necessarily fit the arm cap.
+        debug_assert!(!observations.overflowed);
+        observations.entries
+    });
     Ok(EpollReadinessState {
         ready,
         observations,

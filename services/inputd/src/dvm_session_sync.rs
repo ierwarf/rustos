@@ -52,7 +52,7 @@ pub(super) fn apply(
     queue: &SharedInputQueue,
     outcomes: &mut [DvmOutcome],
     pending_events: &mut Vec<InputIngressWire>,
-    deadline: AbsoluteDeadline,
+    mut session_deadline_at: impl FnMut(u64) -> AbsoluteDeadline,
     mut notify_session: impl FnMut(u32, u64, AbsoluteDeadline) -> Result<(), i32>,
 ) -> Result<(bool, bool), i32> {
     pending_events.clear();
@@ -84,7 +84,11 @@ pub(super) fn apply(
             // The queue lock stays local to reset/publication. A synchronous
             // service call here while holding it would deadlock readers and
             // make netd startup ordering an input liveness dependency.
-            if deadline.remaining_ns(monotonic_nanos()).is_none() {
+            // Ordinary decoded batches do not need a transaction or a clock
+            // read. Start the immutable budget at their first authority step.
+            let now_ns = monotonic_nanos();
+            let deadline = session_deadline_at(now_ns);
+            if deadline.remaining_ns(now_ns).is_none() {
                 pending_events.clear();
                 lock_input_queue_for_ingestion(queue).reset_dvm_input();
                 return Err(libc::ETIMEDOUT);
@@ -121,11 +125,41 @@ mod tests {
     };
 
     use super::{
-        apply, monotonic_nanos, retry_backoff_for_attempt, AbsoluteDeadline, CALL_DEADLINE_MS,
+        monotonic_nanos, retry_backoff_for_attempt, AbsoluteDeadline, CALL_DEADLINE_MS,
         RETRY_BACKOFF_MAX_NS, RETRY_BACKOFF_NS, TIMEOUT_NS,
     };
     use crate::dvm_protocol::{DvmDecoder, DvmOutcome};
     use crate::{lock_input_queue, lock_input_queue_for_ingestion, SharedInputQueueState};
+
+    fn apply(
+        queue: &crate::SharedInputQueue,
+        outcomes: &mut [DvmOutcome],
+        pending: &mut Vec<InputIngressWire>,
+        deadline: AbsoluteDeadline,
+        notify: impl FnMut(u32, u64, AbsoluteDeadline) -> Result<(), i32>,
+    ) -> Result<(bool, bool), i32> {
+        super::apply(queue, outcomes, pending, |_| deadline, notify)
+    }
+
+    #[test]
+    fn ordinary_batch_never_starts_a_peer_transaction() {
+        let queue = Arc::new(SharedInputQueueState::new());
+        let mut decoded = decode(&[
+            record(0, 7, 0, &[]),
+            record(1, 7, 1, &[0, 30, 1]),
+        ]);
+        assert_eq!(
+            super::apply(
+                &queue,
+                &mut decoded[1..],
+                &mut Vec::new(),
+                |_| panic!("ordinary input allocated a network transaction"),
+                |_, _, _| panic!("ordinary input called netd"),
+            ),
+            Ok((true, false))
+        );
+        assert_eq!(lock_input_queue(&queue).len(), 1);
+    }
 
     fn pointer_motion(dx: i32, dy: i32) -> input_evdev::InputEvent {
         input_evdev::InputEvent {

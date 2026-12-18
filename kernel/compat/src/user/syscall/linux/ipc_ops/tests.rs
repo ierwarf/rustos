@@ -486,3 +486,21 @@ fn detachable_calls_never_attempt_the_rendezvous_and_receive_thread_calls_still_
         ReplyAuthority::Detachable
     );
 }
+
+#[test]
+fn only_full_cold_vfs_library_reads_require_queued_reply_authority() {
+    use rustos_user_abi::syscall::{VfsIpcRequest, VFS_IPC_OP_LIBRARY_READ, VFS_IPC_OP_OPENAT};
+    const VFS: u64 = linux_abi::IPC_SERVICE_VFSD;
+    const END: u64 = 18_000_000;
+    const OP: usize = core::mem::offset_of!(VfsIpcRequest, op);
+    const ARG2: usize = core::mem::offset_of!(VfsIpcRequest, arg2);
+    let mut wire = [0_u8; size_of::<VfsIpcRequest>()];
+    wire[OP..OP + 2].copy_from_slice(&VFS_IPC_OP_LIBRARY_READ.to_ne_bytes());
+    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire), None); // legacy warm read
+    wire[ARG2..ARG2 + 8].copy_from_slice(&END.to_ne_bytes());
+    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire), Some(END));
+    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire[..wire.len()-1]), None);
+    assert_eq!(vfs_cold_library_deadline_ns(linux_abi::IPC_SERVICE_NETD, &wire), None);
+    wire[OP..OP + 2].copy_from_slice(&VFS_IPC_OP_OPENAT.to_ne_bytes());
+    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire), None);
+}

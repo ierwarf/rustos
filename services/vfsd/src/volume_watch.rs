@@ -52,8 +52,8 @@ struct WatchStack([u8; WATCH_STACK_BYTES]);
 static mut WATCH_STACK: WatchStack = WatchStack([0; WATCH_STACK_BYTES]);
 
 /// Register a consumer's latch endpoint and sample the verdict in one step.
-pub(crate) fn enrol(pid: u64, endpoint: u64) -> Result<Published, i32> {
-    BOARD.lock().enrol(pid, endpoint)
+pub(crate) fn enrol(owner: vfsd::mount_ready::WatchOwner, pid: u64, endpoint: u64) -> Result<Published, i32> {
+    BOARD.lock().enrol(owner, pid, endpoint)
 }
 
 fn evidence(storage: &VfsStorage, storaged_generation: u64) -> MountEvidence {

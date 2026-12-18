@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use kernel_ps::api::ProcessSecurityContext;
 
+#[cfg(not(test))]
 use super::super::service_ops::process_time::realtime_timespec;
 use super::super::{
     linux_abi, multitask, LINUX_EINVAL, LINUX_ENOENT, LINUX_ENOTDIR,
@@ -109,12 +110,19 @@ pub struct VfsTimestamp {
 }
 
 impl VfsTimestamp {
+    #[cfg(not(test))]
     pub fn now() -> Self {
         let rt = realtime_timespec();
         Self {
             sec: rt.tv_sec,
             nsec: u32::try_from(rt.tv_nsec).unwrap_or(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn now() -> Self {
+        // Host tests have no access to the privileged CMOS wall-clock ports.
+        Self::default()
     }
 }
 

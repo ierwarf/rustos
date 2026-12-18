@@ -156,6 +156,7 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
             };
             state.terminations.remove(&tcp_handle);
             // Do not publish removal readiness while migrating across shards.
+            readiness_arena::publish(token, 0, None, state.shard_id);
             state.readiness_observations.remove(&token);
             state.readiness_generations.remove(&token);
             removed_socket.flow_keys.push(flow_key);
@@ -297,6 +298,7 @@ fn begin_inet_connect_on_bound(
     };
     {
         let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+        materialize_tcp_socket(socket, options);
         socket.set_nagle_enabled(!options.nodelay);
         if options.keepalive {
             socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
@@ -385,6 +387,7 @@ pub(super) fn begin_inet_connect_in_state(
     let stack = inet.as_mut().unwrap();
     {
         let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+        materialize_tcp_socket(socket, options);
         socket.set_nagle_enabled(!options.nodelay);
         if options.keepalive {
             socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
@@ -563,12 +566,13 @@ pub(super) fn take_tcp_socket_error(state: &mut NetState, token: u64) -> i32 {
     else {
         return 0;
     };
-    let NetState { inet, terminations, .. } = state;
+    let NetState { inet, terminations, inet_sockets, .. } = state;
     let Some(stack) = inet.as_mut() else {
         return 0;
     };
     let socket = stack.sockets.get::<tcp::Socket>(handle);
     if take_tcp_reset_in(terminations, socket, handle) {
+        inet_sockets.mark_dirty(token);
         libc::ECONNRESET
     } else {
         0
@@ -683,9 +687,13 @@ pub(super) fn handle_inet_send_in_state(
     if let Err(errno) = state.inet_stack() { return errno; }
     let NetState { inet, stream_tx, inet_sockets, terminations, .. } = state;
     let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
+    let could_send_before = stream_tx.immediate_tx_allowed(request.socket_token, socket);
     if let Err(errno) = stream_tx.fence(request.socket_token, socket) {
         inet_sockets.mark_dirty(request.socket_token);
         return errno;
+    }
+    if !could_send_before && stream_tx.immediate_tx_allowed(request.socket_token, socket) {
+        inet_sockets.mark_dirty(request.socket_token);
     }
     if socket.can_send() {
         match socket.send_slice(bytes) {
@@ -709,6 +717,7 @@ pub(super) fn handle_inet_send_in_state(
     if !socket.may_send() {
         // A reset not yet reported surfaces as the socket error first.
         if take_tcp_reset_in(terminations, socket, tcp_handle) {
+            inet_sockets.mark_dirty(request.socket_token);
             return libc::ECONNRESET;
         }
         libc::EPIPE
@@ -834,6 +843,7 @@ pub(super) fn handle_inet_recv_with_wake(
     }
     if !socket.may_recv() {
         if take_tcp_reset_in(terminations, socket, tcp_handle) {
+            inet_sockets.mark_dirty(request.socket_token);
             return (libc::ECONNRESET, false);
         }
         response.value = 0;
@@ -1190,6 +1200,15 @@ pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) 
     0
 }
 
+/// The closed pre-activation handle owns no network buffers. Do not replace
+/// a real connection, a restored socket, or a listener slot during reuse.
+fn materialize_tcp_socket(socket: &mut tcp::Socket<'static>, options: SocketOptions) {
+    if socket.send_capacity() == 0 {
+        debug_assert_eq!(socket.state(), tcp::State::Closed);
+        *socket = new_tcp_socket(options.recv_buffer as usize, options.send_buffer as usize);
+    }
+}
+
 pub(super) fn configure_accepted_or_listening_tcp(socket: &mut tcp::Socket, options: SocketOptions) {
     socket.set_nagle_enabled(!options.nodelay);
     if options.keepalive {
@@ -1278,6 +1297,7 @@ pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_
             if sock.state() != tcp::State::Closed {
                 return libc::EINVAL;
             }
+            materialize_tcp_socket(sock, options);
             configure_accepted_or_listening_tcp(sock, options);
             if sock
                 .listen(smoltcp::wire::IpListenEndpoint {
@@ -1385,6 +1405,7 @@ pub(super) fn listen_tcp_in_state(state: &mut NetState, token: u64, backlog_arg:
         if sock.state() != tcp::State::Closed {
             return libc::EINVAL;
         }
+        materialize_tcp_socket(sock, options);
         configure_accepted_or_listening_tcp(sock, options);
         if sock
             .listen(smoltcp::wire::IpListenEndpoint {
@@ -2073,8 +2094,17 @@ pub(super) mod tests {
         sockets.get_mut::<tcp::Socket>(server).abort();
         poll_loopback(&mut iface, &mut device, &mut sockets, &mut clock);
         let mut state = state_with_tcp(iface, sockets, client);
+        let immediate = |state: &NetState| match state.readiness_observations.get(&7) {
+            Some(readiness::Readiness::Inet(level)) => level.immediate.unwrap(),
+            _ => panic!("live TCP readiness missing"),
+        };
         assert_ne!(inet_socket_revents(&mut state, 7, 0).unwrap() & linux_abi::POLLERR as u32, 0);
+        let before = state.socket_readiness_generation(7);
+        assert_ne!(immediate(&state) & linux_abi::POLLERR as u32, 0);
         assert_eq!(socket_info::take_inet_socket_error(&mut state, 7), libc::ECONNRESET);
+        let cleared = state.socket_readiness_generation(7);
+        assert!(cleared > before, "consuming SO_ERROR must refresh the immediate level");
+        assert_eq!(immediate(&state) & linux_abi::POLLERR as u32, 0);
         assert_eq!(socket_info::take_inet_socket_error(&mut state, 7), 0);
         assert_eq!(inet_socket_revents(&mut state, 7, 0).unwrap() & linux_abi::POLLERR as u32, 0);
     }

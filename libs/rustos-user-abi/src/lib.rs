@@ -21,6 +21,8 @@ pub mod performance;
 pub mod platform;
 pub mod registry_seed;
 pub mod procfs;
+pub mod netd_readiness;
+pub mod netd_socket_options;
 pub mod stream_fuse;
 pub mod stream_wait;
 pub mod udp_rx_ring;
@@ -239,7 +241,7 @@ mod tests {
         assert_eq!(syscall::DEVMGRD_IOCTL_LINUX_TTY_TCSETSW, 0x5403);
         assert_eq!(syscall::DEVMGRD_IOCTL_LINUX_TTY_TCSETSF, 0x5404);
         assert_eq!(syscall::DEVMGRD_IOCTL_LINUX_TTY_FIONREAD, 0x541b);
-        assert_eq!(syscall::INPUTD_IPC_ABI_VERSION, 6);
+        assert_eq!(syscall::INPUTD_IPC_ABI_VERSION, 7);
         assert_eq!(syscall::VFS_IPC_ABI_VERSION, 5);
         assert_eq!(syscall::VFS_IPC_OP_CURSOR_SETTLE, 24);
         assert_eq!(syscall::VFS_IPC_OP_CHECKPOINT_ACK, 25);
@@ -290,8 +292,8 @@ mod tests {
         assert_eq!(size_of::<syscall::InputPointerPositionWire>(), 16);
         assert_eq!(size_of::<syscall::InputIngressWire>(), 52);
         assert_eq!(syscall::INPUTD_READ_HEADER_BYTES, 16);
-        assert_eq!(core::mem::offset_of!(syscall::InputdReadResponse, payload), syscall::INPUTD_READ_HEADER_BYTES);
-        assert!(size_of::<syscall::InputdReadResponse>() <= syscall::IPC_MAX_INLINE_BYTES);
+        assert_eq!(size_of::<syscall::InputdIpcRequest>(), 56);
+        assert_eq!(size_of::<syscall::InputdReadCommitArgs>(), 72);
         assert!(size_of::<syscall::NetdIpcRequest>() <= syscall::IPC_MAX_INLINE_BYTES);
         assert!(size_of::<syscall::NetdIpcResponse>() <= syscall::IPC_MAX_INLINE_BYTES);
     }

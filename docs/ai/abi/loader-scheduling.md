@@ -131,16 +131,16 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   to activate an unwatched child; a record whose generation differs from its
   ledger entry (reused pid) is dropped. A refused notify leaves the record in
   place and falls back only to the broker's audited liveness backstop.
-- Loader request ABI v6 adds `completion_endpoint`: on a begin request, an
-  endpoint the requester owns and opened to vfsd with
-  `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW`. loaderd forwards it to vfsd's snapshot
-  OPEN (`VfsExecutableSnapshotRequest.notify_endpoint`) for the main image and
-  the interpreter, and vfsd notifies it when the job reaches a terminal state,
-  so the client's wait between `POLL_WORK` calls ends on completion instead of
-  after a fixed 5 ms. POLL_WORK and CANCEL_WORK carry zero. It is a hint: a
-  zero or an endpoint that did not allow vfsd leaves the poll cadence, and
-  loaderd does not check that the endpoint belongs to the sender because vfsd's
-  notify is refused unless the endpoint's own owner granted it.
+- Loader request ABI v6 adds `completion_endpoint`, a notification-only
+  endpoint the requester owns. The BEGIN-only `COMPLETION_AT_LOADER` transport
+  flag opts into two hops: vfsd wakes the loader receiver for each completed
+  snapshot; loaderd wakes the requester only after publishing READY or terminal
+  error for the whole PREPARE. With the flag clear or no vfsd notifier grant on
+  the loader endpoint, loaderd forwards the requester endpoint straight to
+  vfsd for legacy stage-by-stage polling. The client library grants both
+  producers through `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW` for this fallback.
+  POLL_WORK and CANCEL_WORK carry neither field. The v6 layout is unchanged;
+  neither field is process-placement or commit authority.
 - Loader request ABI v4 requires `requester_pid` to equal the kernel-stamped
   IPC sender. Process broker ABI v3 carries that identity into deferred
   commit: ring0 binds the suspended target PID to the exact requester in a
@@ -269,21 +269,23 @@ Loader ABI v4 separates primary-image staging from process construction.
 SPAWN_EXEC/EXEC_TARGET begin a bounded work lease and return EINPROGRESS with a
 nonwrapping ID. POLL_WORK/CANCEL_WORK require the exact kernel-stamped sender
 PID/TID and original absolute deadline; no reply capability survives a turn.
-Two receive-owner entries hold only immutable request bytes, a thread-bound VFS
-ticket and (for rootd) the MOVED attenuated received placement loan. Receive
+Two receive-owner entries hold immutable request bytes, the exact prepare
+state, and (for rootd) the MOVED attenuated received placement loan. Receive
 custody is consumed once, including descriptor zero; the loop must not close a
-transferred loan again. No fcntl duplication or extra Job rights are assumed. They never
-cache completed image frames between turns: vfsd expires those independently.
-The tiny request/loan entries are lazily reclaimed before the next request.
+transferred loan again. No fcntl duplication or extra Job rights are assumed.
+An active VFS ticket is bound to the loader receiver; its terminal state holds
+the resident sealed result until caller POLL, cancellation, or lease expiry.
+The bounded receive includes the oldest expiry, so idle records retire without
+another application request.
 
-On readiness the actor revalidates the original caller's live role and feeds
-the SAME owned canonical sealed snapshot into the existing serial ELF/PE
-admission/construction path. No pathname is reopened, no parallel PE state is
-introduced, and process publication is refused if the work deadline has already
-expired. Runtimed waits only on its existing launch worker, preserving the
-record-before-activation barrier and control-loop responsiveness. Rootd/initd
-and procd keep their existing 5 s whole-work budget; ordinary catalog work has
-an explicit 180 s maximum lease and primary snapshot work at most 120 s. Each
+On readiness the receiver feeds the SAME owned canonical sealed snapshot
+into the existing serial ELF/PE admission path. No pathname is reopened and
+no parallel PE state is introduced. Final publication in the exact caller
+POLL revalidates the original live role and absolute end instant. Runtimed
+waits only on its existing launch worker, preserving the record-before-
+activation barrier and control-loop responsiveness. Rootd/initd and procd
+keep their existing 5 s whole-work budget; ordinary catalog work has an
+explicit 180 s maximum lease and primary snapshot work at most 120 s. Each
 wire call remains capped at 4 s. Interpreter and PE DLL/registry snapshot waits
 are capped by the SAME parent end instant, not fresh full transaction leases.
 An empty, delivered `EAGAIN` on begin means no loader work was admitted (for
@@ -294,31 +296,32 @@ are not retried. Work-ID exhaustion is terminal, not capacity pressure. Live
 staging IDs are cancelled on caller exit with bounded cleanup grace; lost
 terminal spawn replies retain application-job retirement/supervisor custody.
 
-**Prepare stages (loaderd).** The BEGIN/POLL/CANCEL ticket is the PREPARE half
-of an image launch: it stages the primary image snapshot and, for an ELF with
-`PT_INTERP`, the interpreter snapshot, each through a thread-bound vfsd job lease,
-one stage per receive turn. A staged record keeps its id, owner and absolute end
-across stages (`LaunchLeases::restore`); its progress is monotone (the
-interpreter stage reports the complete primary image bytes) so the client's
-`validate_reply` invariants hold. COMMIT is `application_launch::spawn` on the
-completed record: it consumes the staged `StagedImage` (main snapshot, admission
-and optional interpreter) and opens no path, so it performs no storage wait.
-Every stage spends only the remaining request budget (`staging::snapshot_stage_end`).
-The table has `SLOTS` = 2 records; a full table is the typed `LOADER_WORK_BUSY`
-refusal with no effect. Cancel, expiry, caller exit and loaderd restart each
-take the record exactly once and close its descriptors (`cancel_owner`,
-`expire_one` are idempotent); `StageStats` (`begun`, `refused_full`,
-`interpreter_stages`, `committed`, `undone`, `high_water`) is sampled into the
-BUSY log. Not converted: PE import/DLL snapshots, `probe_image`/`stage_release_file`
-and the rootd personality gate still wait inside the turn that needs them. Pending
-vfsd jobs notify the client's completion pacer, with a 250 ms backstop and a
-5 ms fallback when notification is unavailable or has missed repeatedly.
-Admission is separate: a BUSY begin still retries with 5–50 ms backoff. BUSY
-can come from either the loaderd lease table or the vfsd snapshot begin, and
-neither refusal registers an availability waiter. Loaderd reaps expired leases
-only on a later receive, so an event-only replacement also needs expiry-driven
-reaping, bounded waiter registration and vfsd admission notifications; the
-existing per-job completion endpoint does not supply that contract.
+**Prepare stages (loaderd).** The BEGIN/POLL/CANCEL ticket stages the main
+image and, for dynamic ELF, its interpreter, each through a thread-bound vfsd
+job. In opted-in mode the stable loader receiver probes each waiting slot once
+on a coalesced provider hint; its bounded receive also includes the stage
+deadline and a 250 ms lost-hint backstop. The notification payload carries no
+result. The readiness probe consumes VFS terminal state, validates the sealed
+main object, begins interpreter staging if needed, then publishes one terminal
+loader state and notifies the requester. All transitions are in place with
+the same id, owner and absolute deadline. The byte counters remain monotone;
+the interpreter stage only reports primary-image bytes. The caller's POLL reads
+the published state; only a valid terminal POLL can consume the prepared
+`StagedImage` and call `application_launch::spawn`. No main/interpreter storage
+wait or VFS ticket remains in that commit turn.
+
+The table has two records; a full table is the typed `LOADER_WORK_BUSY`
+refusal with no effect. Cancel, expiry, caller exit and loader restart retire
+the record by dropping its snapshots, ticket, and placement loan. Lost reply
+cleanup remains attached to the same turn that committed. Stage counters
+distinguish occupancy, BUSY, and pending VFS probes. The direct-wake
+compatibility path still advances a stage on application POLL. Client waits
+keep the 250 ms liveness backstop and fall back to 5 ms cadence if wake
+registration is unavailable or repeatedly misses. Admission is separate:
+a BUSY begin still retries with 5–50 ms backoff. BUSY can come from the loader
+table or the vfsd snapshot begin; neither registers an availability waiter.
+Not converted: PE import/DLL snapshots, `probe_image`/`stage_release_file`,
+and the rootd personality gate still wait inside the turn that needs them.
 
 VALIDATE_IMAGE is a separate trusted rootd/sessiond operation: it stages and
 validates the actual sealed object (including bounded full-content readback),

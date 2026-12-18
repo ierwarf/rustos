@@ -565,7 +565,10 @@ the read-only accelerator; TmpFs has it (next section).
   `IPC_SERVICE_SESSIOND`. Everything else is zero. Reply: `value0` ready epoch,
   `value1` `VFS_MOUNT_READY_ROOT | VFS_MOUNT_READY_DATA` bits, payload (8 bytes)
   the mount generation the bits were validated against. Re-enrolling the same
-  `(pid, endpoint)` is a read; at most 8 subscribers (`ENOSPC`).
+  authenticated role/PID/endpoint is a read. Enrolling a newly authenticated
+  PID discards earlier PIDs of that role even if the mount epoch is unchanged.
+  Subscribers for the other role and same-PID independent watches remain.
+  At most 8 subscribers are admitted; a full live table reports ENOSPC.
 - Invariant: a ready bit is published only when the mount was admitted against
   exactly the generation storaged currently proves; a new generation, a revoke
   and a same-generation recovery each drop the old volume mounts first. The
@@ -680,6 +683,15 @@ the read-only accelerator; TmpFs has it (next section).
 ### Ring-0 Compat VFS Overlay (`KernelVfs`)
 
 - **Compat namespace & open-description substrate (`kernel/compat/src/user/syscall/linux/kernel_vfs`):** Linux pathname resolution, open file descriptions (`O_PATH`, `O_CLOEXEC`, `O_APPEND`, `O_NONBLOCK`, `O_ACCMODE` flags), `cwd`, `TmpFs` mounts (`/tmp`, `/dev/shm`, `/run`), boot-image `EarlySystemCatalog` (`early_image`), synthetic `/`, `/proc`, `/sys`, `/dev/{null,zero,full,random,urandom}`, and POSIX/OFD/flock advisory locks execute directly in `kernel/compat` without per-syscall IPC round-trips to `vfsd`.
+- **Local tmpfs directory cursor:** Each name (including a hard link) has
+  a monotonic cookie indexed separately from the name lookup. Removing a name
+  does not shift surviving entries. A replacement/exchange preserves the
+  existing destination-name slots; moving to a new name can create a new
+  cookie. The open description shared by dup/fork serializes enumeration
+  with seek and advances only after the staged bytes are copied successfully.
+  The tmpfs namespace lock does not cover user copy. Local Linux getdents uses
+  at most 16 KiB of staging and can fall back to 4 KiB on allocation pressure.
+  This is not a snapshot; seek to a returned opaque cookie or rewind to zero.
 - **Overlay split preserving Ring-3 owners:** Persistent storage volumes (`/partitions/C`, `/apps`, `/system/registry/...`, FAT32/VFS storage), hardware `/dev/*` (`devmgrd`, `/dev/dri*`, `/dev/input*`, DRM compat), and `inotify` remain owned by Ring-3 `vfsd` / `storaged` / `devmgrd` / DVM; requests outside local `KernelVfs` mounts fall back to the existing `vfsd` IPC/checkpoint protocol unchanged.
 - **Immutable `EarlySystemCatalog` & read-only image files:** `kernel/io-manager` stages `EarlySystemCatalog` entries directly from the authenticated boot image, preserving `lseek(SEEK_END)` local cursor updates and `i64` offset overflow checks (`EOVERFLOW`).
 
@@ -1310,13 +1322,12 @@ the read-only accelerator; TmpFs has it (next section).
   converted into a pathname handle. Pinned directory enumeration uses the
   node; renamed-directory bases are recovered from the live inode, not the
   old path. Symlinks are expanded before later `..` components.
-- Netd's live service owner alone may use `VFS_REQUEST_FLAG_NETD_SOCKET_NODE`
-  for socket-node create/query/guarded rollback. `arg3` attests the original
-  client whose vfsd cwd resolves a relative path; pid/tid still identify the
-  actual netd sender. Create/query return stable `(mount_id,node_id)` in
-  `value/aux`; rollback arg1/arg2 must match that exact socket inode before
-  unlink, so a replacement node cannot be removed. Netd never treats path text
-  alone as filesystem binding identity.
+- Kernel AF_UNIX uses ordinary stamped credentials to create socket nodes and
+  exact provider-epoch and inode identity for remote lookup/guarded rollback.
+  Create/lookup return stable `(mount_id,node_id)` in `value/aux`; rollback
+  arg1/arg2 must match that exact socket inode before unlink, so a replacement
+  cannot be removed. The former netd-to-vfsd route and delegated cwd/credential
+  handling are gone; vfsd rejects the reserved `VFS_REQUEST_FLAG_NETD_SOCKET_NODE`.
 - Generic mount/umount operations that cannot update the actual mount owner
   return unsupported; incrementing a cache generation is not mount success.
   Automatic root/data/TmpFs publication remains service-owned MountTable state.

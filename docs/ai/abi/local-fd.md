@@ -59,6 +59,22 @@ in a ring-3 service"; revisit only if pipes need names (FIFOs) or policy.
   skips the waiter slab when no KERNEL observer exists. Before scheduler commit,
   the registry match checks the exact task/process and observation multiset,
   including duplicate multiplicity; removal by a signal or revoke forces recheck.
+- An immediate Linux `epoll_wait(0)` on an all-eligible level-triggered set
+  uses a readiness-candidate queue. Eligibility is read interest on eventfd
+  or a committed AF_UNIX stream; mixed sets, timers, other providers, gated
+  ET/ONESHOT modes and blocking waits retain the existing scan and wait
+  protocol. Polling an epoll FD for readiness retains its non-consuming
+  query. Registering an epoll FD inside another epoll remains unsupported.
+- The existing provider-object reverse index routes local wake notifications
+  to candidate registrations even without sleeping tasks. ADD/MOD make an
+  eligible interest a candidate before returning. Notifications neither read
+  provider state nor allocate queue slots. A wait rechecks candidate levels
+  outside the epoll lock; an old negative observation may only clear its
+  unchanged publication. A registration change invalidates the snapshot.
+  Persistent ready levels rotate, and DEL/final close remove the exact
+  memberships. Queue storage is bounded by registered interests and charged
+  by the epoll lease. If that optional charge or reserve fails, ADD/MOD
+  still succeeds when the ordinary registration fits and waits scan.
 - Memory: pipe pages are charged as resident pages to the creating Job's charge
   group (`kernel_mm::api::charge`), outside the guard; the buffer is freed when the
   reader closes. eventfd allocates nothing beyond the object. Fd count is bounded by
@@ -108,3 +124,104 @@ all ten guest cases on 1 vCPU at `615b115c`, including an initially empty
 blocking pipe woken by a multi-byte write. See the
 [batch evidence](../../validation/ring3-reliability-batch.md). The local-fd
 probe is not itself an SCM_RIGHTS test.
+
+### Netd-owned levels for immediate epoll
+
+Only a level-triggered, non-one-shot `epoll_wait(0)` can use the netd
+readiness arena (`NET_BROKER_OP_READINESS_MAP`, size-sealed memfd). Netd
+still owns protocol state. Compat accepts the region only from the exact
+live NetPolicy service publication, pins its size-checked pages, and ignores
+a region with a different endpoint epoch. No client gets this mapping or
+a new way to register readiness.
+
+Netd publishes the socket token, its generation, and the stack-owned level
+under the shard state mutex. A shard's odd/even mutation revision brackets
+the entire change, including transfers between stack queues and shared rings.
+Compat reads a matching, coherent socket slot, samples the current TCP or
+UDP ring under that ring's existing serialization, then revalidates both
+revisions. An observed empty level is valid; a missing, collided, busy,
+retired or inconsistent level is not. Cache collisions, listeners (whose
+poll can replenish the backlog), and netlink (whose poll can refresh
+interfaces) retain the provider query. Migration invalidates the old
+snapshot before its new shard can publish. Blocking waits, edge-triggered
+reports, one-shot claims and epoll peeks retain their original query/wake
+contracts. The IPC timeout and socket permission checks do not change.
+
+`RUSTOS_NETD_READINESS_ARENA=0` at build time disables the optimization
+without changing the authoritative provider path. Slot collision consistency
+and stack-to-ring transfer validation have source-backed Loom/Shuttle
+witnesses in `formal/ring-proofs.d/netd_immediate.tsv`.
+
+### INET receive-buffer option projection
+
+An optional separate, size-sealed netd arena
+(`NET_BROKER_OP_SOCKET_OPTIONS_MAP`) projects the effective `SO_RCVBUF`
+value for TCP and UDP. The provider remains authoritative. Slot reuse is
+exact-token serialized, including collisions, and per-slot versions never
+wrap. Netd publishes on insertion and successful changes under the owning
+shard lock, before the caller can observe success, and retires a slot before
+migration or identity reuse. Compat pins the exact descriptor, then samples
+only the live provider epoch. The scalar sample completes before user copy
+and uses the same output-copy helper as IPC. A miss, malformed slot or stale
+epoch retains the existing provider call. No other options, including the
+consuming `SO_ERROR`, use the projection. Socket probes and policy are
+unchanged. Build with `RUSTOS_NETD_SOCKET_OPTIONS_ARENA=0` to compare the
+provider path without changing the kernel ABI.
+
+### Deferred INET backing
+
+A newly admitted TCP or UDP socket has its normal typed provider identity
+with a closed, bufferless smoltcp handle. Caller admission, operation
+deadline, Job charge, descriptor publication and replay-safe final close
+remain unchanged; the socket still counts against the existing limits. The
+shape and ownership do not change when backing is attached. Logical TCP/UDP
+creation (and local loopback) does not require an external DVM lease. Actual
+wire RX/TX still requires the exact live lease at the packet broker;
+cross-shard external frames retain their production generation through
+handoff and are discarded if it is retired. Successful socket creation does
+not imply outside reachability. ICMP retains its existing provider wait.
+
+- UDP attaches its queues at bind (including connect/send autobind) under
+  the owner lock, before publishing any route or UDP cursor ring. Before
+  binding it is logically writable, and only the data path can materialize
+  the queues. An explicit receive-buffer option is retained even when equal
+  to the reported default; otherwise the existing physical default is used.
+- TCP binds its address without assigning stream buffers. Active open and
+  the initial listener take the configured buffers before starting smoltcp;
+  listener refill, accept and migration of active streams retain their
+  existing ownership and setup. Pre-activation option changes never create
+  backing on their own.
+- An unbacked UDP final close cannot owe a wire datagram. It need not flush
+  other sockets' egress, while an attached UDP ring always uses the original
+  retirement fence.
+
+Build with `RUSTOS_NETD_EAGER_INET_BACKING=1` for the eager reference. A
+separate diagnostic image may set `RUSTOS_NETD_SOCKET_PHASE_PROFILE=1`;
+per-64 admitted INET attempts are sampled, and requests that reach
+publication emit provider/token/Job/install/publication intervals. Do not
+mix traced measurements with untraced latency comparisons.
+
+Netd uses the full rootd accounting envelope by default. An optional
+`RUSTOS_NETD_COMPACT_PROVIDER_RPC=1` build uses the compact rootd envelope
+for standalone charge/release/cancel/receipt acknowledgments on matched
+netd/rootd images. The canonical provider frame, exact sender, Job authority,
+nonce and retry policy do not change. Rootd validates the same operation after
+expanding the prefix. The client does not change wire forms after a
+failed/possibly committed request. Keep this opt-in: the shorter envelope
+improved the UDP socket median but regressed the p99 in a matched benchmark.
+
+During INET creation, directory and shard state still become visible as one
+transaction. The shard exit first captures readiness generations and drains
+transport/retirement work in the original order. It delivers the captured
+broker and worker notifications once, after the outer directory writer
+releases, before the reply is made available. This holds on the error path
+as well. It does not change the close, listener, or migration custody path.
+The opt-in phase trace splits directory wait, shard wait, state update,
+shard settlement, writer release, and notification time.
+
+Standalone provider accounting can coalesce supervision watch updates only
+in rootd's bounded main pass that publishes again before waiting.
+The synchronous Job transaction and its exact nonce/receipt reconciliation
+do not change. Bootstrap and nested serving retain eager watch publication.
+Build with `RUSTOS_ROOTD_EAGER_PROVIDER_WATCH=1` to compare the eager watch
+on full-envelope provider calls.

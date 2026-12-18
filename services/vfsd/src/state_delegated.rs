@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: MIT
 // The provider owns the VFS record and path validation. The delegated ledger
 // owns exact Job accounting and atomic boot-lifetime publication.
+use super::{
+    checkpoint_handle_key, checkpoint_handle_record, checkpoint_handle_tombstone,
+    checkpoint_revision_key, checkpoint_suboperation, RemoteHandle, VfsState, EIO,
+};
+use core::mem::size_of;
+use rustos_user_abi::syscall::{
+    ServiceCheckpointRecordWire, VfsIpcRequest, SERVICE_CHECKPOINT_VALUE_CAPACITY,
+    VFS_IPC_PATH_CAPACITY,
+};
+use vfsd::{
+    valid_checkpoint_record, OpenDescriptionCheckpointWire, VFSD_OPEN_MUTATION_OPEN,
+    VFSD_OPEN_MUTATION_STAGING,
+};
+
 use rustos_user_abi::syscall::{
     RustosVfsDescriptionArgs, SYS_RUSTOS_VFS_DESCRIPTION, VFS_DESCRIPTION_CLOSE,
     VFS_DESCRIPTION_OPEN, VFS_DESCRIPTION_SCAN, VFS_DESCRIPTION_UPDATE,
 };
 
-struct DelegatedDescription {
-    client_pid: u64,
+pub(super) struct DelegatedDescription {
+    pub(super) client_pid: u64,
     // A restored path is not proof of a live storage binding. Just as with
     // the legacy path, ordinary use fails closed until exact OPEN replay.
-    active: bool,
+    pub(super) active: bool,
 }
 
 fn description_broker(args: &mut RustosVfsDescriptionArgs) -> Result<u64, i32> {
@@ -33,11 +47,11 @@ fn description_broker(args: &mut RustosVfsDescriptionArgs) -> Result<u64, i32> {
     #[cfg(test)]
     {
         let _ = (args, SYS_RUSTOS_VFS_DESCRIPTION);
-        Err(ENOSYS)
+        Err(super::ENOSYS)
     }
 }
 
-fn decode_description_checkpoint(
+pub(super) fn decode_description_checkpoint(
     record: &ServiceCheckpointRecordWire,
 ) -> Result<OpenDescriptionCheckpointWire, i32> {
     if record.value_len as usize != size_of::<OpenDescriptionCheckpointWire>() {
@@ -57,7 +71,7 @@ fn decode_description_checkpoint(
     Ok(wire)
 }
 
-fn delegated_update(record: ServiceCheckpointRecordWire) -> Result<(), i32> {
+pub(super) fn delegated_update(record: ServiceCheckpointRecordWire) -> Result<(), i32> {
     description_broker(&mut RustosVfsDescriptionArgs {
         op: VFS_DESCRIPTION_UPDATE,
         record,
@@ -67,7 +81,7 @@ fn delegated_update(record: ServiceCheckpointRecordWire) -> Result<(), i32> {
 }
 
 impl VfsState {
-    fn restore_delegated_descriptions(&mut self) -> Result<(), i32> {
+    pub(super) fn restore_delegated_descriptions(&mut self) -> Result<(), i32> {
         if option_env!("RUSTOS_VFS_LEGACY_CHECKPOINT").is_some() {
             return Ok(());
         }
@@ -113,7 +127,7 @@ impl VfsState {
         }
     }
 
-    fn commit_delegated_open(
+    pub(super) fn commit_delegated_open(
         &mut self,
         request: &VfsIpcRequest,
         id: u64,
@@ -145,7 +159,7 @@ impl VfsState {
         Ok(())
     }
 
-    fn close_delegated_description(&mut self, request: &VfsIpcRequest) -> Result<(), i32> {
+    pub(super) fn close_delegated_description(&mut self, request: &VfsIpcRequest) -> Result<(), i32> {
         let id = request.remote_id;
         let tombstone = checkpoint_handle_tombstone(id)?;
         let record = if self.delegated_descriptions.contains_key(&id) {

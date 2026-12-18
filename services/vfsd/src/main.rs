@@ -52,7 +52,6 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
     COMMERCIAL_MAX_PROTOCOL_VFSD, COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_COMPACT_BATCH,
-    COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_CHECKPOINT_MUTATE_BATCH,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_CHARGE_CHECKPOINT_BATCH,
     COMMERCIAL_MAX_ROOTD_OP_CHECKPOINT_MUTATE_PROVIDER_RELEASE,
@@ -60,63 +59,26 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_VFSD_OP_FD_TABLE_PLAN, COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR,
     COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY, COMMERCIAL_MAX_VFSD_OP_MOUNT_GRAPH,
     COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH, COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
-    IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER, IPC_SERVICE_VFSD,
-    LINUX_STATX_SIZE, LINUX_STAT_SIZE, PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED,
-    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY,
-    SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_OP_LINUX_ACCESS, SYSCALL_OFFLOAD_OP_LINUX_CHDIR,
-    SYSCALL_OFFLOAD_OP_LINUX_CLOSE, SYSCALL_OFFLOAD_OP_LINUX_DUP, SYSCALL_OFFLOAD_OP_LINUX_FCNTL,
-    SYSCALL_OFFLOAD_OP_LINUX_GETCWD, SYSCALL_OFFLOAD_OP_LINUX_GETDENTS64,
-    SYSCALL_OFFLOAD_OP_LINUX_MKDIR, SYSCALL_OFFLOAD_OP_LINUX_MOUNT,
-    SYSCALL_OFFLOAD_OP_LINUX_NEWFSTATAT, SYSCALL_OFFLOAD_OP_LINUX_OPENAT,
-    SYSCALL_OFFLOAD_OP_LINUX_READLINKAT, SYSCALL_OFFLOAD_OP_LINUX_STATX,
-    SYSCALL_OFFLOAD_OP_LINUX_UMOUNT2, SYSCALL_OFFLOAD_OP_LINUX_UNLINKAT,
-    SYS_RUSTOS_IPC_REPLY_WITH_HANDLES, SYS_RUSTOS_SCHED_DEMOTE_SELF, VFS_CURSOR_SETTLE_CANCEL,
-    VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC, VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,
+    IPC_SERVICE_ROOTD, IPC_SERVICE_VFSD,
+    SERVICE_CHECKPOINT_FLAG_TOMBSTONE,
+    SYSCALL_OFFLOAD_ABI_VERSION,
+    SYS_RUSTOS_IPC_REPLY_WITH_HANDLES, SYS_RUSTOS_SCHED_DEMOTE_SELF, VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,
     VFS_EXECUTABLE_SNAPSHOT_OP_OPEN,
-    VFS_IPC_ABI_VERSION, VFS_IPC_OP_ACCESS, VFS_IPC_OP_CHDIR, VFS_IPC_OP_CHECKPOINT_ACK,
+    VFS_IPC_ABI_VERSION,
     VFS_IPC_OP_CHECKPOINT_ACK_BATCH,
-    VFS_IPC_OP_CLOSE, VFS_IPC_OP_CURSOR_SETTLE, VFS_IPC_OP_DUP, VFS_IPC_OP_FCNTL, VFS_IPC_OP_FSTAT,
-    VFS_IPC_OP_FILE_IDENTITY, VFS_IPC_OP_FSYNC, VFS_IPC_OP_FTRUNCATE, VFS_IPC_OP_GETCWD,
-    VFS_IPC_OP_GETDENTS64, VFS_IPC_OP_LSEEK, VFS_IPC_OP_MKDIR, VFS_IPC_OP_MOUNT,
-    VFS_IPC_OP_NEWFSTATAT, VFS_IPC_OP_OPENAT, VFS_IPC_OP_POLL_QUERY, VFS_IPC_OP_PREAD64,
-    VFS_IPC_OP_PWRITE64, VFS_IPC_OP_READ, VFS_IPC_OP_READLINKAT, VFS_IPC_OP_RENAMEAT2,
-    VFS_IPC_OP_SET_ATTRS, VFS_IPC_OP_STATFS, VFS_IPC_OP_STATX, VFS_IPC_OP_SYMLINKAT,
-    VFS_IPC_OP_UMOUNT2, VFS_IPC_OP_UNLINKAT, VFS_IPC_OP_WRITE, VFS_IPC_OP_MKNOD, VFS_IPC_OP_CHMOD,
-    VFS_IPC_OP_FCHMOD, VFS_IPC_OP_FALLOCATE, VFS_IPC_OP_FILE_LOCK, VFS_IPC_OP_SHARED_BACKING,
-    VFS_IPC_OP_CHOWN, VFS_IPC_OP_FCHOWN, VFS_IPC_OP_LINKAT,
-    VFS_IPC_OP_INOTIFY_INIT, VFS_IPC_OP_INOTIFY_ADD_WATCH, VFS_IPC_OP_INOTIFY_RM_WATCH,
-    VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL,
-    VFS_IPC_OP_BULK_READ, VFS_BULK_READ_MAX_BYTES,
-    VFS_IPC_PATH_CAPACITY, VFS_IPC_PAYLOAD_CAPACITY, VFS_POLL_QUERY_EPOLL_CREATE,
-    VFS_POLL_BATCH_MAX, VFS_POLL_KEYED_BATCH_MAX,
-    VFS_POLL_QUERY_EPOLL_CLAIM, VFS_POLL_QUERY_EPOLL_CTL, VFS_POLL_QUERY_EPOLL_PURGE_OBJECT,
-    VFS_POLL_QUERY_EPOLL_RETIRE, VFS_POLL_QUERY_EPOLL_SNAPSHOT, VFS_POLL_QUERY_POLL,
-    VFS_POLL_QUERY_POLL_KEYED,
-    VfsFileIdentityWire, VfsStatFsWire, decode_two_path_payload,
-    VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME, VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME,
-    VFS_IPC_OP_LIBRARY_READ, VFS_LIBRARY_READ_MAX_BYTES, IPC_SERVICE_PAGERD,
-    IPC_SERVICE_NETD, VFS_REQUEST_FLAG_NETD_SOCKET_NODE,
+    VFS_IPC_OP_BULK_READ,
+    VFS_IPC_PATH_CAPACITY, VFS_IPC_PAYLOAD_CAPACITY, IPC_SERVICE_PAGERD,
 };
-#[cfg(not(test))]
-use rustos_user_abi::syscall::{
-    WaitSetSignalBrokerArgs, SYS_RUSTOS_WAITSET_SIGNAL_BROKER, WAITSET_ABI_VERSION,
-    WAITSET_PROVIDER_VFSD,
-};
-use storage_core::fs::{FsCreateAttrs, FsMetadata, FsNodeKind, FsOpenOptions, FsTimestamp};
+use storage_core::fs::{FsMetadata, FsNodeKind, FsTimestamp};
 use vfsd::mount_table::{
-    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, MountTable,
-    OpenNodeState, SharedBlockDevice,
+    CacheKey, MountTable,
+    OpenNodeState,
 };
 use vfsd::checkpoint_wire::copy_file_cache_range;
 use vfsd::{
-    cacheable_metadata_errno, checked_seek_position, checkpoint_path_key,
-    executable_snapshot_marker, executable_snapshot_resolution_base,
-    reply_failure_diagnostic_due, should_materialize_file_cache,
-    ui_bootstrap_snapshot_reply_completed, valid_checkpoint_record,
-    ExecutableSnapshotBacking, OpenDescriptionCheckpointWire, SeekPositionError,
-    FILE_BYTES_CACHE_BUDGET_BYTES, VFSD_CHECKPOINT_HANDLE_TAG, VFSD_OPEN_CHECKPOINT_VERSION,
-    VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS, VFSD_OPEN_MUTATION_LSEEK,
-    VFSD_OPEN_MUTATION_OPEN, VFSD_OPEN_MUTATION_STABLE, VFSD_OPEN_MUTATION_STAGING,
+    reply_failure_diagnostic_due,
+    ui_bootstrap_snapshot_reply_completed,
+    ExecutableSnapshotBacking, OpenDescriptionCheckpointWire, VFSD_CHECKPOINT_HANDLE_TAG,
 };
 
 mod block;
@@ -127,7 +89,9 @@ mod futex_park;
 mod devmgrd;
 mod early_system;
 mod control_profile;
+mod library_fault_worker;
 mod snapshot_cache;
+mod snapshot_handoff;
 mod snapshot_worker;
 mod snapshot_output;
 mod shared_frames;
@@ -138,10 +102,8 @@ mod storage_owner;
 mod util;
 mod volume_watch;
 
-use block::BootBlockDevice;
-use devmgrd::devmgrd_dir_entries;
 use vfsd::linux_types::{
-    validate_linux_request, validate_vfs_request, LinuxSyscallOffloadRequest,
+    LinuxSyscallOffloadRequest,
     LinuxSyscallOffloadResponse,
 };
 use snapshot_worker::{
@@ -149,9 +111,9 @@ use snapshot_worker::{
     reply_snapshot_status, continue_executable_snapshot,
 };
 use util::{
-    build_linux_stat, build_linux_statx, device_rdev_for_path, encode_dirent_into,
-    handle_kind_u16, is_at_fdcwd, linux_request_path, map_fat_error, normalize_absolute_path,
-    path_inode, vfs_request_path, write_payload_bytes, write_vfs_payload_bytes,
+    device_rdev_for_path,
+    handle_kind_u16,
+    path_inode,
 };
 
 // Linux errno constants (x86_64)
@@ -285,18 +247,6 @@ fn vfs_request_identity_admitted(request: &VfsIpcRequest, sender_pid: u64, sende
         && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_LINUX_SYSCALLD, sender_pid) >= 0
 }
 
-/// netd acts for the AF_UNIX path namespace with the binding caller's identity
-/// (see `vfsd::netd_namespace_admission`). The sender-owner proof costs a
-/// syscall, so it runs only for the marked requests and for `MKNOD` (rare).
-fn netd_namespace_request_admitted(request: &VfsIpcRequest) -> bool {
-    if request.flags & VFS_REQUEST_FLAG_NETD_SOCKET_NODE == 0 && request.op != VFS_IPC_OP_MKNOD {
-        return true;
-    }
-    let sender_is_netd =
-        rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_NETD, request.pid) >= 0;
-    vfsd::netd_namespace_admission(request, sender_is_netd).is_ok()
-}
-
 fn reset_vfs_response_slot(op: u16, small: bool) -> *mut VfsIpcResponse {
     let response = core::ptr::addr_of_mut!(VFS_RESPONSE_SLOT);
     let ptr = response.cast::<u8>();
@@ -389,7 +339,12 @@ fn service_main() {
         // first snapshot arrives instead of burning rootd's restart budget.
         ipc::debug_line("vfsd: executable snapshot worker admission deferred");
     }
-    // The receive owner performs no bulk I/O. A System caller donates only
+    // Warm the independent cold-fault lane before the receive owner is live.
+    // Retry admission from the receive loop if no worker could start yet.
+    if library_fault_worker::ensure_started().is_err() {
+        ipc::debug_line("vfsd: cold library worker admission deferred");
+    }
+    // A System caller donates to the receive owner only
     // while its exact request is live; the snapshot worker retains bootstrap
     // class until it completes the terminal uiserver image reply.
     demote_current_thread_or_exit("receive-owner");
@@ -530,12 +485,38 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     // SAFETY: only this receive owner uses the response slot.
                     unsafe { (*response).status = EINVAL };
                     Served::Reply(response.cast::<u8>(), len.unwrap_or(size_of::<VfsIpcResponse>()))
+                } else if received as usize == size_of::<VfsIpcRequest>()
+                    && rustos_user_abi::syscall::VfsLibraryReadRoute::from_request(request)
+                        .and_then(rustos_user_abi::syscall::VfsLibraryReadRoute::cold_deadline_ns)
+                        .is_some()
+                {
+                    // Compat forces this exact wire shape onto the queued
+                    // transport. Do not delegate the warm/receive-thread reply.
+                    let admitted = request.pid == sender_pid
+                        && request.tid == sender_tid
+                        && sender_tid != 0
+                        && request.flags == 0
+                        && ipc::validate_service_owner(IPC_SERVICE_PAGERD, sender_pid) >= 0;
+                    let result = if admitted {
+                        library_fault_worker::enqueue(reply_cap, request)
+                    } else {
+                        Err(EACCES)
+                    };
+                    match result {
+                        Ok(()) => Served::Settled(0),
+                        Err(errno) => {
+                            let response = reset_vfs_response_slot(request.op, false);
+                            // SAFETY: the receive owner alone uses the static slot.
+                            unsafe { (*response).status = errno };
+                            Served::Reply(response.cast::<u8>(), size_of::<VfsIpcResponse>())
+                        }
+                    }
                 } else if request.op == VFS_IPC_OP_BULK_READ {
                     // Bulk reads offload to a transient worker and reply with a
                     // transferred memfd handle, so they never join the fused turn.
                     Served::Settled(
-                        if !vfs_request_identity_admitted(request, sender_pid, sender_tid)
-                            || !netd_namespace_request_admitted(request)
+                        if !vfsd::vfs_request_flags_admitted(request.flags)
+                            || !vfs_request_identity_admitted(request, sender_pid, sender_tid)
                         {
                             bulk_read_worker::reply_bulk_read_status(reply_cap, EACCES, 0, 0)
                         } else {
@@ -547,8 +528,8 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     let small_read = request.wants_small_read_reply();
                     let exact_control = request.wants_exact_control_reply();
                     let response = reset_vfs_response_slot(request.op, small_read || exact_control);
-                    if !vfs_request_identity_admitted(request, sender_pid, sender_tid)
-                        || !netd_namespace_request_admitted(request)
+                    if !vfsd::vfs_request_flags_admitted(request.flags)
+                        || !vfs_request_identity_admitted(request, sender_pid, sender_tid)
                     {
                         // SAFETY: `response` is the exclusive static slot just reset by
                         // reset_vfs_response_slot on this receive-owner thread.
@@ -1095,17 +1076,20 @@ impl Metadata {
 }
 
 use storage_owner::{
-    lock_vfs_storage, next_executable_snapshot_request_id, open_executable_snapshot,
-    ExecutableSnapshotAdmission, ExecutableSnapshotPlan, ReadResolveEntry, VfsStorage,
+    lock_vfs_storage, open_executable_snapshot,
 };
 
 mod provider_accounting;
-include!("state_checkpoint.rs");
-include!("state_delegated.rs");
-include!("state_requests.rs");
-include!("state_files.rs");
-include!("state_locks.rs");
-include!("state_storage.rs");
+mod state_checkpoint;
+mod state_delegated;
+mod state_requests;
+mod state_files;
+mod state_locks;
+mod state_storage;
+
+use state_delegated::DelegatedDescription;
+use state_files::read_cold_library;
+use state_storage::map_range_error;
 
 fn duplicate_snapshot_fd(fd: i32) -> Result<i32, i32> {
     // The caller holds storage ownership: eviction cannot close/reuse the

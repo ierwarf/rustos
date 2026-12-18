@@ -88,9 +88,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for WaylandState {
                 // transport, and this record was crowding it out: a run with
                 // WayClick alive and committing throughout still stopped
                 // producing window records after the ninth.
-                if WAYLAND_CALLBACK_ID_LOG_COUNT.fetch_add(1, Ordering::Relaxed)
-                    < MAX_WAYLAND_CALLBACK_ID_LOGS
-                {
+                if take_callback_id_log_slot(&WAYLAND_CALLBACK_ID_LOG_COUNT) {
                     crate::sys::debug_line(&format!(
                         "uiserver: wayland frame callback created id={:?}",
                         callback.id()

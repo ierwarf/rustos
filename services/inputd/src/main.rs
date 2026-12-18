@@ -36,18 +36,18 @@ use rustos_user_abi::syscall::{
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
     CommercialMaxProtocolResponse, InputDvmRecordWire, InputIngestBrokerArgs, InputIngressWire,
     InputPointerPacketWire, InputPointerPositionWire, InputStatsBrokerArgs, InputStatsWire,
-    InputdIpcRequest, InputdIpcResponse, InputdPointerSurfaceRequest, InputdReadResponse,
+    InputdIpcRequest, InputdIpcResponse, InputdReadCommitArgs, InputdReadHeader,
     NetdIpcRequest, NetdIpcResponse, COMMERCIAL_MAX_INPUTD_OP_DROP_POLICY,
     COMMERCIAL_MAX_INPUTD_OP_EVDEV_TRANSLATE, COMMERCIAL_MAX_INPUTD_OP_INPUT_READER,
     COMMERCIAL_MAX_INPUTD_OP_INPUT_STATS, COMMERCIAL_MAX_INPUTD_OP_LAYOUT_POLICY,
-    COMMERCIAL_MAX_INPUTD_OP_POINTER_SURFACE_POLICY, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+    COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
     COMMERCIAL_MAX_PROTOCOL_INPUTD, INPUTD_ACCESS_EVDEV, INPUTD_ACCESS_NATIVE,
     INPUTD_INGEST_MAX_EVENTS, INPUTD_INGRESS_FLAG_DVM_SOURCE, INPUTD_INGRESS_FLAG_RESET_STATE,
     INPUTD_INGRESS_KIND_DVM_LINUX_KEY, INPUTD_INGRESS_KIND_POINTER_PACKET,
     INPUTD_INGRESS_KIND_POINTER_POSITION, INPUTD_IPC_ABI_VERSION, INPUTD_READ_HEADER_BYTES,
-    INPUTD_IPC_OP_PING, INPUTD_IPC_OP_READ, INPUTD_IPC_OP_SET_POINTER_SURFACE, INPUTD_IPC_OP_STATS,
+    INPUTD_IPC_OP_PING, INPUTD_IPC_OP_READ, INPUTD_IPC_OP_STATS,
     INPUTD_READ_FLAG_NONBLOCK, INPUTD_READ_PAYLOAD_CAPACITY, IPC_MAX_INLINE_BYTES,
-    IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IPC_SERVICE_UISERVER, NETD_DVM_SESSION_GRANT,
+    IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, NETD_DVM_SESSION_GRANT,
     NETD_DVM_SESSION_REVOKE, NETD_IPC_ABI_VERSION, NETD_IPC_OP_DVM_SESSION,
     NETD_IPC_REQUEST_HEADER_SIZE, SYS_RUSTOS_INPUT_INGEST_BROKER,
     SYS_RUSTOS_INPUT_STATS_BROKER, SYS_RUSTOS_INPUT_WAIT_BROKER,
@@ -68,19 +68,6 @@ static REPLY_FAILURE_DIAGNOSTICS: rustos_svc_runtime::ipc::ReplyFailureDiagnosti
     rustos_svc_runtime::ipc::ReplyFailureDiagnostics::new();
 const INPUTD_MAX_NATIVE_READ_BYTES: u64 = input_evdev::MAX_NATIVE_READ_BYTES as u64;
 const INPUTD_MAX_EVDEV_READ_BYTES: u64 = input_evdev::MAX_EVDEV_READ_BYTES as u64;
-#[derive(Clone, Copy, Debug, Default)]
-struct PointerSurface {
-    width: u32,
-    height: u32,
-    generation: u64,
-}
-
-impl PointerSurface {
-    fn configured(self) -> bool {
-        self.width > 0 && self.height > 0
-    }
-}
-
 struct InputQueue {
     events: VecDeque<input_evdev::InputEvent>,
     // Remaining evdev records from one native event on a short read.
@@ -88,12 +75,10 @@ struct InputQueue {
     dvm_keyboard: KeyboardDriver,
     dvm_keyboard_observed: bool,
     dvm_pointer_observed: bool,
-    pointer_surface: PointerSurface,
     dropped_discrete: u64,
     dropped_lossy: u64,
     dvm_pointer_buttons: u8,
     published_pointer_buttons: u8,
-    dvm_pointer_position: Option<(i32, i32)>,
     readiness_generation: u64,
 }
 
@@ -105,12 +90,10 @@ impl Default for InputQueue {
             dvm_keyboard: KeyboardDriver::default(),
             dvm_keyboard_observed: false,
             dvm_pointer_observed: false,
-            pointer_surface: PointerSurface::default(),
             dropped_discrete: 0,
             dropped_lossy: 0,
             dvm_pointer_buttons: 0,
             published_pointer_buttons: 0,
-            dvm_pointer_position: None,
             readiness_generation: 1,
         }
     }
@@ -193,6 +176,7 @@ impl InputQueue {
         self.events.len()
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
@@ -322,21 +306,6 @@ impl InputQueue {
         [native, native || !self.evdev_tail.is_empty()]
     }
 
-    fn set_pointer_surface(&mut self, width: u32, height: u32, generation: u64) -> Result<(), i32> {
-        if width == 0 || height == 0 {
-            return Err(libc::EINVAL);
-        }
-        if self.pointer_surface.configured() && generation < self.pointer_surface.generation {
-            return Err(libc::ESTALE);
-        }
-        self.pointer_surface = PointerSurface {
-            width,
-            height,
-            generation,
-        };
-        Ok(())
-    }
-
     /// Translate a Linux `EV_KEY` value from the DVM only in ring 3.  This
     /// keeps layout, modifiers, lock state, and printable text in ring 3
     /// instead of leaking Linux codes into apps.
@@ -362,7 +331,6 @@ impl InputQueue {
             self.push_keyboard_driver_event(event);
         }
         self.dvm_pointer_buttons = 0;
-        self.dvm_pointer_position = None;
         self.publish_pointer_button_edges();
     }
 
@@ -409,26 +377,18 @@ impl InputQueue {
         if position.x < 0 || position.y < 0 {
             return;
         }
-        let on_surface = !self.pointer_surface.configured()
-            || ((position.x as u32) < self.pointer_surface.width
-                && (position.y as u32) < self.pointer_surface.height);
-        let coordinates = (position.x, position.y);
-        // A resize can make a still-valid device report fall outside the new
-        // surface. Reject its position, but retain wheel/button transitions:
-        // dropping the whole report here could lose the sole button release.
-        let changed = on_surface && self.dvm_pointer_position != Some(coordinates);
-        if changed {
-            self.push(input_evdev::InputEvent {
-                kind: input_evdev::INPUT_KIND_POINTER_POSITION,
-                action: input_evdev::INPUT_ACTION_NONE,
-                code: 0,
-                value0: position.x,
-                value1: position.y,
-                modifiers: 0,
-                text: 0,
-            });
-            self.dvm_pointer_position = Some(coordinates);
-        }
+        // The wire decoder admitted device coordinates, not desktop geometry.
+        // Queue the position before any scroll/buttons. Only the compositor
+        // knows if the current output can consume the position.
+        self.push(input_evdev::InputEvent {
+            kind: input_evdev::INPUT_KIND_POINTER_POSITION,
+            action: input_evdev::INPUT_ACTION_NONE,
+            code: 0,
+            value0: position.x,
+            value1: position.y,
+            modifiers: 0,
+            text: 0,
+        });
         if position.wheel_vertical != 0 || position.wheel_horizontal != 0 {
             self.push(input_evdev::InputEvent {
                 kind: input_evdev::INPUT_KIND_POINTER_SCROLL,
@@ -440,13 +400,7 @@ impl InputQueue {
                 text: 0,
             });
         }
-        if changed
-            || position.wheel_vertical != 0
-            || position.wheel_horizontal != 0
-            || position.buttons != self.dvm_pointer_buttons
-        {
-            self.dvm_pointer_observed = true;
-        }
+        self.dvm_pointer_observed = true;
         self.dvm_pointer_buttons = position.buttons;
         self.publish_pointer_button_edges();
     }
@@ -507,13 +461,33 @@ impl InputQueue {
 }
 
 fn can_coalesce(existing: input_evdev::InputEvent, next: input_evdev::InputEvent) -> bool {
-    existing.kind == next.kind
-        && existing.kind != input_evdev::INPUT_KIND_KEYBOARD
-        && existing.kind != input_evdev::INPUT_KIND_POINTER_BUTTON
-        && existing.action == next.action
-        && existing.code == next.code
-        && existing.modifiers == next.modifiers
-        && existing.text == next.text
+    if existing.kind != next.kind
+        || existing.action != next.action
+        || existing.code != next.code
+        || existing.modifiers != next.modifiers
+        || existing.text != next.text
+    {
+        return false;
+    }
+    // A relative reversal must reach the compositor in order: clamping after
+    // each movement at a display edge is not equivalent to clamping their sum.
+    // Absolute samples may be outside the current output; do not let a later
+    // invalid coordinate erase an earlier valid coordinate before validation.
+    match existing.kind {
+        input_evdev::INPUT_KIND_POINTER_MOTION => {
+            same_motion_direction(existing.value0, next.value0)
+                && same_motion_direction(existing.value1, next.value1)
+        }
+        input_evdev::INPUT_KIND_POINTER_POSITION => {
+            existing.value0 == next.value0 && existing.value1 == next.value1
+        }
+        input_evdev::INPUT_KIND_POINTER_SCROLL => true,
+        _ => false,
+    }
+}
+
+fn same_motion_direction(left: i32, right: i32) -> bool {
+    left == 0 || right == 0 || (left > 0) == (right > 0)
 }
 
 /// How expendable an event is when the queue overflows; lower is shed first.
@@ -548,13 +522,10 @@ fn overflow_class(event: input_evdev::InputEvent) -> OverflowClass {
 }
 
 fn merge_coalesced_event(existing: &mut input_evdev::InputEvent, next: input_evdev::InputEvent) {
-    if existing.kind == input_evdev::INPUT_KIND_POINTER_POSITION {
-        existing.value0 = next.value0;
-        existing.value1 = next.value1;
-        return;
+    if existing.kind != input_evdev::INPUT_KIND_POINTER_POSITION {
+        existing.value0 = existing.value0.saturating_add(next.value0);
+        existing.value1 = existing.value1.saturating_add(next.value1);
     }
-    existing.value0 = existing.value0.saturating_add(next.value0);
-    existing.value1 = existing.value1.saturating_add(next.value1);
 }
 
 fn keyboard_action_to_inputd(action: KeyAction) -> u16 {
@@ -630,9 +601,10 @@ mod tests {
         .expect("deadline still has budget");
 
         assert_eq!(request.deadline_ns, deadline.end_ns());
+        assert_eq!(request.operation_lo, deadline.end_ns());
         assert_ne!(request.deadline_ns, 0);
         assert_eq!(waiter_ms, 40);
-        let (_, retry_waiter_ms) = super::netd_dvm_session_request_with_deadline(
+        let (retry, retry_waiter_ms) = super::netd_dvm_session_request_with_deadline(
             7,
             rustos_user_abi::syscall::NETD_DVM_SESSION_GRANT,
             41,
@@ -641,6 +613,7 @@ mod tests {
             81_999_999,
         )
         .expect("the final nanosecond rounds up to one bounded millisecond");
+        assert_eq!(retry, request);
         assert_eq!(retry_waiter_ms, 1);
         assert_eq!(
             super::netd_dvm_session_request_with_deadline(
@@ -756,73 +729,71 @@ mod tests {
     fn inputd_queue_coalesces_pointer_motion_samples() {
         let mut queue = InputQueue::default();
         queue.push(pointer_motion(3, -2));
-        queue.push(pointer_motion(4, 6));
+        queue.push(pointer_motion(4, -6));
 
         assert_eq!(queue.len(), 1);
         let event = queue.pop_front().unwrap();
         assert_eq!(event.value0, 7);
-        assert_eq!(event.value1, 4);
+        assert_eq!(event.value1, -8);
     }
 
     #[test]
-    fn inputd_queue_keeps_latest_pointer_position_sample() {
+    fn inputd_keeps_relative_reversals_on_either_axis() {
         let mut queue = InputQueue::default();
-        queue.push(pointer_position(10, 20));
-        queue.push(pointer_position(30, 40));
-
-        assert_eq!(queue.len(), 1);
-        let event = queue.pop_front().unwrap();
-        assert_eq!(event.value0, 30);
-        assert_eq!(event.value1, 40);
-    }
-
-    #[test]
-    fn authenticated_absolute_pointer_duplicates_are_idempotent() {
-        let mut queue = InputQueue::default();
-        queue.set_pointer_surface(1600, 900, 1).unwrap();
-        let position = InputPointerPositionWire {
-            x: 800,
-            y: 450,
-            ..InputPointerPositionWire::default()
-        };
-        queue.push_dvm_pointer_position(position);
-        queue.push_dvm_pointer_position(position);
-
-        assert_eq!(queue.len(), 1);
-        let event = queue.pop_front().unwrap();
-        assert_eq!(event.kind, input_evdev::INPUT_KIND_POINTER_POSITION);
-        assert_eq!((event.value0, event.value1), (800, 450));
-
-        queue.push_dvm_pointer_position(InputPointerPositionWire {
-            x: 1600,
-            y: 450,
-            ..position
-        });
+        for (dx, dy) in [(20, 0), (-20, 2), (-1, -2)] {
+            queue.push(pointer_motion(dx, dy));
+        }
+        for (dx, dy) in [(20, 0), (-20, 2), (-1, -2)] {
+            let event = queue.pop_front().unwrap();
+            assert_eq!((event.value0, event.value1), (dx, dy));
+        }
         assert!(queue.is_empty());
     }
 
+    fn assert_pointer_position(event: input_evdev::InputEvent, x: i32, y: i32) {
+        assert_eq!(event.kind, input_evdev::INPUT_KIND_POINTER_POSITION);
+        assert_eq!((event.value0, event.value1), (x, y));
+    }
+
     #[test]
-    fn surface_resize_does_not_hide_an_outside_pointer_button_release() {
+    fn inputd_keeps_distinct_absolute_samples_for_desktop_validation() {
         let mut queue = InputQueue::default();
-        queue.set_pointer_surface(1600, 900, 1).unwrap();
+        queue.push(pointer_position(10, 20));
+        queue.push(pointer_position(10, 20));
+        queue.push(pointer_position(30, 40));
+
+        assert_eq!(queue.len(), 2);
+        assert_pointer_position(queue.pop_front().unwrap(), 10, 20);
+        assert_pointer_position(queue.pop_front().unwrap(), 30, 40);
+    }
+
+    #[test]
+    fn device_coordinates_do_not_consume_button_or_wheel_edges() {
+        let mut queue = InputQueue::default();
         let position = InputPointerPositionWire {
-            x: 800,
-            y: 450,
+            x: 1600,
+            y: 900,
             buttons: input_evdev::POINTER_BUTTON_LEFT as u8,
             ..InputPointerPositionWire::default()
         };
         queue.push_dvm_pointer_position(position);
-        while queue.pop_front().is_some() {}
-        queue.set_pointer_surface(640, 480, 2).unwrap();
-        queue.push_dvm_pointer_position(InputPointerPositionWire { buttons: 0, ..position });
-        assert_eq!(queue.len(), 1);
-        let event = queue.pop_front().unwrap();
-        assert_eq!(event.kind, input_evdev::INPUT_KIND_POINTER_BUTTON);
-        assert_eq!(event.action, input_evdev::INPUT_ACTION_RELEASED);
-        assert_eq!(event.code, input_evdev::POINTER_BUTTON_LEFT);
-        assert_eq!(queue.dvm_pointer_buttons, 0);
-        assert_eq!(queue.published_pointer_buttons, 0);
-        assert_eq!(queue.dvm_pointer_position, Some((800, 450)));
+        assert_pointer_position(queue.pop_front().unwrap(), 1600, 900);
+        assert_eq!(queue.pop_front().unwrap().action, input_evdev::INPUT_ACTION_PRESSED);
+
+        queue.push_dvm_pointer_position(InputPointerPositionWire {
+            buttons: 0,
+            wheel_vertical: -1,
+            ..position
+        });
+        assert_pointer_position(queue.pop_front().unwrap(), 1600, 900);
+        let wheel = queue.pop_front().unwrap();
+        assert_eq!(wheel.kind, input_evdev::INPUT_KIND_POINTER_SCROLL);
+        assert_eq!(wheel.value0, -1);
+        let release = queue.pop_front().unwrap();
+        assert_eq!(release.kind, input_evdev::INPUT_KIND_POINTER_BUTTON);
+        assert_eq!(release.action, input_evdev::INPUT_ACTION_RELEASED);
+        assert_eq!(release.code, input_evdev::POINTER_BUTTON_LEFT);
+        assert!(queue.is_empty());
     }
 
     #[test]
@@ -958,6 +929,53 @@ mod tests {
         let n = super::fill_evdev_payload(&mut queue, &mut payload, want).unwrap();
         assert_eq!(n, 2 * std::mem::size_of::<LinuxInputEvent>());
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn rejected_read_copyout_preserves_native_prefix_and_evdev_suffix() {
+        use input_evdev::*;
+        let mut queue = InputQueue::default();
+        let mut payload = [0; super::INPUTD_READ_PAYLOAD_CAPACITY];
+        let motion = pointer_motion(3, -7);
+        queue.push(motion);
+        let native_request = super::InputdIpcRequest {
+            access: super::INPUTD_ACCESS_NATIVE,
+            requested_len: size_of::<InputEvent>() as u64,
+            ..Default::default()
+        };
+        assert_eq!(super::dispatch_read(&native_request, &mut queue, &mut payload, |_, bytes| {
+            let got = super::read_unaligned::<InputEvent>(bytes);
+            assert_eq!((got.kind, got.value0, got.value1), (motion.kind, motion.value0, motion.value1));
+            Err(libc::EFAULT)
+        }), Err(libc::EFAULT));
+        assert_eq!(queue.events.len(), 1);
+        let got = queue.events.front().unwrap();
+        assert_eq!((got.kind, got.value0, got.value1), (motion.kind, motion.value0, motion.value1));
+        assert!(queue.evdev_tail.is_empty());
+
+        let evdev_request = super::InputdIpcRequest {
+            access: super::INPUTD_ACCESS_EVDEV,
+            requested_len: size_of::<LinuxInputEvent>() as u64,
+            ..Default::default()
+        };
+        assert_eq!(super::dispatch_read(&evdev_request, &mut queue, &mut payload, |_, _| {
+            Err(libc::ETIMEDOUT)
+        }), Err(libc::ETIMEDOUT));
+        assert_eq!(queue.events.len(), 1);
+        let got = queue.events.front().unwrap();
+        assert_eq!((got.kind, got.value0, got.value1), (motion.kind, motion.value0, motion.value1));
+        assert!(queue.evdev_tail.is_empty());
+        assert_eq!(super::dispatch_read(&evdev_request, &mut queue, &mut payload, |_, _| Ok(())),
+            Ok(size_of::<LinuxInputEvent>()));
+        assert!(queue.events.is_empty());
+        let tail = queue.evdev_tail.clone();
+        assert!(!tail.is_empty());
+        assert_eq!(super::dispatch_read(&evdev_request, &mut queue, &mut payload, |_, bytes| {
+            assert_eq!(Some(super::read_unaligned::<LinuxInputEvent>(bytes)), tail.front().copied());
+            Err(libc::EFAULT)
+        }), Err(libc::EFAULT));
+        assert_eq!(queue.evdev_tail, tail);
+        assert_eq!(queue.levels(), [false, true]);
     }
 
     #[test]
@@ -1255,6 +1273,7 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
             let mut next_progress_report = 1_u64;
             let mut nonempty_batches = 0_u64;
             let mut arm_logged = false;
+            let profile_turns = option_env!("RUSTOS_INPUTD_INGEST_PROFILE") == Some("1");
             loop {
                 if !retry_without_wait {
                     if let Err(errno) = wait_for_dvm_ingress(&mut arm_logged) {
@@ -1266,7 +1285,10 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                 // advances once per broker call, so the credit window is
                 // governed by this whole turn rather than by the copy. Split
                 // the turn so the dominant phase is a reading, not a guess.
-                let turn_started_ns = dvm_session_sync::monotonic_nanos();
+                // Keep exact first-batch liveness lines, but do not insert
+                // periodic synchronous debugcon I/O ahead of later input.
+                let measure_turn = profile_turns || nonempty_batches == 0;
+                let turn_started_ns = measure_turn.then(dvm_session_sync::monotonic_nanos);
                 let drained = match drain_transport(&mut ingest_scratch) {
                     Ok(count) => count,
                     Err(errno) => {
@@ -1278,41 +1300,45 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                     retry_without_wait = false;
                     continue;
                 }
-                let drain_done_ns = dvm_session_sync::monotonic_nanos();
+                let drain_done_ns = measure_turn.then(dvm_session_sync::monotonic_nanos);
                 outcomes.clear();
                 outcomes.extend(
                     ingest_scratch[..drained]
                         .iter()
                         .map(|record| decoder.consume(record)),
                 );
-                let decode_done_ns = dvm_session_sync::monotonic_nanos();
+                let decode_done_ns = measure_turn.then(dvm_session_sync::monotonic_nanos);
                 total_drained = total_drained.saturating_add(drained as u64);
                 nonempty_batches = nonempty_batches.saturating_add(1);
-                let report_progress =
-                    nonempty_batches == 1 || total_drained >= next_progress_report; // First proof, then interval-bound to avoid debugcon boot serialization.
+                let report_progress = nonempty_batches == 1
+                    || (profile_turns && total_drained >= next_progress_report);
                 if report_progress {
                     debug_line(&format!(
                         "inputd: DVM transport progress records={total_drained} batch={drained} batch_seq={nonempty_batches} stage=decoded"
                     ));
                 }
                 // Start the sync clock after the stage line, not before it.
-                // Reporting happens on one turn in 256, and a debugcon line is
+                // Reporting is record-count bounded, and a debugcon line is
                 // a port write per byte; leaving it inside the window made the
                 // sampled turn the only expensive one and charged its cost to
                 // the phase under investigation. The stage lines still bracket
                 // the sync so a hang leaves the same evidence it always did.
-                let sync_started_ns = dvm_session_sync::monotonic_nanos();
-                let session_sync_deadline = rustos_user_abi::deadline::AbsoluteDeadline::after(
-                    sync_started_ns,
-                    dvm_session_sync::TIMEOUT_NS,
-                );
+                let sync_started_ns = report_progress.then(dvm_session_sync::monotonic_nanos);
+                let mut session_sync_deadline = None;
                 let mut session_sync_attempts = 0_u32;
                 let observations = loop {
                     match dvm_session_sync::apply(
                         &queue,
                         outcomes.as_mut_slice(),
                         &mut pending_events,
-                        session_sync_deadline,
+                        |now_ns| {
+                            *session_sync_deadline.get_or_insert_with(|| {
+                                rustos_user_abi::deadline::AbsoluteDeadline::after(
+                                    now_ns,
+                                    dvm_session_sync::TIMEOUT_NS,
+                                )
+                            })
+                        },
                         notify_netd_dvm_session,
                     ) {
                         Ok(observations) => break observations,
@@ -1323,10 +1349,12 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                                     "inputd: DVM session authority sync retry errno={errno} attempt={session_sync_attempts}"
                                 ));
                             }
-                            let Ok(backoff_ns) = session_sync_deadline.retry_backoff_ns(
-                                dvm_session_sync::monotonic_nanos(),
-                                dvm_session_sync::retry_backoff_for_attempt(session_sync_attempts),
-                            ) else {
+                            let Some(backoff_ns) = session_sync_deadline.and_then(|deadline| {
+                                deadline.retry_backoff_ns(
+                                    dvm_session_sync::monotonic_nanos(),
+                                    dvm_session_sync::retry_backoff_for_attempt(session_sync_attempts),
+                                ).ok()
+                            }) else {
                                 debug_line(&format!(
                                     "inputd: DVM session authority sync timed out errno={errno} attempts={session_sync_attempts}"
                                 ));
@@ -1345,10 +1373,8 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                         }
                     }
                 };
-                let sync_done_ns = report_progress
-                    .then(dvm_session_sync::monotonic_nanos)
-                    .unwrap_or(sync_started_ns);
-                if report_progress {
+                if let Some(sync_started_ns) = sync_started_ns {
+                    let sync_done_ns = dvm_session_sync::monotonic_nanos();
                     let published = format!(
                         "inputd: DVM transport progress records={total_drained} batch={drained} batch_seq={nonempty_batches} stage=published"
                     );
@@ -1364,6 +1390,10 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                     if total_drained >= next_progress_report {
                         next_progress_report = total_drained.saturating_add(256);
                     }
+                    // report_progress implies measure_turn for this batch.
+                    let turn_started_ns = turn_started_ns.expect("profiled ingress turn start");
+                    let drain_done_ns = drain_done_ns.expect("profiled ingress drain end");
+                    let decode_done_ns = decode_done_ns.expect("profiled ingress decode end");
                     let drain_ns = drain_done_ns.saturating_sub(turn_started_ns);
                     let decode_ns = decode_done_ns.saturating_sub(drain_done_ns);
                     let sync_ns = sync_done_ns.saturating_sub(sync_started_ns);
@@ -1537,45 +1567,30 @@ fn dispatch(
     }
 }
 
-fn dispatch_pointer_surface_request(
-    request: &InputdPointerSurfaceRequest,
-    queue: &mut InputQueue,
-) -> i32 {
-    if request.version != INPUTD_IPC_ABI_VERSION
-        || request.op != INPUTD_IPC_OP_SET_POINTER_SURFACE
-        || request.flags != 0
-        || request.reserved0 != 0
-    {
-        return libc::EINVAL;
-    }
-    queue
-        .set_pointer_surface(request.width, request.height, request.generation)
-        .err()
-        .unwrap_or(0)
-}
-
 fn dispatch_read(
     request: &InputdIpcRequest,
-    response: &mut InputdReadResponse,
     queue: &mut InputQueue,
-) -> i32 {
-    // The received subject and fd were verified before taking the queue.
+    payload: &mut [u8; INPUTD_READ_PAYLOAD_CAPACITY],
+    copyout: impl FnOnce(&InputdIpcRequest, &[u8]) -> Result<(), i32>,
+) -> Result<usize, i32> {
+    // The service loop verified the stamped subject; the broker revalidates
+    // the kernel permit and exact description at copyout. Queue custody does
+    // not move until that one bounded, non-IPC copy returns successfully.
     let limit = match request.access {
         INPUTD_ACCESS_NATIVE => INPUTD_MAX_NATIVE_READ_BYTES,
         INPUTD_ACCESS_EVDEV => INPUTD_MAX_EVDEV_READ_BYTES,
-        _ => return libc::EINVAL,
+        _ => return Err(libc::EINVAL),
     };
     let requested = request.requested_len.min(limit) as usize;
-    let status = match request.access {
-        INPUTD_ACCESS_NATIVE => fill_native_payload(queue, &mut response.payload, requested),
-        INPUTD_ACCESS_EVDEV => fill_evdev_payload(queue, &mut response.payload, requested),
-        _ => return libc::EINVAL,
+    let staged = match request.access {
+        INPUTD_ACCESS_NATIVE => stage_native_payload(queue, payload, requested)?,
+        INPUTD_ACCESS_EVDEV => stage_evdev_payload(queue, payload, requested)?,
+        _ => return Err(libc::EINVAL),
     };
-    let Ok(len) = status else {
-        return status.err().unwrap_or(libc::EINVAL);
-    };
-    response.header.payload_len = len as u32;
-    0
+    copyout(request, &payload[..staged.bytes])?;
+    let written = staged.bytes;
+    staged.consume(queue);
+    Ok(written)
 }
 
 fn drain_transport(records: &mut [InputDvmRecordWire]) -> Result<usize, i32> {
@@ -1634,6 +1649,9 @@ fn netd_dvm_session_request_with_deadline(
             tid,
             arg0: u64::from(epoch),
             arg1: action,
+            // Admission may tighten deadline_ns on each attempt; the immutable
+            // transaction tag lets netd ACK an exact revoke whose reply was lost.
+            operation_lo: deadline.end_ns(),
             deadline_ns: deadline.end_ns(),
             ..NetdIpcRequest::default()
         },
@@ -1745,109 +1763,136 @@ fn apply_dvm_ingress_wire(queue: &mut InputQueue, wire: &InputIngressWire) {
     }
 }
 
-fn fill_native_payload(
-    queue: &mut InputQueue,
+#[derive(Default)]
+struct StagedInputRead {
+    bytes: usize,
+    native: usize,
+    old_tail: usize,
+    new_tail: [input_evdev::LinuxInputEvent; input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT],
+    new_tail_len: usize,
+}
+
+impl StagedInputRead {
+    fn consume(self, queue: &mut InputQueue) {
+        queue.consume_prefix(self.native);
+        drop(queue.evdev_tail.drain(..self.old_tail));
+        queue.evdev_tail.extend(&self.new_tail[..self.new_tail_len]);
+    }
+}
+
+fn stage_native_payload(
+    queue: &InputQueue,
     payload: &mut [u8; INPUTD_READ_PAYLOAD_CAPACITY],
     requested: usize,
-) -> Result<usize, i32> {
+) -> Result<StagedInputRead, i32> {
     let event_size = size_of::<input_evdev::InputEvent>();
-    if requested != 0 && requested < event_size { return Err(libc::EINVAL); }
+    if requested < event_size { return Err(libc::EINVAL); }
     let capacity = (requested.min(payload.len()) / event_size).min(queue.len());
-    if capacity == 0 {
-        return Ok(0);
-    }
+    if capacity == 0 { return Ok(StagedInputRead::default()); }
     let (front, back) = queue.events.as_slices();
     let front_count = capacity.min(front.len());
     let mut written = 0;
     for events in [&front[..front_count], &back[..capacity - front_count]] {
         let bytes_len = std::mem::size_of_val(events);
-        // SAFETY: UiInputEvent is an initialized, padding-free repr(C) wire
-        // record. Both borrowed deque slices remain live until after copying;
-        // capacity is bounded by the destination's whole-event byte capacity.
+        // SAFETY: UiInputEvent is an initialized, padding-free repr(C) record.
         let bytes = unsafe { slice::from_raw_parts(events.as_ptr().cast::<u8>(), bytes_len) };
         payload[written..written + bytes_len].copy_from_slice(bytes);
         written += bytes_len;
     }
-    queue.consume_prefix(capacity);
-    Ok(written)
+    Ok(StagedInputRead { bytes: written, native: capacity, ..StagedInputRead::default() })
 }
 
-fn fill_evdev_payload(
-    queue: &mut InputQueue,
+fn stage_evdev_payload(
+    queue: &InputQueue,
     payload: &mut [u8; INPUTD_READ_PAYLOAD_CAPACITY],
     requested: usize,
-) -> Result<usize, i32> {
+) -> Result<StagedInputRead, i32> {
     thread_local! {
         static EVDEV_SCRATCH: std::cell::RefCell<Vec<input_evdev::LinuxInputEvent>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     let event_size = size_of::<input_evdev::LinuxInputEvent>();
     let output_capacity = requested.min(payload.len()) / event_size;
-    if requested != 0 && output_capacity == 0 { return Err(libc::EINVAL); }
-    if output_capacity == 0 || !queue.levels()[1] { return Ok(0); }
+    if output_capacity == 0 { return Err(libc::EINVAL); }
+    if !queue.levels()[1] { return Ok(StagedInputRead::default()); }
     EVDEV_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
-        // Keep the high-water initialized length. Alternating small and large
-        // reads must not repeatedly zero a previously initialized output tail.
         if scratch.len() < output_capacity {
             scratch.resize(output_capacity, input_evdev::LinuxInputEvent::default());
         }
         let output = &mut scratch[..output_capacity];
-        let mut written_events = 0;
-        // A short read may leave a packet suffix. Its records (including
-        // SYN_REPORT) must precede translation of any later native event.
-        while written_events < output.len() {
-            let Some(event) = queue.evdev_tail.pop_front() else { break; };
-            output[written_events] = event;
-            written_events += 1;
+        let mut plan = StagedInputRead::default();
+        // A short read may leave a packet suffix, including SYN_REPORT.
+        plan.old_tail = queue.evdev_tail.len().min(output_capacity);
+        for (dst, src) in output.iter_mut().zip(queue.evdev_tail.iter()).take(plan.old_tail) {
+            *dst = *src;
         }
-        // Events with no evdev representation translate to nothing. An empty
-        // result for a non-empty queue must not look like "no data" (EOF or
-        // would-block) to the reader, so keep draining until something maps or
-        // the queue is empty.
-        while written_events == 0 && !queue.is_empty() {
-            if output_capacity < input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT {
+        let mut written = plan.old_tail;
+        // Non-translating native events do not truncate the walk at a false
+        // empty result. Only the plan advances until copyout has succeeded.
+        while written == 0 && plan.native < queue.len() {
+            let per_input = input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT;
+            if output_capacity < per_input {
                 let mut packet = [input_evdev::LinuxInputEvent::default(); input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT];
                 let count = input_evdev::translate_input_events_to_evdev(
-                    std::slice::from_ref(queue.events.front().unwrap()), &mut packet,
+                    std::slice::from_ref(&queue.events[plan.native]), &mut packet,
                 ).map_err(|_| libc::EINVAL)?;
-                queue.consume_prefix(1);
-                written_events = count.min(output_capacity);
-                output[..written_events].copy_from_slice(&packet[..written_events]);
-                queue.evdev_tail.extend(&packet[written_events..count]);
+                plan.native += 1;
+                written = count.min(output_capacity);
+                output[..written].copy_from_slice(&packet[..written]);
+                plan.new_tail_len = count - written;
+                plan.new_tail[..plan.new_tail_len].copy_from_slice(&packet[written..count]);
                 continue;
             }
-            let max_input = (output_capacity / input_evdev::MAX_EVDEV_EVENTS_PER_INPUT_EVENT)
-                .min(queue.len())
+            let max_input = (output_capacity / per_input)
+                .min(queue.len() - plan.native)
                 .min(input_evdev::MAX_INPUT_EVENTS_PER_READ);
             let (front, back) = queue.events.as_slices();
-            let front_count = max_input.min(front.len());
-            written_events = input_evdev::translate_input_events_to_evdev(
-                &front[..front_count],
-                output,
-            )
-            .map_err(|_| libc::EINVAL)?;
-            written_events += input_evdev::translate_input_events_to_evdev(
-                &back[..max_input - front_count],
-                &mut output[written_events..],
-            )
-            .map_err(|_| libc::EINVAL)?;
-            queue.consume_prefix(max_input);
+            let front_offset = plan.native.min(front.len());
+            let back_offset = plan.native.saturating_sub(front.len());
+            let front_count = max_input.min(front.len() - front_offset);
+            written = input_evdev::translate_input_events_to_evdev(
+                &front[front_offset..front_offset + front_count], output,
+            ).map_err(|_| libc::EINVAL)?;
+            written += input_evdev::translate_input_events_to_evdev(
+                &back[back_offset..back_offset + max_input - front_count], &mut output[written..],
+            ).map_err(|_| libc::EINVAL)?;
+            plan.native += max_input;
         }
-        let bytes_len = written_events * event_size;
-        // SAFETY: `output[..written_events]` is initialized `repr(C)` LinuxInputEvent data
-        // (i64,i64,u16,u16,i32: no padding) and `bytes_len = written_events * size` is
-        // within `output`'s length, which the translator bounded by its capacity.
-        let bytes = unsafe { slice::from_raw_parts(output.as_ptr().cast::<u8>(), bytes_len) };
-        payload[..bytes_len].copy_from_slice(bytes);
-        Ok(bytes_len)
+        plan.bytes = written * event_size;
+        // SAFETY: every record in the prefix was initialized above and the
+        // repr(C) LinuxInputEvent layout has no padding.
+        let bytes = unsafe { slice::from_raw_parts(output.as_ptr().cast::<u8>(), plan.bytes) };
+        payload[..plan.bytes].copy_from_slice(bytes);
+        Ok(plan)
     })
 }
 
-fn check_read_descriptor(request: &InputdIpcRequest) -> Result<(), i32> {
+#[cfg(test)]
+fn fill_native_payload(queue: &mut InputQueue, payload: &mut [u8; INPUTD_READ_PAYLOAD_CAPACITY], len: usize) -> Result<usize, i32> {
+    let staged = stage_native_payload(queue, payload, len)?;
+    let written = staged.bytes;
+    staged.consume(queue);
+    Ok(written)
+}
+
+#[cfg(test)]
+fn fill_evdev_payload(queue: &mut InputQueue, payload: &mut [u8; INPUTD_READ_PAYLOAD_CAPACITY], len: usize) -> Result<usize, i32> {
+    let staged = stage_evdev_payload(queue, payload, len)?;
+    let written = staged.bytes;
+    staged.consume(queue);
+    Ok(written)
+}
+
+fn commit_read_copyout(request: &InputdIpcRequest, source: &[u8]) -> Result<(), i32> {
+    let args = InputdReadCommitArgs {
+        request: *request,
+        source_ptr: if source.is_empty() { 0 } else { source.as_ptr() as u64 },
+        source_len: source.len() as u64,
+    };
     let result = syscall1(
-        rustos_user_abi::syscall::SYS_RUSTOS_INPUT_READ_CHECK_BROKER,
-        (request as *const InputdIpcRequest) as u64,
+        rustos_user_abi::syscall::SYS_RUSTOS_INPUT_READ_COMMIT_BROKER,
+        (&args as *const InputdReadCommitArgs) as u64,
     );
     if result == 0 { Ok(()) } else if result < 0 { Err(last_errno()) } else { Err(libc::EPROTO) }
 }
@@ -1953,15 +1998,6 @@ fn dispatch_commercial_request(
             Ok(())
         }
         COMMERCIAL_MAX_INPUTD_OP_INPUT_STATS => write_stats_payload(queue, response),
-        COMMERCIAL_MAX_INPUTD_OP_POINTER_SURFACE_POLICY => {
-            response.value0 = (u64::from(queue.pointer_surface.width) << 32)
-                | u64::from(queue.pointer_surface.height);
-            response.value1 = queue.pointer_surface.generation;
-            response.descriptor_count = 1;
-            response.descriptors[0] = input_descriptor("pointer-surface-policy", request.header.op);
-            response.capability = input_capability("pointer-surface", request.header.op);
-            Ok(())
-        }
         _ => Err(libc::EINVAL),
     }
 }
@@ -1983,8 +2019,7 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
         COMMERCIAL_MAX_INPUTD_OP_EVDEV_TRANSLATE
         | COMMERCIAL_MAX_INPUTD_OP_LAYOUT_POLICY
         | COMMERCIAL_MAX_INPUTD_OP_DROP_POLICY
-        | COMMERCIAL_MAX_INPUTD_OP_INPUT_STATS
-        | COMMERCIAL_MAX_INPUTD_OP_POINTER_SURFACE_POLICY => Ok(()),
+        | COMMERCIAL_MAX_INPUTD_OP_INPUT_STATS => Ok(()),
         _ => Err(libc::EINVAL),
     }
 }
@@ -2012,9 +2047,11 @@ fn validate(received: usize, request: &InputdIpcRequest) -> Result<(), i32> {
         return Err(libc::EINVAL);
     }
     match request.op {
-        INPUTD_IPC_OP_PING => Ok(()),
-        INPUTD_IPC_OP_STATS => Ok(()),
-        INPUTD_IPC_OP_READ => Ok(()),
+        INPUTD_IPC_OP_PING | INPUTD_IPC_OP_STATS if request.read_permit == 0 => Ok(()),
+        INPUTD_IPC_OP_READ
+            if request.read_permit != 0
+                && request.flags == INPUTD_READ_FLAG_NONBLOCK
+                && (1..=INPUTD_READ_PAYLOAD_CAPACITY as u64).contains(&request.requested_len) => Ok(()),
         _ => Err(libc::EINVAL),
     }
 }

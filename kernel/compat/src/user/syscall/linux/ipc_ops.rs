@@ -1899,6 +1899,14 @@ fn try_fast_ipc_call(
         return Err(user_pointer_error_to_linux_errno(error));
     }
     let request: &[u8] = request;
+    // A cold file fault is completed by a VFS worker, not by its receive
+    // thread. Never publish that request as a task-owned fast rendezvous.
+    if authorized_service_id
+        .and_then(|service| vfs_cold_library_deadline_ns(service, request))
+        .is_some()
+    {
+        return Ok(None);
+    }
     let Some(response) =
         try_fast_ipc_call_bytes::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
             endpoint,
@@ -3678,8 +3686,9 @@ fn call_bound_service_endpoint_with_timeout(
     // One absolute end for the whole call, fixed before transport selection so
     // neither the rendezvous attempt nor its queued fallback renews it.
     let reply_deadline = service_reply_deadline_for_service(service_id, request, timeout_ms);
-    if let Some(response) =
-        try_service_rendezvous_call(authority, endpoint, request, reply_deadline, timeout_ms)?
+    if vfs_cold_library_deadline_ns(service_id, request).is_none()
+        && let Some(response) =
+            try_service_rendezvous_call(authority, endpoint, request, reply_deadline, timeout_ms)?
     {
         if let Some(start) = start_ticks {
             let reply_ticks = crate::arch::rtc::ticks();
@@ -4674,6 +4683,18 @@ fn bounded_netd_reply_deadline(
         })
 }
 
+/// Recognize the exact VFS frame that grants the receive owner permission
+/// to detach a cold file fault. A zero end is the legacy warm read and keeps
+/// receive-thread authority. Inspect only the already-copied request image.
+fn vfs_cold_library_deadline_ns(service_id: u64, request: &[u8]) -> Option<u64> {
+    use rustos_user_abi::syscall::VfsLibraryReadRoute;
+
+    if service_id != linux_abi::IPC_SERVICE_VFSD {
+        return None;
+    }
+    VfsLibraryReadRoute::from_wire(request)?.cold_deadline_ns()
+}
+
 pub(super) fn service_reply_deadline_for_service(
     service_id: u64,
     request: &[u8],
@@ -4683,7 +4704,9 @@ pub(super) fn service_reply_deadline_for_service(
     if service_id == linux_abi::IPC_SERVICE_NETD {
         return bounded_netd_reply_deadline(relative_deadline, request);
     }
-    relative_deadline
+    vfs_cold_library_deadline_ns(service_id, request).map_or(relative_deadline, |end| {
+        Deadline::at_monotonic_nanos(end).min(relative_deadline)
+    })
 }
 
 /// Derives the reply deadline from the service identity captured by call authorization.

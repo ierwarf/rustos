@@ -5,7 +5,7 @@
 //! the synchronous rootd call. It must not run from a kernel hot path.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU64,Ordering};
 use rustos_component_model::provider_wire::{self, Frame, Operation, Phase};
 // Native x86_64 Linux ABI syscall numbers, also valid without optional
@@ -14,7 +14,8 @@ const SYS_GETPID: u64 = 39;
 const SYS_GETTID: u64 = 186;
 use rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
-    CommercialMaxProtocolRequest,CommercialMaxProtocolResponse,
+    CommercialMaxProtocolHeader,CommercialMaxProtocolRequest,CommercialMaxProtocolResponse,
+    RootdCheckpointRequestPrefix,RootdCheckpointResponse,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_RELEASE,
@@ -22,7 +23,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK,
     COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH,
     PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES,
-    IPC_SERVICE_ROOTD,SYS_RUSTOS_IPC_CALL_BOUNDED,
+    IPC_SERVICE_NETD,IPC_SERVICE_ROOTD,SYS_RUSTOS_IPC_CALL_BOUNDED,
 };
 use crate::{ipc,syscall};
 const EINVAL:i32=22;const EPROTO:i32=71;const ETIMEDOUT:i32=110;
@@ -370,47 +371,201 @@ fn self_pid()->Result<u64,i32>{
 ///  * RELEASE / CANCEL: a `Settled` or absent token succeeds without a second
 ///    refund (`ProviderBilling::release` / `cancel`).
 ///  * RECEIPT_ACK (single and batch): compaction only; absent is success.
-fn rootd_transact(req:&CommercialMaxProtocolRequest)
-    ->Result<CommercialMaxProtocolResponse,i32>{
-    for attempt in 0..2{
-        let (endpoint,cached)=rootd_endpoint()?;
-        let mut reply=CommercialMaxProtocolResponse::default();
-        let got=unsafe{syscall::syscall6(
-            SYS_RUSTOS_IPC_CALL_BOUNDED,endpoint,
-            (req as *const CommercialMaxProtocolRequest) as u64,
-            size_of::<CommercialMaxProtocolRequest>() as u64,
-            (&mut reply as *mut CommercialMaxProtocolResponse) as u64,
-            size_of::<CommercialMaxProtocolResponse>() as u64,
-            IPC_BOOT_CONTROL_HARD_LIMIT_MS,
-        )};
-        if got>=0&&got as usize==size_of::<CommercialMaxProtocolResponse>()
-            &&reply.is_valid_envelope_for(req)&&reply.descriptor_count==0{
-            return Ok(reply)
+#[repr(C)]
+struct ProviderReply {
+    header: CommercialMaxProtocolHeader,
+    status: i32,
+    payload_len: u32,
+    value0: u64,
+    value1: u64,
+    payload: [u8; provider_wire::BYTES],
+}
+
+impl ProviderReply {
+    fn empty() -> Self {
+        Self {
+            header: CommercialMaxProtocolHeader::default(),
+            status: 0,
+            payload_len: 0,
+            value0: 0,
+            value1: 0,
+            payload: [0; provider_wire::BYTES],
         }
-        ROOTD_ENDPOINT.store(0,Ordering::Release);
-        if attempt==0&&cached&&got<0&&errno_of(got)!=ETIMEDOUT{continue}
-        return Err(if got<0{errno_of(got)}else{EPROTO})
+    }
+
+    fn matches_compact(
+        &self, header: CommercialMaxProtocolHeader, received: i64, capacity: usize,
+    ) -> bool {
+        let payload_len = self.payload_len as usize;
+        self.header == header
+            && payload_len <= self.payload.len()
+            && (0..=capacity as i64).contains(&received)
+            && received as usize == RootdCheckpointResponse::PREFIX_LEN + payload_len
+    }
+}
+
+#[repr(C)]
+struct CompactProviderRequest<const N: usize> {
+    prefix: RootdCheckpointRequestPrefix,
+    payload: [u8; N],
+}
+
+const _: () = {
+    use rustos_user_abi::syscall::COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY;
+    assert!(offset_of!(CompactProviderRequest<1>, payload) == size_of::<RootdCheckpointRequestPrefix>());
+    assert!(offset_of!(ProviderReply, header) == offset_of!(RootdCheckpointResponse, header));
+    assert!(offset_of!(ProviderReply, status) == offset_of!(RootdCheckpointResponse, status));
+    assert!(offset_of!(ProviderReply, payload_len) == offset_of!(RootdCheckpointResponse, payload_len));
+    assert!(offset_of!(ProviderReply, value0) == offset_of!(RootdCheckpointResponse, value0));
+    assert!(offset_of!(ProviderReply, value1) == offset_of!(RootdCheckpointResponse, value1));
+    assert!(offset_of!(ProviderReply, payload) == RootdCheckpointResponse::PREFIX_LEN);
+    assert!(provider_wire::BYTES * PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES
+        <= COMMERCIAL_MAX_PROTOCOL_PAYLOAD_CAPACITY);
+};
+
+/// The current IPC ABI accepts only positive relative milliseconds. Never
+/// round UP: if less than one tick remains, decline to start a new call.
+fn charge_budget_ms_at(deadline_ns: u64, now_ns: u64) -> Result<u64, i32> {
+    let remaining_ms = deadline_ns.saturating_sub(now_ns) / 1_000_000;
+    if remaining_ms == 0 {
+        return Err(ETIMEDOUT);
+    }
+    Ok(remaining_ms.min(IPC_BOOT_CONTROL_HARD_LIMIT_MS))
+}
+
+fn rootd_transact_with(
+    charge_deadline_ns: Option<u64>,
+    mut call: impl FnMut(u64, u64) -> (i64, Option<ProviderReply>),
+) -> Result<ProviderReply, i32> {
+    for attempt in 0..2 {
+        let (endpoint, cached) = rootd_endpoint()?;
+        // Measure after endpoint resolution, including any refresh, so a
+        // cached-handle retry spends the original deadline, not a new one.
+        let timeout_ms = match charge_deadline_ns {
+            Some(deadline) => charge_budget_ms_at(deadline, syscall::monotonic_nanos())?,
+            None => IPC_BOOT_CONTROL_HARD_LIMIT_MS,
+        };
+        let (received, reply) = call(endpoint, timeout_ms);
+        if let Some(reply) = reply {
+            return Ok(reply);
+        }
+        ROOTD_ENDPOINT.store(0, Ordering::Release);
+        if attempt == 0 && cached && received < 0 && errno_of(received) != ETIMEDOUT {
+            continue;
+        }
+        return Err(if received < 0 { errno_of(received) } else { EPROTO });
     }
     Err(EPROTO)
 }
-fn rootd_request(op:u16,payload:&[u8])->Result<CommercialMaxProtocolRequest,i32>{
-    let pid=self_pid()?;
-    let tid=unsafe{syscall::syscall0(SYS_GETTID)};
-    if tid<=0{return Err(EINVAL)}
-    let mut req=CommercialMaxProtocolRequest::default();
-    if payload.len()>req.payload.len(){return Err(EINVAL)}
-    req.header.version=COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
-    req.header.protocol=COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR;
-    req.header.op=op;
-    req.header.subject_pid=pid;
-    req.header.subject_tid=tid as u64;
-    req.payload_len=payload.len() as u32;
-    req.payload[..payload.len()].copy_from_slice(payload);
-    Ok(req)
+
+fn rootd_transact_compact<const N: usize>(
+    header: CommercialMaxProtocolHeader, payload: &[u8], reply_payload_capacity: usize,
+    charge_deadline_ns: Option<u64>,
+) -> Result<ProviderReply, i32> {
+    let mut req = CompactProviderRequest {
+        prefix: RootdCheckpointRequestPrefix {
+            header, service: 0, cursor: 0, payload_len: payload.len() as u32, reserved: 0,
+        },
+        payload: [0; N],
+    };
+    req.payload.get_mut(..payload.len()).ok_or(EINVAL)?.copy_from_slice(payload);
+    let request_len = size_of::<RootdCheckpointRequestPrefix>() + payload.len();
+    let reply_capacity = RootdCheckpointResponse::PREFIX_LEN + reply_payload_capacity;
+    rootd_transact_with(charge_deadline_ns, |endpoint, timeout_ms| {
+        let mut reply = ProviderReply::empty();
+        // SAFETY: Both exact prefixes fit initialized, live objects for the
+        // synchronous call. A short reply is not accepted as payload bytes.
+        let received = unsafe { syscall::syscall6(
+            SYS_RUSTOS_IPC_CALL_BOUNDED, endpoint,
+            (&req as *const CompactProviderRequest<N>) as u64, request_len as u64,
+            (&mut reply as *mut ProviderReply) as u64, reply_capacity as u64,
+            timeout_ms,
+        ) };
+        (received, reply.matches_compact(header, received, reply_capacity).then_some(reply))
+    })
+}
+
+fn rootd_transact_full(
+    header: CommercialMaxProtocolHeader, payload: &[u8], charge_deadline_ns: Option<u64>,
+) -> Result<ProviderReply, i32> {
+    let mut req = CommercialMaxProtocolRequest {
+        header, payload_len: payload.len() as u32, ..CommercialMaxProtocolRequest::default()
+    };
+    req.payload.get_mut(..payload.len()).ok_or(EINVAL)?.copy_from_slice(payload);
+    rootd_transact_with(charge_deadline_ns, |endpoint, timeout_ms| {
+        let mut reply = CommercialMaxProtocolResponse::default();
+        let got = unsafe { syscall::syscall6(
+            SYS_RUSTOS_IPC_CALL_BOUNDED, endpoint,
+            (&req as *const CommercialMaxProtocolRequest) as u64,
+            size_of::<CommercialMaxProtocolRequest>() as u64,
+            (&mut reply as *mut CommercialMaxProtocolResponse) as u64,
+            size_of::<CommercialMaxProtocolResponse>() as u64,
+            timeout_ms,
+        ) };
+        if got >= 0 && got as usize == size_of::<CommercialMaxProtocolResponse>()
+            && reply.is_valid_envelope_for(&req) && reply.descriptor_count == 0
+            && reply.payload_len as usize <= provider_wire::BYTES
+        {
+            let mut decoded = ProviderReply::empty();
+            decoded.header = reply.header;
+            decoded.status = reply.status;
+            decoded.payload_len = reply.payload_len;
+            decoded.value0 = reply.value0;
+            decoded.value1 = reply.value1;
+            decoded.payload.copy_from_slice(&reply.payload[..provider_wire::BYTES]);
+            (got, Some(decoded))
+        } else {
+            (got, None)
+        }
+    })
+}
+
+fn rootd_transact(
+    provider: u64, op: u16, payload: &[u8], charge_deadline_ns: Option<u64>,
+) -> Result<ProviderReply, i32> {
+    let pid = self_pid()?;
+    // SAFETY: gettid takes no arguments; it is per worker and never cached.
+    let tid = unsafe { syscall::syscall0(SYS_GETTID) };
+    if tid <= 0 { return Err(EINVAL) }
+    let header = CommercialMaxProtocolHeader {
+        version: COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+        protocol: COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+        op, subject_pid: pid, subject_tid: tid as u64,
+        ..CommercialMaxProtocolHeader::default()
+    };
+    // Compact is a matched-image, explicit diagnostic mode. The full
+    // envelope remains the default: cross-boot testing found lower UDP
+    // socket median but a worse p99 with compact accounting traffic.
+    // Never switch wire forms after a timeout or malformed response.
+    if provider != IPC_SERVICE_NETD || option_env!("RUSTOS_NETD_COMPACT_PROVIDER_RPC") != Some("1") {
+        return rootd_transact_full(header, payload, charge_deadline_ns);
+    }
+    if op == COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH {
+        rootd_transact_compact::<{ provider_wire::BYTES * PROVIDER_RECEIPT_ACK_BATCH_MAX_FRAMES }>(
+            header, payload, 0, charge_deadline_ns,
+        )
+    } else {
+        rootd_transact_compact::<{ provider_wire::BYTES }>(
+            header, payload, provider_wire::BYTES, charge_deadline_ns,
+        )
+    }
 }
 /// Stateless transport; must be invoked AFTER releasing all local state
 /// locks. Exact service identity and the client Job are checked by rootd.
 pub fn call_rootd(frame:Frame)->Result<Frame,i32>{
+    call_rootd_with_deadline(frame, None)
+}
+
+/// A netd first-charge attempt spends its original caller's monotonic budget.
+/// Refunds and cancellation are independent of the failed caller's deadline.
+pub fn call_rootd_charge_until(frame: Frame, deadline_ns: u64) -> Result<Frame, i32> {
+    if !matches!((frame.phase, frame.operation), (Phase::Request, Operation::Charge)) {
+        return Err(EINVAL);
+    }
+    call_rootd_with_deadline(frame, Some(deadline_ns))
+}
+
+fn call_rootd_with_deadline(frame: Frame, charge_deadline_ns: Option<u64>) -> Result<Frame, i32> {
     if !frame.valid(){return Err(EINVAL)}
     let op=match (frame.phase,frame.operation){
         (Phase::Request,Operation::Charge)=>
@@ -425,8 +580,7 @@ pub fn call_rootd(frame:Frame)->Result<Frame,i32>{
     };
     if frame.provider_pid!=self_pid()?{return Err(EINVAL)}
     let bytes=provider_wire::encode(frame).map_err(|_|EINVAL)?;
-    let req=rootd_request(op,&bytes)?;
-    let reply=rootd_transact(&req)?;
+    let reply=rootd_transact(frame.provider_service,op,&bytes,charge_deadline_ns)?;
     if reply.status!=0{return Err(reply.status)}
     if reply.value0!=0||reply.value1!=0{return Err(EPROTO)}
     if reply.payload_len as usize!=provider_wire::BYTES{return Err(EPROTO)}
@@ -450,8 +604,13 @@ pub fn acknowledge_batch(frames:&[Frame])->Result<u64,i32>{
             ||f.provider_pid!=pid{return Err(EINVAL)}
         payload.extend_from_slice(&provider_wire::encode(*f).map_err(|_|EINVAL)?);
     }
-    let req=rootd_request(COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH,&payload)?;
-    let reply=rootd_transact(&req)?;
+    // A mixed-provider batch remains subject to rootd's existing validation.
+    let provider=if frames.iter().all(|f|f.provider_service==IPC_SERVICE_NETD) {
+        IPC_SERVICE_NETD
+    } else {
+        0
+    };
+    let reply=rootd_transact(provider,COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH,&payload,None)?;
     if reply.status!=0{return Err(reply.status)}
     if reply.payload_len!=0||reply.value1!=n as u64||reply.value0>>n!=0{
         return Err(EPROTO)
@@ -460,7 +619,44 @@ pub fn acknowledge_batch(frames:&[Frame])->Result<u64,i32>{
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bounded_charge_budget_never_rounds_up_or_restarts() {
+        assert_eq!(super::charge_budget_ms_at(0, 0), Err(110));
+        assert_eq!(super::charge_budget_ms_at(2_000_000, 1_000_001), Err(110));
+        assert_eq!(super::charge_budget_ms_at(2_000_000, 1_000_000), Ok(1));
+        assert_eq!(super::charge_budget_ms_at(4_500_000, 1_000_000), Ok(3));
+        assert_eq!(super::charge_budget_ms_at(4_500_000, 3_000_000), Ok(1));
+        assert_eq!(super::charge_budget_ms_at(u64::MAX, 0), Ok(super::IPC_BOOT_CONTROL_HARD_LIMIT_MS));
+    }
+
     use super::*;
+    #[test]
+    fn compact_provider_reply_rejects_wrong_shape_without_a_transport_retry() {
+        let prefix = RootdCheckpointResponse::PREFIX_LEN;
+        let mut reply = ProviderReply::empty();
+        let header = CommercialMaxProtocolHeader {
+            version: COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
+            protocol: COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
+            op: COMMERCIAL_MAX_ROOTD_OP_PROVIDER_SESSION_CHARGE,
+            subject_pid: 33, subject_tid: 34,
+            ..CommercialMaxProtocolHeader::default()
+        };
+        reply.header = header;
+        reply.payload_len = provider_wire::BYTES as u32;
+        let exact = prefix + provider_wire::BYTES;
+        assert!(reply.matches_compact(header, exact as i64, exact));
+        assert!(!reply.matches_compact(header, (exact - 1) as i64, exact));
+        assert!(!reply.matches_compact(header, (exact + 1) as i64, exact));
+        assert!(!reply.matches_compact(header, exact as i64, prefix));
+        assert!(!reply.matches_compact(header, -i64::from(ETIMEDOUT), exact));
+        reply.header.subject_tid += 1;
+        assert!(!reply.matches_compact(header, exact as i64, exact));
+        reply.header = header;
+        reply.payload_len = 0;
+        reply.status = 13;
+        assert!(reply.matches_compact(header, prefix as i64, exact));
+    }
+
     #[test]
     fn lost_charge_ack_reuses_identity_and_cannot_activate(){
         let mut b=ProviderClient::new(3,12,7).unwrap();

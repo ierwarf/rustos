@@ -1,6 +1,55 @@
 // SPDX-License-Identifier: MIT
+//! PE admission, dependency loading, import binding and segment mapping.
 
-fn map_pe_segments_fd(
+#[path = "pe_runtime.rs"]
+mod runtime;
+
+use runtime::{
+    BUILTIN_SYSTEM_DLL_ALIASES, SystemDllEntry, build_windows_runtime_blob,
+    canonical_system_dll_name_bytes, dll_name_eq, file_name_from_path,
+    load_system_dll_registry, map_data_pages_from_image, open_readonly, parse_ascii_u32,
+    pe_map_flags, read_c_string_at_rva, read_import_name_at_rva, write_u64_at_rva,
+};
+use super::{
+    ENOEXEC, ENOMEM, EOVERFLOW, SYS_CLOSE, align_up, debug_line, byte_admission_errno,
+    read_exact_at, read_u16, read_u32, read_u64, syscall1,
+};
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use rustos_image_admission::{
+    admit_pe64_image_headers, apply_pe64_base_relocations, validate_pe64_import_table,
+};
+use rustos_user_abi::deadline::AbsoluteDeadline;
+use rustos_user_abi::syscall::{
+    PROC_BROKER_MAP_PRIVATE, PROC_BROKER_MAP_READ, PROC_BROKER_USER_SPACE_BASE,
+    PROC_BROKER_USER_SPACE_END_EXCLUSIVE, RustosProcSetWindowsRuntimeBrokerArgs,
+};
+
+pub(super) const PE_DOS_HEADER_SIZE: usize = 64;
+const PE_SIGNATURE_SIZE: usize = 4;
+const PE_FILE_HEADER_SIZE: usize = 20;
+const PE_SECTION_HEADER_SIZE: usize = 40;
+const PE_OPTIONAL_MAGIC_PE32_PLUS: u16 = 0x20b;
+const PE_MACHINE_AMD64: u16 = 0x8664;
+const PE_FILE_DLL: u16 = 0x2000;
+const PE_DIRECTORY_EXPORT: usize = 0;
+const PE_DIRECTORY_IMPORT: usize = 1;
+const PE_DIRECTORY_BASERELOC: usize = 5;
+pub(super) const PE_LOAD_OFFSET: u64 = loaderd::aslr::MAIN_START;
+const PE_MAX_SECTIONS: u16 = 128;
+pub(super) const PE_MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const PE_MAX_IMPORT_MODULES: usize = 64;
+const PE_MAX_IMPORTS: usize = 65_536;
+pub(super) const PE_MAX_FORWARDER_DEPTH: usize = 8;
+/// Longest import DLL name that can still match a built-in system DLL alias.
+const PE_MAX_DLL_NAME_BYTES: usize = 256;
+/// Largest function table accepted from an untrusted export directory.
+const PE_MAX_EXPORTS: u32 = 65_536;
+/// Total bytes copied out of an image into name tables (imports or exports).
+const PE_MAX_NAME_TABLE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn map_pe_segments_fd(
     fd: i32,
     prepare_handle: u64,
     exec_path: &str,
@@ -559,13 +608,6 @@ fn pe_layout_errno(error: loaderd::pe_layout::PeLayoutError) -> i32 {
     }
 }
 
-fn byte_admission_errno(error: ByteAdmissionError) -> i32 {
-    match error {
-        ByteAdmissionError::AddressOverflow => EOVERFLOW,
-        _ => ENOEXEC,
-    }
-}
-
 fn ensure_system_dll_loaded(
     requested: &[u8],
     modules: &mut Vec<LoadedPeModule>,
@@ -878,5 +920,33 @@ fn patch_export_i32(module: &mut LoadedPeModule, symbol: &[u8], value: i32) -> R
         return Err(ENOEXEC);
     }
     module.image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+pub(super) fn validate_pe_fd(fd: i32, dos_header_prefix: &[u8]) -> Result<(), i32> {
+    let mut dos_header = [0_u8; PE_DOS_HEADER_SIZE];
+    dos_header[..dos_header_prefix.len()].copy_from_slice(dos_header_prefix);
+    if dos_header_prefix.len() < PE_DOS_HEADER_SIZE {
+        read_exact_at(fd, 0, &mut dos_header)?;
+    }
+    let pe_offset = read_u32(&dos_header, 0x3c) as u64;
+    if pe_offset < PE_DOS_HEADER_SIZE as u64 || pe_offset > i32::MAX as u64 {
+        return Err(ENOEXEC);
+    }
+    let mut header = [0_u8; PE_SIGNATURE_SIZE + PE_FILE_HEADER_SIZE + 2];
+    read_exact_at(fd, pe_offset, &mut header)?;
+    if header[..PE_SIGNATURE_SIZE] != *b"PE\0\0" {
+        return Err(ENOEXEC);
+    }
+    if read_u16(&header, 4) != PE_MACHINE_AMD64 {
+        return Err(ENOEXEC);
+    }
+    let optional_header_size = read_u16(&header, 20);
+    if optional_header_size < 2 {
+        return Err(ENOEXEC);
+    }
+    if read_u16(&header, PE_SIGNATURE_SIZE + PE_FILE_HEADER_SIZE) != PE_OPTIONAL_MAGIC_PE32_PLUS {
+        return Err(ENOEXEC);
+    }
     Ok(())
 }

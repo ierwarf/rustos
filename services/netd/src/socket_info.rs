@@ -492,6 +492,9 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                             socket.options.send_buffer = clamped;
                         } else {
                             socket.options.recv_buffer = clamped;
+                            if matches!(socket.transport, InetTransport::Udp(_)) {
+                                socket.options.udp_recv_buffer_set = true;
+                            }
                         }
                         let transport = socket.transport;
                         let new_rx = socket.options.recv_buffer as usize;
@@ -500,7 +503,7 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                         if let InetTransport::Tcp(handle) = transport {
                             if let Some(stack) = state.inet.as_mut() {
                                 let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-                                if tcp_sock.state() == tcp::State::Closed {
+                                if tcp_sock.state() == tcp::State::Closed && tcp_sock.send_capacity() != 0 {
                                     *tcp_sock = new_tcp_socket(new_rx, new_tx);
                                     // The replacement socket starts from smoltcp
                                     // defaults: restore NODELAY/KEEPALIVE/TTL.
@@ -513,12 +516,19 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
                         if let InetTransport::Udp(handle) = transport {
                             if request.arg2 == linux_abi::SO_RCVBUF {
                                 if let Some(stack) = state.inet.as_mut() {
-                                    inet_datagram::resize_udp_receive_buffer(stack, handle, new_rx);
+                                    if stack.sockets.get::<udp::Socket>(handle).packet_send_capacity() != 0 {
+                                        inet_datagram::resize_udp_receive_buffer(stack, handle, new_rx);
+                                    }
                                 }
                             }
                         }
                     }
                     _ => return libc::ENOPROTOOPT,
+                }
+                if request.arg2 == linux_abi::SO_RCVBUF {
+                    // This is the authoritative value chosen (including clamps)
+                    // by the owner above, not the requested or allocated size.
+                    socket_options_arena::publish(request.socket_token, Some(socket.options.recv_buffer));
                 }
                 return 0;
             }

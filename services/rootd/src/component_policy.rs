@@ -293,7 +293,7 @@ pub(super) fn preflight() -> Result<(), ManifestError> {
     validate_routes(
         &BOOTSTRAP_MANIFEST,
         &POST_INIT_MANIFEST,
-        &SERVICE_ROUTING_MANIFEST,
+        SERVICE_ROUTING_MANIFEST,
     )?;
     validate_roles(
         &BOOTSTRAP_MANIFEST,
@@ -418,9 +418,6 @@ mod tests {
                 // reads its authenticated manifest's files through vfsd.
                 IPC_SERVICE_PAGERD => target == IPC_SERVICE_VFSD,
                 IPC_SERVICE_INPUTD => target == IPC_SERVICE_NETD,
-                // Added with filesystem-visible AF_UNIX names: netd creates the
-                // socket inode through vfsd.
-                IPC_SERVICE_NETD => target == IPC_SERVICE_VFSD,
                 IPC_SERVICE_SESSIOND => matches!(
                     target,
                     IPC_SERVICE_LOADERD
@@ -428,7 +425,7 @@ mod tests {
                         | IPC_SERVICE_UISERVER
                         | IPC_SERVICE_VFSD
                 ),
-                IPC_SERVICE_UISERVER => matches!(target, IPC_SERVICE_INPUTD | IPC_SERVICE_VFSD),
+                IPC_SERVICE_UISERVER => target == IPC_SERVICE_VFSD,
                 IPC_SERVICE_DEVMGRD => {
                     matches!(target, IPC_SERVICE_SESSIOND | IPC_SERVICE_UISERVER)
                 }
@@ -456,29 +453,29 @@ mod tests {
             validate_routes(
                 &BOOTSTRAP_MANIFEST,
                 &POST_INIT_MANIFEST,
-                &SERVICE_ROUTING_MANIFEST
+                SERVICE_ROUTING_MANIFEST
             ),
             Ok(())
         );
-        let mut invalid = SERVICE_ROUTING_MANIFEST;
+        let mut invalid = SERVICE_ROUTING_MANIFEST.to_vec();
         invalid[0].target = invalid[0].subject;
         assert_eq!(
             validate_routes(&BOOTSTRAP_MANIFEST, &POST_INIT_MANIFEST, &invalid),
             Err(ManifestError::InvalidRoute)
         );
-        invalid = SERVICE_ROUTING_MANIFEST;
+        invalid = SERVICE_ROUTING_MANIFEST.to_vec();
         invalid[1] = invalid[0];
         assert_eq!(
             validate_routes(&BOOTSTRAP_MANIFEST, &POST_INIT_MANIFEST, &invalid),
             Err(ManifestError::InvalidRoute)
         );
-        invalid = SERVICE_ROUTING_MANIFEST;
+        invalid = SERVICE_ROUTING_MANIFEST.to_vec();
         invalid[0].subject = u64::MAX;
         assert_eq!(
             validate_routes(&BOOTSTRAP_MANIFEST, &POST_INIT_MANIFEST, &invalid),
             Err(ManifestError::InvalidRoute)
         );
-        invalid = SERVICE_ROUTING_MANIFEST;
+        invalid = SERVICE_ROUTING_MANIFEST.to_vec();
         invalid[0].target = u64::MAX;
         assert_eq!(
             validate_routes(&BOOTSTRAP_MANIFEST, &POST_INIT_MANIFEST, &invalid),

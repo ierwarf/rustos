@@ -58,6 +58,7 @@ pub(super) fn serve(endpoint: u64) {
     let dvm_ingress_log_state = Arc::new(DvmIngressLogState::default());
     start_dvm_ingestion_worker(Arc::clone(&queue), Arc::clone(&dvm_ingress_log_state));
     let mut request_buf = [0_u8; IPC_MAX_INLINE_BYTES];
+    let mut read_payload = [0_u8; INPUTD_READ_PAYLOAD_CAPACITY];
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
     let mut sender_tid = 0_u64;
@@ -111,61 +112,24 @@ pub(super) fn serve(endpoint: u64) {
                 &mut sender_pid,
                 &mut sender_tid,
             )
-        } else if request_size == size_of::<InputdPointerSurfaceRequest>() {
-            let request = read_unaligned::<InputdPointerSurfaceRequest>(&request_buf);
-            let mut response = InputdIpcResponse {
-                version: INPUTD_IPC_ABI_VERSION,
-                op: request.op,
-                ..InputdIpcResponse::default()
-            };
-            // Authenticate before taking the queue lock or emitting any
-            // diagnostic: an unauthorized sender must cost neither.
-            response.status = if rustos_svc_runtime::ipc::validate_service_owner(
-                IPC_SERVICE_UISERVER,
-                sender_pid,
-            ) < 0
-            {
-                libc::EACCES
-            } else {
-                debug_line("inputd: pointer surface request received");
-                let status = {
-                    let mut queue = lock_input_queue(&queue);
-                    dispatch_pointer_surface_request(&request, &mut queue)
-                };
-                debug_line("inputd: pointer surface state applied");
-                status
-            };
-            response.approved_len = (response.status == 0) as u64;
-            log_dvm_ingress_observations(&queue, &dvm_ingress_log_state);
-            reply_recv_input_request(
-                endpoint,
-                reply_cap,
-                (&response as *const InputdIpcResponse).cast::<u8>(),
-                size_of::<InputdIpcResponse>(),
-                &mut request_buf,
-                &mut reply_cap,
-                &mut sender_pid,
-                &mut sender_tid,
-            )
         } else if request_size == size_of::<InputdIpcRequest>() {
             let request = read_unaligned::<InputdIpcRequest>(&request_buf);
             if request.op == INPUTD_IPC_OP_READ {
-                let mut response = InputdReadResponse::default();
-                response.header.status = match admit_read(
-                    request_size, &request, (sender_pid, sender_tid), check_read_descriptor,
-                ) {
-                    Ok(()) => {
-                        let mut queue = lock_input_queue(&queue);
-                        dispatch_read(&request, &mut response, &mut queue)
-                    }
-                    Err(errno) => errno,
-                };
+                let mut response = InputdReadHeader::default();
+                let result = admit_read(request_size, &request, (sender_pid, sender_tid)).and_then(|()| {
+                    let mut queue = lock_input_queue(&queue);
+                    dispatch_read(&request, &mut queue, &mut read_payload, commit_read_copyout)
+                });
+                match result {
+                    Ok(len) => response.copied_len = len as u32,
+                    Err(errno) => response.status = errno,
+                }
                 log_dvm_ingress_observations(&queue, &dvm_ingress_log_state);
                 reply_recv_input_request(
                     endpoint,
                     reply_cap,
-                    (&response as *const InputdReadResponse).cast::<u8>(),
-                    INPUTD_READ_HEADER_BYTES + response.header.payload_len as usize,
+                    (&response as *const InputdReadHeader).cast::<u8>(),
+                    INPUTD_READ_HEADER_BYTES,
                     &mut request_buf,
                     &mut reply_cap,
                     &mut sender_pid,
@@ -240,13 +204,12 @@ fn admit_read(
     size: usize,
     request: &InputdIpcRequest,
     (pid, tid): (u64, u64),
-    check: impl FnOnce(&InputdIpcRequest) -> Result<(), i32>,
 ) -> Result<(), i32> {
     validate(size, request)?;
     if request.op != INPUTD_IPC_OP_READ || !identity_is_exact_sender(request.pid, request.tid, pid, tid) {
         return Err(libc::EACCES);
     }
-    check(request)
+    Ok(())
 }
 
 /// These failures cannot be repaired by retrying the same live endpoint.
@@ -397,7 +360,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_read_checks_the_descriptor_of_the_exact_authenticated_sender() {
+    fn a_read_matches_the_exact_authenticated_sender_before_staging() {
         let request = InputdIpcRequest {
             version: INPUTD_IPC_ABI_VERSION,
             op: INPUTD_IPC_OP_READ,
@@ -406,16 +369,14 @@ mod tests {
             fd: 3,
             access: INPUTD_ACCESS_NATIVE,
             requested_len: 256,
+            flags: INPUTD_READ_FLAG_NONBLOCK,
+            read_permit: 1,
             ..InputdIpcRequest::default()
         };
         let size = size_of::<InputdIpcRequest>();
-        assert_eq!(admit_read(size, &request, (11, 17), |_| unreachable!()), Err(libc::EACCES));
-        assert_eq!(admit_read(size, &request, (12, 16), |_| unreachable!()), Err(libc::EACCES));
-        assert_eq!(admit_read(size, &request, (11, 16), |_| Err(libc::EBADF)), Err(libc::EBADF));
-        assert_eq!(admit_read(size, &request, (11, 16), |received| {
-            assert_eq!(*received, request);
-            Ok(())
-        }), Ok(()));
+        assert_eq!(admit_read(size, &request, (11, 17)), Err(libc::EACCES));
+        assert_eq!(admit_read(size, &request, (12, 16)), Err(libc::EACCES));
+        assert_eq!(admit_read(size, &request, (11, 16)), Ok(()));
     }
 
     #[test]

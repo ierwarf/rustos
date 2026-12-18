@@ -4,6 +4,19 @@ use super::*;
 pub(super) const WAITSET_NO_SLOT: u32 = u32::MAX;
 const WAITSET_INDEX_BUCKETS: usize = 256;
 
+/// Admit sixteen threads each arming the maximum poll/epoll set, including
+/// epoll's own control observation. This is an observation count, not a task
+/// count: smaller waits can use the rest of the same system-wide pool.
+pub(super) const WAITSET_SLAB_CAPACITY: usize = 16 * WAITSET_MAX_OBSERVATIONS;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WaitSetArm {
+    anchor: u32,
+    nonce: u64,
+    task_id: u64,
+    process_id: u64,
+}
+
 pub(super) static TASK_WAITER_COUNTS: [AtomicUsize; WAITSET_INDEX_BUCKETS] =
     [const { AtomicUsize::new(0) }; WAITSET_INDEX_BUCKETS];
 
@@ -21,6 +34,7 @@ pub(super) struct WaiterTable {
     pub(super) slots: alloc::vec::Vec<Option<WaitSetWaiter>>,
     pub(super) active_count: usize,
     free_head: u32,
+    last_arm_nonce: u64,
     next_free: alloc::vec::Vec<u32>,
     pub(super) object_heads: [u32; WAITSET_INDEX_BUCKETS],
     object_prev: alloc::vec::Vec<u32>,
@@ -32,53 +46,22 @@ pub(super) struct WaiterTable {
 
 impl WaiterTable {
     pub(super) fn boxed() -> alloc::boxed::Box<Self> {
+        // The lazy-static constructor runs before publishing the registry
+        // lock. No reserve, allocation, or frees happen in the raw lock.
+        let capacity = WAITSET_SLAB_CAPACITY;
         alloc::boxed::Box::new(Self {
-            slots: alloc::vec::Vec::new(),
+            slots: alloc::vec::Vec::with_capacity(capacity),
             active_count: 0,
             free_head: WAITSET_NO_SLOT,
-            next_free: alloc::vec::Vec::new(),
+            last_arm_nonce: 0,
+            next_free: alloc::vec::Vec::with_capacity(capacity),
             object_heads: [WAITSET_NO_SLOT; WAITSET_INDEX_BUCKETS],
-            object_prev: alloc::vec::Vec::new(),
-            object_next: alloc::vec::Vec::new(),
+            object_prev: alloc::vec::Vec::with_capacity(capacity),
+            object_next: alloc::vec::Vec::with_capacity(capacity),
             task_heads: [WAITSET_NO_SLOT; WAITSET_INDEX_BUCKETS],
-            task_prev: alloc::vec::Vec::new(),
-            task_next: alloc::vec::Vec::new(),
+            task_prev: alloc::vec::Vec::with_capacity(capacity),
+            task_next: alloc::vec::Vec::with_capacity(capacity),
         })
-    }
-
-    pub(super) fn free_count(&self) -> usize {
-        self.slots.len() - self.active_count
-    }
-
-    pub(super) fn try_reserve_slots(&mut self, additional: usize) -> Result<(), i64> {
-        if additional == 0 {
-            return Ok(());
-        }
-        let Some(new_total) = self.slots.len().checked_add(additional) else {
-            return Err(LINUX_ENOMEM);
-        };
-        if u32::try_from(new_total).is_err() || new_total >= WAITSET_NO_SLOT as usize {
-            return Err(LINUX_ENOMEM);
-        }
-        self.slots
-            .try_reserve(additional)
-            .map_err(|_| LINUX_ENOMEM)?;
-        self.next_free
-            .try_reserve(additional)
-            .map_err(|_| LINUX_ENOMEM)?;
-        self.object_prev
-            .try_reserve(additional)
-            .map_err(|_| LINUX_ENOMEM)?;
-        self.object_next
-            .try_reserve(additional)
-            .map_err(|_| LINUX_ENOMEM)?;
-        self.task_prev
-            .try_reserve(additional)
-            .map_err(|_| LINUX_ENOMEM)?;
-        self.task_next
-            .try_reserve(additional)
-            .map_err(|_| LINUX_ENOMEM)?;
-        Ok(())
     }
 
     pub(super) fn count_for_task(&self, task_id: u64) -> usize {
@@ -96,7 +79,7 @@ impl WaiterTable {
         count
     }
 
-    pub(super) fn install(&mut self, waiter: WaitSetWaiter) {
+    fn install(&mut self, waiter: WaitSetWaiter) -> u32 {
         let idx = if self.free_head != WAITSET_NO_SLOT {
             let idx = self.free_head as usize;
             self.free_head = self.next_free[idx];
@@ -104,6 +87,7 @@ impl WaiterTable {
             idx
         } else {
             let idx = self.slots.len();
+            assert!(idx < WAITSET_SLAB_CAPACITY, "arm preflight owns every slot");
             self.slots.push(None);
             self.next_free.push(WAITSET_NO_SLOT);
             self.object_prev.push(WAITSET_NO_SLOT);
@@ -138,6 +122,7 @@ impl WaiterTable {
         self.task_heads[tb] = idx as u32;
         // ORDERING: publish occupancy only after linking the slot by task.
         TASK_WAITER_COUNTS[tb].fetch_add(1, Ordering::Release);
+        idx as u32
     }
 
     pub(super) fn remove_slot(&mut self, idx: usize) {
@@ -205,56 +190,38 @@ impl WaiterTable {
             }
         }
     }
+    /// Whole-arm identity. Every removal route retires all observations
+    /// owned by this task/process in one lock section. The anchor therefore
+    /// witnesses the entire arm; its nonce prevents ABA on slot reuse.
+    pub(super) fn arm_is_live(&self, arm: WaitSetArm) -> bool {
+        self.slots.get(arm.anchor as usize).copied().flatten()
+            .is_some_and(|waiter| {
+                waiter.arm_nonce == arm.nonce && matches_owner(waiter, arm.task_id, arm.process_id)
+            })
+    }
+
+    /// Older single-observation callers do not hold the registration receipt.
+    /// Compare the exact registration order, including duplicates. Install
+    /// pushes at the bucket head, so the owned rows are in reverse order.
     pub(super) fn matches(
         &self,
         task_id: u64,
         process_id: u64,
         observations: &[ProviderObservation],
     ) -> bool {
-        let mut matched = 0usize;
+        let mut expected = observations.iter().rev();
         let mut cur = self.task_heads[task_bucket(task_id)];
         while cur != WAITSET_NO_SLOT {
             let idx = cur as usize;
-            if let Some(waiter) = self.slots[idx] {
-                if matches_owner(waiter, task_id, process_id) {
-                    if !observations.contains(&waiter.observation) {
-                        return false;
-                    }
-                    matched += 1;
-                }
+            if let Some(waiter) = self.slots[idx]
+                && matches_owner(waiter, task_id, process_id)
+                && expected.next() != Some(&waiter.observation)
+            {
+                return false;
             }
             cur = self.task_next[idx];
         }
-        if matched != observations.len() {
-            return false;
-        }
-        // `contains` plus equal lengths does not distinguish [A, A] from
-        // [A, B]. Compare multiplicities, without allocating under the lock.
-        for (i, observation) in observations.iter().enumerate() {
-            if observations[..i].contains(observation) {
-                continue;
-            }
-            let expected = observations
-                .iter()
-                .filter(|item| *item == observation)
-                .count();
-            let mut actual = 0;
-            let mut cur = self.task_heads[task_bucket(task_id)];
-            while cur != WAITSET_NO_SLOT {
-                let idx = cur as usize;
-                if self.slots[idx].is_some_and(|waiter| {
-                    matches_owner(waiter, task_id, process_id)
-                        && waiter.observation == *observation
-                }) {
-                    actual += 1;
-                }
-                cur = self.task_next[idx];
-            }
-            if actual != expected {
-                return false;
-            }
-        }
-        true
+        expected.next().is_none()
     }
 
     pub(super) fn take_matching_batch(
@@ -317,25 +284,30 @@ impl WaiterTable {
         task_id: u64,
         process_id: u64,
         observations: &[ProviderObservation],
-    ) -> Result<(), i64> {
-        let existing = self.count_for_task(task_id);
-        let free = self.free_count();
-        let needed = observations
-            .len()
-            .saturating_sub(free.saturating_add(existing));
-        self.try_reserve_slots(needed)?;
-        // Replacement is one bounded transaction: storage is reserved first, the
-        // prior set is removed, then the complete new set is installed without any
-        // fallible step mid-update.
+    ) -> Result<WaitSetArm, i64> {
+        debug_assert!(!observations.is_empty());
+        let available = WAITSET_SLAB_CAPACITY - self.active_count;
+        if observations.len() > available
+            && observations.len() - available > self.count_for_task(task_id)
+        {
+            return Err(LINUX_EBUSY);
+        }
+        let nonce = self.last_arm_nonce.checked_add(1).ok_or(LINUX_EOVERFLOW)?;
+        self.last_arm_nonce = nonce;
+        // Replacement is one bounded transaction. Capacity and identity are
+        // known before the old arm is removed; installing new rows cannot
+        // allocate or otherwise fail under the lock.
         self.remove_for_task(task_id);
+        let mut anchor = WAITSET_NO_SLOT;
         for observation in observations.iter().copied() {
-            self.install(WaitSetWaiter {
+            anchor = self.install(WaitSetWaiter {
                 task_id,
                 process_id,
                 observation,
+                arm_nonce: nonce,
             });
         }
-        Ok(())
+        Ok(WaitSetArm { anchor, nonce, task_id, process_id })
     }
 }
 

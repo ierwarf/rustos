@@ -16,6 +16,8 @@ use rustos_user_abi::syscall::{
     STREAM_TX_FLAG_RESET, STREAM_TX_FLAG_RETIRED, StreamRingHeader,
 };
 
+pub(super) mod readiness;
+pub(super) mod socket_options;
 pub(super) mod udp;
 pub(super) mod udp_tx;
 
@@ -60,6 +62,8 @@ struct Registry {
     epoch: u64,
     slots: [Option<Slot>; STREAM_RING_SLOTS],
     packet_batch: Option<Arc<SlotBacking>>,
+    readiness: Option<(u64, Arc<SlotBacking>)>,
+    socket_options: Option<(u64, Arc<SlotBacking>)>,
 }
 
 impl Registry {
@@ -68,6 +72,8 @@ impl Registry {
             epoch: 0,
             slots: [const { None }; STREAM_RING_SLOTS],
             packet_batch: None,
+            readiness: None,
+            socket_options: None,
         }
     }
 
@@ -144,6 +150,22 @@ pub(super) fn retire_unpublished() {
         reg.packet_batch.take()
     });
     drop(old_batch);
+    let old_readiness = with_publication(|current| {
+        let mut reg = STREAM.lock();
+        match (&reg.readiness, current) {
+            (Some((epoch, _)), Some((_, _, live))) if *epoch == live => None,
+            _ => reg.readiness.take(),
+        }
+    });
+    drop(old_readiness);
+    let old_options = with_publication(|current| {
+        let mut reg = STREAM.lock();
+        match (&reg.socket_options, current) {
+            (Some((epoch, _)), Some((_, _, live))) if *epoch == live => None,
+            _ => reg.socket_options.take(),
+        }
+    });
+    drop(old_options);
 }
 
 fn sealed_memfd_backing(fd: u64, expected_bytes: usize) -> Result<Arc<SlotBacking>, i64> {
@@ -690,18 +712,12 @@ pub(super) fn epoll_ready_attached(token: u64, events: u32, epoch: u64) -> Optio
 
 fn attached_readiness(token: u64, events: u32, epoll_epoch: Option<u64>) -> Option<(u32, u64)> {
     let binding = with_publication(|p| p)?;
-    if epoll_epoch.is_some_and(|epoch| epoch != binding.2)
-        || !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2)
-    {
+    if epoll_epoch.is_some_and(|epoch| epoch != binding.2) {
         return None;
     }
     // Sample before reading readiness: a transition between checking an
     // empty ring and arming the wait set must publish a newer generation.
-    let generation = broker_ops::waitset_broker_ops::published_provider_readiness(
-        rustos_user_abi::syscall::WAITSET_PROVIDER_NETD,
-        token,
-    )
-    .map_or(1, |(_, generation)| generation);
+    let generation = service_ops::vfs_socket::netd_wait_generation(token, binding.2)?;
     let revents = with_binding(binding, |reg| {
         if reg.epoch != binding.2 {
             return None;
@@ -889,9 +905,7 @@ fn wait_for_stream_event(
     let Some(process_id) = multitask::current_user_process_id() else {
         return Err(LINUX_EINVAL);
     };
-    let generation =
-        broker_ops::waitset_broker_ops::published_provider_readiness(WAITSET_PROVIDER_NETD, token)
-            .map_or(1, |(_, generation)| generation);
+    let generation = service_ops::vfs_socket::netd_wait_generation(token, epoch).unwrap_or(1);
     let observation = [ProviderObservation {
         provider: WAITSET_PROVIDER_NETD,
         object_id: token,

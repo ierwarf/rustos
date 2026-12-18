@@ -125,3 +125,27 @@ fn initial_publication_reserves_custody_before_transfer_and_rolls_back_both_fail
     assert!(body.find("reclaim_unbound_socket_transfers").unwrap()
         < body.rfind("cancel_initial_netd_socket_ref").unwrap());
 }
+
+#[test]
+fn published_wait_generations_follow_live_custody_not_historical_tokens() {
+    let mut registry = Registry::<32>::new();
+    for token in 1..=32 {
+        registry.reserve(token, 7, token).unwrap();
+        registry.note_wait_generation(token, 7, token + 100);
+        registry.note_wait_generation(token, 7, 2); // delayed seed/older publication
+    }
+    for token in 1..=32 {
+        assert_eq!(registry.wait_generation(token, 7), Some(token + 100));
+        assert_eq!(registry.wait_generation(token, 8), None);
+    }
+    registry.release(32).unwrap();
+    assert_eq!(registry.wait_generation(32, 7), None);
+    let work = registry.claim(Phase::Close, 0, None).unwrap();
+    registry.complete(work); // exact authority already proved the epoch dead
+    registry.reserve(32, 8, 33).unwrap();
+    registry.note_wait_generation(32, 7, 9999);
+    assert_eq!(registry.wait_generation(32, 8), Some(1));
+    registry.note_wait_generation(32, 8, 8);
+    assert_eq!(registry.wait_generation(32, 8), Some(8));
+    assert_eq!(registry.wait_generation(31, 7), Some(131));
+}

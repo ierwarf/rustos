@@ -19,6 +19,31 @@ use crate::time::TimeProvider;
 
 const LFN_PADDING: u16 = 0xFFFF;
 
+// One name has at most ceil(255 / 13) LFN slots plus its SFN. Serialize
+// into bounded RAM first so a same-slot rewrite invalidates device
+// mappings and stages a contiguous metadata run, not each field separately.
+struct NameSlots {
+    bytes: [u8; 21 * DIR_ENTRY_SIZE as usize],
+    used: usize,
+}
+
+impl IoBase for NameSlots {
+    type Error = ();
+}
+
+impl Write for NameSlots {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, ()> {
+        let end = self.used.checked_add(bytes.len()).ok_or(())?;
+        self.bytes.get_mut(self.used..end).ok_or(())?.copy_from_slice(bytes);
+        self.used = end;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
 pub(crate) enum DirRawStream<'a, IO: ReadWriteSeek, TP, OCC> {
     File(File<'a, IO, TP, OCC>),
     Root(DiskSlice<FsIoAdapter<'a, IO, TP, OCC>, FsIoAdapter<'a, IO, TP, OCC>>),
@@ -141,6 +166,22 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         let mut stream = self.stream.clone();
         stream.seek(SeekFrom::Start(offset))?;
         DirIter::new(stream, self.fs, true).read_dir_entry()
+    }
+
+    /// Resolve the first matching long or short name, bounding all visited
+    /// raw slots (including deleted and malformed entries).
+    pub fn find_entry_bounded(
+        &self,
+        name: &str,
+        mut remaining_slots: u64,
+    ) -> Result<DirEntry<'a, IO, TP, OCC>, Error<IO::Error>> {
+        let mut iter = self.iter();
+        while let Some(entry) = iter.read_dir_entry_bounded::<true>(&mut remaining_slots)? {
+            if entry.eq_name(name) {
+                return Ok(entry);
+            }
+        }
+        Err(Error::NotFound)
     }
 
     /// Rebinds a decoded entry without seeking through the FAT chain.
@@ -571,6 +612,71 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
         self.rename_internal(src_path, dst_dir, dst_path)
     }
 
+    /// Rewrite a regular file's name in its existing directory slots, when
+    /// the new name fits exactly the same slot count and has no destination.
+    ///
+    /// The caller must serialize directory operations and keep no `File`
+    /// reference to the entry, as for `rename`. The offset is only a lookup
+    /// hint: the source name at that exact offset is checked against the
+    /// media. The optional short name must be minted against a complete,
+    /// unambiguous current index proving both destination LFN/SFN absence and
+    /// absence of the generated SFN under the same directory mutation lock.
+    /// Without that proof the adapter checks the destination on media.
+    /// `Ok(None)` leaves the directory unchanged and permits normal rename.
+    pub fn rewrite_file_name_in_place(
+        &self,
+        source_offset: u64,
+        source_name: &str,
+        dest_name: &str,
+        verified_short_name: Option<[u8; SFN_SIZE]>,
+    ) -> Result<Option<DirEntry<'a, IO, TP, OCC>>, Error<IO::Error>> {
+        if source_offset % u64::from(DIR_ENTRY_SIZE) != 0 || matches!(dest_name, "." | "..") {
+            return Ok(None);
+        }
+        let Some(source) = self.entry_at(source_offset)? else {
+            return Ok(None);
+        };
+        if source.offset_range.0 != source_offset || !source.is_file() || !source.eq_name(source_name) {
+            return Ok(None);
+        }
+        validate_long_name(dest_name)?;
+        let lfn_utf16 = Self::encode_lfn_utf16(dest_name);
+        let slot_count = LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), 0).len() as u64 + 1;
+        if source.offset_range.1 - source_offset != slot_count * u64::from(DIR_ENTRY_SIZE) {
+            return Ok(None);
+        }
+        let short_name = if let Some(name) = verified_short_name {
+            name
+        } else {
+            match self.check_for_existence(dest_name, None)? {
+                DirEntryOrShortName::DirEntry(_) => return Ok(None),
+                DirEntryOrShortName::ShortName(name) => name,
+            }
+        };
+        let mut slots = NameSlots { bytes: [0; 21 * DIR_ENTRY_SIZE as usize], used: 0 };
+        let checksum = lfn_checksum(&short_name);
+        for lfn_entry in LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), checksum) {
+            lfn_entry.serialize(&mut slots).map_err(|()| Error::InvalidInput)?;
+        }
+        let data = source.data.renamed(short_name);
+        data.serialize(&mut slots).map_err(|()| Error::InvalidInput)?;
+        if slots.used as u64 != slot_count * u64::from(DIR_ENTRY_SIZE) {
+            return Err(Error::CorruptedFileSystem);
+        }
+        let mut stream = self.stream.clone();
+        stream.seek(SeekFrom::Start(source_offset))?;
+        stream.write_all(&slots.bytes[..slots.used])?;
+        Ok(Some(DirEntry {
+            data,
+            short_name: ShortName::new(&short_name),
+            #[cfg(feature = "lfn")]
+            lfn_utf16,
+            fs: self.fs,
+            entry_pos: source.entry_pos,
+            offset_range: source.offset_range,
+        }))
+    }
+
     fn rename_internal(
         &self,
         src_name: &str,
@@ -796,11 +902,23 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC> DirIter<'a, IO, TP, OCC> {
 
     #[allow(clippy::type_complexity)]
     fn read_dir_entry(&mut self) -> Result<Option<DirEntry<'a, IO, TP, OCC>>, Error<IO::Error>> {
+        let mut remaining = u64::MAX;
+        self.read_dir_entry_bounded::<false>(&mut remaining)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn read_dir_entry_bounded<const BOUNDED: bool>(
+        &mut self,
+        remaining_slots: &mut u64,
+    ) -> Result<Option<DirEntry<'a, IO, TP, OCC>>, Error<IO::Error>> {
         trace!("DirIter::read_dir_entry");
         let mut lfn_builder = LongNameBuilder::new();
         let mut offset = self.stream.seek(SeekFrom::Current(0))?;
         let mut begin_offset = offset;
         loop {
+            if BOUNDED {
+                *remaining_slots = remaining_slots.checked_sub(1).ok_or(Error::CorruptedFileSystem)?;
+            }
             let raw_entry = DirEntryData::deserialize(&mut self.stream)?;
             offset += u64::from(DIR_ENTRY_SIZE);
             // Check if this is end of dir
@@ -1233,8 +1351,10 @@ impl ShortNameGenerator {
         // padded by ' '
         let mut short_name = [SFN_PADDING; SFN_SIZE];
         // find extension after last dot
-        // Note: short file name cannot start with the extension
-        let dot_index_opt = name[1..].rfind('.').map(|index| index + 1);
+        // A leading dot is part of the basename. Find the actual byte
+        // offset of the final dot rather than slicing through a multibyte
+        // first character (which would panic on valid LFN input).
+        let dot_index_opt = name.rfind('.').filter(|&index| index != 0);
         // copy basename (part of filename before a dot)
         let basename_src = dot_index_opt.map_or(name, |dot_index| &name[..dot_index]);
         let (basename_len, basename_fits, basename_lossy) =

@@ -7,6 +7,7 @@
 
 pub mod early_image;
 pub mod lock_range;
+mod dir_cursor;
 pub mod locks;
 pub mod tmpfs;
 pub mod types;
@@ -35,6 +36,7 @@ use super::{
     linux_abi, multitask, LINUX_EACCES, LINUX_EBADF, LINUX_EINVAL, LINUX_EMFILE, LINUX_ENOENT,
     LINUX_EOVERFLOW, LINUX_EPERM,
 };
+use dir_cursor::{TmpDirCursor, TmpDirCursorGuard};
 use tmpfs::{
     TmpFs, TmpOpenTarget, DEV_SHM_MAX_INODES, DEV_SHM_QUOTA_BYTES, RUN_MAX_INODES,
     RUN_QUOTA_BYTES, TMP_MAX_INODES, TMP_QUOTA_BYTES,
@@ -49,6 +51,7 @@ use types::{
 use virtual_fs::{VirtualDevKind, VirtualProcNode};
 
 pub const AT_FDCWD: i64 = -100;
+pub(super) const TMPFS_GETDENTS_MAX_BYTES: usize = 16 * 1024;
 
 static NEXT_KVFS_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -136,6 +139,7 @@ pub struct KernelVfsDescription {
     read_only: bool,
     backing: KernelVfsBacking,
     cursor: Mutex<u64>,
+    tmp_dir_cursor: TmpDirCursor,
     status_flags: AtomicU32,
     library_binding: Mutex<LibraryBinding>,
 }
@@ -207,6 +211,51 @@ impl KernelVfsObject for KernelVfsDescription {
     }
 }
 
+struct Dirent64Encoder<'a> {
+    dst: &'a mut [u8],
+    used: usize,
+    next: u64,
+}
+
+impl<'a> Dirent64Encoder<'a> {
+    fn new(dst: &'a mut [u8], start: u64) -> Self {
+        Self { dst, used: 0, next: start }
+    }
+
+    fn emit_dots(&mut self, dir_ino: u64) -> Result<bool, i64> {
+        if self.next == 0 && !self.emit(dir_ino, VfsNodeKind::Directory, b".", 1)? {
+            return Ok(false);
+        }
+        if self.next == 1 && !self.emit(dir_ino, VfsNodeKind::Directory, b"..", 2)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn emit(
+        &mut self,
+        ino: u64,
+        kind: VfsNodeKind,
+        name: &[u8],
+        next: u64,
+    ) -> Result<bool, i64> {
+        let len = dirent64_record_len(name.len());
+        if len > self.dst.len() - self.used {
+            return if self.used == 0 { Err(LINUX_EINVAL) } else { Ok(false) };
+        }
+        let record = &mut self.dst[self.used..self.used + len];
+        record.fill(0);
+        write_dirent64_record(record, ino, next as i64, kind.d_type(), name);
+        self.used += len;
+        self.next = next;
+        Ok(true)
+    }
+
+    fn finish(self) -> (usize, u64) {
+        (self.used, self.next)
+    }
+}
+
 impl KernelVfsDescription {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -229,6 +278,7 @@ impl KernelVfsDescription {
             read_only,
             backing,
             cursor: Mutex::new(0),
+            tmp_dir_cursor: TmpDirCursor::new(),
             status_flags: AtomicU32::new(status),
             library_binding: Mutex::new(LibraryBinding::Unknown),
         }
@@ -261,8 +311,21 @@ impl KernelVfsDescription {
         *self.cursor.lock()
     }
 
-    pub fn set_cursor(&self, next: u64) {
+    pub fn set_cursor(&self, next: u64) -> Result<(), i64> {
+        let _gate = self.lock_tmp_dir_cursor()?;
         *self.cursor.lock() = next;
+        Ok(())
+    }
+
+    pub(super) fn is_tmpfs_directory(&self) -> bool {
+        matches!(self.backing, KernelVfsBacking::TmpDir { .. })
+    }
+
+    /// Serializes the shared open-description cursor with seek and copy-out.
+    /// The holder may fault/populate output pages, so contenders yield and
+    /// neither the tmpfs namespace lock nor the cursor spinlock spans copy-out.
+    fn lock_tmp_dir_cursor(&self) -> Result<Option<TmpDirCursorGuard<'_>>, i64> {
+        self.is_tmpfs_directory().then(|| self.tmp_dir_cursor.lock()).transpose()
     }
 
     pub fn meta(&self) -> Result<VfsMeta, i64> {
@@ -444,6 +507,7 @@ impl KernelVfsDescription {
         if matches!(self.backing, KernelVfsBacking::OPathOnly { .. }) {
             return Err(LINUX_EBADF);
         }
+        let _gate = self.lock_tmp_dir_cursor()?;
         let size = self.len() as i128;
         let mut cur = self.cursor.lock();
         let next = match whence {
@@ -462,7 +526,11 @@ impl KernelVfsDescription {
     }
 
     pub fn getdents64(&self, capacity: usize) -> Result<Vec<u8>, i64> {
-        let cap = capacity.min(4096);
+        let cap = capacity.min(if self.is_tmpfs_directory() {
+            TMPFS_GETDENTS_MAX_BYTES
+        } else {
+            4096
+        });
         let mut out = Vec::new();
         out.resize(cap, 0);
         let written = self.getdents64_into(&mut out)?;
@@ -472,10 +540,7 @@ impl KernelVfsDescription {
 
     pub fn getdents64_into(&self, dst: &mut [u8]) -> Result<usize, i64> {
         match &self.backing {
-            KernelVfsBacking::TmpDir { fs, ino } => {
-                let entries = fs.readdir(*ino)?;
-                Self::encode_dirent64_slice(self.node_id, &self.cursor, &entries, dst)
-            }
+            KernelVfsBacking::TmpDir { .. } => self.tmpfs_getdents64_with(dst, |_| Ok(())),
             KernelVfsBacking::EarlyDir { abs_path } => early_image::with_dir_entries(abs_path, |opt| {
                 Self::encode_dirent64_slice(self.node_id, &self.cursor, opt.unwrap_or(&[]), dst)
             })?,
@@ -491,49 +556,50 @@ impl KernelVfsDescription {
         }
     }
 
-fn encode_dirent64_slice(
-    dir_ino: u64,
-    cursor_lock: &Mutex<u64>,
-    entries: &[VfsDirEntry],
-    dst: &mut [u8],
-) -> Result<usize, i64> {
-    let total = 2 + entries.len();
-    let mut cursor = cursor_lock.lock();
-    let start_idx = usize::try_from(*cursor).unwrap_or(total);
-    if start_idx >= total {
-        return Ok(0);
-    }
-
-    let capacity = dst.len();
-    let mut out_len = 0_usize;
-    let mut consumed = 0_usize;
-    for idx in start_idx..total {
-        let (ino, d_type, name_bytes): (u64, u8, &[u8]) = match idx {
-            0 => (dir_ino, VfsNodeKind::Directory.d_type(), b"."),
-            1 => (dir_ino, VfsNodeKind::Directory.d_type(), b".."),
-            _ => {
-                let entry = &entries[idx - 2];
-                (entry.ino, entry.kind.d_type(), entry.name.as_bytes())
-            }
+    /// Renders from the live tmpfs cookie, then commits after a successful copy.
+    /// The namespace lock is released before invoking `copy_out`.
+    pub(super) fn tmpfs_getdents64_with(
+        &self,
+        stage: &mut [u8],
+        copy_out: impl FnOnce(&[u8]) -> Result<(), i64>,
+    ) -> Result<usize, i64> {
+        let KernelVfsBacking::TmpDir { fs, ino } = &self.backing else {
+            return Err(check_errno_notdir());
         };
-        let rec_len = dirent64_record_len(name_bytes.len());
-        if out_len + rec_len > capacity {
-            if consumed == 0 {
-                return Err(LINUX_EINVAL);
-            }
-            break;
+        let _gate = self.lock_tmp_dir_cursor()?;
+        let start = *self.cursor.lock();
+        let capacity = stage.len().min(TMPFS_GETDENTS_MAX_BYTES);
+        let (written, next) = fs.encode_dirents(*ino, start, &mut stage[..capacity])?;
+        if written != 0 {
+            copy_out(&stage[..written])?;
+            *self.cursor.lock() = next;
         }
-        let next_off = (idx + 1) as i64;
-        dst[out_len..out_len + rec_len].fill(0);
-        write_dirent64_record(&mut dst[out_len..out_len + rec_len], ino, next_off, d_type, name_bytes);
-        out_len += rec_len;
-        consumed += 1;
+        Ok(written)
     }
-    *cursor = (start_idx + consumed) as u64;
-    Ok(out_len)
-}
 
-pub fn statfs(&self) -> VfsStatFs {
+    fn encode_dirent64_slice(
+        dir_ino: u64,
+        cursor_lock: &Mutex<u64>,
+        entries: &[VfsDirEntry],
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        let mut cursor = cursor_lock.lock();
+        let start = *cursor;
+        let mut out = Dirent64Encoder::new(dst, start);
+        if out.emit_dots(dir_ino)? {
+            let start_idx = usize::try_from(start.saturating_sub(2)).unwrap_or(entries.len());
+            for (idx, entry) in entries.iter().enumerate().skip(start_idx) {
+                if !out.emit(entry.ino, entry.kind, entry.name.as_bytes(), (idx + 3) as u64)? {
+                    break;
+                }
+            }
+        }
+        let (written, next) = out.finish();
+        *cursor = next;
+        Ok(written)
+    }
+
+    pub fn statfs(&self) -> VfsStatFs {
         match &self.backing {
             KernelVfsBacking::TmpFile { fs, .. }
             | KernelVfsBacking::TmpDir { fs, .. }
@@ -2265,6 +2331,100 @@ pub fn statfs_path(raw_path: &str) -> StatfsOutcome {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    fn temp_dir_desc() -> (&'static TmpFs, KernelVfsDescription) {
+        let fs = alloc::boxed::Box::leak(alloc::boxed::Box::new(TmpFs::new(
+            MOUNT_TMP, "/tmp", TMP_QUOTA_BYTES, TMP_MAX_INODES, 0o777,
+        )));
+        let ino = fs.root_ino();
+        assert!(fs.pin(ino));
+        let desc = KernelVfsDescription::new(
+            MOUNT_TMP,
+            ino,
+            RemoteVfsHandleKind::Directory,
+            String::from("/tmp"),
+            0,
+            true,
+            KernelVfsBacking::TmpDir { fs, ino },
+            0,
+        );
+        (fs, desc)
+    }
+
+    fn dirents(mut buf: &[u8]) -> Vec<(u64, u64, &str)> {
+        let mut out = Vec::new();
+        while !buf.is_empty() {
+            let ino = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let off = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let n = u16::from_le_bytes(buf[16..18].try_into().unwrap()) as usize;
+            let name = &buf[19..n];
+            let end = name.iter().position(|&b| b == 0).unwrap();
+            assert!(name[end..].iter().all(|&b| b == 0));
+            out.push((ino, off, core::str::from_utf8(&name[..end]).unwrap()));
+            buf = &buf[n..];
+        }
+        out
+    }
+
+    #[test]
+    fn tmpfs_getdents_16k_lists_256_entries_then_eof() {
+        let (fs, desc) = temp_dir_desc();
+        for i in 0..256 {
+            let name = alloc::format!("entry-{i:03}.bench");
+            fs.create_regular(fs.root_ino(), &name, 0o600, &VfsIdentity::root(), true).unwrap();
+        }
+        let mut stage = alloc::vec![0xaa; 16 * 1024];
+        let n = desc.getdents64_into(&mut stage).unwrap();
+        assert!(n > 4096);
+        let entries = dirents(&stage[..n]);
+        assert_eq!(entries.len(), 258);
+        assert_eq!((entries[0].2, entries[1].2), (".", ".."));
+        for (i, &(_, cookie, name)) in entries[2..].iter().enumerate() {
+            assert_eq!(name, alloc::format!("entry-{i:03}.bench"));
+            assert_eq!(cookie, (i + 3) as u64);
+        }
+        assert_eq!(desc.getdents64_into(&mut stage), Ok(0));
+        assert_eq!(desc.lseek(0, 0), Ok(0));
+        assert_eq!(desc.getdents64_into(&mut stage), Ok(n));
+    }
+
+    #[test]
+    fn tmpfs_getdents_cookie_survives_delete_and_distinguishes_hardlinks() {
+        let (fs, desc) = temp_dir_desc();
+        let root = fs.root_ino();
+        let who = VfsIdentity::root();
+        let TmpOpenTarget::Ino { ino, .. } = fs.create_regular(root, "first", 0o600, &who, true).unwrap() else {
+            panic!("regular file is not a symlink");
+        };
+        fs.link(ino, root, "other", &who).unwrap();
+        fs.create_regular(root, "last", 0o600, &who, true).unwrap();
+        let mut first_batch = [0; 80];
+        assert_eq!(desc.getdents64_into(&mut first_batch), Ok(80));
+        let first = dirents(&first_batch);
+        assert_eq!(first[2], (ino, 3, "first"));
+        fs.unlink(root, "first", &who).unwrap();
+        assert_eq!(desc.lseek(first[2].1 as i64, 0), Ok(3));
+        let second = desc.getdents64(128).unwrap();
+        let entries = dirents(&second);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (ino, 4, "other"));
+        assert_eq!(entries[1].2, "last");
+    }
+
+    #[test]
+    fn tmpfs_getdents_copy_failure_does_not_advance_shared_cursor() {
+        let (fs, desc) = temp_dir_desc();
+        fs.create_regular(fs.root_ino(), "entry", 0o600, &VfsIdentity::root(), true).unwrap();
+        let mut stage = [0; 24];
+        let fail = super::super::LINUX_EFAULT;
+        assert_eq!(desc.tmpfs_getdents64_with(&mut stage, |_| Err(fail)), Err(fail));
+        assert_eq!(desc.cursor(), 0);
+        assert_eq!(desc.getdents64_into(&mut stage), Ok(24));
+        assert_eq!(dirents(&stage)[0].2, ".");
+        assert_eq!(desc.cursor(), 1);
+        assert_eq!(desc.getdents64_into(&mut stage[..23]), Err(LINUX_EINVAL));
+        assert_eq!(desc.cursor(), 1);
+    }
 
     #[test]
     fn vfsd_roots_exclude_kernel_mounts_and_nodes_below_them() {

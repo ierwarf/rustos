@@ -70,6 +70,11 @@ impl SocketDirectory {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn writer_is_unlocked(&self) -> bool {
+        self.entries.try_read().is_ok()
+    }
+
     pub(super) fn lookup(&self, token: u64) -> Option<SocketLocation> {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         entries.get(&token).copied()
@@ -658,7 +663,7 @@ pub(super) fn route_frame_with(routes: &HashMap<FlowKey, usize>, frame: &[u8]) -
 pub(super) struct ShardDevice {
     pub(super) loopback_rx: VecDeque<Vec<u8>>,
     pub(super) cross_shard_tx: Vec<Vec<u8>>,
-    pub(super) ext_tx_staged: Vec<Vec<u8>>,
+    pub(super) ext_tx_staged: Vec<ExternalTxFrame>,
     pub(super) local_flows: HashSet<FlowKey>,
     pub(super) errors: inet_datagram::ErrorIngress,
 }
@@ -698,8 +703,22 @@ impl ShardDevice {
     }
 }
 
+/// A cross-shard wire frame must retain the packet generation under
+/// which it was produced, including through post-unlock handoff.
+pub(super) struct ExternalTxFrame {
+    generation: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl ExternalTxFrame {
+    pub(super) fn len_if_live(&self, generation: u64) -> Option<usize> {
+        (self.generation == generation).then_some(self.bytes.len())
+    }
+}
+
 pub(super) struct ShardTxToken<'a> {
     device: &'a mut ShardDevice,
+    generation: u64,
 }
 
 impl Device for ShardDevice {
@@ -715,12 +734,12 @@ impl Device for ShardDevice {
         self.errors.record(&frame);
         Some((
             BrokerRxToken::Owned(frame),
-            ShardTxToken { device: self },
+            ShardTxToken { device: self, generation: packet_batch_generation() },
         ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(ShardTxToken { device: self })
+        Some(ShardTxToken { device: self, generation: packet_batch_generation() })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -759,10 +778,28 @@ impl TxToken for ShardTxToken<'_> {
                 }
             }
         } else {
-            self.device.ext_tx_staged.push(frame);
+            self.device.ext_tx_staged.push(ExternalTxFrame {
+                generation: self.generation,
+                bytes: frame,
+            });
         }
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_wire_frame_keeps_the_generation_of_its_producer() {
+    let mut device = ShardDevice::new();
+    // A control transition happens after this shard obtains a token, before
+    // its post-unlock work can reach the Shard 0 consumer. No global test
+    // state is modified, so this regression can run on a parallel harness.
+    ShardTxToken { device: &mut device, generation: 3 }.consume(16, |_| ());
+    assert_eq!(device.ext_tx_staged.len(), 1);
+    let staged = device.ext_tx_staged.pop().unwrap();
+    assert_eq!(staged.len_if_live(3), Some(16));
+    assert_eq!(staged.len_if_live(4), None);
+    assert_eq!(staged.len_if_live(2), None);
 }
 
 pub(super) struct NetShard {
@@ -845,7 +882,7 @@ pub(super) struct PostUnlockWork {
     pub(super) retired_flows: Vec<FlowKey>,
     pub(super) cross_shard_tx: Vec<Vec<u8>>,
     pub(super) routed_tx: Vec<(usize, Vec<u8>)>,
-    pub(super) ext_tx_staged: Vec<Vec<u8>>,
+    pub(super) ext_tx_staged: Vec<ExternalTxFrame>,
     pub(super) arp_broadcast: Vec<Vec<u8>>,
     pub(super) routed_errors: Vec<(usize, inet_datagram::WireError)>,
     pub(super) publications: Vec<(u64, u64)>,
@@ -855,6 +892,10 @@ pub(super) struct PostUnlockWork {
 
 impl PostUnlockWork {
     pub(super) fn finish(self, cluster: &ShardCluster) {
+        self.finish_transport(cluster).finish(cluster);
+    }
+
+    pub(super) fn finish_transport(self, cluster: &ShardCluster) -> PostUnlockSignals {
         if !self.retired_ports.is_empty() {
             cluster.ports.with_lock(|ports| {
                 for key in self.retired_ports {
@@ -898,6 +939,41 @@ impl PostUnlockWork {
         if !self.ext_tx_staged.is_empty() {
             cluster.push_ext_tx(self.ext_tx_staged);
         }
+        PostUnlockSignals {
+            publications: self.publications,
+            local_work: self.local_work,
+            shard_id: self.shard_id,
+        }
+    }
+}
+
+/// May enter the kernel or wake unrelated service waiters. Creation sends
+/// these only after both the shard and the socket-directory writer are gone.
+#[must_use = "pending readiness and worker signals must be delivered"]
+pub(super) struct PostUnlockSignals {
+    publications: Vec<(u64, u64)>,
+    local_work: bool,
+    shard_id: usize,
+}
+
+impl PostUnlockSignals {
+    /// Select exactly one generation for reply-bound initial publication.
+    /// Do not suppress anything if the buffer contains a duplicate identity
+    /// or if the install failed: these are ordinary multi-event signals.
+    fn defer_initial_generation(&mut self, token: u64) -> Option<u64> {
+        if token == 0 {
+            return None;
+        }
+        let mut found = self.publications.iter().enumerate().filter(|(_, p)| p.0 == token);
+        let (index, &(_, generation)) = found.next()?;
+        if found.next().is_some() || generation == 0 || generation >> 63 != 0 {
+            return None;
+        }
+        self.publications.remove(index);
+        Some(generation)
+    }
+
+    fn finish(self, cluster: &ShardCluster) {
         if self.local_work {
             if let Some(shard) = cluster.shards.get(self.shard_id) {
                 shard.notify();
@@ -918,7 +994,7 @@ pub(super) struct ShardCluster {
     pub(super) directory: SocketDirectory,
     pub(super) ports: PortRegistry,
     pub(super) flow_routes: FlowRouteTable,
-    pub(super) ext_tx_queue: Mutex<VecDeque<Vec<u8>>>,
+    pub(super) ext_tx_queue: Mutex<VecDeque<ExternalTxFrame>>,
 }
 
 impl ShardCluster {
@@ -946,6 +1022,35 @@ impl ShardCluster {
             state.inet = Some(InetStack::new_test_for_shard(id));
         }
         cluster
+    }
+
+    /// Publish directory and Shard 0 storage as one installation, but
+    /// finish the exact recorded readiness and worker signals AFTER the
+    /// directory writer releases. The result may be an error: work already
+    /// recorded by a shard guard must still settle on that path.
+    pub(super) fn install_unpublished_inet<R, E>(
+        &self,
+        initial_token: Option<u64>,
+        mut mark: impl FnMut(usize),
+        install: impl FnOnce(&mut DirectoryWrite<'_>, &mut NetStateGuard<'_>) -> Result<R, E>,
+    ) -> (Result<R, E>, Option<u64>) {
+        let (result, mut signals) = self.directory.with_write(|dir| {
+            mark(0); // directory acquired
+            let mut state = self.lock_shard(0);
+            mark(1); // shard acquired
+            let result = install(dir, &mut state);
+            mark(2); // socket metadata/backing settled
+            let signals = state.defer_notifications();
+            mark(3); // shard released and transport work finished
+            (result, signals)
+        });
+        mark(4); // directory released
+        let initial_generation = if result.is_ok() {
+            initial_token.and_then(|token| signals.defer_initial_generation(token))
+        } else { None };
+        signals.finish(self);
+        mark(5); // all non-folded signals delivered
+        (result, initial_generation)
     }
 
     pub(super) fn shard_count(&self) -> usize {
@@ -1025,7 +1130,7 @@ impl ShardCluster {
         }
     }
 
-    pub(super) fn push_ext_tx(&self, frames: Vec<Vec<u8>>) {
+    pub(super) fn push_ext_tx(&self, frames: Vec<ExternalTxFrame>) {
         if frames.is_empty() {
             return;
         }

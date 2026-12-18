@@ -5,6 +5,61 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## INET creation and FAT rename second pass (2026-12-18)
+
+- Moved netd create wakeups after the socket-directory writer and deduplicated the Shard 0 worker notification. Kept post-shard transport/retirement order. Rootd exact charge uses one lookup and defers duplicate watch publication only in its bounded main poll. Authorization, custody, and synchronous replies are unchanged. Compact rootd wire remains opt-in.
+- FAT packs an equal-slot name rewrite and trusts only a complete ASCII index for destination/alias absence. Mixed or ambiguous names use bounded authoritative first-match resolution. Fixed a multibyte-leading filename panic. Global dirty drain and existing FAT flush remain.
+- Identical ELF, three accepted boots per arm: UDP create p99 20.08→10.01 ms, p50 153.2→163.0 µs; TCP socket p50 110.0→107.6 µs (no convincing improvement), listen lifecycle p50 rose in this cohort. FAT rename with 256 neighboring LFNs p50 298.5→26.1 µs, small rename 25.2→21.6. Trace separates directory/shard wait (~0.2 µs each), post-lock signals (~14–18 µs), Job RPC (~29–39 µs). Remaining socket work is those IPC/wake stages, not a demonstrated contended writer.
+- Report and raw paths: `build/gap-rem/summary.md`; final profile-off signed image `build/gap-rem-img`. Latest signed pressure pair accepted. 1-vCPU candidate DVM exchange passed twice, one download timed out, UDP bursts vary; no bandwidth regression or improvement attribution. Stage unchanged, no commit/push/full PR seal.
+
+## Six performance-gap paths (2026-12-18)
+
+- Isolated patch changes UDP/TCP backing materialization and batches terminal provider receipt ACKs; Job charge, admission, and prepared FD publication remain authoritative. TCP/UDP SO_RCVBUF uses a separate size-sealed exact-epoch read-only projection. Netd phase measurements are opt-in with `RUSTOS_NETD_SOCKET_PHASE_PROFILE=1`.
+- mincore walks page-table ranges; tmpfs uses stable per-entry cookies with a sleepable per-description cursor across copy-out. FAT reuses same-parent authorization and equal-span regular-file name slots, while retaining the global dirty drain because live path aliases do not prove physical write ownership.
+- Evidence and reproducible methodology: `tools/bench/perf-gap.md`, `build/gap-opt/`. Separate signed candidate under `build/gap-opt-img/`; existing staged changes, default images, and live guest remain untouched. Full PR qualification is separate from focused host/KVM checks.
+
+- Matched full-envelope, 8 vCPU, three boots per cohort: UDP/TCP socket 165.1/135.0 → 154.1/109.6 µs; TCP SO_RCVBUF 20.478 → 0.451 µs, mincore 16 MiB 21.05 → 2.254 µs, tmpfs 256 at 1 KiB 210.673 → 7.365 µs, FAT32 rename 37.55 → 24.375 µs. Compact accounting is opt-in: UDP p50 improved to 128.1 µs but p99 grew from 13.4 to 30.0 ms. Dedicated trace confirmed Job RPC and shard install as the principal sampled phases. Final default signed KVM boot and byte-level network smoke evidence recorded in the report.
+
+## Netd timeout-zero epoll readiness (2026-12-18)
+
+- Local patch: exact-epoch shared netd levels for zero-timeout level-triggered INET interests, with slot and shard validation around live ring cursors. Retain IPC for unknown/busy/unsupported levels, blocking/ET/one-shot and listener/netlink. Reset consumption invalidates POLLERR. The live VM and normal boot images were left alone.
+- Separate signed image, 8-vCPU KVM, two accepted boots before/after and two Linux-KVM controls: single-socket p50 7.905–12.132 -> 0.662–1.533 us; 32 idle UDP watches 36.368–37.821 -> 4.539–8.315 us (Linux 0.280 us). Largest residual gap is the full interest scan. Unit, Loom/Shuttle and 1-vCPU loopback/DVM TCP smoke passed. Evidence: `build/netd-epoll-2026-12-18/summary.md`. No Chrome remeasurement, full formal PR seal, commit or push.
+
+- 50% host CPU pressure: the control probe had one unexpected empty UDP result and five sampled 1 ms netd expiries; the candidate probe passed with no logged netd expiry. One boot per variant, not an all-workload liveness guarantee.
+
+## Radeon 780M GPU matrix / fenced readback (2026-12-18)
+
+- Added identical Linux-host/radeonsi and RustOS/virgl GLES2 tests for clear, CPU upload, texture copy and read at 64²/512²/1024², with 100 latency samples, pixel checks and strict per-cohort reporting. Repro: [GPU matrix](performance/gpu-matrix.md); raw evidence: `build/gpu-matrix/`.
+- Post-fence EXECBUFFER readback queues at most four COPY-only chunks. Additional requests never wait for transport capacity; pending requests settle in order even on error. Rejected persistent bounce-cache variant (inconsistent benefit). No new protocol operation, zero-copy claim, or change to the prior atlas path.
+- Same 780M, 8-vCPU KVM, three native Linux runs and six boots per RustOS build: 4 MiB read p50 1.622 -> 1.413 ms and p99 3.658 -> 2.293 ms; native 0.331/0.535 ms. Final 4 MiB upload 1.149 ms vs Linux 0.156 ms (p50); GPU texture copy 0.219 vs 0.120 ms. The other cases are not uniform wins: some tails increased. 25 compat, 15 transport and 5 xtask tests passed, and twelve comparable KVM runs completed. No commit or push.
+
+## Atlas transport and staged texture upload (2026-12-18)
+
+- Confirm the exact non-PMM virtio-pmem range before exposing coherent WB atlas mappings. The initial full snapshot is built in the selected shared slot, and subsequent exact-predecessor frames can patch a retired canonical slot directly. Rotation rebases a private snapshot using bounded damage history; rejection invalidates any edited slot identity. No frame writes into an in-flight slot.
+- DVM staged GLES keeps a monotonic initialized row prefix bounded by validated source-0 UVs plus a sampling halo. Skip damage outside that prefix and initialize newly sampled rows from the immutable slot even if the new batch has only metadata damage. The initial wire snapshot, backend classification and output fence protocol are unchanged.
+- Host Radeon 780M, OpenGL timer query, 3008x4160 RGBA8, 20 warmups/100 copies and destination pixel check: device-local copy p50 0.655 ms, p95 0.720 ms, p99 0.731 ms. This does not include submission, guest upload, composition or scanout.
+- Matched 8-vCPU / 6 GiB RustOS + 1 GiB DVM KVM `core_gui` boots, 128 input samples per boot: prior separate CPU full copy 44.583–57.847 ms (median 49.104); final three had `copy_us=0 direct_atlas=1`. First RustOS submit moved from median 57.360 ms (53.933–71.223) to 23.334 ms (13.065–83.481); first shared-slot initialization dominated one remaining tail. First staged upload fell from 47.74 MiB by old source contract to 24.54–32.15 MiB measured, with 13–30 ms-order staged CPU upload-call latency (the three final samples 20.865 / 15.433 / 29.057 ms). Final input-to-observed-DVM completion p99 ranged 17.845–95.922 ms; no stable input tail or physical scanout claim.
+- `cargo test -p uiserver`: 421 passed, 1 ignored. RustOS build, DVM package verification, performance source checks and DVM upload self-test passed. Three final KVM runs completed all input samples. Verified a 2880x1800 nonblank multicolor virtual scanout, virgl render/readback self-test, and guest fresh-process / DVM abrupt-exit recovery. Final self-test negotiated `blob=0 host_visible=0`; the virtual DVM path still stages GPU textures. No GPU unbind, VFIO hardware requalification, full formal PR seal, commit, or push. Raw evidence and standalone host measurement source: `build/atlas-perf/`.
+
+## uiserver composition and input latency (2026-12-18)
+
+- Moved the stable glass-rail blur onto the existing wallpaper-preparation worker, reused it only for matching clipped geometry and blur radius, and preserved the uncached fallback and pixel rounding. Added guarded AVX2 non-temporal copies for large aligned write-combined atlas rows (SSE2 fallback). The initial full-atlas protocol requirement is unchanged.
+- Radeon 780M, patched Cloud Hypervisor/KVM, 8 vCPU, 6 GiB RustOS / 1 GiB DVM, WayClick plus DVM relay and input. Three boots per build: first atlas submit median 82.360 -> 57.590 ms; its scene preparation 32.685 -> 11.082 ms. Isolated copy times overlap, so no independent copy speedup is claimed. Steady uiserver FPS remains ~66 with 15 ms pacing; render, WayClick and DVM relay gates passed, but the overall GUI proof timed out on its cursor-input gate both before and after.
+- In separate core_gui regressions with 16 warmups and 128 input-to-DVM-completion samples per run, both controls and both candidates completed with zero sample failures. Per-run p50: 11.003 / 6.091 -> 10.798 / 9.441 ms; p99: 321.822 / 72.683 -> 103.523 / 23.084 ms. Variation is high and no frame-budget guarantee follows. In a slow control sample, submit-to-completion alone took 313.743 ms while uiserver consumed 0.046 ms CPU; split DVM publication, render fence and present completion before tuning pacing. No physical scanout or multi-window saturation qualification. Raw logs: `build/uiserver-perf.PteJAe/`.
+- `cargo test -p uiserver`: 420 passed, 1 ignored. `cargo xtask build` and `git diff --check` passed. No commit or push.
+
+## Heavy WebGL fill shader (2026-12-18)
+
+- Kept the 1024², 48-term GLSL reference and added a finite sine-sum specialization in the Mesa probe and offline Chrome page (`?shader`). The phase uses a near-zero limit and falls back to the original accumulation near the `fract` discontinuity. This is workload-specific, not a driver rewrite of shaders.
+- Two fully checked Radeon 780M Mesa virgl runs (8 vCPU, 6 GiB, same CH, 12 warmups / 48 timed draws per variant): draw + `glFinish` p50 1.027 / 1.045 ms reference versus 0.400 / 0.399 ms specialized; p95 1.444 / 1.177 versus 0.629 / 0.566 ms. Both variants' 1024² pixel buffers agreed within one 8-bit red code on seven phases; the remaining channels matched exactly. This is offscreen wall latency, not the historical 52 FPS Chrome presentation measurement.
+- Chrome page JavaScript syntax was checked, but no end-to-end Chrome run or FPS improvement is claimed. No kernel, DVM fence protocol, or GPU driver change in the shader batch.
+
+## WebGL / virgl readback (2026-12-18)
+
+- Packed base-level 2D RGBA/BGRA readback into otherwise untouched staging now downloads the exact span after its fence, without first uploading it. Unknown, padded, and mixed-use backing retains the upload/delta path.
+- Same GA403UM Radeon 780M, 8 vCPU, 6 GiB, patched Cloud Hypervisor and Mesa virgl (1024² RGBA, 12 warmups, 64 timed reads per run): baseline p50 20.176 / 19.032 ms, p95 26.654 / 26.433 ms; candidate p50 1.825 / 1.778 ms, p95 3.103 / 3.043 ms. Both candidate runs passed byte checks and the full Mesa virgl KVM smoke. The standalone Mesa profile now stages pinned GLVND EGL without requiring Chrome.
+- The Chrome WebGL workload is available in the offline test page, but the unmodified control Chrome hit an instruction-fetch page fault (pager-user-fault-vma-rejected, then SIGSEGV) before reaching the page. The previous Chrome 37 ms result is historical; the Mesa numbers are not a new Chrome or host result. No commit or push.
+
 ## Current Batch Status (2026-12-16)
 
 - **Done & verified in this batch (uncommitted on workspace):**

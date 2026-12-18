@@ -5,6 +5,11 @@
 // this file only resolves the file identity, the `whence` base and the owner
 // from kernel-stamped facts. The wire never names the owner pid.
 
+use super::{probe_lifecycle_pids, RemoteHandle, RemoteKind, VfsState, EBADF, EINVAL};
+use rustos_svc_runtime::syscall::monotonic_nanos;
+use rustos_user_abi::syscall::{VfsIpcRequest, VfsIpcResponse};
+use super::storage_owner::lock_vfs_storage;
+
 impl VfsState {
     /// Lock identity of an open description: the pinned memory-filesystem node
     /// or, for a path-based volume, the identity `FILE_IDENTITY` would report.
@@ -30,7 +35,7 @@ impl VfsState {
             .0
     }
 
-    fn vfs_file_lock(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    pub(super) fn vfs_file_lock(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         use rustos_user_abi::syscall::{
             VfsFileLockWire, VFS_FILE_LOCK_CMD_CANCEL_WAIT, VFS_FILE_LOCK_CMD_RELEASE_FILE,
         };

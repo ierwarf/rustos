@@ -1,7 +1,6 @@
 use rustos_user_abi::syscall::{
-    VfsIpcRequest, SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_OP_LINUX_STATX,
-    SYSCALL_OFFLOAD_PATH_CAPACITY, SYSCALL_OFFLOAD_PAYLOAD_CAPACITY, VFS_IPC_ABI_VERSION,
-    VFS_IPC_PATH_CAPACITY, VFS_IPC_REQUEST_PAYLOAD_CAPACITY,
+    VfsIpcRequest, SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_PATH_CAPACITY,
+    VFS_IPC_ABI_VERSION, VFS_IPC_PATH_CAPACITY, VFS_IPC_REQUEST_PAYLOAD_CAPACITY,
 };
 
 use crate::EINVAL;
@@ -70,81 +69,9 @@ pub struct LinuxStatx {
     pub __spare3: [u64; 12],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct LinuxSyscallOffloadRequest {
-    pub version: u16,
-    pub op: u16,
-    pub reserved0: u32,
-    pub pid: u64,
-    pub tid: u64,
-    pub parent_pid: u64,
-    pub session_handle: u64,
-    pub uid: u32,
-    pub gid: u32,
-    pub euid: u32,
-    pub egid: u32,
-    pub dirfd: u64,
-    pub flags: u64,
-    pub arg0: u64,
-    pub arg1: u64,
-    pub arg2: u64,
-    pub arg3: u64,
-    pub mask: u32,
-    pub path_len: u32,
-    pub path: [u8; SYSCALL_OFFLOAD_PATH_CAPACITY],
-}
-
-impl Default for LinuxSyscallOffloadRequest {
-    fn default() -> Self {
-        Self {
-            version: SYSCALL_OFFLOAD_ABI_VERSION,
-            op: SYSCALL_OFFLOAD_OP_LINUX_STATX,
-            reserved0: 0,
-            pid: 0,
-            tid: 0,
-            parent_pid: 0,
-            session_handle: 0,
-            uid: 0,
-            gid: 0,
-            euid: 0,
-            egid: 0,
-            dirfd: 0,
-            flags: 0,
-            arg0: 0,
-            arg1: 0,
-            arg2: 0,
-            arg3: 0,
-            mask: 0,
-            path_len: 0,
-            path: [0; SYSCALL_OFFLOAD_PATH_CAPACITY],
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct LinuxSyscallOffloadResponse {
-    pub version: u16,
-    pub op: u16,
-    pub status: i32,
-    pub payload_len: u32,
-    pub reserved0: u32,
-    pub payload: [u8; SYSCALL_OFFLOAD_PAYLOAD_CAPACITY],
-}
-
-impl Default for LinuxSyscallOffloadResponse {
-    fn default() -> Self {
-        Self {
-            version: SYSCALL_OFFLOAD_ABI_VERSION,
-            op: SYSCALL_OFFLOAD_OP_LINUX_STATX,
-            status: 0,
-            payload_len: 0,
-            reserved0: 0,
-            payload: [0; SYSCALL_OFFLOAD_PAYLOAD_CAPACITY],
-        }
-    }
-}
+// Both recipients use the same published wire. Validation below still
+// belongs to VFS rather than the syscall service or the ABI codec.
+pub use rustos_user_abi::syscall::{LinuxSyscallOffloadRequest, LinuxSyscallOffloadResponse};
 
 pub fn validate_linux_request(request: &LinuxSyscallOffloadRequest) -> Result<(), i32> {
     if request.version != SYSCALL_OFFLOAD_ABI_VERSION
@@ -167,11 +94,57 @@ pub fn validate_vfs_request(request: &VfsIpcRequest) -> Result<(), i32> {
     Ok(())
 }
 
+/// Cold fault reads require an exact demand-eligible file, whereas the warmer
+/// intentionally opens before it knows the identity. Do not let a malformed
+/// cold request silently become a path-only warm read.
+pub fn cold_library_identity(
+    request: &VfsIpcRequest,
+    now_ns: u64,
+) -> Result<rustos_user_abi::syscall::VfsFileIdentityWire, i32> {
+    use rustos_user_abi::syscall::{VfsColdLibraryReadError, decode_vfs_cold_library_identity};
+
+    decode_vfs_cold_library_identity(request, now_ns).map_err(|error| match error {
+        VfsColdLibraryReadError::Invalid => EINVAL,
+        VfsColdLibraryReadError::Expired => crate::ETIMEDOUT,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::size_of;
     use rustos_user_abi::syscall::{VfsIpcResponse, IPC_MAX_INLINE_BYTES};
+
+    #[test]
+    fn cold_library_request_requires_deadline_and_exact_demand_eligible_identity() {
+        use rustos_user_abi::syscall::{
+            VfsFileIdentityWire, VFS_FILE_IDENTITY_FLAG_DEMAND_MAP,
+            VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_LIBRARY_READ,
+        };
+        let identity = VfsFileIdentityWire {
+            volume: 1, object: 2, generation: 3, storage_epoch: 4, mount_generation: 5,
+            len: 4096, flags: VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME | VFS_FILE_IDENTITY_FLAG_DEMAND_MAP,
+        };
+        let bytes = identity.to_bytes();
+        let mut request = VfsIpcRequest {
+            op: VFS_IPC_OP_LIBRARY_READ,
+            arg2: 9,
+            payload_len: bytes.len() as u32,
+            ..Default::default()
+        };
+        request.payload[..bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(cold_library_identity(&request, 8), Ok(identity));
+        assert_eq!(cold_library_identity(&request, 9), Err(crate::ETIMEDOUT));
+        request.arg2 = 0;
+        assert_eq!(cold_library_identity(&request, 8), Err(EINVAL));
+        request.arg2 = 9;
+        request.payload_len -= 1;
+        assert_eq!(cold_library_identity(&request, 8), Err(EINVAL));
+        request.payload_len += 1;
+        let bytes = (VfsFileIdentityWire { flags: VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, ..identity }).to_bytes();
+        request.payload[..bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(cold_library_identity(&request, 8), Err(EINVAL));
+    }
 
     #[test]
     fn vfs_requests_validate_inline_shape() {

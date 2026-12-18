@@ -6,13 +6,14 @@ use rustos_user_abi::syscall::{
     NET_BROKER_OP_PACKET_LEASE_RESET, NET_BROKER_OP_PACKET_LEASE_REVOKE,
     NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
     NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PACKET_TX_CAPS,
-    NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_OP_REGISTER_RX_BUFFER,
-    NET_BROKER_OP_REGISTER_TX_BUFFER,
+    NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_OP_READINESS_MAP, NET_BROKER_OP_REGISTER_RX_BUFFER,
+    NET_BROKER_OP_REGISTER_TX_BUFFER, NET_BROKER_OP_SOCKET_OPTIONS_MAP, NET_BROKER_OP_PREPARE_SOCKET_SEEDED,
     NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
     NET_BROKER_OP_STREAM_FUSE, NET_BROKER_OP_STREAM_UNFUSE, NET_BROKER_OP_STREAM_WAKE,
     NET_BROKER_OP_UDP_LOCAL_ROUTE, NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL,
     NET_BROKER_OP_UDP_RX_MAP, NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
     ServiceCapability, UdpLocalRouteWire, net_broker_socket_publication_shape_valid,
+    net_broker_socket_seed_valid,
 };
 
 pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
@@ -28,7 +29,12 @@ pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
 
 fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     match args.op {
-        NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION => broker_prepare_socket_publication(args),
+        NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION | NET_BROKER_OP_PREPARE_SOCKET_SEEDED =>
+            broker_prepare_socket_publication(args),
+        NET_BROKER_OP_READINESS_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
+            stream_tx::readiness::map(args.arg0),
+        NET_BROKER_OP_SOCKET_OPTIONS_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
+            stream_tx::socket_options::map(args.arg0),
         NET_BROKER_OP_UDP_RX_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
             super::stream_tx::udp::map(args.arg0 as usize, args.arg1),
         NET_BROKER_OP_UDP_RX_ATTACH if [args.arg4, args.arg5] == [0; 2] =>
@@ -79,8 +85,9 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
 /// There is intentionally no target-process fd installation in this broker
 /// path: only the caller-side timely reply take publishes a descriptor.
 fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    let seeded = args.op == NET_BROKER_OP_PREPARE_SOCKET_SEEDED;
     if args.arg0 == 0
-        || args.arg1 != 0
+        || (!seeded && args.arg1 != 0)
         || args.arg2 != 0
         || args.arg3 != 0
         || args.arg4 != 0
@@ -92,6 +99,7 @@ fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, 
         usermem::read_current_user_struct::<NetBrokerPrepareSocketPublication>(args.arg0)
             .map_err(user_pointer_error_to_linux_errno)?;
     if !net_broker_socket_publication_shape_valid(&publication)
+        || (seeded && !net_broker_socket_seed_valid(&publication, args.arg1))
         || publication.caller_pid != args.process_id
     {
         return Err(LINUX_EINVAL);
@@ -125,6 +133,14 @@ fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, 
         multitask::reclaim_unbound_socket_transfers(&error.handles);
         service_ops::vfs_socket::cancel_initial_netd_socket_ref(publication.socket_token, epoch);
         return Err(ipc_error_to_linux_errno(error.error));
+    }
+    if seeded {
+        // Binding transferred custody; don't introduce a failure after it.
+        // Only the exact live publication can seed readiness, and netd
+        // cannot submit the reply (installing an fd) before this call returns.
+        super::broker_ops::waitset_broker_ops::publish_netd_initial_socket_generation(
+            netd_process_id, epoch, publication.socket_token, args.arg1,
+        );
     }
     Ok(0)
 }

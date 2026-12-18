@@ -49,6 +49,25 @@ The table below records the audited baseline and the acceptance criteria,
 not complete closure. See [session handoff](../session-handoff.md) for
 verification and remaining work.
 
+### DVM session boundary follow-up
+
+The L0 relay mints the network epoch after authenticating the DVM and writes
+it only into the ordered RDI1 input lifecycle stream. Inputd consumes that
+one-shot marker; netd alone can admit the epoch to the packet broker. The
+existing aperture headers and wake bits cannot authorize a network peer.
+Netd now replays a lost, exact revoke ACK without mutating transport state,
+but leaving the batch on an asynchronous worker would still leave input
+liveness dependent on netd as long as its ACK is the publication barrier.
+
+Actual separation requires a versioned, independently readable L0-authenticated
+lifecycle source, with exact transport-incarnation and epoch continuity. The
+boundary must synchronously fence old packet I/O at revoke (including staged
+egress) before local input progresses into a new epoch. Netd can later reconcile
+and grant the fenced generation; failure must only keep networking closed.
+RDI1 validation, key release ordering and input authorization remain in
+inputd. Qualify superseding a stuck grant, owner death, transport replacement,
+duplicate/reordered markers and absent netd before changing the ABI contract.
+
 ## Replacement order
 
 1. **P0 / A — file open and image I/O.** Fix the VFS admission identity and

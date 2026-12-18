@@ -2,7 +2,7 @@
 //!
 //! - **Owner:** `netd` owns the stack; the DVM provider owns the packet ring.
 //! - **Boundary:** Ingress frames from the packet broker are untrusted wire bytes.
-//! - **Lifecycle:** Created lazily once the provider is active; polled by the readiness worker and request handlers under the state lock.
+//! - **Lifecycle:** Created lazily for logical sockets; external frames still require the live packet lease.
 //! - **Concurrency:** Every access holds the global `NetState` mutex; bounded ingress per turn.
 //! - **Failure:** Broker errors surface as idle polls; silent timer transitions are caught by the periodic readiness sweep.
 //! - **Forbidden:** No poll outside the state lock, no unbounded ingress per turn, no readiness change without a sweep request.
@@ -184,9 +184,8 @@ pub(super) struct ClosingSocket {
 
 impl InetStack {
     pub(super) fn new_for_shard(shard_id: usize) -> Result<Self, i32> {
-        if packet_provider_state()? != PacketProviderState::Active {
-            return Err(libc::ENODEV);
-        }
+        // Interface construction configures logical addresses and loopback,
+        // not the external packet lease. The broker gates actual wire I/O.
         // TCP sequence/stack randomness must not share a deterministic boot seed.
         let seed = mint_socket_token()?;
         Self::init_with_seed(shard_id, seed)
@@ -231,7 +230,7 @@ impl InetStack {
         Ok(stack)
     }
 
-    pub(super) fn take_post_unlock_frames(&mut self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    pub(super) fn take_post_unlock_frames(&mut self) -> (Vec<Vec<u8>>, Vec<ExternalTxFrame>) {
         match &mut self.device {
             StackDevice::Shard(shard) => (
                 std::mem::take(&mut shard.cross_shard_tx),

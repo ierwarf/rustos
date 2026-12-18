@@ -18,10 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS;
+use rustos_component_model::lease_snapshot::batch;
 
 use super::{
     boot_line, fail_closed, reclaim_rootd_post_init_lease, record_launch_failure,
-    rootd_post_init_lease_query, rootd_service_id_for_exec, startup_timeout_ms,
+    rootd_post_init_lease_batch, rootd_service_id_for_exec, startup_timeout_ms,
     wait_reported_service_endpoint_with_timeout, RetryState, RunningService, StartupLaunchEntry,
     ROOTD_LEASE_RECOVERY_TIMEOUT, ROOTD_LEASE_STATE_EMPTY, ROOTD_LEASE_STATE_EXITED,
     ROOTD_LEASE_STATE_RUNNING,
@@ -39,6 +40,8 @@ struct RootdLeaseRecovery {
 pub(super) struct RootdLeaseReconciler {
     leases: BTreeMap<u64, RootdLeaseRecovery>,
     queries: LeaseQueryRecovery,
+    last_snapshot: Option<batch::Stamp>,
+    needs_fresh_snapshot: bool,
 }
 
 #[derive(Default)]
@@ -191,6 +194,12 @@ fn note_slow_rootd(queries: &mut LeaseQueryRecovery, service_id: u64, exec: &str
     }
 }
 
+fn newer_snapshot(previous: Option<batch::Stamp>, current: batch::Stamp) -> bool {
+    previous.is_none_or(|old| {
+        old.rootd_pid != current.rootd_pid || old.generation < current.generation
+    })
+}
+
 impl RootdLeaseReconciler {
     /// A rootd lease is still awaiting adoption or reclaim for this service.
     pub(super) fn recovering(&self, service_id: u64) -> bool {
@@ -205,7 +214,7 @@ impl RootdLeaseReconciler {
             self.queries.slow.get(service).map_or(entry.deadline, |slow| entry.deadline.max(slow.retry_at))
         })
             .chain(self.queries.slow.values().map(|entry| entry.retry_at))
-            .chain((!self.queries.deadlines.is_empty()).then_some(retry))
+            .chain((self.needs_fresh_snapshot || !self.queries.deadlines.is_empty()).then_some(retry))
             // After reconciliation an elapsed entry means the query/reclaim
             // did not settle. Don't turn it into the main loop's 2ms floor.
             .map(|due| if due <= now { retry } else { due })
@@ -222,50 +231,66 @@ impl RootdLeaseReconciler {
         parent_deadline: Option<Instant>,
         initially_admitted: &mut BTreeSet<String>,
     ) -> bool {
+        self.needs_fresh_snapshot = false;
         let mut running_changed = false;
         let recovery = &mut self.leases;
+        let mut planned = Vec::new();
+        let query_failed = |entry: &StartupLaunchEntry, service_id: u64, errno: i32| -> ! {
+            if parent_deadline.is_some() {
+                fail_closed(&format!("initd: fatal startup failure v=1 phase=lease-query exec={} service_id={service_id} errno={errno}", entry.exec));
+            }
+            fail_closed(&format!(
+                "initd: fatal rootd post-init lease query failed service_id={service_id} errno={errno}"
+            ))
+        };
         for entry in startup_entries {
             let Some(service_id) = rootd_service_id_for_exec(entry.exec.as_str()) else {
                 continue;
             };
-            let query_failed = |errno: i32| -> ! {
-                if parent_deadline.is_some() {
-                    fail_closed(&format!("initd: fatal startup failure v=1 phase=lease-query exec={} service_id={service_id} errno={errno}", entry.exec));
-                }
-                fail_closed(&format!(
-                "initd: fatal rootd post-init lease query failed service_id={service_id} errno={errno}"
-            ))
-            };
             if parent_deadline.is_none() && self.queries.backing_off(service_id, Instant::now()) {
                 continue;
             }
-            let attempt = match self
-                .queries
-                .begin_parent(service_id, Instant::now(), parent_deadline)
-            {
+            let attempt = match self.queries.begin_parent(service_id, Instant::now(), parent_deadline) {
                 Ok(attempt) => attempt,
                 Err(errno) if degrade_on_slow_peer(parent_deadline, errno) => {
                     note_slow_rootd(&mut self.queries, service_id, entry.exec.as_str());
                     continue;
                 }
-                Err(errno) => query_failed(errno),
+                Err(errno) => query_failed(entry, service_id, errno),
             };
-            let result = rootd_post_init_lease_query(service_id, attempt.timeout_ms);
-            let snapshot = match self
-                .queries
-                .complete(service_id, attempt, Instant::now(), result)
-            {
+            planned.push((entry, service_id, attempt));
+        }
+        let Some((_, _, first)) = planned.iter().min_by_key(|(_, _, attempt)| attempt.deadline) else {
+            return false;
+        };
+        let ids: Vec<_> = planned.iter().map(|(_, service, _)| *service).collect();
+        let result = startup_timeout_ms(Some(first.deadline), first.timeout_ms, Instant::now())
+            .and_then(|timeout| rootd_post_init_lease_batch(&ids, timeout))
+            .and_then(|reply| {
+                if !newer_snapshot(self.last_snapshot, reply.stamp) {
+                    return Err(libc::EPROTO);
+                }
+                self.last_snapshot = Some(reply.stamp);
+                Ok(reply)
+            });
+        let observed_at = Instant::now();
+        for (index, (entry, service_id, attempt)) in planned.into_iter().enumerate() {
+            let row = result.as_ref().map_err(|errno| *errno).and_then(|reply| {
+                reply.rows().get(index)
+                    .filter(|row| row.service == service_id)
+                    .map(|row| (row.pid, row.state))
+                    .ok_or(libc::EPROTO)
+            });
+            let snapshot = match self.queries.complete(service_id, attempt, observed_at, row) {
                 Ok(snapshot) => snapshot,
                 Err(errno) if degrade_on_slow_peer(parent_deadline, errno) => {
                     note_slow_rootd(&mut self.queries, service_id, entry.exec.as_str());
                     continue;
                 }
-                Err(errno) => query_failed(errno),
+                Err(errno) => query_failed(entry, service_id, errno),
             };
-            let Some((pid, state)) = snapshot
-            else {
-                // Transient refusal: keep every local lease and retry on the next
-                // reconciliation turn within the first query's deadline.
+            let Some((pid, state)) = snapshot else {
+                // Capacity/refusal/timeout cannot prove any lease departed.
                 continue;
             };
             match state {
@@ -294,7 +319,7 @@ impl RootdLeaseReconciler {
                     }
                     match startup_timeout_ms(parent_deadline, 1, Instant::now()).and_then(|timeout| wait_reported_service_endpoint_with_timeout(entry.exec.as_str(), pid, timeout)) {
                     Ok(()) => {
-                        startup_timeout_ms(parent_deadline, 1, Instant::now()).unwrap_or_else(|errno| query_failed(errno));
+                        startup_timeout_ms(parent_deadline, 1, Instant::now()).unwrap_or_else(|errno| query_failed(entry, service_id, errno));
                         initially_admitted.insert(entry.package_id.clone());
                         running.insert(
                             pid,
@@ -320,10 +345,17 @@ impl RootdLeaseReconciler {
                         match reclaim_rootd_post_init_lease(service_id, pid as u64, parent_deadline) {
                             Ok(()) => {
                                 recovery.remove(&service_id);
+                                // Reclaim can cascade to another planned row.
+                                // Never apply observations from before this effect.
+                                self.needs_fresh_snapshot = true;
+                                break;
                             }
                             // Slow rootd: keep the recovery entry and retry on the next turn.
                             Err(errno) if degrade_on_slow_peer(parent_deadline, errno) => {
                                 note_slow_rootd(&mut self.queries, service_id, entry.exec.as_str());
+                                // A timed-out reclaim may already have cascaded.
+                                self.needs_fresh_snapshot = true;
+                                break;
                             }
                             Err(reclaim_errno) => fail_closed(&format!(
                                 "initd: fatal rootd stale lease reclaim failed service_id={service_id} pid={pid} errno={reclaim_errno}"
@@ -350,9 +382,15 @@ impl RootdLeaseReconciler {
                     }
                     if pid != 0 {
                         match reclaim_rootd_post_init_lease(service_id, pid, parent_deadline) {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                self.needs_fresh_snapshot = true;
+                                break;
+                            }
                             Err(errno) if degrade_on_slow_peer(parent_deadline, errno) => {
                                 note_slow_rootd(&mut self.queries, service_id, entry.exec.as_str());
+                                // A timed-out reclaim may already have cascaded.
+                                self.needs_fresh_snapshot = true;
+                                break;
                             }
                             Err(errno) => fail_closed(&format!(
                                 "initd: fatal rootd exited lease reclaim failed service_id={service_id} pid={pid} errno={errno}"
@@ -364,9 +402,15 @@ impl RootdLeaseReconciler {
                     recovery.remove(&service_id);
                     if pid != 0 {
                         match reclaim_rootd_post_init_lease(service_id, pid, parent_deadline) {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                self.needs_fresh_snapshot = true;
+                                break;
+                            }
                             Err(errno) if degrade_on_slow_peer(parent_deadline, errno) => {
                                 note_slow_rootd(&mut self.queries, service_id, entry.exec.as_str());
+                                // A timed-out reclaim may already have cascaded.
+                                self.needs_fresh_snapshot = true;
+                                break;
                             }
                             Err(errno) => fail_closed(&format!(
                                 "initd: fatal rootd terminal lease reclaim failed service_id={service_id} pid={pid} errno={errno}"
@@ -383,6 +427,16 @@ impl RootdLeaseReconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_generation_orders_only_one_authenticated_rootd_incarnation() {
+        let stamp = |rootd_pid, generation| batch::Stamp { rootd_pid, generation };
+        assert!(newer_snapshot(None, stamp(41, 1)));
+        assert!(!newer_snapshot(Some(stamp(41, 2)), stamp(41, 1)));
+        assert!(!newer_snapshot(Some(stamp(41, 2)), stamp(41, 2)));
+        assert!(newer_snapshot(Some(stamp(41, 2)), stamp(41, 3)));
+        assert!(newer_snapshot(Some(stamp(41, 999)), stamp(42, 1)));
+    }
 
     #[test]
     fn only_failed_queries_or_pending_recovery_schedule_reconciliation() {

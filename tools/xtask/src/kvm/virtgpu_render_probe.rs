@@ -33,7 +33,7 @@ const VIRTGPU_PROBE_CASES: [&str; 13] = [
 
 /// The Mesa cases (`apps/mesavirgl` through EGL surfaceless) are armed by an
 /// extra contract line the probe checks for.
-const VIRTGPU_PROBE_MESA_CASES: [&str; 3] = ["mesa-load", "mesa-egl", "mesa-draw"];
+const VIRTGPU_PROBE_MESA_CASES: [&str; 4] = ["mesa-load", "mesa-egl", "mesa-draw", "mesa-transport"];
 
 fn virtgpu_probe_contract(mesa: bool) -> Vec<u8> {
     let mut body = VIRTGPU_PROBE_CONTRACT_BODY.to_vec();
@@ -116,7 +116,7 @@ mod virtgpu_render_probe_tests {
         assert!(validate_virtgpu_probe_log(&log, false).is_ok());
         let err = validate_virtgpu_probe_log(&log, true).unwrap_err().to_string();
         assert!(err.contains("virtgpu: mesa-load ok"), "{err}");
-        let armed = format!("{log}virtgpu: mesa-load ok\nvirtgpu: mesa-egl ok\nvirtgpu: mesa-draw ok\n");
+        let armed = format!("{log}virtgpu: mesa-load ok\nvirtgpu: mesa-egl ok\nvirtgpu: mesa-draw ok\nvirtgpu: mesa-transport ok\n");
         assert!(validate_virtgpu_probe_log(&armed, true).is_ok());
         assert_eq!(virtgpu_probe_contract(true), b"contract=rustos-virtgpu-probe-v1\nmesa=1\n");
         assert_eq!(virtgpu_probe_contract(false), VIRTGPU_PROBE_CONTRACT_BODY);

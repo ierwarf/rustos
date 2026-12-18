@@ -21,11 +21,13 @@
 //!   `endpoint-receiver-wakeup`.
 
 use super::*;
+use rustos_user_abi::netd_readiness as wire;
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
 pub(super) struct SocketTable<T> {
     entries: BTreeMap<u64, T>,
+    recv_buffer: Option<fn(&T) -> i32>,
     dirty: BTreeSet<u64>,
     /// Every identity currently in `entries` is dirty. Kept as a flag so a
     /// group dirtying costs O(1) instead of one set insertion per socket;
@@ -37,19 +39,33 @@ impl<T> SocketTable<T> {
     pub(super) fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            recv_buffer: None,
             dirty: BTreeSet::new(),
             all_dirty: false,
         }
     }
 
+    pub(super) fn with_recv_buffer(recv_buffer: fn(&T) -> i32) -> Self {
+        Self { recv_buffer: Some(recv_buffer), ..Self::new() }
+    }
+
     pub(super) fn insert(&mut self, token: u64, socket: T) -> Option<T> {
         self.dirty.insert(token);
-        self.entries.insert(token, socket)
+        let value = self.recv_buffer.map(|get| get(&socket));
+        let old = self.entries.insert(token, socket);
+        if let Some(value) = value {
+            socket_options_arena::publish(token, Some(value));
+        }
+        old
     }
 
     pub(super) fn remove(&mut self, token: &u64) -> Option<T> {
         self.dirty.insert(*token);
-        self.entries.remove(token)
+        let old = self.entries.remove(token);
+        if old.is_some() && self.recv_buffer.is_some() {
+            socket_options_arena::publish(*token, None);
+        }
+        old
     }
 
     pub(super) fn get_mut(&mut self, token: &u64) -> Option<&mut T> {
@@ -171,6 +187,12 @@ impl NetState {
             }
             // Include final close, even though its live generation is gone.
             self.readiness_publications.push((token, generation));
+            let immediate = match self.readiness_observations.get(&token) {
+                Some(Readiness::Inet(source)) => source.immediate,
+                Some(Readiness::Netlink { .. }) => continue,
+                None => None,
+            };
+            readiness_arena::publish(token, generation, immediate, self.shard_id);
         }
         changed.clear();
         self.readiness_changed_scratch = changed;
@@ -243,9 +265,20 @@ impl NetState {
         let mut visit = |token: u64, socket: Option<&mut InetSocket>| {
             let after = match (inet.as_mut(), socket) {
                 (Some(stack), Some(socket)) => {
-                    let datagram_ready = udp_rx.front_len(token).is_some()
-                        || inet_datagram::stage_socket(stack, socket).is_some();
-                    let mut readiness = inet_datagram::readiness(stack, socket, datagram_ready);
+                    let udp_attached = udp_rx.contains(token);
+                    let ring_readable = udp_attached && udp_rx.front_len(token).is_some();
+                    // Stage the stack even with a readable UDP ring so a
+                    // concurrent direct ring receive cannot hide stack data.
+                    let stack_readable = inet_datagram::stage_socket(stack, socket).is_some();
+                    let mut readiness = inet_datagram::readiness(stack, socket, stack_readable || ring_readable);
+                    let bits = if stack_readable { wire::IN } else { 0 }
+                        | if readiness.can_send { wire::OUT } else { 0 }
+                        | if readiness.error { wire::ERR } else { 0 };
+                    if socket.transport.is_datagram() {
+                        readiness.immediate = Some(wire::PRESENT | bits
+                            | if matches!(socket.transport, InetTransport::Udp(_)) { wire::UDP } else { 0 }
+                            | if udp_attached { wire::UDP_RING } else { 0 });
+                    }
                     if matches!(socket.transport, InetTransport::Udp(_)) {
                         readiness.ring_progress = udp_rx.progress(token);
                     }
@@ -255,7 +288,27 @@ impl NetState {
                         readiness.can_send = stream_tx.observe_tx(token, tcp);
                         readiness.can_recv |= stream_tx.rx_has_data_or_eof(token);
                         readiness.ring_progress = stream_tx.ring_progress(token);
-                        let _ = terminations;
+                        readiness.error = inet_tcp::tcp_reset_pending_in(terminations, tcp, handle);
+                        // Listener poll also replenishes handles; preserve its
+                        // authoritative query. TCP streams sample live cursor
+                        // levels on the consumer side, never cache them.
+                        if socket.tcp_listener.is_none() {
+                            let attached = stream_tx.contains(token);
+                            let bits = wire::PRESENT | wire::TCP
+                                | if attached { wire::TCP_RING } else { 0 }
+                                | if tcp.can_recv() || readiness.rx_closed || stream_tx.immediate_rx_pending(token) {
+                                    wire::IN
+                                } else { 0 }
+                                | if attached && stream_tx.immediate_tx_allowed(token, tcp) {
+                                    wire::TCP_RING_WRITE
+                                } else if !attached && tcp.may_send() && readiness.can_send {
+                                    wire::OUT
+                                } else { 0 }
+                                | if readiness.rx_closed { wire::RDHUP } else { 0 }
+                                | if readiness.error { wire::ERR } else { 0 }
+                                | if !readiness.open { wire::HUP } else { 0 };
+                            readiness.immediate = Some(bits);
+                        }
                     }
                     Some(Readiness::Inet(readiness))
                 }
@@ -340,47 +393,82 @@ impl Deref for NetStateGuard<'_> {
 
 impl DerefMut for NetStateGuard<'_> {
     fn deref_mut(&mut self) -> &mut NetState {
-        self.mutated = true;
+        if !self.mutated {
+            readiness_arena::begin(self.shard_id);
+            self.mutated = true;
+        }
         self.state.as_deref_mut().expect("live network guard")
     }
 }
 
-impl Drop for NetStateGuard<'_> {
-    fn drop(&mut self) {
+impl NetStateGuard<'_> {
+    /// Capture stable readiness and release the shard, without issuing any
+    /// external notifications in this part of a nested lock scope.
+    fn take_post_unlock(&mut self) -> Option<PostUnlockWork> {
+        self.state.as_ref()?;
         // Read before the drop bookkeeping below borrows the state mutably.
         let local_work = self.mutated && self.publishes_local_work;
-        self.record_readiness_changes();
-        let publications = std::mem::take(&mut self.readiness_publications);
-        let retired_ports = std::mem::take(&mut self.retired_ports);
-        let retired_flows = std::mem::take(&mut self.retired_flows);
-        let routed_tx = std::mem::take(&mut self.routed_tx);
-        let arp_broadcast = std::mem::take(&mut self.arp_broadcast);
-        let routed_errors = std::mem::take(&mut self.routed_errors);
+        // A quiet guard can inspect without invalidating stable snapshots.
+        // Still settle any dirt left by an earlier owner before releasing it.
+        if !self.mutated && (self.inet_sockets.has_dirty() || self.netlink_sockets.has_dirty()
+            || self.inet.as_ref().is_some_and(|stack| stack.readiness_dirty))
+        {
+            readiness_arena::begin(self.shard_id);
+            self.mutated = true;
+        }
+        if self.mutated {
+            self.state.as_deref_mut().unwrap().record_readiness_changes();
+        }
+        let state = self.state.as_deref_mut().unwrap();
+        let publications = std::mem::take(&mut state.readiness_publications);
+        let retired_ports = std::mem::take(&mut state.retired_ports);
+        let retired_flows = std::mem::take(&mut state.retired_flows);
+        let routed_tx = std::mem::take(&mut state.routed_tx);
+        let arp_broadcast = std::mem::take(&mut state.arp_broadcast);
+        let routed_errors = std::mem::take(&mut state.routed_errors);
         let (cross_shard_tx, ext_tx_staged) = self
             .state
             .as_deref_mut()
             .and_then(|s| s.inet.as_mut())
             .map(|stack| stack.take_post_unlock_frames())
             .unwrap_or_default();
-        let cluster = self.cluster;
         let shard_id = self.shard_id;
+        if self.mutated {
+            readiness_arena::end(shard_id);
+        }
         drop(self.state.take());
-        if let Some(cluster) = cluster {
-            PostUnlockWork {
-                retired_ports,
-                retired_flows,
-                cross_shard_tx,
-                routed_tx,
-                ext_tx_staged,
-                arp_broadcast,
-                routed_errors,
-                publications,
-                local_work,
-                shard_id,
-            }
-            .finish(cluster);
+        Some(PostUnlockWork {
+            retired_ports,
+            retired_flows,
+            cross_shard_tx,
+            routed_tx,
+            ext_tx_staged,
+            arp_broadcast,
+            routed_errors,
+            publications,
+            local_work,
+            shard_id,
+        })
+    }
+
+    /// Keep routing/retirement work in the original ordering. The caller
+    /// must finish notifications after releasing its outer directory lock.
+    pub(super) fn defer_notifications(mut self) -> PostUnlockSignals {
+        let cluster = self.cluster.expect("deferred signals need their owning cluster");
+        self.take_post_unlock()
+            .expect("deferred signals require a live shard guard")
+            .finish_transport(cluster)
+    }
+}
+
+impl Drop for NetStateGuard<'_> {
+    fn drop(&mut self) {
+        let Some(work) = self.take_post_unlock() else { return; };
+        if let Some(cluster) = self.cluster {
+            work.finish(cluster);
             return;
         }
+        let PostUnlockWork { local_work, publications, .. } = work;
         let notify = !publications.is_empty();
         // State is published and the lock released before the signal.
         if local_work {
@@ -429,6 +517,15 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn record_test_publication(token: u64, generation: u64) {
     TEST_PUBLICATIONS.with(|publications| publications.borrow_mut().push((token, generation)));
+}
+
+#[cfg(test)]
+pub(super) fn test_publications_for(token: u64) -> Vec<u64> {
+    TEST_PUBLICATIONS.with(|publications| {
+        publications.borrow().iter()
+            .filter_map(|&(id, generation)| (id == token).then_some(generation))
+            .collect()
+    })
 }
 
 #[cfg(test)]

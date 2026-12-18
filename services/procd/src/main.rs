@@ -17,7 +17,7 @@ use core::panic::PanicInfo;
 
 use rustos_svc_runtime::ipc;
 use rustos_svc_runtime::syscall::{syscall0, syscall1};
-use rustos_user_abi::deadline::{AbsoluteDeadline, DeadlineExpired, NANOS_PER_MILLI};
+use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 use rustos_user_abi::syscall::{
     identity_is_exact_sender, procd_sigchld_is_suppressed, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
@@ -49,6 +49,7 @@ const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
 const ENOMEM: i32 = 12;
 const ENOSYS: i32 = 38;
+const ETIMEDOUT: i32 = 110;
 const SYS_GETPID: u64 = 39;
 const AT_FDCWD: u64 = -100_i64 as u64;
 const WNOHANG: u64 = 1;
@@ -449,31 +450,32 @@ fn refuse_unstarted_jobs_if_unstaffed(
 /// caller's budget has ended, so a job that waited too long is dropped with no
 /// side effect.
 fn run_slow_job(job: &SlowJob) -> ProcdIpcResponse {
+    run_slow_job_at(job, rustos_svc_runtime::syscall::monotonic_nanos(), handle_exec)
+}
+
+fn run_slow_job_at(
+    job: &SlowJob,
+    now_ns: u64,
+    exec: impl FnOnce(&ProcdIpcRequest, AbsoluteDeadline, &mut ProcdIpcResponse),
+) -> ProcdIpcResponse {
     let request = &job.request;
     let mut response = ProcdIpcResponse {
         op: request.op,
         ..ProcdIpcResponse::default()
     };
-    let now = rustos_svc_runtime::syscall::monotonic_nanos();
-    let budget_ms = match job
-        .deadline
-        .child_timeout_ms(now, rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS)
-    {
-        Ok(ms) => ms,
-        Err(DeadlineExpired) => {
-            admission::STATS.expired_in_queue.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            return ProcdIpcResponse::not_accepted(
-                request.op,
-                PROCD_NOT_ACCEPTED_QUEUE_EXPIRED,
-                fork_completion_epoch(),
-            );
-        }
-    };
-    let mut bounded = *request;
-    bounded.budget_ms = budget_ms as u32;
-    match bounded.op {
-        PROCD_OP_EXECVE | PROCD_OP_EXECVEAT => handle_exec(&bounded, &mut response),
-        PROCD_OP_FORK => handle_fork(&bounded, &mut response),
+    if job.deadline.remaining_ns(now_ns).is_none() {
+        admission::STATS.expired_in_queue.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return ProcdIpcResponse::not_accepted(
+            request.op,
+            PROCD_NOT_ACCEPTED_QUEUE_EXPIRED,
+            fork_completion_epoch(),
+        );
+    }
+    match request.op {
+        // The transport's millisecond timeout rounds up. Do not convert
+        // that timeout back into an absolute deadline for loader authority.
+        PROCD_OP_EXECVE | PROCD_OP_EXECVEAT => exec(request, job.deadline, &mut response),
+        PROCD_OP_FORK => handle_fork(request, &mut response),
         _ => response.status = EINVAL,
     }
     response
@@ -658,18 +660,11 @@ fn copy_label(label: &str, target: &mut [u8], len: &mut u16) {
     *len = count as u16;
 }
 
-fn handle_exec(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
-    // The existing exec control lease starts before ticket/endpoint work and
-    // is carried unchanged through loader staging; it is not a bulk-app grant.
-    // The caller's remaining budget, never a fresh constant: the caller
-    // retries `NotAccepted` refusals inside one absolute deadline.
-    let budget_ms = if request.budget_ms == 0 {
-        rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
-    } else {
-        u64::from(request.budget_ms)
-    };
-    let deadline_ns = rustos_svc_runtime::syscall::monotonic_nanos()
-        .saturating_add(budget_ms * 1_000_000);
+fn handle_exec(
+    request: &ProcdIpcRequest,
+    deadline: AbsoluteDeadline,
+    response: &mut ProcdIpcResponse,
+) {
     if request.op == PROCD_OP_EXECVEAT {
         if let Some(errno) = execveat_flags_refusal(request.flags as u64) {
             response.status = errno;
@@ -698,6 +693,12 @@ fn handle_exec(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
     let exec_path_len = exec_path.len();
     if exec_path_len > PROCD_PATH_CAPACITY {
         response.status = EINVAL;
+        return;
+    }
+    // Validate again at the first side effect: this executor could have been
+    // descheduled since taking the job off the queue.
+    if deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos()).is_none() {
+        response.status = ETIMEDOUT;
         return;
     }
     let ticket_args = RustosProcAuthorizeExecBrokerArgs {
@@ -732,7 +733,7 @@ fn handle_exec(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
         target_tid: request.tid,
         exec_ticket,
         exec_dirfd: AT_FDCWD,
-        deadline_ns,
+        deadline_ns: deadline.end_ns(),
         exec_path_len: exec_path_len as u32,
         argv_count: request.argv_count,
         env_count: request.env_count,
@@ -1839,6 +1840,32 @@ mod tests {
             before + 1
         );
         assert!(!parent_is_forking(parent), "no fork was started");
+    }
+
+    #[test]
+    fn exec_worker_passes_the_exact_deadline_after_queue_and_fractional_ms() {
+        let start = 50 * NANOS_PER_MILLI;
+        let admitted_end = start + 250 * NANOS_PER_MILLI + 37;
+        for op in [PROCD_OP_EXECVE, PROCD_OP_EXECVEAT] {
+            let job = SlowJob {
+                reply_cap: 4,
+                deadline: AbsoluteDeadline::after(start, admitted_end - start),
+                request: ProcdIpcRequest {
+                    budget_ms: 500,
+                    deadline_ns: admitted_end + NANOS_PER_MILLI,
+                    ..request_for(op, 7_451, 0)
+                },
+            };
+            // One nanosecond remains. Converting this to a millisecond
+            // timeout and rebasing would give the loader almost 1 ms extra.
+            let reply = run_slow_job_at(&job, admitted_end - 1, |original, deadline, reply| {
+                assert!(core::ptr::eq(original, &job.request));
+                assert_eq!(deadline.start_ns(), start);
+                assert_eq!(deadline.end_ns(), admitted_end);
+                reply.result = 19;
+            });
+            assert_eq!((reply.op, reply.result), (op, 19));
+        }
     }
 
     #[test]

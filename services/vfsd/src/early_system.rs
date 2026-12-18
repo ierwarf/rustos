@@ -4,7 +4,7 @@ use rustos_user_abi::syscall::{
 };
 use vfsd::bounded_early_system_chunk;
 
-use super::{EIO, ENOENT, EOVERFLOW};
+use super::{EIO, ENOENT, EOVERFLOW, ETIMEDOUT};
 
 static EARLY_INFO: vfsd::early_info_cache::EarlyInfoCache =
     vfsd::early_info_cache::EarlyInfoCache::new();
@@ -39,6 +39,19 @@ fn query_file_len(path: &str) -> Result<Option<u64>, i32> {
 }
 
 pub(super) fn read(path: &str, offset: u64, out: &mut [u8]) -> Result<Option<usize>, i32> {
+    read_before(path, offset, out, 0)
+}
+
+pub(super) fn read_before(
+    path: &str, offset: u64, out: &mut [u8], end_ns: u64,
+) -> Result<Option<usize>, i32> {
+    let check = || -> Result<(), i32> {
+        if end_ns != 0 && rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)? >= end_ns {
+            return Err(ETIMEDOUT);
+        }
+        Ok(())
+    };
+    check()?;
     let Some(file_len) = file_len(path)? else {
         return Ok(None);
     };
@@ -51,6 +64,7 @@ pub(super) fn read(path: &str, offset: u64, out: &mut [u8]) -> Result<Option<usi
         .min(usize::try_from(available).unwrap_or(usize::MAX));
     let mut done = 0usize;
     while done < target {
+        check()?;
         let chunk_len = bounded_early_system_chunk(target - done);
         let mut args = request(path, EARLY_SYSTEM_BROKER_OP_READ)?;
         args.offset = offset.checked_add(done as u64).ok_or(EOVERFLOW)?;

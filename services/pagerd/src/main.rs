@@ -440,7 +440,7 @@ mod warm_worker {
     use super::*;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use rustos_user_abi::syscall::{
-        LibraryIdentityWire, VfsFileIdentityWire, VfsIpcRequest, VfsIpcResponse,
+        LibraryIdentityWire, VfsIpcRequest, VfsIpcResponse,
         VFS_IPC_ABI_VERSION, VFS_IPC_OP_LIBRARY_READ, VFS_LIBRARY_READ_MAX_BYTES,
     };
 
@@ -931,7 +931,6 @@ mod warm_worker {
     struct FaultIo {
         request: VfsIpcRequest,
         response: VfsIpcResponse,
-        chunk: [u8; VFS_LIBRARY_READ_MAX_BYTES],
         endpoint: u64,
         serial: u64,
     }
@@ -974,6 +973,9 @@ mod warm_worker {
 
     fn file_source(r: rustos_user_abi::pager::PagerFaultRequestWire, run: u32, worker_slot: usize) -> Result<u64, i64> {
         use rustos_user_abi::syscall::{LibraryFaultReadWire, VFS_IPC_PATH_CAPACITY, IPC_SERVICE_VFSD};
+        if rustos_svc_runtime::syscall::monotonic_nanos() >= r.deadline_ns {
+            return Err(-110);
+        }
 
         let mut plan = LibraryFaultReadWire { file: Default::default(), path_len: 0, path: [0; VFS_IPC_PATH_CAPACITY] };
         let hit = pager_rendezvous::library_fault_query(r.fault_token, &mut plan)?;
@@ -983,27 +985,42 @@ mod warm_worker {
         if want == 0 || !plan.file.allows_demand_map() { return Err(-22); }
         // SAFETY: `worker_slot` exclusively owns `FAULT_IO[worker_slot]`.
         let io = unsafe { &mut (*core::ptr::addr_of_mut!(FAULT_IO))[worker_slot] };
-        if io.endpoint == 0 {
-            let ep = ipc::lookup_service_endpoint(IPC_SERVICE_VFSD);
-            if ep <= 0 { return Err(-19); }
-            io.endpoint = ep as u64;
-        }
         // SAFETY: getpid/gettid have no pointer arguments.
         let (pid, tid) = unsafe { (rustos_svc_runtime::syscall::syscall0(SYS_GETPID), rustos_svc_runtime::syscall::syscall0(SYS_GETTID)) };
         if pid <= 0 || tid <= 0 { return Err(-3); }
-        let mut host = VfsHost { endpoint: io.endpoint, pid: pid as u64, tid: tid as u64,
+        let mut host = VfsHost { endpoint: 0, pid: pid as u64, tid: tid as u64,
             request: &mut io.request, response: &mut io.response, serial: io.serial, custody: None };
-        let result = host.read(path, r.object_offset, &mut io.chunk[..want]);
+        // Prepare the wire once so retry preserves even the operation stamp.
+        // Only cold LIBRARY_READ can pass through this read-only recovery path.
+        host.prepare_read(path, r.object_offset, want, Some((r.deadline_ns, plan.file)))
+            .map_err(|errno| -i64::from(errno))?;
         io.serial = host.serial;
-        let chunk = result.map_err(|errno| -i64::from(errno))?;
+        pagerd::cold_vfs_read::call_cold_vfs(
+            &mut io.endpoint,
+            r.deadline_ns,
+            || ipc::lookup_service_endpoint(IPC_SERVICE_VFSD),
+            || rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| 5),
+            |endpoint, end| {
+                debug_assert_eq!(host.request.arg2, end);
+                host.endpoint = endpoint;
+                host.call_prepared_read()
+            },
+        ).map_err(|errno| -i64::from(errno))?;
+        // Keep the checked bytes in the exclusively-owned response through
+        // the synchronous supply; no second worker-local staging copy.
+        let (chunk, bytes) = library_warm::decode_vfs_read_reply(host.response, want)
+            .map_err(|errno| -i64::from(errno))?;
         if !chunk.attested || chunk.identity != plan.file || chunk.file_len != plan.file.len || chunk.len != want {
             return Err(-5);
+        }
+        if rustos_svc_runtime::syscall::monotonic_nanos() >= r.deadline_ns {
+            return Err(-110);
         }
         pager_rendezvous::library_fault_supply(
             r.fault_token,
             r.object_offset / 4096,
             plan.file,
-            &io.chunk[..want],
+            bytes,
         )
     }
 
@@ -1017,10 +1034,15 @@ mod warm_worker {
         custody: Option<&'a mut Custody>,
     }
 
-    impl WarmHost for VfsHost<'_> {
-        fn read(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<ReadChunk, i32> {
-            const IDENTITY: usize = VfsFileIdentityWire::WIRE_BYTES;
-            if path.len() > self.request.path.len() || out.len() > VFS_LIBRARY_READ_MAX_BYTES {
+    impl VfsHost<'_> {
+        fn prepare_read(
+            &mut self,
+            path: &str,
+            offset: u64,
+            wanted: usize,
+            fault: Option<(u64, rustos_user_abi::syscall::VfsFileIdentityWire)>,
+        ) -> Result<(), i32> {
+            if path.len() > self.request.path.len() || wanted > VFS_LIBRARY_READ_MAX_BYTES {
                 return Err(22);
             }
             self.serial += 1;
@@ -1038,43 +1060,94 @@ mod warm_worker {
             self.request.dirfd = 0;
             self.request.remote_id = 0;
             self.request.arg0 = offset;
-            self.request.arg1 = out.len() as u64;
-            self.request.arg2 = 0;
+            self.request.arg1 = wanted as u64;
+            self.request.arg2 = fault.map_or(0, |(end, _)| end);
             self.request.arg3 = 0;
             self.request.operation_hi = self.pid;
             self.request.operation_lo = self.serial;
             self.request.path_len = path.len() as u32;
             self.request.payload_len = 0;
+            if let Some((_, identity)) = fault {
+                let bytes = identity.to_bytes();
+                self.request.payload[..bytes.len()].copy_from_slice(&bytes);
+                self.request.payload_len = bytes.len() as u32;
+            }
             self.request.path[..path.len()].copy_from_slice(path.as_bytes());
-            // SAFETY: both buffers are exclusive, fixed-size and outlive the call.
-            let got = unsafe {
-                ipc::call_bounded(
-                    self.endpoint,
-                    (self.request as *const VfsIpcRequest).cast::<u8>(),
-                    size_of::<VfsIpcRequest>(),
-                    (self.response as *mut VfsIpcResponse).cast::<u8>(),
-                    size_of::<VfsIpcResponse>(),
-                    CALL_LIMIT_MS,
-                )
+            Ok(())
+        }
+
+        fn call_prepared_read(&mut self) -> Result<(), pagerd::cold_vfs_read::CallError> {
+            use pagerd::cold_vfs_read::CallError;
+            let end = self.request.arg2;
+            // The transport takes whole milliseconds; don't mint a new
+            // millisecond if the fault budget is almost exhausted.
+            let timeout_ms = if end == 0 {
+                CALL_LIMIT_MS
+            } else {
+                let now = rustos_svc_runtime::syscall::try_monotonic_nanos()
+                    .map_err(|_| CallError::Protocol(5))?;
+                let remaining_ms = end.saturating_sub(now) / 1_000_000;
+                if remaining_ms == 0 {
+                    return Err(CallError::Protocol(110));
+                }
+                remaining_ms.min(CALL_LIMIT_MS)
+            };
+            let got = if end != 0 {
+                use rustos_user_abi::syscall::{IpcCallWithHandlesArgs, SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED};
+                let mut fd_count = 0_u16;
+                // The no-descriptor handle ABI explicitly chooses queued
+                // authority. The cold reply belongs to a VFS worker, not the
+                // receiving task. Keep warm reads on ordinary IPC below.
+                let args = IpcCallWithHandlesArgs {
+                    endpoint: self.endpoint,
+                    request_ptr: (self.request as *const VfsIpcRequest) as u64,
+                    request_len: size_of::<VfsIpcRequest>() as u64,
+                    reply_ptr: (self.response as *mut VfsIpcResponse) as u64,
+                    reply_capacity: size_of::<VfsIpcResponse>() as u64,
+                    recv_fd_count_ptr: (&mut fd_count as *mut u16) as u64,
+                    ..IpcCallWithHandlesArgs::default()
+                };
+                // SAFETY: both buffers and fd_count are disjoint, exclusive and
+                // live for the call; both descriptor capacities are zero.
+                let got = unsafe {
+                    rustos_svc_runtime::syscall::syscall2(
+                        SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED,
+                        (&args as *const IpcCallWithHandlesArgs) as u64,
+                        timeout_ms,
+                    )
+                };
+                if fd_count != 0 { return Err(CallError::Protocol(71)); }
+                got
+            } else {
+                // SAFETY: both buffers are exclusive, fixed-size and outlive the call.
+                unsafe {
+                    ipc::call_bounded(
+                        self.endpoint,
+                        (self.request as *const VfsIpcRequest).cast::<u8>(),
+                        size_of::<VfsIpcRequest>(),
+                        (self.response as *mut VfsIpcResponse).cast::<u8>(),
+                        size_of::<VfsIpcResponse>(),
+                        timeout_ms,
+                    )
+                }
             };
             if got < 0 {
-                return Err(got.unsigned_abs() as i32);
+                return Err(CallError::Transport(got.unsigned_abs() as i32));
             }
-            let response = &*self.response;
             if got as usize != size_of::<VfsIpcResponse>() {
-                return Err(71);
+                return Err(CallError::Protocol(71));
             }
-            if response.status != 0 {
-                return Err(response.status.unsigned_abs() as i32);
-            }
-            let payload = response.payload_len as usize;
-            if payload < IDENTITY || payload - IDENTITY > out.len() || payload > response.payload.len() {
-                return Err(71);
-            }
-            let identity = VfsFileIdentityWire::from_bytes(&response.payload[..IDENTITY]).ok_or(71)?;
-            let len = payload - IDENTITY;
-            out[..len].copy_from_slice(&response.payload[IDENTITY..payload]);
-            Ok(ReadChunk { len, file_len: response.value, attested: response.aux == 1, identity })
+            Ok(())
+        }
+    }
+
+    impl WarmHost for VfsHost<'_> {
+        fn read(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<ReadChunk, i32> {
+            self.prepare_read(path, offset, out.len(), None)?;
+            self.call_prepared_read().map_err(pagerd::cold_vfs_read::CallError::errno)?;
+            let (chunk, bytes) = library_warm::decode_vfs_read_reply(self.response, out.len())?;
+            out[..chunk.len].copy_from_slice(bytes);
+            Ok(chunk)
         }
 
         fn create(&mut self, identity: LibraryIdentityWire) -> Result<u64, i64> {

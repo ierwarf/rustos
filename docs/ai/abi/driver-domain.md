@@ -414,6 +414,12 @@ authorized network peer. `inputd` authenticates the RDI1 session lifecycle and
 sends an identity-stamped request to `netd`; netd validates the live inputd
 service owner and chooses the exact nonzero packet generation. Only netd may
 grant/revoke that generation through its capability-gated packet broker.
+`NETD_IPC_OP_DVM_SESSION` uses `operation_lo` as the immutable inputd
+transaction tag (`operation_hi` stays zero). Netd can repeat the last
+successful revoke ACK only for the same authenticated sender PID/TID, epoch
+and tag, and only before another successful grant. An ACK replay does not
+call the packet broker or retire/wake any data-path state. A legacy zero tag
+still performs the original exact transition without receipt replay.
 Ring0 enforces nonzero grant, exact revoke, startup reset, and bounded ring
 memory access but knows nothing about input-session semantics. An old end
 marker cannot revoke a newer generation, and guest-writable ivshmem headers,

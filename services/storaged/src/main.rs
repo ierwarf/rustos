@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod admission;
 mod block;
 mod proven_block;
 mod quarantine;
@@ -47,10 +48,7 @@ const READINESS_RETRY_CAP_MS: u64 = 1_000;
 const RECV_RETRY_CAP_MS: u64 = 100;
 // timing(park): backstop of the readiness supervisor's event wait; completion and revoke events end it at once
 const DVM_E2E_EVENT_WAIT: Duration = Duration::from_secs(30);
-/// Receive threads serving the storaged endpoint. Bulk reads from several
-/// vfsd lanes are in flight at once; each needs its own reply slot and the
-/// read engine below is the only shared read state.
-const RECEIVE_THREADS: usize = 4;
+static MEDIA_ADMISSION: admission::Admission = admission::Admission::new();
 // Endpoint registration proves the service identity only. The generation is
 // published after its own read-only media-barrier completion, and every request
 // rebinds that liveness proof to current DVM geometry before touching storage.
@@ -128,14 +126,15 @@ fn main() {
         debug_line(format!("storaged: read pump failed error={error}").as_str());
         return;
     }
-    for index in 1..RECEIVE_THREADS {
+    for index in 1..admission::RECEIVE_THREADS {
         let spawned = thread::Builder::new()
             .name(format!("storaged-recv-{index}"))
             .spawn(move || serve(endpoint as u64));
         if let Err(error) = spawned {
-            // Fewer receivers only lowers read concurrency.
+            // Publishing fewer receivers would let admitted media operations
+            // consume the reserved control receive. Fail closed for rootd.
             debug_line(format!("storaged: receive thread {index} failed error={error}").as_str());
-            break;
+            return;
         }
     }
     serve(endpoint as u64);
@@ -546,6 +545,51 @@ fn reply_bulk_write_error(
     });
 }
 
+#[derive(Default)]
+struct MediaPermit {
+    _read: Option<admission::ReadTurn<'static>>,
+    _mutation: Option<admission::MutationTurn<'static>>,
+}
+
+fn enter_mutation(end_ns: u64, sender_pid: u64) -> Result<admission::MutationTurn<'static>, i32> {
+    let deadline = (end_ns != 0).then(|| request_deadline(end_ns)).transpose()?;
+    let turn = MEDIA_ADMISSION.mutation(deadline)?;
+    // The receiver authenticated the exact sender before admission. Only a
+    // request that parked needs to rebind that authority after the wait.
+    if turn.waited
+        && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_VFSD, sender_pid) < 0
+    {
+        return Err(libc::EACCES);
+    }
+    reject_if_late(end_ns)?;
+    Ok(turn)
+}
+
+fn admit_commercial_media(request: &CommercialMaxProtocolRequest) -> Result<MediaPermit, i32> {
+    let permit = match request.header.op {
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ => MediaPermit {
+            _read: Some(MEDIA_ADMISSION.try_read()?),
+            ..MediaPermit::default()
+        },
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE
+        | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH => {
+            // arg3 on legacy inline WRITE is the FUA flags, not a deadline.
+            let end_ns = if request.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH {
+                request.arg3
+            } else {
+                0
+            };
+            MediaPermit {
+                _mutation: Some(enter_mutation(end_ns, request.header.subject_pid)?),
+                ..MediaPermit::default()
+            }
+        }
+        // Identity, geometry and lease control never wait for a media turn.
+        _ => MediaPermit::default(),
+    };
+    Ok(permit)
+}
+
 fn reply_bulk_write_request(
     reply_cap: u64,
     request: &StoragedBulkWriteRequest,
@@ -556,15 +600,18 @@ fn reply_bulk_write_request(
         header: request.header,
         ..StoragedBulkWriteResponse::default()
     };
-    response.status = if received < STORAGED_BULK_WRITE_REQUEST_HEADER_BYTES || !request.has_valid_shape() {
-        libc::EINVAL
-    } else {
-        match dvm_e2e_ready_cached(cached_info).and_then(|boot| {
+    let mut execute = || {
+        if received < STORAGED_BULK_WRITE_REQUEST_HEADER_BYTES || !request.has_valid_shape() {
+            return Err(libc::EINVAL);
+        }
+        let payload = request.payload_of_request(received).ok_or(libc::EINVAL)?;
+        let _turn = enter_mutation(request.end_ns, request.header.subject_pid)?;
+        // A queued request may outlive the provider it originally targeted.
+        dvm_e2e_ready_cached(cached_info).and_then(|boot| {
             let info = select_disk(request.header.storaged_disk(), boot)?;
             if request.generation != info.generation {
                 return Err(libc::EAGAIN);
             }
-            let payload = request.payload_of_request(received).ok_or(libc::EINVAL)?;
             // A write is never started for a requester that stopped waiting.
             reject_if_late(request.end_ns)?;
             response.value0 = request.generation;
@@ -581,19 +628,23 @@ fn reply_bulk_write_request(
                     request.block_count,
                     payload,
                     fua,
+                    || reject_if_late(request.end_ns),
                 )?;
                 response.value1 = request.payload_len as u64;
                 Ok(())
             }
-        }) {
-            Ok(()) => {
-                note_dvm_request_ready();
-                0
-            }
-            Err(errno) => {
+        })
+    };
+    response.status = match execute() {
+        Ok(()) => {
+            note_dvm_request_ready();
+            0
+        }
+        Err(errno) => {
+            if errno != libc::EINVAL {
                 log_dvm_request_rejection("dispatch", request.header.op, errno);
-                errno
             }
+            errno
         }
     };
     send_bulk_write_reply(reply_cap, response);
@@ -760,9 +811,10 @@ fn reply_commercial_request(
             );
             errno
         }
-        Ok(()) => match dvm_e2e_ready_cached(cached_info)
-            .and_then(|info| dispatch_commercial(request, &mut response, info))
-        {
+        Ok(()) => match admit_commercial_media(request).and_then(|_permit| {
+            dvm_e2e_ready_cached(cached_info)
+                .and_then(|info| dispatch_commercial(request, &mut response, info))
+        }) {
             Ok(()) => {
                 note_dvm_request_ready();
                 0
@@ -988,7 +1040,8 @@ fn reply_bulk_read(
             );
             errno
         }
-        Ok(()) => match dvm_e2e_ready_cached(cached_info).and_then(|boot| {
+        Ok(()) => match MEDIA_ADMISSION.try_read().and_then(|_turn| {
+            let boot = dvm_e2e_ready_cached(cached_info)?;
             let info = select_disk(request.header.storaged_disk(), boot)?;
             require_request_generation(request, info)?;
             // The requester stops waiting at `arg3`; work for nobody is not
@@ -1137,15 +1190,15 @@ fn dispatch_commercial(
                 .get(..request.payload_len as usize)
                 .ok_or(libc::EINVAL)?;
             let fua = request.arg3 & COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA != 0;
-            block::write_with_info(info, request.arg0, request.arg1, request.arg2, payload, fua)?;
+            block::write_with_info(info, request.arg0, request.arg1, request.arg2, payload, fua, || Ok(()))?;
             response.value0 = request.arg0;
             response.value1 = request.payload_len as u64;
             Ok(())
         }
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH => {
             require_request_generation(request, info)?;
-            reject_if_late(request.arg3)?;
-            block::flush_with_info(info, request.arg0)?;
+            let deadline = request_deadline(request.arg3)?;
+            block::flush_with_info_before(info, request.arg0, deadline)?;
             response.value0 = request.arg0;
             Ok(())
         }
@@ -1586,6 +1639,39 @@ mod tests {
             readiness_errno_witness(libc::ENODEV),
             readiness_errno_witness(libc::EIO)
         );
+    }
+
+    #[test]
+    fn commercial_controls_need_no_media_turn_under_saturation() {
+        // The real request classifier used by the receive/reply thread must
+        // not compete for saturated read or mutation execution permits.
+        let reads: Vec<_> = (0..admission::READ_LIMIT)
+            .map(|_| MEDIA_ADMISSION.try_read().unwrap())
+            .collect();
+        let write = MEDIA_ADMISSION.mutation(None).unwrap();
+        for op in [
+            COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO,
+            COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY,
+            COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN,
+            COMMERCIAL_MAX_STORAGED_OP_ROOT_VOLUME_SELECT,
+            COMMERCIAL_MAX_STORAGED_OP_VOLUME_METADATA,
+            COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH,
+            COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE,
+        ] {
+            assert!(admit_commercial_media(&request(op)).is_ok());
+        }
+        for op in [
+            COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ,
+            COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
+            COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH,
+        ] {
+            assert!(matches!(admit_commercial_media(&request(op)), Err(libc::EAGAIN)));
+        }
+        drop(reads);
+        drop(write);
+        let mut fua = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE);
+        fua.arg3 = COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA;
+        assert!(admit_commercial_media(&fua).is_ok(), "FUA is not a deadline");
     }
 
     #[test]

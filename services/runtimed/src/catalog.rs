@@ -159,14 +159,8 @@ pub(super) fn load_launch_catalog(
         insert_program_metadata(&mut programs, entry);
     }
     validate_ui_bootstrap_metadata(&programs)?;
-    let autostart_entries = registry_entries
-        .iter()
-        .filter(|entry| entry.autostart_enabled && !entry.hidden && !entry.no_display)
-        .cloned()
-        .collect::<Vec<_>>();
-
     let launch_started = Instant::now();
-    let mut launch_entries = load_launch_entries(&programs, autostart_entries)?;
+    let mut launch_entries = load_launch_entries(&programs, &registry_entries)?;
     sort_launch_entries(&mut launch_entries);
     let launch_elapsed = launch_started.elapsed().as_millis();
     boot_line(
@@ -347,53 +341,23 @@ fn validate_ui_bootstrap_metadata(programs: &BTreeMap<String, ProgramMetadata>) 
 
 fn load_launch_entries(
     programs: &BTreeMap<String, ProgramMetadata>,
-    autostart_entries: Vec<DesktopProgramEntry>,
+    registry_entries: &[DesktopProgramEntry],
 ) -> Result<Vec<LaunchEntry>, i32> {
-    let mut seen = BTreeSet::<String>::new();
-    let mut entries = Vec::<LaunchEntry>::new();
-
-    for metadata in programs.values() {
-        if !matches!(
-            metadata.startup,
-            StartupMode::Session | StartupMode::Desktop
-        ) {
-            continue;
-        }
-        if !seen.insert(metadata.desktop_file_id.clone()) {
-            continue;
-        }
-        entries.push(LaunchEntry {
-            package_id: metadata.package_id.clone(),
-            desktop_file_id: metadata.desktop_file_id.clone(),
-            display_name: metadata.display_name.clone(),
-            exec: metadata.exec.clone(),
-            runtime_deps: metadata.runtime_deps.clone(),
-            restart: metadata.exec.starts_with("services/"),
-            weight_micros: metadata.weight_micros,
-            logical_admin: metadata.logical_admin,
-            console_hosted: metadata.console_hosted,
-            args: metadata.args.clone(),
-            env: metadata.env.clone(),
-            application_request: metadata.application_request,
-            private_smp_qualification: None,
-        });
-    }
-
-    for entry in autostart_entries {
-        if !seen.insert(entry.desktop_file_id.clone()) {
-            continue;
-        }
-        let metadata = programs
-            .get(entry.desktop_file_id.as_str())
-            .cloned()
-            .ok_or(libc::EINVAL)?;
-        entries.push(LaunchEntry {
+    // One classifier is shared with the legacy sessiond client, which must
+    // never independently settle/retry one of these owned policies.
+    let owned = registry_entries.iter()
+        .filter(|entry| entry.runtime_owns_automatic_launch())
+        .map(|entry| entry.desktop_file_id.as_str())
+        .collect::<BTreeSet<_>>();
+    owned.into_iter().map(|desktop_id| {
+        let metadata = programs.get(desktop_id).cloned().ok_or(libc::EINVAL)?;
+        Ok(LaunchEntry {
             package_id: metadata.package_id,
             desktop_file_id: metadata.desktop_file_id,
             display_name: metadata.display_name,
-            exec: metadata.exec.clone(),
-            runtime_deps: metadata.runtime_deps,
             restart: metadata.exec.starts_with("services/"),
+            exec: metadata.exec,
+            runtime_deps: metadata.runtime_deps,
             weight_micros: metadata.weight_micros,
             logical_admin: metadata.logical_admin,
             console_hosted: metadata.console_hosted,
@@ -401,18 +365,8 @@ fn load_launch_entries(
             env: metadata.env,
             application_request: metadata.application_request,
             private_smp_qualification: None,
-        });
-    }
-
-    entries.sort_by(|lhs, rhs| {
-        launch_entry_priority(lhs)
-            .cmp(&launch_entry_priority(rhs))
-            .then_with(|| lhs.desktop_file_id.cmp(&rhs.desktop_file_id))
-            .then_with(|| lhs.display_name.cmp(&rhs.display_name))
-            .then_with(|| lhs.exec.cmp(&rhs.exec))
-    });
-
-    Ok(entries)
+        })
+    }).collect()
 }
 
 fn launch_entry_priority(entry: &LaunchEntry) -> (u8, u8, u8, &str) {
@@ -605,7 +559,7 @@ mod tests {
         let resolved = super::resolve_program_request(&state, "chrome.desktop").unwrap();
         assert_eq!(resolved.exec, "/apps/chrome/chrome");
         assert!(super::resolve_program_request(&state, "/apps/chrome/chrome").is_ok());
-        assert!(super::load_launch_entries(&state.programs, Vec::new()).unwrap().is_empty());
+        assert!(super::load_launch_entries(&state.programs, &[]).unwrap().is_empty());
         assert!(!state.programs.contains_key("not-a-manual-app.desktop"));
         assert!(!state.programs.contains_key("hidden.desktop"));
         assert!(!state.programs.contains_key("hidden-service.desktop"));

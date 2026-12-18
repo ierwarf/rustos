@@ -150,6 +150,18 @@ profile을 함께 주입하고 DVM의 bounded uinput/evdev 부하를 켠다. GUI
 IPC 최대값 게이트·Linux syscall 기준선을 혼합하지 않는다. 현재 Linux GUI
 비교 경로는 없으며 다른 Linux 결과로 대체하지 않는다.
 
+이 실행은 별도의 **RustOS epoll 반환→UI 스레드 dequeue** 분포도 필수로
+수집한다. 입력 reader의 첫 8개 FIFO 이벤트는 warmup이고 이후 연속 128개를
+나노초로 기록한다. 세부 분포는 epoll→read 시작, populated READ 호출
+(inputd 서비스 비용 포함), read 반환→큐 publish 시도, publish 시도→UI
+dequeue다. 마지막 구간은 큐가 꽉 찼을 때의 송신자 대기까지 포함한다.
+기존 큐와 wire 레코드는 그대로 두고 별도의 고정 크기 sidecar만 사용한다.
+렌더·handoff 수집이 모두 끝난 후에만 내보내며, 어느 한 쪽 표본이 누락되거나
+순서·합계가 틀리면 수집 실패다. 보고되는 handoff p99 1 ms 미만 여부는
+입력 장치→inputd, epoll 반환 전 대기, 앱 dispatch, GPU 또는 물리 scanout의
+지연을 보증하지 않는다. 두 분포는 개별 이벤트↔프레임 1:1이 아니므로
+서로의 p99를 더하지 않는다.
+
 UI의 **cursor가 실제 변한 input drain**에서 시작해, 그 이후 최신 cursor scene을
 포함한 accepted GPU frame의 render/present receipts를 모두 검증한 직후까지
 잰다. warmup 16개 input-bearing frame의 completion을 받은 뒤 128개 frame의
@@ -197,7 +209,8 @@ primitive는 2,000 warmup + 2,000 samples, bulk는 8 + 128, COW 첫 store는
 정확한 lifecycle 횟수는 기존 함수와 공유 host 계약으로 검증한다.
 
 ipcbench의 모든 TSC stamp는 `LFENCE; RDTSC; LFENCE`이며 비용을 빼지 않는다.
-`core_gui`는 같은 UI thread의 monotonic Instant를 사용하며 TSC ticks로 위장하지 않는다. setup, allocation,
+`core_gui`는 RustOS monotonic Instant를 사용하며 TSC ticks로 위장하지 않는다. RustOS 스레드 간 handoff 차이는
+같은 monotonic clock에서만 계산하고 DVM 시각과 섞지 않는다. setup, allocation,
 검증 및 teardown은 해당 연산 이름이 포함하는 경우를 제외하면 timed interval 밖이다.
 묶음의 앱 출력은 전부 수집 후 내보낸다. 다른 서비스의 debugcon/IRQ/host 지연은
 raw 꼬리에 남는다. ENOSYS·오류·short transcript·skip은 저렴한 성공 샘플이 아니라

@@ -94,6 +94,7 @@ pub(crate) struct VfsStorage {
     pub(crate) executable_snapshot_cache: BTreeMap<CacheKey, ExecutableSnapshot>,
     pub(crate) executable_snapshot_cache_bytes: usize,
     pub(crate) executable_snapshot_cache_seq: u64,
+    retired_snapshot_fds: vfsd::snapshot_retire::RetiredSnapshotFds,
     /// Per-canonical-node open reference count, live length, and deferred
     /// unlink state for backends where `!supports_unlink_while_open`.
     pub(crate) open_nodes: BTreeMap<CacheKey, OpenNodeState>,
@@ -132,6 +133,7 @@ impl VfsStorage {
             executable_snapshot_cache: BTreeMap::new(),
             executable_snapshot_cache_bytes: 0,
             executable_snapshot_cache_seq: 0,
+            retired_snapshot_fds: vfsd::snapshot_retire::RetiredSnapshotFds::new(),
             open_nodes: BTreeMap::new(),
             mount_generation: 1,
             dvm_storage_epoch: 0,
@@ -223,6 +225,34 @@ pub(crate) fn lock_vfs_storage() -> VfsStorageGuard {
     VfsStorageGuard
 }
 
+/// A fault's caller may run out of time while another worker owns storage;
+/// that is an ordinary refusal, not a fatal violation of the lock invariant.
+pub(crate) fn lock_vfs_storage_before(end_ns: u64) -> Result<VfsStorageGuard, i32> {
+    let clock = rustos_svc_runtime::syscall::try_monotonic_nanos;
+    let now = clock().map_err(|_| EIO)?;
+    let remaining = end_ns.saturating_sub(now);
+    if remaining == 0 {
+        return Err(ETIMEDOUT);
+    }
+    let first = core::cell::Cell::new(Some(now));
+    VFS_STORAGE
+        .gate
+        .lock(
+            remaining.min(STORAGE_ACQUIRE_LIMIT_NS),
+            // Gate's relative calculation starts at this operation's
+            // preflight sample, before its fast-path spins. A failed later
+            // sample exhausts the wait, not the caller's authority.
+            || first.take().unwrap_or_else(|| clock().unwrap_or(end_ns)),
+            park_on,
+        )
+        .map_err(|_| ETIMEDOUT)?;
+    let guard = VfsStorageGuard;
+    if clock().map_err(|_| EIO)? >= end_ns {
+        return Err(ETIMEDOUT); // The acquired guard releases on this path.
+    }
+    Ok(guard)
+}
+
 impl core::ops::Deref for VfsStorageGuard {
     type Target = VfsStorage;
 
@@ -241,11 +271,27 @@ impl core::ops::DerefMut for VfsStorageGuard {
 
 impl Drop for VfsStorageGuard {
     fn drop(&mut self) {
-        VFS_STORAGE.gate.unlock(|word| {
-            // SAFETY: the word is static shared process memory; WAKE only reads
-            // its address.
-            let _ = unsafe { rustos_svc_runtime::syscall::futex_wake_private(word.as_ptr(), 1) };
-        });
+        let retired = core::mem::replace(
+            &mut self.retired_snapshot_fds,
+            vfsd::snapshot_retire::RetiredSnapshotFds::new(),
+        );
+        retired.release_then_close(
+            || VFS_STORAGE.gate.unlock(|word| {
+                // SAFETY: the word is static shared process memory; WAKE only reads
+                // its address.
+                let _ = unsafe { rustos_svc_runtime::syscall::futex_wake_private(word.as_ptr(), 1) };
+            }),
+            close_fd,
+        );
+    }
+}
+
+impl VfsStorage {
+    pub(crate) fn retire_snapshot_fd(&mut self, fd: i32) {
+        if let Err(fd) = self.retired_snapshot_fds.try_push(fd) {
+            // Heap exhaustion must not leak a detached descriptor.
+            close_fd(fd);
+        }
     }
 }
 

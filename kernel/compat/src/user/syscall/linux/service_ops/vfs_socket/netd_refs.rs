@@ -42,6 +42,7 @@ struct Slot {
     operation: u64,
     references: u64,
     retry_after_ns: u64,
+    wait_generation: u64,
     failures: u8,
     phase: Phase,
     next: u16,
@@ -50,7 +51,7 @@ struct Slot {
 impl Slot {
     const EMPTY: Self = Self {
         token: 0, epoch: 0, operation: 0, references: 0,
-        retry_after_ns: 0, failures: 0, phase: Phase::Empty, next: NO_SLOT,
+        retry_after_ns: 0, wait_generation: 1, failures: 0, phase: Phase::Empty, next: NO_SLOT,
     };
 }
 
@@ -114,6 +115,20 @@ impl<const N: usize> Registry<N> {
             index = slot.next;
         }
         None
+    }
+
+    fn wait_generation(&self, token: u64, epoch: u64) -> Option<u64> {
+        let slot = &self.slots[self.find(token)?];
+        (slot.phase == Phase::Live && slot.epoch == epoch).then_some(slot.wait_generation)
+    }
+
+    fn note_wait_generation(&mut self, token: u64, epoch: u64, generation: u64) {
+        let Some(index) = self.find(token) else { return; };
+        let slot = &mut self.slots[index];
+        super::super::super::broker_ops::waitset_broker_ops::advance_netd_wait_generation(
+            &mut slot.wait_generation, (slot.phase == Phase::Live).then_some(slot.epoch),
+            epoch, generation,
+        );
     }
 
     fn reserve(&mut self, token: u64, epoch: u64, operation: u64) -> Result<(), i64> {
@@ -276,11 +291,17 @@ pub(in crate::user::syscall::linux) fn cancel_initial(token: u64, epoch: u64) {
 }
 
 pub(in crate::user::syscall::linux) fn is_live(token: u64, epoch: u64) -> bool {
-    let refs = REFERENCES.lock();
-    refs.find(token).is_some_and(|index| {
-        let slot = refs.slots[index];
-        slot.phase == Phase::Live && slot.epoch == epoch
-    })
+    wait_generation(token, epoch).is_some()
+}
+
+/// The exact epoch-bound generation for a live attached socket. Read this
+/// before the shared data level so an overlapping raise matches the waiter.
+pub(in crate::user::syscall::linux) fn wait_generation(token: u64, epoch: u64) -> Option<u64> {
+    REFERENCES.lock().wait_generation(token, epoch)
+}
+
+pub(in crate::user::syscall::linux) fn note_wait_generation(token: u64, epoch: u64, generation: u64) {
+    REFERENCES.lock().note_wait_generation(token, epoch, generation);
 }
 
 pub(super) fn acquire(token: u64) -> Result<(), i64> {

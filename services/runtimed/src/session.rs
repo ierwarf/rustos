@@ -22,7 +22,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_SESSIOND_OP_FOREGROUND_FOCUS, COMMERCIAL_MAX_SESSIOND_OP_SESSION_GRAPH,
     COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD, COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD,
     COMMERCIAL_MAX_SESSIOND_OP_TTY_LINE_DISCIPLINE, COMMERCIAL_MAX_SESSIOND_OP_UI_BOOTSTRAP,
-    IPC_SERVICE_DEVMGRD, IPC_SERVICE_SESSIOND, SESSIOND_CONSOLE_GRAPH_WAIT_MAX_MS,
+    IPC_SERVICE_DEVMGRD, IPC_SERVICE_SESSION_RUNTIME, SESSIOND_CONSOLE_GRAPH_WAIT_MAX_MS,
     SESSIOND_CONSOLE_READINESS_LIVE, SESSIOND_CONSOLE_READINESS_READY,
     SESSIOND_CONSOLE_READ_WAIT_MAX_MS,
     SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED, SYS_RUSTOS_IPC_REPLY,
@@ -756,7 +756,7 @@ pub(super) fn create_session_endpoint() -> Option<u64> {
     );
     super::spawn::debug_line("runtimed: session endpoint register begin");
     let register =
-        rustos_svc_runtime::ipc::register_service_endpoint(IPC_SERVICE_SESSIOND, endpoint as u64);
+        rustos_svc_runtime::ipc::register_service_endpoint(IPC_SERVICE_SESSION_RUNTIME, endpoint as u64);
     if register < 0 {
         super::spawn::debug_line(
             format!(
@@ -783,8 +783,8 @@ pub(super) fn create_session_endpoint() -> Option<u64> {
 /// `InteractiveControl` (100 ms hard ceiling). Because `runtimed` runs in the
 /// `User` scheduling class after UI bootstrap, parking for the full 80 ms ABI
 /// cap leaves only 20 ms for arrival, idle-wait wakeup, and reply
-/// under 16-vCPU contention. Capping internal park duration at 40 ms preserves
-/// 60 ms of scheduling headroom while still waking immediately on every edge.
+/// under 16-vCPU contention. The separate internal cap leaves reply headroom
+/// while still waking immediately on every edge.
 // timing(expiry): cap of a parked console graph wait; every graph edge ends the park early, the cap is the reply deadline headroom
 const CONSOLE_GRAPH_PARK_BUDGET_CAP_MS: u64 = 70;
 
@@ -1907,7 +1907,7 @@ fn session_descriptor(
         protocol: COMMERCIAL_MAX_PROTOCOL_SESSIOND,
         op,
         flags: 0,
-        service_id: IPC_SERVICE_SESSIOND,
+        service_id: IPC_SERVICE_SESSION_RUNTIME,
         value0,
         value1,
         ..CommercialMaxProtocolDescriptorWire::default()
@@ -1919,7 +1919,7 @@ fn session_descriptor(
 fn session_capability(label: &str, op: u16) -> CommercialMaxCapabilityLeaseWire {
     let mut capability = CommercialMaxCapabilityLeaseWire {
         lease_id: ((COMMERCIAL_MAX_PROTOCOL_SESSIOND as u64) << 32) | u64::from(op),
-        service_id: IPC_SERVICE_SESSIOND,
+        service_id: IPC_SERVICE_SESSION_RUNTIME,
         ..CommercialMaxCapabilityLeaseWire::default()
     };
     super::util::copy_label(label, &mut capability.label, &mut capability.label_len);

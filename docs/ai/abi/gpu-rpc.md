@@ -238,18 +238,28 @@ DVM or RustOS restart. Interactive `kvm-run` (and VS Code F5) attaches
   but mapped pages remain charged and accessible until the last mapping drops.
 - EXECBUFFER synchronizes only the shadow bytes the host can touch while
   running the stream (`virtgpu_render/exec_sync.rs`, audited against
-  virglrenderer 1.3.0): the source range of each `COPY_TRANSFER3D` is
-  uploaded, and read back only for `READ_FROM_HOST`. `TRANSFER3D`,
+  virglrenderer 1.3.0): for `COPY_TRANSFER3D` the backing operand is
+  normally uploaded, and read back only for `READ_FROM_HOST`. A base-level
+  packed 32-bit 2D render-target read into otherwise untouched STAGING
+  backing needs no upload: the fence gates publication of exactly the
+  overwritten bytes. Padded or unproven layouts and mixed uses of the same
+  backing retain the upload and delta path. `TRANSFER3D`,
   `RESOURCE_COPY_REGION` operands, inline writes into staging/custom objects,
   `VIRGL_BIND_CUSTOM` (query results) and imported objects are synchronized
   whole; any command outside the audited table, or a malformed stream,
   synchronizes every listed mapped object whole. Before this, every mapped
   listed BO was copied both ways on every submit (~920 MB/s, 85% of Chrome's
-  GPU thread, for 3840x2160 VP9). Read-back chunks keep the exact bytes sent
+  GPU thread, for 3840x2160 VP9). Preserving read-back chunks keep the exact bytes sent
   until the fenced readback (at most the visible-byte grant, in chunks of at
-  most one slot). The single receive scratch buffer is at most
-  one additional slot. Readback requires an exact reply and copies only runs
-  that differ from the original upload. CPU changes to other bytes, including
+  most one slot). The single receive scratch buffer is at most one
+  additional slot; send scratch is scoped to the pre-submit staging phase.
+  After the execution fence, up to four copy-only readbacks may be queued,
+  and are settled in order. When extra transport credit is unavailable the
+  caller settles its current requests instead of blocking while holding
+  slots. On error it settles submitted requests without publishing later
+  data; the context is lost if its shadows no longer reflect GPU writes.
+  All readbacks require exact replies. Preserving readback
+  copies only runs that differ from the original upload. CPU changes to other bytes, including
   neighbors in the same cache line, are not overwritten. The submit fence is
   published after this copyback. This does not synchronize competing CPU and
   GPU writes to the same bytes. A failed fenced readback loses the context.

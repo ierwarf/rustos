@@ -280,16 +280,24 @@ for each post-init lease: `initd` reports netd/devmgrd/inputd/storaged
 and runtimed-as-sessiond, while running sessiond/runtimed reports uiserver.
 Reports for an already-running lease are idempotent only for the same PID and
 must reject attempts to overwrite the lease with a different PID. rootd also
-records the kernel-stamped reporter PID. A newly restarted `initd` reconciles
-its five service leases through the generated-IDL
-`COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_IDL` (supervisor op 15,
-schema 517): it adopts only an exact-PID endpoint, keeps an
-endpoint-pending admitted lease in a bounded 30-second recovery window,
+records the kernel-stamped reporter PID. In the matching initd/rootd image,
+each reconciliation pass obtains its eligible direct-service leases in one
+`COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH` (supervisor op 36).
+Its bounded v1 codec verifies a nonzero challenge, ordered unique service
+IDs, exact row count and lengths, zero reserved fields and a rootd PID/serial
+stamp for the whole reply. Rootd authenticates live initd and authorizes all
+requested rows before encoding the reply and then adopting eligible orphans.
+The generated-IDL single-row op 15 (schema 517) remains accepted from older
+initd; the batch is not authority to reclaim or admit service readiness.
+Initd still adopts only an exact-PID endpoint, keeps an endpoint-pending
+admitted lease in a bounded 30-second recovery window,
 then requests `COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL`
 (supervisor op 16, schema 518) for the exact stale PID. The former scalar
-query/reclaim operations 8 and 9 are retired with no fallback. Both replies
-bind the service and request challenge; destructive reclaim also binds the
-exact PID and prepares its IDL acknowledgement before endpoint revocation.
+query/reclaim operations 8 and 9 are retired with no fallback. Replies still
+bind the exact service and request challenge; destructive reclaim separately
+binds the exact PID and prepares its IDL acknowledgement before endpoint
+revocation. After a reclaim that may cascade, initd discards the remaining
+rows and schedules a fresh snapshot rather than applying pre-reclaim state.
 Only the current initd may query/reclaim its own service classes; sessiond's
 uiserver child is reclaimed first with its parent. Reclaim uses the
 root-supervisor-only `SYS_RUSTOS_ROOTD_TERMINATE_BROKER`, which retires all
@@ -437,8 +445,9 @@ not extension points and must continue to return `ENOSYS`.
 
 ### Linux memory and scheduling syscalls (Chrome batch)
 
-- `mremap`: syscalld plans (VmaMap, free target, `MREMAP_FIXED`, shrink tail) and
-  Ring0 relocates through `MM_BROKER_OP_MOVE`=12 under the process-state lock:
+- `mremap`: the direct Linux adapter plans under its exact process/MM
+  transaction (VmaMap, free target, `MREMAP_FIXED`, shrink tail) and the MM
+  broker relocates through `MM_BROKER_OP_MOVE`=12 under the process-state lock:
   source pager VMAs are withdrawn under an odd-epoch `RangeRewrite`, each leaf is
   unmapped, its frame-ledger claim re-keyed and mapped at the new VA (rollback of
   the prefix on failure), the mlock ledger moves with it, one TLB flush follows,
@@ -669,8 +678,12 @@ one reclaim shootdown for the staged range.
 
 ### syscalld offload envelopes
 
-The kernel offloads Linux policy syscalls to `syscalld` over one endpoint and
-tells the envelopes apart by **frame size**; there is no tag field to forge.
+The registered syscalld endpoint distinguishes envelopes by **frame size**;
+there is no tag field to forge. The table below records the retained Linux
+receiver ABI and its former kernel producers. The ordinary Linux dispatch
+now uses direct admission for these operations, and the unused private Linux
+producer helpers are gone. Win32 still uses the live queued syscalld endpoint.
+Keep the receiver ABI distinct from the active Linux performance path.
 
 | Frame | Used for | IPC lane |
 | --- | --- | --- |

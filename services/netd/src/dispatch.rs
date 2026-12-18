@@ -112,6 +112,53 @@ pub(super) fn dispatch_request(
     status
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DvmRevokeReceipt {
+    pub(super) epoch: u32,
+    pub(super) sender_pid: u64,
+    pub(super) sender_tid: u64,
+    pub(super) transaction: u64,
+}
+
+#[derive(Default)]
+pub(super) struct DvmSessionState {
+    active_epoch: u32,
+    last_revoke: Option<DvmRevokeReceipt>,
+}
+
+impl DvmSessionState {
+    /// Return whether this call needs the normal worker wakes. A replay of a
+    /// committed revoke only recovers its ACK and never re-enters the broker.
+    pub(super) fn apply(
+        &mut self,
+        exact: DvmRevokeReceipt,
+        action: u64,
+        broker: impl FnOnce(u16, u32) -> Result<(), i32>,
+    ) -> Result<bool, i32> {
+        if action == NETD_DVM_SESSION_REVOKE
+            && self.active_epoch == 0
+            && self.last_revoke == Some(exact)
+        {
+            return Ok(false);
+        }
+        match admit_dvm_session_transition(self.active_epoch, exact.epoch, action)? {
+            DvmSessionTransition::Grant => {
+                broker(NET_BROKER_OP_PACKET_LEASE_GRANT, exact.epoch)?;
+                self.active_epoch = exact.epoch;
+                // A newly admitted lease closes the old retry window.
+                self.last_revoke = None;
+            }
+            DvmSessionTransition::Revoke => {
+                broker(NET_BROKER_OP_PACKET_LEASE_REVOKE, exact.epoch)?;
+                self.active_epoch = 0;
+                // Legacy callers do not supply a stable transaction identity.
+                self.last_revoke = (exact.transaction != 0).then_some(exact);
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i32 {
     if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_INPUTD, sender_pid) < 0 {
         return libc::EACCES;
@@ -124,54 +171,50 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
         || request.arg3 != 0
         || request.arg4 != 0
         || request.arg5 != 0
+        || request.operation_hi != 0
     {
         return libc::EINVAL;
     }
     // Serialize both the kernel lease change and local batch retirement
     // with workers that can flush staged frames while driving loopback.
     let state = lock_net_state_quiet();
-    let Ok(mut active) = dvm_session_epoch().lock() else {
+    let Ok(mut session) = dvm_session_state().lock() else {
         return libc::EIO;
     };
-    let previous = *active;
-    let result = match admit_dvm_session_transition(previous, epoch, request.arg1) {
-        Ok(DvmSessionTransition::Grant) => {
-            match call_packet_broker(NET_BROKER_OP_PACKET_LEASE_GRANT, u64::from(epoch), 0) {
-                Ok(_) => {
-                    *active = epoch;
-                    0
-                }
-                Err(errno) => errno,
-            }
-        }
-        Ok(DvmSessionTransition::Revoke) => {
-            match call_packet_broker(NET_BROKER_OP_PACKET_LEASE_REVOKE, u64::from(epoch), 0) {
-                Ok(_) => {
-                    *active = 0;
-                    0
-                }
-                Err(errno) => errno,
-            }
-        }
-        Err(errno) => errno,
+    // Acquiring the network state lock can outlast admission. Do not change
+    // the externally visible lease for an expired session request.
+    if let Err(errno) = request_deadline_remaining_ns(request) {
+        return errno;
+    }
+    let previous = session.active_epoch;
+    let exact = DvmRevokeReceipt {
+        epoch,
+        sender_pid,
+        sender_tid: request.tid, // already checked against kernel receive metadata
+        transaction: request.operation_lo,
     };
-    let changed = *active != previous;
-    if changed {
+    let should_wake = match session.apply(exact, request.arg1, |op, epoch| {
+        call_packet_broker(op, u64::from(epoch), 0).map(|_| ())
+    }) {
+        Ok(should_wake) => should_wake,
+        Err(errno) => return errno,
+    };
+    if session.active_epoch != previous {
         retire_packet_batches();
     }
-    if result == 0 && *active != 0 {
+    if should_wake && session.active_epoch != 0 {
         let _ = refresh_tx_caps();
     }
-    drop(active);
+    drop(session);
     drop(state);
-    if result == 0 {
+    if should_wake {
         // A successful repeat grant can also discover a late aperture. Wake
         // waiters without retiring valid frames from the unchanged session.
         notify_state_waiters();
         notify_inet_worker();
         global_cluster().notify_all_shards();
     }
-    result
+    0
 }
 
 pub(super) fn admit_dvm_session_transition(

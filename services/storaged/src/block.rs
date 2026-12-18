@@ -434,6 +434,22 @@ pub(super) fn run_read_pump() -> ! {
     }
 }
 
+/// Retry only a proved ring-full rejection. Recheck the caller's end
+/// after every wake, before the first publication and before each retry.
+fn submit_waiting_for_space<T>(
+    mut before_submit: impl FnMut() -> Result<(), i32>,
+    mut attempt: impl FnMut() -> Result<T, i32>,
+    mut wait_for_space: impl FnMut() -> bool,
+) -> Result<T, i32> {
+    loop {
+        before_submit()?;
+        match attempt() {
+            Err(libc::EAGAIN) if wait_for_space() => continue,
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn write_with_info(
     info: BlockInfo,
     expected_generation: u64,
@@ -441,11 +457,13 @@ pub(super) fn write_with_info(
     block_count: u64,
     bytes: &[u8],
     fua: bool,
+    before_submit: impl FnMut() -> Result<(), i32>,
 ) -> Result<(), i32> {
     write_admitted_with(info, expected_generation, lba, block_count, bytes, || {
         let space_deadline = Instant::now() + RING_SPACE_WAIT;
-        let ticket = loop {
-            match submit(
+        let ticket = submit_waiting_for_space(
+            before_submit,
+            || submit(
                 info.disk,
                 expected_generation,
                 BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
@@ -454,11 +472,9 @@ pub(super) fn write_with_info(
                 if fua { BLOCK_BROKER_FLAG_FUA } else { 0 },
                 bytes.as_ptr(),
                 bytes.len(),
-            ) {
-                Err(libc::EAGAIN) if wait_for_ring_space(space_deadline).is_ok() => continue,
-                result => break result?,
-            }
-        };
+            ),
+            || wait_for_ring_space(space_deadline).is_ok(),
+        )?;
         // A write that times out or fails may still land later, and a read
         // between the pre-write clear and that landing would repopulate the
         // cache with old bytes. Drop the cache on error; on success only the
@@ -780,19 +796,11 @@ fn invalidate_read_cache_range(disk: u32, generation: u64, lba: u64, block_count
     }
 }
 
-pub(super) fn flush_with_info(info: BlockInfo, expected_generation: u64) -> Result<(), i32> {
-    flush_with_info_before(
-        info,
-        expected_generation,
-        Instant::now() + COMPLETION_TIMEOUT,
-    )
-}
-
 pub(super) fn flush_before(expected_generation: u64, deadline: Instant) -> Result<(), i32> {
     flush_with_info_before(info()?, expected_generation, deadline)
 }
 
-fn flush_with_info_before(
+pub(super) fn flush_with_info_before(
     info: BlockInfo,
     expected_generation: u64,
     deadline: Instant,
@@ -808,6 +816,9 @@ fn flush_with_info_before(
         ..RustosBlockBrokerArgs::default()
     };
     require_unquarantined_for(&QUARANTINED_GENERATION, expected_generation)?;
+    if Instant::now() >= deadline {
+        return Err(libc::ETIMEDOUT);
+    }
     syscall_block(&args)?;
     validate_ticket(ticket)?;
     wait_and_collect_before(ticket, None, deadline)
@@ -1010,6 +1021,33 @@ mod tests {
     }
 
     #[test]
+    fn expired_write_is_not_submitted_after_ring_space_wake() {
+        use std::cell::Cell;
+        let expired = Cell::new(false);
+        let submitted = Cell::new(0);
+        let outcome = submit_waiting_for_space(
+            || if expired.get() { Err(libc::ETIMEDOUT) } else { Ok(()) },
+            || {
+                submitted.set(submitted.get() + 1);
+                Err::<(), _>(libc::EAGAIN)
+            },
+            || {
+                expired.set(true);
+                true
+            },
+        );
+        assert_eq!(outcome, Err(libc::ETIMEDOUT));
+        assert_eq!(submitted.get(), 1);
+
+        let ambiguous = submit_waiting_for_space(
+            || Ok(()),
+            || Err::<(), _>(libc::EIO),
+            || panic!("never retry an ambiguous submission"),
+        );
+        assert_eq!(ambiguous, Err(libc::EIO));
+    }
+
+    #[test]
     fn quarantined_provider_rejects_admission() {
         let quarantined = AtomicU64::new(0);
         assert_eq!(require_unquarantined_for(&quarantined, 7), Ok(()));
@@ -1174,7 +1212,7 @@ mod tests {
         );
         assert_eq!(side_effects, 0);
         assert_eq!(
-            write_with_info(ro_info, 7, 0, 1, &bytes, false),
+            write_with_info(ro_info, 7, 0, 1, &bytes, false, || Ok(())),
             Err(libc::EROFS)
         );
     }

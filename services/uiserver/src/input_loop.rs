@@ -10,10 +10,10 @@ use crate::app::{
     AppState, InputProcessingResult, VisualUpdate, INPUT_EVENT_BATCH, INPUT_PROCESS_BUDGET,
     MAX_INPUT_READ_BATCHES_PER_TICK,
 };
-use crate::profile;
+use crate::{input_handoff, profile};
 use crate::sys::{
     boot_line, diag_line, read_ready_input, spawn_ui_thread, InputEvent, UiThreadRole, INPUT_ACTION_NONE,
-    INPUT_KIND_POINTER_MOTION, INPUT_KIND_POINTER_POSITION,
+    INPUT_KIND_POINTER_POSITION,
 };
 use crate::ui_wake::UiWakeEpoch;
 use crate::wayland::WaylandCompositor;
@@ -30,6 +30,8 @@ pub(crate) struct InputReader {
     wake_sender: UiWakeSender,
     observed_wake_generation: Cell<u64>,
     stats: Arc<InputReaderStats>,
+    consumed: Cell<u64>,
+    handoff: input_handoff::Collector,
 }
 
 /// The main loop's wake edge for producers that have no reference to the input
@@ -91,6 +93,7 @@ struct InputReaderStats {
     queue_drops: AtomicU64,
     slow_reads: AtomicU64,
     errors: AtomicU64,
+    handoff: input_handoff::Publications,
 }
 
 pub(crate) struct InputReaderSnapshot {
@@ -148,6 +151,14 @@ impl InputReader {
         self.wake_sender.clone()
     }
 
+    pub(crate) fn handoff_ready(&self) -> bool {
+        self.handoff.ready(self.stats.errors.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn emit_handoff(&self) {
+        self.handoff.emit(self.stats.errors.load(Ordering::Acquire));
+    }
+
     pub(crate) fn snapshot(&self) -> InputReaderSnapshot {
         self.stats.snapshot()
     }
@@ -180,6 +191,7 @@ impl InputReaderStats {
             queue_drops: AtomicU64::new(0),
             slow_reads: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            handoff: input_handoff::Publications::default(),
         }
     }
 
@@ -316,6 +328,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
         let mut readiness = [libc::epoll_event { events: 0, u64: 0 }; 8];
         let mut first_read = true;
         let mut next_input_fd = 0;
+        let mut next_sequence = 0_u64;
         // timing(backoff): first pause after a failed read.
         let mut read_backoff = Duration::from_millis(2);
         loop {
@@ -346,6 +359,8 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
                     std::process::exit(134);
                 }
             };
+            let ready_at = (crate::acceptance_profile::input_completion_enabled()
+                && reader_stats.handoff.needs_samples(next_sequence)).then(Instant::now);
             reader_stats.wait_active.store(false, Ordering::Release);
             reader_stats.completed_waits.fetch_add(1, Ordering::Relaxed);
             if readiness[..ready]
@@ -368,6 +383,7 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
             reader_stats.read_attempts.fetch_add(1, Ordering::Relaxed);
             let read_started = Instant::now();
             let result = read_ready_input(&input_fds[index], &mut events);
+            let read_done = ready_at.map(|_| Instant::now());
             if first_read {
                 boot_line("uiserver: input reader first nonblocking read returned");
                 first_read = false;
@@ -415,14 +431,17 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
             reader_stats
                 .raw_events
                 .fetch_add(read_count as u64, Ordering::Relaxed);
-            let mut batch = InputReaderBatchCoalescer::default();
-            for event in events[..read_count].iter().copied() {
-                batch.push(event);
-            }
-
+            // Keep native queue order through the handoff. The compositor
+            // coalesces pointer movement only after validating output bounds.
+            let sampled = ready_at.zip(read_done).map(|(ready, read_done)| {
+                reader_stats.handoff.begin(next_sequence);
+                input_handoff::ReadBatch { ready, read_start: read_started, read_done }
+            });
             let mut sent = 0_u64;
-            let mut coalesced = [InputEvent::default(); INPUT_EVENT_BATCH];
-            for event in batch.drain_into(&mut coalesced).iter().copied() {
+            for event in events[..read_count].iter().copied() {
+                if let Some(batch) = sampled {
+                    reader_stats.handoff.publish(next_sequence + sent, batch, event.kind);
+                }
                 match sender.try_send(event) {
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Full(event)) => {
@@ -433,8 +452,9 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
                     }
                     Err(mpsc::TrySendError::Disconnected(_)) => return,
                 }
-                sent = sent.saturating_add(1);
+                sent += 1;
             }
+            next_sequence += sent;
             reader_stats
                 .delivered_events
                 .fetch_add(sent, Ordering::Relaxed);
@@ -488,97 +508,9 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
         wake_sender: shared_wake_sender,
         observed_wake_generation: Cell::new(0),
         stats,
+        consumed: Cell::new(0),
+        handoff: input_handoff::Collector::default(),
     })
-}
-
-#[derive(Clone, Copy, Debug)]
-struct InputReaderBatchCoalescer {
-    pending_pointer: Option<InputEvent>,
-    events: [InputEvent; INPUT_EVENT_BATCH],
-    len: usize,
-}
-
-impl Default for InputReaderBatchCoalescer {
-    fn default() -> Self {
-        Self {
-            pending_pointer: None,
-            events: [InputEvent::default(); INPUT_EVENT_BATCH],
-            len: 0,
-        }
-    }
-}
-
-impl InputReaderBatchCoalescer {
-    fn push(&mut self, event: InputEvent) {
-        match event.kind {
-            INPUT_KIND_POINTER_MOTION => {
-                self.push_pointer(event);
-            }
-            INPUT_KIND_POINTER_POSITION => {
-                self.push_pointer(event);
-            }
-            _ => {
-                self.flush_pointer();
-                self.push_non_pointer(event);
-            }
-        }
-    }
-
-    fn drain_into(mut self, out: &mut [InputEvent; INPUT_EVENT_BATCH]) -> &[InputEvent] {
-        self.flush_pointer();
-        let count = self.len.min(out.len());
-        out[..count].copy_from_slice(&self.events[..count]);
-        &out[..count]
-    }
-
-    fn push_pointer(&mut self, event: InputEvent) {
-        if let Some(pending) = self.pending_pointer.as_mut() {
-            match (pending.kind, event.kind) {
-                (INPUT_KIND_POINTER_MOTION, INPUT_KIND_POINTER_MOTION)
-                    if same_motion_direction(pending.value0, event.value0)
-                        && same_motion_direction(pending.value1, event.value1) =>
-                {
-                    pending.value0 = saturating_i32_add(pending.value0, event.value0);
-                    pending.value1 = saturating_i32_add(pending.value1, event.value1);
-                    return;
-                }
-                (INPUT_KIND_POINTER_POSITION, INPUT_KIND_POINTER_POSITION) => {
-                    pending.value0 = event.value0;
-                    pending.value1 = event.value1;
-                    return;
-                }
-                _ => {
-                    self.flush_pointer();
-                }
-            }
-        }
-        self.pending_pointer = Some(event);
-    }
-
-    fn flush_pointer(&mut self) {
-        let Some(event) = self.pending_pointer.take() else {
-            return;
-        };
-        self.push_non_pointer(event);
-    }
-
-    fn push_non_pointer(&mut self, event: InputEvent) {
-        if self.len < self.events.len() {
-            self.events[self.len] = event;
-            self.len += 1;
-        }
-    }
-}
-
-// Opposing deltas cannot be combined: clamping at a display edge between
-// them changes the final position.
-fn same_motion_direction(left: i32, right: i32) -> bool {
-    left == 0 || right == 0 || (left > 0) == (right > 0)
-}
-
-fn saturating_i32_add(left: i32, right: i32) -> i32 {
-    let value = i64::from(left) + i64::from(right);
-    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -600,9 +532,15 @@ impl PendingPointerPosition {
     }
 
     fn apply_position(&mut self, x: i32, y: i32, max_x: u32, max_y: u32) {
-        self.x = clamp_pointer_coordinate(i64::from(x), max_x);
-        self.y = clamp_pointer_coordinate(i64::from(y), max_y);
-        self.dirty = true;
+        // The transport uses fixed device bounds; only this owner knows the
+        // current display bounds, including after a provider recovery.
+        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else { return };
+        if x > max_x || y > max_y {
+            return;
+        }
+        self.dirty |= (self.x, self.y) != (x, y);
+        self.x = x;
+        self.y = y;
     }
 
     fn take_event(&mut self) -> Option<InputEvent> {
@@ -633,6 +571,7 @@ pub(crate) fn process_pending_input(
     let mut backlog_remaining = false;
     let started_at = Instant::now();
     let mut input_events = 0_u64;
+    let consumed_before = events.consumed.get();
     let mut pointer_motion_events = 0_u64;
     let mut pointer_position_events = 0_u64;
     let mut other_events = 0_u64;
@@ -652,7 +591,14 @@ pub(crate) fn process_pending_input(
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         };
 
-        input_events = input_events.saturating_add(1);
+        // Selector may publish during this drain. Re-check after receipt:
+        // a profiled event has acquired the reader's channel publication.
+        if crate::acceptance_profile::input_completion_enabled() && !events.handoff.finished() {
+            events.handoff.dequeue(
+                &events.stats.handoff, consumed_before + input_events, event.kind,
+            );
+        }
+        input_events += 1;
         if event_index + 1 == max_events_per_tick {
             backlog_remaining = true;
         }
@@ -683,6 +629,7 @@ pub(crate) fn process_pending_input(
         visual_update.absorb(redraw);
     }
 
+    events.consumed.set(consumed_before + input_events);
     flush_pending_pointer(state, wayland, &mut pending_pointer, &mut visual_update)?;
 
     let cursor_moved = state.cursor_x != previous_cursor_x || state.cursor_y != previous_cursor_y;
@@ -737,12 +684,8 @@ pub(crate) fn sleep_until_input_or(
 #[cfg(test)]
 mod tests {
     use super::{
-        create_input_wait_epoll_once, InputReader, InputReaderBatchCoalescer, InputReaderStats,
-        UiWakeSender, INPUT_EVENT_BATCH,
-    };
-    use crate::sys::{
-        InputEvent, INPUT_ACTION_NONE, INPUT_ACTION_PRESSED, INPUT_KIND_KEYBOARD,
-        INPUT_KIND_POINTER_MOTION, INPUT_KIND_POINTER_POSITION,
+        create_input_wait_epoll_once, InputReader, InputReaderStats, PendingPointerPosition,
+        UiWakeSender,
     };
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::cell::Cell;
@@ -764,30 +707,6 @@ mod tests {
         assert!(policy.initial_backoff < one_call);
     }
 
-    fn event(kind: u16, value0: i32, value1: i32) -> InputEvent {
-        InputEvent {
-            kind,
-            action: INPUT_ACTION_NONE,
-            code: 0,
-            value0,
-            value1,
-            modifiers: 0,
-            text: 0,
-        }
-    }
-
-    fn keyboard_event() -> InputEvent {
-        InputEvent {
-            kind: INPUT_KIND_KEYBOARD,
-            action: INPUT_ACTION_PRESSED,
-            code: 30,
-            value0: 0,
-            value1: 0,
-            modifiers: 0,
-            text: b'a' as u32,
-        }
-    }
-
     #[test]
     fn prequeued_wake_never_commits_a_timeout_sleep() {
         let (_event_sender, event_receiver) = mpsc::sync_channel(1);
@@ -798,6 +717,8 @@ mod tests {
             wake_sender,
             observed_wake_generation: Cell::new(0),
             stats: Arc::new(InputReaderStats::new()),
+            consumed: Cell::new(0),
+            handoff: crate::input_handoff::Collector::default(),
         };
 
         reader.wait_for_wake_until(Instant::now() + Duration::from_secs(1), |phase| {
@@ -813,6 +734,8 @@ mod tests {
             receiver, wake_sender,
             observed_wake_generation: Cell::new(0),
             stats: Arc::new(InputReaderStats::new()),
+            consumed: Cell::new(0),
+            handoff: crate::input_handoff::Collector::default(),
         };
         let start = Instant::now();
         let mut at_park = false;
@@ -848,64 +771,38 @@ mod tests {
     }
 
     #[test]
-    fn input_reader_batch_coalesces_relative_motion() {
-        let mut batch = InputReaderBatchCoalescer::default();
-        batch.push(event(INPUT_KIND_POINTER_MOTION, 3, -2));
-        batch.push(event(INPUT_KIND_POINTER_MOTION, 4, -6));
-
-        let mut out = [InputEvent::default(); INPUT_EVENT_BATCH];
-        let events = batch.drain_into(&mut out);
-
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, INPUT_KIND_POINTER_MOTION);
-        assert_eq!(events[0].value0, 7);
-        assert_eq!(events[0].value1, -8);
+    fn relative_reversal_preserves_stepwise_clamp_at_display_edge() {
+        let mut position = PendingPointerPosition::new(90, 0);
+        position.apply_motion(20, 0, 99, 99);
+        position.apply_motion(-20, 0, 99, 99);
+        assert_eq!(position.take_event().unwrap().value0, 79);
     }
 
     #[test]
-    fn input_reader_batch_preserves_motion_reversal_at_display_edges() {
-        let mut batch = InputReaderBatchCoalescer::default();
-        batch.push(event(INPUT_KIND_POINTER_MOTION, -10, 0));
-        batch.push(event(INPUT_KIND_POINTER_MOTION, 5, 0));
-        let mut out = [InputEvent::default(); INPUT_EVENT_BATCH];
-        let events = batch.drain_into(&mut out);
-        assert_eq!(events.len(), 2);
-        let mut position = super::PendingPointerPosition::new(0, 0);
-        for event in events {
-            position.apply_motion(event.value0, event.value1, 100, 100);
-        }
-        assert_eq!(position.x, 5);
+    fn out_of_bounds_absolute_position_never_overwrites_a_valid_position() {
+        let mut position = PendingPointerPosition::new(1, 2);
+        position.apply_position(25, 40, 639, 479);
+        position.apply_position(800, 450, 639, 479);
+        position.apply_position(-1, 450, 639, 479);
+        position.apply_position(1, 480, 639, 479);
+        let event = position.take_event().unwrap();
+        assert_eq!((event.value0, event.value1), (25, 40));
     }
 
     #[test]
-    fn input_reader_batch_keeps_latest_absolute_position() {
-        let mut batch = InputReaderBatchCoalescer::default();
-        batch.push(event(INPUT_KIND_POINTER_POSITION, 10, 20));
-        batch.push(event(INPUT_KIND_POINTER_POSITION, 30, 40));
+    fn absolute_position_is_revalidated_after_growth_or_shrink() {
+        let mut position = PendingPointerPosition::new(1, 2);
+        position.apply_position(800, 450, 639, 479);
+        assert!(position.take_event().is_none());
 
-        let mut out = [InputEvent::default(); INPUT_EVENT_BATCH];
-        let events = batch.drain_into(&mut out);
+        position.apply_position(800, 450, 1599, 899);
+        let event = position.take_event().unwrap();
+        assert_eq!((event.value0, event.value1), (800, 450));
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, INPUT_KIND_POINTER_POSITION);
-        assert_eq!(events[0].value0, 30);
-        assert_eq!(events[0].value1, 40);
-    }
-
-    #[test]
-    fn input_reader_batch_flushes_pointer_before_keyboard() {
-        let mut batch = InputReaderBatchCoalescer::default();
-        batch.push(event(INPUT_KIND_POINTER_MOTION, 1, 2));
-        batch.push(keyboard_event());
-        batch.push(event(INPUT_KIND_POINTER_MOTION, 3, 4));
-
-        let mut out = [InputEvent::default(); INPUT_EVENT_BATCH];
-        let events = batch.drain_into(&mut out);
-
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0].kind, INPUT_KIND_POINTER_MOTION);
-        assert_eq!(events[1].kind, INPUT_KIND_KEYBOARD);
-        assert_eq!(events[2].kind, INPUT_KIND_POINTER_MOTION);
+        let mut position = PendingPointerPosition::new(639, 450);
+        position.apply_position(800, 450, 639, 479);
+        position.apply_position(639, 450, 639, 479);
+        assert!(position.take_event().is_none());
     }
 
     #[test]

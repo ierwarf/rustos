@@ -1468,7 +1468,11 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
             .split_once("static int gpu_completion_start").unwrap().0;
         let receive = worker.find("completion_recv(").unwrap();
         let admit = worker.find("display_scheduler_enter(&scheduler)").unwrap();
-        let write = worker.find("write(request.fd,").unwrap();
+        let open = worker.find("publication_fd = open(worker->path,").unwrap();
+        let write = worker.find("pwrite(publication_fd, request.bytes, sizeof(request.bytes), 0)").unwrap();
+        assert!(admit < open && open < write);
+        assert!(worker.contains("atlas_generation != request.atlas_generation"));
+        assert!(worker.contains("context_epoch != request.context_epoch"));
         let reply = worker.find("completion_send(").unwrap();
         let leave = worker.find("display_scheduler_leave(&scheduler)").unwrap();
         assert!(receive < admit && admit < write && write < reply && reply < leave);

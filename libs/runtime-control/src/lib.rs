@@ -92,6 +92,16 @@ pub struct DesktopProgramEntry {
     pub application_request: ApplicationRequest,
 }
 
+impl DesktopProgramEntry {
+    /// The exact signed runtime catalog rule for automatic launch custody.
+    /// Desktop/session startup is explicit. An ordinary menu entry only
+    /// belongs to the automatic policy when it is visible and opts in.
+    pub fn runtime_owns_automatic_launch(&self) -> bool {
+        matches!(self.startup, StartupMode::Session | StartupMode::Desktop)
+            || (self.autostart_enabled && !self.hidden && !self.no_display)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeEnvScope {
     Init,

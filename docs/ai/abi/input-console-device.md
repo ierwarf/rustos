@@ -4,20 +4,27 @@
 
 ## Input Surface (`inputd`)
 
-- Input ABI v6 sends a bounded `INPUTD_IPC_OP_READ` for each consuming queue turn. Inputd
-  matches the request PID/TID against the kernel-stamped sender and uses the
-  `InputPolicy`-gated `SYS_RUSTOS_INPUT_READ_CHECK_BROKER` to verify that live
-  subject's readable input descriptor and matching access class, before taking
-  the event-queue lock. Service lookup authority is not read authority. The
-  check admits this read only; there is no separately issued grant to retain
-  or expire. Ring 3 remains the sole owner of queueing and event translation.
-- The reply is a 16-byte `InputdReadHeader` and exactly `payload_len` bytes;
-  an error carries no payload. An acknowledged empty queue returns `EAGAIN`
-  for a nonblocking read. A blocking read instead uses the common interruptible
-  wait set, pins the provider incarnation and rechecks its descriptor before
-  another attempt. A transport failure or timeout is never replayed. Uiserver
-  opens the handle nonblocking and reads after the level-triggered epoll event;
-  its bounded handoff backpressures the reader rather than dropping the tail.
+- Input ABI v7 uses an exact, single-use kernel permit for each bounded
+  `INPUTD_IPC_OP_READ`. Inputd checks the PID and TID against the kernel-stamped
+  sender. `SYS_RUSTOS_INPUT_READ_COMMIT_BROKER` is confined to the published
+  InputPolicy owner and accepts only the original permit, descriptor token,
+  access class, process/MM generation and provider incarnation while the
+  deadline is live. The requester destination never travels on the service
+  wire. The daemon stages under its queue guard; the broker copies out before
+  inputd removes the staged prefix. The guard never spans service IPC or page
+  population. A failed copy does not consume; only an exact resident span is
+  copied. If it needs lazy population or COW, the caller prepares only that
+  span in its own context and makes at most one fresh attempt.
+- The reply is the 16-byte `InputdReadHeader` with the already-copied byte count;
+  no event payload travels in the reply. An acknowledged empty queue returns
+  `EAGAIN` for a nonblocking read. A blocking read parks interruptibly in the
+  common wait set, pins the provider epoch and rechecks its exact open
+  description before another attempt. A transport failure or timeout is not
+  retried. If a nonempty copy already succeeded, the syscall reports that
+  committed byte count even if the reply was lost. This is not durable event
+  delivery across inputd failure or restart. Uiserver uses a nonblocking read
+  after the level-triggered epoll event; its bounded handoff backpressures the
+  reader rather than dropping the tail.
 - Inputd publishes queue-level changes after releasing its queue mutex. The
   endpoint registry starts each inputd incarnation with empty native and evdev
   levels and translates inputd's local generations to boot-monotonic broker
@@ -30,7 +37,7 @@
   replaced, but a unique key/button release is retained rather than evicted
   for a lower-priority event. An event without an evdev representation does
   not hide a later readable event in the queue.
-- Native reads copy the deque's two ordered slices directly into the response;
+- Native reads stage the deque's two ordered slices without consuming them;
   evdev reads translate those slices into retained initialized scratch. Positive
   requests shorter than one record fail with `EINVAL`. A one-record evdev read
   retains the remaining records of its packet in a bounded suffix, which stays
@@ -40,9 +47,13 @@
 - After framing, CRC, epoch and sequence admission, an invalid event payload
   still consumes its transport sequence. Zero key codes and unsupported
   button bits are dropped without permanently rejecting subsequent valid
-  records. An authenticated absolute report outside a resized surface does
-  not move the pointer, but still delivers valid wheel and button-state
-  changes, including the release that ends a drag.
+  records. Inputd delivers authenticated absolute device coordinates without
+  a desktop-geometry mirror. Uiserver checks them against its current output
+  bounds, including after recovery. An out-of-bounds position does not move
+  the pointer, but independent wheel and button-state changes still arrive,
+  including the release that ends a drag. Native and evdev device reads expose
+  device coordinates regardless of desktop size. The private boot-only
+  pointer-surface IPC and its diagnostic operation are retired.
 - inputd owns a single System-class `inputd-dvm-ingress` worker. It waits in
   `SYS_RUSTOS_INPUT_WAIT_BROKER`, which arms before sleeping and rechecks raw
   producer/consumer cursors after registration; the MSI-X leaf only wakes that
@@ -126,8 +137,8 @@
   scheduler's delivery of the notification.
   This closes the service-local priority inversion and makes the
   single-consumer claim true in implementation rather than merely by
-  convention. Inputd returns a bounded
-  `InputdReadResponse` capped at 32 KiB, and uses fixed-size ingress scratch.
+  convention. Inputd reuses up to 32 KiB of read staging, replies with a fixed
+  header and also uses fixed-size ingress scratch.
   The non-consuming `STATS` probe has a 16 ms IPC reply deadline, so a wedged
   inputd cannot freeze the UI poll loop behind the generic service timeout; a
   retry sees either unchanged ingress or the already-transferred policy record.
@@ -245,8 +256,15 @@
   sample counted consumed input and cursor motion but skipped their timestamp
   on that retry, fabricating 100+ ms gaps. One-second profile rollover preserves
   the prior arrival timestamp so a real cross-window stall still fails closed.
-- inputd must coalesce lossy DVM pointer motion to the latest delta while
-  preserving keyboard and pointer-button edges. Linux key translation and
+  Inputd still emits its first decoded/published liveness markers; periodic
+  transport turn splits require an inputd build with
+  `RUSTOS_INPUTD_INGEST_PROFILE=1`. Default steady-state ingestion does not
+  block on diagnostic debugcon output or read those phase timestamps.
+- Inputd may coalesce adjacent relative DVM motion when both axes keep
+  their direction. It preserves reversals because the compositor clamps each
+  step, and it must not let a later absolute position erase a distinct earlier
+  one before compositor bounds validation. Keyboard and pointer-button edges
+  retain their order. Linux key translation and
   modifier/text state remain inputd policy; RustOS receives only bounded,
   authenticated relay records. Dedicated evdev `KEY_HANGEUL` (122) and
   `KEY_HANJA` (123) are real non-printing keys, not Alt/Ctrl aliases in the

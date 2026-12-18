@@ -44,7 +44,7 @@ use x86_64::VirtAddr;
 use super::*;
 
 const PAGE: u64 = PAGER_PAGE_BYTES;
-/// Pages inspected per process-state section and per `mincore` output write.
+/// Maximum pages inspected per bounded process-state section.
 const SCAN_CHUNK_PAGES: usize = 4096;
 
 /// Stack-allocated small list with automatic heap fallback above `N` items.
@@ -254,7 +254,9 @@ fn align_up(value: u64) -> Option<u64> {
 // ---- mincore ---------------------------------------------------------------
 
 pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
-    const MINCORE_BATCH_PAGES: usize = 64;
+    // A byte per queried page: amortize the process-state lock and user-copy
+    // validation over at most one output page, and release before copying.
+    const MINCORE_BATCH_PAGES: usize = PAGE as usize;
     linux_unit_result((|| {
         if start & (PAGE - 1) != 0 {
             return Err(LINUX_EINVAL);
@@ -274,27 +276,37 @@ pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
         while done < pages {
             let chunk = (pages - done).min(MINCORE_BATCH_PAGES);
             let chunk_start = start + done as u64 * PAGE;
-            let (first_unrecorded, has_unrecorded) =
-                multitask::with_current_user_process_state(|_, _, process_state| {
-                    let space = process_state.address_space();
-                    let vmas = process_state.vmas();
-                    let mut first_unrecorded = None;
-                    for (index, slot) in buf[..chunk].iter_mut().enumerate() {
+            let chunk_end = chunk_start + chunk as u64 * PAGE;
+            let first_unrecorded = multitask::with_current_user_process_state(|_, _, ps| {
+                let space = ps.address_space();
+                let vmas = ps.vmas();
+                let bytes = &mut buf[..chunk];
+                let all_resident = if chunk_start >= paging::USER_SPACE_BASE {
+                    space
+                        .fill_user_page_residency(VirtAddr::new(chunk_start), bytes)
+                        .map_err(address_space_error_to_linux_errno)?
+                } else {
+                    // Preserve the slow path's hole semantics and error
+                    // precedence for queries that begin below the user slot.
+                    for (index, byte) in bytes.iter_mut().enumerate() {
                         let addr = chunk_start + index as u64 * PAGE;
-                        let present = space.translate_user(VirtAddr::new(addr)).is_some();
-                        *slot = u8::from(present);
-                        if !present && first_unrecorded.is_none() && !vmas.contains_addr(addr) {
-                            first_unrecorded = Some(index);
-                        }
+                        *byte = u8::from(space.translate_user(VirtAddr::new(addr)).is_some());
                     }
-                    (first_unrecorded.unwrap_or(chunk), first_unrecorded.is_some())
-                })
-                .ok_or(LINUX_ESRCH)?;
+                    false
+                };
+                if all_resident || vmas.is_covered(chunk_start, chunk_end) {
+                    return Ok::<_, i64>(None);
+                }
+                Ok(bytes.iter().enumerate().find_map(|(index, &present)| {
+                    let addr = chunk_start + index as u64 * PAGE;
+                    (present == 0 && !vmas.contains_addr(addr)).then_some(index)
+                }))
+            })
+            .ok_or(LINUX_ESRCH)??;
 
             let mut valid = chunk;
             let mut hole = false;
-            if has_unrecorded {
-                let mut check_idx = first_unrecorded;
+            if let Some(mut check_idx) = first_unrecorded {
                 let mut covered_until = 0_u64;
                 while check_idx < chunk {
                     if buf[check_idx] == 0 {
@@ -309,7 +321,7 @@ pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
                                     pid,
                                     None,
                                     addr,
-                                    chunk_start + chunk as u64 * PAGE,
+                                    chunk_end,
                                 ) {
                                     Ok(Some((s, e))) if s <= addr && e > addr => {
                                         covered_until = e;

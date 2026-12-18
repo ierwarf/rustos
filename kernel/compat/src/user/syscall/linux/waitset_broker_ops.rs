@@ -27,13 +27,7 @@ use rustos_user_abi::syscall::{
     WAITSET_PROVIDER_SESSIOND, WAITSET_PROVIDER_VFSD, WAITSET_SIGNAL_FLAG_READY,
     WaitSetSignalBrokerArgs, waitset_signal_shape_valid,
 };
-// Preallocated system-wide observation slab. One task may arm the ABI maximum;
-// the remaining capacity admits ordinary multi-provider waits concurrently.
-// Exhaustion is explicit EBUSY and never collapses identities or allocates in
-// the raw registry critical section.
-// The slab is a fixed 2,048 entries, independent of the task table: it is a
-// policy bound on concurrently armed provider observations, not a per-slot
-// table. The table is built by value before it is published (`lazy_static`), so
+// Per-task bound additionally allows the epoll instance's control observation.
 pub(crate) const WAITSET_MAX_OBSERVATIONS: usize = WAITSET_MAX_INTERESTS + 1;
 const INPUT_OPEN_DESCRIPTION_CAPACITY: usize = 256;
 
@@ -49,6 +43,7 @@ struct WaitSetWaiter {
     task_id: u64,
     process_id: u64,
     observation: ProviderObservation,
+    arm_nonce: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,7 +61,8 @@ static KERNEL_OBSERVERS: AtomicUsize = AtomicUsize::new(0);
 
 #[path = "waitset_readiness.rs"]
 mod waitset_readiness;
-use waitset_readiness::{PublishedReadinessTable, SignalEpoch};
+use waitset_readiness::SignalEpoch;
+pub(in crate::user::syscall::linux) use waitset_readiness::advance_netd_wait_generation;
 
 /// Monotonic count of every waitset signal or provider revocation delivered
 /// through this module (see `SignalEpoch`).
@@ -93,28 +89,6 @@ lazy_static! {
         [Option<InputOpenDescription>; INPUT_OPEN_DESCRIPTION_CAPACITY],
         { LockClass::InputOpenDescription as u8 },
     > = TrackedSpinLock::new([None; INPUT_OPEN_DESCRIPTION_CAPACITY]);
-}
-
-/// The readiness each provider last published, per object. Slots are claimed
-/// once and never released; see `PublishedReadinessTable`.
-static PUBLISHED_READINESS: PublishedReadinessTable = PublishedReadinessTable::new();
-
-fn publish_provider_readiness(provider: u16, object_id: u64, generation: u64, ready: bool) {
-    // The registry lock serialises slot claims; readers stay lock-free. Nothing
-    // below takes another lock.
-    let _claims = WAITSET_WAITERS.lock();
-    PUBLISHED_READINESS.publish(provider, object_id, generation, ready);
-}
-
-/// The readiness and generation a provider last published, if it has published
-/// at all. `None` means the wait set must fall back to asking the service.
-///
-/// A caller that arms a wait on the returned generation must sample it *before*
-/// it computes the readiness it reports: a wake needs a strictly newer
-/// generation than the one observed, so a transition published between the
-/// readiness computation and a later sample would never wake the waiter.
-pub(crate) fn published_provider_readiness(provider: u16, object_id: u64) -> Option<(bool, u64)> {
-    PUBLISHED_READINESS.observe(provider, object_id)
 }
 
 pub(crate) fn register_input_open_description(token: u64, access: u16) -> Result<(), i64> {
@@ -177,7 +151,7 @@ pub(crate) fn register_waitset_waiters(
     task_id: u64,
     process_id: u64,
     observations: &[ProviderObservation],
-) -> Result<(), i64> {
+) -> Result<WaitSetArm, i64> {
     register_waitset_waiters_faultable(
         task_id,
         process_id,
@@ -191,7 +165,7 @@ fn register_waitset_waiters_faultable(
     process_id: u64,
     observations: &[ProviderObservation],
     injected_failure: bool,
-) -> Result<(), i64> {
+) -> Result<WaitSetArm, i64> {
     if task_id == 0
         || process_id == 0
         || observations.is_empty()
@@ -208,13 +182,19 @@ fn register_waitset_waiters_faultable(
         return Err(LINUX_EBUSY);
     }
     let mut waiters = WAITSET_WAITERS.lock();
-    waiters.replace(task_id, process_id, observations)?;
+    let arm = waiters.replace(task_id, process_id, observations)?;
     drop(waiters);
     // ORDERING: pairs with the fence in `wake_local_fd_object`: either its counter load
     // sees this registration, or the caller's post-registration recheck of the
     // object sees the state change that load would otherwise have missed.
     fence(Ordering::SeqCst);
-    Ok(())
+    Ok(arm)
+}
+
+/// Checks the exact arm after readiness recheck and scheduler arming.
+// A removed arm cannot become live again, even if its slot was reused.
+pub(crate) fn waitset_arm_is_live(arm: WaitSetArm) -> bool {
+    WAITSET_WAITERS.lock().arm_is_live(arm)
 }
 
 pub(crate) fn remove_waitset_waiters(task_id: u64) -> usize {
@@ -270,12 +250,25 @@ pub(crate) fn input_readiness_level(object_id: u64, expected_epoch: Option<u64>)
     ipc_ops::input_readiness_level(input_readiness_index(object_id)?, expected_epoch)
 }
 
+/// Same publication/epoch/wake semantics as a standalone NETD signal,
+/// issued only after a seeded socket prepare binds its exact reply. Keep
+/// the waiter check even for a newborn token: a stale observer may overlap
+/// reuse after final close. A newer regular publication always wins.
+pub(in crate::user::syscall::linux) fn publish_netd_initial_socket_generation(
+    owner: u64, epoch: u64, token: u64, generation: u64,
+) {
+    if ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD) != Some((owner, epoch)) {
+        return;
+    }
+    service_ops::vfs_socket::note_netd_wait_generation(token, epoch, generation);
+    bump_signal_epoch();
+    wake_matching(WAITSET_PROVIDER_NETD, Some(token), Some(generation));
+}
+
 pub(super) fn syscall_linux_rustos_waitset_signal_broker(args_ptr: u64) -> u64 {
     linux_unit_result((|| {
         let args: WaitSetSignalBrokerArgs = read_user_struct(args_ptr)?;
-        // Published readiness packs `generation << 1 | ready` into one word, so the
-        // top generation bit would be silently dropped and could regress the
-        // monotonic state.
+        // Keep the bounded generation range shared with seeded NETD ingress.
         if !waitset_signal_shape_valid(&args) || args.generation >> 63 != 0 {
             return Err(LINUX_EINVAL);
         }
@@ -290,10 +283,16 @@ pub(super) fn syscall_linux_rustos_waitset_signal_broker(args_ptr: u64) -> u64 {
             };
             revision
         } else {
-            if !ipc_ops::process_owns_live_service_endpoint(process_id, service_id) {
-                return Err(LINUX_EPERM);
+            let (_, epoch) = ipc_ops::live_service_endpoint_owner_and_epoch(service_id)
+                .filter(|(owner, _)| *owner == process_id).ok_or(LINUX_EPERM)?;
+            if args.provider == WAITSET_PROVIDER_NETD {
+                // The endpoint lock is not held here. Exact epoch matching
+                // in socket custody prevents a retired owner changing a
+                // replacement's observation, without nesting those locks.
+                service_ops::vfs_socket::note_netd_wait_generation(
+                    args.object_id, epoch, args.generation,
+                );
             }
-            publish_provider_readiness(args.provider, args.object_id, args.generation, ready);
             args.generation
         };
         bump_signal_epoch();
@@ -316,6 +315,9 @@ pub(crate) fn wake_local_fd_object(token: u64, generation: u64) {
     // waiter racing into `register_waitset_waiters` observes the epoch change
     // even if its observer count was not yet visible here.
     bump_signal_epoch();
+    // A persistent epoll watcher is neither an armed thread nor a readiness bit
+    // cache. Publish its bounded resample candidate even when nobody is asleep.
+    multitask::epoll_notify_local_object(token);
     if KERNEL_OBSERVERS.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -436,35 +438,6 @@ mod tests {
     static WAITSET_TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn concurrent_publications_never_retarget_a_claimed_readiness_slot() {
-        extern crate std;
-        let _guard = WAITSET_TEST_GUARD.lock();
-        let publishers = [0_u64, 1, 2, 3].map(|lane| {
-            std::thread::spawn(move || {
-                for step in 0..3_u64 {
-                    let object = 0x7e57_0000 + lane * 3 + step;
-                    super::publish_provider_readiness(
-                        WAITSET_PROVIDER_SESSIOND,
-                        object,
-                        100 + object,
-                        object % 2 == 0,
-                    );
-                }
-            })
-        });
-        for publisher in publishers {
-            publisher.join().unwrap();
-        }
-        for object in 0x7e57_0000_u64..0x7e57_0000 + 12 {
-            assert_eq!(
-                super::published_provider_readiness(WAITSET_PROVIDER_SESSIOND, object),
-                Some((object % 2 == 0, 100 + object)),
-                "object {object:#x} lost or aliased its own readiness"
-            );
-        }
-    }
-
-    #[test]
     fn readiness_generation_requires_a_strict_monotonic_advance() {
         assert!(!generation_advances(0, 1));
         assert!(!generation_advances(7, 7));
@@ -530,7 +503,7 @@ mod tests {
             }
         }
 
-        const TEST_WAITERS: usize = 3072;
+        const TEST_WAITERS: usize = super::WAITSET_SLAB_CAPACITY;
         let _guard = WAITSET_TEST_GUARD.lock();
         let mut cleanup = WaitsetCleanup(alloc::vec::Vec::new());
         let mut remaining = TEST_WAITERS;
@@ -547,7 +520,7 @@ mod tests {
                 })
                 .collect::<alloc::vec::Vec<_>>();
             register_waitset_waiters(task_id, process_id, &observations)
-                .expect("grow waiter table past legacy ceiling");
+                .expect("use the full preallocated pool beyond the legacy ceiling");
             if first.is_none() {
                 first = Some((task_id, process_id, observations.clone()));
             }
@@ -560,9 +533,14 @@ mod tests {
         );
 
         let (task_id, process_id, observations) = first.expect("one exact-capacity waiter set");
-        register_waitset_waiters(task_id, process_id, &observations)
-            .expect("an exact replacement owns its existing capacity");
+        assert_eq!(
+            register_waitset_waiters(task_id - 50, process_id - 50, &observations[..1]),
+            Err(super::LINUX_EBUSY)
+        );
         assert!(waitset_waiters_match(task_id, process_id, &observations));
+        let replacement = register_waitset_waiters(task_id, process_id, &observations)
+            .expect("an exact replacement owns its existing capacity");
+        assert!(super::waitset_arm_is_live(replacement));
     }
 
     #[test]
@@ -674,6 +652,28 @@ mod tests {
         assert!(waitset_waiters_match(task, process, &[a, a]));
         assert!(!waitset_waiters_match(task, process, &[a, b]));
         remove_waitset_waiters(task);
+    }
+
+    #[test]
+    fn exact_arm_witness_does_not_revive_on_slot_reuse() {
+        let _guard = WAITSET_TEST_GUARD.lock();
+        let task = u64::MAX - 131;
+        let process = u64::MAX - 132;
+        let a = ProviderObservation { provider: WAITSET_PROVIDER_NETD, object_id: 41, generation: 7 };
+        let b = ProviderObservation { object_id: 42, ..a };
+        let first = register_waitset_waiters(task, process, &[a, b]).unwrap();
+        let replacement = register_waitset_waiters(task, process, &[a, b]).unwrap();
+        assert_ne!(first, replacement);
+        assert!(!super::waitset_arm_is_live(first));
+        assert!(super::waitset_arm_is_live(replacement));
+        // A wake matching the non-anchor observation removes the whole arm.
+        assert_eq!(take_matching_waiters(WAITSET_PROVIDER_NETD, Some(a.object_id), Some(8)), [task]);
+        assert!(!super::waitset_arm_is_live(replacement));
+        let reused = register_waitset_waiters(task, process, &[a, b]).unwrap();
+        assert!(!super::waitset_arm_is_live(replacement));
+        assert!(super::waitset_arm_is_live(reused));
+        remove_waitset_waiters(task);
+        assert!(!super::waitset_arm_is_live(reused));
     }
 
     #[test]

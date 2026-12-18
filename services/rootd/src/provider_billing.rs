@@ -36,21 +36,28 @@ impl ProviderBilling {
         Self{funded:Vec::new(),next_kernel_token:0,
             owner_watermarks:Vec::new()}
     }
+    #[cfg(test)]
     pub(super) fn unknown(&self,owner:Owner,token:Token)->bool {
         self.find(owner,token).is_some_and(|i|self.funded[i].state==State::ChargeUnknown)
     }
+    #[cfg(test)]
     pub(super) fn find_ticket(&self,owner:Owner,token:Token)
         ->Option<(Client,u64,ProviderKind,State,u64)> {
-        let i=self.find(owner,token)?;
-        let e=self.funded[i];
+        let e=self.funded[self.find(owner,token)?];
         Some((e.client,e.session,e.kind,e.state,e.charge_id))
     }
-    fn watermark(&self,owner:Owner)->Option<u64>{
-        self.owner_watermarks.iter().find(|(o,_)|*o==owner).map(|(_,high)|*high)
+    fn owner_slot(&self, owner: Owner) -> Option<usize> {
+        self.owner_watermarks.iter().position(|(o,_)| *o == owner)
     }
     fn admit_owner_nonce(&mut self,owner:Owner,nonce:u64)->Result<(),i32>{
-        if let Some((_,high))=self.owner_watermarks.iter_mut()
-            .find(|(o,_)|*o==owner){
+        self.admit_owner_nonce_at(self.owner_slot(owner), owner, nonce)
+    }
+    // The caller computes `slot` in the same serialized rootd turn, while
+    // holding exclusive ledger ownership. No external call can mutate it.
+    fn admit_owner_nonce_at(&mut self,slot:Option<usize>,owner:Owner,nonce:u64)->Result<(),i32>{
+        if let Some(i)=slot{
+            let (recorded_owner,high)=&mut self.owner_watermarks[i];
+            debug_assert_eq!(*recorded_owner,owner);
             if nonce<=*high{return Err(ESTALE)}
             *high=nonce;
             return Ok(())
@@ -63,13 +70,42 @@ impl ProviderBilling {
     fn find(&self,owner:Owner,token:Token)->Option<usize> {
         self.funded.iter().position(|x|x.provider==owner&&x.token==token)
     }
-    /// No kernel side effects until memory for the receipt is reserved.
-    /// The caller owns all kernel queries and confirms that the client PID
-    /// is currently bound to the exact Job generation in the request.
+    /// Exact production charge/replay decision. Perform one ticket lookup;
+    /// only a truly new ticket resolves the currently live client's Job.
+    /// An already recorded debit, including ChargeUnknown, keeps its original
+    /// Job even if that client exited before receiving the first reply.
+    pub(super) fn charge_for_client(
+        &mut self, owner: Owner, token: Token, client_pid: u64,
+        session: u64, kind: ProviderKind, sender_pid: u64,
+        resolve_client: impl FnOnce(u64) -> Result<Client, i32>,
+        kernel_charge: impl FnOnce(Client,u64,u64) -> Result<u64,i32>,
+    ) -> Result<(Client,u64), i32> {
+        if !owner.valid() || !token.valid() || client_pid==0 || session==0 {
+            return Err(EINVAL);
+        }
+        if sender_pid!=owner.pid {return Err(EACCES)}
+        if let Some(index)=self.find(owner,token) {
+            let prior=self.funded[index];
+            if prior.client.pid!=client_pid || prior.session!=session || prior.kind!=kind{
+                return Err(EACCES);
+            }
+            let receipt=self.retry_charge_at(index, kernel_charge)?;
+            return Ok((prior.client,receipt));
+        }
+        let client=resolve_client(client_pid)?;
+        if !client.valid() || client.pid!=client_pid {return Err(EACCES)}
+        let ticket=Ticket{provider:owner,client,kind,session,token};
+        let receipt=self.record_new_charge(ticket,kernel_charge)?;
+        Ok((client,receipt))
+    }
+
+    /// Test/model adapter for the earlier explicit charge/refund turns. The
+    /// production entry performs the same insertion with a live Job resolver.
+    #[cfg(test)]
     pub(super) fn charge(
         &mut self,ticket:Ticket,kernel_sender_pid:u64,
         client_job_verified:bool,
-        mut charge:impl FnMut(Client,u64,u64)->Result<u64,i32>,
+        charge:impl FnOnce(Client,u64,u64)->Result<u64,i32>,
     )->Result<u64,i32> {
         if !ticket.provider.valid()||!ticket.client.valid()
            ||!ticket.token.valid()||ticket.session==0{return Err(EINVAL)}
@@ -86,13 +122,17 @@ impl ProviderBilling {
                 _=>Err(EBUSY),
             }
         }
-        // Never reuse an already-seen token even if its receipt has been
-        // retained only as a settled tombstone. Clients must monotonically
-        // advance the provider epoch/nonce pair.
-        // Every funded receipt was admitted through `admit_owner_nonce`, so the
-        // owner watermark bounds all funded nonces: this O(owners) check subsumes
-        // the former O(funded) scan (and also rejects other epochs' spent nonces).
-        if self.watermark(ticket.provider).is_some_and(|high|ticket.token.nonce<=high){
+        self.record_new_charge(ticket, charge)
+    }
+
+    /// The ticket was absent during this exclusive turn. Check its one owner
+    /// watermark while preparing fallible capacity, then update that same slot.
+    fn record_new_charge(
+        &mut self,ticket:Ticket,
+        charge:impl FnOnce(Client,u64,u64)->Result<u64,i32>,
+    )->Result<u64,i32>{
+        let slot=self.owner_slot(ticket.provider);
+        if slot.is_some_and(|i|ticket.token.nonce<=self.owner_watermarks[i].1){
             return Err(ESTALE)
         }
         let mut evict=None;
@@ -110,7 +150,7 @@ impl ProviderBilling {
         // charge; watermark advancement is conservatively irreversible.
         if evict.is_none(){self.funded.try_reserve(1).map_err(|_|12)?;}
         let kernel_token=self.next_kernel_token.checked_add(1).ok_or(75)?;
-        self.admit_owner_nonce(ticket.provider,ticket.token.nonce)?;
+        self.admit_owner_nonce_at(slot,ticket.provider,ticket.token.nonce)?;
         // A kernel charge may commit even if the copyout fails. The callback
         // MUST reconcile by this token; it may not retry with a fresh token.
         // The token and ambiguous intent MUST be stored before an RPC can
@@ -135,13 +175,32 @@ impl ProviderBilling {
             Err(err) => Err(err),
         }
     }
-    /// A lost ACK after charge must be retried with this SAME kernel token.
-    /// The callback must obtain an authoritative kernel result. No other
-    /// provider token is spent while its predecessor is unresolved.
+    /// A lost ACK must retry with the SAME kernel token. The index was
+    /// validated in this exclusive ledger turn and never crosses a callback
+    /// which can mutate the ledger.
+    fn retry_charge_at(
+        &mut self,index:usize,
+        retry:impl FnOnce(Client,u64,u64)->Result<u64,i32>,
+    )->Result<u64,i32>{
+        let entry=&mut self.funded[index];
+        match entry.state{
+            State::Charged=>return Ok(entry.charge_id),
+            State::Settled=>return Err(ESTALE),
+            State::ChargeUnknown=>{},
+            _=>return Err(EBUSY),
+        }
+        let receipt=retry(entry.client,entry.provider.pid,entry.kernel_token)?;
+        if receipt==0 {return Err(ESTALE)}
+        entry.charge_id=receipt;
+        entry.state=State::Charged;
+        Ok(receipt)
+    }
+
+    #[cfg(test)]
     pub(super) fn reconcile_charge(
         &mut self, owner:Owner, token:Token, client:Client,
         session:u64, kind:ProviderKind, sender_pid:u64,
-        mut retry:impl FnMut(Client,u64,u64)->Result<u64,i32>,
+        retry:impl FnOnce(Client,u64,u64)->Result<u64,i32>,
     )->Result<u64,i32>{
         if sender_pid!=owner.pid {return Err(EACCES)}
         let idx=self.find(owner,token).ok_or(ESTALE)?;
@@ -149,14 +208,7 @@ impl ProviderBilling {
         if e.client!=client || e.session!=session || e.kind!=kind {
             return Err(EACCES)
         }
-        if e.state==State::Charged {return Ok(e.charge_id)}
-        if e.state==State::Settled {return Err(ESTALE)}
-        if e.state!=State::ChargeUnknown {return Err(EBUSY)}
-        let receipt=retry(e.client,owner.pid,e.kernel_token)?;
-        if receipt==0 {return Err(ESTALE)}
-        self.funded[idx].charge_id=receipt;
-        self.funded[idx].state=State::Charged;
-        Ok(receipt)
+        self.retry_charge_at(idx,retry)
     }
     /// Record release only after a kernel-confirmed terminal refund. A
     /// timeout must leave the entry alive for exact-token reconciliation.
@@ -210,11 +262,10 @@ impl ProviderBilling {
             // cancellation was ACK-compacted). Reserve this nonce in the
             // provider watermark, so an in-flight late CHARGE may not create
             // a new kernel token after cancellation was accepted.
-            if self.watermark(owner).is_some_and(|high|token.nonce<=high){
-                return Ok(())
-            }
-            self.admit_owner_nonce(owner,token.nonce)?;
-            return Ok(())
+            return match self.admit_owner_nonce(owner,token.nonce){
+                Ok(())|Err(ESTALE)=>Ok(()),
+                Err(error)=>Err(error),
+            };
         };
         let e=self.funded[i];
         if e.client.pid!=client_pid||e.session!=session||e.kind!=kind{
@@ -291,6 +342,30 @@ impl ProviderBilling {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn one_descent_charge_reuses_captured_job_and_receipt_without_resolving_again() {
+        let owner=Owner{service:3,pid:51,lease:9};
+        let client=Client{pid:71,job:0x100000003,job_generation:3};
+        let token=Token{epoch:9,nonce:11};
+        let mut book=ProviderBilling::new();
+        let mut issued=0;
+        assert_eq!(book.charge_for_client(owner,token,client.pid,81,ProviderKind::Socket,owner.pid,
+            |pid|{assert_eq!(pid,client.pid);Ok(client)},
+            |c,p,k|{assert_eq!((c,p),(client,owner.pid));issued=k;Err(110)}),Err(110));
+        for (pid,session) in [(client.pid+1,81),(client.pid,82)]{
+            assert_eq!(book.charge_for_client(owner,token,pid,session,ProviderKind::Socket,owner.pid,
+                |_|panic!("foreign replay resolved Job"),|_,_,_|panic!("foreign debit")),
+                Err(EACCES));
+        }
+        assert_eq!(book.charge_for_client(owner,token,client.pid,81,ProviderKind::Socket,owner.pid,
+            |_|panic!("retry queried a possibly exited client"),
+            |c,p,k|{assert_eq!((c,p,k),(client,owner.pid,issued));Ok(42)}),Ok((client,42)));
+        assert_eq!(book.charge_for_client(owner,token,client.pid,81,ProviderKind::Socket,owner.pid,
+            |_|panic!("exact replay queried Job"),|_,_,_|panic!("redispatched funded charge")),
+            Ok((client,42)));
+        assert_eq!(book.count(),1);
+    }
+
     #[test]
     fn lower_or_equal_nonce_is_stale_via_owner_watermark_alone() {
         let owner=Owner{service:3,pid:8,lease:2};
