@@ -267,10 +267,6 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
     let rustos_fault_injection_file = run_dir.join("rustos-fault-injection.spec");
     let dvm_input_ring = run_dir.join("dvm-input.ivshmem");
     let dvm_input_doorbell = run_dir.join("dvm-input-doorbell.sock");
-    let rustos_monitor = run_dir.join("rustos-monitor.sock");
-    if rustos_monitor.exists() {
-        fs::remove_file(&rustos_monitor)?;
-    }
     let dvm_net_passt_socket = run_dir.join("dvm-net-passt.sock");
     let dvm_gpu_scanout_socket = run_dir.join("dvm-gpu-scanout.sock");
     let dvm_gpu_screendump_socket = run_dir.join("dvm-gpu-screendump.sock");
@@ -330,7 +326,6 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
         rustos_fault_injection_file,
         dvm_input_ring,
         dvm_input_doorbell,
-        rustos_monitor,
         dvm_net_passt_socket,
         dvm_gpu_scanout_socket,
         dvm_gpu_screendump_socket,

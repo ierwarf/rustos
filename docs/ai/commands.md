@@ -543,24 +543,6 @@ reported as guest boot latency. Guest milestones remain a separate clock.
   source tag. The kernel stamps it only for the exact current WayClick
   executable and its main thread. Neither the launch log nor the application
   debug line is required. This is not a substitute for GPU/DVM readiness.
-- A failed virtual KVM readiness/recovery probe now captures CPU registers and
-  a closed set of linked kernel owner/wait/RTC scalar tables before teardown.
-  Wait-handle indices also select at most 64 raw IPC slab rows; exact linked
-  slab sizes are checked, heap/user pointers are never followed, and candidate
-  handle words are not claimed as live identities. Up to 24 Local-ready or
-  blocked non-receive continuations share a budget of at most 1024 bytes each
-  captured within their original published usable kernel-stack bounds. Current
-  saved frames are excluded: they are not the live CPU RSP. No user stack,
-  guard page or unwinder pointer is followed. Layout drift makes collection partial, never changes the
-  probe's result.
-  `build/kvm/failure-snapshot-<nonce>.log` is private, unique, exact-kernel-SHA
-  diagnostic evidence. Monitor reads/writes use the full remaining collection
-  deadline; the artifact records `collection=complete` or `collection=partial`
-  with its error, and runner diagnostics report the matching status. Output
-  remains bounded. This happens only after failure is latched, never pauses a
-  successful or physical-device run, never retries readiness, and cannot publish
-  acceptance. HMP `stop`, `cpu`, `info registers`, and `xp` follow the
-  [QEMU monitor reference](https://www.qemu.org/docs/master/system/monitor.html).
 - `formal/binding-exempt-paths.txt` lists the prose documents excluded from the
   verification-run source binding, so editing them does not invalidate a seal
   and refuse the next `cargo xtask bench`. `formal/check-binding-exemptions.py`

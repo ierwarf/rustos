@@ -97,12 +97,6 @@ Key runtime mechanics:
 - Boot readiness and both recovery waits drain all already-queued input-relay
   messages before accepting readiness. A queued terminal error cannot be hidden
   behind an earlier ready result; duplicate readiness also fails closed.
-- Virtual failure snapshots use the full remaining monitor-collection deadline
-  for each read/write, not an independent shorter per-operation cutoff. The
-  artifact records `collection=complete` or `collection=partial` with the
-  collection error; the runner reports the matching complete/partial status.
-  Diagnostics remain bounded, run only after probe
-  failure, and cannot change that result or publish acceptance.
 - A successful smoke requires RustOS's default `rootd` readiness marker and
   the L0 host broker to complete the DVM
   `health,device-inventory,driver-inventory,display-evidence-v2,block-evidence-v1,input-stream` handshake using a launch-assigned,

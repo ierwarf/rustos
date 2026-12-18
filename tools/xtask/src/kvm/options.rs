@@ -81,7 +81,6 @@ struct KvmLayout {
     rustos_fault_injection_file: PathBuf,
     dvm_input_ring: PathBuf,
     dvm_input_doorbell: PathBuf,
-    rustos_monitor: PathBuf,
     dvm_net_passt_socket: PathBuf,
     dvm_gpu_scanout_socket: PathBuf,
     dvm_gpu_screendump_socket: PathBuf,
@@ -602,25 +601,6 @@ fn run_one_smoke_unarchived(
             std::panic::resume_unwind(panic);
         }
     };
-    let result = failure_snapshot::after_failed_probe(result, || {
-        // Diagnostic HMP is never used for acceptance or physical-device runs.
-        // Preserve the already-latched failure, then stop both guests as usual.
-        if options.physical_gpu_bdf.is_none() {
-            match failure_snapshot::capture(config, &layout, options.rustos_vcpus) {
-                Ok(snapshot) => match snapshot.collection {
-                    Ok(()) => eprintln!(
-                        "xtask: failure-only CPU snapshot (complete): {}",
-                        snapshot.path.display(),
-                    ),
-                    Err(error) => eprintln!(
-                        "xtask: failure-only CPU snapshot (partial: {error:#}): {}",
-                        snapshot.path.display(),
-                    ),
-                },
-                Err(error) => eprintln!("xtask: could not capture failed guest CPU state: {error:#}"),
-            }
-        }
-    });
     // The SHM web probe uses uiserver pixel reports; PRIME never maps
     // the browser's pixels into uiserver, so verify the actual DVM scanout.
     let result = if result.is_ok() && options.chrome_gpu_launch_probe && options.chrome_4k_probe.is_none() {

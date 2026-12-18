@@ -1372,17 +1372,6 @@ ordered(hecs_guest, ['let smp_ring3_qualification_ready',
 hecs_archive = (base.parents[4] / 'tools/xtask/src/kvm/evidence.rs').read_text()
 ordered(body(hecs_archive, 'write_kvm_success_summary'), ['hecs::evidence(&rustos_log, options.rustos_vcpus)',
     'hardware_execution,', 'publish_success_summary('], 'archived exact-image evidence retains HECS observations')
-failure_snapshot = Path('tools/xtask/src/kvm/failure_snapshot.rs').read_text()
-ordered(body(failure_snapshot, 'after_failed_probe'), ['if result.is_err()', 'diagnostic();'],
-    'only a latched failure may invoke CPU snapshot diagnostics')
-smoke = body(Path('tools/xtask/src/kvm/options.rs').read_text(), 'run_one_smoke_unarchived')
-ordered(smoke, ['let result: Result<ProbeResult>', 'wait_for_parallel_boot(',
-    'failure_snapshot::after_failed_probe(result, ||', 'options.physical_gpu_bdf.is_none()',
-    'failure_snapshot::capture(config, &layout, options.rustos_vcpus)',
-    'stop_guest(&mut rustos)', 'stop_guest(&mut dvm)', 'let probe = result?',
-    'write_kvm_success_summary('], 'failure-only diagnostic before teardown cannot retry acceptance')
-if 'command("cont")' in failure_snapshot or 'collection=partial' not in failure_snapshot:
-    raise SystemExit('failure-only snapshot resumes a failed guest or hides partial collection')
 rtc = Path('kernel/hal/src/arch/rtc.rs').read_text()
 ordered(body(rtc, 'wake_ready_sleepers'), ['notify_ready_sleepers(&RTC_SLEEP_WAITERS, now, crate::hooks::wake_task)',
     'RTC_SLEEP_LOCK_MISSES.fetch_add'], 'exact task deadline notification with nonblocking clockevent retry')

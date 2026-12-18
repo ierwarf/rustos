@@ -41,7 +41,6 @@ use crate::util::{resolve_command_path, run_command};
 
 #[path = "kvm/cloud_hypervisor.rs"]
 mod cloud_hypervisor;
-mod failure_snapshot;
 mod hecs;
 
 pub(crate) use cloud_hypervisor::cloud_hypervisor_smoke;

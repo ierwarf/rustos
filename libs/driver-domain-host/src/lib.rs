@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
 pub use driver_domain_protocol::{
     DVM_BLOCK_DATA_SLOT_BYTES, DVM_BLOCK_KNOWN_FEATURES, DVM_BLOCK_QUEUE_DEPTH,
     DVM_BLOCK_REQUIRED_FEATURES, DVM_INPUT_RING_APERTURE_BYTES, DVM_INPUT_RING_CONSUMER_OFFSET,
@@ -110,9 +111,6 @@ const CONTROL_SECRET_BYTES: usize = 32;
 
 const VMADDR_CID_ANY: u32 = u32::MAX;
 const AF_VSOCK: libc::c_int = 40;
-const AF_ALG: libc::c_int = 38;
-const SOL_ALG: libc::c_int = 279;
-const ALG_SET_KEY: libc::c_int = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -134,16 +132,6 @@ impl SockaddrVm {
             zero: [0; 4],
         }
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockaddrAlg {
-    family: libc::sa_family_t,
-    algorithm_type: [u8; 14],
-    feature: u32,
-    mask: u32,
-    name: [u8; 64],
 }
 
 /// Per-DVM secret used only to derive the private control endpoint and prove a
@@ -4355,85 +4343,31 @@ fn control_proof(
     hmac_sha256(&control_secret.bytes, &transcript)
 }
 
+/// RFC 2104 HMAC-SHA256 computed in-process. The host kernel's AF_ALG hash
+/// interface is not a dependable dependency: a kernel that serves the hash
+/// from a library implementation (`sha256-lib`) lists it in `/proc/crypto` yet
+/// refuses `bind(2)` with `ENOENT`, which broke every DVM control handshake.
 fn hmac_sha256(
     key: &[u8; CONTROL_SECRET_BYTES],
     message: &[u8],
 ) -> Result<[u8; CONTROL_SECRET_BYTES]> {
-    // SAFETY: `socket` takes only integer arguments; failure is checked right below.
-    let fd = unsafe { libc::socket(AF_ALG, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("create AF_ALG HMAC socket");
+    const BLOCK: usize = 64;
+    let mut inner_pad = [0x36_u8; BLOCK];
+    let mut outer_pad = [0x5c_u8; BLOCK];
+    // The key is shorter than one block, so it is only zero-padded.
+    for (index, byte) in key.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
     }
-    // SAFETY: `fd` was just returned by `socket`, checked non-negative, and has no
-    // other owner, so `OwnedFd` owns and closes it exactly once.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut address = SockaddrAlg {
-        family: AF_ALG as libc::sa_family_t,
-        algorithm_type: [0; 14],
-        feature: 0,
-        mask: 0,
-        name: [0; 64],
-    };
-    copy_c_string(&mut address.algorithm_type, b"hash")?;
-    copy_c_string(&mut address.name, b"hmac(sha256)")?;
-    // SAFETY: `address` is a live `repr(C)` SockaddrAlg (no padding, fully
-    // initialized by the literal and copy_c_string) and the length is its exact size.
-    if unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            (&raw const address).cast::<libc::sockaddr>(),
-            size_of::<SockaddrAlg>() as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("bind AF_ALG HMAC socket");
-    }
-    // SAFETY: `key` is a live slice; pointer and length describe exactly its bytes,
-    // which the kernel copies during the call.
-    if unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            SOL_ALG,
-            ALG_SET_KEY,
-            key.as_ptr().cast(),
-            key.len() as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("set AF_ALG HMAC key");
-    }
-    // SAFETY: null address/length pointers are the documented form of `accept4` when the
-    // peer address is not wanted; `fd` is the bound AF_ALG socket.
-    let operation = unsafe {
-        libc::accept4(
-            fd.as_raw_fd(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            libc::SOCK_CLOEXEC,
-        )
-    };
-    if operation < 0 {
-        return Err(std::io::Error::last_os_error()).context("accept AF_ALG HMAC operation");
-    }
-    // SAFETY: `operation` came from `accept4` and was checked non-negative above, so
-    // it is a fresh descriptor with no other owner; `File` closes it exactly once.
-    let mut operation = unsafe { std::fs::File::from_raw_fd(operation) };
-    operation
-        .write_all(message)
-        .context("write AF_ALG HMAC transcript")?;
-    let mut digest = [0_u8; CONTROL_SECRET_BYTES];
-    operation
-        .read_exact(&mut digest)
-        .context("read AF_ALG HMAC digest")?;
-    Ok(digest)
-}
-
-fn copy_c_string(destination: &mut [u8], value: &[u8]) -> Result<()> {
-    if value.is_empty() || value.len() >= destination.len() || value.contains(&0) {
-        bail!("invalid AF_ALG algorithm name");
-    }
-    destination[..value.len()].copy_from_slice(value);
-    Ok(())
+    let inner = Sha256::new()
+        .chain_update(inner_pad)
+        .chain_update(message)
+        .finalize();
+    Ok(Sha256::new()
+        .chain_update(outer_pad)
+        .chain_update(inner)
+        .finalize()
+        .into())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -4612,6 +4546,21 @@ mod tests {
     use anyhow::Result;
 
     const VALID: &str = "CONTROL_SCHEMA=1\nCONTROL_PROTOCOL=agent-v1\nCONTROL_STATE=control\nCONTROL_TRANSPORT=kvm-vsock\nCONTROL_AUTHENTICATION=dvm-agent-hmac-sha256-v1\nCONTROL_CAPABILITIES=health,device-inventory,driver-inventory,display-evidence-v2,block-evidence-v1,input-stream\n";
+
+    #[test]
+    fn hmac_sha256_matches_the_reference_digest() {
+        let mut key = [0_u8; crate::CONTROL_SECRET_BYTES];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let mut message = b"rustos-dvm-control-hmac-v1\0".to_vec();
+        message.extend(0..100_u8);
+        // Cross-checked against Python `hmac.new(key, message, sha256)`.
+        assert_eq!(
+            crate::encode_hex(&crate::hmac_sha256(&key, &message).unwrap()),
+            "c7211223ff1c90ce2506651075280c3ad4f6a67f0b0973d4b618a9f225c1e668"
+        );
+    }
 
     #[test]
     fn fragmented_setup_frame_cannot_refresh_absolute_deadline() {
