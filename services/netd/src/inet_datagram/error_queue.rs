@@ -166,7 +166,10 @@ pub(super) fn set_option_in_state(state: &mut NetState, request: &NetdIpcRequest
     }
     // Preserve netd's precedence between pending ICMP errors and data.
     // Error-policy sockets can still consume the shared FIFO through IPC.
-    state.udp_rx.sync_policy(request.socket_token, socket.errors.is_some());
+    let has_errors = socket.errors.is_some();
+    let token = request.socket_token;
+    state.udp_rx.sync_policy(token, has_errors);
+    super::sync_udp_ring_route(state, token);
     0
 }
 

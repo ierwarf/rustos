@@ -905,7 +905,7 @@ tokens = [
     "reschedule_observation::publish_request(",
     "pub(super) fn request_target_reschedule(target: usize)",
     "if !publication.newly_pending",
-    "deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING, target);",
+    "deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING[source].0, target);",
 ]
 
 [[required_sequences]]
@@ -926,7 +926,7 @@ path = "kernel/ps/src/multitask/irq.rs"
 tokens = [
     "fn flush_deferred_target_reschedules_with(",
     "deferred_ipi::flush(",
-    "&TARGET_RESCHEDULE_IPI_PENDING,",
+    "&TARGET_RESCHEDULE_IPI_PENDING[current_cpu].0,",
     "online_generation,",
     "pending_sequence,",
     "send,",

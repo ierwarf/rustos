@@ -1029,6 +1029,21 @@ the read-only accelerator; TmpFs has it (next section).
   locks are never cached. `ipcbench`'s seek suite proves a write, truncate,
   unlink and re-create through every cached route on `C:` and, when attached,
   `D:` before timing.
+- **Shared write stage (2026-12-16).** vfsd creates one 2 MiB size-sealed memfd
+  (`STORAGED_WRITE_STAGE_BYTES`) and registers it with storaged
+  (`COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE`, one transferred fd; storaged
+  maps it and answers a stage generation). A grouped or larger-than-inline write
+  then copies its runs into the stage and sends only `STAGED_FLAG` descriptors
+  (`lba`, `blocks`, `stage_offset`, 24 bytes each; the request `lba` field carries
+  the stage generation) in a `DVM_BLOCK_WRITE_BULK` request; storaged validates
+  every descriptor against the mapped stage (`storage_write_batch::parse_staged`)
+  and runs the existing write pipeline, so up to 32 runs of 64 KiB are in flight
+  per round trip. The FAT flush batches up to `max_write_batch_bytes` (2 MiB).
+  A missing or stale stage registration is `EAGAIN` before any run is submitted
+  and vfsd re-registers once; a lost reply quarantines the mount exactly like an
+  inline batch. `RUSTOS_VFS_INLINE_WRITES` at build time restores the inline
+  64 KiB path for A/B. Measured (1 vCPU disk bench, 2 runs each, same session):
+  16 MiB sequential write 175/238 ms inline vs 52/55 ms staged.
 - **Proof-bound clean caches.** Vfsd's block owner may retain up to 32 MiB of
   clean physical blocks, including read-only media when the local proof is
   available. Clean FAT file pages can use that proof too, within the same

@@ -211,6 +211,27 @@ pub unsafe fn futex_wait_private(word: *const u32, expected: u32) -> i64 {
     )
 }
 
+/// Sleeps on a process-private futex word while it still equals `expected`,
+/// bounded by the relative `timeout` duration.
+///
+/// # Safety
+/// `word` and `timeout` must point to live, aligned values for the call.
+#[inline]
+pub unsafe fn futex_wait_private_timeout(
+    word: *const u32,
+    expected: u32,
+    timeout: *const KTimespec,
+) -> i64 {
+    // SAFETY: the caller guarantees `word` and `timeout`; FUTEX_WAIT only reads them.
+    syscall4(
+        SYS_FUTEX,
+        word as u64,
+        FUTEX_WAIT_PRIVATE,
+        u64::from(expected),
+        timeout as u64,
+    )
+}
+
 /// Wakes up to `count` waiters of a process-private futex word.
 ///
 /// # Safety

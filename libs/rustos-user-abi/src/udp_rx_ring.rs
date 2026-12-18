@@ -4,17 +4,27 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const SLOTS: usize = 32;
-pub const CELLS: usize = 32;
+pub const CELLS: usize = 256;
+pub const TX_CELLS: usize = 64;
 pub const PAGE_BYTES: usize = 4096;
 pub const CELL_BYTES: usize = 2048;
-pub const REGION_BYTES: usize = PAGE_BYTES + CELLS * CELL_BYTES;
+pub const TX_OFFSET: usize = PAGE_BYTES + CELLS * CELL_BYTES;
+pub const REGION_BYTES: usize = TX_OFFSET + TX_CELLS * CELL_BYTES;
 pub const ADDRESS_BYTES: usize = 28;
 pub const META_BYTES: usize = 4 + ADDRESS_BYTES;
+pub const TX_META_BYTES: usize = 8 + ADDRESS_BYTES;
 pub const PAYLOAD_MAX: usize = 1500;
 pub const FLAG_POLICY: u32 = 1;
+pub const FLAG_RECV_TIMEOUT: u32 = 1 << 1;
 
-const _: () = assert!(CELLS.is_power_of_two() && PAGE_BYTES % CELL_BYTES == 0);
-const _: () = assert!(META_BYTES + PAYLOAD_MAX <= CELL_BYTES);
+pub const TX_HEADER_OFFSET: usize = 64;
+pub const TX_FLAG_POLICY: u32 = 1 << 0;
+pub const TX_FLAG_CONNECTED: u32 = 1 << 1;
+pub const TX_FLAG_SND_TIMEOUT: u32 = 1 << 2;
+pub const TX_FLAG_RETIRED: u32 = 1 << 3;
+
+const _: () = assert!(CELLS.is_power_of_two() && TX_CELLS.is_power_of_two() && PAGE_BYTES % CELL_BYTES == 0);
+const _: () = assert!(META_BYTES + PAYLOAD_MAX <= CELL_BYTES && TX_META_BYTES + PAYLOAD_MAX <= CELL_BYTES);
 
 #[repr(C)]
 pub struct Header {
@@ -64,13 +74,79 @@ impl Default for Header {
     }
 }
 
+#[repr(C)]
+pub struct TxHeader {
+    /// Ring 0 stores Release after writing TX cells.
+    pub head: AtomicU32,
+    /// netd stores Release after consuming TX cells.
+    pub tail: AtomicU32,
+    /// Socket/policy flags (`TX_FLAG_*`).
+    pub flags: AtomicU32,
+    /// netd arms when TX ring is empty; Ring 0 takes and notifies shard endpoint.
+    pub work_armed: AtomicU32,
+    /// Ring 0 arms when TX ring is full; netd takes and wakes credit waiters.
+    pub wait_armed: AtomicU32,
+}
+
+impl TxHeader {
+    pub fn new() -> Self {
+        Self {
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            work_armed: AtomicU32::new(0),
+            wait_armed: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn published_head(&self) -> u32 {
+        self.head.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn released_tail(&self) -> u32 {
+        self.tail.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn publish_head(&self, head: u32) {
+        self.head.store(head, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn release_tail(&self, tail: u32) {
+        self.tail.store(tail, Ordering::Release);
+    }
+}
+
+impl Default for TxHeader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const _: () = assert!(
+    TX_HEADER_OFFSET >= core::mem::size_of::<Header>()
+        && TX_HEADER_OFFSET + core::mem::size_of::<TxHeader>() <= PAGE_BYTES
+);
+
 pub fn used(head: u32, tail: u32) -> Option<usize> {
     let count = head.wrapping_sub(tail) as usize;
     (count <= CELLS).then_some(count)
 }
 
+pub fn tx_used(head: u32, tail: u32) -> Option<usize> {
+    let count = head.wrapping_sub(tail) as usize;
+    (count <= TX_CELLS).then_some(count)
+}
+
 pub fn cell_offset(sequence: u32) -> usize {
     PAGE_BYTES + (sequence as usize & (CELLS - 1)) * CELL_BYTES
+}
+
+pub fn tx_cell_offset(sequence: u32) -> usize {
+    TX_OFFSET + (sequence as usize & (TX_CELLS - 1)) * CELL_BYTES
 }
 
 /// The wire layout is `[u16 LE data_len][u16 LE address_len][sockaddr][padding]`
@@ -94,6 +170,31 @@ pub fn decode_meta(meta: &[u8; META_BYTES]) -> Option<(usize, &[u8])> {
     (len <= PAYLOAD_MAX && valid_address(address)).then_some((len, address))
 }
 
+/// TX wire layout: `[u16 LE data_len][u16 LE address_len][u32 LE msg_flags][sockaddr 28 B]`
+/// followed by payload at `TX_META_BYTES`. `address_len == 0` uses the connected peer.
+pub fn encode_tx_meta(len: usize, address: &[u8], msg_flags: u32) -> Option<[u8; TX_META_BYTES]> {
+    if len > PAYLOAD_MAX || (!address.is_empty() && !valid_address(address)) {
+        return None;
+    }
+    let mut meta = [0; TX_META_BYTES];
+    meta[..2].copy_from_slice(&(len as u16).to_le_bytes());
+    meta[2..4].copy_from_slice(&(address.len() as u16).to_le_bytes());
+    meta[4..8].copy_from_slice(&msg_flags.to_le_bytes());
+    if !address.is_empty() {
+        meta[8..8 + address.len()].copy_from_slice(address);
+    }
+    Some(meta)
+}
+
+pub fn decode_tx_meta(meta: &[u8; TX_META_BYTES]) -> Option<(usize, &[u8], u32)> {
+    let len = u16::from_le_bytes([meta[0], meta[1]]) as usize;
+    let address_len = u16::from_le_bytes([meta[2], meta[3]]) as usize;
+    let msg_flags = u32::from_le_bytes([meta[4], meta[5], meta[6], meta[7]]);
+    let address = meta.get(8..8 + address_len)?;
+    (len <= PAYLOAD_MAX && (address.is_empty() || valid_address(address)))
+        .then_some((len, address, msg_flags))
+}
+
 fn valid_address(address: &[u8]) -> bool {
     match address {
         [2, 0, ..] => address.len() == 16,
@@ -110,7 +211,10 @@ mod tests {
     fn wrap_and_zero_length_are_not_empty() {
         assert_eq!(used(0, u32::MAX), Some(1));
         assert_eq!(used((CELLS + 1) as u32, 0), None);
-        assert_eq!(cell_offset(u32::MAX), REGION_BYTES - CELL_BYTES);
+        assert_eq!(tx_used(0, u32::MAX), Some(1));
+        assert_eq!(tx_used((TX_CELLS + 1) as u32, 0), None);
+        assert_eq!(cell_offset(u32::MAX), TX_OFFSET - CELL_BYTES);
+        assert_eq!(tx_cell_offset(u32::MAX), REGION_BYTES - CELL_BYTES);
         let mut address = [0; 16];
         address[0] = 2;
         let meta = encode_meta(0, &address).unwrap();
@@ -119,5 +223,10 @@ mod tests {
         let mut bad = meta;
         bad[3] = 1;
         assert_eq!(decode_meta(&bad), None);
+
+        let tx_meta_conn = encode_tx_meta(128, &[], 0x40).unwrap();
+        assert_eq!(decode_tx_meta(&tx_meta_conn), Some((128, &[][..], 0x40)));
+        let tx_meta_addr = encode_tx_meta(0, &address, 0).unwrap();
+        assert_eq!(decode_tx_meta(&tx_meta_addr), Some((0, address.as_slice(), 0)));
     }
 }

@@ -578,6 +578,59 @@ pub unsafe fn reply_then_recv(
     )
 }
 
+/// Fused byte reply followed by handle-aware receive with stamped sender identity.
+///
+/// # Safety
+/// Same lifetime and disjointness requirements as `reply_then_recv`, plus `recv_fds_ptr`
+/// and `recv_fd_count_ptr` must remain valid and writable.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn reply_then_recv_with_handles(
+    endpoint: u64,
+    reply_cap: u64,
+    response: *const u8,
+    response_len: usize,
+    request_buf: *mut u8,
+    request_capacity: usize,
+    next_reply_cap_out: *mut u64,
+    sender_pid_out: *mut u64,
+    sender_tid_out: *mut u64,
+    recv_fds_ptr: *mut i32,
+    recv_fd_count_ptr: *mut u16,
+    recv_fd_capacity: u16,
+    on_failure: fn(&'static str),
+) -> i64 {
+    let args = IpcReplyRecvWithHandlesAndSenderArgs {
+        reply_recv: IpcReplyRecvWithSenderArgs {
+            abi_version: IPC_ABI_VERSION,
+            flags: 0,
+            reserved0: 0,
+            reserved1: 0,
+            endpoint,
+            reply_cap,
+            response_ptr: response as u64,
+            response_len: response_len as u64,
+            request_ptr: request_buf as u64,
+            request_capacity: request_capacity as u64,
+            next_reply_cap_ptr: next_reply_cap_out as u64,
+            sender_pid_ptr: sender_pid_out as u64,
+            sender_tid_ptr: sender_tid_out as u64,
+        },
+        recv_fds_ptr: recv_fds_ptr as u64,
+        recv_fd_count_ptr: recv_fd_count_ptr as u64,
+        recv_fd_capacity,
+        reserved0: 0,
+        reserved1: 0,
+    };
+    reply_then_recv_with(
+        || unsafe { reply_recv_with_handles_and_sender(&args) },
+        || unsafe { reply(reply_cap, response, response_len) },
+        on_failure,
+        &REPLY_THEN_RECV_ABANDONED_COUNT,
+        &REPLY_THEN_RECV_FAILURE_COUNT,
+    )
+}
+
 /// Returns the underlying receive errno only when `result` proves that the
 /// reply phase committed.  `None` means either success or a pre-commit errno.
 #[inline]

@@ -56,7 +56,7 @@ pub use crate::multitask::{
     live_user_process_identity_with_exact_exec_path,
     mark_user_process_exiting_once, next_retired_task_cleanup, note_process_exit_status, process_generation_by_pid,
     first_user_mapping_conflict, move_pager_vma_range_for_process_with_ceiling, pager_fault_snapshot, pager_vma_regions_for_process, protect_pager_vma_for_process_with_ceiling,
-    publish_inherited_pager_vma_for_process,
+    publish_inherited_pager_vma_for_process, publish_inherited_pager_vmas_for_process,
     publish_pager_vma_for_process, publish_resident_pager_vma_for_process,
     queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
     register_pager_fault_waiter, release_ipc_priority,

@@ -86,11 +86,32 @@ bytes are unchanged.
 ### Shared-memory UDP receive ring
 
 Netd may attach a distinct sealed memfd after binding an INET UDP description.
-The bounded arena has 32 slots, each with 32 × 2048-byte cells and a header
-page (`NET_BROKER_OP_UDP_RX_MAP`, `ATTACH`, `CONTROL`: `0x801c..0x801e`).
-An unavailable slot leaves that socket on IPC. Each cell carries a bounded
-length, encoded IPv4/IPv6 source address, and payload; the cursors count records,
-so an empty datagram advances exactly one cell. TX stays synchronous in netd.
+The bounded arena has 32 slots. Each slot is a header page, 256 × 2048-byte RX
+cells and 64 × 2048-byte TX cells (`udp_rx_ring::REGION_BYTES`, about 644 KiB per
+attached socket) (`NET_BROKER_OP_UDP_RX_MAP`, `ATTACH`, `CONTROL`:
+`0x801c..0x801e`). An unavailable slot leaves that socket on IPC. Each RX cell
+carries a bounded length, encoded IPv4/IPv6 source address, and payload; the
+cursors count records, so an empty datagram advances exactly one cell.
+
+Datagram TX ring (2026-12-16). The `TxHeader` sits at `TX_HEADER_OFFSET` in the
+header page: Ring 0 publishes `head` after writing a TX cell (`TX_META_BYTES`
+metadata plus payload), netd releases `tail` after consuming it. `work_armed`
+(netd armed on empty, Ring 0 takes and notifies the shard endpoint) and
+`wait_armed` (Ring 0 armed on full, netd takes and wakes credit waiters) carry the
+two wake directions. `TX_FLAG_POLICY`/`TX_FLAG_RETIRED` force the IPC path;
+`UDP_TX_PAUSE`/`UDP_TX_RESUME` via `CONTROL` stop and restart the ring around
+netd-side state changes. A full ring blocks a blocking sender (or the
+`SO_SNDTIMEO` deadline falls back to IPC) and is `EAGAIN` for a nonblocking one.
+
+Loopback fast path. `NET_BROKER_OP_UDP_LOCAL_ROUTE` (`0x8021`, `UdpLocalRouteWire`,
+40 bytes) gives Ring 0 a socket's local/peer address and `UDP_LOCAL_FLAG_*`;
+`UDP_RX_LOCAL_ON`/`OFF` admit a receiver. With an empty TX ring (keeps FIFO), a
+loopback datagram whose receiver is an attached, admitted slot with RX space is
+copied straight into that receiver's RX ring without netd. Otherwise it goes
+through the TX ring and netd, which drops it when the receiver's RX ring is full
+(as Linux does once `SO_RCVBUF` is exhausted). On one vCPU a 2000-datagram
+`netprobe` burst loses a few percent this way; that is the receiver not running
+between sends, not a lost wake.
 
 Netd filters sources before publication. The kernel is the sole authority for
 the consumer cursor, pins the socket and backing, copies unlocked, and releases

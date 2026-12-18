@@ -25,7 +25,7 @@ use rustos_user_abi::syscall::{
     DvmBlockInfoWire, DvmBlockTicketWire, RustosBlockBrokerArgs, BLOCK_BROKER_ABI_VERSION,
     BLOCK_BROKER_FLAG_FUA, BLOCK_BROKER_FLAG_WATCH_NEW_READS, BLOCK_BROKER_INFO_FLAG_READ_ONLY, BLOCK_BROKER_OP_DVM_CANCEL,
     BLOCK_BROKER_OP_DVM_COLLECT, BLOCK_BROKER_OP_DVM_INFO, BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH,
-    BLOCK_BROKER_OP_DVM_SUBMIT_READ, BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
+    BLOCK_BROKER_OP_DVM_SUBMIT_READ, BLOCK_BROKER_OP_DVM_SUBMIT_WRITE, BLOCK_BROKER_OP_DVM_WAIT,
     BLOCK_BROKER_WAIT_MAX_TIMEOUT_MS, BLOCK_BROKER_OP_DVM_WAIT_TICKET,
     BLOCK_BROKER_OP_DVM_WAIT_TICKET_SET, BLOCK_BROKER_OP_DVM_WAIT_READY, BLOCK_BROKER_WAIT_TICKET_SET_MAX,
     SYS_RUSTOS_BLOCK_BROKER,
@@ -208,6 +208,32 @@ fn wait_for_ticket_set_with_flags(
         ..RustosBlockBrokerArgs::default()
     };
     syscall_block(&wait).map(|_| ())
+}
+
+/// How long a write that has nothing in flight waits for another request to
+/// free a DVM ring slot before reporting `EAGAIN`.
+// timing(expiry): bounds a wait on other requests' completions, far below the storaged completion ceiling.
+const RING_SPACE_WAIT: Duration = Duration::from_secs(2);
+
+/// One bounded wait for any DVM completion, after which a collector frees its
+/// slot. `Err` once `deadline` passed.
+fn wait_for_ring_space(deadline: Instant) -> Result<(), i32> {
+    if Instant::now() >= deadline {
+        return Err(libc::EAGAIN);
+    }
+    let wait = RustosBlockBrokerArgs {
+        abi_version: BLOCK_BROKER_ABI_VERSION,
+        op: BLOCK_BROKER_OP_DVM_WAIT,
+        timeout_ms: 1,
+        ..RustosBlockBrokerArgs::default()
+    };
+    // timing(backoff): a completion may already be pending for its collector,
+    // which this wait then returns at once; the 1 ms cap and the yield let that
+    // collector run instead of spinning on submit.
+    let _ = syscall_block(&wait);
+    // timing(backoff): lets the collector of a pending completion free its slot before the retry.
+    std::thread::yield_now();
+    Ok(())
 }
 
 fn wait_timeout_ms(remaining: Duration, max_ms: u64) -> Option<u64> {
@@ -417,16 +443,22 @@ pub(super) fn write_with_info(
     fua: bool,
 ) -> Result<(), i32> {
     write_admitted_with(info, expected_generation, lba, block_count, bytes, || {
-        let ticket = submit(
-            info.disk,
-            expected_generation,
-            BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
-            lba,
-            block_count,
-            if fua { BLOCK_BROKER_FLAG_FUA } else { 0 },
-            bytes.as_ptr(),
-            bytes.len(),
-        )?;
+        let space_deadline = Instant::now() + RING_SPACE_WAIT;
+        let ticket = loop {
+            match submit(
+                info.disk,
+                expected_generation,
+                BLOCK_BROKER_OP_DVM_SUBMIT_WRITE,
+                lba,
+                block_count,
+                if fua { BLOCK_BROKER_FLAG_FUA } else { 0 },
+                bytes.as_ptr(),
+                bytes.len(),
+            ) {
+                Err(libc::EAGAIN) if wait_for_ring_space(space_deadline).is_ok() => continue,
+                result => break result?,
+            }
+        };
         // A write that times out or fails may still land later, and a read
         // between the pre-write clear and that landing would repopulate the
         // cache with old bytes. Drop the cache on error; on success only the
@@ -455,6 +487,9 @@ trait WritePipelineTransport {
         bytes: &[u8],
     ) -> Result<DvmBlockTicketWire, i32>;
     fn try_collect_write(&self, ticket: DvmBlockTicketWire) -> Result<bool, i32>;
+    /// Wait until other requests may have freed a DVM ring slot; `Err` once
+    /// `deadline` passed. Only for a pipeline with nothing of its own in flight.
+    fn wait_for_ring_space(&self, deadline: Instant) -> Result<(), i32>;
     fn wait_ticket_set(&self, tickets: &[DvmBlockTicketWire], deadline: Instant) -> Result<(), i32>;
     fn cancel(&self, ticket: DvmBlockTicketWire);
     fn quarantine(&self, ticket: DvmBlockTicketWire, cause: &str);
@@ -494,6 +529,10 @@ impl WritePipelineTransport for DvmWritePipelineTransport {
 
     fn try_collect_write(&self, ticket: DvmBlockTicketWire) -> Result<bool, i32> {
         try_collect(ticket, None)
+    }
+
+    fn wait_for_ring_space(&self, deadline: Instant) -> Result<(), i32> {
+        wait_for_ring_space(deadline)
     }
 
     fn wait_ticket_set(&self, tickets: &[DvmBlockTicketWire], deadline: Instant) -> Result<(), i32> {
@@ -560,6 +599,7 @@ fn write_group_pipelined_with(
     let mut next_to_submit = 0usize;
     let mut submission_stop_err: Option<i32> = None;
     let deadline = Instant::now() + COMPLETION_TIMEOUT;
+    let space_deadline = Instant::now() + RING_SPACE_WAIT;
 
     while (next_to_submit < runs.len() && submission_stop_err.is_none()) || !in_flight.is_empty() {
         while submission_stop_err.is_none()
@@ -587,6 +627,9 @@ fn write_group_pipelined_with(
                     // writes to free slots before submitting more runs.
                     break;
                 }
+                // Full with other requests' slots (read-ahead): wait for
+                // theirs rather than failing a write that never started.
+                Err(libc::EAGAIN) if transport.wait_for_ring_space(space_deadline).is_ok() => {}
                 Err(err) => {
                     submission_stop_err = Some(err);
                     break;
@@ -1168,7 +1211,9 @@ mod tests {
         use std::collections::BTreeMap;
 
         struct MockTransport {
-            ring_cap: usize,
+            ring_cap: RefCell<usize>,
+            /// Slots other requests free when the pipeline waits for space.
+            space_on_wait: Option<usize>,
             next_id: RefCell<u64>,
             ring: RefCell<BTreeMap<u64, u64>>,
             max_concurrent: RefCell<usize>,
@@ -1189,7 +1234,7 @@ mod tests {
                 _: &[u8],
             ) -> Result<DvmBlockTicketWire, i32> {
                 let mut ring = self.ring.borrow_mut();
-                if ring.len() >= self.ring_cap {
+                if ring.len() >= *self.ring_cap.borrow() {
                     return Err(libc::EAGAIN);
                 }
                 let mut next = self.next_id.borrow_mut();
@@ -1220,6 +1265,12 @@ mod tests {
                 }
                 Ok(false)
             }
+
+            fn wait_for_ring_space(&self, _: Instant) -> Result<(), i32> {
+                let cap = self.space_on_wait.ok_or(libc::EAGAIN)?;
+                *self.ring_cap.borrow_mut() = cap;
+                Ok(())
+            }
             fn wait_ticket_set(&self, _: &[DvmBlockTicketWire], _: Instant) -> Result<(), i32> {
                 Ok(())
             }
@@ -1243,7 +1294,8 @@ mod tests {
             .collect();
 
         let mock = MockTransport {
-            ring_cap: 3,
+            ring_cap: RefCell::new(3),
+            space_on_wait: None,
             next_id: RefCell::new(0),
             ring: RefCell::new(BTreeMap::new()),
             max_concurrent: RefCell::new(0),
@@ -1263,7 +1315,8 @@ mod tests {
 
         // Mid-window error quarantines and marks uncertain batch rather than underreporting.
         let failing_mock = MockTransport {
-            ring_cap: 4,
+            ring_cap: RefCell::new(4),
+            space_on_wait: None,
             next_id: RefCell::new(0),
             ring: RefCell::new(BTreeMap::new()),
             max_concurrent: RefCell::new(0),
@@ -1281,5 +1334,26 @@ mod tests {
         assert_eq!(failing_mock.quarantined.borrow().as_slice(), &[(3, "write-outcome-unknown")]);
         assert!(*failing_mock.cleared.borrow());
         assert_eq!(failing_mock.cancelled.borrow().len(), 4);
+
+        // A ring full of other requests' slots: the write waits instead of
+        // failing before it ever started.
+        let crowded = MockTransport {
+            ring_cap: RefCell::new(0),
+            space_on_wait: Some(2),
+            next_id: RefCell::new(0),
+            ring: RefCell::new(BTreeMap::new()),
+            max_concurrent: RefCell::new(0),
+            fail_request_id: None,
+            quarantined: RefCell::new(Vec::new()),
+            cancelled: RefCell::new(Vec::new()),
+            cleared: RefCell::new(false),
+        };
+        let mut crowded_completed = 0;
+        assert_eq!(
+            write_group_pipelined_with(&crowded, rw_info, rw_info.generation, &runs, &mut crowded_completed, || false),
+            Ok(())
+        );
+        assert_eq!(crowded_completed, runs.len() as u64);
+        assert!(crowded.quarantined.borrow().is_empty());
     }
 }

@@ -3,17 +3,19 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, DvmBlockInfoWire,
-    StoragedBulkReadResponse, StoragedBulkWriteRequest, StoragedBulkWriteResponse,
-    BLOCK_BROKER_INFO_FLAG_READ_ONLY,
+    IpcCallWithHandlesArgs, StoragedBulkReadResponse, StoragedBulkWriteRequest,
+    StoragedBulkWriteResponse, BLOCK_BROKER_INFO_FLAG_READ_ONLY, BLOCK_BROKER_MAX_IO_BYTES,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_STORAGED,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK, IPC_SERVICE_STORAGED,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
+    COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE, IPC_SERVICE_STORAGED,
     STORAGED_BULK_READ_PAYLOAD_CAPACITY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
-    STORAGED_BULK_WRITE_PAYLOAD_CAPACITY, SYS_RUSTOS_IPC_CALL,
-    SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
+    STORAGED_BULK_WRITE_PAYLOAD_CAPACITY, STORAGED_WRITE_STAGE_BYTES, SYS_RUSTOS_IPC_CALL,
+    SYS_RUSTOS_IPC_CALL_WITH_HANDLES, SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
 };
 use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError, WriteBatchError, validate_write_batch};
 
@@ -385,14 +387,69 @@ impl BootBlockDevice {
     }
 
     fn write_transfer_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
+        use rustos_user_abi::syscall::storage_write_batch as batch;
         validate_dvm_block_range(self.block_size, self.block_count, lba, input.len())?;
         let bulk_max_blocks = (STORAGED_BULK_WRITE_PAYLOAD_CAPACITY / self.block_size) as u64;
-        if bulk_max_blocks == 0 {
+        let stage_chunk_blocks = (BLOCK_BROKER_MAX_IO_BYTES / self.block_size) as u64;
+        if bulk_max_blocks == 0 || stage_chunk_blocks == 0 {
             return Err(StorageError::Unsupported);
         }
         let mut done = 0usize;
         while done < input.len() {
             let remaining = input.len() - done;
+            if remaining > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY && uses_write_stage() {
+                let stage_bytes = remaining.min(STORAGED_WRITE_STAGE_BYTES);
+                let mut runs = [BlockWrite { lba: 0, bytes: &[] }; batch::MAX_RUNS];
+                let mut run_count = 0usize;
+                let mut packed = 0usize;
+                let chunk_bytes = stage_chunk_blocks as usize * self.block_size;
+                while packed < stage_bytes && run_count < batch::MAX_RUNS {
+                    let take = (stage_bytes - packed).min(chunk_bytes);
+                    let run_lba = lba
+                        .checked_add(((done + packed) / self.block_size) as u64)
+                        .ok_or(StorageError::InvalidInput)?;
+                    runs[run_count] = BlockWrite {
+                        lba: run_lba,
+                        bytes: &input[done + packed..done + packed + take],
+                    };
+                    run_count += 1;
+                    packed += take;
+                }
+                match execute_staged_write_batch(
+                    self.disk,
+                    self.generation,
+                    self.block_size,
+                    &runs[..run_count],
+                    &mut self.bulk_write_request,
+                ) {
+                    Ok(response) => {
+                        let completed = response.value1 as usize;
+                        let rejection = response.status != 0 && completed < run_count;
+                        if response.value1 <= run_count as u64
+                            && (response.value0 == self.generation
+                                || (rejection && completed == 0 && response.value0 == 0))
+                        {
+                            if rejection {
+                                return Err(storage_error_from_linux_status(
+                                    -(response.status as i64),
+                                ));
+                            }
+                            if response.status == 0 && completed == run_count {
+                                self.account_bulk_progress(packed);
+                                done += packed;
+                                continue;
+                            }
+                        }
+                        return Err(self.quarantine_uncertain_write());
+                    }
+                    Err(StagedCallError::Uncertain) => {
+                        return Err(self.quarantine_uncertain_write());
+                    }
+                    Err(StagedCallError::Unavailable) => {
+                        // Fall through cleanly to the inline bulk-write path below.
+                    }
+                }
+            }
             let remaining_blocks = (remaining / self.block_size) as u64;
             let chunk_lba = lba
                 .checked_add((done / self.block_size) as u64)
@@ -489,6 +546,10 @@ impl BlockDevice for BootBlockDevice {
         self.local_read_proof().map(Some)
     }
 
+    fn max_write_batch_bytes(&self) -> usize {
+        if uses_write_stage() { STORAGED_WRITE_STAGE_BYTES } else { 0 }
+    }
+
     fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
         use rustos_user_abi::syscall::storage_write_batch as batch;
         const _: () = assert!(storage_core::MAX_WRITE_RUNS == batch::MAX_RUNS);
@@ -496,9 +557,60 @@ impl BlockDevice for BootBlockDevice {
         if self.read_only { return Err(StorageError::Unsupported.into()); }
         if self.uncertain_batch { return Err(StorageError::DeviceFault.into()); }
         validate_write_batch(self.block_size, self.block_count, group)?;
+        let total_bytes = group
+            .iter()
+            .try_fold(0_usize, |len, run| len.checked_add(run.bytes.len()))
+            .ok_or(StorageError::InvalidInput)?;
         let size = group.iter().try_fold(0_usize, |len, run| {
             len.checked_add(batch::RUN_HEADER_BYTES)?.checked_add(run.bytes.len())
         }).ok_or(StorageError::InvalidInput)?;
+
+        for run in group {
+            if let Some(pages) = &mut self.pages {
+                pages.invalidate(run.lba, run.bytes.len());
+            }
+        }
+
+        if uses_write_stage()
+            && total_bytes <= STORAGED_WRITE_STAGE_BYTES
+            && (group.len() >= 2 || total_bytes > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY)
+        {
+            match execute_staged_write_batch(
+                self.disk,
+                self.generation,
+                self.block_size,
+                group,
+                &mut self.bulk_write_request,
+            ) {
+                Ok(response) => {
+                    let completed = response.value1 as usize;
+                    let rejection = response.status != 0 && completed < group.len();
+                    if response.value1 <= group.len() as u64
+                        && (response.value0 == self.generation
+                            || (rejection && completed == 0 && response.value0 == 0))
+                    {
+                        if rejection {
+                            return Err(WriteBatchError {
+                                completed,
+                                error: storage_error_from_linux_status(-(response.status as i64)),
+                            });
+                        }
+                        if response.status == 0 && completed == group.len() {
+                            self.account_bulk_progress(total_bytes);
+                            return Ok(());
+                        }
+                    }
+                    return Err(self.quarantine_uncertain_write().into());
+                }
+                Err(StagedCallError::Uncertain) => {
+                    return Err(self.quarantine_uncertain_write().into());
+                }
+                Err(StagedCallError::Unavailable) => {
+                    // Fall through to inline bulk write or per-run fallback below.
+                }
+            }
+        }
+
         let mut frame = alloc::vec::Vec::new();
         if group.len() < 2 || size > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY
             || frame.try_reserve_exact(size).is_err()
@@ -511,7 +623,6 @@ impl BlockDevice for BootBlockDevice {
             return Ok(());
         }
         for run in group {
-            if let Some(pages) = &mut self.pages { pages.invalidate(run.lba, run.bytes.len()); }
             frame.extend_from_slice(&batch::header(run.lba, (run.bytes.len() / self.block_size) as u64));
             frame.extend_from_slice(run.bytes);
         }
@@ -567,6 +678,12 @@ impl BlockDevice for BootBlockDevice {
         }
         Ok(())
     }
+}
+
+/// Large and grouped writes pass through the shared storaged write stage
+/// unless `RUSTOS_VFS_INLINE_WRITES` was set at build time (A/B lane).
+pub(super) fn uses_write_stage() -> bool {
+    option_env!("RUSTOS_VFS_INLINE_WRITES").is_none()
 }
 
 pub(super) fn uses_local_cache_proof() -> bool {
@@ -945,6 +1062,245 @@ fn submit_storage_mutation_once(
         return Err((-received) as i32);
     }
     Ok(received as usize)
+}
+
+enum StagedCallError {
+    Unavailable,
+    Uncertain,
+}
+
+struct WriteStage {
+    fd: i32,
+    base: *mut u8,
+    generation: u64,
+}
+
+// SAFETY: `WriteStage` is exclusively accessed under `WRITE_STAGE` (`spin::Mutex`)
+// and owns its `mmap`ped sealed memfd for the lifetime of the service.
+unsafe impl Send for WriteStage {}
+
+static WRITE_STAGE: spin::Mutex<Option<WriteStage>> = spin::Mutex::new(None);
+
+impl WriteStage {
+    fn create() -> Result<Self, i32> {
+        const NAME: &[u8] = b"vfsd-write-stage\0";
+        // SAFETY: NUL-terminated static buffer; returns a fresh private memfd.
+        let fd_raw = unsafe {
+            rustos_svc_runtime::syscall::syscall2(
+                linux_abi::SYS_MEMFD_CREATE,
+                NAME.as_ptr() as u64,
+                linux_abi::MFD_CLOEXEC | linux_abi::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd_raw < 0 {
+            return Err((-fd_raw) as i32);
+        }
+        let Ok(fd) = i32::try_from(fd_raw) else {
+            // SAFETY: `fd_raw` is a valid fd just returned by memfd_create.
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd_raw as u64)
+            };
+            return Err(EIO);
+        };
+        let trunc = unsafe {
+            rustos_svc_runtime::syscall::syscall2(
+                linux_abi::SYS_FTRUNCATE,
+                fd as u64,
+                STORAGED_WRITE_STAGE_BYTES as u64,
+            )
+        };
+        if trunc < 0 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err((-trunc) as i32);
+        }
+        let seals = linux_abi::F_SEAL_SHRINK | linux_abi::F_SEAL_GROW | linux_abi::F_SEAL_SEAL;
+        let sealed = unsafe {
+            rustos_svc_runtime::syscall::syscall3(
+                linux_abi::SYS_FCNTL,
+                fd as u64,
+                linux_abi::F_ADD_SEALS,
+                seals,
+            )
+        };
+        if sealed < 0 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err((-sealed) as i32);
+        }
+        let mapped = unsafe {
+            rustos_svc_runtime::syscall::syscall6(
+                linux_abi::SYS_MMAP,
+                0,
+                STORAGED_WRITE_STAGE_BYTES as u64,
+                linux_abi::PROT_READ | linux_abi::PROT_WRITE,
+                linux_abi::MAP_SHARED,
+                fd as u64,
+                0,
+            )
+        };
+        if mapped <= 0 && mapped >= -4095 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err(if mapped == 0 { ENOMEM } else { (-mapped) as i32 });
+        }
+        if mapped == -1 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err(ENOMEM);
+        }
+        Ok(Self {
+            fd,
+            base: mapped as usize as *mut u8,
+            generation: 0,
+        })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.base` is an exclusive-mutex-guarded `MAP_SHARED` mapping of `STORAGED_WRITE_STAGE_BYTES`.
+        unsafe { core::slice::from_raw_parts_mut(self.base, STORAGED_WRITE_STAGE_BYTES) }
+    }
+}
+
+fn register_write_stage(fd: i32) -> Result<u64, i32> {
+    let endpoint = lookup_storaged_endpoint()?;
+    let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE);
+    request.arg0 = STORAGED_WRITE_STAGE_BYTES as u64;
+    let mut response = CommercialMaxProtocolResponse::default();
+    let mut recv_fd_count = 0_u16;
+    let args = IpcCallWithHandlesArgs {
+        endpoint,
+        request_ptr: (&request as *const CommercialMaxProtocolRequest) as u64,
+        request_len: size_of::<CommercialMaxProtocolRequest>() as u64,
+        reply_ptr: (&mut response as *mut CommercialMaxProtocolResponse) as u64,
+        reply_capacity: size_of::<CommercialMaxProtocolResponse>() as u64,
+        send_fds_ptr: (&fd as *const i32) as u64,
+        send_fd_count: 1,
+        recv_fds_ptr: 0,
+        recv_fd_count_ptr: (&mut recv_fd_count as *mut u16) as u64,
+        recv_fd_capacity: 0,
+        ..IpcCallWithHandlesArgs::default()
+    };
+    // SAFETY: `request`, `response`, `fd`, and `recv_fd_count` remain live across the call.
+    let received = unsafe {
+        rustos_svc_runtime::syscall::syscall1(
+            SYS_RUSTOS_IPC_CALL_WITH_HANDLES,
+            (&args as *const IpcCallWithHandlesArgs) as u64,
+        )
+    };
+    if received < 0 {
+        return Err((-received) as i32);
+    }
+    if received as usize != size_of::<CommercialMaxProtocolResponse>()
+        || !response.is_valid_envelope_for(&request)
+        || recv_fd_count != 0
+    {
+        return Err(EIO);
+    }
+    if response.status != 0 {
+        return Err(response.status);
+    }
+    if response.value0 != STORAGED_WRITE_STAGE_BYTES as u64 || response.value1 == 0 {
+        return Err(EIO);
+    }
+    Ok(response.value1)
+}
+
+fn execute_staged_write_batch(
+    disk: u32,
+    media_generation: u64,
+    block_size: usize,
+    runs: &[BlockWrite<'_>],
+    request_words: &mut [u64],
+) -> Result<StoragedBulkWriteResponse, StagedCallError> {
+    use rustos_user_abi::syscall::storage_write_batch as batch;
+    if runs.is_empty() || runs.len() > batch::MAX_RUNS {
+        return Err(StagedCallError::Unavailable);
+    }
+    let mut stage_guard = WRITE_STAGE.lock();
+    if stage_guard.is_none() {
+        let stage = match WriteStage::create() {
+            Ok(stage) => stage,
+            Err(errno) => {
+                super::debug_line(&format!("vfsd-prof: write-stage create failed errno={errno}"));
+                return Err(StagedCallError::Unavailable);
+            }
+        };
+        *stage_guard = Some(stage);
+    }
+    let stage = stage_guard.as_mut().expect("stage initialized");
+    if stage.generation == 0 {
+        let gen_id = match register_write_stage(stage.fd) {
+            Ok(gen_id) => gen_id,
+            Err(errno) => {
+                super::debug_line(&format!("vfsd-prof: write-stage register failed errno={errno}"));
+                return Err(StagedCallError::Unavailable);
+            }
+        };
+        stage.generation = gen_id;
+    }
+
+    let mut descriptors = [0_u8; batch::MAX_RUNS * batch::STAGED_RUN_BYTES];
+    let mut offset = 0usize;
+    {
+        let stage_bytes = stage.as_mut_slice();
+        for (i, run) in runs.iter().enumerate() {
+            if run.bytes.is_empty()
+                || run.bytes.len() > BLOCK_BROKER_MAX_IO_BYTES
+                || offset.checked_add(run.bytes.len()).is_none_or(|end| end > STORAGED_WRITE_STAGE_BYTES)
+            {
+                return Err(StagedCallError::Unavailable);
+            }
+            stage_bytes[offset..offset + run.bytes.len()].copy_from_slice(run.bytes);
+            let blocks = (run.bytes.len() / block_size) as u64;
+            descriptors[i * batch::STAGED_RUN_BYTES..(i + 1) * batch::STAGED_RUN_BYTES]
+                .copy_from_slice(&batch::staged_header(run.lba, blocks, offset as u64));
+            offset += run.bytes.len();
+        }
+    }
+    core::sync::atomic::fence(Ordering::Release);
+    let desc_slice = &descriptors[..runs.len() * batch::STAGED_RUN_BYTES];
+
+    let mut attempt = 0_u8;
+    loop {
+        let result = call_storaged_bulk_write(
+            disk,
+            media_generation,
+            stage.generation,
+            runs.len() as u64,
+            batch::STAGED_FLAG,
+            desc_slice,
+            request_words,
+        );
+        match result {
+            Ok(response) => {
+                if response.status == EAGAIN
+                    && response.value0 == media_generation
+                    && response.value1 == 0
+                    && attempt == 0
+                {
+                    // Storaged had no matching stage registration and stopped before
+                    // submitting any run; re-register once and retry cleanly.
+                    attempt = 1;
+                    stage.generation = 0;
+                    if let Ok(new_gen) = register_write_stage(stage.fd) {
+                        stage.generation = new_gen;
+                        continue;
+                    }
+                    return Err(StagedCallError::Unavailable);
+                }
+                return Ok(response);
+            }
+            Err(_) => {
+                stage.generation = 0;
+                return Err(StagedCallError::Uncertain);
+            }
+        }
+    }
 }
 
 fn call_storaged_bulk_write(

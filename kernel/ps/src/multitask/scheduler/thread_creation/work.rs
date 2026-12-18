@@ -70,7 +70,7 @@ fn enqueue(work: Work) -> Result<Receipt, Work> {
     // A user creator can only yield and poll; the housekeeping Executor is what
     // materializes the row. Wake it now (after the row leaf is released)
     // instead of leaving the new thread to the next housekeeping nap.
-    crate::multitask::kick_housekeeping();
+    crate::multitask::kick_housekeeping_executor();
     Ok(receipt)
 }
 fn enqueue_into(slot: usize, row: &mut Row, work: Work) -> Result<Receipt, Work> {
@@ -221,6 +221,7 @@ impl Claim<'_> {
     fn complete(mut self) {
         self.executor.assert_current();
         let work = self.work.as_mut().unwrap();
+        let creator_id = work.reservation.as_ref().map_or(0, |r| r.parent.1);
         let r = work.reservation.as_ref().unwrap();
         let materialized = if let Some(thread) = work.bootstrap.windows_thread_state {
             process_table::with_process_state_mut(r.handle, |_, state| {
@@ -264,7 +265,11 @@ impl Claim<'_> {
         );
         row.outcome = outcome;
         row.phase = Phase::Complete;
+        drop(row);
         self.live = false;
+        if creator_id != 0 {
+            let _ = crate::multitask::wake_task(creator_id);
+        }
     }
 }
 /// Bounded housekeeping work; the actual kernel Executor loan spans state-lock

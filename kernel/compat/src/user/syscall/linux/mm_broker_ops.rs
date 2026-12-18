@@ -323,30 +323,10 @@ pub(super) fn inherit_pager_vmas(
     child_pid: u64,
     parent_regions: &[rustos_user_abi::pager::PagerVmRegionWire],
 ) -> Result<(), i64> {
-    let mut published: Vec<(u64, u64)> = Vec::new();
-    published
-        .try_reserve_exact(parent_regions.len())
-        .map_err(|_| LINUX_ENOMEM)?;
     // All inherited ranges share one bounded contention window; a large
     // address space must not multiply the retry deadline by its VMA count.
     let retry_until_ns = crate::arch::clock::monotonic_nanos().saturating_add(250_000_000);
-    for region in parent_regions {
-        match pager_admission::admit_inherited_region(child_pid, *region, retry_until_ns) {
-            Ok(child_region) => published.push((child_region.start, child_region.vma_generation)),
-            Err(errno) => {
-                revoke_inherited_pager_vmas(child_pid, &published);
-                return Err(errno);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Withdraws exactly the regions this fork published, newest first.
-fn revoke_inherited_pager_vmas(child_pid: u64, published: &[(u64, u64)]) {
-    for &(start, vma_generation) in published.iter().rev() {
-        let _ = multitask::revoke_pager_vma_for_process(child_pid, start, vma_generation);
-    }
+    pager_admission::admit_inherited_regions(child_pid, parent_regions, retry_until_ns)
 }
 
 fn broker_map_anon(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {

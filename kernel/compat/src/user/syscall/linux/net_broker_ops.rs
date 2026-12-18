@@ -10,9 +10,9 @@ use rustos_user_abi::syscall::{
     NET_BROKER_OP_REGISTER_TX_BUFFER,
     NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
     NET_BROKER_OP_STREAM_FUSE, NET_BROKER_OP_STREAM_UNFUSE, NET_BROKER_OP_STREAM_WAKE,
-    NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL, NET_BROKER_OP_UDP_RX_MAP,
-    NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
-    ServiceCapability, net_broker_socket_publication_shape_valid,
+    NET_BROKER_OP_UDP_LOCAL_ROUTE, NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL,
+    NET_BROKER_OP_UDP_RX_MAP, NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
+    ServiceCapability, UdpLocalRouteWire, net_broker_socket_publication_shape_valid,
 };
 
 pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
@@ -36,6 +36,15 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
                 u32::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?, args.arg3),
         NET_BROKER_OP_UDP_RX_CONTROL if [args.arg4, args.arg5] == [0; 2] =>
             super::stream_tx::udp::control(args.arg0 as usize, args.arg1, args.arg2, args.arg3),
+        NET_BROKER_OP_UDP_LOCAL_ROUTE if [args.arg4, args.arg5] == [0; 2] => {
+            if args.arg2 == 0 {
+                return Err(LINUX_EINVAL);
+            }
+            let route = usermem::read_current_user_struct::<UdpLocalRouteWire>(args.arg2)
+                .map_err(user_pointer_error_to_linux_errno)?;
+            let tx_flags = u32::try_from(args.arg3).map_err(|_| LINUX_EINVAL)?;
+            super::stream_tx::udp::set_local_route(args.arg0 as usize, args.arg1, route, tx_flags)
+        }
         NET_BROKER_OP_STREAM_SLOT_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
             stream_tx::slot_map(args.arg0 as usize, args.arg1),
         NET_BROKER_OP_STREAM_ATTACH if [args.arg3, args.arg4, args.arg5] == [0; 3] =>

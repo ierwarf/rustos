@@ -378,49 +378,82 @@ impl<D: BlockDevice> SharedDevice<D> {
         use storage_core::{BlockWrite, MAX_WRITE_RUNS};
 
         let block_size = self.block_size;
-        let max_bytes = FLUSH_BATCH_BYTES.max(block_size);
-        let mut bytes = Vec::with_capacity(max_bytes);
-        while !self.dirty.is_empty() {
-            let mut runs = [(0_u64, 0_usize, 0_usize); MAX_WRITE_RUNS];
-            let mut count = 0;
-            bytes.clear();
-            for (lba, data) in self.dirty.runs(0..u64::MAX) {
-                let available = (max_bytes - bytes.len()) / block_size * block_size;
-                if available == 0 {
-                    break;
-                }
-                if count == 0 || runs[count - 1].0 + runs[count - 1].2 as u64 != lba {
-                    if count == MAX_WRITE_RUNS {
-                        break;
-                    }
-                    runs[count] = (lba, bytes.len(), 0);
-                    count += 1;
-                }
-                let n = data.len().min(available);
-                runs[count - 1].2 += n / block_size;
-                bytes.extend_from_slice(&data[..n]);
-            }
-            let mut group = [BlockWrite { lba: 0, bytes: &[] }; MAX_WRITE_RUNS];
-            for (out, &(lba, start, blocks)) in group.iter_mut().zip(&runs[..count]) {
-                *out = BlockWrite {
-                    lba,
-                    bytes: &bytes[start..start + blocks * block_size],
-                };
-            }
-            let result = self.device.write_batch(&group[..count]);
-            let completed = match result {
-                Ok(()) => count,
-                Err(error) if error.completed < count => error.completed,
-                Err(_) => 0,
-            };
-            let pop_count: usize = runs[..completed].iter().map(|&(_, _, blocks)| blocks).sum();
-            self.dirty.discard_prefix(pop_count);
-            if let Err(error) = result {
-                self.drop_windows();
-                return Err(error.error);
-            }
+        let max_bytes = self
+            .device
+            .max_write_batch_bytes()
+            .max(FLUSH_BATCH_BYTES)
+            .max(block_size);
+        let per_run_blocks = if max_bytes > FLUSH_BATCH_BYTES {
+            (64 * 1024 / block_size).max(1)
+        } else {
+            (max_bytes / block_size).max(1)
+        };
+        let mut bytes = core::mem::take(&mut self.scratch);
+        if bytes.capacity() < max_bytes {
+            bytes.reserve(max_bytes - bytes.capacity());
         }
-        Ok(())
+        let res = (|| -> IoResult<()> {
+            while !self.dirty.is_empty() {
+                let mut runs = [(0_u64, 0_usize, 0_usize); MAX_WRITE_RUNS];
+                let mut count = 0;
+                bytes.clear();
+                'pack: for (lba, data) in self.dirty.runs(0..u64::MAX) {
+                    let mut cur_lba = lba;
+                    let mut cur = data;
+                    while !cur.is_empty() {
+                        let total_rem_blocks = (max_bytes.saturating_sub(bytes.len())) / block_size;
+                        if total_rem_blocks == 0 {
+                            break 'pack;
+                        }
+                        if count == 0
+                            || runs[count - 1].0 + runs[count - 1].2 as u64 != cur_lba
+                            || runs[count - 1].2 >= per_run_blocks
+                        {
+                            if count == MAX_WRITE_RUNS {
+                                break 'pack;
+                            }
+                            runs[count] = (cur_lba, bytes.len(), 0);
+                            count += 1;
+                        }
+                        let run_rem_blocks = per_run_blocks - runs[count - 1].2;
+                        let take_blocks =
+                            (cur.len() / block_size).min(run_rem_blocks).min(total_rem_blocks);
+                        if take_blocks == 0 {
+                            break 'pack;
+                        }
+                        let n = take_blocks * block_size;
+                        runs[count - 1].2 += take_blocks;
+                        bytes.extend_from_slice(&cur[..n]);
+                        cur_lba += take_blocks as u64;
+                        cur = &cur[n..];
+                    }
+                }
+                let mut group = [BlockWrite { lba: 0, bytes: &[] }; MAX_WRITE_RUNS];
+                for (out, &(lba, start, blocks)) in group.iter_mut().zip(&runs[..count]) {
+                    *out = BlockWrite {
+                        lba,
+                        bytes: &bytes[start..start + blocks * block_size],
+                    };
+                }
+                let result = self.device.write_batch(&group[..count]);
+                let completed = match result {
+                    Ok(()) => count,
+                    Err(error) if error.completed < count => error.completed,
+                    Err(_) => 0,
+                };
+                let pop_count: usize = runs[..completed].iter().map(|&(_, _, blocks)| blocks).sum();
+                self.dirty.discard_prefix(pop_count);
+                if let Err(error) = result {
+                    self.drop_windows();
+                    return Err(error.error);
+                }
+            }
+            Ok(())
+        })();
+        bytes.clear();
+        bytes.resize(block_size, 0);
+        self.scratch = bytes;
+        res
     }
 }
 
@@ -2149,5 +2182,72 @@ mod tests {
             let cow = normalize_fat_path_cow(dirty);
             assert_eq!(cow.as_ref(), normalize_fat_path(dirty));
         }
+    }
+
+    #[test]
+    fn flush_dirty_batches_up_to_device_max_write_batch_bytes_within_run_cap() {
+        extern crate std;
+        use storage_core::{BlockWrite, WriteBatchError};
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct StagedCapDevice {
+            storage: Vec<u8>,
+            batches: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl BlockDevice for StagedCapDevice {
+            fn logical_block_size(&self) -> usize {
+                512
+            }
+
+            fn block_count(&self) -> u64 {
+                (self.storage.len() / 512) as u64
+            }
+
+            fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
+                let start = lba as usize * 512;
+                out.copy_from_slice(&self.storage[start..start + out.len()]);
+                Ok(())
+            }
+
+            fn write_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
+                let start = lba as usize * 512;
+                self.storage[start..start + input.len()].copy_from_slice(input);
+                Ok(())
+            }
+
+            fn max_write_batch_bytes(&self) -> usize {
+                2 * 1024 * 1024
+            }
+
+            fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
+                let total: usize = group.iter().map(|run| run.bytes.len()).sum();
+                self.batches.lock().unwrap().push((group.len(), total));
+                for run in group {
+                    assert!(run.bytes.len() <= 64 * 1024);
+                    let start = run.lba as usize * 512;
+                    self.storage[start..start + run.bytes.len()].copy_from_slice(run.bytes);
+                }
+                Ok(())
+            }
+
+            fn flush(&mut self) -> IoResult<()> {
+                Ok(())
+            }
+        }
+
+        let dev = StagedCapDevice {
+            storage: vec![0_u8; 4 * 1024 * 1024],
+            batches: recorded.clone(),
+        };
+        let disk = FatDisk::new(dev).unwrap();
+        let pattern = vec![0x5A_u8; 512 * 1024];
+        disk.dev.lock().write_span(0, &pattern, None).unwrap();
+        disk.dev.lock().flush_dirty().unwrap();
+
+        assert_eq!(*recorded.lock().unwrap(), vec![(8, 512 * 1024)]);
+        assert_eq!(disk.dev.lock().scratch.len(), 512);
+        let mut readback = vec![0_u8; 512 * 1024];
+        disk.dev.lock().device.read_blocks(0, &mut readback).unwrap();
+        assert_eq!(readback, pattern);
     }
 }

@@ -399,6 +399,9 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
             } else {
                 socket.options.snd_timeout = tv;
             }
+            if matches!(socket.transport, InetTransport::Udp(_)) {
+                inet_datagram::sync_udp_ring_route(state, request.socket_token);
+            }
             return 0;
         }
         let Some(socket) = state.netlink_sockets.get_mut(&request.socket_token) else {

@@ -55,7 +55,7 @@ KVM에서 Chrome의 WebGL2 VBO 삼각형을 8회 제출하고 fence와 정확한
 `0x1205 / SUBMIT_3D`와 Chrome 결과 누락으로 일부 실패했다. 앞선 오류 로그의 진짜
 호스트 컨텍스트는 Chrome이 아니라 DVM의 디스플레이 릴레이 또는 GPU health probe였다.
 원인 수정, 샌드박스, PRIME 표시 경로는 아직 미완료다. 결과 분류와 로그는
-[세션 인계](session-handoff.md#chrome-gpu-webgl-draw-and-transport-custody-audit-2026-12-11)를 참조한다.
+[세션 인계](https://github.com/ierwarf/rustos/blob/e4d211bc4ca6c1af96774ea247a32a2a4dc60c67/docs/ai/session-handoff.md#chrome-gpu-webgl-draw-and-transport-custody-audit-2026-12-11)를 참조한다.
 
 ## Virtio-gpu 전용 결과
 

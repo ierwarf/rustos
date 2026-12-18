@@ -3,7 +3,7 @@
 상태: **구조 변경 적용, 성능 검증 일부 완료**. 단일 `netd` 소유자 안에서 수신과
 송신 스캔을 배치 경계로 분리했다. 소켓 송신 요청을 한 번 앞당기는 후보는 기본
 slirp에서 이득이 없어 제거했다. 수치와 미검증 범위는
-[세션 기록](../session-handoff.md#network-speed-split-packet-processing-2026-12-02)에 있다.
+[세션 기록](https://github.com/ierwarf/rustos/blob/e4d211bc4ca6c1af96774ea247a32a2a4dc60c67/docs/ai/session-handoff.md#network-speed-split-packet-processing-2026-12-02)에 있다.
 패킷·타이머·소켓 정책은 계속 Ring 3 `netd`가 소유한다. 커널은 IPC/깨움과
 권한·수명 관리, Linux DVM은 장치/링 전달을 맡는다.
 
@@ -107,7 +107,7 @@ DVM의 raw 링을 앱에 노출하자는 뜻은 아니다.
 
 - 첫 후보는 사용자 매핑 대신 kernel-owned FIFO로 동기 응답만 분리한다. 동일
   open description의 `dup`/`fork`/fd 전달은 같은 FIFO를 쓰고, 커널이 커밋을
-  직렬화한다. [FIFO 실험 기록](../session-handoff.md#network-speed-reply-free-tcp-send-experiment-2026-12-03)에
+  직렬화한다. [FIFO 실험 기록](https://github.com/ierwarf/rustos/blob/e4d211bc4ca6c1af96774ea247a32a2a4dc60c67/docs/ai/session-handoff.md#network-speed-reply-free-tcp-send-experiment-2026-12-03)에
   선택형 이미지와 기존 IPC의 비교가 있다. 추가 복사는 제거하지 않았다.
 - 짧은 송수신, `O_NONBLOCK`, EOF/RST, `poll`/`epoll`, half-close 및 종료와 revoke
   경합을 기존 동작과 대조한다. 데이터 경로를 분리하더라도 netd가 TCP 정책을 계속
@@ -118,7 +118,7 @@ DVM의 raw 링을 앱에 노출하자는 뜻은 아니다.
 ## 5. 2026-12-14 로컬(127.0.0.1) 경로 측정과 수정
 
 `--net-bench`(`docs/ai/commands.md`)로 TCP/UDP 로컬 경로를 잰다. 결과와 미검증 범위는
-[세션 기록](../session-handoff.md#tcpudp-local-path-lost-loopback-wake-and-udp-round-trips-2026-12-14)에 있다.
+[세션 기록](https://github.com/ierwarf/rustos/blob/e4d211bc4ca6c1af96774ea247a32a2a4dc60c67/docs/ai/session-handoff.md#tcpudp-local-path-lost-loopback-wake-and-udp-round-trips-2026-12-14)에 있다.
 
 - TCP: 스택 패스 **뒤의** 송신(스트림 TX 배출, 창이 다시 열린 뒤의 갱신)이 루프백 큐에
   남긴 세그먼트를 소유자가 "남은 일"로 보지 않아 100 ms 유휴 백스톱까지 잤다. 루프백

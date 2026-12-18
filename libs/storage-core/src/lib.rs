@@ -93,6 +93,10 @@ pub trait BlockDevice: Send {
         }
         Ok(())
     }
+    /// Maximum total bytes accepted by one `write_batch` call.
+    fn max_write_batch_bytes(&self) -> usize {
+        63 * 1024
+    }
     fn flush(&mut self) -> IoResult<()> {
         Ok(())
     }
@@ -117,6 +121,10 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
 
     fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
         (**self).write_batch(group)
+    }
+
+    fn max_write_batch_bytes(&self) -> usize {
+        (**self).max_write_batch_bytes()
     }
 
     fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { (**self).read_cache_proof() }
@@ -145,6 +153,10 @@ impl<T: BlockDevice + ?Sized> BlockDevice for &mut T {
 
     fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
         (**self).write_batch(group)
+    }
+
+    fn max_write_batch_bytes(&self) -> usize {
+        (**self).max_write_batch_bytes()
     }
 
     fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { (**self).read_cache_proof() }
@@ -248,6 +260,10 @@ impl<D: BlockDevice> BlockDevice for BlockSlice<D> {
             *out = BlockWrite { lba: self.start_lba + run.lba, bytes: run.bytes };
         }
         self.inner.write_batch(&translated[..group.len()])
+    }
+
+    fn max_write_batch_bytes(&self) -> usize {
+        self.inner.max_write_batch_bytes()
     }
 
     fn flush(&mut self) -> IoResult<()> {

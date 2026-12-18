@@ -1877,3 +1877,47 @@ fn concurrent_fault_lookups_during_vma_mutations_never_observe_torn_authority() 
         .verify_invariants();
     assert_eq!((final_count, final_height), (0, 0));
 }
+
+#[test]
+fn an_inherited_batch_publishes_every_region_or_none_of_them() {
+    let _guard = guard();
+    let handle = ProcessHandle::new(26, 67);
+    let identity = identity(67, 71);
+    let strict = ExecMemoryPolicy::StrictWx;
+    let existing = publish(handle, identity, template(0x40000), MAX_PAGER_VMAS_PER_PROCESS).unwrap();
+    let before = published_spans(handle, identity);
+
+    // A region overlapping a live one refuses the whole batch.
+    assert_eq!(
+        publish_batch_for_policy(
+            handle, identity, &[template(0x10000), template(0x40000)], MAX_PAGER_VMAS_PER_PROCESS, strict,
+        ),
+        Err(PagerVmaError::Overlap)
+    );
+    // So does an overlap inside the batch.
+    assert_eq!(
+        publish_batch_for_policy(
+            handle, identity, &[template(0x10000), template(0x11000)], MAX_PAGER_VMAS_PER_PROCESS, strict,
+        ),
+        Err(PagerVmaError::Overlap)
+    );
+    // And a batch that would cross the ceiling.
+    assert_eq!(
+        publish_batch_for_policy(handle, identity, &[template(0x10000), template(0x20000)], 2, strict),
+        Err(PagerVmaError::Pressure)
+    );
+    assert_eq!(published_spans(handle, identity), before, "a refused batch leaves no region behind");
+
+    publish_batch_for_policy(
+        handle, identity, &[template(0x20000), template(0x10000)], MAX_PAGER_VMAS_PER_PROCESS, strict,
+    )
+    .unwrap();
+    let first = lookup(handle, identity, 0x10000, VM_ACCESS_WRITE).unwrap();
+    let second = lookup(handle, identity, 0x20000, VM_ACCESS_WRITE).unwrap();
+    assert_eq!((first.start, second.start), (0x10000, 0x20000));
+    assert_eq!(published_spans(handle, identity).len(), before.len() + 2);
+
+    for region in [first, second, existing] {
+        revoke(handle, identity, region.start, region.vma_generation).unwrap();
+    }
+}

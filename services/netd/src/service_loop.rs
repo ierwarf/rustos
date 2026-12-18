@@ -125,6 +125,7 @@ pub(super) fn run_readiness_turn_in(
     let mut state = cluster.lock_shard_quiet(0);
     // Deferred FINs exist even in builds without an application stream ring.
     let (_, more_tx_pre) = state.drain_stream_tx();
+    let (_, more_udp_tx_pre) = state.drain_udp_tx();
     let now = StdInstant::now();
     let smol = smol_instant_at(now);
     let consumer_ready = state.inet.is_some();
@@ -234,7 +235,8 @@ pub(super) fn run_readiness_turn_in(
         (false, false, false)
     };
     let (tx_moved_post, more_tx_post) = state.drain_stream_tx();
-    if wake_egress || tx_moved_post {
+    let (udp_tx_moved_post, more_udp_tx_post) = state.drain_udp_tx();
+    if wake_egress || tx_moved_post || udp_tx_moved_post {
         if let Some(stack) = state.inet.as_mut() {
             outcome.tx_blocked |= stack.flush_stream_egress(smol);
         }
@@ -242,7 +244,8 @@ pub(super) fn run_readiness_turn_in(
     let (udp_moved, udp_refill) = state.drain_udp_rx();
     outcome.ingress |= rx_moved || udp_moved;
     outcome.exhausted |= udp_refill
-        || ((more_tx_pre || more_tx_post || more_rx || ext_tx_more) && !outcome.tx_blocked);
+        || ((more_tx_pre || more_tx_post || more_udp_tx_pre || more_udp_tx_post || more_rx || ext_tx_more)
+            && !outcome.tx_blocked);
     if stream_tx::enabled() {
         state.fuse_local_streams();
     }
@@ -288,6 +291,7 @@ pub(super) fn run_shard_readiness_turn_in(
 ) -> (BudgetOutcome, Option<Duration>) {
     let mut state = cluster.lock_shard_quiet(shard_id);
     let (_, more_tx_pre) = state.drain_stream_tx();
+    let (_, more_udp_tx_pre) = state.drain_udp_tx();
     let now = StdInstant::now();
     let smol = smol_instant_at(now);
     if let Some(stack) = state.inet.as_mut() {
@@ -342,14 +346,17 @@ pub(super) fn run_shard_readiness_turn_in(
         (false, false, false)
     };
     let (tx_moved_post, more_tx_post) = state.drain_stream_tx();
-    if wake_egress || tx_moved_post {
+    let (udp_tx_moved_post, more_udp_tx_post) = state.drain_udp_tx();
+    if wake_egress || tx_moved_post || udp_tx_moved_post {
         if let Some(stack) = state.inet.as_mut() {
             outcome.tx_blocked |= stack.flush_stream_egress(smol);
         }
     }
     let (udp_moved, udp_refill) = state.drain_udp_rx();
     outcome.ingress |= rx_moved || udp_moved;
-    outcome.exhausted |= udp_refill || ((more_tx_pre || more_tx_post || more_rx) && !outcome.tx_blocked);
+    outcome.exhausted |= udp_refill
+        || ((more_tx_pre || more_tx_post || more_udp_tx_pre || more_udp_tx_post || more_rx)
+            && !outcome.tx_blocked);
     if stream_tx::enabled() {
         state.fuse_local_streams();
     }

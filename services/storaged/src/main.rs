@@ -27,10 +27,12 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
     COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN, COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH,
+    COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE,
     COMMERCIAL_MAX_STORAGED_OP_ROOT_VOLUME_SELECT,
-    COMMERCIAL_MAX_STORAGED_OP_VOLUME_METADATA, IPC_MAX_INLINE_BYTES, IPC_SERVICE_STORAGED,
-    IPC_SERVICE_VFSD, PRODUCT_MILESTONE_STORAGE_READY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
-    STORAGE_FLAG_READONLY, STORAGE_TRANSPORT_DVM_BLOCK, SYS_RUSTOS_IPC_RECV_WITH_SENDER,
+    COMMERCIAL_MAX_STORAGED_OP_VOLUME_METADATA, IPC_ABI_VERSION, IPC_MAX_INLINE_BYTES,
+    IPC_SERVICE_STORAGED, IPC_SERVICE_VFSD, IpcRecvWithHandlesAndSenderArgs,
+    PRODUCT_MILESTONE_STORAGE_READY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
+    STORAGED_WRITE_STAGE_BYTES, STORAGE_FLAG_READONLY, STORAGE_TRANSPORT_DVM_BLOCK,
     SYS_RUSTOS_IPC_REPLY,
 };
 
@@ -79,7 +81,7 @@ fn main() {
     debug_line("storaged: endpoint create begin");
     let endpoint = rustos_svc_runtime::ipc::endpoint_create_with_limits(
         size_of::<StoragedBulkWriteRequest>() as u64,
-        0,
+        1,
     );
     if endpoint < 0 {
         debug_line("storaged: endpoint create failed");
@@ -331,6 +333,39 @@ fn log_reply_recv_failure(message: &'static str) {
     debug_line(format!("storaged: {message}").as_str());
 }
 
+struct WriteStageMapping {
+    base: *mut u8,
+    len: usize,
+    generation: u64,
+}
+
+// SAFETY: `base` points to an `mmap`ped sealed memfd of `len` bytes that stays
+// mapped for the lifetime of `Arc<WriteStageMapping>` and is only read by storaged.
+unsafe impl Send for WriteStageMapping {}
+unsafe impl Sync for WriteStageMapping {}
+
+impl Drop for WriteStageMapping {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: `self.base` came from `libc::mmap(..., self.len, ...)`.
+            unsafe {
+                let _ = libc::munmap(self.base.cast(), self.len);
+            }
+        }
+    }
+}
+
+impl WriteStageMapping {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.base` is mapped for `self.len` readable bytes.
+        unsafe { slice::from_raw_parts(self.base, self.len) }
+    }
+}
+
+static WRITE_STAGE: std::sync::RwLock<Option<std::sync::Arc<WriteStageMapping>>> =
+    std::sync::RwLock::new(None);
+static NEXT_WRITE_STAGE_GEN: AtomicU64 = AtomicU64::new(1);
+
 fn serve(endpoint: u64) {
     let mut bulk_slot = BulkReplySlot::new();
     let mut recv_words = vec![0_u64; IPC_MAX_INLINE_BYTES.div_ceil(size_of::<u64>())];
@@ -342,12 +377,14 @@ fn serve(endpoint: u64) {
         let mut reply_cap = 0_u64;
         let mut sender_pid = 0_u64;
         let mut sender_tid = 0_u64;
+        let mut recv_fd = [-1_i32; 1];
+        let mut recv_fd_count = 0_u16;
         let (received, used_fused) =
             if let Some((prev_reply_cap, prev_reply_len)) = pending_bulk_reply.take() {
                 // SAFETY: `bulk_slot.response` holds the initialized bulk reply
                 // of length `prev_reply_len` and is disjoint from `recv_words`.
                 let status = unsafe {
-                    rustos_svc_runtime::ipc::reply_then_recv(
+                    rustos_svc_runtime::ipc::reply_then_recv_with_handles(
                         endpoint,
                         prev_reply_cap,
                         (&*bulk_slot.response as *const StoragedBulkReadResponse).cast::<u8>(),
@@ -357,20 +394,34 @@ fn serve(endpoint: u64) {
                         &mut reply_cap,
                         &mut sender_pid,
                         &mut sender_tid,
+                        recv_fd.as_mut_ptr(),
+                        &mut recv_fd_count,
+                        1,
                         log_reply_recv_failure,
                     )
                 };
                 (status, true)
             } else {
-                let status = syscall6(
-                    SYS_RUSTOS_IPC_RECV_WITH_SENDER,
+                let args = IpcRecvWithHandlesAndSenderArgs {
+                    abi_version: IPC_ABI_VERSION,
+                    flags: 0,
+                    reserved0: 0,
                     endpoint,
-                    recv_words.as_mut_ptr() as u64,
-                    IPC_MAX_INLINE_BYTES as u64,
-                    (&mut reply_cap as *mut u64) as u64,
-                    (&mut sender_pid as *mut u64) as u64,
-                    (&mut sender_tid as *mut u64) as u64,
-                );
+                    request_ptr: recv_words.as_mut_ptr() as u64,
+                    request_capacity: IPC_MAX_INLINE_BYTES as u64,
+                    reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
+                    recv_fds_ptr: recv_fd.as_mut_ptr() as u64,
+                    recv_fd_count_ptr: (&mut recv_fd_count as *mut u16) as u64,
+                    sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
+                    sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
+                    recv_fd_capacity: 1,
+                    reserved1: 0,
+                    reserved2: 0,
+                };
+                // SAFETY: all output pointers stay live across the call.
+                let status = unsafe {
+                    rustos_svc_runtime::ipc::recv_with_handles_and_sender(&args)
+                };
                 (status, false)
             };
         if received < 0 {
@@ -385,6 +436,21 @@ fn serve(endpoint: u64) {
         }
         receive_backoff.reset();
         let received = received as usize;
+        let transferred_fd = if recv_fd_count != 0 {
+            Some(recv_fd[0])
+        } else {
+            None
+        };
+        let close_unexpected_fd = |fd: Option<i32>| {
+            if let Some(fd) = fd {
+                if fd >= 0 {
+                    // SAFETY: kernel transferred this private fd to storaged.
+                    unsafe {
+                        let _ = libc::close(fd);
+                    }
+                }
+            }
+        };
         // Both request shapes begin with the protocol header, whose `op` selects
         // the shape. A bulk write is header + exactly `payload_len` bytes.
         if received >= size_of::<CommercialMaxProtocolHeader>()
@@ -404,7 +470,10 @@ fn serve(endpoint: u64) {
             } else {
                 -(libc::EACCES as i64)
             };
-            if !exact_sender || owner_status < 0 {
+            if transferred_fd.is_some() {
+                close_unexpected_fd(transferred_fd);
+                reply_bulk_write_error(reply_cap, bulk_req.header, libc::EINVAL);
+            } else if !exact_sender || owner_status < 0 {
                 reply_bulk_write_error(reply_cap, bulk_req.header, libc::EACCES);
             } else {
                 reply_bulk_write_request(reply_cap, bulk_req, received, &mut cached_info);
@@ -412,6 +481,7 @@ fn serve(endpoint: u64) {
             continue;
         }
         if received != size_of::<CommercialMaxProtocolRequest>() {
+            close_unexpected_fd(transferred_fd);
             let _ = writeln!(
                 std::io::stderr(),
                 "storaged: request rejected stage=request-size received={} expected={} reply_cap={}",
@@ -435,6 +505,7 @@ fn serve(endpoint: u64) {
             -(libc::EACCES as i64)
         };
         if !exact_sender || owner_status < 0 {
+            close_unexpected_fd(transferred_fd);
             let _ = writeln!(
                 std::io::stderr(),
                 "storaged: request rejected stage=sender-authority sender_pid={} sender_tid={} subject_pid={} subject_tid={} exact_sender={} owner_errno={} reply_cap={}",
@@ -447,6 +518,15 @@ fn serve(endpoint: u64) {
                 reply_cap
             );
             reply_commercial_error(reply_cap, request, libc::EACCES);
+            continue;
+        }
+        if request.header.op == COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE {
+            reply_register_write_stage(reply_cap, request, transferred_fd);
+            continue;
+        }
+        if transferred_fd.is_some() {
+            close_unexpected_fd(transferred_fd);
+            reply_commercial_error(reply_cap, request, libc::EINVAL);
             continue;
         }
         pending_bulk_reply =
@@ -488,7 +568,9 @@ fn reply_bulk_write_request(
             // A write is never started for a requester that stopped waiting.
             reject_if_late(request.end_ns)?;
             response.value0 = request.generation;
-            if request.flags == rustos_user_abi::syscall::storage_write_batch::FLAG {
+            if request.flags == rustos_user_abi::syscall::storage_write_batch::FLAG
+                || request.flags == rustos_user_abi::syscall::storage_write_batch::STAGED_FLAG
+            {
                 write_ordered_group_pipelined(request, info, payload, &mut response.value1)
             } else {
                 let fua = u64::from(request.flags) & COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA != 0;
@@ -534,11 +616,7 @@ fn send_bulk_write_reply(reply_cap: u64, mut response: StoragedBulkWriteResponse
     }
 }
 
-fn parse_ordered_group<'a>(
-    request: &StoragedBulkWriteRequest,
-    info: block::BlockInfo,
-    payload: &'a [u8],
-) -> Result<impl Iterator<Item = rustos_user_abi::syscall::storage_write_batch::Run<'a>>, i32> {
+fn validate_ordered_group_geometry(info: block::BlockInfo) -> Result<u64, i32> {
     if info.flags & rustos_user_abi::syscall::BLOCK_BROKER_INFO_FLAG_READ_ONLY != 0 {
         return Err(libc::EROFS);
     }
@@ -546,11 +624,20 @@ fn parse_ordered_group<'a>(
     if sectors_per_block == 0 || !info.capacity_sectors.is_multiple_of(sectors_per_block) {
         return Err(libc::EINVAL);
     }
+    Ok(info.capacity_sectors / sectors_per_block)
+}
+
+fn parse_ordered_group<'a>(
+    request: &StoragedBulkWriteRequest,
+    info: block::BlockInfo,
+    payload: &'a [u8],
+) -> Result<impl Iterator<Item = rustos_user_abi::syscall::storage_write_batch::Run<'a>>, i32> {
+    let total_blocks = validate_ordered_group_geometry(info)?;
     rustos_user_abi::syscall::storage_write_batch::parse(
         payload,
         request.block_count,
         info.logical_block_size as usize,
-        info.capacity_sectors / sectors_per_block,
+        total_blocks,
     )
     .ok_or(libc::EINVAL)
 }
@@ -562,6 +649,38 @@ fn write_ordered_group_pipelined(
     completed: &mut u64,
 ) -> Result<(), i32> {
     use rustos_user_abi::syscall::storage_write_batch::{self, Run};
+    if request.flags == storage_write_batch::STAGED_FLAG {
+        let total_blocks = validate_ordered_group_geometry(info)?;
+        let stage = WRITE_STAGE
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or(libc::EAGAIN)?;
+        if stage.generation != request.lba {
+            return Err(libc::EAGAIN);
+        }
+        let parsed = storage_write_batch::parse_staged(
+            payload,
+            stage.as_slice(),
+            request.block_count,
+            info.logical_block_size as usize,
+            total_blocks,
+        )
+        .ok_or(libc::EINVAL)?;
+        let mut runs = [Run { lba: 0, blocks: 0, bytes: &[] }; storage_write_batch::MAX_RUNS];
+        let mut count = 0;
+        for run in parsed {
+            runs[count] = run;
+            count += 1;
+        }
+        return block::write_group_pipelined(
+            info,
+            request.generation,
+            &runs[..count],
+            completed,
+            || reject_if_late(request.end_ns).is_err(),
+        );
+    }
     let parsed = parse_ordered_group(request, info, payload)?;
     let mut runs = [Run { lba: 0, blocks: 0, bytes: &[] }; storage_write_batch::MAX_RUNS];
     let mut count = 0;
@@ -664,6 +783,125 @@ fn reply_commercial_request(
         let _ = writeln!(std::io::stderr(), "storaged: reply failed errno={}", -reply);
     }
     None
+}
+
+struct OwnedTransferFd(i32);
+
+impl Drop for OwnedTransferFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: closing the private transferred file descriptor once on drop.
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+}
+
+fn validate_register_write_stage_request(request: &CommercialMaxProtocolRequest) -> Result<(), i32> {
+    if request.has_valid_envelope()
+        && request.header.protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
+        && request.header.op == COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE
+        && request.path_len == 0
+        && request.payload_len == 0
+        && request.arg0 == STORAGED_WRITE_STAGE_BYTES as u64
+        && request.arg1 == 0
+        && request.arg2 == 0
+        && request.arg3 == 0
+    {
+        Ok(())
+    } else {
+        Err(libc::EINVAL)
+    }
+}
+
+fn admit_write_stage(
+    request: &CommercialMaxProtocolRequest,
+    transferred_fd: Option<i32>,
+) -> Result<(u64, usize), i32> {
+    let owned_fd = transferred_fd.filter(|&fd| fd >= 0).map(OwnedTransferFd);
+    validate_register_write_stage_request(request)?;
+    let fd = owned_fd.as_ref().ok_or(libc::EINVAL)?.0;
+
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: `fd` is a valid open descriptor and `stat` is writable.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_size != STORAGED_WRITE_STAGE_BYTES as i64
+    {
+        return Err(libc::EINVAL);
+    }
+    // Require shrink+grow seals so vfsd can reuse the mapping across synchronous
+    // batches without ever truncating it and SIGBUSing storaged.
+    // SAFETY: `fd` is an open memfd descriptor; `F_GET_SEALS` has no pointer args.
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    let required_seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+    if seals < 0 || (seals & required_seals) != required_seals {
+        return Err(libc::EINVAL);
+    }
+
+    // SAFETY: mapping read-only shared view of validated `STORAGED_WRITE_STAGE_BYTES` memfd.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            STORAGED_WRITE_STAGE_BYTES,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(libc::ENOMEM);
+    }
+    let generation = NEXT_WRITE_STAGE_GEN.fetch_add(1, Ordering::Relaxed);
+    let mapping = std::sync::Arc::new(WriteStageMapping {
+        base: ptr.cast(),
+        len: STORAGED_WRITE_STAGE_BYTES,
+        generation,
+    });
+    match WRITE_STAGE.write() {
+        Ok(mut guard) => {
+            *guard = Some(mapping);
+            Ok((generation, STORAGED_WRITE_STAGE_BYTES))
+        }
+        Err(_) => Err(libc::EIO),
+    }
+}
+
+/// Register vfsd's size-sealed shared write-stage memfd so large `write_batch`
+/// / bulk writes pass only `(lba, blocks, stage_offset)` descriptors over IPC.
+fn reply_register_write_stage(
+    reply_cap: u64,
+    request: &CommercialMaxProtocolRequest,
+    transferred_fd: Option<i32>,
+) {
+    let mut response = CommercialMaxProtocolResponse {
+        header: request.header,
+        ..CommercialMaxProtocolResponse::default()
+    };
+    response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
+    match admit_write_stage(request, transferred_fd) {
+        Ok((generation, size)) => {
+            response.status = 0;
+            response.value0 = size as u64;
+            response.value1 = generation;
+        }
+        Err(errno) => {
+            response.status = errno;
+        }
+    }
+    let reply = syscall3(
+        SYS_RUSTOS_IPC_REPLY,
+        reply_cap,
+        (&response as *const CommercialMaxProtocolResponse) as u64,
+        size_of::<CommercialMaxProtocolResponse>() as u64,
+    );
+    if reply < 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "storaged: write-stage reply failed errno={}",
+            -reply
+        );
+    }
 }
 
 /// Enrol vfsd's notify endpoint and return the proof sampled with the
@@ -1460,6 +1698,47 @@ mod tests {
         write_req.arg3 = COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA;
         write_req.payload_len = 1024;
         assert_eq!(validate_commercial_request(&write_req), Ok(()));
+    }
+
+    #[test]
+    fn write_stage_registration_validates_request_and_memfd_seals() {
+        let mut req = request(COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE);
+        req.arg0 = STORAGED_WRITE_STAGE_BYTES as u64;
+        assert_eq!(validate_register_write_stage_request(&req), Ok(()));
+        req.arg0 = 4096;
+        assert_eq!(validate_register_write_stage_request(&req), Err(libc::EINVAL));
+        req.arg0 = STORAGED_WRITE_STAGE_BYTES as u64;
+        req.arg1 = 1;
+        assert_eq!(validate_register_write_stage_request(&req), Err(libc::EINVAL));
+
+        // Create a real Linux memfd without shrink+grow seals -> rejected (and closed cleanly).
+        let unsealed = unsafe {
+            libc::memfd_create(
+                b"test-unsealed\0".as_ptr().cast(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(unsealed >= 0);
+        assert_eq!(unsafe { libc::ftruncate(unsealed, STORAGED_WRITE_STAGE_BYTES as i64) }, 0);
+        req.arg1 = 0;
+        assert_eq!(admit_write_stage(&req, Some(unsealed)), Err(libc::EINVAL));
+
+        // Properly size-sealed memfd succeeds and installs WRITE_STAGE.
+        let sealed = unsafe {
+            libc::memfd_create(
+                b"test-sealed\0".as_ptr().cast(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(sealed >= 0);
+        assert_eq!(unsafe { libc::ftruncate(sealed, STORAGED_WRITE_STAGE_BYTES as i64) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(sealed, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL) },
+            0
+        );
+        let (gen, size) = admit_write_stage(&req, Some(sealed)).expect("admit sealed stage");
+        assert!(gen > 0);
+        assert_eq!(size, STORAGED_WRITE_STAGE_BYTES);
     }
 }
 

@@ -1703,6 +1703,9 @@ pub fn syscall_linux_net6_with_timeout(
         if let Some(result) = try_udp_receive(op, arg0, arg1, arg2, arg3, arg4, arg5) {
             return linux_result(result);
         }
+        if let Some(result) = try_udp_send(op, arg0, arg1, arg2, arg3, arg4, arg5) {
+            return linux_result(result);
+        }
     }
     if timeout_ms.is_none() && op == SYSCALL_OFFLOAD_OP_LINUX_SENDTO {
         if let Some(result) = try_compact_udp_sendto(arg0, arg1, arg2, arg3, arg4, arg5) {
@@ -1861,6 +1864,131 @@ fn try_udp_receive(op: u16, fd: u64, ptr: u64, arg2: u64, arg3: u64, addr: u64, 
         };
         Ok(if flags & linux_abi::MSG_TRUNC != 0 { data.len() } else { copied } as u64)
     });
+    release_netd_socket_ref(token);
+    result
+}
+
+fn read_udp_sockaddr(addr_ptr: u64, addr_len: u64, buf: &mut [u8; 28]) -> Option<LinuxResult<usize>> {
+    if addr_ptr == 0 || addr_len == 0 {
+        return Some(Ok(0));
+    }
+    let raw_len = usize::try_from(addr_len).ok()?;
+    if raw_len < 16 {
+        return None;
+    }
+    if let Err(errno) = read_user_bytes_as(addr_ptr, &mut buf[..16]) {
+        return Some(Err(errno));
+    }
+    let family = u16::from_le_bytes([buf[0], buf[1]]) as u64;
+    if family == linux_abi::AF_INET {
+        return Some(Ok(16));
+    }
+    if family == linux_abi::AF_INET6 && raw_len >= 28 {
+        if let Err(errno) = read_user_bytes_as(addr_ptr + 16, &mut buf[16..28]) {
+            return Some(Err(errno));
+        }
+        return Some(Ok(28));
+    }
+    None
+}
+
+fn try_udp_send(
+    op: u16,
+    fd: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> Option<LinuxResult<u64>> {
+    use super::vfs_socket::release_netd_socket_ref;
+
+    let flags = match op {
+        SYSCALL_OFFLOAD_OP_LINUX_SENDTO => arg3,
+        SYSCALL_OFFLOAD_OP_LINUX_SENDMSG => arg2,
+        _ => return None,
+    };
+    const SUPPORTED: u64 =
+        linux_abi::MSG_DONTWAIT | linux_abi::MSG_NOSIGNAL | linux_abi::MSG_MORE;
+    if flags & !SUPPORTED != 0 {
+        return None;
+    }
+    let (token, epoch, status) = pin_ring_socket(
+        fd,
+        kernel_object::api::SocketHandleRights::SEND,
+        None,
+        linux_abi::SOCK_DGRAM,
+    )?;
+    let nonblocking = status & linux_abi::O_NONBLOCK != 0 || flags & linux_abi::MSG_DONTWAIT != 0;
+    let mut addr_buf = [0_u8; 28];
+    let result = if op == SYSCALL_OFFLOAD_OP_LINUX_SENDTO {
+        let Ok(len) = usize::try_from(arg2) else {
+            release_netd_socket_ref(token);
+            return Some(Err(LINUX_EINVAL));
+        };
+        match read_udp_sockaddr(arg4, arg5, &mut addr_buf) {
+            Some(Ok(addr_len)) => super::super::stream_tx::udp::try_send_with(
+                token,
+                epoch,
+                len,
+                flags as u32,
+                &addr_buf[..addr_len],
+                nonblocking,
+                |dst| read_user_bytes_as(arg1, dst),
+            ),
+            Some(Err(e)) => Some(Err(e)),
+            None => None,
+        }
+    } else {
+        let header: linux_abi::LinuxMsghdr = match read_user_struct_as(arg1) {
+            Ok(h) => h,
+            Err(e) => {
+                release_netd_socket_ref(token);
+                return Some(Err(e));
+            }
+        };
+        if header.msg_controllen != 0 {
+            release_netd_socket_ref(token);
+            return None;
+        }
+        let iovecs = match read_current_iovecs_payload(header.msg_iov, header.msg_iovlen) {
+            Ok(v) => v,
+            Err(e) => {
+                release_netd_socket_ref(token);
+                return Some(Err(e));
+            }
+        };
+        let total_len = match iovec_payload_total_len(&iovecs) {
+            Ok(n) => n,
+            Err(e) => {
+                release_netd_socket_ref(token);
+                return Some(Err(e));
+            }
+        };
+        match read_udp_sockaddr(header.msg_name, u64::from(header.msg_namelen), &mut addr_buf) {
+            Some(Ok(addr_len)) => super::super::stream_tx::udp::try_send_with(
+                token,
+                epoch,
+                total_len,
+                flags as u32,
+                &addr_buf[..addr_len],
+                nonblocking,
+                |dst| {
+                    let mut off = 0_usize;
+                    for iov in &iovecs {
+                        let n = iov.iov_len as usize;
+                        if n != 0 {
+                            read_user_bytes_as(iov.iov_base, &mut dst[off..off + n])?;
+                            off += n;
+                        }
+                    }
+                    Ok(())
+                },
+            ),
+            Some(Err(e)) => Some(Err(e)),
+            None => None,
+        }
+    };
     release_netd_socket_ref(token);
     result
 }

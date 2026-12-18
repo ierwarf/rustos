@@ -218,10 +218,19 @@ pub(super) fn handle_close_in(
                     }
                     let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
                     let transport = socket.transport;
+                    if matches!(transport, InetTransport::Udp(_)) {
+                        let flushed = state.with_paused_udp_tx(token, false, |state| {
+                            if let Some(stack) = state.inet.as_mut() {
+                                let _ = stack.flush_stream_egress(smol_instant_at(StdInstant::now()));
+                            }
+                            state.udp_rx.retire(token)
+                        });
+                        flushed?;
+                    }
                     let ShardState {
                         inet,
                         stream_tx,
-                        udp_rx,
+                        udp_rx: _,
                         inet_sockets,
                         terminations,
                         local_flows,
@@ -229,9 +238,6 @@ pub(super) fn handle_close_in(
                         retired_flows,
                         ..
                     } = &mut *state;
-                    if matches!(transport, InetTransport::Udp(_)) {
-                        udp_rx.retire(token)?;
-                    }
                     let pending_tx = if let (false, Some(stack), InetTransport::Tcp(handle)) =
                         (immediate_abort, inet.as_mut(), transport)
                     {
@@ -315,6 +321,11 @@ pub(super) fn handle_close_in(
                         ports.remove(key);
                     }
                     let drained_flows: Vec<FlowKey> = retired_flows.drain(..).collect();
+                    if matches!(transport, InetTransport::Udp(_)) {
+                        if let Some(local) = socket.local {
+                            inet_datagram::sync_udp_port_routes(&mut *state, local.port);
+                        }
+                    }
                     dir.remove(token);
                     Ok((false, drained_flows))
                 })

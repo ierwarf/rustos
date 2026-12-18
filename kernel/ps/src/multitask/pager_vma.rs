@@ -1273,6 +1273,113 @@ pub(super) fn publish_for_policy(
     publish_with_builder(handle, identity, template, ceiling, build_default_vma_chunk)
 }
 
+pub(super) fn publish_batch_for_policy(
+    handle: ProcessHandle,
+    identity: ProcessIdentity,
+    templates: &[PagerVmRegionWire],
+    ceiling: usize,
+    policy: ExecMemoryPolicy,
+) -> Result<(), PagerVmaError> {
+    if templates.is_empty() {
+        return Ok(());
+    }
+    if handle.generation() != identity.process_generation() {
+        return Err(PagerVmaError::Stale);
+    }
+    let ceiling = ceiling.min(MAX_PAGER_VMAS_PER_PROCESS);
+    if ceiling == 0 {
+        return Err(PagerVmaError::Pressure);
+    }
+    let mut bounds: Vec<(u64, u64)> = Vec::new();
+    bounds
+        .try_reserve_exact(templates.len())
+        .map_err(|_| PagerVmaError::Pressure)?;
+    for &template in templates {
+        if (vm_prot_is_rwx(template.prot) || vm_prot_is_rwx(template.object.rights))
+            && (policy != ExecMemoryPolicy::AllowRwx || !template.is_owned_private_anonymous())
+        {
+            return Err(PagerVmaError::Denied);
+        }
+        if !template_is_canonical(template) {
+            return Err(PagerVmaError::Malformed);
+        }
+        bounds.push((template.start, template.end));
+    }
+    bounds.sort_unstable();
+    for pair in bounds.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(PagerVmaError::Overlap);
+        }
+    }
+
+    let mut writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
+    let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
+    let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
+    reclaim_stale_incarnation(handle, slots, &mut writer, process.slot(), identity)?;
+
+    let next_live = writer
+        .live_count
+        .checked_add(templates.len())
+        .filter(|&count| count <= ceiling)
+        .ok_or(PagerVmaError::Pressure)?;
+    if let Some(index) = slots.index() {
+        for &(start, end) in &bounds {
+            if let Some(existing) = index.first_ending_after(start)
+                && start < existing.end
+                && existing.start < end
+            {
+                return Err(PagerVmaError::Overlap);
+            }
+        }
+    }
+    writer.ensure_free_slots(slots, templates.len(), build_default_vma_chunk)?;
+    let index = slots.ensure_index()?;
+    index.ensure_node_headroom(&mut writer, next_live)?;
+
+    let free_len = writer.free_slots.len();
+    let free_base = free_len.saturating_sub(templates.len());
+    let mut prepared: Vec<(usize, PagerVmRegionWire)> = Vec::new();
+    prepared
+        .try_reserve_exact(templates.len())
+        .map_err(|_| PagerVmaError::Pressure)?;
+    for (offset, &template) in templates.iter().enumerate() {
+        let slot_index = writer.free_slots[free_base + offset] as usize;
+        let slot = slots.get(slot_index).ok_or(PagerVmaError::Pressure)?;
+        let sequence = slot.sequence.load(Ordering::Relaxed);
+        let generation = sequence
+            .checked_div(2)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(PagerVmaError::Pressure)?;
+        let region = stamped_region(handle, identity, template, generation)?;
+        prepared.push((slot_index, region));
+    }
+
+    let _publish_rewrite = RangeRewrite::begin(handle)?;
+    let mut published = 0_usize;
+    for &(slot_index, region) in &prepared {
+        let slot = &slots[slot_index];
+        if let Err(err) = slot.publish(Some(region)) {
+            for &(undo_slot, undo_region) in prepared.iter().take(published).rev() {
+                let _ = index.remove(&mut writer, undo_region.start);
+                let _ = slots[undo_slot].publish(None);
+            }
+            return Err(err);
+        }
+        index.insert(
+            &mut writer,
+            BTreeEntry {
+                start: region.start,
+                end: region.end,
+                slot: slot_index as u32,
+            },
+        );
+        published += 1;
+    }
+    writer.free_slots.truncate(free_base);
+    writer.live_count = next_live;
+    Ok(())
+}
+
 fn publish_with_builder(
     handle: ProcessHandle,
     identity: ProcessIdentity,

@@ -51,7 +51,18 @@ static CPU_FIRST_USER_DISPATCH_RECORDED: [AtomicBool;
 static CPU_FIRST_RESCHEDULE_IPI_RECORDED: [AtomicBool;
     nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
     [const { AtomicBool::new(false) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
-static TARGET_RESCHEDULE_IPI_PENDING: AtomicU64 = AtomicU64::new(0);
+#[repr(C, align(64))]
+struct DeferredTargetMask(AtomicU64);
+
+impl DeferredTargetMask {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+}
+
+static TARGET_RESCHEDULE_IPI_PENDING: [DeferredTargetMask;
+    nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
+    [const { DeferredTargetMask::new() }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 /// Monotonic instant at which this CPU first found a runnable peer waiting
 /// behind its running user task, or zero while no peer has been waiting.
 static FAIRNESS_WAIT_SINCE_NANOS: [AtomicU64; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
@@ -739,7 +750,7 @@ pub(super) fn request_target_reschedule(target: usize) {
         return;
     }
     if nucleus_core::util::lockdep::preemption_disabled() {
-        deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING, target);
+        deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING[source].0, target);
         return;
     }
     send_target_reschedule_ipi(target, snapshot.generation, publication.sequence);
@@ -774,7 +785,7 @@ fn flush_deferred_target_reschedules_with(
     send: impl FnMut(usize, u64, u64),
 ) {
     deferred_ipi::flush(
-        &TARGET_RESCHEDULE_IPI_PENDING,
+        &TARGET_RESCHEDULE_IPI_PENDING[current_cpu].0,
         scheduler_ready,
         current_cpu,
         online_generation,

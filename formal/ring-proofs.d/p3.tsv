@@ -8,6 +8,8 @@ source	p3_stream_wait	lane_p3	3	loom,shuttle	libs/rustos-user-abi/src/stream_wai
 source	p3_udp_rx	lane_p3	3	loom,shuttle	libs/rustos-user-abi/src/udp_rx_ring.rs	UDP cell publication and consumer credit
 mirror	p3_udp_rx	services/netd/src/udp_rx.rs	h.publish_head(head);
 mirror	p3_udp_rx	kernel/compat/src/user/syscall/linux/stream_tx/udp.rs	h.release_tail(slot.tail);
+rule	p3_udp_rx	TX_HEADER_OFFSET >= core::mem::size_of::<Header>()	true
+rule	p3_udp_rx	TX_HEADER_OFFSET + core::mem::size_of::<TxHeader>() <= PAGE_BYTES	true
 proof	p3-udp-rx-cell-credit	loom+shuttle	p3_udp_rx	udp_record_is_visible_before_consume_and_not_reused_before_release	a reader observes the complete record and releases credit only after reading the cell
 mirror	p3_stream_wait	services/netd/src/udp_rx.rs	stream_wait::arm([Some(&h.space_armed)]);
 mirror	p3_stream_wait	kernel/compat/src/user/syscall/linux/stream_tx/udp.rs	Ok(stream_wait::take(&h.space_armed))

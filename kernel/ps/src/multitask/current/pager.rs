@@ -230,6 +230,50 @@ pub fn publish_inherited_pager_vma_for_process(
     Ok(published)
 }
 
+/// Publishes a slice of inherited VMAs for a suspended fork child under one
+/// process-state lock and one VMA writer lock.
+pub fn publish_inherited_pager_vmas_for_process(
+    process_id: u64,
+    templates: &[rustos_user_abi::pager::PagerVmRegionWire],
+    ceiling: usize,
+) -> Result<(), crate::multitask::pager_vma::PagerVmaError> {
+    if templates.is_empty() {
+        return Ok(());
+    }
+    let mut total_pages = 0_usize;
+    for template in templates {
+        let page_count = usize::try_from(
+            (template.end.saturating_sub(template.start)) / rustos_user_abi::pager::PAGER_PAGE_BYTES,
+        )
+        .map_err(|_| crate::multitask::pager_vma::PagerVmaError::Pressure)?;
+        if page_count == 0 {
+            return Err(crate::multitask::pager_vma::PagerVmaError::Pressure);
+        }
+        total_pages = total_pages
+            .checked_add(page_count)
+            .ok_or(crate::multitask::pager_vma::PagerVmaError::Pressure)?;
+    }
+    let retained = process_table::retain_process_by_pid(process_id)
+        .ok_or(crate::multitask::pager_vma::PagerVmaError::Stale)?;
+    let identity = retained
+        .live_identity()
+        .ok_or(crate::multitask::pager_vma::PagerVmaError::Stale)?;
+    retained.with_state_mut(|_, state| {
+        if process_table::published_live_process_identity(retained.handle()) != Some(identity) {
+            return Err(crate::multitask::pager_vma::PagerVmaError::Stale);
+        }
+        crate::multitask::pager_vma::publish_batch_for_policy(
+            retained.handle(),
+            identity,
+            templates,
+            ceiling,
+            state.address_space().exec_memory_policy(),
+        )
+    })?;
+    record_reservation(total_pages as u64);
+    Ok(())
+}
+
 /// Resolve one current-task fault without scheduler or process-state locks.
 pub fn current_pager_vma_snapshot(
     address: u64,

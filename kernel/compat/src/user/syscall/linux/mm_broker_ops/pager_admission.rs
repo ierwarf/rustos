@@ -579,41 +579,62 @@ fn retry_unstable_inherited_region<T>(
     }
 }
 
-pub(super) fn admit_inherited_region(
+pub(super) fn admit_inherited_regions(
     target_pid: u64,
-    parent: rustos_user_abi::pager::PagerVmRegionWire,
+    parents: &[rustos_user_abi::pager::PagerVmRegionWire],
     retry_until_ns: u64,
-) -> Result<PagerVmRegionWire, i64> {
+) -> Result<(), i64> {
+    if parents.is_empty() {
+        return Ok(());
+    }
     let policy = crate::pager_policy::anonymous_policy();
     if policy.demand_enabled == 0 || in_pager_control_graph(target_pid, policy) {
         return Err(LINUX_ENOMEM);
     }
 
-    let anonymous_identity = if parent.object.object_type == VM_OBJECT_ANONYMOUS {
-        let slot = NEXT_ANON_OBJECT_SLOT.fetch_add(1, Ordering::Relaxed);
-        let endpoint = fault_endpoint().ok_or(LINUX_ENOMEM)?;
-        Some((slot, endpoint))
-    } else {
-        None
-    };
-    let template = inherited_region_template(parent, anonymous_identity)?;
+    let mut endpoint = None;
+    let mut templates = Vec::new();
+    templates
+        .try_reserve_exact(parents.len())
+        .map_err(|_| LINUX_ENOMEM)?;
+    for &parent in parents {
+        let anonymous_identity = if parent.object.object_type == VM_OBJECT_ANONYMOUS {
+            let cached = match endpoint {
+                Some(ep) => ep,
+                None => {
+                    let ep = fault_endpoint().ok_or(LINUX_ENOMEM)?;
+                    endpoint = Some(ep);
+                    ep
+                }
+            };
+            let slot = NEXT_ANON_OBJECT_SLOT.fetch_add(1, Ordering::Relaxed);
+            Some((slot, cached))
+        } else {
+            None
+        };
+        templates.push(inherited_region_template(parent, anonymous_identity)?);
+    }
 
+    let first_start = parents[0].start;
     retry_unstable_inherited_region(
-        || multitask::publish_inherited_pager_vma_for_process(
-            target_pid, template, policy.process_vma_ceiling as usize,
+        || multitask::publish_inherited_pager_vmas_for_process(
+            target_pid,
+            &templates,
+            policy.process_vma_ceiling as usize,
         ),
         || {
             if crate::arch::clock::monotonic_nanos() >= retry_until_ns {
                 return false;
             }
             // The writer and process state have unwound. Keep the exact
-            // template and suspended child; stale predecessor cleanup may
+            // templates and suspended child; stale predecessor cleanup may
             // have progressed but no new alias was published on Unstable.
             crate::arch::rtc::sleep(1);
             true
         },
-    ).map_err(|error| {
-        record_publish_failure(parent.start, error);
+    )
+    .map_err(|error| {
+        record_publish_failure(first_start, error);
         match error {
             multitask::PagerVmaError::Unstable => LINUX_EAGAIN,
             multitask::PagerVmaError::Stale => LINUX_ESRCH,

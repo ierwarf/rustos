@@ -61,7 +61,8 @@ pub(in crate::multitask) use ipc::settle_deferred_fast_ipc_reply_in;
 pub use pager::{
     PagerChargeSnapshot, current_pager_charge_snapshot, current_pager_committed_vma_snapshot,
     current_pager_fault_install_permit, current_pager_vma_snapshot, pager_vma_regions_for_process,
-    publish_inherited_pager_vma_for_process, publish_pager_vma_for_process,
+    publish_inherited_pager_vma_for_process, publish_inherited_pager_vmas_for_process,
+    publish_pager_vma_for_process,
     publish_resident_pager_vma_for_process, revoke_pager_vma_for_process,
 };
 
@@ -1211,14 +1212,15 @@ fn complete_retirement_side_effects() {
     interrupts::without_interrupts(|| fence.fill());
     let mut yield_turn = true;
     while !interrupts::without_interrupts(|| fence.complete()) {
-        // Yield once so the executor can drain immediately on this CPU; if the
-        // executor itself is blocked waiting on another task, sleep instead of
-        // spinning the caller through repeated voluntary yields.
-        super::kick_housekeeping();
+        // Yield once after a light executor kick so fast exit-to-wait4 callers
+        // avoid a forced latency preemption; prioritize only if a fence needs
+        // a retry after that turn.
         if yield_turn {
+            super::kick_housekeeping_executor();
             yield_turn = false;
             super::yield_now();
         } else {
+            super::prioritize_housekeeping();
             crate::arch::rtc::sleep_unless(1, || {
                 interrupts::without_interrupts(|| fence.complete())
             });
@@ -1240,7 +1242,7 @@ pub fn complete_retired_task_cleanup(cleanup: super::RetiredTaskCleanup) -> bool
     if completed {
         // Wake the pure kernel housekeeping executor immediately so the reaper
         // reclaims the retired slot and process without waiting a full tick.
-        super::kick_housekeeping_executor();
+        super::prioritize_housekeeping();
     }
     completed
 }

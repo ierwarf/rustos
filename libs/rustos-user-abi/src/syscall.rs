@@ -1895,13 +1895,37 @@ pub const NET_BROKER_OP_STREAM_FUSE: u16 = 0x801a;
 /// Unfuses the pair (same arguments as FUSE). Returns once no Ring 0 transfer
 /// can still advance either end's cursors; `DETACH` refuses a fused slot.
 pub const NET_BROKER_OP_STREAM_UNFUSE: u16 = 0x801b;
-/// Separate bounded UDP RX arena. Slots never alias TCP byte rings.
+/// Separate bounded UDP RX/TX datagram arena. Slots never alias TCP byte rings.
 pub const NET_BROKER_OP_UDP_RX_MAP: u16 = 0x801c;
 pub const NET_BROKER_OP_UDP_RX_ATTACH: u16 = 0x801d;
 pub const NET_BROKER_OP_UDP_RX_CONTROL: u16 = 0x801e;
+pub const NET_BROKER_OP_UDP_LOCAL_ROUTE: u16 = 0x8021;
 pub const UDP_RX_FREEZE: u64 = 0;
 pub const UDP_RX_THAW: u64 = 1;
 pub const UDP_RX_RETIRE: u64 = 2;
+pub const UDP_TX_PAUSE: u64 = 3;
+pub const UDP_TX_RESUME: u64 = 4;
+pub const UDP_RX_LOCAL_ON: u64 = 5;
+pub const UDP_RX_LOCAL_OFF: u64 = 6;
+
+pub const UDP_LOCAL_FLAG_LOOPBACK: u8 = 1 << 0;
+pub const UDP_LOCAL_FLAG_WILDCARD: u8 = 1 << 1;
+pub const UDP_LOCAL_FLAG_HAS_PEER: u8 = 1 << 2;
+pub const UDP_LOCAL_FLAG_RX_FUSED: u8 = 1 << 3;
+pub const UDP_LOCAL_FLAG_IPV6_ONLY: u8 = 1 << 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UdpLocalRouteWire {
+    pub local_port: u16,
+    pub peer_port: u16,
+    pub family: u8,
+    pub flags: u8,
+    pub reserved: [u8; 2],
+    pub local_ip: [u8; 16],
+    pub peer_ip: [u8; 16],
+}
+const _: () = assert!(core::mem::size_of::<UdpLocalRouteWire>() == 40);
 /// Registers a pinned sealed memfd of `NET_BROKER_BATCH_REGION_BYTES` for
 /// direct-map RX/TX packet batch copies (`arg0 = fd`, remaining args zero).
 /// Subsequent `NET_BROKER_OP_PACKET_RX_BATCH`/`TX_BATCH` calls with `arg0 == 0`
@@ -2579,6 +2603,10 @@ pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK: u16 = 13;
 /// sequence, which advances on every publish and revoke so a same-generation
 /// recovery is distinguishable from no change. Valid while unready.
 pub const COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH: u16 = 14;
+/// vfsd-only. Register a sealed write-staging memfd (`arg0 == STORAGED_WRITE_STAGE_BYTES`,
+/// 1 transferred memfd fd) for large pipelined `DVM_BLOCK_WRITE_BULK` batches.
+pub const COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE: u16 = 15;
+pub const STORAGED_WRITE_STAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA: u64 = 1 << 0;
 /// Grouped non-FUA writeback uses the bulk envelope, `lba=0`, `block_count`
 /// as run count, and an interleaved descriptor/data payload.
@@ -3264,6 +3292,8 @@ impl StoragedBulkWriteRequest {
             && self.header.flags & !COMMERCIAL_MAX_STORAGED_DISK_MASK == 0
             && (if self.flags == storage_write_batch::FLAG {
                 self.lba == 0 && (2..=storage_write_batch::MAX_RUNS as u64).contains(&self.block_count)
+            } else if self.flags == storage_write_batch::STAGED_FLAG {
+                self.lba != 0 && (1..=storage_write_batch::MAX_RUNS as u64).contains(&self.block_count)
             } else {
                 (self.flags as u64) & !COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA == 0
             })

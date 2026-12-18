@@ -72,7 +72,10 @@ pub(in crate::multitask) fn wake_task(task_id: u64) -> bool {
     if !result {
         // Refused while the target still waits: keep that exact wait for a
         // retry at this CPU's next scheduler entry instead of losing it.
-        let _ = super::wake_retry::record_in(&preemption, task_id, None);
+        if super::wake_retry::record_in(&preemption, task_id, None) {
+            #[cfg(not(test))]
+            crate::multitask::irq::request_local_reschedule_on(preemption.cpu());
+        }
     }
     #[cfg(not(test))]
     crate::multitask::irq::flush_deferred_target_reschedules();
@@ -762,7 +765,7 @@ unsafe fn retained_wake_admitted(
         }
         if let Some(target) = runqueue::owner(slot).cpu {
             let notify_idle = runqueue::is_cpu_running_idle(target);
-            let preempt_current = cpu_local::current_cpu_task_slot()
+            let preempt_current = cpu_local::published_current_slot(target)
                 .filter(|current| *current != slot)
                 .is_some_and(|current| {
                     let current_class = class(current);

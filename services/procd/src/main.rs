@@ -934,6 +934,10 @@ mod pool {
     /// Executors that are running or reserved for spawn and have not retired.
     static GATE: ExecutorGate = ExecutorGate::new();
     static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+    static WORK_SEQ: AtomicU32 = AtomicU32::new(0);
+    static PARKED_EXECUTORS: AtomicU32 = AtomicU32::new(0);
+    // timing(park): an idle executor waits this long for the next fork/exec of a burst before retiring.
+    const EXECUTOR_IDLE_LINGER_NS: i64 = 5_000_000;
 
     /// Enables spawning; called once the endpoint is serving.
     pub fn publish_endpoint(endpoint: u64) {
@@ -945,6 +949,34 @@ mod pool {
     /// the queue is empty and the executor has already left the live count.
     fn retire_if_idle() -> bool {
         GATE.retire_if_idle(|| SLOW_QUEUE.len())
+    }
+
+    fn park_briefly() {
+        // Retain at most one idle executor for 5 ms so fork/exec bursts reuse the
+        // warm thread and stack instead of cloning and retiring on every call,
+        // while genuine idle periods still converge back to zero resident slots.
+        if PARKED_EXECUTORS
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let seq = WORK_SEQ.load(Ordering::SeqCst);
+        if SLOW_QUEUE.len() == 0 {
+            let timeout = rustos_svc_runtime::syscall::KTimespec {
+                tv_sec: 0,
+                tv_nsec: EXECUTOR_IDLE_LINGER_NS,
+            };
+            // SAFETY: `WORK_SEQ` and `timeout` are live and aligned for this call.
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::futex_wait_private_timeout(
+                    WORK_SEQ.as_ptr(),
+                    seq,
+                    &timeout,
+                )
+            };
+        }
+        PARKED_EXECUTORS.store(0, Ordering::SeqCst);
     }
 
     fn current_executor_index() -> usize {
@@ -989,6 +1021,10 @@ mod pool {
                 super::reply_slow_job(&job, &response);
                 drop(running);
             }
+            park_briefly();
+            if SLOW_QUEUE.len() != 0 {
+                continue;
+            }
             if retire_if_idle() {
                 break;
             }
@@ -1003,6 +1039,13 @@ mod pool {
         // ORDERING: Acquire pairs with `publish_endpoint`.
         if PUBLISHED.load(Ordering::Acquire) == 0 {
             return;
+        }
+        WORK_SEQ.fetch_add(1, Ordering::SeqCst);
+        if PARKED_EXECUTORS.load(Ordering::SeqCst) != 0 {
+            // SAFETY: `WORK_SEQ` is a static aligned u32 valid for process lifetime.
+            unsafe {
+                rustos_svc_runtime::syscall::futex_wake_private(WORK_SEQ.as_ptr(), 1);
+            }
         }
         let staffed = GATE.ensure(
             || admission::executors_needed(SLOW_QUEUE.len(), SLOW_EXEC.in_flight()),

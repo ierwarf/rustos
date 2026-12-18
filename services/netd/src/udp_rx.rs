@@ -1,11 +1,12 @@
-//! Bounded UDP receive arena. NetState owns filtering and publication; an
-//! attached socket has one FIFO shared by fast reads and ordinary IPC reads.
+//! Bounded UDP receive & transmit arena. NetState owns filtering and
+//! publication; an attached socket has shared RX and TX record FIFOs.
 
 use super::*;
 use core::sync::atomic::Ordering;
 use rustos_user_abi::syscall::{
-    NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL, NET_BROKER_OP_UDP_RX_MAP,
-    UDP_RX_FREEZE, UDP_RX_RETIRE, UDP_RX_THAW,
+    NET_BROKER_OP_UDP_LOCAL_ROUTE, NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL,
+    NET_BROKER_OP_UDP_RX_MAP, UDP_LOCAL_FLAG_RX_FUSED, UDP_RX_FREEZE, UDP_RX_LOCAL_OFF,
+    UDP_RX_LOCAL_ON, UDP_RX_RETIRE, UDP_RX_THAW, UDP_TX_PAUSE, UDP_TX_RESUME, UdpLocalRouteWire,
 };
 use rustos_user_abi::{stream_wait, udp_rx_ring as wire};
 
@@ -80,10 +81,13 @@ struct Mapped {
     global_idx: usize,
     token: u64,
     oversized: bool,
+    policy: bool,
+    recv_timeout: bool,
+    local_fused: bool,
 }
 
-// SAFETY: the mapping belongs exclusively to NetState as producer; the other
-// side may only read published cells and advances the shared consumer cursor.
+// SAFETY: the mapping belongs exclusively to NetState as RX producer and TX
+// consumer; Ring 0 accesses RX consumer and TX producer cursors atomically.
 unsafe impl Send for Mapped {}
 
 impl Mapped {
@@ -92,9 +96,19 @@ impl Mapped {
         unsafe { &*self.base.cast::<wire::Header>() }
     }
 
+    fn tx_header(&self) -> &wire::TxHeader {
+        // SAFETY: `TX_HEADER_OFFSET + size_of::<TxHeader>() <= PAGE_BYTES`.
+        unsafe { &*self.base.add(wire::TX_HEADER_OFFSET).cast::<wire::TxHeader>() }
+    }
+
     fn cell(&self, seq: u32) -> *mut u8 {
         // SAFETY: the wire offset is within the live mapping, even after wrap.
         unsafe { self.base.add(wire::cell_offset(seq)) }
+    }
+
+    fn tx_cell(&self, seq: u32) -> *const u8 {
+        // SAFETY: the TX wire offset is within the live mapping, even after wrap.
+        unsafe { self.base.add(wire::tx_cell_offset(seq)) }
     }
 
     fn write_cell(&self, seq: u32, meta: &[u8; wire::META_BYTES], bytes: &[u8]) {
@@ -116,12 +130,23 @@ impl Mapped {
         meta
     }
 
-    fn flags(&self, policy: bool) {
-        let flags = if policy || self.oversized {
+    fn tx_meta(&self, seq: u32) -> [u8; wire::TX_META_BYTES] {
+        let mut meta = [0; wire::TX_META_BYTES];
+        // SAFETY: a published TX record stays immutable until `tx_tail` advances.
+        unsafe { core::ptr::copy_nonoverlapping(self.tx_cell(seq), meta.as_mut_ptr(), meta.len()) };
+        meta
+    }
+
+    fn apply_rx_flags(&self) {
+        let flags = (if self.policy || self.oversized {
             wire::FLAG_POLICY
         } else {
             0
-        };
+        }) | (if self.recv_timeout {
+            wire::FLAG_RECV_TIMEOUT
+        } else {
+            0
+        });
         if self.header().flags.swap(flags, Ordering::AcqRel) != flags {
             stream_tx::wake_waiters(self.token);
         }
@@ -206,6 +231,9 @@ impl RxRings {
                 global_idx,
                 token: 0,
                 oversized: false,
+                policy: false,
+                recv_timeout: false,
+                local_fused: false,
             };
             vec_idx
         } else {
@@ -215,12 +243,15 @@ impl RxRings {
                 global_idx,
                 token: 0,
                 oversized: false,
+                policy: false,
+                recv_timeout: false,
+                local_fused: false,
             });
             self.slots.len() - 1
         }
     }
 
-    pub(super) fn try_attach(&mut self, token: u64, policy: bool) {
+    pub(super) fn try_attach_with_flags(&mut self, token: u64, policy: bool, recv_timeout: bool) {
         if !enabled() || self.attached.contains_key(&token) {
             return;
         }
@@ -253,11 +284,15 @@ impl RxRings {
                 global_idx: idx,
                 token: 0,
                 oversized: false,
+                policy: false,
+                recv_timeout: false,
+                local_fused: false,
             });
             idx
         };
         let global_idx = self.slots[vec_idx].global_idx;
-        let flags = if policy { wire::FLAG_POLICY } else { 0 };
+        let flags = (if policy { wire::FLAG_POLICY } else { 0 })
+            | (if recv_timeout { wire::FLAG_RECV_TIMEOUT } else { 0 });
         if stream_tx::broker(
             NET_BROKER_OP_UDP_RX_ATTACH,
             global_idx as u64,
@@ -269,6 +304,9 @@ impl RxRings {
         {
             self.slots[vec_idx].token = token;
             self.slots[vec_idx].oversized = false;
+            self.slots[vec_idx].policy = policy;
+            self.slots[vec_idx].recv_timeout = recv_timeout;
+            self.slots[vec_idx].local_fused = false;
             self.attached.insert(token, vec_idx);
         } else {
             let had_region = self.slots[vec_idx].region.take().is_some();
@@ -294,12 +332,56 @@ impl RxRings {
         .and_then(|tail| u32::try_from(tail).map_err(|_| libc::EPROTO))
     }
 
+    pub(super) fn sync_local_route(
+        &mut self,
+        token: u64,
+        policy: bool,
+        recv_timeout: bool,
+        route: UdpLocalRouteWire,
+        tx_flags: u32,
+    ) {
+        let Some(&vec_idx) = self.attached.get(&token) else {
+            return;
+        };
+        self.slots[vec_idx].policy = policy;
+        self.slots[vec_idx].recv_timeout = recv_timeout;
+        self.slots[vec_idx].apply_rx_flags();
+        let global_idx = self.slots[vec_idx].global_idx;
+        if stream_tx::broker(
+            NET_BROKER_OP_UDP_LOCAL_ROUTE,
+            global_idx as u64,
+            token,
+            (&route as *const UdpLocalRouteWire) as u64,
+            u64::from(tx_flags),
+        )
+        .is_ok()
+        {
+            self.slots[vec_idx].local_fused =
+                route.family != 0 && (route.flags & UDP_LOCAL_FLAG_RX_FUSED != 0);
+        }
+    }
+
+    fn set_local_fused(&mut self, vec_idx: usize, enabled: bool) -> Result<(), i32> {
+        if self.slots[vec_idx].local_fused == enabled {
+            return Ok(());
+        }
+        let op = if enabled {
+            UDP_RX_LOCAL_ON
+        } else {
+            UDP_RX_LOCAL_OFF
+        };
+        self.control(vec_idx, op, false)?;
+        self.slots[vec_idx].local_fused = enabled;
+        Ok(())
+    }
+
     pub(super) fn retire(&mut self, token: u64) -> Result<(), i32> {
         if let Some(&vec_idx) = self.attached.get(&token) {
             self.control(vec_idx, UDP_RX_RETIRE, false)?;
             let global_idx = self.slots[vec_idx].global_idx;
             let had_region = self.slots[vec_idx].region.take().is_some();
             self.slots[vec_idx].token = 0;
+            self.slots[vec_idx].local_fused = false;
             if had_region {
                 self.slots[vec_idx].base = core::ptr::null_mut();
                 if let Some(pool) = self.pool.as_ref() {
@@ -311,9 +393,13 @@ impl RxRings {
         Ok(())
     }
 
-    pub(super) fn sync_policy(&self, token: u64, policy: bool) {
+    pub(super) fn sync_policy(&mut self, token: u64, policy: bool) {
         if let Some(&idx) = self.attached.get(&token) {
-            self.slots[idx].flags(policy);
+            self.slots[idx].policy = policy;
+            self.slots[idx].apply_rx_flags();
+            if policy && self.slots[idx].local_fused {
+                let _ = self.set_local_fused(idx, false);
+            }
         }
     }
 
@@ -416,6 +502,138 @@ fn compact_peer(slot: &Mapped, tail: u32, peer: &[u8]) -> Result<(), i32> {
 }
 
 impl NetState {
+    fn drain_one_udp_tx_slot(
+        stack: &mut InetStack,
+        socket: &mut InetSocket,
+        slot: &Mapped,
+        limit_head: Option<u32>,
+    ) -> (bool, bool, bool) {
+        let InetTransport::Udp(_handle) = socket.transport else {
+            return (false, false, false);
+        };
+        let txh = slot.tx_header();
+        let head = limit_head.unwrap_or_else(|| txh.published_head());
+        let original = txh.released_tail();
+        let Some(count) = wire::tx_used(head, original) else {
+            return (false, false, false);
+        };
+        if count == 0 {
+            if limit_head.is_none() {
+                stream_wait::arm([Some(&txh.work_armed)]);
+                let retry = txh.published_head() != original;
+                return (false, retry, false);
+            }
+            return (false, false, false);
+        }
+        let mut tail = original;
+        let mut blocked = false;
+        let mut wake_waiters = false;
+        for _ in 0..count {
+            let meta = slot.tx_meta(tail);
+            let Some((len, address, _flags)) = wire::decode_tx_meta(&meta) else {
+                tail = tail.wrapping_add(1);
+                continue;
+            };
+            // SAFETY: decode_tx_meta validated `len <= PAYLOAD_MAX` within the live cell.
+            let payload =
+                unsafe { core::slice::from_raw_parts(slot.tx_cell(tail).add(wire::TX_META_BYTES), len) };
+            match inet_datagram::send_ring_udp_datagram(stack, socket, address, payload) {
+                Ok(()) => {
+                    tail = tail.wrapping_add(1);
+                }
+                Err(libc::EAGAIN) => {
+                    blocked = true;
+                    break;
+                }
+                Err(_) => {
+                    // Errors other than BufferFull were validated or recorded on socket.errors.
+                    tail = tail.wrapping_add(1);
+                }
+            }
+        }
+        let moved = tail != original;
+        if moved {
+            txh.release_tail(tail);
+            stream_wait::publication_barrier();
+            if stream_wait::take(&txh.wait_armed) {
+                wake_waiters = true;
+            }
+        }
+        let mut retry = blocked;
+        if !blocked && limit_head.is_none() {
+            stream_wait::arm([Some(&txh.work_armed)]);
+            retry |= txh.published_head() != tail;
+        }
+        (moved, retry, wake_waiters)
+    }
+
+    /// Drains attached UDP TX rings into `smoltcp`.
+    pub(super) fn drain_udp_tx(&mut self) -> (bool, bool) {
+        let Some(stack) = self.inet.as_mut() else {
+            return (false, false);
+        };
+        let mut moved_any = false;
+        let mut retry_any = false;
+        let mut to_wake: Vec<u64> = Vec::new();
+        for slot in &self.udp_rx.slots {
+            let token = slot.token;
+            if token == 0 {
+                continue;
+            }
+            let Some(socket) = self.inet_sockets.get_mut(&token) else {
+                continue;
+            };
+            let (moved, retry, wake) = Self::drain_one_udp_tx_slot(stack, socket, slot, None);
+            moved_any |= moved;
+            retry_any |= retry;
+            if wake {
+                to_wake.push(token);
+            }
+        }
+        for token in to_wake {
+            stream_tx::wake_waiters(token);
+        }
+        (moved_any, retry_any)
+    }
+
+    /// Pauses Ring 0 UDP TX on `token`, drains any queued TX cells in FIFO order,
+    /// and invokes `f` before optionally resuming TX (or retiring on close).
+    pub(super) fn with_paused_udp_tx<R>(
+        &mut self,
+        token: u64,
+        resume: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let vec_idx = self.udp_rx.attached.get(&token).copied();
+        let paused_head = vec_idx.and_then(|idx| self.udp_rx.control(idx, UDP_TX_PAUSE, false).ok());
+        if let (Some(idx), Some(head)) = (vec_idx, paused_head) {
+            let mut wake = false;
+            if let (Some(stack), Some(socket)) =
+                (self.inet.as_mut(), self.inet_sockets.get_mut(&token))
+            {
+                let (_, _, w) = Self::drain_one_udp_tx_slot(
+                    stack,
+                    socket,
+                    &self.udp_rx.slots[idx],
+                    Some(head),
+                );
+                wake = w;
+            }
+            if wake {
+                stream_tx::wake_waiters(token);
+            }
+        }
+        let result = f(self);
+        if resume {
+            if let Some(idx) = self.udp_rx.attached.get(&token).copied() {
+                if paused_head.is_some() {
+                    let _ = self.udp_rx.control(idx, UDP_TX_RESUME, false);
+                }
+            }
+        }
+        result
+    }
+
     /// The owner publishes at most one arena's worth of datagrams per turn.
     /// Returns data progress and an owed refill detected by arm/recheck.
     pub(super) fn drain_udp_rx(&mut self) -> (bool, bool) {
@@ -424,19 +642,34 @@ impl NetState {
         };
         let mut progress = false;
         let mut retry = false;
-        for slot in &mut self.udp_rx.slots {
-            let token = slot.token;
+        let mut restore_local: Vec<usize> = Vec::new();
+        for vec_idx in 0..self.udp_rx.slots.len() {
+            let token = self.udp_rx.slots[vec_idx].token;
+            if token == 0 {
+                continue;
+            }
             let Some(socket) = self.inet_sockets.get(&token) else {
                 continue;
             };
             let InetTransport::Udp(handle) = socket.transport else {
                 continue;
             };
-            let policy = socket.errors.is_some();
             if socket.received.is_some() {
                 continue;
             }
             let queue = stack.sockets.get_mut::<udp::Socket>(handle);
+            let was_local_fused = self.udp_rx.slots[vec_idx].local_fused;
+            if was_local_fused {
+                if !queue.can_recv() {
+                    continue;
+                }
+                if self.udp_rx.set_local_fused(vec_idx, false).is_err() {
+                    retry = true;
+                    continue;
+                }
+                restore_local.push(vec_idx);
+            }
+            let slot = &mut self.udp_rx.slots[vec_idx];
             let h = slot.header();
             let original = h.published_head();
             let tail = h.released_tail();
@@ -484,8 +717,15 @@ impl NetState {
             }
             if slot.oversized != oversized {
                 slot.oversized = oversized;
-                slot.flags(policy);
+                slot.apply_rx_flags();
             }
+            if was_local_fused && queue.can_recv() {
+                // Keep local_fused off until smoltcp drains completely.
+                restore_local.pop();
+            }
+        }
+        for vec_idx in restore_local {
+            let _ = self.udp_rx.set_local_fused(vec_idx, true);
         }
         (progress, retry)
     }
@@ -515,6 +755,9 @@ mod tests {
             global_idx: 0,
             token: 7,
             oversized: false,
+            policy: false,
+            recv_timeout: false,
+            local_fused: false,
         };
         let tail = u32::MAX;
         let peer = inet_datagram::encode_inet_endpoint(

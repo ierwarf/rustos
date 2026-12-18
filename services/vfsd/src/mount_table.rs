@@ -184,6 +184,10 @@ impl<D: BlockDevice> BlockDevice for SharedBlockDevice<D> {
         self.inner.lock().write_batch(group)
     }
 
+    fn max_write_batch_bytes(&self) -> usize {
+        self.inner.lock().max_write_batch_bytes()
+    }
+
     fn flush(&mut self) -> IoResult<()> {
         self.inner.lock().flush()
     }

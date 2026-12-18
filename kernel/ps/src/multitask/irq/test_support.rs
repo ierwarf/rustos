@@ -39,7 +39,7 @@ pub(crate) fn test_deferred_target_reschedule_flush_epoch() -> u64 {
 pub(crate) fn prepare_test_deferred_target_reschedule(target: usize) {
     assert!(target > 0 && target < nucleus_core::util::lockdep::MAX_TRACKED_CPUS);
     let bit = 1_u64 << target;
-    super::TARGET_RESCHEDULE_IPI_PENDING.store(bit, Ordering::Release);
+    super::TARGET_RESCHEDULE_IPI_PENDING[0].0.store(bit, Ordering::Release);
     TEST_DEFERRED_TARGET_ONLINE.store(bit, Ordering::Release);
     TEST_DEFERRED_TARGET_REQUEST_PENDING.store(bit, Ordering::Release);
 }
@@ -49,11 +49,11 @@ pub(crate) fn test_deferred_target_reschedule_sent_mask() -> u64 {
 }
 
 pub(crate) fn test_deferred_target_reschedule_pending_mask() -> u64 {
-    super::TARGET_RESCHEDULE_IPI_PENDING.load(Ordering::Acquire)
+    super::TARGET_RESCHEDULE_IPI_PENDING[0].0.load(Ordering::Acquire)
 }
 
 pub(crate) fn reset_test_deferred_target_reschedule_flush_epoch() {
-    super::TARGET_RESCHEDULE_IPI_PENDING.store(0, Ordering::Release);
+    super::TARGET_RESCHEDULE_IPI_PENDING[0].0.store(0, Ordering::Release);
     TEST_DEFERRED_TARGET_ONLINE.store(0, Ordering::Release);
     TEST_DEFERRED_TARGET_REQUEST_PENDING.store(0, Ordering::Release);
     TEST_DEFERRED_TARGET_SENT.store(0, Ordering::Release);

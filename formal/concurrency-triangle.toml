@@ -1194,7 +1194,7 @@ herd_mutant = "formal/litmus/rc11/ps_irq_deferred_ipi.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/ps/src/multitask/irq/deferred_ipi.rs", text = ["pending.fetch_or(1_u64 << target, Ordering::Release);", "let targeted = pending.swap(0, Ordering::AcqRel);", "if let Some(sequence) = pending_sequence(target) {"] },
-  { source = "kernel/ps/src/multitask/irq.rs", text = ["deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING, target);"] },
+  { source = "kernel/ps/src/multitask/irq.rs", text = ["deferred_ipi::defer(&TARGET_RESCHEDULE_IPI_PENDING[source].0, target);"] },
 ]
 
 [[atomic_edge]]
