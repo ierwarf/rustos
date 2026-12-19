@@ -181,12 +181,19 @@ impl VfsState {
         if raw_path.as_bytes().contains(&0) {
             return Err(EINVAL);
         }
+        let cwd = if !raw_path.starts_with('/') && request.target_pid != 0
+            && is_at_fdcwd(request.dirfd)
+        {
+            self.cwd.override_for(request.target_pid)?
+        } else {
+            None
+        };
         let base = executable_snapshot_resolution_base(
             raw_path,
             request.target_pid,
             request.dirfd == VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
             is_at_fdcwd(request.dirfd),
-            self.cwd.get(&request.target_pid).map(String::as_str),
+            cwd,
         )?;
         let resolved = normalize_absolute_path(base, raw_path)?;
         request.path.fill(0);
@@ -195,18 +202,14 @@ impl VfsState {
         Ok(request)
     }
 
-    pub(super) fn cwd_for_pid(&mut self, pid: u64) -> String {
-        self.cwd
-            .entry(pid)
-            .or_insert_with(|| String::from("/"))
-            .clone()
+    pub(super) fn cwd_for_pid(&self, pid: u64) -> Result<&str, i32> {
+        self.cwd.path_for(pid)
     }
 
     pub(super) fn chdir(&mut self, pid: u64, path: &str) -> i32 {
         match lock_vfs_storage().metadata(path) {
             Ok(metadata) if metadata.kind == RemoteKind::Directory => {
-                self.cwd.insert(pid, path.to_string());
-                0
+                self.cwd.set_path(pid, path).err().unwrap_or(0)
             }
             Ok(_) => ENOTDIR,
             Err(errno) => errno,
@@ -300,8 +303,8 @@ impl VfsState {
         let base: &str = if path.starts_with('/') {
             "/"
         } else if is_at_fdcwd(dirfd) {
-            if let Some(cwd) = self.cwd.get(&pid) {
-                cwd.as_str()
+            if let Some(cwd) = self.cwd.override_for(pid)? {
+                cwd
             } else {
                 let mut clean_relative = !path.starts_with('/');
                 for component in path.split('/') {

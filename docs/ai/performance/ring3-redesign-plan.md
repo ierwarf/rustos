@@ -480,10 +480,9 @@ are event-driven through `completion_wait::CompletionPacer`. A pending
 `POLL_WORK` reply always means loaderd waits on exactly one vfsd job (admission,
 prepare and commit all complete inside one POLL turn), so the client parks on
 its wait endpoint and reads once after vfsd's notification. The park is bounded
-by `timeouts::COMPLETION_WAIT_BACKSTOP_MS` (250 ms, scaled). A wait that ran the
-full backstop and whose next read finds the work finished counts as a lost wake;
-three of them in a process make new pacers poll on the old 5 ms cadence, and each
-is logged. A legitimately long job just re-reads once per backstop.
+by `timeouts::COMPLETION_WAIT_BACKSTOP_MS` (250 ms, scaled). An elapsed
+backstop only triggers another result read. A ready result on that read
+does not prove that notification failed; there is no process-wide disable.
 
 Measured (KVM Chrome, 16/4/16 vCPU): loaderd logs `staging polls=32
 pending_polls=0 committed=16 begun=16`, i.e. exactly two POLLs per exec (main

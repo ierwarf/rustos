@@ -81,7 +81,7 @@ fn process_termination_diagnostic_required(wait_status: i32, lifecycle_trace: bo
 fn product_milestone_name(milestone: u64) -> Option<(&'static str, bool)> {
     match milestone {
         linux_abi::PRODUCT_MILESTONE_ROOT_CORE_READY => Some(("product-root-core-ready", false)),
-        linux_abi::PRODUCT_MILESTONE_DISPLAY_READY => Some(("product-display-ready", true)),
+        linux_abi::PRODUCT_MILESTONE_DISPLAY_READY => Some(("product-display-ready-owned-v1", true)),
         linux_abi::PRODUCT_MILESTONE_STORAGE_READY => Some(("product-storage-ready", true)),
         linux_abi::PRODUCT_MILESTONE_EXECUTABLE_SNAPSHOT_SEALED => {
             Some(("product-executable-snapshot-sealed", true))
@@ -144,6 +144,20 @@ pub(super) fn syscall_linux_rustos_product_milestone(milestone: u64, arg0: u64, 
             })
             .flatten()
             .ok_or(LINUX_EPERM)?
+        } else if milestone == linux_abi::PRODUCT_MILESTONE_DISPLAY_READY {
+            // The host can consume this loss-resilient frame instead of UI
+            // text. Only the current registered display-policy owner may
+            // publish that its exact activation has completed.
+            if arg1 == 0 {
+                return Err(LINUX_EINVAL);
+            }
+            let pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
+            let (owner, _) = ipc_ops::live_service_endpoint_owner_and_epoch(linux_abi::IPC_SERVICE_UISERVER)
+                .ok_or(LINUX_EPERM)?;
+            if pid != owner {
+                return Err(LINUX_EPERM);
+            }
+            arg1
         } else if qualification_phase {
             admit_smp_qualification_milestone(milestone, arg0, arg1, current_cpu)?
         } else {
@@ -152,6 +166,12 @@ pub(super) fn syscall_linux_rustos_product_milestone(milestone: u64, arg0: u64, 
         // The binding lock was released by admission before emitting debug output.
         // Ring3 supplies the naked work word; only ring0 emits the binding-stamped
         // evidence word consumed by the host qualification validator.
+        if milestone == linux_abi::PRODUCT_MILESTONE_DISPLAY_READY {
+            // Preserve the historical timeline event for archived signed
+            // image comparisons. Host readiness never treats it alone as
+            // owner-qualified evidence.
+            debug::record_milestone(debug::LogCategory::Compat, "product-display-ready", arg0, recorded_arg1);
+        }
         debug::record_milestone(debug::LogCategory::Compat, name, arg0, recorded_arg1);
         Ok(())
     })())

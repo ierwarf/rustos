@@ -2,6 +2,16 @@
 
 use super::*;
 
+const QUERY_BYTES: usize = size_of::<NetdPollQueryWire>();
+const RESULT_BYTES: usize = size_of::<NetdPollResultWire>();
+const NO_SHARD: u8 = u8::MAX;
+const END_OF_BUCKET: u16 = u16::MAX;
+const _: () = assert!(NETD_POLL_BATCH_MAX < END_OF_BUCKET as usize && sharding::MAX_SHARDS < NO_SHARD as usize);
+
+fn query_token(query: &[u8]) -> u64 {
+    u64::from_le_bytes(query[..8].try_into().unwrap())
+}
+
 /// `NETD_IPC_OP_POLL_BATCH`: evaluate every requested socket grouped by owning
 /// shard and settle readiness generations once per shard before emitting them.
 /// A socket that cannot be evaluated reports its own errno, not its neighbours'.
@@ -14,26 +24,25 @@ pub(super) fn handle_poll_batch_in(
     request: &NetdIpcRequest,
     response: &mut NetdIpcResponse,
 ) -> i32 {
-    const QUERY: usize = size_of::<NetdPollQueryWire>();
-    const RESULT: usize = size_of::<NetdPollResultWire>();
     let len = request.payload_len as usize;
-    let count = len / QUERY;
+    let count = len / QUERY_BYTES;
     if len == 0
-        || len % QUERY != 0
+        || len > request.payload.len()
+        || len % QUERY_BYTES != 0
         || count > NETD_POLL_BATCH_MAX
-        || count * RESULT > response.payload.len()
+        || count * RESULT_BYTES > response.payload.len()
     {
         return libc::EINVAL;
     }
     let payload = &request.payload[..len];
-    for bytes in payload.chunks_exact(QUERY) {
-        let socket_token = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    for bytes in payload.chunks_exact(QUERY_BYTES) {
+        let socket_token = query_token(bytes);
         let reserved0 = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
         if socket_token == 0 || reserved0 != 0 {
             return libc::EINVAL;
         }
     }
-    let result_bytes = count * RESULT;
+    let result_bytes = count * RESULT_BYTES;
     let results = &mut response.payload[..result_bytes];
     if cluster.shard_count() == 1 {
         evaluate_poll_batch(&mut cluster.lock_shard(0), payload, results);
@@ -45,41 +54,66 @@ pub(super) fn handle_poll_batch_in(
     0
 }
 
+fn bucket_indices(first: u16, next: &[u16]) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors((first != END_OF_BUCKET).then_some(usize::from(first)), |&i| {
+        let link = next[i];
+        (link != END_OF_BUCKET).then_some(usize::from(link))
+    })
+}
+
 fn evaluate_poll_batch_sharded(cluster: &ShardCluster, queries: &[u8], results: &mut [u8]) {
-    const QUERY: usize = size_of::<NetdPollQueryWire>();
-    const RESULT: usize = size_of::<NetdPollResultWire>();
-    let mut by_shard: Vec<Vec<(usize, u64, u32)>> = vec![Vec::new(); cluster.shard_count()];
-    for (index, query) in queries.chunks_exact(QUERY).enumerate() {
-        let token = u64::from_le_bytes(query[..8].try_into().unwrap());
-        let events = u32::from_le_bytes(query[8..12].try_into().unwrap());
-        if let Some(loc) = cluster.locate_socket(token) {
-            by_shard[loc.shard_id()].push((index, token, events));
-        } else {
-            let slot = &mut results[index * RESULT..(index + 1) * RESULT];
-            slot[..8].copy_from_slice(&0_u64.to_le_bytes());
-            slot[8..12].copy_from_slice(&0_u32.to_le_bytes());
-            slot[12..].copy_from_slice(&libc::EBADF.to_le_bytes());
+    let query_iter = queries.chunks_exact(QUERY_BYTES);
+    let mut shard_ids = [NO_SHARD; NETD_POLL_BATCH_MAX];
+    cluster.directory.visit_locations(query_iter.clone().map(query_token), |index, location| {
+        shard_ids[index] = location.map_or(NO_SHARD, |loc| loc.shard_id() as u8);
+    });
+    // Some host fixtures populate Shard 0 directly without a directory entry.
+    #[cfg(test)]
+    for (query, shard) in query_iter.clone().zip(shard_ids.iter_mut()) {
+        if *shard == NO_SHARD {
+            *shard = cluster.locate_socket(query_token(query)).map_or(NO_SHARD, |loc| loc.shard_id() as u8);
         }
     }
-    for (shard_id, entries) in by_shard.into_iter().enumerate() {
-        if entries.is_empty() {
+
+    // Each bucket holds original wire indices without allocating. Prepending
+    // in reverse preserves request order (including duplicate socket tokens)
+    // within each shard. We never take a shard lock inside the directory read.
+    let mut heads = [END_OF_BUCKET; sharding::MAX_SHARDS];
+    let mut next = [END_OF_BUCKET; NETD_POLL_BATCH_MAX];
+    for (i, &shard) in shard_ids[..query_iter.len()].iter().enumerate().rev() {
+        if shard != NO_SHARD {
+            let head = &mut heads[usize::from(shard)];
+            next[i] = *head;
+            *head = i as u16;
+            continue;
+        }
+        let slot = &mut results[i * RESULT_BYTES..(i + 1) * RESULT_BYTES];
+        slot[..12].fill(0);
+        slot[12..].copy_from_slice(&libc::EBADF.to_le_bytes());
+    }
+    for (shard_id, head) in heads.into_iter().enumerate() {
+        if head == END_OF_BUCKET {
             continue;
         }
         let mut state = cluster.lock_shard(shard_id);
         let mut effects = PollEffects::default();
-        for &(index, token, events) in &entries {
+        for index in bucket_indices(head, &next) {
+            let query = &queries[index * QUERY_BYTES..(index + 1) * QUERY_BYTES];
+            let token = query_token(query);
+            let events = u32::from_le_bytes(query[8..12].try_into().unwrap());
             let (revents, status) = match query_revents(&mut state, token, events, &mut effects) {
                 Ok(revents) => (revents, 0),
                 Err(errno) => (0, errno),
             };
-            let slot = &mut results[index * RESULT..(index + 1) * RESULT];
+            let slot = &mut results[index * RESULT_BYTES..(index + 1) * RESULT_BYTES];
             slot[8..12].copy_from_slice(&revents.to_le_bytes());
             slot[12..].copy_from_slice(&status.to_le_bytes());
         }
         effects.settle(&mut state);
-        for &(index, token, _) in &entries {
-            let slot = &mut results[index * RESULT..(index + 1) * RESULT];
+        for index in bucket_indices(head, &next) {
+            let slot = &mut results[index * RESULT_BYTES..(index + 1) * RESULT_BYTES];
             let generation = if slot[12..] == [0; 4] {
+                let token = query_token(&queries[index * QUERY_BYTES..]);
                 state.observed_readiness_generation(token)
             } else {
                 0

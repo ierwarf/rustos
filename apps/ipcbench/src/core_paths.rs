@@ -5,6 +5,7 @@
 
 mod abi;
 mod chrome;
+mod readiness;
 mod seek;
 
 use crate::{core_contract as contract, measure_stamped, report, skip, summarize, tsc};
@@ -665,6 +666,8 @@ pub fn run(suite: &str, khz: u64) {
     match suite {
         contract::SYSCALL => syscalls(khz),
         contract::CHROME => chrome::run(khz),
+        contract::READINESS => readiness::run(khz),
+        contract::READINESS_PLACEMENT => readiness::run_placement(khz),
         contract::ABI => abi::run(khz),
         contract::SEEK => seek::run(khz),
         contract::MEMORY => memory(khz),

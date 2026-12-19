@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use serde::Serialize;
 
 use super::registry::{ContractRegistry, ProductScenarioStep};
-use crate::Result;
+use crate::{Result, kvm::VerifiedDvmManifest};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KvmRuntimeObservation {
@@ -59,6 +59,7 @@ pub(crate) fn record_kvm_runtime_trace(
     rustos_log_path: &Path,
     dvm_log_path: &Path,
     launched_image: &Path,
+    dvm_manifest: &VerifiedDvmManifest,
 ) -> Result<()> {
     let topology = if observation.storage_only {
         "storage-dvm"
@@ -76,10 +77,9 @@ pub(crate) fn record_kvm_runtime_trace(
     let source_tree_sha256 = super::evidence::source_tree_hash(root)?;
     let rustos_boot_image_sha256 = super::evidence::hash_file(launched_image)
         .context("hash launched RustOS boot image for runtime evidence")?;
-    let dvm_manifest_sha256 = super::evidence::hash_file(
-        &root.join("driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.manifest"),
-    )
-    .context("hash verified Linux DVM manifest for runtime evidence")?;
+    // Preserve the digest of the bytes that passed artifact verification.
+    // The replay checker independently reads the exact selected path.
+    let dvm_manifest_sha256 = dvm_manifest.sha256();
     let topology_contract = registry
         .manifest
         .topologies
@@ -188,7 +188,7 @@ pub(crate) fn record_kvm_runtime_trace(
             fps_proof: observation.ui_budget,
             source_tree_sha256: &source_tree_sha256,
             rustos_boot_image_sha256: &rustos_boot_image_sha256,
-            dvm_manifest_sha256: &dvm_manifest_sha256,
+            dvm_manifest_sha256,
         };
         serde_json::to_writer(&mut output, &event)?;
         output.push(b'\n');
@@ -199,7 +199,8 @@ pub(crate) fn record_kvm_runtime_trace(
     let summary = private_dir.join(format!("{run_name}-summary.json"));
     let mut command = Command::new("python3");
     command.arg(checker).arg(&trace).arg("--deadlines-advisory")
-        .arg("--boot-image").arg(launched_image);
+        .arg("--boot-image").arg(launched_image)
+        .arg("--dvm-manifest").arg(dvm_manifest.path());
     let status = command
         .args(["--registry"])
         .arg(root.join("formal/product-scenarios.tsv"))

@@ -17,7 +17,7 @@ pub fn take_frame_grant(
 
 pub fn cancel_frame_grant(handle: u64, binding: FrameGrantBinding) -> Result<(), FrameGrantError> {
     let grant = FRAME_GRANTS.take(handle, binding, 0)?;
-    if !grant.from_fault_pool || !FAULT_FRAME_POOL.return_frame(grant.frame_phys) {
+    if !grant.from_fault_pool || !return_pager_fault_frame(PhysAddr::new(grant.frame_phys)) {
         phys::free_frame(PhysAddr::new(grant.frame_phys));
     }
     Ok(())

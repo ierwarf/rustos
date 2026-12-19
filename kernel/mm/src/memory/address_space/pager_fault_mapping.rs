@@ -100,17 +100,17 @@ pub(crate) fn read_user_table_entry(
     parent_phys: PhysAddr,
     index: usize,
 ) -> Result<Option<PhysAddr>, AddressSpaceError> {
-    let observed = read_user_directory_entry(parent_phys, index);
+    let observed = read_user_pt_entry_word(parent_phys, index);
     if observed == 0 {
         return Ok(None);
     }
     classify_user_table_entry(observed).map(Some)
 }
 
-pub(super) fn read_user_directory_entry(parent_phys: PhysAddr, index: usize) -> u64 {
+pub(super) fn read_user_pt_entry_word(parent_phys: PhysAddr, index: usize) -> u64 {
     with_user_table_entry_atomic(parent_phys, index, |entry| {
-        // ORDERING: acquire observes the initialized table or huge backing
-        // published by the directory entry's release CAS.
+        // ORDERING: acquire observes the table or leaf backing published by
+        // the entry's release CAS and the hardware A/D state of that word.
         entry.load(Ordering::Acquire)
     })
 }
@@ -566,7 +566,7 @@ pub fn try_clear_current_guard_leaf_at(
             {
                 return Ok(false);
             }
-            let updated_flags = preserve_4k_leaf_pat(flags, normalized);
+            let updated_flags = protect_4k_leaf_flags(flags, normalized);
             let desired = (current & TABLE_ENTRY_ADDR_MASK) | updated_flags.bits();
             // ORDERING: success releases the restored flags through the same
             // leaf; failure acquires the competing leaf mutation. The caller
@@ -646,7 +646,7 @@ fn ensure_current_fault_levels_at(
     for (level, &index) in indices[..if include_leaf_table { 3 } else { 2 }].iter().enumerate() {
         let child = match read_user_table_entry(parent, index) {
             Err(AddressSpaceError::HugePageConflict) if level == 2 => {
-                huge::decode_huge_leaf(read_user_directory_entry(parent, index))?;
+                huge::decode_huge_leaf(read_user_pt_entry_word(parent, index))?;
                 return Ok(published);
             }
             result => result?,
@@ -692,7 +692,7 @@ fn ensure_current_fault_levels_at(
                         crate::memory::phys::cancel_lazy_table_record(root_phys, frame);
                         release(frame);
                         if error == AddressSpaceError::HugePageConflict && level == 2 {
-                            huge::decode_huge_leaf(read_user_directory_entry(parent, index))?;
+                            huge::decode_huge_leaf(read_user_pt_entry_word(parent, index))?;
                             return Ok(published);
                         }
                         return Err(error);
@@ -936,7 +936,7 @@ impl ProcessAddressSpace {
                 continue;
             };
             for p2 in (0..ENTRIES_PER_TABLE).rev() {
-                let raw = read_user_directory_entry(pd_phys, p2);
+                let raw = read_user_pt_entry_word(pd_phys, p2);
                 if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
                     huge::decode_huge_leaf(raw)?;
                     let base = ((USER_PML4_INDEX as u64) << 39)
@@ -1081,17 +1081,14 @@ impl ProcessAddressSpace {
             page_count,
             read_user_table_entry,
             |pt_phys, _, first_entry, entries_here| {
-                // SAFETY: every upper level resolved to a present non-huge user
-                // table owned by this address space, serialized by `&self`.
-                let pt = unsafe { kernel_vm::phys_to_table_ref(pt_phys) };
                 for idx in first_entry..first_entry + entries_here {
-                    let entry = &pt[idx];
-                    if entry.is_unused() {
+                    let raw = read_user_pt_entry_word(pt_phys, idx);
+                    if raw == 0 {
                         continue;
                     }
-                    let entry_flags = entry.flags();
+                    let entry_flags = PageTableFlags::from_bits_truncate(raw);
                     if !entry_flags.contains(PageTableFlags::PRESENT)
-                        || entry.addr().as_u64() == 0
+                        || raw & TABLE_ENTRY_ADDR_MASK == 0
                     {
                         return Err(AddressSpaceError::InvalidFrameOwnership);
                     }
@@ -1114,23 +1111,7 @@ impl ProcessAddressSpace {
             page_count,
             read_user_table_entry,
             |pt_phys, _chunk_virt, first_entry, entries_here| {
-                // SAFETY: `pt_phys` is a valid present non-huge leaf page table
-                // owned by this address space, and `&mut self` plus the
-                // mutation guard serialize all PTE writers for this root.
-                let pt = unsafe { kernel_vm::phys_to_table_mut(pt_phys) };
-                for offset in 0..entries_here {
-                    let entry = &mut pt[first_entry + offset];
-                    if entry.is_unused() {
-                        continue;
-                    }
-                    let entry_flags = entry.flags();
-                    if !entry_flags.contains(ROOT_OWNED_USER_LEAF) {
-                        continue;
-                    }
-                    let updated = preserve_4k_leaf_pat(entry_flags, page_flags);
-                    entry.set_addr(entry.addr(), updated);
-                }
-                Ok(())
+                protect_leaf_chunk(pt_phys, first_entry, entries_here, page_flags, LeafCoverage::PresentOwned)
             },
         )?;
         Ok(present)
@@ -1376,29 +1357,26 @@ impl ProcessAddressSpace {
         external_segments: &[(u64, u64)],
     ) -> Result<usize, AddressSpaceError> {
         let unmapped_count = leaves.len();
-        let mutation = begin_address_space_mutation(self.root_phys());
-        // Leaves are removed in order and a failure stops the loop, so the
-        // removed leaves are always a prefix. Whatever was removed is rolled
-        // forward through the reclaim barrier and descriptor release below
-        // before the error is returned; no removed PTE keeps its descriptor.
-        let mut removed = 0usize;
-        let mut failure = None;
-        for leaf in leaves.iter().copied() {
-            let virt = VirtAddr::new(leaf.virtual_address);
-            match self.unmap_user_page(virt) {
-                None => {
-                    failure = Some(AddressSpaceError::NotMapped);
-                    break;
-                }
-                Some(unmapped) => {
-                    removed += 1;
-                    if unmapped.as_u64() != leaf.physical_address {
-                        failure = Some(AddressSpaceError::InvalidFrameOwnership);
-                        break;
-                    }
-                }
-            }
+        if unmapped_count == 0 {
+            // Nothing was withdrawn, so a shootdown cannot protect reclaim.
+            return Ok(0);
         }
+        let root = self.root_phys();
+        let mutation = begin_address_space_mutation(root);
+        // Withdrawal stops at the first stale leaf. Reclaim the successful
+        // prefix only, after the shootdown ACK and before returning its error.
+        let mut removed = 0usize;
+        let result = (|| {
+            for leaf in leaves.iter().copied() {
+                let virt = VirtAddr::new(leaf.virtual_address);
+                let expected_owned = !in_external_user_segment(leaf.virtual_address, external_segments);
+                with_prepared_user_leaf_atomic(root, virt, |entry| {
+                    withdraw_exact_user_leaf(entry, leaf.physical_address, expected_owned)
+                })?;
+                removed += 1;
+            }
+            Ok(())
+        })();
         let _flushed_mutation = mutation.flush_for_reclaim();
         let mut batch = [PhysAddr::new(0); FRAME_BATCH_CHUNK];
         let mut failures = [(PhysAddr::new(0), phys::FreeFrameError::AlreadyFree); FRAME_BATCH_CHUNK];
@@ -1430,10 +1408,7 @@ impl ProcessAddressSpace {
             let failed = phys::try_free_frames_batch(&batch[..batch_len], &mut failures);
             assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(unmapped_count),
-        }
+        result.map(|()| unmapped_count)
     }
 
     fn pager_fault_leaves_in_range(
@@ -1561,7 +1536,7 @@ impl ProcessAddressSpace {
             // SAFETY: as above for the next present non-huge owned table.
             let pd = unsafe { kernel_vm::phys_to_table_ref(pd_phys) };
             for p2 in 0..ENTRIES_PER_TABLE {
-                let raw = read_user_directory_entry(pd_phys, p2);
+                let raw = read_user_pt_entry_word(pd_phys, p2);
                 if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
                     let huge = huge::decode_huge_leaf(raw)?;
                     let base = ((USER_PML4_INDEX as u64) << 39)
@@ -1788,6 +1763,34 @@ fn validate_user_unmap_leaf(
         return Err(AddressSpaceError::InvalidFrameOwnership);
     }
     Ok(())
+}
+
+/// Remove only the same present physical frame and role that preflight saw.
+/// Atomic withdrawal preserves hardware A/D races, and a stale preflight
+/// cannot remove a different mapping or add it to the reclaim prefix.
+fn withdraw_exact_user_leaf(
+    entry: &AtomicU64,
+    frame: u64,
+    owned: bool,
+) -> Result<(), AddressSpaceError> {
+    // ORDERING: AcqRel publishes withdrawal to peer software PTE readers.
+    // Failure acquires the concurrently published PTE; each retry checks its
+    // frame and role again. Reclaim still waits for the caller's shootdown ACK.
+    entry.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+        let flags = PageTableFlags::from_bits_truncate(live);
+        (live & TABLE_ENTRY_ADDR_MASK == frame
+            && flags.contains(PageTableFlags::PRESENT)
+            && flags.contains(ROOT_OWNED_USER_LEAF) == owned)
+            .then_some(0)
+    })
+    .map(|_| ())
+    .map_err(|live| {
+        if live & PageTableFlags::PRESENT.bits() == 0 {
+            AddressSpaceError::NotMapped
+        } else {
+            AddressSpaceError::InvalidFrameOwnership
+        }
+    })
 }
 
 fn read_user_leaf_entry(pt_phys: PhysAddr, index: usize) -> PageTableEntry {
@@ -2024,10 +2027,10 @@ pub fn try_map_current_prepared_anon_folio(
 
 /// Calls `f` with the atomic representation of an existing 4 KiB user leaf.
 ///
-/// The VMA publication permit serializes topology changes with this helper.
-/// Its only mutation is a zero-to-present CAS; normal VMA writers continue to
-/// use `with_prepared_user_leaf_mut` under the address-space mutation guard.
-fn with_prepared_user_leaf_atomic<R>(
+/// A publication permit or the normal VMA and address-space write authority
+/// pins the prepared topology. The callback publishes an absent leaf or
+/// withdraws an exact live one with an atomic operation.
+pub(super) fn with_prepared_user_leaf_atomic<R>(
     pml4_phys: PhysAddr,
     virt: VirtAddr,
     f: impl FnOnce(&AtomicU64) -> Result<R, AddressSpaceError>,
@@ -2037,6 +2040,130 @@ fn with_prepared_user_leaf_atomic<R>(
         let leaves = unsafe { prepared_atomic_leaves(table, p1_index(virt), 1) };
         f(&leaves[0])
     })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LeafCoverage {
+    AllMapped,
+    PresentOwned,
+}
+
+/// The normal address-space write and mutation guards pin this mapped PT span.
+pub(super) fn protect_mapped_leaf_chunk(
+    table: PhysAddr,
+    first: usize,
+    len: usize,
+    requested: PageTableFlags,
+) -> Result<(), AddressSpaceError> {
+    protect_leaf_chunk(table, first, len, requested, LeafCoverage::AllMapped)
+}
+
+fn protect_leaf_chunk(
+    table: PhysAddr,
+    first: usize,
+    len: usize,
+    requested: PageTableFlags,
+    coverage: LeafCoverage,
+) -> Result<(), AddressSpaceError> {
+    // SAFETY: the caller resolved the installed table and checked its span;
+    // the address-space owner and mutation guard exclude software PTE changes.
+    for entry in unsafe { prepared_atomic_leaves(table, first, len) } {
+        update_leaf_protection(entry, requested, coverage)?;
+    }
+    Ok(())
+}
+
+/// Change access without dropping backing, ownership or hardware A/D.
+/// Callers hold both MM writer and TLB mutation ownership, so while the PTE
+/// is present the sole concurrent changes possible here are A/D setting.
+fn update_leaf_protection(
+    entry: &AtomicU64,
+    requested: PageTableFlags,
+    coverage: LeafCoverage,
+) -> Result<(), AddressSpaceError> {
+    // ORDERING: acquire observes the currently published PTE.
+    let mut current = entry.load(Ordering::Acquire);
+    loop {
+        let flags = PageTableFlags::from_bits_truncate(current);
+        if coverage == LeafCoverage::PresentOwned && !flags.contains(ROOT_OWNED_USER_LEAF) {
+            return Ok(());
+        }
+        if current == 0 {
+            return Err(AddressSpaceError::NotMapped);
+        }
+        let frame = current & TABLE_ENTRY_ADDR_MASK;
+        if eof_guard::is_guard_leaf(frame, flags) {
+            return Ok(());
+        }
+        let desired = frame | protect_4k_leaf_flags(flags, requested).bits();
+        if desired == current {
+            return Ok(());
+        }
+        // A one-bit write-access transition is a masked RMW, not a full
+        // store. Hardware A/D bits survive any interleaving, including when
+        // both are already set. Changing any other permission still uses the
+        // exact full-word CAS below to publish all rights together.
+        if desired ^ current == PageTableFlags::WRITABLE.bits() {
+            // ORDERING: release publishes the protection change and acquire
+            // observes the PTE word used by the masked RMW.
+            if desired & PageTableFlags::WRITABLE.bits() == 0 {
+                entry.fetch_and(!PageTableFlags::WRITABLE.bits(), Ordering::AcqRel);
+            } else {
+                entry.fetch_or(PageTableFlags::WRITABLE.bits(), Ordering::AcqRel);
+            }
+            return Ok(());
+        }
+        // ORDERING: AcqRel publishes the new protection; on failure acquire
+        // recomputes it from the live leaf, including a hardware A/D update.
+        match entry.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(()),
+            Err(next) => current = next,
+        }
+    }
+}
+
+/// Visit the whole live PT once per fork downgrade run. The caller keeps the
+/// same VMA and address-space mutation authority as the individual PTE helper.
+pub(super) fn with_prepared_user_atomic_table<R>(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+    f: impl FnOnce(&[AtomicU64]) -> Result<R, AddressSpaceError>,
+) -> Result<R, AddressSpaceError> {
+    with_prepared_user_leaf_table(pml4_phys, virt, |table| {
+        // SAFETY: the fork hold and mutation authority pin the whole PT.
+        f(unsafe { prepared_atomic_leaves(table, 0, ENTRIES_PER_TABLE) })
+    })
+}
+
+/// Change only fork's writable/COW bits on the same exact present owned leaf.
+/// A rollback refuses a different mode or frame instead of overwriting it.
+/// Return the original mode from the successful compare-exchange.
+pub(super) fn update_fork_leaf_mode(
+    entry: &AtomicU64,
+    frame: u64,
+    restore: PageTableFlags,
+    rollback: bool,
+) -> Result<PageTableFlags, AddressSpaceError> {
+    const MODE: u64 = PageTableFlags::WRITABLE.bits() | COW_USER_LEAF.bits();
+    // ORDERING: AcqRel publishes only the permission change. A failed CAS
+    // acquires and revalidates the live PTE, including any new hardware A/D.
+    let old = entry.fetch_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+        let flags = PageTableFlags::from_bits_truncate(raw);
+        if raw & TABLE_ENTRY_ADDR_MASK != frame
+            || !flags.contains(PageTableFlags::PRESENT | ROOT_OWNED_USER_LEAF)
+            || rollback && raw & MODE != COW_USER_LEAF.bits()
+        {
+            return None;
+        }
+        let replacement = if rollback { restore.bits() & MODE } else { COW_USER_LEAF.bits() };
+        Some((raw & !MODE) | replacement)
+    });
+    old.map(|raw| PageTableFlags::from_bits_truncate(raw & MODE))
+        .map_err(|raw| if raw & PageTableFlags::PRESENT.bits() == 0 {
+            AddressSpaceError::NotMapped
+        } else {
+            AddressSpaceError::InvalidFrameOwnership
+        })
 }
 
 /// # Safety
@@ -2054,7 +2181,7 @@ unsafe fn prepared_atomic_leaves<'a>(
     unsafe { core::slice::from_raw_parts(base.add(first), len) }
 }
 
-fn with_prepared_user_leaf_table<R>(
+pub(super) fn with_prepared_user_leaf_table<R>(
     pml4_phys: PhysAddr,
     virt: VirtAddr,
     f: impl FnOnce(PhysAddr) -> Result<R, AddressSpaceError>,
@@ -2165,6 +2292,96 @@ mod tests {
             assert_eq!(entry.addr(), saved.addr());
             assert_eq!(entry.flags(), saved.flags());
             assert_eq!(entry.is_unused(), saved.is_unused());
+        }
+    }
+
+    #[test]
+    fn user_leaf_protection_preserves_dirty_pat_and_cow_through_noaccess_round_trip() {
+        let frame = 0x9000;
+        let ad = PageTableFlags::ACCESSED | PageTableFlags::DIRTY;
+        let invariant = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::HUGE_PAGE | ROOT_OWNED_USER_LEAF | COW_USER_LEAF | ad;
+        let entry = AtomicU64::new(frame | (invariant | PageTableFlags::USER_ACCESSIBLE).bits());
+        update_leaf_protection(&entry, PageTableFlags::PRESENT
+            | PageTableFlags::NO_EXECUTE | USER_INACCESSIBLE_LEAF, LeafCoverage::AllMapped).unwrap();
+        // ORDERING: observe the published access restriction.
+        assert_eq!(entry.load(Ordering::Acquire), frame | (invariant | USER_INACCESSIBLE_LEAF).bits());
+        update_leaf_protection(&entry, PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE, LeafCoverage::AllMapped).unwrap();
+        // ORDERING: observe the restored user permission (not writable until COW).
+        assert_eq!(entry.load(Ordering::Acquire), frame | (invariant | PageTableFlags::USER_ACCESSIBLE).bits());
+        assert_eq!(update_leaf_protection(&AtomicU64::new(0), PageTableFlags::PRESENT, LeafCoverage::AllMapped),
+                   Err(AddressSpaceError::NotMapped));
+    }
+
+    #[test]
+    fn sparse_protection_ignores_absent_and_borrowed_leaves_without_changing_their_flags() {
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let borrowed = 0x9000 | flags.bits();
+        for raw in [0, borrowed] {
+            let entry = AtomicU64::new(raw);
+            assert_eq!(update_leaf_protection(&entry, flags - PageTableFlags::WRITABLE,
+                       LeafCoverage::PresentOwned), Ok(()));
+            // ORDERING: the selective pass never changed either leaf.
+            assert_eq!(entry.load(Ordering::Acquire), raw);
+        }
+    }
+
+    #[test]
+    fn fork_downgrade_and_rollback_keep_unrelated_flags_and_hardware_ad() {
+        let frame = 0x5000;
+        let original = PageTableFlags::PRESENT | ROOT_OWNED_USER_LEAF
+            | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE | PageTableFlags::ACCESSED;
+        let entry = AtomicU64::new(frame | original.bits());
+        let old_mode = update_fork_leaf_mode(&entry, frame, PageTableFlags::empty(), false).unwrap();
+        assert_eq!(old_mode, PageTableFlags::WRITABLE);
+        let expected_cow = frame | original.difference(PageTableFlags::WRITABLE).bits() | COW_USER_LEAF.bits();
+        // ORDERING: read back the successful acquire-release downgrade.
+        assert_eq!(entry.load(Ordering::Acquire), expected_cow);
+        // ORDERING: represent a late hardware dirty bit before the rollback.
+        entry.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::AcqRel);
+        assert_eq!(update_fork_leaf_mode(&entry, frame, old_mode, true), Ok(COW_USER_LEAF));
+        // ORDERING: the rollback preserves both acquired A/D bits.
+        assert_eq!(entry.load(Ordering::Acquire), frame | original.bits() | PageTableFlags::DIRTY.bits());
+    }
+
+    #[test]
+    fn fork_leaf_mode_refuses_replaced_frames_unowned_leaves_and_wrong_rollback_mode() {
+        let frame = 0x5000;
+        let expected = frame | (PageTableFlags::PRESENT | ROOT_OWNED_USER_LEAF | PageTableFlags::WRITABLE).bits();
+        let leaf = AtomicU64::new(expected);
+        for (paddr, rollback) in [(0x6000, false), (frame, true)] {
+            assert_eq!(update_fork_leaf_mode(&leaf, paddr, PageTableFlags::WRITABLE, rollback),
+                       Err(AddressSpaceError::InvalidFrameOwnership));
+            // ORDERING: failed exact validation leaves the live word intact.
+            assert_eq!(leaf.load(Ordering::Acquire), expected);
+        }
+        let other = AtomicU64::new(expected & !ROOT_OWNED_USER_LEAF.bits());
+        assert_eq!(update_fork_leaf_mode(&other, frame, PageTableFlags::empty(), false),
+                   Err(AddressSpaceError::InvalidFrameOwnership));
+    }
+
+    #[test]
+    fn user_unmap_withdrawal_leaves_a_replaced_or_retagged_frame_intact() {
+        let frame = 0x5000;
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::ACCESSED | PageTableFlags::DIRTY;
+        for owned in [false, true] {
+            let exact = frame | (if owned { flags | ROOT_OWNED_USER_LEAF } else { flags }).bits();
+            let entry = AtomicU64::new(exact);
+            assert_eq!(withdraw_exact_user_leaf(&entry, 0x6000, owned),
+                Err(AddressSpaceError::InvalidFrameOwnership));
+            // ORDERING: Read back the rejected wrong-frame update with an acquire load.
+            assert_eq!(entry.load(Ordering::Acquire), exact);
+            assert_eq!(withdraw_exact_user_leaf(&entry, frame, !owned),
+                Err(AddressSpaceError::InvalidFrameOwnership));
+            // ORDERING: Read back the rejected wrong-role update the same way.
+            assert_eq!(entry.load(Ordering::Acquire), exact);
+            assert_eq!(withdraw_exact_user_leaf(&entry, frame, owned), Ok(()));
+            // ORDERING: The same acquire read now observes the successful withdrawal.
+            assert_eq!(entry.load(Ordering::Acquire), 0);
+            assert_eq!(withdraw_exact_user_leaf(&entry, frame, owned), Err(AddressSpaceError::NotMapped));
         }
     }
 

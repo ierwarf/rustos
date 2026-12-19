@@ -130,7 +130,7 @@ if grep -Eq 'call_syscalld|SYSCALL_OFFLOAD_OP_LINUX_FUTEX_POLICY' <<<"$futex_imp
     static_failures=$((static_failures + 1))
 fi
 futex_context_body="$(
-    sed -n '/^fn current_futex_binding(/,/^fn register_futex_waiter_in(/p' \
+    sed -n '/^fn current_futex_binding(/,/^fn clear_futex_waiter(/p' \
         kernel/compat/src/user/syscall/linux/service_ops/futex_thread.rs
 )"
 if ! grep -Fq 'multitask::current_user_wait_binding()' <<<"$futex_context_body"; then
@@ -723,15 +723,24 @@ watch_service_body="$(
     sed -n '/^pub(super) fn service_running_program_watchers(/,/^}/p' \
         services/runtimed/src/socket.rs
 )"
-watch_snapshot_body="$(
-    sed -n '/^fn fill_running_program_snapshot(/,/^}/p' \
-        services/runtimed/src/socket.rs
+watch_projection_body="$(
+    sed -n '/^    fn project_into(/,/^    }/p' services/runtimed/src/main.rs
 )"
-if ! grep -Fq 'fill_running_program_snapshot(state, &mut connections.watch_programs);' <<<"$watch_service_body" \
-    || ! grep -Fq 'let programs = &connections.watch_programs;' <<<"$watch_service_body" \
-    || ! grep -Fq 'let digest = running_programs_digest(programs);' <<<"$watch_service_body" \
-    || ! grep -Fq 'programs.clear();' <<<"$watch_snapshot_body" \
-    || ! grep -Fq 'state.running.values().take(MAX_RUNTIME_PROGRAMS)' <<<"$watch_snapshot_body" \
+watch_wire_body="$(
+    sed -n '/^    fn wire(/,/^    }/p' services/runtimed/src/main.rs
+)"
+watch_mutation_body="$(
+    sed -n '/^impl RunningProcesses {/,/^    fn project_into(/p' services/runtimed/src/main.rs
+)"
+if ! grep -Fq 'let view = state.running.wire();' <<<"$watch_service_body" \
+    || ! grep -Fq 'let programs = &view.programs;' <<<"$watch_service_body" \
+    || ! grep -Fq 'let digest = view.digest;' <<<"$watch_service_body" \
+    || ! grep -Fq 'OP_WATCH_RUNNING_PROGRAMS, programs' <<<"$watch_service_body" \
+    || ! grep -Fq 'self.project_into(&mut programs);' <<<"$watch_wire_body" \
+    || ! grep -Fq 'digest: running_programs_digest(&programs), programs' <<<"$watch_wire_body" \
+    || ! grep -Fq 'self.records.values().take(MAX_RUNTIME_PROGRAMS)' <<<"$watch_projection_body" \
+    || [[ $(grep -Fc 'self.wire.take()' <<<"$watch_mutation_body") != 4 ]] \
+    || grep -Eq 'impl .*DerefMut for RunningProcesses' services/runtimed/src/main.rs \
     || ! grep -Fq 'now < watcher.deadline' <<<"$watch_service_body"; then
     echo 'a parked watch must be judged by the digest of the reply itself and re-armed at its deadline' >&2
     static_failures=$((static_failures + 1))
@@ -2200,6 +2209,9 @@ pager-vma-publication/PagerVmaPublication|kernel-ps|multitask::pager_vma::tests:
 pager-vma-publication/PagerVmaPublication|kernel-ps|multitask::pager_vma::tests::publication_reclaims_stale_process_generation_before_slot_reuse
 pager-vma-publication/PagerVmaPublication|kernel-compat|user::syscall::linux::mm_broker_ops::pager_admission::tests::pager_vma_failure_telemetry_has_stable_distinct_classes
 cow-frame-lifecycle/CowFrameLifecycle|kernel-ps|multitask::pager_vma::tests::fork_hold_makes_fault_readers_retry_without_publishing_a_hole
+cow-frame-lifecycle/CowFrameLifecycle|kernel-mm|memory::address_space::pager_fault_mapping::tests::user_unmap_withdrawal_leaves_a_replaced_or_retagged_frame_intact
+pager-vma-publication/PagerVmaPublication|kernel-ps|multitask::pager_vma::tests::range_hold_blocks_only_faults_in_intersecting_vmas_and_preserves_metadata
+cow-frame-lifecycle/CowFrameLifecycle|kernel-ps|multitask::process_table::tests::vfork_child_shares_mm_and_unblocks_parent_only_on_exec_commit
 cow-frame-lifecycle/CowFrameLifecycle|kernel-compat|user::syscall::linux::mm_broker_ops::pager_admission::tests::inherited_file_private_reservation_preserves_dual_abi_policy
 cow-frame-lifecycle/CowFrameLifecycle|kernel-compat|user::syscall::linux::mm_broker_ops::pager_admission::tests::inherited_anonymous_private_gets_fresh_identity_and_rejects_shared
 cow-frame-lifecycle/CowFrameLifecycle|kernel-mm|memory::phys::frame_descriptor_ledger::tests::anonymous_cow_removes_one_alias_then_promotes_the_survivor_in_place
@@ -2890,7 +2902,9 @@ ui-main-loop-wakeup/UiMainLoopWakeup|uiserver|input_loop::tests::prequeued_wake_
 ui-main-loop-wakeup/UiMainLoopWakeup|uiserver|input_loop::tests::coalesced_notification_tokens_still_advance_readiness_generation
 ui-main-loop-wakeup/UiMainLoopWakeup|kernel-hal|arch::rtc::tests::sleep_waiter_update_expiry_and_cancel_preserve_exact_task_ownership
 ui-main-loop-wakeup/UiMainLoopWakeup|wayclick|damage_tests::first_frame_marker_is_the_user_visible_boot_terminal
-ui-input-motion/UiInputMotion|uiserver|input_loop::tests::input_reader_batch_coalesces_relative_motion
+ui-input-motion/UiInputMotion|uiserver|input_loop::tests::relative_reversal_preserves_stepwise_clamp_at_display_edge
+ui-input-motion/UiInputMotion|uiserver|input_loop::tests::out_of_bounds_absolute_position_never_overwrites_a_valid_position
+ui-input-motion/UiInputMotion|uiserver|input_loop::tests::absolute_position_is_revalidated_after_growth_or_shrink
 vfio-release-authorization/VfioReleaseAuthorization|rustos-driver-domain-host|tests::release_authorization_binds_artifacts_policy_and_complete_iommu_group
 product-boot/ProductBoot|vfsd|tests::executable_snapshot_marker_binds_source_and_mount_identity
 product-boot/ProductBoot|vfsd|snapshot_signal::tests::snapshot_worker_admission_is_single_slot_and_exact_owner

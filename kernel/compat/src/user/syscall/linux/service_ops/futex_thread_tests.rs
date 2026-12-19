@@ -106,22 +106,18 @@ fn task_identity_cleanup_removes_a_requeued_waiter() {
         address_space_root: 0x1000,
         uaddr: 0x3000,
     };
-    let mut waiters = [
-        Some(FutexWaiter {
-            key: requeued,
-            task_id: 7,
-            bitset: linux_abi::FUTEX_BITSET_MATCH_ANY,
-        }),
-        Some(FutexWaiter {
-            key: original,
-            task_id: 8,
-            bitset: linux_abi::FUTEX_BITSET_MATCH_ANY,
-        }),
-    ];
+    let mut table = FutexWaiterTable::new();
+    let bitset = linux_abi::FUTEX_BITSET_MATCH_ANY;
+    table.insert(FutexWaiter { key: original, task_id: 7, bitset }).unwrap();
+    let mut selected = [0_u64; 2];
+    assert_eq!(table.select_requeue(original, requeued, 0, 1, bitset, &mut selected), (0, 1));
+    table.insert(FutexWaiter { key: original, task_id: 8, bitset }).unwrap();
 
-    assert!(take_futex_waiter_from(&mut waiters, 7));
-    assert!(waiters[0].is_none());
-    assert_eq!(waiters[1].unwrap().task_id, 8);
+    assert!(table.take_task(7), "task index retires its waiter after the key moved");
+    assert!(!table.take_task(7), "a second completion claims no waiter");
+    assert_eq!(table.select_requeue(requeued, requeued, 2, 0, bitset, &mut selected), (0, 0));
+    assert_eq!(table.select_requeue(original, original, 2, 0, bitset, &mut selected), (1, 0));
+    assert_eq!(selected[0], 8, "the unrelated waiter stays registered under its original key");
 }
 
 #[test]
@@ -225,19 +221,21 @@ fn futex_waiter_table_covers_every_scheduler_task_and_never_reports_ebusy() {
     for id in 10_000..11_500_u64 {
         assert!(dynamic.take_task(id));
     }
-    let waiter = |task_id| FutexWaiter {
-        key,
-        task_id,
-        bitset: linux_abi::FUTEX_BITSET_MATCH_ANY,
+    let replacement = FutexKey::Private {
+        mm_generation: 1,
+        address_space_root: 0x1000,
+        uaddr: 0x3000,
     };
-    let mut waiters = [None; 4];
-    for id in 0..4 {
-        assert_eq!(register_futex_waiter_in(&mut waiters, waiter(id)), Ok(()));
-    }
-    assert_eq!(register_futex_waiter_in(&mut waiters, waiter(9)), Err(LINUX_ENOMEM));
-    // A stale entry for the running task is replaced, not duplicated or EBUSY.
-    assert_eq!(register_futex_waiter_in(&mut waiters, waiter(2)), Ok(()));
-    assert_eq!(waiters.iter().flatten().filter(|w| w.task_id == 2).count(), 1);
+    let bitset = linux_abi::FUTEX_BITSET_MATCH_ANY;
+    let slots = dynamic.slots.len();
+    dynamic.insert(FutexWaiter { key, task_id: 2, bitset }).unwrap();
+    dynamic.insert(FutexWaiter { key: replacement, task_id: 2, bitset }).unwrap();
+    assert_eq!(dynamic.slots.len(), slots, "replace reuses a free slot without growing");
+    let mut selected = [0_u64; 4];
+    assert_eq!(dynamic.select_requeue(key, key, 4, 0, bitset, &mut selected), (0, 0));
+    assert_eq!(dynamic.select_requeue(replacement, replacement, 4, 0, bitset, &mut selected), (1, 0));
+    assert_eq!(selected[0], 2);
+    assert!(!dynamic.take_task(2), "replacement must not duplicate the old row");
 }
 
 #[test]

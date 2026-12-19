@@ -1,9 +1,9 @@
-//! Linux fork VMA publication hold.
+//! VMA publication hold for fork snapshots and leaf-only discard.
 //!
-//! - **Owner:** `kernel-ps` owns the whole-process VMA snapshot and hold.
+//! - **Owner:** `kernel-ps` owns the exact VMA snapshot and hold.
 //! - **Boundary:** Only the exact process/MM generation may enter the hold.
-//! - **Lifecycle:** Snapshot, publish every slot odd, drain installers, run the
-//!   address-space callback, then restore every original even sequence.
+//! - **Lifecycle:** Snapshot, publish touched slots odd, drain installers, run the
+//!   address-space callback, then publish the next even sequence without changing region identity.
 //! - **Concurrency:** The per-process writer serializes the set and establishes
 //!   process state -> VMA writer -> installer drain -> TLB -> descriptor order.
 //! - **Failure:** Partial hold acquisition unwinds in reverse and calls no body.
@@ -12,7 +12,9 @@
 
 use super::*;
 
-/// Holds every live region at an odd publication sequence while `f` runs.
+/// Holds selected live regions at an odd publication sequence while the
+/// page-table operation runs. Fork holds every region; discard holds only
+/// the intersecting regions and preserves their mapping metadata.
 ///
 /// `lookup` answers "which VMA covers this address"; fork needs the whole set,
 /// because what a child inherits is the reservation, not the pages the parent
@@ -22,9 +24,10 @@ use super::*;
 /// The input is bounded by the fixed per-process slot count. Residue left by a
 /// previous occupant is skipped by the same identity comparison `lookup_slot`
 /// uses, so it is never inherited.
-pub(in crate::multitask) fn with_fork_held_regions<R>(
+pub(in crate::multitask) fn with_held_regions<R>(
     handle: ProcessHandle,
     identity: ProcessIdentity,
+    range: Option<(u64, u64)>,
     f: impl FnOnce(&[PagerVmRegionWire]) -> R,
 ) -> Result<R, PagerVmaError> {
     if handle.generation() != identity.process_generation() {
@@ -40,10 +43,14 @@ pub(in crate::multitask) fn with_fork_held_regions<R>(
         && let Some(index) = slots.index()
     {
         let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(writer.live_count)
-            .map_err(|_| PagerVmaError::Pressure)?;
-        index.collect_all(&mut entries)?;
+        if let Some((start, end)) = range {
+            index.collect_range(start, end, false, &mut entries)?;
+        } else {
+            entries
+                .try_reserve_exact(writer.live_count)
+                .map_err(|_| PagerVmaError::Pressure)?;
+            index.collect_all(&mut entries)?;
+        }
         regions
             .try_reserve_exact(entries.len())
             .map_err(|_| PagerVmaError::Pressure)?;

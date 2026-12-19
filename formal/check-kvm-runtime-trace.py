@@ -60,6 +60,10 @@ def main() -> int:
         "--boot-image", type=Path,
         help="exact image launched by this private run (default: root/build/rustos-system.img)",
     )
+    parser.add_argument(
+        "--dvm-manifest", type=Path,
+        help="exact manifest verified for this launch (default: root/driver-domains/linux/out/artifacts manifest)",
+    )
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--topology", required=True)
     parser.add_argument("--summary", type=Path, required=True)
@@ -252,12 +256,10 @@ def main() -> int:
     current_source_sha256 = source_tree_sha256(args.root.resolve())
     boot_image = args.boot_image or args.root / "build/rustos-system.img"
     rustos_boot_image_sha256 = hashlib.sha256(boot_image.read_bytes()).hexdigest()
-    dvm_manifest_sha256 = hashlib.sha256(
-        (
-            args.root
-            / "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.manifest"
-        ).read_bytes()
-    ).hexdigest()
+    dvm_manifest = args.dvm_manifest or (
+        args.root / "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.manifest"
+    )
+    dvm_manifest_sha256 = hashlib.sha256(dvm_manifest.read_bytes()).hexdigest()
     stale_inputs: list[str] = []
     if legacy_schema:
         stale_inputs.append("trace uses legacy v4 schema without versioned evidence contract")

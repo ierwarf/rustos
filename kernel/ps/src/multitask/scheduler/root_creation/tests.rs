@@ -688,7 +688,7 @@ fn actual_fork_parent_cohort_retains_original_policy_and_mask_through_child_root
     kernel(|actor, turn| {
         let root_admission = Admission::capture(actor, None, Some(policy())).unwrap();
         let (parent, h) = construct_child(actor, &root_admission, turn, ID, None, true, |_, _| {});
-        let admission = Admission::capture(actor, Some(ID), None).unwrap();
+        let admission = Admission::capture(actor, Some(ForkOrigin { process_id: ID, thread_id: ID }), None).unwrap();
         assert!(identity::cohort::busy(parent));
         assert_eq!(identity::execution::count(parent), 2);
         assert_eq!(admission.policy, root_admission.policy);
@@ -705,6 +705,53 @@ fn actual_fork_parent_cohort_retains_original_policy_and_mask_through_child_root
         assert_eq!(identity::execution::count(parent), 0);
         release(child, ID + 1, ch);
         release(parent, ID, h);
+    });
+}
+
+#[test]
+fn actual_fork_uses_the_calling_siblings_affinity_before_first_dispatch() {
+    fixture(|| {
+        let mut born = None;
+        current_actor(KERNEL, KID, |actor, turn| {
+            let mut p = policy();
+            p.cpu_mask = 0b11;
+            let root_admission = Admission::capture(actor, None, Some(p)).unwrap();
+            born = Some(construct_child(actor, &root_admission, turn, ID, None, false, |_, _| {}));
+        });
+        let (parent, handle) = born.unwrap();
+        let sibling_id = ID + 8;
+        let current = crate::multitask::cpu_local::install_test_current_owner(0, KERNEL);
+        let token = frame_publication::test_read(KERNEL).unwrap();
+        let pin = frame_publication::pin_for_identity(token, KID).unwrap();
+        let sibling = stack_resources::cpu_leases::with_test_bank(0, pin, false, || {
+            // This sibling is activated, unlike the suspended fixtures here.
+            // Use the canonical user-frame range accepted by real publication.
+            let mut boot = bootstrap(UserAbi::Linux);
+            boot.entry = x86_64::VirtAddr::new(crate::memory::paging::USER_SPACE_BASE + 0x2000);
+            boot.stack_pointer = x86_64::VirtAddr::new(crate::memory::paging::USER_SPACE_BASE + 0x5000);
+            super::super::thread_creation::tests::active_sibling(parent, sibling_id, boot)
+        });
+        drop(current);
+        runqueue::affinity_payload::set_affinity(sibling, 0b10, u64::MAX, false);
+        current_actor(KERNEL, KID, |actor, turn| {
+            let source = ForkOrigin { process_id: ID, thread_id: sibling_id };
+            let admission = Admission::capture(actor, Some(source), None).unwrap();
+            let (child, child_handle) = construct_child(
+                actor, &admission, turn, ID + 1, Some(ID), true, |_, _| {},
+            );
+            let observed = (admission.task_mask, admission.process_mask, identity::cohort::busy(sibling),
+                identity::cohort::busy(parent), runqueue::affinity_payload::affinity_snapshot(child).0);
+            drop(admission);
+            let wrong_refused = Admission::capture(actor, Some(ForkOrigin {
+                process_id: ID + 100, thread_id: sibling_id,
+            }), None).is_none();
+            release(child, ID + 1, child_handle);
+            // Assert after exact fixture custody has been returned.
+            assert!(wrong_refused);
+            assert_eq!(observed, (0b10, u64::MAX, true, false, 0b10));
+        });
+        super::super::thread_creation::tests::release_born(sibling, sibling_id, handle);
+        release(parent, ID, handle);
     });
 }
 
@@ -782,7 +829,7 @@ fn original_user_actor_fork_retains_two_real_parent_loans_without_double_cohort_
         current_actor(parent, ID, |actor, turn| {
             assert!(actor.is_user());
             assert_eq!(identity::execution::count(parent), 2);
-            let admission = Admission::capture(actor, Some(ID), None).unwrap();
+            let admission = Admission::capture(actor, Some(ForkOrigin { process_id: ID, thread_id: ID }), None).unwrap();
             assert!(admission._parent.is_none());
             let (child, handle) =
                 construct_child(actor, &admission, turn, ID + 1, Some(ID), true, |_, _| {
@@ -844,7 +891,7 @@ pub(in crate::multitask::scheduler) fn unbudgeted_refused() {
         let mut invalid = policy();
         invalid.cpu_mask = 0;
         assert!(Admission::capture(actor, None, Some(invalid)).is_none());
-        assert!(Admission::capture(actor, Some(ID), None).is_none());
+        assert!(Admission::capture(actor, Some(ForkOrigin { process_id: ID, thread_id: ID }), None).is_none());
     });
 }
 #[test]

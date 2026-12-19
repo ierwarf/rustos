@@ -221,6 +221,43 @@ fn vfs_response_envelope_rejects_oversized_payload_before_slice_use() {
 }
 
 #[test]
+fn only_nonblocking_native_input_read_chooses_receive_thread_authority() {
+    use ipc_ops::ReplyAuthority::{Detachable, ReceiveThread};
+    assert_eq!(ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_INPUTD), Detachable);
+    assert_eq!(inputd_read_reply_authority(true, INPUTD_ACCESS_NATIVE), ReceiveThread);
+    assert_eq!(inputd_read_reply_authority(false, INPUTD_ACCESS_NATIVE), Detachable);
+    for nonblocking in [false, true] {
+        assert_eq!(inputd_read_reply_authority(nonblocking, INPUTD_ACCESS_EVDEV), Detachable);
+        assert_eq!(inputd_read_reply_authority(nonblocking, u16::MAX), Detachable);
+    }
+    let source = include_str!("../ipc_helpers.rs");
+    let reading = source
+        .split_once("fn read_input_device_via_inputd(").unwrap().1
+        .split_once("fn validate_inputd_header").unwrap().0;
+    assert_eq!(source.matches("inputd_read_reply_authority(nonblocking, inputd_access)").count(), 1);
+    let register = reading.find("InputReadAttempt::register").unwrap();
+    let call = reading.find("call_service_endpoint_at_epoch_with_authority").unwrap();
+    let retire = reading.find("attempt.retire()").unwrap();
+    let commit = reading.find("populated_input_read_bytes(outcome)").unwrap();
+    let header = reading.find("decode_inputd_read").unwrap();
+    assert!(register < call && call < retire && retire < commit && commit < header);
+}
+
+#[test]
+fn only_committed_populated_copyout_can_survive_a_lost_reply() {
+    let record = size_of::<rustos_user_abi::ui::UiInputEvent>();
+    assert_eq!(populated_input_read_bytes(InputReadOutcome::Copied(record)), Some(record));
+    for uncommitted in [
+        InputReadOutcome::Pending,
+        InputReadOutcome::Retired,
+        InputReadOutcome::PrepareWritable(record),
+        InputReadOutcome::Copied(0),
+    ] {
+        assert_eq!(populated_input_read_bytes(uncommitted), None);
+    }
+}
+
+#[test]
 fn compact_input_read_replies_require_exact_framing() {
     let request = InputdIpcRequest {
         op: INPUTD_IPC_OP_READ,

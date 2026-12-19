@@ -272,17 +272,39 @@ static void check_virtual_memory_features(void)
         expect(GetWriteWatch(0, ww, 4 * 4096, addrs, &count, &gran) == 0
                && count == 2 && gran == 4096 && addrs[0] == ww && addrs[1] == ww + 2 * 4096,
                "vm.write-watch-get", (unsigned long long)count);
+        DWORD old_ww_protect = 0;
+        const SIZE_T ww_size = 4 * 4096;
+        int narrowed = VirtualProtect(ww, ww_size, PAGE_READONLY, &old_ww_protect)
+            && old_ww_protect == PAGE_READWRITE;
+        expect(narrowed, "vm.write-watch-protect-readonly", old_ww_protect);
+        count = 8;
+        expect(GetWriteWatch(0, ww, ww_size, addrs, &count, &gran) == 0
+               && count == 2 && addrs[0] == ww && addrs[1] == ww + 2 * 4096,
+               "vm.write-watch-keeps-dirty-after-protect", (unsigned long long)count);
+        int hidden = VirtualProtect(ww, ww_size, PAGE_NOACCESS, &old_ww_protect)
+            && old_ww_protect == PAGE_READONLY;
+        int restored = VirtualProtect(ww, ww_size, PAGE_READWRITE, &old_ww_protect)
+            && old_ww_protect == PAGE_NOACCESS;
+        expect(hidden && restored, "vm.write-watch-protect-round-trip", old_ww_protect);
+        count = 8;
+        expect(GetWriteWatch(0, ww, ww_size, addrs, &count, &gran) == 0
+               && count == 2 && addrs[0] == ww && addrs[1] == ww + 2 * 4096,
+               "vm.write-watch-keeps-dirty-after-round-trip", (unsigned long long)count);
         count = 8;
         expect(GetWriteWatch(WRITE_WATCH_FLAG_RESET, ww, 4 * 4096, addrs, &count, &gran) == 0
                && count == 2, "vm.write-watch-get-reset", (unsigned long long)count);
         count = 8;
         expect(GetWriteWatch(0, ww, 4 * 4096, addrs, &count, &gran) == 0 && count == 0,
                "vm.write-watch-cleared", (unsigned long long)count);
-        ww[4096 + 3] = 0x33;
-        expect(ResetWriteWatch(ww, 4 * 4096) == 0, "vm.write-watch-reset", GetLastError());
-        count = 8;
-        expect(GetWriteWatch(0, ww, 4 * 4096, addrs, &count, &gran) == 0 && count == 0,
-               "vm.write-watch-reset-cleared", (unsigned long long)count);
+        // Report a failed protection restore instead of dereferencing a
+        // page that may still be PAGE_NOACCESS.
+        if (restored) {
+            ww[4096 + 3] = 0x33;
+            expect(ResetWriteWatch(ww, 4 * 4096) == 0, "vm.write-watch-reset", GetLastError());
+            count = 8;
+            expect(GetWriteWatch(0, ww, 4 * 4096, addrs, &count, &gran) == 0 && count == 0,
+                   "vm.write-watch-reset-cleared", (unsigned long long)count);
+        }
         VirtualFree(ww, 0, MEM_RELEASE);
     }
 

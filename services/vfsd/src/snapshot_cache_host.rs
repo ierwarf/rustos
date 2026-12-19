@@ -11,6 +11,7 @@ fn duplicate_snapshot_fd(_fd: i32) -> Result<i32, i32> {
     panic!("host tests must inject their own duplicators");
 }
 
+// TEST-HARNESS: include the production cache verbatim; only its host-safe paths run here.
 #[allow(dead_code)]
 #[path = "snapshot_cache.rs"]
 mod snapshot_cache;

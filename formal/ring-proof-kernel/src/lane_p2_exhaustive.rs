@@ -6,64 +6,7 @@
 
 use crate::lane_p2::kv::p2_drain_ack::DrainAck;
 use crate::lane_p2::kv::p2_retry_backoff::Backoff;
-use crate::lane_p2::kv::p2_wake_audit::WakeAudit;
 use std::vec::Vec;
-
-/// Every sequence of up to six operations on a wake audit - a wait that ended
-/// notified, expired short, or expired at the full backstop, then a read that
-/// found the work finished or not - against the contract: a miss is reported
-/// exactly once, by the first read after a full-backstop expiry that found the
-/// work finished.
-#[test]
-fn wake_audit_matches_its_contract_for_every_wait_and_read_sequence() {
-    #[derive(Clone, Copy, Debug)]
-    enum Op {
-        Wait { expired: bool, full: bool },
-        Read { finished: bool },
-    }
-    const OPS: [Op; 6] = [
-        Op::Wait { expired: false, full: true },
-        Op::Wait { expired: true, full: false },
-        Op::Wait { expired: true, full: true },
-        Op::Wait { expired: false, full: false },
-        Op::Read { finished: false },
-        Op::Read { finished: true },
-    ];
-    let mut sequences: Vec<Vec<Op>> = std::vec![std::vec![]];
-    let mut frontier = sequences.clone();
-    for _ in 0..6 {
-        let mut next = Vec::new();
-        for prefix in &frontier {
-            for op in OPS {
-                let mut extended = prefix.clone();
-                extended.push(op);
-                next.push(extended);
-            }
-        }
-        sequences.extend(next.iter().cloned());
-        frontier = next;
-    }
-    assert!(sequences.len() > 50_000);
-    for sequence in sequences {
-        let mut audit = WakeAudit::new();
-        // Oracle state: whether the latest wait was a full-backstop expiry that no
-        // read has examined yet.
-        let mut pending = false;
-        for op in &sequence {
-            match *op {
-                Op::Wait { expired, full } => {
-                    audit.after_wait(expired, if full { 1_000 } else { 400 }, 1_000);
-                    pending = expired && full;
-                }
-                Op::Read { finished } => {
-                    let expect = pending && finished;
-                    assert_eq!(audit.observe(finished), expect, "{sequence:?}");
-                    pending = false;
-                }
-            }
-        }
-    }
-}
 
 /// Every interleaving of up to eleven steps of a producer (enqueue one event, then
 /// advance the sequence) and a drainer (sample the sequence, fetch, apply,

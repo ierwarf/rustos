@@ -428,7 +428,7 @@ partially retired Job can also defer on EBUSY without charge, up to the
 
 | ID | Service | Capability (`ServiceCapability`) | Owns |
 |----|---------|----------------------------------|------|
-| 1 | `syscalld` | `LINUX_SYSCALL_POLICY` | Linux cold validation, credentials, rlimits, clock/MM policy, Win32 syscalls (`getrandom`/`uname` are kernel-local) |
+| 1 | `syscalld` | `LINUX_SYSCALL_POLICY` | Residual Linux offload/broker policy and Win32 syscalls. Ordinary Linux credentials, rlimits, and direct VM operations use kernel-owned per-process state. |
 | 2 | `vfsd` | `VFS_POLICY` | File namespace, cwd, dir/file cursors, mount/umount, metadata |
 | 3 | `netd` | `NET_POLICY` | `AF_INET`/`AF_INET6`/`AF_NETLINK` sockets + DVM Ethernet networking (`AF_UNIX` is kernel-local `UnixSocketHandle`) |
 | 4 | `devmgrd` | `DEVICE_POLICY` | `/dev` registry, device open, ioctl auth |
@@ -473,7 +473,9 @@ not extension points and must continue to return `ENOSYS`.
   `MADV_DONTNEED`/`MADV_DONTNEED_LOCKED`/`MADV_FREE` discard present anonymous
   private leaves (`unmap_present_user_pages_at` + `sync_mapping_kmem()`, leaving
   shared/file-private mappings intact and rejecting `mlock`ed ranges for
-  `MADV_DONTNEED`/`MADV_FREE`); advisory hints are validated in `syscalld`.
+  `MADV_DONTNEED`/`MADV_FREE`), with the exact MM generation and only the
+  intersecting VMA publications held until page withdrawal is complete.
+  Advisory range validation is in the kernel compatibility handler.
 - `mincore` (real leaf residency, ENOMEM for unmapped), `msync` (flag/alignment
   checks; `VFS_SHARED_BACKING_FLAG_SYNC` flushes writable FAT `MAP_SHARED`
   frames back to FAT while TmpFs shares frames directly),

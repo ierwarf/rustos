@@ -2330,11 +2330,11 @@ reason = "Actual shared root constructor, process/slot reservation, parent/execu
 
 [[source_mappings]]
 path = "kernel/ps/src/multitask/scheduler/root_creation.rs"
-models = ["process-lifecycle-transaction/ProcessLifecycleTransaction", "scheduler-admission/SchedulerAdmission", "affinity-claim-admission/AffinityClaimAdmission", "frame-reader-claim/FrameReaderClaim", "mm-activation-close/MmActivationClose"]
+models = ["task-affinity-lifecycle/TaskAffinityLifecycle", "process-lifecycle-transaction/ProcessLifecycleTransaction", "scheduler-admission/SchedulerAdmission", "affinity-claim-admission/AffinityClaimAdmission", "frame-reader-claim/FrameReaderClaim", "mm-activation-close/MmActivationClose"]
 
 [[source_mappings]]
 path = "kernel/ps/src/multitask/scheduler/root_creation/tests.rs"
-models = ["process-lifecycle-transaction/ProcessLifecycleTransaction", "scheduler-admission/SchedulerAdmission", "affinity-claim-admission/AffinityClaimAdmission", "cross-cpu-task-retirement/CrossCpuTaskRetirement"]
+models = ["task-affinity-lifecycle/TaskAffinityLifecycle", "process-lifecycle-transaction/ProcessLifecycleTransaction", "scheduler-admission/SchedulerAdmission", "affinity-claim-admission/AffinityClaimAdmission", "cross-cpu-task-retirement/CrossCpuTaskRetirement"]
 
 [[risk_surfaces]]
 path = "kernel/ps/src/multitask/scheduler/root_slots/tests.rs"

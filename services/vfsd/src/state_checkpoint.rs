@@ -32,7 +32,7 @@ impl VfsState {
             billing: None,
             delegated: false,
             delegated_descriptions: BTreeMap::new(),
-            cwd: BTreeMap::new(),
+            cwd: vfsd::lifecycle::CwdTable::new(),
             handles: BTreeMap::new(),
             inotify: vfsd::inotify::InotifyRegistry::new(),
             win32_dir_watches: vfsd::inotify::Win32DirWatchRegistry::new(),

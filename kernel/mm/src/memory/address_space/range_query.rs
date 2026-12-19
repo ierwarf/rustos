@@ -144,7 +144,7 @@ impl ProcessAddressSpace {
         out: &mut [u8],
     ) -> Result<bool, AddressSpaceError> {
         use super::pager_fault_mapping::{
-            classify_user_table_entry, read_user_directory_entry, read_user_table_entry,
+            classify_user_table_entry, read_user_pt_entry_word, read_user_table_entry,
         };
         validate_user_page_range(start, out.len())?;
         let Some(pdpt) = read_user_table_entry(self.root_phys(), super::p4_index(start)).ok().flatten()
@@ -158,7 +158,7 @@ impl ProcessAddressSpace {
             |index| read_user_table_entry(pdpt, index).ok().flatten(),
             |pd, index| {
                 // Use one acquire snapshot for both the type and address.
-                let entry = read_user_directory_entry(pd, index);
+                let entry = read_user_pt_entry_word(pd, index);
                 if entry & PageTableFlags::HUGE_PAGE.bits() != 0 {
                     if super::huge::decode_huge_leaf(entry).is_ok() {
                         Slot::Leaf
@@ -173,7 +173,7 @@ impl ProcessAddressSpace {
             |pt, index, out| {
                 let mut all_resident = true;
                 for (offset, byte) in out.iter_mut().enumerate() {
-                    let resident = read_user_directory_entry(pt, index + offset) != 0;
+                    let resident = read_user_pt_entry_word(pt, index + offset) != 0;
                     *byte = u8::from(resident);
                     all_resident &= resident;
                 }

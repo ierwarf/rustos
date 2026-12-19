@@ -576,55 +576,19 @@ impl Win32DirWatchRegistry {
     }
 
     pub fn emit_path_event(&mut self, path: &str, linux_mask: u32, is_dir: bool) -> Vec<u64> {
-        let mut action_and_filter = Vec::new();
-        if (linux_mask & linux_abi::IN_CREATE) != 0 {
-            let f = if is_dir {
-                FILE_NOTIFY_CHANGE_DIR_NAME
-            } else {
-                FILE_NOTIFY_CHANGE_FILE_NAME
-            };
-            action_and_filter.push((FILE_ACTION_ADDED, f));
-        }
-        if (linux_mask & linux_abi::IN_DELETE) != 0 {
-            let f = if is_dir {
-                FILE_NOTIFY_CHANGE_DIR_NAME
-            } else {
-                FILE_NOTIFY_CHANGE_FILE_NAME
-            };
-            action_and_filter.push((FILE_ACTION_REMOVED, f));
-        }
-        if (linux_mask & linux_abi::IN_MOVED_FROM) != 0 {
-            let f = if is_dir {
-                FILE_NOTIFY_CHANGE_DIR_NAME
-            } else {
-                FILE_NOTIFY_CHANGE_FILE_NAME
-            };
-            action_and_filter.push((FILE_ACTION_RENAMED_OLD_NAME, f));
-        }
-        if (linux_mask & linux_abi::IN_MOVED_TO) != 0 {
-            let f = if is_dir {
-                FILE_NOTIFY_CHANGE_DIR_NAME
-            } else {
-                FILE_NOTIFY_CHANGE_FILE_NAME
-            };
-            action_and_filter.push((FILE_ACTION_RENAMED_NEW_NAME, f));
-        }
-        if (linux_mask & linux_abi::IN_MODIFY) != 0 {
-            action_and_filter.push((
-                FILE_ACTION_MODIFIED,
-                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-            ));
-        }
-        if (linux_mask & linux_abi::IN_ATTRIB) != 0 {
-            action_and_filter.push((
-                FILE_ACTION_MODIFIED,
-                FILE_NOTIFY_CHANGE_ATTRIBUTES
-                    | FILE_NOTIFY_CHANGE_CREATION
-                    | FILE_NOTIFY_CHANGE_LAST_ACCESS
-                    | FILE_NOTIFY_CHANGE_SECURITY,
-            ));
-        }
-        if action_and_filter.is_empty() {
+        let name_filter = if is_dir { FILE_NOTIFY_CHANGE_DIR_NAME } else { FILE_NOTIFY_CHANGE_FILE_NAME };
+        let action_and_filter = [
+            (linux_abi::IN_CREATE, FILE_ACTION_ADDED, name_filter),
+            (linux_abi::IN_DELETE, FILE_ACTION_REMOVED, name_filter),
+            (linux_abi::IN_MOVED_FROM, FILE_ACTION_RENAMED_OLD_NAME, name_filter),
+            (linux_abi::IN_MOVED_TO, FILE_ACTION_RENAMED_NEW_NAME, name_filter),
+            (linux_abi::IN_MODIFY, FILE_ACTION_MODIFIED,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE),
+            (linux_abi::IN_ATTRIB, FILE_ACTION_MODIFIED,
+                FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_CREATION
+                    | FILE_NOTIFY_CHANGE_LAST_ACCESS | FILE_NOTIFY_CHANGE_SECURITY),
+        ];
+        if !action_and_filter.iter().any(|row| linux_mask & row.0 != 0) {
             return Vec::new();
         }
 
@@ -636,16 +600,17 @@ impl Win32DirWatchRegistry {
             if !watch.watch_tree && rel.contains('/') {
                 continue;
             }
-            let win_rel = rel.replace('/', "\\");
+            let mut win_rel = None;
             let mut matched = false;
-            for &(action, needed_filter) in &action_and_filter {
-                if (watch.filter & needed_filter) == 0 {
+            for &(event, action, needed_filter) in &action_and_filter {
+                if linux_mask & event == 0 || watch.filter & needed_filter == 0 {
                     continue;
                 }
                 if watch.events.len() >= MAX_WIN32_DIR_EVENTS {
                     watch.overflowed = true;
                 } else {
-                    watch.events.push_back((action, win_rel.clone()));
+                    let name = win_rel.get_or_insert_with(|| rel.replace('/', "\\"));
+                    watch.events.push_back((action, name.clone()));
                 }
                 matched = true;
             }
@@ -743,6 +708,90 @@ mod tests {
             },
             name,
         )
+    }
+
+    #[test]
+    #[ignore = "manual emit-only host benchmark"]
+    fn notification_owner_emit_benchmark() {
+        extern crate std;
+        use std::{hint::black_box,time::Instant};
+        const N: usize=4096;
+        fn record(tag: &str, rows: &mut [u128]) {
+            rows.sort_unstable();
+            let n=rows.len();
+            std::println!("{tag} p50={} p99={} max={} ns",
+                rows[(n*50).div_ceil(100)-1],rows[(n*99).div_ceil(100)-1],rows[n-1]);
+        }
+        for unrelated in [0,128,1024] {
+            let mut reg=InotifyRegistry::new();
+            reg.create_instance(1).unwrap();
+            reg.add_watch(1, file_target("/root/hit",123),
+                linux_abi::IN_MODIFY).unwrap();
+            for i in 0..unrelated {
+                reg.add_watch(1,file_target("/root/unrelated",1000+i),
+                    linux_abi::IN_MODIFY).unwrap();
+            }
+            let mut times=alloc::vec![0;N];
+            for i in 0..N+64 {
+                let t=Instant::now();
+                let woke=reg.emit_path_event(2,1,black_box(123),"/root/hit",0,None,None,
+                    linux_abi::IN_MODIFY,false,0,None);
+                let elapsed=t.elapsed().as_nanos();
+                assert_eq!(woke.as_slice(), &[1]);
+                let mut out=[0;32];
+                let bytes=reg.read_events(1,&mut out).unwrap();
+                assert_eq!(bytes,16);
+                if i>=64 {times[i-64]=elapsed;}
+            }
+            record(&alloc::format!("linux-notify/{unrelated}"),&mut times);
+        }
+        for mode in [0,1] {
+            let mut reg=Win32DirWatchRegistry::new();
+            let filter=if mode==0 {FILE_NOTIFY_CHANGE_FILE_NAME} else {FILE_NOTIFY_CHANGE_LAST_WRITE};
+            reg.arm_or_update(2,"/root",filter,true).unwrap();
+            let mut times=alloc::vec![0;N];
+            for i in 0..N+64 {
+                let t=Instant::now();
+                let woke=reg.emit_path_event(black_box("/root/sub/hit"),linux_abi::IN_CREATE,false);
+                let elapsed=t.elapsed().as_nanos();
+                if mode==0 {
+                    assert_eq!(woke.as_slice(), &[2]);
+                    assert!(reg.drain_serialized(2,128).is_some());
+                } else {
+                    assert!(woke.is_empty());
+                    assert!(reg.drain_serialized(2,128).is_none());
+                }
+                if i>=64 {times[i-64]=elapsed;}
+            }
+            record(&alloc::format!("win32-notify/{mode}"),&mut times);
+        }
+    }
+
+
+    #[test]
+    fn win32_directory_notify_preserves_filter_order_and_path_translation() {
+        let mut w = Win32DirWatchRegistry::new();
+        let names = FILE_NOTIFY_CHANGE_FILE_NAME;
+        let edits = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+        w.arm_or_update(1, "/root", names | edits, true).unwrap();
+        w.arm_or_update(2, "/root", names | edits, false).unwrap();
+        w.arm_or_update(3, "/root", FILE_NOTIFY_CHANGE_DIR_NAME, true).unwrap();
+        w.arm_or_update(4, "/rootish", names | edits, true).unwrap();
+        let all = linux_abi::IN_CREATE | linux_abi::IN_DELETE | linux_abi::IN_MOVED_FROM
+            | linux_abi::IN_MOVED_TO | linux_abi::IN_MODIFY | linux_abi::IN_ATTRIB;
+        assert_eq!(w.emit_path_event("/root/f/x", all, false), [1]);
+        let actions: Vec<_> = w.watches[&1].events.iter().map(|(a, path)| {
+            assert_eq!(path, "f\\x");
+            *a
+        }).collect();
+        assert_eq!(actions, [
+            FILE_ACTION_ADDED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME,
+            FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_MODIFIED, FILE_ACTION_MODIFIED,
+        ]);
+        assert_eq!(w.emit_path_event("/root/f/dir", linux_abi::IN_CREATE, true), [3]);
+        assert_eq!(w.emit_path_event("/root/f/x", linux_abi::IN_ACCESS, false), []);
+        assert!(w.drain_serialized(2, 4096).is_none());
+        assert!(w.drain_serialized(4, 4096).is_none());
     }
 
     #[test]

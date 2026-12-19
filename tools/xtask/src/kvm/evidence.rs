@@ -477,7 +477,11 @@ fn dvm_display_provider_ready(log: &str, geometry: DisplayGeometry) -> bool {
                     .is_some_and(|flags| flags & 0x6 == 0x6)
             })
     });
-    provider && log.contains("name=product-display-ready")
+    provider && (display_activation_observed(log)
+        || (log.contains(RUSTOS_GPU_ACTIVE_MARKER)
+            && crate::formal_contracts::verified_milestones_in_order(
+                log, &["name=product-display-ready"],
+            )))
 }
 
 fn dvm_display_relay_ready(log: &str, physical_amdgpu: bool, geometry: DisplayGeometry) -> bool {

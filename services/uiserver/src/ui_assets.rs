@@ -601,11 +601,14 @@ mod tests {
 
     #[test]
     fn the_asset_loader_has_no_sleep_between_reads() {
-        let production = include_str!("ui_assets.rs").split("#[cfg(test)]").next().unwrap();
+        // Inline test helpers can occur before the actual production reader.
+        let (production, _) = include_str!("ui_assets.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("asset unit-test module");
         for forbidden in ["thread::sleep", "retry_transient", "retry_interval"] {
             assert!(!production.contains(forbidden), "{forbidden} reintroduces the read retry timer");
         }
-        assert!(production.contains("read_when_ready"));
+        assert!(production.contains("boot_volume::read_when_ready(&mut watch"));
     }
 
     #[test]

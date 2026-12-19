@@ -44,6 +44,12 @@ impl ProcessAddressSpace {
         Ok(())
     }
 
+    /// Admit a private futex wake word without loading it or requiring a
+    /// writable mapping. This proves accessibility only, not queue ownership.
+    pub fn validate_futex_read_word(&self, address: u64) -> Result<(), AddressSpaceError> {
+        self.atomic_user_u32(address, UserBufferAccess::Read).map(|_| ())
+    }
+
     pub fn atomic_load_user_u32(&self, address: u64) -> Result<u32, AddressSpaceError> {
         // A load only needs a readable word: FUTEX_WAIT on a read-only mapping
         // or on a not-yet-split COW page (every writable page after fork) is
@@ -95,7 +101,7 @@ impl ProcessAddressSpace {
         );
         let pointer = higher_half_ptr(phys).cast::<AtomicU32>();
         // SAFETY: the caller holds the process-state lock, admission proved a
-        // present writable page and natural alignment, and the direct map
+        // present user page, the required access, and alignment; the direct map
         // retains the physical frame for the complete atomic operation.
         Ok(unsafe { &*pointer })
     }

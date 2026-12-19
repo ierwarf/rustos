@@ -1,12 +1,12 @@
 //! Linux memory-introspection syscalls: `mincore`, `mlock*`, `msync`,
 //! `membarrier` and `mremap`.
 //!
-//! - **Owner:** `kernel-compat` owns the argument envelope and the read-only
-//!   queries. `syscalld` owns mapping policy: it picks every `mremap` target
-//!   and edits its `VmaMap`, and ring0's `MM_BROKER_OP_MOVE` (see
-//!   `mm_broker_ops`) is the only thing that relocates page-table leaves. The
-//!   per-process lock ledger (`kernel-ps` `MemlockLedger`) is owned by the
-//!   process state and mutated here under its lock.
+//! - **Owner:** `kernel-compat` validates the syscall and reads the current MM.
+//!   The direct adapter (`mm_direct_ops`) chooses the `mremap` target and
+//!   plans VMA changes under `MmOpGuard`, without an IPC to `syscalld`.
+//!   `MM_BROKER_OP_MOVE` still owns the checked page-table relocation. The
+//!   per-process lock ledger (`kernel-ps` `MemlockLedger`) is mutated under
+//!   the process-state lock.
 //! - **Boundary:** Addresses, lengths and flags arrive from an untrusted guest
 //!   and are validated against Linux's order of checks before any query.
 //! - **Mapped-ness:** a page is mapped when a pager VMA covers it (ring0's
@@ -18,10 +18,13 @@
 //! - **Evidence:** unit tests cover range tiling and syscall argument admission.
 //! - **Concurrency:** the region snapshot takes the pager-VMA writer lock and no
 //!   process-state lock; the leaf scans take the process-state read section for
-//!   one bounded chunk and never call out of it. Nothing here nests the two.
-//! - **Failure:** a refused sub-request returns its own errno; a refused move
-//!   changes neither address range (the broker rolls back, `syscalld` retires
-//!   the extension it mapped for the move).
+//!   one bounded chunk and never call out of it. Destructive discard instead
+//!   holds the exact target state and intersecting VMA publications together
+//!   until leaf withdrawal and TLB acknowledgement complete.
+//! - **Failure:** a refused sub-request returns its errno. The broker rolls
+//!   back any moved leaves; the direct adapter retires the new extension
+//!   on move failure. Earlier fixed-target replacement or source shrink
+//!   steps are separate effects, not rolled back by the leaf transaction.
 //! - **mlock:** this kernel never evicts, swaps or reclaims a resident user
 //!   page (memory pressure only ever kills a whole process through the OOM
 //!   watchdog), so a lock is a truthful promise for every mapping kind and is
@@ -587,15 +590,10 @@ pub(super) fn syscall_linux_madvise_populate(start: u64, len: u64, write: bool) 
     })())
 }
 
-/// Anonymous private slices clipped to `[start, end)`, ascending.
-fn anonymous_private_pieces(spans: &[Span], start: u64, end: u64) -> InlineList<(u64, u64), 8> {
-    let mut pieces = InlineList::<(u64, u64), 8>::new((0, 0));
-    for span in spans {
-        if span.anonymous_private && span.start < end && span.end > start {
-            pieces.push((span.start.max(start), span.end.min(end)));
-        }
-    }
-    pieces
+/// One anonymous private slice clipped to the requested discard range.
+fn anonymous_private_piece(span: Span, start: u64, end: u64) -> Option<(u64, u64)> {
+    (span.anonymous_private && span.start < end && span.end > start)
+        .then(|| (span.start.max(start), span.end.min(end)))
 }
 
 fn madvise_discard_range(
@@ -608,57 +606,66 @@ fn madvise_discard_range(
         let Some((start, end)) = validate_madvise_range(start, len)? else {
             return Ok(());
         };
-        let retained = multitask::retain_current_user_process_state().ok_or(LINUX_ESRCH)?;
-        let mut spans = InlineList::<Span, 8>::new(Span {
-            start: 0,
-            end: 0,
-            prot: 0,
-            anonymous_private: false,
-            file_private: false,
-        });
-        retained
-            .visit_pager_vma_regions_in_range(start, end, |region| spans.push(span_of(region)))
-            .map_err(|_| LINUX_ENOMEM)?;
-        let spans = spans.as_slice();
-        if require_anon_private && spans.iter().any(|span| !span.anonymous_private) {
-            return Err(LINUX_EINVAL);
-        }
-        let pieces = anonymous_private_pieces(spans, start, end);
-        let pieces = pieces.as_slice();
-        retained
-            .try_with_process_state_mut(|process_state| {
-                if !allow_locked && process_state.memlock().locked_bytes_in(start, end) > 0 {
-                    return Err(LINUX_EINVAL);
-                }
-                for &(piece_start, piece_end) in pieces {
+        let pid = multitask::current_user_process_id().ok_or(LINUX_ESRCH)?;
+        multitask::with_pager_region_range_held(pid, start, end, |process_state, regions| {
+            if require_anon_private && regions.iter().any(|region| !span_of(region).anonymous_private) {
+                return Err(LINUX_EINVAL);
+            }
+            if !allow_locked && process_state.memlock().locked_bytes_in(start, end) > 0 {
+                return Err(LINUX_EINVAL);
+            }
+            let mut touched = false;
+            let result = (|| {
+                for (piece_start, piece_end) in regions.iter().map(span_of)
+                    .filter_map(|span| anonymous_private_piece(span, start, end))
+                {
                     let page_count =
                         usize::try_from((piece_end - piece_start) / PAGE).map_err(|_| LINUX_EINVAL)?;
+                    touched = true;
                     process_state
                         .address_space_mut()
                         .unmap_present_user_pages_at(VirtAddr::new(piece_start), page_count)
                         .map_err(address_space_error_to_linux_errno)?;
                 }
-                if !pieces.is_empty() {
-                    process_state.sync_mapping_kmem();
+                Ok::<(), i64>(())
+            })();
+            if touched {
+                process_state.sync_mapping_kmem();
+            }
+            result?;
+            // Preserve Linux's partial effects: mapped anonymous pieces were
+            // discarded even if a hole elsewhere makes this answer ENOMEM.
+            // Walk only gaps in the held publication, against the same root.
+            let mut cursor = start;
+            let space = process_state.address_space();
+            for (left, right) in regions.iter().map(|r| (r.start, r.end))
+                .chain(core::iter::once((end, end)))
+            {
+                let gap_end = left.min(end);
+                if cursor < gap_end {
+                    if process_state.vmas().is_covered(start, end) {
+                        return Ok(());
+                    }
+                    let pages = usize::try_from((gap_end - cursor) / PAGE).map_err(|_| LINUX_ENOMEM)?;
+                    if cursor < paging::USER_SPACE_BASE
+                        || space.first_unmapped_user_page(VirtAddr::new(cursor), pages)
+                            .map_err(address_space_error_to_linux_errno)?.is_some()
+                    {
+                        return Err(LINUX_ENOMEM);
+                    }
                 }
-                Ok(())
-            })
-            .ok_or(LINUX_ESRCH)??;
-        // Fast path: if published Ring0 `pager_vma` spans alone already cover
-        // `[start, end)`, every page is mapped and we avoid scanning `ps.vmas`
-        // or the page table for unmapped holes.
-        if !spans_have_hole(spans, start, end) {
-            return Ok(());
-        }
-        if retained.with_process_state(|ps| ps.vmas().is_covered(start, end)) {
-            return Ok(());
-        }
-        let holes = unmapped_ranges_with_spans(spans, start, end)?;
-        if holes.is_empty() {
+                cursor = cursor.max(right);
+                if cursor >= end {
+                    break;
+                }
+            }
             Ok(())
-        } else {
-            Err(LINUX_ENOMEM)
-        }
+        }).map_err(|err| match err {
+            multitask::PagerVmaError::Unstable => LINUX_EAGAIN,
+            multitask::PagerVmaError::Pressure => LINUX_ENOMEM,
+            multitask::PagerVmaError::Malformed => LINUX_EINVAL,
+            _ => LINUX_ESRCH,
+        })?
     })())
 }
 
@@ -946,9 +953,9 @@ pub(super) fn source_hint(spans: &[Span], start: u64, end: u64) -> u32 {
     hint
 }
 
-/// `mremap(2)`. `syscalld` plans (target, `MREMAP_FIXED` replacement, shrink,
-/// extension) and calls `MM_BROKER_OP_MOVE` when the mapping has to move; the
-/// move relocates page-table leaves and frame claims atomically, never copies.
+/// `mremap(2)`. The direct MM adapter plans the target and any replacement,
+/// shrink or extension; `MM_BROKER_OP_MOVE` transfers resident leaves and
+/// their frame claims without copying their data.
 ///
 /// A growing mapping whose last page is locked stays locked, as Linux extends
 /// the locked VMA: the extension is admitted against `RLIMIT_MEMLOCK` first and
@@ -1156,8 +1163,9 @@ mod tests {
             span(A + 6 * PAGE, A + 8 * PAGE, true, 1),
         ];
         assert_eq!(
-            anonymous_private_pieces(&spans, A + PAGE, A + 7 * PAGE).as_slice(),
-            &[(A + PAGE, A + 3 * PAGE), (A + 6 * PAGE, A + 7 * PAGE)]
+            spans.into_iter().filter_map(|span| anonymous_private_piece(span, A + PAGE, A + 7 * PAGE))
+                .collect::<Vec<_>>(),
+            [(A + PAGE, A + 3 * PAGE), (A + 6 * PAGE, A + 7 * PAGE)]
         );
 
         assert_eq!(

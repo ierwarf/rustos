@@ -49,6 +49,7 @@ const EACCES: i32 = 13;
 const ENOENT: i32 = 2;
 const ENOMEM: i32 = 12;
 const ENOSYS: i32 = 38;
+const EOVERFLOW: i64 = 75;
 const ETIMEDOUT: i32 = 110;
 const SYS_GETPID: u64 = 39;
 const AT_FDCWD: u64 = -100_i64 as u64;
@@ -276,13 +277,26 @@ fn handle_wire_request(
 
 fn drain_lifecycle_events() {
     let mut cursor = LIFECYCLE_DRAIN.lock();
-    if cursor.drain(apply_lifecycle_event).is_err() {
-        // This consumer has independent lifecycle evidence. Any failed drain,
-        // especially EOVERFLOW, makes cached per-process policy identities
-        // suspect; forget them all before accepting another request.
-        PROCESS_SIGNAL_POLICY.lock().clear();
-        THREAD_SIGNAL_POLICY.lock().clear();
-        ipc::debug_line("procd: lifecycle evidence reset after drain failure");
+    finish_lifecycle_drain(cursor.drain(apply_lifecycle_event));
+}
+
+fn finish_lifecycle_drain(result: Result<(), i64>) {
+    match result {
+        Ok(()) => {}
+        Err(EOVERFLOW) => {
+            // EOVERFLOW is the broker's explicit loss/rebase result. Until
+            // exact reconciliation exists, retain the established reset
+            // behavior for this case only.
+            PROCESS_SIGNAL_POLICY.lock().clear();
+            THREAD_SIGNAL_POLICY.lock().clear();
+            ipc::debug_line("procd: lifecycle evidence reset after overflow");
+        }
+        Err(_) => {
+            // A failed copyout/claim does not discard the broker prefix.
+            // Fork and exec also apply their policy synchronously here; a
+            // transient drain failure must not erase unrelated live records.
+            ipc::debug_line("procd: lifecycle drain will retry without resetting policy");
+        }
     }
 }
 
@@ -1650,6 +1664,32 @@ mod tests {
         assert_eq!(response.status, 0);
         assert_eq!(THREAD_SIGNAL_POLICY.lock()[&(pid, pid)].sigaltstack_size, 0);
         THREAD_SIGNAL_POLICY.lock().remove(&(pid, pid));
+    }
+
+    #[test]
+    fn a_failed_lifecycle_copyout_keeps_live_policy_until_exact_exit() {
+        let (pid, tid) = (70_201, 70_202);
+        let mut process = ProcessSignalPolicy::default();
+        process.sigactions[10].handler = 0x4000;
+        PROCESS_SIGNAL_POLICY.lock().insert(pid, process);
+        THREAD_SIGNAL_POLICY.lock().insert((pid, tid), ThreadSignalPolicy {
+            sigaltstack_sp: 0x1_0000,
+            sigaltstack_size: MINSIGSTKSZ,
+            sigaltstack_flags: 0,
+            ..ThreadSignalPolicy::default()
+        });
+
+        finish_lifecycle_drain(Err(14)); // EFAULT: the prefix was not copied out.
+        assert_eq!(PROCESS_SIGNAL_POLICY.lock()[&pid].sigactions[10].handler, 0x4000);
+        assert!(THREAD_SIGNAL_POLICY.lock()[&(pid, tid)].has_sigaltstack());
+
+        apply_lifecycle_event(&LifecycleEventWire {
+            event: LIFECYCLE_EVENT_EXIT,
+            pid,
+            ..LifecycleEventWire::default()
+        });
+        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&pid));
+        assert!(!THREAD_SIGNAL_POLICY.lock().contains_key(&(pid, tid)));
     }
 
     #[test]

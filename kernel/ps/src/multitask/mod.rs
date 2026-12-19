@@ -14,8 +14,8 @@ mod housekeeping_kick;
 mod kick_slot;
 pub use self::housekeeping_kick::{
     housekeeping_kicked, kick_housekeeping, kick_housekeeping_executor, kick_service_cleanup, prioritize_housekeeping,
-    register_housekeeping_task, register_service_cleanup_task, service_cleanup_kicked,
-    take_housekeeping_kick, take_service_cleanup_kick, task_slot_available,
+    register_housekeeping_task, register_pager_refill_task, register_service_cleanup_task, service_cleanup_kicked,
+    take_housekeeping_kick, take_pager_refill_kick, take_service_cleanup_kick, task_slot_available,
 };
 mod cpu_local;
 mod current;
@@ -78,7 +78,7 @@ pub use self::current::{
     complete_retired_task_cleanup, current_console_session, current_linux_thread_state,
     current_pager_charge_snapshot, current_pager_committed_vma_snapshot,
     current_pager_fault_install_permit, current_pager_vma_snapshot,
-    current_scheduling_context_runtime_snapshot, current_thread_cpu_time_ns,
+    current_process_cpu_time_ns, current_scheduling_context_runtime_snapshot, current_thread_cpu_time_ns,
     current_kernel_stack_guard_probe_address, current_task_id,
     current_thread_may_have_pending_signals, current_user_abi, current_user_address_space,
     current_user_id, current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows, current_user_log_ids, current_user_process_id, current_user_process_identity,
@@ -110,7 +110,7 @@ pub use self::current::{
     with_current_mm, with_current_process_credentials, with_current_process_state,
     with_current_user_linux_state_mut,
     with_current_user_process_and_linux_thread_state_mut, with_current_user_process_state,
-    with_current_user_process_state_mut, with_fork_parent_state, with_fork_parent_vfork_state,
+    with_current_user_process_state_mut, with_fork_parent_state, with_fork_parent_vfork_state, with_pager_region_range_held,
     with_process_state_by_pid,
     with_process_state_by_pid_mut, with_process_state_for_teardown_mut, with_process_state_by_generation_mut, ExecRefusal, PagerChargeSnapshot,
 };

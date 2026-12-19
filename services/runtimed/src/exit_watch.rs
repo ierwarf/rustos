@@ -23,7 +23,6 @@
 //!   timer-driven rediscovery of exits.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use rustos_user_abi::syscall::{
@@ -37,18 +36,9 @@ mod exit_watch_ledger;
 use exit_watch_ledger::Ledger;
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { watched: BTreeMap::new() });
-/// Mirrors `LEDGER.watched.len()` so the loop can skip the syscall when no
-/// watch is outstanding.
-static OUTSTANDING: AtomicUsize = AtomicUsize::new(0);
 
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn publish_outstanding(ledger: &Ledger) {
-    // ORDERING: Relaxed - a hint that only gates a syscall; the ledger mutex
-    // orders the data and a stale zero is corrected by the next enroll's wake.
-    OUTSTANDING.store(ledger.watched.len(), Ordering::Relaxed);
 }
 
 fn watch_call(args: &RustosProcExitWatchArgs) -> Result<u64, i32> {
@@ -92,7 +82,6 @@ pub(crate) fn enroll(pid: i32) -> Result<(), i32> {
         u32::try_from(generation).map_err(|_| libc::EINVAL)
     })?;
     if !enrolled { return Err(libc::EEXIST); }
-    publish_outstanding(&ledger);
     Ok(())
 }
 
@@ -111,22 +100,36 @@ pub(crate) fn cancel(pid: i32) {
         };
         let _ = watch_call(&args);
     });
-    publish_outstanding(&ledger);
 }
 
-/// Every terminal record the kernel has published for this broker's children,
-/// as `(pid, wait status)`. Nonblocking; a no-op while nothing is watched.
-pub(crate) fn take() -> Vec<(i32, i32)> {
-    let mut exited = Vec::new();
-    if OUTSTANDING.load(Ordering::Relaxed) == 0 {
-        return exited;
+#[derive(Default)]
+pub(super) struct ExitBatch {
+    pub(super) exited: Vec<(i32, i32)>,
+    /// A full kernel batch may leave more to take, even when all returned
+    /// records were stale and did not produce a user-visible exit.
+    pub(super) more: bool,
+}
+
+fn take_batch_with(
+    ledger: &mut Ledger,
+    take: impl FnOnce(&mut [RustosProcExitRecord]) -> Result<u64, i32>,
+) -> ExitBatch {
+    if ledger.watched.is_empty() {
+        return ExitBatch::default();
     }
-    loop {
-        // Keep the ledger and kernel TAKE serialized with enrollment/cancel.
-        // Otherwise TAKE can remove the old kernel record, a reused PID can
-        // enroll, and settlement can then discard the still-owed old record.
-        let mut ledger = ledger();
-        let mut records = [RustosProcExitRecord::default(); PROC_EXIT_WATCH_TAKE_MAX as usize];
+    let mut records = [RustosProcExitRecord::default(); PROC_EXIT_WATCH_TAKE_MAX as usize];
+    let count = match take(&mut records) {
+        Ok(count) => usize::try_from(count).unwrap_or(0).min(records.len()),
+        Err(_) => 0,
+    };
+    ExitBatch { exited: ledger.settle(&records[..count]), more: count == records.len() }
+}
+
+/// Take at most one ABI batch of terminal records. Keep syscall and settlement
+/// in the same ledger lock as enrollment/cancel: neither can replace a
+/// generation between removal of the kernel record and local settlement.
+pub(super) fn take() -> ExitBatch {
+    take_batch_with(&mut ledger(), |records| {
         let args = RustosProcExitWatchArgs {
             abi_version: PROC_EXIT_WATCH_ABI_VERSION,
             op: PROC_EXIT_WATCH_OP_TAKE,
@@ -134,17 +137,8 @@ pub(crate) fn take() -> Vec<(i32, i32)> {
             out_capacity: PROC_EXIT_WATCH_TAKE_MAX,
             ..RustosProcExitWatchArgs::default()
         };
-        let count = match watch_call(&args) {
-            Ok(count) => usize::try_from(count).unwrap_or(0).min(records.len()),
-            Err(_) => 0,
-        };
-        exited.extend(ledger.settle(&records[..count]));
-        publish_outstanding(&ledger);
-        drop(ledger);
-        if count < records.len() {
-            return exited;
-        }
-    }
+        watch_call(&args)
+    })
 }
 
 #[cfg(test)]
@@ -164,6 +158,28 @@ mod tests {
 
     fn record(pid: u64, generation: u32, status: i32) -> RustosProcExitRecord {
         RustosProcExitRecord { pid, generation, status }
+    }
+
+    #[test]
+    fn a_full_stale_batch_requeues_without_spending_another_abi_call() {
+        let mut ledger = Ledger::default();
+        assert!(ledger.enroll(41, 7));
+        let full = take_batch_with(&mut ledger, |rows| {
+            rows.fill(record(41, 6, 0));
+            Ok(rows.len() as u64)
+        });
+        assert!(full.more);
+        assert!(full.exited.is_empty());
+        assert_eq!(ledger.watched.get(&41), Some(&7));
+        let final_batch = take_batch_with(&mut ledger, |rows| {
+            rows[0] = record(41, 7, 0x0b);
+            Ok(1)
+        });
+        assert!(!final_batch.more);
+        assert_eq!(final_batch.exited, [(41, 0x0b)]);
+        let empty = take_batch_with(&mut ledger, |_| panic!("empty ledger must skip TAKE"));
+        assert!(!empty.more);
+        assert!(empty.exited.is_empty());
     }
 
     #[test]
@@ -215,7 +231,8 @@ mod tests {
     fn take_without_a_watch_performs_no_syscall_and_reports_nothing() {
         // Host test: no kernel behind the syscall, so reaching it would not
         // return an empty answer through the success path.
-        assert!(take().is_empty());
+        let batch = take();
+        assert!(batch.exited.is_empty() && !batch.more);
     }
 
     #[test]

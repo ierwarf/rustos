@@ -137,6 +137,8 @@ pub(super) fn validate(run: &ParsedRun, suite: &str, linux: bool) -> Result<()> 
                     "thread_clone_exit_join" | "fork_cow_private_write" => 64,
                     _ => 128,
                 }
+            } else if matches!(suite, contract::READINESS | contract::READINESS_PLACEMENT) {
+                contract::READINESS_ITERS as u64
             } else if suite == contract::SOCKET_BUFFERED {
                 contract::DATA_ITERS as u64
             } else if suite == contract::DATA {
@@ -646,6 +648,25 @@ mod tests {
         ] {
             assert!(check(&broken).is_err());
         }
+    }
+
+    #[test]
+    fn readiness_suite_requires_one_complete_sample_set() {
+        let probe = contract::READINESS_PROBES[0];
+        let begin = "ipcbench: begin\nipcbench: tsc_khz=4000000\nipcbench: result name=vmexit_cpuid iters=50000 min=40 p50=100 p99=150 max=500 mean=110 min_ns=10 p50_ns=25";
+        let ready = format!(
+            "ipcbench: result name={probe} iters={} min=40 p50=100 p99=150 max=500 mean=110 min_ns=10 p50_ns=25",
+            contract::READINESS_ITERS
+        );
+        let check = |rows: &str| {
+            super::super::parse_log(&format!("{begin}\n{rows}\nipcbench: end\n"))
+                .and_then(|run| validate(&run, contract::READINESS, false))
+        };
+        check(&ready).unwrap();
+        assert!(check("").is_err());
+        assert!(check(&format!("{ready}\n{ready}")).is_err());
+        assert!(check(&ready.replace("iters=1024", "iters=1023")).is_err());
+        assert!(check(&ready.replace(probe, "wrong_probe")).is_err());
     }
 
     #[test]

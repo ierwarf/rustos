@@ -31,6 +31,10 @@ fn clock_patch_preserves_fragment_padding_and_unaffected_pixels() {
     expected[32..34].copy_from_slice(&[0xff00_0023, 0xff00_0024]);
     expected[42..44].copy_from_slice(&[0xff00_002b, 0xff00_002c]);
     assert_eq!(atlas, expected);
+    // All source colors are XRGB (alpha byte 0), while retained atlas
+    // texels are opaque. Reapplying an unchanged clock must report no damage.
+    assert_eq!(patch_desktop_fragment(&cache, &mut atlas, 10, &entry, clock).unwrap(), None);
+    assert_eq!(atlas, expected);
 }
 
 #[test]
@@ -960,4 +964,79 @@ fn client_decorated_wayland_window_has_no_compositor_chrome() {
         hit,
         Some((_, crate::layout::WindowChromeHit::Client))
     ));
+}
+
+
+#[test]
+fn focus_only_console_repaint_is_byte_identical_to_full_rebuild() {
+    for (width, height) in [(1280, 720), (220, 110), (98, 65)] {
+        let frame = Rect { x: 10, y: 20, width, height };
+        for content in [
+            b"shell> hello\n".as_slice(),
+            b"\x1b[44mcolored cursor cell\x1b[0m".as_slice(),
+            b"".as_slice(),
+        ] {
+            let make = || {
+                let mut w=crate::app::ConsoleWindow::new(7, "Focus check".into(), frame, 1);
+                w.output_cache=content.to_vec();
+                w
+            };
+            let mut fast=make();
+            let mut reference=make();
+            for (idx, focused) in [false,true,false,true,false].into_iter().enumerate() {
+                if idx==3 {
+                    fast.terminal.toggle_cursor();
+                    reference.terminal.toggle_cursor();
+                }
+                reference.invalidate_surface();
+                super::chrome::rebuild_console_window_surface(&mut fast, focused);
+                super::chrome::rebuild_console_window_surface(&mut reference, focused);
+                let changed = fast.surface_cache.pixels.iter().zip(&reference.surface_cache.pixels)
+                    .enumerate().filter(|(_, (a,b))| a != b).collect::<Vec<_>>();
+                if let Some(&(offset, (left,right))) = changed.first() {
+                    let max = changed.last().unwrap().0;
+                    panic!("focus={focused} dimensions={width}x{height} turn={idx} input_len={} changed={} first=({}, {}) last=({}, {}) fast={left:#x} full={right:#x} client={:?} cursor={:?}",
+                        content.len(), changed.len(), offset%width, offset/width, max%width, max/width,
+                        crate::layout::window_client_rect(Rect { x:0,y:0,width,height }),
+                        fast.terminal.cursor_cell_rect());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual isolated paint benchmark"]
+fn focus_only_console_repaint_benchmark() {
+    use std::time::Instant;
+    const N: usize=128;
+    for (width,height) in [(1280,720),(1920,1080)] {
+        let frame=Rect { x:0, y:0, width, height };
+        let mut fast=crate::app::ConsoleWindow::new(7, "Focus benchmark".into(), frame, 1);
+        let mut slow=crate::app::ConsoleWindow::new(8, "Focus benchmark".into(), frame, 1);
+        let text=b"terminal rendering test: colored text\n".repeat(100);
+        fast.output_cache=text.clone();
+        slow.output_cache=text;
+        let mut a=[0u128;N];
+        let mut b=[0u128;N];
+        super::chrome::rebuild_console_window_surface(&mut fast,false);
+        super::chrome::rebuild_console_window_surface(&mut slow,false);
+        for i in 0..N {
+            let focused=i%2==0;
+            for cached in [i%2==0,i%2!=0] {
+                let win=if cached { &mut fast } else { &mut slow };
+                if !cached { win.invalidate_surface(); }
+                let t=Instant::now();
+                super::chrome::rebuild_console_window_surface(win,focused);
+                let elapsed=t.elapsed().as_nanos();
+                if cached { a[i]=elapsed; } else { b[i]=elapsed; }
+            }
+            assert_eq!(fast.surface_cache.pixels,slow.surface_cache.pixels);
+        }
+        for (tag,v) in [("full",&mut b),("focus-only",&mut a)] {
+            v.sort_unstable();
+            println!("console-focus {width}x{height} {tag} p50_ns={} p99_ns={} max_ns={}",
+                v[(N*50).div_ceil(100)-1],v[(N*99).div_ceil(100)-1],v[N-1]);
+        }
+    }
 }

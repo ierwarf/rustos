@@ -381,12 +381,9 @@ macro_rules! lane_p2_concurrency {
 macro_rules! lane_p2_shuttle {
     ($name:ident, $tool:ident, $src:ident, $run:path) => {
         mod $name {
-            use crate::lane_p2::$src::p2_wake_audit::WakeAudit;
             use $tool::sync::atomic::{AtomicBool, Ordering};
             use $tool::sync::{Arc, Condvar, Mutex};
             use $tool::thread;
-
-            const BACKSTOP_MS: u64 = 1_000;
 
             struct Latch {
                 bit: Mutex<bool>,
@@ -409,21 +406,13 @@ macro_rules! lane_p2_shuttle {
                 }
             }
 
-            /// One request: park for the latch, then re-read the result, as
-            /// `CompletionPacer` callers do. Returns the lost wakes reported.
-            fn wait_for_completion(latch: &Latch, done: &AtomicBool) -> u32 {
-                let mut audit = WakeAudit::new();
-                let mut lost = 0;
+            /// Model the publish/notify obligation without the backstop;
+            /// a protocol error must not hide behind timer-based progress.
+            fn wait_for_completion(latch: &Latch, done: &AtomicBool) {
                 loop {
                     latch.wait();
-                    // The park ended on the latch, not on the backstop.
-                    audit.after_wait(false, BACKSTOP_MS, BACKSTOP_MS);
-                    let finished = done.load(Ordering::Acquire);
-                    if audit.observe(finished) {
-                        lost += 1;
-                    }
-                    if finished {
-                        return lost;
+                    if done.load(Ordering::Acquire) {
+                        return;
                     }
                 }
             }
@@ -431,9 +420,9 @@ macro_rules! lane_p2_shuttle {
             /// The provider publishes first and notifies second. Whether the
             /// notification lands before or after the waiter parks, and
             /// whether a stale latch from an earlier use is still set, the
-            /// waiter finishes and nothing is reported lost.
+            /// waiter finishes without needing the backstop.
             #[test]
-            fn publish_then_notify_never_strands_the_waiter_or_reports_a_false_miss() {
+            fn publish_then_notify_never_strands_the_waiter() {
                 for stale in [false, true] {
                     $run(move || {
                         let latch = Arc::new(Latch::new(stale));
@@ -445,7 +434,7 @@ macro_rules! lane_p2_shuttle {
                                 latch.notify();
                             })
                         };
-                        assert_eq!(wait_for_completion(&latch, &done), 0, "a wake was reported lost");
+                        wait_for_completion(&latch, &done);
                         provider.join().unwrap();
                     });
                 }

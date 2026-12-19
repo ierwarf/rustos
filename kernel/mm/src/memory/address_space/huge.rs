@@ -17,7 +17,7 @@
 
 use core::sync::atomic::Ordering;
 
-use super::pager_fault_mapping::{read_user_directory_entry, with_user_table_entry_atomic};
+use super::pager_fault_mapping::{read_user_pt_entry_word, with_user_table_entry_atomic};
 use super::*;
 
 pub const ANON_HUGE_BYTES: u64 = 2 * 1024 * 1024;
@@ -63,7 +63,7 @@ pub(super) fn decode_huge_leaf(raw: u64) -> Result<HugeLeaf, AddressSpaceError> 
 pub(super) fn huge_leaf_at(root: PhysAddr, virt: VirtAddr) -> Result<Option<HugeLeaf>, AddressSpaceError> {
     let Some(pdpt) = read_user_table_entry(root, p4_index(virt))? else { return Ok(None); };
     let Some(pd) = read_user_table_entry(pdpt, p3_index(virt))? else { return Ok(None); };
-    let raw = read_user_directory_entry(pd, p2_index(virt));
+    let raw = read_user_pt_entry_word(pd, p2_index(virt));
     if raw & PageTableFlags::HUGE_PAGE.bits() == 0 {
         return Ok(None);
     }
@@ -106,7 +106,7 @@ pub fn try_map_current_anon_huge_at(
             leaf.page_flags.difference(PageTableFlags::ACCESSED | PageTableFlags::DIRTY) == flags
         })
     };
-    let observed = read_user_directory_entry(pd, p2_index(start));
+    let observed = read_user_pt_entry_word(pd, p2_index(start));
     if observed != 0 {
         return matches(observed).then_some(0);
     }
@@ -213,14 +213,14 @@ impl ProcessAddressSpace {
                 continue;
             };
             let index = p2_index(virt);
-            let raw = read_user_directory_entry(pd, index);
+            let raw = read_user_pt_entry_word(pd, index);
             if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
                 if mutation.is_none() {
                     mutation = Some(begin_address_space_mutation(root));
                 }
                 // Re-read under the protocol; only hardware A/D bits can
                 // change while the caller holds this VMA's writer authority.
-                let raw = read_user_directory_entry(pd, index);
+                let raw = read_user_pt_entry_word(pd, index);
                 let leaf = decode_huge_leaf(raw)?;
                 let table = phys::anon_huge_table(self.pml4_frame_phys, cursor, leaf.head)
                     .ok_or(AddressSpaceError::InvalidFrameOwnership)?;

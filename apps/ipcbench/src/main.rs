@@ -852,9 +852,9 @@ fn probe_spawn_activation_to_first_turn(tsc_khz: u64) {
     }
 }
 
-/// Measures the published child terminal path from the child's final user
-/// instruction through exit retirement, wait status publication, and the
-/// parent-triggered reap opportunity.  No private reaper syscall is used.
+/// Times from the child's TSC stamp before its memfd write and _exit to the
+/// parent's successful wait return. The legacy label is retained for archives;
+/// the interval ends at logical status consumption, not physical reclamation.
 fn probe_exit_retire_to_reap(tsc_khz: u64) {
     let mapping = match unsafe { LifecycleStampMapping::new() } {
         Ok(mapping) => mapping,

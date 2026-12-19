@@ -15,6 +15,8 @@ cargo xtask bench --suite core_memory --rustos-vcpus 1
 cargo xtask bench --suite core_lifecycle --rustos-vcpus 1
 cargo xtask bench --suite core_data --rustos-vcpus 1
 cargo xtask bench --suite core_socket_buffered --rustos-vcpus 1
+cargo xtask bench --suite core_readiness --rustos-vcpus 8
+cargo xtask bench --suite core_readiness_placement --rustos-vcpus 8
 cargo xtask bench --suite core_scheduler --rustos-vcpus 8
 cargo xtask bench --suite core_state --rustos-vcpus 8
 cargo xtask bench --suite core_gui --rustos-vcpus 8
@@ -116,7 +118,9 @@ rootd의 응답·감독 상태 게시 시간을 기록한다. 서로 다른 표�
   익명 페이지 첫 쓰기 fault, **fork 밖에서 준비하고 child의 첫 store만 재는**
   `cow_first_write`. COW는 parent/child의 서로 다른 값과 child stamp를 검증한다.
 - `core_lifecycle`: 기존 fork+wait, fork+exec+wait, thread+join,
-  exec 교체, child first-turn, exit→reap, 전체 fork+COW 검증 트랜잭션.
+  exec 교체, child first-turn, exit→wait 반환, 전체 fork+COW 검증 트랜잭션.
+  기존 이름 `exit_retire_to_reap`은 child가 memfd에 stamp를 쓰기 직전부터
+  parent가 종료 상태를 받은 wait 반환까지다. 실제 커널 슬롯·MM 회수를 재지 않는다.
   `fork_cow_private_write`와 COW 첫 store의 시간을 혼동하지 않는다.
 - `core_data`: `/tmp`의 warm-cache regular-file 4K/64K/1M read/write,
   같은 파일 open+close, 128개 4 KiB 파일의 batch open+close,
@@ -144,6 +148,25 @@ rootd의 응답·감독 상태 게시 시간을 기록한다. 서로 다른 표�
   fork 단계는 child exit+wait를 포함하고, 별도 exit 단계는 nonzero terminal status의
   reap도 검증한다. 비교 전 child/thread를 정리해 runnable 부하를 늘리는 시험과
   영구 상태세 시험을 구별한다. Linux에는 RustOS IPC를 에뮬레이트하지 않는다.
+
+`core_readiness`는 미리 읽을 수 있게 채운 fd의 조회가 아니라, 비어 있는
+nonblocking pipe를 지속 등록한 epoll과 별도 writer의 새 readiness를 잰다.
+warmup 32회 뒤 연속 1,024회, writer의 8-byte write 직전부터 epoll 반환
+직후까지 같은 guest의 ordered TSC interval이다. 두 스레드는 고정 CPU에
+pin하지 않는다. 각 표본은 빈 epoll, 정확한 EPOLLIN token과 순번 payload,
+증가 시점을 검증한다. 제어 handshake·200 µs 대기·읽기/검증은 구간 밖이다.
+200 µs는 waiter에게 park 기회를 줄 뿐 매번 이미 커널에서 잠들었다는 증거는
+아니다. 해당 조건이나 물리 입력·inputd의 provider 신호를 재현했다는 주장도
+아니다. 1/8 vCPU Linux 게스트에는 같은 app ELF와 같은 시나리오를 사용하며
+기존 CPUID/아카이브 gate를 통과한 비교만 인정한다. p50/p99/max는 원시 로그에
+함께 기록하고 느린 표본을 제외하지 않는다.
+
+`core_readiness_placement`는 8-vCPU 게스트에서 같은 측정을 reader/writer
+0/0, 0/1, 1/0 세 배치로 각각 1,024번 수행한다. 먼저 정확한 affinity mask가
+왕복하는지 검증하고 양 스레드에서 구간 전후의 Linux `getcpu` 결과도 확인한다.
+게스트 vCPU만 고정하며 호스트 물리 코어 고정이나 epoll park 완료를 뜻하지 않는다.
+기존 unpinned 결과와 합치지 않으며 독립 부팅에서 CPUID 보정 기준이 어긋나면 비율은
+제시하지 않는다.
 
 `core_gui`는 별도 UI 측정이다. 기존 private KVM probe selector와 acceptance
 profile을 함께 주입하고 DVM의 bounded uinput/evdev 부하를 켠다. GUI 측정과

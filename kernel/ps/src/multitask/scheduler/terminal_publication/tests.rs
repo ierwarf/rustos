@@ -133,6 +133,37 @@ fn actual_terminal_frozen_outgoing_defers_same_producer_before_detach_or_consume
     });
 }
 #[test]
+fn terminal_runtime_cleanup_rearms_a_worker_whose_early_scan_saw_no_payload() {
+    use crate::multitask::kick_slot::KickSlot;
+    root(true, |slot, _| {
+        let kick = KickSlot::new();
+        kick.register(42);
+        let owner =
+            terminal_quarantine::begin(slot, Some(ID), TaskRetireReason::Exited, false).unwrap();
+        // The worker consumed the reservation-time kick before the exact
+        // producer could publish. This models its first clear/scan turn with
+        // the real kick protocol and real retirement payload.
+        assert_eq!(kick.arm_and_target(), Some(42));
+        assert!(kick.take_kick());
+        assert!(retirement_cleanup::claim_slot(slot).is_none());
+
+        // SAFETY: explicit modeled entry/Current with actual physical bank.
+        unsafe {
+            guarded_with_cleanup_wake(owner, &|_| 1, || {
+                assert_eq!(retirement_cleanup::test_consumer_publication(slot), (true, true));
+                let payload = retirement_cleanup::test_cleanup_payload(slot).unwrap();
+                assert_eq!(payload.task_id, ID);
+                assert_eq!(kick.arm_and_target(), Some(42));
+            });
+        }
+        assert!(kick.take_kick(), "published work must wake the worker again");
+        assert!(!kick.take_kick(), "one publication needs only one wake");
+        assert!(retirement_cleanup::reuse::begin(slot, Some(ID)).is_none());
+        // The fixture's normal release path claims and ACKs this exact row.
+    });
+}
+
+#[test]
 fn actual_terminal_effects_publish_both_consumers_last_and_retain_current_backing_until_ack() {
     root(true, |slot, handle| {
         let rsp = runqueue::saved_rsp(slot);

@@ -1,0 +1,5 @@
+# Retiring task slot accounting shares the same custody leaf as the read.
+source	process_cpu_time	root	0	loom,shuttle	kernel/ps/src/multitask/process_placement/cpu_accounting.rs	exact original slot CPU aggregation with no extra lock or allocation
+mirror	process_cpu_time	kernel/ps/src/multitask/process_placement/reclaim.rs	state.cpu_accounting.reserve_reclaim(&mut state.rows[index], admission.nonce(), settled_member_cpu_ns(slot))
+mirror	process_cpu_time	kernel/ps/src/multitask/process_placement.rs	state.cpu_accounting.read(&state.rows, (slot, id), caller_ns, settled_member_cpu_ns)
+proof	process-cpu-time-exact-retirement	loom+shuttle	process_cpu_time	process_cpu_time_reclaim_retains_exact_original_slot_once	reader and same-generation reclaimer account for original final time exactly once and ignore physical slot reset or reuse

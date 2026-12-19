@@ -3008,6 +3008,9 @@ pub(crate) mod tests {
 
         let child_ref = retain_process_by_pid(930_002).expect("retain vfork child");
         assert_eq!(child_ref.vma_owner(), Some((parent, parent_id)));
+        let old_child = child_ref.live_identity().expect("child live");
+        let old_vma = (parent, parent_id);
+        assert_eq!(child_ref.with_published_vma_state_mut(old_child, old_vma, |s| s.futex_namespace_id()), Some(parent_ns));
         child_ref.with_state(|_, state| {
             assert_eq!(state.futex_namespace_id(), parent_ns);
             assert_eq!(state.linux_signal_action(2).unwrap().handler, 0);
@@ -3058,7 +3061,13 @@ pub(crate) mod tests {
 
         assert!(super::super::vfork_wait::take_vfork_done(930_002, 930_001));
         assert_ne!(child_ref.with_state(|_, s| s.futex_namespace_id()), parent_ns);
-        assert_eq!(child_ref.vma_owner().unwrap().0, child);
+        let new_vma = child_ref.vma_owner().expect("child owns the committed image");
+        let new_child = child_ref.live_identity().expect("exec committed");
+        assert_eq!(new_vma, (child, new_child));
+        assert_ne!(old_child, new_child);
+        assert_eq!(child_ref.with_published_vma_state_mut(old_child, new_vma, |_| ()), None);
+        assert_eq!(child_ref.with_published_vma_state_mut(new_child, old_vma, |_| ()), None);
+        assert_eq!(child_ref.with_published_vma_state_mut(new_child, new_vma, |_| ()), Some(()));
         drop(child_ref);
 
         let parent_ref = retain_process(parent).expect("parent still live");
@@ -3101,6 +3110,10 @@ pub(crate) mod tests {
         detach_task(parent).unwrap();
         assert_eq!(reap_exited_processes(), 0, "pinned owner must not be reaped early");
         assert_eq!(super::mm_owner_identity(parent), Some(parent_identity));
+        let child_ref = retain_process(child).expect("pinned child still live");
+        let child_id = child_ref.live_identity().expect("child live");
+        assert_eq!(child_ref.with_published_vma_state_mut(child_id, (parent, parent_identity), |_| ()), Some(()));
+        drop(child_ref);
 
         note_process_exit_status(931_002, 7 << 8).unwrap();
         detach_task(child).unwrap();

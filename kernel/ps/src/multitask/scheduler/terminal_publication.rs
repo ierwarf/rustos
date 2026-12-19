@@ -50,7 +50,19 @@ fn defer(owner: Producer) {
 /// Recipient wake loans/readers, not a global serializer, own recipient access.
 /// Own Current is permitted only with its original physical bank; foreign
 /// execution and every extra binding/Cohort borrower must drain first.
-pub(super) unsafe fn guarded(mut owner: Producer, eligible_cpus: &dyn Fn(usize) -> u64) {
+pub(super) unsafe fn guarded(owner: Producer, eligible_cpus: &dyn Fn(usize) -> u64) {
+    // SAFETY: same original scheduler custody required by this entry.
+    unsafe {
+        guarded_with_cleanup_wake(owner, eligible_cpus, crate::multitask::kick_service_cleanup);
+    }
+}
+
+/// # Safety
+/// Same original scheduler/CPU custody as `guarded`. The injected wake is a
+/// nonblocking producer notification, not an inline service cleanup turn.
+unsafe fn guarded_with_cleanup_wake(
+    mut owner: Producer, eligible_cpus: &dyn Fn(usize) -> u64, wake_cleanup: impl FnOnce(),
+) {
     let slot = owner.slot();
     let id = owner
         .task_id()
@@ -201,6 +213,12 @@ pub(super) unsafe fn guarded(mut owner: Producer, eligible_cpus: &dyn Fn(usize) 
     let publication = owner.publish(cleanup, effects);
     if let Some(turn) = process_turn {
         turn.finish(publication);
+    }
+    if cleanup.is_some() {
+        // Reservation can wake the worker before either consumer is
+        // claimable. Re-arm it after publication, including a deferred stop
+        // completed by another CPU. No policy call or leaf crosses the wake.
+        wake_cleanup();
     }
 }
 

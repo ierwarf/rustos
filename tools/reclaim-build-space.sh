@@ -22,9 +22,10 @@ Usage: tools/reclaim-build-space.sh [--dry-run] [--aggressive]
                  rebuild; refuses to run while a cargo process is active.
   --dry-run      Report sizes and exit without deleting.
 
-Never removed, at any level: driver-domains/linux/out (Buildroot toolchain,
-sysroot, and download cache), build/image, build/rustos-system.img, build/rustos-esp.img, and every
-*.json evidence summary under build/formal.
+Never removed, at any level: driver-domains/linux/out* (Buildroot toolchain,
+sysroot, download cache, or simulation build), build/image,
+build/rustos-system.img, build/rustos-esp.img, or formal evidence summaries.
+
 EOF
 }
 
@@ -47,8 +48,8 @@ cheap_targets=(
     "build/formal/sanitizers/target-address-buildstd-v1"
     "build/formal/sanitizers/target-thread"
     "build/formal/sanitizers/target-thread-buildstd-v1"
-    "build/formal/abi-differential"
-    "build/formal/shuttle"
+    "build/formal/abi-differential/wine-prefix"
+    "build/formal/shuttle/target"
     "formal/loom-proof-kernel/target"
     "formal/shuttle-proof-kernel/target"
     "formal/fuzz/target"
@@ -70,21 +71,31 @@ reclaimed_kb=0
 remove() {
     local path="$1"
     [[ -e "$path" ]] || return 0
+    # A symlink on an ancestor changes what rm would delete, even if the
+    # last path component itself is a real directory.
+    if [[ "$(realpath -e -- "$path")" != "$repo_root/$path" ]]; then
+        printf 'refusing redirected cache path: %s\n' "$path" >&2
+        return 0
+    fi
     # A lane's target directory is only reclaimable while that lane is idle.
     if [[ "$path" == build/formal/* ]] \
         && pgrep -f 'formal/run-.*\.(py|sh)' >/dev/null 2>&1; then
         printf 'skipping active formal lane cache: %s\n' "$path" >&2
         return 0
     fi
-    # KVM scratch belongs to a live run while QEMU is up (its logs, snapshots and
-    # perf captures are still being written).
-    if [[ "$path" == build/kvm/* ]] && pgrep -f 'qemu-system' >/dev/null 2>&1; then
-        if [[ "${kvm_skip_reported:-0}" -eq 0 ]]; then
-            printf 'skipping build/kvm scratch while QEMU is running (first: %s)\n' "$path" >&2
-            kvm_skip_reported=1
-        fi
-        return 0
-    fi
+    # VM scratch and copied bench images may still have live readers. Linux
+    # truncates process names to 15 characters, including cloud-hypervisor.
+    case "$path" in
+        build/kvm/*|build/kv100.*|build/bench-core/*)
+            if pgrep -x 'qemu-system.*|cloud-hyperviso|cloud-hypervisor' >/dev/null 2>&1; then
+                if [[ "${kvm_skip_reported:-0}" -eq 0 ]]; then
+                    printf 'skipping VM scratch while a VMM is running (first: %s)\n' "$path" >&2
+                    kvm_skip_reported=1
+                fi
+                return 0
+            fi
+            ;;
+    esac
     # Refuse anything under the protected tree even if a future edit adds it.
     case "$path" in
         driver-domains/linux/out*|build/image*|build/rustos-system.img|build/rustos-esp.img)

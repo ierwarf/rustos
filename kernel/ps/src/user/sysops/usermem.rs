@@ -129,6 +129,17 @@ fn populate_anonymous_range(
     populate_anonymous_ranges(&[(user_ptr, len)], write)
 }
 
+/// Populate current lazy anonymous pages for a subsequent read, without a
+/// user byte copy, write permission, or breaking COW. Call outside memory and
+/// object locks. This is only a fault-in attempt, not pointer admission:
+/// the subsequent accessor must validate the current mapping again.
+pub fn populate_anonymous_read_range(
+    user_ptr: u64,
+    len: usize,
+) -> Result<bool, paging::AddressSpaceError> {
+    populate_anonymous_range(user_ptr, len, false)
+}
+
 #[inline]
 pub fn direct_user_access_enabled() -> bool {
     user_access::enabled()

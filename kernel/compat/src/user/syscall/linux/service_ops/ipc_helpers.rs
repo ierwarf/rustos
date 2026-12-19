@@ -1867,6 +1867,25 @@ fn input_read_identity(fd: u64, access: u16) -> Option<InputReadDescription> {
     }).flatten()
 }
 
+/// The native, nonblocking read used after epoll has an exact in-kernel
+/// permit and completes on inputd's receiving task; it never detaches.
+fn inputd_read_reply_authority(nonblocking: bool, access: u16) -> ipc_ops::ReplyAuthority {
+    if nonblocking && access == INPUTD_ACCESS_NATIVE {
+        ipc_ops::ReplyAuthority::ReceiveThread
+    } else {
+        ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_INPUTD)
+    }
+}
+
+/// Committed populated bytes are irrevocable even when IPC's final response
+/// was cancelled, lost or refused. An acknowledged empty read is distinct.
+fn populated_input_read_bytes(outcome: InputReadOutcome) -> Option<usize> {
+    match outcome {
+        InputReadOutcome::Copied(n) if n != 0 => Some(n),
+        _ => None,
+    }
+}
+
 pub(in crate::user::syscall::linux::service_ops) fn read_input_device_via_inputd(
     fd: u64,
     user_ptr: u64,
@@ -1894,15 +1913,14 @@ pub(in crate::user::syscall::linux::service_ops) fn read_input_device_via_inputd
         loop {
             let deadline = crate::arch::rtc::Deadline::after_millis(timeout_ms);
             let attempt = InputReadAttempt::register(&mut request, original, provider, user_ptr, deadline)?;
-            let response = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+            let response = ipc_ops::call_service_endpoint_at_epoch_with_authority(
                 IPC_SERVICE_INPUTD, provider.1, as_bytes(&request),
                 ipc_ops::ServiceIpcClass::InteractiveControl, timeout_ms,
+                inputd_read_reply_authority(nonblocking, inputd_access),
             );
             let outcome = attempt.retire();
             drop(attempt);
-            if let InputReadOutcome::Copied(len) = outcome
-                && len != 0
-            {
+            if let Some(len) = populated_input_read_bytes(outcome) {
                 // Bytes are already in the caller's MM. A delayed/broken
                 // reply must not turn that write into a repeatable read error.
                 return Ok(len as u64);

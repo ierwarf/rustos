@@ -663,10 +663,10 @@ static int mesa_transport_matrix(unsigned source, unsigned framebuffer) {
             }
             qsort(call_times, N, sizeof(uint64_t), compare_ns);
             qsort(done_times, N, sizeof(uint64_t), compare_ns);
-            say("virtgpu: matrix op=%s side=%u bytes=%zu n=%d call_p50_ns=%llu done_p50_ns=%llu done_p95_ns=%llu done_p99_ns=%llu",
+            say("virtgpu: matrix op=%s side=%u bytes=%zu n=%d call_p50_ns=%llu done_p50_ns=%llu done_p95_ns=%llu done_p99_ns=%llu done_max_ns=%llu",
                 operations[op], n, bytes, N, (unsigned long long)call_times[49],
                 (unsigned long long)done_times[49], (unsigned long long)done_times[94],
-                (unsigned long long)done_times[98]);
+                (unsigned long long)done_times[98], (unsigned long long)done_times[N - 1]);
         }
     }
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);

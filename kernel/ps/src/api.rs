@@ -79,7 +79,7 @@ pub use crate::multitask::{
     wake_task, wake_user_task, windows_process_affinity, with_current_mm,
     with_current_process_state, with_current_user_linux_state_mut,
     with_current_user_process_and_linux_thread_state_mut, with_current_user_process_state,
-    with_fork_parent_state, with_process_state_by_pid, with_process_state_by_pid_mut,
+    with_fork_parent_state, with_pager_region_range_held, with_process_state_by_pid, with_process_state_by_pid_mut,
     with_process_state_for_teardown_mut,
     with_process_state_by_generation_mut,
     with_validated_fault_address_space, ExecRefusal,
@@ -174,7 +174,8 @@ pub fn expedite_pending_device_irq_reschedule() {
 
 pub use crate::multitask::{
     housekeeping_kicked, kick_housekeeping, kick_service_cleanup, register_housekeeping_task,
-    register_service_cleanup_task, service_cleanup_kicked, take_housekeeping_kick,
+    register_pager_refill_task, register_service_cleanup_task, service_cleanup_kicked,
+    take_housekeeping_kick, take_pager_refill_kick,
     take_service_cleanup_kick, task_slot_available,
 };
 pub use crate::multitask::{register_child_waiter, unregister_child_waiter, wake_child_waiters};
@@ -406,6 +407,10 @@ pub mod snapshot {
         crate::multitask::current_scheduling_context_runtime_snapshot()
     }
 
+    pub fn current_process_cpu_time_ns() -> Option<u64> {
+        crate::multitask::current_process_cpu_time_ns()
+    }
+
     pub fn current_thread_cpu_time_ns() -> Option<u64> {
         crate::multitask::current_thread_cpu_time_ns()
     }
@@ -546,7 +551,7 @@ pub use crate::user::sysops::{drain_user_copy_profile, force_drain_user_copy_pro
 pub use boot::{is_initialized, service_deferred_work, start, start_secondary_cpu};
 pub use fault::{halt_current_retired_task, retire_current_user_task_due_to_fault};
 pub use snapshot::{
-    current_scheduling_context_runtime_snapshot, current_task_id, current_thread_cpu_time_ns,
+    current_process_cpu_time_ns, current_scheduling_context_runtime_snapshot, current_task_id, current_thread_cpu_time_ns,
     current_user_abi, current_user_id, current_user_log_ids, current_user_process_id,
     current_user_snapshot, parent_process_id_of, retain_current_user_process_state,
     user_log_ids_for_task, with_current_process_credentials, with_current_user_process_state_mut,

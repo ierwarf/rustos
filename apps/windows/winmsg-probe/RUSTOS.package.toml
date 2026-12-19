@@ -1,0 +1,18 @@
+id = "winmsg-probe"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "mingw-c-exe"
+source = "main.c"
+extra_args = ["-municode"]
+
+[install]
+path = "apps/winmsg-probe/winmsg-probe.exe"
+partition = "data"
+
+[[desktop.entries]]
+display_name = "Win32 message handoff probe"
+console_hosted = false
+weight_micros = 100

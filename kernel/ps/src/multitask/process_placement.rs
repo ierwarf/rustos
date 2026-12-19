@@ -6,30 +6,9 @@ use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use process_table::ProcessHandle;
 use crate::multitask::slot_dir::AtomicDir;
 use alloc::vec::Vec;
-type Member = (usize, u64);
-
-#[derive(Clone, Copy)]
-struct MemberRow {
-    member: Member,
-    stopped: bool,
-    exit_detached: bool,
-    exec_detached: bool,
-    terminal_detached: bool,
-    reclaiming: Option<u64>,
-}
-
-impl MemberRow {
-    const fn new(member: Member) -> Self {
-        Self {
-            member,
-            stopped: false,
-            exit_detached: false,
-            exec_detached: false,
-            terminal_detached: false,
-            reclaiming: None,
-        }
-    }
-}
+use core::sync::atomic::Ordering;
+mod cpu_accounting;
+use cpu_accounting::{Member, MemberRow, ProcessCpuTime};
 
 struct State {
     handle: Option<ProcessHandle>,
@@ -38,6 +17,7 @@ struct State {
     phase: u8, // 0 open, 1 metadata sealed, 2 published, 3 poisoned, 4 exec census
     joins: u32,
     rows: Vec<MemberRow>,
+    cpu_accounting: ProcessCpuTime,
     spare_terminal: Option<(Vec<Member>, Vec<bool>)>,
     spare_exit: Option<Vec<Member>>,
     terminal: Option<terminal::Record>,
@@ -59,6 +39,7 @@ impl State {
             phase: 0,
             joins: 0,
             rows: Vec::new(),
+            cpu_accounting: ProcessCpuTime::new(),
             spare_terminal: None,
             spare_exit: None,
             terminal: None,
@@ -167,7 +148,65 @@ impl State {
         {
             self.handle = None;
             self.mask = 0;
+            self.cpu_accounting = ProcessCpuTime::new();
         }
+    }
+}
+
+/// Read settled time from an exact membership row. During this leaf's read,
+/// physical reclaim would have to reserve that very row before resetting or
+/// reusing the task slot. This atomic is an observation, not a frame grant.
+fn settled_member_cpu_ns(slot: usize) -> u64 {
+    crate::multitask::task_table::get(slot).settled_cpu_ns.load(Ordering::Acquire)
+}
+
+pub(in crate::multitask) fn cpu_time_snapshot(
+    handle: ProcessHandle, slot: usize, id: u64, caller_ns: u64,
+) -> Option<u64> {
+    cell(handle)?.with(|state| {
+        if state.handle != Some(handle) {
+            return None;
+        }
+        state.cpu_accounting.read(&state.rows, (slot, id), caller_ns, settled_member_cpu_ns)
+    })
+}
+
+#[cfg(test)]
+mod cpu_accounting_tests {
+    use super::*;
+
+    #[test]
+    fn process_time_retains_each_original_member_once_and_never_inherits_another_generation() {
+        let mut state = State::new();
+        state.handle = Some(ProcessHandle::new(2, 7));
+        state.rows.reserve_exact(2);
+        state.insert((11, 99)).unwrap();
+        state.insert((12, 100)).unwrap();
+        let peers = |slot| { assert_eq!(slot, 12); 30 };
+        assert_eq!(state.cpu_accounting.read(&state.rows, (11, 99), 20, peers), Some(50));
+        assert_eq!(state.cpu_accounting.reserve_reclaim(&mut state.rows[1], 18, 35), Some(()));
+        assert_eq!(state.cpu_accounting.reserve_reclaim(&mut state.rows[1], 19, 999), None);
+        assert_eq!(state.cpu_accounting.read(&state.rows, (11, 99), 21, |_| panic!("retired slot counted twice")), Some(56));
+        state.unregister_member(1);
+        assert_eq!(state.cpu_accounting.read(&state.rows, (11, 99), 22, |_| unreachable!()), Some(57));
+        state.remove_member(0);
+        state.release_empty();
+        assert!(state.handle.is_none());
+        state.handle = Some(ProcessHandle::new(2, 8));
+        state.insert((11, 101)).unwrap();
+        assert_eq!(state.cpu_accounting.read(&state.rows, (11, 101), 3, |_| unreachable!()), Some(3));
+        assert_eq!(state.cpu_accounting.read(&state.rows, (11, 99), 3, |_| 0), None);
+    }
+
+    #[test]
+    fn process_time_floor_handles_a_different_reader_until_remote_charge_is_settled() {
+        let mut state = State::new();
+        state.rows.reserve_exact(2);
+        state.insert((11, 99)).unwrap();
+        state.insert((12, 100)).unwrap();
+        assert_eq!(state.cpu_accounting.read(&state.rows, (11, 99), 70, |_| 40), Some(110));
+        assert_eq!(state.cpu_accounting.read(&state.rows, (12, 100), 51, |_| 40), Some(110));
+        assert_eq!(state.cpu_accounting.read(&state.rows, (12, 100), 61, |_| 70), Some(131));
     }
 }
 struct Cell(TrackedSpinLock<State, { LockClass::ProcessPlacement as u8 }>);

@@ -737,11 +737,14 @@ ordered(body(Path('kernel/ipc-runtime/src/ipc/endpoint_receive.rs').read_text(),
     'object.fast_frame.is_none()', 'custody.caller_task_id() == caller'],
     'receipt is a read-only exact Message-to-Reply observation, never an own funding bind or stale caller')
 terminal = (base / 'terminal_publication.rs').read_text()
-ordered(body(terminal, 'guarded'), ['terminal::Turn::begin(handle, (slot, id))',
+ordered(body(terminal, 'guarded'), [
+    'guarded_with_cleanup_wake(owner, eligible_cpus, crate::multitask::kick_service_cleanup)'],
+    'production terminal guard injects only the service cleanup kick')
+ordered(body(terminal, 'guarded_with_cleanup_wake'), ['terminal::Turn::begin(handle, (slot, id))',
     'turn.mark_stopped()', 'donation_ledger::release_task(id)',
     'census.final_donation_members()', 'donation_ledger::release_task(member_id)',
-    'owner.publish(cleanup, effects)', 'turn.finish(publication)'],
-    'original process membership owns last cancellation before final consumers, not PID catalog scan')
+    'owner.publish(cleanup, effects)', 'turn.finish(publication)', 'if cleanup.is_some()', 'wake_cleanup()'],
+    'original process membership owns last cancellation and terminal publication precedes the cleanup kick')
 # Initial CPU production is an independently owned whole family, not a copy of
 # reset behind a new name. Shared hidden descriptors use the sole Ticket engine;
 # Running and hardware permissions remain separate original image/turn loans.
@@ -885,7 +888,7 @@ if any(token in compat_fault for token in ['record_linux_process_fault_terminati
         'current_user_process_thread_count(', 'cleanup_retired_task_runtime_state(',
         'complete_retirement_side_effects(']):
     raise SystemExit('compat exception callback performs external cleanup or reelects the final process member')
-ordered(body(terminal, 'guarded'), ['user_fault_vector: match owner.reason()',
+ordered(body(terminal, 'guarded_with_cleanup_wake'), ['user_fault_vector: match owner.reason()',
     'TaskRetireReason::UserFault { vector, .. } => Some(vector)', 'owner.begin_effects()',
     'owner.publish(cleanup, effects)'], 'original terminal fault sealed before effects and consumers')
 lifecycle_cleanup = body(Path('kernel/compat/src/user/syscall/linux/lifecycle_broker_ops.rs').read_text(),

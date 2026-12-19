@@ -42,6 +42,30 @@ struct DvmArtifacts {
     kernel: PathBuf,
     rootfs: PathBuf,
     control: DvmControlContract,
+    manifest: VerifiedDvmManifest,
+}
+
+/// Provenance of the exact manifest read and validated for this launch.
+/// Do not rediscover the DVM output directory in runtime trace collection.
+#[derive(Debug)]
+pub(crate) struct VerifiedDvmManifest {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl VerifiedDvmManifest {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    fn verify_unchanged(&self) -> Result<()> {
+        verify_manifest_hash(&self.path, &self.sha256)
+            .context("recheck verified Linux DVM manifest before boot")
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -779,6 +803,7 @@ fn run_one_smoke_unarchived(
             &layout.debugcon_log,
             &layout.dvm_serial_log,
             &layout.system_disk,
+            &artifacts.manifest,
         )?;
     }
     if options.job_policy_probe {
@@ -1173,6 +1198,7 @@ pub(crate) fn kvm_run_command(
             config,
             &options,
             &layout,
+            &artifacts.manifest,
             &dvm_sidecars,
             started_at,
             interactive_boot_started,
@@ -1238,6 +1264,7 @@ fn run_interactive_session(
     config: &Config,
     options: &SmokeOptions,
     layout: &KvmLayout,
+    dvm_manifest: &VerifiedDvmManifest,
     dvm_sidecars: &SidecarGuard,
     started_at: Instant,
     interactive_boot_started: Instant,
@@ -1347,6 +1374,7 @@ fn run_interactive_session(
                 &layout.debugcon_log,
                 &layout.dvm_serial_log,
                 &layout.system_disk,
+                dvm_manifest,
             ) {
                 stop_guest(dvm);
                 stop_guest(rustos);
@@ -1497,27 +1525,29 @@ fn dvm_dir(config: &Config) -> PathBuf {
 /// GPU pool simulator image must never share the release `out/`); relative
 /// values resolve against `driver-domains/linux`, like `build.sh`'s `OUT`.
 fn dvm_out_dir(config: &Config) -> PathBuf {
-    match std::env::var_os("RUSTOS_DVM_OUT") {
-        Some(out) if !out.is_empty() => dvm_dir(config).join(out),
-        _ => dvm_dir(config).join("out"),
-    }
+    resolve_dvm_out_dir(&dvm_dir(config), std::env::var_os("RUSTOS_DVM_OUT").as_deref())
 }
 
-fn dvm_artifact_dir(config: &Config) -> PathBuf {
-    dvm_out_dir(config).join("artifacts")
+fn resolve_dvm_out_dir(dvm: &Path, override_dir: Option<&OsStr>) -> PathBuf {
+    dvm.join(override_dir.filter(|out| !out.is_empty()).unwrap_or(OsStr::new("out")))
 }
 
 fn verify_dvm_artifacts(config: &Config) -> Result<DvmArtifacts> {
-    let dev_output_marker = dvm_out_dir(config).join(DVM_DEV_OUTPUT_MARKER);
+    // Resolve the selected output once, even if it is a symlink or is
+    // outside this worktree. All verification and launch paths use it.
+    let selected = dvm_out_dir(config);
+    let out = fs::canonicalize(&selected).with_context(|| {
+        format!("resolve Linux DVM output {}; run `cargo xtask build-dvm` first", selected.display())
+    })?;
+    let dev_output_marker = out.join(DVM_DEV_OUTPUT_MARKER);
     if dev_output_marker.is_file() {
         bail!(
             "Linux DVM artifacts are stale after a development-only package build ({}); run the matching make rebuild-* target before verification or KVM",
             dev_output_marker.display()
         );
     }
-    let artifact_dir = dvm_artifact_dir(config);
-    let manifest_path = artifact_dir.join(DVM_MANIFEST);
-    let values = parse_manifest(&manifest_path)?;
+    let artifact_dir = out.join("artifacts");
+    let (values, manifest) = read_dvm_manifest(artifact_dir.join(DVM_MANIFEST))?;
     let control = validate_manifest_values(&values)?;
 
     let kernel = artifact_dir.join(DVM_KERNEL);
@@ -1575,17 +1605,63 @@ fn verify_dvm_artifacts(config: &Config) -> Result<DvmArtifacts> {
         kernel,
         rootfs,
         control,
+        manifest,
     })
 }
 
-fn parse_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
-    let text = fs::read_to_string(path).with_context(|| {
+fn read_dvm_manifest(path: PathBuf) -> Result<(BTreeMap<String, String>, VerifiedDvmManifest)> {
+    let text = fs::read_to_string(&path).with_context(|| {
         format!(
             "missing Linux DVM manifest {}; run `cargo xtask build-dvm` first",
             path.display()
         )
     })?;
-    parse_manifest_text(&text, &path.display().to_string())
+    let values = parse_manifest_text(&text, &path.display().to_string())?;
+    // Hash the exact bytes that supplied the verified keys, not a second
+    // read which could bind a concurrent replacement instead.
+    let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+    Ok((values, VerifiedDvmManifest { path, sha256 }))
+}
+
+#[cfg(test)]
+mod verified_dvm_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn selected_dvm_output_resolves_default_relative_and_absolute_without_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dvm = tmp.path().join("driver-domains/linux");
+        assert_eq!(resolve_dvm_out_dir(&dvm, None), dvm.join("out"));
+        assert_eq!(resolve_dvm_out_dir(&dvm, Some(OsStr::new(""))), dvm.join("out"));
+        assert_eq!(resolve_dvm_out_dir(&dvm, Some(OsStr::new("out-gpu-probe"))), dvm.join("out-gpu-probe"));
+        let external = tmp.path().join("external");
+        assert_eq!(resolve_dvm_out_dir(&dvm, Some(external.as_os_str())), external);
+    }
+
+    #[test]
+    fn verified_override_manifest_rejects_replacement_or_loss_despite_valid_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dvm = tmp.path();
+        let locate = |override_dir| resolve_dvm_out_dir(dvm, override_dir).join("artifacts").join(DVM_MANIFEST);
+        let default = locate(None);
+        let actual = locate(Some(OsStr::new("out-override")));
+        for (path, data) in [(&default, "schema=default\n"), (&actual, "schema=override\n")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        let (_, default_witness) = read_dvm_manifest(default).unwrap();
+        let (values, witness) = read_dvm_manifest(actual.clone()).unwrap();
+        assert_eq!(values["schema"], "override");
+        assert_eq!(witness.path(), actual.as_path());
+        assert_ne!(witness.sha256(), default_witness.sha256());
+        assert_eq!(witness.sha256(), sha256_file(&actual).unwrap());
+        assert!(witness.verify_unchanged().is_ok());
+        fs::write(&actual, "schema=default\n").unwrap();
+        assert!(witness.verify_unchanged().is_err());
+        fs::remove_file(actual).unwrap();
+        assert!(witness.verify_unchanged().is_err());
+        assert!(default_witness.verify_unchanged().is_ok());
+    }
 }
 
 fn parse_manifest_text(text: &str, source: &str) -> Result<BTreeMap<String, String>> {

@@ -626,36 +626,26 @@ impl ProcessAddressSpace {
             {
                 run_end += 1;
             }
-            let mut failure = None;
-            match self.leaf_pt_mut(first) {
-                Err(error) => failure = Some(error),
-                Ok(table) => {
+            let update = pager_fault_mapping::with_prepared_user_atomic_table(
+                self.root_phys(), first, |table| {
                     for index in done..run_end {
                         let leaf = cloned_leaves.get_mut(index);
                         if leaf.shared_alias.is_none() {
                             continue;
                         }
-                        let entry = &mut table[p1_index(leaf.virtual_address)];
-                        if entry.is_unused() {
-                            failure = Some(AddressSpaceError::NotMapped);
-                            break;
-                        }
-                        if entry.addr().as_u64() != leaf.child_frame_phys {
-                            failure = Some(AddressSpaceError::InvalidFrameOwnership);
-                            break;
-                        }
-                        let old_flags = entry.flags();
-                        let cow_flags = old_flags
-                            .difference(PageTableFlags::WRITABLE)
-                            .union(ROOT_OWNED_USER_LEAF | COW_USER_LEAF);
-                        entry.set_addr(entry.addr(), cow_flags);
-                        leaf.parent_flags = old_flags;
-                        // Count the entry as downgraded only after the write.
+                        leaf.parent_flags = pager_fault_mapping::update_fork_leaf_mode(
+                            &table[p1_index(leaf.virtual_address)],
+                            leaf.child_frame_phys,
+                            PageTableFlags::empty(),
+                            false,
+                        )?;
+                        // Only successful exact CASes are eligible for rollback.
                         done = index + 1;
                     }
-                }
-            }
-            if let Some(error) = failure {
+                    Ok(())
+                },
+            );
+            if let Err(error) = update {
                 restore_parent_flags(self, &cloned_leaves, done);
                 rollback_cloned_leaves(&mut cloned, &cloned_leaves);
                 drop(mutation);
@@ -763,7 +753,7 @@ impl ProcessAddressSpace {
                     }
                 },
             };
-            if pager_fault_mapping::read_user_directory_entry(pt_phys, p1_index(virt)) != 0 {
+            if pager_fault_mapping::read_user_pt_entry_word(pt_phys, p1_index(virt)) != 0 {
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
                 rollback_user_pages(self, &mapped_pages, mutation);
                 return Err(AddressSpaceError::AlreadyMapped);
@@ -1026,21 +1016,13 @@ impl ProcessAddressSpace {
             } else {
                 pd_entry.addr()
             };
-            let pt = unsafe { kernel_vm::phys_to_table_mut(pt_phys) };
-            for offset in 0..page_count {
-                if pt[start_p1 + offset].is_unused() {
+            for index in start_p1..start_p1 + page_count {
+                if pager_fault_mapping::read_user_pt_entry_word(pt_phys, index) == 0 {
                     return Err(AddressSpaceError::NotMapped);
                 }
             }
             let _mutation = begin_address_space_mutation(self.root_phys());
-            for offset in 0..page_count {
-                let entry = &mut pt[start_p1 + offset];
-                if eof_guard::is_guard_leaf(entry.addr().as_u64(), entry.flags()) {
-                    continue;
-                }
-                let updated = preserve_4k_leaf_pat(entry.flags(), page_flags);
-                entry.set_addr(entry.addr(), updated);
-            }
+            pager_fault_mapping::protect_mapped_leaf_chunk(pt_phys, start_p1, page_count, page_flags)?;
             return Ok(());
         }
 
@@ -1074,20 +1056,11 @@ impl ProcessAddressSpace {
             let chunk_start = page_addr(start, done)?;
             let p1 = p1_index(chunk_start);
             let chunk = (512 - p1).min(page_count - done);
-            let pt = self.leaf_pt_mut(chunk_start)?;
-            for offset in 0..chunk {
-                let entry = &mut pt[p1 + offset];
-                if entry.is_unused() {
-                    return Err(AddressSpaceError::NotMapped);
-                }
-                // A page past the end of its file stays a guard: protection
-                // changes apply to the file's pages, never reopen the hole.
-                if eof_guard::is_guard_leaf(entry.addr().as_u64(), entry.flags()) {
-                    continue;
-                }
-                let updated = preserve_4k_leaf_pat(entry.flags(), page_flags);
-                entry.set_addr(entry.addr(), updated);
-            }
+            pager_fault_mapping::with_prepared_user_leaf_table(
+                self.root_phys(),
+                chunk_start,
+                |pt_phys| pager_fault_mapping::protect_mapped_leaf_chunk(pt_phys, p1, chunk, page_flags),
+            )?;
             done += chunk;
         }
 
@@ -1118,14 +1091,14 @@ impl ProcessAddressSpace {
         if !is_user_addr(virt.as_u64()) {
             return None;
         }
-        use pager_fault_mapping::{classify_user_table_entry, read_user_directory_entry};
+        use pager_fault_mapping::{classify_user_table_entry, read_user_pt_entry_word};
         const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
         let pdpt = read_user_table_entry(self.root_phys(), p4_index(virt)).ok()??;
         let pd = read_user_table_entry(pdpt, p3_index(virt)).ok()??;
         // One atomic snapshot decides whether this is a PT or a 2 MiB leaf.
         // An exception may publish an absent directory without taking the
         // process-state lock, so flags and address must come from one load.
-        let directory = read_user_directory_entry(pd, p2_index(virt));
+        let directory = read_user_pt_entry_word(pd, p2_index(virt));
         if directory == 0 {
             return None;
         }
@@ -1137,7 +1110,7 @@ impl ProcessAddressSpace {
             ));
         }
         let table = classify_user_table_entry(directory).ok()?;
-        let leaf = read_user_directory_entry(table, p1_index(virt));
+        let leaf = read_user_pt_entry_word(table, p1_index(virt));
         if leaf == 0 {
             return None;
         }
@@ -1172,56 +1145,6 @@ impl ProcessAddressSpace {
 
     fn all_user_pages_present(&self, start: VirtAddr, page_count: usize) -> bool {
         self.first_unmapped_user_page(start, page_count) == Ok(None)
-    }
-
-    fn leaf_pt_mut(&mut self, virt: VirtAddr) -> Result<&mut PageTable, AddressSpaceError> {
-        validate_user_page_range(virt, 1)?;
-        // SAFETY: `root_phys` is this address space's own PML4 frame, allocated in `new`
-        // and live until retirement; `&mut self` plus the mutation guard exclude other
-        // normal-time writers (the exception-time installer only CASes empty entries).
-        let root = unsafe { kernel_vm::phys_to_table_mut(self.root_phys()) };
-        let pml4_entry = &mut root[p4_index(virt)];
-        if pml4_entry.is_unused() || pml4_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return Err(AddressSpaceError::NotMapped);
-        }
-        // SAFETY: the entry above was checked present and non-huge, so `addr()` names a
-        // kernel-allocated 4 KiB table frame in the direct map. `&mut self` plus the
-        // address-space mutation guard exclude other normal-time writers; the only
-        // concurrent writer is the exception-time installer's unused -> table CAS.
-        let pdpt = unsafe { kernel_vm::phys_to_table_mut(pml4_entry.addr()) };
-        let pdpt_entry = &mut pdpt[p3_index(virt)];
-        if pdpt_entry.is_unused() || pdpt_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return Err(AddressSpaceError::NotMapped);
-        }
-        // SAFETY: the entry above was checked present and non-huge, so `addr()` names a
-        // kernel-allocated 4 KiB table frame in the direct map. `&mut self` plus the
-        // address-space mutation guard exclude other normal-time writers; the only
-        // concurrent writer is the exception-time installer's unused -> table CAS.
-        let pd = unsafe { kernel_vm::phys_to_table_mut(pdpt_entry.addr()) };
-        let pd_entry = &mut pd[p2_index(virt)];
-        if pd_entry.is_unused() || pd_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return Err(AddressSpaceError::NotMapped);
-        }
-        // SAFETY: the entry above was checked present and non-huge, so `addr()` names a
-        // kernel-allocated 4 KiB table frame in the direct map. `&mut self` plus the
-        // address-space mutation guard exclude other normal-time writers; the only
-        // concurrent writer is the exception-time installer's unused -> table CAS.
-        Ok(unsafe { kernel_vm::phys_to_table_mut(pd_entry.addr()) })
-    }
-
-    fn set_user_page_flags_exact_without_flush(
-        &mut self,
-        virt: VirtAddr,
-        flags: PageTableFlags,
-    ) -> Result<(), AddressSpaceError> {
-        let p1 = p1_index(virt);
-        let pt = self.leaf_pt_mut(virt)?;
-        let pt_entry = &mut pt[p1];
-        if pt_entry.is_unused() {
-            return Err(AddressSpaceError::NotMapped);
-        }
-        pt_entry.set_addr(pt_entry.addr(), flags);
-        Ok(())
     }
 
     fn unmap_user_page(&mut self, virt: VirtAddr) -> Option<PhysAddr> {
@@ -1327,9 +1250,13 @@ impl<'a> RegionCursor<'a> {
 /// downgraded (`leaves` is exactly that prefix).
 fn restore_parent_flags(space: &mut ProcessAddressSpace, leaves: &ForkJournal<ClonedLeaf>, done: usize) {
     for leaf in (0..done).rev().map(|index| leaves.get(index)).filter(|leaf| leaf.shared_alias.is_some()) {
-        space
-            .set_user_page_flags_exact_without_flush(leaf.virtual_address, leaf.parent_flags)
-            .expect("fork COW rollback lost a parent leaf");
+        pager_fault_mapping::with_prepared_user_leaf_atomic(
+            space.root_phys(), leaf.virtual_address, |entry| {
+                pager_fault_mapping::update_fork_leaf_mode(
+                    entry, leaf.child_frame_phys, leaf.parent_flags, true,
+                )
+            },
+        ).expect("fork COW rollback lost an exact parent leaf");
     }
 }
 
@@ -1589,9 +1516,11 @@ fn normalize_user_page_flags_with_policy(flags: PageTableFlags, policy: ExecMemo
     }
 }
 
-fn preserve_4k_leaf_pat(existing: PageTableFlags, requested: PageTableFlags) -> PageTableFlags {
-    let preserved =
-        requested | (existing & (PageTableFlags::HUGE_PAGE | ROOT_OWNED_USER_LEAF | COW_USER_LEAF));
+fn protect_4k_leaf_flags(existing: PageTableFlags, requested: PageTableFlags) -> PageTableFlags {
+    // Bit 7 is PAT, not the directory's page-size bit, on an existing 4 KiB PTE.
+    let preserved = requested | (existing & (PageTableFlags::HUGE_PAGE
+        | PageTableFlags::ACCESSED | PageTableFlags::DIRTY
+        | ROOT_OWNED_USER_LEAF | COW_USER_LEAF));
     if existing.contains(COW_USER_LEAF) {
         preserved.difference(PageTableFlags::WRITABLE)
     } else {

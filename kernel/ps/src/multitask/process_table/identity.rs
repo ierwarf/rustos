@@ -635,6 +635,27 @@ impl ProcessRef {
         bundle.with_state_for_pid(self.process_id, |state| f(self.process_id, state))
     }
 
+    /// Takes ProcessState before revalidating both a live caller and its
+    /// exact VMA owner. A borrowed vfork Mm keeps its owner pinned even if the
+    /// owner exits. Never fall back to the lower-ranked process-table lock.
+    #[track_caller]
+    pub(in crate::multitask) fn with_published_vma_state_mut<R>(
+        &self,
+        expected: ProcessIdentity,
+        vma_target: (ProcessHandle, ProcessIdentity),
+        f: impl FnOnce(&mut UserProcessState) -> R,
+    ) -> Option<R> {
+        // SAFETY: the retained reference pins the allocation and this lock
+        // guards the process state, including the borrowed Mm relationship.
+        let mut bundle = unsafe { self.state()?.as_ref() }.lock_at(core::panic::Location::caller());
+        if published_live_process_identity(self.handle) != Some(expected)
+            || published_mm_vma_target(self.handle) != Some(vma_target)
+        {
+            return None;
+        }
+        bundle.with_state_for_pid(self.process_id, f)
+    }
+
     /// Exact MM-owner counterpart permitting fault resolution while the MM
     /// owner has `vfork` borrowers even if the owner itself is exiting.
     #[track_caller]

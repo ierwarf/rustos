@@ -537,13 +537,12 @@ pub fn syscall_linux_time(tloc_ptr: u64) -> u64 {
 }
 
 fn read_clock_timespec(clock_id: u64) -> LinuxResult<LinuxTimespecWire> {
-    if clock_id == CLOCK_THREAD_CPUTIME_ID || clock_id == CLOCK_PROCESS_CPUTIME_ID {
-        Ok(timespec_from_nanos(
-            multitask::current_thread_cpu_time_ns().ok_or(LINUX_EINVAL)?,
-        ))
-    } else {
-        Ok(current_clock_timespec_substrate(clock_id))
-    }
+    let time = match clock_id {
+        CLOCK_THREAD_CPUTIME_ID => multitask::current_thread_cpu_time_ns(),
+        CLOCK_PROCESS_CPUTIME_ID => multitask::current_process_cpu_time_ns(),
+        _ => return Ok(current_clock_timespec_substrate(clock_id)),
+    };
+    Ok(timespec_from_nanos(time.ok_or(LINUX_EINVAL)?))
 }
 
 pub fn syscall_linux_clock_getres(clock_id: u64, res_ptr: u64) -> u64 {
@@ -588,14 +587,19 @@ pub fn syscall_linux_getrusage(who: i64, rusage_ptr: u64) -> u64 {
             return Err(LINUX_EINVAL);
         }
         let mut usage = linux_abi::LinuxRusage::default();
-        if matches!(who, RUSAGE_SELF | RUSAGE_THREAD) {
-            if let Some(snapshot) = multitask::current_scheduling_context_runtime_snapshot() {
-                let consumed_us = snapshot.context_consumed_ns / 1000;
-                usage.ru_utime = linux_abi::LinuxTimeval {
-                    tv_sec: (consumed_us / 1_000_000) as i64,
-                    tv_usec: (consumed_us % 1_000_000) as i64,
-                };
-            }
+        let elapsed = match who {
+            RUSAGE_SELF => multitask::current_process_cpu_time_ns(),
+            RUSAGE_THREAD => multitask::current_thread_cpu_time_ns(),
+            _ => None, // No waited-child CPU-time ledger yet.
+        };
+        if let Some(elapsed) = elapsed {
+            // Retain the existing aggregate-as-utime representation until
+            // separate user/kernel execution accounting is available.
+            let consumed_us = elapsed / 1000;
+            usage.ru_utime = linux_abi::LinuxTimeval {
+                tv_sec: (consumed_us / 1_000_000) as i64,
+                tv_usec: (consumed_us % 1_000_000) as i64,
+            };
         }
         write_user_struct(rusage_ptr, &usage)
     })())
@@ -606,8 +610,8 @@ pub fn syscall_linux_times(tms_ptr: u64) -> u64 {
     const NS_PER_TICK: u64 = 1_000_000_000 / USER_HZ;
     linux_result((|| {
         if tms_ptr != 0 {
-            let utime = multitask::current_scheduling_context_runtime_snapshot()
-                .map(|s| (s.context_consumed_ns / NS_PER_TICK) as i64)
+            let utime = multitask::current_process_cpu_time_ns()
+                .map(|ns| (ns / NS_PER_TICK) as i64)
                 .unwrap_or(0);
             let tms = linux_abi::LinuxTms {
                 tms_utime: utime,

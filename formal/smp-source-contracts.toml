@@ -61,7 +61,14 @@ path = "kernel/ps/src/multitask/scheduler/stack_resources/reuse.rs"
 tokens = ["fn begin_qualified(", "with_reclaim_binding_qualified(", "cell.with(|r|", "r.reservation_generation.checked_add(1)?", "let admission = ReclaimAdmission", "Membership { resources: r, slot }", "reclaim::reserve(&admission)?", "r.reservation_generation = nonce", "r.reclaim = Some(key)", "r.closing = true", "closing_notice.store(true, Ordering::Release)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/process_placement/reclaim.rs"
-tokens = ["fn reserve(admission: &ReclaimAdmission<'_>)", "admission.member().binding()", "cell(handle)?.with(|state|", "state.handle != Some(handle)", "row.member == (slot, id)", "state.phase == 4 || state.terminal.is_some() || state.rows[index].reclaiming.is_some()", "state.rows[index].reclaiming = Some(admission.nonce())", "fn busy(member: &Membership<'_>)", "state.phase == 4", "state.rows.iter().any(|row| row.member == (slot, id))", "fn unregister(member: &Membership<'_>)", "state.phase != 4 && state.terminal.is_none()", "state.rows[index].reclaiming", "member.reclaim_nonce()", "state.unregister_member(index)"]
+tokens = ["fn reserve(admission: &ReclaimAdmission<'_>)", "admission.member().binding()", "cell(handle)?.with(|state|", "state.handle != Some(handle)", "row.member == (slot, id)", "state.phase == 4 || state.terminal.is_some() || state.rows[index].reclaiming.is_some()", "state.cpu_accounting.reserve_reclaim(&mut state.rows[index], admission.nonce(), settled_member_cpu_ns(slot))", "fn busy(member: &Membership<'_>)", "state.phase == 4", "state.rows.iter().any(|row| row.member == (slot, id))", "fn unregister(member: &Membership<'_>)", "state.phase != 4 && state.terminal.is_none()", "state.rows[index].reclaiming", "member.reclaim_nonce()", "state.unregister_member(index)"]
+# Same Class55 turn excludes the live row and retains its time.
+[[required_sequences]]
+path = "kernel/ps/src/multitask/process_placement/cpu_accounting.rs"
+tokens = ["fn contributes_live_time(", "self.reclaiming.is_none() && !self.exit_detached && !self.terminal_detached && !self.exec_detached", "fn reserve_reclaim(", "if !row.contributes_live_time()", "return None", "row.reclaiming = Some(nonce)", "self.retired_cpu_ns = self.retired_cpu_ns.saturating_add(settled)", "Some(())", "fn read(", "if !row.contributes_live_time()", "if row.member == current", "settled_peer(row.member.0)", "self.cpu_read_floor_ns.max(total)"]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/process_placement.rs"
+tokens = ["fn release_empty(", "self.rows.is_empty()", "self.handle = None", "self.cpu_accounting = ProcessCpuTime::new()", "fn settled_member_cpu_ns(", "settled_cpu_ns.load(Ordering::Acquire)", "fn cpu_time_snapshot(", "cell(handle)?.with(|state|", "state.handle != Some(handle)", "state.cpu_accounting.read(&state.rows, (slot, id), caller_ns, settled_member_cpu_ns)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/process_placement/exec_membership.rs"
 tokens = ["fn begin(", "state.rows.iter().any(|row| row.reclaiming.is_some())", "state.nonce.checked_add(1)", "state.phase = EXEC", "fn release(", "state.phase = if poison { 3 } else { 0 }", "state.rows[index].exec_detached", "state.remove_member(index)"]
@@ -353,7 +360,7 @@ path = "kernel/ps/src/multitask/process_table/spawn.rs"
 tokens = ["struct RootSpawnKey", "slot_generation: u64", "nonce: u64", "struct RootSpawnLoan", "live: bool", "fn seal_root_spawn(", "slot_generation == 0 || nonce == 0", "slot.spawn_transaction_id != Some(reservation.transaction_id)", "slot.root_spawn.is_some()", "slot.root_spawn = Some(key)", "fn release_root_spawn(", "!loan.live", "slot.root_spawn != Some(key)", "slot.spawn_transaction_id = None", "slot.root_spawn = None", "loan.live = false", "drop(table)", "fn publish_root_spawn(", "!loan.live", "publish_inner(key.reservation", "loan.live = false", "fn publish_inner(", "Box::new(", "PROCESS_TABLE.lock()", "slot.spawn_transaction_id != Some(reservation.transaction_id)", "slot.root_spawn != root", "slot.object = Some(object)", "pin_owner::bind(", "pin_owner::pin(reservation.handle)", "table.pid_index_link(index, process_id)", "publish_slot_visibility(", "drop(table)", "fn cancel_spawn(", "slot.root_spawn.is_some()"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/root_creation.rs"
-tokens = ["enum Actor", "BindingPin", "cohort::Cohort", "fn capture(cpu:", "current_cpu_task_slot()?", "cpu_leases::owns_current(cpu, slot)", "context::read(slot)?", "task_start::read(slot)?.id", "scheduling_context.is_bound_to(id)", "capture_binding(", "thread_creation::capture_creator(slot)?", "Cohort::begin(&[(slot, id)])?", "struct Parent", "BindingPin", "cohort::Cohort", "fn parent_inputs(", "process_placement::mask(context.process_handle?)?", "impl Admission", "context.process_id == Some(pid)", "parent_inputs(*slot, *id, pid)?", "thread_creation::capture_creator(slot)?", "Cohort::begin(&[(slot, id)])?", "parent_inputs(slot, id, pid)?", ".or(inherited)?", "!policy.is_valid()", "process_mask & policy.cpu_mask", "domain_admission::admit(policy)?", "enum Input", "fn materialize(", "initialize_windows_thread_identifiers(", ".is_err()"]
+tokens = ["enum Actor", "BindingPin", "cohort::Cohort", "fn capture(cpu:", "current_cpu_task_slot()?", "cpu_leases::owns_current(cpu, slot)", "context::read(slot)?", "task_start::read(slot)?.id", "scheduling_context.is_bound_to(id)", "capture_binding(", "thread_creation::capture_creator(slot)?", "Cohort::begin(&[(slot, id)])?", "struct Parent", "BindingPin", "cohort::Cohort", "fn parent_inputs(", "process_placement::mask(context.process_handle?)?", "impl Admission", "*id == tid && context.process_id == Some(pid)", "parent_inputs(*slot, *id, pid)?", "task_directory::candidates(tid)", "thread_creation::capture_creator(slot)?", "pin.id() != tid", "Cohort::begin(&[(slot, tid)])?", "parent_inputs(slot, tid, pid)?", ".or(inherited)?", "!policy.is_valid()", "inherited_task_mask & process_mask & policy.cpu_mask", "domain_admission::admit(policy)?", "enum Input", "fn materialize(", "initialize_windows_thread_identifiers(", ".is_err()"]
 [[forbidden_patterns]]
 scope = "kernel/ps/src/multitask/scheduler/root_creation.rs"
 regex = '(scheduler_mut|scheduler_ref|Scheduler::|SCHEDULER|TrackedSpinLock)'
@@ -2442,7 +2449,19 @@ tokens = ["process_placement::Change::begin", "change.live_members()", "cohort::
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/pager_vma.rs"
-tokens = ["pub fn unmap_for_process(", "unmap_for_process_inner(", "false,", "pub fn unmap_for_process_with(", "unmap_for_process_inner(process_id, expected, start, end, true, mutate, release)", "fn unmap_for_process_inner(", "published_live_process_identity(retained.handle())", "!= Some(identity)", "rewrite_attenuated_range(", "if mutate_without_publication", "mutate(state)?", "release(state)"]
+tokens = ["pub fn unmap_for_process(", "unmap_for_process_inner(", "false,", "pub fn unmap_for_process_with(", "unmap_for_process_inner(process_id, expected, start, end, true, mutate, release)", "fn unmap_for_process_inner(", "with_published_vma_state_mut(identity, (vma_handle, vma_identity)", "rewrite_attenuated_range(", "if mutate_without_publication", "mutate(state)?", "release(state)"]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/process_table/identity.rs"
+tokens = ["fn with_published_vma_state_mut", "self.state()?.as_ref()", ".lock_at(", "published_live_process_identity(self.handle) != Some(expected)", "published_mm_vma_target(self.handle) != Some(vma_target)", "return None", "bundle.with_state_for_pid(self.process_id, f)"]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/current.rs"
+tokens = ["fn with_fork_parent_state", "with_process_pager_regions_held(process_id, None, f)", "fn with_pager_region_range_held", "with_process_pager_regions_held(process_id, Some((start, end)), f)", "fn with_process_pager_regions_held", ".live_identity()", ".vma_owner()", ".with_published_vma_state_mut(identity, (vma_handle, vma_identity)", "super::pager_vma::with_held_regions(vma_handle, vma_identity, range"]
+
+[[required_sequences]]
+path = "kernel/ps/src/multitask/pager_vma/fork_hold.rs"
+tokens = ["fn with_held_regions", "writer_lock(handle)", "if let Some((start, end)) = range", "index.collect_range(start, end, false, &mut entries)", "begin_fork_hold(regions[position])", "let result = f(&regions)", "finish_fork_hold(before)"]
 
 [[audited_fail_stops]]
 name = "atomic-activation-cohort-publication"
@@ -3533,7 +3552,13 @@ reason = "Actual pager reply borrows one original typed wait phase through queue
 # Ordinary kernel workers park their continuation, never halt a CPU with ready work.
 [[required_sequences]]
 path = "kernel/executive/src/tasks.rs"
-tokens = ["fn nucleus_housekeeping_task", "finish_background_turn(work, ps_api::yield_now, housekeeping_idle_wait);", "fn nucleus_pager_fault_refill_task", "finish_background_turn(work, ps_api::yield_now, idle_tick_wait);", "fn housekeeping_idle_wait()", "kernel_hal::api::arch::rtc::sleep_unless(200, ps_api::housekeeping_kicked);", "fn idle_tick_wait()", "kernel_hal::api::arch::rtc::sleep_unless(200, || {", "fn finish_background_turn", "if work == 0", "idle_wait();", "else", "yield_now();"]
+tokens = ["fn nucleus_housekeeping_task", "finish_background_turn(work, ps_api::yield_now, housekeeping_idle_wait);", "fn nucleus_pager_fault_refill_task", "ps_api::register_pager_refill_task();", "finish_pager_refill_turn(", "PagerFaultRefillPass::RetryAfterPressure", "kernel_hal::api::arch::rtc::sleep(100)", "fn housekeeping_idle_wait()", "wait_for_cleanup_kick(ps_api::housekeeping_kicked);", "fn idle_tick_wait()", "ps_api::take_pager_refill_kick();", "sleep_unless_with_post_arm(200, pending, pending);", "fn finish_pager_refill_turn", "pressure_wait();", "fn finish_background_turn", "if work == 0", "idle_wait();", "else", "yield_now();"]
+[[required_sequences]]
+path = "kernel/executive/src/tasks.rs"
+tokens = ["fn nucleus_service_cleanup_task", "ps_api::take_service_cleanup_kick();", "boot::service_cleanup_once();", "fn service_cleanup_idle_wait()", "wait_for_cleanup_kick(ps_api::service_cleanup_kicked);", "fn wait_for_cleanup_kick(", "sleep_unless_with_post_arm(200, kicked, kicked);"]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
+tokens = ["guarded_with_cleanup_wake(owner, eligible_cpus, crate::multitask::kick_service_cleanup);", "let publication = owner.publish(cleanup, effects);", "turn.finish(publication);", "if cleanup.is_some() {", "wake_cleanup();"]
 [[forbidden_patterns]]
 scope = "kernel/executive/src/tasks.rs"
 regex = 'enable_and_hlt|instructions::hlt'
@@ -3758,3 +3783,9 @@ tokens = [
     "fn software_schedule_interrupt_dispatch(", "let mut lane_generic = false", "ipc_lane::call(",
     "lane_scope.retain_irq_mask()", "ipc_lane::reply(", "DispatchEntry::enter()",
 ]
+
+# Inputd's receiver authenticates the exact Linux caller. The one-shot
+# READ permit and provider-owner/epoch check live in the kernel commit broker.
+[[required_sequences]]
+path = "kernel/compat/src/user/syscall/linux/input_broker_ops.rs"
+tokens = ["pub(super) fn syscall_linux_rustos_input_read_commit_broker(", "require_capability_and_read_args(ServiceCapability::InputPolicy, args_ptr)?", "get(&request.read_permit)", "permit.request != *request", "permit.provider.0 != caller.process_id()", "live_service_endpoint_owner_and_epoch(IPC_SERVICE_INPUTD) != Some(permit.provider)", "ipc_sender_ids_for_task(request.tid)", "permit.deadline.reached()", "with_process_state_by_generation_mut("]

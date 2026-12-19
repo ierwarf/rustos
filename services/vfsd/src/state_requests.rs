@@ -470,7 +470,11 @@ impl VfsState {
         if path.is_empty() {
             return Err(ENOENT);
         }
-        let cwd = self.cwd.get(&request.pid).map(String::as_str).unwrap_or("/");
+        let cwd = if path.starts_with('/') {
+            "/"
+        } else {
+            self.cwd_for_pid(request.pid)?
+        };
         normalize_absolute_path(cwd, path)
     }
 
@@ -557,8 +561,10 @@ impl VfsState {
         request: &LinuxSyscallOffloadRequest,
         response: &mut LinuxSyscallOffloadResponse,
     ) {
-        let cwd = self.cwd_for_pid(request.pid);
-        write_payload_bytes(response, cwd.as_bytes());
+        match self.cwd_for_pid(request.pid) {
+            Ok(cwd) => write_payload_bytes(response, cwd.as_bytes()),
+            Err(errno) => response.status = errno,
+        }
     }
 
     fn linux_chdir(

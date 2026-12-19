@@ -20,7 +20,6 @@ pub fn spawn_user_process_with_scheduling_context(
     spawn_user_process_inner(
         address_space,
         bootstrap,
-        None,
         weight_micros,
         true,
         false,
@@ -39,7 +38,6 @@ pub fn spawn_user_process_without_deferred_reschedule_with_scheduling_context(
     spawn_user_process_inner(
         address_space,
         bootstrap,
-        None,
         weight_micros,
         false,
         false,
@@ -58,7 +56,6 @@ pub fn spawn_user_process_suspended_with_scheduling_context(
     spawn_user_process_inner(
         address_space,
         bootstrap,
-        None,
         weight_micros,
         false,
         true,
@@ -70,7 +67,6 @@ pub fn spawn_user_process_suspended_with_scheduling_context(
 fn spawn_user_process_inner(
     address_space: ProcessAddressSpace,
     bootstrap: UserTaskBootstrap,
-    parent_process_id: Option<u64>,
     weight_micros: u64,
     defer_reschedule: bool,
     start_suspended: bool,
@@ -92,7 +88,7 @@ fn spawn_user_process_inner(
         id,
         super::scheduler::root_creation::Input::AddressSpace(address_space),
         bootstrap,
-        parent_process_id,
+        None,
         weight_code,
         user_cs,
         user_ss,
@@ -161,14 +157,18 @@ fn prepare_user_spawn(
 pub fn spawn_user_process_state_suspended_with_parent_reservation(
     process_state: UserProcessState,
     bootstrap: UserTaskBootstrap,
-    parent_process_id: Option<u64>,
+    parent_process_id: u64,
+    parent_thread_id: u64,
     weight_micros: u64,
     reservation: SpawnReservation,
 ) -> Result<u64, SpawnTaskError> {
     spawn_user_process_state_inner(
         process_state,
         bootstrap,
-        parent_process_id,
+        super::scheduler::root_creation::ForkOrigin {
+            process_id: parent_process_id,
+            thread_id: parent_thread_id,
+        },
         weight_micros,
         true,
         reservation,
@@ -181,6 +181,7 @@ pub fn spawn_user_process_vfork_suspended_with_parent_reservation(
     mut vfork_local: alloc::boxed::Box<crate::user::process_state::UserProcessLocal>,
     bootstrap: UserTaskBootstrap,
     parent_process_id: u64,
+    parent_thread_id: u64,
     weight_micros: u64,
     reservation: SpawnReservation,
 ) -> Result<u64, SpawnTaskError> {
@@ -220,7 +221,10 @@ pub fn spawn_user_process_vfork_suspended_with_parent_reservation(
             handles_kmem,
         },
         bootstrap,
-        Some(parent_process_id),
+        Some(super::scheduler::root_creation::ForkOrigin {
+            process_id: parent_process_id,
+            thread_id: parent_thread_id,
+        }),
         weight_code,
         user_cs,
         user_ss,
@@ -240,7 +244,7 @@ pub fn spawn_user_process_vfork_suspended_with_parent_reservation(
 fn spawn_user_process_state_inner(
     process_state: UserProcessState,
     bootstrap: UserTaskBootstrap,
-    parent_process_id: Option<u64>,
+    origin: super::scheduler::root_creation::ForkOrigin,
     weight_micros: u64,
     start_suspended: bool,
     spawn_reservation: SpawnReservation,
@@ -260,7 +264,7 @@ fn spawn_user_process_state_inner(
         id,
         super::scheduler::root_creation::Input::State(process_state),
         bootstrap,
-        parent_process_id,
+        Some(origin),
         weight_code,
         user_cs,
         user_ss,

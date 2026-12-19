@@ -53,6 +53,15 @@ pub const SOCKET_BUFFERED_PROBES: &[&str] = &[
     "socket_buffered_read_4k",
     "socket_buffered_read_32k",
 ];
+pub const READINESS: &str = "core_readiness";
+pub const READINESS_PROBES: &[&str] = &["epoll_pipe_write_to_event"];
+pub const READINESS_PLACEMENT: &str = "core_readiness_placement";
+pub const READINESS_PLACEMENT_PROBES: &[&str] = &[
+    "epoll_pipe_write_to_event_reader0_writer0",
+    "epoll_pipe_write_to_event_reader0_writer1",
+    "epoll_pipe_write_to_event_reader1_writer0",
+];
+pub const READINESS_ITERS: usize = 1024;
 pub const STATE: &str = "core_state";
 pub const SCHEDULER: &str = "core_scheduler";
 // GUI samples are owned by uiserver, not emulated in ipcbench/Linux stdout.
@@ -126,6 +135,8 @@ pub fn probes(suite: &str) -> Option<&'static [&'static str]> {
         MEMORY => Some(MEMORY_PROBES),
         DATA => Some(DATA_PROBES),
         SOCKET_BUFFERED => Some(SOCKET_BUFFERED_PROBES),
+        READINESS => Some(READINESS_PROBES),
+        READINESS_PLACEMENT => Some(READINESS_PLACEMENT_PROBES),
         LIFECYCLE => Some(LIFECYCLE_PROBES),
         SCHEDULER => Some(SCHEDULER_PROBES),
         _ => None,

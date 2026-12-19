@@ -949,18 +949,18 @@ impl VfsState {
         &mut self, cursor: &mut rustos_svc_runtime::lifecycle::DrainCursor, failures: &mut u64,
     ) {
         let Err(errno) = cursor.drain(|event| {
-            vfsd::lifecycle::apply_lifecycle_event(&mut self.cwd, event);
+            self.cwd.apply(event);
             // POSIX record locks die with the process; a fork of a pid also
             // retires any lock a lost-exit predecessor left under it.
             self.locks.apply_lifecycle_event(event);
         }) else { return; };
         if errno == i64::from(EOVERFLOW) {
-            // At least one exit/fork was lost, so no pid's cwd can be trusted
-            // to belong to its current process: forget them all (default `/`).
-            self.cwd.clear();
+            let losses = self.cwd.note_evidence_loss();
             self.locks
                 .verify_all_owners(monotonic_nanos(), &mut probe_lifecycle_pids);
-            ipc::debug_line("vfsd: lifecycle evidence overflow; cwd table reset");
+            if vfsd::reply_failure_diagnostic_due(losses) {
+                ipc::debug_line("vfsd: lifecycle evidence overflow; known cwd retained, lost forks unrecovered");
+            }
         } else {
             *failures = failures.saturating_add(1);
             if vfsd::reply_failure_diagnostic_due(*failures) {
@@ -976,7 +976,7 @@ struct VfsState {
     billing: Option<provider_accounting::OpenDescriptionBilling>,
     delegated: bool,
     delegated_descriptions: BTreeMap<u64, DelegatedDescription>,
-    cwd: BTreeMap<u64, String>,
+    cwd: vfsd::lifecycle::CwdTable,
     handles: BTreeMap<u64, RemoteHandle>,
     inotify: vfsd::inotify::InotifyRegistry,
     win32_dir_watches: vfsd::inotify::Win32DirWatchRegistry,

@@ -12,7 +12,6 @@ mod p2 {
     use crate::lane_p2::kv::p2_drain_ack::DrainAck;
     use crate::lane_p2::kv::p2_park_mutex::{Park, ParkMutex};
     use crate::lane_p2::kv::p2_retry_backoff::Backoff;
-    use crate::lane_p2::kv::p2_wake_audit::WakeAudit;
 
     /// For any bounds every delay is at least 1 ms, the sequence never
     /// decreases, never exceeds the (normalised) cap, and reset restores the
@@ -36,24 +35,6 @@ mod p2 {
         backoff.reset();
         assert!(backoff.next_delay_ms() == first);
         kani::cover!(previous == normalised_cap && first < normalised_cap);
-    }
-
-    /// A miss is reported only after a park that was exactly the full backstop
-    /// ran out and the next read found the work finished; the record is
-    /// consumed, so a second observe never reports again.
-    #[kani::proof]
-    fn wake_audit_reports_only_a_full_backstop_expiry_followed_by_finished_work() {
-        let expired: bool = kani::any();
-        let limit: u64 = kani::any();
-        let backstop: u64 = kani::any();
-        let finished: bool = kani::any();
-        let mut audit = WakeAudit::new();
-        audit.after_wait(expired, limit, backstop);
-        let missed = audit.observe(finished);
-        assert!(missed == (expired && limit == backstop && finished));
-        assert!(!audit.observe(finished), "a wait was reported twice");
-        kani::cover!(missed);
-        kani::cover!(expired && !finished);
     }
 
     /// Only a batch shorter than the capacity acknowledges the sample, never

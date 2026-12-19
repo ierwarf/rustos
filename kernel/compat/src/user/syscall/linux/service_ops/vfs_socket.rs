@@ -1912,8 +1912,21 @@ pub fn syscall_linux_vfs_sync() -> u64 {
     0
 }
 
+fn validate_syncfs_descriptor(status_flags: Option<u64>) -> LinuxResult<()> {
+    status_flags
+        .filter(|flags| flags & linux_abi::O_PATH == 0)
+        .map(|_| ())
+        .ok_or(LINUX_EBADF)
+}
+
 pub fn syscall_linux_vfs_syncfs(fd: u64) -> u64 {
-    linux_unit_result(current_fd_exists(fd).then_some(()).ok_or(LINUX_EBADF))
+    // Linux fdget excludes FMODE_PATH, not ordinary read-only descriptions.
+    // This is descriptor admission only; the filesystem-wide writeback
+    // and error-sequence contract remains unimplemented.
+    let flags = multitask::with_current_user_process_state(|_, _, process_state| {
+        process_state.handles().get_entry(fd).map(|entry| entry.status_flags())
+    }).flatten();
+    linux_unit_result(validate_syncfs_descriptor(flags))
 }
 
 pub fn syscall_linux_vfs_fadvise64(fd: u64, _offset: u64, len: u64, advice: u64) -> u64 {
@@ -3773,6 +3786,16 @@ mod datagram_regression_tests {
             validate_handle_entry_for_io(&opath, opath_rights, true, true),
             Err(LINUX_EBADF)
         );
+    }
+
+    #[test]
+    fn syncfs_uses_fdget_not_raw_path_only_admission() {
+        assert_eq!(validate_syncfs_descriptor(None), Err(LINUX_EBADF));
+        assert_eq!(validate_syncfs_descriptor(Some(linux_abi::O_PATH)), Err(LINUX_EBADF));
+        assert_eq!(validate_syncfs_descriptor(Some(linux_abi::O_PATH | linux_abi::O_NONBLOCK)), Err(LINUX_EBADF));
+        for mode in [linux_abi::O_RDONLY, linux_abi::O_WRONLY, linux_abi::O_RDWR] {
+            assert_eq!(validate_syncfs_descriptor(Some(mode)), Ok(()));
+        }
     }
 
     #[test]

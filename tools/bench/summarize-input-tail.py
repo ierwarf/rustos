@@ -109,6 +109,11 @@ def times(samples, receipts):
         ]
     return values
 
+def boot_summary(rows):
+    p50, p95, p99, maximum, *_ = zip(*rows)
+    return median(p50), median(p95), median(p99), max(maximum)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("paths", nargs="+", type=Path)
@@ -143,9 +148,10 @@ def main():
             grouped.setdefault(name, []).append(result)
             print(f"{name:25} {len(data):4} " + " ".join(f"{v:10.1f}" for v in result[:4]) + " " + " ".join(f"{v:6}" for v in result[4:]))
     if len(args.paths) > 1:
-        print("Median boot-level p50 p95 p99 max (µs), no dropped outliers:")
+        print("Median boot-level p50 p95 p99; worst observed max (µs), no dropped outliers:")
         for label, rows in grouped.items():
-            print(f"{label:25} " + " ".join(f"{median(cols):10.1f}" for cols in list(zip(*rows))[:4]))
+            print(f"{label:25} boots={len(rows)}/{len(args.paths)} " +
+                  " ".join(f"{value:10.1f}" for value in boot_summary(rows)))
 
 if __name__ == "__main__":
     main()

@@ -1848,9 +1848,9 @@ pub(crate) fn unmap_pool_holder(
 
 /// `MM_BROKER_OP_MOVE`: relocate `[addr, addr + len)` to `offset` with no copy.
 ///
-/// `syscalld` chose the destination and already unmapped whatever
-/// `MREMAP_FIXED` replaces; ring0 proves the destination is still vacant and
-/// refuses, changing nothing, every kind of backing it cannot re-key.
+/// The direct MM adapter chose the destination and already unmapped whatever
+/// `MREMAP_FIXED` replaces. This broker rechecks vacancy and refuses backing
+/// it cannot re-key before moving any page-table leaves.
 ///
 /// Invariant (see `kernel_ps::pager_vma::move_for_process_with_ceiling`): under the process
 /// state lock the source publications are withdrawn, the leaves, their frame

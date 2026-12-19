@@ -20,9 +20,7 @@
 
 use crate::ipc;
 use crate::slot_pool::{claim_slot, release_slot};
-use crate::wake_audit::WakeAudit;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use rustos_user_abi::syscall::{IpcRecvWithSenderArgs, SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED};
 use rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS;
 
 /// Concurrent waiters per process. Beyond it a waiter uses its own delay.
@@ -83,39 +81,10 @@ impl CompletionWait {
         ENDPOINT[self.slot].load(Ordering::Relaxed)
     }
 
-    /// Parks until the provider notifies or `max_ms` elapses, whichever is
-    /// first, and says which. The caller re-reads the result either way.
-    pub fn wait_ms(&self, max_ms: u64) -> WaitEnd {
-        let max_ms = max_ms.max(1);
-        let started = crate::syscall::monotonic_nanos();
-        let mut request = [0u8; 8];
-        let mut reply_cap = 0u64;
-        let mut sender_pid = 0u64;
-        let mut sender_tid = 0u64;
-        let args = IpcRecvWithSenderArgs {
-            endpoint: self.endpoint(),
-            request_ptr: request.as_mut_ptr() as u64,
-            request_capacity: request.len() as u64,
-            reply_cap_ptr: (&mut reply_cap as *mut u64) as u64,
-            sender_pid_ptr: (&mut sender_pid as *mut u64) as u64,
-            sender_tid_ptr: (&mut sender_tid as *mut u64) as u64,
-        };
-        // SAFETY: the request buffer and three output words are live and
-        // disjoint for the synchronous call. The result is deliberately
-        // ignored: notified, expired and interrupted waits all re-poll.
-        let _ = unsafe {
-            crate::syscall::syscall2(
-                SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
-                (&args as *const IpcRecvWithSenderArgs) as u64,
-                max_ms,
-            )
-        };
-        let elapsed = crate::syscall::monotonic_nanos().saturating_sub(started);
-        if elapsed >= max_ms.saturating_mul(1_000_000) {
-            WaitEnd::Expired
-        } else {
-            WaitEnd::Notified
-        }
+    /// Returns to the caller on a notification or when the budget is spent.
+    /// Neither result is authoritative; the caller must read the provider.
+    pub fn wait_ms(&self, max_ms: u64) {
+        ipc::park_on_notify(self.endpoint(), max_ms.max(1));
     }
 }
 
@@ -123,14 +92,6 @@ impl Drop for CompletionWait {
     fn drop(&mut self) {
         release_slot(&BUSY, self.slot);
     }
-}
-
-/// How a [`CompletionWait::wait_ms`] ended. `Notified` also covers an
-/// interrupted wait and a stale latch; both only cost one extra read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WaitEnd {
-    Notified,
-    Expired,
 }
 
 /// Paces a "wait for the provider, then re-read" loop.
@@ -141,34 +102,18 @@ pub enum WaitEnd {
 ///   re-reads only after it, so a settled system sends no empty reads. The park
 ///   is bounded by [`COMPLETION_WAIT_BACKSTOP_MS`]; a legitimately long job
 ///   simply reaches the backstop, re-reads once, and parks again.
-/// - **Lost-wake detection:** a wait that ran the whole backstop and whose very
-///   next read finds the work already finished means the provider's
-///   notification never arrived ([`CompletionPacer::observe`]). That costs the
-///   request at most one backstop. After [`MISSED_WAKE_LIMIT`] such misses in
-///   this process, new pacers start degraded: the loop re-reads on its own fixed
-///   delay, as it did before the wake existed, and says so once.
-/// - **Degraded mode:** also entered when no wait endpoint could be borrowed or
-///   granted. It is slower, never wrong: every result is read through the
-///   request path.
+/// - **Backstop:** a bounded receive does not establish why it ended. A
+///   provider may also publish after the park expires but before the next
+///   read. Neither observation may disable notifications for later requests.
+/// - **Fallback:** only failure to borrow an endpoint or obtain its grant
+///   stops this request from parking. All responses still use the result RPC.
 pub struct CompletionPacer {
     wait: Option<CompletionWait>,
-    notifier_service: u64,
-    /// Whether the last wait ran to the full backstop with nothing notified.
-    audit: WakeAudit,
 }
-
-/// Lost wakes tolerated before pacers stop trusting the notification.
-const MISSED_WAKE_LIMIT: u32 = 3;
-static MISSED_WAKES: AtomicU32 = AtomicU32::new(0);
 
 impl CompletionPacer {
     pub fn new(notifier_service: u64) -> Self {
-        let trusted = MISSED_WAKES.load(Ordering::Relaxed) < MISSED_WAKE_LIMIT;
-        Self {
-            wait: if trusted { CompletionWait::acquire(notifier_service) } else { None },
-            notifier_service,
-            audit: WakeAudit::new(),
-        }
+        Self { wait: CompletionWait::acquire(notifier_service) }
     }
 
     /// Tries to also authorize a fallback producer. A refused extra grant does
@@ -177,7 +122,7 @@ impl CompletionPacer {
         self.wait.as_ref().is_some_and(|wait| wait.allow_notifier(service))
     }
 
-    /// The endpoint to hand the provider; zero when degraded or unavailable.
+    /// The endpoint to hand the provider; zero when unavailable.
     pub fn endpoint(&self) -> u64 {
         self.wait.as_ref().map_or(0, CompletionWait::endpoint)
     }
@@ -189,34 +134,16 @@ impl CompletionPacer {
 
     /// Parks for the provider's notification, at most `remaining_ms` (the
     /// request's own deadline) and at most the backstop.
-    pub fn wait_event(&mut self, remaining_ms: u64) {
+    pub fn wait_event(&self, remaining_ms: u64) {
         let Some(wait) = &self.wait else { return };
-        let limit = remaining_ms.min(COMPLETION_WAIT_BACKSTOP_MS);
-        self.audit.after_wait(
-            wait.wait_ms(limit) == WaitEnd::Expired,
-            limit,
-            COMPLETION_WAIT_BACKSTOP_MS,
-        );
-    }
-
-    /// Reports what the read after a wait found. `finished` is whether the
-    /// provider's work had already ended.
-    pub fn observe(&mut self, finished: bool) {
-        if !self.audit.observe(finished) {
-            return;
+        if remaining_ms != 0 {
+            wait.wait_ms(remaining_ms.min(COMPLETION_WAIT_BACKSTOP_MS));
         }
-        let total = MISSED_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
-        ipc::debug_line(&alloc::format!(
-            "svc-runtime: completion wake missed service={} count={total}{}",
-            self.notifier_service,
-            if total >= MISSED_WAKE_LIMIT { "; new waits poll on their fixed cadence" } else { "" }
-        ));
-        self.wait = None;
     }
 
     /// The fixed-cadence delay used when the pacer is not event-driven.
     pub fn sleep_poll(&self, delay_ms: u64) {
-        // timing(backoff): fixed re-read delay used only when no wait endpoint is available or lost wakes were observed
+        // timing(backoff): fixed re-read delay used only when no wait endpoint is available
         crate::syscall::sleep_millis(delay_ms);
     }
 }
@@ -254,30 +181,9 @@ mod tests {
         assert_eq!(busy.load(Ordering::Relaxed).count_ones(), 2);
     }
 
-    fn pacer(backstop_reached: bool) -> CompletionPacer {
-        CompletionPacer {
-            wait: None,
-            notifier_service: 2,
-            audit: { let mut audit = WakeAudit::new(); audit.after_wait(backstop_reached, 1, 1); audit },
-        }
-    }
-
-    #[test]
-    fn only_a_full_backstop_followed_by_finished_work_counts_as_a_lost_wake() {
-        let base = MISSED_WAKES.load(Ordering::Relaxed);
-        pacer(false).observe(true); // woke or returned early: the wake worked
-        pacer(true).observe(false); // a long job reached the backstop legitimately
-        assert_eq!(MISSED_WAKES.load(Ordering::Relaxed), base);
-        let mut lost = pacer(true);
-        lost.observe(true);
-        assert_eq!(MISSED_WAKES.load(Ordering::Relaxed), base + 1);
-        lost.observe(true);
-        assert_eq!(MISSED_WAKES.load(Ordering::Relaxed), base + 1, "the flag is consumed once");
-    }
-
     #[test]
     fn a_pacer_without_a_wait_endpoint_polls_and_hands_out_no_endpoint() {
-        let p = pacer(false);
+        let p = CompletionPacer { wait: None };
         assert!(!p.event_driven());
         assert_eq!(p.endpoint(), 0);
     }

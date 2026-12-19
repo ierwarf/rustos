@@ -92,6 +92,10 @@ def runner_input_binding_test() -> None:
 
 
 def main() -> int:
+    # Fixtures specify the default execution policy below. The caller may
+    # select another real TLC policy; it must not change the fixture itself.
+    for key in ("TLC_WORKERS", "TLC_FP", "TLC_SEED"):
+        os.environ.pop(key, None)
     runner_input_binding_test()
     with tempfile.TemporaryDirectory(prefix="rustos-tlc-cache-") as temporary:
         root = Path(temporary)
@@ -169,6 +173,12 @@ def main() -> int:
         write_summary()
         validate_cached_summary(root, "pr", "sample/Sample")
         validate_cached_summary(root, "pr", "sample/Sample", individual=True)
+        for key, override in (("TLC_WORKERS", "4"), ("TLC_FP", "3"), ("TLC_SEED", "7")):
+            os.environ[key] = override
+            try:
+                expect_rejected(root, f"a different execution policy: {key}")
+            finally:
+                del os.environ[key]
         for invalidate in ("missing-marker", "runner", "validator", "lock", "shadow",
                            "root-shadow", "pr-shadow", "smp-iteration-shadow", "nightly-shadow"):
             write_summary()

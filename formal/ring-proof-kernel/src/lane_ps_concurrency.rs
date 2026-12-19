@@ -6,6 +6,77 @@
 use crate::lane_ps::lv as loom_src;
 use crate::lane_ps::sv as shuttle_src;
 
+/// Pin the model to the two actual late edges. The retirement row, HAL
+/// block registration and physical CPU wake are not imported by this witness;
+/// only the generated KickSlot is the exact production atomic mechanism.
+fn retirement_cleanup_source_edges_are_live() {
+    fn ordered(mut text: &str, steps: &[&str]) {
+        for step in steps {
+            (_, text) = text.split_once(step).unwrap_or_else(|| panic!("missing cleanup edge: {step}"));
+        }
+    }
+
+    let producer = include_str!("../../../kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs");
+    ordered(producer, &["fn reserve(", "crate::multitask::kick_housekeeping();", "fn publish(",
+        ".map(CleanupState::Pending)"]);
+    let publication = include_str!("../../../kernel/ps/src/multitask/scheduler/terminal_publication.rs");
+    ordered(publication, &["guarded_with_cleanup_wake(owner, eligible_cpus, crate::multitask::kick_service_cleanup);",
+        "let publication = owner.publish(cleanup, effects);", "turn.finish(publication);",
+        "if cleanup.is_some() {", "wake_cleanup();"]);
+    let kicks = include_str!("../../../kernel/ps/src/multitask/housekeeping_kick.rs");
+    ordered(kicks, &["pub fn kick_service_cleanup()", "SERVICE_CLEANUP.arm_and_target()",
+        "pub fn kick_housekeeping()", "kick_service_cleanup();"]);
+    let worker = include_str!("../../../kernel/executive/src/tasks.rs");
+    ordered(worker, &["fn nucleus_service_cleanup_task(", "ps_api::take_service_cleanup_kick();",
+        "boot::service_cleanup_once();", "fn service_cleanup_idle_wait()",
+        "wait_for_cleanup_kick(ps_api::service_cleanup_kicked);",
+        "fn wait_for_cleanup_kick(", "sleep_unless_with_post_arm(200, kicked, kicked);"]);
+    let wait = include_str!("../../../kernel/ps/src/multitask/scheduler/runqueue/wait/protocol.rs");
+    ordered(wait, &["fn with_epoch", "f(&mut epoch.lock())",
+        "fn try_publish_arm(", "with_epoch(epoch", "owner.publish_wait_arm(kind)",
+        "fn try_clear_wake_if_custody(", "with_epoch(epoch", "owner.wake_wait_if_run_custody()"]);
+    let hal = include_str!("../../../kernel/hal/src/arch/rtc.rs");
+    ordered(hal, &["while !target.reached() && !abort()", "block_current_user_until(target, &post_arm_abort)",
+        "if !crate::hooks::arm_block_current_task()", "if !register_sleep_waiter(task_id, target)",
+        "if target.reached() || post_arm_abort()", "cancel_block_current_task()",
+        "commit_block_current_task_and_yield()"]);
+}
+
+/// The witness imports the actual KickSlot. IRQ admission, MM demand, and
+/// scheduler return custody are modeled below; pin those boundaries to the
+/// production paths so deleting an edge does not leave a green model.
+fn pager_bridge_source_edges_are_live() {
+    fn ordered(mut text: &str, steps: &[&str]) {
+        for step in steps {
+            (_, text) = text.split_once(step).unwrap_or_else(|| panic!("missing pager bridge edge: {step}"));
+        }
+    }
+    let reserve = include_str!("../../../kernel/mm/src/memory/frame_capability/registry.rs");
+    ordered(reserve, &["fn reserve(", "if remaining <= PAGER_FAULT_REFILL_LOW_WATERMARK",
+        "self.refill_requested.store(true, Ordering::Release)", "return Ok(frame)",
+        "self.refill_requested.store(true, Ordering::Release)", "Err(FrameGrantError::OutOfFrames)"]);
+    let timer = include_str!("../../../kernel/ps/src/multitask/irq.rs");
+    ordered(timer, &["fn timer_interrupt_dispatch(", "if nucleus_core::util::lockdep::preemption_disabled()",
+        "complete_clockevent(logical_index);", "return context_ptr;", "if !scheduler_initialized()",
+        "complete_clockevent(logical_index);", "return context_ptr;", "if logical_index == 0 {",
+        "super::housekeeping_kick::kick_pager_refill_if_requested();", "if retain_periodic_continuation("]);
+    let bridge = include_str!("../../../kernel/ps/src/multitask/housekeeping_kick.rs");
+    ordered(bridge, &["pub fn register_pager_refill_task()", "PAGER_REFILL.register(super::current_task_id()",
+        "fn kick_pager_refill_if_requested()", "pager_fault_frame_refill_requested()",
+        "PAGER_REFILL.arm_and_target()", "super::wake_task(id);"]);
+    let worker = include_str!("../../../kernel/executive/src/tasks.rs");
+    ordered(worker, &["fn nucleus_pager_fault_refill_task(", "ps_api::register_pager_refill_task();",
+        "service_pager_fault_frame_refill();", "finish_pager_refill_turn(",
+        "PagerFaultRefillPass::RetryAfterPressure", "kernel_hal::api::arch::rtc::sleep(100)",
+        "fn idle_tick_wait()", "ps_api::take_pager_refill_kick();",
+        "sleep_unless_with_post_arm(200, pending, pending);"]);
+    let hal = include_str!("../../../kernel/hal/src/arch/rtc.rs");
+    ordered(hal, &["while !target.reached() && !abort()", "block_current_user_until(target, &post_arm_abort)",
+        "if !crate::hooks::arm_block_current_task()", "if !register_sleep_waiter(task_id, target)",
+        "if target.reached() || post_arm_abort()", "cancel_block_current_task()",
+        "commit_block_current_task_and_yield()"]);
+}
+
 macro_rules! ps_concurrency {
     ($name:ident, $tool:ident, $src:ident, $run:path) => {
         mod $name {
@@ -194,6 +265,240 @@ macro_rules! ps_concurrency {
                     }
                     for producer in producers {
                         producer.join().unwrap();
+                    }
+                });
+            }
+
+            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            enum CleanupRow {
+                Reserved,
+                Claimable,
+                Claimed,
+            }
+
+            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            enum CleanupWorker {
+                Running,
+                Armed,
+                Parked,
+            }
+
+            /// The real KickSlot sits between the abstract retirement leaf and
+            /// scheduler wait leaf. The wait leaf serializes arm/commit/wake;
+            /// unlike Token, a wake while Running is not saved for a later arm.
+            /// We deliberately omit the 200 ms timer: Parked without a future
+            /// wake means stranded until fallback, not a permanent kernel hang.
+            struct CleanupKickRace {
+                kick: KickSlot,
+                row: Mutex<CleanupRow>,
+                worker: Mutex<CleanupWorker>,
+            }
+
+            impl CleanupKickRace {
+                fn after_early_scan() -> Self {
+                    let race = Self {
+                        kick: KickSlot::new(),
+                        row: Mutex::new(CleanupRow::Reserved),
+                        worker: Mutex::new(CleanupWorker::Running),
+                    };
+                    race.kick.register(42);
+                    race.wake();
+                    assert!(race.kick.take_kick(), "worker consumed the reservation-time kick");
+                    assert!(!race.claim(), "no claim while the producer owns a reserved row");
+                    race
+                }
+
+                fn wake(&self) {
+                    if let Some(target) = self.kick.arm_and_target() {
+                        assert_eq!(target, 42);
+                        // The same scheduler wait leaf serializes wake with
+                        // arm. Wake before arm is not a sticky park token.
+                        *self.worker.lock().unwrap() = CleanupWorker::Running;
+                    }
+                }
+
+                fn publish_terminal(&self, late_kick: bool) {
+                    let mut row = self.row.lock().unwrap();
+                    assert_eq!(*row, CleanupRow::Reserved);
+                    *row = CleanupRow::Claimable;
+                    drop(row);
+                    if late_kick {
+                        self.wake();
+                    }
+                }
+
+                fn claim(&self) -> bool {
+                    let mut row = self.row.lock().unwrap();
+                    if *row != CleanupRow::Claimable {
+                        return false;
+                    }
+                    *row = CleanupRow::Claimed;
+                    true
+                }
+
+                fn precheck_allows_arm(&self) -> bool {
+                    !self.kick.is_kicked()
+                }
+
+                fn arm_then_sleep(&self, post_arm_recheck: bool) {
+                    *self.worker.lock().unwrap() = CleanupWorker::Armed;
+                    // The timer wait has been registered. A post-arm acquire
+                    // or a concurrent wake can now prevent committing sleep.
+                    let abort = post_arm_recheck && self.kick.is_kicked();
+                    let mut worker = self.worker.lock().unwrap();
+                    if *worker == CleanupWorker::Armed {
+                        *worker = if abort { CleanupWorker::Running } else { CleanupWorker::Parked };
+                    }
+                }
+            }
+
+            #[test]
+            fn cleanup_terminal_publish_and_sleep_handshake_do_not_wait_for_fallback() {
+                super::retirement_cleanup_source_edges_are_live();
+                $run(|| {
+                    let race = Arc::new(CleanupKickRace::after_early_scan());
+                    let worker = {
+                        let race = race.clone();
+                        thread::spawn(move || {
+                            if race.precheck_allows_arm() {
+                                race.arm_then_sleep(true);
+                            }
+                        })
+                    };
+                    race.publish_terminal(true);
+                    worker.join().unwrap();
+                    assert_eq!(*race.worker.lock().unwrap(), CleanupWorker::Running,
+                        "a claimable exact cleanup cannot need the fallback timer");
+                    assert!(race.kick.take_kick());
+                    assert!(race.claim());
+                    assert!(!race.claim(), "the exact retirement row is taken once");
+                });
+            }
+
+            #[test]
+            fn cleanup_wake_liveness_requires_both_post_publication_and_post_arm_edges() {
+                $run(|| {
+                    // With the reservation kick already consumed, a producer
+                    // that publishes but does not re-arm strands claimable work
+                    // even if the worker uses a correct post-arm recheck.
+                    let no_late_kick = CleanupKickRace::after_early_scan();
+                    assert!(no_late_kick.precheck_allows_arm());
+                    no_late_kick.arm_then_sleep(true);
+                    no_late_kick.publish_terminal(false);
+                    assert_eq!(*no_late_kick.row.lock().unwrap(), CleanupRow::Claimable);
+                    assert_eq!(*no_late_kick.worker.lock().unwrap(), CleanupWorker::Parked);
+                    assert!(!no_late_kick.kick.is_kicked());
+
+                    // Land the correct late publication/wake between initial
+                    // precheck and scheduler arm. With the post-arm recheck
+                    // removed, the wake saw Running and commit sleeps anyway.
+                    let no_post_check = CleanupKickRace::after_early_scan();
+                    assert!(no_post_check.precheck_allows_arm());
+                    no_post_check.publish_terminal(true);
+                    no_post_check.arm_then_sleep(false);
+                    assert_eq!(*no_post_check.row.lock().unwrap(), CleanupRow::Claimable);
+                    assert_eq!(*no_post_check.worker.lock().unwrap(), CleanupWorker::Parked);
+                    assert!(no_post_check.kick.is_kicked(), "re-kick remains coalesced until timeout");
+                });
+            }
+
+            // Running wake is deliberately not sticky. The mutex models the
+            // scheduler's serialized wake/arm/return authority; this is not a test
+            // of IRQ cadence, the scheduler implementation or hardware.
+            struct PagerBridge {
+                kick: KickSlot,
+                demand: AtomicBool,
+                worker: Mutex<CleanupWorker>,
+            }
+
+            impl PagerBridge {
+                fn new() -> Self {
+                    let bridge = Self { kick: KickSlot::new(), demand: AtomicBool::new(false),
+                        worker: Mutex::new(CleanupWorker::Running) };
+                    bridge.kick.register(73);
+                    bridge
+                }
+
+                fn pending(&self) -> bool {
+                    self.demand.load(Ordering::Acquire)
+                }
+
+                fn publish(&self) {
+                    self.demand.store(true, Ordering::Release);
+                }
+
+                // Represents one clockevent admitted after it sees publication.
+                fn tick(&self, bsp: bool, preemptible: bool, initialized: bool, wake_route: bool) {
+                    if !preemptible || !initialized || !bsp || !self.pending() {
+                        return;
+                    }
+                    if wake_route && let Some(target) = self.kick.arm_and_target() {
+                        assert_eq!(target, 73, "must wake the registered producer");
+                        *self.worker.lock().unwrap() = CleanupWorker::Running;
+                    }
+                }
+
+                fn arm_commit(&self, recheck: bool) {
+                    *self.worker.lock().unwrap() = CleanupWorker::Armed;
+                    let abort = recheck && self.pending();
+                    let mut worker = self.worker.lock().unwrap();
+                    if *worker == CleanupWorker::Armed {
+                        *worker = if abort { CleanupWorker::Running } else { CleanupWorker::Parked };
+                    }
+                }
+            }
+
+            #[test]
+            fn pager_bridge_committed_and_prearm_wait_do_not_need_the_idle_deadline() {
+                super::pager_bridge_source_edges_are_live();
+                $run(|| {
+                    let bridge = Arc::new(PagerBridge::new());
+                    let participant = {
+                        let bridge = bridge.clone();
+                        thread::spawn(move || {
+                            bridge.kick.take_kick();
+                            if !bridge.pending() {
+                                bridge.arm_commit(true);
+                            }
+                        })
+                    };
+                    bridge.publish();
+                    bridge.tick(true, true, true, true);
+                    participant.join().unwrap();
+                    assert!(bridge.pending(), "delivery must not consume refill demand");
+                    assert_eq!(*bridge.worker.lock().unwrap(), CleanupWorker::Running);
+                });
+            }
+
+            #[test]
+            fn pager_bridge_needs_a_qualified_clockevent_and_post_arm_recheck() {
+                super::pager_bridge_source_edges_are_live();
+                $run(|| {
+                    let committed = PagerBridge::new();
+                    committed.arm_commit(true);
+                    committed.publish();
+                    committed.tick(true, false, true, true);
+                    committed.tick(false, true, true, true);
+                    committed.tick(true, true, false, true);
+                    committed.tick(true, true, true, false); // old: reschedule only
+                    assert_eq!(*committed.worker.lock().unwrap(), CleanupWorker::Parked);
+                    assert!(!committed.kick.is_kicked());
+                    committed.tick(true, true, true, true);
+                    assert_eq!(*committed.worker.lock().unwrap(), CleanupWorker::Running);
+
+                    for post_arm in [false, true] {
+                        let gap = PagerBridge::new();
+                        gap.kick.take_kick();
+                        assert!(!gap.pending()); // worker's outer check
+                        gap.publish();
+                        gap.tick(true, true, true, true); // target is still Running
+                        gap.arm_commit(post_arm);
+                        gap.tick(true, true, true, true); // coalesced, not a new wake
+                        assert_eq!(*gap.worker.lock().unwrap(), if post_arm {
+                            CleanupWorker::Running
+                        } else {
+                            CleanupWorker::Parked
+                        });
                     }
                 });
             }

@@ -361,7 +361,7 @@ fn record_spawned_launch(
     // The old generation may have exited after the turn's reap phase but
     // before loaderd returned a newly reused PID. Settle its terminal record
     // before admitting the suspended successor into the PID-keyed table.
-    if state.running.contains_key(&pid) { reap_children(state); }
+    reap_before_pid_reuse(state, pid);
     let Some(in_flight) = state.launch_in_flight.as_ref() else {
         // Nothing is in flight, so this child has no owner here. Refusing it is
         // what makes the worker retire it rather than activate an orphan.
@@ -584,7 +584,7 @@ pub(super) fn spawn_tracked_process(
     }
     let desktop_file_id = entry.desktop_file_id.clone();
     let inserted_session_handle = session_handle.unwrap_or(0);
-    if state.running.contains_key(&pid) { reap_children(state); }
+    reap_before_pid_reuse(state, pid);
     if state.running.contains_key(&pid) {
         retire_failed_spawn_or_abort(pid, "duplicate-pid");
         release_failed_session(state, session_handle);
@@ -1046,15 +1046,28 @@ fn drive_cleanup_worker(state: &mut BrokerState) {
     }
 }
 
-/// Retire every launched program the kernel has published a terminal status
-/// for. The status is the kernel's own wait status, taken from a watch that
-/// was enrolled against the child's exact process generation before it was
-/// activated (`exit_watch`); the kernel notified this loop's endpoint after
-/// publishing it, so this turn runs because an exit happened, not because time
-/// passed.
-pub(super) fn reap_children(state: &mut BrokerState) -> bool {
+/// Reap one exact kernel-published batch per broker turn, then visit the
+/// console, launch and socket phases even if terminal work remains queued.
+pub(super) fn reap_children(state: &mut BrokerState) -> super::turn::Served {
     drive_cleanup_worker(state);
-    let exited = exit_watch::take();
+    reap_terminal_batch(state)
+}
+
+/// Preserve the existing rare PID-reuse behavior: before admitting a suspended
+/// successor, settle the old generation even if its terminal record is behind
+/// unrelated exits. One launch owns admission while this runs; the backlog is
+/// bounded by the existing watch registry. A refused or partial TAKE still
+/// leaves an unresolved duplicate to be rejected, never replaced.
+fn reap_before_pid_reuse(state: &mut BrokerState, pid: i32) {
+    while state.running.contains_key(&pid) {
+        if !reap_terminal_batch(state).more {
+            break;
+        }
+    }
+}
+
+fn reap_terminal_batch(state: &mut BrokerState) -> super::turn::Served {
+    let exit_watch::ExitBatch { exited, more } = exit_watch::take();
     let mut reaped_any = false;
     for (pid, status) in exited {
         reaped_any = true;
@@ -1081,7 +1094,7 @@ pub(super) fn reap_children(state: &mut BrokerState) -> bool {
     if reaped_any {
         super::kvm_launch_desktop::on_process_reaped(state);
     }
-    reaped_any
+    super::turn::Served { did_work: reaped_any, more }
 }
 
 /// How long the broker may park before its own deadlines require a turn.

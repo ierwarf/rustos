@@ -133,7 +133,7 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
     // Loaderd normally wakes us only when its complete PREPARE is resident.
     // Authorize VFSD too: older callers and a loader whose own grant failed
     // keep the direct per-snapshot wake. Missing grants use the fixed delay.
-    let mut pacer = crate::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
+    let pacer = crate::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
     let loader_notify = pacer.allow_fallback_notifier(IPC_SERVICE_LOADERD);
     let mut begin_request = *request;
     begin_request.flags &= !LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
@@ -177,7 +177,6 @@ pub fn call(endpoint: u64, request: &LoaderSpawnRequest, placement: Option<i32>)
         }
         let mut response = rpc(endpoint, &lease.request, None, deadline)?;
         let state = validate_reply(&response, lease.request.op, request.op, id)?;
-        pacer.observe(state == ReplyState::Terminal);
         if matches!(response.status, 0 | LOADER_WORK_PENDING)
             && (response.completed_bytes < completed || (total != 0 && total != response.file_bytes)) { return Err(22); }
         completed = response.completed_bytes;

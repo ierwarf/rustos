@@ -44,7 +44,31 @@ macro_rules! proofs {
             #[test]
             fn completion_pool_slot_integration() { completion_pool_checkout_register_drain_return(); }
             #[test]
-            fn completion_pool_audit_integration() { completion_pool_failures_return_slot_and_retry(); }
+            fn completion_pool_backstop_does_not_disable_later_notification() {
+                let _guard = lane::TABLE.exclusive();
+                ($run)(|| {
+                    use rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS as BACKSTOP;
+                    lane::TABLE.install(lane::Pool::new());
+                    // More than the former per-process failure threshold.
+                    for _ in 0..4 {
+                        let first = CompletionPacer::new(2);
+                        assert!(first.event_driven());
+                        first.wait_event(u64::MAX);
+                        assert_eq!(lane::pool().last_timeout.load(Ordering::Relaxed), BACKSTOP);
+                    }
+                    let next = CompletionPacer::new(3);
+                    assert!(next.event_driven(), "an unrelated notification was disabled");
+                    lane::pool().latch.store(true, Ordering::Release);
+                    next.wait_event(0);
+                    assert!(lane::pool().latch.load(Ordering::Acquire), "zero budget parked");
+                    next.wait_event(1);
+                    assert!(!lane::pool().latch.load(Ordering::Acquire));
+                    assert_eq!(lane::pool().last_timeout.load(Ordering::Relaxed), 1);
+                    assert_eq!(lane::pool().busy.load(Ordering::Relaxed), u32::MAX);
+                    drop(next);
+                    assert_eq!(lane::pool().busy.load(Ordering::Relaxed), !1);
+                });
+            }
             #[test]
             fn completion_pool_failures_return_slot_and_retry() {
                 let _guard = lane::TABLE.exclusive();
@@ -61,10 +85,9 @@ macro_rules! proofs {
                     assert_eq!(lane::pool().creates.load(Ordering::Relaxed), 1);
                     assert_eq!(lane::pool().grants.load(Ordering::Relaxed), 1);
                     assert!(CompletionWait::acquire(64).is_none());
-                    let mut pacer = CompletionPacer::new(2);
+                    let pacer = CompletionPacer::new(2);
                     assert!(pacer.event_driven());
                     pacer.wait_event(1);
-                    pacer.observe(false);
                     assert!(pacer.event_driven());
                 });
             }

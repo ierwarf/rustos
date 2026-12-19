@@ -55,24 +55,28 @@ pub(super) fn nucleus_housekeeping_task(_id: u64) {
 
 /// Dedicated normal-context producer for the IRQ-off anonymous-fault reserve.
 ///
-/// It is deliberately not folded into generic housekeeping: a low-water bit
-/// forces a safe user-frame scheduling boundary, this task refills the complete
-/// bounded pool, and only then yields.  Faulting tasks have already resumed
-/// through their prepared-leaf CAS before this task can run.
+/// The BSP turns reserve demand into a wake of this exact owner. Faults never
+/// wait for the producer; they own the prepared-leaf CAS and their fallback.
 pub(super) fn nucleus_pager_fault_refill_task(_id: u64) {
+    use kernel_mm::api::frame_capability::PagerFaultRefillPass;
     flow_debug(61, "pager fault refill task entered");
+    ps_api::register_pager_refill_task();
     let mut passes = 0_u64;
     let mut oom_watchdog = kernel_compat::api::oom::OomWatchdog::new();
     loop {
         x86_64::instructions::interrupts::enable();
-        let mut work = kernel_mm::api::frame_capability::service_pager_fault_frame_refill();
+        let pass = kernel_mm::api::frame_capability::service_pager_fault_frame_refill();
+        let mut work = match pass {
+            PagerFaultRefillPass::Refilled(count) => count,
+            _ => 0,
+        };
         // The ring0 fallback for rootd's memory-pressure policy. It runs here
         // because this is the one normal-context task that already wakes when
         // faults are refused frames; it rate-limits itself to one look per
         // 100 ms and does nothing unless the refusals persist.
         work += kernel_compat::api::oom::service(&mut oom_watchdog);
         // Free-page threshold edges for rootd and pagerd. This task already
-        // runs outside the allocator and IRQ contexts every tick, so the
+        // runs outside the allocator and IRQ contexts, so the
         // endpoint notification is safe here; it latches only on a crossing.
         work += kernel_compat::api::pressure::service();
         // One periodic census from the one task that already wakes on fault
@@ -84,14 +88,22 @@ pub(super) fn nucleus_pager_fault_refill_task(_id: u64) {
         if passes.is_multiple_of(256) {
             kernel_compat::api::pager::record_anonymous_fault_census();
         }
-        finish_background_turn(work, ps_api::yield_now, idle_tick_wait);
+        finish_pager_refill_turn(
+            pass == PagerFaultRefillPass::RetryAfterPressure,
+            work,
+            ps_api::yield_now,
+            idle_tick_wait,
+            // timing(backoff): an unchanged request is not an opportunity to
+            // allocate. Keep the OOM/pressure tick, without a hot retry loop.
+            || kernel_hal::api::arch::rtc::sleep(100),
+        );
     }
 }
 
 fn housekeeping_idle_wait() {
     // Sleep a bounded interval, waking early when a producer kicks: retirement,
     // reap and thread join work wake immediately without spinning at 1 kHz when idle.
-    kernel_hal::api::arch::rtc::sleep_unless(200, ps_api::housekeeping_kicked);
+    wait_for_cleanup_kick(ps_api::housekeeping_kicked);
 }
 
 fn idle_tick_wait() {
@@ -99,9 +111,25 @@ fn idle_tick_wait() {
     // can stop a CPU with eligible user work, and the halted interval is billed
     // to this worker's System context. Wake early when anonymous fault reserve
     // refill is requested, otherwise check watchdog/pressure at a 200 ms cadence.
-    kernel_hal::api::arch::rtc::sleep_unless(200, || {
-        kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
-    });
+    // Clear the coalesced delivery, not the underlying MM demand, and recheck
+    // demand after both the scheduler block and timeout are armed.
+    ps_api::take_pager_refill_kick();
+    let pending = kernel_mm::api::frame_capability::pager_fault_frame_refill_requested;
+    kernel_hal::api::arch::rtc::sleep_unless_with_post_arm(200, pending, pending);
+}
+
+fn finish_pager_refill_turn(
+    retry_after_pressure: bool,
+    work: usize,
+    yield_now: impl FnOnce(),
+    idle_wait: impl FnOnce(),
+    pressure_wait: impl FnOnce(),
+) {
+    if retry_after_pressure {
+        pressure_wait();
+    } else {
+        finish_background_turn(work, yield_now, idle_wait);
+    }
 }
 
 fn finish_background_turn(work: usize, yield_now: impl FnOnce(), idle_wait: impl FnOnce()) {
@@ -132,12 +160,19 @@ pub(super) fn nucleus_service_cleanup_task(_id: u64) {
 }
 
 fn service_cleanup_idle_wait() {
-    kernel_hal::api::arch::rtc::sleep_unless(200, ps_api::service_cleanup_kicked);
+    wait_for_cleanup_kick(ps_api::service_cleanup_kicked);
+}
+
+fn wait_for_cleanup_kick(kicked: fn() -> bool) {
+    // A pre-arm wake can observe this worker still runnable; the flag then
+    // stays set and duplicate wakes coalesce. Recheck after the block/timer
+    // arm so that publication cannot cost the full fallback nap.
+    kernel_hal::api::arch::rtc::sleep_unless_with_post_arm(200, kicked, kicked);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::finish_background_turn;
+    use super::{finish_background_turn, finish_pager_refill_turn};
     use core::cell::Cell;
 
     #[test]
@@ -164,6 +199,28 @@ mod tests {
             1,
             "a productive worker yields instead of sleeping"
         );
+    }
+
+    #[test]
+    fn both_cleanup_workers_recheck_the_kick_after_arming_sleep() {
+        let source = include_str!("tasks.rs").split_once("#[cfg(test)]").unwrap().0;
+        assert!(source.contains("wait_for_cleanup_kick(ps_api::housekeeping_kicked);"));
+        assert!(source.contains("wait_for_cleanup_kick(ps_api::service_cleanup_kicked);"));
+        assert!(source.contains("sleep_unless_with_post_arm(200, kicked, kicked);"));
+    }
+
+    #[test]
+    fn pager_pressure_wait_is_not_the_request_sensitive_idle_path() {
+        let retries = Cell::new(0);
+        for other_work in [0, 1] {
+            finish_pager_refill_turn(
+                true, other_work,
+                || panic!("pressure is not productive allocation"),
+                || panic!("retained demand would abort idle sleep"),
+                || retries.set(retries.get() + 1),
+            );
+        }
+        assert_eq!(retries.get(), 2);
     }
 
     #[test]

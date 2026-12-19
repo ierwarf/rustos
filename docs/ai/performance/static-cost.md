@@ -83,3 +83,23 @@ for correctness.
   in exchange for avoiding lost CPU writes; it is not a throughput claim.
   Explicit TRANSFER preserves its chunk order. `WAIT` has no shadow copy.
 EOF
+
+## Fenced virtgpu readback inventory
+
+The inventory now follows the readback batch, its exact-length publication
+and the virgl span planner rather than treating calls to those helpers as
+free. The reviewed EXECBUFFER path contains one explicit wait and release
+for the submission fence. After it retires, each response is COPY-only;
+one batch has at most four tickets. Additional slots are attempted without
+waiting for credit while the batch holds outstanding responses. Every
+issued ticket is settled even after an error. The per-reply comparison
+and publication remain covered separately.
+
+The shadow-stage loop count includes both the exact-overwrite and the
+upload/preserve branches. They are mutually exclusive for a given object:
+a mixed plan places overwrite ranges in both upload and preserving
+readback, with no direct branch. The four source loop sites therefore
+do not mean four traversals of a single object's ranges. Existing
+pixel-checked measurements and their mixed latency changes are described
+in [the GPU matrix](gpu-matrix.md); this inventory reconciliation changes
+no kernel behavior and does not claim an additional speedup.

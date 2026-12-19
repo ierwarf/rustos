@@ -14,9 +14,20 @@ python3 tools/bench/summarize-perf-gap.py build/perf-gap-example
 ```
 
 The runner does not rebuild either OS or use the live VM's writable disk.
-It boots the same Cloud Hypervisor on both sides with the same boot CPU count
-and RAM allocation, and alternates ordering. The RustOS desktop and Linux
+By default it boots both arms with the same Cloud Hypervisor, requested CPU
+count and RAM allocation, and alternates ordering. For a topology-matched
+SMP run use a Linux comparator kernel with x2APIC via
+`PERF_GAP_LINUX_KERNEL`: the stock DVM kernel can see only one CPU in
+this Cloud Hypervisor setup even when several are requested. The runner rejects
+a Linux count mismatch at PID 1. The QEMU Linux override is useful only as a
+separately labelled, different-hypervisor control. The RustOS desktop and Linux
 driver domain are up; the Linux control runs only the initramfs and benchmark.
+The collector requires one verified success receipt from the benchmark
+process and checks the returned ELF against the staged payload. VM readiness
+or a partial result file is not sufficient. For short measurements,
+PERF_GAP_EXACT_REAP=1 stops waiting after the app has flushed its result and
+runtimed has reaped it, rather than keeping the normal post-readiness hold.
+The netd observation run still requires its explicit hold window.
 Linux uses a tmpfs mount at `/tmp`. Both sides see the scratch FAT volume, but
 the product I/O paths differ (Linux virtio-blk versus RustOS through its
 driver domain). Results are about that topology, not physical passthrough.
@@ -25,8 +36,9 @@ The same ELF is copied into each guest; Linux loads the runtime glibc and
 dynamic loader from the signed-image staging tree. Latencies are wall-clock
 monotonic nanoseconds. Setup and input/output verification are outside the
 timed section except where they are expressly part of the case (e.g. create
-and deliver an inotify event). The reported p50/p95/p99 are computed per boot;
-the summary compares the median of the boot p50s, not pooled iterations.
+and deliver an inotify event). The reported p50/p95/p99 and maximum are computed per boot. The summary
+compares medians of per-boot p50s and p99s, and shows the worst observed boot
+maximum separately; it never pools iterations.
 
 - Namespace: repeated missing-name lookup, create+close+unlink, rename,
   directory creation event via inotify, and complete enumeration of 16/256
@@ -67,7 +79,8 @@ For an interleaved candidate/reference run, set
 matching runtime libraries and VMM, uses the same probe and scratch disk,
 and alternates the order of the two RustOS arms for each replicate.
 Run `python3 tools/bench/compare-perf-gap-paired.py OUTPUT` to require
-three complete boots per arm and compare actual timings. Linux is included
-unless `PERF_GAP_SIDES=rustos` is set. The crowded FAT rename case warms a
+three same-ID Linux/B/R cohorts and compare each arm's median p99 and
+worst observed maximum. For an intentional RustOS-only run, use
+`--rustos-only` and `PERF_GAP_SIDES=rustos`. The crowded FAT rename case warms a
 directory with 256 unrelated long names; setup and post-rename filename and
 payload validation are not timed.

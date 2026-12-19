@@ -127,7 +127,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--vcpus", type=int, choices=(1, 8), required=True)
-    parser.add_argument("--suite", choices=("core_syscalls", "core_chrome", "core_abi", "core_seek", "core_memory", "core_data", "core_socket_buffered", "core_state", "core_lifecycle", "core_scheduler"), required=True)
+    parser.add_argument("--suite", choices=("core_syscalls", "core_chrome", "core_abi", "core_seek", "core_memory", "core_data", "core_socket_buffered", "core_state", "core_lifecycle", "core_scheduler", "core_readiness", "core_readiness_placement"), required=True)
     parser.add_argument("--seek-fixture", type=Path)
     parser.add_argument("--seek-fixture-sha256")
     run(parser.parse_args())

@@ -52,6 +52,18 @@ struct Parent {
     _pin: identity::execution::BindingPin,
     _cohort: identity::cohort::Cohort,
 }
+/// The exact Linux thread whose fork/vfork request is being committed.
+/// A process ID alone cannot identify a per-thread affinity policy.
+#[derive(Clone, Copy)]
+pub(in crate::multitask) struct ForkOrigin {
+    pub process_id: u64,
+    pub thread_id: u64,
+}
+struct ParentInputs {
+    policy: scheduling_context::SchedulingContextPolicy,
+    process_mask: u64,
+    task_mask: u64,
+}
 struct Admission {
     _parent: Option<Parent>,
     domain: domain_admission::Admission,
@@ -59,11 +71,7 @@ struct Admission {
     process_mask: u64,
     task_mask: u64,
 }
-fn parent_inputs(
-    slot: usize,
-    id: u64,
-    pid: u64,
-) -> Option<(scheduling_context::SchedulingContextPolicy, u64)> {
+fn parent_inputs(slot: usize, id: u64, pid: u64) -> Option<ParentInputs> {
     let context = stack_resources::context::read(slot)?;
     if !context.user_mode
         || context.process_id != Some(pid)
@@ -72,34 +80,38 @@ fn parent_inputs(
     {
         return None;
     }
-    let mask = crate::multitask::process_placement::mask(context.process_handle?)?;
-    Some((context.scheduling_context.policy()?, mask))
+    let process_mask = crate::multitask::process_placement::mask(context.process_handle?)?;
+    let (task_mask, _, _) = runqueue::affinity_payload::affinity_snapshot(slot);
+    Some(ParentInputs { policy: context.scheduling_context.policy()?, process_mask, task_mask })
 }
 impl Admission {
     fn capture(
         actor: &Actor,
-        parent: Option<u64>,
+        parent: Option<ForkOrigin>,
         supplied: Option<super::super::SchedulingContextAdmission>,
     ) -> Option<Self> {
         let mut retained_parent = None;
-        let (inherited, process_mask) = match parent {
-            None => (None, u64::MAX),
-            Some(pid) => {
+        let (inherited, process_mask, inherited_task_mask) = match parent {
+            None => (None, u64::MAX, u64::MAX),
+            Some(origin) => {
+                let pid = origin.process_id;
+                let tid = origin.thread_id;
                 let captured = match actor {
                     Actor::User {
                         slot, id, context, ..
-                    } if context.process_id == Some(pid) => parent_inputs(*slot, *id, pid)?,
+                    } if *id == tid && context.process_id == Some(pid) => parent_inputs(*slot, *id, pid)?,
                     _ => {
-                        let (pin, cohort, captured) = crate::multitask::task_table::active_dynamic_slots()
+                        let (pin, cohort, captured) = task_directory::candidates(tid)
                             .find_map(|slot| {
-                                let context = stack_resources::context::read(slot)?;
-                                if context.process_id != Some(pid) {
+                                if stack_resources::task_start::read(slot)?.id != tid {
                                     return None;
                                 }
                                 let pin = thread_creation::capture_creator(slot)?;
-                                let id = stack_resources::task_start::read(slot)?.id;
-                                let cohort = identity::cohort::Cohort::begin(&[(slot, id)])?;
-                                Some((pin, cohort, parent_inputs(slot, id, pid)?))
+                                if pin.id() != tid {
+                                    return None;
+                                }
+                                let cohort = identity::cohort::Cohort::begin(&[(slot, tid)])?;
+                                Some((pin, cohort, parent_inputs(slot, tid, pid)?))
                             })?;
                         retained_parent = Some(Parent {
                             _pin: pin,
@@ -108,7 +120,7 @@ impl Admission {
                         captured
                     }
                 };
-                (Some(captured.0), captured.1)
+                (Some(captured.policy), captured.process_mask, captured.task_mask)
             }
         };
         let policy = supplied
@@ -126,7 +138,7 @@ impl Admission {
         if !policy.is_valid() {
             return None;
         }
-        let task_mask = process_mask & policy.cpu_mask;
+        let task_mask = inherited_task_mask & process_mask & policy.cpu_mask;
         if task_mask == 0 {
             return None;
         }
@@ -221,7 +233,7 @@ pub(in crate::multitask) fn allocate(
     id: u64,
     input: Input,
     bootstrap: UserTaskBootstrap,
-    parent: Option<u64>,
+    parent: Option<ForkOrigin>,
     weight_code: u16,
     cs: u64,
     ss: u64,
@@ -253,7 +265,7 @@ pub(in crate::multitask) fn allocate(
         id,
         input,
         bootstrap,
-        parent,
+        parent.map(|origin| origin.process_id),
         weight_code,
         cs,
         ss,

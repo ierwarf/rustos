@@ -584,11 +584,16 @@ impl BusState {
 
     fn find_owner(&self, bus: BusKind, name: &str) -> Option<u64> {
         if name.starts_with(':') {
-            return self
-                .clients
-                .values()
-                .find(|c| c.bus == bus && c.unique_name.as_deref() == Some(name))
-                .map(|c| c.id);
+            // Hello derives the name from the client key. Lookup that key,
+            // then require the exact published name on the same bus.
+            let suffix = name.strip_prefix(":1.")?;
+            if suffix.len() > 20 {
+                return None;
+            }
+            let id = suffix.parse::<u64>().ok()?;
+            let client = self.clients.get(&id)?;
+            return (client.bus == bus && client.unique_name.as_deref() == Some(name))
+                .then_some(id);
         }
         self.names.get(&(Self::bus_scope(bus), name.to_owned())).copied()
     }
@@ -2043,6 +2048,66 @@ mod tests {
             },
             b,
         )
+    }
+
+    #[test]
+    fn unique_route_requires_exact_published_name_and_bus() {
+        let mut state = BusState::new();
+        let (mut client, _peer) = test_client(BusKind::Session(1000), ":1.127");
+        client.id = 127;
+        state.clients.insert(client.id, client);
+        let bus = BusKind::Session(1000);
+        assert_eq!(state.find_owner(bus, ":1.127"), Some(127));
+        for miss in [":1.+127", ":1.0127", ":2.127", ":1.128", ":1.18446744073709551616"] {
+            assert_eq!(state.find_owner(bus, miss), None);
+        }
+        assert_eq!(state.find_owner(BusKind::Session(1001), ":1.127"), None);
+        assert_eq!(state.find_owner(BusKind::System, ":1.127"), None);
+        state.clients.get_mut(&127).unwrap().unique_name = None;
+        assert_eq!(state.find_owner(bus, ":1.127"), None);
+        state.clients.remove(&127);
+        assert_eq!(state.find_owner(bus, ":1.127"), None);
+    }
+
+    #[test]
+    #[ignore = "manual route lookup benchmark (no IPC timing)"]
+    fn unique_route_lookup_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const SAMPLES: usize = 4096;
+        let mut state = BusState::new();
+        let mut peers = Vec::new();
+        for id in 1..=MAX_BUS_CLIENTS as u64 {
+            let (mut c, peer) = test_client(BusKind::System, &format!(":1.{id}"));
+            c.id = id;
+            state.clients.insert(id, c);
+            peers.push(peer);
+        }
+        for name in [":1.1", ":1.64", ":1.128", ":1.129"] {
+            let legacy = |value: &str| {
+                state.clients.values()
+                    .find(|c| c.bus == BusKind::System && c.unique_name.as_deref() == Some(value))
+                    .map(|c| c.id)
+            };
+            let mut before = vec![0u128; SAMPLES];
+            let mut after = vec![0u128; SAMPLES];
+            for index in 0..SAMPLES {
+                for new in [index % 2 == 0, index % 2 == 1] {
+                    let now = Instant::now();
+                    let got = if new { state.find_owner(BusKind::System, black_box(name)) }
+                              else { legacy(black_box(name)) };
+                    let elapsed = now.elapsed().as_nanos();
+                    assert_eq!(black_box(got), legacy(name));
+                    if new { after[index] = elapsed; } else { before[index] = elapsed; }
+                }
+            }
+            for (method, times) in [("scan", &mut before), ("key", &mut after)] {
+                times.sort_unstable();
+                println!("unique_route {name} {method} p50={} p99={} max={} ns",
+                    times[SAMPLES / 2 - 1], times[(SAMPLES * 99).div_ceil(100) - 1],
+                    times[SAMPLES - 1]);
+            }
+        }
     }
 
     fn driver_call(member: &str, serial: u32, arg: &str) -> DbusMessage {

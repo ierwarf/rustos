@@ -3652,6 +3652,27 @@ pub(super) fn call_service_endpoint_at_epoch_with_deadline(
     class: ServiceIpcClass,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, i64> {
+    call_service_endpoint_at_epoch_with_authority(
+        service_id,
+        epoch,
+        request,
+        class,
+        timeout_ms,
+        ReplyAuthority::service_default(service_id),
+    )
+}
+
+/// An epoch-bound caller with a stricter per-operation reply discipline than
+/// its service default. Both transports use the same captured endpoint and the
+/// same absolute IPC deadline inside the common transport chooser.
+pub(super) fn call_service_endpoint_at_epoch_with_authority(
+    service_id: u64,
+    epoch: u64,
+    request: &[u8],
+    class: ServiceIpcClass,
+    timeout_ms: u64,
+    authority: ReplyAuthority,
+) -> Result<Vec<u8>, i64> {
     let index = service_index(service_id).ok_or(LINUX_EINVAL)?;
     let endpoint = {
         let _publication = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
@@ -3669,7 +3690,7 @@ pub(super) fn call_service_endpoint_at_epoch_with_deadline(
         endpoint,
         request,
         class.cap_timeout_ms(timeout_ms),
-        ReplyAuthority::service_default(service_id),
+        authority,
         true,
     )
 }

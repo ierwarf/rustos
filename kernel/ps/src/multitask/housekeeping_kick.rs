@@ -17,6 +17,9 @@ use super::kick_slot::KickSlot;
 
 static HOUSEKEEPING: KickSlot = KickSlot::new();
 static SERVICE_CLEANUP: KickSlot = KickSlot::new();
+// Delivery bookkeeping only; the MM reserve's own bit remains sole demand.
+// In particular, clearing this slot never consumes a frame refill request.
+static PAGER_REFILL: KickSlot = KickSlot::new();
 
 /// Called by the housekeeping task itself, before its first pass.
 pub fn register_housekeeping_task() {
@@ -26,6 +29,25 @@ pub fn register_housekeeping_task() {
 /// Called by the dedicated Ring3 service-cleanup task itself, before its first pass.
 pub fn register_service_cleanup_task() {
     SERVICE_CLEANUP.register(super::current_task_id().unwrap_or(0));
+}
+
+/// The normal-context reserve producer owns this wake target from boot.
+pub fn register_pager_refill_task() {
+    PAGER_REFILL.register(super::current_task_id().expect("refill worker must own a task"));
+}
+
+pub fn take_pager_refill_kick() {
+    PAGER_REFILL.take_kick();
+}
+
+/// Called only by the preemption-admitted BSP clockevent. A raw fault only
+/// publishes MM demand; the ordinary wake machinery owns remote placement.
+pub(super) fn kick_pager_refill_if_requested() {
+    if kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
+        && let Some(id) = PAGER_REFILL.arm_and_target()
+    {
+        let _ = super::wake_task(id);
+    }
 }
 
 /// Marks pure kernel housekeeping work ready and wakes only the kernel

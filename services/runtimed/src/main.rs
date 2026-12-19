@@ -154,13 +154,84 @@ pub(crate) struct ProgramMetadata {
     pub(crate) application_request: runtime_control::ApplicationRequest,
 }
 
+/// The broker owns the live running set and its derived immutable wire view.
+#[derive(Default)]
+pub(crate) struct RunningProcesses {
+    records: BTreeMap<i32, RunningProcess>,
+    wire: std::cell::OnceCell<RunningWireView>,
+}
+
+pub(crate) struct RunningWireView {
+    pub(crate) programs: Vec<runtime_control::protocol::RuntimeRunningProgram>,
+    pub(crate) digest: u64,
+}
+
+impl RunningProcesses {
+    fn insert(&mut self, pid: i32, value: RunningProcess) -> Option<RunningProcess> {
+        let _ = self.wire.take();
+        self.records.insert(pid, value)
+    }
+
+    fn remove(&mut self, pid: &i32) -> Option<RunningProcess> {
+        let value = self.records.remove(pid)?;
+        let _ = self.wire.take();
+        Some(value)
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self, pid: &i32) -> Option<&mut RunningProcess> {
+        let _ = self.wire.take();
+        self.records.get_mut(pid)
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        let _ = self.wire.take();
+        self.records.clear();
+    }
+
+    fn project_into(&self, programs: &mut Vec<runtime_control::protocol::RuntimeRunningProgram>) {
+        programs.clear();
+        programs.reserve(self.records.len().min(MAX_RUNTIME_PROGRAMS));
+        for program in self.records.values().take(MAX_RUNTIME_PROGRAMS) {
+            let mut snapshot = runtime_control::protocol::RuntimeRunningProgram::default();
+            snapshot.pid = program.pid as u64;
+            snapshot.program_id = 0;
+            snapshot.session_handle = program.session_handle;
+            util::copy_ascii_into(&mut snapshot.desktop_file_id, &program.desktop_file_id);
+            util::copy_ascii_into(&mut snapshot.display_name, &program.display_name);
+            util::copy_ascii_into(&mut snapshot.exec_path, &program.exec);
+            programs.push(snapshot);
+        }
+        programs.sort_by_key(|program| program.pid);
+    }
+
+    fn wire(&self) -> &RunningWireView {
+        self.wire.get_or_init(|| {
+            let mut programs = Vec::new();
+            self.project_into(&mut programs);
+            RunningWireView { digest: running_programs_digest(&programs), programs }
+        })
+    }
+}
+
+// Read-only map access for lifecycle policy. There is intentionally no
+// DerefMut: every membership or visible field edit must invalidate the view.
+impl std::ops::Deref for RunningProcesses {
+    type Target = BTreeMap<i32, RunningProcess>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
 pub(crate) struct BrokerState {
     pub(crate) next_session_handle: u64,
     pub(crate) focused_session_handle: u64,
     pub(crate) session_runtime: session::SessionRuntime,
     /// Production mutations use session's insert/remove helpers so console
     /// membership and its readiness generation are published together.
-    pub(crate) running: BTreeMap<i32, RunningProcess>,
+    pub(crate) running: RunningProcesses,
     /// Tokens whose admission may reach rootd. Recording precedes the worker's
     /// charge; every failed/retired launch owes an idempotent release even if
     /// its charge acknowledgement is lost. Separate from local console slots.
@@ -229,7 +300,7 @@ impl Default for BrokerState {
             next_session_handle: 1,
             focused_session_handle: 0,
             session_runtime: session::SessionRuntime::default(),
-            running: BTreeMap::new(),
+            running: RunningProcesses::default(),
             charged_sessions: BTreeSet::new(),
             launched_once: BTreeSet::new(),
             retry_after: BTreeMap::new(),
@@ -334,7 +405,7 @@ fn phase_console_waiters(broker: &mut Broker) -> turn::Served {
 }
 
 fn phase_reap(broker: &mut Broker) -> turn::Served {
-    spawn::reap_children(&mut broker.state).into()
+    spawn::reap_children(&mut broker.state)
 }
 
 /// Before the watchers, so a launch that finished in this turn is published to
@@ -781,7 +852,8 @@ mod tests {
     #[test]
     fn idle_supervisor_parks_on_the_session_endpoint_and_never_sleeps() {
         let source = include_str!("main.rs");
-        let production = source.split("#[cfg(test)]").next().expect("production source");
+        let (_, entry) = source.split_once("\nfn main() {").expect("broker entry");
+        let (production, _) = entry.split_once("\n}\n").expect("broker entry end");
         assert!(production.contains(
             "session::service_session_endpoint(\n            broker.session_endpoint,\n            &mut broker.state,\n            Some(idle_delay),\n        )"
         ));

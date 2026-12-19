@@ -1294,6 +1294,7 @@ fn patch_desktop_fragment(
     // Most of the clock block is unchanged wallpaper. Compare bounded row
     // chunks, then publish only a conservative bound on the changed pixels.
     const CHUNK: usize = 32;
+    let mut opaque = [0_u32; CHUNK];
     let mut changed = Rect::empty();
     for row in 0..patch.height {
         let src = (patch.y + row) * cache.width + patch.x;
@@ -1301,10 +1302,14 @@ fn patch_desktop_fragment(
         let source = cache.pixels.get(src..src + patch.width).ok_or(GpuSceneError::InvalidLayer)?;
         let target = atlas.get_mut(pos..pos + dst.width).ok_or(GpuSceneError::InvalidLayer)?;
         for (chunk, (source, target)) in source.chunks(CHUNK).zip(target.chunks_mut(CHUNK)).enumerate() {
-            if source == target {
+            // XRGB cache pixels are not premultiplied atlas pixels. Compare
+            // in the destination format, or equal RGB still looks dirty.
+            let opaque = &mut opaque[..source.len()];
+            crate::simd::copy_xrgb_opaque_row_u32(source, opaque);
+            if opaque == target {
                 continue;
             }
-            crate::simd::copy_xrgb_opaque_row_u32(source, target);
+            target.copy_from_slice(opaque);
             changed = changed.union(Rect {
                 x: dst.x + chunk * CHUNK,
                 y: dst.y + row,

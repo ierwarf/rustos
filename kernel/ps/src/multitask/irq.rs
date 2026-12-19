@@ -181,14 +181,12 @@ const fn periodic_kernel_continuation_is_local(
     local_work_pending: bool,
     deferred_reschedule_pending: bool,
     user_return_reschedule_pending: bool,
-    pager_refill_requested: bool,
 ) -> bool {
     interrupted_kernel_frame
         && current_task_is_runnable_user
         && !local_work_pending
         && !deferred_reschedule_pending
         && !user_return_reschedule_pending
-        && !pager_refill_requested
 }
 
 fn current_kernel_continuation_is_user_task(_logical_index: usize) -> bool {
@@ -204,7 +202,6 @@ fn preempted_tick_needs_deferred_reschedule(logical_index: usize) -> bool {
         || super::scheduler::pending_reply::present()
         || super::scheduler::pair::break_requested(logical_index)
         || user_return_reschedule_flag(logical_index).load(Ordering::Acquire) != 0
-        || kernel_mm::api::frame_capability::pager_fault_frame_refill_requested()
         || (logical_index == 0 && crate::arch::rtc::has_due_sleepers())
 }
 
@@ -232,25 +229,6 @@ fn retain_periodic_continuation(
     // tick that sees the request also sees the work published before it.
     let user_return_reschedule_pending =
         user_return_reschedule_flag(logical_index).load(Ordering::Acquire) != 0;
-    // An IRQ-off anonymous fault only raises this lock-free low-water bit.  A
-    // timer that interrupted a complete user frame is the first legal place to
-    // schedule the dedicated normal-context reserve producer; the fault PTE
-    // was already installed and is never deferred to that producer.
-    //
-    // The user-frame condition is load-bearing, not descriptive. An
-    // interrupted *kernel* frame has its own retention rules below
-    // (`periodic_idle_continuation_is_local` and `periodic_kernel_continuation_is_local`):
-    // when nothing else awaits dispatch on this CPU, keeping a runnable user
-    // task's kernel continuation preserves any active fast-IPC pair instead of
-    // dissolving it and forcing a spurious syscall-tail scheduler entry; when
-    // work or refill IS pending, returning `false` still enters the deferred
-    // kernel continuation path so syscall tail dispatches cleanly.
-    let pager_refill_requested =
-        kernel_mm::api::frame_capability::pager_fault_frame_refill_requested();
-    if interrupted_user_frame && pager_refill_requested {
-        FAIRNESS_WAIT_SINCE_NANOS[logical_index].store(0, Ordering::Relaxed);
-        return false;
-    }
     let fair_dispatch_due = if local_work_pending
         && !deferred_reschedule_pending
         && !user_return_reschedule_pending
@@ -267,7 +245,6 @@ fn retain_periodic_continuation(
         && !local_work_pending
         && !deferred_reschedule_pending
         && !user_return_reschedule_pending
-        && !pager_refill_requested
         && current_kernel_continuation_is_user_task(logical_index);
     periodic_user_continuation_is_local(
         interrupted_user_frame,
@@ -286,7 +263,6 @@ fn retain_periodic_continuation(
         local_work_pending,
         deferred_reschedule_pending,
         user_return_reschedule_pending,
-        pager_refill_requested,
     )
 }
 
@@ -454,6 +430,9 @@ extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut S
     if !scheduler_initialized() {
         complete_clockevent(logical_index);
         return context_ptr;
+    }
+    if logical_index == 0 {
+        super::housekeeping_kick::kick_pager_refill_if_requested();
     }
     // The common steady-state case on an otherwise idle CPU has exactly one
     // running user task and no queued or remotely published work. A periodic
@@ -1564,24 +1543,21 @@ mod tests {
     }
 
     #[test]
-    fn periodic_kernel_tick_stays_local_only_when_no_work_or_refill_awaits() {
+    fn periodic_kernel_tick_stays_local_only_when_no_dispatch_work_awaits() {
         assert!(periodic_kernel_continuation_is_local(
-            true, true, false, false, false, false
+            true, true, false, false, false
         ));
         assert!(!periodic_kernel_continuation_is_local(
-            true, false, false, false, false, false
+            true, false, false, false, false
         ));
         assert!(!periodic_kernel_continuation_is_local(
-            true, true, true, false, false, false
+            true, true, true, false, false
         ));
         assert!(!periodic_kernel_continuation_is_local(
-            true, true, false, true, false, false
+            true, true, false, true, false
         ));
         assert!(!periodic_kernel_continuation_is_local(
-            true, true, false, false, true, false
-        ));
-        assert!(!periodic_kernel_continuation_is_local(
-            true, true, false, false, false, true
+            true, true, false, false, true
         ));
     }
 

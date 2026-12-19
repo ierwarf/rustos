@@ -63,7 +63,7 @@
             .split_once("fn drive_cleanup_worker(")
             .expect("cleanup driver")
             .1
-            .split_once("/// Retire every launched program")
+            .split_once("/// Reap one exact kernel-published batch")
             .expect("cleanup driver boundary")
             .0;
         let guard = drive.find("if !pending && !busy").expect("idle guard");

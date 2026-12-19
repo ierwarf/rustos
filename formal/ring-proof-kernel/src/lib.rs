@@ -459,6 +459,9 @@ mod provider_billing_concurrency;
 mod execution_interval_concurrency;
 
 #[cfg(test)]
+mod process_cpu_time_concurrency;
+
+#[cfg(test)]
 pub mod lane_initd_custody {
     pub mod lv {
         pub struct Mutex<T>(loom::sync::Mutex<loom::cell::UnsafeCell<T>>);

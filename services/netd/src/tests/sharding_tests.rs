@@ -120,6 +120,56 @@ fn ipv4_sockaddr_request(op: u16, token: u64, addr: [u8; 4], port: u16) -> NetdI
     req
 }
 
+/// Native handler cost only: no guest IPC/IRQ, same socket state for each
+/// sample. Alternate interests and verify every returned entry outside timing.
+#[test]
+#[ignore = "native release microbenchmark"]
+fn sharded_poll_batch_native_bench() {
+    const STRIDE: usize = size_of::<NetdPollQueryWire>();
+    const RESULT: usize = size_of::<NetdPollResultWire>();
+    const SAMPLES: usize = 8_192;
+    let cluster = ShardCluster::new_for_test(4);
+    let tokens = [0xab10, 0xab11, 0xab12];
+    for (i, &token) in tokens.iter().enumerate() {
+        create_test_socket(&cluster, token, linux_abi::AF_INET, linux_abi::SOCK_DGRAM, 17);
+        let shard = i + 1;
+        let port = (19000_u16..19100).find(|&p| udp_shard_for_port(p, 4) == shard).unwrap();
+        let request = ipv4_sockaddr_request(SYSCALL_OFFLOAD_OP_LINUX_BIND, token, [127, 0, 0, 1], port);
+        assert_eq!(inet_datagram::bind_request_in_cluster(&cluster, &request), 0);
+        assert_eq!(cluster.locate_socket(token), Some(SocketLocation::Inet(shard)));
+    }
+    for entries in [2, 16, 64, NETD_POLL_BATCH_MAX] {
+        let mut request = NetdIpcRequest::default();
+        request.payload_len = (entries * STRIDE) as u32;
+        let mut response = NetdIpcResponse::default();
+        for (i, q) in request.payload[..entries * STRIDE].chunks_exact_mut(STRIDE).enumerate() {
+            q[..8].copy_from_slice(&tokens[i % tokens.len()].to_le_bytes());
+            let interest = if i % 2 == 0 { linux_abi::POLLOUT } else { linux_abi::POLLIN };
+            q[8..12].copy_from_slice(&(interest as u32).to_le_bytes());
+        }
+        let mut run = || {
+            assert_eq!(poll::handle_poll_batch_in(&cluster, std::hint::black_box(&request), &mut response), 0);
+            std::hint::black_box(&response);
+        };
+        for _ in 0..256 { run(); }
+        let mut timings = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = StdInstant::now();
+            run();
+            timings.push(start.elapsed().as_nanos());
+        }
+        timings.sort_unstable();
+        assert_eq!((response.value, response.payload_len as usize), (entries as u64, entries * RESULT));
+        for (i, r) in response.payload[..entries * RESULT].chunks_exact(RESULT).enumerate() {
+            assert_ne!(r[..8], [0; 8], "expected live readiness generation");
+            assert_eq!(u32::from_le_bytes(r[8..12].try_into().unwrap()), if i % 2 == 0 { linux_abi::POLLOUT as u32 } else { 0 });
+            assert_eq!(r[12..], [0; 4]);
+        }
+        println!("netd_sharded_poll_native entries={entries} samples={SAMPLES} p50_ns={} p99_ns={} max_ns={}",
+            timings[SAMPLES.div_ceil(2) - 1], timings[(SAMPLES * 99).div_ceil(100) - 1], timings[SAMPLES - 1]);
+    }
+}
+
 fn tcp_send_request(token: u64, data: &[u8]) -> NetdIpcRequest {
     let mut req = NetdIpcRequest {
         op: SYSCALL_OFFLOAD_OP_LINUX_SENDTO,
@@ -646,13 +696,14 @@ fn cross_shard_poll_batch_and_udp_loopback_plus_error_routing() {
     // Cross-shard POLL_BATCH spanning shard 1, shard 2, and invalid token preserves order and readiness.
     let mut poll_req = NetdIpcRequest {
         op: NETD_IPC_OP_POLL_BATCH,
-        payload_len: (3 * size_of::<NetdPollQueryWire>()) as u32,
+        payload_len: (4 * size_of::<NetdPollQueryWire>()) as u32,
         ..NetdIpcRequest::default()
     };
     let queries = [
         (udp_cli, linux_abi::POLLOUT as u32),
         (999999, linux_abi::POLLIN as u32),
         (udp_srv, (linux_abi::POLLIN | linux_abi::POLLOUT) as u32),
+        (udp_cli, linux_abi::POLLIN as u32),
     ];
     for (i, &(tok, ev)) in queries.iter().enumerate() {
         let off = i * size_of::<NetdPollQueryWire>();
@@ -660,7 +711,7 @@ fn cross_shard_poll_batch_and_udp_loopback_plus_error_routing() {
         poll_req.payload[off + 8..off + 12].copy_from_slice(&ev.to_le_bytes());
     }
     assert_eq!(poll::handle_poll_batch_in(&cluster, &poll_req, &mut resp), 0);
-    assert_eq!(resp.value, 3);
+    assert_eq!(resp.value, 4);
     let rsize = size_of::<NetdPollResultWire>();
     let rev0 = u32::from_le_bytes(resp.payload[8..12].try_into().unwrap());
     let st0 = i32::from_le_bytes(resp.payload[12..16].try_into().unwrap());
@@ -672,6 +723,9 @@ fn cross_shard_poll_batch_and_udp_loopback_plus_error_routing() {
     assert_eq!(st1, libc::EBADF);
     assert_eq!(st2, 0);
     assert_ne!(rev2 & linux_abi::POLLIN as u32, 0);
+    let duplicate = &resp.payload[3 * rsize..4 * rsize];
+    assert_eq!(&duplicate[..8], &resp.payload[..8]);
+    assert_eq!(duplicate[8..16], [0; 8]);
 
     assert_eq!(socket_io::handle_recv_in(&cluster, &udp_recv_request(udp_srv, 64), &mut resp), 0);
     let msg = netd_message::decode(&resp.payload[..resp.payload_len as usize]).unwrap();

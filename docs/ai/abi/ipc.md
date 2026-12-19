@@ -310,9 +310,10 @@ no cell/epoch state to refine.
   own fixed delay.
   `CompletionPacer` wraps it for a "wait for the provider, then re-read" loop:
   park, read once, park again, bounded by
-  `timeouts::COMPLETION_WAIT_BACKSTOP_MS`; a backstop followed by finished work
-  is counted as a lost wake and, after three, pacers fall back to the loop's
-  fixed cadence.
+  `timeouts::COMPLETION_WAIT_BACKSTOP_MS` (and the request deadline). A
+  park ending near its deadline followed by a ready result cannot distinguish
+  scheduler delay, actual expiry, or a producer publishing between the two.
+  It does not disable a later request's notifications.
 - A service that answers a request the caller is blocked on may hold the reply
   capability instead of answering "not yet", provided the wait budget it honours
   is statically below the caller's own IPC class deadline, the number of held

@@ -24,7 +24,12 @@
   committed byte count even if the reply was lost. This is not durable event
   delivery across inputd failure or restart. Uiserver uses a nonblocking read
   after the level-triggered epoll event; its bounded handoff backpressures the
-  reader rather than dropping the tail.
+  reader rather than dropping the tail. Nonblocking native READ alone may use
+  the ordinary receive-thread rendezvous with an available parked inputd
+  receiver. The queued fallback shares that IPC deadline and exact provider
+  epoch; inputd still holds the same permit and commits the same staged prefix
+  before replying. Blocking and evdev READ and unrelated inputd operations
+  retain the queued-only path.
 - Inputd publishes queue-level changes after releasing its queue mutex. The
   endpoint registry starts each inputd incarnation with empty native and evdev
   levels and translates inputd's local generations to boot-monotonic broker

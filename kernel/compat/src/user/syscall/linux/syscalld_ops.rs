@@ -609,11 +609,9 @@ pub(super) fn syscall_linux_wait4(pid: i64, status_ptr: u64, options: u64, rusag
                 {
                     return linux_errno(user_pointer_error_to_linux_errno(err));
                 }
-                // Blocking wait is the lifecycle consumer's backpressure
-                // point. Advance the same bounded cleanup owner as executive
-                // housekeeping, then release one acknowledged reclaim token.
-                let _ = service_retired_task_runtime_cleanup(RETIRED_TASK_CLEANUP_BUDGET);
-                let _ = multitask::service_deferred_work();
+                // WAIT4 consumes the status, not a retired task's cleanup
+                // ticket. A killable waiter must never hold a ticket across
+                // provider IPC; the dedicated cleanup task owns that work.
                 return child_pid;
             }
             multitask::WaitChildResult::Pending if nohang => return 0,
@@ -816,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_exit_advances_runtime_cleanup_before_reclaim_and_return() {
+    fn wait4_preserves_policy_and_returns_status_without_pumping_retirement() {
         let source = include_str!("syscalld_ops.rs");
         let wait = source
             .split_once("pub(super) fn syscall_linux_wait4(")
@@ -825,14 +823,15 @@ mod tests {
             .split_once("pub(super) fn syscall_linux_memfd_create(")
             .expect("wait4 boundary")
             .0;
-        let cleanup = wait
-            .find("service_retired_task_runtime_cleanup(RETIRED_TASK_CLEANUP_BUDGET)")
-            .expect("bounded runtime cleanup");
-        let reclaim = wait
-            .find("multitask::service_deferred_work()")
-            .expect("acknowledged scheduler/process reclaim");
+        let policy = wait.find("call_procd(&request)").expect("procd validation");
+        let consume = wait.find("multitask::wait_for_child(").expect("exact child status");
+        let status = wait
+            .find("usermem::write_current_user_struct(status_ptr, &status)")
+            .expect("status copyout");
         let returned = wait.find("return child_pid").expect("terminal wait return");
-        assert!(cleanup < reclaim && reclaim < returned);
+        assert!(policy < consume && consume < status && status < returned);
+        assert!(!wait.contains("service_retired_task_runtime_cleanup("));
+        assert!(!wait.contains("multitask::service_deferred_work()"));
     }
 
     #[test]

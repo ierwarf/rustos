@@ -743,7 +743,7 @@ fn fork_hold_makes_fault_readers_retry_without_publishing_a_hole() {
     let live = identity(81, 83);
     let region = publish(handle, live, template(0x60_000), MAX_PAGER_VMAS_PER_PROCESS).unwrap();
 
-    let held = with_fork_held_regions(handle, live, |regions| {
+    let held = with_held_regions(handle, live, None, |regions| {
         assert_eq!(regions, &[region]);
         assert_eq!(
             lookup(handle, live, region.start, VM_ACCESS_READ),
@@ -757,6 +757,24 @@ fn fork_hold_makes_fault_readers_retry_without_publishing_a_hole() {
         Ok(region)
     );
     revoke(handle, live, region.start, region.vma_generation).unwrap();
+}
+
+#[test]
+fn range_hold_blocks_only_faults_in_intersecting_vmas_and_preserves_metadata() {
+    let _guard = guard();
+    let handle = ProcessHandle::new(27, 82);
+    let live = identity(82, 84);
+    let a = publish(handle, live, template(0x60_000), MAX_PAGER_VMAS_PER_PROCESS).unwrap();
+    let b = publish(handle, live, template(0x80_000), MAX_PAGER_VMAS_PER_PROCESS).unwrap();
+    let held = with_held_regions(handle, live, Some((a.start, a.start + PAGER_PAGE_BYTES)), |regions| {
+        assert_eq!(regions, &[a]);
+        assert_eq!(lookup(handle, live, a.start, VM_ACCESS_READ), Err(PagerVmaError::Unstable));
+        assert_eq!(lookup(handle, live, b.start, VM_ACCESS_READ), Ok(b));
+    });
+    assert_eq!(held, Ok(()));
+    assert_eq!(snapshot_regions(handle, live), Ok(alloc::vec![a, b]));
+    revoke(handle, live, a.start, a.vma_generation).unwrap();
+    revoke(handle, live, b.start, b.vma_generation).unwrap();
 }
 
 #[test]

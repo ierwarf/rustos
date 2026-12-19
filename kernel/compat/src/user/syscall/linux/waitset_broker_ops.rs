@@ -648,10 +648,14 @@ mod tests {
         let process = u64::MAX - 122;
         let a = ProviderObservation { provider: WAITSET_PROVIDER_NETD, object_id: 41, generation: 7 };
         let b = ProviderObservation { object_id: 42, ..a };
-        register_waitset_waiters(task, process, &[a, a]).unwrap();
-        assert!(waitset_waiters_match(task, process, &[a, a]));
-        assert!(!waitset_waiters_match(task, process, &[a, b]));
+        register_waitset_waiters(task, process, &[a, a, b]).unwrap();
+        let exact = waitset_waiters_match(task, process, &[a, a, b]);
+        let wrong_multiplicity = waitset_waiters_match(task, process, &[a, b, b]);
         remove_waitset_waiters(task);
+        assert!(exact);
+        // Same total length and same set of distinct observations, different
+        // multiplicities. A set or length comparison alone would accept it.
+        assert!(!wrong_multiplicity);
     }
 
     #[test]

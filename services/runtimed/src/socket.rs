@@ -32,9 +32,11 @@ use rustos_user_abi::syscall::IPC_SERVICE_UISERVER;
 
 use super::classes::SOCKET_REQUEST_BUDGET;
 use super::turn::{drain_budgeted, Served};
+#[cfg(test)]
+use super::{running_programs_digest, MAX_RUNTIME_PROGRAMS};
 use super::{
-    boot_line, op_carries_program_payload, running_programs_digest, LAUNCH_TARGET_NEW_SESSION,
-    MAX_LAUNCH_RETRY_BACKOFF, MAX_POLICY_LAUNCH_ATTEMPTS_PER_TICK, MAX_RUNTIME_PROGRAMS, MAX_RUNTIME_WATCHERS, OP_NOTIFY_READY,
+    boot_line, op_carries_program_payload, LAUNCH_TARGET_NEW_SESSION,
+    MAX_LAUNCH_RETRY_BACKOFF, MAX_POLICY_LAUNCH_ATTEMPTS_PER_TICK, MAX_RUNTIME_WATCHERS, OP_NOTIFY_READY,
     OP_REQUEST_LAUNCH_PATH, OP_REQUEST_TERMINATE, OP_SNAPSHOT_RUNNING_PROGRAMS,
     OP_WATCH_RUNNING_PROGRAMS, PROTOCOL_VERSION, READY_COMPONENT_UI_SERVER, RETRY_BACKOFF,
     RUNTIME_WATCH_MAX_WAIT_MS, SERVICE_REQUEST_TIMEOUT, STORAGE_NOT_READY_RETRY_BACKOFF,
@@ -119,9 +121,6 @@ pub(super) struct RuntimeConnections {
     watchers: VecDeque<RuntimeWatchClient>,
     transactions: VecDeque<TransactionWatch>,
     launch_queue: VecDeque<QueuedRpcLaunch>,
-    /// Scratch only: rebuilt from live state before each watched pass. Keeping
-    /// capacity must never turn an old snapshot into a readiness observation.
-    watch_programs: Vec<RuntimeRunningProgram>,
     /// Complete requests handed over by the ingress thread. The broker never
     /// accepts, never reads a partial frame and never waits on a client: a
     /// request appears here only when it is whole, already authenticated at
@@ -149,7 +148,6 @@ impl RuntimeConnections {
             watchers: VecDeque::with_capacity(MAX_RUNTIME_WATCHERS),
             transactions: VecDeque::with_capacity(MAX_RUNTIME_TRANSACTION_WATCHERS),
             launch_queue: VecDeque::with_capacity(MAX_QUEUED_RPC_LAUNCHES),
-            watch_programs: Vec::new(),
             ready,
             ingress_stop_reported: false,
         }
@@ -401,14 +399,13 @@ fn begin_running_program_watch(
     state: &BrokerState,
     watchers: &mut VecDeque<RuntimeWatchClient>,
 ) {
-    let programs = running_program_snapshot(state);
+    let view = state.running.wire();
     let known_digest = client.request.target_value;
-    if running_programs_digest(&programs) != known_digest || watchers.len() >= MAX_RUNTIME_WATCHERS
-    {
+    if view.digest != known_digest || watchers.len() >= MAX_RUNTIME_WATCHERS {
         // Once the response starts, a failed nonblocking write may already
         // have sent a partial header or payload. Drop the socket rather than
         // appending a second, misleading error frame.
-        let _ = write_running_programs(&mut client.stream, OP_WATCH_RUNNING_PROGRAMS, &programs);
+        let _ = write_running_programs(&mut client.stream, OP_WATCH_RUNNING_PROGRAMS, &view.programs);
         return;
     }
 
@@ -437,9 +434,9 @@ impl RuntimeConnections {
 /// ones whose budget ran out.
 ///
 /// Called once per broker pass, so a watcher learns about a launch or an exit
-/// within one pass rather than within its own polling interval. The snapshot is
-/// built at most once per pass and only while somebody is actually watching, so
-/// an unwatched broker pays nothing for this.
+/// within one pass rather than within its own polling interval. Reuse the
+/// canonical wire projection until a mutation invalidates it; never rehash an
+/// unchanged running set just because a different phase woke the broker.
 pub(super) fn service_running_program_watchers(
     connections: &mut RuntimeConnections,
     state: &BrokerState,
@@ -448,9 +445,9 @@ pub(super) fn service_running_program_watchers(
         return false;
     }
 
-    fill_running_program_snapshot(state, &mut connections.watch_programs);
-    let programs = &connections.watch_programs;
-    let digest = running_programs_digest(programs);
+    let view = state.running.wire();
+    let programs = &view.programs;
+    let digest = view.digest;
     let now = Instant::now();
     let mut answered = false;
     for _ in 0..connections.watchers.len() {
@@ -646,7 +643,7 @@ fn dispatch_request(
             write_running_programs(
                 stream,
                 OP_SNAPSHOT_RUNNING_PROGRAMS,
-                &running_program_snapshot(state),
+                &state.running.wire().programs,
             )
         }
 
@@ -654,31 +651,6 @@ fn dispatch_request(
         _ => Err(libc::EINVAL),
     };
     result.map_err(|err| (err, response_started))
-}
-
-/// The exact running-program array a reply would carry, in the exact order it
-/// would carry it. Both the snapshot reply and the watch change edge read this,
-/// so a watcher's digest is taken over the same bytes the caller will hash.
-fn running_program_snapshot(state: &BrokerState) -> Vec<RuntimeRunningProgram> {
-    let mut programs = Vec::new();
-    fill_running_program_snapshot(state, &mut programs);
-    programs
-}
-
-fn fill_running_program_snapshot(state: &BrokerState, programs: &mut Vec<RuntimeRunningProgram>) {
-    programs.clear();
-    programs.reserve(state.running.len().min(MAX_RUNTIME_PROGRAMS));
-    for program in state.running.values().take(MAX_RUNTIME_PROGRAMS) {
-        let mut snapshot = RuntimeRunningProgram::default();
-        snapshot.pid = program.pid as u64;
-        snapshot.program_id = 0;
-        snapshot.session_handle = program.session_handle;
-        super::util::copy_ascii_into(&mut snapshot.desktop_file_id, &program.desktop_file_id);
-        super::util::copy_ascii_into(&mut snapshot.display_name, &program.display_name);
-        super::util::copy_ascii_into(&mut snapshot.exec_path, &program.exec);
-        programs.push(snapshot);
-    }
-    programs.sort_by_key(|program| program.pid);
 }
 
 fn write_running_programs(
@@ -1682,22 +1654,81 @@ mod tests {
     #[test]
     fn reused_watch_snapshot_drops_exited_processes_and_refreshes_live_fields() {
         let mut state = state_running(&[12, 11]);
-        let mut programs = Vec::new();
-        super::fill_running_program_snapshot(&state, &mut programs);
-        assert_eq!(programs.iter().map(|program| program.pid).collect::<Vec<_>>(), vec![11, 12]);
-        let capacity = programs.capacity();
-        let original = super::running_programs_digest(&programs);
+        let original = state.running.wire();
+        assert_eq!(original.programs.iter().map(|program| program.pid).collect::<Vec<_>>(), vec![11, 12]);
+        assert!(std::ptr::eq(original, state.running.wire()));
+        assert_eq!(original.digest, super::running_programs_digest(&original.programs));
+        let digest = original.digest;
         state.running.remove(&11);
+        let removed = state.running.wire();
+        assert_eq!(removed.programs.len(), 1);
+        assert_eq!(removed.programs[0].pid, 12);
+        assert_ne!(removed.digest, digest);
+        let digest = removed.digest;
         state.running.get_mut(&12).unwrap().display_name = String::from("Renamed");
-        super::fill_running_program_snapshot(&state, &mut programs);
-        assert_eq!(programs.len(), 1);
-        assert_eq!(programs[0].pid, 12);
-        assert_eq!(&programs[0].display_name[..7], b"Renamed");
-        assert_ne!(super::running_programs_digest(&programs), original);
-        assert_eq!(programs.capacity(), capacity);
+        let changed = state.running.wire();
+        assert_eq!(&changed.programs[0].display_name[..7], b"Renamed");
+        assert_ne!(changed.digest, digest);
+        assert_eq!(changed.digest, super::running_programs_digest(&changed.programs));
         state.running.clear();
-        super::fill_running_program_snapshot(&state, &mut programs);
-        assert!(programs.is_empty());
+        assert!(state.running.wire().programs.is_empty());
+    }
+
+    #[test]
+    fn cached_running_projection_preserves_wire_capacity_and_order_on_insert() {
+        let pids: Vec<i32> = (2..=70).rev().collect();
+        let mut state = state_running(&pids);
+        assert_eq!(state.running.wire().programs.len(), super::MAX_RUNTIME_PROGRAMS);
+        assert_eq!(state.running.wire().programs[0].pid, 2);
+        let old = state.running.wire().digest;
+        let mut earlier = state.running.get(&2).unwrap().clone();
+        earlier.pid = 1;
+        state.running.insert(1, earlier);
+        let new = state.running.wire();
+        assert_eq!(new.programs.len(), super::MAX_RUNTIME_PROGRAMS);
+        assert_eq!(new.programs[0].pid, 1);
+        assert_eq!(new.programs.last().unwrap().pid, super::MAX_RUNTIME_PROGRAMS as u64);
+        assert_ne!(new.digest, old);
+        assert_eq!(new.digest, super::running_programs_digest(&new.programs));
+    }
+
+    #[test]
+    #[ignore = "manual running-watch steady-state microbenchmark"]
+    fn running_watch_projection_benchmark() {
+        const SAMPLES: usize = 4096;
+        fn trial(mut work: impl FnMut()) -> [u128; 3] {
+            let mut samples = [0; SAMPLES];
+            for _ in 0..100 { work(); }
+            for sample in &mut samples {
+                let start = Instant::now();
+                work();
+                *sample = start.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            [samples[(SAMPLES * 50).div_ceil(100)-1],
+             samples[(SAMPLES * 99).div_ceil(100)-1],
+             samples[SAMPLES-1]]
+        }
+        for n in [1_i32, 8, super::MAX_RUNTIME_PROGRAMS as i32] {
+            let pids: Vec<_> = (1..=n).collect();
+            let state = state_running(&pids);
+            let mut scratch = Vec::new();
+            for reverse in [false, true] {
+                let mut old = || {
+                    std::hint::black_box(&state.running).project_into(&mut scratch);
+                    std::hint::black_box(super::running_programs_digest(&scratch));
+                };
+                let mut cached = || {
+                    std::hint::black_box(std::hint::black_box(&state.running).wire().digest);
+                };
+                let (baseline, candidate) = if reverse {
+                    let c = trial(&mut cached); (trial(&mut old), c)
+                } else {
+                    let b = trial(&mut old); (b, trial(&mut cached))
+                };
+                eprintln!("runtimed watch entries={n} reversed={reverse} base={baseline:?} cached={candidate:?} ns p50/p99/max");
+            }
+        }
     }
 
     fn peer_has_reply(stream: &UnixStream) -> bool {
@@ -1712,7 +1743,7 @@ mod tests {
     #[test]
     fn a_watch_that_matches_the_running_set_is_held_rather_than_answered() {
         let state = state_running(&[11, 12]);
-        let digest = super::running_programs_digest(&super::running_program_snapshot(&state));
+        let digest = super::running_programs_digest(&state.running.wire().programs);
         let (peer, server) = UnixStream::pair().expect("socket pair");
         let mut watchers = VecDeque::new();
 
@@ -1744,7 +1775,7 @@ mod tests {
     #[test]
     fn a_change_to_the_running_set_answers_every_parked_watch() {
         let mut state = state_running(&[11]);
-        let digest = super::running_programs_digest(&super::running_program_snapshot(&state));
+        let digest = super::running_programs_digest(&state.running.wire().programs);
         let (_acceptor, mut connections) = test_connections();
         let peers = (0..3)
             .map(|_| {
@@ -1777,7 +1808,7 @@ mod tests {
     #[test]
     fn an_expired_park_re_arms_the_watcher_instead_of_holding_it_forever() {
         let state = state_running(&[11]);
-        let digest = super::running_programs_digest(&super::running_program_snapshot(&state));
+        let digest = super::running_programs_digest(&state.running.wire().programs);
         let (_acceptor, mut connections) = test_connections();
         let (peer, server) = UnixStream::pair().expect("socket pair");
         // A zero budget is the shortest legal park: the caller is told nothing
@@ -1800,7 +1831,7 @@ mod tests {
     #[test]
     fn the_watcher_budget_degrades_to_an_immediate_answer_rather_than_pinning_descriptors() {
         let state = state_running(&[11]);
-        let digest = super::running_programs_digest(&super::running_program_snapshot(&state));
+        let digest = super::running_programs_digest(&state.running.wire().programs);
         let mut watchers = VecDeque::new();
         let _held = (0..super::MAX_RUNTIME_WATCHERS)
             .map(|_| {

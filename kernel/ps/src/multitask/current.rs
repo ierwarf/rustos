@@ -589,6 +589,13 @@ pub fn current_thread_cpu_time_ns() -> Option<u64> {
     super::scheduler::current_observation::thread_cpu_time_ns()
 }
 
+pub fn current_process_cpu_time_ns() -> Option<u64> {
+    if nucleus_core::util::lockdep::preemption_disabled() || !current_cpu_task_slot_admitted() {
+        return None;
+    }
+    super::scheduler::current_observation::process_cpu_time_ns()
+}
+
 pub fn is_user_task_alive(task_id: u64) -> bool {
     super::scheduler::current_observation::alive(task_id)
 }
@@ -837,17 +844,39 @@ pub fn with_fork_parent_state<R>(
     process_id: u64,
     f: impl FnOnce(&mut UserProcessState, &[rustos_user_abi::pager::PagerVmRegionWire]) -> R,
 ) -> Result<R, super::pager_vma::PagerVmaError> {
+    with_process_pager_regions_held(process_id, None, f)
+}
+
+/// Holds only a discard range's intersecting publications, without changing
+/// their contents. The callback must not yield, send IPC or reenter VMA locks.
+pub fn with_pager_region_range_held<R>(
+    process_id: u64,
+    start: u64,
+    end: u64,
+    f: impl FnOnce(&mut UserProcessState, &[rustos_user_abi::pager::PagerVmRegionWire]) -> R,
+) -> Result<R, super::pager_vma::PagerVmaError> {
+    if start >= end {
+        return Err(super::pager_vma::PagerVmaError::Malformed);
+    }
+    with_process_pager_regions_held(process_id, Some((start, end)), f)
+}
+
+fn with_process_pager_regions_held<R>(
+    process_id: u64,
+    range: Option<(u64, u64)>,
+    f: impl FnOnce(&mut UserProcessState, &[rustos_user_abi::pager::PagerVmRegionWire]) -> R,
+) -> Result<R, super::pager_vma::PagerVmaError> {
     let retained = process_table::retain_process_by_pid(process_id)
         .ok_or(super::pager_vma::PagerVmaError::Stale)?;
-    let _identity = retained
+    let identity = retained
         .live_identity()
         .ok_or(super::pager_vma::PagerVmaError::Stale)?;
     let (vma_handle, vma_identity) = retained
         .vma_owner()
         .ok_or(super::pager_vma::PagerVmaError::Stale)?;
     retained
-        .with_visible_state_mut(|_, state| {
-            super::pager_vma::with_fork_held_regions(vma_handle, vma_identity, |regions| {
+        .with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
+            super::pager_vma::with_held_regions(vma_handle, vma_identity, range, |regions| {
                 f(state, regions)
             })
         })

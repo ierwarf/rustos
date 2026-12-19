@@ -55,8 +55,15 @@ while IFS=$'\t' read -r boundary owner source identity delegation object respons
         exit 1
     }
     if [[ "$delegation" != "-" ]]; then
-        rg -q "$delegation" "$source" || {
-            echo "delegated ingress omits live service-owner proof: $boundary" >&2
+        # Some boundaries delegate through a typed kernel broker. Keep the
+        # declared provider-owner anchor in the file that actually enforces it.
+        delegation_source="$source"
+        if [[ "$delegation" == *::* ]]; then
+            delegation_source="${delegation%%::*}"
+            delegation="${delegation#*::}"
+        fi
+        [[ -f "$delegation_source" ]] && rg -q -- "$delegation" "$delegation_source" || {
+            echo "delegated ingress omits live service-owner proof: $boundary ($delegation_source)" >&2
             exit 1
         }
     fi

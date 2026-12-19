@@ -16,7 +16,6 @@ pub mod notify_wait;
 pub mod pager;
 pub mod provider_client;
 pub mod retry_backoff;
-mod wake_audit;
 mod drain_ack;
 pub mod loader_client;
 pub mod mount_ready;

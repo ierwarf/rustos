@@ -125,6 +125,39 @@ pub struct FrameCacheStats {
     pub drains: u64,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FrameAllocKind {
+    Kernel,
+    User,
+    PagerRefill,
+}
+
+impl FrameAllocKind {
+    fn uses_user_watermark(self) -> bool {
+        self != Self::Kernel
+    }
+
+    fn record_user_denial(self, record: impl FnOnce()) {
+        if self == Self::User {
+            record();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn user_and_maintenance_share_the_watermark_but_not_user_oom_witnesses() {
+    let denials = core::cell::Cell::new(0);
+    assert!(FrameAllocKind::User.uses_user_watermark());
+    assert!(FrameAllocKind::PagerRefill.uses_user_watermark());
+    assert!(!FrameAllocKind::Kernel.uses_user_watermark());
+    FrameAllocKind::PagerRefill.record_user_denial(|| denials.set(denials.get() + 1));
+    FrameAllocKind::Kernel.record_user_denial(|| denials.set(denials.get() + 1));
+    assert_eq!(denials.get(), 0);
+    FrameAllocKind::User.record_user_denial(|| denials.set(denials.get() + 1));
+    assert_eq!(denials.get(), 1);
+}
+
 enum AllocPass {
     Done,
     /// The request is admissible but other CPUs' caches hold the frames.
@@ -244,6 +277,15 @@ impl PhysPool {
         }
     }
 
+    pub(super) fn alloc_pager_refill_frames(
+        &self,
+        slot: usize,
+        out: &mut [PhysAddr],
+        should_fail: impl FnMut() -> bool,
+    ) -> usize {
+        self.alloc_frames_for_kind(slot, out, FrameAllocKind::PagerRefill, should_fail)
+    }
+
     /// Fills `out` with single frames. `user` applies the kernel-reserve
     /// watermark. `should_fail` is consulted before every frame and a `true`
     /// stops the fill (fault injection).
@@ -252,6 +294,17 @@ impl PhysPool {
         slot: usize,
         out: &mut [PhysAddr],
         user: bool,
+        should_fail: impl FnMut() -> bool,
+    ) -> usize {
+        let kind = if user { FrameAllocKind::User } else { FrameAllocKind::Kernel };
+        self.alloc_frames_for_kind(slot, out, kind, should_fail)
+    }
+
+    fn alloc_frames_for_kind(
+        &self,
+        slot: usize,
+        out: &mut [PhysAddr],
+        kind: FrameAllocKind,
         mut should_fail: impl FnMut() -> bool,
     ) -> usize {
         let Some(geo) = self.geometry() else {
@@ -260,7 +313,7 @@ impl PhysPool {
         let mut filled = 0;
         let mut drains = 0;
         loop {
-            match self.alloc_pass(slot, geo, out, &mut filled, user, &mut should_fail) {
+            match self.alloc_pass(slot, geo, out, &mut filled, kind, &mut should_fail) {
                 AllocPass::Done => return filled,
                 AllocPass::NeedDrain => {
                     if drains == FRAME_CACHE_DRAIN_ROUNDS {
@@ -279,9 +332,10 @@ impl PhysPool {
         geo: &Geometry,
         out: &mut [PhysAddr],
         filled: &mut usize,
-        user: bool,
+        kind: FrameAllocKind,
         should_fail: &mut impl FnMut() -> bool,
     ) -> AllocPass {
+        let user = kind.uses_user_watermark();
         let slot = self.slot(slot_index);
         let mut cache = slot.cache.lock();
 
@@ -350,8 +404,11 @@ impl PhysPool {
         };
         let serve = need.min(admissible);
         let from_central = if user {
-            // Counts the watermark denial itself.
-            state.alloc_user_frames_locked(&mut out[range.clone()], cached, &mut gate)
+            state.alloc_user_frames_locked(&mut out[range.clone()], cached, &mut gate, || {
+                kind.record_user_denial(|| {
+                    super::USER_WATERMARK_DENIALS.fetch_add(1, Ordering::Relaxed);
+                });
+            })
         } else {
             state.alloc_frames_locked_with_fault_gate(&mut out[range.clone()], &mut gate)
         };

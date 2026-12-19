@@ -164,7 +164,11 @@ bounded outer process timeout for readiness and proof windows. Both commands
 record per-step runtime trace deadlines as advisory: overruns are reported,
 not rejected on timing alone. `kvm-smoke` still requires the applicable
 readiness and proof markers within its outer timeout and validates their
-causal order. The ten-second product ceiling remains a measured release
+causal order. Replay binds to the manifest selected and verified for that
+launch (including a private `RUSTOS_DVM_OUT`), and refuses a changed or missing
+manifest. This makes an isolated build output
+usable for that launch's functional trace, not a release seal. Standalone
+formal release verification still checks the canonical default artifact. The ten-second product ceiling remains a measured release
 requirement, not an independent limit enforced by the smoke runner. The repository Cargo
 config does not make optional `sccache`
 availability a prerequisite for compiling xtask; developers may opt in with

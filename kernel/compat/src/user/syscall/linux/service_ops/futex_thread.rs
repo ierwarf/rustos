@@ -7,8 +7,8 @@
 //! - **Lifecycle:** Validate/arm, pin the exact mapping generation, atomically
 //!   compare-and-register, commit, wake/requeue/timeout/signal, remove, and
 //!   exit cleanup.
-//! - **Concurrency:** Private and shared key resolution holds process state
-//!   before the raw futex owner; no allocation or policy IPC enters that leaf.
+//! - **Concurrency:** Exact mapping state is retained before the futex owner;
+//!   queue growth may allocate, but no policy IPC enters that transaction.
 //! - **Failure:** Lost-wake races, timeout, signal, requeue overlap, exec,
 //!   task exit, and bounded owner-death traversal converge without stale waiters.
 //! - **Forbidden:** No syscalld hot-path call, unbounded robust-list walk,
@@ -62,7 +62,6 @@ struct FutexSlot {
     key_next: u32,
     task_prev: u32,
     task_next: u32,
-    occupied: bool,
     free_next: u32,
 }
 
@@ -81,7 +80,6 @@ impl FutexSlot {
         key_next: FUTEX_EMPTY,
         task_prev: FUTEX_EMPTY,
         task_next: FUTEX_EMPTY,
-        occupied: false,
         free_next: FUTEX_EMPTY,
     };
 }
@@ -202,7 +200,6 @@ impl FutexWaiterTable {
         let waiter = self.slots[slot as usize].waiter;
         self.unlink_key(slot, waiter.key);
         self.unlink_task(slot, waiter.task_id);
-        self.slots[slot as usize].occupied = false;
         self.slots[slot as usize].free_next = self.free_head;
         self.free_head = slot;
     }
@@ -224,7 +221,6 @@ impl FutexWaiterTable {
             slot
         };
         self.slots[slot as usize].waiter = waiter;
-        self.slots[slot as usize].occupied = true;
         self.slots[slot as usize].free_next = FUTEX_EMPTY;
         self.link_key(slot, waiter.key);
         self.link_task(slot, waiter.task_id);
@@ -380,16 +376,25 @@ pub fn futex_impl(uaddr: u64, op: u64, val: u64, timeout_ptr: u64, uaddr2: u64, 
         _ => Err(LINUX_ENOSYS),
     };
     let mut result = dispatch();
-    // The kernel reads and writes futex words as atomics on the physical page,
-    // which needs a present, writable mapping. A concurrent fork() in this
-    // multi-threaded process downgrades the whole parent to copy-on-write, so
-    // a perfectly valid word can be read-only for an instant; glibc treats the
-    // EFAULT that follows as fatal ("unexpected error code"). Break the
-    // sharing through the owner-resolving user-copy path and retry. EFAULT is
-    // raised before any waiter is registered or any queue is mutated, so the
-    // retry is exact. A genuinely bad address still fails resolution once.
+    // Private wait and wake admit readable pages without breaking COW.
+    // The remaining operations still use the existing writable admission;
+    // a concurrent fork can temporarily downgrade the parent mapping.
+    // Resolve that through the owner before retrying. EFAULT was reported
+    // before queue mutation or successful atomic publication.
+    let private_wait = op & linux_abi::FUTEX_PRIVATE_FLAG != 0
+        && (cmd == linux_abi::FUTEX_WAIT || cmd == linux_abi::FUTEX_WAIT_BITSET);
+    let private_wake = op & linux_abi::FUTEX_PRIVATE_FLAG != 0
+        && (cmd == linux_abi::FUTEX_WAKE || cmd == linux_abi::FUTEX_WAKE_BITSET);
+    if private_wake && result == Err(LINUX_EFAULT)
+        && matches!(usermem::populate_anonymous_read_range(uaddr, size_of::<u32>()), Ok(true))
+    {
+        result = dispatch();
+    }
     let mut attempts = 0;
-    while result == Err(LINUX_EFAULT) && attempts < FUTEX_COW_RETRIES {
+    while !(private_wait || private_wake)
+        && result == Err(LINUX_EFAULT)
+        && attempts < FUTEX_COW_RETRIES
+    {
         attempts += 1;
         let word = size_of::<u32>();
         let second_word = matches!(
@@ -789,6 +794,8 @@ fn futex_wait(
 ) -> Result<u64, i64> {
     let deadline_at = futex_wait_deadline(op, timeout_ptr)?;
     let (task_id, address_space_root, retained) = current_futex_binding()?;
+    let private = op & linux_abi::FUTEX_PRIVATE_FLAG != 0;
+    let mut tried_private_fault_in = false;
     loop {
         while !multitask::arm_block_current_task() {
             if multitask::current_task_id() != Some(task_id) {
@@ -806,12 +813,17 @@ fn futex_wait(
                     address_space_root,
                     "futex invariant: scheduler and retained process disagree on address-space root"
                 );
-                let key =
-                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?;
-                // Linearization point: the retained process mapping is faulted/pinned
-                // by its state owner before the raw waiter lock. The atomic compare
-                // and waiter publication then occur in the same futex transaction, so
-                // a paired WAKE cannot pass between them.
+                let key = if private {
+                    // The exact mm generation and address are the identity; the
+                    // atomic load below admits the entire readable word. Do not
+                    // require writable memory or walk the same private page twice.
+                    private_futex_key(process_state, address_space_root, uaddr)
+                } else {
+                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?
+                };
+                // Linearization point: the retained process state protects this
+                // mapping while the atomic compare and waiter publication run in
+                // the same futex transaction. WAKE cannot pass between them.
                 let mut waiters = FUTEX_WAITERS.lock();
                 let actual = process_state
                     .address_space()
@@ -829,6 +841,18 @@ fn futex_wait(
             .unwrap_or(Err(LINUX_EINTR));
         if let Err(errno) = registration {
             let _ = multitask::cancel_block_current_task();
+            if private && errno == LINUX_EFAULT && !tried_private_fault_in {
+                tried_private_fault_in = true;
+                // No waiter was published. A cold anonymous read may populate
+                // here outside both guards; retry the same absolute deadline and
+                // revalidate the exact bound mm before the comparison.
+                if matches!(
+                    usermem::populate_anonymous_read_range(uaddr, size_of::<u32>()),
+                    Ok(true)
+                ) {
+                    continue;
+                }
+            }
             return Err(errno);
         }
         if super::poll_epoll::has_unmasked_pending_signal() {
@@ -964,7 +988,7 @@ fn futex_wake_limit(raw: u64) -> usize {
 
 fn futex_wake(uaddr: u64, max_wake: u64, bitset: u32, op: u64) -> Result<u64, i64> {
     let max_wake = futex_wake_limit(max_wake);
-    let (_, key) = current_futex_waiter_context(uaddr, op)?;
+    let key = current_futex_wake_key(uaddr, op)?;
     Ok(wake_futex_waiters(key, max_wake, bitset) as u64)
 }
 
@@ -1169,6 +1193,18 @@ fn current_futex_binding() -> Result<(u64, u64, multitask::RetainedCurrentUserAd
     Ok((task_id, address_space_root, retained))
 }
 
+fn private_futex_key(
+    process_state: &multitask::UserProcessState,
+    address_space_root: u64,
+    uaddr: u64,
+) -> FutexKey {
+    FutexKey::Private {
+        mm_generation: process_state.futex_namespace_id(),
+        address_space_root,
+        uaddr,
+    }
+}
+
 fn futex_key_for_process_state(
     process_state: &multitask::UserProcessState,
     address_space_root: u64,
@@ -1179,11 +1215,7 @@ fn futex_key_for_process_state(
         .address_space()
         .validate_shared_futex_word(uaddr)
         .map_err(address_space_error_to_linux_errno)?;
-    let private = FutexKey::Private {
-        mm_generation: process_state.futex_namespace_id(),
-        address_space_root,
-        uaddr,
-    };
+    let private = private_futex_key(process_state, address_space_root, uaddr);
     if op & linux_abi::FUTEX_PRIVATE_FLAG != 0 {
         return Ok(private);
     }
@@ -1206,11 +1238,7 @@ fn kernel_generated_futex_wake_keys(
         .address_space()
         .validate_shared_futex_word(uaddr)
         .map_err(address_space_error_to_linux_errno)?;
-    let private = FutexKey::Private {
-        mm_generation: process_state.futex_namespace_id(),
-        address_space_root,
-        uaddr,
-    };
+    let private = private_futex_key(process_state, address_space_root, uaddr);
     match process_state.shared_futex_backing_key(uaddr) {
         // Exit cleanup does not retain the userspace FUTEX_PRIVATE_FLAG. Try
         // the stable process-shared identity first, then the exact-mm identity
@@ -1236,48 +1264,34 @@ fn kernel_generated_futex_key_candidates(
     }
 }
 
-fn current_futex_waiter_context(uaddr: u64, op: u64) -> Result<(u64, FutexKey), i64> {
-    let (task_id, address_space_root, retained) = current_futex_binding()?;
-    let key = retained
+fn current_futex_wake_key(uaddr: u64, op: u64) -> Result<FutexKey, i64> {
+    let (_, address_space_root, retained) = current_futex_binding()?;
+    retained
         .try_with_process_state(|process_state| {
             assert_eq!(
                 process_state.address_space().root_phys().as_u64(),
                 address_space_root,
                 "futex invariant: scheduler and retained process disagree on address-space root"
             );
-            futex_key_for_process_state(process_state, address_space_root, uaddr, op)
+            if op & linux_abi::FUTEX_PRIVATE_FLAG != 0 {
+                // This kernel still requires the private wake word to belong
+                // to an accessible live mapping; it never writes that word.
+                process_state
+                    .address_space()
+                    .validate_futex_read_word(uaddr)
+                    .map_err(address_space_error_to_linux_errno)?;
+                Ok(private_futex_key(process_state, address_space_root, uaddr))
+            } else {
+                futex_key_for_process_state(process_state, address_space_root, uaddr, op)
+            }
         })
-        .ok_or(LINUX_EINTR)??;
-    Ok((task_id, key))
+        .ok_or(LINUX_EINTR)?
 }
 
 #[cfg(test)]
 fn register_futex_waiter(waiter: FutexWaiter) -> Result<(), i64> {
     let mut waiters = FUTEX_WAITERS.lock();
     waiters.insert(waiter)
-}
-
-#[cfg(test)]
-fn register_futex_waiter_in(
-    waiters: &mut [Option<FutexWaiter>],
-    waiter: FutexWaiter,
-) -> Result<(), i64> {
-    let mut free_slot = None;
-    for slot in 0..waiters.len() {
-        match waiters[slot] {
-            Some(existing) if existing.task_id == waiter.task_id => {
-                waiters[slot] = Some(waiter);
-                return Ok(());
-            }
-            None if free_slot.is_none() => free_slot = Some(slot),
-            _ => {}
-        }
-    }
-    let Some(slot) = free_slot else {
-        return Err(LINUX_ENOMEM);
-    };
-    waiters[slot] = Some(waiter);
-    Ok(())
 }
 
 fn clear_futex_waiter(task_id: u64) {
@@ -1298,21 +1312,6 @@ fn take_futex_waiter(task_id: u64) -> bool {
     }
     let mut waiters = FUTEX_WAITERS.lock();
     waiters.take_task(task_id)
-}
-
-#[cfg(test)]
-fn take_futex_waiter_from(waiters: &mut [Option<FutexWaiter>], task_id: u64) -> bool {
-    let mut removed = false;
-    for slot in waiters.iter_mut() {
-        if slot
-            .map(|waiter| waiter.task_id == task_id)
-            .unwrap_or(false)
-        {
-            *slot = None;
-            removed = true;
-        }
-    }
-    removed
 }
 
 fn wake_futex_waiters(key: FutexKey, max_wake: usize, bitset: u32) -> usize {

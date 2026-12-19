@@ -6,7 +6,7 @@ pager-fault-policy	pagerd	services/pagerd/src/main.rs	request_sender_is_authoriz
 filesystem-policy	vfsd	services/vfsd/src/main.rs	sender_pid	-	open-description-and-provider-epoch	exact-versioned-response
 image-loader	loaderd	services/loaderd/src/main.rs	requester_pid	-	loader_service_role_allows_operation|sender_owns_any_loader_role	exact-versioned-response
 device-policy	devmgrd	services/devmgrd/src/main.rs	identity_is_exact_sender|subject_is_exact_sender	-	fd-rights-and-device-owner	exact-versioned-response
-input-policy	inputd	services/inputd/src/service_loop.rs	identity_is_exact_sender|subject_is_exact_sender	validate_service_owner	input-reader-token-and-readiness-generation	exact-versioned-response
+input-policy	inputd	services/inputd/src/service_loop.rs	identity_is_exact_sender|subject_is_exact_sender	kernel/compat/src/user/syscall/linux/input_broker_ops.rs::live_service_endpoint_owner_and_epoch\(IPC_SERVICE_INPUTD\) != Some\(permit\.provider\)	input-reader-token-and-readiness-generation	exact-versioned-response
 storage-policy	storaged	services/storaged/src/main.rs	subject_is_exact_sender	validate_service_owner	transport-generation-and-request-ticket	exact-request-bound-response
 network-policy	netd	services/netd/src/service_loop.rs	sender_pid	-	socket-token-and-provider-epoch	exact-versioned-response
 session-policy	runtimed	services/runtimed/src/session.rs	session_ingress_identity_authorized	validate_service_owner	session-handle-and-readiness-generation	exact-versioned-response

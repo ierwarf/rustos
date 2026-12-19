@@ -114,6 +114,16 @@ impl TerminalLayout {
         )
     }
 
+    fn grid_rect(&self) -> Rect {
+        let (x, y) = self.cell_origin(0, 0);
+        Rect {
+            x,
+            y,
+            width: self.cols * self.cell_width,
+            height: self.rows * self.cell_height,
+        }
+    }
+
     fn cell_rect(&self, row: usize, col: usize) -> Rect {
         let (x, y) = self.cell_origin(row, col);
         Rect {
@@ -214,6 +224,16 @@ impl TerminalState {
         self.layout = TerminalLayout::for_client_rect(client_rect);
     }
 
+    pub(crate) fn grid_is_contained_by_client(&self, bounds: Rect) -> bool {
+        if !self.initialized || self.layout.bounds != bounds {
+            return false;
+        }
+        // The minimum one-cell layout can overflow a very small client. Its
+        // bulk paint then overlaps the chrome and must retain original order.
+        let grid = self.layout.grid_rect();
+        bounds.intersect(grid) == grid
+    }
+
     pub(crate) fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
     }
@@ -285,13 +305,8 @@ impl TerminalState {
 
         canvas.fill_rect(self.layout.bounds, terminal_background_color());
 
-        let (grid_x, grid_y) = self.layout.cell_origin(0, 0);
-        let grid = Rect {
-            x: grid_x,
-            y: grid_y,
-            width: self.layout.cols * self.layout.cell_width,
-            height: self.layout.rows * self.layout.cell_height,
-        };
+        let grid = self.layout.grid_rect();
+        let (grid_x, grid_y) = (grid.x, grid.y);
         let visible = grid.intersect(canvas.clip_rect());
         if visible.is_empty() {
             return;

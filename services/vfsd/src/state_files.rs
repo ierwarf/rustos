@@ -1601,7 +1601,13 @@ impl VfsState {
                     None => { response.status = EBADF; return; }
                 }
             } else if request.dirfd == linux_abi::AT_FDCWD as u64 {
-                self.cwd.get(&request.pid).cloned().unwrap_or_else(|| "/".to_string())
+                match self.cwd_for_pid(request.pid) {
+                    Ok(cwd) => cwd.to_string(),
+                    Err(errno) => {
+                        response.status = errno;
+                        return;
+                    }
+                }
             } else {
                 response.status = EBADF;
                 return;
@@ -1804,8 +1810,10 @@ impl VfsState {
     }
 
     pub(super) fn vfs_getcwd(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
-        let cwd = self.cwd_for_pid(request.pid);
-        write_vfs_payload_bytes(response, cwd.as_bytes());
+        match self.cwd_for_pid(request.pid) {
+            Ok(cwd) => write_vfs_payload_bytes(response, cwd.as_bytes()),
+            Err(errno) => response.status = errno,
+        }
     }
 
     pub(super) fn vfs_chdir(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {

@@ -125,7 +125,7 @@ impl Ticket {
 pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
     // vfsd notifies the pacer's endpoint when the job ends: park for that, then
     // read once. Without a wake the loop keeps its fixed cadence.
-    let mut pacer = rustos_svc_runtime::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
+    let pacer = rustos_svc_runtime::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
     let mut ticket = Ticket::begin(path, target_pid, dirfd, pacer.endpoint(), deadline)?;
     loop {
         if pacer.event_driven() {
@@ -136,7 +136,6 @@ pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDe
             pacer.wait_event(remaining_ms);
         }
         let polled = ticket.poll()?;
-        pacer.observe(matches!(polled, Poll::Ready(_)));
         match polled {
             Poll::Ready(snapshot) => return Ok(snapshot),
             Poll::Pending => {

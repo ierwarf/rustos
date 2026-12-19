@@ -367,6 +367,20 @@ pub(crate) fn rebuild_console_window_surface(window: &mut ConsoleWindow, focused
         return;
     }
 
+    if window.surface_cache.valid
+        && !terminal_needs_rebuild
+        && window.terminal.grid_is_contained_by_client(client_rect)
+        && !client_rect.is_empty()
+        && outer.intersect(client_rect) == client_rect
+    {
+        repaint_console_focus(window, outer, client_rect, focused);
+        // The chrome damage surrounds the client; retain the existing
+        // conservative full-frame publication until atlas strips are tracked.
+        window.surface_cache.focused = focused;
+        window.surface_cache.record_damage(None);
+        return;
+    }
+
     let mut canvas = SurfaceCanvas::new(
         window.surface_cache.pixels.as_mut_slice(),
         width as u32,
@@ -402,6 +416,39 @@ pub(crate) fn rebuild_console_window_surface(window: &mut ConsoleWindow, focused
     window.surface_cache.font_asset_revision = font_asset_revision;
     window.surface_cache.valid = true;
     window.surface_cache.record_damage(None);
+}
+
+/// For a focus-only transition the terminal body is already exact. The
+/// focused-dependent pixels are chrome outside the client and one cursor cell.
+fn repaint_console_focus(window: &mut ConsoleWindow, outer: Rect, client: Rect, focused: bool) {
+    let bottom = client.y + client.height;
+    let right = client.x + client.width;
+    let strips = [
+        Rect { height: client.y, ..outer },
+        Rect { y: bottom, height: outer.height - bottom, ..outer },
+        Rect { y: client.y, width: client.x, height: client.height, ..outer },
+        Rect { x: right, y: client.y, width: outer.width - right, height: client.height },
+    ];
+    let pixels = &mut window.surface_cache.pixels;
+    let width = outer.width;
+    let height = outer.height;
+    for clip in strips.into_iter().filter(|rect| !rect.is_empty()) {
+        let mut canvas = SurfaceCanvas::with_clip(
+            pixels, width as u32, height as u32, width, clip,
+        );
+        // Start the strip at the same opaque base as a complete rebuild.
+        canvas.fill_rect(outer, COLOR_BG_DEEP);
+        paint_window_chrome_rounded(
+            &mut canvas, outer, client, &window.title, focused, 0, false,
+        );
+    }
+    window.terminal.set_focused(focused);
+    if let Some(cell) = window.terminal.cursor_cell_rect() {
+        let mut canvas = SurfaceCanvas::with_clip(
+            pixels, width as u32, height as u32, width, cell,
+        );
+        window.terminal.render_cursor_cell(&mut canvas);
+    }
 }
 
 pub(super) fn paint_window_chrome(

@@ -34,6 +34,20 @@ pub(in crate::multitask) fn thread_cpu_time_ns() -> Option<u64> {
     })
 }
 
+/// Linux process CPU time: caller's exact open interval, settled peers and
+/// accounted retirements, without forcing a cross-CPU dispatch or funding charge.
+pub(in crate::multitask) fn process_cpu_time_ns() -> Option<u64> {
+    scope(|scope| {
+        let current = OriginalCurrent::borrow(scope)?;
+        let handle = current.context().process_handle?;
+        let (slot, id) = current.member();
+        let caller_ns = runqueue::consumed_cpu_time(slot, crate::arch::clock::scheduler_local_nanos());
+        let result = crate::multitask::process_placement::cpu_time_snapshot(handle, slot, id, caller_ns);
+        current.check();
+        result
+    })
+}
+
 pub(in crate::multitask) fn set_tls(value: u64) {
     scope(|scope| { let _ = set_tls_in(scope, value); });
 }

@@ -577,6 +577,7 @@ fn spawn_dvm_guest(
             append_dvm_virtual_storage(&mut dvm_command, disk);
         }
     }
+    artifacts.manifest.verify_unchanged()?;
     let child = dvm_command
         .spawn()
         .context("failed to start Linux DVM Cloud Hypervisor/KVM guest")?;
@@ -1546,7 +1547,7 @@ fn wait_for_rustos_reboot_recovery(
         // require the explicit offline/rebound pair only for an in-place DVM
         // restart below.
         let display_ready =
-            !options.gui_dvm_surfaces || rustos_log.contains(RUSTOS_GPU_ACTIVE_MARKER);
+            !options.gui_dvm_surfaces || rustos_marker_present(&rustos_log, RUSTOS_GPU_ACTIVE_MARKER);
         let storage_ready = !options.dvm_block_shmem
             || (rustos_marker_present(&rustos_log, RUSTOS_DVM_BLOCK_MARKER)
                 && rustos_marker_present(&rustos_log, RUSTOS_DVM_BLOCK_FIRST_COMPLETION_MARKER)

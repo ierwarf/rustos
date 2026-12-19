@@ -102,7 +102,7 @@ pub fn replenish_pager_fault_frames(budget: usize) -> usize {
     let mut batch = [PhysAddr::new(0); REPLENISH_BATCH_CHUNK];
     while remaining_want != 0 {
         let chunk_want = remaining_want.min(REPLENISH_BATCH_CHUNK);
-        let allocated = phys::alloc_frames_batch_user(&mut batch[..chunk_want]);
+        let allocated = phys::alloc_frames_batch_for_pager_refill(&mut batch[..chunk_want]);
         if allocated == 0 {
             break;
         }
@@ -155,14 +155,19 @@ pub fn replenish_pager_fault_frames(budget: usize) -> usize {
     replenished
 }
 
-/// Reports whether an IRQ-off consumer crossed the reserve low-water mark.
-///
-/// IRQ code may read this bit to force its next *user-frame* timer boundary
-/// through the scheduler.  It must not call the producer itself.
+/// Advisory reserve demand. The BSP may turn this into a coalesced wake for
+/// the registered producer, but it never allocates frames in interrupt context.
 pub fn pager_fault_frame_refill_requested() -> bool {
     // Pairs with the IRQ consumer's Release low-water publication before a
     // timer decides whether it may retain user execution.
     FAULT_FRAME_POOL.refill_requested()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PagerFaultRefillPass {
+    Idle,
+    Refilled(usize),
+    RetryAfterPressure,
 }
 
 /// Refill the wired anonymous-fault reserve from its dedicated normal-context
@@ -173,20 +178,24 @@ pub fn pager_fault_frame_refill_requested() -> bool {
 /// refills a bounded batch and retains the wake request if more slots remain.
 /// The fault that set the bit was already resolved by its
 /// leaf CAS; no page fault waits for this function.
-pub fn service_pager_fault_frame_refill() -> usize {
+pub fn service_pager_fault_frame_refill() -> PagerFaultRefillPass {
     // Consumes one producer request while preserving a new IRQ-side request
     // that races with this producer pass.
     if !FAULT_FRAME_POOL.take_refill_request() {
-        return 0;
+        return PagerFaultRefillPass::Idle;
     }
     let replenished = replenish_pager_fault_frames(PAGER_FAULT_REFILL_PASS_BUDGET);
-    if FAULT_FRAME_POOL.has_empty_slot() {
-        // Allocation pressure is observable and retryable.  Retain the wake
-        // reason rather than silently treating a partial producer pass as a
-        // full reserve.
+    let vacancies = FAULT_FRAME_POOL.has_empty_slot();
+    if vacancies {
+        // A partial pass or zero allocation retains demand. It does not
+        // mean that an allocation retry can make progress immediately.
         FAULT_FRAME_POOL.request_refill();
     }
-    replenished
+    match (replenished, vacancies) {
+        (0, false) => PagerFaultRefillPass::Idle,
+        (0, true) => PagerFaultRefillPass::RetryAfterPressure,
+        (count, _) => PagerFaultRefillPass::Refilled(count),
+    }
 }
 
 /// Takes one pre-zeroed wired frame for a fault ring0 answers by itself.
@@ -205,12 +214,48 @@ pub fn take_pager_fault_frame() -> Option<PhysAddr> {
     FAULT_FRAME_POOL.reserve().ok().map(PhysAddr::new)
 }
 
-/// Returns a frame from [`take_pager_fault_frame`] that was never mapped.
+/// Returns an exclusively owned, unpublished frame to the zeroed reserve.
 ///
-/// False means the reserve would not accept it; the caller must then free the
-/// frame to the ordinary allocator rather than leak it.
+/// A cancelled installer may already have written the whole page. Clear it
+/// before the pool can lend it for a different mapping. False leaves ownership
+/// with the caller, which must free the frame.
 pub fn return_pager_fault_frame(frame: PhysAddr) -> bool {
+    if frame.as_u64() == 0 || !frame.as_u64().is_multiple_of(FRAME_BYTES as u64)
+        || !FAULT_FRAME_POOL.is_ready()
+    {
+        return false;
+    }
+    // SAFETY: every caller has retained exclusive ownership of the entire
+    // unpublished page; it remains inaccessible to a consumer until return.
+    let page = unsafe {
+        &mut *(kernel_vm::higher_half_addr(frame.as_u64()) as *mut [u8; FRAME_BYTES])
+    };
+    clear_returned_fault_page(page);
     FAULT_FRAME_POOL.return_frame(frame.as_u64())
+}
+
+fn clear_returned_fault_page(page: &mut [u8; FRAME_BYTES]) {
+    page.fill(0);
+}
+
+#[cfg(test)]
+mod returned_fault_frame_tests {
+    use super::*;
+
+    #[test]
+    fn returned_fault_frame_is_cleared_before_pool_publication() {
+        let mut page = [0xa5; FRAME_BYTES];
+        clear_returned_fault_page(&mut page);
+        assert_eq!(page, [0; FRAME_BYTES]);
+        let source = include_str!("frame_capability.rs");
+        let entry = source.split("pub fn return_pager_fault_frame(").nth(1).unwrap()
+            .split("\nfn clear_returned_fault_page(").next().unwrap();
+        let clear = entry.find(concat!("    clear_returned_", "fault_page(page);")).expect("scrub on every return");
+        let publish = entry.find("    FAULT_FRAME_POOL.return_frame(").expect("return publication");
+        assert!(clear < publish);
+        let grant_cancel = include_str!("frame_capability/grant_claim.rs");
+        assert!(grant_cancel.contains("!return_pager_fault_frame(PhysAddr::new(grant.frame_phys))"));
+    }
 }
 
 /// Allocates and zeroes one ordinary frame, with no grant and no reserve draw.
@@ -296,7 +341,7 @@ pub fn reserve_preallocated_zeroed_frame_grant(
     match FRAME_GRANTS.publish(frame_phys, binding, rights, true) {
         Ok(handle) => Ok(handle),
         Err(error) => {
-            if !FAULT_FRAME_POOL.return_frame(frame_phys) {
+            if !return_pager_fault_frame(PhysAddr::new(frame_phys)) {
                 phys::free_frame(PhysAddr::new(frame_phys));
             }
             Err(error)

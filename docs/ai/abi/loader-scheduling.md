@@ -129,8 +129,16 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   removed. Table capacity is 128 (EAGAIN), a second watch of one pid is EEXIST.
   runtimed enrolls before `bind`/activation in both launch paths and refuses
   to activate an unwatched child; a record whose generation differs from its
-  ledger entry (reused pid) is dropped. A refused notify leaves the record in
-  place and falls back only to the broker's audited liveness backstop.
+  ledger entry (reused pid) is dropped. Ordinary broker turns take at most
+  one batch and immediately requeue a full batch, even if all its records
+  were stale. The rare admission of a reused PID first settles its previous
+  generation from the bounded registry; an unresolved duplicate is refused.
+  A refused notify leaves the record in place and falls back only to the
+  broker's audited liveness backstop.
+- runtimed owns one running map and a lazily derived wire projection for
+  snapshot/watch replies. Mutations invalidate it; unchanged turns reuse the
+  exact reply bytes and existing protocol digest. The cache is not a second
+  lifecycle ledger and does not change watch leases or console graph edges.
 - Loader request ABI v6 adds `completion_endpoint`, a notification-only
   endpoint the requester owns. The BEGIN-only `COMPLETION_AT_LOADER` transport
   flag opts into two hops: vfsd wakes the loader receiver for each completed
@@ -506,6 +514,13 @@ exercises real alias/fork/private-upgrade/mixed-unmap behavior; host tests cover
 boundary planning and pin-delayed backing destruction. This closes the
 validation/commit content race, removes redundant storage reads, and keeps
 service-owned storage policy out of ring0.
+
+Linux private futex wait and wake require one complete aligned readable
+word in the exact live address space. Neither operation writes the word or
+breaks copy-on-write. A private wait's atomic comparison and waiter
+publication share the waiter lock; a cold read retries the same absolute
+deadline outside the locks and revalidates the mapping. This does not
+change shared-backing identity or the write requirements of WAKE_OP.
 
 Ordinary syscall entry captures the user's XMM registers before Rust runs.
 The linked-image audit prohibits unbracketed wider SIMD and kernel FP

@@ -694,12 +694,13 @@ impl PhysAllocatorState {
         out: &mut [PhysAddr],
         cached_frames: usize,
         should_fail: impl FnMut() -> bool,
+        record_denial: impl FnOnce(),
     ) -> usize {
         let admissible = (self.free_frames + cached_frames).saturating_sub(self.min_free_frames);
         let want = out.len().min(admissible);
         let filled = self.alloc_frames_locked_with_fault_gate(&mut out[..want], should_fail);
         if filled < out.len() && admissible < out.len() {
-            USER_WATERMARK_DENIALS.fetch_add(1, Ordering::Relaxed);
+            record_denial();
         }
         filled
     }
@@ -1553,6 +1554,18 @@ pub fn alloc_frames_batch_user(out: &mut [PhysAddr]) -> usize {
     filled
 }
 
+/// Maintenance owns no user fault: keep the user watermark without driving
+/// the governor's user-allocation denial count from its own refill attempts.
+pub(super) fn alloc_frames_batch_for_pager_refill(out: &mut [PhysAddr]) -> usize {
+    let filled = irq_safe(|| {
+        PHYS_POOL.alloc_pager_refill_frames(current_cache_slot(), out, || {
+            nucleus_core::util::fault_injection::should_fail("alloc.frame")
+        })
+    });
+    frame_batch_profile::record_allocation(out.len(), filled);
+    filled
+}
+
 /// Frames the kernel withholds from user-class allocation.
 pub fn min_free_bytes() -> u64 {
     // ORDERING: Relaxed; immutable after allocator initialization.
@@ -2309,16 +2322,19 @@ mod tests {
         let mut bitmap = [0_u64; 1];
         let mut state = test_state(&mut bitmap, 16, 0);
         state.min_free_frames = 4;
-        let denials = USER_WATERMARK_DENIALS.load(Ordering::Relaxed);
+        let denials = core::cell::Cell::new(0);
 
         let mut out = [PhysAddr::new(0); 16];
         // Twelve frames sit above the reserve; the request is cut short there.
-        assert_eq!(state.alloc_user_frames_locked(&mut out, 0, || false), 12);
+        assert_eq!(
+            state.alloc_user_frames_locked(&mut out, 0, || false, || denials.set(denials.get() + 1)),
+            12
+        );
         assert_eq!(state.free_frames, 4);
-        assert!(USER_WATERMARK_DENIALS.load(Ordering::Relaxed) > denials);
+        assert_eq!(denials.get(), 1);
 
         // At the watermark user allocation yields nothing...
-        assert_eq!(state.alloc_user_frames_locked(&mut out[..1], 0, || false), 0);
+        assert_eq!(state.alloc_user_frames_locked(&mut out[..1], 0, || false, || {}), 0);
         assert_eq!(state.free_frames, 4);
         // ...while the kernel class still reaches the reserve.
         assert_eq!(state.alloc_frames_locked(&mut out[..4]), 4);
@@ -2331,11 +2347,11 @@ mod tests {
         let mut state = test_state(&mut bitmap, 8, 0);
         state.min_free_frames = 2;
         let mut out = [PhysAddr::new(0); 8];
-        assert_eq!(state.alloc_user_frames_locked(&mut out, 0, || false), 6);
-        assert_eq!(state.alloc_user_frames_locked(&mut out[..1], 0, || false), 0);
+        assert_eq!(state.alloc_user_frames_locked(&mut out, 0, || false, || {}), 6);
+        assert_eq!(state.alloc_user_frames_locked(&mut out[..1], 0, || false, || {}), 0);
         state.free_frame_locked(out[0]).unwrap();
         state.free_frame_locked(out[1]).unwrap();
-        assert_eq!(state.alloc_user_frames_locked(&mut out[..2], 0, || false), 2);
+        assert_eq!(state.alloc_user_frames_locked(&mut out[..2], 0, || false, || {}), 2);
         assert_eq!(state.free_frames, 2);
     }
 

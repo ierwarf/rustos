@@ -69,9 +69,72 @@ pub fn syscall_linux_poll(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> u64 {
 
 fn poll_fds_timeout(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> LinuxResult<u64> {
     let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
-    wait_until_poll_ready(timeout_ms == 0, deadline_at, || {
-        collect_poll_readiness(fds_ptr, nfds, deadline_at)
-    })
+    let nfds = usize::try_from(nfds).map_err(|_| LINUX_EINVAL)?;
+    if nfds > MAX_POLL_FDS {
+        return Err(LINUX_EINVAL);
+    }
+    let bytes = nfds * POLLFD_SIZE;
+    const INLINE: usize = 32 * POLLFD_SIZE;
+    let mut small = [0_u8; INLINE];
+    let large;
+    // Freeze interests for this syscall, like Linux do_sys_poll. A provider
+    // retry refreshes readiness and exact descriptor custody, not user input.
+    let input = if bytes <= INLINE {
+        if bytes != 0 {
+            read_user_bytes(fds_ptr, &mut small[..bytes])?;
+        }
+        &small[..bytes]
+    } else {
+        large = usermem::copy_from_current_user_to_vec(fds_ptr, bytes)
+            .map_err(user_pointer_error_to_linux_errno)?;
+        large.as_slice()
+    };
+    let mut scan = PollScan::default();
+    scan.reserve_entries(nfds)?;
+    let immediate = timeout_ms == 0;
+    let result = wait_until_poll_ready(immediate, deadline_at, || {
+        collect_poll_readiness(input, deadline_at, !immediate, &mut scan)
+    });
+    let ready = match result {
+        Ok(ready) => ready,
+        Err(LINUX_EINTR) => 0,
+        Err(errno) => return Err(errno),
+    };
+    // The raw wait publishes revents even on EINTR with no ready fds.
+    // Incomplete scans never grant authority to copy stale scratch results.
+    write_poll_results(fds_ptr, nfds, &scan.entries, ready, |writes| {
+        usermem::write_current_user_bytes_batch(writes).map_err(user_pointer_error_to_linux_errno)
+    })?;
+    result
+}
+
+fn write_poll_results(
+    fds_ptr: u64, nfds: usize, entries: &[PollEntry], ready: u64,
+    mut write: impl FnMut(&[(u64, &[u8])]) -> LinuxResult<()>,
+) -> LinuxResult<()> {
+    if ready != 0 && entries.len() != nfds {
+        return Err(LINUX_EIO);
+    }
+    // Linux always copies out revents, including an empty result. Neither
+    // the copied-in revents nor concurrent user edits decide which stores
+    // are omitted. fd/events are not outputs and must never be overwritten.
+    const BATCH: usize = 16;
+    for first in (0..nfds).step_by(BATCH) {
+        let count = (nfds - first).min(BATCH);
+        let mut bytes = [[0u8; 2]; BATCH];
+        let mut pointers = [0u64; BATCH];
+        for i in 0..count {
+            let item = first + i;
+            pointers[i] = fds_ptr.checked_add((item * POLLFD_SIZE + 6) as u64).ok_or(LINUX_EFAULT)?;
+            if ready != 0 {
+                bytes[i] = (entries[item].revents as i16).to_le_bytes();
+            }
+        }
+        let writes: [(u64, &[u8]); BATCH] =
+            core::array::from_fn(|i| (pointers[i], bytes[i].as_slice()));
+        write(&writes[..count])?;
+    }
+    Ok(())
 }
 
 /// `now` plus `nanos`; a zero timeout is `now` itself, already reached.
@@ -151,13 +214,15 @@ fn wait_until_poll_ready(
         let Some(process_id) = multitask::current_user_process_id() else {
             return Err(LINUX_EINVAL);
         };
-        let arm = if first.observations.entries.is_empty() {
+        // Only the once-only poll/select route may omit observation storage.
+        let first_observations = first.observations.ok_or(LINUX_EIO)?;
+        let arm = if first_observations.entries.is_empty() {
             None
         } else {
             Some(super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
                 task_id,
                 process_id,
-                &first.observations.entries,
+                &first_observations.entries,
             )?)
         };
 
@@ -182,8 +247,12 @@ fn wait_until_poll_ready(
                 return Err(errno);
             }
         };
+        let Some(second_observations) = second.observations else {
+            super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+            return Err(LINUX_EIO);
+        };
         if second.ready != 0
-            || second.observations.entries != first.observations.entries
+            || second_observations.entries != first_observations.entries
             || deadline_at.is_some_and(|deadline| deadline.reached())
         {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
@@ -213,7 +282,7 @@ fn wait_until_poll_ready(
             }
             continue;
         }
-        if let Some(deadline) = effective_sleep_deadline(deadline_at, &second.observations.entries)
+        if let Some(deadline) = effective_sleep_deadline(deadline_at, &second_observations.entries)
             && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
         {
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
@@ -283,7 +352,7 @@ impl ConsoleReadinessScan {
 struct PollReadinessState {
     ready: u64,
     provider_timed_out: bool,
-    observations: WaitObservations,
+    observations: Option<WaitObservations>,
     console: ConsoleReadinessScan,
 }
 
@@ -298,11 +367,36 @@ enum PollRoute {
 }
 
 struct PollEntry {
-    ptr: u64,
-    raw: [u8; POLLFD_SIZE],
     fd: i32,
     events: u32,
     revents: u32,
+}
+
+/// Per-syscall scratch; clearing the scan drops previous routing, while the
+/// allocations and the independently frozen request can be reused on wake.
+#[derive(Default)]
+struct PollScan {
+    entries: Vec<PollEntry>,
+    netd_slots: Vec<usize>,
+    netd_queries: Vec<(u64, u32)>,
+    vfs_slots: Vec<usize>,
+    vfs_keyed_slots: Vec<usize>,
+    vfs_keyed_queries: Vec<(i32, u32, u64)>,
+}
+
+impl PollScan {
+    fn reserve_entries(&mut self, count: usize) -> LinuxResult<()> {
+        self.entries.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.netd_slots.clear();
+        self.netd_queries.clear();
+        self.vfs_slots.clear();
+        self.vfs_keyed_slots.clear();
+        self.vfs_keyed_queries.clear();
+    }
 }
 
 /// Wait after an exact empty input read, using the same interrupted/revoked
@@ -319,162 +413,154 @@ pub(super) fn wait_input_readable(
             ready: u64::from(ready),
             provider_timed_out: false,
             console: ConsoleReadinessScan::default(),
-            observations: WaitObservations {
+            observations: Some(WaitObservations {
                 entries: alloc::vec![ProviderObservation {
                     provider: WAITSET_PROVIDER_INPUTD,
                     object_id: waitset_input_object_id(access),
                     generation,
                 }],
                 overflowed: false,
-            },
+            }),
         })
     })?;
     Ok(())
 }
 
+const LOCAL_POLL_BATCH: usize = 16;
+
+#[derive(Clone, Copy)]
+enum LocalPollTarget {
+    Ignored,
+    Missing,
+    Token(u64),
+}
+
+/// One bounded read of the actual descriptor table. Holds no fd object or
+/// provider locks; any non-local descriptor sends the whole range through the
+/// established route instead. A token is never recycled, and readiness
+/// resolves it again after the process-state lock is released.
+fn snapshot_local_poll_targets(requests: &[(i32, u32)]) -> Option<[LocalPollTarget; LOCAL_POLL_BATCH]> {
+    if requests.len() < 2 { return None; }
+    multitask::with_current_user_process_state(|_, _, state| {
+        let mut targets = [LocalPollTarget::Ignored; LOCAL_POLL_BATCH];
+        for ((fd, _), target) in requests.iter().copied().zip(&mut targets) {
+            *target = if fd < 0 {
+                LocalPollTarget::Ignored
+            } else if let Some(handle) = state.handles().get(fd as u64) {
+                LocalPollTarget::Token(super::local_fd::waitset_object(handle)?)
+            } else {
+                LocalPollTarget::Missing
+            };
+        }
+        Some(targets)
+    }).flatten()
+}
+
+fn kernel_local_poll_events(token: u64, events: u32, state: &mut PollReadinessState) -> u32 {
+    let Some(readiness) = kernel_ps::api::local_fd_readiness_of(token) else {
+        return linux_abi::POLLNVAL as u32;
+    };
+    note_poll_observation(state, WAITSET_PROVIDER_KERNEL, token, readiness.generation);
+    epoll_report_events(readiness.events, events)
+}
+
 fn collect_poll_readiness(
-    fds_ptr: u64,
-    nfds: u64,
+    input: &[u8],
     deadline_at: Option<Deadline>,
+    can_wait: bool,
+    scan: &mut PollScan,
 ) -> Result<PollReadinessState, i64> {
-    let nfds = usize::try_from(nfds).map_err(|_| LINUX_EINVAL)?;
-    if nfds > MAX_POLL_FDS {
-        return Err(LINUX_EINVAL);
-    }
+    let nfds = input.len() / POLLFD_SIZE;
     let mut state = PollReadinessState {
         ready: 0,
         provider_timed_out: false,
-        observations: WaitObservations::new(nfds),
+        observations: can_wait.then(|| WaitObservations::new(nfds)),
         console: ConsoleReadinessScan::default(),
     };
-    let mut entries = Vec::with_capacity(nfds);
-    let mut netd_slots = Vec::new();
-    let mut netd_queries = Vec::new();
-    let mut vfs_slots = Vec::new();
-    let mut vfs_keyed_slots = Vec::new();
-    let mut vfs_keyed_queries = Vec::new();
-    for index in 0..nfds {
-        let entry_ptr = fds_ptr
-            .checked_add((index * POLLFD_SIZE) as u64)
-            .ok_or(LINUX_EFAULT)?;
-        let mut raw = [0_u8; POLLFD_SIZE];
-        read_user_bytes(entry_ptr, &mut raw)?;
-        let (fd, events) = decode_pollfd(&raw)?;
-        push_poll_entry(
-            &mut entries,
-            &mut netd_slots,
-            &mut netd_queries,
-            &mut vfs_slots,
-            &mut vfs_keyed_slots,
-            &mut vfs_keyed_queries,
-            entry_ptr,
-            raw,
-            fd,
-            events,
-            deadline_at,
-            &mut state,
-        )?;
-    }
-    evaluate_poll_entries(
-        &mut entries,
-        &netd_slots,
-        &netd_queries,
-        &vfs_slots,
-        &vfs_keyed_slots,
-        &vfs_keyed_queries,
-        deadline_at,
-        &mut state,
-    )?;
-    for entry in &entries {
-        if entry.revents != 0 {
-            state.ready += 1;
+    scan.clear();
+    for batch in input.chunks(LOCAL_POLL_BATCH * POLLFD_SIZE) {
+        let mut requests = [(0, 0); LOCAL_POLL_BATCH];
+        let count = batch.len() / POLLFD_SIZE;
+        for (raw, request) in batch.chunks_exact(POLLFD_SIZE).zip(&mut requests) {
+            *request = decode_pollfd(raw)?;
         }
-        // Linux stores only `revents`; rewriting fd/events would clobber a
-        // concurrent edit of those fields, and an unchanged value needs no
-        // store (the page may not even be writable then).
-        let revents_bytes = (entry.revents as i16).to_le_bytes();
-        if entry.raw[6..8] != revents_bytes {
-            write_user_bytes(entry.ptr + 6, &revents_bytes)?;
+        let requests = &requests[..count];
+        if let Some(targets) = snapshot_local_poll_targets(requests) {
+            for (&(fd, events), target) in requests.iter().zip(targets) {
+                let revents = match target {
+                    LocalPollTarget::Ignored => 0,
+                    LocalPollTarget::Missing => linux_abi::POLLNVAL as u32,
+                    LocalPollTarget::Token(token) => kernel_local_poll_events(token, events, &mut state),
+                };
+                scan.push_evaluated(fd, events, revents);
+            }
+        } else {
+            for &(fd, events) in requests {
+                scan.push(fd, events, deadline_at, &mut state)?;
+            }
         }
     }
+    state.ready = scan.resolve(deadline_at, &mut state)?;
     Ok(state)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_poll_entry(
-    entries: &mut Vec<PollEntry>,
-    netd_slots: &mut Vec<usize>,
-    netd_queries: &mut Vec<(u64, u32)>,
-    vfs_slots: &mut Vec<usize>,
-    vfs_keyed_slots: &mut Vec<usize>,
-    vfs_keyed_queries: &mut Vec<(i32, u32, u64)>,
-    ptr: u64,
-    raw: [u8; POLLFD_SIZE],
-    fd: i32,
-    events: u32,
-    deadline_at: Option<Deadline>,
-    state: &mut PollReadinessState,
-) -> Result<u32, i64> {
-    let index = entries.len();
-    let route = if fd < 0 {
-        PollRoute::Done(0)
-    } else {
-        match route_one_poll_fd(fd as u64, events, deadline_at, state) {
-            Ok(route) => route,
-            Err(LINUX_ETIMEDOUT) => {
-                state.provider_timed_out = true;
-                PollRoute::Done(0)
+impl PollScan {
+    fn push(
+        &mut self, fd: i32, events: u32, deadline_at: Option<Deadline>,
+        state: &mut PollReadinessState,
+    ) -> Result<u32, i64> {
+        let index = self.entries.len();
+        let route = if fd < 0 {
+            PollRoute::Done(0)
+        } else {
+            match route_one_poll_fd(fd as u64, events, deadline_at, state) {
+                Ok(route) => route,
+                Err(LINUX_ETIMEDOUT) => {
+                    state.provider_timed_out = true;
+                    PollRoute::Done(0)
+                }
+                Err(errno) => return Err(errno),
             }
-            Err(errno) => return Err(errno),
-        }
-    };
-    let revents = match route {
-        PollRoute::Done(revents) => revents,
-        PollRoute::Netd { token } => {
-            netd_slots.push(index);
-            netd_queries.push((token, events));
-            0
-        }
-        PollRoute::Vfs => {
-            vfs_slots.push(index);
-            0
-        }
-        PollRoute::VfsKeyed { remote_id } => {
-            vfs_keyed_slots.push(index);
-            vfs_keyed_queries.push((fd, events, remote_id));
-            0
-        }
-    };
-    entries.push(PollEntry {
-        ptr,
-        raw,
-        fd,
-        events,
-        revents,
-    });
-    Ok(revents)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_poll_entries(
-    entries: &mut [PollEntry],
-    netd_slots: &[usize],
-    netd_queries: &[(u64, u32)],
-    vfs_slots: &[usize],
-    vfs_keyed_slots: &[usize],
-    vfs_keyed_queries: &[(i32, u32, u64)],
-    deadline_at: Option<Deadline>,
-    state: &mut PollReadinessState,
-) -> Result<(), i64> {
-    resolve_poll_netd_batch(entries, netd_slots, netd_queries, deadline_at, state)?;
-    resolve_poll_vfs_batch(entries, vfs_slots, deadline_at, state)?;
-    resolve_poll_vfs_keyed_batch(entries, vfs_keyed_slots, vfs_keyed_queries, deadline_at, state)?;
-    state.observations.normalize();
-    if state.observations.overflowed {
-        return Err(LINUX_EINVAL);
+        };
+        let revents = match route {
+            PollRoute::Done(revents) => revents,
+            PollRoute::Netd { token } => {
+                self.netd_slots.push(index);
+                self.netd_queries.push((token, events));
+                0
+            }
+            PollRoute::Vfs => {
+                self.vfs_slots.push(index);
+                0
+            }
+            PollRoute::VfsKeyed { remote_id } => {
+                self.vfs_keyed_slots.push(index);
+                self.vfs_keyed_queries.push((fd, events, remote_id));
+                0
+            }
+        };
+        self.push_evaluated(fd, events, revents);
+        Ok(revents)
     }
-    let has_ready = entries.iter().any(|entry| entry.revents != 0);
-    require_completed_provider_scan(state.provider_timed_out, has_ready)
+
+    fn push_evaluated(&mut self, fd: i32, events: u32, revents: u32) {
+        self.entries.push(PollEntry { fd, events, revents });
+    }
+
+    fn resolve(&mut self, deadline_at: Option<Deadline>, state: &mut PollReadinessState) -> LinuxResult<u64> {
+        resolve_poll_netd_batch(&mut self.entries, &self.netd_slots, &self.netd_queries, deadline_at, state)?;
+        resolve_poll_vfs_batch(&mut self.entries, &self.vfs_slots, deadline_at, state)?;
+        resolve_poll_vfs_keyed_batch(&mut self.entries, &self.vfs_keyed_slots, &self.vfs_keyed_queries, deadline_at, state)?;
+        if let Some(observations) = &mut state.observations {
+            observations.normalize();
+            if observations.overflowed {
+                return Err(LINUX_EINVAL);
+            }
+        }
+        let ready = self.entries.iter().filter(|entry| entry.revents != 0).count() as u64;
+        require_completed_provider_scan(state.provider_timed_out, ready != 0)?;
+        Ok(ready)
+    }
 }
 
 fn resolve_poll_netd_batch(
@@ -637,11 +723,7 @@ fn route_one_poll_fd(
             // Kernel-local object: readiness is read directly, with no
             // provider round trip, and its generation arms the waiter.
             let token = super::local_fd::waitset_object(&handle).ok_or(LINUX_EBADF)?;
-            let Some(readiness) = kernel_ps::api::local_fd_readiness_of(token) else {
-                return Ok(PollRoute::Done(linux_abi::POLLNVAL as u32));
-            };
-            note_poll_observation(state, WAITSET_PROVIDER_KERNEL, token, readiness.generation);
-            Ok(PollRoute::Done(epoll_report_events(readiness.events, events)))
+            Ok(PollRoute::Done(kernel_local_poll_events(token, events, state)))
         }
         multitask::KernelHandle::Device(_) => {
             let Some((token, access, _)) = current_input_device_description(fd) else {
@@ -764,7 +846,9 @@ fn note_poll_observation_for_provider(
     state: &mut PollReadinessState,
     observation: ProviderObservation,
 ) {
-    state.observations.push(observation);
+    if let Some(observations) = &mut state.observations {
+        observations.push(observation);
+    }
 }
 
 /// Canonical exact-object observations for arm/recheck. A scan can encounter
@@ -929,12 +1013,16 @@ fn console_ready_events(
     }
 }
 
+fn read_wait_timespec(timeout_ptr: u64) -> LinuxResult<Option<LinuxTimespecWire>> {
+    let timespec = read_user_optional_struct::<LinuxTimespecWire>(timeout_ptr)?;
+    if let Some(ts) = timespec {
+        process_time::validate_relative_sleep_timespec_locally(ts)?;
+    }
+    Ok(timespec)
+}
+
 fn read_timespec_timeout_ms(timeout_ptr: u64) -> LinuxResult<i64> {
-    let Some(ts) = read_user_optional_struct::<LinuxTimespecWire>(timeout_ptr)? else {
-        return Ok(-1);
-    };
-    process_time::validate_relative_sleep_timespec_locally(ts)?;
-    Ok(timespec_to_timeout_ms(ts))
+    Ok(read_wait_timespec(timeout_ptr)?.map_or(-1, timespec_to_timeout_ms))
 }
 
 fn timespec_to_timeout_ms(ts: LinuxTimespecWire) -> i64 {
@@ -943,18 +1031,27 @@ fn timespec_to_timeout_ms(ts: LinuxTimespecWire) -> i64 {
         .saturating_add((ts.tv_nsec + 999_999) / 1_000_000)
 }
 
+fn relative_timespec_nanos(ts: LinuxTimespecWire) -> u128 {
+    (ts.tv_sec as u128) * 1_000_000_000 + (ts.tv_nsec as u128)
+}
+
 fn read_pselect6_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<Deadline>)> {
-    let Some(ts) = read_user_optional_struct::<LinuxTimespecWire>(timeout_ptr)? else {
-        return Ok((false, None));
-    };
-    process_time::validate_relative_sleep_timespec_locally(ts)?;
-    let total_nanos = (ts.tv_sec as u128)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u128);
-    if total_nanos == 0 {
-        Ok((true, Some(Deadline::now())))
-    } else {
-        Ok((false, Some(deadline_from_nanos(total_nanos))))
+    let nanos = read_wait_timespec(timeout_ptr)?.map(relative_timespec_nanos);
+    Ok((nanos == Some(0), nanos.map(deadline_from_nanos)))
+}
+
+fn wait_timeout_remaining(immediate: bool, deadline_at: Option<Deadline>) -> Option<u64> {
+    if immediate { None } else { deadline_at.map(Deadline::remaining_nanos) }
+}
+
+fn copy_wait_timespec_timeout(ptr: u64, deadline_at: Option<Deadline>) {
+    if let Some(ns) = deadline_at.map(Deadline::remaining_nanos) {
+        let remaining = LinuxTimespecWire {
+            tv_sec: (ns / 1_000_000_000) as i64,
+            tv_nsec: (ns % 1_000_000_000) as i64,
+        };
+        // This is optional raw ABI writeback, not the required result buffer.
+        let _ = write_user_bytes(ptr, as_bytes(&remaining));
     }
 }
 
@@ -997,12 +1094,20 @@ pub fn syscall_linux_ppoll(
     sigmask_ptr: u64,
     sigset_size: u64,
 ) -> u64 {
-    let timeout_ms = match read_timespec_timeout_ms(timeout_ptr) {
-        Ok(timeout_ms) => timeout_ms,
+    let timespec = match read_wait_timespec(timeout_ptr) {
+        Ok(timespec) => timespec,
         Err(errno) => return complete_syscall_with_signals(frame, linux_errno(errno), None).0,
     };
+    let timeout_ms = timespec.map_or(-1, timespec_to_timeout_ms);
+    // Keep the existing millisecond blocking policy. The raw remaining-time
+    // output has the requested, unrounded duration and does not feed it back
+    // into scheduler admission. Zero and NULL do not write to user memory.
+    let output_deadline = timespec.map(relative_timespec_nanos)
+        .filter(|&nanos| nanos != 0).map(deadline_from_nanos);
     wait_under_signal_mask(frame, sigmask_ptr, sigset_size, || {
-        poll_fds_timeout(fds_ptr, nfds, timeout_ms)
+        let result = poll_fds_timeout(fds_ptr, nfds, timeout_ms);
+        copy_wait_timespec_timeout(timeout_ptr, output_deadline);
+        result
     })
 }
 
@@ -1025,20 +1130,18 @@ pub fn syscall_linux_select(
 ) -> u64 {
     linux_result((|| {
         let (immediate, deadline_at) = parse_select_timeout(timeout_ptr)?;
-        let ready = execute_select(
+        let result = execute_select(
             nfds,
             readfds_ptr,
             writefds_ptr,
             exceptfds_ptr,
             immediate,
             deadline_at,
-        )?;
-        if timeout_ptr != 0 {
-            let remaining_nanos = deadline_at.map_or(0, |deadline| deadline.remaining_nanos());
-            let remaining = remaining_timeval_from_nanos(remaining_nanos);
-            write_user_struct(timeout_ptr, &remaining)?;
+        );
+        if let Some(ns) = wait_timeout_remaining(immediate, deadline_at) {
+            let _ = write_user_struct(timeout_ptr, &remaining_timeval_from_nanos(ns));
         }
-        Ok(ready)
+        result
     })())
 }
 
@@ -1063,14 +1166,16 @@ pub fn syscall_linux_pselect6(
         Err(errno) => return complete_syscall_with_signals(frame, linux_errno(errno), None).0,
     };
     wait_under_signal_mask(frame, ss_ptr, ss_len, || {
-        execute_select(
+        let result = execute_select(
             nfds,
             readfds_ptr,
             writefds_ptr,
             exceptfds_ptr,
             immediate,
             deadline_at,
-        )
+        );
+        copy_wait_timespec_timeout(timeout_ptr, if immediate { None } else { deadline_at });
+        result
     })
 }
 
@@ -1102,9 +1207,11 @@ fn execute_select(
         }
     }
 
+    let mut scan = PollScan::default();
+    scan.reserve_entries(requests.len())?;
     let mut last_revents = vec![0_u32; requests.len()];
     wait_until_poll_ready(immediate, deadline_at, || {
-        collect_select_readiness(&requests, deadline_at, &mut last_revents)
+        collect_select_readiness(&requests, deadline_at, !immediate, &mut last_revents, &mut scan)
     })?;
 
     let (ready_bits, out_read, out_write, out_except) = encode_select_results(
@@ -1233,50 +1340,25 @@ fn encode_select_results(
 fn collect_select_readiness(
     requests: &[SelectRequestEntry],
     deadline_at: Option<Deadline>,
+    can_wait: bool,
     last_revents: &mut [u32],
+    scan: &mut PollScan,
 ) -> Result<PollReadinessState, i64> {
     let mut state = PollReadinessState {
         ready: 0,
         provider_timed_out: false,
-        observations: WaitObservations::new(requests.len().min(WAITSET_MAX_INTERESTS)),
+        observations: can_wait.then(|| WaitObservations::new(requests.len().min(WAITSET_MAX_INTERESTS))),
         console: ConsoleReadinessScan::default(),
     };
-    let mut entries = Vec::with_capacity(requests.len());
-    let mut netd_slots = Vec::new();
-    let mut netd_queries = Vec::new();
-    let mut vfs_slots = Vec::new();
-    let mut vfs_keyed_slots = Vec::new();
-    let mut vfs_keyed_queries = Vec::new();
+    scan.clear();
     for req in requests {
-        let rev = push_poll_entry(
-            &mut entries,
-            &mut netd_slots,
-            &mut netd_queries,
-            &mut vfs_slots,
-            &mut vfs_keyed_slots,
-            &mut vfs_keyed_queries,
-            0,
-            [0_u8; POLLFD_SIZE],
-            req.fd,
-            req.events,
-            deadline_at,
-            &mut state,
-        )?;
+        let rev = scan.push(req.fd, req.events, deadline_at, &mut state)?;
         if rev & (linux_abi::POLLNVAL as u32) != 0 {
             return Err(LINUX_EBADF);
         }
     }
-    evaluate_poll_entries(
-        &mut entries,
-        &netd_slots,
-        &netd_queries,
-        &vfs_slots,
-        &vfs_keyed_slots,
-        &vfs_keyed_queries,
-        deadline_at,
-        &mut state,
-    )?;
-    for ((req, entry), out_rev) in requests.iter().zip(entries.iter()).zip(last_revents.iter_mut()) {
+    scan.resolve(deadline_at, &mut state)?;
+    for ((req, entry), out_rev) in requests.iter().zip(&scan.entries).zip(last_revents.iter_mut()) {
         if entry.revents & (linux_abi::POLLNVAL as u32) != 0 {
             return Err(LINUX_EBADF);
         }
@@ -2359,6 +2441,44 @@ pub fn purge_kernel_epoll_object(provider: u16, object_id: u64) {
 #[cfg(test)]
 mod audit_tests {
     use super::*;
+
+    #[test]
+    fn nonblocking_poll_and_select_do_not_build_a_waiter_observation_table() {
+        let mut scan = super::PollScan::default();
+        for can_wait in [false, true] {
+            let no_poll = super::collect_poll_readiness(&[], None, can_wait, &mut scan).unwrap();
+            let no_select = super::collect_select_readiness(&[], None, can_wait, &mut [], &mut scan).unwrap();
+            assert_eq!(no_poll.observations.is_some(), can_wait);
+            assert_eq!(no_select.observations.is_some(), can_wait);
+        }
+    }
+
+    #[test]
+    fn frozen_poll_copyout_stores_revents_even_for_empty_results() {
+        let mut calls = Vec::new();
+        let mut wrote = Vec::new();
+        super::write_poll_results(1024, 33, &[], 0, |batch| {
+            calls.push(batch.len());
+            wrote.extend(batch.iter().map(|&(ptr, bytes)| (ptr, [bytes[0],bytes[1]])));
+            Ok(())
+        }).unwrap();
+        assert_eq!(calls, [16,16,1]);
+        assert_eq!(wrote.len(), 33);
+        for (index, (ptr, bytes)) in wrote.into_iter().enumerate() {
+            assert_eq!(ptr, 1024 + 8*index as u64+6);
+            assert_eq!(bytes, [0,0]);
+        }
+        let entries = [super::PollEntry { fd: 3, events: 1, revents: 1 },
+                       super::PollEntry { fd: 3, events: 4, revents: 4 }];
+        super::write_poll_results(1024, 2, &entries, 2, |batch| {
+            assert_eq!(batch, [(1030, &[1,0][..]), (1038, &[4,0][..])]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(super::write_poll_results(1024, 1, &[], 0, |_| Err(super::LINUX_EFAULT)),
+                   Err(super::LINUX_EFAULT));
+        super::write_poll_results(u64::MAX, 0, &[], 0, |_| panic!("empty poll touches no user address"))
+            .unwrap();
+    }
 
     #[test]
     fn decode_pollfd_does_not_sign_extend_high_event_bit() {

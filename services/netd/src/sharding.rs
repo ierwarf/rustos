@@ -80,6 +80,20 @@ impl SocketDirectory {
         entries.get(&token).copied()
     }
 
+    /// Capture placements into caller-owned scratch under one directory read.
+    /// The callback must only record the observation, never take a shard lock
+    /// or publish work. Shard operations revalidate the token after this ends.
+    pub(super) fn visit_locations(
+        &self,
+        tokens: impl IntoIterator<Item = u64>,
+        mut visit: impl FnMut(usize, Option<SocketLocation>),
+    ) {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        for (index, token) in tokens.into_iter().enumerate() {
+            visit(index, entries.get(&token).copied());
+        }
+    }
+
     pub(super) fn contains(&self, token: u64) -> bool {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         entries.contains_key(&token)

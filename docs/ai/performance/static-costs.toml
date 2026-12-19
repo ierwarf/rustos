@@ -25,6 +25,9 @@ shadow_read = ["method:read_exact_at"]
 shadow_publish = ["method:write_exact_at"]
 scratch_prefix = ["method:scratch.prefix", "method:shadow_scratch.prefix"]
 shadow_chunk = ["method:self.transfer_shadow_chunk"]
+gpu_try_publish = ["fn:gpu_rpc::try_submit_for_generation"]
+gpu_fence_wait = ["fn:gpu_rpc::fence_wait_for_generation"]
+gpu_fence_release = ["fn:gpu_rpc::fence_release"]
 port_queue = ["method:queue.pop_batch", "method:queue.requeue_front"]
 queue_mutation = ["method:push_back", "method:push_front", "method:pop_front", "method:drain"]
 
@@ -185,6 +188,34 @@ domain = "gpu"
 path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
 symbol = "RenderFile::transfer"
 unit = "one explicit staged transfer with one DVM ioctl"
+
+[[scope]]
+id = "gpu-shadow-fenced-batch"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::readback_exec_shadows"
+unit = "post-fence COPY-only batches; at most four outstanding slots, drain on every path"
+
+[[scope]]
+id = "gpu-shadow-exact-publish"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
+symbol = "RenderFile::finish_shadow_readback"
+unit = "one exact-length reply; publish provider-changed bytes only for preserved ranges"
+
+[[scope]]
+id = "gpu-virgl-span-plan"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render/exec_sync.rs"
+symbol = "plan"
+unit = "one submission plan; direct overwrite is exclusive with preserve/upload per object"
+
+[[scope]]
+id = "gpu-virgl-span-visit"
+domain = "gpu"
+path = "kernel/compat/src/user/sysops/virtgpu_render/exec_sync.rs"
+symbol = "visit_transfers"
+unit = "decode one copied command stream and propose bounded shadow spans"
 
 [[scope]]
 id = "win32-iocp-post"

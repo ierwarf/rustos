@@ -134,34 +134,15 @@ fn spawn_vfork_child(
         if vfork_local.linux_posix().sid == 0 {
             vfork_local.linux_posix_mut().sid = args.source_pid;
         }
-        let logical_admin = parent.security().is_logical_admin();
-        let linux_process_state = parent.linux_process_state().copied();
-        let linux_memory_map = parent.linux_memory_map().cloned();
-        let linux_runtime_profile = parent.linux_runtime_profile().cloned();
         parent.begin_fork_handle_pin();
-        Ok::<_, crate::memory::paging::AddressSpaceError>((
-            vfork_local,
-            logical_admin,
-            linux_process_state,
-            linux_memory_map,
-            linux_runtime_profile,
-        ))
+        Ok::<_, crate::memory::paging::AddressSpaceError>(vfork_local)
     });
-    let (vfork_local, logical_admin, linux_process_state, linux_memory_map, linux_runtime_profile) =
-        match unpack_fork_parent_result(vforked, spawn_reservation) {
-            Ok(result) => result,
-            Err(ret) => return ret,
-        };
+    let vfork_local = match unpack_fork_parent_result(vforked, spawn_reservation) {
+        Ok(result) => result,
+        Err(ret) => return ret,
+    };
     let fork_pin = ForkHandlePinGuard::new(args.source_pid);
-    let bootstrap = build_fork_bootstrap(
-        args,
-        thread_snapshot,
-        logical_admin,
-        linux_process_state,
-        linux_memory_map,
-        linux_runtime_profile,
-        vfork_local.exec_path(),
-    );
+    let bootstrap = build_fork_bootstrap(args, thread_snapshot);
     let inherited_service_refs = match finish_acquire_service_refs(
         fork_pin,
         acquire_cloned_service_handle_refs_from_table(vfork_local.handles()),
@@ -174,6 +155,7 @@ fn spawn_vfork_child(
         vfork_local,
         bootstrap,
         args.source_pid,
+        args.source_tid,
         multitask::DEFAULT_USER_TASK_WEIGHT_MICROS,
         spawn_reservation,
     ) {
@@ -214,14 +196,12 @@ fn acquire_cloned_service_handle_refs_from_table(
     Ok(acquired)
 }
 
+/// Fork publishes an existing owned or borrowed process state. Its MM and
+/// process-local identity are authoritative; only the new thread's register
+/// image and thread policy belong in this bootstrap.
 fn build_fork_bootstrap(
     args: &RustosProcForkBrokerArgs,
     thread_snapshot: &multitask::LinuxThreadSnapshot,
-    logical_admin: bool,
-    linux_process_state: Option<crate::multitask::LinuxProcessState>,
-    linux_memory_map: Option<crate::multitask::LinuxMemoryMapState>,
-    linux_runtime_profile: Option<crate::multitask::LinuxRuntimeProfile>,
-    exec_path: &str,
 ) -> multitask::UserTaskBootstrap {
     let mut child_thread_state = thread_snapshot.thread_state;
     child_thread_state.clear_child_tid = if args.clone_flags & linux_abi::CLONE_CHILD_CLEARTID != 0
@@ -255,12 +235,7 @@ fn build_fork_bootstrap(
     bootstrap.registers.r11 = args.registers.rflags;
     bootstrap.user_stack = thread_snapshot.user_stack;
     bootstrap.console_session = thread_snapshot.console_session;
-    bootstrap.logical_admin = logical_admin;
-    bootstrap.linux_process_state = linux_process_state;
-    bootstrap.linux_memory_map = linux_memory_map;
-    bootstrap.linux_runtime_profile = linux_runtime_profile;
     bootstrap.linux_thread_state = Some(child_thread_state);
-    bootstrap.set_exec_path(exec_path);
     bootstrap
 }
 
@@ -413,15 +388,7 @@ fn spawn_cow_fork_child(
             clone_ns,
         );
     }
-    let bootstrap = build_fork_bootstrap(
-        args,
-        thread_snapshot,
-        child_state.security().is_logical_admin(),
-        child_state.linux_process_state().copied(),
-        child_state.linux_memory_map().cloned(),
-        child_state.linux_runtime_profile().cloned(),
-        child_state.exec_path(),
-    );
+    let bootstrap = build_fork_bootstrap(args, thread_snapshot);
 
     let inherited_service_refs = match finish_acquire_service_refs(
         fork_pin,
@@ -434,7 +401,8 @@ fn spawn_cow_fork_child(
     let child_pid = match multitask::spawn_user_process_state_suspended_with_parent_reservation(
         child_state,
         bootstrap,
-        Some(args.source_pid),
+        args.source_pid,
+        args.source_tid,
         multitask::DEFAULT_USER_TASK_WEIGHT_MICROS,
         spawn_reservation,
     ) {

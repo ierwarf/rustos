@@ -48,21 +48,26 @@ fn object_observations_are_deduplicated_and_keep_the_newest_generation() {
         ready: 0,
         provider_timed_out: false,
         console: super::ConsoleReadinessScan::default(),
-        observations: WaitObservations::new(0),
+        observations: Some(WaitObservations::new(0)),
     };
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 7);
     note_poll_observation(&mut state, WAITSET_PROVIDER_INPUTD, 1, 11);
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 7);
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 42, 7);
-    state.observations.normalize();
-    assert_eq!(state.observations.entries.len(), 3);
-    assert_eq!(state.observations.entries[0].provider, WAITSET_PROVIDER_NETD);
-    assert_eq!(state.observations.entries[0].object_id, 41);
-    assert_eq!(state.observations.entries[1].object_id, 42);
-    assert_eq!(state.observations.entries[2].provider, WAITSET_PROVIDER_INPUTD);
+    let observations = state.observations.as_mut().expect("provider scan enabled");
+    observations.normalize();
+    assert_eq!(observations.entries.len(), 3);
+    assert_eq!(observations.entries[0].provider, WAITSET_PROVIDER_NETD);
+    assert_eq!(observations.entries[0].object_id, 41);
+    assert_eq!(observations.entries[1].object_id, 42);
+    assert_eq!(observations.entries[2].provider, WAITSET_PROVIDER_INPUTD);
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 8);
-    state.observations.normalize();
-    assert_eq!(state.observations.entries[0].generation, 8);
+    let observations = state.observations.as_mut().expect("provider scan enabled");
+    observations.normalize();
+    assert_eq!(observations.entries[0].generation, 8);
+    state.observations = None;
+    note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 9);
+    assert!(state.observations.is_none(), "an immediate poll must not allocate an observer");
 }
 
 fn observation(id: usize, generation: u64) -> ProviderObservation {

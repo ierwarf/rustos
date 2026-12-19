@@ -245,6 +245,25 @@ mod tests {
         assert!(interactive_source.contains("before the outer smoke timeout"));
     }
 
+    fn display_activation_frame(category: &str, event: &str, epoch: &str, pid: &str, tid: &str) -> String {
+            let semantic = format!("milestone-begin v=1 output_seq=5 seq=6 ts_us=10 tick=2 cat={category} name={event} arg0=0x1 arg1={epoch} pid={pid} tid={tid} dropped=5 discarded_bytes=39");
+            let checksum = super::milestone_frame_checksum(semantic.as_bytes());
+            format!("seq=5 ts_us=10 tick=2 lvl=info cat={category} mod=nucleus_core::debug line=0 pid={pid} tid={tid} msg=\"{semantic} checksum={checksum:016x} milestone-end\"")
+    }
+
+    #[test]
+    fn display_activation_can_use_framed_kernel_evidence_without_ui_text() {
+        let frame = display_activation_frame;
+        let good = frame("compat", "product-display-ready-owned-v1", "0x1", "76", "76");
+        assert!(!rustos_marker_present(&frame("compat", "product-display-ready", "0x1", "76", "76"), RUSTOS_GPU_ACTIVE_MARKER));
+        assert!(rustos_marker_present(&good, RUSTOS_GPU_ACTIVE_MARKER));
+        assert!(!rustos_marker_present(&format!("user-debug payload={good}"), RUSTOS_GPU_ACTIVE_MARKER));
+        assert!(!rustos_marker_present(&good.replace("0x1 pid=", "0x9 pid="), RUSTOS_GPU_ACTIVE_MARKER));
+        assert!(!rustos_marker_present(&frame("boot", "product-display-ready-owned-v1", "0x1", "76", "76"), RUSTOS_GPU_ACTIVE_MARKER));
+        assert!(!rustos_marker_present(&frame("compat", "product-display-ready-owned-v1", "0x0", "76", "76"), RUSTOS_GPU_ACTIVE_MARKER));
+        assert!(!rustos_marker_present(&frame("compat", "product-display-ready-owned-v1", "0x1", "-", "-"), RUSTOS_GPU_ACTIVE_MARKER));
+    }
+
     #[test]
     fn dvm_display_mode_requires_the_observed_display_contract() {
         let options = parse_smoke_options(vec!["--gui-dvm-surfaces".into()].into_iter()).unwrap();
@@ -266,19 +285,12 @@ mod tests {
                 .contains(&DVM_BOOTSTRAP_FRAME_MARKER.to_owned())
         );
         let geometry = DisplayGeometry::from_dimensions(2880, 1800);
-        assert!(dvm_display_provider_ready(
-            "[INFO ] service=uiserver uiserver: display_get_info attempt=1 width=2880 height=1800 stride=11776 bpp=4 fmt=1 flags=0x6 gen=1\n\
-             seq=9 msg=\"milestone name=product-display-ready arg0=0x1 arg1=0x1\"",
-            geometry,
-        ));
+        let mark = display_activation_frame("compat", "product-display-ready-owned-v1", "0x1", "76", "76");
+        let provider = "[INFO ] service=uiserver uiserver: display_get_info attempt=1 width=2880 height=1800 stride=11776 bpp=4 fmt=1 flags=0x6 gen=1";
+        assert!(dvm_display_provider_ready(&format!("{provider}\n{mark}"), geometry));
+        assert!(!dvm_display_provider_ready(provider, geometry));
         assert!(!dvm_display_provider_ready(
-            "[INFO ] service=uiserver uiserver: display_get_info attempt=1 width=2880 height=1800 stride=11776 bpp=4 fmt=1 flags=0x6 gen=1",
-            geometry,
-        ));
-        assert!(!dvm_display_provider_ready(
-            "[INFO ] service=uiserver uiserver: display_get_info attempt=1 width=2880 height=1800 stride=11776 bpp=4 fmt=1 flags=0x4 gen=1\n\
-             seq=9 msg=\"milestone name=product-display-ready arg0=0x1 arg1=0x1\"",
-            geometry,
+            &format!("{}\n{mark}", provider.replace("flags=0x6", "flags=0x4")), geometry,
         ));
         let confirmed = "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio";
         let admitted = "rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate";

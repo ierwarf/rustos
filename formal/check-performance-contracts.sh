@@ -469,8 +469,12 @@ rg -Fq '!is_pending(slot_index) && self.slots[slot_index].content_epoch == prede
     echo "DVM atlas must author directly only in the cold or exact retired slot" >&2
     exit 1
 }
-rg -Fq 'preserve_4k_leaf_pat' kernel/mm/src/memory/address_space.rs || {
-    echo "mprotect can erase the 4-KiB PAT selector from physical mappings" >&2
+protect_leaf_flags="$(sed -n '/^fn protect_4k_leaf_flags(/,/^}/p' kernel/mm/src/memory/address_space.rs)"
+grep -Fq 'PageTableFlags::HUGE_PAGE' <<<"$protect_leaf_flags" &&
+grep -Fq 'PageTableFlags::ACCESSED | PageTableFlags::DIRTY' <<<"$protect_leaf_flags" &&
+rg -Fq 'frame | protect_4k_leaf_flags(flags, requested).bits()' \
+    kernel/mm/src/memory/address_space/pager_fault_mapping.rs || {
+    echo "mprotect must preserve 4-KiB PAT and hardware A/D in the live PTE update" >&2
     exit 1
 }
 if rg -n 'visit_user_read_spans|source_ptr' \

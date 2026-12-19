@@ -23,7 +23,9 @@ a dual-GPU machine. Confirm both renderer strings. Save three independent
 logs per cohort and retain the signed control images before changing the
 kernel. The reporter accepts multiple logs after each flag and an optional
 `--before` RustOS cohort. It rejects incomplete matrices, wrong renderers,
-wrong counts and duplicate timer rows.
+wrong counts and duplicate timer rows. New logs export the measured maximum
+separately from p99. A cohort reports the worst per-run maximum only when
+every run recorded it; older or mixed cohorts show max as unavailable.
 
 ## Workloads and verification
 
@@ -77,3 +79,31 @@ pixel-checked KVM matrix runs (six control and six final), raw render-node
 fence/mapping/multi-chunk checks embedded in those boots, 25 compat tests, 15
 GPU transport tests and 5 xtask probe-validation tests. No physical scanout
 or full PR formal seal was run for this benchmark.
+
+## Results: 2026-12-19 maximum-aware replay
+
+Three independent native Radeon runs and three matched signed RustOS runs
+per arm completed with 100 verified samples for each operation and size.
+The two RustOS images had identical Mesa files, early system, application
+ELF, and EFI; their only runnable artifact difference was the kernel. The
+candidate shared one scratch high-water mark across upload and fenced
+readback, collapsed per-object staging to one path, and kept snapshots for
+preserving readback. It did not change the wire format or fence authority.
+
+Median per-boot p99 and worst observed maximum, both in milliseconds:
+
+| 1024² RGBA8 | Native Linux p99 / max | RustOS reference | RustOS candidate |
+| --- | ---: | ---: | ---: |
+| Clear | 0.139 / 0.207 | 0.484 / 3.671 | 0.437 / 2.054 |
+| CPU upload | 0.249 / 0.306 | 3.496 / 10.013 | 1.426 / 7.028 |
+| Texture copy | 0.158 / 0.281 | 0.328 / 0.506 | 0.282 / 1.038 |
+| Synchronous read | 0.388 / 0.670 | 4.668 / 7.212 | 2.540 / 3.432 |
+
+The 4 MiB upload and read tails improved in this cohort, but copy's maximum
+increased, and the 512² upload maximum rose from 1.935 to 2.618 ms. The
+first read pair also worsened before the three-run aggregate improved.
+Consequently the candidate was not promoted. These are API-to-completion
+intervals through the product virgl path, not scanout or a same-driver
+OS-only comparison. The already committed rendering path's static cost
+inventory was reconciled independently; that source check is not
+performance evidence for this candidate.

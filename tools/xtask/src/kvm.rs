@@ -331,6 +331,9 @@ fn rustos_marker_present(log: &str, marker: &str) -> bool {
     if marker == WAYCLICK_FIRST_FRAME_MARKER {
         return wayclick_first_frame_observed(log);
     }
+    if marker == RUSTOS_GPU_ACTIVE_MARKER {
+        return log.contains(marker) || display_activation_observed(log);
+    }
     log.contains(marker)
         || marker == RUSTOS_BOOT_MARKER
             && (log.contains(RUSTOS_BOOT_MILESTONE)
@@ -357,6 +360,23 @@ fn wayclick_first_frame_observed(log: &str) -> bool {
                     && (frame.event_arg0, frame.event_arg1) == (0, PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
                     && frame.process_id == frame.thread_id
                     && frame.process_id.is_some_and(|pid| pid != 0)
+            })
+    })
+}
+
+/// Display-ready is emitted by the registered UiPolicy owner after the
+/// exact activation completion. Other display gates still check provider
+/// geometry, DVM presentation and peer readiness independently.
+fn display_activation_observed(log: &str) -> bool {
+    log.lines().enumerate().any(|(index, line)| {
+        line.contains(" name=product-display-ready-owned-v1 ")
+            && parse_verified_milestone_frame(line, index + 1).is_some_and(|frame| {
+                frame.category == "compat"
+                    && frame.event == "product-display-ready-owned-v1"
+                    && frame.event_arg0 != 0
+                    && frame.event_arg1 != 0
+                    && frame.process_id.is_some_and(|pid| pid != 0)
+                    && frame.thread_id.is_some_and(|tid| tid != 0)
             })
     })
 }

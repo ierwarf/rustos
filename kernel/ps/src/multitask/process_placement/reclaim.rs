@@ -24,8 +24,9 @@ pub(in crate::multitask) fn reserve(admission: &ReclaimAdmission<'_>) -> Option<
         if state.phase == 4 || state.terminal.is_some() || state.rows[index].reclaiming.is_some() {
             return None;
         }
-        state.rows[index].reclaiming = Some(admission.nonce());
-        Some(())
+        // This reclaimer holds the original closed resource binding and
+        // excludes new execution. Read before release_retired zeroes the slot.
+        state.cpu_accounting.reserve_reclaim(&mut state.rows[index], admission.nonce(), settled_member_cpu_ns(slot))
     })
 }
 

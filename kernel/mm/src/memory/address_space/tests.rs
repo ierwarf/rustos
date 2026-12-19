@@ -80,10 +80,10 @@ fn no_access_keeps_owned_bytes_but_denies_hardware_and_checked_user_access() {
     assert_eq!(validate_user_page_access(none, UserBufferAccess::Read), Err(AddressSpaceError::ProtectionViolation));
     assert_eq!(validate_user_page_access(none, UserBufferAccess::Write), Err(AddressSpaceError::ProtectionViolation));
     assert!(normalize_user_page_flags(none | PageTableFlags::WRITABLE).is_err());
-    let hidden = preserve_4k_leaf_pat(none | ROOT_OWNED_USER_LEAF, none);
+    let hidden = protect_4k_leaf_flags(none | ROOT_OWNED_USER_LEAF, none);
     assert!(hidden.contains(ROOT_OWNED_USER_LEAF | USER_INACCESSIBLE_LEAF));
     let read = normalize_user_page_flags(PageTableFlags::NO_EXECUTE).unwrap();
-    let restored = preserve_4k_leaf_pat(hidden, read);
+    let restored = protect_4k_leaf_flags(hidden, read);
     assert!(restored.contains(ROOT_OWNED_USER_LEAF | PageTableFlags::USER_ACCESSIBLE));
     assert!(!restored.contains(USER_INACCESSIBLE_LEAF));
 }
@@ -98,7 +98,7 @@ fn mprotect_preserves_write_combine_pat_on_4k_leaf() {
         | ROOT_OWNED_USER_LEAF;
     let requested =
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-    let preserved = preserve_4k_leaf_pat(existing, requested);
+    let preserved = protect_4k_leaf_flags(existing, requested);
     assert!(preserved.contains(PageTableFlags::HUGE_PAGE));
     assert!(preserved.contains(ROOT_OWNED_USER_LEAF));
     assert!(!preserved.contains(PageTableFlags::WRITABLE));
@@ -115,7 +115,7 @@ fn mprotect_cannot_bypass_a_cow_write_fault() {
         | PageTableFlags::USER_ACCESSIBLE
         | PageTableFlags::WRITABLE
         | PageTableFlags::NO_EXECUTE;
-    let preserved = preserve_4k_leaf_pat(existing, requested);
+    let preserved = protect_4k_leaf_flags(existing, requested);
     assert!(preserved.contains(ROOT_OWNED_USER_LEAF | COW_USER_LEAF));
     assert!(!preserved.contains(PageTableFlags::WRITABLE));
 }

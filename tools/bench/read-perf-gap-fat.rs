@@ -51,7 +51,17 @@ fn word(b: &[u8], at: usize) -> u64 {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let disk = env::args_os().nth(1).expect("scratch disk");
-    let clear = env::args_os().nth(2).is_some_and(|s| s == "clear");
+    let mode = env::args().nth(2);
+    let clear = mode.as_deref() == Some("clear");
+    let member = match mode.as_deref() {
+        None | Some("clear") => "apps/perfmore/result.txt",
+        Some("trace") => "apps/winmsg-probe/winmsg.trace",
+        Some("pe") => "apps/winmsg-probe/winmsg-probe.exe",
+        Some("wayclick") => "apps/wayclick/wayclick.elf",
+        Some("probe-elf") => "apps/perfmore/perfmore.elf",
+        Some("phase") => "apps/winmsg-probe/winsrvd.phase",
+        _ => return Err("unknown scratch data member".into()),
+    };
     let mut f = OpenOptions::new().read(true).write(clear).open(disk)?;
     let filelen = f.metadata()?.len();
     let mut header = [0; 512];
@@ -86,17 +96,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         fatfs::FsOptions::new(),
     )?;
-    const RESULT: &str = "apps/perfmore/result.txt";
     {
         let root = fs.root_dir();
         if clear {
-            match root.remove(RESULT) {
+            match root.remove(member) {
                 Err(fatfs::Error::NotFound) => {}
                 Err(e) => return Err(e.into()),
                 _ => {}
             }
         } else {
-            io::copy(&mut root.open_file(RESULT)?, &mut io::stdout().lock())?;
+            io::copy(&mut root.open_file(member)?, &mut io::stdout().lock())?;
         }
     }
     if clear {

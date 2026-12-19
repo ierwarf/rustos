@@ -39,7 +39,7 @@ pub use file_refs::FileVmaPins;
 mod fork_hold;
 mod rewrite_epoch;
 mod slot;
-pub(super) use fork_hold::with_fork_held_regions;
+pub(super) use fork_hold::with_held_regions;
 use rewrite_epoch::{RangeRewrite, read_rewrite_epoch};
 pub use slot::PagerFaultInstallPermit;
 use slot::PublishedPagerVma;
@@ -2083,11 +2083,7 @@ pub fn protect_for_process_with_ceiling(
     let process = vma_handle
         .object_identity()
         .ok_or(PagerVmaError::Stale)?;
-    let rewritten = retained.with_state_mut(|_, state| {
-        if super::process_table::published_live_process_identity(retained.handle()) != Some(identity)
-            || super::process_table::published_mm_owner_identity(vma_handle) != Some(vma_identity) {
-            return Err(PagerVmaError::Unstable);
-        }
+    let rewritten = retained.with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
         let policy = state.address_space().exec_memory_policy();
         if !policy.permits(prot & VM_PROT_WRITE != 0, prot & VM_PROT_EXECUTE != 0) {
             return Err(PagerVmaError::Denied);
@@ -2114,7 +2110,7 @@ pub fn protect_for_process_with_ceiling(
                     .map_err(|_| PagerVmaError::Stale)
             },
         )
-    })?;
+    }).ok_or(PagerVmaError::Unstable)??;
     Ok(rewritten.then(|| (process.slot(), process.generation())))
 }
 
@@ -2229,17 +2225,7 @@ fn unmap_for_process_inner_with_ceiling(
     let process = vma_handle
         .object_identity()
         .ok_or(PagerVmaError::Stale)?;
-    let unmapped = retained.with_state_mut(|_, state| {
-        // The pre-lock identity cannot authorize a new image that exec may
-        // have committed while this caller waited for ProcessState. Never
-        // take the lower-ranked process table from this leaf on a miss.
-        if super::process_table::published_live_process_identity(retained.handle())
-            != Some(identity)
-            || super::process_table::published_mm_owner_identity(vma_handle)
-                != Some(vma_identity)
-        {
-            return Err(PagerVmaError::Unstable);
-        }
+    let unmapped = retained.with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
         let mut mutate = Some(mutate);
         let rewritten = match ceiling {
             None => rewrite_attenuated_range(vma_handle, vma_identity, start, end, None, || {
@@ -2263,7 +2249,7 @@ fn unmap_for_process_inner_with_ceiling(
         }
         release(state);
         Ok::<_, PagerVmaError>(rewritten)
-    })?;
+    }).ok_or(PagerVmaError::Unstable)??;
     Ok(unmapped.then(|| (process.slot(), process.generation())))
 }
 
@@ -2317,12 +2303,7 @@ pub fn commit_and_protect_for_process_with_ceiling(
         .object_identity()
         .ok_or(PagerVmaError::Stale)?;
     let ceiling = ceiling.min(MAX_PAGER_VMAS_PER_PROCESS);
-    let rewritten = retained.with_state_mut(|_, state| {
-        if super::process_table::published_live_process_identity(retained.handle()) != Some(identity)
-            || super::process_table::published_mm_owner_identity(vma_handle) != Some(vma_identity)
-        {
-            return Err(PagerVmaError::Unstable);
-        }
+    let rewritten = retained.with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
         let policy = state.address_space().exec_memory_policy();
         if let Some(p) = prot
             && !policy.permits(p & VM_PROT_WRITE != 0, p & VM_PROT_EXECUTE != 0)
@@ -2364,7 +2345,7 @@ pub fn commit_and_protect_for_process_with_ceiling(
                 Ok(())
             },
         )
-    })?;
+    }).ok_or(PagerVmaError::Unstable)??;
     Ok(rewritten.then(|| (process.slot(), process.generation())))
 }
 
@@ -2402,14 +2383,7 @@ pub fn move_for_process_with_ceiling(
     let identity = retained.live_identity().ok_or(PagerVmaError::Stale)?;
     ExpectedMm::check(expected, identity)?;
     let (vma_handle, vma_identity) = retained.vma_owner().ok_or(PagerVmaError::Stale)?;
-    retained.with_state_mut(|_, state| {
-        if super::process_table::published_live_process_identity(retained.handle())
-            != Some(identity)
-            || super::process_table::published_mm_owner_identity(vma_handle)
-                != Some(vma_identity)
-        {
-            return Err(PagerVmaError::Unstable);
-        }
+    retained.with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
         let mut mutate = Some(mutate);
         relocate_range_with(
             vma_handle,
@@ -2421,7 +2395,7 @@ pub fn move_for_process_with_ceiling(
             build_default_vma_chunk,
             || mutate.take().expect("relocation mutation consumed once")(state),
         )
-    })
+    }).ok_or(PagerVmaError::Unstable)?
 }
 
 /// The geometry half of a relocation: which publications survive where.
@@ -2735,7 +2709,7 @@ pub fn first_mapping_conflict(
     ExpectedMm::check(expected, identity)?;
     let (vma_handle, vma_identity) = retained.vma_owner().ok_or(PagerVmaError::Stale)?;
     let process = vma_handle.object_identity().ok_or(PagerVmaError::Stale)?;
-    retained.with_exact_visible_state_mut(identity, |_, state| {
+    retained.with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
         let writer = writer_lock(vma_handle).ok_or(PagerVmaError::Stale)?.lock();
         let slots = process_slots(vma_handle).ok_or(PagerVmaError::Stale)?;
         let mut first: Option<(u64, u64)> = None;
