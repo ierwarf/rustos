@@ -796,10 +796,6 @@ fn invalidate_read_cache_range(disk: u32, generation: u64, lba: u64, block_count
     }
 }
 
-pub(super) fn flush_before(expected_generation: u64, deadline: Instant) -> Result<(), i32> {
-    flush_with_info_before(info()?, expected_generation, deadline)
-}
-
 pub(super) fn flush_with_info_before(
     info: BlockInfo,
     expected_generation: u64,

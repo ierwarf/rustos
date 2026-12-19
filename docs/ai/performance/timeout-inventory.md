@@ -22,7 +22,6 @@ and kernel-side compat timers.
 | rootd | 8 | 0 | 15 | 12 | 11 |
 | runtimed | 4 | 12 | 5 | 1 | 20 |
 | rustos-svc-runtime | 6 | 0 | 3 | 0 | 9 |
-| sessiond | 2 | 4 | 0 | 3 | 3 |
 | storaged | 4 | 1 | 4 | 0 | 9 |
 | syscalld | 1 | 0 | 0 | 0 | 1 |
 | uiserver | 18 | 53 | 13 | 50 | 34 |
@@ -107,9 +106,6 @@ and kernel-side compat timers.
 | `services/runtimed/src/spawn.rs:956` | literal | backoff |
 | `services/runtimed/src/volume_ready.rs:29` | const | backoff |
 | `services/runtimed/src/volume_ready.rs:31` | const | backoff |
-| `services/sessiond/src/main.rs:17` | literal | park |
-| `services/sessiond/src/main.rs:183` | sleep | backoff |
-| `services/sessiond/src/main.rs:254` | sleep | backoff |
 | `services/storaged/src/block.rs:373` | sleep | backoff |
 | `services/storaged/src/main.rs:38` | const | backoff |
 | `services/storaged/src/main.rs:40` | const | backoff |

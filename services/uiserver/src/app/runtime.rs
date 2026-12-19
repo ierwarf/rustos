@@ -11,7 +11,7 @@ use super::{
     AppState, CONSOLE_POLL_SLEEP, ConsoleWindow, DragTarget, MAX_RUNNING_PROGRAMS, VisualUpdate,
 };
 use crate::canvas;
-use crate::input_loop::UiWakeSender;
+use crate::ui_wait::UiWakeSender;
 use crate::render::{self, default_console_window_rect, taskbar_slot_rect};
 use crate::runtime_sync::{RuntimeState, runtime_program_is_hidden, runtime_program_title};
 use crate::sys::{

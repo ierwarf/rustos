@@ -296,25 +296,22 @@
   engines; layouts without composition need the host XKB keymap forwarded to
   the guest (the compositor still serves one built-in US keymap).
 - The authenticated DVM `SESSION_START` is a one-shot epoch authority record.
-  If netd is not yet published or its bounded grant/revoke call fails, inputd
-  retains the already-decoded fixed-size batch, decoder epoch, events, and
-  exact unacknowledged transition suffix. It retries outside the policy-queue
-  lock for at most five seconds. Events preceding a transition are published
-  before its reset/revoke barrier; events after it wait for that transition's
-  ACK. Same-batch session end must release earlier button/key presses, never
-  reset first and reapply those presses afterward. A successful ACK clears
-  only that transition; timeout exits fail-closed so endpoint-owner
-  cleanup withdraws producer admission. Resetting the decoder and draining
-  later records after a transient failure is forbidden because the host does
-  not repeat the session authority marker.
-- Input IPC ABI version 2 extends `InputIngressWire` with a distinct,
-  report-atomic DVM absolute-pointer position. It is never reinterpreted as a
-  relative delta: complete `SYN_REPORT` positions are bounded to the declared
-  surface and identical positions are idempotent. The relative-pointer kind
-  remains separate for truly relative devices. Native PS/2 and raw HID-report
-  ingress are not accepted ABI variants; an unknown kind, access mode, ABI
-  version, or provenance flag is discarded rather than translated into a
-  fabricated event.
+  If netd is not published or its bounded grant/revoke call fails, inputd owns
+  the exact unacknowledged authority step and the untouched suffix of a
+  fixed-size decoded batch. It waits for an absent peer's endpoint publication
+  instead of polling the registry and retries a live peer's refusal outside
+  the queue lock under the same five-second deadline. The worker queues preceding
+  events and releases for the old epoch in order before IPC. Readers can
+  consume that prefix while the peer is stalled; later events stay private
+  until their exact ACK. A retry neither publishes those earlier events again
+  nor repeats their reset. Timeout exits fail-closed. Do not clear the
+  retained state and drain later records: L0 does not repeat an authenticated
+  epoch marker, and netd still owns revocation of the live packet lease.
+- The decoder emits typed local events and barriers rather than rebuilding an
+  `InputIngressWire` and interpreting its kind/access flags again. The
+  historical ABI layout is unchanged. Absolute positions are bounded complete
+  reports and are not relative deltas. Native PS/2, raw HID reports, unknown
+  frame types and noncanonical transport flags do not confer input authority.
 - Ring0 performs only current-process user-copy of service-returned bytes.
 - `SYS_RUSTOS_INPUT_STATS_BROKER` remains an explicit observability surface; the
   Linux read path does not query it.
@@ -349,5 +346,32 @@
 - Device-open uses `DevmgrdDeviceOpenRequest`/`Response` with typed `DeviceId + access + rights`. Broker must install fd with the **exact reduced `DeviceHandleRights` chosen by devmgrd**, not default native-device rights. Broker must not infer policy from paths.
 - `ioctl` route ownership lives in devmgrd: kernel compat asks `DEVMGRD_IPC_OP_IOCTL_ROUTE` and follows `DEVMGRD_IOCTL_ROUTE_DEVMGRD`, `DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY`, `DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT`, or `DEVMGRD_IOCTL_ROUTE_DIRECT`. Do not add new ioctl policy match tables to ring0.
 - Policy-sensitive `ioctl` routes through devmgrd → `SYS_RUSTOS_DEVICE_IOCTL_BROKER` (gated by `DEVICE_POLICY`). Direct ioctl fallback allowed only pre-devmgrd. Hot data-path ioctls (display present) may stay direct broker calls to avoid per-frame policy IPC.
-- An exact-sender ioctl that needs sessiond execution or uiserver authorization transfers its reply capability to that provider's bounded worker queue in devmgrd. Each provider admits at most two queued or active requests per authenticated sender PID; the permit remains held through the reply attempt and is released on failed enqueue or worker completion. A quota refusal occurs before delegation. Full queues return `EAGAIN`. One devmgrd admission budget covers both queue time and the nested IPC. The current ioctl envelope carries no original caller deadline, so this budget cannot enforce that deadline across the hop; ambiguous completions must not be replayed. The current uiserver owner takes its checked self path on the receiver so a worker already waiting on uiserver cannot block the owner from proceeding.
+- For calls from the live SessionPolicy owner (`runtimed`) to its own native
+  session lifecycle broker, Compat checks the four fixed commit opcodes with
+  `console_ioctl_commits_session`, also used by devmgrd's route classifier.
+  This path does not ask devmgrd to reclassify its operation. It still requires
+  the runtime capability, its own process, and an ioctl-capable descriptor;
+  ordinary caller authorization and dynamic display delegation are unchanged.
+- An exact-sender ioctl that needs runtimed execution or uiserver authorization transfers its reply capability to that provider's bounded worker queue in devmgrd. Each provider admits at most two queued or active requests per authenticated sender PID; the permit remains held through the reply attempt and is released on failed enqueue or worker completion. A quota refusal occurs before delegation. Full queues return `EAGAIN`. One devmgrd admission budget covers both queue time and the nested IPC. The current ioctl envelope carries no original caller deadline, so this budget cannot enforce that deadline across the hop; ambiguous completions must not be replayed. The current uiserver owner takes its checked self path on the receiver so a worker already waiting on uiserver cannot block the owner from proceeding.
 
+## DVM session observation and network fencing
+
+The L0 relay now publishes a version-tagged, aligned one-word session
+observation at byte 192 of the launch-owned input aperture. This is outside
+the V2 cursor-header encoding. Linux DVM never maps this aperture. L0 releases
+the active observation before publishing the ordered start record and
+publishes exact closure independently of whether input cleanup has ring
+credit. The kernel calls its existing aperture claim/revalidation and
+exposes the versioned observation only through the current NetPolicy owner
+on the packet broker. Zero means no usable observation. No cursor is advanced
+and the mechanism never grants a network lease.
+
+This is deliberately not yet the input/network cutover. A closed observation
+only attests that L0 has retired the control session. It does not prove the
+guest bridge has stopped draining the old TX ring (including work already
+handed to the egress path) or that RX/shard queues can be reused. Retain
+the ordered inputd-to-netd receipt until submission is fenced under the
+packet lease and the exact old egress ownership is independently settled.
+An already transmitted packet cannot be unsent. The new epoch may publish no
+old pending work after the fence. Do not derive this authority from the
+DVM-writable network header or skip the revocation step on replacement.

@@ -121,6 +121,14 @@ pub struct Queue {
 }
 
 impl Queue {
+    fn unpublished_timers(&self) -> &[Timer] {
+        if self.wake_bits & QS_TIMER != 0 {
+            &[]
+        } else {
+            &self.timers
+        }
+    }
+
     pub fn is_signaled(&self) -> bool {
         self.wake_bits & self.wake_mask != 0 || self.changed_bits & self.changed_mask != 0
     }
@@ -255,17 +263,34 @@ impl Ctx {
         self.sync_queue_shm(key);
     }
 
-    /// Milliseconds until the earliest timer, if any thread has one.
+    /// Time until a queue can publish a new timer wake bit. An expired timer
+    /// on a queue that already is readable must not turn the socket wait into
+    /// a 1 ms poll loop while that client has not consumed its WM_TIMER.
     pub fn next_timer_ms(&self, now: u64) -> Option<u64> {
         self.threads
             .values()
             .filter_map(|thread| thread.queue.as_ref())
-            .flat_map(|queue| queue.timers.iter())
+            .flat_map(Queue::unpublished_timers)
             .map(|timer| timer.due_ms.saturating_sub(now))
             .min()
     }
 
-    /// Marks `QS_TIMER` on every queue holding an expired timer.
+    /// Reconcile timer readiness after a timer is consumed, rearmed, or removed.
+    /// Clearing the live wake bit must not erase the independently latched
+    /// changed bit.
+    pub fn reconcile_timer_readiness(&mut self, key: ThreadKey, now: u64) {
+        let Some(queue) = self.queue(key) else { return };
+        match (
+            queue.wake_bits & QS_TIMER != 0,
+            queue.timers.iter().any(|timer| timer.due_ms <= now),
+        ) {
+            (false, true) => self.set_queue_bits(key, QS_TIMER),
+            (true, false) => self.clear_queue_bits(key, QS_TIMER),
+            _ => {}
+        }
+    }
+
+    /// Marks `QS_TIMER` on every queue with an unpublished expired timer.
     pub fn fire_timers(&mut self, now: u64) {
         let due: Vec<ThreadKey> = self
             .threads
@@ -274,7 +299,7 @@ impl Ctx {
                 thread
                     .queue
                     .as_ref()
-                    .is_some_and(|q| q.wake_bits & QS_TIMER == 0 && q.timers.iter().any(|t| t.due_ms <= now))
+                    .is_some_and(|queue| queue.unpublished_timers().iter().any(|timer| timer.due_ms <= now))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -305,5 +330,36 @@ impl Ctx {
             let sender = send.sender;
             self.set_queue_bits(sender, QS_SMRESULT);
         }
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    #[test]
+    fn published_timer_does_not_rearm_poll_and_cancel_preserves_other_deadlines() {
+        let (mut ctx, key) = crate::input::tests::gui();
+        let queue = ctx.queue_mut(key).unwrap();
+        queue.timers.push(Timer {
+            win: 0, msg: WM_TIMER, id: 1, lparam: 0, rate_ms: 5, due_ms: 10,
+        });
+        queue.timers.push(Timer {
+            win: 0, msg: WM_TIMER, id: 2, lparam: 0, rate_ms: 5, due_ms: 40,
+        });
+        assert_eq!(ctx.next_timer_ms(5), Some(5));
+        ctx.fire_timers(10);
+        assert_eq!(ctx.queue(key).unwrap().wake_bits & QS_TIMER, QS_TIMER);
+        assert_eq!(ctx.next_timer_ms(10), None);
+
+        ctx.queue_mut(key).unwrap().timers.retain(|timer| timer.id != 1);
+        ctx.reconcile_timer_readiness(key, 12);
+        assert_eq!(ctx.queue(key).unwrap().wake_bits & QS_TIMER, 0);
+        assert_eq!(ctx.queue(key).unwrap().changed_bits & QS_TIMER, QS_TIMER);
+        assert_eq!(ctx.next_timer_ms(12), Some(28));
+        ctx.clear_changed_bits(key, QS_TIMER);
+        ctx.fire_timers(40);
+        assert_eq!(ctx.queue(key).unwrap().changed_bits & QS_TIMER, QS_TIMER);
+        assert_eq!(ctx.next_timer_ms(40), None);
     }
 }

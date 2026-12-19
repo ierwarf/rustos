@@ -2430,7 +2430,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/gpu.rs cloud-hypervisor-v55.0/virtio-devices/src/gpu.rs
 --- cloud-hypervisor-55.0/virtio-devices/src/gpu.rs	1970-01-01 09:00:00.000000000 +0900
 +++ cloud-hypervisor-v55.0/virtio-devices/src/gpu.rs	2026-12-04 03:54:04.954974665 +0900
-@@ -0,0 +1,2399 @@
+@@ -0,0 +1,2442 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -2441,6 +2441,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +use std::os::unix::net::{UnixListener, UnixStream};
 +use std::path::PathBuf;
 +use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
 +use std::{cmp, mem, ptr, result};
 +
 +use anyhow::anyhow;
@@ -3375,6 +3376,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    fence_timer_armed: bool,
 +    next_fence_seq: u32,
 +    virgl_initialized: bool,
++    bounded_control: bool,
 +}
 +
 +impl Drop for GpuEpollHandler {
@@ -3385,6 +3387,18 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            unsafe { virgl_renderer_cleanup(cookie) };
 +        }
 +    }
++}
++
++fn control_turn_exhausted(processed: u8, elapsed: Duration) -> bool {
++    processed >= 8 || elapsed >= Duration::from_micros(500)
++}
++
++#[cfg(test)]
++#[test]
++fn control_quantum_ends_on_either_count_or_elapsed_budget() {
++    assert!(!control_turn_exhausted(7, Duration::from_micros(499)));
++    assert!(control_turn_exhausted(8, Duration::from_micros(1)));
++    assert!(control_turn_exhausted(1, Duration::from_micros(500)));
 +}
 +
 +impl GpuEpollHandler {
@@ -4140,10 +4154,23 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        }
 +    }
 +
-+    fn process_control_queue(&mut self) -> result::Result<bool, Error> {
++    fn process_control_queue(&mut self) -> result::Result<(bool, bool), Error> {
 +        let mut used_descs = false;
-+        while let Some(mut desc_chain) = self.control_queue.pop_descriptor_chain(self.mem.memory())
-+        {
++        let mut processed = 0_u8;
++        let start = self.bounded_control.then(Instant::now);
++        loop {
++            // Finish this command before yielding: its response and fences
++            // stay with the same device owner. Never use the quota as a fence.
++            if let Some(start) = start {
++                if processed != 0 && control_turn_exhausted(processed, start.elapsed()) {
++                    return Ok((used_descs, true));
++                }
++                processed += 1;
++            }
++            let Some(mut desc_chain) = self.control_queue.pop_descriptor_chain(self.mem.memory())
++            else {
++                return Ok((used_descs, false));
++            };
 +            let head_index = desc_chain.head_index();
 +            let (write_segs, req_hdr, resp_bytes) = {
 +                let access = self.access_platform.as_deref();
@@ -4198,7 +4225,6 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                .map_err(Error::QueueAddUsed)?;
 +            used_descs = true;
 +        }
-+        Ok(used_descs)
 +    }
 +
 +    fn global_fence_reached(latest: u32, target: u32) -> bool {
@@ -4310,7 +4336,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    }
 +
 +    fn flush_control_and_fences(&mut self) -> result::Result<(), EpollHelperError> {
-+        let mut used = self.process_control_queue().map_err(|e| {
++        let (mut used, continue_control) = self.process_control_queue().map_err(|e| {
 +            EpollHelperError::HandleEvent(anyhow!("Failed processing gpu controlq: {e:?}"))
 +        })?;
 +        // SAFETY: virgl is initialized before entering the epoll loop.
@@ -4323,6 +4349,21 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            self.signal_used(0).map_err(|e| {
 +                EpollHelperError::HandleEvent(anyhow!("Failed signaling gpu controlq: {e:?}"))
 +            })?;
++        }
++        if continue_control {
++            // The guest already kicked for those descriptors. Re-arm our
++            // own event after polling fences and publishing the used IRQ, so
++            // a partial queue never needs a second guest kick to progress.
++            loop {
++                match self.control_queue_evt.write(1) {
++                    Ok(()) => break,
++                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break, // Already readable.
++                    Err(e) => return Err(EpollHelperError::HandleEvent(anyhow!(
++                        "Failed to rearm bounded gpu controlq: {e}"
++                    ))),
++                }
++            }
 +        }
 +        Ok(())
 +    }
@@ -4714,6 +4755,8 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            fence_timer_armed: false,
 +            next_fence_seq: 0,
 +            virgl_initialized: false,
++            bounded_control: std::env::var_os("RUSTOS_CH_GPU_BOUNDED_CONTROL")
++                .as_deref() == Some(std::ffi::OsStr::new("1")),
 +        };
 +        // Mesa / virglrenderer / DRM render nodes require driver-specific syscalls.
 +        self.common.spawn_worker_unconfined(

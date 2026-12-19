@@ -522,10 +522,20 @@ the decision with no round trip on the fault.  This is Zircon's split -
 userspace sets the policy, the kernel enforces it - and not seL4's, which
 RustOS could not adopt anyway because it has an in-kernel frame allocator.
 
-### Request lease: who may mutate which MM
+### Active Linux MM path and retained offload request lease
 
-`syscalld` owns mapping *policy* (placement, protection, `MAP_FIXED` sequencing);
-it does not own the authority to touch a process. A broker call that selected its
+Ordinary Linux `mmap`, `mprotect`, `munmap`, `brk`, `madvise`, and `mremap`
+do not dispatch to syscalld. See
+[`memory_ops.rs`](../../kernel/compat/src/user/syscall/linux/memory_ops.rs),
+[`mm_direct_ops.rs`](../../kernel/compat/src/user/syscall/linux/mm_direct_ops.rs)
+and [`mm_query_ops.rs`](../../kernel/compat/src/user/syscall/linux/mm_query_ops.rs).
+The direct path retains exact MM and VMA ownership; a file-backed mapping can
+still enter VFS/storage through the broker implementation. The page/fault
+policy owned by pagerd and the live Win32 syscalld endpoint are separate.
+
+The following policy state and ticket guard describe the retained
+syscalld MM receiver, **not** the active Linux syscall route. A broker call
+that selected its
 target by `target_pid` alone could land after the caller timed out, or in the
 image `exec` installed under the same PID, while the original caller would only
 validate the policy reply after those effects.
@@ -551,17 +561,15 @@ file-private eager copy path still performs VFS reads while holding the guard;
 since the SLOW lane below, every such wait is bounded by the caller's remaining
 budget, so a timed-out caller's close waits at most until that budget's end.
 
-### File-backed `mmap`: SLOW lane, prepare -> validate -> commit
+### Retained syscalld file-map receiver: prepare, validate, commit
 
-**Implemented, not yet verified under KVM.** `syscalld` serves SHORT policy
-requests on its receive thread and never blocks that thread on vfsd/storaged.
-A file-backed `mmap` may wait on them (library demand fill, eager private copy,
-shared backing), so the kernel sends it as `LinuxSyscallOffloadFileMapRequest`
-(`abi/core.md`) over the queued transport (`ReplyAuthority::Detachable`) with
-the caller's absolute deadline, and syscalld runs it on the bounded SLOW lane
-(`services/syscalld/src/{slow_lane,file_map}.rs`). The Linux-visible `mmap`
-stays synchronous: the caller thread is blocked inside its own syscall either
-way.
+The former Linux producer used `LinuxSyscallOffloadFileMapRequest`
+([receiver ABI](abi/core.md#syscalld-offload-envelopes)) over the detached
+transport with the caller's absolute deadline. The receive-side lane remains
+in `services/syscalld/src/{slow_lane,file_map}.rs`; it is not another path
+used by Linux `mmap` today. A live direct-path private file map can still
+attempt resident preparation and a storage-free commit before bounded fallback,
+but that retry runs in `mm_direct_ops.rs`, not in this service receiver.
 
 | Phase | Where | Waits | Effects | Outcome |
 | --- | --- | --- | --- | --- |
@@ -569,8 +577,8 @@ way.
 | PREPARE | executor, `MM_BROKER_OP_PREPARE_RESIDENT` | vfsd/storaged, each wait <= remaining deadline | shared library cache fill only | `Prepared`, `NotAccepted` (not a bound library range, fill declined), `ETIMEDOUT` |
 | COMMIT | executor, `mmap` + `MM_BROKER_FLAG_NO_STORAGE_WAIT` | none | VMA + PTEs, all-or-nothing | `Committed`, `NotAccepted` (`MM_BROKER_STATUS_NOT_RESIDENT`, no effect), or errno |
 
-- **Transition evidence:** `file_map_transition.rs` owns the production retry
-  and deadline ordering. The Loom and Shuttle `file_map_transition_tests` run
+- **Transition evidence:** `file_map_transition.rs` owns the retained receiver's
+  retry and deadline ordering, not the direct path's. The Loom and Shuttle `file_map_transition_tests` run
   that source and `mm_table.rs` with a simulated ticket/close boundary; Loom
   tracks the borrowed non-atomic payload. The simulated boundary assumes kernel
   ticket validation excludes effects after close and does not prove kernel
@@ -599,9 +607,10 @@ way.
   (`ReplyOutcome::CallerGone`); an executor killed with its process loses only
   its stack. A mapping that was committed before the caller stopped waiting is
   `Unknown` to that caller, as for every other timed-out service call.
-- **No new wait cycles:** vfsd never waits on syscalld (a process holding the
-  vfsd policy capability keeps the compact frame); the executors call vfsd, not
-  the reverse; permits are try-acquire only.
+- **Wait direction:** the retained executors may call vfsd and take permits
+  without queueing. The historical kernel producer excluded vfsd from the
+  detachable file-map envelope. On the active Linux path vfsd's own MM
+  syscalls no longer need a syscalld IPC at all.
 - **Policy state:** the per-process `MmPolicyState` is *borrowed* by one
   operation at a time (`services/syscalld/src/mm_table.rs`). A concurrent request
   for the same pid is `NotAccepted` (retried by the kernel with 1..16 ms backoff,

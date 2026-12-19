@@ -46,6 +46,50 @@ pub const DVM_INPUT_RING_CONSUMER_OFFSET: usize = 128;
 /// ownership while closing the stale empty-snapshot lost-wake race.
 pub const DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET: usize = 136;
 pub const DVM_INPUT_RING_ENCODED_BYTES: usize = 192;
+/// Separate L0-only control observation, not part of the V2 cursor header.
+/// Only the L0 input relay can write it. The Linux DVM never maps this BAR.
+/// Zero means absent/legacy. A closed observation is NOT a TX drain proof.
+pub const DVM_HOST_SESSION_OBSERVATION_OFFSET: usize = 192;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DvmHostSessionObservation {
+    Active(u32),
+    Closed(u32),
+}
+
+impl DvmHostSessionObservation {
+    const PRESENT_V1: u64 = 1 << 33;
+    const ACTIVE: u64 = 1 << 32;
+
+    pub const fn epoch(self) -> u32 {
+        match self { Self::Active(epoch) | Self::Closed(epoch) => epoch }
+    }
+
+    pub const fn encode(self) -> u64 {
+        Self::PRESENT_V1
+            | match self { Self::Active(_) => Self::ACTIVE, Self::Closed(_) => 0 }
+            | self.epoch() as u64
+    }
+
+    pub const fn decode(word: u64) -> Option<Self> {
+        let epoch = word as u32;
+        if word & Self::PRESENT_V1 == 0 || word >> 34 != 0 || epoch == 0 { return None; }
+        Some(if word & Self::ACTIVE != 0 { Self::Active(epoch) } else { Self::Closed(epoch) })
+    }
+
+    /// One L0 publisher; exact closure is replayable, reopening needs a
+    /// strictly newer epoch, and stale teardown never closes its successor.
+    pub const fn follows(self, predecessor: Option<Self>) -> bool {
+        if self.epoch() == 0 { return false; }
+        match (predecessor, self) {
+            (None, Self::Active(_)) => true,
+            (Some(Self::Closed(old)), Self::Active(new)) => new > old,
+            (Some(Self::Active(old) | Self::Closed(old)), Self::Closed(epoch)) => epoch == old,
+            _ => false,
+        }
+    }
+}
+
 pub const DVM_INPUT_RING_FLAG_READY: u32 = 1;
 /// Set only by RustOS after it has validated the aperture and armed the one
 /// MSI-X receive vector. L0 waits for this boot-time admission before asking
@@ -324,6 +368,15 @@ impl RustosInputFrame {
         Ok(frame)
     }
 
+    pub fn host_session_observation(&self) -> Option<DvmHostSessionObservation> {
+        let epoch = u32::from_be_bytes(self.bytes[8..12].try_into().expect("fixed epoch bytes"));
+        match self.bytes[5] {
+            RUSTOS_INPUT_KIND_SESSION_START => Some(DvmHostSessionObservation::Active(epoch)),
+            RUSTOS_INPUT_KIND_SESSION_END => Some(DvmHostSessionObservation::Closed(epoch)),
+            _ => None,
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8; RUSTOS_INPUT_FRAME_BYTES] {
         &self.bytes
     }
@@ -368,4 +421,30 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
         crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
     }
     !crc
+}
+
+#[cfg(test)]
+mod host_session_tests {
+    use super::*;
+
+    #[test]
+    fn closed_observation_is_exact_versioned_and_not_reopenable() {
+        use DvmHostSessionObservation::{Active, Closed};
+        let first = Active(7);
+        assert!(first.follows(None));
+        assert!(!Active(8).follows(Some(first)));
+        let closed = Closed(7);
+        assert!(closed.follows(Some(first)));
+        assert!(closed.follows(Some(closed)));
+        assert!(!first.follows(Some(closed)));
+        assert!(Active(8).follows(Some(closed)));
+        assert!(!closed.follows(Some(Active(8))));
+        assert_eq!(DvmHostSessionObservation::decode(0), None);
+        assert_eq!(DvmHostSessionObservation::decode(Active(0).encode()), None);
+        assert_eq!(DvmHostSessionObservation::decode(first.encode() | (1 << 34)), None);
+        assert_eq!(DvmHostSessionObservation::decode(closed.encode()), Some(closed));
+        assert_eq!(RustosInputFrame::session_start(7).unwrap().host_session_observation(), Some(first));
+        assert_eq!(RustosInputFrame::session_end(7, 1).unwrap().host_session_observation(), Some(closed));
+        assert_eq!(RustosInputFrame::linux_evdev_key(7, 1, 1, 1).unwrap().host_session_observation(), None);
+    }
 }

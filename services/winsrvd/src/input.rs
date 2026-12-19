@@ -1172,6 +1172,7 @@ pub fn window_gone(ctx: &mut Ctx, window: &Window) {
     if let Some(queue) = ctx.queue_mut(key) {
         queue.timers.retain(|t| t.win != handle);
         queue.posted.retain(|m| m.win != handle);
+        ctx.reconcile_timer_readiness(key, now_ms());
     }
     crate::clipboard::window_gone(ctx, handle);
 }

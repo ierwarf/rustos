@@ -119,7 +119,7 @@ use rustos_user_abi::syscall::{
     SYSCALL_OFFLOAD_OP_LINUX_GETRESGID, SYSCALL_OFFLOAD_OP_LINUX_GETRESUID,
     SYSCALL_OFFLOAD_OP_LINUX_GETSID, SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME,
     SYSCALL_OFFLOAD_OP_LINUX_GETSOCKOPT, SYSCALL_OFFLOAD_OP_LINUX_GETUID,
-    SYSCALL_OFFLOAD_OP_LINUX_LISTEN, SYSCALL_OFFLOAD_OP_LINUX_MMAP,
+    SYSCALL_OFFLOAD_OP_LINUX_LISTEN,
     SYSCALL_OFFLOAD_OP_LINUX_POLL_SOCKET,
     SYSCALL_OFFLOAD_OP_LINUX_RECVFROM, SYSCALL_OFFLOAD_OP_LINUX_RECVMSG,
     SYSCALL_OFFLOAD_OP_LINUX_SENDMSG, SYSCALL_OFFLOAD_OP_LINUX_SENDTO,
@@ -262,6 +262,9 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
         }
         linux_abi::SYS_RUSTOS_DEBUG_PRINT => syscall_linux_rustos_debug_print(rdi, rsi),
         rustos_user_abi::syscall::SYS_RUSTOS_DISPLAY_GPU_WAIT => gpu_control_wait::wait(rdi, rsi),
+        rustos_user_abi::syscall::SYS_RUSTOS_DISPLAY_UI_NOTIFY => {
+            gpu_control_wait::notify(rdi, rsi, rdx)
+        },
         linux_abi::SYS_RUSTOS_PRODUCT_MILESTONE => {
             syscall_linux_rustos_product_milestone(rdi, rsi, rdx)
         }

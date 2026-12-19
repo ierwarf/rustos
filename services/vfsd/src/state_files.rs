@@ -829,30 +829,14 @@ impl VfsState {
             response.status = EACCES;
             return;
         }
-        let Ok(wanted) = usize::try_from(request.arg1) else {
-            response.status = EINVAL;
-            return;
-        };
-        let offset = request.arg0;
-        if wanted > VFS_LIBRARY_READ_MAX_BYTES || offset % 4096 != 0 {
-            response.status = EINVAL;
-            return;
-        }
-        let Some(raw_path) = vfs_request_path(request) else {
-            response.status = EINVAL;
-            return;
-        };
-        if !raw_path.starts_with('/') {
-            response.status = EINVAL;
-            return;
-        }
-        let path = match normalize_absolute_path("/", raw_path) {
-            Ok(path) => path,
+        let span = match LibraryReadSpan::parse(request) {
+            Ok(span) => span,
             Err(errno) => {
                 response.status = errno;
                 return;
             }
         };
+        let path = span.path.as_str();
         if request.arg3 != 0 {
             response.status = EINVAL;
             return;
@@ -863,7 +847,7 @@ impl VfsState {
             return;
         }
         let mut storage = lock_vfs_storage();
-        let metadata = match storage.metadata(path.as_str()) {
+        let metadata = match storage.metadata(path) {
             Ok(metadata) if metadata.kind == RemoteKind::File => metadata,
             Ok(_) => {
                 response.status = EISDIR;
@@ -874,10 +858,9 @@ impl VfsState {
                 return;
             }
         };
-        const IDENTITY: usize = VfsFileIdentityWire::WIRE_BYTES;
         // Identity first: refusal for a non-volume file is data, not an error,
         // because the pager also reads its own (bootstrap-image) manifest here.
-        let (identity, attested) = match storage.file_identity(path.as_str(), metadata.len) {
+        let (identity, attested) = match storage.file_identity(path, metadata.len) {
             Ok(identity) if identity.allows_demand_map() => {
                 (identity, 1)
             }
@@ -887,16 +870,15 @@ impl VfsState {
                 return;
             }
         };
-        let available = metadata.len.saturating_sub(offset);
-        let count = wanted.min(usize::try_from(available).unwrap_or(usize::MAX));
+        let count = span.bounded_count(metadata.len);
         let read = if count == 0 {
             0
         } else {
             match storage.read_file_slice_into(
-                path.as_str(),
+                path,
                 metadata.len,
-                offset,
-                &mut response.payload[IDENTITY..IDENTITY + count],
+                span.offset,
+                library_read_output(response, count),
             ) {
                 Ok(read) => read,
                 Err(errno) => {
@@ -905,10 +887,7 @@ impl VfsState {
                 }
             }
         };
-        response.payload[..IDENTITY].copy_from_slice(&identity.to_bytes());
-        response.payload_len = (IDENTITY + read) as u32;
-        response.value = metadata.len;
-        response.aux = attested;
+        finish_library_read(response, identity, metadata.len, attested, read);
     }
 
     /// Reports which immutable-volume file this open description names. Pure
@@ -2745,20 +2724,125 @@ impl VfsState {
 
 }
 
+/// The warm discovery and exact cold read share span/response layout, not
+/// admission. Warm opens a pathname; cold must not rediscover its identity.
+struct LibraryReadSpan {
+    path: String,
+    offset: u64,
+    wanted: usize,
+}
+
+impl LibraryReadSpan {
+    fn parse(request: &VfsIpcRequest) -> Result<Self, i32> {
+        let wanted = usize::try_from(request.arg1).map_err(|_| EINVAL)?;
+        if wanted > VFS_LIBRARY_READ_MAX_BYTES || request.arg0 % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let raw_path = vfs_request_path(request).filter(|path| path.starts_with('/')).ok_or(EINVAL)?;
+        let path = normalize_absolute_path("/", raw_path)?;
+        Ok(Self { path, offset: request.arg0, wanted })
+    }
+
+    fn bounded_count(&self, len: u64) -> usize {
+        let available = len.saturating_sub(self.offset);
+        self.wanted.min(usize::try_from(available).unwrap_or(usize::MAX))
+    }
+}
+
+const LIBRARY_READ_IDENTITY_BYTES: usize = VfsFileIdentityWire::WIRE_BYTES;
+
+fn library_read_output(response: &mut VfsIpcResponse, count: usize) -> &mut [u8] {
+    &mut response.payload[LIBRARY_READ_IDENTITY_BYTES..LIBRARY_READ_IDENTITY_BYTES + count]
+}
+
+fn finish_library_read(
+    response: &mut VfsIpcResponse,
+    identity: VfsFileIdentityWire,
+    file_len: u64,
+    attested: u64,
+    read: usize,
+) {
+    response.payload[..LIBRARY_READ_IDENTITY_BYTES].copy_from_slice(&identity.to_bytes());
+    response.payload_len = (LIBRARY_READ_IDENTITY_BYTES + read) as u32;
+    response.value = file_len;
+    response.aux = attested;
+}
+
+/// Optional warm discovery runs off the VFS receive owner. Its path is
+/// authoritative only for discovery of an immutable source; mutable and
+/// synthetic paths explicitly use their old request lane in pagerd.
+pub(super) fn read_detached_warm_library(
+    request: &VfsIpcRequest, response: &mut VfsIpcResponse,
+) -> Result<(), i32> {
+    let span = LibraryReadSpan::parse(request)?;
+    let path = span.path.as_str();
+    let end = request.arg2;
+    let check_end = || {
+        let now = rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)?;
+        if now >= end { Err(ETIMEDOUT) } else { Ok(()) }
+    };
+    check_end()?;
+    let _operation = operation_end::enter(block::current_tid(), end).ok_or(EAGAIN)?;
+    if path == "/" || vfsd::path::path_has_virtual_metadata(path) {
+        return Err(EOPNOTSUPP);
+    }
+    if let Some(file) = early_system::open(path)? {
+        let count = span.bounded_count(file.len());
+        let bytes = file.read_before(span.offset, library_read_output(response, count), end)?;
+        check_end()?;
+        if bytes != count { return Err(EIO); }
+        finish_library_read(response, vfsd::early_system_identity(path, file.len()), file.len(), 1, bytes);
+        return Ok(());
+    }
+    let (lease, cached) = {
+        let storage = storage_owner::lock_vfs_storage_before(end)?;
+        let lease = storage_owner::ImmutableFatReadLease::admit(&storage, path)?;
+        let cached = storage.read_maps.get(&lease.key).cloned();
+        (lease, cached)
+    };
+    check_end()?;
+    let map = match cached {
+        Some(map) => map,
+        None => lease.prepare_map(u64::MAX, false)?,
+    };
+    let count = span.bounded_count(map.len());
+    check_end()?;
+    let bytes = if count == 0 {
+        if !lease.source().read_map_is_current(&map) {
+            return Err(EAGAIN);
+        }
+        0
+    } else {
+        // The read owns the exact FAT currency check internally.
+        lease.source().read_mapped_at(&map, span.offset, library_read_output(response, count))
+            .map_err(map_range_error)?
+    };
+    if bytes != count { return Err(EIO); }
+    let identity = {
+        let mut storage = storage_owner::lock_vfs_storage_before(end)?;
+        lease.validate(&storage)?;
+        storage.retain_read_map(&lease.key, map.clone());
+        let id = map.identity();
+        VfsFileIdentityWire {
+            volume: id.volume, object: id.object, generation: id.generation,
+            storage_epoch: lease.storage_epoch, mount_generation: lease.mount_generation,
+            len: map.len(),
+            flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
+        }
+    };
+    check_end()?;
+    finish_library_read(response, identity, identity.len, 1, bytes);
+    Ok(())
+}
+
 /// Cold file faults already name an exact backing. Unlike the path-based
 /// background warmer, they may not read a replacement path or materialize a
 /// fresh whole-file cache entry. A FAT lease owns the map and its device, not
 /// the namespace lock; mutable sources must stay clear of VFS write overlays.
 pub(super) fn read_cold_library(request: &VfsIpcRequest, response: &mut VfsIpcResponse) -> Result<(), i32> {
-    const IDENTITY: usize = VfsFileIdentityWire::WIRE_BYTES;
     validate_vfs_request(request)?;
-    let wanted = usize::try_from(request.arg1).map_err(|_| EINVAL)?;
-    if wanted > VFS_LIBRARY_READ_MAX_BYTES || request.arg0 % 4096 != 0 {
-        return Err(EINVAL);
-    }
-    let path = vfs_request_path(request).filter(|raw| raw.starts_with('/')).ok_or(EINVAL)?;
-    let path = normalize_absolute_path("/", path)?;
-    let path = path.as_str();
+    let span = LibraryReadSpan::parse(request)?;
+    let path = span.path.as_str();
     let end_ns = request.arg2;
     let check_end = || -> Result<(), i32> {
         let now = rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)?;
@@ -2767,19 +2851,17 @@ pub(super) fn read_cold_library(request: &VfsIpcRequest, response: &mut VfsIpcRe
     };
     let now_ns = rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)?;
     let identity = vfsd::linux_types::cold_library_identity(request, now_ns)?;
-    let count = wanted.min(
-        usize::try_from(identity.len.saturating_sub(request.arg0)).unwrap_or(usize::MAX),
-    );
+    let count = span.bounded_count(identity.len);
     if count == 0 {
         return Err(EINVAL);
     }
     let _end = operation_end::enter(block::current_tid(), end_ns).ok_or(EAGAIN)?;
-    let dest = &mut response.payload[IDENTITY..IDENTITY + count];
-    let bytes = if let Some(file_len) = early_system::file_len(path)? {
-        if vfsd::early_system_identity(path, file_len) != identity {
+    let dest = library_read_output(response, count);
+    let bytes = if let Some(file) = early_system::open(path)? {
+        if vfsd::early_system_identity(path, file.len()) != identity {
             return Err(EAGAIN);
         }
-        early_system::read_before(path, request.arg0, dest, end_ns)?.ok_or(EIO)?
+        file.read_before(span.offset, dest, end_ns)?
     } else {
         let (resolved, map) = {
             let storage = storage_owner::lock_vfs_storage_before(end_ns)?;
@@ -2814,11 +2896,11 @@ pub(super) fn read_cold_library(request: &VfsIpcRequest, response: &mut VfsIpcRe
             identity.storage_epoch,
         )).flatten();
         let n = if let Some(fd) = cached {
-            fd.pread_at(request.arg0, dest)?
+            fd.pread_at(span.offset, dest)?
         } else {
             // The FAT device owner verifies the exact map again before the I/O,
             // holding its own serialization across raw reads, not VFS_STORAGE.
-            rms.read_mapped_at(&map, request.arg0, dest).map_err(map_range_error)?
+            rms.read_mapped_at(&map, span.offset, dest).map_err(map_range_error)?
         };
         // Retire/remount/overlay changes win over publication even if the old
         // device can still finish reading through the owned Arc.
@@ -2832,10 +2914,7 @@ pub(super) fn read_cold_library(request: &VfsIpcRequest, response: &mut VfsIpcRe
     if bytes != count {
         return Err(EIO);
     }
-    response.payload[..IDENTITY].copy_from_slice(&identity.to_bytes());
-    response.payload_len = (IDENTITY + bytes) as u32;
-    response.aux = 1;
-    response.value = identity.len;
+    finish_library_read(response, identity, identity.len, 1, bytes);
     Ok(())
 }
 
@@ -2847,9 +2926,7 @@ fn path_reply_cacheable(raw: &str) -> bool {
 
 /// Synthetic trees whose metadata changes without a VFS request.
 fn path_has_dynamic_metadata(path: &str) -> bool {
-    ["/proc", "/sys", "/dev", "/run"].iter().any(|root| {
-        path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    vfsd::path::path_has_virtual_metadata(path)
 }
 
 fn mark_path_reply_cacheable(response: &mut VfsIpcResponse, cacheable: bool) {

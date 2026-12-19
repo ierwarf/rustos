@@ -804,7 +804,7 @@ mod tests {
         assert!(configure.find("authorize_loader_operation(request.op, sender_pid)").unwrap()
             < configure.find("applications.install(descriptors[0] as u64").unwrap());
         let spawn = ingress.split_once("pub(super) fn spawn(").unwrap().1;
-        assert!(spawn.contains("validate_service_owner(IPC_SERVICE_SESSIOND, sender_pid)"));
+        assert!(spawn.contains("validate_service_owner(IPC_SERVICE_SESSION_RUNTIME, sender_pid)"));
         assert!(spawn.find("if placement.is_some()").unwrap()
             < spawn.find("applications.prepare(").unwrap());
         assert!(spawn.find("applications.prepare(").unwrap()

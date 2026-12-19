@@ -71,7 +71,10 @@ const INPUT_RING_CREDIT_TIMEOUT: Duration = Duration::from_millis(50);
 /// The shared wire record stays byte-addressed; only its concurrent control
 /// words are viewed through aligned atomics.
 const fn input_ring_atomic_control_layout_is_valid() -> bool {
-    DVM_INPUT_RING_FLAGS_OFFSET % align_of::<AtomicU32>() == 0
+    DVM_HOST_SESSION_OBSERVATION_OFFSET % align_of::<AtomicU64>() == 0
+        && DVM_HOST_SESSION_OBSERVATION_OFFSET >= DvmInputRingHeader::encoded_len()
+        && DVM_HOST_SESSION_OBSERVATION_OFFSET + size_of::<AtomicU64>() <= DVM_INPUT_RING_HEADER_BYTES as usize
+        && DVM_INPUT_RING_FLAGS_OFFSET % align_of::<AtomicU32>() == 0
         && DVM_INPUT_RING_PRODUCER_OFFSET % align_of::<AtomicU64>() == 0
         && DVM_INPUT_RING_CONSUMER_OFFSET % align_of::<AtomicU64>() == 0
         && DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET % align_of::<AtomicU64>() == 0
@@ -2790,6 +2793,10 @@ pub trait RustosInputSink {
         self.send_input_frame(frame)
     }
 
+    /// Expire out-of-band visibility even if no ordered cleanup frame fits.
+    /// True means this session's start crossed the producer commit.
+    fn close_host_session_observation(&mut self, _epoch: u32) -> bool { false }
+
     /// Flush every L0-admitted frame before reporting a terminal relay result.
     fn finish_input_relay(&mut self) -> Result<()> {
         Ok(())
@@ -2812,6 +2819,7 @@ pub struct InputRingSink {
     mapped_len: usize,
     generation: u64,
     producer_cursor: u64,
+    observed_session: Option<DvmHostSessionObservation>,
     notified_wake_generation: u64,
     notified_producer_cursor: u64,
 }
@@ -2876,6 +2884,9 @@ impl InputRingSink {
             mapped_len,
             generation: header.generation,
             producer_cursor: header.producer,
+            observed_session: DvmHostSessionObservation::decode(load_shared_u64(
+                mapped, DVM_HOST_SESSION_OBSERVATION_OFFSET,
+            )),
             notified_wake_generation: header.consumer_wake_generation,
             notified_producer_cursor: header.producer,
         })
@@ -2885,7 +2896,25 @@ impl InputRingSink {
         read_input_ring_header(self.mapped)
     }
 
+    fn publish_host_session(&mut self, next: DvmHostSessionObservation) {
+        // Release: publish the typed observation only from the L0 relay. An
+        // observer still needs independent, exact packet-fence custody.
+        store_shared_u64(self.mapped, DVM_HOST_SESSION_OBSERVATION_OFFSET, next.encode());
+        self.observed_session = Some(next);
+    }
+
     fn write_frame(&mut self, frame: &RustosInputFrame, cleanup: bool, parent: Option<Instant>) -> Result<()> {
+        let transition = frame.host_session_observation();
+        if let Some(next) = transition {
+            if !next.follows(self.observed_session) {
+                bail!("session boundary does not follow L0's exact prior observation");
+            }
+            if matches!(next, DvmHostSessionObservation::Closed(_)) {
+                // Withdrawal must be visible even when the consumer cannot
+                // make space for an ordered SESSION_END record.
+                self.publish_host_session(next);
+            }
+        }
         let deadline = Instant::now()
             .checked_add(INPUT_RING_CREDIT_TIMEOUT)
             .ok_or_else(|| anyhow!("input-ring credit deadline overflow"))?;
@@ -2948,6 +2977,9 @@ impl InputRingSink {
             .ok_or_else(|| anyhow!("input-ring producer wrapped"))?;
         // ORDERING: Release publishes the complete volatile payload before
         // RustOS acquires this producer cursor and reads the fixed slot.
+        if let Some(observation @ DvmHostSessionObservation::Active(_)) = transition {
+            self.publish_host_session(observation);
+        }
         store_shared_u64(self.mapped, DVM_INPUT_RING_PRODUCER_OFFSET, next);
         self.producer_cursor = next;
         // The cursor store above and the wake-generation load below form the
@@ -2982,6 +3014,9 @@ impl InputRingSink {
 impl Drop for InputRingSink {
     fn drop(&mut self) {
         if !self.mapped.is_null() {
+            if let Some(DvmHostSessionObservation::Active(epoch)) = self.observed_session {
+                self.publish_host_session(DvmHostSessionObservation::Closed(epoch));
+            }
             // SAFETY: `mapped` is non-null and, with `mapped_len`, is the mapping created in
             // `connect`; Drop runs once and no borrow of the mapping outlives `self`.
             unsafe { libc::munmap(self.mapped.cast::<libc::c_void>(), self.mapped_len) };
@@ -3103,6 +3138,14 @@ impl RustosInputSink for InputRingSink {
     fn send_input_cleanup_frame(&mut self, frame: &RustosInputFrame) -> Result<()> {
         self.write_frame(frame, true, None)
     }
+
+    fn close_host_session_observation(&mut self, epoch: u32) -> bool {
+        if self.observed_session != Some(DvmHostSessionObservation::Active(epoch)) {
+            return false;
+        }
+        self.publish_host_session(DvmHostSessionObservation::Closed(epoch));
+        true
+    }
 }
 
 fn read_input_ring_header(mapped: *const u8) -> Result<DvmInputRingHeader> {
@@ -3115,6 +3158,9 @@ fn read_input_ring_header(mapped: *const u8) -> Result<DvmInputRingHeader> {
 fn shared_control_words_are_aligned(base: *const u8) -> bool {
     let base = base as usize;
     base != 0
+        && base
+            .checked_add(DVM_HOST_SESSION_OBSERVATION_OFFSET)
+            .is_some_and(|address| address % align_of::<AtomicU64>() == 0)
         && base
             .checked_add(DVM_INPUT_RING_FLAGS_OFFSET)
             .is_some_and(|address| address % align_of::<AtomicU32>() == 0)
@@ -3562,14 +3608,20 @@ fn relay_authenticated_connection(
 
     let epoch = new_input_epoch()?;
     remaining_setup(deadline)?;
-    sink.send_setup_frame(&RustosInputFrame::session_start(epoch)?, deadline)?;
-    if let Err(error) = remaining_setup(deadline) {
-        let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
-        let _ = sink.finish_input_relay();
+    if let Err(error) = sink.send_setup_frame(&RustosInputFrame::session_start(epoch)?, deadline) {
+        // A doorbell may fail after cursor commit. Preserve the ordered
+        // cleanup when the observer confirms that this start made it out.
+        if sink.close_host_session_observation(epoch) {
+            let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
+            let _ = sink.finish_input_relay();
+        }
         return Err(error);
     }
-    configure_socket_timeout(connection, None)?;
-    if let Err(error) = on_ready(&probe) {
+    if let Err(error) = remaining_setup(deadline)
+        .and_then(|_| configure_socket_timeout(connection, None))
+        .and_then(|_| on_ready(&probe))
+    {
+        sink.close_host_session_observation(epoch);
         let _ = sink.send_input_cleanup_frame(&RustosInputFrame::session_end(epoch, 1)?);
         let _ = sink.finish_input_relay();
         return Err(error);
@@ -3644,6 +3696,7 @@ fn relay_authenticated_connection(
         next_sequence += 1;
     };
 
+    sink.close_host_session_observation(epoch);
     let cleanup = send_input_cleanup(
         sink,
         epoch,
@@ -3665,6 +3718,7 @@ fn relay_authenticated_connection(
 
 mod cloud_hypervisor_control;
 pub use cloud_hypervisor_control::CloudHypervisorControlListener;
+use driver_domain_protocol::{DVM_HOST_SESSION_OBSERVATION_OFFSET, DvmHostSessionObservation};
 
 fn parse_block_evidence(fields: &BTreeMap<String, String>) -> Result<Option<DvmBlockEvidence>> {
     const REQUIRED: [&str; 14] = [

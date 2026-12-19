@@ -89,7 +89,7 @@ mod futex_park;
 mod devmgrd;
 mod early_system;
 mod control_profile;
-mod library_fault_worker;
+mod library_read_worker;
 mod snapshot_cache;
 mod snapshot_handoff;
 mod snapshot_worker;
@@ -341,7 +341,7 @@ fn service_main() {
     }
     // Warm the independent cold-fault lane before the receive owner is live.
     // Retry admission from the receive loop if no worker could start yet.
-    if library_fault_worker::ensure_started().is_err() {
+    if library_read_worker::ensure_started().is_err() {
         ipc::debug_line("vfsd: cold library worker admission deferred");
     }
     // A System caller donates to the receive owner only
@@ -487,18 +487,18 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     Served::Reply(response.cast::<u8>(), len.unwrap_or(size_of::<VfsIpcResponse>()))
                 } else if received as usize == size_of::<VfsIpcRequest>()
                     && rustos_user_abi::syscall::VfsLibraryReadRoute::from_request(request)
-                        .and_then(rustos_user_abi::syscall::VfsLibraryReadRoute::cold_deadline_ns)
+                        .and_then(rustos_user_abi::syscall::VfsLibraryReadRoute::detached_deadline_ns)
                         .is_some()
                 {
                     // Compat forces this exact wire shape onto the queued
-                    // transport. Do not delegate the warm/receive-thread reply.
+                    // transport. Do not delegate a legacy zero-end warm reply.
                     let admitted = request.pid == sender_pid
                         && request.tid == sender_tid
                         && sender_tid != 0
                         && request.flags == 0
                         && ipc::validate_service_owner(IPC_SERVICE_PAGERD, sender_pid) >= 0;
                     let result = if admitted {
-                        library_fault_worker::enqueue(reply_cap, request)
+                        library_read_worker::enqueue(reply_cap, request)
                     } else {
                         Err(EACCES)
                     };
@@ -1088,7 +1088,6 @@ mod state_locks;
 mod state_storage;
 
 use state_delegated::DelegatedDescription;
-use state_files::read_cold_library;
 use state_storage::map_range_error;
 
 fn duplicate_snapshot_fd(fd: i32) -> Result<i32, i32> {

@@ -2,7 +2,7 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `b79d82d2cfb9db13267245eaf78fcc3ad4fccb863902be838e4db649899b09cf`
+- Registry SHA-256: `7a68757f5f63f018ada12b2fa6be68f6a589774fdf4d8368b4023d397e458f15`
 - Models: `162`
 - Whole flows: `86`
 - Transitions: `1051`
@@ -15,7 +15,7 @@
 - Cyclic strongly connected components: `60`
 - Supporting model bindings: `139`
 - Explicit critical/high risk surfaces: `284`
-- Additional source mappings: `452`
+- Additional source mappings: `453`
 
 | Flow | Severity | Owners | Models | Requirements | Hazards | Sinks |
 | --- | --- | --- | --- | ---: | ---: | --- |

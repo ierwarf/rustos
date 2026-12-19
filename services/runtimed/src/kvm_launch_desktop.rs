@@ -426,6 +426,12 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
 }
 
 fn retry_or_fail(request: &mut LaunchDesktopRequest, id: &str, errno: i32) {
+    // This one-shot has the same custody rule as automatic catalog launches:
+    // a lost terminal outcome is not permission to create another child.
+    if errno == libc::EOWNERDEAD {
+        request.finish_failed(id, "launch-outcome-unknown", errno);
+        return;
+    }
     request.defer(errno);
     if request.failures >= MAX_LAUNCH_ATTEMPTS {
         request.finish_failed(id, "launch-failed", errno);
@@ -477,6 +483,17 @@ mod tests {
             waiting_for_probes_logged: false,
             load: None,
         }
+    }
+
+    #[test]
+    fn an_unknown_desktop_launch_is_terminal_without_retry() {
+        let mut state = BrokerState::default();
+        state.kvm_launch_desktop = request();
+        state.kvm_launch_desktop.phase = Phase::Launching("chrome.desktop".into());
+        report_completion(&mut state, "chrome.desktop", Err(libc::EOWNERDEAD));
+        assert!(matches!(state.kvm_launch_desktop.phase, Phase::Done));
+        assert!(state.kvm_launch_desktop.retry_after.is_none());
+        assert_eq!(state.kvm_launch_desktop.failures, 0);
     }
 
     #[test]

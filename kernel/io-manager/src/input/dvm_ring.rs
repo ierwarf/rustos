@@ -26,6 +26,7 @@ use core::sync::atomic::{
 };
 
 use driver_domain_protocol::{
+    DVM_HOST_SESSION_OBSERVATION_OFFSET, DVM_INPUT_RING_HEADER_BYTES, DvmHostSessionObservation,
     DVM_INPUT_RING_APERTURE_BYTES, DVM_INPUT_RING_CONSUMER_OFFSET,
     DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET, DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY,
     DVM_INPUT_RING_FLAG_RUSTOS_READY, DVM_INPUT_RING_FLAGS_OFFSET, DVM_INPUT_RING_PRODUCER_OFFSET,
@@ -54,7 +55,10 @@ const MAX_ATTACH_ATTEMPTS_PER_BOOT: u8 = 8;
 /// Every shared control word is addressed through `Atomic*::from_ptr`; the
 /// encoded ring layout remains bytes-on-the-wire rather than a Rust struct.
 const fn input_ring_atomic_control_layout_is_valid() -> bool {
-    DVM_INPUT_RING_FLAGS_OFFSET % align_of::<AtomicU32>() == 0
+    DVM_HOST_SESSION_OBSERVATION_OFFSET % align_of::<AtomicU64>() == 0
+        && DVM_HOST_SESSION_OBSERVATION_OFFSET >= DvmInputRingHeader::encoded_len()
+        && DVM_HOST_SESSION_OBSERVATION_OFFSET + size_of::<AtomicU64>() <= DVM_INPUT_RING_HEADER_BYTES as usize
+        && DVM_INPUT_RING_FLAGS_OFFSET % align_of::<AtomicU32>() == 0
         && DVM_INPUT_RING_PRODUCER_OFFSET % align_of::<AtomicU64>() == 0
         && DVM_INPUT_RING_CONSUMER_OFFSET % align_of::<AtomicU64>() == 0
         && DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET % align_of::<AtomicU64>() == 0
@@ -284,6 +288,15 @@ fn claim_installed_mapping() -> Option<TransportMappingClaim<'static>> {
         generation,
         mapped,
     })
+}
+
+/// Independent L0 lifecycle observation. This path does not consume input,
+/// trust the DVM-writable network BAR, or grant/retire packet authority.
+pub(crate) fn host_session_observation() -> Option<DvmHostSessionObservation> {
+    let mapping = claim_installed_mapping()?;
+    let word = load_shared_u64(mapping.mapped(), DVM_HOST_SESSION_OBSERVATION_OFFSET);
+    if !mapping.validate_current() { return None; }
+    DvmHostSessionObservation::decode(word)
 }
 
 pub(crate) fn init() {

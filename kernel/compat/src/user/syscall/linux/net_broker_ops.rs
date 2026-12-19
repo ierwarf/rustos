@@ -5,7 +5,7 @@ use rustos_user_abi::syscall::{
     NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
     NET_BROKER_OP_PACKET_LEASE_RESET, NET_BROKER_OP_PACKET_LEASE_REVOKE,
     NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
-    NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PACKET_TX_CAPS,
+    NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PACKET_TX_CAPS, NET_BROKER_OP_PACKET_HOST_SESSION,
     NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_OP_READINESS_MAP, NET_BROKER_OP_REGISTER_RX_BUFFER,
     NET_BROKER_OP_REGISTER_TX_BUFFER, NET_BROKER_OP_SOCKET_OPTIONS_MAP, NET_BROKER_OP_PREPARE_SOCKET_SEEDED,
     NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
@@ -70,6 +70,12 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
         NET_BROKER_OP_REGISTER_TX_BUFFER if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
             stream_tx::udp_tx::map(args.arg0),
         NET_BROKER_OP_PACKET_STATUS => broker_packet_status(),
+        NET_BROKER_OP_PACKET_HOST_SESSION if [args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 6] => {
+            let still_owner = packet_authority()?;
+            let observation = kernel_io_manager::api::network::host_session_observation_word();
+            if !still_owner() { return Err(LINUX_ESTALE); }
+            Ok(observation.unwrap_or(0))
+        },
         NET_BROKER_OP_PACKET_TX_BATCH => broker_packet_tx_batch(args),
         NET_BROKER_OP_PACKET_RX_BATCH => broker_packet_rx_batch(args),
         NET_BROKER_OP_PACKET_RX_MODE => broker_packet_rx_mode(args),

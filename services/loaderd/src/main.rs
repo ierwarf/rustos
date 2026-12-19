@@ -46,8 +46,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_LOADERD_OP_IMPORT_POLICY, COMMERCIAL_MAX_LOADERD_OP_INTERPRETER_PLAN,
     COMMERCIAL_MAX_LOADERD_OP_MAP_PLAN, COMMERCIAL_MAX_LOADERD_OP_PE_RUNTIME_PLAN,
     COMMERCIAL_MAX_LOADERD_OP_STAGE_RELEASE, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
-    IPC_SERVICE_INITD, IPC_SERVICE_LOADERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD,
-    IPC_SERVICE_SESSIOND, IPC_SERVICE_VFSD, LOADER_ACTIVATE_BATCH_ABI_VERSION,
+    IPC_SERVICE_INITD, IPC_SERVICE_LOADERD, IPC_SERVICE_VFSD, LOADER_ACTIVATE_BATCH_ABI_VERSION,
     LOADER_ACTIVATE_BATCH_MAX_TARGETS, LOADER_OP_ACTIVATE, LOADER_OP_ACTIVATE_BATCH,
     LOADER_OP_EXEC_TARGET, LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION,
     LOADER_SPAWN_MAX_ARG_COUNT, LOADER_SPAWN_MAX_ENV_COUNT, PROC_BROKER_ABI_VERSION,
@@ -67,7 +66,7 @@ mod pe_loader;
 mod snapshot_client;
 mod wire;
 
-use commit::{commit_prepared_executable, LoaderOperation};
+use commit::commit_prepared_executable;
 use elf::{
     map_executable_segments, set_linux_runtime_broker, validate_executable_fd, ExecutableAdmission,
     ELF_INTERP_LOAD_OFFSET, ELF_MAIN_DYN_LOAD_OFFSET,
@@ -75,12 +74,12 @@ use elf::{
 use pe_loader::{PE_LOAD_OFFSET, PE_MAX_FORWARDER_DEPTH, PE_MAX_IMAGE_BYTES, PE_MAX_IMPORT_MODULES};
 use wire::{
     commercial_request_path, loader_capability, loader_descriptor, request_text,
-    sender_owns_any_loader_role, validate_commercial_request, validate_request,
+    sender_owns_any_loader_role, validate_commercial_request, validate_request, LOADER_CONTROL_ROLES,
 };
 use loaderd::application_jobs::UI_SERVER_EXEC_PATH;
 use loaderd::{
     activate_batch_targets_valid, prepare_authority, classify_loader_wire_size,
-    completion_demotion_due, LoaderWireKind,
+    completion_demotion_due, LoaderOperation, LoaderWireKind,
 };
 
 const SYS_EXIT: u64 = 60;
@@ -815,12 +814,7 @@ fn authorize_loader_operation(op: u16, sender_pid: u64) -> Result<(), i32> {
     if matches!(op, LOADER_OP_ACTIVATE | LOADER_OP_ACTIVATE_BATCH) {
         return Ok(());
     }
-    for service_id in [
-        IPC_SERVICE_ROOTD,
-        IPC_SERVICE_INITD,
-        IPC_SERVICE_SESSIOND,
-        IPC_SERVICE_PROCD,
-    ] {
+    for service_id in LOADER_CONTROL_ROLES {
         if loader_service_role_allows_operation(op, service_id)
             && rustos_svc_runtime::ipc::validate_service_owner(service_id, sender_pid) >= 0
         {

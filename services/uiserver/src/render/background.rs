@@ -362,14 +362,14 @@ pub(crate) fn start_desktop_background_loader(
             {
                 return;
             }
-            crate::input_loop::wake_main_loop();
+            crate::ui_wait::wake_main_loop();
             crate::sys::debug_line("uiserver: first desktop seed queued");
             // Once the first-frame seed has been handed off, the higher-quality
             // bilinear pass is background work, not boot authority.
             require_background_thread_class();
             let pixels = build_desktop_background(width, height);
             let _ = sender.send(DesktopBackground::with_prepared_rail(width, height, pixels));
-            crate::input_loop::wake_main_loop();
+            crate::ui_wait::wake_main_loop();
         },
     )
     .unwrap_or_else(|_| std::process::exit(134));

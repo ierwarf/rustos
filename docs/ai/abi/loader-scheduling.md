@@ -128,11 +128,14 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   retirement drops its watches after its deferred-activation records are
   removed. Table capacity is 128 (EAGAIN), a second watch of one pid is EEXIST.
   runtimed enrolls before `bind`/activation in both launch paths and refuses
-  to activate an unwatched child; a record whose generation differs from its
-  ledger entry (reused pid) is dropped. Ordinary broker turns take at most
-  one batch and immediately requeue a full batch, even if all its records
-  were stale. The rare admission of a reused PID first settles its previous
-  generation from the bounded registry; an unresolved duplicate is refused.
+  to activate an unwatched child. A record whose generation differs from its
+  ledger entry is dropped. RustOS allocates process IDs from the checked,
+  nonrecycling task-ID sequence; process-slot reuse still changes generation.
+  Ordinary broker turns take at most one batch and immediately requeue a full
+  batch, even if all its records were stale. Runtimed retains the exact watch
+  across cleanup, including a successful SIGKILL send: only exact terminal
+  evidence settles that watched child and releases its admitted or possibly
+  admitted console charge. An unconfirmed launch is not retried automatically.
   A refused notify leaves the record in place and falls back only to the
   broker's audited liveness backstop.
 - runtimed owns one running map and a lazily derived wire projection for

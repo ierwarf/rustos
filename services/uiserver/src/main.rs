@@ -13,6 +13,7 @@ mod gpu_runtime;
 mod gpu_scene;
 mod input_loop;
 mod input_completion;
+mod input_evidence;
 mod input_handoff;
 mod keytrace;
 mod layout;
@@ -28,6 +29,7 @@ mod terminal;
 mod ui_assets;
 mod ui_config;
 mod ui_scale;
+mod ui_wait;
 mod ui_wake;
 mod wayland;
 mod wayland_accept;
@@ -544,10 +546,26 @@ fn run() -> Result<(), i32> {
     // without a live consumer. The bounded reader channel safely queues and
     // coalesces events until the render loop begins draining it.
     boot_line("uiserver: input reader spawn begin");
-    let input_events = input_loop::start_input_reader(std::mem::take(&mut state.input_fds))?;
-    input_loop::publish_main_loop_waker(input_events.wake_sender());
+    let composed_wait = cfg!(rustos_ui_soft_wake)
+        && sys::running_on_rustos()
+        && state.display.flags & rustos_user_abi::device::DISPLAY_INFO_FLAG_DVM_SCANOUT != 0;
+    #[cfg(rustos_ui_soft_wake)]
+    let mut ui_wait = if composed_wait {
+        let wait = phase_result("composed-display-wait-admission", ui_wait::UiWait::composed())?;
+        sys::debug_line("uiserver: composed display wait active backend=soft-hint-v2");
+        wait
+    } else {
+        ui_wait::UiWait::new()
+    };
+    #[cfg(not(rustos_ui_soft_wake))]
+    let mut ui_wait = ui_wait::UiWait::new();
+    let input_events =
+        input_loop::start_input_reader(std::mem::take(&mut state.input_fds), ui_wait.sender())?;
+    ui_wait::publish_main_loop_waker(ui_wait.sender());
     boot_line("uiserver: input reader spawn done");
-    gpu_runtime::start_gpu_control_listener()?;
+    if !composed_wait {
+        gpu_runtime::start_gpu_control_listener()?;
+    }
     // Admit the protocol owner before optional background loaders and GPU
     // activation. Thread creation crosses procd and may require a scheduler
     // turn; placing Wayland behind those jobs made a valid desktop miss the
@@ -559,7 +577,7 @@ fn run() -> Result<(), i32> {
     let mut wayland = WaylandCompositor::initialize(
         state.display.width,
         state.display.height,
-        input_events.wake_sender(),
+        ui_wait.sender(),
     )
     .map_err(|err| {
         let errno = err.raw_os_error().unwrap_or(libc::EIO);
@@ -568,7 +586,7 @@ fn run() -> Result<(), i32> {
         errno
     })?;
     wayland
-        .attach_readiness_waker(input_events.wake_sender())
+        .attach_readiness_waker(ui_wait.sender())
         .map_err(|err| {
             diag_line(format!(
                 "uiserver: Wayland readiness waiter initialization failed: {err}"
@@ -633,7 +651,7 @@ fn run() -> Result<(), i32> {
     diag_line("uiserver: post-present init done");
     log_boot_stage(boot_started, "post_present_init");
     let launcher_programs = start_launcher_program_loader();
-    let console_refreshes = start_console_refresh_worker(input_events.wake_sender());
+    let console_refreshes = start_console_refresh_worker(ui_wait.sender());
     let mut next_cursor_blink = Instant::now() + CURSOR_BLINK_INTERVAL;
     let mut next_cursor_motion_settle = Instant::now() + CURSOR_MOTION_SETTLE_INTERVAL;
     let mut next_loop_summary = Instant::now() + UI_HEARTBEAT_INTERVAL;
@@ -1144,17 +1162,18 @@ fn run() -> Result<(), i32> {
                     .unwrap_or(now + DISPLAY_BACKPRESSURE_RETRY_DELAY);
                 sleep_deadline = sleep_deadline.min(retry_deadline);
             }
-            input_loop::sleep_until_input_or(&input_events, sleep_deadline, |phase| {
+            let wait_result = ui_wait.wait_until(sleep_deadline, |phase| {
                 watchdog.enter(match phase {
-                    input_loop::InputWaitPhase::CheckGeneration => UI_PHASE_WAIT_CHECK,
-                    input_loop::InputWaitPhase::ComputeDeadline => UI_PHASE_WAIT_DEADLINE,
-                    input_loop::InputWaitPhase::RecheckGeneration => UI_PHASE_WAIT_RECHECK,
-                    input_loop::InputWaitPhase::Park => UI_PHASE_WAIT_PARK,
-                    input_loop::InputWaitPhase::Returned => UI_PHASE_WAIT_RETURNED,
+                    ui_wait::UiWaitPhase::CheckGeneration => UI_PHASE_WAIT_CHECK,
+                    ui_wait::UiWaitPhase::ComputeDeadline => UI_PHASE_WAIT_DEADLINE,
+                    ui_wait::UiWaitPhase::RecheckGeneration => UI_PHASE_WAIT_RECHECK,
+                    ui_wait::UiWaitPhase::Park => UI_PHASE_WAIT_PARK,
+                    ui_wait::UiWaitPhase::Returned => UI_PHASE_WAIT_RETURNED,
                 });
             });
             note_present_step(PRESENT_STEP_NONE);
             watchdog.leave();
+            phase_result("ui-wait", wait_result)?;
         }
         phase_timings.sleep = sleep_started.elapsed();
 

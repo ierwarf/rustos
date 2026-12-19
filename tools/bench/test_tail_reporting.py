@@ -69,6 +69,30 @@ class PairedReportTest(unittest.TestCase):
 
 
 class InputTailReportTest(unittest.TestCase):
+    def test_exact_frame_tail_join_and_missing_receipt(self):
+        spec = importlib.util.spec_from_file_location(
+            "input_tail", TOOLS / "summarize-input-tail.py"
+        )
+        report = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(report)
+
+        starts = [(0, 30, 40, 100), (50, 107, 110, 118), (115, 120, 121, 250)]
+        samples = [dict(id=i, gen=7, epoch=10+i, first=a, start=b, submit=c, done=d)
+                   for i, (a, b, c, d) in enumerate(starts)]
+        # Identical numeric id and epoch from a different generation cannot join.
+        receipts = [dict(id=1, gen=7, epoch=11, dvm_render_ns=12300),
+                    dict(id=2, gen=8, epoch=12, dvm_render_ns=99999)]
+        rows = list(report.completion_tail(samples, receipts))
+        self.assertIn("completion max id=2 gen=7 epoch=12", rows[-1])
+        self.assertIn("prework_us=5 work_us=1 postsubmit_us=129", rows[-1])
+        self.assertIn("dvm_render_us=unavailable", rows[-1])
+        self.assertIn("prior_input_inflight_overlap_us=3 prior_dvm_render_us=12.3", rows[-1])
+
+        # For the actual harness count, nearest-rank p99 is not the worst row.
+        samples = [dict(id=i, gen=1, epoch=i+1, first=1000*i, start=1000*i,
+                        submit=1000*i, done=1001*i) for i in range(128)]
+        self.assertIn("completion p99 id=126 ", next(report.completion_tail(samples, [])))
+
     def test_maximum_is_not_the_median_of_maxima(self):
         spec = importlib.util.spec_from_file_location(
             "input_tail", TOOLS / "summarize-input-tail.py"

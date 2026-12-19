@@ -43,6 +43,21 @@ pub struct RustosSchedulingContextPolicy {
 }
 
 impl RustosSchedulingContextPolicy {
+    pub const UNSET: Self = Self {
+        abi_version: SCHEDULING_CONTEXT_POLICY_ABI_UNSET,
+        refill_capacity: 0,
+        criticality: 0,
+        flags: 0,
+        cpu_mask: 0,
+        budget_ns: 0,
+        period_ns: 0,
+        domain: 0,
+        policy_epoch: 0,
+        timeout_endpoint_cap: 0,
+        reserved0: 0,
+        reserved1: 0,
+    };
+
     pub const fn new(
         cpu_mask: u64,
         budget_ns: u64,
@@ -92,6 +107,10 @@ impl RustosSchedulingContextPolicy {
 pub struct RustosSchedulingContextAuthority {
     pub token: u64,
     pub policy: RustosSchedulingContextPolicy,
+}
+
+impl RustosSchedulingContextAuthority {
+    pub const UNSET: Self = Self { token: 0, policy: RustosSchedulingContextPolicy::UNSET };
 }
 
 #[repr(C)]

@@ -9,14 +9,12 @@
 //!   the broker's own wake endpoint. Nothing here probes a pid.
 //! - **Lifecycle:** `enroll` (before activation) -> kernel publishes the
 //!   terminal status and notifies the endpoint -> `take` settles the record
-//!   against the ledger -> the loop retires the running entry. `cancel`
-//!   withdraws a watch for a child the broker retired itself.
+//!   against the ledger -> the loop retires the running entry. A successful
+//!   signal is not terminal evidence and does not withdraw the watch.
 //! - **Concurrency:** the ledger mutex covers the enroll and TAKE syscalls,
-//!   ledger insertion/settlement, and cancel. Duplicate PID enrollment never
-//!   replaces the earlier generation; the loop drains old exit evidence
-//!   before admitting a suspended successor with that PID.
-//! - **Failure:** a record whose generation differs from the ledger entry (a
-//!   reused pid) or that names no ledger entry is dropped, never applied.
+//!   ledger insertion and settlement. Duplicate enrollment never replaces
+//!   an earlier watch. RustOS process IDs are monotonic and not recycled.
+//! - **Failure:** a wrong-generation or unowned record is dropped, never applied.
 //!   Enrollment refusal is a launch failure: an unwatched child is never
 //!   activated.
 //! - **Forbidden:** pid-only subscription, `kill(pid, 0)` probing, a
@@ -26,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use rustos_user_abi::syscall::{
-    PROC_EXIT_WATCH_ABI_VERSION, PROC_EXIT_WATCH_OP_CANCEL, PROC_EXIT_WATCH_OP_ENROLL,
+    PROC_EXIT_WATCH_ABI_VERSION, PROC_EXIT_WATCH_OP_ENROLL,
     PROC_EXIT_WATCH_OP_TAKE, PROC_EXIT_WATCH_TAKE_MAX, RustosProcExitRecord,
     RustosProcExitWatchArgs, SYS_RUSTOS_PROC_EXIT_WATCH, proc_exit_watch_shape_valid,
 };
@@ -34,6 +32,7 @@ use rustos_user_abi::syscall::{
 #[path = "exit_watch_ledger.rs"]
 mod exit_watch_ledger;
 use exit_watch_ledger::Ledger;
+pub(super) use exit_watch_ledger::WatchIdentity;
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { watched: BTreeMap::new() });
 
@@ -85,26 +84,14 @@ pub(crate) fn enroll(pid: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// Withdraws the watch of a child the broker retired itself. The kernel entry
-/// may already be gone (the child exited and its record was taken); both are
-/// fine.
-pub(crate) fn cancel(pid: i32) {
-    let Ok(target_pid) = u64::try_from(pid) else { return };
-    let mut ledger = ledger();
-    ledger.cancel_with(pid, || {
-        let args = RustosProcExitWatchArgs {
-            abi_version: PROC_EXIT_WATCH_ABI_VERSION,
-            op: PROC_EXIT_WATCH_OP_CANCEL,
-            target_pid,
-            ..RustosProcExitWatchArgs::default()
-        };
-        let _ = watch_call(&args);
-    });
+/// Capture before retirement, not after a potentially blocking kill.
+pub(super) fn identity(pid: i32) -> Option<WatchIdentity> {
+    ledger().identity(pid)
 }
 
 #[derive(Default)]
 pub(super) struct ExitBatch {
-    pub(super) exited: Vec<(i32, i32)>,
+    pub(super) exited: Vec<(WatchIdentity, i32)>,
     /// A full kernel batch may leave more to take, even when all returned
     /// records were stale and did not produce a user-visible exit.
     pub(super) more: bool,
@@ -126,7 +113,7 @@ fn take_batch_with(
 }
 
 /// Take at most one ABI batch of terminal records. Keep syscall and settlement
-/// in the same ledger lock as enrollment/cancel: neither can replace a
+/// in the same ledger lock as enrollment: it cannot replace a
 /// generation between removal of the kernel record and local settlement.
 pub(super) fn take() -> ExitBatch {
     take_batch_with(&mut ledger(), |records| {
@@ -147,13 +134,12 @@ mod tests {
 
     trait LedgerTestExt {
         fn enroll(&mut self, pid: i32, generation: u32) -> bool;
-        fn cancel(&mut self, pid: i32) -> bool;
     }
     impl LedgerTestExt for Ledger {
         fn enroll(&mut self, pid: i32, generation: u32) -> bool {
             self.enroll_with(pid, || Ok::<_, ()>(generation)).unwrap()
         }
-        fn cancel(&mut self, pid: i32) -> bool { self.cancel_with(pid, || {}) }
+
     }
 
     fn record(pid: u64, generation: u32, status: i32) -> RustosProcExitRecord {
@@ -176,7 +162,7 @@ mod tests {
             Ok(1)
         });
         assert!(!final_batch.more);
-        assert_eq!(final_batch.exited, [(41, 0x0b)]);
+        assert_eq!(final_batch.exited, [(WatchIdentity { pid: 41, generation: 7 }, 0x0b)]);
         let empty = take_batch_with(&mut ledger, |_| panic!("empty ledger must skip TAKE"));
         assert!(!empty.more);
         assert!(empty.exited.is_empty());
@@ -192,7 +178,6 @@ mod tests {
             panic!("duplicate must not reach the kernel boundary")
         }), Ok(false));
         assert_eq!(ledger.watched.get(&41), Some(&7));
-        assert!(!ledger.cancel_with(42, || panic!("unknown pid must not be cancelled")));
     }
 
     #[test]
@@ -200,7 +185,7 @@ mod tests {
         let mut ledger = Ledger::default();
         assert!(ledger.enroll(41, 7));
         assert!(!ledger.enroll(41, 8));
-        assert_eq!(ledger.settle(&[record(41, 7, 0)]), vec![(41, 0)]);
+        assert_eq!(ledger.settle(&[record(41, 7, 0)]), vec![(WatchIdentity { pid: 41, generation: 7 }, 0)]);
         assert!(ledger.enroll(41, 8));
     }
 
@@ -208,23 +193,20 @@ mod tests {
     fn only_the_exact_generation_settles_and_only_once() {
         let mut ledger = Ledger::default();
         assert!(ledger.enroll(41, 7));
-        assert!(ledger.settle(&[record(41, 8, 0)]).is_empty(), "a reused pid is not this child");
+        assert!(ledger.settle(&[record(41, 8, 0)]).is_empty(), "a stale generation is not this child");
         assert_eq!(ledger.watched.get(&41), Some(&7), "a stale record retires nothing");
-        assert_eq!(ledger.settle(&[record(41, 7, 0x0b)]), vec![(41, 0x0b)]);
+        assert_eq!(ledger.settle(&[record(41, 7, 0x0b)]), vec![(WatchIdentity { pid: 41, generation: 7 }, 0x0b)]);
         assert!(ledger.settle(&[record(41, 7, 0x0b)]).is_empty(), "settled exactly once");
         assert!(ledger.watched.is_empty());
     }
 
     #[test]
-    fn an_unwatched_or_cancelled_pid_is_ignored_and_a_batch_settles_in_order() {
+    fn an_unwatched_pid_is_ignored_and_a_batch_settles_in_order() {
         let mut ledger = Ledger::default();
-        ledger.enroll(1, 1);
-        ledger.enroll(2, 1);
-        ledger.enroll(3, 1);
-        assert!(ledger.cancel(2));
-        assert!(!ledger.cancel(2));
+        assert!(ledger.enroll(1, 1));
+        assert!(ledger.enroll(3, 1));
         let settled = ledger.settle(&[record(3, 1, 3), record(2, 1, 2), record(9, 1, 9), record(1, 1, 1)]);
-        assert_eq!(settled, vec![(3, 3), (1, 1)]);
+        assert_eq!(settled, [(WatchIdentity { pid: 3, generation: 1 }, 3), (WatchIdentity { pid: 1, generation: 1 }, 1)]);
     }
 
     #[test]

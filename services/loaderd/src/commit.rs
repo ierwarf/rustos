@@ -4,7 +4,7 @@ use rustos_user_abi::syscall::{
     PROC_BROKER_ABI_VERSION, SYS_RUSTOS_PROC_COMMIT_BROKER, SYS_RUSTOS_PROC_EXEC_TARGET_BROKER,
 };
 
-pub(crate) use loaderd::LoaderOperation;
+use loaderd::LoaderOperation;
 
 pub(crate) fn commit_prepared_executable(
     operation: LoaderOperation,

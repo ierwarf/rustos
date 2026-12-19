@@ -47,7 +47,6 @@ mod update_journal;
 mod loader_realm;
 mod loader_transaction;
 mod application_limit_probe;
-mod loader_wire;
 mod memory_governor;
 mod pressure_gate;
 mod scheduling_policy;
@@ -59,7 +58,7 @@ mod kernel_policy;
 mod personality_policy;
 mod session_accounting;
 
-use loader_wire::{contains_nul, copy_bytes, empty_loader_spawn_request, empty_loader_spawn_response};
+use rustos_svc_runtime::loader_wire::{pack_cstrings, set_spawn_path};
 use scheduling_policy::{
     issue_scheduling_context_authority, register_scheduling_context_authority,
     scheduling_context_policy_for_exec,
@@ -108,14 +107,14 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_UPDATE_INSPECT,
     IPC_SERVICE_INITD, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
     IPC_SERVICE_NETD, IPC_SERVICE_PAGERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD,
-    IPC_SERVICE_SESSIOND, IPC_SERVICE_VFSD,
+    IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_VFSD,
     LIFECYCLE_DRAIN_BROKER_ABI_VERSION, LIFECYCLE_DRAIN_MAX_EVENTS, LIFECYCLE_EVENT_EXIT,
     LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES,
-    LOADER_SPAWN_ENV_BYTES, LOADER_SPAWN_EXEC_PATH_CAPACITY, LOADER_SPAWN_FLAG_DEFER_START,
+    LOADER_SPAWN_FLAG_DEFER_START,
     PRODUCT_MILESTONE_ROOT_CORE_READY, ROOTD_LEASE_STATE_EXITED, ROOTD_LEASE_STATE_FAILED,
     ROOTD_LEASE_STATE_RESTART_PENDING, ROOTD_LEASE_STATE_RUNNING,
     ROOTD_MEMORY_BROKER_ABI_VERSION, ROOTD_TERMINATE_BROKER_ABI_VERSION,
-    RustosRootdMemoryBrokerArgs, SCHEDULING_CONTEXT_POLICY_ABI_UNSET, SYS_RUSTOS_IPC_CALL,
+    RustosRootdMemoryBrokerArgs, SYS_RUSTOS_IPC_CALL,
     SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
     SYS_RUSTOS_IPC_RECV_WITH_SENDER, SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
     SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT, SYS_RUSTOS_IPC_REPLY,
@@ -180,10 +179,10 @@ struct IpcSenderIdentity {
     tid: u64,
 }
 
-static INITD_LOADER_REQUEST: RootdIpcCell<LoaderSpawnRequest> =
-    RootdIpcCell(UnsafeCell::new(empty_loader_spawn_request()));
-static INITD_LOADER_RESPONSE: RootdIpcCell<LoaderSpawnResponse> =
-    RootdIpcCell(UnsafeCell::new(empty_loader_spawn_response()));
+static SUPERVISOR_LOADER_REQUEST: RootdIpcCell<LoaderSpawnRequest> =
+    RootdIpcCell(UnsafeCell::new(LoaderSpawnRequest::EMPTY));
+static SUPERVISOR_LOADER_RESPONSE: RootdIpcCell<LoaderSpawnResponse> =
+    RootdIpcCell(UnsafeCell::new(LoaderSpawnResponse::EMPTY));
 
 const LOADER_WORKER_STACK_BYTES: usize = 64 * 1024;
 /// Wake-loss backstop; ordinary completion notifies the supervisor endpoint.
@@ -910,7 +909,7 @@ fn drain_lifecycle_events(
             if lease.pid == event.pid {
                 lease.state = ROOTD_LEASE_STATE_EXITED;
                 lease.exit_status = event.exit_status;
-                if lease.service_id == IPC_SERVICE_SESSIOND {
+                if lease.service_id == IPC_SERVICE_SESSION_RUNTIME {
                     // Sessiond's authority has ended. All outstanding
                     // client-Job charges are retired immediately, including
                     // clients whose process-exit notification arrived earlier.
@@ -920,7 +919,7 @@ fn drain_lifecycle_events(
                             .map(|_| ())
                             .map_err(|err| err as i32),
                     ).unwrap_or_else(|_| {
-                        fail_closed(b"rootd: fatal sessiond charge settlement failed\n")
+                        fail_closed(b"rootd: fatal runtimed charge settlement failed\n")
                     });
                     // All per-provider token tombstones may now be retired:
                     // this exact service PID has exited and cannot submit
@@ -1024,7 +1023,7 @@ fn supervise_service_health(
         debug_line(b"rootd: authenticated service health timeout\n");
         terminate_service_process(pid)
             .unwrap_or_else(|_| fail_closed(b"rootd: health termination rejected\n"));
-        if service == IPC_SERVICE_SESSIOND {
+        if service == IPC_SERVICE_SESSION_RUNTIME {
             store.sessions.owner_exited(pid, |job, provider, token| {
                 jobs::release_client_session(job, provider, token).map(|_| ()).map_err(|err| err as i32)
             }).unwrap_or_else(|_| {
@@ -1837,7 +1836,7 @@ fn fill_commercial_max_response(
                 return Err(22);
             }
             authorize_service_slow_grant(
-                leases, post_init_leases, IPC_SERVICE_SESSIOND, sender,
+                leases, post_init_leases, IPC_SERVICE_SESSION_RUNTIME, sender,
                 rustos_component_model::policy_ops::SlowBrokerOperation::ChargeClientSession,
             )?;
             service_checkpoints.sessions.bind_owner(
@@ -4085,36 +4084,20 @@ fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros: u64, job_
         return Err(if endpoint < 0 { -endpoint } else { 11 });
     }
     let path = trim_nul(path);
-    if path.is_empty()
-        || path.len() > LOADER_SPAWN_EXEC_PATH_CAPACITY
-        || path.len() >= LOADER_SPAWN_ARG_BYTES
-        || contains_nul(path)
-    {
+    if path.is_empty() || path.len() >= LOADER_SPAWN_ARG_BYTES {
         return Err(22);
     }
     // SAFETY: only the private loader worker uses this request buffer,
     // and the one-slot mailbox admits just one operation.
-    let request = unsafe { &mut *INITD_LOADER_REQUEST.0.get() };
-    *request = empty_loader_spawn_request();
-    request.version = LOADER_REQUEST_ABI_VERSION;
-    request.op = LOADER_OP_SPAWN_EXEC;
+    let request = unsafe { &mut *SUPERVISOR_LOADER_REQUEST.0.get() };
+    *request = LoaderSpawnRequest::SPAWN;
+    set_spawn_path(request, path).map_err(i64::from)?;
     let requester_pid = syscall0(SYS_GETPID);
     if requester_pid <= 0 {
         return Err(22);
     }
     request.requester_pid = requester_pid as u64;
-    let mut canonical_path_storage = [0_u8; LOADER_SPAWN_EXEC_PATH_CAPACITY];
-    let canonical_path = if path.first() == Some(&b'/') {
-        path
-    } else {
-        let canonical_len = path.len() + 1;
-        if canonical_len > canonical_path_storage.len() {
-            return Err(22);
-        }
-        canonical_path_storage[0] = b'/';
-        copy_bytes(path, &mut canonical_path_storage[1..]);
-        &canonical_path_storage[..canonical_len]
-    };
+    let canonical_path = &request.exec_path[..request.exec_path_len as usize];
     request.scheduling_context = register_scheduling_context_authority(
         canonical_path,
         request.requester_pid,
@@ -4123,17 +4106,13 @@ fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros: u64, job_
     .map_err(i64::from)?;
     request.flags = SPAWN_FLAG_LOGICAL_ADMIN as u32 | LOADER_SPAWN_FLAG_DEFER_START;
     request.weight_micros = weight_micros;
-    request.exec_path_len = canonical_path.len() as u32;
     request.argv_count = 1;
-    request.argv_bytes_len = (path.len() + 1) as u32;
-    copy_bytes(canonical_path, &mut request.exec_path);
-    copy_bytes(path, &mut request.argv_bytes);
-    request.argv_bytes[path.len()] = 0;
+    request.argv_bytes_len = pack_cstrings([path], &mut request.argv_bytes).map_err(i64::from)?;
 
     // SAFETY: only the private loader worker uses this response buffer,
     // and the blocking call returns before the next job.
-    let response = unsafe { &mut *INITD_LOADER_RESPONSE.0.get() };
-    *response = empty_loader_spawn_response();
+    let response = unsafe { &mut *SUPERVISOR_LOADER_RESPONSE.0.get() };
+    *response = LoaderSpawnResponse::EMPTY;
     let result = jobs::call_loader(endpoint as u64, job_handle, request, response)?;
     if result != size_of::<LoaderSpawnResponse>()
         || response.version != LOADER_REQUEST_ABI_VERSION
@@ -4575,7 +4554,7 @@ mod tests {
 
     #[test]
     fn non_initd_reporter_exit_still_revokes_dependents_immediately() {
-        // The orphan grace is initd-only: a dead sessiond cannot be re-adopted
+        // The orphan grace is initd-only: a dead runtimed cannot be re-adopted
         // by anyone, so uiserver must not outlive it.
         let src = include_str!("main.rs");
         let body = src
@@ -4773,7 +4752,7 @@ mod tests {
         assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, 90, 0, 120), 83);
         leases[0].restart_not_before_ns = u64::MAX;
         assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, 90, 0, 120), 90);
-        let expires = checkpoints.health.report(IPC_SERVICE_SESSIOND, 44, 1, 10).unwrap();
+        let expires = checkpoints.health.report(IPC_SERVICE_SESSION_RUNTIME, 44, 1, 10).unwrap();
         assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, u64::MAX, 0, u64::MAX), expires + 1);
         leases[0].state = ROOTD_LEASE_STATE_EXITED;
         assert_eq!(supervisor_due_ns(&leases, &[], &checkpoints, 90, 0, 120), 0);
@@ -5084,7 +5063,7 @@ mod tests {
         let core = leases_with_live_initd(41);
         let mut post = [
             post_init_lease(POST_INIT_MANIFEST[0]), // netd
-            post_init_lease(POST_INIT_MANIFEST[4]), // sessiond
+            post_init_lease(POST_INIT_MANIFEST[4]), // runtimed
             post_init_lease(POST_INIT_MANIFEST[5]), // uiserver
         ];
         post[0].pid = 70;
@@ -5094,7 +5073,7 @@ mod tests {
         post[1].reporter_pid = 41;
         post[1].state = ROOTD_LEASE_STATE_RUNNING;
         post[2].pid = 72;
-        post[2].reporter_pid = 70; // live netd, not the declared sessiond
+        post[2].reporter_pid = 70; // live netd, not the declared runtimed
         post[2].state = ROOTD_LEASE_STATE_RUNNING;
 
         assert!(!post_init_lease_reporter_is_live(&core, &post, 72));
@@ -5303,7 +5282,7 @@ mod tests {
     fn ui_reporter_must_have_live_ancestor_chain() {
         let mut core = leases_with_live_initd(41);
         let mut post_init = [
-            post_init_lease(POST_INIT_MANIFEST[4]), // sessiond
+            post_init_lease(POST_INIT_MANIFEST[4]), // runtimed
             post_init_lease(POST_INIT_MANIFEST[5]), // uiserver
         ];
         post_init[0].pid = 73;
@@ -5391,7 +5370,7 @@ mod tests {
     }
 
     #[test]
-    fn uiserver_admission_requires_its_live_sessiond_reporter() {
+    fn uiserver_admission_requires_its_live_runtimed_reporter() {
         let leases = leases_with_live_initd(41);
         let mut post_init = [post_init_lease(POST_INIT_MANIFEST[4])];
         post_init[0].pid = 73;
@@ -5472,13 +5451,13 @@ mod tests {
         );
         assert_eq!(
             &revoked[..revoked_count],
-            &[IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER]
+            &[IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_UISERVER]
         );
         assert_eq!(&terminated[..terminated_count], &[73, 74]);
         assert_eq!(
             *event_order.borrow(),
             [
-                (false, IPC_SERVICE_SESSIOND),
+                (false, IPC_SERVICE_SESSION_RUNTIME),
                 (false, IPC_SERVICE_UISERVER),
                 (true, 73),
                 (true, 74),
@@ -5533,7 +5512,7 @@ mod tests {
             *events.borrow(),
             alloc::vec![
                 (false, IPC_SERVICE_NETD),
-                (false, IPC_SERVICE_SESSIOND),
+                (false, IPC_SERVICE_SESSION_RUNTIME),
                 (false, IPC_SERVICE_UISERVER),
                 (true, 71),
                 (true, 72),
@@ -5563,7 +5542,7 @@ mod tests {
         post_init[1].state = ROOTD_LEASE_STATE_RUNNING;
         assert_eq!(
             reclaim_post_init_lease_with(
-                &mut post_init, IPC_SERVICE_SESSIOND, 99,
+                &mut post_init, IPC_SERVICE_SESSION_RUNTIME, 99,
                 |_| panic!("stale PID must not touch endpoints"),
                 |_| panic!("stale PID must not terminate"),
             ),
@@ -5571,7 +5550,7 @@ mod tests {
         );
         assert_eq!(
             reclaim_post_init_lease_with(
-                &mut post_init, IPC_SERVICE_SESSIOND, 72,
+                &mut post_init, IPC_SERVICE_SESSION_RUNTIME, 72,
                 |_| panic!("cycle must fail preflight"),
                 |_| panic!("cycle must fail preflight"),
             ),

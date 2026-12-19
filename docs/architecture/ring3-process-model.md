@@ -43,7 +43,7 @@ reporter admission now uses a manifest-declared exact parent edge.
 | Application isolation | Loader application-job placement implemented; opt-in limit evidence is not general stability acceptance | [Job model](job-model.md#application-placement-step-0a-as-built-limit-proof-still-open) |
 | JobPolicy | 256-bit v1 ceiling and GET/SET operations exist, but service-capability cutover is incomplete | [job policy ABI](../../libs/rustos-user-abi/src/syscall/job_policy.rs) |
 | Service discovery | Immutable rootd service-role and routing manifests now validate legacy-equivalent positive policy; live registration still uses fixed numeric IDs | [service ABI](../../libs/rustos-user-abi/src/syscall.rs), [rootd manifest](../../services/rootd/src/service_manifest.rs) |
-| Supervision | `rootd`, `initd`, `runtimed` and `sessiond` retain distinct lifecycle responsibilities | [Services](services.md) |
+| Supervision | `rootd`, `initd`, and `runtimed` retain distinct lifecycle responsibilities | [Services](services.md) |
 | IPC wire/runtime | Existing production wire structs and heterogeneous runtimes; multiple generated IDL schemas serve production control protocols, while others remain staging-only. The IDL does not grant authority. | [ABI contract](../ai/contracts-abi.md) |
 
 The **historical** audit found 32 static process slots and no per-job quotas.
@@ -102,7 +102,7 @@ topology, so a component cannot reach what no ancestor passed down)**.
    root job's values coming from boot configuration.
 3. **Service names are routed capabilities**, not integers or bits.
 4. **Wire formats are generated from an IDL**, with compatibility rules.
-5. **One supervisor.** `initd`, `runtimed` and `sessiond` become components in the
+5. **One supervisor.** `initd` and `runtimed` become components in the
    tree.
 6. **Mechanism in the kernel, policy in services** (already the rule in the
    repository's `AGENTS.md`).

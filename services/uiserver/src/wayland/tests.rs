@@ -3759,7 +3759,7 @@ mod budgeted_dispatch {
         display: wayland_server::Display<WaylandState>,
         state: WaylandState,
         clients: DispatchScheduler<ClientId>,
-        wake: crate::input_loop::UiWakeSender,
+        wake: crate::ui_wait::UiWakeSender,
         wake_generation: Arc<crate::ui_wake::UiWakeEpoch>,
         peers: Vec<UnixStream>,
         /// `done` callback ids observed per client, in arrival order.
@@ -3769,7 +3769,7 @@ mod budgeted_dispatch {
 
     impl Harness {
         fn new() -> Self {
-            let (wake, wake_generation) = crate::input_loop::UiWakeSender::for_test();
+            let (wake, wake_generation) = crate::ui_wait::UiWakeSender::for_test();
             Self {
                 display: test_display(),
                 state: WaylandState::new(1024, 768),

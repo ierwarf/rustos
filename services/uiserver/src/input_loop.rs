@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use crate::sys::{
     boot_line, diag_line, read_ready_input, spawn_ui_thread, InputEvent, UiThreadRole, INPUT_ACTION_NONE,
     INPUT_KIND_POINTER_POSITION,
 };
-use crate::ui_wake::UiWakeEpoch;
+use crate::ui_wait::UiWakeSender;
 use crate::wayland::WaylandCompositor;
 
 const SLOW_INPUT_READ_THRESHOLD_MS: u128 = 50;
@@ -27,54 +27,9 @@ const MAX_INITIAL_INPUT_DROP_LOGS: u64 = 8;
 
 pub(crate) struct InputReader {
     receiver: Receiver<InputEvent>,
-    wake_sender: UiWakeSender,
-    observed_wake_generation: Cell<u64>,
     stats: Arc<InputReaderStats>,
     consumed: Cell<u64>,
     handoff: input_handoff::Collector,
-}
-
-/// The main loop's wake edge for producers that have no reference to the input
-/// reader (asset, GPU, runtime and startup workers). Published once by the main
-/// thread before its loop starts; a producer that finishes earlier is observed
-/// by the loop's first non-blocking receive instead.
-static MAIN_LOOP_WAKER: OnceLock<UiWakeSender> = OnceLock::new();
-
-pub(crate) fn publish_main_loop_waker(sender: UiWakeSender) {
-    let _ = MAIN_LOOP_WAKER.set(sender);
-}
-
-/// Wake the main loop after publishing state it must observe (publish first,
-/// then wake; a leftover wake costs one extra loop turn, never a missed one).
-pub(crate) fn wake_main_loop() {
-    if let Some(sender) = MAIN_LOOP_WAKER.get() {
-        sender.signal();
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct UiWakeSender {
-    generation: Arc<UiWakeEpoch>,
-    thread: thread::Thread,
-}
-
-impl UiWakeSender {
-    /// A sender bound to the calling thread and its generation counter.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> (Self, Arc<UiWakeEpoch>) {
-        let generation = Arc::new(UiWakeEpoch::new());
-        (
-            Self {
-                generation: Arc::clone(&generation),
-                thread: thread::current(),
-            },
-            generation,
-        )
-    }
-
-    pub(crate) fn signal(&self) {
-        self.generation.signal(|| self.thread.unpark());
-    }
 }
 
 struct InputReaderStats {
@@ -94,6 +49,7 @@ struct InputReaderStats {
     slow_reads: AtomicU64,
     errors: AtomicU64,
     handoff: input_handoff::Publications,
+    wake_cost: Option<Box<input_handoff::WakeCost>>,
 }
 
 pub(crate) struct InputReaderSnapshot {
@@ -118,59 +74,20 @@ impl InputReader {
         self.receiver.try_recv()
     }
 
-    fn wait_for_wake_until(&self, deadline: Instant, mut trace: impl FnMut(InputWaitPhase)) {
-        let changed = || {
-            let mut observed = self.observed_wake_generation.get();
-            let changed = self.wake_sender.generation.changed(&mut observed);
-            self.observed_wake_generation.set(observed);
-            changed
-        };
-        trace(InputWaitPhase::CheckGeneration);
-        if changed() {
-            return;
-        }
-        trace(InputWaitPhase::ComputeDeadline);
-        if deadline <= Instant::now() {
-            return;
-        }
-        trace(InputWaitPhase::RecheckGeneration);
-        if changed() {
-            return;
-        }
-        // No blocking work between the final check and park: the token closes
-        // that interval. Don't extend the deadline if we were preempted above.
-        trace(InputWaitPhase::Park);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !remaining.is_zero() {
-            thread::park_timeout(remaining);
-        }
-        trace(InputWaitPhase::Returned);
-    }
-
-    pub(crate) fn wake_sender(&self) -> UiWakeSender {
-        self.wake_sender.clone()
-    }
-
     pub(crate) fn handoff_ready(&self) -> bool {
         self.handoff.ready(self.stats.errors.load(Ordering::Acquire))
     }
 
     pub(crate) fn emit_handoff(&self) {
         self.handoff.emit(self.stats.errors.load(Ordering::Acquire));
+        if let Some(wake_cost) = &self.stats.wake_cost {
+            wake_cost.emit();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> InputReaderSnapshot {
         self.stats.snapshot()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InputWaitPhase {
-    CheckGeneration,
-    ComputeDeadline,
-    RecheckGeneration,
-    Park,
-    Returned,
 }
 
 impl InputReaderStats {
@@ -192,6 +109,8 @@ impl InputReaderStats {
             slow_reads: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             handoff: input_handoff::Publications::default(),
+            wake_cost: (option_env!("RUSTOS_UI_WAKE_COST_PROFILE") == Some("1"))
+                .then(|| Box::new(input_handoff::WakeCost::new())),
         }
     }
 
@@ -294,13 +213,11 @@ fn select_input_fd(ready: &[libc::epoll_event], count: usize, next: &mut usize) 
 /// Wayland, the boot frame and the first present meanwhile. A registration that
 /// exhausts its budget is published as `readiness state=failed cause=input`
 /// and the UI loop exits with that errno instead of dying silently mid-boot.
-pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader, i32> {
+pub(crate) fn start_input_reader(
+    input_fds: Vec<OwnedFd>,
+    reader_wake_sender: UiWakeSender,
+) -> Result<InputReader, i32> {
     let (sender, receiver) = mpsc::sync_channel::<InputEvent>(INPUT_READER_QUEUE_CAPACITY);
-    let shared_wake_sender = UiWakeSender {
-        generation: Arc::new(UiWakeEpoch::new()),
-        thread: thread::current(),
-    };
-    let reader_wake_sender = shared_wake_sender.clone();
     let stats = Arc::new(InputReaderStats::new());
     let reader_stats = Arc::clone(&stats);
     spawn_ui_thread(UiThreadRole::Protocol, "uiserver-input-reader", move || {
@@ -462,7 +379,20 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
                 reader_stats
                     .last_delivery_ms
                     .store(reader_stats.elapsed_ms(), Ordering::Release);
-                reader_wake_sender.signal();
+                // This clocks only the normal post-batch wake call, not the
+                // preceding FIFO publication or the UI thread's next dequeue.
+                let timing = reader_stats.wake_cost.as_deref().filter(|trace| {
+                    sampled.is_some()
+                        && reader_stats.handoff.is_sampled_not_warmup(next_sequence - sent)
+                        && trace.wants_sample()
+                });
+                if let Some(trace) = timing {
+                    let start = Instant::now();
+                    reader_wake_sender.signal();
+                    trace.record(start.elapsed());
+                } else {
+                    reader_wake_sender.signal();
+                }
             }
         }
     })
@@ -505,8 +435,6 @@ pub(crate) fn start_input_reader(input_fds: Vec<OwnedFd>) -> Result<InputReader,
 
     Ok(InputReader {
         receiver,
-        wake_sender: shared_wake_sender,
-        observed_wake_generation: Cell::new(0),
         stats,
         consumed: Cell::new(0),
         handoff: input_handoff::Collector::default(),
@@ -673,24 +601,11 @@ fn clamp_pointer_coordinate(value: i64, max: u32) -> u32 {
     value.min(max) as u32
 }
 
-pub(crate) fn sleep_until_input_or(
-    events: &InputReader,
-    deadline: Instant,
-    trace: impl FnMut(InputWaitPhase),
-) {
-    events.wait_for_wake_until(deadline, trace);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        create_input_wait_epoll_once, InputReader, InputReaderStats, PendingPointerPosition,
-        UiWakeSender,
-    };
+    use super::{create_input_wait_epoll_once, PendingPointerPosition};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::cell::Cell;
-    use std::sync::{mpsc, Arc};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn input_waitset_startup_retries_only_transient_control_failures() {
@@ -705,56 +620,6 @@ mod tests {
             Duration::from_millis(rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS);
         assert!(policy.total_budget >= one_call * 6);
         assert!(policy.initial_backoff < one_call);
-    }
-
-    #[test]
-    fn prequeued_wake_never_commits_a_timeout_sleep() {
-        let (_event_sender, event_receiver) = mpsc::sync_channel(1);
-        let (wake_sender, _) = UiWakeSender::for_test();
-        wake_sender.signal();
-        let reader = InputReader {
-            receiver: event_receiver,
-            wake_sender,
-            observed_wake_generation: Cell::new(0),
-            stats: Arc::new(InputReaderStats::new()),
-            consumed: Cell::new(0),
-            handoff: crate::input_handoff::Collector::default(),
-        };
-
-        reader.wait_for_wake_until(Instant::now() + Duration::from_secs(1), |phase| {
-            assert!(!matches!(phase, super::InputWaitPhase::Park));
-        });
-    }
-
-    #[test]
-    fn signal_after_final_recheck_supplies_the_real_park_token() {
-        let (_, receiver) = mpsc::sync_channel(1);
-        let (wake_sender, _) = UiWakeSender::for_test();
-        let reader = InputReader {
-            receiver, wake_sender,
-            observed_wake_generation: Cell::new(0),
-            stats: Arc::new(InputReaderStats::new()),
-            consumed: Cell::new(0),
-            handoff: crate::input_handoff::Collector::default(),
-        };
-        let start = Instant::now();
-        let mut at_park = false;
-        reader.wait_for_wake_until(start + Duration::from_secs(1), |phase| {
-            if matches!(phase, super::InputWaitPhase::Park) {
-                at_park = true;
-                reader.wake_sender.signal();
-            }
-        });
-        assert!(at_park);
-        assert!(start.elapsed() < Duration::from_millis(500));
-    }
-
-    #[test]
-    fn coalesced_notification_tokens_still_advance_readiness_generation() {
-        let (wake, generation) = UiWakeSender::for_test();
-        wake.signal();
-        wake.signal();
-        assert_eq!(generation.snapshot(), 2);
     }
 
     #[test]

@@ -170,7 +170,7 @@ fn runtime_sync_worker(runtime: RuntimeClient, shared: Arc<Mutex<SharedRuntimeSt
         // Publish first, then wake: the main loop refreshes on the wake edge
         // instead of sampling this state on a timer.
         drop(shared);
-        crate::input_loop::wake_main_loop();
+        crate::ui_wait::wake_main_loop();
     }
 }
 

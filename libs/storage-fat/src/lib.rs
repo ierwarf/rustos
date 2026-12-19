@@ -2182,14 +2182,14 @@ mod tests {
         volume.create_dir("services").expect("create services dir");
         {
             let mut file = volume
-                .create_file("services/sessiond.elf")
-                .expect("create sessiond image");
+                .create_file("services/testapp.elf")
+                .expect("create fixture image");
             file.write(b"ELF!").expect("write image");
             file.flush().expect("flush image");
         }
 
         let (mut file, len) = volume
-            .open_file_with_len("services/sessiond.elf")
+            .open_file_with_len("services/testapp.elf")
             .expect("open nested image with len");
         assert_eq!(len, 4);
         let mut buf = [0_u8; 4];

@@ -246,7 +246,7 @@ pub(crate) fn start_asset_loader() -> Receiver<AssetLoad> {
                 )),
             };
             let _ = sender.send(report);
-            crate::input_loop::wake_main_loop();
+            crate::ui_wait::wake_main_loop();
         },
     );
     if spawned.is_err() {

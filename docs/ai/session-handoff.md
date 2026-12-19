@@ -5,6 +5,205 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## GUI wake regression and input stutter, 2026-12-19
+
+- Preserve the unified soft-hint wake experiment, with the existing GPU
+  listener still the default. The retired eventfd design is not the experiment.
+  Same signed kernel, netd and hardware profile; producer wake-cost profiling off.
+- At 8 vCPU, A→B completion p99/max (ms) for four exact 128-frame pairs:
+  37.163/44.408 → 13.613/13.724; 38.712/49.666 → 124.567/126.971;
+  491.675/634.961 → 51.270/59.742; 343.503/347.886 → 46.226/49.391.
+- The benchmark CLI caps at 8 vCPU. At 16, the signed KVM smoke entry point
+  used the same GUI probe/markers; CPUs 0–15 reported online in all four
+  boots. Completion p99/max (ms): 58.776/60.652 → 34.459/35.543, and
+  56.437/62.175 → 60.684/63.320. Handoff p99 regressed in both pairs
+  (82.190 → 106.418, 49.756 → 103.098 ms). Keep the opt-in, not a default
+  promotion. The worst stalls are not exclusive to the new software hint.
+- Exact baseline `RG-A3` tail: frame 30 (input 13) spent 485.274 ms after
+  submit, with a matching DVM render interval of 484.589 ms. Frame 31
+  (input 14, max 634.961 ms) started 166 us after frame 30 completion was
+  observed; 476.493 of 476.659 ms before work overlapped frame 30 in flight.
+  Frame 31 had its own 156.751-ms DVM render interval. This is not a physical
+  scanout result or evidence of equivalent GPU execution time.
+- `tools/bench/summarize-input-tail.py --show-tail --require-dvm --include-handoff`
+  joins p99 and max to exact receipts. `RG-A4`, `Q16B1` and `Q16A2` had
+  complete primary frame/handoff cohorts and missing auxiliary DVM receipts;
+  do not summarize a partial DVM phase distribution.
+- Raw private cohorts are under `build/r3p/evidence/` (`RG-*`, `Q16*`).
+
+## DVM GPU execution and pointer ownership
+
+- The CPU-to-GPU pipeline is a separate bottleneck from RustOS wake signaling.
+  In the 16-vCPU signed fence lab, with the same opt-in uiserver in both
+  arms, a host fence took 111.128 ms: 111.046 ms in command/fence creation,
+  44 us to the callback and 37 us from callback to the used reply. Another
+  took 85.416 ms, including 85.047 ms before the callback and 8 us after it.
+  These are host-local operations, not cross-clock frame IDs.
+- Async virgl callbacks expose a distinct backend head-of-line problem:
+  ready fence 624 waited 29.230 ms before the used reply in `Y16B1` while the
+  same owner drained later control commands. Async alone was not adopted:
+  both paired completion tails worsened (19.025/19.198 → 23.854/30.938 ms
+  and 49.369/54.946 → 61.896/63.832 ms). A completion-first experiment
+  helped both pairs but retained a 276-ms maximum; this is not a stutter fix.
+- With Linux fbdev off in the virtual DVM only, `fb0` disappeared and the
+  measured slow `TRANSFER_TO_HOST_2D` records (>5 ms) fell from 8 and 20
+  per control boot to zero; DVM KMS and serial remained live. Primary frame
+  completion p99/max (ms) was 53.839/64.643 → 111.309/130.705 and
+  131.000/185.647 → 49.734/118.601. One legacy handoff batch had missing
+  IDs; these are independently valid primary timings, not handoff results.
+  Removing that console work alone did not reliably fix the input tail.
+- [Fuchsia Flatland](https://fuchsia.dev/fuchsia-src/concepts/ui/scenic/flatland/timeline)
+  separates submission permission, acquire readiness, resource release and
+  actual presentation. [QNX Screen composition](https://www.qnx.com/developers/docs/6.6.0_anm11_wf10/com.qnx.doc.screen/topic/manual/cscreen_composition.html)
+  uses independent hardware planes when present, and [VirtIO GPU](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)
+  defines a cursor queue separate from slow control commands. In this tree,
+  `process_cursor_queue` acknowledges cursor operations without presenting
+  them. Do not claim a fast cursor plane or mark a scene fence complete
+  to keep pointer movement responsive. RustOS currently bakes the pointer
+  into the composited scene. A real independent cursor path needs a live
+  provider capability and exact display-generation ownership, a move-only
+  mailbox, verified backend support, and a legacy single-cursor fallback.
+  This is an inference for RustOS, not evidence that those designs fix our
+  host render fence. A cursor-plane fix would not hide application redraw
+  latency, which still needs a bounded render/present scheduler.
+- Bounded GPU control turns (`RUSTOS_CH_GPU_BOUNDED_CONTROL=1`) poll fences
+  and publish ready replies before self-kicking the rest of the queue.
+  At most 8 commands or 500 us of admission between polls; a non-preemptible
+  virgl call itself may run longer. Never release a fence early. This is an
+  opt-in Cloud Hypervisor source change, independent of uiserver's opt-in.
+  In two crossed, same-binary 16-vCPU A/Bs (`K16*`), GUI completion p99/max
+  (ms) was 127.837/157.391 → 42.641/45.308 and
+  109.864/167.740 → 33.837/37.029. Handoff p99 was mixed
+  (94.419 → 73.810 and 44.394 → 85.333 ms); no default promotion.
+- Both K16 candidate p99/max frames in the first B boot (seq 113, 116)
+  were found by the DVM's 20-ms safety rescan. Their DVM render receipts
+  were just 1.363/1.414 ms, but RustOS submit-to-completion took
+  23.151/23.245 ms. Identify host eventfd send, MSI injection and guest UIO
+  delivery for these exact sequences before claiming an interrupt loss
+  location; a rescan proves the wait path, not where the signal became late.
+- The frozen acceptance exporter now handles `EAGAIN` with a batch deadline
+  and never emits a successful END after an unadmitted frame/handoff record.
+  All four K16 launches had exact 128 primary, 128 receipt, and 128 handoff
+  rows; the production logging path is unchanged. Uiserver tests: 430 passed.
+- Private raw cohorts: `build/r3p/evidence/{F16*,Y16*,U16*}`. Host GL command
+  wall versus thread-CPU timings do not distinguish runqueue latency from
+  blocking inside the host driver; tracefs access was denied to the user.
+
+## Ring 3 follow-up: exact launch retirement, detached warm reads and UI wait
+
+- The read-only FAT warm-discovery lane is separately bounded from demand
+  faults. It carries the original end and an exact mounted source lease;
+  unsupported providers may use the old route, lease/mount races and
+  deadlines may not. Immutable snapshot map construction and map currency
+  checks no longer wait for media while holding the VFS namespace. Mutable
+  first-path setup stays in its old lane; a file-map generation alone does
+  not fence rename, truncate or dirty overlays.
+- Watched app cancellation now retains the exact PID+generation observation
+  and outstanding session charge until a terminal TAKE. A successful kill
+  request is not exit evidence; it stops retries, not accounting. Refused
+  kills keep bounded retirement custody and unresolved launches remain
+  Unknown, not a second start. Runtime launch activation is still serial;
+  live/running publication and charge semantics must be separated from
+  speculative preparation before widening it.
+- The GPU experiment reuses the existing GPU waiter for software hints. It
+  does not consume completions or change display FD semantics. The existing
+  listener remains the default. The opt-in comparison must show both
+  producer rails exercised and validated frame completions; compare p99 and
+  maximum before deciding whether to promote.
+- L0 publishes a versioned read-only observation in the RustOS-only input
+  aperture; it is observable through the live netd broker without consuming
+  input, and closes even if the input ring has no credit. This is not a
+  network fence. In particular a previously posted TX can still be owned
+  by the Linux relay; its writable tail is not L0 authority. The legacy
+  inputd transition ACK remains mandatory. Do not enable independent input
+  across a DVM handover until the old egress owner and outstanding queue
+  are demonstrably stopped or drained and no old netd staged packet can
+  republish under the next host lease. Current CH/passt has no independent
+  network-fence receipt: input-control reconnect keeps the live VMM, and
+  even the DVM-restart fixture reuses the network aperture. The DVM TX
+  consumer cursor reports AF_PACKET acceptance, not host output drain.
+  Prefer an L0-owned network-only quiesce/rebind, with an exact retired
+  backend-incarnation receipt and fresh queues. Do not reset storage or
+  display or reopen the old virtio queue under a new passt process.
+- Private integration: 16 vCPU DVM abrupt restart passed, with checksum
+  receipts for CPU 0–15 and netd's observed `open(1) → closed(1) → open(2)`.
+  This exercises the L0 observation, not an egress fence or independence
+  from the legacy ACK. Static source conformance and targeted host proofs
+  passed; no full PR seal is implied.
+- The eventfd/combined-wait A/B used 8 vCPU and exact 128-sample cohorts.
+  Valid legacy consume-to-completion p99/max (ms): A1 81.017/90.300,
+  A2 16.844/17.208, A3 117.822/125.186. Valid candidate: B1 21.713/95.542,
+  B3 39.875/46.023. B2 was rejected (handoff IDs 14 and 15 absent);
+  do not pool its completion subset. B1's ready-to-dequeue p99/max got
+  worse relative to A1 (72.398/76.548 → 84.263/108.927 ms). That private
+  syscall is retired; do not promote it.
+- The lower-overhead replacement reused the IRQ waiter for an authorized
+  software hint and removed the eventfd/general waitset. C1/D1 (100 exact
+  samples) reduced input-producer wake-call p50/p99/max from
+  10.480/283.531/897.449 to 6.542/110.707/113.973 us. D2 also reported 100
+  rows (6.041/62.046/92.493 us); C2's separate wake-call series was
+  incomplete and is not a second paired producer result.
+- Four strict 128-frame collections passed. Legacy-to-candidate
+  consume-to-completion p99/max moved 90.203/125.463 → 339.718/344.521 ms
+  in the first pair and 38.842/51.118 → 60.657/62.528 ms with the order
+  reversed. Kernels and netd hashes matched; the signed UI payload
+  differed by the opt-in flag. The slowest D1 sample retained exact receipt
+  (generation 1, epoch/sequence 29): 344.521 ms total, 238.986 ms after
+  submit, including 235.889 ms reported by the DVM render stage. That is
+  not raw GPU execution time or evidence that the wake call caused it.
+  The candidate is still opt-in; prove the tail and revoke/restart before
+  considering promotion. Static source, scoped kernel tests and
+  12 source-backed UI Loom/Shuttle tests passed.
+- Private build, source checks and benchmark evidence: `build/r3p/evidence/`.
+  No default image change, stage promotion, commit or push.
+
+## Ring 3 role consolidation (2026-12-19)
+
+- The old sessiond launcher is not the authority behind endpoint 11. The work
+  removes that duplicate process only after checking the signed staging
+  catalog relationship; runtimed remains the single automatic-launch owner.
+- Keep separate policy owners and capabilities. Rootd and initd share loader
+  wire construction, not supervision or placement. Initd now sends spawn to
+  the endpoint it actually observed, instead of discarding the live lookup
+  and consulting the one cached for activation. Common path canonicalization
+  does not rewrite argv[0] or renew the absolute deadline.
+- Runtimed resolves immediately admitted launch metadata once. Queued launches
+  reauthorize against the current catalog and their original deadline. Unknown
+  automatic/KVM launches no longer resubmit. The private qualification marker
+  is not read for unrelated desktop IDs.
+- VFS validates the detached mount/provider/source before and after bulk I/O;
+  tracked FAT map admission stays under the device, not the namespace lock.
+  Snapshot source construction drops the namespace guard before taking the
+  FAT device lock. Positive early-image file admission carries the length
+  across chunks. Storaged reuses pre-flush geometry but keeps the post-flush
+  generation check. Initial path-based warm discovery and the required late
+  snapshot/cache validation still exist.
+- Inputd retains the exact next session step and unobserved suffix, with no
+  queue lock across network acknowledgment. Missing netd waits on its live
+  endpoint publication within the original lease. The receipt remains
+  mandatory. Native console commits from the runtime's exact policy role no
+  longer query devmgrd for their four fixed operation numbers; foreign
+  processes and dynamic device routes keep their checks. UI wait ownership is
+  independent of input dispatch. Winsrvd does not schedule a repeated poll
+  for a timer message that is already published.
+- Outstanding design gates: do not parallelize runtimed launches while exact
+  PID-generation cleanup and refund are unresolved; do not drop the inputd
+  to netd ACK until L0 and the packet broker can fence the previous transport
+  incarnation independently; do not remove the GPU wake relay until the UI
+  owner's wait can observe both FD readiness and native producer wakeups.
+  These are authority or liveness boundaries, not optional round trips.
+- Verified: private signed build and absence of the standalone launcher in
+  its staged image. KVM 1/16 vCPU on one 4 GiB RustOS + 1 GiB DVM configuration,
+  both exit 0; verified all actual CPU IDs, display, DVM synthetic keyboard
+  and pointer ingress, gateway network round-trip, storage, six-second hold,
+  and launched waitprobe 21/21 each. Targeted host tests, 10 UI Loom/Shuttle
+  witnesses, herd7 ordering check with negative control, source conformance,
+  timeout and formal registry checks passed. No new full PR seal, comparative
+  performance run, physical-input verification, commit, push or default image
+  change. Raw receipts: `build/ring3-roles-2026-12-19/`; the log-specific KVM
+  subdirectories are recorded there. Only the two closed private test disks
+  were removed; signed inputs and logs were retained.
+
 ## INET creation and FAT rename second pass (2026-12-18)
 
 - Moved netd create wakeups after the socket-directory writer and deduplicated the Shard 0 worker notification. Kept post-shard transport/retirement order. Rootd exact charge uses one lookup and defers duplicate watch publication only in its bounded main poll. Authorization, custody, and synchronous replies are unchanged. Compact rootd wire remains opt-in.

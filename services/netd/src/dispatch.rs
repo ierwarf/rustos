@@ -113,7 +113,7 @@ pub(super) fn dispatch_request(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DvmRevokeReceipt {
+pub(super) struct DvmSessionIdentity {
     pub(super) epoch: u32,
     pub(super) sender_pid: u64,
     pub(super) sender_tid: u64,
@@ -121,41 +121,61 @@ pub(super) struct DvmRevokeReceipt {
 }
 
 #[derive(Default)]
-pub(super) struct DvmSessionState {
-    active_epoch: u32,
-    last_revoke: Option<DvmRevokeReceipt>,
+pub(super) enum DvmSessionState {
+    #[default]
+    Inactive,
+    Active { epoch: u32 },
+    Revoked { receipt: DvmSessionIdentity },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DvmSessionEffect {
+    Opened,
+    Refreshed,
+    Closed,
+    Replayed,
 }
 
 impl DvmSessionState {
-    /// Return whether this call needs the normal worker wakes. A replay of a
-    /// committed revoke only recovers its ACK and never re-enters the broker.
+    /// The packet broker commits before local authority changes. An exact
+    /// lost-revoke replay only recovers its ACK, without touching the broker.
     pub(super) fn apply(
         &mut self,
-        exact: DvmRevokeReceipt,
+        exact: DvmSessionIdentity,
         action: u64,
         broker: impl FnOnce(u16, u32) -> Result<(), i32>,
-    ) -> Result<bool, i32> {
-        if action == NETD_DVM_SESSION_REVOKE
-            && self.active_epoch == 0
-            && self.last_revoke == Some(exact)
-        {
-            return Ok(false);
+    ) -> Result<DvmSessionEffect, i32> {
+        if exact.epoch == 0 {
+            return Err(libc::EINVAL);
         }
-        match admit_dvm_session_transition(self.active_epoch, exact.epoch, action)? {
-            DvmSessionTransition::Grant => {
+        match action {
+            NETD_DVM_SESSION_GRANT => {
+                let effect = match *self {
+                    Self::Active { epoch } if epoch != exact.epoch => return Err(libc::EBUSY),
+                    Self::Active { .. } => DvmSessionEffect::Refreshed,
+                    _ => DvmSessionEffect::Opened,
+                };
                 broker(NET_BROKER_OP_PACKET_LEASE_GRANT, exact.epoch)?;
-                self.active_epoch = exact.epoch;
-                // A newly admitted lease closes the old retry window.
-                self.last_revoke = None;
+                *self = Self::Active { epoch: exact.epoch };
+                Ok(effect)
             }
-            DvmSessionTransition::Revoke => {
-                broker(NET_BROKER_OP_PACKET_LEASE_REVOKE, exact.epoch)?;
-                self.active_epoch = 0;
-                // Legacy callers do not supply a stable transaction identity.
-                self.last_revoke = (exact.transaction != 0).then_some(exact);
-            }
+            NETD_DVM_SESSION_REVOKE => match *self {
+                Self::Revoked { receipt } if receipt == exact => Ok(DvmSessionEffect::Replayed),
+                Self::Active { epoch } if epoch == exact.epoch => {
+                    broker(NET_BROKER_OP_PACKET_LEASE_REVOKE, epoch)?;
+                    // Legacy callers lack the identity needed to recover a
+                    // lost ACK without confusing it with a later transaction.
+                    *self = if exact.transaction == 0 {
+                        Self::Inactive
+                    } else {
+                        Self::Revoked { receipt: exact }
+                    };
+                    Ok(DvmSessionEffect::Closed)
+                }
+                _ => Err(libc::ESTALE),
+            },
+            _ => Err(libc::EINVAL),
         }
-        Ok(true)
     }
 }
 
@@ -186,28 +206,38 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
     if let Err(errno) = request_deadline_remaining_ns(request) {
         return errno;
     }
-    let previous = session.active_epoch;
-    let exact = DvmRevokeReceipt {
+    let exact = DvmSessionIdentity {
         epoch,
         sender_pid,
         sender_tid: request.tid, // already checked against kernel receive metadata
         transaction: request.operation_lo,
     };
-    let should_wake = match session.apply(exact, request.arg1, |op, epoch| {
+    let effect = match session.apply(exact, request.arg1, |op, epoch| {
         call_packet_broker(op, u64::from(epoch), 0).map(|_| ())
     }) {
-        Ok(should_wake) => should_wake,
+        Ok(effect) => effect,
         Err(errno) => return errno,
     };
-    if session.active_epoch != previous {
+    if matches!(effect, DvmSessionEffect::Opened | DvmSessionEffect::Closed) {
         retire_packet_batches();
     }
-    if should_wake && session.active_epoch != 0 {
+    if matches!(effect, DvmSessionEffect::Opened | DvmSessionEffect::Refreshed) {
         let _ = refresh_tx_caps();
     }
     drop(session);
     drop(state);
-    if should_wake {
+    // Migration audit only: observe the L0 word on the first admitted
+    // grant/close, after releasing service locks. It never selects, refreshes
+    // or retires the product packet lease on its own.
+    if option_env!("RUSTOS_NETD_HOST_SESSION_AUDIT") == Some("1")
+        && matches!(effect, DvmSessionEffect::Opened | DvmSessionEffect::Closed)
+    {
+        let result = call_packet_broker(
+            rustos_user_abi::syscall::NET_BROKER_OP_PACKET_HOST_SESSION, 0, 0,
+        );
+        debug_line(&format!("netd: L0 session observation requested_epoch={epoch} effect={effect:?} word={result:?}"));
+    }
+    if effect != DvmSessionEffect::Replayed {
         // A successful repeat grant can also discover a late aperture. Wake
         // waiters without retiring valid frames from the unchanged session.
         notify_state_waiters();
@@ -215,27 +245,6 @@ pub(super) fn handle_dvm_session(request: &NetdIpcRequest, sender_pid: u64) -> i
         global_cluster().notify_all_shards();
     }
     0
-}
-
-pub(super) fn admit_dvm_session_transition(
-    active_epoch: u32,
-    requested_epoch: u32,
-    action: u64,
-) -> Result<DvmSessionTransition, i32> {
-    if requested_epoch == 0 {
-        return Err(libc::EINVAL);
-    }
-    match action {
-        NETD_DVM_SESSION_GRANT if active_epoch == 0 || active_epoch == requested_epoch => {
-            Ok(DvmSessionTransition::Grant)
-        }
-        NETD_DVM_SESSION_GRANT => Err(libc::EBUSY),
-        NETD_DVM_SESSION_REVOKE if active_epoch == requested_epoch => {
-            Ok(DvmSessionTransition::Revoke)
-        }
-        NETD_DVM_SESSION_REVOKE => Err(libc::ESTALE),
-        _ => Err(libc::EINVAL),
-    }
 }
 
 pub(super) fn validate_request(received: usize, request: &NetdIpcRequest) -> Result<(), i32> {

@@ -50,7 +50,7 @@ use wayland_server::{
 };
 
 use crate::canvas::Rect;
-use crate::input_loop::UiWakeSender;
+use crate::ui_wait::UiWakeSender;
 use crate::ui_wake::WaylandReadinessEdge;
 use crate::layout::{
     self, ResizeEdge, clamp_wayland_frame_with_decoration, maximized_wayland_client_rect,

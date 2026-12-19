@@ -34,7 +34,7 @@ use keyboard_core::{KeyAction, KeyboardDriver, KeyboardEvent};
 use rustos_user_abi::syscall::{
     identity_is_exact_sender, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest,
-    CommercialMaxProtocolResponse, InputDvmRecordWire, InputIngestBrokerArgs, InputIngressWire,
+    CommercialMaxProtocolResponse, InputDvmRecordWire, InputIngestBrokerArgs,
     InputPointerPacketWire, InputPointerPositionWire, InputStatsBrokerArgs, InputStatsWire,
     InputdIpcRequest, InputdIpcResponse, InputdReadCommitArgs, InputdReadHeader,
     NetdIpcRequest, NetdIpcResponse, COMMERCIAL_MAX_INPUTD_OP_DROP_POLICY,
@@ -42,12 +42,10 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_INPUTD_OP_INPUT_STATS, COMMERCIAL_MAX_INPUTD_OP_LAYOUT_POLICY,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
     COMMERCIAL_MAX_PROTOCOL_INPUTD, INPUTD_ACCESS_EVDEV, INPUTD_ACCESS_NATIVE,
-    INPUTD_INGEST_MAX_EVENTS, INPUTD_INGRESS_FLAG_DVM_SOURCE, INPUTD_INGRESS_FLAG_RESET_STATE,
-    INPUTD_INGRESS_KIND_DVM_LINUX_KEY, INPUTD_INGRESS_KIND_POINTER_PACKET,
-    INPUTD_INGRESS_KIND_POINTER_POSITION, INPUTD_IPC_ABI_VERSION, INPUTD_READ_HEADER_BYTES,
+    INPUTD_INGEST_MAX_EVENTS, INPUTD_IPC_ABI_VERSION, INPUTD_READ_HEADER_BYTES,
     INPUTD_IPC_OP_PING, INPUTD_IPC_OP_READ, INPUTD_IPC_OP_STATS,
     INPUTD_READ_FLAG_NONBLOCK, INPUTD_READ_PAYLOAD_CAPACITY, IPC_MAX_INLINE_BYTES,
-    IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, NETD_DVM_SESSION_GRANT,
+    IPC_SERVICE_INPUTD, NETD_DVM_SESSION_GRANT,
     NETD_DVM_SESSION_REVOKE, NETD_IPC_ABI_VERSION, NETD_IPC_OP_DVM_SESSION,
     NETD_IPC_REQUEST_HEADER_SIZE, SYS_RUSTOS_INPUT_INGEST_BROKER,
     SYS_RUSTOS_INPUT_STATS_BROKER, SYS_RUSTOS_INPUT_WAIT_BROKER,
@@ -573,16 +571,15 @@ mod tests {
     }
 
     use super::{
-        apply_dvm_ingress_wire, ingest_batch_needs_immediate_retry, lock_input_queue,
+        ingest_batch_needs_immediate_retry, lock_input_queue,
         validate_commercial_request, DvmIngressLogState,
         InputQueue, SharedInputQueueState, INPUTD_INGEST_MAX_EVENTS,
     };
     use crate::dvm_session_sync;
     use rustos_user_abi::syscall::{
-        CommercialMaxProtocolRequest, InputIngressWire, InputPointerPacketWire,
+        CommercialMaxProtocolRequest, InputPointerPacketWire,
         InputPointerPositionWire, COMMERCIAL_MAX_INPUTD_OP_INPUT_READER,
-        COMMERCIAL_MAX_PROTOCOL_INPUTD, INPUTD_ACCESS_NATIVE, INPUTD_INGRESS_FLAG_DVM_SOURCE,
-        INPUTD_INGRESS_FLAG_RESET_STATE, INPUTD_INGRESS_KIND_DVM_LINUX_KEY,
+        COMMERCIAL_MAX_PROTOCOL_INPUTD, INPUTD_ACCESS_NATIVE,
     };
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
@@ -1132,29 +1129,6 @@ mod tests {
     }
 
     #[test]
-    fn inputd_accepts_the_dvm_reset_barrier_and_rejects_unknown_flags() {
-        let mut queue = InputQueue::default();
-        queue.push_dvm_linux_key(29, input_evdev::INPUT_ACTION_PRESSED);
-        let _ = queue.pop_front();
-
-        let mut reset = InputIngressWire {
-            kind: INPUTD_INGRESS_KIND_DVM_LINUX_KEY,
-            access: INPUTD_ACCESS_NATIVE,
-            flags: INPUTD_INGRESS_FLAG_DVM_SOURCE | INPUTD_INGRESS_FLAG_RESET_STATE,
-            ..InputIngressWire::default()
-        };
-        apply_dvm_ingress_wire(&mut queue, &reset);
-        assert_eq!(
-            queue.pop_front().unwrap().action,
-            input_evdev::INPUT_ACTION_RELEASED
-        );
-
-        reset.flags |= 1 << 15;
-        apply_dvm_ingress_wire(&mut queue, &reset);
-        assert!(queue.is_empty());
-    }
-
-    #[test]
     fn dvm_linux_evdev_key_preserves_text_and_modifier_policy() {
         let mut queue = InputQueue::default();
         // Linux KEY_LEFTSHIFT then KEY_A: only inputd translates the Linux
@@ -1266,7 +1240,7 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
             debug_line("inputd: DVM ingress worker running");
             let mut ingest_scratch = vec![InputDvmRecordWire::default(); INPUTD_INGEST_MAX_EVENTS];
             let mut outcomes = Vec::with_capacity(INPUTD_INGEST_MAX_EVENTS);
-            let mut pending_events = Vec::with_capacity(INPUTD_INGEST_MAX_EVENTS);
+            let mut netd = DvmNetdSessionClient::default();
             let mut decoder = dvm_protocol::DvmDecoder::default();
             let mut retry_without_wait = false;
             let mut total_drained = 0_u64;
@@ -1324,23 +1298,12 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                 // the phase under investigation. The stage lines still bracket
                 // the sync so a hang leaves the same evidence it always did.
                 let sync_started_ns = report_progress.then(dvm_session_sync::monotonic_nanos);
-                let mut session_sync_deadline = None;
+                let mut retained = dvm_session_sync::RetainedBatch::new(&outcomes);
                 let mut session_sync_attempts = 0_u32;
                 let observations = loop {
-                    match dvm_session_sync::apply(
-                        &queue,
-                        outcomes.as_mut_slice(),
-                        &mut pending_events,
-                        |now_ns| {
-                            *session_sync_deadline.get_or_insert_with(|| {
-                                rustos_user_abi::deadline::AbsoluteDeadline::after(
-                                    now_ns,
-                                    dvm_session_sync::TIMEOUT_NS,
-                                )
-                            })
-                        },
-                        notify_netd_dvm_session,
-                    ) {
+                    match retained.apply(&queue, |epoch, action, deadline| {
+                        netd.notify(epoch, action, deadline)
+                    }) {
                         Ok(observations) => break observations,
                         Err(errno) => {
                             session_sync_attempts = session_sync_attempts.saturating_add(1);
@@ -1349,12 +1312,7 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                                     "inputd: DVM session authority sync retry errno={errno} attempt={session_sync_attempts}"
                                 ));
                             }
-                            let Some(backoff_ns) = session_sync_deadline.and_then(|deadline| {
-                                deadline.retry_backoff_ns(
-                                    dvm_session_sync::monotonic_nanos(),
-                                    dvm_session_sync::retry_backoff_for_attempt(session_sync_attempts),
-                                ).ok()
-                            }) else {
+                            let Some(backoff_ns) = retained.retry_backoff_ns(session_sync_attempts) else {
                                 debug_line(&format!(
                                     "inputd: DVM session authority sync timed out errno={errno} attempts={session_sync_attempts}"
                                 ));
@@ -1367,8 +1325,8 @@ fn start_dvm_ingestion_worker(queue: SharedInputQueue, log_state: Arc<DvmIngress
                             // the sole authenticated SESSION_START and silently
                             // discard all subsequent input from the live epoch.
                             // timing(backoff): exponential (retry_backoff_for_attempt) and bounded by the
-                            // absolute session-sync deadline; netd admission has no completion notification
-                            // to this worker, and the batch must stay private until admitted.
+                            // absolute session-sync deadline. A missing endpoint has its own
+                            // publication wake; an admitted peer's refusal does not.
                             thread::sleep(Duration::from_nanos(backoff_ns));
                         }
                     }
@@ -1659,107 +1617,104 @@ fn netd_dvm_session_request_with_deadline(
     ))
 }
 
-fn notify_netd_dvm_session(
-    epoch: u32,
-    action: u64,
-    deadline: rustos_user_abi::deadline::AbsoluteDeadline,
-) -> Result<(), i32> {
-    if epoch == 0 || !matches!(action, NETD_DVM_SESSION_GRANT | NETD_DVM_SESSION_REVOKE) {
-        return Err(libc::EINVAL);
-    }
-    let endpoint = rustos_svc_runtime::ipc::lookup_service_endpoint(IPC_SERVICE_NETD);
-    if endpoint < 0 {
-        let errno = (-endpoint).try_into().unwrap_or(libc::EIO);
-        debug_line(&format!(
-            "inputd: netd DVM session lookup failed errno={errno}"
-        ));
-        return Err(errno);
-    }
-    let pid = syscall0(rustos_user_abi::linux::SYS_GETPID);
-    let tid = syscall0(rustos_user_abi::linux::SYS_GETTID);
-    if pid <= 0 || tid <= 0 {
-        debug_line(&format!(
-            "inputd: netd DVM session identity failed pid={pid} tid={tid}"
-        ));
-        return Err(libc::ESRCH);
-    }
-    let (request, timeout_ms) = netd_dvm_session_request_with_deadline(
-        epoch,
-        action,
-        pid as u64,
-        tid as u64,
-        deadline,
-        dvm_session_sync::monotonic_nanos(),
-    )?;
-    let mut response = NetdIpcResponse::default();
-    // SAFETY: `request` is readable for NETD_IPC_REQUEST_HEADER_SIZE bytes (the
-    // header is a prefix of `NetdIpcRequest`, whose size is header + payload) and
-    // `response` is writable for its full size; both outlive the call, which is
-    // finitely bounded by `timeout_ms` and keeps no pointer after it returns.
-    let received = unsafe {
-        rustos_svc_runtime::ipc::call_bounded(
-            endpoint as u64,
-            (&request as *const NetdIpcRequest).cast(),
-            NETD_IPC_REQUEST_HEADER_SIZE,
-            (&mut response as *mut NetdIpcResponse).cast(),
-            size_of::<NetdIpcResponse>(),
-            timeout_ms,
-        )
-    };
-    if received < 0 {
-        let errno = (-received).try_into().unwrap_or(libc::EIO);
-        debug_line(&format!(
-            "inputd: netd DVM session call failed errno={errno}"
-        ));
-        return Err(errno);
-    }
-    if received as usize != rustos_user_abi::syscall::NETD_IPC_RESPONSE_HEADER_SIZE
-        || response.version != NETD_IPC_ABI_VERSION
-        || response.op != NETD_IPC_OP_DVM_SESSION
-    {
-        debug_line(&format!(
-            "inputd: netd DVM session response malformed received={received} version={} op={}",
-            response.version, response.op
-        ));
-        return Err(libc::EPROTO);
-    }
-    if response.status != 0 {
-        debug_line(&format!(
-            "inputd: netd DVM session rejected status={} epoch={epoch} action={action}",
-            response.status
-        ));
-        return Err(response.status);
-    }
-    Ok(())
+/// Thread-local client for the serialized DVM ingestion worker. Its own
+/// immutable PID/TID is safe to reuse; netd's endpoint is looked up again for
+/// every authority attempt because netd may exit and publish a new incarnation.
+#[derive(Default)]
+struct DvmNetdSessionClient {
+    identity: Option<(u64, u64)>,
 }
 
-fn apply_dvm_ingress_wire(queue: &mut InputQueue, wire: &InputIngressWire) {
-    match wire.kind {
-        INPUTD_INGRESS_KIND_DVM_LINUX_KEY
-            if wire.access == INPUTD_ACCESS_NATIVE
-                && (wire.flags == INPUTD_INGRESS_FLAG_DVM_SOURCE
-                    || wire.flags
-                        == (INPUTD_INGRESS_FLAG_DVM_SOURCE | INPUTD_INGRESS_FLAG_RESET_STATE)) =>
-        {
-            if wire.flags & INPUTD_INGRESS_FLAG_RESET_STATE != 0 {
-                queue.reset_dvm_input();
-                return;
+impl DvmNetdSessionClient {
+    fn notify(
+        &mut self,
+        epoch: u32,
+        action: u64,
+        deadline: rustos_user_abi::deadline::AbsoluteDeadline,
+    ) -> Result<(), i32> {
+        if epoch == 0 || !matches!(action, NETD_DVM_SESSION_GRANT | NETD_DVM_SESSION_REVOKE) {
+            return Err(libc::EINVAL);
+        }
+        let endpoint = dvm_session_sync::resolve_netd_endpoint(deadline).inspect_err(|errno| {
+            debug_line(&format!(
+                "inputd: netd DVM session endpoint unavailable errno={errno}"
+            ));
+        })?;
+        let (pid, tid) = match self.identity {
+            Some(identity) => identity,
+            None => {
+                let pid = syscall0(rustos_user_abi::linux::SYS_GETPID);
+                let tid = syscall0(rustos_user_abi::linux::SYS_GETTID);
+                if pid <= 0 || tid <= 0 {
+                    debug_line(&format!(
+                        "inputd: netd DVM session identity failed pid={pid} tid={tid}"
+                    ));
+                    return Err(libc::ESRCH);
+                }
+                let identity = (pid as u64, tid as u64);
+                self.identity = Some(identity);
+                identity
             }
-            queue.push_dvm_linux_key(wire.keyboard.code, wire.keyboard.action);
+        };
+        let (request, timeout_ms) = netd_dvm_session_request_with_deadline(
+            epoch,
+            action,
+            pid,
+            tid,
+            deadline,
+            dvm_session_sync::monotonic_nanos(),
+        )?;
+        let mut response = NetdIpcResponse::default();
+        // SAFETY: `request` is readable for NETD_IPC_REQUEST_HEADER_SIZE bytes (the
+        // header is a prefix of `NetdIpcRequest`, whose size is header + payload) and
+        // `response` is writable for its full size; both outlive the call, which is
+        // finitely bounded by `timeout_ms` and keeps no pointer after it returns.
+        let received = unsafe {
+            rustos_svc_runtime::ipc::call_bounded(
+                endpoint,
+                (&request as *const NetdIpcRequest).cast(),
+                NETD_IPC_REQUEST_HEADER_SIZE,
+                (&mut response as *mut NetdIpcResponse).cast(),
+                size_of::<NetdIpcResponse>(),
+                timeout_ms,
+            )
+        };
+        if received < 0 {
+            let errno = (-received).try_into().unwrap_or(libc::EIO);
+            debug_line(&format!(
+                "inputd: netd DVM session call failed errno={errno}"
+            ));
+            return Err(errno);
         }
-        INPUTD_INGRESS_KIND_POINTER_PACKET
-            if wire.access == INPUTD_ACCESS_NATIVE
-                && wire.flags == INPUTD_INGRESS_FLAG_DVM_SOURCE =>
+        if received as usize != rustos_user_abi::syscall::NETD_IPC_RESPONSE_HEADER_SIZE
+            || response.version != NETD_IPC_ABI_VERSION
+            || response.op != NETD_IPC_OP_DVM_SESSION
         {
-            queue.push_dvm_pointer_packet(wire.pointer_packet);
+            debug_line(&format!(
+                "inputd: netd DVM session response malformed received={received} version={} op={}",
+                response.version, response.op
+            ));
+            return Err(libc::EPROTO);
         }
-        INPUTD_INGRESS_KIND_POINTER_POSITION
-            if wire.access == INPUTD_ACCESS_NATIVE
-                && wire.flags == INPUTD_INGRESS_FLAG_DVM_SOURCE =>
-        {
-            queue.push_dvm_pointer_position(wire.pointer_position);
+        if response.status != 0 {
+            debug_line(&format!(
+                "inputd: netd DVM session rejected status={} epoch={epoch} action={action}",
+                response.status
+            ));
+            return Err(response.status);
         }
-        _ => {}
+        Ok(())
+    }
+}
+
+impl InputQueue {
+    fn apply_dvm_event(&mut self, event: dvm_protocol::DvmEvent) {
+        use dvm_protocol::DvmEvent;
+        match event {
+            DvmEvent::Key { code, action } => self.push_dvm_linux_key(code, action),
+            DvmEvent::PointerPacket(packet) => self.push_dvm_pointer_packet(packet),
+            DvmEvent::PointerPosition(position) => self.push_dvm_pointer_position(position),
+        }
     }
 }
 

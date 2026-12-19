@@ -109,6 +109,40 @@ def times(samples, receipts):
         ]
     return values
 
+def completion_tail(samples, receipts):
+    """Join the worst two input frames to exact DVM receipts and the prior input frame.
+
+    The overlap is on the RustOS clock and does not establish why the next work
+    was delayed. Receipt durations use the DVM clock; never subtract its stamps
+    from RustOS stamps. The prior input frame may not be the prior output frame.
+    """
+    ranked = sorted(samples, key=lambda s: (s["done"] - s["first"], s["id"]))
+    labels = ("p99", "max")
+    indices = (math.ceil(len(ranked) * .99) - 1, len(ranked) - 1)
+    exact = {(r["id"], r["gen"], r["epoch"]): r for r in receipts}
+
+    def render_us(row):
+        r = exact.get((row["id"], row["gen"], row["epoch"]))
+        return f"{r['dvm_render_ns'] / 1000:.1f}" if r is not None else "unavailable"
+
+    for label, rank in zip(labels, indices):
+        row = ranked[rank]
+        prior = samples[row["id"] - 1] if row["id"] else None
+        overlap = (
+            max(0, min(prior["done"], row["start"]) - max(prior["submit"], row["first"]))
+            if prior is not None else 0
+        )
+        yield (
+            f"completion {label} id={row['id']} gen={row['gen']} epoch={row['epoch']} "
+            f"total_us={row['done']-row['first']} prework_us={row['start']-row['first']} "
+            f"work_us={row['submit']-row['start']} postsubmit_us={row['done']-row['submit']} "
+            f"dvm_render_us={render_us(row)} "
+            f"prior_input_epoch={prior['epoch'] if prior is not None else 'none'} "
+            f"prior_input_inflight_overlap_us={overlap} "
+            f"prior_dvm_render_us={render_us(prior) if prior is not None else 'unavailable'}"
+        )
+
+
 def boot_summary(rows):
     p50, p95, p99, maximum, *_ = zip(*rows)
     return median(p50), median(p95), median(p99), max(maximum)
@@ -123,6 +157,8 @@ def main():
                       help="ignore the separately framed auxiliary DVM record stream")
     cli.add_argument("--include-handoff", action="store_true",
                      help="also require and report exact RustOS epoll-to-UI-dequeue records")
+    cli.add_argument("--show-tail", action="store_true",
+                     help="join completion p99/max to frame phases and prior input-frame overlap")
     args = cli.parse_args()
     grouped = {}
     for path in args.paths:
@@ -131,6 +167,8 @@ def main():
             raise ValueError(f"{path}: missing exact DVM receipts")
         print(f"{path}: n={len(s)} input_events={sum(x['events'] for x in s)} multi_drain_frames={sum(x['drains'] > 1 for x in s)}")
         print("metric                     n        p50       p95        p99        max    >16.7ms >33.3ms >50ms (µs)")
+        if args.show_tail:
+            print("\n".join(completion_tail(s, r)))
         measures = times(s, r)
         if args.include_handoff:
             handoff = parse_handoff(path)

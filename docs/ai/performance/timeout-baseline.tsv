@@ -40,9 +40,6 @@ services/rootd/src/memory_governor.rs	const	pub(super) const SETTLE_QUIET_MS: u6
 services/rootd/src/memory_governor.rs	const	pub(super) const STUCK_RETRY_MS: u64 = 2_000;
 services/rootd/src/service_manifest.rs	const	const SCHEDULING_PERIOD_NS: u64 = 10_000_000;
 services/runtimed/src/volume_ready.rs	const	const NO_DEADLINE_NS: u64 = u64::MAX / 2;
-services/sessiond/src/main.rs	literal	const LAUNCH_SETTLE_DELAY: Duration = Duration::from_millis(40);
-services/sessiond/src/main.rs	literal	const LAUNCH_START_TIMEOUT: Duration = Duration::from_secs(20);
-services/sessiond/src/main.rs	literal	const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 services/uiserver/src/acceptance_profile.rs	literal	const WATCH_LIMIT: Duration = Duration::from_secs(30);
 services/uiserver/src/app/bootstrap.rs	const	const SURFACE_CREATE_RETRIES: usize = 4;
 services/uiserver/src/app/bootstrap.rs	literal	const DISPLAY_RECOVERY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);

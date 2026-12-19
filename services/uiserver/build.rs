@@ -19,6 +19,11 @@ mod shared {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rustc-check-cfg=cfg(rustos_ui_soft_wake)");
+    println!("cargo:rerun-if-env-changed=RUSTOS_UI_COMPOSED_WAIT");
+    if env::var("RUSTOS_UI_COMPOSED_WAIT").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=rustos_ui_soft_wake");
+    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let repo_root = manifest_dir
         .parent()

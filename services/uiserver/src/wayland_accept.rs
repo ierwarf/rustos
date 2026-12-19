@@ -17,7 +17,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError, TrySendError};
 use std::sync::Arc;
 
-use crate::input_loop::UiWakeSender;
+use crate::ui_wait::UiWakeSender;
 use crate::wayland_accept_tokens::AcceptTokens;
 use crate::sys::{diag_line, spawn_ui_thread, UiThreadRole};
 

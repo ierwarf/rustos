@@ -64,7 +64,7 @@ pub(crate) const IDLE_BACKSTOP: Duration = Duration::from_millis(1_000);
 pub(crate) const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 // timing(backoff): cap of the exponential launch retry spacing
 pub(crate) const MAX_LAUNCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
-// Runtimed also owns the sessiond endpoint. A single session request must not
+// Runtimed owns the session-policy endpoint (IPC_SERVICE_SESSION_RUNTIME). A single session request must not
 // be separated from the next already-queued request by catalog, launch, reap,
 // and AF_UNIX control work. The bound preserves those owners' progress while
 // draining the synchronous session dependency burst that feeds the UI loop.
@@ -779,7 +779,8 @@ fn ensure_ui_bootstrap(state: &mut BrokerState) -> bool {
             true
         }
         Err(err) => {
-            if spawn::is_permanent_launch_failure(err) {
+            let hold = err == libc::EOWNERDEAD || spawn::is_permanent_launch_failure(err);
+            if hold {
                 state
                     .permanent_launch_failures
                     .insert(String::from(UI_SERVER_DESKTOP_FILE_ID), err);
@@ -794,7 +795,7 @@ fn ensure_ui_bootstrap(state: &mut BrokerState) -> bool {
                 service,
                 "bootstrap {} failed: errno={err}; retry={}",
                 UI_SERVER_EXEC_PATH,
-                !spawn::is_permanent_launch_failure(err)
+                !hold
             );
             true
         }

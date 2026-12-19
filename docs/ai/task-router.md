@@ -29,7 +29,7 @@ as many subsystems as that takes.
 | SMP/AP/IPI/per-CPU/TLB | `smp-contract.md` | relevant API/infra contract and measured owner |
 | Paging/page fault/pagerd/VMA | search the owning heading in `pager-protocol-contract.md` | exact pager/MM/compat/service symbol |
 | Logging/fault injection | search the owning heading in `contracts-infra.md` | exact config/source owner; `commands.md` only if invocation detail matters |
-| Runtime launch/session | search the owning heading in `contracts-infra.md` | live `IPC_SERVICE_SESSIOND` endpoint: `services/runtimed/src/session.rs`; `services/sessiond` is an optional legacy launch client |
+| Runtime launch/session | search the owning heading in `contracts-infra.md` | live `IPC_SERVICE_SESSION_RUNTIME` endpoint: `services/runtimed/src/session.rs`; historical `IPC_SERVICE_SESSIOND` is a wire/source alias, not a binary |
 | Windows NT syscalls (waits, user APCs, tokens, info classes, `nt-probe`) | `abi/win32-nt.md` | `kernel/compat/src/user/syscall/windows/{nt_dispatch,token,sync}.rs`, `apps/windows/nt-probe` |
 | Windows window/message server (`winsrvd`, `wine_server_call`, Wine session shm) | `abi/winsrvd.md` (running service and known unfinished cases) | `abi/winui.md`, `vendor/wine/include/wine/server_protocol.h`, `kernel/compat/src/user/syscall/windows/sync/objects.rs` |
 | UI/rendering | scoped search in `services/uiserver/src` | `repo-map.md` only if ownership is unclear |

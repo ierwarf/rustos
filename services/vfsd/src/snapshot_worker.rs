@@ -446,10 +446,9 @@ extern "C" fn snapshot_worker_entry() -> ! {
         // read.
         // The caller of this snapshot stops waiting at the request's end; every
         // storaged chunk call below is bounded by it.
-        let result = {
-            let _operation_end =
-                super::operation_end::enter(super::block::current_tid(), job.request.deadline_ns);
-            super::open_executable_snapshot(&job.request, &job.control)
+        let result = match super::operation_end::enter(super::block::current_tid(), job.request.deadline_ns) {
+            Some(_operation_end) => super::open_executable_snapshot(&job.request, &job.control),
+            None => Err(super::EAGAIN),
         }
         .map(|snapshot| CompletedSnapshot {
             snapshot,

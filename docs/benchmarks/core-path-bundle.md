@@ -185,6 +185,21 @@ dequeue다. 마지막 구간은 큐가 꽉 찼을 때의 송신자 대기까지 
 지연을 보증하지 않는다. 두 분포는 개별 이벤트↔프레임 1:1이 아니므로
 서로의 p99를 더하지 않는다.
 
+동결한 프레임 및 handoff 레코드는 각각 단일 debug admission으로 내보낸다.
+미수락(`EAGAIN`)만 배치의 제한 시간 안에 재시도하고, 부분 수락이나 누락은
+성공 END로 보고하지 않는다. 디버그 전송 대기는 측정에 포함하지 않는다.
+보조 DVM receipt까지 필요한 원인 분석은
+`tools/bench/summarize-input-tail.py --show-tail --require-dvm --include-handoff LOG`으로
+p99와 최대 프레임을 정확한 frame identity에 연결한다. 직전 **입력 프레임**의
+in-flight 구간과의 겹침을 같은 RustOS 시계에서만 계산하며, 겹침이 대기의
+원인을 단독 증명하지는 않는다. DVM 시계값을 RustOS 시각에서 빼지 않는다.
+
+실험용 Cloud Hypervisor 빌드는 `RUSTOS_CH_GPU_BOUNDED_CONTROL=1`에서
+virtio-gpu 제어 큐를 최대 8개 명령 또는 500 µs 단위로 다시 넘겨준다. 한 명령
+실행 중에는 선점하지 않으며 완료 fence 검증은 동일하다. 최종 used queue와
+인터럽트를 공개한 뒤 남은 명령을 스스로 깨운다. uiserver 통합 깨우기 옵션과
+독립이고 기본 GPU 동작을 바꾸지 않는다.
+
 UI의 **cursor가 실제 변한 input drain**에서 시작해, 그 이후 최신 cursor scene을
 포함한 accepted GPU frame의 render/present receipts를 모두 검증한 직후까지
 잰다. warmup 16개 input-bearing frame의 completion을 받은 뒤 128개 frame의

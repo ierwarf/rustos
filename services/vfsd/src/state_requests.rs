@@ -17,7 +17,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_VFSD_OP_DIRECTORY_CURSOR, COMMERCIAL_MAX_VFSD_OP_FD_TABLE_PLAN,
     COMMERCIAL_MAX_VFSD_OP_FILE_CURSOR, COMMERCIAL_MAX_VFSD_OP_METADATA_POLICY,
     COMMERCIAL_MAX_VFSD_OP_MOUNT_GRAPH, COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH,
-    COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE, IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER,
+    COMMERCIAL_MAX_VFSD_OP_PATH_RESOLVE, IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_UISERVER,
     LINUX_STATX_SIZE, LINUX_STAT_SIZE, SYSCALL_OFFLOAD_OP_LINUX_ACCESS,
     SYSCALL_OFFLOAD_OP_LINUX_CHDIR, SYSCALL_OFFLOAD_OP_LINUX_CLOSE, SYSCALL_OFFLOAD_OP_LINUX_DUP,
     SYSCALL_OFFLOAD_OP_LINUX_FCNTL, SYSCALL_OFFLOAD_OP_LINUX_GETCWD,
@@ -117,13 +117,13 @@ impl VfsState {
                     vfs_descriptor("mount-graph", request.header.op, mount_generation, 0);
             }
             COMMERCIAL_MAX_VFSD_OP_MOUNT_READY_WATCH => {
-                // Only the two consumers of the boot-volume edge may enrol; the
-                // sender is already proven to be `subject_pid`. The reply is the
-                // per-mount ready snapshot sampled under the enrolment.
+                // Only uiserver and runtimed consume the boot-volume edge.
+                // The sender is already proven to be `subject_pid`. The reply
+                // is the ready snapshot sampled under the enrolment.
                 let pid = request.header.subject_pid;
                 let owner = if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_UISERVER, pid) >= 0 {
                     vfsd::mount_ready::WatchOwner::UiServer
-                } else if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, pid) >= 0 {
+                } else if rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSION_RUNTIME, pid) >= 0 {
                     vfsd::mount_ready::WatchOwner::SessionRuntime
                 } else {
                     response.status = EACCES;

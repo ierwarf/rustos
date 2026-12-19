@@ -18,6 +18,8 @@ rustos-image-admission = { path = "../../libs/rustos-image-admission" }
 rustos-library-cache-policy = { path = "../../libs/rustos-library-cache-policy" }
 rustos-release-verifier = { path = "../../libs/rustos-release-verifier" }
 rustos-user-abi = { path = "../../libs/rustos-user-abi" }
+# Staging checks the exact catalog wire that the runtime will consume.
+runtime-control = { path = "../../libs/runtime-control" }
 session-profile = { path = "../../libs/session-profile" }
 driver-domain-protocol = { path = "../../libs/driver-domain-protocol" }
 ed25519-dalek = "2"
@@ -31,7 +33,3 @@ storage-core = { path = "../../libs/storage-core" }
 tempfile = "3"
 toml = "0.8"
 walkdir = "2"
-
-[dev-dependencies]
-# Round-trip witness: what the stage writers emit is what runtime-control reads.
-runtime-control = { path = "../../libs/runtime-control" }

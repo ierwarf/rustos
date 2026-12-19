@@ -600,7 +600,7 @@ pub(crate) fn start_launcher_program_loader() -> Receiver<Vec<LauncherProgram>> 
         move || {
             let mut shown = load_launcher_programs();
             let _ = sender.send(shown.clone());
-            crate::input_loop::wake_main_loop();
+            crate::ui_wait::wake_main_loop();
             // timing(backoff): initial external-app rescan delay while waiting for C: mount.
             let mut delay = std::time::Duration::from_secs(1);
             loop {
@@ -616,7 +616,7 @@ pub(crate) fn start_launcher_program_loader() -> Receiver<Vec<LauncherProgram>> 
                     return;
                 }
                 shown = next;
-                crate::input_loop::wake_main_loop();
+                crate::ui_wait::wake_main_loop();
             }
         },
     )

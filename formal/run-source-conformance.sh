@@ -689,7 +689,7 @@ if ! grep -Fq 'let generation = state.session_runtime.output_generation();' \
 fi
 # The runtimed control socket is deliberately non-blocking so a dead peer cannot
 # hang connect. That makes a short read/write spin unless it waits on the
-# descriptor: uiserver and sessiond issue these RPCs on their own hot paths, and
+# descriptor: clients issue these RPCs on their own hot paths, and
 # a yield loop here burns a core against the very service it is waiting for.
 runtime_rpc_body="$(
     sed -n '/^fn write_all_retry_until(/,/^}/p;/^fn read_exact_retry_until(/,/^}/p' \
@@ -753,8 +753,8 @@ if ! rg -Fq 'socket::service_running_program_watchers(&mut broker.connections, &
     echo 'the runtimed loop must publish the running-set edge to parked watchers every pass' >&2
     static_failures=$((static_failures + 1))
 fi
-# uiserver and sessiond were the two permanent pollers of that set. Each paid a
-# full snapshot round trip per interval, forever, to be told nothing changed.
+# The running-set watcher parks on the edge rather than fetching an unchanged
+# snapshot on every interval.
 uiserver_sync_body="$(
     sed -n '/^fn runtime_sync_worker(/,/^}/p' services/uiserver/src/runtime_sync.rs
 )"
@@ -762,16 +762,6 @@ if ! grep -Fq 'runtime.watch_running_programs(observed_digest, RUNTIME_WATCH_WAI
     <<<"$uiserver_sync_body" \
     || grep -Fq 'snapshot_running_programs()' <<<"$uiserver_sync_body"; then
     echo 'the uiserver runtime sync must park on the running-set change edge, not poll a snapshot' >&2
-    static_failures=$((static_failures + 1))
-fi
-sessiond_observe_body="$(
-    sed -n '/^fn observe_running_programs(/,/^}/p' services/sessiond/src/main.rs
-)"
-if ! grep -Fq 'runtime.watch_running_programs(*observed_digest, watch_wait(pending, retry_after))' \
-    <<<"$sessiond_observe_body" \
-    || ! grep -Fq '*observed_digest = digest;' <<<"$sessiond_observe_body" \
-    || grep -Fq 'snapshot_running_programs()' <<<"$sessiond_observe_body"; then
-    echo 'sessiond must park on the running-set change edge with an owned deadline, even while a launch is pending' >&2
     static_failures=$((static_failures + 1))
 fi
 # Rootd has the same lifecycle/control split as runtimed: its bounded drain may
@@ -796,6 +786,9 @@ smp_ring3_option_body="$(sed -n '/^    if options.smp_ring3_qualification {/,/^ 
 ordinary_catalog_body="$(sed -n '/^pub(super) fn load_launch_catalog/,/^\/\/\/ Reconciles the private/p' services/runtimed/src/catalog.rs)"
 qualification_reconcile_body="$(sed -n '/^pub(super) fn reconcile_kvm_smp_qualification_into_state/,/^fn defer_qualification_catalog_retry/p' services/runtimed/src/catalog.rs)"
 qualification_candidate_body="$(sed -n '/^fn qualification_catalog_candidate/,/^fn validate_ui_bootstrap_metadata/p' services/runtimed/src/catalog.rs)"
+runtimed_failed_spawn_retire_body="$(sed -n '/^fn retire_failed_spawn_or_abort(/,/^fn complete_retire_attempt(/p' services/runtimed/src/spawn.rs | sed '$d')"
+runtimed_retire_completion_body="$(sed -n '/^fn complete_retire_attempt(/,/^fn settle_retired_child(/p' services/runtimed/src/spawn.rs | sed '$d')"
+runtimed_terminal_reap_body="$(sed -n '/^fn reap_terminal_batch(/,/^pub(super) fn next_idle_delay(/p' services/runtimed/src/spawn.rs)"
 dvm_read_only_header_body="$(sed -n '/^fn dvm_read_only_block_header(/,/^fn create_dvm_block_aperture/p' tools/xtask/src/kvm/layout/block_transport.rs)"
 dvm_snapshot_sync_body="$(sed -n '/^fn sync_private_dvm_block_snapshot(/,/^fn create_dvm_block_aperture/p' tools/xtask/src/kvm/layout/block_transport.rs)"
 dvm_block_create_body="$(sed -n '/^fn create_dvm_block_aperture(/,/^fn rotate_dvm_block_epoch/p' tools/xtask/src/kvm/layout/block_transport.rs)"
@@ -1115,7 +1108,12 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || rg -Fq 'entry.private_smp_qualification.is_some()' services/runtimed/src/socket.rs \
     || ! rg -Fq 'if !state.ui_ready && !may_precede_ui_ready' services/runtimed/src/socket.rs \
     || ! rg -Fq 'bind_then_activate_spawned_process(' services/runtimed/src/spawn.rs \
-    || ! rg -Fq 'retire_failed_spawn_or_abort(pid, stage.cleanup_stage())' services/runtimed/src/spawn.rs \
+    || ! rg -Fq 'retire_launch_failure(state, pid, stage.cleanup_stage(), err)' services/runtimed/src/spawn.rs \
+    || ! grep -Fq 'record_watched_retirement(watch)' <<<"$runtimed_failed_spawn_retire_body" \
+    || grep -Fq 'exit_watch::cancel(' <<<"$runtimed_failed_spawn_retire_body" \
+    || ! grep -Fq 'UNRETIRED.await_exit_after_signal(pid)' <<<"$runtimed_retire_completion_body" \
+    || ! grep -Fq 'settle_retired_child(pid, Some(watch.generation))' <<<"$runtimed_terminal_reap_body" \
+    || ! rg -Fq 'UNRETIRED.defer_refund(pid, session)' services/runtimed/src/spawn.rs \
     || ! grep -Fq 'smp_qualification_bind_shape_valid(&args)' <<<"$smp_bind_body" \
     || ! grep -Fq 'live_user_process_identity_with_exact_exec_path(' <<<"$smp_bind_body" \
     || ! grep -Fq 'live_sessiond_endpoint_matches(owner_identity, endpoint_epoch)' <<<"$smp_bind_body" \
@@ -2815,7 +2813,7 @@ runtime-control-authority/RuntimeControlAuthority|runtimed|runtime_transactions:
 service-mutation-recovery/ServiceMutationRecovery|runtimed|runtime_transactions::tests::replay_returns_original_late_commit_without_a_second_admission
 service-mutation-recovery/ServiceMutationRecovery|runtimed|runtime_transactions::tests::evicted_finished_identity_cannot_acquire_an_extended_deadline
 service-mutation-recovery/ServiceMutationRecovery|runtimed|runtime_transactions::tests::unknown_records_remain_bounded_and_expire_without_readmitting_old_ids
-service-mutation-recovery/ServiceMutationRecovery|sessiond|tests::uncertain_startup_launch_is_held_and_never_automatically_recreated
+service-mutation-recovery/ServiceMutationRecovery|runtimed|spawn::launch_bookkeeping_tests::unknown_automatic_launch_is_held_and_never_automatically_recreated
 service-mutation-recovery/ServiceMutationRecovery|uiserver|app::launch::tests::server_restart_unknown_never_resubmits_the_action
 product-boot/ProductBoot|runtimed|spawn::launch_bookkeeping_tests::rpc_launch_is_not_committed_until_worker_finishes_and_is_replayable
 runtime-control-authority/RuntimeControlAuthority|runtimed|socket::tests::partial_background_client_never_busy_waits_the_policy_loop
@@ -2898,8 +2896,8 @@ network-payload-session/NetworkPayloadSession|driver-domain-protocol|tests::dvm_
 post-init-supervisor-recovery/PostInitSupervisorRecovery|rootd|tests::reporter_exit_cascades_and_capability_requires_live_reporter_chain|host-test
 trusted-ui-boundary/TrustedUiBoundary|uiserver|sys::tests::trusted_ui_status_fails_closed_for_every_current_scanout
 ui-frame-budget/UiFrameBudget|uiserver|gpu_runtime::tests::frame_deadline_is_spacing_from_submission_not_a_phase_grid
-ui-main-loop-wakeup/UiMainLoopWakeup|uiserver|input_loop::tests::prequeued_wake_never_commits_a_timeout_sleep
-ui-main-loop-wakeup/UiMainLoopWakeup|uiserver|input_loop::tests::coalesced_notification_tokens_still_advance_readiness_generation
+ui-main-loop-wakeup/UiMainLoopWakeup|uiserver|ui_wait::tests::prequeued_wake_never_commits_a_timeout_sleep
+ui-main-loop-wakeup/UiMainLoopWakeup|uiserver|ui_wait::tests::coalesced_notification_tokens_still_advance_readiness_generation
 ui-main-loop-wakeup/UiMainLoopWakeup|kernel-hal|arch::rtc::tests::sleep_waiter_update_expiry_and_cancel_preserve_exact_task_ownership
 ui-main-loop-wakeup/UiMainLoopWakeup|wayclick|damage_tests::first_frame_marker_is_the_user_visible_boot_terminal
 ui-input-motion/UiInputMotion|uiserver|input_loop::tests::relative_reversal_preserves_stepwise_clamp_at_display_edge

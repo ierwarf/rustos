@@ -269,12 +269,6 @@ struct DeferredLocalPoll {
 const NETD_MAX_IDLE_WAIT_MS: u64 =
     rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DvmSessionTransition {
-    Grant,
-    Revoke,
-}
-
 #[cfg(test)]
 mod dvm_session_policy_tests;
 

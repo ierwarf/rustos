@@ -1,5 +1,8 @@
 # Polling removal, lane p1 (rootd, initd, sessiond, devmgrd, pagerd, procd, loaderd, driver-domain-host)
 
+> Historical audit: the optional standalone sessiond launcher was later retired.
+> The stable session policy endpoint still belongs to runtimed.
+
 Scope: `services/{rootd,initd,sessiond,devmgrd,pagerd,procd,loaderd}`,
 `libs/{observability-client,driver-domain-host,driver-domain-protocol,runtime-control,session-profile}`.
 Contract references: `docs/ai/service-concurrency-contract.md`,
@@ -12,7 +15,7 @@ Contract references: `docs/ai/service-concurrency-contract.md`,
 | initd supervisor idle turn (`services/initd/src/main.rs`) | `thread::sleep(10 ms)` every pass | `ChildHub::wait_for_exit(epoch, supervisor_wait(..))`: parks on a futex epoch word until a child exit is published or the nearest deadline it owns (startup deadline, 100 ms lease reconciliation, update poll, retry backoffs, secondary-service defer) |
 | rootd post-init supervisor | 10 ms receive slices to look for process exits | The kernel queues lifecycle evidence, releases the queue lock, then notifies the live rootd endpoint. The receive deadline is the minimum of restart, health, update, orphan, readiness, pressure watchdog/census fallback, and realm retry due times. Bootstrap keeps its separate readiness cadence. |
 | initd child reaping | `wait4(WNOHANG)` on every 10 ms pass | `initd-reaper` thread blocks in `wait4(-1, 0)`, publishes `(pid, status)` then bumps the exit epoch; parks on the spawn epoch while no child exists (`child_events.rs`, `child_signals.rs`) |
-| sessiond pending launch (`services/sessiond/src/main.rs`) | full `snapshot_running_programs` round trip + `sleep(8 ms)` per pass while a launch was pending | the runtimed change watch carries the digest across passes; the wait is bounded by the launch's own deadline (`watch_wait`: settle once seen running, start timeout before that) |
+| Retired standalone launcher (historical) | full `snapshot_running_programs` round trip + `sleep(8 ms)` per pass while a launch was pending | It switched to the `runtimed` change watch before retirement; the signed automatic policy is now supervised directly in `runtimed`. |
 | driver-domain-host ivshmem broker (`ivshmem.rs`) | nonblocking accept/peek + `sleep(100 ms)` loop; `wait_for_peer_count` slept 10 ms slices | `poll(listener, shutdown eventfd, peer sockets)` with no timeout; peer count published under a mutex/condvar that the waiters park on; shutdown writes an eventfd |
 | rootd pressure thread (`services/rootd/src/main.rs`) | `sleep(20 ms)` census loop | parks on a private endpoint that the kernel latches on every free-page edge at the reserve (`SYS_RUSTOS_ROOTD_MEMORY_BROKER` with `FLAG_SUBSCRIBE_PRESSURE`). Idle waits end on the edge or the 250 ms watchdog beat; while pressure is engaged (kernel latch low, free at/below the reserve, a kill settling, the env-gated limit probe, a failed census or no subscription) it keeps the 20 ms pace the governor's settle windows need |
 | pagerd library custodian (`services/pagerd/src/main.rs`) | `library_pressure` read every 100 ms | subscribes with `LIBRARY_OBJECT_OP_PRESSURE_SUBSCRIBE` at its 32x-reserve high water and parks on the latched endpoint with a 30 s re-read backstop; objects remaining while still short are retired at a 100 ms pace |

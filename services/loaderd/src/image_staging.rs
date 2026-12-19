@@ -14,7 +14,7 @@ use core::fmt::Write;
 use loaderd::launch_leases::{LaunchLeases, LeaseError};
 use loaderd::staging::{after_main, preparation_due, receiver_completion_endpoint, snapshot_stage_end, AfterMain, StageStats};
 use rustos_user_abi::syscall::{LoaderSpawnRequest, LoaderSpawnResponse, EXECUTABLE_IMAGE_TRANSFER_WINDOW_BYTES,
-    IPC_SERVICE_SESSIOND, LOADER_REQUEST_ABI_VERSION, LOADER_OP_SPAWN_EXEC, LOADER_OP_POLL_WORK, LOADER_OP_CANCEL_WORK,
+    IPC_SERVICE_SESSION_RUNTIME, LOADER_REQUEST_ABI_VERSION, LOADER_OP_SPAWN_EXEC, LOADER_OP_POLL_WORK, LOADER_OP_CANCEL_WORK,
     LOADER_OP_VALIDATE_IMAGE, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
     LOADER_APPLICATION_WORK_MAX_LEASE_MS, LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER};
 use rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS;
@@ -227,7 +227,7 @@ impl ImageStaging {
         if request.deadline_ns - now > LOADER_APPLICATION_WORK_MAX_LEASE_MS * NANOS_PER_MILLI { return Err(EINVAL); }
         self.leases.check_available().map_err(errno)?;
         let application = request.op == LOADER_OP_SPAWN_EXEC
-            && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, owner.0) >= 0;
+            && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSION_RUNTIME, owner.0) >= 0;
         if application && (placement.is_some() || !applications.realm_configured()) { return Err(EACCES); }
         let path = request_text(&request.exec_path, request.exec_path_len as usize)?;
         let end = snapshot_stage_end(now, request.deadline_ns);

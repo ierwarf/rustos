@@ -1,7 +1,7 @@
 //! Device namespace, open-rights, and ioctl-routing policy service.
 //!
 //! - **Owner:** `devmgrd` owns device discovery names and the device policy
-//!   decision; `sessiond` and `uiserver` own their delegated policy classes.
+//!   decision; `runtimed` and `uiserver` own their delegated policy classes.
 //! - **Boundary:** IPC sender identity, envelopes, paths, device IDs, rights,
 //!   ioctl numbers, nested replies, and delegated service epochs are untrusted.
 //! - **Lifecycle:** Admit one request, delegate through a bounded worker when
@@ -48,7 +48,7 @@ use rustos_user_abi::syscall::{
     DevmgrdDeviceIoctlResponse, DevmgrdDeviceOpenRequest, DevmgrdDeviceOpenResponse,
     DevmgrdIpcRequest, DevmgrdIpcResponse, DevmgrdNodeEntry, DevmgrdRenderPolicyRequest,
     DevmgrdRenderPolicyResponse, IPC_ABI_VERSION, IPC_MAX_INLINE_BYTES,
-    IPC_SERVICE_DEVMGRD, IPC_SERVICE_SESSIOND, IPC_SERVICE_UISERVER, IpcReplyWithHandlesArgs,
+    IPC_SERVICE_DEVMGRD, IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_UISERVER, IpcReplyWithHandlesArgs,
     RustosDeviceIoctlBrokerArgs, RustosDeviceOpenBrokerArgs, RustosIpcValidateServiceOwnerArgs,
     SYS_RUSTOS_DEVICE_IOCTL_BROKER, SYS_RUSTOS_DEVICE_OPEN_BROKER, SYS_RUSTOS_IPC_CALL_BOUNDED,
     SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
@@ -56,12 +56,13 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_IPC_VALIDATE_SERVICE_OWNER, identity_is_exact_sender,
 };
 
+use rustos_user_abi::console::console_ioctl_commits_session;
 use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 
 const RECV_BACKOFF: Duration = Duration::from_millis(10);
 const SYS_GETPID: u64 = 39;
 const SYS_GETTID: u64 = 186;
-const SESSIOND_IOCTL_WORKERS: usize = 4;
+const SESSION_RUNTIME_IOCTL_WORKERS: usize = 4;
 const UISERVER_IOCTL_WORKERS: usize = 1;
 const IOCTL_WORKER_QUEUE_CAPACITY: usize = 8;
 // Include active calls as well as queued calls; each provider has its own quota.
@@ -154,10 +155,10 @@ fn main() {
     // that window. The caller then abandoned its reply capability, this
     // service's late reply was rejected, and the capability it carried was
     // never installed, which surfaced much later as a permission error.
-    let worker_pools = start_ioctl_workers("sessiond", SESSIOND_IOCTL_WORKERS).and_then(|session| {
+    let worker_pools = start_ioctl_workers("session-runtime", SESSION_RUNTIME_IOCTL_WORKERS).and_then(|session| {
         start_ioctl_workers("uiserver", UISERVER_IOCTL_WORKERS).map(|display| (session, display))
     });
-    let (sessiond_workers, uiserver_workers) = match worker_pools {
+    let (session_runtime_workers, uiserver_workers) = match worker_pools {
         Ok(workers) => workers,
         Err(errno) => {
             // A worker spawn failure previously panicked inside thread::spawn,
@@ -195,7 +196,7 @@ fn main() {
     }
     serve(
         endpoint as u64,
-        &sessiond_workers,
+        &session_runtime_workers,
         &uiserver_workers,
         &app_buffers,
         &render_policy,
@@ -262,7 +263,7 @@ const _: () = {
 
 fn serve(
     endpoint: u64,
-    sessiond_workers: &IoctlWorkers,
+    session_runtime_workers: &IoctlWorkers,
     uiserver_workers: &IoctlWorkers,
     app_buffers: &app_buffer::Worker,
     render_policy: &render_policy::RenderPolicyManager,
@@ -317,17 +318,12 @@ fn serve(
             }
             size if size == size_of::<DevmgrdDeviceIoctlRequest>() => {
                 let request = read_unaligned::<DevmgrdDeviceIoctlRequest>(&request);
-                if request.pid == 18
-                    && request.request == rustos_user_abi::device::DISPLAY_IOCTL_GET_INFO
-                {
-                    debug_line(format!("devmgrd: ui display get-info op={}", request.op).as_str());
-                }
                 if !identity_is_exact_sender(request.pid, request.tid, sender_pid, sender_tid) {
                     reply_device_ioctl_status(reply_cap, libc::EACCES)
                 } else if let Some(workers) = match delegated_ioctl_lane(&request, |pid| {
                     process_owns_live_service(pid, IPC_SERVICE_UISERVER)
                 }) {
-                    Some(IoctlLane::Sessiond) => Some(sessiond_workers),
+                    Some(IoctlLane::SessionRuntime) => Some(session_runtime_workers),
                     Some(IoctlLane::Uiserver) => Some(uiserver_workers),
                     None => None,
                 } {
@@ -456,23 +452,21 @@ fn reply_device_ioctl(
         op: DEVMGRD_IPC_OP_IOCTL_AUTHORIZE,
         ..DevmgrdDeviceIoctlResponse::default()
     };
-    response.status = if let Some(IoctlPolicyOwner::Sessiond(op)) =
-        ioctl_policy_owner(request.request)
-    {
-        if sessiond_executes_ioctl(request.request) {
+    response.status = match ioctl_policy_owner(request.request) {
+        Some(IoctlPolicyOwner::SessionRuntime(op)) => {
             match deadline
                 .ok_or(libc::EACCES)
-                .and_then(|deadline| call_sessiond_ioctl(op, request, deadline))
+                .and_then(|deadline| call_session_runtime_ioctl(op, request, deadline))
             {
-                Ok(session_response) => {
-                    response.value = session_response.value0;
-                    let payload_len = session_response.payload_len as usize;
+                Ok(runtime_response) => {
+                    response.value = runtime_response.value0;
+                    let payload_len = runtime_response.payload_len as usize;
                     if payload_len <= response.payload.len()
-                        && payload_len <= session_response.payload.len()
+                        && payload_len <= runtime_response.payload.len()
                     {
-                        response.payload_len = session_response.payload_len;
+                        response.payload_len = runtime_response.payload_len;
                         response.payload[..payload_len]
-                            .copy_from_slice(&session_response.payload[..payload_len]);
+                            .copy_from_slice(&runtime_response.payload[..payload_len]);
                         0
                     } else {
                         libc::EINVAL
@@ -481,18 +475,15 @@ fn reply_device_ioctl(
                 Err(errno) => {
                     if request.request == rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS {
                         debug_line(
-                            format!("devmgrd: console set focus via sessiond failed errno={errno}")
+                            format!("devmgrd: console set focus via runtimed failed errno={errno}")
                                 .as_str(),
                         );
                     }
                     errno
                 }
             }
-        } else {
-            authorize_and_broker_ioctl(request, &mut response, deadline)
         }
-    } else {
-        authorize_and_broker_ioctl(request, &mut response, deadline)
+        _ => authorize_and_broker_ioctl(request, &mut response, deadline),
     };
     syscall3(
         SYS_RUSTOS_IPC_REPLY,
@@ -759,10 +750,8 @@ fn authorize_ioctl_request(
         return Err(libc::EINVAL);
     }
     match ioctl_policy_owner(request.request) {
-        Some(IoctlPolicyOwner::Sessiond(_)) if sessiond_broker_commits_ioctl(request.request) => {
-            Ok(())
-        }
-        Some(IoctlPolicyOwner::Sessiond(_)) => Err(libc::ENOTTY),
+        Some(IoctlPolicyOwner::SessionCommit) => Ok(()),
+        Some(IoctlPolicyOwner::SessionRuntime(_)) => Err(libc::ENOTTY),
         Some(IoctlPolicyOwner::Uiserver(op)) => {
             // Uiserver is the sole display-policy owner. Re-entering its own
             // receive endpoint for metadata/atlas setup creates a synchronous
@@ -810,28 +799,7 @@ fn validate_ioctl_route_request(request: &DevmgrdDeviceIoctlRequest) -> Result<(
     Ok(())
 }
 
-fn sessiond_executes_ioctl(request_number: u64) -> bool {
-    matches!(
-        request_number,
-        rustos_user_abi::console::CONSOLE_IOCTL_GET_STATE
-            | rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSIONS
-            | rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSION_OUTPUT
-            | rustos_user_abi::console::CONSOLE_IOCTL_SEND_INPUT_EVENT
-            | rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS
-    )
-}
-
-fn sessiond_broker_commits_ioctl(request_number: u64) -> bool {
-    matches!(
-        request_number,
-        rustos_user_abi::console::CONSOLE_IOCTL_CREATE_SESSION
-            | rustos_user_abi::console::CONSOLE_IOCTL_CLOSE_SESSION
-            | rustos_user_abi::console::CONSOLE_IOCTL_BIND_CURRENT_SESSION
-            | rustos_user_abi::console::CONSOLE_IOCTL_SET_SESSION_STATE
-    )
-}
-
-fn call_sessiond_ioctl(
+fn call_session_runtime_ioctl(
     op: u16,
     ioctl_request: &DevmgrdDeviceIoctlRequest,
     deadline: AbsoluteDeadline,
@@ -847,7 +815,7 @@ fn call_sessiond_ioctl(
     {
         return Err(libc::EINVAL);
     }
-    let endpoint = syscall1(SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, IPC_SERVICE_SESSIOND);
+    let endpoint = syscall1(SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, IPC_SERVICE_SESSION_RUNTIME);
     if endpoint <= 0 {
         let errno = if endpoint < 0 {
             (-endpoint).try_into().unwrap_or(libc::EIO)
@@ -856,7 +824,7 @@ fn call_sessiond_ioctl(
         };
         if ioctl_request.request == rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS {
             debug_line(
-                format!("devmgrd: sessiond lookup failed endpoint={endpoint} errno={errno}")
+                format!("devmgrd: runtimed lookup failed endpoint={endpoint} errno={errno}")
                     .as_str(),
             );
         }
@@ -880,7 +848,7 @@ fn call_sessiond_ioctl(
     if result < 0 {
         let errno = (-result) as i32;
         if ioctl_request.request == rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS {
-            debug_line(format!("devmgrd: sessiond call failed errno={errno}").as_str());
+            debug_line(format!("devmgrd: runtimed call failed errno={errno}").as_str());
         }
         return Err(errno);
     }
@@ -898,7 +866,8 @@ fn call_sessiond_ioctl(
 
 #[derive(Clone, Copy)]
 enum IoctlPolicyOwner {
-    Sessiond(u16),
+    SessionRuntime(u16),
+    SessionCommit,
     Uiserver(u16),
 }
 
@@ -916,26 +885,23 @@ fn ioctl_policy_owner(request_number: u64) -> Option<IoctlPolicyOwner> {
         ),
         rustos_user_abi::console::CONSOLE_IOCTL_GET_STATE
         | rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSIONS => Some(
-            IoctlPolicyOwner::Sessiond(COMMERCIAL_MAX_SESSIOND_OP_SESSION_GRAPH),
+            IoctlPolicyOwner::SessionRuntime(COMMERCIAL_MAX_SESSIOND_OP_SESSION_GRAPH),
         ),
-        rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS => Some(IoctlPolicyOwner::Sessiond(
+        rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS => Some(IoctlPolicyOwner::SessionRuntime(
             COMMERCIAL_MAX_SESSIOND_OP_FOREGROUND_FOCUS,
         )),
         rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSION_OUTPUT
-        | rustos_user_abi::console::CONSOLE_IOCTL_SEND_INPUT_EVENT
-        | rustos_user_abi::console::CONSOLE_IOCTL_CREATE_SESSION
-        | rustos_user_abi::console::CONSOLE_IOCTL_CLOSE_SESSION
-        | rustos_user_abi::console::CONSOLE_IOCTL_BIND_CURRENT_SESSION
-        | rustos_user_abi::console::CONSOLE_IOCTL_SET_SESSION_STATE => Some(
-            IoctlPolicyOwner::Sessiond(COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE),
+        | rustos_user_abi::console::CONSOLE_IOCTL_SEND_INPUT_EVENT => Some(
+            IoctlPolicyOwner::SessionRuntime(COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE),
         ),
+        request if console_ioctl_commits_session(request) => Some(IoctlPolicyOwner::SessionCommit),
         _ => None,
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IoctlLane {
-    Sessiond,
+    SessionRuntime,
     Uiserver,
 }
 
@@ -949,9 +915,7 @@ fn delegated_ioctl_lane(
         return None;
     }
     match ioctl_policy_owner(request.request) {
-        Some(IoctlPolicyOwner::Sessiond(_)) if sessiond_executes_ioctl(request.request) => {
-            Some(IoctlLane::Sessiond)
-        }
+        Some(IoctlPolicyOwner::SessionRuntime(_)) => Some(IoctlLane::SessionRuntime),
         // Keep the exact owner's self path off the queue. The display worker
         // may already be blocked waiting for this owner to answer.
         Some(IoctlPolicyOwner::Uiserver(_)) if !owns_display_policy(request.pid) => {
@@ -962,22 +926,20 @@ fn delegated_ioctl_lane(
 }
 
 fn ioctl_route(request_number: u64) -> u64 {
-    if ioctl_requires_sessiond_tty_policy(request_number) {
+    if ioctl_uses_runtime_tty_policy(request_number) {
         return DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY;
     }
     if ioctl_is_direct_hot_path(request_number) {
         return DEVMGRD_IOCTL_ROUTE_DIRECT;
     }
-    if sessiond_broker_commits_ioctl(request_number) {
-        return DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT;
-    }
     match ioctl_policy_owner(request_number) {
+        Some(IoctlPolicyOwner::SessionCommit) => DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT,
         Some(_) => DEVMGRD_IOCTL_ROUTE_DEVMGRD,
         None => DEVMGRD_IOCTL_ROUTE_DIRECT,
     }
 }
 
-fn ioctl_requires_sessiond_tty_policy(request_number: u64) -> bool {
+fn ioctl_uses_runtime_tty_policy(request_number: u64) -> bool {
     matches!(
         request_number,
         DEVMGRD_IOCTL_LINUX_TTY_TCGETS
@@ -1131,35 +1093,33 @@ fn dispatch_commercial_request(
             response.value1 = policy.rights;
             Ok(())
         }
-        COMMERCIAL_MAX_DEVMGRD_OP_IOCTL_AUTHORIZE => match ioctl_policy_owner(request.arg0) {
-            Some(IoctlPolicyOwner::Sessiond(op)) => {
-                response.value0 = request.arg0;
-                response.value1 = op as u64;
-                response.descriptor_count = 1;
-                response.descriptors[0] = CommercialMaxProtocolDescriptorWire {
-                    protocol: COMMERCIAL_MAX_PROTOCOL_SESSIOND,
-                    op,
-                    service_id: IPC_SERVICE_SESSIOND,
-                    value0: request.arg0,
-                    ..CommercialMaxProtocolDescriptorWire::default()
-                };
-                Ok(())
-            }
-            Some(IoctlPolicyOwner::Uiserver(op)) => {
-                response.value0 = request.arg0;
-                response.value1 = op as u64;
-                response.descriptor_count = 1;
-                response.descriptors[0] = CommercialMaxProtocolDescriptorWire {
-                    protocol: COMMERCIAL_MAX_PROTOCOL_UISERVER,
-                    op,
-                    service_id: IPC_SERVICE_UISERVER,
-                    value0: request.arg0,
-                    ..CommercialMaxProtocolDescriptorWire::default()
-                };
-                Ok(())
-            }
-            None => Err(libc::ENOTTY),
-        },
+        COMMERCIAL_MAX_DEVMGRD_OP_IOCTL_AUTHORIZE => {
+            let (protocol, op, service_id) = match ioctl_policy_owner(request.arg0) {
+                Some(IoctlPolicyOwner::SessionRuntime(op)) => {
+                    (COMMERCIAL_MAX_PROTOCOL_SESSIOND, op, IPC_SERVICE_SESSION_RUNTIME)
+                }
+                Some(IoctlPolicyOwner::SessionCommit) => (
+                    COMMERCIAL_MAX_PROTOCOL_SESSIOND,
+                    COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE,
+                    IPC_SERVICE_SESSION_RUNTIME,
+                ),
+                Some(IoctlPolicyOwner::Uiserver(op)) => {
+                    (COMMERCIAL_MAX_PROTOCOL_UISERVER, op, IPC_SERVICE_UISERVER)
+                }
+                None => return Err(libc::ENOTTY),
+            };
+            response.value0 = request.arg0;
+            response.value1 = op as u64;
+            response.descriptor_count = 1;
+            response.descriptors[0] = CommercialMaxProtocolDescriptorWire {
+                protocol,
+                op,
+                service_id,
+                value0: request.arg0,
+                ..CommercialMaxProtocolDescriptorWire::default()
+            };
+            Ok(())
+        }
         COMMERCIAL_MAX_DEVMGRD_OP_DEVICE_MAP => {
             fill_device_descriptors(response, DISPLAY_DEVICE_DESCRIPTORS);
             Ok(())
@@ -1443,9 +1403,37 @@ mod tests {
         let authorize = DEVMGRD_IPC_OP_IOCTL_AUTHORIZE;
         assert_eq!(lane(authorize, DISPLAY_IOCTL_GET_INFO, false), Some(IoctlLane::Uiserver));
         assert_eq!(lane(authorize, DISPLAY_IOCTL_GET_INFO, true), None);
-        assert_eq!(lane(authorize, CONSOLE_IOCTL_GET_STATE, false), Some(IoctlLane::Sessiond));
+        assert_eq!(lane(authorize, CONSOLE_IOCTL_GET_STATE, false), Some(IoctlLane::SessionRuntime));
         assert_eq!(lane(DEVMGRD_IPC_OP_IOCTL_ROUTE, DISPLAY_IOCTL_GET_INFO, false), None);
         assert_eq!(lane(authorize, CONSOLE_IOCTL_CREATE_SESSION, false), None);
+    }
+
+    #[test]
+    fn native_session_commits_keep_wire_descriptor_without_a_worker_hop() {
+        use rustos_user_abi::console::*;
+        for request_number in [
+            CONSOLE_IOCTL_CREATE_SESSION,
+            CONSOLE_IOCTL_CLOSE_SESSION,
+            CONSOLE_IOCTL_BIND_CURRENT_SESSION,
+            CONSOLE_IOCTL_SET_SESSION_STATE,
+        ] {
+            assert_eq!(ioctl_route(request_number), DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT);
+            let request = CommercialMaxProtocolRequest {
+                header: rustos_user_abi::syscall::CommercialMaxProtocolHeader {
+                    op: COMMERCIAL_MAX_DEVMGRD_OP_IOCTL_AUTHORIZE,
+                    ..Default::default()
+                },
+                arg0: request_number,
+                ..Default::default()
+            };
+            let mut response = CommercialMaxProtocolResponse::default();
+            assert_eq!(dispatch_commercial_request(&request, &mut response), Ok(()));
+            assert_eq!(response.descriptor_count, 1);
+            let descriptor = &response.descriptors[0];
+            assert_eq!(descriptor.protocol, COMMERCIAL_MAX_PROTOCOL_SESSIOND);
+            assert_eq!(descriptor.service_id, IPC_SERVICE_SESSION_RUNTIME);
+            assert_eq!(descriptor.op, COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE);
+        }
     }
 
     #[test]

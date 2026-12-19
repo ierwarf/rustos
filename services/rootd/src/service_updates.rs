@@ -388,9 +388,9 @@ impl UpdateBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustos_user_abi::syscall::IPC_SERVICE_SESSIOND;
+    use rustos_user_abi::syscall::IPC_SERVICE_SESSION_RUNTIME;
     fn approval(epoch: u64) -> Approval {
-        Approval { service: IPC_SERVICE_SESSIOND, epoch, digest: [7; 32],
+        Approval { service: IPC_SERVICE_SESSION_RUNTIME, epoch, digest: [7; 32],
             trial_deadline_ns: 1_000_000_000 }
     }
     #[test]
@@ -398,12 +398,12 @@ mod tests {
         let mut ledger = UpdateBook::new();
         assert_eq!(ledger.stage(approval(1), 11, 20), Ok(Phase::Staged));
         assert_eq!(ledger.arm(approval(1), 21), Ok(Phase::Armed));
-        assert_eq!(ledger.published(IPC_SERVICE_SESSIOND, 11, 22), Err(ESTALE));
-        assert_eq!(ledger.published(IPC_SERVICE_SESSIOND, 12, 23), Ok(Phase::Trial));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 12, 24), Ok(Phase::Trial));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 11, 25), Err(ESTALE));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 12, 26), Ok(Phase::Trial));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 12, 27), Ok(Phase::Committed));
+        assert_eq!(ledger.published(IPC_SERVICE_SESSION_RUNTIME, 11, 22), Err(ESTALE));
+        assert_eq!(ledger.published(IPC_SERVICE_SESSION_RUNTIME, 12, 23), Ok(Phase::Trial));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 24), Ok(Phase::Trial));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 11, 25), Err(ESTALE));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 26), Ok(Phase::Trial));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 27), Ok(Phase::Committed));
         assert_eq!(ledger.seal(approval(1)), Ok(Phase::Committed));
         assert_eq!(ledger.stage(approval(1), 12, 30), Err(ESTALE));
     }
@@ -411,15 +411,15 @@ mod tests {
     fn side_effecting_lease_and_health_transitions_have_pure_admission() {
         let mut ledger = UpdateBook::new();
         ledger.stage(approval(7), 101, 1).unwrap();
-        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSIOND, 102, 2), Err(ESTALE));
+        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSION_RUNTIME, 102, 2), Err(ESTALE));
         ledger.arm(approval(7), 3).unwrap();
-        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSIOND, 101, 4), Err(ESTALE));
-        assert_eq!(ledger.inspect(IPC_SERVICE_SESSIOND).unwrap().phase, Phase::Armed);
-        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSIOND, 102, 5), Ok(()));
-        ledger.published(IPC_SERVICE_SESSIOND, 102, 5).unwrap();
-        assert_eq!(ledger.may_accept_health(IPC_SERVICE_SESSIOND, 101, 6), Err(ESTALE));
-        assert_eq!(ledger.may_accept_health(IPC_SERVICE_SESSIOND, 102, 6), Ok(()));
-        assert_eq!(ledger.inspect(IPC_SERVICE_SESSIOND).unwrap().phase, Phase::Trial);
+        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSION_RUNTIME, 101, 4), Err(ESTALE));
+        assert_eq!(ledger.inspect(IPC_SERVICE_SESSION_RUNTIME).unwrap().phase, Phase::Armed);
+        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSION_RUNTIME, 102, 5), Ok(()));
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 102, 5).unwrap();
+        assert_eq!(ledger.may_accept_health(IPC_SERVICE_SESSION_RUNTIME, 101, 6), Err(ESTALE));
+        assert_eq!(ledger.may_accept_health(IPC_SERVICE_SESSION_RUNTIME, 102, 6), Ok(()));
+        assert_eq!(ledger.inspect(IPC_SERVICE_SESSION_RUNTIME).unwrap().phase, Phase::Trial);
     }
 
     #[test]
@@ -427,9 +427,9 @@ mod tests {
         let mut ledger = UpdateBook::new();
         ledger.stage(approval(2), 10, 1).unwrap();
         ledger.arm(approval(2), 2).unwrap();
-        ledger.published(IPC_SERVICE_SESSIOND, 11, 3).unwrap();
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 11, 3).unwrap();
         ledger.on_exit(11);
-        assert_eq!(ledger.inspect(IPC_SERVICE_SESSIOND).unwrap().phase, Phase::RollbackRequired);
+        assert_eq!(ledger.inspect(IPC_SERVICE_SESSION_RUNTIME).unwrap().phase, Phase::RollbackRequired);
         assert_eq!(ledger.seal(approval(2)), Err(ESTALE));
     }
 
@@ -438,18 +438,18 @@ mod tests {
         let mut ledger = UpdateBook::new();
         ledger.stage(approval(3), 10, 1).unwrap();
         ledger.arm(approval(3), 2).unwrap();
-        ledger.published(IPC_SERVICE_SESSIOND, 11, 3).unwrap();
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 11, 3).unwrap();
         ledger.on_exit(11);
-        assert_eq!(ledger.inspect(IPC_SERVICE_SESSIOND).unwrap().phase, Phase::RollbackRequired);
+        assert_eq!(ledger.inspect(IPC_SERVICE_SESSION_RUNTIME).unwrap().phase, Phase::RollbackRequired);
         // Neither the failed candidate nor the starting incarnation restores.
-        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSIOND, 11, 4), Err(ESTALE));
-        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSIOND, 10, 4), Err(ESTALE));
-        assert_eq!(ledger.published(IPC_SERVICE_SESSIOND, 12, 4), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSION_RUNTIME, 11, 4), Err(ESTALE));
+        assert_eq!(ledger.may_publish(IPC_SERVICE_SESSION_RUNTIME, 10, 4), Err(ESTALE));
+        assert_eq!(ledger.published(IPC_SERVICE_SESSION_RUNTIME, 12, 4), Ok(Phase::RollbackRequired));
         // A different pid's pulses do not count; the restored one needs three.
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 11, 5), Ok(Phase::RollbackRequired));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 12, 6), Ok(Phase::RollbackRequired));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 12, 7), Ok(Phase::RollbackRequired));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 12, 8), Ok(Phase::RolledBack));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 11, 5), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 6), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 7), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 8), Ok(Phase::RolledBack));
         assert_eq!(ledger.seal(approval(3)), Ok(Phase::RolledBack));
         // The failed epoch is burned; a later epoch can stage again.
         assert_eq!(ledger.stage(approval(3), 12, 9), Err(ESTALE));
@@ -461,14 +461,14 @@ mod tests {
         let mut ledger = UpdateBook::new();
         ledger.stage(approval(5), 10, 1).unwrap();
         ledger.rollback(approval(5)).unwrap();
-        ledger.published(IPC_SERVICE_SESSIOND, 12, 2).unwrap();
-        ledger.healthy(IPC_SERVICE_SESSIOND, 12, 3).unwrap();
-        ledger.healthy(IPC_SERVICE_SESSIOND, 12, 4).unwrap();
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 12, 2).unwrap();
+        ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 3).unwrap();
+        ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, 4).unwrap();
         ledger.on_exit(12);
-        assert_eq!(ledger.published(IPC_SERVICE_SESSIOND, 13, 5), Ok(Phase::RollbackRequired));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 13, 6), Ok(Phase::RollbackRequired));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 13, 7), Ok(Phase::RollbackRequired));
-        assert_eq!(ledger.healthy(IPC_SERVICE_SESSIOND, 13, 8), Ok(Phase::RolledBack));
+        assert_eq!(ledger.published(IPC_SERVICE_SESSION_RUNTIME, 13, 5), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 13, 6), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 13, 7), Ok(Phase::RollbackRequired));
+        assert_eq!(ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 13, 8), Ok(Phase::RolledBack));
     }
 
     #[test]
@@ -479,9 +479,9 @@ mod tests {
         // Begin, OldImagePinned, CandidateVerified.
         assert_eq!(ledger.journal.as_ref().unwrap().records(), 3);
         ledger.arm(approval(1), 2).unwrap();
-        ledger.published(IPC_SERVICE_SESSIOND, 12, 3).unwrap();
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 12, 3).unwrap();
         for tick in 4..7 {
-            ledger.healthy(IPC_SERVICE_SESSIOND, 12, tick).unwrap();
+            ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, tick).unwrap();
         }
         ledger.seal(approval(1)).unwrap();
         // Quiesced, Activated, HealthAccepted, Commit.
@@ -495,11 +495,11 @@ mod tests {
         ledger.attach_journal(UpdateJournal::new(1, 2, 3).unwrap());
         ledger.stage(approval(2), 10, 1).unwrap();
         ledger.arm(approval(2), 2).unwrap();
-        ledger.published(IPC_SERVICE_SESSIOND, 11, 3).unwrap();
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 11, 3).unwrap();
         ledger.on_exit(11);
-        ledger.published(IPC_SERVICE_SESSIOND, 12, 4).unwrap();
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 12, 4).unwrap();
         for tick in 5..8 {
-            ledger.healthy(IPC_SERVICE_SESSIOND, 12, tick).unwrap();
+            ledger.healthy(IPC_SERVICE_SESSION_RUNTIME, 12, tick).unwrap();
         }
         ledger.seal(approval(2)).unwrap();
         // 3 staging + Quiesced + Activated + RollbackRequired + RestoreBegin + RestoreComplete.
@@ -519,7 +519,7 @@ mod tests {
         // A post-init service is still gated by its trial.
         ledger.stage(approval(1), 11, 1).unwrap();
         ledger.arm(approval(1), 2).unwrap();
-        ledger.published(IPC_SERVICE_SESSIOND, 12, 3).unwrap();
-        assert_eq!(ledger.may_accept_health(IPC_SERVICE_SESSIOND, 99, 4), Err(ESTALE));
+        ledger.published(IPC_SERVICE_SESSION_RUNTIME, 12, 3).unwrap();
+        assert_eq!(ledger.may_accept_health(IPC_SERVICE_SESSION_RUNTIME, 99, 4), Err(ESTALE));
     }
 }

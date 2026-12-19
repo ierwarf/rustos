@@ -11,34 +11,25 @@ macro_rules! exit_custody {
             use source::Ledger;
 
             #[test]
-            fn runtimed_exit_watch_cancel_and_take_have_one_ledger_winner() {
+            fn runtimed_exit_watch_exact_take_has_one_ledger_winner() {
                 $run(|| {
                     let mut ledger = Ledger::default();
                     assert!(ledger.enroll_with(41, || Ok::<_, ()>(7)).unwrap());
                     let state = Arc::new(Mutex::new(ledger));
-                    let cancel_state = state.clone();
-                    let cancel = thread::spawn(move || {
-                        let mut called = false;
-                        let removed = cancel_state.lock().unwrap().cancel_with(41, || called = true);
-                        assert_eq!(removed, called);
-                        removed
-                    });
-                    let take_state = state.clone();
-                    let take = thread::spawn(move || {
-                        let exact = RustosProcExitRecord { pid: 41, generation: 7, status: 9, ..Default::default() };
-                        let stale = RustosProcExitRecord { generation: 8, status: 0, ..exact };
-                        take_state.lock().unwrap().settle(&[stale, exact, exact])
-                    });
-                    let cancelled = cancel.join().unwrap();
-                    let exited = take.join().unwrap();
-                    if cancelled {
-                        assert!(exited.is_empty());
-                    } else {
-                        assert_eq!(exited, [(41, 9)]);
-                    }
-                    assert!(state.lock().unwrap().watched.is_empty());
+                    let exact = RustosProcExitRecord { pid: 41, generation: 7, status: 9 };
+                    let wrong = RustosProcExitRecord { generation: 8, status: 0, ..exact };
+                    let first_state = state.clone();
+                    let first = thread::spawn(move || first_state.lock().unwrap().settle(&[wrong, exact]));
+                    let second_state = state.clone();
+                    let second = thread::spawn(move || second_state.lock().unwrap().settle(&[exact, exact]));
+                    let settled: Vec<_> = first.join().unwrap().into_iter().chain(second.join().unwrap()).collect();
+                    assert_eq!(settled.len(), 1);
+                    let (identity, status) = settled[0];
+                    assert_eq!((identity.pid, identity.generation, status), (41, 7, 9));
+                    assert!(state.lock().unwrap().identity(41).is_none());
                 });
             }
+
         }
     };
 }

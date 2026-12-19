@@ -204,3 +204,105 @@ fn rpc_launch_is_not_committed_until_worker_finishes_and_is_replayable() {
         );
     }
 }
+
+#[test]
+fn unknown_automatic_launch_is_held_and_never_automatically_recreated() {
+    let launch = entry();
+    let mut state = BrokerState {
+        launch_worker: crate::launch_worker::start(LaunchCalls {
+            spawn: |_, _, _| Err(libc::EOWNERDEAD),
+            charge_session: |_, _, _| unreachable!("no confirmed suspended child"),
+            report_lease: |_, _, _| unreachable!("no confirmed suspended child"),
+            bind_and_activate: |_, _, _| unreachable!("no confirmed suspended child"),
+            await_endpoint: |_, _| unreachable!("no confirmed suspended child"),
+            retire: |_, _| unreachable!("no identified child to retire"),
+        }),
+        launch_entries: vec![launch.clone()],
+        ui_ready: true,
+        ..BrokerState::default()
+    };
+    begin_tracked_launch(&mut state, launch).expect("first launch begins");
+    let LaunchProgress::Finished { pid, result } = wait_for_progress(&state) else {
+        panic!("unconfirmed launch has no child record");
+    };
+    assert_eq!(result, Err(libc::EOWNERDEAD));
+    finish_tracked_launch(&mut state, pid, result);
+    assert_eq!(state.permanent_launch_failures.get("app.desktop"), Some(&libc::EOWNERDEAD));
+    assert!(!state.retry_after.contains_key("app.desktop"));
+    assert!(!state.launched_once.contains("pkg"));
+    assert!(!super::super::socket::ensure_policy_launches(&mut state));
+    assert!(state.launch_in_flight.is_none());
+}
+
+#[test]
+fn acceptance_snapshot_is_only_loaded_for_profile_targets() {
+    let mut ordinary = entry();
+    apply_kvm_acceptance_contract_with(&mut ordinary, || -> Option<KvmAcceptanceContract> {
+        panic!("ordinary applications have no private KVM profile");
+    });
+    assert!(ordinary.env.is_empty());
+
+    for (desktop_id, expected) in [
+        ("uiserver.desktop", "RUSTOS_UI_BOOT_TRACE=1"),
+        ("wayclick.desktop", "RUSTOS_WAYCLICK_PROFILE=1"),
+        ("netprobe.desktop", "RUSTOS_NETPROBE_QEMU=1"),
+    ] {
+        let mut profile = entry();
+        profile.desktop_file_id = desktop_id.into();
+        // First attempt finds no mounted volume. The next still reads and
+        // applies the profile, rather than treating the miss as permanent.
+        apply_kvm_acceptance_contract_with(&mut profile, || None);
+        assert!(profile.env.is_empty());
+        apply_kvm_acceptance_contract_with(&mut profile, || Some(KvmAcceptanceContract {
+            ui_profile: true, network_exercise: true, google_ping: false,
+            net_bench: false, dvm_tcp_peer: None, ui_pixel_probe: false,
+        }));
+        assert!(profile.env.iter().any(|value| value == expected));
+    }
+}
+
+#[test]
+fn refused_child_retirement_holds_outcome_and_attaches_exact_session_refund() {
+    const PID: i32 = 762_443;
+    let mut launch = entry();
+    launch.console_hosted = true;
+    let mut state = BrokerState {
+        launch_worker: crate::launch_worker::start(LaunchCalls {
+            spawn: |_, _, _| Ok(PID),
+            charge_session: |_, pid, _| {
+                assert_eq!(pid, PID);
+                Err(libc::ETIMEDOUT) // The charge ACK may have been lost.
+            },
+            report_lease: |_, _, _| unreachable!("not a UI bootstrap"),
+            bind_and_activate: |_, _, _| unreachable!("unknown admission cannot activate"),
+            await_endpoint: |_, _| unreachable!("not a UI bootstrap"),
+            retire: |pid, _| { assert!(UNRETIRED.record_watched(pid, 7)); },
+        }),
+        ..BrokerState::default()
+    };
+    begin_tracked_launch(&mut state, launch).expect("first launch begins");
+    let LaunchProgress::Spawned { pid, record_ack } = wait_for_progress(&state) else {
+        panic!("suspended child must be recorded before the charge can run");
+    };
+    let session = state.launch_in_flight.as_ref().unwrap().session_handle.unwrap();
+    record_spawned_launch(&mut state, pid, record_ack);
+    assert!(state.charged_sessions.contains(&session));
+    let LaunchProgress::Finished { pid, result } = wait_for_progress(&state) else {
+        panic!("failed cleanup must report the child");
+    };
+    assert_eq!(pid, Some(PID));
+    assert_eq!(result, Err(libc::ETIMEDOUT));
+    finish_tracked_launch(&mut state, pid, result);
+    assert!(!state.charged_sessions.contains(&session));
+    assert!(!state.running.contains_key(&PID));
+    assert!(!state.retry_after.contains_key("app.desktop"));
+    assert_eq!(state.permanent_launch_failures.get("app.desktop"), Some(&libc::EOWNERDEAD));
+    // The token reaches the owner that confirms this child's retirement,
+    // rather than going to an independent refund on a lost charge ACK.
+    assert!(UNRETIRED.await_exit_after_signal(PID));
+    assert!(!UNRETIRED.snapshot().contains(&PID));
+    assert_eq!(UNRETIRED.retire(PID, None), None);
+    assert_eq!(UNRETIRED.retire(PID, Some(6)), None);
+    assert_eq!(UNRETIRED.retire(PID, Some(7)), Some(session));
+    assert_eq!(UNRETIRED.retire(PID, Some(7)), None);
+}

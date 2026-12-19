@@ -404,6 +404,6 @@ mod tests {
         assert!(exact_accounting_fields(&request).is_err());
         assert_eq!(kind(IPC_SERVICE_NETD),Ok(ProviderKind::Socket));
         assert_eq!(kind(IPC_SERVICE_VFSD),Ok(ProviderKind::OpenDescription));
-        assert!(kind(IPC_SERVICE_SESSIOND).is_err());
+        assert!(kind(IPC_SERVICE_SESSION_RUNTIME).is_err());
     }
 }

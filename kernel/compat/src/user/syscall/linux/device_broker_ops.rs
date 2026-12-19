@@ -1,6 +1,6 @@
 //! Device-policy broker admission and capability installation boundary.
 //!
-//! - **Owner:** `devmgrd` and `sessiond` own device/open/ioctl policy; Compat
+//! - **Owner:** `devmgrd` and `runtimed` own device/open/ioctl policy; Compat
 //!   installs only their typed, capability-authorized decisions.
 //! - **Boundary:** Caller identity, ABI version, device/access identifiers,
 //!   rights, flags, ioctl routes, and reply envelopes are untrusted.
@@ -18,12 +18,13 @@ use super::*;
 use crate::user::sysops::device::{self, DeviceSysopError};
 use kernel_object::api::device::{DeviceAccessKind, DeviceId};
 use kernel_object::api::handle::{DeviceHandleRights, HandleRights};
+use rustos_user_abi::console::console_ioctl_commits_session;
 use rustos_user_abi::syscall::{ServiceCapability,
     DEVMGRD_DEVICE_ACCESS_EVDEV, DEVMGRD_DEVICE_ACCESS_NATIVE, DEVMGRD_DEVICE_ID_CONSOLE,
     DEVMGRD_DEVICE_ID_DISPLAY, DEVMGRD_DEVICE_ID_INPUT, DEVMGRD_DEVICE_RIGHT_ADMIN,
     DEVMGRD_DEVICE_RIGHT_IOCTL, DEVMGRD_DEVICE_RIGHT_MAP, DEVMGRD_DEVICE_RIGHT_READ,
-    DEVMGRD_DEVICE_RIGHT_TRANSFER, DEVMGRD_DEVICE_RIGHT_WRITE, DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT,
-    DEVMGRD_IPC_ABI_VERSION, DEVMGRD_IPC_OP_IOCTL_ROUTE, RustosDeviceIoctlBrokerArgs,
+    DEVMGRD_DEVICE_RIGHT_TRANSFER, DEVMGRD_DEVICE_RIGHT_WRITE,
+    DEVMGRD_IPC_ABI_VERSION, RustosDeviceIoctlBrokerArgs,
     RustosDeviceOpenBrokerArgs,
 };
 
@@ -95,7 +96,9 @@ pub(super) fn syscall_linux_rustos_device_ioctl_broker(args_ptr: u64) -> u64 {
         if args.reserved0 != 0 || (args.process_id == 0 && !has_session_policy) {
             return Err(LINUX_EINVAL);
         }
-        if !has_device_policy && !session_policy_device_ioctl_allowed(&args) {
+        if !has_device_policy
+            && !session_policy_device_ioctl_allowed(multitask::current_user_process_id(), &args)
+        {
             return Err(LINUX_EPERM);
         }
         let outcome = if !has_device_policy {
@@ -107,35 +110,60 @@ pub(super) fn syscall_linux_rustos_device_ioctl_broker(args_ptr: u64) -> u64 {
     })())
 }
 
-// RING3-MIGRATION-REFERENCE START: capability-broker exception: sessiond owns
-// session ioctl commit policy. Ring0 keeps capability-gated native ioctl commit
-// substrate.
-fn session_policy_device_ioctl_allowed(args: &RustosDeviceIoctlBrokerArgs) -> bool {
-    if args.process_id != 0
-        && multitask::current_user_process_id().is_none_or(|pid| pid != args.process_id)
-    {
-        return false;
-    }
-    match session_ioctl_route_via_devmgrd(args.request) {
-        Ok(route) => route == DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT,
-        Err(_) => false,
-    }
+// RING3-MIGRATION-REFERENCE START: capability-broker exception: runtimed owns
+// session lifecycle policy. Ring0 only commits the fixed ABI operation on the
+// current process's exact ioctl-capable descriptor; no devmgrd route round trip.
+fn session_policy_device_ioctl_allowed(
+    current_pid: Option<u64>,
+    args: &RustosDeviceIoctlBrokerArgs,
+) -> bool {
+    current_pid.is_some_and(|pid| args.process_id == 0 || args.process_id == pid)
+        && console_ioctl_commits_session(args.request)
 }
+// RING3-MIGRATION-REFERENCE END: runtime-owned ioctl commit substrate exception.
 
-fn session_ioctl_route_via_devmgrd(request_number: u64) -> Result<u64, i64> {
-    let response = super::service_ops::ipc_helpers::call_devmgrd_ioctl(
-        0,
-        DEVMGRD_IPC_OP_IOCTL_ROUTE,
-        request_number,
-        0,
-        true,
-        false,
-        false,
-        |_| Ok(()),
-    )?;
-    Ok(response.value)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustos_user_abi::console::*;
+
+    #[test]
+    fn runtime_session_broker_is_current_process_and_commit_class_only() {
+        for request in [
+            CONSOLE_IOCTL_CREATE_SESSION,
+            CONSOLE_IOCTL_CLOSE_SESSION,
+            CONSOLE_IOCTL_BIND_CURRENT_SESSION,
+            CONSOLE_IOCTL_SET_SESSION_STATE,
+        ] {
+            for subject in [0, 10] {
+                let args = RustosDeviceIoctlBrokerArgs {
+                    process_id: subject, fd: 3, request, arg: 0, reserved0: 0,
+                };
+                assert!(session_policy_device_ioctl_allowed(Some(10), &args));
+                assert!(!session_policy_device_ioctl_allowed(None, &args));
+            }
+            let args = RustosDeviceIoctlBrokerArgs {
+                process_id: 11, fd: 3, request, arg: 0, reserved0: 0,
+            };
+            assert!(!session_policy_device_ioctl_allowed(Some(10), &args));
+        }
+        for request in [
+            CONSOLE_IOCTL_GET_STATE,
+            CONSOLE_IOCTL_SNAPSHOT_SESSIONS,
+            CONSOLE_IOCTL_SNAPSHOT_SESSION_OUTPUT,
+            CONSOLE_IOCTL_SET_FOCUS,
+            CONSOLE_IOCTL_SEND_INPUT_EVENT,
+            CONSOLE_IOCTL_WAIT_GRAPH,
+            rustos_user_abi::device::DISPLAY_IOCTL_PRESENT,
+            0,
+        ] {
+            let args = RustosDeviceIoctlBrokerArgs {
+                process_id: 10, fd: 3, request, arg: 0, reserved0: 0,
+            };
+            assert!(!session_policy_device_ioctl_allowed(Some(10), &args));
+        }
+    }
 }
-// RING3-MIGRATION-REFERENCE END: sessiond-owned ioctl commit substrate exception.
 
 pub(in crate::user::syscall::linux) fn device_sysop_error_to_linux_errno(
     err: DeviceSysopError,

@@ -195,6 +195,19 @@ pub const CONSOLE_IOCTL_BIND_CURRENT_SESSION: u64 =
     ioctl::iow::<ConsoleBindCurrentSessionRequest>(CONSOLE_IOCTL_TYPE, 8);
 pub const CONSOLE_IOCTL_SET_SESSION_STATE: u64 =
     ioctl::iow::<ConsoleSetSessionStateRequest>(CONSOLE_IOCTL_TYPE, 9);
+/// Fixed wire class for the runtime's native session lifecycle broker.
+/// This is not an authorization check. The broker independently requires the
+/// live session role, the exact current process, and an ioctl-capable fd.
+pub const fn console_ioctl_commits_session(request: u64) -> bool {
+    matches!(
+        request,
+        CONSOLE_IOCTL_CREATE_SESSION
+            | CONSOLE_IOCTL_CLOSE_SESSION
+            | CONSOLE_IOCTL_BIND_CURRENT_SESSION
+            | CONSOLE_IOCTL_SET_SESSION_STATE
+    )
+}
+
 /// Block until the console graph differs from the generation the caller holds,
 /// or the requested wait elapses.
 ///

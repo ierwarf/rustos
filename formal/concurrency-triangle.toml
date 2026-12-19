@@ -1305,7 +1305,7 @@ herd_cat = "rc11.cat"
 source_anchors = [
   { source = "services/uiserver/src/ui_wake.rs", text = ["self.0.store(true, Ordering::Release);", "self.0.fetch_add(1, Ordering::Release);", "self.0.load(Ordering::Acquire)"] },
   { source = "services/uiserver/src/wayland.rs", text = ["let count = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };", "worker_edge.publish();\n                ui_wake_sender.signal();"] },
-  { source = "services/uiserver/src/input_loop.rs", text = ["self.generation.signal(|| self.thread.unpark());"] },
+  { source = "services/uiserver/src/ui_wait.rs", text = ["self.generation.signal(|| self.thread.unpark());"] },
 ]
 
 [[atomic_edge]]

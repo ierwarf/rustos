@@ -10,7 +10,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_LOADERD_OP_PE_RUNTIME_PLAN, COMMERCIAL_MAX_LOADERD_OP_STAGE_RELEASE,
     COMMERCIAL_MAX_PROTOCOL_LOADERD, CommercialMaxCapabilityLeaseWire,
     CommercialMaxProtocolDescriptorWire, CommercialMaxProtocolRequest, IPC_SERVICE_INITD,
-    IPC_SERVICE_LOADERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND,
+    IPC_SERVICE_LOADERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD, IPC_SERVICE_SESSION_RUNTIME,
     LOADER_OP_ACTIVATE, LOADER_OP_EXEC_TARGET, LOADER_OP_SPAWN_EXEC,
     LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES, LOADER_SPAWN_ENV_BYTES,
     LOADER_SPAWN_EXEC_PATH_CAPACITY, LOADER_SPAWN_MAX_ARG_COUNT, LOADER_SPAWN_MAX_ENV_COUNT,
@@ -149,16 +149,18 @@ pub(super) fn validate_commercial_request(request: &CommercialMaxProtocolRequest
     }
 }
 
+/// Live principals eligible for loader control. Per-operation admission
+/// still applies the ABI role matrix before checking the current owner.
+pub(super) const LOADER_CONTROL_ROLES: [u64; 4] = [
+    IPC_SERVICE_ROOTD,
+    IPC_SERVICE_INITD,
+    IPC_SERVICE_SESSION_RUNTIME,
+    IPC_SERVICE_PROCD,
+];
+
 pub(super) fn sender_owns_any_loader_role(sender_pid: u64) -> bool {
     sender_pid != 0
-        && [
-            IPC_SERVICE_ROOTD,
-            IPC_SERVICE_INITD,
-            IPC_SERVICE_SESSIOND,
-            IPC_SERVICE_PROCD,
-        ]
-        .into_iter()
-        .any(|service_id| {
+        && LOADER_CONTROL_ROLES.into_iter().any(|service_id| {
             rustos_svc_runtime::ipc::validate_service_owner(service_id, sender_pid) >= 0
         })
 }

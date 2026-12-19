@@ -343,8 +343,8 @@ fn load_launch_entries(
     programs: &BTreeMap<String, ProgramMetadata>,
     registry_entries: &[DesktopProgramEntry],
 ) -> Result<Vec<LaunchEntry>, i32> {
-    // One classifier is shared with the legacy sessiond client, which must
-    // never independently settle/retry one of these owned policies.
+    // The signed runtime registry is the sole automatic launch authority.
+    // Staging checks coverage of both older catalog projections before signing.
     let owned = registry_entries.iter()
         .filter(|entry| entry.runtime_owns_automatic_launch())
         .map(|entry| entry.desktop_file_id.as_str())

@@ -30,12 +30,12 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR, COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL,
     COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT, IPC_SERVICE_LOADERD, IPC_SERVICE_ROOTD,
     IPC_SERVICE_UISERVER, IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION, LOADER_OP_ACTIVATE,
-    LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES,
-    LOADER_SPAWN_ENV_BYTES, LOADER_SPAWN_EXEC_PATH_CAPACITY, LOADER_SPAWN_FLAG_DEFER_START,
+    LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_FLAG_DEFER_START,
     SMP_QUALIFICATION_BIND_ABI_VERSION, SYS_RUSTOS_IPC_CALL_BOUNDED,
     SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT, SYS_RUSTOS_IPC_WAIT_SERVICE_ENDPOINT,
     SYS_RUSTOS_SMP_QUALIFICATION_BIND,
 };
+use rustos_svc_runtime::loader_wire::{pack_cstrings, set_spawn_path};
 
 use super::kvm_smp_qualification::{
     qualification_contract_for_launch, KvmSmpQualificationContract,
@@ -220,7 +220,7 @@ fn begin_tracked_launch_inner(
         recorded_pid: None,
         rpc_transaction,
         volume_epoch: super::volume_ready::epoch(),
-        // Automatic restart custody stays with sessiond for RPC requests.
+        // Explicit RPC callers own their restart policy, not the broker.
         // Dependency lifetime is separate: service executables must remain
         // running, while a committed one-shot can satisfy a later dependency.
         dependency_lifetime: if entry.restart
@@ -361,7 +361,6 @@ fn record_spawned_launch(
     // The old generation may have exited after the turn's reap phase but
     // before loaderd returned a newly reused PID. Settle its terminal record
     // before admitting the suspended successor into the PID-keyed table.
-    reap_before_pid_reuse(state, pid);
     let Some(in_flight) = state.launch_in_flight.as_ref() else {
         // Nothing is in flight, so this child has no owner here. Refusing it is
         // what makes the worker retire it rather than activate an orphan.
@@ -403,6 +402,12 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
     let Some(in_flight) = state.launch_in_flight.take() else {
         return;
     };
+    // A launch failure is not permission to replace a child whose kill
+    // was refused. Keep the intent unknown until explicit reconciliation.
+    let result = match (pid, result) {
+        (Some(pid), Err(_)) if UNRETIRED.contains(pid) => Err(libc::EOWNERDEAD),
+        (_, result) => result,
+    };
     if let Some(key) = in_flight.rpc_transaction {
         let outcome = match result {
             Err(libc::EOWNERDEAD) => crate::runtime_transactions::Outcome::Unknown,
@@ -435,7 +440,7 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
                 .launch_failure_counts
                 .remove(in_flight.desktop_file_id.as_str());
             // A committed one-shot is dependency evidence regardless of who
-            // requested it. Sessiond and direct RPC launches use the same DAG
+            // requested it. Catalog and direct RPC launches use the same DAG
             // as catalog launches even after the one-shot process has exited.
             if in_flight.dependency_lifetime == DependencyLifetime::CommittedOnce {
                 state.launched_once.insert(in_flight.package_id);
@@ -457,7 +462,7 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
             {
                 super::session::remove_running_process(state, recorded);
             }
-            release_failed_session(state, in_flight.session_handle);
+            release_failed_child_session(state, pid, in_flight.session_handle);
             if in_flight.rpc_transaction.is_some() {
                 debug_line(
                     format!(
@@ -471,14 +476,19 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
                     service,
                     "RPC launch failed: errno={errno}"
                 );
-            } else if is_permanent_launch_failure(errno) {
+            } else if errno == libc::EOWNERDEAD || is_permanent_launch_failure(errno) {
+                // Worker loss is not proof that no child was created or
+                // activated. Hold this automatic entry rather than recreate
+                // an unconfirmed intent. Explicit requests keep their own
+                // exact transaction outcome instead.
                 observability_client::warn!(
                     "runtimed",
                     service,
-                    "launch {} ({}) disabled after permanent failure: errno={errno}",
+                    "automatic launch {} ({}) held: errno={errno}",
                     in_flight.desktop_file_id,
                     in_flight.exec
                 );
+                state.retry_after.remove(in_flight.desktop_file_id.as_str());
                 state
                     .permanent_launch_failures
                     .insert(in_flight.desktop_file_id.clone(), errno);
@@ -577,26 +587,27 @@ pub(super) fn spawn_tracked_process(
         if let Err(err) =
             report_rootd_service_lease(IPC_SERVICE_UISERVER, entry.exec.as_str(), pid, None)
         {
-            retire_failed_spawn_or_abort(pid, "rootd-lease-report");
-            release_failed_session(state, session_handle);
-            return Err(err);
+            let errno = retire_launch_failure(state, pid, "rootd-lease-report", err);
+            release_failed_child_session(state, Some(pid), session_handle);
+            return Err(errno);
         }
     }
     let desktop_file_id = entry.desktop_file_id.clone();
     let inserted_session_handle = session_handle.unwrap_or(0);
-    reap_before_pid_reuse(state, pid);
     if state.running.contains_key(&pid) {
-        retire_failed_spawn_or_abort(pid, "duplicate-pid");
-        release_failed_session(state, session_handle);
-        return Err(libc::EEXIST);
+        let errno = retire_launch_failure(state, pid, "duplicate-pid", libc::EEXIST);
+        release_failed_child_session(state, Some(pid), session_handle);
+        return Err(errno);
     }
     if let Some(token) = session_handle {
+        // Match the off-loop path: it owns cancellation even if the
+        // canonical charge committed but its reply was lost.
+        state.charged_sessions.insert(token);
         if let Err(errno) = session_accounting::charge(token, pid, None) {
-            retire_failed_spawn_or_abort(pid, "job-session-charge");
-            release_failed_session(state, session_handle);
+            let errno = retire_launch_failure(state, pid, "job-session-charge", errno);
+            release_failed_child_session(state, Some(pid), session_handle);
             return Err(errno);
         }
-        state.charged_sessions.insert(token);
     }
     super::session::insert_running_process(
         state,
@@ -625,16 +636,16 @@ pub(super) fn spawn_tracked_process(
         activate_spawned_process,
     ) {
         super::session::remove_running_process(state, pid);
-        retire_failed_spawn_or_abort(pid, stage.cleanup_stage());
-        release_failed_session(state, session_handle);
-        return Err(err);
+        let errno = retire_launch_failure(state, pid, stage.cleanup_stage(), err);
+        release_failed_child_session(state, Some(pid), session_handle);
+        return Err(errno);
     }
     if is_ui_server {
         if let Err(err) = wait_for_service_endpoint(IPC_SERVICE_UISERVER, pid, None) {
             super::session::remove_running_process(state, pid);
-            retire_failed_spawn_or_abort(pid, "endpoint-wait");
-            release_failed_session(state, session_handle);
-            return Err(err);
+            let errno = retire_launch_failure(state, pid, "endpoint-wait", err);
+            release_failed_child_session(state, Some(pid), session_handle);
+            return Err(errno);
         }
         boot_line(format!("runtimed: uiserver endpoint ready pid={pid}").as_str());
     }
@@ -724,7 +735,29 @@ fn bind_smp_qualification(pid: i32, contract: KvmSmpQualificationContract) -> Re
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcceptanceTarget {
+    UiServer,
+    WayClick,
+    NetProbe,
+}
+
+impl AcceptanceTarget {
+    fn of(desktop_id: &str) -> Option<Self> {
+        match desktop_id {
+            "uiserver.desktop" => Some(Self::UiServer),
+            "wayclick.desktop" => Some(Self::WayClick),
+            "netprobe.desktop" => Some(Self::NetProbe),
+            _ => None,
+        }
+    }
+}
+
 fn apply_kvm_acceptance_contract(entry: &mut LaunchEntry) {
+    apply_kvm_acceptance_contract_with(entry, cached_kvm_acceptance_contract)
+}
+
+fn cached_kvm_acceptance_contract() -> Option<KvmAcceptanceContract> {
     // The private acceptance file is deliberately outside the signed
     // early-system extent set. uiserver is launched before storaged and may
     // therefore observe it as unavailable, while later application launches
@@ -732,26 +765,36 @@ fn apply_kvm_acceptance_contract(entry: &mut LaunchEntry) {
     // parsed contract: negative caching would permanently discard WayClick
     // and netprobe proof authority based on one expected bootstrap miss.
     static CONTRACT: OnceLock<KvmAcceptanceContract> = OnceLock::new();
-    let contract = if let Some(contract) = CONTRACT.get().copied() {
-        contract
-    } else {
-        let Some(contract) = load_kvm_acceptance_contract() else {
-            return;
-        };
-        let _ = CONTRACT.set(contract);
-        CONTRACT.get().copied().unwrap_or(contract)
+    if let Some(contract) = CONTRACT.get().copied() {
+        return Some(contract);
+    }
+    let contract = load_kvm_acceptance_contract()?;
+    let _ = CONTRACT.set(contract);
+    Some(CONTRACT.get().copied().unwrap_or(contract))
+}
+
+fn apply_kvm_acceptance_contract_with(
+    entry: &mut LaunchEntry,
+    load: impl FnOnce() -> Option<KvmAcceptanceContract>,
+) {
+    // Production apps cannot use this private qualification profile. Do not
+    // probe (and on normal deployments repeatedly miss) a DVM-volume file
+    // while their only launch worker is occupied.
+    let Some(target) = AcceptanceTarget::of(entry.desktop_file_id.as_str()) else {
+        return;
     };
+    let Some(contract) = load() else { return; };
     if !contract.ui_profile && !contract.network_exercise && !contract.ui_pixel_probe {
         return;
     }
-    if contract.ui_pixel_probe && entry.desktop_file_id == "uiserver.desktop" {
+    if contract.ui_pixel_probe && target == AcceptanceTarget::UiServer {
         upsert_env(&mut entry.env, "RUSTOS_UI_PIXEL_PROBE=1");
     }
-    if contract.ui_profile && entry.desktop_file_id == "uiserver.desktop" {
+    if contract.ui_profile && target == AcceptanceTarget::UiServer {
         upsert_env(&mut entry.env, "RUSTOS_UI_PROFILE=1");
         upsert_env(&mut entry.env, "RUSTOS_UI_BOOT_TRACE=1");
     }
-    if contract.ui_profile && entry.desktop_file_id == "wayclick.desktop" {
+    if contract.ui_profile && target == AcceptanceTarget::WayClick {
         upsert_env(&mut entry.env, "RUSTOS_WAYCLICK_PROFILE=1");
     }
     // WayClick's continuous frame loop and its FPS profile lines are both
@@ -769,7 +812,7 @@ fn apply_kvm_acceptance_contract(entry: &mut LaunchEntry) {
         contract.ui_profile,
         contract.network_exercise
     );
-    if contract.network_exercise && entry.desktop_file_id == "netprobe.desktop" {
+    if contract.network_exercise && target == AcceptanceTarget::NetProbe {
         upsert_env(&mut entry.env, "RUSTOS_NETPROBE_QEMU=1");
         upsert_env(
             &mut entry.env,
@@ -891,12 +934,16 @@ fn upsert_env(env: &mut Vec<String>, value: &str) {
 }
 
 pub(super) fn release_failed_session(state: &mut BrokerState, session_handle: Option<u64>) {
-    let Some(session) = session_handle else {
-        return;
-    };
-    if state.charged_sessions.remove(&session) {
-        // The reaper worker confirms the refund (`retry_deferred_cleanup`);
-        // the owner can finish local teardown without waiting on rootd.
+    release_failed_child_session(state, None, session_handle)
+}
+
+fn release_failed_child_session(state: &mut BrokerState, pid: Option<i32>, session_handle: Option<u64>) {
+    let Some(session) = session_handle else { return; };
+    if state.charged_sessions.remove(&session)
+        && !pid.is_some_and(|pid| UNRETIRED.defer_refund(pid, session))
+    {
+        // Exclusive transfer: a pending kill carries this token until its
+        // exact completion. Otherwise the refund can be confirmed off-loop now.
         session_accounting::release_or_defer(session);
     }
     state.session_runtime.remove_session(session);
@@ -922,43 +969,85 @@ fn cleanup_failed_spawn(
 static UNRETIRED: super::unretired_pids::UnretiredPids = super::unretired_pids::UnretiredPids::new();
 
 fn record_unretired_pid(pid: i32) {
-    if UNRETIRED.record(pid) {
+    let Some(watch) = exit_watch::identity(pid) else {
+        if UNRETIRED.record(pid) {
+            super::wake::handle().notify();
+        }
+        return;
+    };
+    record_watched_retirement(watch);
+}
+
+fn record_watched_retirement(watch: exit_watch::WatchIdentity) {
+    if UNRETIRED.record_watched(watch.pid, watch.generation) {
         super::wake::handle().notify();
+    }
+    // TAKE may have already won before the retry ledger insertion. It is
+    // the sole way this watch leaves the userspace ledger.
+    if exit_watch::identity(watch.pid) != Some(watch) {
+        settle_retired_child(watch.pid, Some(watch.generation));
     }
 }
 
+fn retire_launch_failure(state: &mut BrokerState, pid: i32, stage: &str, original_errno: i32) -> i32 {
+    retire_failed_spawn_or_abort(pid, stage);
+    // The synchronous UI path is itself the receiver. Consume the exact
+    // terminal record already published by the kernel before calling it unknown.
+    let _ = reap_terminal_batch(state);
+    if UNRETIRED.contains(pid) { libc::EOWNERDEAD } else { original_errno }
+}
+
 fn retire_failed_spawn_or_abort(pid: i32, stage: &str) {
-    // Only these stages follow successful enrollment of this child. A
-    // duplicate PID or failed enrollment must never cancel the old generation.
-    if matches!(stage, "smp-qualification-bind" | "loader-activate" | "endpoint-wait") {
-        exit_watch::cancel(pid);
+    let watch = if matches!(stage, "smp-qualification-bind" | "loader-activate" | "endpoint-wait") {
+        // These failures follow successful enrollment.
+        exit_watch::identity(pid)
+    } else if !matches!(stage, "duplicate-pid" | "exit-watch-enroll") {
+        // Before activation, try to retain the same evidence. If the
+        // watch registry itself refuses, the child has never been activated.
+        exit_watch::enroll(pid).ok().and_then(|()| exit_watch::identity(pid))
+    } else {
+        None
+    };
+    if let Some(watch) = watch {
+        record_watched_retirement(watch);
     }
-    if let Err(errno) = cleanup_failed_spawn(pid, terminate_pid) {
-        // A refused kill must not take the whole service down (DoS); the pid
-        // is not in `running`, so keep retrying it until it is gone.
-        observability_client::error!(
-            "runtimed",
-            service,
-            "failed-spawn cleanup deferred stage={stage} pid={pid} errno={errno}"
-        );
-        if pid > 0 {
-            record_unretired_pid(pid);
+    match cleanup_failed_spawn(pid, terminate_pid) {
+        Ok(()) => complete_retire_attempt(pid),
+        Err(errno) => {
+            // Keep the exact watch when the kill did not settle.
+            observability_client::error!(
+                "runtimed",
+                service,
+                "failed-spawn cleanup deferred stage={stage} pid={pid} errno={errno}"
+            );
+            if pid > 0 && watch.is_none() && UNRETIRED.record(pid) {
+                super::wake::handle().notify();
+            }
         }
+    }
+}
+
+fn complete_retire_attempt(pid: i32) {
+    if !UNRETIRED.await_exit_after_signal(pid) {
+        // The no-watch fallback is only for a failed suspended launch, or
+        // an exit whose exact TAKE already settled the tracked record.
+        settle_retired_child(pid, None);
+    }
+}
+
+fn settle_retired_child(pid: i32, generation: Option<u32>) {
+    if let Some(session) = UNRETIRED.retire(pid, generation) {
+        session_accounting::release_or_defer(session);
     }
 }
 
 /// Retry deferred child kills and Job-session refunds on the reaper worker.
 fn retry_deferred_cleanup() {
-    let pids = UNRETIRED.snapshot();
-    if !pids.is_empty() {
-        for pid in pids {
-            // The receiver may enqueue another cleanup while procd is slow.
-            // Never retain the publication mutex across that provider call.
-            if cleanup_failed_spawn(pid, terminate_pid).is_ok() {
-                UNRETIRED.retire(pid);
-            }
+    for pid in UNRETIRED.snapshot() {
+        // Never retain the publication mutex across the provider call.
+        if cleanup_failed_spawn(pid, terminate_pid).is_ok() {
+            complete_retire_attempt(pid);
         }
-        UNRETIRED.republish();
     }
     if session_accounting::has_deferred() {
         session_accounting::retry_deferred();
@@ -1053,23 +1142,12 @@ pub(super) fn reap_children(state: &mut BrokerState) -> super::turn::Served {
     reap_terminal_batch(state)
 }
 
-/// Preserve the existing rare PID-reuse behavior: before admitting a suspended
-/// successor, settle the old generation even if its terminal record is behind
-/// unrelated exits. One launch owns admission while this runs; the backlog is
-/// bounded by the existing watch registry. A refused or partial TAKE still
-/// leaves an unresolved duplicate to be rejected, never replaced.
-fn reap_before_pid_reuse(state: &mut BrokerState, pid: i32) {
-    while state.running.contains_key(&pid) {
-        if !reap_terminal_batch(state).more {
-            break;
-        }
-    }
-}
-
 fn reap_terminal_batch(state: &mut BrokerState) -> super::turn::Served {
     let exit_watch::ExitBatch { exited, more } = exit_watch::take();
     let mut reaped_any = false;
-    for (pid, status) in exited {
+    for (watch, status) in exited {
+        let pid = watch.pid;
+        settle_retired_child(pid, Some(watch.generation));
         reaped_any = true;
         if let Some(process) = super::session::remove_running_process(state, pid) {
             debug_line(
@@ -1313,44 +1391,24 @@ fn build_loader_spawn_request(
     deadline_ns: Option<u64>,
     application_request: runtime_control::ApplicationRequest,
 ) -> Result<LoaderSpawnRequest, i32> {
-    let canonical_exec_path = if exec_path.starts_with('/') {
-        exec_path.to_owned()
-    } else {
-        format!("/{exec_path}")
-    };
-    let exec_bytes = canonical_exec_path.as_bytes();
-    if exec_bytes.is_empty()
-        || exec_bytes.len() > LOADER_SPAWN_EXEC_PATH_CAPACITY
-        || exec_bytes.contains(&0)
-    {
-        return Err(libc::EINVAL);
-    }
-    let mut request = LoaderSpawnRequest {
-        version: LOADER_REQUEST_ABI_VERSION,
-        op: LOADER_OP_SPAWN_EXEC,
-        flags: u32::from(logical_admin)
-            | if defer_start {
-                LOADER_SPAWN_FLAG_DEFER_START
-            } else {
-                0
-            },
-        console_session: session_handle,
-        weight_micros: admitted_task_weight_micros(exec_path, weight_micros),
-        exec_path_len: exec_bytes.len() as u32,
-        argv_count: u16::try_from(argv.len()).map_err(|_| libc::E2BIG)?,
-        env_count: u16::try_from(env.len()).map_err(|_| libc::E2BIG)?,
-        requester_pid: u64::from(std::process::id()),
-        application_request,
-        ..LoaderSpawnRequest::default()
-    };
-    request.exec_path[..exec_bytes.len()].copy_from_slice(exec_bytes);
-    request.argv_bytes_len =
-        copy_cstring_blob(argv, &mut request.argv_bytes, LOADER_SPAWN_ARG_BYTES)?;
-    request.env_bytes_len = copy_cstring_blob(env, &mut request.env_bytes, LOADER_SPAWN_ENV_BYTES)?;
+    let mut request = LoaderSpawnRequest::default();
+    set_spawn_path(&mut request, exec_path.as_bytes())?;
+    request.flags = u32::from(logical_admin)
+        | if defer_start { LOADER_SPAWN_FLAG_DEFER_START } else { 0 };
+    request.console_session = session_handle;
+    request.weight_micros = admitted_task_weight_micros(exec_path, weight_micros);
+    request.argv_count = u16::try_from(argv.len()).map_err(|_| libc::E2BIG)?;
+    request.env_count = u16::try_from(env.len()).map_err(|_| libc::E2BIG)?;
+    request.requester_pid = u64::from(std::process::id());
+    request.application_request = application_request;
+    request.argv_bytes_len = pack_cstrings(argv.iter().map(|value| value.as_bytes()), &mut request.argv_bytes)?;
+    request.env_bytes_len = pack_cstrings(env.iter().map(|value| value.as_bytes()), &mut request.env_bytes)?;
+    let canonical_exec_path = std::str::from_utf8(&request.exec_path[..request.exec_path_len as usize])
+        .map_err(|_| libc::EINVAL)?;
     // Last fallible step: a rootd one-shot grant must not be orphaned by an
     // argument-size rejection above.
     request.scheduling_context =
-        request_scheduling_context_authority(canonical_exec_path.as_str(), deadline_ns)?;
+        request_scheduling_context_authority(canonical_exec_path, deadline_ns)?;
     Ok(request)
 }
 
@@ -1441,24 +1499,6 @@ fn wait_for_service_endpoint(
     } else {
         Ok(result as u64)
     }
-}
-
-fn copy_cstring_blob(values: &[CString], dest: &mut [u8], capacity: usize) -> Result<u32, i32> {
-    let mut offset = 0usize;
-    for value in values {
-        let bytes = value.as_bytes();
-        let next = offset
-            .checked_add(bytes.len())
-            .and_then(|value| value.checked_add(1))
-            .ok_or(libc::E2BIG)?;
-        if next > capacity || next > dest.len() {
-            return Err(libc::E2BIG);
-        }
-        dest[offset..offset + bytes.len()].copy_from_slice(bytes);
-        dest[offset + bytes.len()] = 0;
-        offset = next;
-    }
-    u32::try_from(offset).map_err(|_| libc::E2BIG)
 }
 
 /// Runtime catalog metadata can request ordinary fair-share weight, but it

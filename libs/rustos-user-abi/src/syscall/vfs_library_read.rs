@@ -6,22 +6,29 @@ use core::num::NonZeroU64;
 
 use super::{VFS_IPC_OP_LIBRARY_READ, VfsFileIdentityWire, VfsIpcRequest};
 
-/// Transport classification only. A cold-shaped request needs queued reply
-/// authority and the bounded wire deadline even when vfsd will reject it.
+/// Explicit immutable warm discovery, valid only with an absolute deadline
+/// and no identity payload. Other codes remain invalid at the VFS owner.
+pub const VFS_LIBRARY_READ_DETACHED_WARM: u64 = 1;
+
+/// Transport classification only. A bounded request needs queued reply
+/// authority even when VFS will reject the operation at admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VfsLibraryReadRoute {
     /// No immutable deadline; reply remains with the receive thread.
     Warm,
     /// Nonzero immutable CLOCK_MONOTONIC request deadline.
     Cold(NonZeroU64),
+    /// Optional boot-time immutable discovery with the same queued authority.
+    DetachedWarm(NonZeroU64),
 }
 
 impl VfsLibraryReadRoute {
-    const fn from_fields(op: u16, end_ns: u64) -> Option<Self> {
+    const fn from_fields(op: u16, end_ns: u64, mode: u64) -> Option<Self> {
         if op != VFS_IPC_OP_LIBRARY_READ {
             return None;
         }
         Some(match NonZeroU64::new(end_ns) {
+            Some(end) if mode == VFS_LIBRARY_READ_DETACHED_WARM => Self::DetachedWarm(end),
             Some(end) => Self::Cold(end),
             None => Self::Warm,
         })
@@ -34,21 +41,23 @@ impl VfsLibraryReadRoute {
         let frame: &[u8; size_of::<VfsIpcRequest>()] = frame.try_into().ok()?;
         const OP: usize = offset_of!(VfsIpcRequest, op);
         const END: usize = offset_of!(VfsIpcRequest, arg2);
+        const MODE: usize = offset_of!(VfsIpcRequest, arg3);
         let op = u16::from_ne_bytes(frame[OP..OP + size_of::<u16>()].try_into().ok()?);
         let end = u64::from_ne_bytes(frame[END..END + size_of::<u64>()].try_into().ok()?);
-        Self::from_fields(op, end)
+        let mode = u64::from_ne_bytes(frame[MODE..MODE + size_of::<u64>()].try_into().ok()?);
+        Self::from_fields(op, end, mode)
     }
 
     /// Classify an already typed header. The caller must independently
     /// require the original full-size frame for transport decisions.
     pub const fn from_request(request: &VfsIpcRequest) -> Option<Self> {
-        Self::from_fields(request.op, request.arg2)
+        Self::from_fields(request.op, request.arg2, request.arg3)
     }
 
-    pub const fn cold_deadline_ns(self) -> Option<u64> {
+    pub const fn detached_deadline_ns(self) -> Option<u64> {
         match self {
             Self::Warm => None,
-            Self::Cold(end) => Some(end.get()),
+            Self::Cold(end) | Self::DetachedWarm(end) => Some(end.get()),
         }
     }
 }
@@ -79,6 +88,25 @@ pub fn decode_vfs_cold_library_identity(
     VfsFileIdentityWire::from_bytes(&request.payload[..VfsFileIdentityWire::WIRE_BYTES])
         .filter(|identity| identity.is_canonical() && identity.allows_demand_map())
         .ok_or(Invalid)
+}
+
+/// Authorize only the explicit detached warm shape; the receiver still
+/// validates the caller, canonical request and live immutable backing.
+pub fn decode_vfs_detached_warm_deadline(
+    request: &VfsIpcRequest,
+    now_ns: u64,
+) -> Result<u64, VfsColdLibraryReadError> {
+    use VfsColdLibraryReadError::{Expired, Invalid};
+    let Some(VfsLibraryReadRoute::DetachedWarm(end)) = VfsLibraryReadRoute::from_request(request) else {
+        return Err(Invalid);
+    };
+    if request.payload_len != 0 {
+        return Err(Invalid);
+    }
+    if now_ns >= end.get() {
+        return Err(Expired);
+    }
+    Ok(end.get())
 }
 
 #[cfg(test)]
@@ -119,7 +147,7 @@ mod tests {
         frame[104..120].fill(0);
         assert_eq!(
             VfsLibraryReadRoute::from_wire(&frame[..BYTES])
-                .and_then(VfsLibraryReadRoute::cold_deadline_ns),
+                .and_then(VfsLibraryReadRoute::detached_deadline_ns),
             Some(END_NS)
         );
         for len in [0, 2, 95, 96, 128, 256, 640, BYTES - 1, BYTES + 1] {
@@ -131,6 +159,28 @@ mod tests {
         }
         frame[2..4].copy_from_slice(&VFS_IPC_OP_OPENAT.to_ne_bytes());
         assert_eq!(VfsLibraryReadRoute::from_wire(&frame[..BYTES]), None);
+    }
+
+    #[test]
+    fn detached_warm_cannot_be_confused_with_cold_or_legacy() {
+        use VfsColdLibraryReadError::{Expired, Invalid};
+        let mut request = VfsIpcRequest {
+            op: VFS_IPC_OP_LIBRARY_READ,
+            arg2: 13,
+            arg3: VFS_LIBRARY_READ_DETACHED_WARM,
+            ..Default::default()
+        };
+        assert_eq!(decode_vfs_detached_warm_deadline(&request, 12), Ok(13));
+        assert_eq!(decode_vfs_detached_warm_deadline(&request, 13), Err(Expired));
+        assert_eq!(decode_vfs_cold_library_identity(&request, 12), Err(Invalid));
+        request.payload_len = 1;
+        assert_eq!(decode_vfs_detached_warm_deadline(&request, 13), Err(Invalid));
+        request.payload_len = 0;
+        request.arg3 = 0;
+        assert_eq!(decode_vfs_detached_warm_deadline(&request, 12), Err(Invalid));
+        request.arg3 = VFS_LIBRARY_READ_DETACHED_WARM;
+        request.arg2 = 0;
+        assert_eq!(decode_vfs_detached_warm_deadline(&request, 0), Err(Invalid));
     }
 
     #[test]

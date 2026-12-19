@@ -1,8 +1,8 @@
 //! Rootd-only exact-token client session accounting.
 //!
 //! The kernel owns hierarchical job counters; only the authenticated live
-//! sessiond process can request rootd to mint/retire one session token.
-//! Rootd never charges sessiond's own Job for a client allocation.
+//! runtimed process can request rootd to mint/retire one session token.
+//! Rootd never charges runtimed's own Job for a client allocation.
 //!
 //! This bounded book is the authority for idempotent operations and exact
 //! refunds. It lives as part of rootd's single-threaded supervisor control
@@ -37,7 +37,7 @@ pub(crate) struct SessionLedger {
     entries: Vec<Accounted>,
     retired: VecDeque<Retired>,
     last_token: u64,
-    /// Live authenticated sessiond generation, named by exact reporter PID.
+    /// Live authenticated runtimed generation, named by exact reporter PID.
     owner_pid: u64,
 }
 
@@ -51,7 +51,7 @@ impl SessionLedger {
         }
     }
 
-    /// A restarted sessiond may start its local handle counter at one.
+    /// A restarted runtimed may start its local handle counter at one.
     /// Before admitting its first charge, refund the *whole* previous live
     /// generation and retire its token namespace. This is a slow supervisor
     /// transition; it cannot happen on a console read/write hot path.
@@ -73,7 +73,7 @@ impl SessionLedger {
     }
 
     /// Flush an exited owner on lifecycle evidence, not only on the next
-    /// incoming sessiond instance's first charge. This prevents a crashed
+    /// incoming runtimed instance's first charge. This prevents a crashed
     /// provider from pinning arbitrary client Jobs until it is restarted.
     pub(crate) fn owner_exited(
         &mut self,
@@ -213,8 +213,8 @@ impl SessionLedger {
         Ok(0)
     }
 
-    /// Reclaim every outstanding session after sessiond's authenticated
-    /// service lease is retired. No process may borrow sessiond authority
+    /// Reclaim every outstanding session after runtimed's authenticated
+    /// service lease is retired. No process may borrow runtimed authority
     /// to keep another client's accounting pinned indefinitely.
     pub(crate) fn release_all(
         &mut self,

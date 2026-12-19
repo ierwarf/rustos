@@ -6,7 +6,7 @@ macro_rules! ui_concurrency {
         mod $module {
             use crate::lane_ui::$variant::{
                 ui_input_level::InputReadiness,
-                ui_wake::{UiWakeEpoch, WaylandReadinessEdge},
+                ui_wake::{UiEventArm, UiWakeEpoch, WaylandReadinessEdge},
             };
             use $tool::sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering}};
             use $tool::thread;
@@ -50,6 +50,41 @@ macro_rules! ui_concurrency {
                     }
                     a.join().unwrap();
                     b.join().unwrap();
+                });
+            }
+
+            #[test]
+            fn ui_composed_work_arm_cannot_miss_the_last_publication() {
+                $run(|| {
+                    let state = Arc::new((UiWakeEpoch::new(), UiEventArm::new(),
+                                         AtomicUsize::new(1), Token::default()));
+                    // The hint observed on a previous turn, not a sample taken
+                    // after the last userspace workload generation recheck.
+                    let prior_hint = state.2.load(Ordering::Acquire);
+                    let producer = {
+                        let state = state.clone();
+                        thread::spawn(move || {
+                            state.0.signal(|| {
+                                if state.1.should_signal() {
+                                    state.2.fetch_add(1, Ordering::Release);
+                                    state.3.signal();
+                                }
+                            });
+                        })
+                    };
+                    let mut seen = 0;
+                    if !state.0.changed(&mut seen) {
+                        state.1.arm();
+                        if !state.0.changed(&mut seen) {
+                            if state.2.load(Ordering::Acquire) == prior_hint {
+                                state.3.wait();
+                            }
+                            assert!(state.0.changed(&mut seen));
+                        }
+                        state.1.disarm();
+                    }
+                    producer.join().unwrap();
+                    assert_eq!(seen, 1);
                 });
             }
 

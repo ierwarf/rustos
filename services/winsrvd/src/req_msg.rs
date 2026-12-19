@@ -399,9 +399,7 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
             };
             if remove {
                 timer.due_ms = now + u64::from(timer.rate_ms.max(1));
-                if !queue.timers.iter().any(|t| t.due_ms <= now) {
-                    ctx.clear_queue_bits(me, QS_TIMER);
-                }
+                ctx.reconcile_timer_readiness(me, now);
             }
             return deliver(request, &msg, MSG_POSTED);
         }
@@ -483,7 +481,8 @@ pub fn set_win_timer(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
             return Reply::status(STATUS_NO_MEMORY);
         }
     }
-    let due_ms = now_ms() + u64::from(rate);
+    let now = now_ms();
+    let due_ms = now + u64::from(rate);
     if let Some(timer) = queue.timers.iter_mut().find(|t| t.win == win && t.id == id && t.msg == msg) {
         (timer.rate_ms, timer.lparam, timer.due_ms) = (rate, lparam, due_ms);
     } else {
@@ -492,6 +491,7 @@ pub fn set_win_timer(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
         }
         queue.timers.push(Timer { win, msg, id, lparam, rate_ms: rate, due_ms });
     }
+    ctx.reconcile_timer_readiness(me, now);
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u64(f::rep::id, id);
     reply
@@ -500,12 +500,14 @@ pub fn set_win_timer(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
 pub fn kill_win_timer(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Reply {
     use g::kill_win_timer as f;
     let (win, id, msg) = (request.u32_at(f::req::win), request.u64_at(f::req::id), request.u32_at(f::req::msg));
-    let Some(queue) = ctx.queue_mut(key(caller)) else { return Reply::status(wire::STATUS_INVALID_HANDLE) };
+    let me = key(caller);
+    let Some(queue) = ctx.queue_mut(me) else { return Reply::status(wire::STATUS_INVALID_HANDLE) };
     let before = queue.timers.len();
     queue.timers.retain(|t| !(t.win == win && t.id == id && (msg == 0 || t.msg == msg)));
     if queue.timers.len() == before {
         return Reply::status(win32_error(crate::server::ERROR_INVALID_PARAMETER));
     }
+    ctx.reconcile_timer_readiness(me, now_ms());
     Reply::status(wire::STATUS_SUCCESS)
 }
 

@@ -5,7 +5,7 @@ use alloc::format;
 use core::mem::size_of;
 use loaderd::application_jobs::{ApplicationJobs, LaunchMemory, NativeJobs};
 use rustos_user_abi::syscall::{LoaderJobRealmRequest, LoaderSpawnRequest, LoaderSpawnResponse,
-    IPC_SERVICE_SESSIOND, LOADER_OP_CONFIGURE_JOB_REALM, LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION};
+    IPC_SERVICE_SESSION_RUNTIME, LOADER_OP_CONFIGURE_JOB_REALM, LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION};
 
 pub(super) fn configure(
     bytes: &[u8], sender_pid: u64, descriptors: &[i32], applications: &mut ApplicationJobs,
@@ -39,7 +39,7 @@ pub(super) fn spawn(
     applications: &mut ApplicationJobs, snapshot: Option<StagedImage>,
 ) -> HandledLoaderRequest {
     let application = request.op == LOADER_OP_SPAWN_EXEC
-        && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSIOND, sender_pid) >= 0;
+        && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_SESSION_RUNTIME, sender_pid) >= 0;
     if !application {
         // A Job request only exists for application Jobs; a service spawn that
         // carries one is a malformed request, not a request to honor.

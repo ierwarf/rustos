@@ -1,6 +1,6 @@
 //! Actual provider -> rootd incarnation health witness.
 //!
-//! This is slow periodic policy IPC from sessiond's control loop, never
+//! This is slow periodic policy IPC from runtimed's session control loop, never
 //! part of terminal input/output, IPC reply, futex or scheduler decisions.
 //! Kernel-stamped sender identity and rootd's exact lease graph are the
 //! authority; our sequence rejects delayed replies and repeated evidence.
@@ -11,7 +11,7 @@ use rustos_user_abi::syscall::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
     COMMERCIAL_MAX_ROOTD_OP_SERVICE_HEARTBEAT, IPC_SERVICE_ROOTD,
-    IPC_SERVICE_SESSIOND, SYS_RUSTOS_IPC_CALL_BOUNDED,
+    IPC_SERVICE_SESSION_RUNTIME, SYS_RUSTOS_IPC_CALL_BOUNDED,
 };
 // timing(heartbeat): supervisor pulse spacing; the pulse is the clock, not a poll of any condition
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -86,7 +86,7 @@ impl Heartbeat {
         request.header.subject_pid = pid as u64;
         request.header.subject_tid = tid as u64;
         let pulse = Pulse {
-            service: IPC_SERVICE_SESSIOND,
+            service: IPC_SERVICE_SESSION_RUNTIME,
             incarnation_pid: pid as u64,
             sequence,
         };

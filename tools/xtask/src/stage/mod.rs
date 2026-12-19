@@ -600,6 +600,7 @@ pub(crate) fn stage(config: &Config) -> Result<()> {
     write_desktop_registry(config, &manifests)?;
     write_runtime_launch_registry(config, &manifests)?;
     write_startup_registry(config, &manifests)?;
+    verify_automatic_launch_catalog_coverage(config)?;
     write_windows_dll_registry(config, &manifests)?;
     write_linux_runtime_access_registry(config)?;
     write_runtime_env_registry(config)?;
@@ -1612,6 +1613,51 @@ fn write_startup_registry(config: &Config, manifests: &[PackageManifest]) -> Res
     write_registry_lines(config.image_dir.join(STARTUP_REGISTRY_PATH), &lines)
 }
 
+/// Both former sessiond inputs are projections of the same staged manifests.
+/// Refuse a projection that disagrees before signing; never promote it to a
+/// second runtime launch authority.
+fn verify_automatic_launch_catalog_coverage(config: &Config) -> Result<()> {
+    use runtime_control::{StartupMode, load_startup_entries, read_desktop_registry_snapshot};
+
+    let runtime = config.image_dir.join(RUNTIME_LAUNCH_REGISTRY_PATH);
+    let desktop = config.image_dir.join(DESKTOP_REGISTRY_PATH);
+    let startup = config.image_dir.join(STARTUP_REGISTRY_PATH);
+    let read_programs = |path: &Path| {
+        read_desktop_registry_snapshot(path.to_str().context("non-UTF-8 catalog path")?)
+            .with_context(|| format!("cannot read {}", path.display()))
+    };
+    let admitted = read_programs(&runtime)?;
+    let mut authority = BTreeMap::new();
+    for entry in &admitted {
+        if authority.insert(entry.desktop_file_id.as_str(), entry).is_some() {
+            bail!("duplicate runtime launch identity: {}", entry.desktop_file_id);
+        }
+    }
+    let check = |id: &str, package: &str, exec: &str, deps: &[String]| -> Result<()> {
+        let entry = authority.get(id)
+            .filter(|entry| entry.runtime_owns_automatic_launch())
+            .with_context(|| format!("automatic launch {id} has no signed runtime policy"))?;
+        if entry.package_id != package || entry.exec != exec || entry.runtime_deps != deps {
+            bail!("automatic launch {id} disagrees with its signed runtime policy");
+        }
+        Ok(())
+    };
+    for entry in read_programs(&desktop)?
+        .into_iter()
+        .filter(|entry| entry.autostart_enabled && !entry.hidden && !entry.no_display)
+    {
+        check(&entry.desktop_file_id, &entry.package_id, &entry.exec, &entry.runtime_deps)?;
+    }
+    for entry in load_startup_entries(startup.to_str().context("non-UTF-8 startup path")?)
+        .with_context(|| format!("cannot read {}", startup.display()))?
+        .into_iter()
+        .filter(|entry| entry.mode == StartupMode::Desktop)
+    {
+        check(&entry.desktop_file_id, &entry.package_id, &entry.exec, &entry.runtime_deps)?;
+    }
+    Ok(())
+}
+
 fn write_windows_dll_registry(config: &Config, manifests: &[PackageManifest]) -> Result<()> {
     let mut lines = Vec::new();
     for manifest in manifests
@@ -2116,6 +2162,75 @@ mod tests {
         assert!(!from_registry[0].application_request.is_declared());
         assert!(std::fs::read_to_string(&registry).unwrap()
             .contains("request_processes=0\trequest_threads=0\trequest_memory_pages=0"));
+    }
+
+    #[test]
+    fn signed_runtime_catalog_covers_retired_desktop_launch_projections() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::from_env().unwrap();
+        config.image_dir = temp.path().join("image");
+        config.artifact_dir = temp.path().join("artifacts");
+        let template: crate::package_manifest::PackageManifest = toml::from_str(
+            include_str!("../../../../apps/chrome/RUSTOS.package.toml.example"),
+        ).unwrap();
+        let mut desktop = template.clone();
+        desktop.id = "desktop-owned".into();
+        desktop.startup = super::StartupMode::Desktop;
+        let mut autostart = template.clone();
+        autostart.id = "autostart-owned".into();
+        let mut init = template.clone();
+        init.id = "init-owned".into();
+        init.startup = super::StartupMode::Init;
+        let mut session = template.clone();
+        session.id = "session-owned".into();
+        session.startup = super::StartupMode::Session;
+        let manifests = [desktop, autostart, init, session, template];
+        for manifest in &manifests {
+            let artifact = manifest.artifact_path(&config);
+            std::fs::create_dir_all(&artifact).unwrap();
+            std::fs::write(artifact.join("chrome"), b"browser fixture").unwrap();
+        }
+        let autostart_dir = config.image_dir.join("etc/xdg/autostart");
+        std::fs::create_dir_all(&autostart_dir).unwrap();
+        std::fs::write(
+            autostart_dir.join("autostart-owned.desktop"),
+            "[Desktop Entry]\nType=Application\n",
+        ).unwrap();
+        super::write_desktop_registry(&config, &manifests).unwrap();
+        super::write_runtime_launch_registry(&config, &manifests).unwrap();
+        super::write_startup_registry(&config, &manifests).unwrap();
+        super::verify_automatic_launch_catalog_coverage(&config).unwrap();
+
+        let runtime = config.image_dir.join(super::RUNTIME_LAUNCH_REGISTRY_PATH);
+        let original = std::fs::read_to_string(&runtime).unwrap();
+        assert!(!original.contains("desktop_id=chrome.desktop"));
+        let admitted = runtime_control::load_runtime_launch_program_entries(runtime.to_str().unwrap()).unwrap()
+            .into_iter()
+            .filter(|entry| entry.runtime_owns_automatic_launch())
+            .map(|entry| entry.desktop_file_id)
+            .collect::<Vec<_>>();
+        assert_eq!(admitted, ["autostart-owned.desktop", "desktop-owned.desktop", "session-owned.desktop"]);
+        let startup = config.image_dir.join(super::STARTUP_REGISTRY_PATH);
+        let startup = runtime_control::load_startup_entries(startup.to_str().unwrap()).unwrap();
+        assert!(startup.iter().any(|entry| entry.mode == runtime_control::StartupMode::Init
+            && entry.desktop_file_id == "init-owned.desktop"));
+        for id in ["desktop-owned.desktop", "autostart-owned.desktop"] {
+            assert!(original.contains(id));
+            let missing = original.lines().filter(|line| !line.contains(id))
+                .collect::<Vec<_>>().join("\n");
+            std::fs::write(&runtime, missing).unwrap();
+            let error = super::verify_automatic_launch_catalog_coverage(&config).unwrap_err();
+            assert!(error.to_string().contains(id), "{error:#}");
+        }
+        let mismatched = original.replace("package_id=desktop-owned\t", "package_id=wrong\t");
+        assert_ne!(mismatched, original);
+        std::fs::write(&runtime, mismatched).unwrap();
+        let error = super::verify_automatic_launch_catalog_coverage(&config).unwrap_err();
+        assert!(error.to_string().contains("disagrees with its signed runtime policy"), "{error:#}");
+
+        std::fs::write(&runtime, format!("{original}{original}")).unwrap();
+        let error = super::verify_automatic_launch_catalog_coverage(&config).unwrap_err();
+        assert!(error.to_string().contains("duplicate runtime launch identity"), "{error:#}");
     }
 
     #[test]

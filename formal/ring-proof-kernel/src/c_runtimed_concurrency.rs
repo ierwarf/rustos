@@ -1,6 +1,6 @@
 //! Stream C (Ring3 services) loom and shuttle witnesses for runtimed.
 //!
-//! The record/retire/republish protocol is the production
+//! The record/retire/refund-transfer protocol is the production
 //! `services/runtimed/src/unretired_pids.rs` with the tool's mutex and atomics.
 macro_rules! runtimed_unretired {
     ($module:ident, $tool:ident, $run:path) => {
@@ -12,18 +12,34 @@ macro_rules! runtimed_unretired {
             }
             use source::UnretiredPids;
 
-            // One retry round exactly as `retry_deferred_cleanup` runs it: snapshot,
-            // retire what the kernel confirmed, then republish the summary.
+            // Exact confirmation can arrive from a retry or exit TAKE.
             fn retry_round(set: &UnretiredPids, confirmed: impl Fn(i32) -> bool) {
-                let pids = set.snapshot();
-                if !pids.is_empty() {
-                    for pid in pids {
-                        if confirmed(pid) {
-                            set.retire(pid);
-                        }
+                for pid in set.snapshot() {
+                    if confirmed(pid) {
+                        let _ = set.retire(pid, None);
                     }
-                    set.republish();
                 }
+            }
+
+            #[test]
+            fn runtimed_refund_transfer_and_retirement_pick_one_owner() {
+                $run(|| {
+                    let set = Arc::new(UnretiredPids::new());
+                    assert!(set.record_watched(41, 7));
+                    assert!(set.await_exit_after_signal(41));
+                    assert!(!set.pending());
+                    assert_eq!(set.retire(41, None), None);
+                    assert_eq!(set.retire(41, Some(6)), None);
+                    let retire = {
+                        let set = set.clone();
+                        thread::spawn(move || set.retire(41, Some(7)))
+                    };
+                    let broker_refund = (!set.defer_refund(41, 88)).then_some(88);
+                    let worker_refund = retire.join().unwrap();
+                    assert_eq!(broker_refund.into_iter().chain(worker_refund).collect::<Vec<_>>(), [88]);
+                    assert!(!set.pending());
+                    assert_eq!(set.retire(41, Some(7)), None);
+                });
             }
 
             #[test]

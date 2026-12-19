@@ -107,16 +107,6 @@ impl QueuedRpcLaunch {
     }
 }
 
-/// Dependency list of the catalog entry a launch request names. Unknown or
-/// unsupported targets are final refusals here, exactly as at launch start.
-fn rpc_launch_runtime_deps(state: &BrokerState, request: &RuntimeRequest) -> Result<Vec<String>, i32> {
-    if request.target_kind != LAUNCH_TARGET_NEW_SESSION {
-        return Err(libc::EOPNOTSUPP);
-    }
-    let target = super::util::request_path(request)?;
-    Ok(super::catalog::resolve_program_request(state, target)?.runtime_deps)
-}
-
 pub(super) struct RuntimeConnections {
     watchers: VecDeque<RuntimeWatchClient>,
     transactions: VecDeque<TransactionWatch>,
@@ -721,27 +711,33 @@ fn service_mutation(
                 return Err(libc::ETIMEDOUT);
             }
             if request.op == OP_REQUEST_LAUNCH_PATH {
-                let launch = QueuedRpcLaunch {
-                    request, peer: client.peer, key, deadline: transaction_deadline,
-                    runtime_deps: rpc_launch_runtime_deps(state, &request)?,
-                };
-                // A launch whose dependency is absent waits for it instead of
-                // refusing with EAGAIN for the client to re-ask on a timer. A
-                // queued launch that can run now also keeps its place ahead of
-                // a later submission.
-                let running = super::catalog::running_packages(state);
-                let blocked = !launch.dependencies_satisfied(&running, state);
-                let queued_runnable = launch_queue
-                    .iter()
-                    .any(|queued| queued.dependencies_satisfied(&running, state));
-                if blocked || state.launch_in_flight.is_some() || queued_runnable {
+                let entry = resolve_rpc_launch(state, &request)?;
+                // A missing dependency waits for an event rather than making
+                // the client retry; runnable queued requests keep FIFO.
+                let must_queue = state.launch_in_flight.is_some()
+                    || ((!entry.runtime_deps.is_empty() || !launch_queue.is_empty()) && {
+                        let running = super::catalog::running_packages(state);
+                        !super::catalog::runtime_deps_satisfied(
+                            &entry.runtime_deps, &running, &state.launched_once,
+                        ) || launch_queue
+                            .iter()
+                            .any(|queued| queued.dependencies_satisfied(&running, state))
+                    });
+                if must_queue {
                     if launch_queue.len() >= MAX_QUEUED_RPC_LAUNCHES {
                         return Err(libc::EBUSY);
                     }
-                    launch_queue.push_back(launch);
+                    launch_queue.push_back(QueuedRpcLaunch {
+                        request, peer: client.peer, key, deadline: transaction_deadline,
+                        runtime_deps: entry.runtime_deps,
+                    });
                     return Ok(());
                 }
-                start_queued_rpc_launch(state, launch)
+                // Carry the same already-checked image to the worker. A
+                // second lookup can rescan the mutable external-app volume.
+                start_resolved_rpc_launch(
+                    state, entry, key, transaction_deadline, request.transaction_deadline_ns,
+                )
             } else {
                 // Admission only: the kills run on the terminate worker and
                 // `terminate_worker::service` finishes this record.
@@ -769,15 +765,17 @@ fn service_mutation(
     None
 }
 
-fn start_queued_rpc_launch(state: &mut BrokerState, launch: QueuedRpcLaunch) -> Result<(), i32> {
-    if Instant::now() >= launch.deadline
-        || runtime_control::monotonic_nanos()? >= launch.request.transaction_deadline_ns
-    {
+fn start_resolved_rpc_launch(
+    state: &mut BrokerState,
+    entry: LaunchEntry,
+    key: TransactionKey,
+    deadline: Instant,
+    deadline_ns: u64,
+) -> Result<(), i32> {
+    if Instant::now() >= deadline || runtime_control::monotonic_nanos()? >= deadline_ns {
         return Err(libc::ETIMEDOUT);
     }
-    begin_rpc_launch(
-        state, launch.request, launch.key, launch.deadline, launch.request.transaction_deadline_ns,
-    )
+    super::spawn::begin_rpc_launch(state, entry, key, deadline, deadline_ns)
 }
 
 /// Launch worker publication makes the slot runnable. The only time-based
@@ -803,8 +801,25 @@ pub(super) fn service_queued_rpc_launches(connections: &mut RuntimeConnections, 
         let Some(index) = queue.iter().position(|launch| launch.dependencies_satisfied(&running, state)) else { break };
         let Some(launch) = queue.remove(index) else { break };
         let key = launch.key;
-        let result = authorize_runtime_request(&launch.request, launch.peer, state)
-            .and_then(|()| start_queued_rpc_launch(state, launch));
+        let result = authorize_runtime_request(&launch.request, launch.peer, state).and_then(|()| {
+            if Instant::now() >= launch.deadline
+                || runtime_control::monotonic_nanos()? >= launch.request.transaction_deadline_ns
+            {
+                return Err(libc::ETIMEDOUT);
+            }
+            // A queue wait is a real boundary: a mutable manifest can be
+            // replaced while parked. The admission snapshot is only a
+            // wake-selection hint, not authority to launch stale metadata.
+            let entry = resolve_rpc_launch(state, &launch.request)?;
+            if !super::catalog::runtime_deps_satisfied(
+                &entry.runtime_deps, &running, &state.launched_once,
+            ) {
+                return Err(libc::EAGAIN);
+            }
+            start_resolved_rpc_launch(
+                state, entry, key, launch.deadline, launch.request.transaction_deadline_ns,
+            )
+        });
         if let Err(err) = result {
             let outcome = if err == libc::EOWNERDEAD { Outcome::Unknown } else { Outcome::Finished(Err(err)) };
             state.runtime_transactions.finish(key, outcome);
@@ -828,48 +843,27 @@ fn write_mutation_outcome(stream: &mut UnixStream, op: u16, outcome: Outcome) {
     );
 }
 
-fn begin_rpc_launch(
-    state: &mut BrokerState,
-    request: RuntimeRequest,
-    key: crate::runtime_transactions::TransactionKey,
-    deadline: Instant,
-    deadline_ns: u64,
-) -> Result<(), i32> {
+fn resolve_rpc_launch(state: &BrokerState, request: &RuntimeRequest) -> Result<LaunchEntry, i32> {
     if request.target_kind != LAUNCH_TARGET_NEW_SESSION {
         return Err(libc::EOPNOTSUPP);
     }
-    let target = super::util::request_path(&request)?;
+    let target = super::util::request_path(request)?;
     let metadata = super::catalog::resolve_program_request(state, target)?;
-    if !metadata.runtime_deps.is_empty()
-        && !super::catalog::runtime_deps_satisfied(
-            &metadata.runtime_deps,
-            &super::catalog::running_packages(state),
-            &state.launched_once,
-        )
-    {
-        return Err(libc::EAGAIN);
-    }
-    super::spawn::begin_rpc_launch(
-        state,
-        LaunchEntry {
-            package_id: metadata.package_id,
-            desktop_file_id: metadata.desktop_file_id,
-            display_name: metadata.display_name,
-            exec: metadata.exec,
-            runtime_deps: metadata.runtime_deps,
-            restart: false,
-            weight_micros: metadata.weight_micros,
-            logical_admin: metadata.logical_admin,
-            console_hosted: metadata.console_hosted,
-            args: metadata.args,
-            env: metadata.env,
-            application_request: metadata.application_request,
-            private_smp_qualification: None,
-        },
-        key,
-        deadline,
-        deadline_ns.min(request.transaction_deadline_ns),
-    )
+    Ok(LaunchEntry {
+        package_id: metadata.package_id,
+        desktop_file_id: metadata.desktop_file_id,
+        display_name: metadata.display_name,
+        exec: metadata.exec,
+        runtime_deps: metadata.runtime_deps,
+        restart: false,
+        weight_micros: metadata.weight_micros,
+        logical_admin: metadata.logical_admin,
+        console_hosted: metadata.console_hosted,
+        args: metadata.args,
+        env: metadata.env,
+        application_request: metadata.application_request,
+        private_smp_qualification: None,
+    })
 }
 
 fn handle_ready(
@@ -1452,6 +1446,53 @@ mod tests {
         assert!(connections.launch_queue.is_empty());
         let outcome = state.runtime_transactions.outcome(key);
         assert!(matches!(outcome, Some(Outcome::Finished(Err(err))) if err != libc::EAGAIN), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_queued_launch_revalidates_its_current_catalog_dependencies() {
+        use super::{Outcome, QueuedRpcLaunch};
+        let (_, mut connections) = test_connections();
+        let mut state = BrokerState {
+            launch_worker: crate::launch_worker::start(crate::launch_worker::LaunchCalls {
+                spawn: |_, _, _| panic!("a stale dependency snapshot cannot authorize launch"),
+                charge_session: |_, _, _| unreachable!(),
+                report_lease: |_, _, _| unreachable!(),
+                bind_and_activate: |_, _, _| unreachable!(),
+                await_endpoint: |_, _| unreachable!(),
+                retire: |_, _| unreachable!(),
+            }),
+            ..BrokerState::default()
+        };
+        state.running.insert(42, crate::RunningProcess {
+            pid: 42, package_id: "requester".into(), desktop_file_id: "requester.desktop".into(),
+            display_name: "Requester".into(), exec: "/requester".into(),
+            session_handle: 0, restart: false, logical_admin: true,
+        });
+        state.programs.insert("app.desktop".into(), test_program("app", vec!["new".into()]));
+        state.launched_once.insert("old".into());
+        let now = runtime_control::monotonic_nanos().unwrap();
+        let target = b"app.desktop";
+        let mut request = RuntimeRequest {
+            op: OP_REQUEST_LAUNCH_PATH,
+            target_kind: crate::LAUNCH_TARGET_NEW_SESSION,
+            transaction_id_hi: now,
+            transaction_id_lo: 1,
+            transaction_deadline_ns: now + 5_000_000_000,
+            text_len: target.len() as u32,
+            ..RuntimeRequest::default()
+        };
+        request.text[..target.len()].copy_from_slice(target);
+        let (key, _, _) = state.runtime_transactions.admit(42, request, now, false).unwrap();
+        connections.launch_queue.push_back(QueuedRpcLaunch {
+            request,
+            peer: RuntimePeerCredentials { pid: 42 },
+            key,
+            deadline: Instant::now() + Duration::from_secs(5),
+            runtime_deps: vec!["old".into()],
+        });
+        assert!(super::service_queued_rpc_launches(&mut connections, &mut state));
+        assert_eq!(state.runtime_transactions.outcome(key), Some(Outcome::Finished(Err(libc::EAGAIN))));
+        assert!(state.launch_in_flight.is_none());
     }
 
     #[test]

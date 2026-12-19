@@ -697,37 +697,32 @@ Keep the receiver ABI distinct from the active Linux performance path.
 The compact address-space frame carries a kernel-issued `ticket` (expanded into
 `arg3` of the full request that `syscalld` handlers see). `syscalld` must echo it
 in `RustosMmBrokerArgs::ticket` (broker ABI **v3**, 96 B: v3 appended `deadline_ns`) on every MM broker call
-it makes while serving the request. The kernel opens a request lease, capturing
-the caller's process and MM generations, before the IPC call and closes it when
-the call returns for any reason; a broker operation is refused (`ESRCH` for an
+it makes while serving the request. A sender on this historical route needed a request lease opened by the kernel
+before IPC and closed on every return. The retained broker still refuses a call (`ESRCH` for an
 absent/retired ticket, `EPERM` for another process's ticket) unless it names a
 live lease for `target_pid`, and then acts only on the captured generations. The
 only exception is `MM_BROKER_OP_SET_ANON_POLICY`, authorized by owning the pager
-endpoint. See `address-space-lifecycle-contract.md` (request lease).
+endpoint. See the [active MM path and retained request lease](../address-space-lifecycle-contract.md#active-linux-mm-path-and-retained-offload-request-lease).
 
-Both compact requests answer with `LinuxSyscallOffloadFastResponse` (48 B, 32 B
-payload). The IPC fast lane admits only frames up to `IPC_FAST_INLINE_BYTES`
-(256 B); the full request is larger, so every operation sent in it pays the
-heap-buffered blocking transaction. Measured at 8 vCPU, a trivial handler
-(`umask`) over the full frame cost about 129k cycles against about 25k for
-`getuid` over a compact one, which is why the address-space operations, the
-hottest offloads, have their own compact frame (`mmap` 114k -> 31k, `munmap`
-117k -> 41k, `mprotect` 124k -> 41k cycles at the median).
+The three compact envelopes answer with `LinuxSyscallOffloadFastResponse`
+(48 B, 32 B payload). The IPC fast lane admits only frames up to
+`IPC_FAST_INLINE_BYTES` (256 B); the full request uses the heap-buffered
+blocking transport. Historical 8-vCPU timings for these IPC producers
+(e.g. median `mmap` 114k -> 31k cycles) do not measure the current direct path.
 
 `LinuxSyscallOffloadFileMapRequest` is the compact frame plus the caller's
 absolute `CLOCK_MONOTONIC` `deadline_ns` (must name a future instant) and a
 `reserved` word that must be zero; the extra word also keeps its size distinct
 from every other frame (an 80 B shape collides with `Win32SyscallOffloadRequest`).
-The kernel sends it only for `mmap` of a descriptor naming a remote file, never
-for a process holding the vfsd policy capability (vfsd must not wait on
-syscalld). `syscalld` does not serve it on its receive thread: it validates,
+Its former kernel producer only sent it for a remote-file descriptor and
+excluded vfsd. The retained `syscalld` receiver validates,
 claims one of `FILE_MAP_EXECUTORS` transient executor threads and goes back to
 receive; the executor replies once with `reply_detached`. Overflow is
 `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED` (`0x7ff0_0001`): a typed refusal with no
-effect, deliberately outside the errno range so it cannot reach a guest. The
-kernel retries it with 1..16 ms doubling backoff inside the call's budget and
-maps exhaustion to `EAGAIN`. The same marker is returned for a busy same-process
-mapping lease on the compact frame, with the same retry. Broker ops added with
+effect, deliberately outside the errno range. The retired producer retried
+this marker within its original budget and mapped exhaustion to `EAGAIN`.
+The receiver also returns it for a busy same-process compact mapping.
+Broker operations introduced with
 it: `MM_BROKER_OP_PREPARE_RESIDENT`=13 (make the bound library range resident,
 no mapping effect), `MM_BROKER_FLAG_NO_STORAGE_WAIT` on the map ops (refuse with
 `MM_BROKER_STATUS_NOT_RESIDENT` = `0x7ff0_0002` before any effect instead of

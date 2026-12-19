@@ -494,7 +494,7 @@ impl Startup {
         if matches!(next, Next::Exhausted { .. }) {
             // The UI loop learns of a terminal failure from `poll_failure`;
             // wake it instead of letting it find the failure on a timer.
-            crate::input_loop::wake_main_loop();
+            crate::ui_wait::wake_main_loop();
         }
         next
     }

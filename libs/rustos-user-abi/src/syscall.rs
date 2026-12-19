@@ -351,6 +351,16 @@ pub const SYS_RUSTOS_IPC_ENDPOINT_NOTIFY_ALLOW: u64 = 0x5255_006a;
 /// Wait for a display control notification newer than arg0, bounded by arg1
 /// milliseconds. Returns an opaque notification epoch, not fence completion.
 pub const SYS_RUSTOS_DISPLAY_GPU_WAIT: u64 = 0x5255_006e;
+/// Compositor-only notification rail shared by display IRQs and software
+/// UI-work producers. WAIT (rdi=0) observes a previously returned nonzero
+/// hint epoch in rsi (0 samples the initial epoch), and rdx is a precise
+/// relative timeout in 0..=1s. KICK (rdi=1) requires both remaining arguments
+/// to be zero, and publishes one hint under the live uiserver lease. A wake
+/// never supplies a fence completion or grants device access.
+pub const SYS_RUSTOS_DISPLAY_UI_NOTIFY: u64 = 0x5255_007a;
+pub const DISPLAY_UI_NOTIFY_WAIT: u64 = 0;
+pub const DISPLAY_UI_NOTIFY_KICK: u64 = 1;
+pub const DISPLAY_UI_WAIT_MAX_NANOS: u64 = 1_000_000_000;
 /// Flushes the `ipc-call-phase-*`/`usermem-phase-*` diagnostics immediately
 /// instead of waiting for their ordinary once-per-second housekeeping drain.
 /// Diagnostics only: nothing reads these counters to make a decision, and
@@ -659,7 +669,7 @@ pub const IPC_SERVICE_STORAGED: u64 = 7;
 pub const IPC_SERVICE_INPUTD: u64 = 8;
 pub const IPC_SERVICE_PROCD: u64 = 9;
 pub const IPC_SERVICE_ROOTD: u64 = 10;
-/// Session policy endpoint published by runtimed, not the legacy sessiond binary.
+/// Session policy endpoint published by runtimed. The standalone launcher is retired.
 pub const IPC_SERVICE_SESSION_RUNTIME: u64 = 11;
 /// Historical name retained for source and wire compatibility.
 pub const IPC_SERVICE_SESSIOND: u64 = IPC_SERVICE_SESSION_RUNTIME;
@@ -1786,6 +1796,10 @@ pub const NET_BROKER_OP_PACKET_RX_MODE: u16 = 0x8008;
 /// Query DVM TX offload capabilities (all arguments zero).
 /// Returns a bitmask of `NET_BROKER_TX_CAP_*`.
 pub const NET_BROKER_OP_PACKET_TX_CAPS: u16 = 0x8009;
+/// Read the L0-only session observation independently of inputd. All args
+/// zero; zero result when no versioned observation exists. This is not a
+/// transport lease, an egress fence, or a proof of packet completion.
+pub const NET_BROKER_OP_PACKET_HOST_SESSION: u16 = 0x800a;
 pub const NET_BROKER_TX_CAP_GSO_TCPV4: u64 = 1 << 0;
 /// Bit 31 of the batch record length word marks a TX GSO superpacket record:
 /// `[len | NET_BROKER_BATCH_FLAG_GSO: u32][NetBrokerTxGsoHeader][frame][0..3 pad]`.
@@ -2109,12 +2123,12 @@ pub const fn loader_service_role_allows_operation(op: u16, service_id: u64) -> b
     match op {
         LOADER_OP_SPAWN_EXEC => matches!(
             service_id,
-            IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSIOND
+            IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSION_RUNTIME
         ),
         LOADER_OP_EXEC_TARGET => service_id == IPC_SERVICE_PROCD,
         LOADER_OP_POLL_WORK | LOADER_OP_CANCEL_WORK => matches!(service_id,
-            IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSIOND | IPC_SERVICE_PROCD),
-        LOADER_OP_VALIDATE_IMAGE => matches!(service_id, IPC_SERVICE_ROOTD | IPC_SERVICE_SESSIOND),
+            IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSION_RUNTIME | IPC_SERVICE_PROCD),
+        LOADER_OP_VALIDATE_IMAGE => matches!(service_id, IPC_SERVICE_ROOTD | IPC_SERVICE_SESSION_RUNTIME),
         LOADER_OP_CONFIGURE_JOB_REALM => service_id == IPC_SERVICE_ROOTD,
         _ => false,
     }
@@ -5374,42 +5388,46 @@ pub struct LoaderSpawnRequest {
 
 impl Default for LoaderSpawnRequest {
     fn default() -> Self {
-        Self {
-            version: LOADER_REQUEST_ABI_VERSION,
-            op: LOADER_OP_SPAWN_EXEC,
-            flags: 0,
-            console_session: 0,
-            weight_micros: 0,
-            target_pid: 0,
-            target_tid: 0,
-            exec_ticket: 0,
-            exec_dirfd: 0,
-            deadline_ns: 0,
-            work_id: 0,
-            exec_path_len: 0,
-            argv_count: 0,
-            env_count: 0,
-            argv_bytes_len: 0,
-            env_bytes_len: 0,
-            requester_pid: 0,
-            application_request: crate::application_request::ApplicationRequest::NONE,
-            scheduling_context: RustosSchedulingContextAuthority::default(),
-            completion_endpoint: 0,
-            exec_path: [0; LOADER_SPAWN_EXEC_PATH_CAPACITY],
-            argv_bytes: [0; LOADER_SPAWN_ARG_BYTES],
-            env_bytes: [0; LOADER_SPAWN_ENV_BYTES],
-        }
+        Self::SPAWN
     }
 }
 
 impl LoaderSpawnRequest {
+    /// An initialized request buffer, not a wire operation or a launch grant.
+    pub const EMPTY: Self = Self { version: 0, op: 0, ..Self::SPAWN };
+    pub const SPAWN: Self = Self {
+        version: LOADER_REQUEST_ABI_VERSION,
+        op: LOADER_OP_SPAWN_EXEC,
+        flags: 0,
+        console_session: 0,
+        weight_micros: 0,
+        target_pid: 0,
+        target_tid: 0,
+        exec_ticket: 0,
+        exec_dirfd: 0,
+        deadline_ns: 0,
+        work_id: 0,
+        exec_path_len: 0,
+        argv_count: 0,
+        env_count: 0,
+        argv_bytes_len: 0,
+        env_bytes_len: 0,
+        requester_pid: 0,
+        application_request: crate::application_request::ApplicationRequest::NONE,
+        scheduling_context: RustosSchedulingContextAuthority::UNSET,
+        completion_endpoint: 0,
+        exec_path: [0; LOADER_SPAWN_EXEC_PATH_CAPACITY],
+        argv_bytes: [0; LOADER_SPAWN_ARG_BYTES],
+        env_bytes: [0; LOADER_SPAWN_ENV_BYTES],
+    };
+
     pub const fn requester_is_exact_sender(&self, sender_pid: u64) -> bool {
         self.requester_pid != 0 && self.requester_pid == sender_pid
     }
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoaderSpawnResponse {
     pub version: u16,
     pub op: u16,
@@ -5423,6 +5441,19 @@ pub struct LoaderSpawnResponse {
     pub image_format: u16,
     pub reserved1: u16,
     pub reserved2: u32,
+}
+
+impl Default for LoaderSpawnResponse {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl LoaderSpawnResponse {
+    pub const EMPTY: Self = Self {
+        version: 0, op: 0, status: 0, pid: 0, reserved0: 0, work_id: 0,
+        completed_bytes: 0, file_bytes: 0, image_format: 0, reserved1: 0, reserved2: 0,
+    };
 }
 
 #[repr(C)]

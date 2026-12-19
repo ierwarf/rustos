@@ -102,7 +102,7 @@ pub(crate) fn start_gpu_control_listener() -> Result<(), i32> {
                     notified = true;
                 }
                 seen = result as u64;
-                crate::input_loop::wake_main_loop();
+                crate::ui_wait::wake_main_loop();
             } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ETIMEDOUT) {
                 // timing(backoff): rejected syscall, not a healthy fence wait.
                 std::thread::sleep(Duration::from_millis(50));
@@ -523,7 +523,7 @@ fn start_gpu_initialization(
             }
         };
         let _ = sender.send(result);
-        crate::input_loop::wake_main_loop();
+        crate::ui_wait::wake_main_loop();
     })
     .map_err(|_| EAGAIN)?;
     Ok(receiver)

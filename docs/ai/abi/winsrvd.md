@@ -83,6 +83,10 @@ channel), plus the wake-up (section 8).
 - Single-threaded event loop over the listening socket and client sockets. It
   never blocks on a client: a request either completes from service state or
   is parked as pending state (section 10).
+  Timer scheduling only considers queues whose `QS_TIMER` wake bit has not
+  yet been published. Removing or rearming a timer recomputes the live bit
+  without clearing the latched changed bit, so an already-readable queue
+  does not repeatedly wake the socket owner or hide a later timer edge.
 
 ## 4. Transport
 

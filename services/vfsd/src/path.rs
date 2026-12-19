@@ -61,3 +61,27 @@ mod tests {
         );
     }
 }
+
+/// Metadata in these namespaces comes from the live service or pseudo-files,
+/// not the root FAT. A longest-prefix memory mount remains on its own legacy
+/// path. Match components, not substrings (e.g. /system is a real name).
+pub fn path_has_virtual_metadata(path: &str) -> bool {
+    ["/proc", "/sys", "/dev", "/run"].iter().any(|root| {
+        path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+#[cfg(test)]
+mod virtual_metadata_tests {
+    use super::path_has_virtual_metadata;
+
+    #[test]
+    fn synthetic_metadata_requires_a_component_boundary() {
+        for path in ["/proc", "/proc/self", "/sys/dev", "/dev/shm", "/run/user/1000"] {
+            assert!(path_has_virtual_metadata(path), "{path}");
+        }
+        for path in ["/system", "/device", "/runway", "/lib/libc.so.6", "/partitions/C/apps"] {
+            assert!(!path_has_virtual_metadata(path), "{path}");
+        }
+    }
+}

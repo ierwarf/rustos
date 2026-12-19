@@ -45,8 +45,7 @@ use rustos_user_abi::syscall::{
     IPC_SERVICE_ROOTD,
     IPC_SERVICE_VFSD, IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
     IPC_WAIT_SERVICE_ENDPOINT_MAX_TIMEOUT_MS, LOADER_ACTIVATE_BATCH_MAX_TARGETS,
-    LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES,
-    LOADER_SPAWN_ENV_BYTES, LOADER_SPAWN_EXEC_PATH_CAPACITY, LOADER_SPAWN_FLAG_DEFER_START,
+    LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_FLAG_DEFER_START,
     LoaderSpawnRequest, LoaderSpawnResponse, PRODUCT_MILESTONE_INIT_IDENTITY_READY,
     ROOTD_LEASE_STATE_EMPTY, ROOTD_LEASE_STATE_EXITED, ROOTD_LEASE_STATE_RUNNING,
     RustosIpcWaitServiceEndpointArgs, RustosSchedulingContextAuthority,
@@ -745,19 +744,19 @@ fn service_ready_status(service_id: u64) -> i64 {
 fn service_ready(service_id: u64) -> bool {
     let status = service_ready_status(service_id);
     match classify_service_ready_status(status) {
-        Ok(ready) => ready,
+        Ok(endpoint) => endpoint.is_some(),
         Err(errno) => fail_closed(&format!(
             "initd: fatal service readiness contract failure service_id={service_id} status={status} errno={errno}"
         )),
     }
 }
 
-fn classify_service_ready_status(status: i64) -> Result<bool, i32> {
+fn classify_service_ready_status(status: i64) -> Result<Option<u64>, i32> {
     if status > 0 {
-        return Ok(true);
+        return Ok(Some(status as u64));
     }
     if status == -(libc::ENOSYS as i64) {
-        return Ok(false);
+        return Ok(None);
     }
     if status < 0 {
         return Err(i32::try_from(-status).unwrap_or(libc::EOVERFLOW));
@@ -782,12 +781,10 @@ fn report_rootd_service_lease(exec_path: &str, pid: i32, deadline: Option<Instan
     loop {
         attempt += 1;
         if attempt == 1 {
-            if let Some(service_id) = rootd_service_id_for_exec(exec_path) {
-                boot_line(&format!(
-                    "initd: rootd lease report begin exec={} pid={pid} service_id={service_id}",
-                    exec_path
-                ));
-            }
+            boot_line(&format!(
+                "initd: rootd lease report begin exec={} pid={pid} service_id={service_id}",
+                exec_path
+            ));
         }
         match report_rootd_service_lease_inner(service_id, exec_path, pid as u64, startup_timeout_ms(deadline, IPC_BOOT_CONTROL_HARD_LIMIT_MS, Instant::now())?) {
             Ok(()) => {
@@ -1304,17 +1301,22 @@ fn fail_closed_after_children_cleanup(pids: &[i32], message: &str) -> ! {
 
 fn spawn_exec(exec_path: &str, env: &[CString], deadline: Option<Instant>) -> Result<i32, i32> {
     boot_line(&format!("initd: spawn begin exec={exec_path}"));
-    if service_ready(IPC_SERVICE_LOADERD) {
-        return spawn_exec_via_loaderd(exec_path, env, deadline);
-    }
-
-    Err(libc::EAGAIN)
-}
-
-fn spawn_exec_via_loaderd(exec_path: &str, env: &[CString], deadline: Option<Instant>) -> Result<i32, i32> {
+    // Use the endpoint that actually passed the live check. Testing readiness
+    // and then consulting an old cached endpoint can select another generation.
+    let status = service_ready_status(IPC_SERVICE_LOADERD);
+    let endpoint = match classify_service_ready_status(status) {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => {
+            LOADER_ENDPOINT_CACHE.store(0, Ordering::Relaxed);
+            return Err(libc::EAGAIN);
+        }
+        Err(errno) => fail_closed(&format!(
+            "initd: fatal service readiness contract failure service_id={IPC_SERVICE_LOADERD} status={status} errno={errno}"
+        )),
+    };
+    LOADER_ENDPOINT_CACHE.store(endpoint, Ordering::Relaxed);
     let argv = [CString::new(exec_path).map_err(|_| libc::EINVAL)?];
     let mut request = build_loader_spawn_request(exec_path, &argv, env, deadline)?;
-    let endpoint = lookup_loader_endpoint()?;
     boot_line(&format!("initd: loader call begin exec={exec_path} endpoint={endpoint}"));
     request.deadline_ns = rustos_svc_runtime::syscall::monotonic_nanos()
         .saturating_add(startup_timeout_ms(deadline, IPC_BOOT_CONTROL_HARD_LIMIT_MS, Instant::now())? * 1_000_000);
@@ -1347,54 +1349,25 @@ fn build_loader_spawn_request(
     env: &[CString],
     deadline: Option<Instant>,
 ) -> Result<LoaderSpawnRequest, i32> {
-    let canonical_exec_path = if exec_path.starts_with('/') {
-        exec_path.to_owned()
-    } else {
-        format!("/{exec_path}")
-    };
-    let exec_bytes = canonical_exec_path.as_bytes();
-    if exec_bytes.is_empty()
-        || exec_bytes.len() > LOADER_SPAWN_EXEC_PATH_CAPACITY
-        || exec_bytes.contains(&0)
-    {
-        return Err(libc::EINVAL);
-    }
+    use rustos_svc_runtime::loader_wire::{pack_cstrings, set_spawn_path};
+
     let mut request = LoaderSpawnRequest {
-        version: LOADER_REQUEST_ABI_VERSION,
-        op: LOADER_OP_SPAWN_EXEC,
         flags: 1 | LOADER_SPAWN_FLAG_DEFER_START,
-        console_session: 0,
         weight_micros: exec_weight_micros(exec_path),
-        exec_path_len: exec_bytes.len() as u32,
         argv_count: u16::try_from(argv.len()).map_err(|_| libc::E2BIG)?,
         env_count: u16::try_from(env.len()).map_err(|_| libc::E2BIG)?,
         requester_pid: u64::from(std::process::id()),
-        scheduling_context: request_scheduling_context_authority(canonical_exec_path.as_str(), deadline)?,
-        ..LoaderSpawnRequest::default()
+        ..LoaderSpawnRequest::SPAWN
     };
-    request.exec_path[..exec_bytes.len()].copy_from_slice(exec_bytes);
+    set_spawn_path(&mut request, exec_path.as_bytes())?;
     request.argv_bytes_len =
-        copy_cstring_blob(argv, &mut request.argv_bytes, LOADER_SPAWN_ARG_BYTES)?;
-    request.env_bytes_len = copy_cstring_blob(env, &mut request.env_bytes, LOADER_SPAWN_ENV_BYTES)?;
+        pack_cstrings(argv.iter().map(|item| item.as_bytes()), &mut request.argv_bytes)?;
+    request.env_bytes_len =
+        pack_cstrings(env.iter().map(|item| item.as_bytes()), &mut request.env_bytes)?;
+    let canonical_path = std::str::from_utf8(&request.exec_path[..request.exec_path_len as usize])
+        .map_err(|_| libc::EINVAL)?;
+    request.scheduling_context = request_scheduling_context_authority(canonical_path, deadline)?;
     Ok(request)
-}
-
-fn copy_cstring_blob(values: &[CString], dest: &mut [u8], capacity: usize) -> Result<u32, i32> {
-    let mut offset = 0usize;
-    for value in values {
-        let bytes = value.as_bytes();
-        let next = offset
-            .checked_add(bytes.len())
-            .and_then(|value| value.checked_add(1))
-            .ok_or(libc::E2BIG)?;
-        if next > capacity || next > dest.len() {
-            return Err(libc::E2BIG);
-        }
-        dest[offset..offset + bytes.len()].copy_from_slice(bytes);
-        dest[offset + bytes.len()] = 0;
-        offset = next;
-    }
-    u32::try_from(offset).map_err(|_| libc::E2BIG)
 }
 
 fn lookup_loader_endpoint() -> Result<u64, i32> {
@@ -1529,7 +1502,7 @@ mod tests {
         assert_eq!(status, -1);
         let raw = super::libc_syscall_status(status);
         assert_eq!(raw, -i64::from(libc::ENOSYS));
-        assert_eq!(classify_service_ready_status(raw), Ok(false));
+        assert_eq!(classify_service_ready_status(raw), Ok(None));
         assert_eq!(super::libc_syscall_status(123), 123);
         assert_eq!(super::libc_syscall_status(0), 0);
         assert_eq!(
@@ -1622,10 +1595,10 @@ mod tests {
 
     #[test]
     fn service_readiness_retries_only_an_unpublished_endpoint() {
-        assert_eq!(classify_service_ready_status(41), Ok(true));
+        assert_eq!(classify_service_ready_status(41), Ok(Some(41)));
         assert_eq!(
             classify_service_ready_status(-(libc::ENOSYS as i64)),
-            Ok(false)
+            Ok(None)
         );
         assert_eq!(
             classify_service_ready_status(-(libc::EPERM as i64)),

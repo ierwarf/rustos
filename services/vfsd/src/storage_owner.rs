@@ -68,6 +68,86 @@ pub(crate) struct ReadResolveEntry {
     pub(crate) read_map_source: Option<alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>>,
 }
 
+/// Exact lease on an already-mounted read-only FAT source. No media lock
+/// is acquired when admitting or revalidating this namespace witness.
+pub(super) struct ImmutableFatReadLease {
+    pub(super) path: String,
+    pub(super) key: CacheKey,
+    pub(super) mount_id: u64,
+    pub(super) mount_generation: u64,
+    pub(super) storage_epoch: u64,
+    relative_path: String,
+    proof: Option<u64>,
+    volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    source: alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>,
+}
+
+impl ImmutableFatReadLease {
+    pub(super) fn admit(storage: &VfsStorage, path: &str) -> Result<Self, i32> {
+        if immutable_detach_path_shadowed(path) {
+            return Err(EOPNOTSUPP);
+        }
+        let resolved = storage.resolve_cold_library_mount(path)?;
+        if !resolved.is_immutable || !resolved.caps.read_only || resolved.caps.posix_nodes() {
+            return Err(EOPNOTSUPP);
+        }
+        if storage.dvm_storage_epoch == 0 {
+            return Err(EAGAIN);
+        }
+        let ReadResolveEntry { path, key, mount_id, rel_path, volume, read_map_source, .. } = resolved;
+        Ok(Self {
+            path, key, mount_id, relative_path: rel_path, volume,
+            source: read_map_source.ok_or(EOPNOTSUPP)?,
+            mount_generation: storage.mount_generation,
+            storage_epoch: storage.dvm_storage_epoch,
+            proof: storage.dvm_cache_proof,
+        })
+    }
+
+    pub(super) fn validate(&self, storage: &VfsStorage) -> Result<(), i32> {
+        let mount = storage.mounts.resolve(self.path.as_str()).map(|(mount, _)| mount);
+        storage.validate_detached_read_source(
+            mount, self.mount_id, self.mount_generation, self.storage_epoch, &self.source,
+        )?;
+        if storage.dvm_cache_proof != self.proof {
+            return Err(EAGAIN);
+        }
+        Ok(())
+    }
+
+    pub(super) fn source(&self) -> &dyn vfsd::mount_table::ReadMapSupport {
+        &*self.source
+    }
+
+    pub(super) fn prepare_map(
+        &self, max_bytes: u64, require_nonempty: bool,
+    ) -> Result<alloc::sync::Arc<storage_core::file_io::FileReadMap>, i32> {
+        let rel = self.relative_path.as_str();
+        let metadata = self.volume.metadata(rel).map_err(vfsd::map_fs_error)?;
+        if metadata.kind != storage_core::fs::FsNodeKind::File {
+            return Err(EISDIR);
+        }
+        if metadata.len == 0 && require_nonempty {
+            return Err(ENOEXEC);
+        }
+        if metadata.len > max_bytes {
+            return Err(EOVERFLOW);
+        }
+        let map = self.source.plan_read(rel, vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES)
+            .map_err(map_range_error)?;
+        if map.len() != metadata.len {
+            return Err(EIO);
+        }
+        Ok(alloc::sync::Arc::new(map))
+    }
+}
+
+/// Never send a virtual or synthetic name directly to the mounted FAT.
+/// The shared component-boundary check is exercised in the VFS host suite.
+fn immutable_detach_path_shadowed(path: &str) -> bool {
+    path == "/" || vfsd::path::path_has_virtual_metadata(path)
+}
+
 pub(crate) struct VfsStorage {
     pub(crate) mounts: MountTable,
     /// Positive + negative metadata cache. `Ok(_)` is a resolved entry;
@@ -306,6 +386,7 @@ pub(crate) struct ExecutableSnapshotPlan {
     pub(crate) cache_key: CacheKey,
     pub(crate) file_len: usize,
     pub(crate) read_map: Option<alloc::sync::Arc<storage_core::file_io::FileReadMap>>,
+    pub(super) immutable_lease: Option<ImmutableFatReadLease>,
     pub(crate) metadata_len: u64,
     pub(crate) verbose: bool,
     /// The immutable bootstrap image and the DVM-mounted volume are distinct
@@ -328,14 +409,26 @@ pub(crate) struct ExecutableSnapshotPlan {
 pub(crate) enum ExecutableSnapshotAdmission {
     Cached(ExecutableSnapshotOpen),
     Read(ExecutableSnapshotPlan),
+    Immutable {
+        lease: ImmutableFatReadLease,
+        request_id: u64,
+        max_bytes: u64,
+    },
 }
+
 
 /// A source lease has no live FAT borrow. Every bounded read revalidates the
 /// exact mount/provider/map generations, then releases storage before user
 /// copy, hashing, memfd writes, sealing, or reply publication.
+enum SnapshotSource<'a> {
+    Early(early_system::File<'a>),
+    Mapped(alloc::boxed::Box<dyn ReadAt<Error = storage_core::file_io::RangeError> + Send>),
+}
+
 struct SnapshotReader<'a> {
     plan: &'a ExecutableSnapshotPlan,
-    source: Option<alloc::boxed::Box<dyn ReadAt<Error = storage_core::file_io::RangeError> + Send>>,
+    source: SnapshotSource<'a>,
+    end_ns: u64,
     read_ns: u64,
 }
 impl ReadAt for SnapshotReader<'_> {
@@ -352,7 +445,7 @@ impl ReadAt for SnapshotReader<'_> {
         let started = monotonic_nanos();
         let result = (|| {
             let (valid, mount_gen, storage_epoch) = {
-                let mut storage = lock_vfs_storage();
+                let mut storage = lock_snapshot_storage(self.end_ns)?;
                 let res = storage.validate_executable_snapshot_plan(self.plan);
                 (res, storage.mount_generation, storage.dvm_storage_epoch)
             };
@@ -360,9 +453,9 @@ impl ReadAt for SnapshotReader<'_> {
                 snapshot_cache::invalidate_if_stale(mount_gen, storage_epoch);
             }
             valid?;
-            match self.source.as_mut() {
-                Some(source) => source.read_at(offset, output).map_err(map_range_error),
-                None => early_system::read(self.plan.path.as_str(), offset, output)?.ok_or(EIO),
+            match &mut self.source {
+                SnapshotSource::Mapped(source) => source.read_at(offset, output).map_err(map_range_error),
+                SnapshotSource::Early(file) => file.read_before(offset, output, 0),
             }
         })();
         self.read_ns = self.read_ns.saturating_add(monotonic_nanos().saturating_sub(started));
@@ -429,6 +522,14 @@ fn request_deadline(request: &VfsExecutableSnapshotRequest) -> Option<AbsoluteDe
     (request.deadline_ns != 0).then(|| AbsoluteDeadline::at(request.deadline_ns))
 }
 
+fn lock_snapshot_storage(end_ns: u64) -> Result<VfsStorageGuard, i32> {
+    if end_ns == 0 {
+        Ok(lock_vfs_storage())
+    } else {
+        lock_vfs_storage_before(end_ns)
+    }
+}
+
 /// Whether the caller's budget is already gone.
 ///
 /// Declining here is not a shortcut. A reply produced after the caller
@@ -451,7 +552,7 @@ pub(crate) fn open_executable_snapshot(
         return Err(ETIMEDOUT);
     }
     let (admission, current_mount_gen, current_storage_epoch) = {
-        let mut storage = lock_vfs_storage();
+        let mut storage = lock_snapshot_storage(request.deadline_ns)?;
         let res = storage.plan_executable_snapshot(request);
         (res, storage.mount_generation, storage.dvm_storage_epoch)
     };
@@ -463,6 +564,26 @@ pub(crate) fn open_executable_snapshot(
             return Ok(open);
         },
         ExecutableSnapshotAdmission::Read(plan) => plan,
+        ExecutableSnapshotAdmission::Immutable { lease, request_id, max_bytes } => {
+            if control.cancelled() { return Err(125); }
+            if budget_expired(deadline, monotonic_nanos()) { return Err(ETIMEDOUT); }
+            let map = lease.prepare_map(max_bytes, true)?;
+            let metadata_len = map.len();
+            ExecutableSnapshotPlan {
+                path: lease.path.clone(),
+                mount_id: lease.mount_id,
+                cache_key: lease.key.clone(),
+                file_len: usize::try_from(metadata_len).map_err(|_| EOVERFLOW)?,
+                read_map: Some(map),
+                metadata_len,
+                verbose: true,
+                backing: ExecutableSnapshotBacking::DvmVolume,
+                storage_epoch: lease.storage_epoch,
+                request_id,
+                mount_generation: lease.mount_generation,
+                immutable_lease: Some(lease),
+            }
+        }
     };
     let planned_ns = monotonic_nanos();
     // The whole bulk read is ahead; starting it with no budget left only
@@ -486,14 +607,33 @@ pub(crate) fn open_executable_snapshot(
     let mut writer = SnapshotWriter::new(plan.metadata_len)?;
     let source = match plan.read_map.as_ref() {
         Some(map) => {
-            let storage = lock_vfs_storage();
-            let mount = storage.mounts.by_id(plan.mount_id).ok_or(ENODEV)?;
-            let read_map_source = mount.read_map_source.as_ref().ok_or(EOPNOTSUPP)?;
-            Some(read_map_source.read_source(map.clone()).map_err(map_range_error)?)
+            let source = if let Some(lease) = plan.immutable_lease.as_ref() {
+                {
+                    let storage = lock_snapshot_storage(request.deadline_ns)?;
+                    lease.validate(&storage)?;
+                }
+                lease.source().read_source(map.clone())
+            } else {
+                let read_map_source = {
+                    let mut storage = lock_snapshot_storage(request.deadline_ns)?;
+                    storage.validate_executable_snapshot_plan(&plan)?;
+                    let mount = storage.mounts.by_id(plan.mount_id).ok_or(ENODEV)?;
+                    mount.read_map_source.clone().ok_or(EOPNOTSUPP)?
+                };
+                // read_source acquires the FAT device, not VFS_STORAGE.
+                read_map_source.read_source(map.clone())
+            };
+            SnapshotSource::Mapped(source.map_err(map_range_error)?)
         }
-        None => None,
+        None => {
+            let file = early_system::open(plan.path.as_str())?.ok_or(EIO)?;
+            if file.len() != plan.metadata_len {
+                return Err(EIO);
+            }
+            SnapshotSource::Early(file)
+        }
     };
-    let mut reader = SnapshotReader { plan: &plan, source, read_ns: 0 };
+    let mut reader = SnapshotReader { plan: &plan, source, end_ns: request.deadline_ns, read_ns: 0 };
     // The ring is allocated once for this snapshot (billed by the writer's
     // reservation, `snapshot_reservation_bytes`) and freed as soon as the
     // transfer has stopped, before sealing and commit.
@@ -533,9 +673,22 @@ pub(crate) fn open_executable_snapshot(
     let snapshot = writer.seal(plan.mount_generation)?;
     if budget_expired(deadline, monotonic_nanos()) { return Err(ETIMEDOUT); }
     let digest_bytes = digest.map(SnapshotDigest::finalize);
+    if let Some(lease) = plan.immutable_lease.as_ref() {
+        let map = plan.read_map.as_ref().ok_or(EIO)?;
+        // Immutable backing has no local writer. Check exact file map
+        // currency outside the namespace, then validate mount/source/proof
+        // under the same guard as publication. The mutable path below
+        // still checks under that guard because it can race a local writer.
+        if !lease.source().read_map_is_current(map) {
+            return Err(EAGAIN);
+        }
+        if control.cancelled() { return Err(125); }
+        if budget_expired(deadline, monotonic_nanos()) { return Err(ETIMEDOUT); }
+    }
     let read_ns = monotonic_nanos();
     let (publication, cache_key, current_mount_gen, current_storage_epoch) = {
-        let mut storage = lock_vfs_storage();
+        let mut storage = lock_snapshot_storage(request.deadline_ns)?;
+        if control.cancelled() { return Err(125); }
         let pub_res = storage.commit_executable_snapshot(&plan, &snapshot, digest_bytes);
         // Retain in the 1-entry sealed snapshot cache only when the image is
         // small enough not to pin multi-hundred-MiB physical RAM across the boot

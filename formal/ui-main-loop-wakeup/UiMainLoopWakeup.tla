@@ -9,7 +9,7 @@ the second wake authority. Neither a lost notification nor a stopped
 clockevent may leave admitted input permanently unconsumed.
 
 Concrete owners:
-  * services/uiserver/src/input_loop.rs `InputReader::wait_for_wake_until`
+  * services/uiserver/src/ui_wait.rs `UiWait::wait_until`
   * services/uiserver/src/main.rs idle-deadline selection and presentation
   * kernel/compat futex timeout plus kernel/hal monotonic sleep waiters
 ***************************************************************************)

@@ -321,6 +321,14 @@ pub struct MountEntry {
     pub dirty_cache: bool,
 }
 
+impl MountEntry {
+    /// Namespace-only check: a detached reader must still name the same
+    /// mounted device, but must not acquire its device lock while checking.
+    pub fn has_detached_read_source(&self, id: u64, source: &Arc<dyn ReadMapSupport>) -> bool {
+        self.id == id && self.read_map_source.as_ref().is_some_and(|live| Arc::ptr_eq(live, source))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DataMountStatus {
     NotConfigured,
@@ -1117,6 +1125,36 @@ mod tests {
 
         assert_eq!(table.submount_names_at("/partitions"), alloc::vec!["C"]);
         assert!(table.submount_names_at("/partitions/C").is_empty());
+    }
+
+    #[test]
+    fn detached_reader_requires_exact_live_mount_and_source() {
+        let volume = |bytes: &[u8]| {
+            let disk = SharedBlockDevice::new(format_fat_mem_disk(4096), FnPark::SPIN);
+            let volume = FatVolume::new_with_park_and_mode(disk, FnPark::SPIN, false).unwrap();
+            volume.open_prepare("same.dat", FsOpenOptions { create: true, write: true, ..Default::default() }).unwrap();
+            volume.write_at("same.dat", 0, bytes).unwrap();
+            Arc::new(volume)
+        };
+        let first = volume(b"old");
+        let next = volume(b"new");
+        let first_source: Arc<dyn ReadMapSupport> = first.clone();
+        let next_source: Arc<dyn ReadMapSupport> = next.clone();
+        let read_map = first_source.plan_read("same.dat", 4096).unwrap();
+        let mut table = MountTable::new();
+        let first_mount = table.mount("/", first, Some(first_source.clone()), 3);
+        assert!(table.by_id(first_mount).is_some_and(|mount| mount.has_detached_read_source(first_mount, &first_source)));
+        assert!(!table.by_id(first_mount).is_some_and(|mount| mount.has_detached_read_source(first_mount, &next_source)));
+
+        // The device lease can remain live in a worker while the old mount
+        // is retired, even if the new mount uses the same path and epoch.
+        let next_mount = table.mount("/", next, Some(next_source.clone()), 3);
+        let mut bytes = [0; 3];
+        assert_eq!(first_source.read_mapped_at_tracked(&read_map, 0, &mut bytes).unwrap().bytes, 3);
+        assert_eq!(&bytes, b"old");
+        assert!(table.by_id(next_mount).is_some_and(|mount| mount.has_detached_read_source(next_mount, &next_source)));
+        assert!(!table.by_id(first_mount).is_some_and(|mount| mount.has_detached_read_source(first_mount, &first_source)));
+        assert!(!table.by_id(next_mount).is_some_and(|mount| mount.has_detached_read_source(next_mount, &first_source)));
     }
 
     #[test]

@@ -2728,10 +2728,11 @@ models = [
 
 [[source_mappings]]
 path = "services/uiserver/src/input_loop.rs"
-models = [
-    "ui-frame-budget/UiFrameBudget",
-    "ui-main-loop-wakeup/UiMainLoopWakeup",
-]
+models = ["ui-frame-budget/UiFrameBudget"]
+
+[[source_mappings]]
+path = "services/uiserver/src/ui_wait.rs"
+models = ["ui-main-loop-wakeup/UiMainLoopWakeup"]
 
 [[source_mappings]]
 path = "services/uiserver/src/gpu_scene.rs"
@@ -2824,10 +2825,6 @@ models = [
 ]
 
 [[source_mappings]]
-path = "services/sessiond/src/main.rs"
-models = ["post-init-supervisor-recovery/PostInitSupervisorRecovery"]
-
-[[source_mappings]]
 path = "services/runtimed/src/socket.rs"
 models = ["smp-ring3-qualification/SmpRing3Qualification"]
 
@@ -2842,6 +2839,16 @@ models = ["scheduling-context-budget/SchedulingContextBudget"]
 [[source_mappings]]
 path = "services/runtimed/src/catalog.rs"
 models = ["smp-ring3-qualification/SmpRing3Qualification"]
+
+# Preserve the formal impact of retiring the duplicate automatic launcher.
+[[source_mappings]]
+path = "services/sessiond/src/main.rs"
+replaced_by = "services/runtimed/src/catalog.rs"
+models = [
+    "runtime-control-authority/RuntimeControlAuthority",
+    "service-mutation-recovery/ServiceMutationRecovery",
+]
+
 
 [[source_mappings]]
 path = "services/runtimed/src/kvm_smp_qualification.rs"

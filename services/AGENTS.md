@@ -22,16 +22,19 @@ miss the first vsync, producing a visible black frame.
 
 ## Service Authority Map
 
-- `syscalld`: Linux MM/VFS/signal/clock policy
+- `syscalld`: remaining syscall policy and Win32 offload; routine Linux MM
+  goes directly through kernel compat, and filesystem namespace is VFS policy
 - `vfsd`: filesystem namespace and mount table
 - `loaderd`: ELF/PE program loading, dynamic linker integration
 - `netd`: network stack policy
-- `devmgrd`: RustOS device namespace and device lifetime
+- `devmgrd`: RustOS device names, open rights, and typed routing; delegated
+  session/display policy belongs to its actual provider
 - Linux DVM: Linux driver enumeration and driver lifetime
 - `storaged`: block/partition layer
 - `inputd`: HID + input routing
-- `procd`: process lifecycle for normal user procs (post-`rootd` handoff)
-- `sessiond`: session/login boundary
+- `procd`: process lifecycle and signal policy; executable admission and
+  image preparation belong to `loaderd`
+- `runtimed`: session/login boundary and sole signed automatic launch owner
 - `rootd`: kernel-launched first user process, bootstrap authority
 
 Move new policy into the service that owns the domain; do not push it back

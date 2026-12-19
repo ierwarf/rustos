@@ -38,54 +38,66 @@ fn query_file_len(path: &str) -> Result<Option<u64>, i32> {
     }
 }
 
-pub(super) fn read(path: &str, offset: u64, out: &mut [u8]) -> Result<Option<usize>, i32> {
-    read_before(path, offset, out, 0)
+/// A source admitted by a successful INFO on this boot's immutable image.
+/// Keep the path and length together across reads instead of re-querying
+/// namespace ownership for each chunk. No mounted volume can be a File.
+pub(super) struct File<'a> {
+    path: &'a str,
+    len: u64,
 }
 
-pub(super) fn read_before(
-    path: &str, offset: u64, out: &mut [u8], end_ns: u64,
-) -> Result<Option<usize>, i32> {
-    let check = || -> Result<(), i32> {
-        if end_ns != 0 && rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)? >= end_ns {
-            return Err(ETIMEDOUT);
-        }
-        Ok(())
-    };
-    check()?;
-    let Some(file_len) = file_len(path)? else {
-        return Ok(None);
-    };
-    if out.is_empty() {
-        return Ok(Some(0));
+pub(super) fn open(path: &str) -> Result<Option<File<'_>>, i32> {
+    Ok(file_len(path)?.map(|len| File { path, len }))
+}
+
+pub(super) fn read(path: &str, offset: u64, out: &mut [u8]) -> Result<Option<usize>, i32> {
+    open(path)?.map(|file| file.read_before(offset, out, 0)).transpose()
+}
+
+impl File<'_> {
+    pub(super) fn len(&self) -> u64 {
+        self.len
     }
-    let available = file_len.saturating_sub(offset);
-    let target = out
-        .len()
-        .min(usize::try_from(available).unwrap_or(usize::MAX));
-    let mut done = 0usize;
-    while done < target {
-        check()?;
-        let chunk_len = bounded_early_system_chunk(target - done);
-        let mut args = request(path, EARLY_SYSTEM_BROKER_OP_READ)?;
-        args.offset = offset.checked_add(done as u64).ok_or(EOVERFLOW)?;
-        args.buffer_ptr = out[done..].as_mut_ptr() as u64;
-        args.buffer_len = chunk_len as u64;
-        match syscall(&args) {
-            Ok(read) if read <= chunk_len as u64 => {
-                let read = read as usize;
-                done += read;
-                if read < chunk_len {
-                    break;
-                }
+
+    pub(super) fn read_before(
+        &self, offset: u64, out: &mut [u8], end_ns: u64,
+    ) -> Result<usize, i32> {
+        let check = || -> Result<(), i32> {
+            if end_ns != 0 && rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| EIO)? >= end_ns {
+                return Err(ETIMEDOUT);
             }
-            Ok(_) => return Err(EIO),
-            // INFO established immutable ownership for this boot image. Losing
-            // the same entry during READ is corruption, not volume fallback.
-            Err(ENOENT) => return Err(EIO),
-            Err(errno) => return Err(errno),
+            Ok(())
+        };
+        check()?;
+        let available = self.len.saturating_sub(offset);
+        let target = out
+            .len()
+            .min(usize::try_from(available).unwrap_or(usize::MAX));
+        let mut done = 0usize;
+        while done < target {
+            check()?;
+            let chunk_len = bounded_early_system_chunk(target - done);
+            let mut args = request(self.path, EARLY_SYSTEM_BROKER_OP_READ)?;
+            args.offset = offset.checked_add(done as u64).ok_or(EOVERFLOW)?;
+            args.buffer_ptr = out[done..].as_mut_ptr() as u64;
+            args.buffer_len = chunk_len as u64;
+            match syscall(&args) {
+                Ok(read) if read <= chunk_len as u64 => {
+                    let read = read as usize;
+                    done += read;
+                    if read < chunk_len {
+                        break;
+                    }
+                }
+                Ok(_) => return Err(EIO),
+                // INFO established immutable ownership for this boot image.
+                // Losing the same entry is corruption, not volume fallback.
+                Err(ENOENT) => return Err(EIO),
+                Err(errno) => return Err(errno),
+            }
         }
+        Ok(done)
     }
-    Ok(Some(done))
 }
 
 fn request(path: &str, op: u16) -> Result<EarlySystemBrokerArgs, i32> {

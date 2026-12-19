@@ -39,7 +39,7 @@ unless explicitly stated):
 - `services/runtimed/src/launch_worker.rs`: progress/ack, cancel custody and
   worker failure require an actual worker/channel witness.
 - `services/runtimed/src/exit_watch.rs`: exact-generation settlement and
-  enrollment/cancel versus kernel TAKE require a production-seam witness.
+  enrollment versus kernel TAKE require a production-seam witness.
 - `services/runtimed/src/spawn.rs`: launch/cancel/retirement ordering and
   ownership remain unmodelled here.
 - `services/runtimed/src/session_accounting.rs`: ambiguous charge, canonical

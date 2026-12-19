@@ -304,11 +304,14 @@ pub(crate) fn maybe_emit(handoff_ready: bool) -> bool {
         return true;
     }
     let origin = origin.expect("completed input frames have an origin");
-    crate::sys::debug_line("uiserver: input-completion BEGIN v=2 samples=128 warmup=16 endpoint=consume-to-observed-dvm-completion");
+    let log = crate::input_evidence::EvidenceLog::new();
+    if !log.line("uiserver: input-completion BEGIN v=2 samples=128 warmup=16 endpoint=consume-to-observed-dvm-completion") {
+        return true;
+    }
     for entry in entries.iter().flatten() {
         let t = entry.ticket;
         let micros = |stamp: Instant| stamp.duration_since(origin).as_micros();
-        crate::sys::debug_line(&format!(
+        if !log.line(&format!(
             "uiserver: input-completion sample id={} first={} last={} submit={} done={} gen={} epoch={} surface={} drains={} events={} x={} y={} start={} copy={} ioctl={} cpu_ns={} k={} px={}",
             t.id, micros(t.burst.first), micros(t.burst.last), micros(t.work.accepted),
             micros(entry.completed), t.generation, t.epoch, t.surface,
@@ -316,32 +319,27 @@ pub(crate) fn maybe_emit(handoff_ready: bool) -> bool {
             micros(t.work.start), micros(t.work.copy), micros(t.work.ioctl),
             t.work.cpu_ns.expect("only valid CPU stamps are exported"), t.work.kind,
             t.work.upload_pixels,
-        ));
-        space_export(t.id);
+        )) {
+            crate::sys::debug_line("uiserver: input-completion FAIL export-not-admitted");
+            return true;
+        }
     }
     // Export the auxiliary stream after the primary batch: additional fence
     // telemetry should not crowd out the existing per-input latency records.
     // Both streams are independently checked by exact id/generation/epoch.
     for entry in entries.iter().flatten() {
         let t = entry.ticket;
-        crate::sys::debug_line(&format!(
+        if !log.line(&format!(
             "uiserver: input-frame receipt id={} gen={} epoch={} seq={} dvm_present_ns={} dvm_render_ns={}",
             t.id, t.generation, t.epoch, entry.receipt.sequence, entry.receipt.present_ns,
             entry.receipt.render_ns,
-        ));
-        space_export(t.id);
+        )) {
+            crate::sys::debug_line("uiserver: input-completion FAIL export-not-admitted");
+            return true;
+        }
     }
-    crate::sys::debug_line("uiserver: input-completion END samples=128 failed=0");
+    let _ = log.line("uiserver: input-completion END samples=128 failed=0");
     true
-}
-
-/// Outside the frozen window: let the shared debug ring drain between bursts
-/// so a valid batch is not rejected because of its own debug traffic.
-fn space_export(index: usize) {
-    if index % 8 == 7 {
-        // timing(pace): after freezing the cohort, pace diagnostic export so the bounded sink can drain.
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
 }
 
 #[cfg(test)]

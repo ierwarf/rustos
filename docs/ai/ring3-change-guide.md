@@ -4,9 +4,9 @@ Start with the actual owner, not the historical endpoint name. For live boot ser
 
 | If the change touches… | Start here | Then check |
 |---|---|---|
-| Session policy endpoint 11 | `IPC_SERVICE_SESSION_RUNTIME`, published in [runtimed/session.rs](../../services/runtimed/src/session.rs) | `IPC_SERVICE_SESSIOND` is the historical ABI alias; the [sessiond package](../../services/sessiond/RUSTOS.package.toml) is the optional legacy client, not the owner |
-| VFS/PAGERD library reads | [wire decoder](../../libs/rustos-user-abi/src/syscall/vfs_library_read.rs), then the VFS receive owner | Exact wire length and cold deadline select reply transport; identity and expiry admission are separate; live file authorization stays with VFS/storage |
-| Executable snapshot and spawn | loaderd staging and exact launch lease, then mapping | ELF main/interpreter are staged, PE registry/DLL snapshots are not all staged; only the exact caller's terminal transition takes a prepared image |
+| Session policy endpoint 11 | `IPC_SERVICE_SESSION_RUNTIME`, published in [runtimed/session.rs](../../services/runtimed/src/session.rs) | `IPC_SERVICE_SESSIOND` is a historical ABI alias only. Automatic launches use the signed runtime catalog; the separate legacy client was retired. |
+| VFS/PAGERD library reads | [wire decoder](../../libs/rustos-user-abi/src/syscall/vfs_library_read.rs), then the VFS receive owner | Full wire and nonzero deadline select queued custody. Exact cold faults and immutable warm discovery have separate VFS lanes. Warm publishes only after the pinned mount/source/proof still match; unsupported backings keep the legacy path within the caller's original deadline. |
+| Executable snapshot and spawn | loaderd staging and exact launch lease, then mapping | Read-only FAT snapshot planning and final map validation run outside VFS_STORAGE; commit rechecks the exact mount/source/proof. Mutable planning retains its original gate. Only the exact caller's terminal transition takes a prepared image. |
 | Procd short/slow routing | procd dispatch, then the compat transport | “SHORT” is an execution class, not permission to use a receiver-bound reply. A pending fork inheritance can move it to another worker |
 | UI input/screen timing | uiserver input, Wayland dispatch, then DVM display | App event delivery, RustOS UI dequeue, DVM fence/present and physical scanout are different endpoints |
 

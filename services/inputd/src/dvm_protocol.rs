@@ -1,9 +1,6 @@
 use rustos_user_abi::syscall::{
-    InputDvmRecordWire, InputIngressWire, InputKeyboardEventWire, InputPointerPacketWire,
-    InputPointerPositionWire, INPUTD_ACCESS_NATIVE, INPUTD_DVM_RECORD_BYTES,
-    INPUTD_DVM_RECORD_FLAG_RESET, INPUTD_INGRESS_FLAG_DVM_SOURCE,
-    INPUTD_INGRESS_KIND_DVM_LINUX_KEY, INPUTD_INGRESS_KIND_POINTER_PACKET,
-    INPUTD_INGRESS_KIND_POINTER_POSITION,
+    InputDvmRecordWire, InputPointerPacketWire, InputPointerPositionWire, INPUTD_DVM_RECORD_BYTES,
+    INPUTD_DVM_RECORD_FLAG_RESET,
 };
 use rustos_user_abi::ui::{INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, INPUT_ACTION_REPEATED};
 
@@ -20,11 +17,24 @@ const POINTER_POSITION_MAX_X: u16 = 7679;
 const POINTER_POSITION_MAX_Y: u16 = 4319;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DvmOutcome {
-    pub(crate) event: Option<InputIngressWire>,
-    pub(crate) reset_input: bool,
-    pub(crate) grant_epoch: Option<u32>,
-    pub(crate) revoke_epoch: Option<u32>,
+pub(super) enum DvmOutcome {
+    #[default]
+    Ignore,
+    Event(DvmEvent),
+    Barrier(DvmSessionBarrier),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DvmEvent {
+    Key { code: u32, action: u16 },
+    PointerPacket(InputPointerPacketWire),
+    PointerPosition(InputPointerPositionWire),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DvmSessionBarrier {
+    pub(super) revoke: Option<u32>,
+    pub(super) grant: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,12 +81,10 @@ impl DvmDecoder {
                 self.transport_generation = record.transport_generation;
                 self.epoch = epoch;
                 self.sequence = 0;
-                DvmOutcome {
-                    reset_input: true,
-                    grant_epoch: Some(epoch),
-                    revoke_epoch,
-                    ..DvmOutcome::default()
-                }
+                DvmOutcome::Barrier(DvmSessionBarrier {
+                    revoke: revoke_epoch,
+                    grant: Some(epoch),
+                })
             }
             KIND_KEY
                 if epoch != 0
@@ -98,22 +106,10 @@ impl DvmDecoder {
                     2 => INPUT_ACTION_REPEATED,
                     _ => return DvmOutcome::default(),
                 };
-                DvmOutcome {
-                    event: Some(InputIngressWire {
-                        kind: INPUTD_INGRESS_KIND_DVM_LINUX_KEY,
-                        access: INPUTD_ACCESS_NATIVE,
-                        flags: INPUTD_INGRESS_FLAG_DVM_SOURCE,
-                        keyboard: InputKeyboardEventWire {
-                            action,
-                            reserved0: 0,
-                            code: u32::from(code),
-                            modifiers: 0,
-                            text: 0,
-                        },
-                        ..InputIngressWire::default()
-                    }),
-                    ..DvmOutcome::default()
-                }
+                DvmOutcome::Event(DvmEvent::Key {
+                    code: u32::from(code),
+                    action,
+                })
             }
             KIND_POINTER
                 if epoch != 0
@@ -125,27 +121,18 @@ impl DvmDecoder {
                 if bytes[24] & !POINTER_BUTTON_MASK != 0 {
                     return DvmOutcome::default();
                 }
-                DvmOutcome {
-                    event: Some(InputIngressWire {
-                        kind: INPUTD_INGRESS_KIND_POINTER_PACKET,
-                        access: INPUTD_ACCESS_NATIVE,
-                        flags: INPUTD_INGRESS_FLAG_DVM_SOURCE,
-                        pointer_packet: InputPointerPacketWire {
-                            buttons: bytes[24],
-                            reserved0: [0; 3],
-                            dx: i16::from_be_bytes(bytes[16..18].try_into().expect("pointer dx")),
-                            dy: i16::from_be_bytes(bytes[18..20].try_into().expect("pointer dy")),
-                            wheel_vertical: i16::from_be_bytes(
-                                bytes[20..22].try_into().expect("pointer wheel"),
-                            ),
-                            wheel_horizontal: i16::from_be_bytes(
-                                bytes[22..24].try_into().expect("pointer horizontal wheel"),
-                            ),
-                        },
-                        ..InputIngressWire::default()
-                    }),
-                    ..DvmOutcome::default()
-                }
+                DvmOutcome::Event(DvmEvent::PointerPacket(InputPointerPacketWire {
+                    buttons: bytes[24],
+                    reserved0: [0; 3],
+                    dx: i16::from_be_bytes(bytes[16..18].try_into().expect("pointer dx")),
+                    dy: i16::from_be_bytes(bytes[18..20].try_into().expect("pointer dy")),
+                    wheel_vertical: i16::from_be_bytes(
+                        bytes[20..22].try_into().expect("pointer wheel"),
+                    ),
+                    wheel_horizontal: i16::from_be_bytes(
+                        bytes[22..24].try_into().expect("pointer horizontal wheel"),
+                    ),
+                }))
             }
             KIND_POINTER_POSITION
                 if epoch != 0
@@ -162,27 +149,18 @@ impl DvmDecoder {
                 if x > POINTER_POSITION_MAX_X || y > POINTER_POSITION_MAX_Y {
                     return DvmOutcome::default();
                 }
-                DvmOutcome {
-                    event: Some(InputIngressWire {
-                        kind: INPUTD_INGRESS_KIND_POINTER_POSITION,
-                        access: INPUTD_ACCESS_NATIVE,
-                        flags: INPUTD_INGRESS_FLAG_DVM_SOURCE,
-                        pointer_position: InputPointerPositionWire {
-                            buttons: bytes[24],
-                            reserved0: [0; 3],
-                            x: i32::from(x),
-                            y: i32::from(y),
-                            wheel_vertical: i16::from_be_bytes(
-                                bytes[20..22].try_into().expect("pointer wheel"),
-                            ),
-                            wheel_horizontal: i16::from_be_bytes(
-                                bytes[22..24].try_into().expect("pointer horizontal wheel"),
-                            ),
-                        },
-                        ..InputIngressWire::default()
-                    }),
-                    ..DvmOutcome::default()
-                }
+                DvmOutcome::Event(DvmEvent::PointerPosition(InputPointerPositionWire {
+                    buttons: bytes[24],
+                    reserved0: [0; 3],
+                    x: i32::from(x),
+                    y: i32::from(y),
+                    wheel_vertical: i16::from_be_bytes(
+                        bytes[20..22].try_into().expect("pointer wheel"),
+                    ),
+                    wheel_horizontal: i16::from_be_bytes(
+                        bytes[22..24].try_into().expect("pointer horizontal wheel"),
+                    ),
+                }))
             }
             KIND_SESSION_END
                 if epoch != 0
@@ -190,11 +168,10 @@ impl DvmDecoder {
                     && self.sequence.checked_add(1) == Some(sequence)
                     && bytes[16..28].iter().all(|&byte| byte == 0) =>
             {
-                let outcome = DvmOutcome {
-                    reset_input: true,
-                    revoke_epoch: Some(epoch),
-                    ..DvmOutcome::default()
-                };
+                let outcome = DvmOutcome::Barrier(DvmSessionBarrier {
+                    revoke: Some(epoch),
+                    grant: None,
+                });
                 self.epoch = 0;
                 self.sequence = 0;
                 outcome
@@ -208,11 +185,10 @@ impl DvmDecoder {
         self.transport_generation = 0;
         self.epoch = 0;
         self.sequence = 0;
-        DvmOutcome {
-            reset_input: true,
-            revoke_epoch,
-            ..DvmOutcome::default()
-        }
+        DvmOutcome::Barrier(DvmSessionBarrier {
+            revoke: revoke_epoch,
+            grant: None,
+        })
     }
 }
 
@@ -270,9 +246,44 @@ mod tests {
         wire
     }
 
+    fn start_barrier(epoch: u32) -> DvmOutcome {
+        DvmOutcome::Barrier(DvmSessionBarrier {
+            revoke: None,
+            grant: Some(epoch),
+        })
+    }
+
+    fn end_barrier(epoch: u32) -> DvmOutcome {
+        DvmOutcome::Barrier(DvmSessionBarrier {
+            revoke: Some(epoch),
+            grant: None,
+        })
+    }
+
+    #[test]
+    fn malformed_reset_flags_do_not_reset_local_session() {
+        let mut decoder = DvmDecoder::default();
+        assert_eq!(
+            decoder.consume(&record(KIND_SESSION_START, 9, 0)),
+            start_barrier(9)
+        );
+        let malformed = InputDvmRecordWire {
+            flags: INPUTD_DVM_RECORD_FLAG_RESET | (1 << 7),
+            transport_generation: 7,
+            ..InputDvmRecordWire::default()
+        };
+        assert_eq!(decoder.consume(&malformed), DvmOutcome::Ignore);
+        assert_eq!(decoder.epoch, 9);
+    }
+
     #[test]
     fn zero_epoch_cannot_inject_events_without_a_session() {
-        for kind in [KIND_KEY, KIND_POINTER, KIND_POINTER_POSITION, KIND_SESSION_END] {
+        for kind in [
+            KIND_KEY,
+            KIND_POINTER,
+            KIND_POINTER_POSITION,
+            KIND_SESSION_END,
+        ] {
             let mut decoder = DvmDecoder::default();
             let mut frame = record(kind, 0, 1);
             if kind == KIND_KEY {
@@ -294,30 +305,31 @@ mod tests {
         assert_eq!(decoder.transport_generation, 0);
         let mut start = record(KIND_SESSION_START, 9, 0);
         start.transport_generation = 8;
-        assert_eq!(decoder.consume(&start).grant_epoch, Some(9));
+        assert_eq!(decoder.consume(&start), start_barrier(9));
     }
 
     #[test]
     fn session_sequence_and_transport_reset_are_service_owned() {
         let mut decoder = DvmDecoder::default();
         let start = decoder.consume(&record(KIND_SESSION_START, 9, 0));
-        assert_eq!(start.grant_epoch, Some(9));
-        assert!(start.reset_input);
+        assert_eq!(start, start_barrier(9));
 
         let mut key = record(KIND_KEY, 9, 1);
         key.bytes[16..18].copy_from_slice(&30_u16.to_be_bytes());
         key.bytes[18] = 1;
         let checksum = crc32(&key.bytes[..28]).to_be_bytes();
         key.bytes[28..32].copy_from_slice(&checksum);
-        assert!(decoder.consume(&key).event.is_some());
+        assert!(matches!(
+            decoder.consume(&key),
+            DvmOutcome::Event(DvmEvent::Key { code: 30, .. })
+        ));
 
         let reset = decoder.consume(&InputDvmRecordWire {
             transport_generation: 7,
             flags: INPUTD_DVM_RECORD_FLAG_RESET,
             ..InputDvmRecordWire::default()
         });
-        assert_eq!(reset.revoke_epoch, Some(9));
-        assert!(reset.reset_input);
+        assert_eq!(reset, end_barrier(9));
     }
 
     #[test]
@@ -329,13 +341,13 @@ mod tests {
         bad.bytes[18] = 7; // unknown action
         let checksum = crc32(&bad.bytes[..28]).to_be_bytes();
         bad.bytes[28..32].copy_from_slice(&checksum);
-        assert_eq!(decoder.consume(&bad).event, None);
+        assert_eq!(decoder.consume(&bad), DvmOutcome::Ignore);
         let mut good = record(KIND_KEY, 9, 2);
         good.bytes[16..18].copy_from_slice(&30_u16.to_be_bytes());
         good.bytes[18] = 1;
         let checksum = crc32(&good.bytes[..28]).to_be_bytes();
         good.bytes[28..32].copy_from_slice(&checksum);
-        assert!(decoder.consume(&good).event.is_some());
+        assert!(matches!(decoder.consume(&good), DvmOutcome::Event(_)));
     }
 
     #[test]
@@ -360,7 +372,10 @@ mod tests {
             good.bytes[18] = 1;
             let checksum = crc32(&good.bytes[..28]).to_be_bytes();
             good.bytes[28..32].copy_from_slice(&checksum);
-            assert!(decoder.consume(&good).event.is_some(), "kind={kind}");
+            assert!(
+                matches!(decoder.consume(&good), DvmOutcome::Event(_)),
+                "kind={kind}"
+            );
             assert_eq!(decoder.sequence, 2);
         }
     }
@@ -373,16 +388,12 @@ mod tests {
         assert_eq!(decoder.consume(&start), DvmOutcome::default());
 
         assert_eq!(
-            decoder
-                .consume(&record(KIND_SESSION_START, 11, 0))
-                .grant_epoch,
-            Some(11)
+            decoder.consume(&record(KIND_SESSION_START, 11, 0)),
+            start_barrier(11)
         );
         let mut next = record(KIND_KEY, 11, 1);
         next.transport_generation = 8;
         let outcome = decoder.consume(&next);
-        assert!(outcome.reset_input);
-        assert_eq!(outcome.revoke_epoch, Some(11));
-        assert!(outcome.event.is_none());
+        assert_eq!(outcome, end_barrier(11));
     }
 }

@@ -42,3 +42,23 @@ fn high_risk_fallback_targets_stateful_boundaries_not_every_rust_file() {
         "kernel/ps/src/debug_format.rs"
     )));
 }
+
+#[test]
+fn retired_source_mapping_is_valid_only_for_an_absent_path_and_live_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let old = "services/old.rs";
+    let replacement = "services/new.rs";
+    let mut mapping = super::SourceMapping {
+        path: old.into(),
+        models: vec!["example/Example".into()],
+        replaced_by: Some(replacement.into()),
+    };
+    std::fs::create_dir(root.path().join("services")).unwrap();
+    assert!(mapping.validate_paths(root.path()).is_err());
+    std::fs::write(root.path().join(replacement), "").unwrap();
+    mapping.validate_paths(root.path()).unwrap();
+    std::fs::write(root.path().join(old), "").unwrap();
+    assert!(mapping.validate_paths(root.path()).is_err());
+    mapping.replaced_by = None;
+    mapping.validate_paths(root.path()).unwrap();
+}

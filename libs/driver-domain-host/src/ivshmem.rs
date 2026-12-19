@@ -1009,6 +1009,20 @@ mod tests {
         });
         sink.send_input_frame(&crate::RustosInputFrame::session_start(1).unwrap()).unwrap();
         worker.join().unwrap();
+
+        // The mapping is still live; an observer can read without draining.
+        use crate::{DVM_HOST_SESSION_OBSERVATION_OFFSET, DvmHostSessionObservation};
+        let observed = |sink: &InputRingSink| DvmHostSessionObservation::decode(
+            crate::load_shared_u64(sink.mapped, DVM_HOST_SESSION_OBSERVATION_OFFSET)
+        );
+        assert_eq!(observed(&sink), Some(DvmHostSessionObservation::Active(1)));
+        let producer = sink.producer_cursor;
+        assert!(!sink.close_host_session_observation(2));
+        assert_eq!(observed(&sink), Some(DvmHostSessionObservation::Active(1)));
+        assert!(sink.close_host_session_observation(1));
+        assert_eq!(observed(&sink), Some(DvmHostSessionObservation::Closed(1)));
+        assert_eq!(sink.producer_cursor, producer); // no input consume or enqueue needed
+        assert!(sink.send_input_frame(&crate::RustosInputFrame::session_start(1).unwrap()).is_err());
     }
 
     #[test]

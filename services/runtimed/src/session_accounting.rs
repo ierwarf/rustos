@@ -1,4 +1,4 @@
-//! Authenticated slow sessiond -> rootd Job-accounting control using
+//! Authenticated slow runtimed -> rootd Job-accounting control using
 //! generated IDL 519 inside a versioned supervisor IPC envelope.
 //!
 //! The kernel stamps the sender separately. The wire is not an authority.
@@ -118,24 +118,15 @@ pub(super) fn charge(token: u64, pid: i32, deadline_ns: Option<u64>) -> Result<(
     if pid <= 0 {
         return Err(libc::EINVAL);
     }
-    match bounded_retry(
+    // The broker recorded cancellation custody before entering this call.
+    // Even if the charge arrived but its ACK did not, only that owner can
+    // release the token, after confirmed retirement of the exact child.
+    bounded_retry(
         COMMERCIAL_MAX_ROOTD_OP_SESSION_ACCOUNT_CHARGE,
         token,
         pid as u64,
         deadline_ns,
-    ) {
-        Ok(()) => Ok(()),
-        Err(error) if ambiguous(error) => {
-            // A lost ACK cannot be distinguished from a committed charge.
-            // Canonical release writes a tombstone even if the request did
-            // not reach rootd. Activation is forbidden until cancellation.
-            // A refund that cannot be confirmed now is deferred and retried by
-            // the cleanup worker; it must never take the whole service down.
-            release_or_defer(token);
-            Err(error)
-        }
-        Err(error) => Err(error),
-    }
+    )
 }
 
 /// Tokens whose canonical release could not be confirmed. Release is

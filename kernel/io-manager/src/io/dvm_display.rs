@@ -1336,13 +1336,19 @@ pub(crate) fn disarm_gpu_wake(tid: u64) {
     let _ = GPU_WAKE_TASK.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
-pub(crate) fn publish_gpu_wake() {
+/// The bounded publication leaf: no scheduler call until the caller drops
+/// any service-publication guard. The returned task identity is not a receipt.
+pub(crate) fn latch_gpu_wake() -> u64 {
     let _ = GPU_WAKE_EPOCH.fetch_update(Ordering::Release, Ordering::Relaxed, |epoch| {
         Some(if epoch == i64::MAX as u64 { 1 } else { epoch + 1 })
     });
     // ORDERING: pairs with the fence in arm_gpu_wake (see there).
     core::sync::atomic::fence(Ordering::SeqCst);
-    let tid = GPU_WAKE_TASK.load(Ordering::Acquire);
+    GPU_WAKE_TASK.load(Ordering::Acquire)
+}
+
+pub(crate) fn publish_gpu_wake() {
+    let tid = latch_gpu_wake();
     if tid != 0 { let _ = crate::multitask::wake_task(tid); }
 }
 

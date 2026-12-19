@@ -175,7 +175,10 @@ fn supervise_dvm_block_readiness() {
             }
             invalidate_dvm_readiness(&PROVEN, &mut proven_generation);
             block::clear_quarantine_for_new_generation(info.generation);
-            block::flush_before(info.generation, deadline)?;
+            // wait_until_ready already supplied the exact live geometry.
+            // Submit independently checks its generation; keep the post-
+            // barrier INFO, since publishing admission needs current state.
+            block::flush_with_info_before(info, info.generation, deadline)?;
             let confirmed = block::info()?;
             if confirmed.generation != info.generation {
                 return Err(libc::ESTALE);
@@ -742,22 +745,6 @@ fn write_ordered_group_pipelined(
     block::write_group_pipelined(info, request.generation, &runs[..count], completed, || {
         reject_if_late(request.end_ns).is_err()
     })
-}
-
-fn write_ordered_group(
-    request: &StoragedBulkWriteRequest,
-    info: block::BlockInfo,
-    payload: &[u8],
-    completed: &mut u64,
-    mut write: impl FnMut(rustos_user_abi::syscall::storage_write_batch::Run<'_>) -> Result<(), i32>,
-) -> Result<(), i32> {
-    let runs = parse_ordered_group(request, info, payload)?;
-    for run in runs {
-        reject_if_late(request.end_ns)?;
-        write(run)?;
-        *completed += 1;
-    }
-    Ok(())
 }
 
 fn reply_commercial_error(reply_cap: u64, request: &CommercialMaxProtocolRequest, status: i32) {
@@ -1389,10 +1376,6 @@ fn syscall3(number: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
     unsafe { rustos_svc_runtime::syscall::syscall3(number, arg0, arg1, arg2) }
 }
 
-fn syscall6(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
-    unsafe { rustos_svc_runtime::syscall::syscall6(number, arg0, arg1, arg2, arg3, arg4, arg5) }
-}
-
 fn debug_line(message: &str) {
     let bytes = message.as_bytes();
     let len = bytes.len().min(1023);
@@ -1455,6 +1438,24 @@ mod tests {
         assert_eq!(check_cache_read_proof(&guard, info, || panic!("stale guard must not query live state")), Err(libc::EAGAIN));
     }
 
+    // Exercise the real wire parser against a recording writer. Production
+    // fan-out and ticket retirement instead belong to block::write_group_pipelined.
+    fn write_ordered_group_fixture(
+        request: &StoragedBulkWriteRequest,
+        info: block::BlockInfo,
+        payload: &[u8],
+        completed: &mut u64,
+        mut write: impl FnMut(rustos_user_abi::syscall::storage_write_batch::Run<'_>) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let runs = parse_ordered_group(request, info, payload)?;
+        for run in runs {
+            reject_if_late(request.end_ns)?;
+            write(run)?;
+            *completed += 1;
+        }
+        Ok(())
+    }
+
     #[test]
     fn grouped_write_validates_the_whole_plan_and_confirms_only_the_prefix() {
         use rustos_user_abi::syscall::storage_write_batch;
@@ -1477,14 +1478,14 @@ mod tests {
         };
         let mut completed = 0;
         let mut touched = Vec::new();
-        assert_eq!(write_ordered_group(&request, info, &data, &mut completed, |run| {
+        assert_eq!(write_ordered_group_fixture(&request, info, &data, &mut completed, |run| {
             touched.push(run.lba);
             if run.lba == 4 { Err(libc::EIO) } else { Ok(()) }
         }), Err(libc::EIO));
         assert_eq!(completed, 1);
         assert_eq!(touched, [2, 4]);
         let mut rejected = 0;
-        assert_eq!(write_ordered_group(&request, info, &data[..data.len() - 1], &mut rejected, |_| {
+        assert_eq!(write_ordered_group_fixture(&request, info, &data[..data.len() - 1], &mut rejected, |_| {
             panic!("a malformed third run must refuse before the first write")
         }), Err(libc::EINVAL));
         assert_eq!(rejected, 0);

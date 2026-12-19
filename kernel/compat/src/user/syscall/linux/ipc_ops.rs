@@ -1899,10 +1899,10 @@ fn try_fast_ipc_call(
         return Err(user_pointer_error_to_linux_errno(error));
     }
     let request: &[u8] = request;
-    // A cold file fault is completed by a VFS worker, not by its receive
-    // thread. Never publish that request as a task-owned fast rendezvous.
+    // A detached library read is completed by a VFS worker, not by
+    // its receive thread. Never publish it as a task-owned rendezvous.
     if authorized_service_id
-        .and_then(|service| vfs_cold_library_deadline_ns(service, request))
+        .and_then(|service| vfs_detached_library_deadline_ns(service, request))
         .is_some()
     {
         return Ok(None);
@@ -3707,7 +3707,7 @@ fn call_bound_service_endpoint_with_timeout(
     // One absolute end for the whole call, fixed before transport selection so
     // neither the rendezvous attempt nor its queued fallback renews it.
     let reply_deadline = service_reply_deadline_for_service(service_id, request, timeout_ms);
-    if vfs_cold_library_deadline_ns(service_id, request).is_none()
+    if vfs_detached_library_deadline_ns(service_id, request).is_none()
         && let Some(response) =
             try_service_rendezvous_call(authority, endpoint, request, reply_deadline, timeout_ms)?
     {
@@ -4704,16 +4704,17 @@ fn bounded_netd_reply_deadline(
         })
 }
 
-/// Recognize the exact VFS frame that grants the receive owner permission
-/// to detach a cold file fault. A zero end is the legacy warm read and keeps
-/// receive-thread authority. Inspect only the already-copied request image.
-fn vfs_cold_library_deadline_ns(service_id: u64, request: &[u8]) -> Option<u64> {
+/// Classify a bounded library read for queued reply authority. Exact cold
+/// reads and immutable warm discovery both carry an absolute end. A zero end
+/// keeps receive-thread authority. The VFS owner still validates operation and
+/// sender; inspect only the already-copied request image.
+fn vfs_detached_library_deadline_ns(service_id: u64, request: &[u8]) -> Option<u64> {
     use rustos_user_abi::syscall::VfsLibraryReadRoute;
 
     if service_id != linux_abi::IPC_SERVICE_VFSD {
         return None;
     }
-    VfsLibraryReadRoute::from_wire(request)?.cold_deadline_ns()
+    VfsLibraryReadRoute::from_wire(request)?.detached_deadline_ns()
 }
 
 pub(super) fn service_reply_deadline_for_service(
@@ -4725,7 +4726,7 @@ pub(super) fn service_reply_deadline_for_service(
     if service_id == linux_abi::IPC_SERVICE_NETD {
         return bounded_netd_reply_deadline(relative_deadline, request);
     }
-    vfs_cold_library_deadline_ns(service_id, request).map_or(relative_deadline, |end| {
+    vfs_detached_library_deadline_ns(service_id, request).map_or(relative_deadline, |end| {
         Deadline::at_monotonic_nanos(end).min(relative_deadline)
     })
 }

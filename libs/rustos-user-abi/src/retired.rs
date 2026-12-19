@@ -6,5 +6,7 @@
 //! retired number only because it is listed here.
 
 /// Native syscall numbers that were removed. See the comments next to
-/// `0x5255_0020` and `0x5255_0037` in `syscall.rs` for why each went away.
-pub const RETIRED_NATIVE_SYSCALLS: &[u64] = &[0x5255_0020, 0x5255_0021, 0x5255_0022, 0x5255_0037];
+/// `0x5255_0020` and `0x5255_0037` in `syscall.rs`. The private signed GPU
+/// A/B used 0x5255_0079 for its eventfd/wait-set candidate; those images
+/// retain their own ABI but new images deliberately do not implement it.
+pub const RETIRED_NATIVE_SYSCALLS: &[u64] = &[0x5255_0020, 0x5255_0021, 0x5255_0022, 0x5255_0037, 0x5255_0079];

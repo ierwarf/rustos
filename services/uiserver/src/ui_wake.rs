@@ -1,5 +1,5 @@
 //! Publication state shared by the UI owner and its worker threads.
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 pub(crate) struct UiWakeEpoch(AtomicU64);
 
@@ -24,6 +24,36 @@ impl UiWakeEpoch {
         let published = self.snapshot();
         let previous = core::mem::replace(observed, published);
         previous != published
+    }
+}
+
+/// One UI owner arms the software kick only while preparing its sleep.
+/// Producers publish the work epoch before testing this gate. The two fences
+/// make it impossible for the owner to miss the epoch AND the producer to
+/// miss the arm (store-buffering); the kernel hint covers the park window.
+#[allow(dead_code)] // compiled into the proof harness, even without the comparison backend
+pub(crate) struct UiEventArm(AtomicBool);
+
+#[allow(dead_code)]
+impl UiEventArm {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    pub(crate) fn arm(&self) {
+        self.0.store(true, Ordering::Release);
+        // ORDERING: pair with the producer's fence in should_signal.
+        fence(Ordering::SeqCst);
+    }
+
+    pub(crate) fn should_signal(&self) -> bool {
+        // ORDERING: the producer already published its epoch.
+        fence(Ordering::SeqCst);
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

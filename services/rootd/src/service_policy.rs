@@ -140,12 +140,12 @@ mod tests {
     fn every_service_has_one_positive_grant_and_no_cross_service_reclaim() {
         assert!(permits(IPC_SERVICE_INITD, Op::ReclaimServiceLease));
         assert!(!permits(IPC_SERVICE_NETD, Op::ReclaimServiceLease));
-        assert!(!permits(IPC_SERVICE_SESSIOND, Op::ReclaimServiceLease));
-        assert!(permits(IPC_SERVICE_SESSIOND, Op::CreateSession));
+        assert!(!permits(IPC_SERVICE_SESSION_RUNTIME, Op::ReclaimServiceLease));
+        assert!(permits(IPC_SERVICE_SESSION_RUNTIME, Op::CreateSession));
         assert!(!permits(IPC_SERVICE_VFSD, Op::CreateSession));
         assert!(!permits(0, Op::WriteRecoveryCheckpoint));
         assert!(permits(IPC_SERVICE_NETD, Op::ResolveServiceRoute));
-        assert!(permits(IPC_SERVICE_SESSIOND, Op::ChargeClientSession));
+        assert!(permits(IPC_SERVICE_SESSION_RUNTIME, Op::ChargeClientSession));
         assert!(permits(IPC_SERVICE_VFSD, Op::ChargeClientSession));
         assert!(permits(IPC_SERVICE_ROOTD, Op::RollbackComponent), "rootd holds every operation");
     }

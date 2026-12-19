@@ -1,6 +1,7 @@
 # runtimed refused-kill custody: set behind one mutex, summary flag published under it
-source	runtimed_unretired_pids	lane_c_runtimed	3	loom,shuttle	services/runtimed/src/unretired_pids.rs	unretired child record, retire and summary-flag publication
+source	runtimed_unretired_pids	lane_c_runtimed	3	loom,shuttle	services/runtimed/src/unretired_pids.rs	unretired child record, confirmed retirement, exact refund transfer and summary publication
 rule	runtimed_unretired_pids	//!	//
 rule	runtimed_unretired_pids	use std::sync::{Mutex, MutexGuard};	use super::{Mutex, MutexGuard};
 proof	runtimed-unretired-flag	loom+shuttle	runtimed_unretired_pids	runtimed_unretired_summary_flag_matches_the_set	the receiver's record racing the reaper's retry round leaves the summary flag equal to set non-emptiness
 proof	runtimed-unretired-two-recorders	loom+shuttle	runtimed_unretired_pids	runtimed_unretired_concurrent_records_survive_a_retry_round	two recorders racing a retry round that retires only what it snapshotted never lose a pid or the flag
+proof	runtimed-unretired-refund-owner	loom+shuttle	runtimed_unretired_pids	runtimed_refund_transfer_and_retirement_pick_one_owner	the unique session token has exactly one refund owner after matching child retirement

@@ -358,7 +358,7 @@ mod tests {
     use super::*;
     use super::super::service_manifest::INITD_LEASE_ID;
     use rustos_user_abi::syscall::{
-        IPC_SERVICE_DEVMGRD, IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IPC_SERVICE_SESSIOND,
+        IPC_SERVICE_DEVMGRD, IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IPC_SERVICE_SESSION_RUNTIME,
         IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
     };
 
@@ -367,12 +367,12 @@ mod tests {
         assert_eq!(validate(&BOOTSTRAP_MANIFEST, &POST_INIT_MANIFEST), Ok(()));
         assert_eq!(reporter_service_id(IPC_SERVICE_NETD), Some(INITD_LEASE_ID));
         assert_eq!(
-            reporter_service_id(IPC_SERVICE_SESSIOND),
+            reporter_service_id(IPC_SERVICE_SESSION_RUNTIME),
             Some(INITD_LEASE_ID)
         );
         assert_eq!(
             reporter_service_id(IPC_SERVICE_UISERVER),
-            Some(IPC_SERVICE_SESSIOND)
+            Some(IPC_SERVICE_SESSION_RUNTIME)
         );
         assert_eq!(reporter_service_id(u64::MAX), None);
         let mut invalid = POST_INIT_MANIFEST;
@@ -410,7 +410,7 @@ mod tests {
                         | IPC_SERVICE_DEVMGRD
                         | IPC_SERVICE_INPUTD
                         | IPC_SERVICE_STORAGED
-                        | IPC_SERVICE_SESSIOND
+                        | IPC_SERVICE_SESSION_RUNTIME
                 ),
                 IPC_SERVICE_VFSD => matches!(target, IPC_SERVICE_DEVMGRD | IPC_SERVICE_STORAGED),
                 IPC_SERVICE_PROCD => target == IPC_SERVICE_LOADERD,
@@ -418,7 +418,7 @@ mod tests {
                 // reads its authenticated manifest's files through vfsd.
                 IPC_SERVICE_PAGERD => target == IPC_SERVICE_VFSD,
                 IPC_SERVICE_INPUTD => target == IPC_SERVICE_NETD,
-                IPC_SERVICE_SESSIOND => matches!(
+                IPC_SERVICE_SESSION_RUNTIME => matches!(
                     target,
                     IPC_SERVICE_LOADERD
                         | IPC_SERVICE_DEVMGRD
@@ -427,7 +427,7 @@ mod tests {
                 ),
                 IPC_SERVICE_UISERVER => target == IPC_SERVICE_VFSD,
                 IPC_SERVICE_DEVMGRD => {
-                    matches!(target, IPC_SERVICE_SESSIOND | IPC_SERVICE_UISERVER)
+                    matches!(target, IPC_SERVICE_SESSION_RUNTIME | IPC_SERVICE_UISERVER)
                 }
                 _ => false,
             }
@@ -506,7 +506,7 @@ mod tests {
             (abi::IPC_SERVICE_PROCD, abi::ServiceCapability::ProcessPolicy),
             (abi::IPC_SERVICE_ROOTD, abi::ServiceCapability::RootSupervisor),
             (
-                abi::IPC_SERVICE_SESSIOND,
+                abi::IPC_SERVICE_SESSION_RUNTIME,
                 abi::ServiceCapability::SessionPolicy,
             ),
             (abi::IPC_SERVICE_PAGERD, abi::ServiceCapability::PagerPolicy),

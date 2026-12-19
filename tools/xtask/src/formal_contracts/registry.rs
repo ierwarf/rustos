@@ -149,6 +149,30 @@ pub(crate) struct ModelBinding {
 pub(crate) struct SourceMapping {
     pub path: PathBuf,
     pub models: Vec<String>,
+    /// Route deletion diffs to the retained owner's models; the retired
+    /// path itself must remain absent, never an unverified live implementation.
+    pub replaced_by: Option<PathBuf>,
+}
+
+impl SourceMapping {
+    fn validate_paths(&self, root: &Path) -> Result<()> {
+        validate_relative_contract_path(&self.path, "source mapping")?;
+        let path = root.join(&self.path);
+        if let Some(replacement) = &self.replaced_by {
+            validate_relative_contract_path(replacement, "source mapping replacement")?;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("check retired formal source mapping"),
+                Ok(_) => bail!("retired formal source mapping still exists: {}", self.path.display()),
+            }
+            if !root.join(replacement).is_file() {
+                bail!("replacement formal source mapping does not exist: {}", replacement.display());
+            }
+        } else if !path.is_file() {
+            bail!("formal source mapping does not exist: {}", self.path.display());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -662,12 +686,7 @@ impl ContractRegistry {
             );
         }
         for mapping in &self.manifest.source_mappings {
-            if !root.join(&mapping.path).is_file() {
-                bail!(
-                    "formal source mapping does not exist: {}",
-                    mapping.path.display()
-                );
-            }
+            mapping.validate_paths(root)?;
             if mapping.models.is_empty() {
                 bail!(
                     "formal source mapping has no models: {}",
@@ -1530,6 +1549,11 @@ fn registry_hash(registry: &ContractRegistry) -> String {
     for mapping in &registry.manifest.source_mappings {
         hasher.update(mapping.path.as_os_str().as_encoded_bytes());
         hasher.update([0]);
+        if let Some(replacement) = &mapping.replaced_by {
+            hasher.update(b"replaced-by\0");
+            hasher.update(replacement.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+        }
         for model in &mapping.models {
             hasher.update(model.as_bytes());
             hasher.update([0]);

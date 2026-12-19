@@ -16,8 +16,7 @@ surfaces or sockets they expose.
 | --- | --- | --- |
 | `rootd` | Userspace privilege root. Brings up foundational service brokers and hands off to `initd`. | Direct spawn from kernel finalize. |
 | `initd` | Linux-style init. Starts `runtimed`, sets per-session env, and reaps strays. | `/proc/1`. |
-| `runtimed` | Service manager + launch broker. Bootstraps `uiserver` (synchronously with manifest env), then dispatches autostart and on-demand launches. | `/run/runtimed.sock` (`RuntimeClient`). |
-| `sessiond` | Session policy: focus, console session lifecycle, per-user resources. | Pairs with `runtimed`. |
+| `runtimed` | Session policy and sole automatic launch owner. Bootstraps `uiserver` (synchronously with manifest env), then dispatches autostart and on-demand launches. | `/run/runtimed.sock` (`RuntimeClient`). |
 | `syscalld` | Linux MM/credential and selected signal policy via gated brokers; routine clocks use the local compat timer path. | `IPC_SERVICE_SYSCALLD`. |
 | `pagerd` | Backing and fault policy, boot prewarm and immutable library sources. Ring0 installs leaves; warmed private file mappings alias cached pages at mmap time, not through a general lazy file-fault path. | `IPC_SERVICE_PAGERD`. |
 | `vfsd` | Linux VFS policy (mount table, openat resolution, FAT boot volume), plus leased, owner-bound executable snapshots streamed into a sealed memfd without a whole-file buffer. | `IPC_SERVICE_VFSD`. |
@@ -38,7 +37,10 @@ UI defaults; catalog admission later checks those defaults against generated
 metadata. It uses the same suspended-create, lease-admit, activate, and
 exact-endpoint transaction as initd.
 
-Remaining catalog-managed services and apps are launched from the catalog;
+The signed runtime launch catalog is the only automatic desktop/session policy.
+The old optional launcher is retired; its desktop/startup views remain for
+menus and initd, not independent launch authority. Staging verifies coverage
+before signing. Remaining catalog-managed services and apps are launched from the catalog;
 rootd/initd-managed bootstrap services are not delayed until UI readiness. The catalog is
 materialized on runtimed's main loop after UI readiness. Desktop metadata and
 runtime-launch policy are cached separately so one registry can never be
@@ -98,7 +100,6 @@ existing capability, generation, deadline and publication contracts:
 | `rootd` | Duplicate checkpoint SCAN traversal, post-journal COMPACT replanning, survivor-index reconstruction, and oldest-receipt vector shifting. |
 | `initd` | Rebuilding package String sets on every idle turn; activation scratch is retained. |
 | `runtimed` | Per-message D-Bus prefix shifting, per-byte TTY queue movement, and repeated watch/connection scratch allocations. |
-| `sessiond` | Rebuilding membership sets when exact running desktop IDs have not changed. |
 | `syscalld` | Cached MM lease index-node removal/reinsertion and fully covered VMA metadata removal/reinsertion. |
 | `pagerd` | Repeated movement of the complete region-table tail for a multi-region edit. |
 | `vfsd` | Ordinary path-component allocations, per-page sparse-read lookups, no-watch event metadata, whole-ledger close scans, and extra lock/coalescing buffers. |
@@ -141,7 +142,6 @@ ELF, 그리고 staged registry에 한 줄을 함께 가집니다. 아래 표는 
 | `rootd` | userspace privilege root. foundational broker를 띄우고 `initd`에 인계. | kernel finalize에서 직접 spawn. |
 | `initd` | Linux 스타일 init. `runtimed`를 띄우고 session 환경을 set, 좀비 회수. | `/proc/1`. |
 | `runtimed` | service manager + launch broker. manifest env를 적용한 채 `uiserver`를 동기 부트스트랩한 뒤, autostart와 on-demand launch를 dispatch. | `/run/runtimed.sock` (`RuntimeClient`). |
-| `sessiond` | session policy: focus, console session lifecycle, per-user resource. | `runtimed`와 쌍. |
 | `syscalld` | Linux MM/credential 및 일부 signal 정책. 일반 clock 호출은 compat 내부 timer 경로. | `IPC_SERVICE_SYSCALLD`. |
 | `pagerd` | backing·fault 정책, 부팅 시 사전 로드, 불변 라이브러리 페이지 공급. Ring0가 매핑을 설치하며, 사전 로드된 파일은 일반 지연 폴트가 아니라 mmap 시 캐시 페이지를 공유합니다. | `IPC_SERVICE_PAGERD`. |
 | `vfsd` | Linux VFS policy (mount table, openat resolution, FAT boot volume)와 whole-file buffer 없이 sealed memfd로 스트리밍하는 lease·owner 결합 executable snapshot. | `IPC_SERVICE_VFSD`. |
@@ -199,7 +199,6 @@ generation, deadline 및 공개 순서는 기존 계약을 유지합니다.
 | `rootd` | 체크포인트 SCAN 중복 순회, 저널 이후 COMPACT 계획 재생성, 인덱스 재구축, 오래된 환불 영수증 제거 시 전체 이동. |
 | `initd` | 매 idle 루프의 package 문자열 집합 재생성 및 activation scratch 재할당. |
 | `runtimed` | D-Bus 메시지별 앞부분 이동, TTY 바이트별 큐 처리, watch/connection scratch 재할당. |
-| `sessiond` | running desktop ID가 그대로인 경우 membership 집합 재생성. |
 | `syscalld` | 캐시된 MM lease의 인덱스 삭제·재삽입과 완전히 포함된 VMA 메타데이터의 삭제·재삽입. |
 | `pagerd` | 여러 region을 수정할 때마다 벡터 뒷부분 전체 이동. |
 | `vfsd` | 일반 경로 component 할당, sparse read의 페이지별 조회, watch 없는 event 메타데이터, close 시 전체 checkpoint 검색 및 lock 병합 임시 버퍼. |

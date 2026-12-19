@@ -18,6 +18,7 @@ pub mod provider_client;
 pub mod retry_backoff;
 mod drain_ack;
 pub mod loader_client;
+pub mod loader_wire;
 pub mod mount_ready;
 pub mod lifecycle;
 pub mod checkpoint_idl;

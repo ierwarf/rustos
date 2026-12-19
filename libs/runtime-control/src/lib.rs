@@ -38,7 +38,6 @@ use protocol::{
 
 pub const DEFAULT_RUNTIME_SOCKET_PATH: &str = "/run/runtimed.sock";
 pub const DEFAULT_APPLICATIONS_DIR: &str = "/usr/share/applications";
-pub const DEFAULT_AUTOSTART_DIR: &str = "/etc/xdg/autostart";
 pub const DEFAULT_STARTUP_REGISTRY_PATH: &str = "/system/registry/system/startup-programs.tsv";
 pub const DEFAULT_DESKTOP_REGISTRY_PATH: &str = "/system/registry/system/desktop-programs.tsv";
 pub const DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH: &str =
@@ -771,33 +770,14 @@ pub fn decode_c_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+/// Read the typed startup registry. The installed path is signed and cached;
+/// staging may pass its private output path to validate the same wire.
 pub fn load_startup_entries(path: &str) -> Result<Vec<StartupEntry>, std::io::Error> {
-    if matches!(
-        path,
-        DEFAULT_APPLICATIONS_DIR | DEFAULT_STARTUP_REGISTRY_PATH
-    ) {
-        return cached_startup_registry_entries();
+    if path == DEFAULT_STARTUP_REGISTRY_PATH {
+        cached_startup_registry_entries()
+    } else {
+        load_startup_registry_entries(path)
     }
-
-    let mut entries = load_desktop_program_entries(path)?
-        .into_iter()
-        .filter(|entry| entry.startup != StartupMode::None)
-        .map(|entry| StartupEntry {
-            package_id: entry.package_id,
-            mode: entry.startup,
-            desktop_file_id: entry.desktop_file_id,
-            display_name: entry.display_name,
-            exec: entry.exec,
-            runtime_deps: entry.runtime_deps,
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by(|lhs, rhs| {
-        lhs.mode
-            .cmp(&rhs.mode)
-            .then_with(|| lhs.desktop_file_id.cmp(&rhs.desktop_file_id))
-            .then_with(|| lhs.display_name.cmp(&rhs.display_name))
-    });
-    Ok(entries)
 }
 
 pub fn load_desktop_program_entries(
@@ -806,19 +786,7 @@ pub fn load_desktop_program_entries(
     if path == DEFAULT_APPLICATIONS_DIR {
         return cached_desktop_registry_entries();
     }
-    load_desktop_entries(path, DesktopLoadMode::Applications)
-}
-
-pub fn load_autostart_program_entries(
-    path: &str,
-) -> Result<Vec<DesktopProgramEntry>, std::io::Error> {
-    if path == DEFAULT_AUTOSTART_DIR {
-        return Ok(cached_desktop_registry_entries()?
-            .into_iter()
-            .filter(|entry| entry.autostart_enabled && !entry.hidden && !entry.no_display)
-            .collect());
-    }
-    load_desktop_entries(path, DesktopLoadMode::Autostart)
+    load_desktop_entries(path)
 }
 
 pub fn load_runtime_launch_program_entries(
@@ -827,7 +795,7 @@ pub fn load_runtime_launch_program_entries(
     let mut entries = if path == DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH {
         cached_runtime_launch_registry_entries()?
     } else {
-        load_desktop_registry_entries(path)?
+        read_desktop_registry_snapshot(path)?
     };
     entries.retain(|entry| {
         entry.startup != StartupMode::None || (entry.autostart_enabled && !entry.hidden)
@@ -855,16 +823,7 @@ pub fn load_runtime_default_env(
         .collect())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DesktopLoadMode {
-    Applications,
-    Autostart,
-}
-
-fn load_desktop_entries(
-    path: &str,
-    mode: DesktopLoadMode,
-) -> Result<Vec<DesktopProgramEntry>, std::io::Error> {
+fn load_desktop_entries(path: &str) -> Result<Vec<DesktopProgramEntry>, std::io::Error> {
     let read_dir = fs::read_dir(path)?;
     let mut paths = read_dir
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -875,7 +834,7 @@ fn load_desktop_entries(
     let mut entries = Vec::new();
     for path in paths {
         let contents = read_config_snapshot(&path)?;
-        if let Some(entry) = parse_desktop_program_entry(&contents, &path, mode) {
+        if let Some(entry) = parse_desktop_program_entry(&contents, &path) {
             entries.push(entry);
         }
     }
@@ -888,7 +847,8 @@ fn load_desktop_entries(
     Ok(entries)
 }
 
-fn load_desktop_registry_entries(path: &str) -> Result<Vec<DesktopProgramEntry>, std::io::Error> {
+/// Read a typed catalog file without applying any launch or visibility policy.
+pub fn read_desktop_registry_snapshot(path: &str) -> Result<Vec<DesktopProgramEntry>, std::io::Error> {
     let contents = read_config_snapshot(path)?;
     let mut entries = Vec::new();
 
@@ -957,7 +917,7 @@ fn cached_desktop_registry_entries() -> Result<Vec<DesktopProgramEntry>, std::io
     if let Some(entries) = DESKTOP_REGISTRY_CACHE.get() {
         return Ok(entries.clone());
     }
-    let entries = load_desktop_registry_entries(DEFAULT_DESKTOP_REGISTRY_PATH)?;
+    let entries = read_desktop_registry_snapshot(DEFAULT_DESKTOP_REGISTRY_PATH)?;
     let _ = DESKTOP_REGISTRY_CACHE.set(entries);
     DESKTOP_REGISTRY_CACHE
         .get()
@@ -969,7 +929,7 @@ fn cached_runtime_launch_registry_entries() -> Result<Vec<DesktopProgramEntry>, 
     if let Some(entries) = RUNTIME_LAUNCH_REGISTRY_CACHE.get() {
         return Ok(entries.clone());
     }
-    let entries = load_desktop_registry_entries(DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH)?;
+    let entries = read_desktop_registry_snapshot(DEFAULT_RUNTIME_LAUNCH_REGISTRY_PATH)?;
     let _ = RUNTIME_LAUNCH_REGISTRY_CACHE.set(entries);
     RUNTIME_LAUNCH_REGISTRY_CACHE
         .get()
@@ -1198,7 +1158,6 @@ fn parse_desktop_registry_entry(line: &str) -> Option<DesktopProgramEntry> {
 fn parse_desktop_program_entry(
     contents: &str,
     path: &Path,
-    mode: DesktopLoadMode,
 ) -> Option<DesktopProgramEntry> {
     let mut in_desktop_entry = false;
     let mut entry_type = None::<&str>;
@@ -1279,9 +1238,6 @@ fn parse_desktop_program_entry(
     // entry is dropped as invalid rather than admitted with a different request.
     let application_request =
         ApplicationRequest::new(request_processes, request_threads, request_memory_pages).ok()?;
-    if mode == DesktopLoadMode::Autostart && (!enabled || hidden || no_display) {
-        return None;
-    }
 
     let args = match args {
         Some(args) if !args.is_empty() => args,
@@ -1517,7 +1473,7 @@ mod tests {
     use super::{
         parse_desktop_program_entry, parse_desktop_registry_entry, parse_exec_tokens,
         ApplicationRequest,
-        parse_startup_registry_entry, response_payload_len, DesktopLoadMode, RuntimeRequest,
+        parse_startup_registry_entry, response_payload_len, RuntimeRequest,
         RuntimeResponse, StartupMode, MAX_RUNTIME_PROGRAMS, OP_REQUEST_LAUNCH_PATH,
         OP_SNAPSHOT_RUNNING_PROGRAMS, PROTOCOL_VERSION,
     };
@@ -1652,9 +1608,8 @@ mod tests {
     #[test]
     fn parse_desktop_program_entry_reads_generated_metadata() {
         let entry = parse_desktop_program_entry(
-            "[Desktop Entry]\nType=Application\nName=WayClick\nExec=apps/wayclick/wayclick.elf\nTerminal=false\nOnlyShowIn=RustOS;\nX-RustOS-PackageId=wayclick\nX-RustOS-Startup=none\nX-RustOS-Deps=runtimed,sessiond\nX-RustOS-WeightMicros=100\nX-RustOS-LogicalAdmin=false\nX-RustOS-ConsoleHosted=false\nX-RustOS-Argv=apps/wayclick/wayclick.elf|--test\nX-RustOS-Env=A=1|B=2\n",
+            "[Desktop Entry]\nType=Application\nName=WayClick\nExec=apps/wayclick/wayclick.elf\nTerminal=false\nOnlyShowIn=RustOS;\nX-RustOS-PackageId=wayclick\nX-RustOS-Startup=none\nX-RustOS-Deps=runtimed,storaged\nX-RustOS-WeightMicros=100\nX-RustOS-LogicalAdmin=false\nX-RustOS-ConsoleHosted=false\nX-RustOS-Argv=apps/wayclick/wayclick.elf|--test\nX-RustOS-Env=A=1|B=2\n",
             Path::new("/usr/share/applications/wayclick.desktop"),
-            DesktopLoadMode::Applications,
         )
         .expect("desktop entry");
         assert_eq!(entry.package_id, "wayclick");
@@ -1666,17 +1621,17 @@ mod tests {
         assert!(!entry.console_hosted);
         assert_eq!(entry.args, vec!["apps/wayclick/wayclick.elf", "--test"]);
         assert_eq!(entry.env, vec!["A=1", "B=2"]);
-        assert_eq!(entry.runtime_deps, vec!["runtimed", "sessiond"]);
+        assert_eq!(entry.runtime_deps, vec!["runtimed", "storaged"]);
     }
 
     #[test]
-    fn parse_desktop_program_entry_filters_disabled_autostart_entries() {
+    fn disabled_autostart_does_not_hide_a_manual_entry() {
         let entry = parse_desktop_program_entry(
             "[Desktop Entry]\nType=Application\nName=UI Server\nExec=services/uiserver/uiserver.elf\nOnlyShowIn=RustOS;\nX-GNOME-Autostart-enabled=false\n",
             Path::new("/etc/xdg/autostart/uiserver.desktop"),
-            DesktopLoadMode::Autostart,
         );
-        assert!(entry.is_none());
+        let entry = entry.expect("still a manually launchable entry");
+        assert!(!entry.runtime_owns_automatic_launch());
     }
 
     #[test]
@@ -1757,7 +1712,7 @@ mod tests {
         };
         let path = Path::new("/usr/share/applications/chrome.desktop");
         let parse = |extra: &str| {
-            parse_desktop_program_entry(&text(extra), path, DesktopLoadMode::Applications)
+            parse_desktop_program_entry(&text(extra), path)
         };
         assert!(!parse("").unwrap().application_request.is_declared());
         let entry = parse("X-RustOS-RequestProcesses=24\nX-RustOS-RequestThreads=160\n").unwrap();

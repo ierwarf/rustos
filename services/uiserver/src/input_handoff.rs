@@ -11,11 +11,67 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const WARMUP: usize = 8;
 const SAMPLES: usize = 128;
 const COUNT: usize = WARMUP + SAMPLES;
+
+const WAKE_COST_SAMPLES: usize = 100;
+
+/// Optional bounded diagnostic. The input reader is the sole writer; the UI
+/// exports only a complete series, after the normal completion samples.
+pub(crate) struct WakeCost {
+    published: AtomicUsize,
+    elapsed_ns: [AtomicU64; WAKE_COST_SAMPLES],
+}
+
+impl WakeCost {
+    pub(crate) fn new() -> Self {
+        Self {
+            published: AtomicUsize::new(0),
+            elapsed_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn wants_sample(&self) -> bool {
+        self.published.load(Ordering::Relaxed) < WAKE_COST_SAMPLES
+    }
+
+    pub(crate) fn record(&self, elapsed: Duration) {
+        let slot = self.published.load(Ordering::Relaxed);
+        if let Some(row) = self.elapsed_ns.get(slot) {
+            row.store(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+            // ORDERING: publish this exact initialized row before export.
+            self.published.store(slot + 1, Ordering::Release);
+        }
+    }
+
+    fn distribution(&self) -> Option<[u64; 3]> {
+        if self.published.load(Ordering::Acquire) != WAKE_COST_SAMPLES {
+            return None;
+        }
+        let mut ordered = self.elapsed_ns.each_ref().map(|row| row.load(Ordering::Relaxed));
+        ordered.sort_unstable();
+        Some([
+            ordered[WAKE_COST_SAMPLES / 2],
+            ordered[(WAKE_COST_SAMPLES * 99).div_ceil(100) - 1],
+            ordered[WAKE_COST_SAMPLES - 1],
+        ])
+    }
+
+    pub(crate) fn emit(&self) {
+        if let Some([p50, p99, max]) = self.distribution() {
+            crate::sys::debug_line(&format!(
+                "uiserver: input producer wake-call samples={WAKE_COST_SAMPLES} p50_ns={p50} p99_ns={p99} max_ns={max}"
+            ));
+        } else {
+            crate::sys::debug_line("uiserver: input producer wake-call incomplete");
+        }
+    }
+}
+
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReadBatch {
@@ -46,6 +102,11 @@ impl Publications {
         self.0
             .get()
             .is_none_or(|s| sequence - s.first < COUNT as u64)
+    }
+
+    pub(crate) fn is_sampled_not_warmup(&self, sequence: u64) -> bool {
+        self.0.get().and_then(|series| sequence.checked_sub(series.first))
+            .is_some_and(|offset| (WARMUP as u64..COUNT as u64).contains(&offset))
     }
 
     pub(crate) fn begin(&self, sequence: u64) {
@@ -156,27 +217,41 @@ impl Collector {
             crate::sys::debug_line("uiserver: input-handoff FAIL invalid-or-incomplete");
             return;
         }
-        crate::sys::debug_line(
+        let log = crate::input_evidence::EvidenceLog::new();
+        if !log.line(
             "uiserver: input-handoff BEGIN v=1 samples=128 warmup=8 endpoint=epoll-return-to-ui-dequeue",
-        );
+        ) {
+            return;
+        }
         let rows = self.rows.borrow();
         for (id, row) in rows.as_ref().unwrap().iter().enumerate() {
-            crate::sys::debug_line(&format!(
+            if !log.line(&format!(
                 "uiserver: input-handoff sample id={id} kind={} select_ns={} read_ns={} prepare_ns={} handoff_ns={} total_ns={}",
                 row.kind, row.select_ns, row.read_ns, row.prepare_ns, row.handoff_ns, row.total_ns,
-            ));
-            if id % 8 == 7 {
-                // timing(pace): this post-sample export yields to the bounded debug sink.
-                std::thread::sleep(Duration::from_millis(1));
+            )) {
+                crate::sys::debug_line("uiserver: input-handoff FAIL export-not-admitted");
+                return;
             }
         }
-        crate::sys::debug_line("uiserver: input-handoff END samples=128 failed=0");
+        let _ = log.line("uiserver: input-handoff END samples=128 failed=0");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_cost_accepts_only_the_complete_fixed_window() {
+        let trace = WakeCost::new();
+        for ns in 1..WAKE_COST_SAMPLES as u64 {
+            trace.record(Duration::from_nanos(ns));
+        }
+        assert_eq!(trace.distribution(), None);
+        trace.record(Duration::from_nanos(WAKE_COST_SAMPLES as u64));
+        trace.record(Duration::from_nanos(1));
+        assert_eq!(trace.distribution(), Some([51, 99, 100]));
+    }
 
     fn batch(now: Instant) -> ReadBatch {
         ReadBatch {

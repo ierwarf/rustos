@@ -26,7 +26,6 @@
 //! - **Evidence:** `vfsd` unit tests for slot state-machine transitions and
 //!   request bounds/proxy admission, plus `mm_broker_ops` bulk-read integration.
 
-use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -385,27 +384,23 @@ fn read_source_chunk(source: &mut BulkReadSource, pos: u64, out: &mut [u8]) -> R
             mount_generation,
             storage_epoch,
         } => {
-            {
+            let check_mount = || {
                 let mut storage = lock_vfs_storage();
                 storage.invalidate_caches_if_remounted();
-                if storage.mount_generation != *mount_generation
-                    || storage.dvm_storage_epoch != *storage_epoch
-                {
-                    return Err(EAGAIN);
-                }
-                let is_current = storage
-                    .mounts
-                    .by_id(*mount_id)
-                    .and_then(|mount| mount.read_map_source.as_ref())
-                    .is_some_and(|mounted_rms| mounted_rms.read_map_is_current(read_map));
-                if !is_current {
-                    return Err(EAGAIN);
-                }
-            }
-            // Detached device read runs completely outside `VFS_STORAGE`.
+                storage.validate_detached_read_source(
+                    storage.mounts.by_id(*mount_id), *mount_id, *mount_generation, *storage_epoch, rms,
+                )
+            };
+            check_mount()?;
+            // The media owner checks exact map currency under its device
+            // lock, immediately before reading. Repeating that check under
+            // the namespace guard would park unrelated opens behind media.
             let outcome = rms
                 .read_mapped_at_tracked(read_map, pos, out)
                 .map_err(map_range_error)?;
+            // A retained Arc can finish an old mount's I/O after replacement.
+            // Refuse publication (including clean-cache supply) in that case.
+            check_mount()?;
             if let Some(proof_serial) = outcome.proof_serial {
                 if !outcome.from_local_cache {
                     let id = read_map.identity();

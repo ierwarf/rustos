@@ -486,6 +486,12 @@ pub mod network {
         crate::io::dvm_network::begin_transport_publication()
     }
 
+    /// Read the live L0-only observation without consuming input or granting
+    /// access to DVM networking. The caller still owns authorization.
+    pub fn host_session_observation_word() -> Option<u64> {
+        crate::input::dvm_ring::host_session_observation().map(|observation| observation.encode())
+    }
+
     /// The exact owner/epoch is revalidated while the transport lease is held.
     /// The callback must be bounded, nonblocking registry validation only.
     pub fn transport_status(authorize: impl FnOnce() -> bool) -> Result<PacketTransportStatus, PacketError> {
@@ -785,6 +791,10 @@ pub mod gpu_control {
     pub fn epoch() -> u64 { crate::io::dvm_display::gpu_wake_epoch() }
     pub fn arm(tid: u64) -> bool { crate::io::dvm_display::arm_gpu_wake(tid) }
     pub fn disarm(tid: u64) { crate::io::dvm_display::disarm_gpu_wake(tid); }
+    /// Latch a content-free UI-work hint under the exact service publication.
+    /// Only the caller holding that guard may use the returned task; it must
+    /// release the guard before calling into the scheduler.
+    pub fn latch_owner_hint() -> u64 { crate::io::dvm_display::latch_gpu_wake() }
     /// Wake the old waiter after service authority has been withdrawn.
     pub fn notify_owner_revoked() { crate::io::dvm_display::publish_gpu_wake(); }
 }

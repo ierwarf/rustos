@@ -489,18 +489,26 @@ fn detachable_calls_never_attempt_the_rendezvous_and_receive_thread_calls_still_
 
 #[test]
 fn only_full_cold_vfs_library_reads_require_queued_reply_authority() {
-    use rustos_user_abi::syscall::{VfsIpcRequest, VFS_IPC_OP_LIBRARY_READ, VFS_IPC_OP_OPENAT};
+    use rustos_user_abi::syscall::{
+        VfsIpcRequest, VFS_IPC_OP_LIBRARY_READ, VFS_IPC_OP_OPENAT, VFS_LIBRARY_READ_DETACHED_WARM,
+    };
     const VFS: u64 = linux_abi::IPC_SERVICE_VFSD;
     const END: u64 = 18_000_000;
     const OP: usize = core::mem::offset_of!(VfsIpcRequest, op);
     const ARG2: usize = core::mem::offset_of!(VfsIpcRequest, arg2);
     let mut wire = [0_u8; size_of::<VfsIpcRequest>()];
     wire[OP..OP + 2].copy_from_slice(&VFS_IPC_OP_LIBRARY_READ.to_ne_bytes());
-    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire), None); // legacy warm read
+    assert_eq!(vfs_detached_library_deadline_ns(VFS, &wire), None); // legacy warm read
     wire[ARG2..ARG2 + 8].copy_from_slice(&END.to_ne_bytes());
-    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire), Some(END));
-    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire[..wire.len()-1]), None);
-    assert_eq!(vfs_cold_library_deadline_ns(linux_abi::IPC_SERVICE_NETD, &wire), None);
+    assert_eq!(vfs_detached_library_deadline_ns(VFS, &wire), Some(END));
+    assert_eq!(vfs_detached_library_deadline_ns(VFS, &wire[..wire.len()-1]), None);
+    assert_eq!(vfs_detached_library_deadline_ns(linux_abi::IPC_SERVICE_NETD, &wire), None);
+    // Warm discovery uses the same gated authority and absolute end, never
+    // accidentally falling back to receive-thread ownership.
+    const ARG3: usize = core::mem::offset_of!(VfsIpcRequest, arg3);
+    wire[ARG3..ARG3 + 8].copy_from_slice(&VFS_LIBRARY_READ_DETACHED_WARM.to_ne_bytes());
+    assert_eq!(vfs_detached_library_deadline_ns(VFS, &wire), Some(END));
+    assert_eq!(vfs_detached_library_deadline_ns(VFS, &wire[..wire.len() - 1]), None);
     wire[OP..OP + 2].copy_from_slice(&VFS_IPC_OP_OPENAT.to_ne_bytes());
-    assert_eq!(vfs_cold_library_deadline_ns(VFS, &wire), None);
+    assert_eq!(vfs_detached_library_deadline_ns(VFS, &wire), None);
 }

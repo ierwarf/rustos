@@ -6,17 +6,18 @@
 //!   Anonymous first touch is no longer routed here: an anonymous page has no
 //!   backing store and no external owner, so ring0 supplies it directly in the
 //!   faulting task's own context (see `docs/ai/pager-protocol-contract.md` §0).
-//!   The rendezvous reply path below is therefore live and currently reached
-//!   by no dispatch; it is the contract `page_cache` lands on, and it stays
-//!   exercised by the unit tests rather than by the running system.
+//!   Private file faults use the fixed rendezvous below. A cache miss asks
+//!   VFS for the exact provider identity and original fault deadline; the
+//!   boot-time immutable-library warmer is a distinct background task.
 //! - **Boundary:** Every protocol envelope, sender identity, VMA admission,
 //!   dispatch request, opaque frame capability, and requested frame right is
 //!   untrusted until the matching ABI contract accepts it.
 //! - **Lifecycle:** Register one service endpoint, admit pager-owned VMAs,
 //!   consume exact fault dispatches, and lose old authority on token,
 //!   VMA, process, or service-epoch revocation.
-//! - **Concurrency:** One passive pager thread owns the bounded policy state.
-//!   It holds no policy lock across receive, reply, or reply-and-wait syscalls.
+//! - **Concurrency:** Fault-serving slots share one guarded policy state;
+//!   each slot owns its I/O scratch. The policy lock is not held during VFS
+//!   reads or while waiting for the next fault.
 //! - **Failure:** Malformed envelopes, foreign senders, stale generations,
 //!   non-demand/protection faults, and rights expansion return an explicit
 //!   error without reusing a frame capability or fault token.
@@ -91,7 +92,7 @@ fn service_main() {
     ipc::debug_line("pagerd: frame-source-control selfcheck passed");
     publish_anonymous_policy();
     #[cfg(not(test))]
-    warm_worker::init_shared(endpoint as u64, epoch);
+    library_workers::init_shared(endpoint as u64, epoch);
     serve(endpoint as u64, 0);
 }
 
@@ -181,7 +182,7 @@ fn serve(endpoint: u64, worker_slot: usize) {
             // be up when pagerd starts); a single relaxed load once it is running.
             rustos_svc_runtime::heartbeat::ensure_thread(rustos_user_abi::syscall::IPC_SERVICE_PAGERD);
             #[cfg(not(test))]
-            warm_worker::ensure();
+            library_workers::ensure_started();
         }
         for _ in 0..MAX_IPC_BATCH_PER_TURN {
             let mut reply_cap = 0;
@@ -189,7 +190,7 @@ fn serve(endpoint: u64, worker_slot: usize) {
             let mut sender_tid = 0;
             let received = {
                 #[cfg(not(test))]
-                let buf = warm_worker::control_scratch(worker_slot);
+                let buf = library_workers::control_scratch(worker_slot);
                 #[cfg(test)]
                 let mut local = [0_u8; IPC_MAX_INLINE_BYTES];
                 #[cfg(test)]
@@ -209,7 +210,7 @@ fn serve(endpoint: u64, worker_slot: usize) {
                 if n < 0 {
                     break;
                 }
-                let response = warm_worker::with_pager_state(|pager| {
+                let response = library_workers::with_pager_state(|pager| {
                     handle_request(pager, n as usize, buf, sender_pid, sender_tid)
                 });
                 // SAFETY: `reply_cap` is the one-shot capability returned above.
@@ -236,7 +237,7 @@ fn serve(endpoint: u64, worker_slot: usize) {
         }
         #[cfg(not(test))]
         if dispatch.request.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE {
-            let reply = warm_worker::resolve_file(dispatch, worker_slot);
+            let reply = library_workers::resolve_file(dispatch, worker_slot);
             // SAFETY: one synchronous reply for this thread's exact dispatch.
             let _ = unsafe { pager_rendezvous::fault_reply(reply) };
             continue;
@@ -246,7 +247,7 @@ fn serve(endpoint: u64, worker_slot: usize) {
         // and wakes the faulting task without a mapping - which the task sees
         // as a re-fault, not as a diagnosis. Name the cause here or the reason
         // a thread is looping on one address exists nowhere.
-        let reply = warm_worker::with_pager_state(|pager| {
+        let reply = library_workers::with_pager_state(|pager| {
             match pager.resolve_anonymous_first_touch(dispatch) {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -429,19 +430,20 @@ const fn errno(error: PagerFaultError) -> i32 {
     }
 }
 
-/// Boot-time shared-library cache warm-up on its own thread.
+/// Runtime library workers and their exclusively-owned IPC scratch.
 ///
-/// It never runs on the serve/fault thread: it waits for vfsd, which may
-/// itself need this pager to answer requests, and the cache is only a
-/// performance hint. Failure leaves every mapping on the eager-copy path.
-/// Absent from test builds: the host test binary has no worker thread.
+/// Cache warm-up is optional and never runs on a serve/fault thread.
+/// An exact private-file fault can still use detached VFS I/O when the
+/// warmer has not supplied a cached object. Host tests use the library
+/// policies directly rather than creating these freestanding threads.
 #[cfg(not(test))]
-mod warm_worker {
+mod library_workers {
     use super::*;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use rustos_user_abi::syscall::{
         LibraryIdentityWire, VfsIpcRequest, VfsIpcResponse,
-        VFS_IPC_ABI_VERSION, VFS_IPC_OP_LIBRARY_READ, VFS_LIBRARY_READ_MAX_BYTES,
+        VFS_IPC_ABI_VERSION, VFS_IPC_OP_LIBRARY_READ, VFS_LIBRARY_READ_DETACHED_WARM,
+        VFS_LIBRARY_READ_MAX_BYTES,
     };
 
     const SYS_GETPID: u64 = 39;
@@ -580,7 +582,7 @@ mod warm_worker {
 
     /// Retried from the serve loop: `clone` answers ENOSYS until procd plans
     /// thread creation. One attempt per 32 calls, one relaxed load afterwards.
-    pub fn ensure() {
+    pub(super) fn ensure_started() {
         if STARTED.load(Ordering::Relaxed) {
             if !WORKER_GATE.all_started_hint()
                 && ATTEMPTS.fetch_add(1, Ordering::Relaxed) % 32 == 0
@@ -1077,8 +1079,11 @@ mod warm_worker {
         }
 
         fn call_prepared_read(&mut self) -> Result<(), pagerd::cold_vfs_read::CallError> {
+            self.call_prepared_read_before(self.request.arg2)
+        }
+
+        fn call_prepared_read_before(&mut self, end: u64) -> Result<(), pagerd::cold_vfs_read::CallError> {
             use pagerd::cold_vfs_read::CallError;
-            let end = self.request.arg2;
             // The transport takes whole milliseconds; don't mint a new
             // millisecond if the fault budget is almost exhausted.
             let timeout_ms = if end == 0 {
@@ -1092,12 +1097,12 @@ mod warm_worker {
                 }
                 remaining_ms.min(CALL_LIMIT_MS)
             };
-            let got = if end != 0 {
+            let got = if self.request.arg2 != 0 {
                 use rustos_user_abi::syscall::{IpcCallWithHandlesArgs, SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED};
                 let mut fd_count = 0_u16;
                 // The no-descriptor handle ABI explicitly chooses queued
-                // authority. The cold reply belongs to a VFS worker, not the
-                // receiving task. Keep warm reads on ordinary IPC below.
+                // authority. Bounded exact reads and immutable discovery
+                // have separate VFS workers, not the receiving task.
                 let args = IpcCallWithHandlesArgs {
                     endpoint: self.endpoint,
                     request_ptr: (self.request as *const VfsIpcRequest) as u64,
@@ -1144,7 +1149,19 @@ mod warm_worker {
     impl WarmHost for VfsHost<'_> {
         fn read(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<ReadChunk, i32> {
             self.prepare_read(path, offset, out.len(), None)?;
+            let now = rustos_svc_runtime::syscall::try_monotonic_nanos().map_err(|_| 5)?;
+            let end = now.checked_add(CALL_LIMIT_MS * 1_000_000).ok_or(75)?;
+            self.request.arg2 = end;
+            self.request.arg3 = VFS_LIBRARY_READ_DETACHED_WARM;
             self.call_prepared_read().map_err(pagerd::cold_vfs_read::CallError::errno)?;
+            // Unsupported backings retain the original path semantics. A
+            // timeout, restart, stale mount or partial read is never replayed
+            // as a path-only read.
+            if self.response.status == 95 {
+                self.request.arg2 = 0;
+                self.request.arg3 = 0;
+                self.call_prepared_read_before(end).map_err(pagerd::cold_vfs_read::CallError::errno)?;
+            }
             let (chunk, bytes) = library_warm::decode_vfs_read_reply(self.response, out.len())?;
             out[..chunk.len].copy_from_slice(bytes);
             Ok(chunk)

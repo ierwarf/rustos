@@ -31,7 +31,7 @@ use super::snapshot_output::ExecutableSnapshotOpen;
 use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
 use super::storage_owner::{
     lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
-    ExecutableSnapshotPlan, ReadResolveEntry, VfsStorage,
+    ExecutableSnapshotPlan, ImmutableFatReadLease, ReadResolveEntry, VfsStorage,
 };
 use super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
 use vfsd::checkpoint_wire::copy_file_cache_range;
@@ -1197,36 +1197,49 @@ impl VfsStorage {
             if map.len() != len {
                 return Err(EIO);
             }
-            let cost = map.metadata_bytes();
-            while self.read_maps.len() >= 4096
-                || self
-                    .read_map_bytes
-                    .checked_add(cost)
-                    .is_none_or(|n| n > 8 * 1024 * 1024)
-            {
-                let Some(evict_key) = self.read_maps_lru.pop_lru() else {
-                    self.read_maps.clear();
-                    self.read_map_bytes = 0;
-                    self.last_read_map_key = None;
-                    clean_cache::retire_all();
-                    break;
-                };
-                if self.last_read_map_key.as_ref() == Some(&evict_key) {
-                    self.last_read_map_key = None;
-                }
-                if let Some(old) = self.read_maps.remove(&evict_key) {
-                    self.read_map_bytes = self.read_map_bytes.saturating_sub(old.metadata_bytes());
-                    let id = old.identity();
-                    clean_cache::retire_hook(id.volume, id.object, id.generation);
-                }
-            }
-            self.read_map_bytes += cost;
-            self.read_maps_lru.touch(key);
-            self.read_maps.insert(key.clone(), alloc::sync::Arc::new(map));
+            self.retain_read_map(key, alloc::sync::Arc::new(map));
         } else {
             self.read_maps_lru.touch(key);
         }
         Ok(())
+    }
+
+    /// Retain a map only after the caller has established live ownership.
+    /// Read-only detached callers validate their source and never replace a
+    /// different map. Locked callers have retired an old map before entry.
+    pub(super) fn retain_read_map(
+        &mut self, key: &CacheKey, map: alloc::sync::Arc<storage_core::file_io::FileReadMap>,
+    ) {
+        if self.read_maps.contains_key(key) {
+            self.read_maps_lru.touch(key);
+            return;
+        }
+        let cost = map.metadata_bytes();
+        while self.read_maps.len() >= 4096
+            || self
+                .read_map_bytes
+                .checked_add(cost)
+                .is_none_or(|n| n > 8 * 1024 * 1024)
+        {
+            let Some(evict_key) = self.read_maps_lru.pop_lru() else {
+                self.read_maps.clear();
+                self.read_map_bytes = 0;
+                self.last_read_map_key = None;
+                clean_cache::retire_all();
+                break;
+            };
+            if self.last_read_map_key.as_ref() == Some(&evict_key) {
+                self.last_read_map_key = None;
+            }
+            if let Some(old) = self.read_maps.remove(&evict_key) {
+                self.read_map_bytes = self.read_map_bytes.saturating_sub(old.metadata_bytes());
+                let id = old.identity();
+                clean_cache::retire_hook(id.volume, id.object, id.generation);
+            }
+        }
+        self.read_map_bytes += cost;
+        self.read_maps_lru.touch(key);
+        self.read_maps.insert(key.clone(), map);
     }
 
     /// Attests the backing file of an open description for the shared library
@@ -1336,6 +1349,25 @@ impl VfsStorage {
         })
     }
 
+    /// Only the namespace owns mount, epoch and source identity. A detached
+    /// reader checks file-map currency under the device lock, not here.
+    pub(super) fn validate_detached_read_source(
+        &self,
+        mount: Option<&vfsd::mount_table::MountEntry>,
+        mount_id: u64,
+        mount_generation: u64,
+        storage_epoch: u64,
+        source: &alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>,
+    ) -> Result<(), i32> {
+        if self.mount_generation != mount_generation
+            || self.dvm_storage_epoch != storage_epoch
+            || !mount.is_some_and(|entry| entry.has_detached_read_source(mount_id, source))
+        {
+            return Err(EAGAIN);
+        }
+        Ok(())
+    }
+
     /// Resolve an already-admitted cold fault without mounting, attesting,
     /// or acquiring a device lock under the VFS namespace lock.
     pub(super) fn resolve_cold_library_mount(&self, path: &str) -> Result<ReadResolveEntry, i32> {
@@ -1369,9 +1401,7 @@ impl VfsStorage {
         map: Option<&storage_core::file_io::FileReadMap>,
         expected: VfsFileIdentityWire,
     ) -> Result<(), i32> {
-        if self.mount_generation != expected.mount_generation
-            || self.dvm_storage_epoch != expected.storage_epoch
-            || resolved.is_immutable != expected.is_immutable()
+        if resolved.is_immutable != expected.is_immutable()
             || map.is_some_and(|map| {
                 let id = map.identity();
                 id.volume != expected.volume || id.object != expected.object
@@ -1382,10 +1412,10 @@ impl VfsStorage {
         }
         let (mount, _) = self.mounts.resolve(resolved.path.as_str()).ok_or(EAGAIN)?;
         let source = resolved.read_map_source.as_ref().ok_or(EAGAIN)?;
-        if mount.id != resolved.mount_id
-            || !mount.read_map_source.as_ref().is_some_and(|live| alloc::sync::Arc::ptr_eq(live, source))
-            || map.is_some_and(|map| source.try_read_map_is_current(map) != Some(true))
-        {
+        self.validate_detached_read_source(
+            Some(mount), resolved.mount_id, expected.mount_generation, expected.storage_epoch, source,
+        )?;
+        if map.is_some_and(|map| source.try_read_map_is_current(map) != Some(true)) {
             return Err(EAGAIN);
         }
         if !resolved.is_immutable {
@@ -1552,14 +1582,24 @@ impl VfsStorage {
         let early_system_owned = early_system::file_len(path.as_str())?.is_some();
 
         self.invalidate_caches_if_remounted();
+        let mut immutable_lease = if early_system_owned { None } else {
+            ImmutableFatReadLease::admit(self, path.as_str()).ok()
+        };
         let (mount_id, rel_path, cache_key, read_map_source) = if early_system_owned {
             (0_u64, String::new(), (0_u64, path.clone()), None)
+        } else if let Some(lease) = immutable_lease.as_ref() {
+            (lease.mount_id, String::new(), lease.key.clone(), None)
         } else {
-            let (mid, rel, key, _pk, caps, _imm, _vol, rms) = self.resolve_mount(path.as_str())?;
+            let (mid, rel, key, _pk, caps, is_immutable, _vol, rms) = self.resolve_mount(path.as_str())?;
             if caps.posix_nodes() {
                 // A mutable memory file must never be sealed into the
                 // mount-generation snapshot cache.
                 return Err(EOPNOTSUPP);
+            }
+            // resolve_mount may have admitted the first boot-volume epoch.
+            // Defer FAT metadata/map even on that first snapshot request.
+            if is_immutable && caps.read_only {
+                immutable_lease = ImmutableFatReadLease::admit(self, path.as_str()).ok();
             }
             (mid, rel, key, rms)
         };
@@ -1579,6 +1619,13 @@ impl VfsStorage {
             ).map(ExecutableSnapshotAdmission::Cached);
         }
 
+        if let Some(lease) = immutable_lease {
+            return Ok(ExecutableSnapshotAdmission::Immutable {
+                lease,
+                request_id: next_executable_snapshot_request_id()?,
+                max_bytes: request.max_bytes,
+            });
+        }
         let metadata = self.metadata(path.as_str())?;
         if metadata.kind != RemoteKind::File {
             return Err(EISDIR);
@@ -1617,6 +1664,7 @@ impl VfsStorage {
             cache_key,
             file_len,
             read_map,
+            immutable_lease: None,
             metadata_len: metadata.len,
             verbose: !early_system_owned || product_interactive_snapshot,
             backing,
@@ -1633,6 +1681,9 @@ impl VfsStorage {
         plan: &ExecutableSnapshotPlan,
     ) -> Result<(), i32> {
         self.invalidate_caches_if_remounted();
+        if let Some(lease) = plan.immutable_lease.as_ref() {
+            lease.validate(self)?;
+        }
         if plan.mount_generation != self.mount_generation
             || (plan.backing == ExecutableSnapshotBacking::DvmVolume && plan.storage_epoch != self.dvm_storage_epoch)
         { return Err(EAGAIN); }
@@ -1659,7 +1710,9 @@ impl VfsStorage {
         {
             return Err(EAGAIN);
         }
-        if let Some(map) = plan.read_map.as_ref() {
+        if let Some(lease) = plan.immutable_lease.as_ref() {
+            lease.validate(self)?;
+        } else if let Some(map) = plan.read_map.as_ref() {
             let is_current = self
                 .mounts
                 .by_id(plan.mount_id)

@@ -181,7 +181,7 @@ impl SessionRuntime {
             self.input_readiness_generation = self
                 .input_readiness_generation
                 .checked_add(1)
-                .expect("sessiond input readiness generation exhausted");
+                .expect("runtimed input readiness generation exhausted");
             #[cfg(not(test))]
             publish_input_readiness(session, self.input_readiness_generation);
             self.advance_graph_generation();
@@ -207,7 +207,7 @@ impl SessionRuntime {
         // Reusing an observable graph token could make old compositor waiters
         // appear current after wraparound. Exhaustion must fail closed.
         self.output_generation = checked_next_graph_generation(self.output_generation)
-            .expect("sessiond console graph generation exhausted");
+            .expect("runtimed console graph generation exhausted");
         self.last_advance = Some(Instant::now());
         GRAPH_ADVANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
@@ -252,7 +252,7 @@ impl SessionRuntime {
             self.input_readiness_generation = self
                 .input_readiness_generation
                 .checked_add(1)
-                .expect("sessiond input readiness generation exhausted");
+                .expect("runtimed input readiness generation exhausted");
         }
         Ok(became_ready)
     }
@@ -1713,7 +1713,7 @@ fn publish_console_readiness(object_id: u64, generation: u64, subject: &str) {
         ) as i64
     };
     if status < 0 {
-        boot_line(&format!("sessiond: {subject} publication failed"));
+        boot_line(&format!("runtimed: {subject} publication failed"));
     }
 }
 
