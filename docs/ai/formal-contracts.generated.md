@@ -2,7 +2,7 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `7a68757f5f63f018ada12b2fa6be68f6a589774fdf4d8368b4023d397e458f15`
+- Registry SHA-256: `4bc4e676dd700ac0e5e1ca80afe954f028393f8673a21637ab7f34de449d4d76`
 - Models: `162`
 - Whole flows: `86`
 - Transitions: `1051`

@@ -91,20 +91,57 @@ fn process_fork_rejects_non_canonical_child_registers() {
 }
 
 #[test]
+fn fork_broker_can_stage_but_only_the_matching_caller_can_activate() {
+    let source = include_str!("fork.rs");
+    let (preparation, publication) = source
+        .split_once("pub(super) fn publish_and_activate_fork_child(")
+        .unwrap();
+    assert!(!preparation.contains("activate_suspended_user_task("));
+    assert!(!preparation.contains("linux_thread_runnable_by_ids("));
+    assert!(preparation.contains("if !fork_call::claim(&args)"));
+    assert!(preparation.contains("!fork_call::stage(&args, child_pid)"));
+    let vfork = preparation.split_once("fn spawn_vfork_child(").unwrap().1
+        .split_once("fn acquire_cloned_service_handle_refs_from_table").unwrap().0;
+    assert!(!vfork.contains("write_fork_tid("));
+    let activate = publication.find("activate_suspended_user_task(").unwrap();
+    for before in ["plan.ptid_ptr", "plan.ctid_ptr", "begin_vfork_wait(", "record_process_fork("] {
+        assert!(publication.find(before).unwrap() < activate);
+    }
+    let call = include_str!("fork_call.rs");
+    let accept = call.split_once("fn accept(").unwrap().1.split_once("impl Drop").unwrap().0;
+    let publish = accept.find("fork::publish_and_activate_fork_child(").unwrap();
+    for before in ["self.take()", "child.process_id() != pid", "current_user_ipc_identity()", "live_user_process_identity_by_pid(pid)"] {
+        assert!(accept.find(before).unwrap() < publish);
+    }
+    let caller = include_str!("../service_ops/ipc_helpers.rs");
+    let fork = caller.split_once("pub fn procd_fork(").unwrap().1.split_once("fn wait_for_vfork_completion").unwrap().0;
+    assert!(fork.find("ForkCall::begin(").unwrap() < fork.find("call_procd(&request)").unwrap());
+    assert!(fork.find("Ok(response) if response.status == 0").unwrap() < fork.find("call.accept(").unwrap());
+}
+
+#[test]
 fn process_fork_commits_child_tid_before_runnable_publication() {
     let source = include_str!("fork.rs");
     let broker = source
         .split("pub(super) fn syscall_linux_rustos_proc_fork_broker")
         .nth(1)
         .expect("fork broker");
-    // The reservation is taken by the broker before either spawn flavour runs.
+    // The reservation is taken by the broker before either spawn flavour runs
+    // (immediately for nonblocking inline fork, or after reclaim otherwise).
+    let dispatch = broker
+        .find("spawn_cow_fork_child(&args")
+        .expect("COW fork dispatch");
     assert!(
         broker
-            .find("let spawn_reservation = match reserve_spawn_after_reclaim(args.source_pid)")
+            .find("try_reserve_spawn_immediate(args.source_pid)")
+            .expect("pre-clone nonblocking lifecycle reservation")
+            < dispatch
+    );
+    assert!(
+        broker
+            .find("match reserve_spawn_after_reclaim(args.source_pid)")
             .expect("pre-clone lifecycle reservation")
-            < broker
-                .find("spawn_cow_fork_child(&args")
-                .expect("COW fork dispatch")
+            < dispatch
     );
     let fork = broker
         .split("fn spawn_cow_fork_child")
@@ -538,4 +575,20 @@ fn published_spawn_activation_tears_down_once_on_failure() {
     );
     assert_eq!(r, Ok(()));
     assert_eq!(*log.borrow(), [("activate", 8), ("hint", 8)]);
+}
+
+#[test]
+fn exec_publishes_the_committed_initial_stack_so_fork_shares_it_copy_on_write() {
+    let top = PROC_BROKER_USER_SPACE_END_EXCLUSIVE;
+    let ranges = exec_private_ranges(&[], top);
+    // 256 reserved pages minus the permanent guard are committed at exec; an
+    // unpublished range would be copied byte for byte into every fork child.
+    assert_eq!(
+        ranges,
+        [(top - 255 * PAGE_SIZE, top, linux_abi::PROT_READ | linux_abi::PROT_WRITE)]
+    );
+    assert!(exec_private_ranges(&[], top + PAGE_SIZE).is_empty());
+    assert!(exec_private_ranges(&[], top - 1).is_empty());
+    let (start, end) = crate::user::process::initial_stack_commit_range(top);
+    assert_eq!((end - start) / PAGE_SIZE, 255);
 }

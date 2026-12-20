@@ -28,20 +28,29 @@ use super::*;
 /// whose task slots are nearly all in use occasionally found the table
 /// free and the slot not yet retired, and the child was refused with EAGAIN
 /// after the address space had already been cloned.
+fn try_reserve_spawn_immediate(parent_pid: u64) -> Option<multitask::SpawnReservation> {
+    let parent_job = multitask::process_job(parent_pid);
+    let job_admits = parent_job.is_none_or(multitask::job_admits_process);
+    if job_admits && multitask::task_slot_available() {
+        return multitask::reserve_process_spawn();
+    }
+    None
+}
+
+fn fork_would_block() -> u64 {
+    (-(fork_call::PROC_FORK_STATUS_WOULD_BLOCK as i64)) as u64
+}
+
 fn reserve_spawn_after_reclaim(parent_pid: u64) -> Option<multitask::SpawnReservation> {
     const RECLAIM_WAIT_MS: usize = 100;
     // A fork joins its parent's Job, and the Job's process limit is checked
     // authoritatively only when the child is published, after the address space
     // has been cloned. An exited child still counts until the housekeeping pass
     // retires it, so check it here as well and wait the same way.
-    let parent_job = multitask::process_job(parent_pid);
     let mut waited = 0;
     loop {
-        let job_admits = parent_job.is_none_or(multitask::job_admits_process);
-        if job_admits && multitask::task_slot_available() {
-            if let Some(reservation) = multitask::reserve_process_spawn() {
-                return Some(reservation);
-            }
+        if let Some(reservation) = try_reserve_spawn_immediate(parent_pid) {
+            return Some(reservation);
         }
         if waited == RECLAIM_WAIT_MS {
             return None;
@@ -83,26 +92,43 @@ pub(super) fn syscall_linux_rustos_proc_fork_broker(args_ptr: u64) -> u64 {
         Ok(args) => args,
         Err(errno) => return linux_errno(errno),
     };
-    if args.abi_version != PROC_BROKER_ABI_VERSION
+    if args.abi_version != rustos_user_abi::syscall::PROC_FORK_BROKER_ABI_VERSION
+        || args.call_cookie == 0
+        || args.reply_cap == 0
         || args.reserved0 != 0
-        || args.flags != 0
+        || args.flags & !fork_call::PROC_FORK_FLAG_NONBLOCKING != 0
         || args.source_pid == 0
         || args.source_tid == 0
         || !valid_process_fork_plan_locally(&args)
     {
         return linux_errno(LINUX_EINVAL);
     }
+    let nonblocking = args.flags & fork_call::PROC_FORK_FLAG_NONBLOCKING != 0;
     let Some(thread_snapshot) =
         multitask::linux_thread_snapshot_by_ids(args.source_pid, args.source_tid)
     else {
         return linux_errno(LINUX_ESRCH);
     };
-    if !source_thread_waiting_for_fork_reply(args.source_pid, args.source_tid) {
+    let pre_reserved = if nonblocking {
+        let Some(reservation) = try_reserve_spawn_immediate(args.source_pid) else {
+            return fork_would_block();
+        };
+        Some(reservation)
+    } else {
+        None
+    };
+    if !fork_call::claim(&args) {
+        if let Some(reservation) = pre_reserved {
+            let _ = multitask::cancel_process_spawn(reservation);
+        }
         return fork_stage_failed(25, LINUX_ETIMEDOUT, args.source_tid);
     }
-    let spawn_reservation = match reserve_spawn_after_reclaim(args.source_pid) {
+    let spawn_reservation = match pre_reserved {
         Some(reservation) => reservation,
-        None => return fork_stage_failed(20, LINUX_EAGAIN, 0),
+        None => match reserve_spawn_after_reclaim(args.source_pid) {
+            Some(reservation) => reservation,
+            None => return fork_stage_failed(20, LINUX_EAGAIN, 0),
+        },
     };
     let is_vfork = (args.clone_flags & (linux_abi::CLONE_VM | linux_abi::CLONE_VFORK))
         == (linux_abi::CLONE_VM | linux_abi::CLONE_VFORK);
@@ -111,6 +137,20 @@ pub(super) fn syscall_linux_rustos_proc_fork_broker(args_ptr: u64) -> u64 {
     } else {
         spawn_cow_fork_child(&args, &thread_snapshot, spawn_reservation)
     };
+    if child_pid == fork_would_block() {
+        // Nonblocking COW clone hit transient shortage before spawning any
+        // child or mutating parent PTEs; restore `Waiting` if still exact.
+        return if fork_call::unclaim(&args) {
+            child_pid
+        } else {
+            fork_stage_failed(25, LINUX_ETIMEDOUT, args.source_tid)
+        };
+    }
+    if (child_pid as i64) > 0 && !fork_call::stage(&args, child_pid) {
+        // Cancellation or caller retirement won while the broker was busy.
+        let _ = multitask::terminate_user_task(child_pid);
+        return fork_stage_failed(25, LINUX_ETIMEDOUT, child_pid);
+    }
     child_pid
 }
 
@@ -164,17 +204,9 @@ fn spawn_vfork_child(
             return fail_fork_spawn(&inherited_service_refs, spawn_reservation, err, args.source_pid);
         }
     };
-    if args.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
-        if let Err(ret) = write_fork_tid(child_pid, child_pid, args.ctid_ptr) {
-            return ret;
-        }
-    }
-    if args.clone_flags & linux_abi::CLONE_PARENT_SETTID != 0 {
-        if let Err(ret) = write_fork_tid(child_pid, args.source_pid, args.ptid_ptr) {
-            return ret;
-        }
-    }
-    publish_and_activate_fork_child(args.source_pid, args.source_tid, child_pid, true)
+    // Unlike private fork, both TID stores can change the caller's MM.
+    // An expired RPC must not leave an abandoned PID in that memory.
+    child_pid
 }
 
 fn acquire_cloned_service_handle_refs_from_table(
@@ -348,6 +380,17 @@ fn spawn_cow_fork_child(
     // Replenish alias metadata separately from physical frames; neither a
     // kernel heap failure nor a hard charge refusal benefits from blind retry.
     use crate::memory::paging::AddressSpaceError;
+    let nonblocking = args.flags & fork_call::PROC_FORK_FLAG_NONBLOCKING != 0;
+    if nonblocking
+        && matches!(
+            &attempt,
+            Ok(Err(AddressSpaceError::CowMappingPoolExhausted | AddressSpaceError::OutOfFrames))
+                | Err(multitask::PagerVmaError::Unstable)
+        )
+    {
+        let _ = multitask::cancel_process_spawn(spawn_reservation);
+        return fork_would_block();
+    }
     let retry = match &attempt {
         Ok(Err(AddressSpaceError::CowMappingPoolExhausted))
             if frame_waits * FORK_FRAME_WAIT_STEP_MS < FORK_FRAME_WAIT_MS => {
@@ -432,7 +475,7 @@ fn spawn_cow_fork_child(
             return ret;
         }
     }
-    publish_and_activate_fork_child(args.source_pid, args.source_tid, child_pid, false)
+    child_pid
 }
 
 fn validate_vfork_tid_write_target(
@@ -526,15 +569,27 @@ fn write_fork_tid(child_pid: u64, target_pid: u64, ptr: u64) -> Result<(), u64> 
     }
 }
 
-fn publish_and_activate_fork_child(
-    source_pid: u64,
-    source_tid: u64,
+/// Only the original caller, after receipt of the matching procd success.
+pub(super) fn publish_and_activate_fork_child(
+    plan: &RustosProcForkBrokerArgs,
     child_pid: u64,
-    vfork_wait: bool,
 ) -> u64 {
-    if !source_thread_waiting_for_fork_reply(source_pid, source_tid) {
-        let _ = multitask::terminate_user_task(child_pid);
-        return fork_stage_failed(25, LINUX_ETIMEDOUT, child_pid);
+    let source_pid = plan.source_pid;
+    let source_tid = plan.source_tid;
+    let vfork_wait = plan.clone_flags & linux_abi::CLONE_VFORK != 0;
+    if vfork_wait {
+        // The shared addresses were prevalidated under the parent hold.
+        // Copyout rechecks the live translation and kills the child on error.
+        if plan.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
+            if let Err(ret) = write_fork_tid(child_pid, child_pid, plan.ctid_ptr) {
+                return ret;
+            }
+        }
+        if plan.clone_flags & linux_abi::CLONE_PARENT_SETTID != 0 {
+            if let Err(ret) = write_fork_tid(child_pid, source_pid, plan.ptid_ptr) {
+                return ret;
+            }
+        }
     }
     // Publish the child to vfsd before it can run: the child is still
     // suspended, so its first namespace request cannot precede this event, and
@@ -553,8 +608,11 @@ fn publish_and_activate_fork_child(
         let _ = multitask::terminate_user_task(child_pid);
         return fork_stage_failed(22, LINUX_EAGAIN, child_pid);
     }
-    multitask::set_next_spawn_pick_hint(child_pid);
-    multitask::request_deferred_reschedule();
+    // Activation already queues the first-turn hint on the actual owner
+    // and notifies remote CPUs. This is now the parent, not a broker
+    // executor: forcing a local yield here charges the child's first slice
+    // to fork(). vfork explicitly parks on its armed completion below the
+    // caller boundary. Leave ordinary preemption and pending wakes intact.
     child_pid
 }
 
@@ -816,22 +874,6 @@ mod tests {
     }
 }
 
-/// Names the step of a fork that failed (1 COW clone, 2 pager VMA inheritance,
-/// 3 child-tid store, 5+ the parent VMA hold with its `PagerVmaError`, 20 no
-/// process slot after the reclaim wait, 21 the child vanished before its tid
-/// store, 22 the child could not be activated, 23 the scheduler refused the
-/// child task (slot table, Job process/thread/kmem limit), 24 inherited
-/// service handles could not be acquired, 25 the calling thread already timed
-/// out or began exiting before child activation), so a bare errno under
-/// concurrent address-space churn is attributable. Bounded.
-fn source_thread_waiting_for_fork_reply(source_pid: u64, source_tid: u64) -> bool {
-    !multitask::is_user_process_exiting(source_pid)
-        && matches!(
-            multitask::linux_thread_runnable_by_ids(source_pid, source_tid),
-            Some(false)
-        )
-}
-
 struct ForkHandlePinGuard {
     pid: u64,
 }
@@ -859,6 +901,9 @@ impl Drop for ForkHandlePinGuard {
     }
 }
 
+/// 1 clone, 2 inheritance, 3 TID write, 5+ VMA hold, 20 reservation,
+/// 21 lost TID target, 22 activation, 23 spawn, 24 service references,
+/// 25 rejected or cancelled fork call. A run-queue state is not a deadline.
 fn fork_stage_failed(stage: u64, errno: i64, detail: u64) -> u64 {
     static RECORDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     // ORDERING: Relaxed; a counter bounding telemetry volume.

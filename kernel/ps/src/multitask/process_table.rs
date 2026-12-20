@@ -871,6 +871,15 @@ pub fn detach_task(handle: ProcessHandle) -> Option<()> {
     Some(())
 }
 
+/// Opaque lifetime identity for lock-owner probes. Unlike an address-space
+/// lookup, an exec reservation is not death: no state pointer is exposed.
+/// Generation zero is retired, and exhausted slots never wrap into reuse.
+pub fn live_process_incarnation(process_id: u64) -> Option<u64> {
+    let table = PROCESS_TABLE.lock();
+    let index = table.find_pid_slot(process_id, |object| !object.exiting)?;
+    Some((u64::from(table.slots[index].generation) << 32) | index as u64)
+}
+
 /// Process-table generation of the slot that holds `process_id`, live or
 /// already exiting. Retirement publishers use it to bind a terminal record to
 /// the exact incarnation that ended: the slot is retained until the process is
@@ -2682,10 +2691,14 @@ pub(crate) mod tests {
         let _isolation = isolate_process_table();
         let handle = create_process(48, new_state()).expect("process handle");
 
+        let owner = super::live_process_incarnation(48).unwrap();
+        assert_ne!(owner, 0);
         let reservation = begin_exec(handle).expect("begin exec");
+        assert_eq!(super::live_process_incarnation(48), Some(owner));
         assert_eq!(attach_task(handle), Err(SpawnTaskError::ProcessExecInProgress));
         assert_eq!(thread_count_by_pid(48), Some(1));
         assert!(cancel_exec(reservation));
+        assert_eq!(super::live_process_incarnation(48), Some(owner));
         attach_task(handle).expect("attach after exec cancellation");
 
         detach_task(handle).expect("detach sibling");

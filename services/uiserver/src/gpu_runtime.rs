@@ -42,10 +42,11 @@ use crate::gpu_scene::{
 use crate::render::{
     AtlasRegionEntry, AtlasRegionKind, ConsoleAtlasBinding, CroppedConsoleBinding,
     CroppedWaylandBinding, GpuAtlasScene, WaylandAtlasBinding, build_gpu_atlas_scene,
-    cursor_region_kind, gpu_cursor_layer, gpu_dock_reuse_signature, gpu_scene_reuse_signature,
-    update_console_gpu_textures, update_cropped_console_textures, update_cropped_dock_texture,
-    update_cropped_wayland_textures, update_dock_gpu_texture, update_gpu_cursor_texture,
-    update_gpu_desktop_clock, update_gpu_layer_destinations, update_wayland_gpu_textures_ext,
+    cursor_region_kind, gpu_cursor_layer, gpu_dock_layout_signature, gpu_dock_reuse_signature,
+    gpu_scene_layout_signature, gpu_scene_reuse_signature, update_console_gpu_textures,
+    update_cropped_console_textures, update_cropped_dock_texture, update_cropped_wayland_textures,
+    update_dock_gpu_texture, update_gpu_cursor_texture, update_gpu_desktop_clock,
+    update_gpu_layer_destinations, update_wayland_gpu_textures_ext,
 };
 use crate::sys::{
     DisplayGpuExternalSource, DisplayGpuInfo, DisplayInfo, DisplaySurfaceCreate, EAGAIN, EINVAL,
@@ -126,6 +127,57 @@ const EIO: i32 = 5;
 static GPU_SLOW_SUBMIT_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static VIRGL_SUBMIT_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static VIRGL_SUBMIT_ERROR_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+const DESKTOP_PATCH_ROWS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingDesktopPatch {
+    target_content_version: u64,
+    target_chrome_version: u64,
+    desktop_width: usize,
+    desktop_height: usize,
+    region_index: usize,
+    next_row: usize,
+    dock_pending: bool,
+}
+
+impl PendingDesktopPatch {
+    fn new(state: &AppState) -> Self {
+        Self {
+            target_content_version: state.desktop_cache.content_version,
+            target_chrome_version: state.desktop_cache.chrome_version,
+            desktop_width: state.desktop_cache.width,
+            desktop_height: state.desktop_cache.height,
+            region_index: 0,
+            next_row: 0,
+            dock_pending: false,
+        }
+    }
+}
+
+fn append_damage_rects(dst: &mut Vec<DvmGpuAtlasDamage>, extra: &[DvmGpuAtlasDamage]) {
+    if extra.is_empty() {
+        return;
+    }
+    let limit = driver_domain_protocol::DVM_GPU_ATLAS_MAX_DAMAGE_RECTS as usize;
+    if dst.len().saturating_add(extra.len()) <= limit {
+        dst.extend_from_slice(extra);
+        return;
+    }
+    let mut bounds = Rect::empty();
+    for rect in dst.iter().chain(extra.iter()) {
+        bounds = bounds.union(Rect {
+            x: rect.x as usize,
+            y: rect.y as usize,
+            width: rect.width as usize,
+            height: rect.height as usize,
+        });
+    }
+    dst.clear();
+    if !bounds.is_empty() {
+        dst.push(damage_from_rect(bounds));
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GpuProviderAdmission {
@@ -227,6 +279,7 @@ pub(crate) struct GpuCompositor {
     cropped_dock_destination: Rect,
     cropped_dock_fragments: Vec<(Rect, Rect)>,
     retained_dock_signature: u64,
+    retained_dock_layout_signature: u64,
     retained_regions: Vec<AtlasRegionEntry>,
     layers: Vec<GpuSceneLayer>,
     submission_layers: Vec<GpuSceneLayer>,
@@ -237,6 +290,13 @@ pub(crate) struct GpuCompositor {
     cursor_source_rect: Option<Rect>,
     cursor_motion: CursorMotion,
     retained_scene_signature: u64,
+    retained_layout_signature: u64,
+    retained_chrome_version: u64,
+    pending_desktop_patch: Option<PendingDesktopPatch>,
+    pending_desktop_damage: Vec<DvmGpuAtlasDamage>,
+    pending_desktop_damage_bounds: Rect,
+    pending_desktop_damage_collapsed: bool,
+    desktop_patch_row_scratch: Vec<u32>,
     cropped: bool,
     cropped_reusable: bool,
     cropped_wayland_bindings: Vec<CroppedWaylandBinding>,
@@ -302,6 +362,18 @@ impl GpuCompositorRuntime {
             Self::SoftwareFallback => true,
             Self::Waiting { .. } => false,
             Self::Active(compositor) => compositor.active,
+        }
+    }
+
+    /// Whether at least one frame has been submitted through this provider,
+    /// including a first frame that is still in flight awaiting completion.
+    /// Background upgrades arriving in that window must stage through
+    /// `DesktopChromeBuild` rather than invalidating the live chrome cache.
+    pub(crate) fn has_submitted_frame(&self) -> bool {
+        match self {
+            Self::SoftwareFallback => true,
+            Self::Waiting { .. } => false,
+            Self::Active(compositor) => compositor.active || !compositor.pending.is_empty(),
         }
     }
 
@@ -478,6 +550,23 @@ impl GpuCompositorRuntime {
                 Err(err) => Err(err),
             },
             Self::SoftwareFallback | Self::Waiting { .. } => Ok(None),
+        }
+    }
+
+    pub(crate) fn has_pending_desktop_patch_ready(&self) -> bool {
+        match self {
+            Self::Active(compositor) => compositor.has_pending_desktop_patch_ready(),
+            Self::SoftwareFallback | Self::Waiting { .. } => false,
+        }
+    }
+
+    pub(crate) fn advance_pending_desktop_patch(
+        &mut self,
+        state: &mut AppState,
+    ) -> Result<bool, i32> {
+        match self {
+            Self::Active(compositor) => compositor.advance_pending_desktop_patch(state),
+            Self::SoftwareFallback | Self::Waiting { .. } => Ok(false),
         }
     }
 
@@ -735,6 +824,7 @@ impl GpuCompositor {
                 cropped_dock_destination: Rect::empty(),
                 cropped_dock_fragments: Vec::new(),
                 retained_dock_signature: 0,
+                retained_dock_layout_signature: 0,
                 retained_regions: Vec::new(),
                 layers: Vec::new(),
                 submission_layers: Vec::new(),
@@ -745,6 +835,13 @@ impl GpuCompositor {
                 cursor_source_rect: None,
                 cursor_motion: CursorMotion::stationary(),
                 retained_scene_signature: 0,
+                retained_layout_signature: 0,
+                retained_chrome_version: 0,
+                pending_desktop_patch: None,
+                pending_desktop_damage: Vec::new(),
+                pending_desktop_damage_bounds: Rect::empty(),
+                pending_desktop_damage_collapsed: false,
+                desktop_patch_row_scratch: Vec::new(),
                 cropped: false,
                 cropped_reusable: false,
                 cropped_wayland_bindings: Vec::new(),
@@ -823,8 +920,220 @@ impl GpuCompositor {
             }
             self.force_full_snapshot = true;
             self.retained_regions.clear();
+            self.clear_pending_desktop_patch();
         }
         result
+    }
+
+    fn clear_pending_desktop_patch(&mut self) {
+        self.pending_desktop_patch = None;
+        self.pending_desktop_damage.clear();
+        self.pending_desktop_damage_bounds = Rect::empty();
+        self.pending_desktop_damage_collapsed = false;
+    }
+
+    fn has_pending_desktop_patch_ready(&self) -> bool {
+        if self.pending_desktop_patch.is_none() || !self.active || self.force_full_snapshot {
+            return false;
+        }
+        if let Some(slot_index) = self.mapped_atlas_slot {
+            !self.pending.iter().any(|frame| frame.slot_index == slot_index)
+        } else {
+            true
+        }
+    }
+
+    /// Advances a chrome/wallpaper-only desktop update by one bounded row slice
+    /// directly into the idle canonical atlas buffer (avoiding a 20+ MiB full
+    /// scene rebuild on the UI thread). Returns `true` when the patch finishes.
+    fn advance_pending_desktop_patch(&mut self, state: &mut AppState) -> Result<bool, i32> {
+        let Some(mut patch) = self.pending_desktop_patch else {
+            return Ok(false);
+        };
+        if !self.active || self.force_full_snapshot || !state.desktop_cache.fully_valid() {
+            self.clear_pending_desktop_patch();
+            return Ok(false);
+        }
+        if gpu_scene_layout_signature(state, self.cropped) != self.retained_layout_signature {
+            // Layout changed while slicing; let the next present do a full rebuild.
+            self.clear_pending_desktop_patch();
+            return Ok(false);
+        }
+        if state.desktop_cache.chrome_version != patch.target_chrome_version
+            || state.desktop_cache.width != patch.desktop_width
+            || state.desktop_cache.height != patch.desktop_height
+        {
+            patch = PendingDesktopPatch::new(state);
+        }
+        let target_slot = self.mapped_atlas_slot;
+        if let Some(slot_index) = target_slot {
+            if self.pending.iter().any(|frame| frame.slot_index == slot_index) {
+                self.pending_desktop_patch = Some(patch);
+                return Ok(false);
+            }
+        }
+        let stride_pixels = self.info.atlas_stride_bytes as usize / size_of::<u32>();
+        let atlas_len = self.atlas.len();
+        let atlas_width = self.info.atlas_width as usize;
+        let atlas_height = self.info.atlas_height as usize;
+        let atlas: &mut [u32] = if let Some(slot_index) = target_slot {
+            &mut self.slots[slot_index].mapping.pixels_mut()[..atlas_len]
+        } else {
+            self.atlas.as_mut_slice()
+        };
+
+        if patch.dock_pending {
+            let dock_changed = if let Some(dock_rect) = self.dock_source_rect {
+                match update_dock_gpu_texture(
+                    state,
+                    atlas,
+                    atlas_width,
+                    atlas_height,
+                    stride_pixels,
+                    dock_rect,
+                )
+                .map_err(gpu_scene_errno)?
+                {
+                    true => {
+                        append_damage_rects(
+                            &mut self.pending_desktop_damage,
+                            &[damage_from_rect(dock_rect)],
+                        );
+                        true
+                    }
+                    false => {
+                        self.clear_pending_desktop_patch();
+                        self.force_full_snapshot = true;
+                        return Ok(false);
+                    }
+                }
+            } else if self.cropped {
+                match update_cropped_dock_texture(
+                    state,
+                    atlas,
+                    atlas_width,
+                    atlas_height,
+                    stride_pixels,
+                    self.cropped_dock_destination,
+                    self.cropped_dock_fragments.as_slice(),
+                )
+                .map_err(gpu_scene_errno)?
+                {
+                    Some(changed) => {
+                        for rect in changed {
+                            append_damage_rects(
+                                &mut self.pending_desktop_damage,
+                                &[damage_from_rect(rect)],
+                            );
+                        }
+                        true
+                    }
+                    None => {
+                        self.clear_pending_desktop_patch();
+                        self.force_full_snapshot = true;
+                        return Ok(false);
+                    }
+                }
+            } else {
+                true
+            };
+            if dock_changed {
+                let dock_sig = gpu_dock_reuse_signature(state);
+                self.retained_dock_signature = dock_sig;
+                self.retained_dock_layout_signature = gpu_dock_layout_signature(state);
+                for entry in &mut self.retained_regions {
+                    match entry.kind {
+                        AtlasRegionKind::Desktop => {
+                            entry.content_version = patch.target_content_version;
+                        }
+                        AtlasRegionKind::Dock => entry.content_version = dock_sig,
+                        _ => {}
+                    }
+                }
+                self.retained_chrome_version = patch.target_chrome_version;
+                self.retained_scene_signature = gpu_scene_reuse_signature(state, self.cropped);
+            }
+            self.pending_desktop_patch = None;
+            return Ok(true);
+        }
+
+        let cache = &state.desktop_cache;
+        let mut advanced = false;
+        while patch.region_index < self.retained_regions.len() {
+            let entry = self.retained_regions[patch.region_index];
+            if entry.kind != AtlasRegionKind::Desktop || entry.source_rect.is_empty() {
+                patch.region_index += 1;
+                patch.next_row = 0;
+                continue;
+            }
+            let src_rect = entry.source_rect;
+            let dst_rect = entry.atlas_rect;
+            if src_rect.width != dst_rect.width
+                || src_rect.height != dst_rect.height
+                || src_rect.x + src_rect.width > cache.width
+                || src_rect.y + src_rect.height > cache.height
+                || dst_rect.x + dst_rect.width > atlas_width
+                || dst_rect.y + dst_rect.height > atlas_height
+            {
+                self.clear_pending_desktop_patch();
+                self.force_full_snapshot = true;
+                return Ok(false);
+            }
+            let row_start = patch.next_row;
+            let row_end = (row_start + DESKTOP_PATCH_ROWS).min(src_rect.height);
+            if self.desktop_patch_row_scratch.len() < src_rect.width {
+                self.desktop_patch_row_scratch.resize(src_rect.width, 0);
+            }
+            let opaque_row = &mut self.desktop_patch_row_scratch[..src_rect.width];
+            for row in row_start..row_end {
+                let src_offset = (src_rect.y + row) * cache.width + src_rect.x;
+                let Some(src_slice) = cache.pixels.get(src_offset..src_offset + src_rect.width)
+                else {
+                    self.clear_pending_desktop_patch();
+                    self.force_full_snapshot = true;
+                    return Ok(false);
+                };
+                crate::simd::copy_xrgb_opaque_row_u32(src_slice, opaque_row);
+                let dst_offset = (dst_rect.y + row) * stride_pixels + dst_rect.x;
+                let Some(dst_slice) = atlas.get_mut(dst_offset..dst_offset + src_rect.width) else {
+                    self.clear_pending_desktop_patch();
+                    self.force_full_snapshot = true;
+                    return Ok(false);
+                };
+                crate::simd::diff_and_commit_rect_u32(
+                    dst_slice,
+                    opaque_row,
+                    0,
+                    0,
+                    src_rect.width,
+                    1,
+                    src_rect.width,
+                    |_, first, last| {
+                        push_damage_span(
+                            &mut self.pending_desktop_damage,
+                            &mut self.pending_desktop_damage_bounds,
+                            &mut self.pending_desktop_damage_collapsed,
+                            dst_rect.y + row,
+                            dst_rect.x + first,
+                            dst_rect.x + last,
+                        );
+                    },
+                );
+            }
+            advanced = true;
+            if row_end < src_rect.height {
+                patch.next_row = row_end;
+            } else {
+                patch.region_index += 1;
+                patch.next_row = 0;
+            }
+            break;
+        }
+        if !advanced || patch.region_index >= self.retained_regions.len() {
+            patch.dock_pending = true;
+        }
+        self.pending_desktop_patch = Some(patch);
+        Ok(false)
     }
 
     fn initial_scene_pending(&mut self, now: Instant) -> Result<Option<GpuPresentStats>, i32> {
@@ -865,11 +1174,40 @@ impl GpuCompositor {
         } else {
             self.retained_scene_signature
         };
+        let current_layout_signature = if scene_dirty || !self.active {
+            gpu_scene_layout_signature(state, self.cropped)
+        } else {
+            self.retained_layout_signature
+        };
         let current_dock_signature = if scene_dirty || !self.active {
             gpu_dock_reuse_signature(state)
         } else {
             self.retained_dock_signature
         };
+        let current_dock_layout_signature = if scene_dirty || !self.active {
+            gpu_dock_layout_signature(state)
+        } else {
+            self.retained_dock_layout_signature
+        };
+        let only_chrome_changed = self.active
+            && !self.force_full_snapshot
+            && scene_dirty
+            && !self.retained_regions.is_empty()
+            && state.desktop_cache.fully_valid()
+            && current_scene_signature != self.retained_scene_signature
+            && current_layout_signature == self.retained_layout_signature
+            && state.desktop_cache.chrome_version != self.retained_chrome_version
+            && !(self.cropped && !self.cropped_reusable);
+        if only_chrome_changed {
+            let needs_arm = self.pending_desktop_patch.is_none_or(|patch| {
+                patch.target_chrome_version != state.desktop_cache.chrome_version
+                    || patch.desktop_width != state.desktop_cache.width
+                    || patch.desktop_height != state.desktop_cache.height
+            });
+            if needs_arm {
+                self.pending_desktop_patch = Some(PendingDesktopPatch::new(state));
+            }
+        }
         let mut full_rebuild = !self.active || self.force_full_snapshot
             || (scene_dirty
                 && ((self.cropped && !self.cropped_reusable)
@@ -877,7 +1215,8 @@ impl GpuCompositor {
                     // Full chrome invalidation changes its version only when
                     // repainted. Minute changes can patch the retained atlas.
                     || !state.desktop_cache.fully_valid()
-                    || current_scene_signature != self.retained_scene_signature));
+                    || (current_scene_signature != self.retained_scene_signature
+                        && !only_chrome_changed)));
         if scene_dirty
             && !full_rebuild
             && !update_gpu_layer_destinations(
@@ -910,6 +1249,12 @@ impl GpuCompositor {
                     self.info.atlas_height,
                     &mut self.submission_damage,
                 )?;
+                if !self.pending_desktop_damage.is_empty() {
+                    append_damage_rects(
+                        &mut self.submission_damage,
+                        self.pending_desktop_damage.as_slice(),
+                    );
+                }
                 rebase_private_atlas(
                     &mut self.atlas,
                     &self.slots[old_index].mapping.pixels()[..atlas_len],
@@ -998,7 +1343,12 @@ impl GpuCompositor {
                 patch_kind |= 16;
             }
             let console_rects = damage.len();
-            if !full_rebuild && current_dock_signature != self.retained_dock_signature {
+            let defer_dock_to_desktop_patch = self.pending_desktop_patch.is_some()
+                && current_dock_layout_signature == self.retained_dock_layout_signature;
+            if !full_rebuild
+                && !defer_dock_to_desktop_patch
+                && current_dock_signature != self.retained_dock_signature
+            {
                 if let Some(dock_rect) = self.dock_source_rect {
                     if update_dock_gpu_texture(
                         state,
@@ -1040,7 +1390,7 @@ impl GpuCompositor {
             if damage.len() != console_rects {
                 patch_kind |= 32;
             }
-            if !full_rebuild {
+            if !full_rebuild && self.pending_desktop_patch.is_none() {
                 match update_gpu_desktop_clock(
                     state,
                     &mut *atlas,
@@ -1076,6 +1426,10 @@ impl GpuCompositor {
         let cursor_changed = crate::canvas::cursor_raster_key(state.cursor_motion)
             != crate::canvas::cursor_raster_key(self.cursor_motion);
         if full_rebuild {
+            self.pending_desktop_patch = None;
+            self.pending_desktop_damage.clear();
+            self.pending_desktop_damage_bounds = Rect::empty();
+            self.pending_desktop_damage_collapsed = false;
             crate::note_present_step(crate::PRESENT_STEP_SCENE);
             let incremental =
                 self.active && !self.force_full_snapshot && !self.retained_regions.is_empty();
@@ -1247,6 +1601,9 @@ impl GpuCompositor {
             // already contain every accepted commit.
             state.wayland_pending_damage.clear();
             self.retained_scene_signature = gpu_scene_reuse_signature(state, cropped);
+            self.retained_layout_signature = gpu_scene_layout_signature(state, cropped);
+            self.retained_dock_layout_signature = gpu_dock_layout_signature(state);
+            self.retained_chrome_version = state.desktop_cache.chrome_version;
         } else if cursor_changed {
             let cursor_source_rect = self.cursor_source_rect.ok_or(EINVAL)?;
             update_gpu_cursor_texture(
@@ -1276,6 +1633,12 @@ impl GpuCompositor {
         if swap_private_buffers {
             // The completed private rebuild was rendered in scratch.
             core::mem::swap(&mut self.atlas, &mut self.scratch_atlas);
+        }
+        if !full_rebuild && !self.pending_desktop_damage.is_empty() {
+            append_damage_rects(&mut damage, self.pending_desktop_damage.as_slice());
+            self.pending_desktop_damage.clear();
+            self.pending_desktop_damage_bounds = Rect::empty();
+            self.pending_desktop_damage_collapsed = false;
         }
         // An empty changed rectangle carries no pixels; the wire contract
         // rejects it, and one such rectangle would end the whole present.

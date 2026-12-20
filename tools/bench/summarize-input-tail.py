@@ -19,7 +19,14 @@ def fields(body, expected):
         raise ValueError("malformed fields")
     if [pair[0] for pair in pairs] != expected:
         raise ValueError("unexpected or repeated fields")
-    return {key: int(value) for key, value in pairs}
+    row = {key: int(value) for key, value in pairs}
+    if any(value >= 1 << 64 for value in row.values()):
+        raise ValueError("field exceeds unsigned wire width")
+    if expected == SAMPLE and (row['k'] >= 128 or any(row[k] >= 1 << 32 for k in ('surface', 'x', 'y'))):
+        raise ValueError("invalid GUI work kind, surface or cursor coordinate")
+    if expected == HANDOFF_IDS and not 1 <= row['kind'] <= 5:
+        raise ValueError("unknown event kind")
+    return row
 
 def parse(path, *, use_receipts):
     stage = 0

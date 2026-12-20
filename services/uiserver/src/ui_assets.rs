@@ -88,11 +88,12 @@ impl AssetStore {
 
     // Only the UI thread promotes, before any drawing in that loop iteration.
     // No renderer can see new geometry with old retained cache revisions.
-    fn promote(
+    fn promote_with_visibility(
         &self,
         loaded: UiAssets,
         desktop: &mut DesktopSurfaceCache,
         consoles: &mut [ConsoleWindow],
+        non_ascii_visible: bool,
     ) -> bool {
         let Ok(mut guard) = self.configured.write() else {
             return false;
@@ -100,12 +101,28 @@ impl AssetStore {
         if guard.is_some() {
             return false;
         }
+        let baseline = bundled_assets();
+        let needs_invalidation = !loaded.same_ascii_state(baseline)
+            || (non_ascii_visible && loaded.fallback_differs(baseline));
         let loaded_scale = loaded.display_scale();
         *guard = Some(Arc::new(loaded));
         drop(guard);
-        ui_scale::set(loaded_scale);
-        self.invalidate_caches(desktop, consoles);
-        true
+        let scale_changed = ui_scale::set(loaded_scale);
+        if needs_invalidation || scale_changed {
+            self.invalidate_caches(desktop, consoles);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn promote(
+        &self,
+        loaded: UiAssets,
+        desktop: &mut DesktopSurfaceCache,
+        consoles: &mut [ConsoleWindow],
+    ) -> bool {
+        self.promote_with_visibility(loaded, desktop, consoles, true)
     }
 
     /// Dynamically updates the active UI scale, re-rasterizing loaded font
@@ -158,12 +175,27 @@ pub(crate) fn asset_revision() -> u64 {
         .wrapping_add(ui_scale::revision().saturating_sub(1))
 }
 
-pub(crate) fn promote(
+pub(crate) fn has_non_ascii_cached_text(
+    launchers: &[crate::app::LauncherProgram],
+    consoles: &[ConsoleWindow],
+    wayland: &[crate::wayland::WaylandWindowSnapshot],
+) -> bool {
+    launchers.iter().any(|p| !p.title.is_ascii())
+        || consoles.iter().any(|w| !w.title.is_ascii())
+        || wayland.iter().any(|w| !w.title.is_ascii())
+}
+
+/// Promotes loaded assets into the store, skipping full cache invalidation when
+/// scale, layout, timezone, ASCII rasters, and every cached surface match.
+pub(crate) fn promote_for_scene(
     loaded: UiAssets,
     desktop: &mut DesktopSurfaceCache,
     consoles: &mut [ConsoleWindow],
+    wayland: &[crate::wayland::WaylandWindowSnapshot],
+    launchers: &[crate::app::LauncherProgram],
 ) -> bool {
-    ASSETS.promote(loaded, desktop, consoles)
+    let non_ascii_visible = has_non_ascii_cached_text(launchers, consoles, wayland);
+    ASSETS.promote_with_visibility(loaded, desktop, consoles, non_ascii_visible)
 }
 
 /// Applies a new UI DPI scale dynamically between rendered frames.
@@ -418,6 +450,29 @@ impl UiAssets {
         })
     }
 
+    pub(crate) fn same_ascii_state(&self, other: &Self) -> bool {
+        self.display_scale_percent == other.display_scale_percent
+            && self.layout == other.layout
+            && self.clock_utc_offset_minutes == other.clock_utc_offset_minutes
+            && FontRole::ALL.iter().all(|&role| match (self.atlas(role), other.atlas(role)) {
+                (Some(a), Some(b)) => a.same_ascii_raster(b),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+
+    pub(crate) fn fallback_differs(&self, other: &Self) -> bool {
+        FontRole::ALL.iter().any(|&role| {
+            let a = self.atlas(role).and_then(|atlas| atlas.fallback.as_ref());
+            let b = other.atlas(role).and_then(|atlas| atlas.fallback.as_ref());
+            match (a, b) {
+                (None, None) => false,
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                _ => true,
+            }
+        })
+    }
+
     pub(crate) fn display_scale(&self) -> UiScale {
         UiScale::new(self.display_scale_percent).unwrap_or_else(UiScale::default_scale)
     }
@@ -493,6 +548,61 @@ mod tests {
         assert!(runtime.atlas(FontRole::Terminal).unwrap().fallback.is_none());
         let rescaled = runtime.rescaled(UiScale::new(100).unwrap()).expect("rescale");
         assert!(rescaled.atlas(FontRole::UiMedium).unwrap().fallback.is_some());
+    }
+
+    #[test]
+    fn identical_assets_without_non_ascii_skip_cache_invalidation() {
+        let store = AssetStore::new();
+        let mut desktop = DesktopSurfaceCache {
+            background_valid: true,
+            chrome_valid: true,
+            clock_checked: Some(Instant::now()),
+            ..DesktopSurfaceCache::default()
+        };
+        let mut windows = [ConsoleWindow::new(
+            7,
+            "Shell".into(),
+            crate::canvas::Rect {
+                x: 10,
+                y: 10,
+                width: 200,
+                height: 100,
+            },
+            0,
+        )];
+        windows[0].surface_cache.valid = true;
+        windows[0].terminal_dirty = false;
+        let runtime = UiAssets::load(&repo_bundle_config()).expect("shipped runtime bundle");
+        assert!(runtime.same_ascii_state(bundled_assets()));
+        assert!(runtime.fallback_differs(bundled_assets()));
+        assert!(!store.promote_with_visibility(runtime, &mut desktop, &mut windows, false));
+        assert_eq!(store.revision.load(Ordering::Acquire), 1);
+        assert!(desktop.chrome_valid);
+        assert!(windows[0].surface_cache.valid);
+        assert!(!windows[0].terminal_dirty);
+        assert!(
+            store
+                .assets()
+                .atlas(FontRole::UiMedium)
+                .unwrap()
+                .fallback
+                .is_some(),
+            "fallback face is still retained for future non-ASCII text"
+        );
+    }
+
+    #[test]
+    fn fallback_change_with_non_ascii_text_invalidates_caches() {
+        let store = AssetStore::new();
+        let mut desktop = DesktopSurfaceCache {
+            background_valid: true,
+            chrome_valid: true,
+            ..DesktopSurfaceCache::default()
+        };
+        let runtime = UiAssets::load(&repo_bundle_config()).expect("shipped runtime bundle");
+        assert!(store.promote_with_visibility(runtime, &mut desktop, &mut [], true));
+        assert_eq!(store.revision.load(Ordering::Acquire), 2);
+        assert!(!desktop.chrome_valid);
     }
 
     #[test]

@@ -67,7 +67,7 @@ const WINDOW_LIMIT: usize = 192;
 const IN_FLIGHT_LIMIT: usize = 54;
 const _: () = assert!(IN_FLIGHT_LIMIT < WINDOW_LIMIT);
 const STREAM_LIMIT: usize = 8;
-const INITIAL_DEPTH: u64 = 4;
+const INITIAL_DEPTH: u64 = 8;
 const MAX_DEPTH: u64 = 48;
 /// Parallel lanes reading one multi-megabyte window arrive out of order. A
 /// cold stream only accepts tight reordering; once sequential motion is proven
@@ -81,7 +81,7 @@ const STREAM_FORWARD_REORDER_WINDOWS: u64 = 6;
 const STREAM_REORDER_TOLERANCE: u64 = 5;
 /// Bound each `top_up` lock hold so one refill burst never stalls concurrent
 /// readers or the completion pump behind dozens of submit syscalls.
-const TOP_UP_BATCH_LIMIT: usize = 12;
+const TOP_UP_BATCH_LIMIT: usize = 16;
 /// Once a bounded pump pass has collected at least one completion and checked
 /// every waited window, stop after this many consecutive pending speculative
 /// tickets so still-pending read-ahead does not trigger dozens of wasted

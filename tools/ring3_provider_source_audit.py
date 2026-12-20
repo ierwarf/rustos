@@ -68,27 +68,40 @@ def review_rootd(findings: list[Finding]) -> None:
     path = "services/rootd/src/provider_control.rs"
     text = source(path)
     body = lexical_block(text, "pub(super) fn execute(")
+    auth = lexical_block(text, "fn authorize_provider_kind(")
+    validate = lexical_block(text, "pub(super) fn validate_control_frame(")
+    exec_frame = lexical_block(text, "pub(super) fn execute_authorized_frame(")
     check(ordered(body,
                   "exact_accounting_fields(request)?",
-                  "authorize_sender_slow_grant(",
-                  "kind(service)?",
-                  "req.provider_service!=service",
-                  "jobs::process_job(req.client_pid)",
-                  "book.charge(ticket"),
+                  "authorize_provider_kind(",
+                  "validate_control_frame(",
+                  "execute_authorized_frame(")
+          and ordered(auth,
+                      "authorize_sender_slow_grant(",
+                      "kind(service)?")
+          and "req.provider_service != service" in validate
+          and "book.charge_for_client(" in exec_frame
+          and "jobs::process_job(client_pid)" in exec_frame,
           path, "charge-order", "exact grant/Job checks must precede charge", findings)
-    check("book.release(owner,token" in body, path, "refund-owner",
+    release_pos = exec_frame.find("book.release(")
+    check(release_pos != -1
+          and ordered(exec_frame[release_pos:], "book.release(", "owner,", "token,"),
+          path, "refund-owner",
           "refund must use exact owner/token entry", findings)
     check("provider_wire::encode(ack)" in body, path, "canonical-reply",
           "ACK must match provider wire codec", findings)
     path = "services/rootd/src/provider_billing.rs"
     text = source(path)
-    charge = lexical_block(text, "pub(super) fn charge(")
+    charge_client = lexical_block(text, "pub(super) fn charge_for_client(")
+    record_charge = lexical_block(text, "fn record_new_charge(")
+    retry_charge = lexical_block(text, "fn retry_charge_at(")
     close = lexical_block(text, "pub(super) fn release(")
-    check(ordered(charge, "self.funded.push(Funded{", "match charge("),
+    check(ordered(charge_client, "resolve_client(client_pid)?", "self.record_new_charge(")
+          and ordered(record_charge, "self.funded.push(Funded{", "match charge("),
           path, "charge-intent", "unknown charge intent must precede kernel call", findings)
     check(ordered(close, "State::ReleaseUnknown;", "refund(", "State::Settled;"),
           path, "refund-tombstone", "keep retryable terminal receipt", findings)
-    check("State::Settled=>Err(ESTALE)" in charge,
+    check("State::Settled=>return Err(ESTALE)" in retry_charge,
           path, "spent-token", "released token may not charge again", findings)
     path = "services/rootd/src/main.rs"
     text = source(path)
@@ -104,16 +117,16 @@ def review_rootd(findings: list[Finding]) -> None:
 def review_service(path: str, findings: list[Finding]) -> None:
     text = source(path)
     if path.endswith("/netd/src/socket_lifecycle.rs"):
-        sock = lexical_block(text, "fn handle_socket(")
-        close = lexical_block(text, "fn handle_close(")
-        accept = lexical_block(text, "fn handle_accept(")
+        sock = lexical_block(text, "pub(super) fn handle_socket_in(")
+        close = lexical_block(text, "pub(super) fn handle_close_in(")
+        accept = lexical_block(text, "pub(super) fn handle_accept_in(")
         for label, body, markers in [
             ("inet-charge", sock, ("provider_accounting::charge_before_publish(", "state.inet_sockets.insert(")),
             # AF_UNIX is kernel-local and socketpair is refused by netd, so the
             # remaining non-inet identity netd publishes is the netlink socket.
             ("netlink-charge", sock[sock.find("netlink_socket_admission("):],
              ("provider_accounting::charge_before_publish(", "state.netlink_sockets.insert(")),
-            ("inet-close-refund", close, ("state.inet_sockets.remove(", "drop(state)", "provider_accounting::retire_final(")),
+            ("inet-close-refund", close, ("inet_sockets.remove(", "dir.remove(token)", "provider_accounting::retire_final(")),
             ("netlink-close-refund", close[close.find("retire_netlink_socket("):],
              ("retire_netlink_socket(", "drop(state)", "provider_accounting::retire_final(")),
             ("accept-charge", accept, ("provider_accounting::charge_before_publish(accepted", "prepare_socket_publication(")),
@@ -124,18 +137,25 @@ def review_service(path: str, findings: list[Finding]) -> None:
         check("socket.refs > 1" in close and "socket.refs -= 1" in close,
               path, "dup-guard", "dup references must not retire charge early", findings)
     elif path.endswith("/vfsd/src/state_storage.rs"):
-        body = lexical_block(text, "fn publish_open_handle(")
-        check(ordered(body, "self.bill_open_description(", "self.checkpoint_open_description("),
+        wrapper = lexical_block(text, "pub(super) fn publish_open_handle(")
+        body = lexical_block(text, "fn publish_open_handle_inner(")
+        legacy = lexical_block(text, "fn commit_legacy_open(")
+        check("self.publish_open_handle_inner(" in wrapper
+              and ordered(body, "self.commit_delegated_open(", "self.handles.insert(")
+              and ordered(body, "self.commit_legacy_open(", "self.handles.insert(")
+              and ordered(legacy, "self.prepare_open_charge(", "self.checkpoint_open_description("),
               path, "vfs-charge", "charge before successful OPEN checkpoint", findings)
-        check("self.cancel_unpublished_open_description(id)" in body,
+        check("self.cancel_unpublished_open_description(id)" in legacy,
               path, "failed-open-refund", "failed checkpoint cannot leak unexposed debit", findings)
     elif path.endswith("/vfsd/src/state_files.rs"):
         body = lexical_block(text, "fn vfs_close(")
         check("self.refund_open_description(request.remote_id)" in body,
               path, "vfs-close", "final tombstone must refund", findings)
     elif path.endswith("/vfsd/src/state_requests.rs"):
-        body = lexical_block(text, "fn handle_vfs_request(")
-        check("!self.has_funded_open_description(" in body,
+        body = lexical_block(text, "pub(super) fn handle_vfs_request(")
+        refusal = lexical_block(text, "pub(super) fn request_refusal(")
+        check("self.request_refusal(request)" in body
+              and "!self.has_funded_open_description(" in refusal,
               path, "restart-rebind", "restored unbilled handle must refuse data ops", findings)
 
 

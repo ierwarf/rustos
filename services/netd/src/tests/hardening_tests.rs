@@ -12,15 +12,18 @@ fn request_for(op: u16, arg0: u64) -> NetdIpcRequest {
 }
 
 #[test]
-fn lifecycle_pool_is_required_for_all_charge_bearing_operations() {
-    // Every charge-bearing operation is detached, not only provider waits.
+fn lifecycle_pool_is_required_only_for_provider_waiting_icmp_socket_create() {
+    // Non-blocking kernel-direct Job charging lets TCP/UDP/netlink socket()
+    // and accept() run inline on the RPC worker; ICMP may still wait for the
+    // authenticated packet provider and stays on the lifecycle pool.
+    let icmp_socket = NetdIpcRequest {
+        arg2: libc::IPPROTO_ICMP as u64,
+        ..request_for(SYSCALL_OFFLOAD_OP_LINUX_SOCKET, linux_abi::AF_INET)
+    };
+    assert!(is_accounting_request(&icmp_socket));
     for op in [
         SYSCALL_OFFLOAD_OP_LINUX_SOCKET,
         SYSCALL_OFFLOAD_OP_LINUX_ACCEPT,
-    ] {
-        assert!(is_accounting_request(&request_for(op, linux_abi::AF_INET)));
-    }
-    for op in [
         SYSCALL_OFFLOAD_OP_LINUX_SOCKETPAIR,
         SYSCALL_OFFLOAD_OP_LINUX_CLOSE,
         SYSCALL_OFFLOAD_OP_LINUX_SENDTO,

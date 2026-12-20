@@ -116,6 +116,7 @@ mod socket_info;
 mod socket_options_arena;
 use socket_info::*;
 mod socket_lifecycle;
+mod socket_trace;
 use socket_lifecycle::*;
 mod sys;
 use sys::*;
@@ -244,6 +245,8 @@ mod receive_custody_tests;
 struct BlockingRequest {
     request: Box<NetdIpcRequest>,
     reply_cap: u64,
+    /// Monotonic enqueue time; read only by the opt-in socket phase trace.
+    enqueued_ns: u64,
 }
 
 struct BlockingRequestQueue {

@@ -9,11 +9,12 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
 
 use super::super::{
-    multitask, LINUX_EACCES, LINUX_EINVAL, LINUX_ENOENT, LINUX_ENOMEM, LINUX_EPERM,
+    linux_abi, multitask, LINUX_EACCES, LINUX_EINVAL, LINUX_ENOENT, LINUX_ENOMEM, LINUX_EPERM,
 };
 use super::types::{
     check_errno_exist, check_errno_isdir, check_errno_nospc, check_errno_notdir,
@@ -21,6 +22,8 @@ use super::types::{
     VfsTimestamp, LINUX_EMLINK, LINUX_ENODEV, NAME_MAX_BYTES, S_ISGID, S_ISUID, TMPFS_MAGIC, W_OK,
     X_OK,
 };
+const LINUX_ENOEXEC: i64 = 8;
+const LINUX_EOVERFLOW_EXEC: i64 = 75;
 
 pub const TMPFS_BLOCK_SIZE: u64 = 4096;
 pub const TMP_QUOTA_BYTES: u64 = 128 * 1024 * 1024;
@@ -1475,6 +1478,120 @@ impl TmpFs {
         st.used_bytes = prev_used.saturating_sub(old_bytes).saturating_add(reserved_bytes);
         Ok(handle)
     }
+
+    /// Atomically validates `ident` traverse (`X_OK` on each parent directory)
+    /// and execute (`X_OK` on the target regular file) permissions under
+    /// `self.state`, copies the file contents into a fresh `MemfdHandle`, and
+    /// terminally seals it (`F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK |
+    /// F_SEAL_SEAL`) before returning. Subsequent writes, truncates, renames,
+    /// or unlinks on the source file cannot affect the returned snapshot.
+    pub fn snapshot_exec_memfd(
+        &self,
+        rel: &str,
+        ident: &VfsIdentity,
+        max_bytes: u64,
+    ) -> Result<(multitask::MemfdHandle, u64), i64> {
+        let charge_group = multitask::current_user_job_charge_group();
+        let snapshot = {
+            let st = self.state.lock();
+            let mut cur_ino = ROOT_INO;
+            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                let dir = st.inodes.get(&cur_ino).ok_or(LINUX_ENOENT)?;
+                let dir_meta = dir.meta(self.mount_id);
+                if dir_meta.kind != VfsNodeKind::Directory {
+                    return Err(check_errno_notdir());
+                }
+                if !ident.permits(&dir_meta, X_OK) {
+                    return Err(LINUX_EACCES);
+                }
+                let TmpNodePayload::Directory(children) = &dir.payload else {
+                    return Err(check_errno_notdir());
+                };
+                cur_ino = *children.get(seg).ok_or(LINUX_ENOENT)?;
+            }
+            let node = st.inodes.get(&cur_ino).ok_or(LINUX_ENOENT)?;
+            let meta = node.meta(self.mount_id);
+            match meta.kind {
+                VfsNodeKind::Directory => return Err(check_errno_isdir()),
+                VfsNodeKind::Symlink => return Err(super::types::LINUX_ELOOP),
+                VfsNodeKind::Regular => {}
+                _ => return Err(LINUX_EACCES),
+            }
+            if !ident.permits(&meta, X_OK) {
+                return Err(LINUX_EACCES);
+            }
+            let len = node.size();
+            if len == 0 {
+                return Err(LINUX_ENOEXEC);
+            }
+            if len > max_bytes {
+                return Err(LINUX_EOVERFLOW_EXEC);
+            }
+            let target_len = usize::try_from(len).map_err(|_| LINUX_EOVERFLOW_EXEC)?;
+            let name = alloc::format!("exec-tmpfs:{}:{}", self.mount_point, cur_ino);
+            let out = multitask::MemfdHandle::new(name, true, charge_group);
+            match &node.payload {
+                TmpNodePayload::Regular(FileStorage::Chunks { chunks, .. }) => {
+                    let mut stage = Vec::new();
+                    stage
+                        .try_reserve_exact(MEMFD_PROMOTE_STAGE_BYTES)
+                        .map_err(|_| LINUX_ENOMEM)?;
+                    let mut stage_start = 0usize;
+                    for (&idx, buf) in chunks {
+                        let start = usize::try_from(idx.saturating_mul(CHUNK_SIZE as u64))
+                            .map_err(|_| LINUX_EOVERFLOW_EXEC)?;
+                        let end = (start + CHUNK_SIZE).min(target_len);
+                        if end <= start {
+                            continue;
+                        }
+                        let contiguous =
+                            !stage.is_empty() && stage_start + stage.len() == start;
+                        if !stage.is_empty()
+                            && (!contiguous
+                                || stage.len() + (end - start) > MEMFD_PROMOTE_STAGE_BYTES)
+                        {
+                            out.write_at(stage_start, &stage).map_err(map_memfd_err)?;
+                            stage.clear();
+                        }
+                        if stage.is_empty() {
+                            stage_start = start;
+                        }
+                        stage.extend_from_slice(&buf[..end - start]);
+                    }
+                    if !stage.is_empty() {
+                        out.write_at(stage_start, &stage).map_err(map_memfd_err)?;
+                    }
+                    if out.len() < target_len {
+                        out.truncate(target_len).map_err(map_memfd_err)?;
+                    }
+                }
+                TmpNodePayload::Regular(FileStorage::Memfd { handle, .. }) => {
+                    let mut stage = vec![0_u8; MEMFD_PROMOTE_STAGE_BYTES.min(target_len)];
+                    let mut offset = 0usize;
+                    while offset < target_len {
+                        let want = stage.len().min(target_len - offset);
+                        let got = handle.read_at(offset, &mut stage[..want]);
+                        if got == 0 {
+                            break;
+                        }
+                        out.write_at(offset, &stage[..got]).map_err(map_memfd_err)?;
+                        offset += got;
+                    }
+                    if out.len() < target_len {
+                        out.truncate(target_len).map_err(map_memfd_err)?;
+                    }
+                }
+                _ => return Err(LINUX_EACCES),
+            }
+            (out, len)
+        };
+        let seals = (linux_abi::F_SEAL_WRITE
+            | linux_abi::F_SEAL_GROW
+            | linux_abi::F_SEAL_SHRINK
+            | linux_abi::F_SEAL_SEAL) as u32;
+        snapshot.0.add_seals(seals).map_err(map_memfd_err)?;
+        Ok(snapshot)
+    }
 }
 
 fn dst_meta_kind(st: &TmpFsState, ino: u64) -> Option<VfsNodeKind> {
@@ -1533,5 +1650,101 @@ mod tests {
         assert!(fs.lookup_child(dir, "existing").unwrap().is_some());
         assert!(fs.lookup_child(dir, "new").unwrap().is_none());
         assert_eq!(fs.state.lock().inodes.len(), 2);
+    }
+
+    #[test]
+    fn tmpfs_exec_snapshot_seals_and_isolates_from_source_mutation() {
+        let fs = TmpFs::new(4, "/tmp", TMP_QUOTA_BYTES, TMP_MAX_INODES, 0o1777);
+        let user = VfsIdentity {
+            euid: 1000,
+            egid: 1000,
+            umask: 0o022,
+            groups: Vec::new(),
+            effective_caps: 0,
+        };
+        let dir = fs.root_ino();
+        let TmpOpenTarget::Ino { ino, .. } =
+            fs.create_regular(dir, "prog", 0o755, &user, true).unwrap()
+        else {
+            panic!()
+        };
+        let original = b"\x7fELF-snapshot-bytes";
+        fs.write_at(ino, 0, original).unwrap();
+        let required = (linux_abi::F_SEAL_WRITE
+            | linux_abi::F_SEAL_GROW
+            | linux_abi::F_SEAL_SHRINK
+            | linux_abi::F_SEAL_SEAL) as u32;
+        // Verify seal contract on a fresh allow_sealing=true MemfdHandle directly
+        // (matching snapshot_exec_memfd).
+        let seal_probe = multitask::MemfdHandle::new(String::from("exec-seal-probe"), true, None);
+        assert!(seal_probe.add_seals(required).is_ok());
+        assert_eq!(seal_probe.seals() & required, required);
+        assert!(seal_probe.write_at(0, b"Z").is_err());
+        match fs.snapshot_exec_memfd("prog", &user, 4096) {
+            Ok((snap, len)) => {
+                assert_eq!(len, original.len() as u64);
+                assert_eq!(snap.seals() & required, required);
+                fs.write_at(ino, 0, b"XXXX").unwrap();
+                fs.unlink(dir, "prog", &user).unwrap();
+                let mut buf = [0_u8; 32];
+                assert_eq!(snap.read_at(0, &mut buf[..original.len()]), original.len());
+                assert_eq!(&buf[..original.len()], original);
+                assert!(snap.write_at(0, b"Z").is_err());
+            }
+            // Bare host unit tests do not initialize kernel physical frames;
+            // verify failure leaves source inode intact and unpromoted.
+            Err(err) => {
+                assert_eq!(err, LINUX_ENOMEM);
+                let mut buf = [0_u8; 32];
+                assert_eq!(fs.read_at(ino, 0, &mut buf[..original.len()]).unwrap(), original.len());
+                assert_eq!(&buf[..original.len()], original);
+            }
+        }
+    }
+
+    #[test]
+    fn tmpfs_exec_snapshot_enforces_kind_size_and_permissions() {
+        let fs = TmpFs::new(4, "/tmp", TMP_QUOTA_BYTES, TMP_MAX_INODES, 0o1777);
+        let owner = VfsIdentity {
+            euid: 1000,
+            egid: 1000,
+            umask: 0,
+            groups: Vec::new(),
+            effective_caps: 0,
+        };
+        let other = VfsIdentity {
+            euid: 2000,
+            egid: 2000,
+            umask: 0,
+            groups: Vec::new(),
+            effective_caps: 0,
+        };
+        let root_dir = fs.root_ino();
+        let TmpOpenTarget::Ino { ino: empty, .. } =
+            fs.create_regular(root_dir, "empty", 0o755, &owner, true).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(fs.snapshot_exec_memfd("empty", &owner, 4096).unwrap_err(), LINUX_ENOEXEC);
+        fs.write_at(empty, 0, b"abcd").unwrap();
+        assert_eq!(fs.snapshot_exec_memfd("empty", &owner, 3).unwrap_err(), LINUX_EOVERFLOW_EXEC);
+        let TmpOpenTarget::Ino { ino: noexec, .. } =
+            fs.create_regular(root_dir, "noexec", 0o644, &owner, true).unwrap()
+        else {
+            panic!()
+        };
+        fs.write_at(noexec, 0, b"abcd").unwrap();
+        assert_eq!(fs.snapshot_exec_memfd("noexec", &owner, 4096).unwrap_err(), LINUX_EACCES);
+        let sub = fs.mkdir(root_dir, "priv", 0o700, &owner).unwrap().ino;
+        let TmpOpenTarget::Ino { ino: hidden, .. } =
+            fs.create_regular(sub, "bin", 0o755, &owner, true).unwrap()
+        else {
+            panic!()
+        };
+        fs.write_at(hidden, 0, b"ok").unwrap();
+        assert_eq!(fs.snapshot_exec_memfd("priv", &owner, 4096).unwrap_err(), super::super::types::LINUX_EISDIR);
+        assert_eq!(fs.snapshot_exec_memfd("priv/bin", &other, 4096).unwrap_err(), LINUX_EACCES);
+        // Owner passes all permission/kind/size checks; host harness has no physical frame pool.
+        assert_ne!(fs.snapshot_exec_memfd("priv/bin", &owner, 4096).err(), Some(LINUX_EACCES));
     }
 }

@@ -399,6 +399,7 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
             };
             if remove {
                 timer.due_ms = now + u64::from(timer.rate_ms.max(1));
+                timer.published = false;
                 ctx.reconcile_timer_readiness(me, now);
             }
             return deliver(request, &msg, MSG_POSTED);
@@ -485,11 +486,12 @@ pub fn set_win_timer(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
     let due_ms = now + u64::from(rate);
     if let Some(timer) = queue.timers.iter_mut().find(|t| t.win == win && t.id == id && t.msg == msg) {
         (timer.rate_ms, timer.lparam, timer.due_ms) = (rate, lparam, due_ms);
+        timer.published = false;
     } else {
         if queue.timers.len() >= MAX_TIMERS {
             return Reply::status(STATUS_NO_MEMORY);
         }
-        queue.timers.push(Timer { win, msg, id, lparam, rate_ms: rate, due_ms });
+        queue.timers.push(Timer { win, msg, id, lparam, rate_ms: rate, due_ms, published: false });
     }
     ctx.reconcile_timer_readiness(me, now);
     let mut reply = Reply::status(wire::STATUS_SUCCESS);

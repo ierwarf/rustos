@@ -175,12 +175,8 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
             cluster.flow_routes.insert(flow_key, target_shard);
             dir.set_inet_shard(token, target_shard);
             let mut state = cluster.lock_shard(target_shard);
-            if let Err(errno) = state.inet_stack() {
-                drop(state);
-                cluster.flow_routes.remove(&flow_key);
-                return errno;
-            }
-            let new_handle = state.inet.as_mut().unwrap().sockets.add(tcp_sock);
+            let stack = state.inet.as_mut().expect("data stack prepared before migration");
+            let new_handle = stack.sockets.add(tcp_sock);
             let mut inet_sock = inet_sock;
             inet_sock.transport = InetTransport::Tcp(new_handle);
             state.inet_sockets.insert(token, inet_sock);
@@ -632,6 +628,9 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
         let NetState { inet, stream_tx, terminations, .. } = state;
         let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
         stream_tx.try_attach(token, socket, tcp_handle, &options, terminations);
+        if stream_tx::enabled() {
+            state.fuse_local_streams();
+        }
     }
     if status != libc::EINPROGRESS {
         if let Some(inet) = state.inet_sockets.get_mut(&token) {
@@ -1113,6 +1112,9 @@ pub(super) fn bind_tcp_in_cluster(cluster: &ShardCluster, request: &NetdIpcReque
         let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
         sock_mut.local = Some(local);
         sock_mut.port_registered = true;
+        // Binding a Closed TCP socket is pure port/metadata registration and
+        // creates no packets or timers for the shard worker.
+        state.suppress_local_work_wake();
         0
     })
 }
@@ -1205,7 +1207,13 @@ pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) 
 fn materialize_tcp_socket(socket: &mut tcp::Socket<'static>, options: SocketOptions) {
     if socket.send_capacity() == 0 {
         debug_assert_eq!(socket.state(), tcp::State::Closed);
-        *socket = new_tcp_socket(options.recv_buffer as usize, options.send_buffer as usize);
+        *socket = if options.recv_buffer as usize == INET_TCP_RX_BUFFER_CAPACITY
+            && options.send_buffer as usize == INET_TCP_TX_BUFFER_CAPACITY
+        {
+            inet_stack::tcp_stock::take()
+        } else {
+            new_tcp_socket(options.recv_buffer as usize, options.send_buffer as usize)
+        };
     }
 }
 
@@ -1292,6 +1300,7 @@ pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_
         let Some(stack) = inet.as_mut() else {
             return libc::ENODEV;
         };
+        let trace_t0 = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
         {
             let sock = stack.sockets.get_mut::<tcp::Socket>(primary);
             if sock.state() != tcp::State::Closed {
@@ -1309,6 +1318,7 @@ pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_
                 return libc::EINVAL;
             }
         }
+        let trace_t1 = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
         let mut handles = VecDeque::new();
         handles.push_back(primary);
         for _ in 1..backlog {
@@ -1327,6 +1337,11 @@ pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_
                 stack.sockets.remove(h);
                 break;
             }
+        }
+        if let (Some(t0), Some(t1)) = (trace_t0, trace_t1) {
+            let t2 = rustos_svc_runtime::syscall::monotonic_nanos();
+            socket_trace::op_sample("listen_primary", t1.saturating_sub(t0));
+            socket_trace::op_sample("listen_spares", t2.saturating_sub(t1));
         }
         ports.set_listening(token, true);
         let fk = FlowKey {
@@ -1648,6 +1663,9 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
                     terminations,
                 );
             }
+            if stream_tx::enabled() {
+                state.fuse_local_streams();
+            }
             drop(state);
             if let Some(fk) = flow_key {
                 cluster.flow_routes.insert(fk, 0);
@@ -1795,6 +1813,9 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
             let sock = stack.sockets.get_mut::<tcp::Socket>(new_handle);
             settle_established_timeout(sock);
             stream_tx.try_attach(accepted_token, sock, new_handle, &options, terminations);
+            if stream_tx::enabled() {
+                state.fuse_local_streams();
+            }
             Ok(target_shard)
         })
     });

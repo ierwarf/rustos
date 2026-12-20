@@ -548,6 +548,7 @@ unsafe fn retained_wake_admitted(
     let id = binding.id();
     let cpu = nucleus_core::util::lockdep::current_cpu_index();
     let mut attempt = 0_u8;
+    let mut idle_notified_cpu: Option<usize> = None;
     let (owner, blocked, armed, blocked_since) = loop {
         let owner = runqueue::owner(slot);
         let blocked = runqueue::wait::blocked(slot);
@@ -752,9 +753,23 @@ unsafe fn retained_wake_admitted(
                 } else {
                     runqueue_policy::affinity_target_cpu(slot, eligible_cpus(slot))
                 };
+                #[cfg(not(test))]
+                LAST_IDLE_NOTIFIED_CPU[cpu].store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
                 if publish_clearing(slot, target, cpu, typed.as_ref()).is_err() {
+                    #[cfg(not(test))]
+                    LAST_IDLE_NOTIFIED_CPU[cpu].store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
                     return Err(false);
                 }
+                #[cfg(not(test))]
+                {
+                    let notified =
+                        LAST_IDLE_NOTIFIED_CPU[cpu].load(core::sync::atomic::Ordering::Relaxed);
+                    LAST_IDLE_NOTIFIED_CPU[cpu]
+                        .store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+                    idle_notified_cpu = (notified != usize::MAX).then_some(notified);
+                }
+                #[cfg(test)]
+                let _ = &mut idle_notified_cpu;
                 if !already {
                     runqueue::wait::set_ready_since_ticks(slot, now);
                 }
@@ -765,19 +780,25 @@ unsafe fn retained_wake_admitted(
         }
         if let Some(target) = runqueue::owner(slot).cpu {
             let notify_idle = runqueue::is_cpu_running_idle(target);
-            let preempt_current = cpu_local::published_current_slot(target)
-                .filter(|current| *current != slot)
-                .is_some_and(|current| {
-                    let current_class = class(current);
-                    woken_class < current_class
-                        || (woken_class == current_class
-                            && runqueue::vruntime(current)
-                                .saturating_sub(runqueue::vruntime(slot))
-                                >= SCHED_MIN_GRANULARITY_NS)
-                });
-            if notify_idle || preempt_current {
+            let preempt_current = !notify_idle
+                && cpu_local::published_current_slot(target)
+                    .filter(|current| *current != slot)
+                    .is_some_and(|current| {
+                        let current_class = class(current);
+                        woken_class < current_class
+                            || (woken_class == current_class
+                                && runqueue::vruntime(current)
+                                    .saturating_sub(runqueue::vruntime(slot))
+                                    >= SCHED_MIN_GRANULARITY_NS)
+                    });
+            if (notify_idle && idle_notified_cpu != Some(target)) || preempt_current {
                 #[cfg(not(test))]
-                crate::multitask::irq::request_target_reschedule(target);
+                if !(notify_idle
+                    && target != cpu
+                    && super::idle_poll::target_polling_after_publish(target))
+                {
+                    crate::multitask::irq::request_target_reschedule(target);
+                }
                 #[cfg(test)]
                 let _ = target;
             }
@@ -812,6 +833,18 @@ fn clear_wait_if_custody(
     }
 }
 
+/// CPU-private receipt of the remote CPU already notified (or IPI-suppressed
+/// via `idle_poll`) by `publish_clearing` inside the same masked wake call.
+/// Keeps `publish_clearing`'s signature intact for dispatch source contracts.
+#[cfg(not(test))]
+static LAST_IDLE_NOTIFIED_CPU: [nucleus_core::util::cache_padded::CachePadded<
+    core::sync::atomic::AtomicUsize,
+>; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] = [const {
+    nucleus_core::util::cache_padded::CachePadded::new(core::sync::atomic::AtomicUsize::new(
+        usize::MAX,
+    ))
+}; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
+
 fn publish_clearing(
     slot: usize,
     target: usize,
@@ -834,8 +867,12 @@ fn publish_clearing(
         runqueue::publish_remote_wake_clearing(slot, target, weight, clear)
     };
     #[cfg(not(test))]
-    if let runqueue::RemoteWakeOutcome::Published { cpu, notify: true } = outcome {
-        crate::multitask::irq::request_target_reschedule(cpu);
+    if let runqueue::RemoteWakeOutcome::Published { cpu: dest, notify: true } = outcome {
+        if dest == cpu || !super::idle_poll::target_polling_after_publish(dest) {
+            crate::multitask::irq::request_target_reschedule(dest);
+        }
+        // ORDERING: Relaxed; written and consumed by the same masked CPU.
+        LAST_IDLE_NOTIFIED_CPU[cpu].store(dest, core::sync::atomic::Ordering::Relaxed);
     }
     match outcome {
         runqueue::RemoteWakeOutcome::Rejected => Err(()),

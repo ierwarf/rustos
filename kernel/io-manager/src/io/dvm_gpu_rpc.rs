@@ -9,11 +9,13 @@
 //!   `RUSTOS_READY`; each call owns one heap slot and one pending entry until
 //!   its completion (or, after a timeout, until the late completion) arrives.
 //! - **Concurrency:** one spin lock guards cursors, slots and tables with no
-//!   sleeping under it. The request payload and response copies (at most one
-//!   1 MiB slot each) are done under it, so admission and publication stay one
-//!   critical section; the interrupt only counts and wakes registered waiters.
-//!   Completions are drained by the waiting tasks. A submitter may keep several
-//!   calls outstanding (`submit_for_generation`/`wait_for_generation`).
+//!   sleeping under it. Request payload fills and response consumption (at
+//!   most one 1 MiB slot each) run through caller closures outside the spin
+//!   lock while the slot stays exclusively reserved (`PendingState::Staging`
+//!   before publication, `PendingState::Done` before release). The interrupt
+//!   only counts and wakes registered waiters; completions are drained by the
+//!   waiting tasks. A submitter may keep several calls outstanding
+//!   (`submit_for_generation`/`wait_for_generation`).
 //! - **Failure:** a timed-out call keeps its slot reserved so a late worker
 //!   write can never land in a reused slot; malformed or unmatched completions
 //!   are dropped and counted, never trusted.
@@ -43,7 +45,7 @@ mod custody;
 mod wait;
 use super::dvm_cursor::{outstanding_u64, ring_has_space_u64};
 use custody::{FenceEntry, FenceState, PendingState, ReplyKey, observe_cursor, publish_cursor};
-use wait::{FenceWaiters, publish_irq, with_irq_recheck};
+use wait::{AdaptivePoll, FenceWaiters, publish_irq, with_irq_recheck};
 
 const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
 const IVSHMEM_DEVICE_ID: u16 = 0x1110;
@@ -60,7 +62,20 @@ const ALL_SLOTS: u64 = (1u64 << DVM_GPU_RPC_TRANSPORT_SLOT_COUNT) - 1;
 /// Ordinary operations finish in microseconds to milliseconds; the bound only
 /// stops a dead worker from wedging an application thread forever.
 pub(crate) const CALL_TIMEOUT_NANOS: u64 = 30_000_000_000;
-const WAIT_SLICE_NANOS: u64 = 20_000_000;
+/// Bounded adaptive poll windows before parking in `sleep_slice`.
+/// Fast RPCs and short fences avoid scheduler block/RTC/HLT round-trips and
+/// 4 ms quantum reschedule tails, while slow waits decay back to `min_ns` and
+/// park immediately.
+const POLL_PAUSE_ITERS: usize = 64;
+const ADAPTIVE_POLL_MIN_NANOS: u64 = 16_000;
+const ADAPTIVE_POLL_INITIAL_NANOS: u64 = 64_000;
+const RPC_POLL_MAX_NANOS: u64 = 180_000;
+const FENCE_POLL_MAX_NANOS: u64 = 240_000;
+
+static RPC_POLL: AdaptivePoll =
+    AdaptivePoll::new(ADAPTIVE_POLL_INITIAL_NANOS, ADAPTIVE_POLL_MIN_NANOS, RPC_POLL_MAX_NANOS);
+static FENCE_POLL: AdaptivePoll =
+    AdaptivePoll::new(ADAPTIVE_POLL_INITIAL_NANOS, ADAPTIVE_POLL_MIN_NANOS, FENCE_POLL_MAX_NANOS);
 /// Linux `EPROTO`, an impossible grant for a live exact request.
 const EPROTO_STATUS: i32 = 71;
 
@@ -76,6 +91,13 @@ pub enum GpuRpcError {
     Protocol,
     /// No fence credit; no submit was published.
     NoFenceCredit,
+}
+
+/// Error returned by zero-bounce slot fill/consume transport calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuRpcClosureError<E> {
+    Rpc(GpuRpcError),
+    Caller(E),
 }
 
 /// One completed operation. `status` is the negated Linux errno the DVM's
@@ -583,6 +605,7 @@ fn deadline_after(nanos: u64) -> crate::arch::rtc::Deadline {
 }
 
 fn sleep_slice(ready: impl Fn() -> bool) {
+    const WAIT_SLICE_NANOS: u64 = 20_000_000;
     with_irq_recheck(&IRQ_COUNT, ready, |abort, post_arm_abort| {
         crate::arch::rtc::sleep_nanos_unless_with_post_arm(WAIT_SLICE_NANOS, abort, post_arm_abort);
     });
@@ -820,9 +843,53 @@ pub struct GpuRpcCall {
     ticket: u64,
     slot: u32,
     op: u16,
+    response_capacity: u32,
     generation: u64,
     deadline: crate::arch::rtc::Deadline,
     owned: bool,
+}
+
+struct StagingGuard {
+    index: usize,
+    ticket: u64,
+    slot: u32,
+    op: u16,
+    armed: bool,
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = STATE.lock();
+        let Some(inner) = guard.as_mut() else { return };
+        if inner.pending[self.index].ticket == self.ticket
+            && inner.pending[self.index].state == PendingState::Staging
+        {
+            if self.op == DVM_GPU_RPC_OP_EXECBUFFER {
+                inner.retire_fence(self.ticket);
+            }
+            inner.finish_call(self.index, self.slot);
+        }
+    }
+}
+
+struct FinishGuard {
+    index: usize,
+    slot: u32,
+    armed: bool,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(inner) = STATE.lock().as_mut() {
+            inner.finish_call(self.index, self.slot);
+        }
+    }
 }
 
 impl Drop for GpuRpcCall {
@@ -852,9 +919,9 @@ impl Drop for GpuRpcCall {
 
 /// Publish one operation bound to a provider generation without waiting for
 /// it. The payload is in the request's slot on return, so the caller may
-/// reuse its buffer. Several calls of one render context may be outstanding
-/// only where the operations commute (copy-only shadow uploads of disjoint
-/// ranges): the worker serializes them in an unspecified order.
+/// reuse its buffer. Consecutive copy-only shadow transfers of disjoint ranges
+/// may execute concurrently in the worker; every non-copy operation (including
+/// `EXECBUFFER`) is a strict per-context FIFO barrier.
 pub(crate) fn submit_for_generation(
     expected_generation: u64,
     context: u32,
@@ -863,8 +930,24 @@ pub(crate) fn submit_for_generation(
     payload: &[u8],
     response_capacity: usize,
 ) -> Result<GpuRpcCall, GpuRpcError> {
-    submit_with_credit_policy(expected_generation, context, op, args, payload, response_capacity, true)?
-        .ok_or(GpuRpcError::Protocol)
+    match submit_with_fill_policy(
+        expected_generation,
+        context,
+        op,
+        args,
+        payload.len(),
+        response_capacity,
+        true,
+        |slot| {
+            slot.copy_from_slice(payload);
+            Ok::<(), core::convert::Infallible>(())
+        },
+    ) {
+        Ok(Some(call)) => Ok(call),
+        Ok(None) => Err(GpuRpcError::Protocol),
+        Err(GpuRpcClosureError::Rpc(err)) => Err(err),
+        Err(GpuRpcClosureError::Caller(never)) => match never {},
+    }
 }
 
 pub(crate) fn try_submit_for_generation(
@@ -875,48 +958,93 @@ pub(crate) fn try_submit_for_generation(
     payload: &[u8],
     response_capacity: usize,
 ) -> Result<Option<GpuRpcCall>, GpuRpcError> {
-    submit_with_credit_policy(expected_generation, context, op, args, payload, response_capacity, false)
+    match submit_with_fill_policy(
+        expected_generation,
+        context,
+        op,
+        args,
+        payload.len(),
+        response_capacity,
+        false,
+        |slot| {
+            slot.copy_from_slice(payload);
+            Ok::<(), core::convert::Infallible>(())
+        },
+    ) {
+        Ok(call) => Ok(call),
+        Err(GpuRpcClosureError::Rpc(err)) => Err(err),
+        Err(GpuRpcClosureError::Caller(never)) => match never {},
+    }
 }
 
-fn submit_with_credit_policy(
+/// Publish one operation whose payload is written directly into the reserved
+/// transport slot by `fill` without holding the global transport spin lock.
+pub(crate) fn submit_with_fill_for_generation<E>(
     expected_generation: u64,
     context: u32,
     op: u16,
     args: [u64; 12],
-    payload: &[u8],
+    payload_bytes: usize,
+    response_capacity: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<GpuRpcCall, GpuRpcClosureError<E>> {
+    match submit_with_fill_policy(
+        expected_generation,
+        context,
+        op,
+        args,
+        payload_bytes,
+        response_capacity,
+        true,
+        fill,
+    )? {
+        Some(call) => Ok(call),
+        None => Err(GpuRpcClosureError::Rpc(GpuRpcError::Protocol)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_with_fill_policy<E>(
+    expected_generation: u64,
+    context: u32,
+    op: u16,
+    args: [u64; 12],
+    payload_bytes: usize,
     response_capacity: usize,
     wait_for_credit: bool,
-) -> Result<Option<GpuRpcCall>, GpuRpcError> {
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<Option<GpuRpcCall>, GpuRpcClosureError<E>> {
     flush_prime_releases();
     let slot_bytes = DVM_GPU_RPC_TRANSPORT_SLOT_BYTES as usize;
-    if context == 0 || payload.len() > slot_bytes || response_capacity > slot_bytes {
-        return Err(GpuRpcError::Invalid);
+    if context == 0 || payload_bytes > slot_bytes || response_capacity > slot_bytes {
+        return Err(GpuRpcClosureError::Rpc(GpuRpcError::Invalid));
     }
-    let needs_slot = !payload.is_empty() || response_capacity != 0;
+    let needs_slot = payload_bytes != 0 || response_capacity != 0;
     let task = crate::multitask::current_task_id().unwrap_or(0);
     let deadline = deadline_after(CALL_TIMEOUT_NANOS);
 
-    // Reserve a pending entry, a slot and request-ring space, retrying while
-    // the transport is saturated.
-    let (index, ticket, slot, active_generation) = loop {
+    // Phase 1: reserve pending entry, slot, ticket (and fence credit) under
+    // STATE. When there is no request payload, publish in this same critical
+    // section to avoid a second lock acquisition.
+    let (index, ticket, slot, active_generation, record, slot_ptr, published) = loop {
         {
             let mut guard = STATE.lock();
-            let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
-            let active_generation = inner.generation().ok_or(GpuRpcError::Unavailable)?;
+            let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
+            let active_generation = inner.generation().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
             if expected_generation != 0 && active_generation != expected_generation {
-                return Err(GpuRpcError::Unavailable);
+                return Err(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable));
             }
-            inner.drain_completions(wake_waiter)?;
+            inner.drain_completions(wake_waiter).map_err(GpuRpcClosureError::Rpc)?;
             if inner.ring_space()
                 && let Some(index) = inner.free_pending()
                 && (!needs_slot || inner.free_slots != 0)
             {
                 let ticket = inner.next_ticket;
-                let next_ticket = ticket.checked_add(1).ok_or(GpuRpcError::Protocol)?;
+                let next_ticket = ticket.checked_add(1).ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Protocol))?;
                 let slot = if needs_slot { inner.take_slot().unwrap_or(DVM_GPU_RPC_NO_SLOT) } else { DVM_GPU_RPC_NO_SLOT };
                 let request = DvmGpuRpcRequest {
                     op, flags: 0, context, ticket, slot,
-                    payload_bytes: payload.len() as u32,
+                    payload_bytes: payload_bytes as u32,
                     response_capacity: response_capacity as u32,
                     args,
                 };
@@ -924,7 +1052,7 @@ fn submit_with_credit_policy(
                     if slot != DVM_GPU_RPC_NO_SLOT {
                         inner.give_slot(slot);
                     }
-                    return Err(GpuRpcError::Invalid);
+                    return Err(GpuRpcClosureError::Rpc(GpuRpcError::Invalid));
                 };
                 let fence = if op == DVM_GPU_RPC_OP_EXECBUFFER {
                     match inner.reserve_fence(ticket, context) {
@@ -933,123 +1061,342 @@ fn submit_with_credit_policy(
                             if slot != DVM_GPU_RPC_NO_SLOT {
                                 inner.give_slot(slot);
                             }
-                            return Err(error);
+                            return Err(GpuRpcClosureError::Rpc(error));
                         }
                     }
                 } else {
                     None
                 };
-                if !payload.is_empty() {
-                    // SAFETY: this slot is exclusively ours and the payload
-                    // fits it. The peer cannot read it before publication.
-                    unsafe { core::ptr::copy_nonoverlapping(payload.as_ptr(), inner.aperture.slot_ptr(slot), payload.len()) };
-                }
                 inner.next_ticket = next_ticket;
-                inner.pending[index] = Pending { state: PendingState::Waiting, ticket, op, context, slot, generation: active_generation, fence, completion: None };
-                WAITERS[index].store(task, Ordering::Release);
-                // Keep the space check and publication in the same critical
-                // section; no other producer can consume the checked credit.
-                inner.publish_request(&record);
-                break (index, ticket, slot, active_generation);
+                if payload_bytes == 0 {
+                    inner.pending[index] = Pending {
+                        state: PendingState::Waiting,
+                        ticket, op, context, slot,
+                        generation: active_generation,
+                        fence,
+                        completion: None,
+                    };
+                    WAITERS[index].store(task, Ordering::Release);
+                    inner.publish_request(&record);
+                    break (index, ticket, slot, active_generation, record, core::ptr::null_mut(), true);
+                } else {
+                    // Hold slot custody in Staging so the peer cannot observe
+                    // it and no completion can match while `fill` runs unlocked.
+                    inner.pending[index] = Pending {
+                        state: PendingState::Staging,
+                        ticket, op, context, slot,
+                        generation: active_generation,
+                        fence,
+                        completion: None,
+                    };
+                    let slot_ptr = inner.aperture.slot_ptr(slot);
+                    break (index, ticket, slot, active_generation, record, slot_ptr, false);
+                }
             }
         }
         if !wait_for_credit {
             return Ok(None);
         }
         if deadline.reached() {
-            return Err(GpuRpcError::Timeout);
+            return Err(GpuRpcClosureError::Rpc(GpuRpcError::Timeout));
         }
-        sleep_slice(|| false);
+        sleep_slice(|| {
+            let mut guard = STATE.lock();
+            let Some(inner) = guard.as_mut() else {
+                return true;
+            };
+            if expected_generation != 0 && inner.generation() != Some(expected_generation) {
+                return true;
+            }
+            if inner.drain_completions(wake_waiter).is_err() {
+                return true;
+            }
+            inner.ring_space()
+                && inner.free_pending().is_some()
+                && (!needs_slot || inner.free_slots != 0)
+        });
     };
-    Ok(Some(GpuRpcCall { index, ticket, slot, op, generation: active_generation, deadline, owned: true }))
+
+    if !published {
+        let mut staging = StagingGuard { index, ticket, slot, op, armed: true };
+        // SAFETY: `slot` is exclusively owned by this `PendingState::Staging`
+        // entry, `payload_bytes <= DVM_GPU_RPC_TRANSPORT_SLOT_BYTES`, and no
+        // request record references it until `publish_request` below.
+        let slot_slice = unsafe { core::slice::from_raw_parts_mut(slot_ptr, payload_bytes) };
+        fill(slot_slice).map_err(GpuRpcClosureError::Caller)?;
+
+        // Phase 2: re-check generation and ring space, then publish.
+        loop {
+            {
+                let mut guard = STATE.lock();
+                let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
+                if inner.generation() != Some(active_generation) {
+                    return Err(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable));
+                }
+                inner.drain_completions(wake_waiter).map_err(GpuRpcClosureError::Rpc)?;
+                if inner.ring_space() {
+                    inner.pending[index].state = PendingState::Waiting;
+                    WAITERS[index].store(task, Ordering::Release);
+                    inner.publish_request(&record);
+                    staging.armed = false;
+                    break;
+                }
+            }
+            if !wait_for_credit {
+                return Ok(None);
+            }
+            if deadline.reached() {
+                return Err(GpuRpcClosureError::Rpc(GpuRpcError::Timeout));
+            }
+            sleep_slice(|| {
+                let mut guard = STATE.lock();
+                let Some(inner) = guard.as_mut() else {
+                    return true;
+                };
+                if inner.generation() != Some(active_generation) {
+                    return true;
+                }
+                if inner.drain_completions(wake_waiter).is_err() {
+                    return true;
+                }
+                inner.ring_space()
+            });
+        }
+    }
+
+    Ok(Some(GpuRpcCall {
+        index,
+        ticket,
+        slot,
+        op,
+        response_capacity: response_capacity as u32,
+        generation: active_generation,
+        deadline,
+        owned: true,
+    }))
 }
 
 /// Wait for a submitted operation and copy its response.
 pub(crate) fn wait_for_generation(
-    mut call: GpuRpcCall,
+    call: GpuRpcCall,
     response: &mut [u8],
 ) -> Result<(GpuRpcReply, u64), GpuRpcError> {
-    // Every path below settles the entry itself.
-    call.owned = false;
-    let GpuRpcCall { index, ticket, slot, op, generation: active_generation, deadline, .. } = call;
-    let completion = loop {
-        {
-            let mut guard = STATE.lock();
-            let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
-            if let Err(error) = inner.drain_completions(wake_waiter) {
-                inner.abandon(index);
-                WAITERS[index].store(0, Ordering::Release);
-                return Err(error);
-            }
-            if inner.pending[index].state == PendingState::Done {
-                break inner.pending[index].completion.take().ok_or(GpuRpcError::Protocol)?;
-            }
-            if inner.generation() != Some(active_generation) {
-                inner.abandon(index);
-                WAITERS[index].store(0, Ordering::Release);
-                return Err(GpuRpcError::Unavailable);
-            }
-            if deadline.reached() {
-                inner.abandon(index);
-                WAITERS[index].store(0, Ordering::Release);
-                return Err(GpuRpcError::Timeout);
-            }
+    match wait_with_consume_for_generation(call, |bytes| {
+        if bytes.len() > response.len() {
+            return Err(GpuRpcError::Protocol);
         }
-        sleep_slice(|| {
-            // Re-evaluate on every non-deadline wake: drain and look at our entry.
-            let mut guard = STATE.lock();
-            match guard.as_mut() {
-                Some(inner) => {
-                    let _ = inner.drain_completions(wake_waiter);
-                    inner.pending[index].state == PendingState::Done
-                        || inner.generation() != Some(active_generation)
-                }
-                None => true,
-            }
-        });
-    };
-    WAITERS[index].store(0, Ordering::Release);
-
-    let mut guard = STATE.lock();
-    let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
-    if inner.generation() != Some(active_generation) {
-        if op == DVM_GPU_RPC_OP_EXECBUFFER {
-            inner.retire_fence(ticket);
-        }
-        inner.finish_call(index, slot);
-        return Err(GpuRpcError::Unavailable);
+        response[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }) {
+        Ok(result) => Ok(result),
+        Err(GpuRpcClosureError::Rpc(err)) | Err(GpuRpcClosureError::Caller(err)) => Err(err),
     }
-    let mut reply = GpuRpcReply {
-        ticket,
-        status: completion.status,
-        payload_bytes: 0,
-        results: completion.results,
-    };
-    if completion.status == 0 && completion.payload_bytes != 0 {
-        let bytes = completion.payload_bytes as usize;
-        if slot == DVM_GPU_RPC_NO_SLOT || bytes > response.len() {
+}
+
+enum SettledReply {
+    Finished { status: i32, results: [u64; 12] },
+    Consume { status: i32, results: [u64; 12], ptr: *mut u8, bytes: usize },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_take_settled<E>(
+    inner: &mut Inner,
+    index: usize,
+    ticket: u64,
+    slot: u32,
+    op: u16,
+    response_capacity: u32,
+    active_generation: u64,
+    deadline: crate::arch::rtc::Deadline,
+) -> Result<Option<SettledReply>, GpuRpcClosureError<E>> {
+    if let Err(error) = inner.drain_completions(wake_waiter) {
+        inner.abandon(index);
+        WAITERS[index].store(0, Ordering::Release);
+        return Err(GpuRpcClosureError::Rpc(error));
+    }
+    if inner.generation() != Some(active_generation) {
+        if inner.pending[index].state == PendingState::Done {
+            WAITERS[index].store(0, Ordering::Release);
             if op == DVM_GPU_RPC_OP_EXECBUFFER {
                 inner.retire_fence(ticket);
             }
             inner.finish_call(index, slot);
-            return Err(GpuRpcError::Protocol);
+        } else {
+            inner.abandon(index);
+            WAITERS[index].store(0, Ordering::Release);
         }
+        return Err(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable));
+    }
+    if inner.pending[index].state != PendingState::Done {
+        if deadline.reached() {
+            inner.abandon(index);
+            WAITERS[index].store(0, Ordering::Release);
+            return Err(GpuRpcClosureError::Rpc(GpuRpcError::Timeout));
+        }
+        return Ok(None);
+    }
+    let completion = inner.pending[index]
+        .completion
+        .take()
+        .ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Protocol))?;
+    WAITERS[index].store(0, Ordering::Release);
+    if completion.status == 0 && completion.payload_bytes != 0 {
+        let bytes = completion.payload_bytes as usize;
+        if slot == DVM_GPU_RPC_NO_SLOT || bytes > response_capacity as usize {
+            if op == DVM_GPU_RPC_OP_EXECBUFFER {
+                inner.retire_fence(ticket);
+            }
+            inner.finish_call(index, slot);
+            return Err(GpuRpcClosureError::Rpc(GpuRpcError::Protocol));
+        }
+        // Leave the slot reserved (`PendingState::Done`) while `consume`
+        // reads it outside the global lock; `FinishGuard` releases it.
+        Ok(Some(SettledReply::Consume {
+            status: completion.status,
+            results: completion.results,
+            ptr: inner.aperture.slot_ptr(slot),
+            bytes,
+        }))
+    } else {
+        inner.finish_call(index, slot);
+        Ok(Some(SettledReply::Finished { status: completion.status, results: completion.results }))
+    }
+}
+
+/// Wait for a submitted operation and invoke `consume` directly on the
+/// completed response slot slice outside the global transport spin lock.
+pub(crate) fn wait_with_consume_for_generation<E>(
+    mut call: GpuRpcCall,
+    consume: impl FnOnce(&[u8]) -> Result<(), E>,
+) -> Result<(GpuRpcReply, u64), GpuRpcClosureError<E>> {
+    // Every path below settles the entry itself.
+    call.owned = false;
+    let GpuRpcCall { index, ticket, slot, op, response_capacity, generation: active_generation, deadline, .. } = call;
+
+    // Fast path: check immediately once before polling or parking.
+    let initial = {
+        let mut guard = STATE.lock();
+        let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
+        try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
+    };
+    let settled = if let Some(done) = initial {
+        done
+    } else {
+        // Bounded adaptive poll before yielding the CPU to `sleep_slice`.
+        let poll_start = crate::arch::rtc::monotonic_nanos();
+        let poll_deadline = deadline_after(RPC_POLL.budget_ns());
+        let mut polled = None;
+        while !poll_deadline.reached() && !deadline.reached() {
+            for _ in 0..POLL_PAUSE_ITERS {
+                core::hint::spin_loop();
+            }
+            if let Some(mut guard) = STATE.try_lock() {
+                let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
+                if let Some(done) =
+                    try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
+                {
+                    RPC_POLL.record_hit(crate::arch::rtc::monotonic_nanos().saturating_sub(poll_start));
+                    polled = Some(done);
+                    break;
+                }
+            }
+        }
+        if let Some(done) = polled {
+            done
+        } else {
+            RPC_POLL.record_miss();
+            let result_cell: core::cell::Cell<Option<Result<SettledReply, GpuRpcClosureError<E>>>> =
+                core::cell::Cell::new(None);
+            loop {
+                {
+                    let mut guard = STATE.lock();
+                    let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
+                    if let Some(done) =
+                        try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
+                    {
+                        break done;
+                    }
+                }
+                sleep_slice(|| {
+                    if let Some(done) = result_cell.take() {
+                        result_cell.set(Some(done));
+                        return true;
+                    }
+                    let mut guard = STATE.lock();
+                    match guard.as_mut() {
+                        Some(inner) => match try_take_settled(
+                            inner, index, ticket, slot, op, response_capacity, active_generation, deadline,
+                        ) {
+                            Ok(Some(done)) => {
+                                result_cell.set(Some(Ok(done)));
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                result_cell.set(Some(Err(err)));
+                                true
+                            }
+                        },
+                        None => {
+                            result_cell.set(Some(Err(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))));
+                            true
+                        }
+                    }
+                });
+                if let Some(settled) = result_cell.take() {
+                    break settled?;
+                }
+            }
+        }
+    };
+
+    let (status, results, slot_ptr) = match settled {
+        SettledReply::Finished { status, results } => (status, results, None),
+        SettledReply::Consume { status, results, ptr, bytes } => (status, results, Some((ptr, bytes))),
+    };
+    let mut reply = GpuRpcReply {
+        ticket,
+        status,
+        payload_bytes: 0,
+        results,
+    };
+    if let Some((ptr, bytes)) = slot_ptr {
+        let _finish = FinishGuard { index, slot, armed: true };
         // SAFETY: the worker published `bytes` into our exclusive slot before
-        // its completion cursor (Acquire above); `response` has room (checked).
-        unsafe { core::ptr::copy_nonoverlapping(inner.aperture.slot_ptr(slot), response.as_mut_ptr(), bytes) };
+        // advancing the completion cursor (Acquire above); `FinishGuard` holds
+        // slot ownership until `consume` returns or unwinds.
+        let slice = unsafe { core::slice::from_raw_parts(ptr, bytes) };
+        consume(slice).map_err(GpuRpcClosureError::Caller)?;
         reply.payload_bytes = bytes;
     }
-    inner.finish_call(index, slot);
     Ok((reply, active_generation))
 }
 
 /// A pending fence yields `None`; unknown tickets, malformed ring cursors
-/// and a withdrawn provider are errors, not pending work.
-fn fence_status(expected_generation: u64, ticket: u64) -> Result<Option<i32>, GpuRpcError> {
+/// and a withdrawn provider are errors, not pending work. A signaled fence
+/// is retired atomically under the same lock acquisition.
+fn fence_status_take(expected_generation: u64, ticket: u64) -> Result<Option<i32>, GpuRpcError> {
     let mut guard = STATE.lock();
     let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
     inner.drain_completions(wake_waiter)?;
-    inner.fence_result(expected_generation, ticket)
+    let result = inner.fence_result(expected_generation, ticket)?;
+    if result.is_some() {
+        inner.retire_fence(ticket);
+    }
+    Ok(result)
+}
+
+fn try_fence_status_take(expected_generation: u64, ticket: u64) -> Result<Option<i32>, GpuRpcError> {
+    let Some(mut guard) = STATE.try_lock() else {
+        return Ok(None);
+    };
+    let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
+    inner.drain_completions(wake_waiter)?;
+    let result = inner.fence_result(expected_generation, ticket)?;
+    if result.is_some() {
+        inner.retire_fence(ticket);
+    }
+    Ok(result)
 }
 
 impl Inner {
@@ -1066,26 +1413,59 @@ impl Inner {
 }
 
 /// Wait until the fence signals, `timeout_nanos` passes, or the provider
-/// leaves `expected_generation` (crash/restart).
+/// leaves `expected_generation` (crash/restart). Retires the signaled entry
+/// atomically before returning `Ok`.
 pub(crate) fn fence_wait_for_generation(
     expected_generation: u64,
     ticket: u64,
     timeout_nanos: u64,
 ) -> Result<i32, GpuRpcError> {
     let deadline = deadline_after(timeout_nanos);
-    let check = || fence_status(expected_generation, ticket);
-    if let Some(status) = check()? {
+    if let Some(status) = fence_status_take(expected_generation, ticket)? {
         return Ok(status);
     }
+    // Bounded adaptive poll before parking in `sleep_slice`.
+    let poll_start = crate::arch::rtc::monotonic_nanos();
+    let poll_deadline = deadline_after(FENCE_POLL.budget_ns());
+    while !poll_deadline.reached() && !deadline.reached() {
+        for _ in 0..POLL_PAUSE_ITERS {
+            core::hint::spin_loop();
+        }
+        if let Some(status) = try_fence_status_take(expected_generation, ticket)? {
+            FENCE_POLL.record_hit(crate::arch::rtc::monotonic_nanos().saturating_sub(poll_start));
+            return Ok(status);
+        }
+    }
+    FENCE_POLL.record_miss();
     // A saturated IRQ waiter table still gets the bounded recheck interval.
     // Do not displace earlier registrations or reject an already issued job.
     let _armed = FENCE_WAITERS.arm(crate::multitask::current_task_id().unwrap_or(0));
+    let terminal: core::cell::Cell<Option<Result<i32, GpuRpcError>>> = core::cell::Cell::new(None);
     loop {
         if deadline.reached() {
             return Err(GpuRpcError::Timeout);
         }
-        sleep_slice(|| !matches!(check(), Ok(None)));
-        if let Some(status) = check()? {
+        sleep_slice(|| {
+            if let Some(done) = terminal.take() {
+                terminal.set(Some(done));
+                return true;
+            }
+            match fence_status_take(expected_generation, ticket) {
+                Ok(None) => false,
+                Ok(Some(status)) => {
+                    terminal.set(Some(Ok(status)));
+                    true
+                }
+                Err(err) => {
+                    terminal.set(Some(Err(err)));
+                    true
+                }
+            }
+        });
+        if let Some(result) = terminal.take() {
+            return result;
+        }
+        if let Some(status) = fence_status_take(expected_generation, ticket)? {
             return Ok(status);
         }
     }
@@ -1489,6 +1869,45 @@ mod tests {
         assert!(fixed_shared_bar_shape(false, true, DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES));
         assert!(!fixed_shared_bar_shape(false, true, DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES / 2));
         assert!(!fixed_shared_bar_shape(true, true, DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES));
+    }
+
+    #[test]
+    fn staging_state_rejects_replies_and_is_not_free() {
+        let key = ReplyKey { ticket: 1, context: 7, op: DVM_GPU_RPC_OP_GETPARAM };
+        assert!(!PendingState::Staging.admits_reply(key, key));
+        assert_ne!(PendingState::Staging, PendingState::Free);
+        let (mut harness, mut inner) = Harness::new();
+        harness.peer_mark_ready(0x6);
+        let slot = inner.take_slot().unwrap();
+        let index = inner.free_pending().unwrap();
+        let ticket = inner.next_ticket;
+        inner.next_ticket += 1;
+        inner.pending[index] = Pending {
+            state: PendingState::Staging,
+            ticket,
+            op: DVM_GPU_RPC_OP_TRANSFER_FROM_HOST,
+            context: 7,
+            slot,
+            generation: inner.generation().unwrap(),
+            fence: None,
+            completion: None,
+        };
+        assert_ne!(inner.free_pending(), Some(index));
+        harness.peer_complete(DvmGpuRpcCompletion {
+            op: DVM_GPU_RPC_OP_TRANSFER_FROM_HOST,
+            flags: 0,
+            context: 7,
+            ticket,
+            status: 0,
+            payload_bytes: 0,
+            results: [0; 12],
+        });
+        inner.drain_completions(|_| panic!("staging entry must not wake")).unwrap();
+        assert_eq!(inner.pending[index].state, PendingState::Staging);
+        assert_eq!(inner.dropped_completions, 1);
+        inner.finish_call(index, slot);
+        assert_eq!(inner.pending[index].state, PendingState::Free);
+        assert_ne!(inner.free_slots & (1 << slot), 0);
     }
 
     #[test]

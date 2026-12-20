@@ -34,11 +34,15 @@ pub(super) fn init() {
 /// Caller owns the socket shard. Removing before migration or retirement
 /// invalidates that identity before its new shard (or incarnation) publishes.
 pub(super) fn publish(token: u64, value: Option<i32>) {
+    publish_bound(token, value, [0; 8]);
+}
+
+pub(super) fn publish_bound(token: u64, value: Option<i32>, name: [u8; 8]) {
     let Some(arena) = ARENA.get() else { return };
     let index = wire::index(token);
     let _writer = STRIPES[index % STRIPES.len()].lock().unwrap();
     // SAFETY: the sealed, permanently pinned region contains exactly SLOTS
     // aligned slots. Zero-filled pages are valid for all atomic words.
     let slot = unsafe { &*arena.0.cast::<wire::Slot>().add(index) };
-    slot.store(token, value);
+    slot.store_bound(token, value, name);
 }

@@ -1,11 +1,11 @@
 //! Ring 0 POSIX Virtual File System (`/`, `/tmp`, `/dev/shm`, `/run`,
-//! `early_system`, `/proc`, `/sys`, and virtual `/dev/{null,zero,urandom,full}`).
+//! `early_system`, `/proc`, and `/sys`).
 //!
-//! Persistent FAT32 `/partitions/*` and hardware device nodes (`/dev`, `/dev/dri*`,
-//! `/dev/input*`, unknown `/dev/*`) route explicitly to `vfsd` so driver domains
-//! and block isolation stay in Ring 3.
+//! Persistent FAT32 `/partitions/*` and `/dev` nodes (outside `/dev/shm`) route
+//! explicitly to `vfsd` so driver domains and block isolation stay in Ring 3.
 
 pub mod early_image;
+pub mod inotify;
 pub mod lock_range;
 mod dir_cursor;
 pub mod locks;
@@ -45,10 +45,10 @@ use types::{
     check_errno_exist, check_errno_isdir, check_errno_loop, check_errno_notdir, check_errno_rofs,
     check_errno_xdev, dirent64_record_len, path_inode, split_parent, write_dirent64_record,
     VfsDirEntry, VfsIdentity, VfsMeta, VfsNodeKind, VfsStatFs, VfsTimestamp, LINUX_ENAMETOOLONG,
-    LINUX_ENODEV, LINUX_EOPNOTSUPP, MAX_SYMLINKS, MOUNT_DEV, MOUNT_DEV_SHM, MOUNT_PROC,
+    LINUX_ENODEV, LINUX_EOPNOTSUPP, MAX_SYMLINKS, MOUNT_DEV_SHM, MOUNT_PROC,
     MOUNT_ROOT, MOUNT_RUN, MOUNT_SYS, MOUNT_TMP, NAME_MAX_BYTES, PATH_MAX_BYTES, R_OK, W_OK, X_OK,
 };
-use virtual_fs::{VirtualDevKind, VirtualProcNode};
+use virtual_fs::VirtualProcNode;
 
 pub const AT_FDCWD: i64 = -100;
 pub(super) const TMPFS_GETDENTS_MAX_BYTES: usize = 16 * 1024;
@@ -121,7 +121,6 @@ pub enum KernelVfsBacking {
     EarlyFile { slice: &'static [u8] },
     EarlyDir { abs_path: String },
     VirtualRootDir,
-    VirtualDev(VirtualDevKind),
     VirtualProcFile { bytes: Vec<u8> },
     VirtualProcDir { entries: Vec<VfsDirEntry> },
     VirtualSysFile { bytes: Vec<u8> },
@@ -338,7 +337,6 @@ impl KernelVfsDescription {
             KernelVfsBacking::EarlyDir { abs_path } => early_image::stat_path(abs_path)?
                 .ok_or(LINUX_ENOENT),
             KernelVfsBacking::VirtualRootDir => Ok(virtual_fs::root_meta()),
-            KernelVfsBacking::VirtualDev(kind) => Ok(kind.meta(&self.path)),
             KernelVfsBacking::VirtualProcFile { bytes } => Ok(VfsMeta {
                 ino: self.node_id,
                 kind: VfsNodeKind::Regular,
@@ -414,9 +412,7 @@ impl KernelVfsDescription {
     pub fn read(&self, dest: &mut [u8]) -> Result<usize, i64> {
         let mut cursor = self.cursor.lock();
         let n = self.read_at_inner(*cursor, dest)?;
-        if !matches!(self.backing, KernelVfsBacking::VirtualDev(_)) {
-            *cursor = cursor.saturating_add(n as u64);
-        }
+        *cursor = cursor.saturating_add(n as u64);
         Ok(n)
     }
 
@@ -436,7 +432,6 @@ impl KernelVfsDescription {
                 dest[..n].copy_from_slice(&slice[off..off + n]);
                 Ok(n)
             }
-            KernelVfsBacking::VirtualDev(kind) => kind.read(dest),
             KernelVfsBacking::VirtualProcFile { bytes }
             | KernelVfsBacking::VirtualSysFile { bytes } => {
                 let off = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -467,9 +462,7 @@ impl KernelVfsDescription {
             _ => *cursor,
         };
         let n = self.write_at_inner(offset, src)?;
-        if !matches!(self.backing, KernelVfsBacking::VirtualDev(_)) {
-            *cursor = offset.saturating_add(n as u64);
-        }
+        *cursor = offset.saturating_add(n as u64);
         Ok(n)
     }
 
@@ -486,7 +479,6 @@ impl KernelVfsDescription {
                 }
                 Ok(n)
             }
-            KernelVfsBacking::VirtualDev(kind) => kind.write(src),
             KernelVfsBacking::TmpDir { .. }
             | KernelVfsBacking::EarlyDir { .. }
             | KernelVfsBacking::VirtualRootDir
@@ -501,9 +493,6 @@ impl KernelVfsDescription {
     }
 
     pub fn lseek(&self, offset: i64, whence: u64) -> Result<u64, i64> {
-        if matches!(self.backing, KernelVfsBacking::VirtualDev(_)) {
-            return Ok(0);
-        }
         if matches!(self.backing, KernelVfsBacking::OPathOnly { .. }) {
             return Err(LINUX_EBADF);
         }
@@ -776,7 +765,6 @@ impl KernelVfsDescription {
                 KernelVfsBacking::EarlyDir { abs_path: abs_path.clone() }
             }
             KernelVfsBacking::VirtualRootDir => KernelVfsBacking::VirtualRootDir,
-            KernelVfsBacking::VirtualDev(dev) => KernelVfsBacking::VirtualDev(*dev),
             KernelVfsBacking::VirtualProcFile { bytes } => {
                 if wants_write {
                     return Err(LINUX_EACCES);
@@ -819,7 +807,7 @@ pub fn install_reopened(desc: KernelVfsDescription, open_flags: u64) -> Result<u
     install_kvfs_handle(desc, open_flags, file_rights_for_open(open_flags))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TmpMountKind {
     Tmp,
     DevShm,
@@ -864,8 +852,20 @@ fn is_tmp_mount_point(abs: &str) -> bool {
     TMP_MOUNTS.iter().any(|(root, _)| *root == abs)
 }
 
-/// Roots whose namespace belongs to vfsd. A kernel-held mount or node below
-/// one of them (`/dev/shm`, the virtual device nodes) is claimed first.
+/// Returns `true` when `abs` is a strict ancestor of a kernel-held tmpfs
+/// mount (currently `"/dev"` for `"/dev/shm"`), so segment-by-segment route
+/// resolution looks past `abs` instead of handing off to `vfsd` on the first
+/// component.
+fn is_tmp_mount_ancestor(abs: &str) -> bool {
+    TMP_MOUNTS
+        .iter()
+        .any(|(root, _)| root.strip_prefix(abs).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// Roots whose namespace belongs to vfsd. A kernel-held tmpfs mount below one
+/// of them (`/dev/shm`) is claimed first; virtual device nodes such as
+/// `/dev/null` and `/dev/urandom` remain owned by vfsd so absolute and
+/// relative lookups never split across two owners.
 const VFSD_ROOTS: [&str; 4] = [
     "/dev",
     // Device-identity sysfs (`/sys/dev/char/<maj>:<min>/...`, `/sys/bus/*`) is
@@ -878,7 +878,7 @@ const VFSD_ROOTS: [&str; 4] = [
 ];
 
 fn is_remote_namespace_path(abs: &str) -> bool {
-    if match_tmp_mount(abs).is_some() || VirtualDevKind::from_path(abs).is_some() {
+    if match_tmp_mount(abs).is_some() {
         return false;
     }
     VFSD_ROOTS.iter().any(|root| below_root(abs, root).is_some())
@@ -999,6 +999,20 @@ pub fn resolve_route(
     raw_path: &str,
     follow_last: bool,
 ) -> Result<PathRoute, i64> {
+    let base_dir = if raw_path.starts_with('/') {
+        None
+    } else {
+        Some(resolve_dirfd_base(dirfd)?)
+    };
+    resolve_route_with_base(base_dir.as_deref(), raw_path, follow_last, None)
+}
+
+fn resolve_route_with_base(
+    base_dir: Option<&str>,
+    raw_path: &str,
+    follow_last: bool,
+    caller_pid_hint: Option<u64>,
+) -> Result<PathRoute, i64> {
     if raw_path.is_empty() {
         return Err(LINUX_ENOENT);
     }
@@ -1008,20 +1022,23 @@ pub fn resolve_route(
     if raw_path.as_bytes().contains(&0) {
         return Err(LINUX_EINVAL);
     }
-    let trailing_slash =
-        raw_path.ends_with('/') || raw_path.ends_with("/.") || raw_path == "." || raw_path == "..";
+    let trailing_slash = raw_path.ends_with('/')
+        || raw_path.ends_with("/.")
+        || raw_path.ends_with("/..")
+        || raw_path == "."
+        || raw_path == "..";
 
     let mut resolved = if raw_path.starts_with('/') {
         String::with_capacity(raw_path.len() + 1)
     } else {
-        let base_dir = resolve_dirfd_base(dirfd)?;
+        let base_dir = base_dir.unwrap_or("/");
         let mut buf = String::with_capacity(base_dir.len() + raw_path.len() + 2);
         if base_dir != "/" {
-            buf.push_str(&base_dir);
+            buf.push_str(base_dir);
         }
         buf
     };
-    let mut caller_pid_cache: Option<u64> = None;
+    let mut caller_pid_cache: Option<u64> = caller_pid_hint;
 
     // Fast path: walk borrowed segments directly in `resolved`, switching to
     // the queue only if a symlink is actually encountered.
@@ -1049,14 +1066,39 @@ pub fn resolve_route(
         resolved.push_str(seg);
 
         let is_last = rest.trim_matches('/').is_empty();
-        if is_remote_namespace_path(&resolved) {
+        if is_remote_namespace_path(&resolved) && !is_tmp_mount_ancestor(&resolved) {
+            if !rest.split('/').any(|s| s == "..") {
+                for rem in rest.split('/') {
+                    push_path_segment(&mut resolved, rem)?;
+                }
+                return Ok(PathRoute::Remote { canonical: resolved });
+            }
             for rem in rest.split('/') {
                 push_path_segment(&mut resolved, rem)?;
             }
             if resolved.is_empty() {
                 resolved.push('/');
             }
-            return Ok(PathRoute::Remote { canonical: resolved });
+            if is_remote_namespace_path(&resolved) {
+                return Ok(PathRoute::Remote { canonical: resolved });
+            }
+            // A `..` segment normalized back out of the remote namespace (for
+            // example `/dev/dri/../shm/foo` or `/partitions/C/../../tmp/foo`).
+            // Re-walk the canonical path so single ownership and local symlinks
+            // apply. `resolved` contains no `..` segments, so this recurses at
+            // most once.
+            return match resolve_route_with_base(
+                None,
+                &resolved,
+                follow_last || trailing_slash,
+                caller_pid_cache,
+            )? {
+                PathRoute::Local { canonical, .. } => Ok(PathRoute::Local {
+                    canonical,
+                    trailing_slash,
+                }),
+                remote => Ok(remote),
+            };
         }
         let should_follow = !is_last || follow_last || trailing_slash;
         if should_follow && let Some(target) = check_symlink_at(&resolved, &mut caller_pid_cache)? {
@@ -1106,8 +1148,8 @@ pub fn resolve_route(
             let is_last = queue.is_empty();
             let cand = join_stack(&cur_parts);
 
-            if is_remote_namespace_path(&cand) {
-                for rem in queue {
+            if is_remote_namespace_path(&cand) && !is_tmp_mount_ancestor(&cand) {
+                for rem in queue.drain(..) {
                     if rem == "." || rem.is_empty() {
                         continue;
                     }
@@ -1120,9 +1162,17 @@ pub fn resolve_route(
                         cur_parts.push(rem);
                     }
                 }
-                return Ok(PathRoute::Remote {
-                    canonical: join_stack(&cur_parts),
-                });
+                let canonical = join_stack(&cur_parts);
+                if is_remote_namespace_path(&canonical) {
+                    return Ok(PathRoute::Remote { canonical });
+                }
+                // `..` escaped back out of the remote subtree (e.g. a symlink
+                // target like `/dev/dri/../shm/link`). Re-walk the normalized
+                // segments so local ownership and symlinks apply.
+                for s in cur_parts.drain(..).rev() {
+                    queue.push_front(s);
+                }
+                continue;
             }
 
             let should_follow = !is_last || follow_last || trailing_slash;
@@ -1228,7 +1278,6 @@ fn is_rofs_virtual_mount(abs: &str) -> bool {
         || abs.starts_with("/proc/")
         || abs == "/sys"
         || abs.starts_with("/sys/")
-        || VirtualDevKind::from_path(abs).is_some()
 }
 
 fn is_exclusive_ring0_namespace(abs: &str) -> bool {
@@ -1429,6 +1478,15 @@ fn open_canonical(
             let (parent_ino, _) = lookup_tmp_ino(fs, parent_rel)?.ok_or(LINUX_ENOENT)?;
             match fs.create_regular(parent_ino, name, mode, &ident, o_excl)? {
                 TmpOpenTarget::Ino { ino, meta } => {
+                    inotify::emit_dir_event(
+                        fs.mount_id(),
+                        parent_ino,
+                        ino,
+                        name,
+                        linux_abi::IN_CREATE,
+                        false,
+                        0,
+                    );
                     crate::user::syscall::windows::notify_local_dir_change(canonical, 1, 0x1);
                     hit = Some((ino, meta));
                 }
@@ -1510,30 +1568,6 @@ fn open_canonical(
                 meta.size,
                 !wants_write,
                 backing,
-                status,
-            ),
-            flags,
-            file_rights_for_open(flags),
-        );
-    }
-
-    if let Some(dev) = VirtualDevKind::from_path(canonical) {
-        if o_directory || trailing_slash {
-            return Err(check_errno_notdir());
-        }
-        if o_creat && o_excl {
-            return Err(check_errno_exist());
-        }
-        let meta = dev.meta(canonical);
-        return install_kvfs_handle(
-            KernelVfsDescription::new(
-                MOUNT_DEV,
-                meta.ino,
-                RemoteVfsHandleKind::Device,
-                String::from(canonical),
-                0,
-                !wants_write,
-                KernelVfsBacking::VirtualDev(dev),
                 status,
             ),
             flags,
@@ -1754,9 +1788,6 @@ pub fn lookup_meta(dirfd: i64, raw_path: &str, follow_last: bool) -> MetaLookupO
             Ok((meta, fs.mount_id()))
         })());
     }
-    if let Some(dev) = VirtualDevKind::from_path(&canonical) {
-        return MetaLookupOutcome::Local(Ok((dev.meta(&canonical), MOUNT_DEV)));
-    }
     if canonical == "/sys" || canonical.starts_with("/sys/") {
         return MetaLookupOutcome::Local(
             virtual_fs::lookup_sys(&canonical)
@@ -1903,7 +1934,16 @@ pub fn mkdirat(dirfd: i64, raw_path: &str, mode: u32) -> UnitPathOutcome {
             let (parent_abs, name) = split_parent(&canonical).ok_or(LINUX_ENOENT)?;
             let parent_rel = match_tmp_mount(parent_abs).map(|(_, r)| r).unwrap_or("");
             let (parent_ino, _) = lookup_tmp_ino(fs, parent_rel)?.ok_or(LINUX_ENOENT)?;
-            fs.mkdir(parent_ino, name, mode, &VfsIdentity::current())?;
+            let meta = fs.mkdir(parent_ino, name, mode, &VfsIdentity::current())?;
+            inotify::emit_dir_event(
+                fs.mount_id(),
+                parent_ino,
+                meta.ino,
+                name,
+                linux_abi::IN_CREATE,
+                true,
+                0,
+            );
             crate::user::syscall::windows::notify_local_dir_change(&canonical, 1, 0x2);
             Ok(())
         })());
@@ -1940,12 +1980,24 @@ pub fn unlinkat(dirfd: i64, raw_path: &str, removedir: bool) -> UnitPathOutcome 
             let parent_rel = match_tmp_mount(parent_abs).map(|(_, r)| r).unwrap_or("");
             let (parent_ino, _) = lookup_tmp_ino(fs, parent_rel)?.ok_or(LINUX_ENOENT)?;
             let ident = VfsIdentity::current();
+            let watched_child = inotify::has_watches()
+                .then(|| fs.lookup_child(parent_ino, name).ok().flatten())
+                .flatten();
             let res = if removedir {
                 fs.rmdir(parent_ino, name, &ident)
             } else {
                 fs.unlink(parent_ino, name, &ident)
             };
             if res.is_ok() {
+                inotify::emit_dir_event(
+                    fs.mount_id(),
+                    parent_ino,
+                    watched_child.map_or(0, |hit| hit.ino),
+                    name,
+                    linux_abi::IN_DELETE,
+                    removedir,
+                    0,
+                );
                 let filter = if removedir { 0x2 } else { 0x1 };
                 crate::user::syscall::windows::notify_local_dir_change(&canonical, 2, filter);
             }
@@ -1986,6 +2038,120 @@ pub fn symlinkat(target: &str, newdirfd: i64, raw_linkpath: &str) -> UnitPathOut
         return UnitPathOutcome::Remote { canonical };
     }
     UnitPathOutcome::Local(Err(check_errno_rofs()))
+}
+
+/// If `raw_path` (resolved relative to `dirfd`) names an entry on a
+/// kernel-local tmpfs mount (`/tmp`, `/dev/shm`, `/run`), validates access and
+/// `mask` and registers an in-kernel watch tied to `(epoch, remote_id)`.
+/// Returns `None` when the path belongs to `vfsd`.
+pub fn try_inotify_add_watch(
+    epoch: u64,
+    remote_id: u64,
+    dirfd: i64,
+    raw_path: &str,
+    mask: u32,
+) -> Option<Result<i32, i64>> {
+    let follow_last = (mask & linux_abi::IN_DONT_FOLLOW) == 0;
+    let route = match resolve_route(dirfd, raw_path, follow_last) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    let canonical = match route {
+        PathRoute::Remote { .. } => return None,
+        PathRoute::Local { canonical, .. } => canonical,
+    };
+    let (tmp_kind, rel) = match_tmp_mount(&canonical)?;
+    let fs = tmp_kind.fs();
+    let res = (|| {
+        let Some((ino, meta)) = lookup_tmp_ino(fs, rel)? else {
+            return Err(LINUX_ENOENT);
+        };
+        let is_dir = meta.kind == VfsNodeKind::Directory;
+        if (mask & linux_abi::IN_ONLYDIR) != 0 && !is_dir {
+            return Err(check_errno_notdir());
+        }
+        let ident = VfsIdentity::current();
+        if !ident.permits(&meta, R_OK) {
+            return Err(LINUX_EACCES);
+        }
+        inotify::add_watch(epoch, remote_id, fs.mount_id(), ino, is_dir, mask)
+    })();
+    Some(res)
+}
+
+pub struct TmpfsExecSnapshot {
+    pub memfd: MemfdHandle,
+    pub file_bytes: u64,
+    pub mount_id: u64,
+    pub canonical: String,
+}
+
+/// Resolves `(target_pid, dirfd, raw_path)` against `target_pid`'s cwd and
+/// credentials (or stage root `/` and root identity when `target_pid == 0`).
+/// Returns `Err(LINUX_EOPNOTSUPP)` when the resolved path is not backed by a
+/// Ring 0 kernel tmpfs mount (`/tmp`, `/dev/shm`, `/run`).
+pub fn open_tmpfs_exec_snapshot(
+    target_pid: u64,
+    dirfd: u64,
+    raw_path: &str,
+    max_bytes: u64,
+) -> Result<TmpfsExecSnapshot, i64> {
+    use rustos_user_abi::syscall::{
+        VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
+        VFS_IPC_PATH_CAPACITY,
+    };
+    const LINUX_ESRCH: i64 = 3;
+    if raw_path.is_empty()
+        || raw_path.len() > VFS_IPC_PATH_CAPACITY
+        || raw_path.as_bytes().contains(&0)
+        || max_bytes == 0
+        || max_bytes > VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES
+    {
+        return Err(LINUX_EINVAL);
+    }
+    let dirfd_is_root = dirfd == VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT;
+    let dirfd_is_at_fdcwd = dirfd == (AT_FDCWD as u64) || dirfd == (AT_FDCWD as i32 as u32 as u64);
+    let (base_dir, ident, pid_hint) = if target_pid == 0 {
+        if !raw_path.starts_with('/') && !dirfd_is_root {
+            return Err(LINUX_EINVAL);
+        }
+        (String::from("/"), VfsIdentity::root(), Some(1))
+    } else {
+        if !raw_path.starts_with('/') && !dirfd_is_at_fdcwd {
+            return Err(LINUX_EINVAL);
+        }
+        let Some((cwd, ident)) = multitask::with_process_state_by_pid(target_pid, |state| {
+            let sec = state.security();
+            (
+                String::from(state.cwd()),
+                VfsIdentity::from_process_state(&sec, state.linux_posix()),
+            )
+        }) else {
+            return Err(LINUX_ESRCH);
+        };
+        let base = if raw_path.starts_with('/') {
+            String::from("/")
+        } else {
+            cwd
+        };
+        (base, ident, Some(target_pid))
+    };
+    let route = resolve_route_with_base(Some(&base_dir), raw_path, true, pid_hint)?;
+    let canonical = match route {
+        PathRoute::Remote { .. } => return Err(LINUX_EOPNOTSUPP),
+        PathRoute::Local { canonical, .. } => canonical,
+    };
+    let Some((tmp_kind, rel)) = match_tmp_mount(&canonical) else {
+        return Err(LINUX_EOPNOTSUPP);
+    };
+    let fs = tmp_kind.fs();
+    let (memfd, file_bytes) = fs.snapshot_exec_memfd(rel, &ident, max_bytes)?;
+    Ok(TmpfsExecSnapshot {
+        memfd,
+        file_bytes,
+        mount_id: fs.mount_id(),
+        canonical,
+    })
 }
 
 pub enum MknodOutcome {
@@ -2098,6 +2264,9 @@ pub fn renameat2(
                 let np_rel = match_tmp_mount(np).map(|(_, r)| r).unwrap_or("");
                 let (op_ino, _) = lookup_tmp_ino(ofs, op_rel)?.ok_or(LINUX_ENOENT)?;
                 let (np_ino, _) = lookup_tmp_ino(ofs, np_rel)?.ok_or(LINUX_ENOENT)?;
+                let watched_src = inotify::has_watches()
+                    .then(|| ofs.lookup_child(op_ino, oname).ok().flatten())
+                    .flatten();
                 let res = ofs.rename(
                     op_ino,
                     oname,
@@ -2108,6 +2277,28 @@ pub fn renameat2(
                     &VfsIdentity::current(),
                 );
                 if res.is_ok() {
+                    if let Some(hit) = watched_src {
+                        let is_dir = hit.meta.kind == VfsNodeKind::Directory;
+                        let cookie = inotify::next_cookie();
+                        inotify::emit_dir_event(
+                            ofs.mount_id(),
+                            op_ino,
+                            hit.ino,
+                            oname,
+                            linux_abi::IN_MOVED_FROM,
+                            is_dir,
+                            cookie,
+                        );
+                        inotify::emit_dir_event(
+                            ofs.mount_id(),
+                            np_ino,
+                            0,
+                            nname,
+                            linux_abi::IN_MOVED_TO,
+                            is_dir,
+                            cookie,
+                        );
+                    }
                     crate::user::syscall::windows::notify_local_dir_change(&old_abs, 4, 0x3);
                     crate::user::syscall::windows::notify_local_dir_change(&new_abs, 5, 0x3);
                 }
@@ -2428,10 +2619,26 @@ mod routing_tests {
 
     #[test]
     fn vfsd_roots_exclude_kernel_mounts_and_nodes_below_them() {
-        for local in ["/tmp", "/tmp/a", "/run/user", "/dev/shm", "/dev/shm/x", "/dev/null", "/dev/urandom", "/proc/1", "/etc"] {
+        for local in ["/tmp", "/tmp/a", "/run/user", "/dev/shm", "/dev/shm/x", "/proc/1", "/etc"] {
             assert!(!is_remote_namespace_path(local), "{local} is kernel-held");
         }
-        for remote in ["/partitions", "/partitions/C", "/partitions/C/x", "/dev", "/dev/tty", "/dev/null/x", "/dev/dri/renderD128", "/sys/dev/char/1:3", "/sys/bus/pci", "/sys/bus"] {
+        for remote in [
+            "/partitions",
+            "/partitions/C",
+            "/partitions/C/x",
+            "/dev",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/tty",
+            "/dev/null/x",
+            "/dev/dri/renderD128",
+            "/sys/dev/char/1:3",
+            "/sys/bus/pci",
+            "/sys/bus",
+        ] {
             assert!(is_remote_namespace_path(remote), "{remote} belongs to vfsd");
         }
     }
@@ -2442,8 +2649,195 @@ mod routing_tests {
             assert!(match_tmp_mount(sibling).is_none(), "{sibling}");
         }
         assert!(!is_remote_namespace_path("/devx") && !is_remote_namespace_path("/sys/devices"));
+        assert!(is_tmp_mount_ancestor("/dev"));
+        assert!(!is_tmp_mount_ancestor("/dev/shm"));
+        assert!(!is_tmp_mount_ancestor("/devx"));
+        assert!(!is_tmp_mount_ancestor("/sys"));
         assert_eq!(match_tmp_mount("/dev/shm/a/b").map(|(_, rest)| rest), Some("a/b"));
         assert_eq!(match_tmp_mount("/run").map(|(_, rest)| rest), Some(""));
         assert!(is_tmp_mount_point("/dev/shm") && !is_tmp_mount_point("/dev/shm/x"));
+    }
+
+    #[test]
+    fn dev_shm_has_single_kernel_owner_across_absolute_and_relative_routes() {
+        let abs = resolve_route_with_base(None, "/dev/shm/foo", true, Some(1)).unwrap();
+        let rel_shm =
+            resolve_route_with_base(Some("/dev/shm"), "foo", true, Some(1)).unwrap();
+        let rel_dev =
+            resolve_route_with_base(Some("/dev"), "shm/foo", true, Some(1)).unwrap();
+        let rel_root =
+            resolve_route_with_base(Some("/"), "dev/shm/foo", true, Some(1)).unwrap();
+        for route in [abs, rel_shm, rel_dev, rel_root] {
+            match route {
+                PathRoute::Local { canonical, trailing_slash } => {
+                    assert_eq!(canonical, "/dev/shm/foo");
+                    assert!(!trailing_slash);
+                    assert_eq!(
+                        match_tmp_mount(&canonical),
+                        Some((TmpMountKind::DevShm, "foo"))
+                    );
+                }
+                PathRoute::Remote { canonical } => {
+                    panic!("/dev/shm/foo unexpectedly routed to vfsd as {canonical}");
+                }
+            }
+        }
+
+        // `/dev/shm` itself is consistent across all forms.
+        for (base, raw, want_slash) in [
+            (None, "/dev/shm", false),
+            (None, "/dev/shm/", true),
+            (None, "/dev/shm/.", true),
+            (None, "/dev//shm", false),
+            (Some("/dev"), "shm", false),
+            (Some("/dev/shm"), ".", true),
+            (Some("/dev/shm"), "sub/..", true),
+        ] {
+            match resolve_route_with_base(base, raw, true, Some(1)).unwrap() {
+                PathRoute::Local { canonical, trailing_slash } => {
+                    assert_eq!(canonical, "/dev/shm", "base={base:?} raw={raw}");
+                    assert_eq!(trailing_slash, want_slash, "base={base:?} raw={raw}");
+                    assert_eq!(match_tmp_mount(&canonical), Some((TmpMountKind::DevShm, "")));
+                }
+                PathRoute::Remote { canonical } => {
+                    panic!("base={base:?} raw={raw} unexpectedly routed remote as {canonical}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dev_shm_parent_traversal_and_non_shm_dev_nodes_route_to_vfsd() {
+        for (base, raw, expected) in [
+            (None, "/dev", "/dev"),
+            (None, "/dev/", "/dev"),
+            (None, "/dev/shm/..", "/dev"),
+            (Some("/dev/shm"), "..", "/dev"),
+            (None, "/dev/shm/../null", "/dev/null"),
+            (Some("/dev/shm"), "../null", "/dev/null"),
+            (Some("/dev"), "null", "/dev/null"),
+            (None, "/dev/null", "/dev/null"),
+            (None, "/dev/urandom", "/dev/urandom"),
+            (None, "/dev/zero", "/dev/zero"),
+            (None, "/dev/full", "/dev/full"),
+            (None, "/dev/random", "/dev/random"),
+            (None, "/dev/dri/renderD128", "/dev/dri/renderD128"),
+            (None, "/dev/shm/../dri/renderD128", "/dev/dri/renderD128"),
+            (Some("/dev/shm/sub"), "../../dri/renderD128", "/dev/dri/renderD128"),
+            (None, "/dev/tty", "/dev/tty"),
+            (None, "/dev/shmx", "/dev/shmx"),
+            (None, "/dev/shm/../shmx", "/dev/shmx"),
+            (None, "/dev/null/child", "/dev/null/child"),
+        ] {
+            match resolve_route_with_base(base, raw, true, Some(1)).unwrap() {
+                PathRoute::Remote { canonical } => {
+                    assert_eq!(canonical, expected, "base={base:?} raw={raw}");
+                    assert!(is_remote_namespace_path(&canonical));
+                }
+                PathRoute::Local { canonical, .. } => {
+                    panic!("base={base:?} raw={raw} unexpectedly routed local as {canonical}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dotdot_escaping_remote_subtree_reenters_single_kernel_owner() {
+        for (base, raw, expected_canonical, expected_slash) in [
+            (None, "/dev/dri/../shm/foo", "/dev/shm/foo", false),
+            (Some("/dev/dri"), "../shm/foo", "/dev/shm/foo", false),
+            (None, "/dev/dri/../shm/foo/", "/dev/shm/foo", true),
+            (None, "/partitions/C/../../dev/shm/foo", "/dev/shm/foo", false),
+            (None, "/partitions/C/../../tmp/bar", "/tmp/bar", false),
+            (None, "/dev/./shm/../shm/./foo", "/dev/shm/foo", false),
+            (None, "/dev/shm/../..", "/", true),
+            (Some("/dev/shm"), "../..", "/", true),
+        ] {
+            match resolve_route_with_base(base, raw, true, Some(1)).unwrap() {
+                PathRoute::Local { canonical, trailing_slash } => {
+                    assert_eq!(canonical, expected_canonical, "base={base:?} raw={raw}");
+                    assert_eq!(trailing_slash, expected_slash, "base={base:?} raw={raw}");
+                }
+                PathRoute::Remote { canonical } => {
+                    panic!("base={base:?} raw={raw} escaped to remote {canonical}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dev_shm_symlinks_route_to_their_target_owner() {
+        let shm = &mounts().dev_shm;
+        let root = shm.root_ino();
+        let who = VfsIdentity::root();
+        let links = [
+            ("__route_test_null_abs", "/dev/null"),
+            ("__route_test_null_rel", "../null"),
+            ("__route_test_dri", "/dev/dri/renderD128"),
+            ("__route_test_fat", "/partitions/C/data"),
+            ("__route_test_shm_local", "/dev/shm/target"),
+            ("__route_test_shm_rel", "../shm/target"),
+            ("__route_test_escape", "/dev/dri/../shm/target"),
+        ];
+        for (name, target) in links {
+            let _ = shm.unlink(root, name, &who);
+            shm.symlink(root, name, target, &who).unwrap();
+        }
+        struct Cleanup<'a> {
+            shm: &'a TmpFs,
+            root: u64,
+            names: [&'static str; 7],
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let who = VfsIdentity::root();
+                for name in self.names {
+                    let _ = self.shm.unlink(self.root, name, &who);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            shm,
+            root,
+            names: links.map(|(n, _)| n),
+        };
+
+        for (name, expected) in [
+            ("__route_test_null_abs", "/dev/null"),
+            ("__route_test_null_rel", "/dev/null"),
+            ("__route_test_dri", "/dev/dri/renderD128"),
+            ("__route_test_fat", "/partitions/C/data"),
+        ] {
+            let abs = format!("/dev/shm/{name}");
+            match resolve_route_with_base(None, &abs, true, Some(1)).unwrap() {
+                PathRoute::Remote { canonical } => assert_eq!(canonical, expected, "{name}"),
+                PathRoute::Local { canonical, .. } => {
+                    panic!("{name} followed unexpectedly to local {canonical}");
+                }
+            }
+            // With follow_last=false the symlink itself stays in kernel_vfs.
+            match resolve_route_with_base(None, &abs, false, Some(1)).unwrap() {
+                PathRoute::Local { canonical, .. } => assert_eq!(canonical, abs),
+                PathRoute::Remote { canonical } => {
+                    panic!("{name} nofollow unexpectedly routed remote {canonical}");
+                }
+            }
+        }
+
+        for name in [
+            "__route_test_shm_local",
+            "__route_test_shm_rel",
+            "__route_test_escape",
+        ] {
+            let abs = format!("/dev/shm/{name}");
+            match resolve_route_with_base(None, &abs, true, Some(1)).unwrap() {
+                PathRoute::Local { canonical, .. } => {
+                    assert_eq!(canonical, "/dev/shm/target", "{name}");
+                }
+                PathRoute::Remote { canonical } => {
+                    panic!("{name} unexpectedly routed remote {canonical}");
+                }
+            }
+        }
     }
 }

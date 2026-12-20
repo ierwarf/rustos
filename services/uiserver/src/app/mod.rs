@@ -328,6 +328,28 @@ impl WindowSurfaceCache {
     }
 }
 
+pub(crate) enum DesktopChromeBuildPhase {
+    CopyRows { next_row: usize },
+    DrawRailShadow { step: usize },
+    DrawRailSurface,
+    DrawLauncher { next_index: usize },
+    DrawClock,
+}
+
+/// Off-frame staging buffer for time-sliced desktop wallpaper/chrome rebuilds.
+/// While this advances one small slice per UI turn, `DesktopSurfaceCache.pixels`
+/// remains a complete, valid desktop so pointer/window frames never stall.
+pub(crate) struct DesktopChromeBuild {
+    pub(crate) background_pixels: Option<Vec<u32>>,
+    pub(crate) rail: Option<crate::render::RailSurface>,
+    pub(crate) pixels: Vec<u32>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) phase: DesktopChromeBuildPhase,
+    pub(crate) asset_revision: u64,
+    pub(crate) launchers_signature: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct DesktopSurfaceCache {
     // Composite output, ready to blit into the framebuffer surface.
@@ -343,6 +365,10 @@ pub(crate) struct DesktopSurfaceCache {
     pub(crate) chrome_valid: bool,
     /// Fresh worker-prepared exact wallpaper; consumed before the first repaint.
     pub(crate) clean_substrate: bool,
+    /// Staged wallpaper/chrome rebuild advanced in small UI-loop slices.
+    pub(crate) pending_chrome_build: Option<DesktopChromeBuild>,
+    /// Chrome needs a sliced rebuild while keeping the current `pixels` live.
+    pub(crate) pending_chrome_dirty: bool,
     pub(crate) content_version: u64,
     /// The last full repaint. Later versions of the same chrome differ only
     /// in the clock block and do not affect atlas layout or the dock backdrop.
@@ -363,10 +389,41 @@ impl DesktopSurfaceCache {
         self.background_valid = false;
         self.chrome_valid = false;
         self.clean_substrate = false;
+        self.pending_chrome_build = None;
+        self.pending_chrome_dirty = false;
     }
 
     pub(crate) fn invalidate_chrome(&mut self) {
         self.chrome_valid = false;
+        self.pending_chrome_build = None;
+        self.pending_chrome_dirty = false;
+    }
+
+    pub(crate) fn queue_chrome_rebuild(&mut self) {
+        if self.fully_valid() {
+            self.pending_chrome_dirty = true;
+            self.pending_chrome_build = None;
+        } else {
+            self.invalidate_chrome();
+        }
+    }
+
+    pub(crate) fn queue_background_upgrade(&mut self, background: crate::render::DesktopBackground) {
+        self.pending_chrome_dirty = false;
+        self.pending_chrome_build = Some(DesktopChromeBuild {
+            background_pixels: Some(background.pixels),
+            rail: background.rail,
+            pixels: background.composite_seed,
+            width: background.width,
+            height: background.height,
+            phase: DesktopChromeBuildPhase::DrawRailShadow { step: 0 },
+            asset_revision: 0,
+            launchers_signature: 0,
+        });
+    }
+
+    pub(crate) fn has_pending_chrome_build(&self) -> bool {
+        self.pending_chrome_dirty || self.pending_chrome_build.is_some()
     }
 
     pub(crate) fn fully_valid(&self) -> bool {

@@ -13,8 +13,9 @@ path = "apps/dlbench/dlbench.elf"
 partition = "data"
 
 # Download-path probe for `cargo xtask kvm-smoke --launch-desktop dlbench.desktop`
-# with `tools/bench/dl-server.py` running on the host: network receive alone,
-# file write alone, and receive+write, per directory and chunk size.
+# Run both tools/bench/{dl,udp}-server.py on the host. The local workload
+# ends at `dlbench: local done internet=disabled`. Only an explicitly armed
+# desktop env = ["RUSTOS_DLBENCH_INTERNET=1"] also contacts public sites.
 [[desktop.entries]]
 display_name = "Download throughput probe"
 weight_micros = 100

@@ -2,7 +2,7 @@
 
 use super::state_storage::{
     check_metadata_permission, check_owner, check_parent, check_rename_permissions, credentials,
-    map_range_error, path_metadata, SHARED_PATH_FILES,
+    map_range_error, path_metadata, shared_path_files_has_key,
 };
 use super::{
     block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
@@ -38,6 +38,51 @@ use vfsd::{
     VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS,
     VFSD_OPEN_MUTATION_LSEEK, VFSD_OPEN_MUTATION_STABLE,
 };
+
+/// The errno-style status of one volume flush (0 on success).
+pub(super) fn volume_flush_status(volume: &dyn storage_core::fs::FsVolume) -> i32 {
+    volume.flush().err().map_or(0, vfsd::map_fs_error)
+}
+
+/// Executes the unlocked half of an fsync strictly before replying:
+/// 1. Drain Ring 0 dirty pages (if non-tmpfs) without holding `lock_vfs_storage`.
+/// 2. Write shared-mapping dirty pages into the volume (without a duplicate flush).
+/// 3. Execute `FsVolume::flush` (dirty writeback + device barrier).
+///
+/// Any failure is returned immediately and never acknowledged as success.
+pub(super) fn finish_fsync_target(
+    target: &storage_owner::FsyncTarget,
+    drain_dirty: bool,
+    staging: &mut Vec<u8>,
+) -> i32 {
+    if drain_dirty {
+        if let Err(errno) = super::state_storage::drain_dirty_all_unlocked(staging) {
+            return errno;
+        }
+    }
+    if let Err(errno) = super::state_storage::flush_shared_entry_data_for_key(
+        &target.key,
+        target.mount_generation,
+        &*target.volume,
+    ) {
+        return errno;
+    }
+    volume_flush_status(&*target.volume)
+}
+
+/// What an admitted fsync still owes the device.
+pub(super) enum FsyncPlan {
+    /// Nothing: the object is memory-backed and every completed write is as
+    /// durable as it gets.
+    Done,
+    /// The volume's flush is memory-only (tmpfs): cheaper to run than to hand
+    /// off.
+    Inline(storage_owner::FsyncTarget),
+    /// Dirty drain, shared flush, and the device barrier of this volume, at
+    /// unbounded latency. Needs no storage gate held across I/O or syscalls,
+    /// so it runs on the fsync lane off the receive owner.
+    Barrier(storage_owner::FsyncTarget),
+}
 
 impl VfsState {
     fn emit_inotify_with_ctx(
@@ -322,18 +367,18 @@ impl VfsState {
         }
         // A Win32 directory watch needs the same "did this open create the
         // file" verdict as an inotify watch: without it `IN_CREATE` is never
-        // emitted and `FILE_ACTION_ADDED` is never delivered.
-        let check_create_existed = if (self.inotify.total_watch_count() > 0
-            || self.win32_dir_watches.has_any())
+        // emitted and `FILE_ACTION_ADDED` is never delivered. On FAT,
+        // `open_prepare_detailed` returns `(created, metadata, parent_node_id)`
+        // in the single open lookup; on non-FAT mounts, the check runs inside
+        // the same storage hold as `open_on_mount_with_drain` instead of a
+        // separate `path_metadata` pre-probe.
+        let watches_active =
+            self.inotify.total_watch_count() > 0 || self.win32_dir_watches.has_any();
+        let want_create_verdict = watches_active
             && (request.arg0 & linux_abi::O_CREAT) != 0
-            && !self.handles.contains_key(&request.arg3)
-        {
-            Some(path_metadata(path).is_ok())
-        } else {
-            None
-        };
-        match self.open_remote_checkpointed(request, path, request.arg0) {
-            Ok((id, immutable_boot_len)) => {
+            && !self.handles.contains_key(&request.arg3);
+        match self.open_remote_checkpointed(request, path, request.arg0, want_create_verdict) {
+            Ok((id, immutable_boot_len, open_inotify, created_override)) => {
                 let handle = &self.handles[&id];
                 response.remote_id = id;
                 response.handle_kind = handle_kind_u16(handle.kind);
@@ -369,16 +414,25 @@ impl VfsState {
                 // length, which used to leave every open description's length
                 // equal to its path length.
                 response.value = handle.len;
-                if matches!(handle.kind, RemoteKind::File | RemoteKind::Directory)
+                if watches_active
+                    && matches!(handle.kind, RemoteKind::File | RemoteKind::Directory)
                     && !has_proc_snapshot(id)
                     && !path.starts_with("/proc/")
                     && !path.starts_with("/sys/")
                 {
                     let is_dir = handle.kind == RemoteKind::Directory;
-                    if check_create_existed == Some(false) {
-                        self.emit_inotify(path, linux_abi::IN_CREATE, is_dir);
+                    let (ctx, created) = if let Some(info) = open_inotify {
+                        (info.as_tuple(), want_create_verdict && info.created)
+                    } else {
+                        (
+                            lock_vfs_storage().inotify_path_context_locked(path),
+                            want_create_verdict && created_override == Some(true),
+                        )
+                    };
+                    if created {
+                        self.emit_inotify_with_ctx(path, ctx, linux_abi::IN_CREATE, is_dir, 0, None);
                     }
-                    self.emit_inotify(path, linux_abi::IN_OPEN, is_dir);
+                    self.emit_inotify_with_ctx(path, ctx, linux_abi::IN_OPEN, is_dir, 0, None);
                 }
             }
             Err(errno) => {
@@ -528,7 +582,12 @@ impl VfsState {
             if closed.node != 0 {
                 lock_vfs_storage().unpin_node(closed.mount_id, closed.node);
             } else if closed.mount_id != 0 {
-                lock_vfs_storage().note_close_node(closed.path.as_str(), closed.writable);
+                let pending =
+                    lock_vfs_storage().note_close_node(closed.path.as_str(), closed.writable);
+                if let Some(pending) = pending {
+                    let _drain = storage_owner::lock_drain_gate();
+                    lock_vfs_storage().finish_pending_close_unlink(&pending);
+                }
             }
         }
     }
@@ -647,11 +706,7 @@ impl VfsState {
             let (resolved_mount_id, rel_path, key, _parent_key, caps, _is_immutable, _volume, read_map_source) =
                 storage.resolve_mount(path.as_str())?;
             let mount_generation = storage.mount_generation;
-            let in_shared_path = {
-                let mut shared = SHARED_PATH_FILES.lock();
-                shared.sync_generation(mount_generation);
-                shared.read_at(&key, 0, &mut []).is_some()
-            };
+            let in_shared_path = shared_path_files_has_key(&key, mount_generation);
             let in_bytes_cache = storage.file_bytes_cache.contains_key(&key);
             let mapped = if !caps.posix_nodes()
                 && !in_shared_path
@@ -874,13 +929,34 @@ impl VfsState {
         let read = if count == 0 {
             0
         } else {
-            match storage.read_file_slice_into(
+            let file_len = metadata.len;
+            match storage.read_file_slice_into_with_drain(
                 path,
-                metadata.len,
+                file_len,
                 span.offset,
                 library_read_output(response, count),
+                false,
             ) {
-                Ok(read) => read,
+                Ok(Some(read)) => read,
+                Ok(None) => {
+                    drop(storage);
+                    let _drain = storage_owner::lock_drain_gate();
+                    storage = lock_vfs_storage();
+                    match storage.read_file_slice_into_with_drain(
+                        path,
+                        file_len,
+                        span.offset,
+                        library_read_output(response, count),
+                        true,
+                    ) {
+                        Ok(Some(read)) => read,
+                        Ok(None) => unreachable!("drain_held=true must finish library read"),
+                        Err(errno) => {
+                            response.status = errno;
+                            return;
+                        }
+                    }
+                }
                 Err(errno) => {
                     response.status = errno;
                     return;
@@ -973,11 +1049,14 @@ impl VfsState {
             response.status = errno;
             return;
         }
+        drop(storage);
         let result = if node != 0 {
-            storage.shared_backing_node(mount_id, node)
+            lock_vfs_storage().shared_backing_node(mount_id, node)
         } else {
             let want_write = request.arg0 & VFS_SHARED_BACKING_FLAG_WRITE != 0;
-            storage.shared_backing_path(path.as_str(), want_write)
+            storage_owner::run_with_drain_retry(|storage, drain_held| {
+                storage.shared_backing_path_with_drain(path.as_str(), want_write, drain_held)
+            })
         };
         match result {
             Ok(backing) => {
@@ -1884,8 +1963,21 @@ impl VfsState {
         } else {
             None
         };
-        response.status = storage.unlink_path(path.as_str(), remove_dir);
-        drop(storage);
+        let status = match storage.unlink_path_with_drain(path.as_str(), remove_dir, false) {
+            Some(status) => {
+                drop(storage);
+                status
+            }
+            None => {
+                drop(storage);
+                let _drain = storage_owner::lock_drain_gate();
+                let mut storage = lock_vfs_storage();
+                storage
+                    .unlink_path_with_drain(path.as_str(), remove_dir, true)
+                    .expect("drain_held=true must finish unlink")
+            }
+        };
+        response.status = status;
         if response.status == 0 {
             if let Some(ctx) = pre_ctx {
                 self.emit_inotify_with_ctx(path.as_str(), ctx, linux_abi::IN_DELETE, remove_dir, 0, None);
@@ -2022,8 +2114,21 @@ impl VfsState {
                     response.status = EOVERFLOW;
                     return;
                 }
-                match storage.write_at_path(handle.path.as_str(), start, data) {
-                    Ok((written, new_len)) => (start, written, new_len),
+                match storage.write_at_path_with_drain(handle.path.as_str(), start, data, false) {
+                    Ok(Some((written, new_len))) => (start, written, new_len),
+                    Ok(None) => {
+                        drop(storage);
+                        let _drain = storage_owner::lock_drain_gate();
+                        let mut storage = lock_vfs_storage();
+                        match storage.write_at_path_with_drain(handle.path.as_str(), start, data, true) {
+                            Ok(Some((written, new_len))) => (start, written, new_len),
+                            Ok(None) => unreachable!("drain_held=true must finish write"),
+                            Err(errno) => {
+                                response.status = errno;
+                                return;
+                            }
+                        }
+                    }
                     Err(errno) => {
                         response.status = errno;
                         return;
@@ -2126,7 +2231,14 @@ impl VfsState {
                 .write_node(handle.mount_id, handle.node, Some(request.arg0), data)
                 .map(|(_, written, new_len)| (written, new_len))
         } else {
-            lock_vfs_storage().write_at_path(handle.path.as_str(), request.arg0, data)
+            storage_owner::run_with_drain_retry(|storage, drain_held| {
+                storage.write_at_path_with_drain(
+                    handle.path.as_str(),
+                    request.arg0,
+                    data,
+                    drain_held,
+                )
+            })
         };
         match result {
             Ok((written, new_len)) => {
@@ -2162,7 +2274,9 @@ impl VfsState {
         let result = if handle.node != 0 {
             lock_vfs_storage().truncate_node(handle.mount_id, handle.node, request.arg0)
         } else {
-            lock_vfs_storage().truncate_path(handle.path.as_str(), request.arg0)
+            storage_owner::run_with_drain_retry(|storage, drain_held| {
+                storage.truncate_path_with_drain(handle.path.as_str(), request.arg0, drain_held)
+            })
         };
         match result {
             Ok(actual_len) => {
@@ -2178,24 +2292,42 @@ impl VfsState {
         }
     }
 
-    pub(super) fn vfs_fsync(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+    /// Admits an fsync on the receive owner: captures the exact volume, key,
+    /// and mount generation without performing dirty drains, shared flushes,
+    /// broker syscalls, or media barriers. All I/O runs strictly before the
+    /// reply on the fsync lane (or inline fallback when saturated).
+    pub(super) fn fsync_admit(&mut self, request: &VfsIpcRequest) -> Result<FsyncPlan, i32> {
         let Some(handle) = self.handles.get(&request.remote_id) else {
-            response.status = EBADF;
-            return;
+            return Err(EBADF);
         };
         if handle.kind == RemoteKind::Device {
-            response.status = EINVAL;
-            return;
+            return Err(EINVAL);
         }
         if handle.node != 0 {
             // Memory-backed: a completed write is already as durable as it
             // gets, and the pinned node needs no path to flush.
-            return;
+            return Ok(FsyncPlan::Done);
         }
         let path = handle.path.clone();
-        if let Err(errno) = lock_vfs_storage().flush_path(path.as_str()) {
-            response.status = errno;
-        }
+        // Pure in-memory resolution; the gate is released before any flush.
+        let target = lock_vfs_storage().fsync_target(path.as_str())?;
+        Ok(if target.memory_only { FsyncPlan::Inline(target) } else { FsyncPlan::Barrier(target) })
+    }
+
+    /// Serves fsync on the receive owner: the dirty drain, shared flush, and
+    /// barrier run inline. This is the path for a saturated or unstartable
+    /// fsync lane, never an early reply.
+    pub(super) fn vfs_fsync(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
+        response.status = match self.fsync_admit(request) {
+            Ok(FsyncPlan::Done) => 0,
+            Ok(FsyncPlan::Inline(target)) => {
+                finish_fsync_target(&target, false, &mut Vec::new())
+            }
+            Ok(FsyncPlan::Barrier(target)) => {
+                finish_fsync_target(&target, true, &mut Vec::new())
+            }
+            Err(errno) => errno,
+        };
     }
 
     pub(super) fn vfs_renameat2(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
@@ -2230,7 +2362,22 @@ impl VfsState {
             None
         };
         let check = check_rename_permissions(&mut storage, &old_path, &new_path, request);
-        response.status = match check { Ok(()) => storage.rename_paths(&old_path, &new_path, no_replace), Err(e) => e };
+        let status = match check {
+            Ok(()) => match storage.rename_paths_with_drain(&old_path, &new_path, no_replace, false)
+            {
+                Some(status) => status,
+                None => {
+                    drop(storage);
+                    let _drain = storage_owner::lock_drain_gate();
+                    storage = lock_vfs_storage();
+                    storage
+                        .rename_paths_with_drain(&old_path, &new_path, no_replace, true)
+                        .expect("drain_held=true must finish rename")
+                }
+            },
+            Err(e) => e,
+        };
+        response.status = status;
         let new_ctx = if response.status == 0 && pre_old_ctx.is_some() {
             Some(storage.inotify_path_context_locked(&new_path))
         } else {

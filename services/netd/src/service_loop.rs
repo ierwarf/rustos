@@ -93,6 +93,7 @@ pub(super) fn run() {
         if register < 0 {
             return Err(io::Error::from_raw_os_error((-register).try_into().unwrap_or(libc::EIO)));
         }
+        cluster.prepare_inet().map_err(io::Error::from_raw_os_error)?;
         readiness_arena::init();
         socket_options_arena::init();
         init_udp_tx_region();
@@ -933,7 +934,9 @@ mod startup_publication_tests {
         let start = source.split("pub(super) fn run()").nth(1)
             .and_then(|body| body.split("/// Own health proof").next())
             .expect("netd startup source");
-        assert!(start.contains("register_service_endpoint(IPC_SERVICE_NETD"));
+        let registered = start.find("register_service_endpoint(IPC_SERVICE_NETD").unwrap();
+        let seeded = start.find("cluster.prepare_inet()").unwrap();
+        assert!(registered < seeded && seeded < start.find("start_blocking_workers()").unwrap());
         assert!(!start.contains("call_packet_broker("),
             "startup must not require NetPolicy before registration or reset a published lease");
         // Runtime lease serialization is also exercised by kernel-io-manager's

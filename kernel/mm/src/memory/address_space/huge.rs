@@ -202,13 +202,29 @@ impl ProcessAddressSpace {
         let mut cursor = start.as_u64() & !(ANON_HUGE_BYTES - 1);
         // Acquire lazily: ordinary 4 KiB ranges add no TLB lock or shootdown.
         let mut mutation: Option<AddressSpaceMutationGuard> = None;
+        let mut cached_p4 = usize::MAX;
+        let mut cached_pdpt: Option<PhysAddr> = None;
+        let mut cached_p3 = usize::MAX;
+        let mut cached_pd: Option<PhysAddr> = None;
         while cursor < end {
             let virt = VirtAddr::new(cursor);
-            let Some(pdpt) = read_user_table_entry(root, p4_index(virt))? else {
+            let p4 = p4_index(virt);
+            if p4 != cached_p4 {
+                cached_pdpt = read_user_table_entry(root, p4)?;
+                cached_p4 = p4;
+                cached_p3 = usize::MAX;
+                cached_pd = None;
+            }
+            let Some(pdpt) = cached_pdpt else {
                 cursor = ((cursor >> 39) + 1) << 39;
                 continue;
             };
-            let Some(pd) = read_user_table_entry(pdpt, p3_index(virt))? else {
+            let p3 = p3_index(virt);
+            if p3 != cached_p3 {
+                cached_pd = read_user_table_entry(pdpt, p3)?;
+                cached_p3 = p3;
+            }
+            let Some(pd) = cached_pd else {
                 cursor = ((cursor >> 30) + 1) << 30;
                 continue;
             };

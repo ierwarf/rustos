@@ -84,6 +84,7 @@ struct Mapped {
     policy: bool,
     recv_timeout: bool,
     local_fused: bool,
+    last_route: Option<(UdpLocalRouteWire, u32)>,
 }
 
 // SAFETY: the mapping belongs exclusively to NetState as RX producer and TX
@@ -234,6 +235,7 @@ impl RxRings {
                 policy: false,
                 recv_timeout: false,
                 local_fused: false,
+                last_route: None,
             };
             vec_idx
         } else {
@@ -246,6 +248,7 @@ impl RxRings {
                 policy: false,
                 recv_timeout: false,
                 local_fused: false,
+                last_route: None,
             });
             self.slots.len() - 1
         }
@@ -287,6 +290,7 @@ impl RxRings {
                 policy: false,
                 recv_timeout: false,
                 local_fused: false,
+                last_route: None,
             });
             idx
         };
@@ -307,10 +311,12 @@ impl RxRings {
             self.slots[vec_idx].policy = policy;
             self.slots[vec_idx].recv_timeout = recv_timeout;
             self.slots[vec_idx].local_fused = false;
+            self.slots[vec_idx].last_route = None;
             self.attached.insert(token, vec_idx);
         } else {
             let had_region = self.slots[vec_idx].region.take().is_some();
             self.slots[vec_idx].token = 0;
+            self.slots[vec_idx].last_route = None;
             if had_region {
                 self.slots[vec_idx].base = core::ptr::null_mut();
                 if let Some(pool) = self.pool.as_ref() {
@@ -346,6 +352,9 @@ impl RxRings {
         self.slots[vec_idx].policy = policy;
         self.slots[vec_idx].recv_timeout = recv_timeout;
         self.slots[vec_idx].apply_rx_flags();
+        if self.slots[vec_idx].last_route == Some((route, tx_flags)) {
+            return;
+        }
         let global_idx = self.slots[vec_idx].global_idx;
         if stream_tx::broker(
             NET_BROKER_OP_UDP_LOCAL_ROUTE,
@@ -356,6 +365,7 @@ impl RxRings {
         )
         .is_ok()
         {
+            self.slots[vec_idx].last_route = Some((route, tx_flags));
             self.slots[vec_idx].local_fused =
                 route.family != 0 && (route.flags & UDP_LOCAL_FLAG_RX_FUSED != 0);
         }
@@ -372,6 +382,7 @@ impl RxRings {
         };
         self.control(vec_idx, op, false)?;
         self.slots[vec_idx].local_fused = enabled;
+        self.slots[vec_idx].last_route = None;
         Ok(())
     }
 
@@ -382,6 +393,7 @@ impl RxRings {
             let had_region = self.slots[vec_idx].region.take().is_some();
             self.slots[vec_idx].token = 0;
             self.slots[vec_idx].local_fused = false;
+            self.slots[vec_idx].last_route = None;
             if had_region {
                 self.slots[vec_idx].base = core::ptr::null_mut();
                 if let Some(pool) = self.pool.as_ref() {
@@ -758,6 +770,7 @@ mod tests {
             policy: false,
             recv_timeout: false,
             local_fused: false,
+            last_route: None,
         };
         let tail = u32::MAX;
         let peer = inet_datagram::encode_inet_endpoint(

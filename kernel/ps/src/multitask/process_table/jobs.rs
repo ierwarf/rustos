@@ -18,6 +18,7 @@
 use super::*;
 use kernel_mm::api::address_space::ExecMemoryPolicy;
 mod policy;
+mod session_index;
 mod vfs_description;
 pub(super) use vfs_description::DescriptionLedger;
 pub use vfs_description::{
@@ -926,9 +927,9 @@ pub fn job_charge_client_session_token(
         .find_pid_slot(owner_pid, |object| !object.exiting)
         .map(|index| table.slots[index].generation)
         .ok_or(JobError::Stale)?;
-    if let Some(existing) = table.session_tokens.iter()
-        .find(|entry| entry.owner_pid == owner_pid && entry.token == token)
-    {
+    let mut index = session_index::lock();
+    if let Some(existing_idx) = index.find(&table.session_tokens, owner_pid, token) {
+        let existing = table.session_tokens[existing_idx];
         if existing.owner_generation != owner_generation
             || existing.client_pid != client_pid
             || existing.job != expected_job
@@ -956,17 +957,19 @@ pub fn job_charge_client_session_token(
         // Old refunded or canceled token, never reissued in this lifetime.
         return Err(JobError::Stale);
     }
-    let slot_index = table.session_tokens.iter()
-        .position(|entry| entry.owner_pid == 0)
-        .ok_or(JobError::Full)?;
     if !client_job_live_locked(&table, client_pid, expected_job) {
         return Err(JobError::Stale);
     }
     session_charge_preflight(&table, expected_job)?;
+    let slot_index = index
+        .alloc_empty(&table.session_tokens)
+        .ok_or(JobError::Full)?;
     adjust_session_chain(&mut table, expected_job, true);
     table.session_tokens[slot_index] = SessionToken {
         owner_pid, owner_generation, token, client_pid, job: expected_job,
     };
+    index.insert_allocated(slot_index, owner_pid, token);
+    drop(index);
     table.session_owners[owner_index] = SessionOwner {
         pid: owner_pid, generation: owner_generation, high_watermark: token,
     };
@@ -994,9 +997,8 @@ pub fn job_release_client_session_token(
             .position(|entry| entry.pid == 0)
             .ok_or(JobError::Full)?,
     };
-    if let Some(index) = table.session_tokens.iter()
-        .position(|entry| entry.owner_pid == owner_pid && entry.token == token)
-    {
+    let mut token_index = session_index::lock();
+    if let Some(index) = token_index.find(&table.session_tokens, owner_pid, token) {
         let existing = table.session_tokens[index];
         if expected_job.is_some_and(|job| job != existing.job) {
             return Err(JobError::Stale);
@@ -1004,6 +1006,8 @@ pub fn job_release_client_session_token(
         session_refund_preflight(&table, existing.job)?;
         adjust_session_chain(&mut table, existing.job, false);
         table.session_tokens[index] = SessionToken::EMPTY;
+        token_index.remove_cleared(&table.session_tokens, index, owner_pid, token);
+        drop(token_index);
         let info = session_info_locked(&table, existing.job)?;
         table.release_dead_jobs();
         table.session_owners[owner_index] = SessionOwner {
@@ -1013,6 +1017,7 @@ pub fn job_release_client_session_token(
         };
         return Ok(Some(info));
     }
+    drop(token_index);
     // If a caller claims a Job for an unknown token, do not accidentally
     // refund it; the cancellation receipt is jobless by construction.
     if expected_job.is_some() {
@@ -1080,6 +1085,7 @@ pub fn job_drain_client_session_tokens(owner_pid: Option<u64>) -> Result<u64, Jo
             *owner = SessionOwner::EMPTY;
         }
     }
+    session_index::lock().rebuild(&table.session_tokens);
     table.release_dead_jobs();
     Ok(drained)
 }

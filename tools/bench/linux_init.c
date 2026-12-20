@@ -1,7 +1,9 @@
 /* Minimal baseline-only PID 1. No RustOS DVM service or appliance is modified.
  * The exact ipcbench ELF also used by RustOS runs against ordinary Linux ABIs.
  */
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,17 @@ int main(void) {
         printf("linux-baseline: FAIL mount-proc errno=%d\n", errno);
         goto done;
     }
+    cpu_set_t allowed, expected;
+    CPU_ZERO(&allowed);
+    CPU_ZERO(&expected);
+    for (int cpu = 0; cpu < EXPECTED_VCPUS; ++cpu) CPU_SET(cpu, &expected);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0 ||
+        !CPU_EQUAL(&allowed, &expected)) {
+        puts("linux-baseline: FAIL affinity");
+        goto done;
+    }
+    printf("linux-baseline: affinity-cpus=%d\n", EXPECTED_VCPUS);
+    fflush(stdout);
     FILE *file = fopen("/suite", "r");
     if (!file || !fgets(suite, sizeof(suite), file)) {
         puts("linux-baseline: FAIL suite-file");

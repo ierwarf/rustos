@@ -13,6 +13,10 @@ class PairedReportTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        spec = importlib.util.spec_from_file_location('gap', TOOLS / 'summarize-perf-gap.py')
+        self.gap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.gap)
+        (self.root / 'requested-cpus.txt').write_text('8\n')
         (self.root / "elf.sha256").write_text("0" * 64 + "  perfmore.elf\n")
         for i in (1, 2):
             self.boot("B", i, i * 5000)
@@ -23,11 +27,12 @@ class PairedReportTest(unittest.TestCase):
         prefix.with_suffix(".exit").write_text("0\n")
         prefix.with_suffix(".samples").write_text(
             "gap: begin\n"
-            f"gap: read n=128 p50=1000 p95=2000 p99=3000 max={maximum} ns\n"
-            "gap: done\n"
+            + ''.join(f'gap: {case} n={n} p50=1000 p95=2000 p99=3000 max={maximum} ns\n'
+                      for case, n in self.gap.CASES.items())
+            + self.gap.CHECK + '\ngap: done\n'
         )
         if arm == "L":
-            prefix.with_suffix(".serial.log").write_text("gap-linux: child-status=0\n" + extra)
+            prefix.with_suffix(".serial.log").write_text("gap-linux: affinity-cpus=8\ngap-linux: child-status=0\n" + extra)
         else:
             prefix.with_suffix(".debug.log").write_text(
                 "user-debug payload=runtimed: reaped child pid=42 status=0x0 "
@@ -58,6 +63,19 @@ class PairedReportTest(unittest.TestCase):
         self.assertIn("10.000 → 24.000", result.stdout)
         self.assertIn("3.000 / 4.100", result.stdout)
 
+    def test_incomplete_or_wrong_topology_cannot_count_as_a_pair(self):
+        self.boot('L', 1, 4000)
+        self.boot('L', 2, 4100)
+        path = self.root / 'R-2.samples'
+        original = path.read_text()
+        for broken in ('gap: begin\ngap: done\n', original.replace(self.gap.CHECK, ''),
+                       original.replace('n=512', 'n=1', 1), original.replace(original.splitlines()[1] + '\n', '')):
+            path.write_text(broken)
+            self.assertNotEqual(self.compare().returncode, 0)
+        path.write_text(original)
+        self.boot('L', 1, 4000, 'gap-linux: affinity-cpus=1\n')
+        self.assertNotEqual(self.compare().returncode, 0)
+
     def test_exited_zero_does_not_override_a_contradictory_receipt(self):
         self.boot("L", 1, 4000, "gap-linux: child-status=512\n")
         self.boot("L", 2, 4100)
@@ -69,6 +87,16 @@ class PairedReportTest(unittest.TestCase):
 
 
 class InputTailReportTest(unittest.TestCase):
+    def test_wire_bounds(self):
+        spec = importlib.util.spec_from_file_location('tail', TOOLS / 'summarize-input-tail.py')
+        report = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(report)
+        for keys, key, bad in [(report.HANDOFF_IDS, 'kind', 0), (report.SAMPLE, 'k', 128),
+                               (report.SAMPLE, 'surface', 1 << 32), (report.SAMPLE, 'first', 1 << 64)]:
+            row = ' '.join(f'{k}={bad if key == k else 1}' for k in keys)
+            with self.assertRaises(ValueError):
+                report.fields(row, keys)
+
     def test_exact_frame_tail_join_and_missing_receipt(self):
         spec = importlib.util.spec_from_file_location(
             "input_tail", TOOLS / "summarize-input-tail.py"

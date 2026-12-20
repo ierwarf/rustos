@@ -60,6 +60,24 @@ then returns the data frame through the normal physical-frame lifecycle.
 ## 3. Fork transaction
 
 Fork has one all-or-nothing publication boundary: the child becomes runnable.
+The Linux caller registers a non-reused `PROCD_OP_FORK.arg5` cookie with
+its TID and exact process/MM identity before the detachable IPC. `procd`
+passes that cookie and the job's reply capability to the fork-only v6
+broker (`RustosProcForkBrokerArgs`). The broker checks the endpoint owner,
+received caller custody, all registers and arguments, and generation before claiming the one-shot
+request. Runnable/blocked scheduler observations grant no authority. The
+executor deposits only a **suspended** child identity. Only the caller taking
+that entry after a matching successful IPC reply can publish the VFS event,
+arm vfork completion if needed and activate the child. On error, timeout or
+thread cleanup the same registry entry is withdrawn: the withdrawing side
+terminates an already deposited child, or a late executor terminates the
+child it could not deposit. No registry guard spans IPC or termination.
+For vfork, shared-MM TID writes are prevalidated on the broker side but
+performed only on receipt, while the child is still suspended. Ordinary
+private child-TID copyout remains in the broker. Scheduler activation owns
+first-turn placement and remote notification. The parent does not separately
+force a local reschedule after activation; vfork still waits for exec or exit.
+
 The process-state lock and VMA writer form a single `mmap_lock`-equivalent
 transaction. Every live VMA is held at an odd publication sequence and all
 fault installers are drained before leaf cloning begins. Before the runnable
@@ -106,12 +124,24 @@ restoration is not required and must not be claimed. Both cases forbid a frame
 leak or runnable child with an incomplete ledger. `clone_user_space` cannot
 remain an immutable `&self` byte-copy helper for this transaction.
 
+### Initial stack is a VMA
+
+Spawn commit and exec publish the committed initial Linux stack (255 pages
+below the stack top, guard excluded) as a private anonymous VMA together with
+the image's writable segments. A resident leaf outside every VMA is not a COW
+candidate and is copied eagerly, so before this every fork copied 255 stack
+pages (about 1 MiB, 130-190 us of a 4 KiB-resident fork). The stack stays
+fully committed; nothing grows it, so the range is exact.
+
 ### Batched leaf duplication
 
 `clone_user_space_cow` walks the parent one leaf page-table page (512 entries)
-at a time. The parent hierarchy is scanned once to list leaf-bearing pages and
-count owned leaves (the child record vector is reserved exactly from that
-count; no per-leaf allocation, and no separate ownership/leaf collection).
+at a time. The parent hierarchy walk records leaf-bearing tables, not every
+leaf. A block journal grows only for shared leaves needing a parent mode
+change. The unpublished child PTs record the other installed leaves: rollback
+withdraws owned entries in reverse, releases inherited aliases by exact live
+key (including an alias promoted inline by another root's retirement), and
+returns eager copies. Immutable aliases remain under their backing leases.
 Within a page the PTE is read directly: the same read supplies the physical
 address and the flags, so a leaf costs no additional directory walk in pass 1.
 The child leaf table is ensured once per page through the ordinary
@@ -122,14 +152,15 @@ Pass 2 (parent write-protect) runs after every child record exists, grouped by
 page-table page, re-reads each live PTE (hardware accessed/dirty bits are not
 overwritten from a stale snapshot), clears `WRITABLE`, and records the old
 flags in the child record so rollback restores exactly the downgraded prefix.
-The exact shootdown still happens once, when the mutation guard drops.
+Only exact, already read-only COW leaves skip the downgrade; these are
+validated by `prepare_shared_alias_run` under the same writer hold. If no
+parent PTE changed, the never-loaded child owes no flush. Otherwise the one
+exact parent shootdown still precedes publication. Huge demotion completes
+its own flush before this transaction.
 
-Ledger transitions stay per frame and per mapping: each shared frame's
-descriptor, mapping record and root charge are individually owned state and
-are not batched. `prepare_shared_alias` already proves the parent's exact
-exclusive or shared mapping, so the separate `data_leaf_is_owned` probe is used
-only for eagerly copied leaves and to classify a refused alias
-(`InvalidFrameOwnership` versus `OutOfFrames`). The COW and eager-private
+Descriptor identities and alias records remain per mapping, with one root
+charge per prepared run. The separate `data_leaf_is_owned` probe is used
+only for eagerly copied leaves. The COW and eager-private
 region lists are consumed with a monotonic cursor (queries are ascending).
 
 ## 4. Present-write fault
@@ -145,7 +176,11 @@ rights, copies to a newly admitted frame, replaces the PTE, and acknowledges
 the exact invalidation before retiring its old shared reference.  If it sees
 that the frame has one remaining mapping, it may promote that exact COW leaf
 to writable only after the same VMA/ledger revalidation and invalidation
-protocol.  Concurrent writers, unmap, protect, exec, and exit either retry
+protocol. An empty reserve and a failed replacement allocation cannot deny
+a sole-survivor promotion. Only a copy actually needs the replacement. Both
+paths use the same pinned PTE and compare the entire observed word, allowing
+only hardware A/D changes and preserving them across the CAS.
+Concurrent writers, unmap, protect, exec, and exit either retry
 against the new leaf identity or fail closed; none may consume the same
 reference twice.
 

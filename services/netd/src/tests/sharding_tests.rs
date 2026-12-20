@@ -421,12 +421,8 @@ fn intra_shard_stream_fusion_works_for_migrated_loopback_pair() {
     assert!(state.stream_tx.is_fused(accepted));
     drop(state);
     drop(cluster);
-
-    // SAFETY: state and cluster (including StreamTx raw slot pointers) are dropped above.
-    unsafe {
-        let _ = libc::munmap(base_a, STREAM_RING_REGION_BYTES);
-        let _ = libc::munmap(base_b, STREAM_RING_REGION_BYTES);
-    }
+    // `insert_test_slot` hands ownership of `base_a`/`base_b` (`region: None`)
+    // to `MappedSlot`, whose `Drop` already unmaps both regions above.
 }
 
 #[test]
@@ -532,6 +528,31 @@ fn cross_shard_port_conflict_reuseaddr_and_ephemeral_uniqueness() {
     let close2 = NetdIpcRequest { socket_token: udp_rp2, ..NetdIpcRequest::default() };
     assert_eq!(socket_lifecycle::handle_close_in(&cluster, &close2, &mut close_resp), Ok(0));
     assert_eq!(cluster.flow_routes.read().get(&fk).copied(), None);
+}
+
+#[test]
+fn close_during_handoff_retries_without_retiring_the_live_identity() {
+    let cluster = ShardCluster::new_for_test(2);
+    let token = 0x594;
+    let req = NetdIpcRequest { socket_token: token, ..NetdIpcRequest::default() };
+    let mut reply = NetdIpcResponse::default();
+    // Bind/connect has taken the socket from the old shard, but has not
+    // installed it on the destination or changed the directory yet.
+    cluster.directory.insert_inet(token, 0).unwrap();
+    assert_eq!(socket_lifecycle::handle_close_in(&cluster, &req, &mut reply), Err(libc::EAGAIN));
+    assert_eq!(cluster.locate_socket(token), Some(SocketLocation::Inet(0)));
+    cluster.directory.with_write(|dir| {
+        let mut state = cluster.lock_shard_quiet(1);
+        assert!(state.inet.is_some());
+        insert_test_socket(dir, &mut state, token, linux_abi::AF_INET, linux_abi::SOCK_DGRAM, 0);
+        dir.set_inet_shard(token, 1);
+    });
+    let seq = cluster.shards[1].work_seq();
+    let publications = readiness::test_publications_for(token).len();
+    assert_eq!(socket_lifecycle::handle_close_in(&cluster, &req, &mut reply), Ok(0));
+    assert_eq!(cluster.locate_socket(token), None);
+    assert_eq!(readiness::test_publications_for(token).len(), publications + 1);
+    assert_ne!(cluster.shards[1].work_seq(), seq);
 }
 
 #[test]
@@ -798,9 +819,13 @@ fn arp_reply_and_na_frames_mirror_to_all_data_shards() {
     cluster.broadcast_neighbor_frame(&arp_reply);
     for shard_id in 1..cluster.shard_count() {
         assert!(cluster.shards[shard_id].has_inbox_work());
-        let mut inbox = cluster.shards[shard_id].rx_inbox.lock().unwrap();
-        let frame = inbox.pop_front().expect("mirrored arp reply");
-        assert_eq!(frame, arp_reply);
+        let shard = &cluster.shards[shard_id];
+        assert_eq!(shard.rx_inbox.lock().unwrap().front(), Some(&arp_reply));
+        // A neighbor frame may arrive before the first socket migrates.
+        // An uninitialized data stack leaves the inbox nonempty and makes
+        // the owner run continuously instead of returning to its wait.
+        crate::service_loop::run_shard_readiness_turn_in(&cluster, shard_id);
+        assert!(!shard.has_inbox_work());
     }
 
     // Confirm route_frame_with defaults ARP/unrouted frames to Shard 0.

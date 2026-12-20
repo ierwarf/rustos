@@ -4,6 +4,8 @@ from statistics import median
 import argparse
 import re
 
+if not __debug__:
+    raise SystemExit("This verifier requires Python assertions; disable -O/PYTHONOPTIMIZE")
 cli = argparse.ArgumentParser(description="Compare accepted Unix socket ancillary-data timings.")
 cli.add_argument("root", type=Path)
 cli.add_argument("boots", type=int)

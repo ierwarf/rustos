@@ -206,6 +206,32 @@ fn rpc_launch_is_not_committed_until_worker_finishes_and_is_replayable() {
 }
 
 #[test]
+fn reaped_before_finish_keeps_restart_backoff() {
+    let mut state = BrokerState {
+        launch_worker: crate::launch_worker::start(LaunchCalls {
+            spawn: |_, _, _| Ok(41),
+            charge_session: |_, _, _| Ok(()),
+            report_lease: |_, _, _| Ok(()),
+            bind_and_activate: |_, _, _| Ok(()),
+            await_endpoint: |_, _| Ok(()),
+            retire: |_, _| {},
+        }),
+        ..BrokerState::default()
+    };
+    begin_tracked_launch(&mut state, LaunchEntry { restart: true, ..entry() }).unwrap();
+    let LaunchProgress::Spawned { pid, record_ack } = wait_for_progress(&state) else { panic!() };
+    record_spawned_launch(&mut state, pid, record_ack);
+    let LaunchProgress::Finished { pid, result } = wait_for_progress(&state) else { panic!() };
+    assert_eq!(result, Ok(()));
+    crate::session::remove_running_process(&mut state, 41).unwrap();
+    crate::socket::schedule_launch_retry(&mut state, "app.desktop", libc::ECHILD);
+    let deadline = state.retry_after["app.desktop"];
+    finish_tracked_launch(&mut state, pid, result);
+    assert_eq!(state.retry_after["app.desktop"], deadline);
+    assert_eq!(state.launch_failure_counts["app.desktop"], 1);
+}
+
+#[test]
 fn unknown_automatic_launch_is_held_and_never_automatically_recreated() {
     let launch = entry();
     let mut state = BrokerState {

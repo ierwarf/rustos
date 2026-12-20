@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn only_read_only_inherited_cow_skips_parent_downgrade() {
+    for (mode, needed) in [
+        (COW_USER_LEAF, false),
+        (COW_USER_LEAF | PageTableFlags::WRITABLE, true),
+        (PageTableFlags::WRITABLE, true),
+        (PageTableFlags::empty(), true),
+    ] {
+        let leaf = PendingSharedLeaf {
+            parent_flags: mode | PageTableFlags::ACCESSED | PageTableFlags::DIRTY,
+            ..PendingSharedLeaf::EMPTY
+        };
+        assert_eq!(leaf.needs_downgrade(), needed);
+    }
+}
+
+#[test]
 fn fork_journal_keeps_exact_rollback_order_across_block_boundaries() {
     let mut journal = ForkJournal { blocks: Vec::new(), len: 0 };
     for start in (0..768).step_by(64) {

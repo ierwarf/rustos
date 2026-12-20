@@ -154,7 +154,9 @@ impl UserVmaMap {
         self.find_between(start, upper_bound, len, alignment)
             .or_else(|| {
                 (start > lower_bound)
-                    .then(|| self.find_between(lower_bound, start, len, alignment))
+                    // A hint is not an obstacle. The only fitting gap can
+                    // straddle it when the first search ran out of space.
+                    .then(|| self.find_between(lower_bound, upper_bound, len, alignment))
                     .flatten()
             })
     }
@@ -280,6 +282,12 @@ mod tests {
         map.remove_range(0x2000, 0x3000);
         assert!(!map.is_covered(0x1000, 0x5000));
         assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn next_fit_wrap_does_not_split_a_free_gap_at_the_hint() {
+        let map = UserVmaMap::new();
+        assert_eq!(map.next_fit_with_wrap(0x1000, 0x6000, 0x3000, 0x5000, 0x1000), Some(0x1000));
     }
 
     #[test]

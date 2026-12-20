@@ -1,6 +1,7 @@
 use rustos_user_abi::syscall::{
-    VfsIpcRequest, SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_PATH_CAPACITY,
+    VfsIpcRequest, VfsIpcResponse, SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_PATH_CAPACITY,
     VFS_IPC_ABI_VERSION, VFS_IPC_PATH_CAPACITY, VFS_IPC_REQUEST_PAYLOAD_CAPACITY,
+    VFS_IPC_RESPONSE_HEADER_BYTES,
 };
 
 use crate::EINVAL;
@@ -94,6 +95,20 @@ pub fn validate_vfs_request(request: &VfsIpcRequest) -> Result<(), i32> {
     Ok(())
 }
 
+/// The terminal reply of an operation that returns no data: the response
+/// header with `version`, `op` and `status` set and every other field zero, the
+/// exact bytes `exact_control` operations send. A reply lane worker builds it
+/// without a 64 KiB response buffer.
+pub fn vfs_status_reply(op: u16, status: i32) -> [u8; VFS_IPC_RESPONSE_HEADER_BYTES] {
+    use core::mem::offset_of;
+    let mut bytes = [0_u8; VFS_IPC_RESPONSE_HEADER_BYTES];
+    let mut put = |offset: usize, field: &[u8]| bytes[offset..offset + field.len()].copy_from_slice(field);
+    put(offset_of!(VfsIpcResponse, version), &VFS_IPC_ABI_VERSION.to_ne_bytes());
+    put(offset_of!(VfsIpcResponse, op), &op.to_ne_bytes());
+    put(offset_of!(VfsIpcResponse, status), &status.to_ne_bytes());
+    bytes
+}
+
 /// Cold fault reads require an exact demand-eligible file, whereas the warmer
 /// intentionally opens before it knows the identity. Do not let a malformed
 /// cold request silently become a path-only warm read.
@@ -144,6 +159,41 @@ mod tests {
         let bytes = (VfsFileIdentityWire { flags: VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, ..identity }).to_bytes();
         request.payload[..bytes.len()].copy_from_slice(&bytes);
         assert_eq!(cold_library_identity(&request, 8), Err(EINVAL));
+    }
+
+    #[test]
+    fn a_status_reply_is_the_zeroed_header_with_only_version_op_and_status() {
+        let mut full = VfsIpcResponse {
+            version: 0,
+            op: 0,
+            status: 0,
+            handle_kind: 0,
+            reply_flags: 0,
+            payload_len: 0,
+            remote_id: 0,
+            value: 0,
+            aux: 0,
+            payload: [0; rustos_user_abi::syscall::VFS_IPC_PAYLOAD_CAPACITY],
+        };
+        full.version = VFS_IPC_ABI_VERSION;
+        full.op = rustos_user_abi::syscall::VFS_IPC_OP_FSYNC;
+        full.status = EINVAL;
+        // SAFETY: `VfsIpcResponse` is an all-integer `repr(C)` struct with no
+        // padding between the fields that precede the payload.
+        let wire = unsafe {
+            core::slice::from_raw_parts(
+                (&full as *const VfsIpcResponse).cast::<u8>(),
+                VFS_IPC_RESPONSE_HEADER_BYTES,
+            )
+        };
+        assert_eq!(
+            &vfs_status_reply(rustos_user_abi::syscall::VFS_IPC_OP_FSYNC, EINVAL)[..],
+            wire
+        );
+        assert_eq!(
+            vfs_status_reply(rustos_user_abi::syscall::VFS_IPC_OP_FSYNC, 0)[4..8],
+            [0; 4]
+        );
     }
 
     #[test]

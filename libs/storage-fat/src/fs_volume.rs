@@ -157,7 +157,179 @@ fn entry_to_metadata<D: BlockDevice>(
     }
 }
 
+/// Outcome of [`FatVolume::open_prepare_detailed`], returning creation and
+/// parent-directory identity alongside the opened entry's metadata so callers
+/// with directory watches do not repeat path lookups.
+#[derive(Clone, Copy, Debug)]
+pub struct FatOpenOutcome {
+    pub metadata: FsMetadata,
+    pub created: bool,
+    pub parent_node_id: u64,
+}
+
 impl<D: BlockDevice> FatVolume<D> {
+    /// Opens or creates `path` in a single directory walk/lookup and returns
+    /// whether the entry was newly created together with its parent directory's
+    /// canonical `node_id`.
+    pub fn open_prepare_detailed(
+        &self,
+        path: &str,
+        opts: FsOpenOptions,
+    ) -> Result<FatOpenOutcome, FsError> {
+        let mutating = opts.create || opts.create_new || opts.truncate || opts.write || opts.append;
+        if self.read_only && mutating {
+            return Err(FsError::ReadOnly);
+        }
+        let normalized = normalize_fat_path_cow(path);
+        if normalized.is_empty() {
+            if opts.create_new {
+                return Err(FsError::AlreadyExists);
+            }
+            if opts.write || opts.truncate || opts.append {
+                return Err(FsError::IsADirectory);
+            }
+            return Ok(FatOpenOutcome {
+                metadata: root_metadata(self.read_only),
+                created: false,
+                parent_node_id: 0,
+            });
+        }
+        let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
+        let fs = self.lock_fs();
+        let cluster_size = u64::from(fs.cluster_size());
+        let (dir, parent_canon, lookup) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit {
+                dir,
+                parent_canon,
+                entry,
+            } => (dir, parent_canon, entry),
+            crate::WarmDirLookup::DirOnly { dir, parent_canon } => {
+                let entry = self.lookup_entry_in_dir(&dir, child);
+                (dir, parent_canon, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
+                let entry = self.lookup_entry_in_dir(&dir, child);
+                (dir, parent_canon, entry)
+            }
+        };
+        let parent_node_id = node_id_for_canonical(&parent_canon);
+        let limit = self.max_dir_entries();
+        match lookup {
+            Ok(entry) => {
+                if opts.create_new {
+                    return Err(FsError::AlreadyExists);
+                }
+                if entry.is_dir() {
+                    if opts.write || opts.truncate || opts.append {
+                        return Err(FsError::IsADirectory);
+                    }
+                    let canon = append_canonical(&parent_canon, &entry.file_name());
+                    return Ok(FatOpenOutcome {
+                        metadata: entry_to_metadata(&entry, &canon, cluster_size, self.read_only),
+                        created: false,
+                        parent_node_id,
+                    });
+                }
+                if (opts.write || opts.truncate || opts.append)
+                    && entry.attributes().contains(FileAttributes::READ_ONLY)
+                {
+                    return Err(FsError::PermissionDenied);
+                }
+                let canon = append_canonical(&parent_canon, &entry.file_name());
+                let mut meta = entry_to_metadata(&entry, &canon, cluster_size, self.read_only);
+                if opts.truncate {
+                    let mut file = entry.to_file();
+                    file.truncate().map_err(map_fat_error)?;
+                    file.flush().map_err(map_fat_error)?;
+                    meta.len = 0;
+                    meta.allocation_size = 0;
+                }
+                Ok(FatOpenOutcome {
+                    metadata: meta,
+                    created: false,
+                    parent_node_id,
+                })
+            }
+            Err(fatfs::Error::NotFound) => {
+                if !(opts.create || opts.create_new) {
+                    return Err(FsError::NotFound);
+                }
+                let _ = limit;
+                if child.is_ascii() {
+                    self.create_file_in_indexed_dir(&dir, child).map_err(map_fat_error)?;
+                } else {
+                    self.create_file_in_dir(&dir, child).map_err(map_fat_error)?;
+                }
+                let canon = append_canonical(&parent_canon, child);
+                Ok(FatOpenOutcome {
+                    metadata: FsMetadata {
+                        node_id: node_id_for_canonical(&canon),
+                        kind: FsNodeKind::File,
+                        len: 0,
+                        allocation_size: 0,
+                        nlink: 1,
+                        mode: if self.read_only { 0o100444 } else { 0o100644 },
+                        uid: 0,
+                        gid: 0,
+                        dos_attrs: 0,
+                        atime: FsTimestamp::default(),
+                        mtime: FsTimestamp::default(),
+                        ctime: FsTimestamp::default(),
+                        crtime: FsTimestamp::default(),
+                    },
+                    created: true,
+                    parent_node_id,
+                })
+            }
+            Err(err) => Err(map_fat_error(err)),
+        }
+    }
+
+    /// Resolves `path`'s metadata and its parent directory's canonical `node_id`
+    /// in a single warm directory lookup.
+    pub fn metadata_and_parent(&self, path: &str) -> Result<(FsMetadata, u64), FsError> {
+        let normalized = normalize_fat_path_cow(path);
+        if normalized.is_empty() {
+            return Ok((root_metadata(self.read_only), 0));
+        }
+        let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
+        let fs = self.lock_fs();
+        let cluster_size = u64::from(fs.cluster_size());
+        let (parent_canon, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit {
+                parent_canon,
+                entry,
+                ..
+            } => (parent_canon, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, parent_canon } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (parent_canon, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (parent_canon, entry)
+            }
+        };
+        let parent_node_id = node_id_for_canonical(&parent_canon);
+        let canon = append_canonical(&parent_canon, &entry.file_name());
+        Ok((
+            entry_to_metadata(&entry, &canon, cluster_size, self.read_only),
+            parent_node_id,
+        ))
+    }
+
     fn open_dir_checked<'a>(
         &self,
         fs: &'a FatFs<D>,
@@ -273,19 +445,7 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
     }
 
     fn metadata(&self, path: &str) -> Result<FsMetadata, FsError> {
-        let normalized = normalize_fat_path_cow(path);
-        if normalized.is_empty() {
-            return Ok(root_metadata(self.read_only));
-        }
-        let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
-        let fs = self.lock_fs();
-        let cluster_size = u64::from(fs.cluster_size());
-        let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
-        let canon = append_canonical(&parent_canon, &entry.file_name());
-        Ok(entry_to_metadata(&entry, &canon, cluster_size, self.read_only))
+        self.metadata_and_parent(path).map(|(meta, _)| meta)
     }
 
     fn read_dir(&self, path: &str) -> Result<Vec<FsDirEntry>, FsError> {
@@ -344,78 +504,7 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
     }
 
     fn open_prepare(&self, path: &str, opts: FsOpenOptions) -> Result<FsMetadata, FsError> {
-        let mutating = opts.create || opts.create_new || opts.truncate || opts.write || opts.append;
-        if self.read_only && mutating {
-            return Err(FsError::ReadOnly);
-        }
-        let normalized = normalize_fat_path_cow(path);
-        if normalized.is_empty() {
-            if opts.create_new {
-                return Err(FsError::AlreadyExists);
-            }
-            if opts.write || opts.truncate || opts.append {
-                return Err(FsError::IsADirectory);
-            }
-            return Ok(root_metadata(self.read_only));
-        }
-        let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
-        let fs = self.lock_fs();
-        let cluster_size = u64::from(fs.cluster_size());
-        let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
-        let limit = self.max_dir_entries();
-        match self.lookup_entry_in_dir(&dir, child) {
-            Ok(entry) => {
-                if opts.create_new {
-                    return Err(FsError::AlreadyExists);
-                }
-                if entry.is_dir() {
-                    if opts.write || opts.truncate || opts.append {
-                        return Err(FsError::IsADirectory);
-                    }
-                    let canon = append_canonical(&parent_canon, &entry.file_name());
-                    return Ok(entry_to_metadata(&entry, &canon, cluster_size, self.read_only));
-                }
-                if (opts.write || opts.truncate || opts.append)
-                    && entry.attributes().contains(FileAttributes::READ_ONLY)
-                {
-                    return Err(FsError::PermissionDenied);
-                }
-                let canon = append_canonical(&parent_canon, &entry.file_name());
-                let mut meta = entry_to_metadata(&entry, &canon, cluster_size, self.read_only);
-                if opts.truncate {
-                    let mut file = entry.to_file();
-                    file.truncate().map_err(map_fat_error)?;
-                    file.flush().map_err(map_fat_error)?;
-                    meta.len = 0;
-                    meta.allocation_size = 0;
-                }
-                Ok(meta)
-            }
-            Err(fatfs::Error::NotFound) => {
-                if !(opts.create || opts.create_new) {
-                    return Err(FsError::NotFound);
-                }
-                let _ = limit;
-                self.create_file_in_dir(&dir, child).map_err(map_fat_error)?;
-                let canon = append_canonical(&parent_canon, child);
-                Ok(FsMetadata {
-                    node_id: node_id_for_canonical(&canon),
-                    kind: FsNodeKind::File,
-                    len: 0,
-                    allocation_size: 0,
-                    nlink: 1,
-                    mode: if self.read_only { 0o100444 } else { 0o100644 },
-                    uid: 0,
-                    gid: 0,
-                    dos_attrs: 0,
-                    atime: FsTimestamp::default(),
-                    mtime: FsTimestamp::default(),
-                    ctime: FsTimestamp::default(),
-                    crtime: FsTimestamp::default(),
-                })
-            }
-            Err(err) => Err(map_fat_error(err)),
-        }
+        self.open_prepare_detailed(path, opts).map(|outcome| outcome.metadata)
     }
 
     fn read_at(&self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
@@ -425,10 +514,25 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
+        let (_dir, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { dir, entry, .. } => (dir, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+        };
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
         }
@@ -466,10 +570,25 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
+        let (_dir, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { dir, entry, .. } => (dir, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+        };
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
         }
@@ -543,10 +662,25 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
+        let (_dir, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { dir, entry, .. } => (dir, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+        };
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
         }
@@ -603,10 +737,25 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
+        let (dir, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { dir, entry, .. } => (dir, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+        };
         if entry.is_dir() {
             return Err(FsError::IsADirectory);
         }
@@ -620,7 +769,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
             return Err(map_fat_error(err));
         }
         self.remove_indexed_entry(cluster_key, child, start_off, end_off, short_name);
-        self.device.lock().dir_cache.clear();
+        // Deleting a regular file cannot change any directory path or cluster,
+        // so preserve `dir_cache` (avoids wiping parent caches and an extra lock).
         fs.flush_disk().map_err(map_fat_error)?;
         Ok(())
     }
@@ -635,10 +785,25 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
+        let (dir, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { dir, entry, .. } => (dir, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+        };
         if !entry.is_dir() {
             return Err(FsError::NotADirectory);
         }
@@ -673,10 +838,29 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (dst_parent, dst_name) =
             split_parent_child(dst_norm.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (src_dir, src_parent_canon) = self.open_dir_checked(&fs, src_parent)?;
-        let src_entry = self
-            .lookup_rename_entry_in_dir(&src_dir, src_name)
-            .map_err(map_fat_error)?;
+        let (src_dir, src_parent_canon, src_entry) = match self
+            .open_dir_and_lookup_warm(&fs, src_parent, src_name, true)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit {
+                dir,
+                parent_canon,
+                entry,
+            } => (dir, parent_canon, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, parent_canon } => {
+                let entry = self
+                    .lookup_rename_entry_in_dir(&dir, src_name)
+                    .map_err(map_fat_error)?;
+                (dir, parent_canon, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, parent_canon) = self.open_dir_checked(&fs, src_parent)?;
+                let entry = self
+                    .lookup_rename_entry_in_dir(&dir, src_name)
+                    .map_err(map_fat_error)?;
+                (dir, parent_canon, entry)
+            }
+        };
         let src_is_dir = src_entry.is_dir();
         let src_exact = src_entry.file_name();
         let src_canon = append_canonical(&src_parent_canon, &src_exact);
@@ -686,10 +870,24 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         drop(src_entry);
 
         let same_parent = src_parent == dst_parent;
-        let (dst_dir, dst_parent_canon) = if same_parent {
-            (src_dir.clone(), src_parent_canon)
+        let (dst_dir, dst_parent_canon, pre_dst_lookup) = if same_parent {
+            (src_dir.clone(), src_parent_canon, None)
         } else {
-            self.open_dir_checked(&fs, dst_parent)?
+            match self
+                .open_dir_and_lookup_warm(&fs, dst_parent, dst_name, true)
+                .map_err(map_fat_error)?
+            {
+                crate::WarmDirLookup::Hit {
+                    dir,
+                    parent_canon,
+                    entry,
+                } => (dir, parent_canon, Some(entry)),
+                crate::WarmDirLookup::DirOnly { dir, parent_canon } => (dir, parent_canon, None),
+                crate::WarmDirLookup::Miss => {
+                    let (dir, parent_canon) = self.open_dir_checked(&fs, dst_parent)?;
+                    (dir, parent_canon, None)
+                }
+            }
         };
         // Moving a directory below itself would detach the subtree into an
         // unreachable cycle that fatfs does not detect.
@@ -717,7 +915,11 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
                 dev.dir_index.remove(&dst_cluster);
             }
         };
-        match self.lookup_rename_entry_in_dir(&dst_dir, dst_name) {
+        let dst_lookup = match pre_dst_lookup {
+            Some(entry) => entry,
+            None => self.lookup_rename_entry_in_dir(&dst_dir, dst_name),
+        };
+        match dst_lookup {
             Ok(dst_entry) => {
                 let dst_canon = append_canonical(&dst_parent_canon, &dst_entry.file_name());
                 if dst_canon == src_canon {
@@ -822,10 +1024,25 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         }
         let (parent, child) = split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
         let fs = self.lock_fs();
-        let (dir, _) = self.open_dir_checked(&fs, parent)?;
-        let entry = self
-            .lookup_entry_in_dir(&dir, child)
-            .map_err(map_fat_error)?;
+        let (_dir, entry) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { dir, entry, .. } => (dir, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                let entry = self
+                    .lookup_entry_in_dir(&dir, child)
+                    .map_err(map_fat_error)?;
+                (dir, entry)
+            }
+        };
         if entry.is_dir() {
             return Err(FsError::Unsupported);
         }
@@ -851,11 +1068,18 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
     }
 
     fn flush(&self) -> Result<(), FsError> {
-        let fs = self.lock_fs();
-        fs.flush_disk().map_err(map_fat_error)?;
-        let mut dev = self.device.lock();
-        dev.flush_dirty().map_err(FsError::Io)?;
-        dev.device.flush().map_err(FsError::Io)
+        {
+            let fs = self.lock_fs();
+            fs.flush_disk().map_err(map_fat_error)?;
+        }
+        // Release `self.fs` before flushing dirty blocks to the device.
+        // `flush_and_barrier` serializes writeback and the media barrier under
+        // `flush_mu` while releasing `self.device` across decoupled
+        // `write_batch` and `barrier` callbacks so concurrent opens, metadata
+        // queries, and cache-hit reads proceed without blocking.
+        self.device
+            .flush_and_barrier(self.barrier.as_ref())
+            .map_err(FsError::Io)
     }
 }
 
@@ -873,6 +1097,95 @@ mod tests {
     #[test]
     fn fat_volume_implements_send_sync_fs_volume() {
         assert_send_sync::<FatVolume<MemBlockDevice>>();
+    }
+
+    #[test]
+    fn warm_open_prepare_handles_nested_hit_miss_and_create() {
+        let vol = FatVolume::new(format_disk(512, 4096, 0x2222_3333)).unwrap();
+        vol.mkdir("vfs-fsync-tail").unwrap();
+        let create = FsOpenOptions {
+            create: true,
+            write: true,
+            ..Default::default()
+        };
+        let ro = FsOpenOptions::default();
+
+        // Cold create populates dir_cache and dir_index.
+        let created = vol.open_prepare("vfs-fsync-tail/sentinel", create).unwrap();
+        assert_eq!(created.kind, FsNodeKind::File);
+        vol.write_at("vfs-fsync-tail/sentinel", 0, b"warm-ok").unwrap();
+
+        // Warm positive hit (case-insensitive) via single-lock path.
+        let hit = vol.open_prepare("VFS-FSYNC-TAIL/SENTINEL", ro).unwrap();
+        assert_eq!(hit.len, 7);
+        assert_eq!(hit.node_id, created.node_id);
+
+        // Warm negative hit returns NotFound without re-walking media.
+        assert_eq!(
+            vol.open_prepare("vfs-fsync-tail/absent", ro),
+            Err(FsError::NotFound)
+        );
+
+        // Create immediately after warm negative hit reuses the cached dir.
+        let second = vol.open_prepare("vfs-fsync-tail/absent", create).unwrap();
+        assert_eq!(second.len, 0);
+        assert_ne!(second.node_id, hit.node_id);
+
+        // Verify the newly created file is found on the next warm lookup.
+        let second_hit = vol.open_prepare("vfs-fsync-tail/absent", ro).unwrap();
+        assert_eq!(second_hit.node_id, second.node_id);
+
+        // Non-ASCII fallback still resolves cleanly.
+        let unicode = vol.open_prepare("vfs-fsync-tail/café.txt", create).unwrap();
+        assert_eq!(unicode.len, 0);
+        assert_eq!(
+            vol.open_prepare("vfs-fsync-tail/café.txt", ro).unwrap().node_id,
+            unicode.node_id
+        );
+    }
+
+    #[test]
+    fn open_prepare_detailed_and_metadata_and_parent_report_exact_identity() {
+        let vol = FatVolume::new(format_disk(512, 4096, 0x7a7a_1234)).unwrap();
+        let create = FsOpenOptions {
+            create: true,
+            write: true,
+            ..FsOpenOptions::default()
+        };
+        // Direct child of root: parent_node_id is root (1).
+        let first = vol.open_prepare_detailed("alpha.txt", create).unwrap();
+        assert!(first.created);
+        assert_eq!(first.parent_node_id, 1);
+        let second = vol.open_prepare_detailed("ALPHA.TXT", create).unwrap();
+        assert!(!second.created);
+        assert_eq!(second.parent_node_id, 1);
+        assert_eq!(second.metadata.node_id, first.metadata.node_id);
+
+        let (meta, parent_id) = vol.metadata_and_parent("alpha.txt").unwrap();
+        assert_eq!(meta.node_id, first.metadata.node_id);
+        assert_eq!(parent_id, 1);
+
+        // Nested directory child: parent_node_id matches directory metadata node_id.
+        FsVolume::mkdir(&vol, "SubDir").unwrap();
+        let dir_meta = FsVolume::metadata(&vol, "subdir").unwrap();
+        let nested = vol.open_prepare_detailed("subdir/item.bin", create).unwrap();
+        assert!(nested.created);
+        assert_eq!(nested.parent_node_id, dir_meta.node_id);
+        let (nested_meta, nested_parent) = vol.metadata_and_parent("SUBDIR/ITEM.BIN").unwrap();
+        assert_eq!(nested_meta.node_id, nested.metadata.node_id);
+        assert_eq!(nested_parent, dir_meta.node_id);
+
+        // Warm rename and unlink succeed and preserve lookup accuracy.
+        FsVolume::rename(&vol, "subdir/item.bin", "subdir/moved.bin", true, true).unwrap();
+        assert_eq!(FsVolume::metadata(&vol, "subdir/item.bin"), Err(FsError::NotFound));
+        assert!(vol.metadata_and_parent("subdir/moved.bin").is_ok());
+        FsVolume::unlink(&vol, "subdir/moved.bin").unwrap();
+        assert_eq!(FsVolume::metadata(&vol, "subdir/moved.bin"), Err(FsError::NotFound));
+
+        // Root has parent_node_id 0.
+        let (root_meta, root_parent) = vol.metadata_and_parent("").unwrap();
+        assert_eq!(root_meta.node_id, 1);
+        assert_eq!(root_parent, 0);
     }
 
     #[test]

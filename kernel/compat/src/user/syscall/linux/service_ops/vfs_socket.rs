@@ -441,7 +441,12 @@ pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
         if let multitask::KernelHandle::RemoteVfs(remote) = &closed_handle {
             let id = remote.remote_id();
             let is_render = crate::user::sysops::render_node::is_render_handle(remote);
+            let is_inotify = remote.kind() == multitask::RemoteVfsHandleKind::Inotify;
             if release_remote_vfs_descriptor_ref(id)? {
+                if is_inotify {
+                    let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+                    super::super::kernel_vfs::inotify::remove_instance(epoch, id);
+                }
                 // Path-backed files can be renamed only after vfsd retires
                 // the old description. Unlike background exit cleanup, the
                 // explicit close must acknowledge that mutation to the caller.
@@ -3037,6 +3042,10 @@ pub fn purge_closed_console_handles(handles: Vec<multitask::ConsoleHandle>, _bou
 
 fn release_remote_vfs_handle(remote_id: u64, bounded: bool) {
     if release_remote_vfs_descriptor_ref(remote_id) == Ok(true) {
+        if super::super::kernel_vfs::inotify::has_instances() {
+            let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+            super::super::kernel_vfs::inotify::remove_instance(epoch, remote_id);
+        }
         let _ = if bounded {
             call_vfs_remote_close_bounded(remote_id)
         } else {
@@ -3248,6 +3257,16 @@ pub fn syscall_linux_inotify_add_watch(fd: u64, pathname: u64, mask: u64) -> u64
             return Err(LINUX_EINVAL);
         }
         let path = copy_current_user_path(pathname, VFS_IPC_PATH_CAPACITY)?;
+        let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+        if let Some(local) = super::super::kernel_vfs::try_inotify_add_watch(
+            epoch,
+            remote.remote_id(),
+            i64::from(linux_abi::AT_FDCWD),
+            &path,
+            mask_u32,
+        ) {
+            return local.map(|wd| wd as u64);
+        }
         let mut request = new_vfs_request(VFS_IPC_OP_INOTIFY_ADD_WATCH);
         request.fd = fd;
         request.remote_id = remote.remote_id();
@@ -3264,6 +3283,10 @@ pub fn syscall_linux_inotify_rm_watch(fd: u64, wd: u64) -> u64 {
         if wd_i32 <= 0 {
             return Err(LINUX_EINVAL);
         }
+        if super::super::kernel_vfs::inotify::is_tmpfs_wd(wd_i32) {
+            let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+            return super::super::kernel_vfs::inotify::rm_watch(epoch, remote.remote_id(), wd_i32);
+        }
         call_vfs_fd_status(VFS_IPC_OP_INOTIFY_RM_WATCH, fd, remote.remote_id(), |request| {
             request.arg0 = u64::from(wd_i32 as u32);
         })
@@ -3276,11 +3299,14 @@ pub(super) fn try_inotify_fionread(fd: u64, arg: u64) -> Option<u64> {
         return None;
     }
     Some(linux_unit_result((|| {
+        let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+        let local_bytes = super::super::kernel_vfs::inotify::pending_bytes(epoch, remote.remote_id());
         let mut request = new_vfs_request(VFS_IPC_OP_FCNTL);
         request.fd = fd;
         request.remote_id = remote.remote_id();
         request.arg0 = linux_abi::FIONREAD;
-        let bytes = call_vfs_checked(&request)?.value.min(i32::MAX as u64) as i32;
+        let remote_bytes = call_vfs_checked(&request)?.value as usize;
+        let bytes = local_bytes.saturating_add(remote_bytes).min(i32::MAX as usize) as i32;
         write_user_bytes_as(arg, &bytes.to_le_bytes())
     })()))
 }
@@ -3325,7 +3351,18 @@ fn read_inotify_vfs_pinned(
         write_user_bytes_as(user_ptr, &response.payload[..count])?;
         Ok(count as u64)
     };
+    let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+    let mut local_buf = [0_u8; 512];
+    let local_cap = user_len.min(local_buf.len());
     loop {
+        if let Some(count) = super::super::kernel_vfs::inotify::drain_events(
+            epoch,
+            remote_id,
+            &mut local_buf[..local_cap],
+        )? {
+            write_user_bytes_as(user_ptr, &local_buf[..count])?;
+            return Ok(count as u64);
+        }
         let response = issue_read()?;
         match check_ipc_status(response.status) {
             Ok(()) => return copy_events(&response),
@@ -3352,16 +3389,27 @@ fn read_inotify_vfs_pinned(
             &observation,
         )?;
         let waiters = WaitsetWaitersGuard(task_id);
+        let inotify_waiters = super::super::kernel_vfs::inotify::WaiterGuard::register_vfsd_ids(
+            task_id,
+            epoch,
+            core::iter::once(remote_id),
+        );
+        if super::super::kernel_vfs::inotify::pending_bytes(epoch, remote_id) > 0 {
+            continue;
+        }
         let second = issue_read()?;
         match check_ipc_status(second.status) {
             Ok(()) => return copy_events(&second),
             Err(LINUX_EAGAIN) => {}
             Err(errno) => return Err(errno),
         }
-        if second.aux.max(1) != observation[0].generation {
+        if second.aux.max(1) != observation[0].generation
+            || super::super::kernel_vfs::inotify::pending_bytes(epoch, remote_id) > 0
+        {
             continue;
         }
         if !multitask::arm_block_current_task() {
+            drop(inotify_waiters);
             drop(waiters);
             if multitask::current_task_id() != Some(task_id) {
                 return Err(LINUX_EINVAL);
@@ -3373,7 +3421,9 @@ fn read_inotify_vfs_pinned(
             task_id,
             process_id,
             &observation,
-        ) {
+        ) || !inotify_waiters.still_matches()
+        {
+            drop(inotify_waiters);
             drop(waiters);
             let _ = multitask::cancel_block_current_task();
             continue;

@@ -246,6 +246,8 @@ pub struct UserMmState {
     linux_memory_map: Option<LinuxMemoryMapState>,
     linux_runtime_profile: Option<LinuxRuntimeProfile>,
     mapping_cursor: u64,
+    /// Last allocator-selected private anonymous start, never evidence of a gap.
+    last_anonymous_start: Option<u64>,
     shared_memfd_mappings: BTreeMap<u64, SharedMemfdMapping>,
     shared_region_mappings: BTreeMap<u64, SharedRegionMapping>,
     /// App DMA-BUF mappings. Not inherited by fork (the child has no PTEs for
@@ -962,6 +964,7 @@ impl UserProcessState {
             linux_memory_map,
             linux_runtime_profile,
             mapping_cursor: default_cursor,
+            last_anonymous_start: None,
             shared_memfd_mappings: BTreeMap::new(),
             shared_region_mappings: BTreeMap::new(),
             device_buffer_mappings: BTreeMap::new(),
@@ -1110,6 +1113,16 @@ impl UserProcessState {
                 kind: UserVmaKind::Heap,
             });
         }
+    }
+
+    /// Reuse page-table locality after a transient mapping is removed. The
+    /// caller still performs its ordinary bounded next-fit and backing checks.
+    pub fn vacant_anonymous_hint(&self) -> Option<u64> {
+        self.mm.last_anonymous_start.filter(|&addr| !self.mm.vmas.contains_addr(addr))
+    }
+
+    pub fn note_automatic_anonymous_mapping(&mut self, start: u64) {
+        self.mm.last_anonymous_start = Some(start);
     }
 
     pub fn advance_linux_mmap_next(&mut self, end: u64) {
@@ -1871,6 +1884,7 @@ impl UserProcessState {
             linux_memory_map: self.mm.linux_memory_map.clone(),
             linux_runtime_profile: self.mm.linux_runtime_profile.clone(),
             mapping_cursor: self.mm.mapping_cursor,
+            last_anonymous_start: self.mm.last_anonymous_start,
             shared_memfd_mappings: self.mm.shared_memfd_mappings.clone(),
             shared_region_mappings: self.mm.shared_region_mappings.clone(),
             device_buffer_mappings: BTreeMap::new(),
@@ -1938,6 +1952,7 @@ impl UserProcessState {
             linux_memory_map,
             linux_runtime_profile,
             mapping_cursor,
+            last_anonymous_start: _,
             shared_memfd_mappings,
             shared_region_mappings,
             device_buffer_mappings,
@@ -2321,6 +2336,29 @@ mod tests {
         let holds = state.shared_memfd_holds();
         assert_eq!(holds.len(), 1);
         assert_eq!(holds[0].object_id(), entries[0].hold.object_id());
+    }
+
+    #[test]
+    fn anonymous_hint_is_mm_local_and_never_overrides_live_or_split_vmas() {
+        use crate::user::process_state::{UserProcessState, UserVma, UserVmaKind};
+        use kernel_mm::api::ProcessAddressSpace;
+        let mut state = UserProcessState::new(
+            ProcessAddressSpace::empty_for_tests(), None, None, None, None, false, "/bin/test",
+        );
+        assert_eq!(state.vacant_anonymous_hint(), None);
+        state.vmas_mut().insert_replacing(UserVma {
+            start: 0x4000, end: 0x9000, prot: 3, mmap_flags: 0, kind: UserVmaKind::Anonymous,
+        });
+        state.note_automatic_anonymous_mapping(0x4000);
+        assert_eq!(state.vacant_anonymous_hint(), None);
+        state.vmas_mut().remove_range(0x4000, 0x6000);
+        let hint = state.vacant_anonymous_hint().unwrap();
+        assert_eq!(hint, 0x4000);
+        assert_eq!(state.vmas().next_fit_with_wrap(0x1000, 0x10000, hint, 0x3000, 0x1000), Some(0x9000));
+        let mut child = state.fork_clone(ProcessAddressSpace::empty_for_tests(), None);
+        child.note_automatic_anonymous_mapping(0x9000);
+        assert_eq!(state.vacant_anonymous_hint(), Some(0x4000));
+        assert_eq!(child.vacant_anonymous_hint(), Some(0x9000));
     }
 
     #[test]

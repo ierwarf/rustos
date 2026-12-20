@@ -68,6 +68,7 @@ pub(super) fn dispatch_request(
             Err(errno) => return errno,
         }
     }
+    let traced_at = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
     let status = match request.op {
         SYSCALL_OFFLOAD_OP_LINUX_SOCKET => handle_socket(request, response, reply_cap),
         SYSCALL_OFFLOAD_OP_LINUX_SOCKETPAIR => handle_socketpair(request),
@@ -99,6 +100,19 @@ pub(super) fn dispatch_request(
         SYSCALL_OFFLOAD_OP_LINUX_SHUTDOWN => handle_shutdown(request),
         _ => libc::EINVAL,
     };
+    if let Some(begin) = traced_at {
+        let name = match request.op {
+            SYSCALL_OFFLOAD_OP_LINUX_BIND => Some("bind"),
+            SYSCALL_OFFLOAD_OP_LINUX_LISTEN => Some("listen"),
+            SYSCALL_OFFLOAD_OP_LINUX_CLOSE => Some("close"),
+            SYSCALL_OFFLOAD_OP_LINUX_CONNECT => Some("connect"),
+            SYSCALL_OFFLOAD_OP_LINUX_ACCEPT => Some("accept"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            socket_trace::op_sample(name, rustos_svc_runtime::syscall::monotonic_nanos().saturating_sub(begin));
+        }
+    }
     if status != 0 && !matches!(status, libc::EAGAIN | libc::EINPROGRESS) {
         static ERRORS: AtomicUsize = AtomicUsize::new(0);
         let count = ERRORS.fetch_add(1, Ordering::Relaxed) + 1;

@@ -512,4 +512,60 @@ mod tests {
         let plan = super::plan(&bytes(&stream), &[staging(31, 256)], &bad_known);
         assert_eq!(plan[0].upload, alloc::vec![(32, 256)]);
     }
+
+    #[test]
+    fn zero_sized_boxes_touch_no_bytes_and_depth_uses_layer_stride() {
+        // A zero-width copy reads no backing, so nothing is published.
+        let stream = copy_transfer(20, 16, 64, 0, 4, 30, 32, 0);
+        assert_eq!(plan(&bytes(&stream), &[staging(30, 256)], &[texture(20)])[0], Sync::default());
+        // Depth 3: two full layer strides plus the last row.
+        let mut deep = copy_transfer(20, 16, 64, 16, 4, 30, 0, 0);
+        deep[11] = 3; // depth dword
+        let up = plan(&bytes(&deep), &[staging(30, 1024)], &[texture(20)]);
+        assert_eq!(up[0].upload, alloc::vec![(0, 64 * 2 + 16 * 3 + 16)]);
+    }
+
+    #[test]
+    fn tight_readback_rejects_overflowing_or_out_of_image_rectangles() {
+        let image = (64, 64);
+        assert_eq!(tight_readback_end(128, 4096, image, (0, 0, 64, 4), 256, 0), Some(1152));
+        assert_eq!(tight_readback_end(0, 4096, image, (u32::MAX, 0, 2, 1), 0, 0), None);
+        assert_eq!(tight_readback_end(0, 4096, image, (0, 63, 64, 2), 256, 0), None);
+        assert_eq!(tight_readback_end(0, 4096, image, (1, 0, 64, 1), 256, 0), None);
+        // width * 4 overflows u32.
+        assert_eq!(tight_readback_end(0, u64::MAX, (u32::MAX, 4), (0, 0, u32::MAX, 1), 0, 0), None);
+        assert_eq!(tight_readback_end(0, 4096, image, (0, 0, 0, 4), 0, 0), None);
+        assert_eq!(tight_readback_end(u64::MAX - 8, 4096, image, (0, 0, 64, 4), 256, 0), None);
+        assert_eq!(tight_readback_end(3900, 4096, image, (0, 0, 64, 4), 256, 0), None);
+        // Objects the renderer indexes with 32 bits are never narrowed.
+        assert_eq!(tight_readback_end(0, 1 << 33, image, (0, 0, 64, 4), 256, 0), None);
+        // A layer stride smaller than the image is not a packed layout.
+        assert_eq!(tight_readback_end(0, 4096, image, (0, 0, 64, 4), 256, 512), None);
+    }
+
+    #[test]
+    fn overlapping_and_adjacent_transfers_coalesce_and_readbacks_stay_inside_uploads() {
+        let flags = VIRGL_COPY_TRANSFER3D_FLAGS_READ_FROM_HOST;
+        let mut stream = copy_transfer(20, 16, 64, 16, 4, 30, 0, 0);
+        stream.extend(copy_transfer(20, 16, 64, 16, 4, 30, 32, flags));
+        stream.extend(copy_transfer(20, 16, 64, 16, 4, 30, 96, 0));
+        let plan = plan(&bytes(&stream), &[staging(30, 4096)], &[texture(20)]);
+        assert_eq!(plan[0].upload, alloc::vec![(0, 160)]);
+        assert_eq!(plan[0].readback, alloc::vec![(32, 96)]);
+        for &(start, end) in &plan[0].readback {
+            assert!(plan[0].upload.iter().any(|&(a, b)| a <= start && end <= b));
+        }
+    }
+
+    #[test]
+    fn offsets_past_the_object_and_huge_strides_never_leave_it() {
+        for offset in [4096, 5000, u32::MAX] {
+            let stream = copy_transfer(20, 16, 64, 16, 4, 30, offset, 0);
+            assert_eq!(plan(&bytes(&stream), &[staging(30, 4096)], &[texture(20)])[0], Sync::default());
+        }
+        let stream = copy_transfer(20, u32::MAX, u32::MAX, 16, 4, 30, 4000, VIRGL_COPY_TRANSFER3D_FLAGS_READ_FROM_HOST);
+        let result = plan(&bytes(&stream), &[staging(30, 4096)], &[texture(20)]);
+        assert_eq!(result[0].upload, alloc::vec![(4000, 4096)]);
+        assert_eq!(result[0].readback, alloc::vec![(4000, 4096)]);
+    }
 }

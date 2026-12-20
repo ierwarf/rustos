@@ -65,6 +65,37 @@ pub(super) fn draw_rail_panel(
         return;
     }
     draw_panel_shadow(canvas, rect);
+    draw_rail_surface(canvas, backdrop, rect, retained);
+}
+
+fn draw_panel_shadow(canvas: &mut SurfaceCanvas<'_>, rect: Rect) {
+    for step in 0..4 {
+        draw_panel_shadow_step(canvas, rect, step);
+    }
+}
+
+pub(super) fn draw_panel_shadow_step(canvas: &mut SurfaceCanvas<'_>, rect: Rect, step: usize) {
+    let radius = rail_radius();
+    let alpha = 36u32.saturating_sub((step as u32).saturating_mul(8)) as u8;
+    if alpha == 0 {
+        return;
+    }
+    let shadow = Rect {
+        x: rect.x.saturating_sub(step),
+        y: rect.y.saturating_sub(step / 2).saturating_add(2),
+        width: rect.width.saturating_add(step * 2),
+        height: rect.height.saturating_add(step + 1),
+    };
+    canvas.fill_rounded_rect_alpha(shadow, COLOR_SHADOW, alpha, radius + step);
+}
+
+pub(super) fn draw_rail_surface(
+    canvas: &mut SurfaceCanvas<'_>, backdrop: Backdrop<'_>, rect: Rect,
+    retained: &mut Option<RailSurface>,
+) {
+    if rect.is_empty() {
+        return;
+    }
     let clipped = rect.intersect(backdrop.bounds());
     let radius = rail_radius().min(clipped.width / 2).min(clipped.height / 2);
     if retained.as_ref().is_none_or(|rail| rail.rect != clipped || rail.radius != radius) {
@@ -73,23 +104,6 @@ pub(super) fn draw_rail_panel(
     if let Some(rail) = retained {
         canvas.draw_surface(&rail.pixels, rail.rect.width, rail.rect.height, rail.rect.width,
                             rail.rect.x, rail.rect.y);
-    }
-}
-
-fn draw_panel_shadow(canvas: &mut SurfaceCanvas<'_>, rect: Rect) {
-    let radius = rail_radius();
-    for step in 0..4 {
-        let alpha = 36u32.saturating_sub((step as u32).saturating_mul(8)) as u8;
-        if alpha == 0 {
-            break;
-        }
-        let shadow = Rect {
-            x: rect.x.saturating_sub(step),
-            y: rect.y.saturating_sub(step / 2).saturating_add(2),
-            width: rect.width.saturating_add(step * 2),
-            height: rect.height.saturating_add(step + 1),
-        };
-        canvas.fill_rounded_rect_alpha(shadow, COLOR_SHADOW, alpha, radius + step);
     }
 }
 

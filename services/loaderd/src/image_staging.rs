@@ -84,7 +84,11 @@ impl PendingImage {
         if self.receiver_endpoint == 0 { return None; }
         match self.stage.as_ref()? {
             Stage::Main(ticket) | Stage::Interpreter { ticket, .. } => {
-                Some(self.next_probe.min(ticket.deadline_ns()))
+                if ticket.is_ready() {
+                    Some(now_ns())
+                } else {
+                    Some(self.next_probe.min(ticket.deadline_ns()))
+                }
             }
             Stage::Prepared(_) => None,
         }
@@ -243,6 +247,9 @@ impl ImageStaging {
         pending.request.flags &= !LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
         let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd,
             pending.stage_endpoint(), AbsoluteDeadline::at(end))?;
+        if ticket.is_ready() {
+            pending.next_probe = now;
+        }
         pending.stage = Some(Stage::Main(ticket));
         match self.leases.insert(owner, request.deadline_ns, pending) {
             Ok(id) => { self.stats.note_begun(self.leases.in_use()); Ok(id) }

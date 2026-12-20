@@ -308,6 +308,15 @@ fn install_desktop_background(state: &mut AppState, background: render::DesktopB
     if !background.fits(state.surface.width as usize, state.surface.height as usize) {
         return false;
     }
+    let same_dimensions = state.desktop_cache.width == background.width
+        && state.desktop_cache.height == background.height;
+    if state.desktop_cache.fully_valid()
+        && same_dimensions
+        && (state.display_has_presented() || state.display_has_submitted())
+    {
+        state.desktop_cache.queue_background_upgrade(background);
+        return false;
+    }
     state.desktop_cache.width = background.width;
     state.desktop_cache.height = background.height;
     state.desktop_cache.background_pixels = background.pixels;
@@ -316,6 +325,8 @@ fn install_desktop_background(state: &mut AppState, background: render::DesktopB
     state.desktop_cache.rail = background.rail;
     state.desktop_cache.background_valid = true;
     state.desktop_cache.chrome_valid = false;
+    state.desktop_cache.pending_chrome_build = None;
+    state.desktop_cache.pending_chrome_dirty = false;
     true
 }
 
@@ -478,6 +489,68 @@ fn present_drawable_update(
         );
     }
     Ok(PresentUpdateResult::Rendered { deferred_update })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_extra_input(
+    state: &mut AppState,
+    wayland: &mut WaylandCompositor,
+    input_events: &input_loop::InputReader,
+    watchdog: &UiLoopWatchdog,
+    input: &mut app::InputProcessingResult,
+    pending_update: &mut VisualUpdate,
+    input_events_window: &mut u64,
+    last_input_processed_at: &mut Option<Instant>,
+    max_input_gap_ms_window: &mut u64,
+    input_awaiting_present: &mut Option<Instant>,
+    phase_timings: &mut LoopPhaseTimings,
+) -> Result<(), i32> {
+    if !input_events.has_pending() {
+        return Ok(());
+    }
+    let extra_started = Instant::now();
+    let extra_cursor_before = (state.cursor_x, state.cursor_y);
+    watchdog.enter(UI_PHASE_INPUT);
+    let extra = phase_result(
+        "input",
+        input_loop::process_pending_input(state, Some(wayland), input_events),
+    )?;
+    note_present_step(PRESENT_STEP_NONE);
+    watchdog.leave();
+    if extra.input_events > 0 {
+        let now = Instant::now();
+        if let Some(previous) = *last_input_processed_at {
+            *max_input_gap_ms_window = (*max_input_gap_ms_window)
+                .max(previous.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        }
+        *last_input_processed_at = Some(now);
+        input.input_events = input.input_events.saturating_add(extra.input_events);
+        input.backlog_remaining |= extra.backlog_remaining;
+        *input_events_window = input_events_window.saturating_add(extra.input_events);
+        if extra_cursor_before != (state.cursor_x, state.cursor_y) {
+            input_completion::input(
+                extra_started,
+                extra.pointer_motion_events.saturating_add(extra.pointer_position_events),
+                state.cursor_x,
+                state.cursor_y,
+            );
+        }
+        let extra_visual = should_arm_input_to_submit(
+            !extra.visual_update.is_empty(),
+            extra_cursor_before != (state.cursor_x, state.cursor_y),
+        );
+        pending_update.absorb(extra.visual_update);
+        if extra_visual && input_awaiting_present.is_none() {
+            *input_awaiting_present = Some(extra_started);
+        }
+        watchdog.enter(UI_PHASE_WAYLAND);
+        note_wayland_step(WAYLAND_STEP_FLUSH);
+        wayland.flush_clients();
+        note_wayland_step(WAYLAND_STEP_NONE);
+        watchdog.leave();
+    }
+    phase_timings.input += extra_started.elapsed();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -707,10 +780,12 @@ fn run() -> Result<(), i32> {
             match load {
                 ui_assets::AssetLoad::Ready(loaded) => {
                     let loaded_scale = loaded.display_scale();
-                    if ui_assets::promote(
+                    if ui_assets::promote_for_scene(
                         loaded,
                         &mut state.desktop_cache,
                         &mut state.console_windows,
+                        &state.wayland_windows,
+                        &state.launcher_programs,
                     ) {
                         let _ = ui_assets::apply_scale(
                             loaded_scale,
@@ -728,7 +803,7 @@ fn run() -> Result<(), i32> {
         }
 
         while let Ok(programs) = launcher_programs.try_recv() {
-            if state.apply_launcher_programs(programs) {
+            if state.apply_launcher_programs(programs) && !state.desktop_cache.has_pending_chrome_build() {
                 pending_update.absorb(VisualUpdate::partial(render::launcher_dirty_rect(
                     state.surface.width,
                     state.surface.height,
@@ -746,7 +821,7 @@ fn run() -> Result<(), i32> {
         let input_started = Instant::now();
         let cursor_before_input = (state.cursor_x, state.cursor_y);
         watchdog.enter(UI_PHASE_INPUT);
-        let input = phase_result(
+        let mut input = phase_result(
             "input",
             input_loop::process_pending_input(
                 &mut state,
@@ -776,7 +851,7 @@ fn run() -> Result<(), i32> {
             !input.visual_update.is_empty(),
             cursor_before_input != (state.cursor_x, state.cursor_y),
         );
-        pending_update.absorb(input.visual_update);
+        pending_update.absorb(std::mem::take(&mut input.visual_update));
         // MEASUREMENT: input consumption to the next accepted display submit
         // for inputs that actually produce compositor visual work (cursor
         // motion, drag/resize, focus/chrome updates, console scroll/reveal).
@@ -856,6 +931,22 @@ fn run() -> Result<(), i32> {
         watchdog.leave();
         phase_timings.wayland = wayland_started.elapsed();
 
+        // Drain events that arrived during Wayland dispatch before running
+        // runtime/console work or a potentially slow scene rebuild.
+        drain_extra_input(
+            &mut state,
+            &mut wayland,
+            &input_events,
+            &watchdog,
+            &mut input,
+            &mut pending_update,
+            &mut input_events_window,
+            &mut last_input_processed_at,
+            &mut max_input_gap_ms_window,
+            &mut input_awaiting_present,
+            &mut phase_timings,
+        )?;
+
         let runtime_phase_started = Instant::now();
         watchdog.enter(UI_PHASE_RUNTIME);
         {
@@ -929,6 +1020,21 @@ fn run() -> Result<(), i32> {
             pending_update.absorb(VisualUpdate::cursor(cursor_dirty_rect));
             next_cursor_motion_settle = now + CURSOR_MOTION_SETTLE_INTERVAL;
         }
+        // Final nonblocking input check before entering present/scene rebuild
+        // so ready events do not wait behind a full GPU atlas rebuild.
+        drain_extra_input(
+            &mut state,
+            &mut wayland,
+            &input_events,
+            &watchdog,
+            &mut input,
+            &mut pending_update,
+            &mut input_events_window,
+            &mut last_input_processed_at,
+            &mut max_input_gap_ms_window,
+            &mut input_awaiting_present,
+            &mut phase_timings,
+        )?;
         prepare_drawable_update(
             &state,
             &pending_update,
@@ -1105,6 +1211,22 @@ fn run() -> Result<(), i32> {
             note_wayland_step(WAYLAND_STEP_NONE);
             watchdog.leave();
         }
+        // Advance staged desktop/chrome work in small slices only when no
+        // input event is waiting, keeping input dequeue latency sub-millisecond.
+        if !input_events.has_pending() {
+            if state.display_has_presented() && state.desktop_cache.has_pending_chrome_build() {
+                if render::step_desktop_chrome_build(&mut state) {
+                    pending_update.request_full();
+                }
+            } else if state.has_pending_desktop_patch_ready()
+                && phase_result("desktop-patch", state.advance_pending_desktop_patch())?
+            {
+                pending_update.request_full();
+            }
+        }
+        let background_slice_ready = (state.display_has_presented()
+            && state.desktop_cache.has_pending_chrome_build())
+            || state.has_pending_desktop_patch_ready();
         let sleep_started = Instant::now();
         let now = sleep_started;
         let callback_permit_ready =
@@ -1112,9 +1234,10 @@ fn run() -> Result<(), i32> {
         let idle_wait = !rendered
             && drawable_update.is_empty()
             && pending_update.is_empty()
-            && !input.backlog_remaining;
+            && !input.backlog_remaining
+            && !background_slice_ready;
         let backpressure_wait =
-            backpressured && !input.backlog_remaining && !callback_permit_ready;
+            backpressured && !input.backlog_remaining && !callback_permit_ready && !background_slice_ready;
         if backpressure_wait || (idle_wait && !callback_permit_ready) {
             // Every producer wakes this loop after publishing (input, Wayland,
             // console refresh, runtime sync, asset/launcher/background/GPU

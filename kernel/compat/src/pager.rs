@@ -554,23 +554,23 @@ pub fn serve_private_cow_write(
             return AnonymousFaultOutcome::Refused;
         }
     };
-    let Some(frame) = mm_api::frame_capability::take_pager_fault_frame()
-        .or_else(mm_api::frame_capability::allocate_zeroed_frame)
-    else {
-        drop(permit);
-        let outcome = frame_shortage_outcome();
-        if outcome == AnonymousFaultOutcome::Refused {
-            REJECTED_COW_WRITES.fetch_add(1, Ordering::Relaxed);
-        }
-        return outcome;
-    };
-    frame_supply_recovered();
+    // A sole anonymous survivor can become writable even at the watermark.
+    // Keep allocation outside the TLB and descriptor critical sections.
+    let frame = mm_api::frame_capability::take_pager_fault_frame()
+        .or_else(mm_api::frame_capability::allocate_zeroed_frame);
+    if frame.is_some() { frame_supply_recovered(); }
     let outcome = mm_api::paging::resolve_current_cow_write_at(
         VirtAddr::new(request.virtual_address),
-        frame.as_u64(),
+        frame,
         kind,
     );
     drop(permit);
+    if !matches!(outcome, Ok(mm_api::paging::CowWriteResult::Replaced))
+        && let Some(frame) = frame
+        && !mm_api::frame_capability::return_pager_fault_frame(frame)
+    {
+        mm_api::phys::free_frame(frame);
+    }
     match outcome {
         Ok(mm_api::paging::CowWriteResult::Replaced) => {
             let completed = COMPLETED_COW_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -585,23 +585,21 @@ pub fn serve_private_cow_write(
             AnonymousFaultOutcome::Mapped
         }
         Ok(mm_api::paging::CowWriteResult::PromotedInPlace) => {
-            if !mm_api::frame_capability::return_pager_fault_frame(frame) {
-                mm_api::phys::free_frame(frame);
-            }
             COMPLETED_COW_WRITES.fetch_add(1, Ordering::Relaxed);
             AnonymousFaultOutcome::Mapped
         }
         Ok(mm_api::paging::CowWriteResult::Retry) => {
-            if !mm_api::frame_capability::return_pager_fault_frame(frame) {
-                mm_api::phys::free_frame(frame);
-            }
             CONTENDED_COW_WRITES.fetch_add(1, Ordering::Relaxed);
             AnonymousFaultOutcome::Retry
         }
-        Ok(mm_api::paging::CowWriteResult::NotCow) | Err(_) => {
-            if !mm_api::frame_capability::return_pager_fault_frame(frame) {
-                mm_api::phys::free_frame(frame);
+        Err(mm_api::paging::AddressSpaceError::OutOfFrames) if frame.is_none() => {
+            let outcome = frame_shortage_outcome();
+            if outcome == AnonymousFaultOutcome::Refused {
+                REJECTED_COW_WRITES.fetch_add(1, Ordering::Relaxed);
             }
+            outcome
+        }
+        Ok(mm_api::paging::CowWriteResult::NotCow) | Err(_) => {
             REJECTED_COW_WRITES.fetch_add(1, Ordering::Relaxed);
             AnonymousFaultOutcome::Refused
         }

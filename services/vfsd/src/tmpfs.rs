@@ -1497,6 +1497,10 @@ impl<K: Ord + Clone> SharedPathStore<K> {
         self.entries.contains_key(key)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn ensure_shared(
         &mut self,
         key: K,
@@ -1655,6 +1659,16 @@ impl<K: Ord + Clone> SharedPathStore<K> {
         flush_shared_entry(entry, volume)
     }
 
+    /// Writes any shared dirty pages into `volume` without issuing
+    /// `FsVolume::flush`; callers that follow with their own volume barrier
+    /// avoid a redundant second barrier.
+    pub fn flush_entry_data(&mut self, key: &K, volume: &dyn FsVolume) -> Result<(), FsError> {
+        let Some(entry) = self.entries.get(key) else {
+            return Ok(());
+        };
+        flush_shared_entry_data(entry, volume)
+    }
+
     pub fn flush_by_object_id(
         &mut self,
         object_id: u64,
@@ -1712,12 +1726,19 @@ fn flush_shared_entry(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<
     if volume.capabilities().read_only {
         return Ok(());
     }
+    flush_shared_entry_data(entry, volume)?;
+    volume.flush()
+}
+
+fn flush_shared_entry_data(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<(), FsError> {
+    if volume.capabilities().read_only {
+        return Ok(());
+    }
     let on_disk_len = volume.metadata(&entry.rel_path)?.len;
     if entry.len == 0 {
         if on_disk_len != 0 {
             volume.truncate(&entry.rel_path, 0)?;
         }
-        volume.flush()?;
         return Ok(());
     }
     if on_disk_len > entry.len {
@@ -1746,7 +1767,7 @@ fn flush_shared_entry(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<
         }
         offset += n as u64;
     }
-    volume.flush()
+    Ok(())
 }
 
 #[cfg(test)]

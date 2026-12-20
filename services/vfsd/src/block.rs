@@ -93,6 +93,62 @@ pub(super) fn take_bulk_read_max_nanos() -> u64 {
     BULK_READ_MAX_NS.swap(0, Ordering::Relaxed)
 }
 
+const MAX_PENDING_PAGE_INVALIDATIONS: usize = 64;
+
+struct PageInvalidations {
+    seq: u64,
+    overflow: bool,
+    ranges: [(u64, usize); MAX_PENDING_PAGE_INVALIDATIONS],
+    count: usize,
+}
+
+impl PageInvalidations {
+    const fn new() -> Self {
+        Self {
+            seq: 0,
+            overflow: false,
+            ranges: [(0, 0); MAX_PENDING_PAGE_INVALIDATIONS],
+            count: 0,
+        }
+    }
+}
+
+fn record_page_invalidations(
+    seq: &AtomicU64,
+    queue: &spin::Mutex<PageInvalidations>,
+    group: &[BlockWrite<'_>],
+    clear_all: bool,
+) {
+    let mut pending = queue.lock();
+    if clear_all
+        || pending.overflow
+        || pending.count.saturating_add(group.len()) > MAX_PENDING_PAGE_INVALIDATIONS
+    {
+        pending.overflow = true;
+        pending.count = 0;
+    } else {
+        for run in group {
+            let idx = pending.count;
+            pending.ranges[idx] = (run.lba, run.bytes.len());
+            pending.count += 1;
+        }
+    }
+    pending.seq = pending.seq.saturating_add(1);
+    // ORDERING: Release pairs with Acquire in `sync_page_invalidations` so the
+    // reader observes the populated ranges or `overflow` flag.
+    seq.store(pending.seq, Ordering::Release);
+}
+
+fn quarantine_uncertain_write_shared(
+    uncertain: &AtomicBool,
+    seq: &AtomicU64,
+    queue: &spin::Mutex<PageInvalidations>,
+) -> StorageError {
+    uncertain.store(true, Ordering::Release);
+    record_page_invalidations(seq, queue, &[], true);
+    StorageError::DeviceFault
+}
+
 pub(super) struct BootBlockDevice {
     /// Disk behind the transport this device reads (0 is the boot disk).
     pub(super) disk: u32,
@@ -109,7 +165,10 @@ pub(super) struct BootBlockDevice {
     page_endpoint: u64,
     page_proof: u64,
     pub(super) mount_cache_proof: Option<u64>,
-    uncertain_batch: bool,
+    uncertain_batch: alloc::sync::Arc<AtomicBool>,
+    page_invalidation_seq: alloc::sync::Arc<AtomicU64>,
+    observed_invalidation_seq: u64,
+    page_invalidations: alloc::sync::Arc<spin::Mutex<PageInvalidations>>,
 }
 
 impl BootBlockDevice {
@@ -175,7 +234,10 @@ impl BootBlockDevice {
             page_endpoint: 0,
             page_proof: 0,
             mount_cache_proof: None,
-            uncertain_batch: false,
+            uncertain_batch: alloc::sync::Arc::new(AtomicBool::new(false)),
+            page_invalidation_seq: alloc::sync::Arc::new(AtomicU64::new(0)),
+            observed_invalidation_seq: 0,
+            page_invalidations: alloc::sync::Arc::new(spin::Mutex::new(PageInvalidations::new())),
         };
         if boot && uses_local_cache_proof() {
             let proof = query_cache_proof(info.generation);
@@ -194,8 +256,29 @@ impl BootBlockDevice {
         Ok(device)
     }
 
+    fn sync_page_invalidations(&mut self) {
+        let seq = self.page_invalidation_seq.load(Ordering::Acquire);
+        if seq == self.observed_invalidation_seq {
+            return;
+        }
+        let mut pending = self.page_invalidations.lock();
+        if let Some(pages) = &mut self.pages {
+            if pending.overflow {
+                pages.clear();
+            } else {
+                for &(lba, len) in &pending.ranges[..pending.count] {
+                    pages.invalidate(lba, len);
+                }
+            }
+        }
+        self.observed_invalidation_seq = pending.seq;
+        pending.overflow = false;
+        pending.count = 0;
+    }
+
     fn read_cached(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
         validate_dvm_block_range(self.block_size, self.block_count, lba, out.len())?;
+        self.sync_page_invalidations();
         // Executable snapshots and other very large transfers already have
         // their own pipeline; don't sweep the small hot working set for them.
         if self.pages.is_none() || out.len() > 512 * 1024 {
@@ -383,128 +466,373 @@ impl BootBlockDevice {
     }
 
     fn write_transfer(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
-        self.write_transfer_blocks(lba, input)
+        let uncertain = &self.uncertain_batch;
+        let pages = &mut self.pages;
+        let mut on_uncertain = || {
+            uncertain.store(true, Ordering::Release);
+            if let Some(pages) = pages.as_mut() {
+                pages.clear();
+            }
+            StorageError::DeviceFault
+        };
+        write_transfer_blocks_raw(
+            self.disk,
+            self.generation,
+            self.block_size,
+            self.block_count,
+            lba,
+            input,
+            &mut self.bulk_write_request,
+            &mut self.bulk_bytes_since_yield,
+            &mut on_uncertain,
+        )
     }
 
-    fn write_transfer_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
-        use rustos_user_abi::syscall::storage_write_batch as batch;
-        validate_dvm_block_range(self.block_size, self.block_count, lba, input.len())?;
-        let bulk_max_blocks = (STORAGED_BULK_WRITE_PAYLOAD_CAPACITY / self.block_size) as u64;
-        let stage_chunk_blocks = (BLOCK_BROKER_MAX_IO_BYTES / self.block_size) as u64;
-        if bulk_max_blocks == 0 || stage_chunk_blocks == 0 {
-            return Err(StorageError::Unsupported);
-        }
-        let mut done = 0usize;
-        while done < input.len() {
-            let remaining = input.len() - done;
-            if remaining > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY && uses_write_stage() {
-                let stage_bytes = remaining.min(STORAGED_WRITE_STAGE_BYTES);
-                let mut runs = [BlockWrite { lba: 0, bytes: &[] }; batch::MAX_RUNS];
-                let mut run_count = 0usize;
-                let mut packed = 0usize;
-                let chunk_bytes = stage_chunk_blocks as usize * self.block_size;
-                while packed < stage_bytes && run_count < batch::MAX_RUNS {
-                    let take = (stage_bytes - packed).min(chunk_bytes);
-                    let run_lba = lba
-                        .checked_add(((done + packed) / self.block_size) as u64)
-                        .ok_or(StorageError::InvalidInput)?;
-                    runs[run_count] = BlockWrite {
-                        lba: run_lba,
-                        bytes: &input[done + packed..done + packed + take],
-                    };
-                    run_count += 1;
-                    packed += take;
-                }
-                match execute_staged_write_batch(
-                    self.disk,
-                    self.generation,
-                    self.block_size,
-                    &runs[..run_count],
-                    &mut self.bulk_write_request,
-                ) {
-                    Ok(response) => {
-                        let completed = response.value1 as usize;
-                        let rejection = response.status != 0 && completed < run_count;
-                        if response.value1 <= run_count as u64
-                            && (response.value0 == self.generation
-                                || (rejection && completed == 0 && response.value0 == 0))
-                        {
-                            if rejection {
-                                return Err(storage_error_from_linux_status(
-                                    -(response.status as i64),
-                                ));
-                            }
-                            if response.status == 0 && completed == run_count {
-                                self.account_bulk_progress(packed);
-                                done += packed;
-                                continue;
-                            }
-                        }
-                        return Err(self.quarantine_uncertain_write());
-                    }
-                    Err(StagedCallError::Uncertain) => {
-                        return Err(self.quarantine_uncertain_write());
-                    }
-                    Err(StagedCallError::Unavailable) => {
-                        // Fall through cleanly to the inline bulk-write path below.
-                    }
-                }
-            }
-            let remaining_blocks = (remaining / self.block_size) as u64;
-            let chunk_lba = lba
-                .checked_add((done / self.block_size) as u64)
-                .ok_or(StorageError::InvalidInput)?;
-            let block_count = remaining_blocks.min(bulk_max_blocks);
-            let byte_len = block_count as usize * self.block_size;
-            let response = match call_storaged_bulk_write(
-                self.disk,
-                self.generation,
-                chunk_lba,
-                block_count,
-                0,
-                &input[done..done + byte_len],
-                &mut self.bulk_write_request,
-            ) {
-                Ok(response) => response,
-                Err(_) => return Err(self.quarantine_uncertain_write()),
+    /// Returns a barrier callback that issues `DVM_BLOCK_FLUSH` directly over
+    /// IPC without locking `BootBlockDevice` or the FAT device/filesystem mutex.
+    pub(super) fn barrier_fn(&self) -> storage_fat::BarrierFn {
+        let disk = self.disk;
+        let generation = self.generation;
+        let read_only = self.read_only;
+        let uncertain = self.uncertain_batch.clone();
+        alloc::sync::Arc::new(move || flush_disk_barrier(disk, generation, read_only, &uncertain))
+    }
+
+    /// Returns a lock-free write-batch callback (and its max batch bytes) that
+    /// submits `DVM_BLOCK_WRITE_BULK` directly over IPC without locking
+    /// `BootBlockDevice` or the FAT device/filesystem mutex. Invalidations of
+    /// `BootBlockDevice::pages` are recorded before IPC submission and drained
+    /// before any subsequent cache hit.
+    pub(super) fn write_batch_fn(&self) -> Option<(storage_fat::WriteBatchFn, usize)> {
+        let write_words = size_of::<StoragedBulkWriteRequest>().div_ceil(size_of::<u64>());
+        let mut request_buf = alloc::vec::Vec::new();
+        request_buf.try_reserve_exact(write_words).ok()?;
+        request_buf.resize(write_words, 0);
+        let request_buf = alloc::sync::Arc::new(spin::Mutex::new((request_buf, 0usize)));
+        let disk = self.disk;
+        let generation = self.generation;
+        let block_size = self.block_size;
+        let block_count = self.block_count;
+        let read_only = self.read_only;
+        let uncertain = self.uncertain_batch.clone();
+        let inv_seq = self.page_invalidation_seq.clone();
+        let inv_queue = self.page_invalidations.clone();
+        let max_bytes = self.max_write_batch_bytes();
+        let cb: storage_fat::WriteBatchFn = alloc::sync::Arc::new(move |group| {
+            let mut state = request_buf.lock();
+            let (request_words, bulk_bytes_since_yield) = &mut *state;
+            let mut hooks = SharedWriteBatchHooks {
+                uncertain: &uncertain,
+                inv_seq: &inv_seq,
+                inv_queue: &inv_queue,
             };
-            if response.status != 0
-                && response.value1 == 0
-                && (response.value0 == 0 || response.value0 == self.generation)
-            {
-                return Err(storage_error_from_linux_status(-(response.status as i64)));
-            }
-            if response.status != 0
-                || response.value0 != self.generation
-                || response.value1 != byte_len as u64
-            {
-                return Err(self.quarantine_uncertain_write());
-            }
-            self.account_bulk_progress(byte_len);
-            done += byte_len;
-        }
-        Ok(())
+            submit_write_batch(
+                disk,
+                generation,
+                block_size,
+                block_count,
+                read_only,
+                &uncertain,
+                group,
+                request_words,
+                bulk_bytes_since_yield,
+                &mut hooks,
+            )
+        });
+        Some((cb, max_bytes))
     }
 
-    fn quarantine_uncertain_write(&mut self) -> StorageError {
-        self.uncertain_batch = true;
-        if let Some(pages) = &mut self.pages {
+    fn account_bulk_progress(&mut self, completed_bytes: usize) {
+        account_bulk_progress_raw(&mut self.bulk_bytes_since_yield, completed_bytes);
+    }
+}
+
+fn account_bulk_progress_raw(bulk_bytes_since_yield: &mut usize, completed_bytes: usize) {
+    let total = bulk_bytes_since_yield.saturating_add(completed_bytes);
+    let (remainder, should_yield) =
+        cooperative_bulk_yield_state(total, BULK_COOPERATIVE_YIELD_BYTES);
+    *bulk_bytes_since_yield = remainder;
+    if should_yield {
+        unsafe {
+            rustos_svc_runtime::syscall::syscall0(rustos_user_abi::linux::SYS_SCHED_YIELD);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_transfer_blocks_raw(
+    disk: u32,
+    generation: u64,
+    block_size: usize,
+    block_count: u64,
+    lba: u64,
+    input: &[u8],
+    request_words: &mut [u64],
+    bulk_bytes_since_yield: &mut usize,
+    on_uncertain: &mut impl FnMut() -> StorageError,
+) -> IoResult<()> {
+    use rustos_user_abi::syscall::storage_write_batch as batch;
+    validate_dvm_block_range(block_size, block_count, lba, input.len())?;
+    let bulk_max_blocks = (STORAGED_BULK_WRITE_PAYLOAD_CAPACITY / block_size) as u64;
+    let stage_chunk_blocks = (BLOCK_BROKER_MAX_IO_BYTES / block_size) as u64;
+    if bulk_max_blocks == 0 || stage_chunk_blocks == 0 {
+        return Err(StorageError::Unsupported);
+    }
+    let mut done = 0usize;
+    while done < input.len() {
+        let remaining = input.len() - done;
+        if remaining > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY && uses_write_stage() {
+            let stage_bytes = remaining.min(STORAGED_WRITE_STAGE_BYTES);
+            let mut runs = [BlockWrite { lba: 0, bytes: &[] }; batch::MAX_RUNS];
+            let mut run_count = 0usize;
+            let mut packed = 0usize;
+            let chunk_bytes = stage_chunk_blocks as usize * block_size;
+            while packed < stage_bytes && run_count < batch::MAX_RUNS {
+                let take = (stage_bytes - packed).min(chunk_bytes);
+                let run_lba = lba
+                    .checked_add(((done + packed) / block_size) as u64)
+                    .ok_or(StorageError::InvalidInput)?;
+                runs[run_count] = BlockWrite {
+                    lba: run_lba,
+                    bytes: &input[done + packed..done + packed + take],
+                };
+                run_count += 1;
+                packed += take;
+            }
+            match execute_staged_write_batch(
+                disk,
+                generation,
+                block_size,
+                &runs[..run_count],
+                request_words,
+            ) {
+                Ok(response) => {
+                    let completed = response.value1 as usize;
+                    let rejection = response.status != 0 && completed < run_count;
+                    if response.value1 <= run_count as u64
+                        && (response.value0 == generation
+                            || (rejection && completed == 0 && response.value0 == 0))
+                    {
+                        if rejection {
+                            return Err(storage_error_from_linux_status(
+                                -(response.status as i64),
+                            ));
+                        }
+                        if response.status == 0 && completed == run_count {
+                            account_bulk_progress_raw(bulk_bytes_since_yield, packed);
+                            done += packed;
+                            continue;
+                        }
+                    }
+                    return Err(on_uncertain());
+                }
+                Err(StagedCallError::Uncertain) => {
+                    return Err(on_uncertain());
+                }
+                Err(StagedCallError::Unavailable) => {
+                    // Fall through cleanly to the inline bulk-write path below.
+                }
+            }
+        }
+        let remaining_blocks = (remaining / block_size) as u64;
+        let chunk_lba = lba
+            .checked_add((done / block_size) as u64)
+            .ok_or(StorageError::InvalidInput)?;
+        let block_count = remaining_blocks.min(bulk_max_blocks);
+        let byte_len = block_count as usize * block_size;
+        let response = match call_storaged_bulk_write(
+            disk,
+            generation,
+            chunk_lba,
+            block_count,
+            0,
+            &input[done..done + byte_len],
+            request_words,
+        ) {
+            Ok(response) => response,
+            Err(_) => return Err(on_uncertain()),
+        };
+        if response.status != 0
+            && response.value1 == 0
+            && (response.value0 == 0 || response.value0 == generation)
+        {
+            return Err(storage_error_from_linux_status(-(response.status as i64)));
+        }
+        if response.status != 0
+            || response.value0 != generation
+            || response.value1 != byte_len as u64
+        {
+            return Err(on_uncertain());
+        }
+        account_bulk_progress_raw(bulk_bytes_since_yield, byte_len);
+        done += byte_len;
+    }
+    Ok(())
+}
+
+trait WriteBatchHooks {
+    fn invalidate_runs(&mut self, runs: &[BlockWrite<'_>]);
+    fn on_uncertain(&mut self) -> StorageError;
+}
+
+struct SharedWriteBatchHooks<'a> {
+    uncertain: &'a AtomicBool,
+    inv_seq: &'a AtomicU64,
+    inv_queue: &'a spin::Mutex<PageInvalidations>,
+}
+
+impl WriteBatchHooks for SharedWriteBatchHooks<'_> {
+    fn invalidate_runs(&mut self, runs: &[BlockWrite<'_>]) {
+        record_page_invalidations(self.inv_seq, self.inv_queue, runs, false);
+    }
+
+    fn on_uncertain(&mut self) -> StorageError {
+        quarantine_uncertain_write_shared(self.uncertain, self.inv_seq, self.inv_queue)
+    }
+}
+
+struct DeviceWriteBatchHooks<'a> {
+    uncertain: &'a AtomicBool,
+    pages: &'a mut Option<vfsd::block_page_cache::BlockPageCache>,
+}
+
+impl WriteBatchHooks for DeviceWriteBatchHooks<'_> {
+    fn invalidate_runs(&mut self, runs: &[BlockWrite<'_>]) {
+        if let Some(pages) = self.pages.as_mut() {
+            for run in runs {
+                pages.invalidate(run.lba, run.bytes.len());
+            }
+        }
+    }
+
+    fn on_uncertain(&mut self) -> StorageError {
+        self.uncertain.store(true, Ordering::Release);
+        if let Some(pages) = self.pages.as_mut() {
             pages.clear();
         }
         StorageError::DeviceFault
     }
+}
 
-    fn account_bulk_progress(&mut self, completed_bytes: usize) {
-        let total = self.bulk_bytes_since_yield.saturating_add(completed_bytes);
-        let (remainder, should_yield) =
-            cooperative_bulk_yield_state(total, BULK_COOPERATIVE_YIELD_BYTES);
-        self.bulk_bytes_since_yield = remainder;
-        if should_yield {
-            unsafe {
-                rustos_svc_runtime::syscall::syscall0(rustos_user_abi::linux::SYS_SCHED_YIELD);
+#[allow(clippy::too_many_arguments)]
+fn submit_write_batch(
+    disk: u32,
+    generation: u64,
+    block_size: usize,
+    block_count: u64,
+    read_only: bool,
+    uncertain: &AtomicBool,
+    group: &[BlockWrite<'_>],
+    request_words: &mut [u64],
+    bulk_bytes_since_yield: &mut usize,
+    hooks: &mut impl WriteBatchHooks,
+) -> Result<(), WriteBatchError> {
+    use rustos_user_abi::syscall::storage_write_batch as batch;
+    const _: () = assert!(storage_core::MAX_WRITE_RUNS == batch::MAX_RUNS);
+
+    if read_only { return Err(StorageError::Unsupported.into()); }
+    if uncertain.load(Ordering::Acquire) { return Err(StorageError::DeviceFault.into()); }
+    validate_write_batch(block_size, block_count, group)?;
+    let total_bytes = group
+        .iter()
+        .try_fold(0_usize, |len, run| len.checked_add(run.bytes.len()))
+        .ok_or(StorageError::InvalidInput)?;
+    let size = group.iter().try_fold(0_usize, |len, run| {
+        len.checked_add(batch::RUN_HEADER_BYTES)?.checked_add(run.bytes.len())
+    }).ok_or(StorageError::InvalidInput)?;
+
+    hooks.invalidate_runs(group);
+
+    if uses_write_stage()
+        && total_bytes <= STORAGED_WRITE_STAGE_BYTES
+        && (group.len() >= 2 || total_bytes > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY)
+    {
+        match execute_staged_write_batch(
+            disk,
+            generation,
+            block_size,
+            group,
+            request_words,
+        ) {
+            Ok(response) => {
+                let completed = response.value1 as usize;
+                let rejection = response.status != 0 && completed < group.len();
+                if response.value1 <= group.len() as u64
+                    && (response.value0 == generation
+                        || (rejection && completed == 0 && response.value0 == 0))
+                {
+                    if rejection {
+                        return Err(WriteBatchError {
+                            completed,
+                            error: storage_error_from_linux_status(-(response.status as i64)),
+                        });
+                    }
+                    if response.status == 0 && completed == group.len() {
+                        account_bulk_progress_raw(bulk_bytes_since_yield, total_bytes);
+                        return Ok(());
+                    }
+                }
+                return Err(hooks.on_uncertain().into());
+            }
+            Err(StagedCallError::Uncertain) => {
+                return Err(hooks.on_uncertain().into());
+            }
+            Err(StagedCallError::Unavailable) => {
+                // Fall through to inline bulk write or per-run fallback below.
             }
         }
     }
+
+    let mut frame = alloc::vec::Vec::new();
+    if group.len() < 2 || size > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY
+        || frame.try_reserve_exact(size).is_err()
+    {
+        // This is pre-submission only; no write can be replayed here.
+        let mut on_uncertain = || hooks.on_uncertain();
+        for (completed, run) in group.iter().enumerate() {
+            write_transfer_blocks_raw(
+                disk,
+                generation,
+                block_size,
+                block_count,
+                run.lba,
+                run.bytes,
+                request_words,
+                bulk_bytes_since_yield,
+                &mut on_uncertain,
+            )
+            .map_err(|error| WriteBatchError { completed, error })?;
+        }
+        return Ok(());
+    }
+    for run in group {
+        frame.extend_from_slice(&batch::header(run.lba, (run.bytes.len() / block_size) as u64));
+        frame.extend_from_slice(run.bytes);
+    }
+    let response = call_storaged_bulk_write(
+        disk, generation, 0, group.len() as u64, batch::FLAG, &frame, request_words,
+    );
+    if let Ok(response) = response {
+        let completed = response.value1 as usize;
+        let rejection = response.status != 0 && completed < group.len();
+        if response.value1 <= group.len() as u64 && (
+            response.value0 == generation || (rejection && completed == 0 && response.value0 == 0)
+        ) {
+            if rejection {
+                return Err(WriteBatchError {
+                    completed,
+                    error: storage_error_from_linux_status(-(response.status as i64)),
+                });
+            }
+            if response.status == 0 && completed == group.len() {
+                account_bulk_progress_raw(bulk_bytes_since_yield, size);
+                return Ok(());
+            }
+        }
+    }
+    // A lost or malformed reply proves nothing about the accepted prefix.
+    // Keep this mount from replaying any of it, even on an explicit fsync.
+    Err(hooks.on_uncertain().into())
 }
 
 impl BlockDevice for BootBlockDevice {
@@ -524,7 +852,7 @@ impl BlockDevice for BootBlockDevice {
         if self.read_only {
             return Err(StorageError::Unsupported);
         }
-        if self.uncertain_batch {
+        if self.uncertain_batch.load(Ordering::Acquire) {
             return Err(StorageError::DeviceFault);
         }
         validate_dvm_block_range(self.block_size, self.block_count, lba, input.len())?;
@@ -551,133 +879,59 @@ impl BlockDevice for BootBlockDevice {
     }
 
     fn write_batch(&mut self, group: &[BlockWrite<'_>]) -> Result<(), WriteBatchError> {
-        use rustos_user_abi::syscall::storage_write_batch as batch;
-        const _: () = assert!(storage_core::MAX_WRITE_RUNS == batch::MAX_RUNS);
-
-        if self.read_only { return Err(StorageError::Unsupported.into()); }
-        if self.uncertain_batch { return Err(StorageError::DeviceFault.into()); }
-        validate_write_batch(self.block_size, self.block_count, group)?;
-        let total_bytes = group
-            .iter()
-            .try_fold(0_usize, |len, run| len.checked_add(run.bytes.len()))
-            .ok_or(StorageError::InvalidInput)?;
-        let size = group.iter().try_fold(0_usize, |len, run| {
-            len.checked_add(batch::RUN_HEADER_BYTES)?.checked_add(run.bytes.len())
-        }).ok_or(StorageError::InvalidInput)?;
-
-        for run in group {
-            if let Some(pages) = &mut self.pages {
-                pages.invalidate(run.lba, run.bytes.len());
-            }
-        }
-
-        if uses_write_stage()
-            && total_bytes <= STORAGED_WRITE_STAGE_BYTES
-            && (group.len() >= 2 || total_bytes > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY)
-        {
-            match execute_staged_write_batch(
-                self.disk,
-                self.generation,
-                self.block_size,
-                group,
-                &mut self.bulk_write_request,
-            ) {
-                Ok(response) => {
-                    let completed = response.value1 as usize;
-                    let rejection = response.status != 0 && completed < group.len();
-                    if response.value1 <= group.len() as u64
-                        && (response.value0 == self.generation
-                            || (rejection && completed == 0 && response.value0 == 0))
-                    {
-                        if rejection {
-                            return Err(WriteBatchError {
-                                completed,
-                                error: storage_error_from_linux_status(-(response.status as i64)),
-                            });
-                        }
-                        if response.status == 0 && completed == group.len() {
-                            self.account_bulk_progress(total_bytes);
-                            return Ok(());
-                        }
-                    }
-                    return Err(self.quarantine_uncertain_write().into());
-                }
-                Err(StagedCallError::Uncertain) => {
-                    return Err(self.quarantine_uncertain_write().into());
-                }
-                Err(StagedCallError::Unavailable) => {
-                    // Fall through to inline bulk write or per-run fallback below.
-                }
-            }
-        }
-
-        let mut frame = alloc::vec::Vec::new();
-        if group.len() < 2 || size > STORAGED_BULK_WRITE_PAYLOAD_CAPACITY
-            || frame.try_reserve_exact(size).is_err()
-        {
-            // This is pre-submission only; no write can be replayed here.
-            for (completed, run) in group.iter().enumerate() {
-                self.write_blocks(run.lba, run.bytes)
-                    .map_err(|error| WriteBatchError { completed, error })?;
-            }
-            return Ok(());
-        }
-        for run in group {
-            frame.extend_from_slice(&batch::header(run.lba, (run.bytes.len() / self.block_size) as u64));
-            frame.extend_from_slice(run.bytes);
-        }
-        let response = call_storaged_bulk_write(
-            self.disk, self.generation, 0, group.len() as u64, batch::FLAG, &frame, &mut self.bulk_write_request,
-        );
-        if let Ok(response) = response {
-            let completed = response.value1 as usize;
-            let rejection = response.status != 0 && completed < group.len();
-            if response.value1 <= group.len() as u64 && (
-                response.value0 == self.generation || (rejection && completed == 0 && response.value0 == 0)
-            ) {
-                if rejection {
-                    return Err(WriteBatchError {
-                        completed,
-                        error: storage_error_from_linux_status(-(response.status as i64)),
-                    });
-                }
-                if response.status == 0 && completed == group.len() {
-                    self.account_bulk_progress(size);
-                    return Ok(());
-                }
-            }
-        }
-        // A lost or malformed reply proves nothing about the accepted prefix.
-        // Keep this mount from replaying any of it, even on an explicit fsync.
-        Err(self.quarantine_uncertain_write().into())
+        let mut hooks = DeviceWriteBatchHooks {
+            uncertain: &self.uncertain_batch,
+            pages: &mut self.pages,
+        };
+        submit_write_batch(
+            self.disk,
+            self.generation,
+            self.block_size,
+            self.block_count,
+            self.read_only,
+            &self.uncertain_batch,
+            group,
+            &mut self.bulk_write_request,
+            &mut self.bulk_bytes_since_yield,
+            &mut hooks,
+        )
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        if self.uncertain_batch { return Err(StorageError::DeviceFault); }
-        if self.read_only {
-            return Ok(());
-        }
-        let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH);
-        request.header.set_storaged_disk(self.disk);
-        request.arg0 = self.generation;
-        request.arg3 = stamped_end_ns(request.header.subject_tid);
-        let response = call_storaged(&request)
-            .map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
-        if response.status != 0
-            || response.value0 != self.generation
-            || response.value1 != 0
-            || response.payload_len != 0
-        {
-            return Err(storage_error_from_linux_status(
-                -(if response.status != 0 {
-                    response.status
-                } else {
-                    EIO
-                } as i64),
-            ));
-        }
-        Ok(())
+        flush_disk_barrier(self.disk, self.generation, self.read_only, &self.uncertain_batch)
     }
+}
+
+fn flush_disk_barrier(
+    disk: u32,
+    generation: u64,
+    read_only: bool,
+    uncertain: &AtomicBool,
+) -> IoResult<()> {
+    if uncertain.load(Ordering::Acquire) { return Err(StorageError::DeviceFault); }
+    if read_only {
+        return Ok(());
+    }
+    let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH);
+    request.header.set_storaged_disk(disk);
+    request.arg0 = generation;
+    request.arg3 = stamped_end_ns(request.header.subject_tid);
+    let response = call_storaged(&request)
+        .map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
+    if response.status != 0
+        || response.value0 != generation
+        || response.value1 != 0
+        || response.payload_len != 0
+    {
+        return Err(storage_error_from_linux_status(
+            -(if response.status != 0 {
+                response.status
+            } else {
+                EIO
+            } as i64),
+        ));
+    }
+    Ok(())
 }
 
 /// Large and grouped writes pass through the shared storaged write stage
@@ -836,7 +1090,10 @@ fn call_storaged_at(
         (&mut response as *mut CommercialMaxProtocolResponse) as u64,
         size_of::<CommercialMaxProtocolResponse>() as u64,
     );
-    let received = if request.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO && request.arg0 != 0 {
+    let received = if matches!(
+        request.header.op,
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH
+    ) && request.arg0 != 0 {
         let remaining = request.arg3.saturating_sub(rustos_svc_runtime::syscall::monotonic_nanos());
         if remaining == 0 { return Err(ETIMEDOUT); }
         unsafe {

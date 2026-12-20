@@ -17,7 +17,14 @@ parent validates its original bytes after every successful child
 wait. The child validates its own bytes after timing. Setup and
 teardown are outside the sweep. `summarize-cow-fork.py OUTPUT` requires a
 complete matched pair with 8-vCPU Cloud Hypervisor and the explicit
-SMP comparison kernel. Do not mix measurement revisions.
+SMP comparison kernel. Do not mix measurement revisions. The runner records
+`requested-cpus.txt`, `requested-runs.txt`, `reference-arm.txt` and the MM
+image hashes. Run the summarizer on the full output directory, not a selected
+boot. Both MM summarizers reject missing or extra exits and compute median
+boot p50/p99 and the largest observed maximum, in ns. COW also reconstructs
+three quantile rows per fixture from all 128 phase records; first store is
+reported only in the summary. Historical folders missing manifests are not
+accepted as complete cohorts.
 
 The v1 probe assumed affinity inheritance and did not observe child
 placement. In the v3 diagnostic, 590/768 children on RustOS first
@@ -40,20 +47,22 @@ before the child reservation), and the caller logged refusal source 1
 also occurred earlier in the workload, but they do not explain this
 particular refusal. Never count the incomplete boot as latency data.
 
-Fork currently uses the other thread's scheduler run-intent snapshot to
-infer whether the fork response is still wanted. That snapshot is also
-used for procfs status; a runnable thread can still own a pending reply,
-for example before it commits a block or after an unrelated wake. A
-runnable check therefore cannot replace exact transport authority.
-Removing the check or widening the deadline would also miss the real
-cancellation case.
+That implementation inferred cancellation from a scheduler run-intent
+snapshot. An executor can beat the caller's first park or observe an
+unrelated wake. The [fork contract](../../docs/ai/fork-cow-contract.md)
+now requires received reply custody plus a one-shot caller transaction;
+activation is on the successful receipt path, not in the procd executor.
+Stage 25 now means rejected or withdrawn call authority, never simply a
+runnable caller. The deadline was not widened.
 
-The follow-up should bind the already existing procd reply capability to
-the exact calling thread, process generation and receiver. Child activation
-and endpoint cancellation need one authoritative ordering: cancellation
-first leaves no runnable child; activation first settles a terminal result
-or performs the established rollback. Cover an executor beating the
-caller's first park, unrelated wakes, reply expiry, capability replacement
-and vfork's shared-address-space handoff separately. This is not part of
-the COW frame allocator experiment.
+## Fork handoff companion
+
+Use `PERF_GAP_PROBE=fork-handoff` with the same runner, `3 8`, and
+`python3 tools/bench/summarize-fork-handoff.py OUT`. Each boot records 128
+returns and waits after three warmups on both leader (CPU 1) and nonleader
+(CPU 2). Each child checks its first observed CPU and exact inherited mask
+before any repinning, and its parent checks the exit status. `wait` is from
+before fork through waitpid, not just the time blocked. Each boot must also
+reap 32 vfork exits and 32 vfork execs with distinct statuses. This is a
+success-path and scheduling check, not forced cancellation coverage.
 

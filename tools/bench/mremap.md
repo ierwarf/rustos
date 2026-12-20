@@ -18,6 +18,14 @@ aligned subtrees in one operation ([v6.12 page table movement](https://github.co
 Subtree transfer cannot simply bypass RustOS's exact virtual-address-keyed
 frame ownership or its TLB reclamation barrier.
 
+## Current PT-span mover
+
+Use `python3 tools/bench/summarize-mremap.py OUT` after a complete
+`3 8` Cloud Hypervisor run. This checks every expected exit, guest receipt
+and all 12 ordered cases, not just the first pair. See the [paired results](../../docs/benchmarks/cow-2026-12-20.md)
+for the current mover and the distinction between in-place and resident moves.
+The following experiments predate this implementation.
+
 ## Three paired boots: table-walk cache experiment
 
 At 16 MiB resident forced relocation, the p50/p99/worst-call values in µs

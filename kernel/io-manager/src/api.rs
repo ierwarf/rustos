@@ -322,7 +322,7 @@ pub mod console {
 /// Render RPC to the DVM's virtio-gpu worker. Mechanism only: admission of
 /// which process may open a render node is Ring3 policy upstream.
 pub mod gpu_rpc {
-    pub use crate::io::dvm_gpu_rpc::{GpuRpcCall, GpuRpcError, GpuRpcReply};
+    pub use crate::io::dvm_gpu_rpc::{GpuRpcCall, GpuRpcClosureError, GpuRpcError, GpuRpcReply};
 
     pub fn ready() -> bool {
         crate::io::dvm_gpu_rpc::ready()
@@ -438,6 +438,29 @@ pub mod gpu_rpc {
         crate::io::dvm_gpu_rpc::try_submit_for_generation(
             expected_generation, context, op, args, payload, response_capacity,
         )
+    }
+
+    /// Publish with a zero-bounce slot fill closure run outside the state lock.
+    pub fn submit_with_fill_for_generation<E>(
+        expected_generation: u64,
+        context: u32,
+        op: u16,
+        args: [u64; 12],
+        payload_bytes: usize,
+        response_capacity: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<GpuRpcCall, GpuRpcClosureError<E>> {
+        crate::io::dvm_gpu_rpc::submit_with_fill_for_generation(
+            expected_generation, context, op, args, payload_bytes, response_capacity, fill,
+        )
+    }
+
+    /// Wait and invoke `consume` directly on the response slot outside the state lock.
+    pub fn wait_with_consume_for_generation<E>(
+        call: GpuRpcCall,
+        consume: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<(GpuRpcReply, u64), GpuRpcClosureError<E>> {
+        crate::io::dvm_gpu_rpc::wait_with_consume_for_generation(call, consume)
     }
 
     pub fn wait_for_generation(call: GpuRpcCall, response: &mut [u8]) -> Result<(GpuRpcReply, u64), GpuRpcError> {

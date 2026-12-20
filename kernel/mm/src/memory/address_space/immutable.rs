@@ -206,6 +206,10 @@ impl ProcessAddressSpace {
         child.immutable.try_reserve_exact(self.immutable.len())
             .map_err(|_| AddressSpaceError::ForkMetadataAllocation)?;
         let mut leaf_table = None;
+        let mut child_dirs = LeafTableCache::new();
+        let mut parent_leaf: Option<(u64, PhysAddr)> = None;
+        let mut flags_memo: Option<(u64, PageTableFlags)> = None;
+        let parent_root = self.root_phys();
         for mapping in &self.immutable {
             // Retain backing before the first child PTE. On any failure the
             // unpublished child drops as a unit; its root still owns every
@@ -217,16 +221,45 @@ impl ProcessAddressSpace {
             })?;
             for addr in (mapping.start..mapping.end).step_by(PAGE_4KIB) {
                 let virt = VirtAddr::new(addr);
-                let (phys, flags) = self.translate_user_with_flags(virt).ok_or(AddressSpaceError::NotMapped)?;
-                if flags.intersects(PageTableFlags::WRITABLE | ROOT_OWNED_USER_LEAF | COW_USER_LEAF) {
-                    return Err(AddressSpaceError::InvalidFrameOwnership);
-                }
-                let flags = normalize_user_page_flags(flags.difference(PageTableFlags::ACCESSED | PageTableFlags::DIRTY))?;
                 let block = addr / ANON_HUGE_BYTES;
+                let src_pt = match parent_leaf {
+                    Some((previous, table)) if previous == block => table,
+                    _ => {
+                        let table = pager_fault_mapping::with_prepared_user_leaf_table(
+                            parent_root,
+                            virt,
+                            Ok,
+                        )?;
+                        parent_leaf = Some((block, table));
+                        table
+                    }
+                };
+                let raw = pager_fault_mapping::read_user_pt_entry_word(src_pt, p1_index(virt));
+                if raw & PageTableFlags::PRESENT.bits() == 0 {
+                    return Err(AddressSpaceError::NotMapped);
+                }
+                let phys = PhysAddr::new(raw & 0x000f_ffff_ffff_f000);
+                let raw_flags = raw & !0x000f_ffff_ffff_f000;
+                let flags = match flags_memo {
+                    Some((seen, normalized)) if seen == raw_flags => normalized,
+                    _ => {
+                        let observed = PageTableFlags::from_bits_truncate(raw_flags);
+                        if observed.intersects(
+                            PageTableFlags::WRITABLE | ROOT_OWNED_USER_LEAF | COW_USER_LEAF,
+                        ) {
+                            return Err(AddressSpaceError::InvalidFrameOwnership);
+                        }
+                        let normalized = normalize_user_page_flags(
+                            observed.difference(PageTableFlags::ACCESSED | PageTableFlags::DIRTY),
+                        )?;
+                        flags_memo = Some((raw_flags, normalized));
+                        normalized
+                    }
+                };
                 let table = match leaf_table {
                     Some((previous, table)) if previous == block => table,
                     _ => {
-                        let table = child.ensure_leaf_table(addr)?;
+                        let table = child_dirs.ensure(child, addr)?;
                         leaf_table = Some((block, table));
                         table
                     }

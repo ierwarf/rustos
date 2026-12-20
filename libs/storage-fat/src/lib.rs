@@ -14,6 +14,7 @@ mod civil_date;
 mod dirty_cache;
 mod file_pages;
 mod fs_volume;
+pub use fs_volume::FatOpenOutcome;
 mod map_registry;
 mod park_mutex;
 pub use park_mutex::{FnPark, Park, ParkGuard, ParkMutex};
@@ -25,7 +26,7 @@ use core::cmp::min;
 use core::convert::TryFrom;
 
 use fatfs::{IoBase, Read, Seek, SeekFrom, Write};
-use storage_core::{BlockDevice, BlockSlice, IoResult, StorageError};
+use storage_core::{BlockDevice, BlockSlice, BlockWrite, IoResult, StorageError, WriteBatchError};
 
 pub type FatError = fatfs::Error<StorageError>;
 const FILE_READ_CHUNK_CAP: usize = 256 * 1024;
@@ -219,6 +220,14 @@ struct SharedDevice<D> {
     dir_index: BTreeMap<u32, CachedDirIndex>,
     /// Coalesced dirty blocks shared by `FatDisk` and mapped reads/writes.
     dirty: dirty_cache::DirtyCache,
+    /// True strictly while a decoupled `write_batch` callback is executing
+    /// outside `self.device.lock()`. While true, `write_span` stages writes
+    /// into `dirty` instead of bypassing to `device.write_blocks`.
+    flush_in_flight: bool,
+    /// Optional lock-free write-batch callback and its max batch size in bytes.
+    /// Executed strictly under `DeviceCell::flush_mu` without holding `fs` or
+    /// `device` locks.
+    write_batch: Option<(WriteBatchFn, usize)>,
     windows: [ReadWindow; READ_WINDOW_COUNT],
     tick: u64,
     /// One flushed file tail, protected by the same volume lock as namespace
@@ -365,7 +374,31 @@ impl<D: BlockDevice> SharedDevice<D> {
         buf: &[u8],
         direct_threshold: Option<usize>,
     ) -> IoResult<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = self.write_span_step(start_pos + done as u64, &buf[done..], direct_threshold, false)?;
+            done += n;
+            if done < buf.len() {
+                self.flush_dirty()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes up to `buf.len()` bytes into dirty cache (or directly to the
+    /// device when eligible and no decoupled flush is in flight). When a
+    /// decoupled `write_batch` callback is configured and the dirty cache
+    /// reaches `DIRTY_CACHE_BYTES`, returns early with the bytes written so
+    /// the caller can drop `self.device.lock()` and flush under `flush_mu`.
+    fn write_span_step(
+        &mut self,
+        start_pos: u64,
+        buf: &[u8],
+        direct_threshold: Option<usize>,
+        force_step: bool,
+    ) -> IoResult<usize> {
         let block_size = self.block_size;
+        let decoupled = self.write_batch.is_some();
         let mut pos = start_pos;
         let mut done = 0usize;
         while done < buf.len() {
@@ -373,6 +406,7 @@ impl<D: BlockDevice> SharedDevice<D> {
             let off = (pos as usize) % block_size;
             let remaining = buf.len() - done;
             if let Some(threshold) = direct_threshold
+                && !self.flush_in_flight
                 && off == 0
                 && remaining >= threshold
             {
@@ -387,6 +421,12 @@ impl<D: BlockDevice> SharedDevice<D> {
                 pos += n as u64;
                 done += n;
                 continue;
+            }
+            if decoupled
+                && self.dirty.resident_bytes() >= DIRTY_CACHE_BYTES
+                && (done > 0 || !force_step)
+            {
+                break;
             }
             let n = if off == 0 && remaining >= block_size {
                 let blocks = (remaining / block_size).min(self.dirty.blocks_to_boundary(lba));
@@ -405,11 +445,16 @@ impl<D: BlockDevice> SharedDevice<D> {
             pos += n as u64;
             done += n;
             if self.dirty.resident_bytes() >= DIRTY_CACHE_BYTES {
+                if decoupled {
+                    break;
+                }
                 self.flush_dirty()?;
             }
         }
-        self.update_windows(start_pos, buf);
-        Ok(())
+        if done > 0 {
+            self.update_windows(start_pos, &buf[..done]);
+        }
+        Ok(done)
     }
 
     fn flush_dirty(&mut self) -> IoResult<()> {
@@ -429,6 +474,40 @@ impl<D: BlockDevice> SharedDevice<D> {
         } else {
             (max_bytes / block_size).max(1)
         };
+        // Fast path: a single dirty slice (common on 4 KiB random write+fsync
+        // and small metadata flushes) can be submitted straight from the dirty
+        // cache without copying into `self.scratch`.
+        let single_res = {
+            let mut it = self.dirty.runs(0..u64::MAX);
+            if let Some((lba, data)) = it.next()
+                && it.next().is_none()
+            {
+                let max_run_bytes = per_run_blocks.min(max_bytes / block_size) * block_size;
+                if data.len() <= max_run_bytes {
+                    let blocks = data.len() / block_size;
+                    Some((blocks, self.device.write_batch(&[BlockWrite { lba, bytes: data }])))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((blocks, res)) = single_res {
+            match res {
+                Ok(()) => {
+                    self.dirty.discard_prefix(blocks);
+                    return Ok(());
+                }
+                Err(error) => {
+                    if error.completed > 0 {
+                        self.dirty.discard_prefix(blocks);
+                    }
+                    self.drop_windows();
+                    return Err(error.error);
+                }
+            }
+        }
         let mut bytes = core::mem::take(&mut self.scratch);
         if bytes.capacity() < max_bytes {
             bytes.reserve(max_bytes - bytes.capacity());
@@ -504,6 +583,10 @@ impl<D: BlockDevice> SharedDevice<D> {
 /// spinning at a higher scheduling class would prevent the holder's progress.
 struct DeviceCell<D> {
     inner: ParkMutex<SharedDevice<D>, FnPark>,
+    /// Serializes dirty writeback and media barriers without holding `inner`
+    /// across decoupled `write_batch` or `barrier` IPC round trips.
+    /// Lock order: `FatVolume::fs` -> `DeviceCell::flush_mu` -> `DeviceCell::inner`.
+    flush_mu: ParkMutex<(), FnPark>,
     park: FnPark,
 }
 impl<D> DeviceCell<D> {
@@ -511,6 +594,163 @@ impl<D> DeviceCell<D> {
         self.inner.lock()
     }
     fn into_inner(self) -> SharedDevice<D> { self.inner.into_inner() }
+}
+
+impl<D: BlockDevice> DeviceCell<D> {
+    fn flush_dirty_unlocked(&self) -> IoResult<()> {
+        let _flush_guard = self.flush_mu.lock();
+        self.flush_dirty_under_flush_mu()
+    }
+
+    fn flush_and_barrier(&self, barrier: Option<&BarrierFn>) -> IoResult<()> {
+        let _flush_guard = self.flush_mu.lock();
+        self.flush_dirty_under_flush_mu()?;
+        if let Some(barrier) = barrier {
+            barrier()
+        } else {
+            self.inner.lock().device.flush()
+        }
+    }
+
+    fn flush_dirty_under_flush_mu(&self) -> IoResult<()> {
+        use storage_core::MAX_WRITE_RUNS;
+
+        struct InFlightGuard<'a, D> {
+            cell: &'a DeviceCell<D>,
+            scratch: Vec<u8>,
+            block_size: usize,
+            active: bool,
+        }
+        impl<D> Drop for InFlightGuard<'_, D> {
+            fn drop(&mut self) {
+                let mut bytes = core::mem::take(&mut self.scratch);
+                bytes.clear();
+                bytes.resize(self.block_size, 0);
+                let mut dev = self.cell.inner.lock();
+                if self.active {
+                    dev.flush_in_flight = false;
+                }
+                dev.scratch = bytes;
+            }
+        }
+
+        let (write_batch_fn, configured_max_bytes, block_size, scratch, needed_bytes) = {
+            let mut dev = self.inner.lock();
+            if dev.dirty.is_empty() {
+                return Ok(());
+            }
+            let Some((wb, max_bytes)) = dev.write_batch.clone() else {
+                return dev.flush_dirty();
+            };
+            let scratch = core::mem::take(&mut dev.scratch);
+            let needed = dev.dirty.resident_bytes();
+            (wb, max_bytes, dev.block_size, scratch, needed)
+        };
+        let max_bytes = configured_max_bytes.max(FLUSH_BATCH_BYTES).max(block_size);
+        let per_run_blocks = if max_bytes > FLUSH_BATCH_BYTES {
+            (64 * 1024 / block_size).max(1)
+        } else {
+            (max_bytes / block_size).max(1)
+        };
+        let mut guard = InFlightGuard {
+            cell: self,
+            scratch,
+            block_size,
+            active: false,
+        };
+        let want_cap = needed_bytes.max(block_size).min(max_bytes);
+        if guard.scratch.capacity() < want_cap {
+            guard.scratch.reserve(want_cap - guard.scratch.capacity());
+        }
+
+        let mut cursor_lba = 0_u64;
+        loop {
+            let mut runs = [(0_u64, 0_usize, 0_usize); MAX_WRITE_RUNS];
+            let mut count = 0usize;
+            let snapshot_gen;
+            {
+                let mut dev = self.inner.lock();
+                guard.scratch.clear();
+                if dev.dirty.is_empty() {
+                    break;
+                }
+                snapshot_gen = dev.dirty.current_gen();
+                'pack: for (lba, data) in dev.dirty.runs(cursor_lba..u64::MAX) {
+                    let mut cur_lba = lba;
+                    let mut cur = data;
+                    while !cur.is_empty() {
+                        let total_rem_blocks =
+                            (max_bytes.saturating_sub(guard.scratch.len())) / block_size;
+                        if total_rem_blocks == 0 {
+                            break 'pack;
+                        }
+                        if count == 0
+                            || runs[count - 1].0 + runs[count - 1].2 as u64 != cur_lba
+                            || runs[count - 1].2 >= per_run_blocks
+                        {
+                            if count == MAX_WRITE_RUNS {
+                                break 'pack;
+                            }
+                            runs[count] = (cur_lba, guard.scratch.len(), 0);
+                            count += 1;
+                        }
+                        let run_rem_blocks = per_run_blocks - runs[count - 1].2;
+                        let take_blocks = (cur.len() / block_size)
+                            .min(run_rem_blocks)
+                            .min(total_rem_blocks);
+                        if take_blocks == 0 {
+                            break 'pack;
+                        }
+                        let n = take_blocks * block_size;
+                        runs[count - 1].2 += take_blocks;
+                        guard.scratch.extend_from_slice(&cur[..n]);
+                        cur_lba += take_blocks as u64;
+                        cur = &cur[n..];
+                    }
+                }
+                if count == 0 {
+                    break;
+                }
+                dev.flush_in_flight = true;
+                guard.active = true;
+            }
+            // `self.inner` (device lock) is NOT held during the write_batch IPC.
+            // Every snapshotted block stays in `dev.dirty` until confirmed written,
+            // so concurrent readers always see either these exact bytes or a newer
+            // overwrite with a higher generation.
+            let mut group = [BlockWrite { lba: 0, bytes: &[] }; MAX_WRITE_RUNS];
+            for (out, &(lba, start, blocks)) in group.iter_mut().zip(&runs[..count]) {
+                *out = BlockWrite {
+                    lba,
+                    bytes: &guard.scratch[start..start + blocks * block_size],
+                };
+            }
+            let result = write_batch_fn(&group[..count]);
+            let completed = match result {
+                Ok(()) => count,
+                Err(error) if error.completed < count => error.completed,
+                Err(_) => 0,
+            };
+            {
+                let mut dev = self.inner.lock();
+                dev.flush_in_flight = false;
+                guard.active = false;
+                for &(lba, _, blocks) in &runs[..completed] {
+                    dev.dirty.retire_range_if_gen_le(lba, blocks, snapshot_gen);
+                }
+                if let Err(error) = result {
+                    dev.drop_windows();
+                    return Err(error.error);
+                }
+            }
+            let last = runs[count - 1];
+            match last.0.checked_add(last.2 as u64) {
+                Some(next_lba) => cursor_lba = next_lba,
+                None => break,
+            }
+        }
+        Ok(())
+    }
 }
 
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
@@ -557,6 +797,8 @@ impl<D: BlockDevice> FatDisk<D> {
                     dir_cache: BTreeMap::new(),
                     dir_index: BTreeMap::new(),
                     dirty: dirty_cache::DirtyCache::new(block_size),
+                    flush_in_flight: false,
+                    write_batch: None,
                     windows: core::array::from_fn(|_| ReadWindow::empty()),
                     tick: 0,
                     append_cursor: None,
@@ -567,6 +809,7 @@ impl<D: BlockDevice> FatDisk<D> {
                     read_only: false,
                     immutable_generation: 0,
                 }, park),
+                flush_mu: ParkMutex::new((), park),
                 park,
             }),
             pos: 0,
@@ -577,7 +820,7 @@ impl<D: BlockDevice> FatDisk<D> {
     }
 
     pub fn into_inner(self) -> D {
-        let _ = self.dev.lock().flush_dirty();
+        let _ = self.dev.flush_dirty_unlocked();
         // The only extra device reference belongs to a FatVolume, which never
         // exposes its internal FatDisk. A standalone disk is uniquely owned.
         Arc::try_unwrap(self.dev).ok().expect("standalone FAT disk").into_inner().device
@@ -683,30 +926,50 @@ impl<D: BlockDevice> Write for FatDisk<D> {
         } else {
             Some(READ_WINDOW_BYTES.max(self.block_size))
         };
-        let mut dev = self.dev.lock();
-        if dev.read_only {
-            return Err(StorageError::Unsupported);
-        }
-        dev.append_cursor = None;
-        dev.write_maps.revoke_into(self.pos, self.pos + max_write as u64, None);
-        let hook = dev.clean_cache_retire;
-        let mut revoked = Vec::new();
-        dev.maps.revoke_into(
-            self.pos,
-            self.pos + max_write as u64,
-            hook.is_some().then_some(&mut revoked),
-        );
-        if let Some(hook) = hook && !revoked.is_empty() {
-            let identity = dev.identity;
-            drop(dev);
-            for (obj, generation) in revoked {
-                hook(identity, obj, generation);
+        let mut done = 0usize;
+        let mut flushed_once = false;
+        while done < max_write {
+            let mut dev = self.dev.lock();
+            if dev.read_only {
+                return Err(StorageError::Unsupported);
             }
-            self.dev
-                .lock()
-                .write_span(self.pos, &buf[..max_write], direct_threshold)?;
-        } else {
-            dev.write_span(self.pos, &buf[..max_write], direct_threshold)?;
+            if done == 0 {
+                dev.append_cursor = None;
+                dev.write_maps.revoke_into(self.pos, self.pos + max_write as u64, None);
+                let hook = dev.clean_cache_retire;
+                let mut revoked = Vec::new();
+                dev.maps.revoke_into(
+                    self.pos,
+                    self.pos + max_write as u64,
+                    hook.is_some().then_some(&mut revoked),
+                );
+                if let Some(hook) = hook && !revoked.is_empty() {
+                    let identity = dev.identity;
+                    drop(dev);
+                    for (obj, generation) in revoked {
+                        hook(identity, obj, generation);
+                    }
+                    continue;
+                }
+            }
+            if dev.write_batch.is_some() {
+                let n = dev.write_span_step(
+                    self.pos + done as u64,
+                    &buf[done..max_write],
+                    direct_threshold,
+                    flushed_once,
+                )?;
+                done += n;
+                flushed_once = false;
+                if done < max_write {
+                    drop(dev);
+                    self.dev.flush_dirty_unlocked()?;
+                    flushed_once = true;
+                }
+            } else {
+                dev.write_span(self.pos + done as u64, &buf[done..max_write], direct_threshold)?;
+                done = max_write;
+            }
         }
         self.pos += max_write as u64;
         Ok(max_write)
@@ -716,9 +979,7 @@ impl<D: BlockDevice> Write for FatDisk<D> {
         if self.writeback_no_barrier {
             return Ok(());
         }
-        let mut dev = self.dev.lock();
-        dev.flush_dirty()?;
-        dev.device.flush()
+        self.dev.flush_and_barrier(None)
     }
 }
 
@@ -751,12 +1012,20 @@ type InnerFile<'a, D> =
 type InnerDir<'a, D> =
     fatfs::Dir<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>;
 
+pub type BarrierFn = Arc<dyn Fn() -> IoResult<()> + Send + Sync>;
+pub type WriteBatchFn = Arc<dyn Fn(&[BlockWrite<'_>]) -> Result<(), WriteBatchError> + Send + Sync>;
+
 pub struct FatVolume<D: BlockDevice> {
     fs: ParkMutex<FatFs<D>, FnPark>,
     /// Size of the underlying device in bytes; no valid file can be larger.
     device_bytes: u64,
     device: Arc<DeviceCell<D>>,
     read_only: bool,
+    /// Optional device barrier callback that runs after `fs.flush_disk()` and
+    /// `dev.flush_dirty()` without holding either `self.fs` or `self.device`.
+    /// Callers must guarantee the barrier orders all writes already accepted
+    /// by the underlying device before returning `Ok(())`.
+    barrier: Option<BarrierFn>,
 }
 
 pub struct FatFile<'a, D: BlockDevice>(InnerFile<'a, D>);
@@ -781,6 +1050,19 @@ impl<D: BlockDevice> FatVolume<D> {
         Self::from_disk(disk).map(|vol| vol.with_read_only(read_only))
     }
 
+    pub fn with_barrier(mut self, barrier: Option<BarrierFn>) -> Self {
+        self.barrier = barrier;
+        self
+    }
+
+    /// Configures a lock-free write-batch callback (and its max batch size in
+    /// bytes) so dirty writeback runs under `flush_mu` without holding `fs` or
+    /// `device` locks across device IPC.
+    pub fn with_write_batch(self, write_batch: Option<(WriteBatchFn, usize)>) -> Self {
+        self.device.lock().write_batch = write_batch;
+        self
+    }
+
     pub fn from_disk(mut disk: FatDisk<D>) -> Result<Self, FatError> {
         disk.writeback_no_barrier = true;
         let device_bytes = disk.bytes_len();
@@ -792,6 +1074,7 @@ impl<D: BlockDevice> FatVolume<D> {
             device_bytes,
             device,
             read_only: false,
+            barrier: None,
         })
     }
 
@@ -879,6 +1162,204 @@ impl<D: BlockDevice> FatVolume<D> {
     pub fn open_file_with_len(&mut self, path: &str) -> Result<(FatFile<'_, D>, u64), FatError> {
         let limit = self.max_dir_entries();
         Self::open_file_with_len_in(self.fs.get_mut(), limit, path)
+    }
+}
+
+pub(crate) enum WarmDirLookup<'a, D: BlockDevice> {
+    /// Directory cache missed (or non-ASCII / scan-only index); fall back to full walk.
+    Miss,
+    /// Directory cluster hit `dir_cache`, but `dir_index` could not answer directly.
+    DirOnly {
+        dir: InnerDir<'a, D>,
+        parent_canon: String,
+    },
+    /// Both `dir_cache` and `dir_index` answered in a single `self.device.lock()`.
+    Hit {
+        dir: InnerDir<'a, D>,
+        parent_canon: String,
+        entry: Result<
+            fatfs::DirEntry<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>,
+            FatError,
+        >,
+    },
+}
+
+fn lowercase_ascii_into<'a>(
+    input: &str,
+    stack: &'a mut [u8; 64],
+    owned: &'a mut Option<String>,
+) -> &'a str {
+    if input.len() <= stack.len() {
+        for (dst, src) in stack[..input.len()].iter_mut().zip(input.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: callers check `is_ascii()`, and ASCII lowercasing preserves UTF-8.
+        core::str::from_utf8(&stack[..input.len()]).expect("ascii")
+    } else {
+        *owned = Some(input.to_ascii_lowercase());
+        owned.as_deref().expect("just inserted")
+    }
+}
+
+impl<D: BlockDevice> FatVolume<D> {
+    /// Single-lock warm lookup combining `dir_cache`, `dir_index` freshness, and
+    /// entry resolution (positive or negative) into one `self.device.lock()`
+    /// acquisition instead of three.
+    pub(crate) fn open_dir_and_lookup_warm<'a>(
+        &self,
+        fs: &'a FatFs<D>,
+        normalized_dir: &str,
+        name: &str,
+        for_rename: bool,
+    ) -> Result<WarmDirLookup<'a, D>, FatError> {
+        let is_root = normalized_dir.is_empty();
+        if !is_root && !normalized_dir.is_ascii() {
+            return Ok(WarmDirLookup::Miss);
+        }
+        let name_ascii = name.is_ascii();
+        let mut dir_stack = [0_u8; 64];
+        let mut dir_owned = None;
+        let dir_key = if is_root {
+            ""
+        } else {
+            lowercase_ascii_into(normalized_dir, &mut dir_stack, &mut dir_owned)
+        };
+        let mut name_stack = [0_u8; 64];
+        let mut name_owned = None;
+        let name_lower = if name_ascii {
+            lowercase_ascii_into(name, &mut name_stack, &mut name_owned)
+        } else {
+            ""
+        };
+        let root_dir = is_root.then(|| fs.root_dir());
+        let root_cluster_key = root_dir.as_ref().map(|d| d.dir_cluster_key());
+
+        enum FastDecision<'a, D: BlockDevice> {
+            Miss,
+            DirOnly(Option<u32>, String),
+            NotFound(Option<u32>, String),
+            Cached(
+                InnerDir<'a, D>,
+                String,
+                fatfs::DirEntry<'a, FatDisk<D>, fatfs::DefaultTimeProvider, fatfs::LossyOemCpConverter>,
+            ),
+            AtOffset(Option<u32>, u32, String, u64),
+        }
+
+        let decision = {
+            let mut dev = self.device.lock();
+            dev.tick = dev.tick.wrapping_add(1);
+            let stamp = dev.tick;
+            let (cluster_opt, cluster_key, parent_canon) = if let Some(rk) = root_cluster_key {
+                (None, rk, String::new())
+            } else {
+                let Some(entry) = dev.dir_cache.get_mut(dir_key) else {
+                    return Ok(WarmDirLookup::Miss);
+                };
+                entry.2 = stamp;
+                (Some(entry.0), entry.0, entry.1.clone())
+            };
+            if !name_ascii {
+                FastDecision::DirOnly(cluster_opt, parent_canon)
+            } else {
+                let proof = dev
+                    .dir_index
+                    .get(&cluster_key)
+                    .and_then(|index| index.snapshot_proof);
+                if proof.is_some()
+                    && dev.device.read_cache_proof().map_err(fatfs::Error::Io)? != proof
+                {
+                    return Err(fatfs::Error::Io(StorageError::WouldBlock));
+                }
+                match dev.dir_index.get_mut(&cluster_key) {
+                    Some(index)
+                        if !index.scan_only
+                            && (!for_rename || index.name_coverage == DirNameCoverage::Ascii) =>
+                    {
+                        index.stamp = stamp;
+                        match index.find(name_lower) {
+                            None => FastDecision::NotFound(cluster_opt, parent_canon),
+                            Some(indexed) => {
+                                if let Some(snapshot) = indexed.snapshot.as_deref() {
+                                    let dir_opt = match cluster_opt {
+                                        None => root_dir.clone(),
+                                        Some(cluster) => fs.dir_from_cluster(cluster),
+                                    };
+                                    match dir_opt {
+                                        Some(dir) => {
+                                            let entry = dir.cached_entry(snapshot);
+                                            FastDecision::Cached(dir, parent_canon, entry)
+                                        }
+                                        None => FastDecision::Miss,
+                                    }
+                                } else {
+                                    FastDecision::AtOffset(
+                                        cluster_opt,
+                                        cluster_key,
+                                        parent_canon,
+                                        indexed.begin_offset,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => FastDecision::DirOnly(cluster_opt, parent_canon),
+                }
+            }
+        };
+
+        let resolve_dir = |cluster_opt: Option<u32>| -> Option<InnerDir<'a, D>> {
+            match cluster_opt {
+                None => root_dir.clone(),
+                Some(cluster) => fs.dir_from_cluster(cluster),
+            }
+        };
+
+        match decision {
+            FastDecision::Miss => Ok(WarmDirLookup::Miss),
+            FastDecision::DirOnly(cluster_opt, parent_canon) => match resolve_dir(cluster_opt) {
+                Some(dir) => Ok(WarmDirLookup::DirOnly { dir, parent_canon }),
+                None => Ok(WarmDirLookup::Miss),
+            },
+            FastDecision::NotFound(cluster_opt, parent_canon) => match resolve_dir(cluster_opt) {
+                Some(dir) => Ok(WarmDirLookup::Hit {
+                    dir,
+                    parent_canon,
+                    entry: Err(fatfs::Error::NotFound),
+                }),
+                None => Ok(WarmDirLookup::Miss),
+            },
+            FastDecision::Cached(dir, parent_canon, entry) => Ok(WarmDirLookup::Hit {
+                dir,
+                parent_canon,
+                entry: Ok(entry),
+            }),
+            FastDecision::AtOffset(cluster_opt, cluster_key, parent_canon, begin_offset) => {
+                let Some(dir) = resolve_dir(cluster_opt) else {
+                    return Ok(WarmDirLookup::Miss);
+                };
+                if let Some(entry) = dir.entry_at(begin_offset)? {
+                    if entry_matches(&entry, name) {
+                        return Ok(WarmDirLookup::Hit {
+                            dir,
+                            parent_canon,
+                            entry: Ok(entry),
+                        });
+                    }
+                }
+                self.device.lock().dir_index.remove(&cluster_key);
+                let scanned = if for_rename {
+                    dir.find_entry_bounded(name, self.max_dir_entries())
+                } else {
+                    find_entry_case_insensitive(&dir, name, self.max_dir_entries())
+                };
+                Ok(WarmDirLookup::Hit {
+                    dir,
+                    parent_canon,
+                    entry: scanned,
+                })
+            }
+        }
     }
 
     pub(crate) fn ensure_dir_indexed(&self, dir: &InnerDir<'_, D>, cluster_key: u32) -> Result<(), FatError> {
@@ -984,7 +1465,18 @@ impl<D: BlockDevice> FatVolume<D> {
         }
         let cluster_key = dir.dir_cluster_key();
         self.ensure_dir_indexed(dir, cluster_key)?;
-        let lower = name.to_ascii_lowercase();
+        let mut lower_buf = [0_u8; 64];
+        let lower_owned;
+        let lower: &str = if name.len() <= lower_buf.len() {
+            for (dst, src) in lower_buf[..name.len()].iter_mut().zip(name.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: `name` is verified ASCII above, and lowercasing ASCII preserves UTF-8.
+            core::str::from_utf8(&lower_buf[..name.len()]).expect("ascii")
+        } else {
+            lower_owned = name.to_ascii_lowercase();
+            &lower_owned
+        };
         let loc = {
             let mut dev = self.device.lock();
             // Linearize a cached lookup (including a negative result) against
@@ -995,7 +1487,7 @@ impl<D: BlockDevice> FatVolume<D> {
             }
             match dev.dir_index.get(&cluster_key) {
                 Some(index) if !index.scan_only
-                    && (!for_rename || index.name_coverage == DirNameCoverage::Ascii) => Some(index.find(&lower).map(|entry| {
+                    && (!for_rename || index.name_coverage == DirNameCoverage::Ascii) => Some(index.find(lower).map(|entry| {
                     let cached = entry.snapshot.as_deref().map(|snapshot| dir.cached_entry(snapshot));
                     (entry.begin_offset, cached)
                 })),
@@ -1025,6 +1517,23 @@ impl<D: BlockDevice> FatVolume<D> {
         dir: &InnerDir<'a, D>,
         child: &str,
     ) -> Result<(), FatError> {
+        self.create_file_in_dir_inner(dir, child, false)
+    }
+
+    pub(crate) fn create_file_in_indexed_dir<'a>(
+        &self,
+        dir: &InnerDir<'a, D>,
+        child: &str,
+    ) -> Result<(), FatError> {
+        self.create_file_in_dir_inner(dir, child, true)
+    }
+
+    fn create_file_in_dir_inner<'a>(
+        &self,
+        dir: &InnerDir<'a, D>,
+        child: &str,
+        already_indexed: bool,
+    ) -> Result<(), FatError> {
         let cluster_key = dir.dir_cluster_key();
         if !child.is_ascii() {
             // Drop the proof before the fallback mutates media; even an error
@@ -1034,7 +1543,9 @@ impl<D: BlockDevice> FatVolume<D> {
             file.flush()?;
             return Ok(());
         }
-        self.ensure_dir_indexed(dir, cluster_key)?;
+        if !already_indexed {
+            self.ensure_dir_indexed(dir, cluster_key)?;
+        }
         let needed_slots = (child.encode_utf16().count().div_ceil(13) as u32).saturating_add(1);
         let plan = {
             let dev = self.device.lock();
@@ -1116,11 +1627,13 @@ impl<D: BlockDevice> FatVolume<D> {
             dev.dir_index.remove(&cluster_key);
             return;
         }
-        let lower = child.to_ascii_lowercase();
-        let removed_key = if index.entries.contains_key(&lower) {
-            Some(lower)
+        let mut lower_stack = [0_u8; 64];
+        let mut lower_owned = None;
+        let lower = lowercase_ascii_into(child, &mut lower_stack, &mut lower_owned);
+        let removed_key = if index.entries.contains_key(lower) {
+            Some(String::from(lower))
         } else {
-            index.short_aliases.remove(&lower)
+            index.short_aliases.remove(lower)
         };
         if let Some(canon_lower) = removed_key {
             index.entries.remove(&canon_lower);
@@ -1131,8 +1644,42 @@ impl<D: BlockDevice> FatVolume<D> {
         if slots > 0 {
             if end_offset == index.end_pos {
                 index.end_pos = start_offset;
+                // Fold any adjacent trailing free runs back into `end_pos` so
+                // repeated create+unlink cycles never accumulate free-list gaps.
+                loop {
+                    let Some(pos) = index.free_runs.iter().position(|&(off, count)| {
+                        off + u64::from(count) * 32 == index.end_pos
+                    }) else {
+                        break;
+                    };
+                    let (off, _) = index.free_runs.swap_remove(pos);
+                    index.end_pos = off;
+                }
             } else {
-                index.free_runs.push((start_offset, slots));
+                // Coalesce with an existing adjacent free run if present.
+                let mut merged_start = start_offset;
+                let mut merged_slots = slots;
+                let mut i = 0;
+                while i < index.free_runs.len() {
+                    let (off, count) = index.free_runs[i];
+                    let run_end = off + u64::from(count) * 32;
+                    let merged_end = merged_start + u64::from(merged_slots) * 32;
+                    if run_end == merged_start {
+                        merged_start = off;
+                        merged_slots = merged_slots.saturating_add(count);
+                        index.free_runs.swap_remove(i);
+                    } else if off == merged_end {
+                        merged_slots = merged_slots.saturating_add(count);
+                        index.free_runs.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if merged_start + u64::from(merged_slots) * 32 == index.end_pos {
+                    index.end_pos = merged_start;
+                } else {
+                    index.free_runs.push((merged_start, merged_slots));
+                }
             }
         }
     }
@@ -1422,12 +1969,11 @@ impl<D: BlockDevice> FatVolume<D> {
 
     pub fn unmount(self) -> Result<(), FatError> {
         let device = self.device.clone();
+        let barrier = self.barrier.clone();
         self.fs.into_inner().unmount()?;
         // The disk runs without per-operation barriers, so unmount flushes any
         // buffered dirty blocks and issues the final device barrier.
-        let mut dev = device.lock();
-        dev.flush_dirty().map_err(fatfs::Error::Io)?;
-        dev.device.flush().map_err(fatfs::Error::Io)
+        device.flush_and_barrier(barrier.as_ref()).map_err(fatfs::Error::Io)
     }
 
     fn open_dir_by_path_in<'a>(
@@ -2338,5 +2884,281 @@ mod tests {
         let mut readback = vec![0_u8; 512 * 1024];
         disk.dev.lock().device.read_blocks(0, &mut readback).unwrap();
         assert_eq!(readback, pattern);
+    }
+
+    #[test]
+    fn decoupled_write_batch_releases_device_lock_and_preserves_concurrent_overwrites() {
+        extern crate std;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering as StdOrdering};
+        use storage_core::fs::{FsOpenOptions, FsVolume};
+
+        let base = format_disk(512, 8192, 0xCAFE_0001);
+        let media = StdArc::new(StdMutex::new(base.as_bytes().to_vec()));
+        let entered = StdArc::new(AtomicBool::new(false));
+        let release = StdArc::new(AtomicBool::new(false));
+        let batches_seen = StdArc::new(AtomicUsize::new(0));
+        let barriers_seen = StdArc::new(AtomicUsize::new(0));
+        let order_log = StdArc::new(StdMutex::new(Vec::<&'static str>::new()));
+
+        let write_batch: WriteBatchFn = {
+            let (media, entered, release, batches_seen, order_log) = (
+                media.clone(),
+                entered.clone(),
+                release.clone(),
+                batches_seen.clone(),
+                order_log.clone(),
+            );
+            Arc::new(move |group: &[BlockWrite<'_>]| {
+                let batch_idx = batches_seen.fetch_add(1, StdOrdering::SeqCst);
+                if batch_idx == 0 {
+                    entered.store(true, StdOrdering::SeqCst);
+                    while !release.load(StdOrdering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
+                let mut disk = media.lock().unwrap();
+                for run in group {
+                    let start = run.lba as usize * 512;
+                    disk[start..start + run.bytes.len()].copy_from_slice(run.bytes);
+                }
+                order_log.lock().unwrap().push("write_batch");
+                Ok(())
+            })
+        };
+        let barrier: BarrierFn = {
+            let (barriers_seen, order_log) = (barriers_seen.clone(), order_log.clone());
+            Arc::new(move || {
+                barriers_seen.fetch_add(1, StdOrdering::SeqCst);
+                order_log.lock().unwrap().push("barrier");
+                Ok(())
+            })
+        };
+
+        let vol = Arc::new(
+            FatVolume::new_with_park(base, FnPark::SPIN)
+                .expect("mount")
+                .with_barrier(Some(barrier))
+                .with_write_batch(Some((write_batch, 256 * 1024))),
+        );
+        let create = FsOpenOptions {
+            create: true,
+            create_new: true,
+            write: true,
+            ..Default::default()
+        };
+        vol.open_prepare("sentinel.txt", create).unwrap();
+        vol.write_at("sentinel.txt", 0, b"ok").unwrap();
+        vol.open_prepare("target.bin", create).unwrap();
+        vol.write_at("target.bin", 0, &[0x11_u8; 4096]).unwrap();
+
+        let flusher = {
+            let vol = vol.clone();
+            std::thread::spawn(move || vol.flush())
+        };
+        while !entered.load(StdOrdering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        // 1. Same-volume metadata and cached reads complete while write_batch is blocked.
+        assert_eq!(vol.metadata("sentinel.txt").unwrap().len, 2);
+        let mut sbuf = [0_u8; 2];
+        assert_eq!(vol.read_at("sentinel.txt", 0, &mut sbuf).unwrap(), 2);
+        assert_eq!(&sbuf, b"ok");
+        assert_eq!(barriers_seen.load(StdOrdering::SeqCst), 0);
+
+        // 2. Concurrent overwrite of the exact block currently in flight in write_batch.
+        let mut updated = [0x22_u8; 4096];
+        updated[100] = 0x7E;
+        vol.write_at("target.bin", 0, &updated).unwrap();
+        // Readers immediately observe the newer bytes while the older snapshot is in flight.
+        let mut rbuf = [0_u8; 4096];
+        assert_eq!(vol.read_at("target.bin", 0, &mut rbuf).unwrap(), 4096);
+        assert_eq!(rbuf, updated);
+
+        order_log.lock().unwrap().push("concurrent-done");
+        release.store(true, StdOrdering::SeqCst);
+        flusher.join().unwrap().unwrap();
+
+        // After the first flush completes, the newer overwrite MUST still be dirty and readable!
+        let mut rbuf2 = [0_u8; 4096];
+        assert_eq!(vol.read_at("target.bin", 0, &mut rbuf2).unwrap(), 4096);
+        assert_eq!(rbuf2, updated);
+        assert!(
+            !vol.device.lock().dirty.is_empty(),
+            "concurrently overwritten block must remain dirty after earlier snapshot retires"
+        );
+        assert_eq!(
+            *order_log.lock().unwrap(),
+            vec!["concurrent-done", "write_batch", "barrier"]
+        );
+
+        // Second flush writes the newer overwrite to media and empties the dirty cache.
+        vol.flush().unwrap();
+        assert!(vol.device.lock().dirty.is_empty());
+        assert_eq!(barriers_seen.load(StdOrdering::SeqCst), 2);
+        assert_eq!(batches_seen.load(StdOrdering::SeqCst), 2);
+
+        // Remount directly from the backing media bytes to prove durability of the overwrite.
+        let media_bytes = media.lock().unwrap().clone();
+        let remounted = FatVolume::new(MemBlockDevice::from_bytes(512, media_bytes).unwrap()).unwrap();
+        let mut persisted = [0_u8; 4096];
+        assert_eq!(remounted.read_at("target.bin", 0, &mut persisted).unwrap(), 4096);
+        assert_eq!(persisted, updated);
+    }
+
+    #[test]
+    fn decoupled_write_batch_retains_dirty_blocks_on_error_and_retries_cleanly() {
+        extern crate std;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use core::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+
+        let storage = StdArc::new(StdMutex::new(vec![0_u8; 64 * 512]));
+        let attempt = StdArc::new(AtomicUsize::new(0));
+        let write_batch: WriteBatchFn = {
+            let (storage, attempt) = (storage.clone(), attempt.clone());
+            Arc::new(move |group: &[BlockWrite<'_>]| {
+                let n = attempt.fetch_add(1, StdOrdering::SeqCst);
+                if n == 0 {
+                    // Fail before any run completes.
+                    return Err(WriteBatchError {
+                        completed: 0,
+                        error: StorageError::DeviceFault,
+                    });
+                }
+                if n == 1 {
+                    // Confirm only the first run, fail before the rest.
+                    assert!(group.len() >= 2, "expected multiple disjoint runs");
+                    let mut disk = storage.lock().unwrap();
+                    let first = &group[0];
+                    let start = first.lba as usize * 512;
+                    disk[start..start + first.bytes.len()].copy_from_slice(first.bytes);
+                    return Err(WriteBatchError {
+                        completed: 1,
+                        error: StorageError::DeviceFault,
+                    });
+                }
+                let mut disk = storage.lock().unwrap();
+                for run in group {
+                    let start = run.lba as usize * 512;
+                    disk[start..start + run.bytes.len()].copy_from_slice(run.bytes);
+                }
+                Ok(())
+            })
+        };
+
+        let mut disk = FatDisk::new(MemBlockDevice::new_zeroed(512, 64)).unwrap();
+        disk.dev.lock().write_batch = Some((write_batch, 64 * 1024));
+        for (lba, byte) in [(2_u64, 0xA1_u8), (10, 0xB2), (20, 0xC3)] {
+            disk.seek(SeekFrom::Start(lba * 512)).unwrap();
+            disk.write(&[byte; 512]).unwrap();
+        }
+
+        // Attempt 0: complete failure retains all 3 dirty blocks.
+        assert_eq!(disk.dev.flush_dirty_unlocked(), Err(StorageError::DeviceFault));
+        assert_eq!(
+            disk.dev.lock().dirty.runs(0..u64::MAX).map(|(l, _)| l).collect::<Vec<_>>(),
+            vec![2, 10, 20]
+        );
+        // Attempt 1: partial completion retires only block 2, retains 10 and 20.
+        assert_eq!(disk.dev.flush_dirty_unlocked(), Err(StorageError::DeviceFault));
+        assert_eq!(
+            disk.dev.lock().dirty.runs(0..u64::MAX).map(|(l, _)| l).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        // Attempt 2: retry flushes 10 and 20 cleanly.
+        disk.dev.flush_dirty_unlocked().unwrap();
+        assert!(disk.dev.lock().dirty.is_empty());
+        let media = storage.lock().unwrap();
+        assert_eq!(&media[2 * 512..3 * 512], &[0xA1; 512]);
+        assert_eq!(&media[10 * 512..11 * 512], &[0xB2; 512]);
+        assert_eq!(&media[20 * 512..21 * 512], &[0xC3; 512]);
+    }
+
+    #[test]
+    fn decoupled_write_batch_prevents_direct_write_bypass_while_in_flight() {
+        extern crate std;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering as StdOrdering};
+
+        let media = StdArc::new(StdMutex::new(vec![0_u8; 512 * 512]));
+        let direct_writes = StdArc::new(AtomicUsize::new(0));
+        let entered = StdArc::new(AtomicBool::new(false));
+        let release = StdArc::new(AtomicBool::new(false));
+        let batches = StdArc::new(AtomicUsize::new(0));
+
+        struct TrackedDev {
+            media: StdArc<StdMutex<Vec<u8>>>,
+            direct_writes: StdArc<AtomicUsize>,
+        }
+        impl BlockDevice for TrackedDev {
+            fn logical_block_size(&self) -> usize { 512 }
+            fn block_count(&self) -> u64 { 512 }
+            fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()> {
+                let start = lba as usize * 512;
+                out.copy_from_slice(&self.media.lock().unwrap()[start..start + out.len()]);
+                Ok(())
+            }
+            fn write_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()> {
+                self.direct_writes.fetch_add(1, StdOrdering::SeqCst);
+                let start = lba as usize * 512;
+                self.media.lock().unwrap()[start..start + input.len()].copy_from_slice(input);
+                Ok(())
+            }
+            fn flush(&mut self) -> IoResult<()> { Ok(()) }
+        }
+
+        let write_batch: WriteBatchFn = {
+            let (media, entered, release, batches) = (
+                media.clone(),
+                entered.clone(),
+                release.clone(),
+                batches.clone(),
+            );
+            Arc::new(move |group: &[BlockWrite<'_>]| {
+                if batches.fetch_add(1, StdOrdering::SeqCst) == 0 {
+                    entered.store(true, StdOrdering::SeqCst);
+                    while !release.load(StdOrdering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
+                let mut disk = media.lock().unwrap();
+                for run in group {
+                    let start = run.lba as usize * 512;
+                    disk[start..start + run.bytes.len()].copy_from_slice(run.bytes);
+                }
+                Ok(())
+            })
+        };
+
+        let mut disk = FatDisk::new(TrackedDev {
+            media: media.clone(),
+            direct_writes: direct_writes.clone(),
+        })
+        .unwrap();
+        let dev = disk.dev.clone();
+        dev.lock().write_batch = Some((write_batch, 256 * 1024));
+        // Stage initial block 0.
+        disk.write(&[0x11_u8; 512]).unwrap();
+
+        let flusher = {
+            let dev = dev.clone();
+            std::thread::spawn(move || dev.flush_dirty_unlocked())
+        };
+        while !entered.load(StdOrdering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        // Write a >= 60 KiB span overlapping block 0 while flush_in_flight == true.
+        // It must stage into dirty rather than bypassing to device.write_blocks.
+        disk.seek(SeekFrom::Start(0)).unwrap();
+        disk.write(&[0x99_u8; 64 * 1024]).unwrap();
+        assert_eq!(direct_writes.load(StdOrdering::SeqCst), 0);
+
+        release.store(true, StdOrdering::SeqCst);
+        flusher.join().unwrap().unwrap();
+        // Second flush persists the newer 0x99 bytes so the earlier 0x11 snapshot cannot win.
+        dev.flush_dirty_unlocked().unwrap();
+        assert_eq!(&media.lock().unwrap()[..64 * 1024], &[0x99_u8; 64 * 1024]);
     }
 }

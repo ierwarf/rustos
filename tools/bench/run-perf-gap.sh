@@ -27,6 +27,7 @@ run_failed=0
 init_flags=()
 case "$probe" in
     perf-gap) source=tools/bench/perf-gap-probe.c ;;
+    socket-phases) source=tools/bench/perf-gap-probe.c; probe_flags=(-DGAP_NET_ONLY=1) ;;
     pager-first-touch) source=tools/bench/pager-first-touch-probe.c ;;
     poll-local) source=tools/bench/poll-local-probe.c ;;
     unix-rights) source=tools/bench/unix-rights-probe.c ;;
@@ -36,6 +37,10 @@ case "$probe" in
         source=tools/bench/mremap-probe.c; hold_default=50; probe_flags=(-DMREMAP_VMA_FILL=128)
         ;;
     cow-fork) source=tools/bench/cow-fork-probe.c; hold_default=70 ;;
+    fork-handoff)
+        source=tools/bench/fork-handoff-probe.c; hold_default=50; probe_flags=(-pthread)
+        [[ "$linux_vmm" == ch && "$n" == 8 && "$runs" =~ ^(1|3)$ ]]
+        ;;
     wait-timespec) source=tools/bench/wait-timespec-probe.c ;;
     launch-entry|launch-entry-fat)
         source=tools/bench/launch-entry-probe.c
@@ -190,6 +195,11 @@ sha256sum "$app/perfmore.elf" > "$out/elf.sha256"
 cp "$source" "$out/probe.c"
 printf '%s\n' "$probe" > "$out/probe-kind.txt"
 printf '%s\n' "$linux_vmm" > "$out/linux-vmm.txt"
+printf '%s\n' "$n" > "$out/requested-cpus.txt"
+if [[ "$probe" == cow-fork || "$probe" == fork-handoff || "$probe" == mremap || "$probe" == mremap-crowded ]]; then
+    printf '%s\n' "$runs" > "$out/requested-runs.txt"
+    printf '%s\n' "${reference:+B}" > "$out/reference-arm.txt"
+fi
 # The scratch C: app is unprivileged and must not request non-default
 # resources in app.tsv; pthreads use the ordinary application budget.
 {
@@ -298,10 +308,16 @@ fatfs={path="$root/vendor/rust-fatfs",default-features=false,features=["std","lf
 TOML
 cargo build --offline --manifest-path "$out/fat-helper/Cargo.toml" > "$out/fat-build.log" 2>&1
 fat="$out/fat-helper/target/debug/read-perf-gap-fat"
-vmm="$root/build/artifacts/cloud-hypervisor/55.0/cloud-hypervisor"
+vmm="$images/artifacts/cloud-hypervisor/55.0/cloud-hypervisor"
 kernel="$(realpath -e "${PERF_GAP_LINUX_KERNEL:-$root/driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.bzImage}")"
 if [[ "$probe" == futex-leaf ]]; then
     sha256sum "$kernel" "$vmm" "$images/rustos-system.img" "$images/rustos-esp.img" > "$out/futex-leaf-inputs.sha256"
+fi
+if [[ -f "$out/requested-runs.txt" && "$sides" == both ]]; then
+    sha256sum "$kernel" "$vmm" "$images/rustos-system.img" "$images/rustos-esp.img" > "$out/mm-inputs.sha256"
+    if [[ -n "$reference" ]]; then
+        sha256sum "$reference/rustos-system.img" "$reference/rustos-esp.img" >> "$out/mm-inputs.sha256"
+    fi
 fi
 if [[ "$probe" == netd-poll-batch && "$sides" != rustos ]]; then
     sha256sum "$kernel" > "$out/linux-kernel.sha256"
@@ -412,7 +428,12 @@ linux() {
     elif [[ "$probe" == futex-leaf && -f "$out/L-$i.serial.log" ]]; then
         sed -nE '/^futexleaf: /s/\r$//p' "$out/L-$i.serial.log" > "$out/L-$i.samples"
     elif [[ -f "$out/L-$i.serial.log" ]]; then
-        sed -nE '/^gap(-info|-check)?: /s/\r$//p' "$out/L-$i.serial.log" > "$out/L-$i.samples"
+        sed -nE '/^(gap(-info|-check)?|poll-local|wait-timespec|unix-rights|mm-protect|mremap-probe|cow-fork|cow-phase|fork-handoff): /s/\r$//p' "$out/L-$i.serial.log" > "$out/L-$i.samples"
+    fi
+    if ((rc == 0)) && [[ ! -s "$out/L-$i.samples" ]]; then
+        echo 'Linux benchmark did not produce any sample records' >&2
+        rc=92
+        echo "$rc" > "$out/L-$i.exit"
     fi
     ((rc == 0)) || run_failed=1
     printf 'Linux %s exit=%s %s\n' "$i" "$rc" "$(tail -1 "$out/L-$i.samples" 2>/dev/null || true)"
@@ -439,6 +460,10 @@ fi
 if [[ "$probe" == netd-poll-batch ]]; then
     sha256sum -c "$out/signed-inputs.sha256"
     if [[ "$sides" != rustos ]]; then sha256sum -c "$out/linux-kernel.sha256"; fi
+fi
+if [[ -f "$out/mm-inputs.sha256" ]]; then
+    sha256sum -c "$out/mm-inputs.sha256"
+    sha256sum -c "$out/elf.sha256"
 fi
 # Always archive each attempted arm, but a successful VMM shutdown must
 # never turn a failed application or missing result into a passing cohort.

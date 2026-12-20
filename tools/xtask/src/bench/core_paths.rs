@@ -217,15 +217,20 @@ pub(super) struct Capture {
     source: String,
     app: String,
     kernel: String,
+    vmm: String,
     ui: String,
     seek_fixture: Option<String>,
     suite: String,
     vcpus: u8,
 }
 
-fn file_hash(path: &std::path::Path) -> Result<String> {
+fn bytes_hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Ok(format!("{:x}", Sha256::digest(std::fs::read(path)?)))
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn file_hash(path: &std::path::Path) -> Result<String> {
+    Ok(bytes_hash(&std::fs::read(path)?))
 }
 
 /// Bind the Linux initramfs fixture to the exact boot-image entry selected
@@ -306,6 +311,7 @@ impl Capture {
             source,
             app,
             kernel,
+            vmm: file_hash(&config.cloud_hypervisor_bin)?,
             ui,
             seek_fixture: fixture,
             suite: suite.to_owned(),
@@ -324,6 +330,7 @@ impl Capture {
         let unchanged = self.source == crate::formal_contracts::source_tree_hash(&config.root_dir)?
             && self.app == app_hash(config)?
             && self.kernel == file_hash(&config.artifact_nucleus_elf_path())?
+            && self.vmm == file_hash(&config.cloud_hypervisor_bin)?
             && self.ui
                 == file_hash(
                     &config
@@ -351,6 +358,7 @@ impl Capture {
         let revision = String::from_utf8(revision.stdout)?;
         let report = serde_json::json!({"v":1, "suite":self.suite, "vcpus":self.vcpus,
             "source_revision":revision.trim(),
+            "vmm":"cloud-hypervisor", "vmm_sha256":self.vmm,
             "source_tree_hash":self.source, "ipcbench_sha256":self.app, "nucleus_sha256":self.kernel,
             "uiserver_sha256":self.ui, "dvm_serial_sha256":dvm_log_hash,
             "seek_fixture_sha256":self.seek_fixture,
@@ -413,6 +421,18 @@ pub(crate) fn linux_guest(config: &crate::config::Config, suite: &str, vcpus: u8
     let fixture = if suite == contract::SEEK { Some(seek_fixture(config)?) } else { None };
     let mut runner = Command::new("python3");
     runner.arg(config.root_dir.join("tools/bench/run-linux-guest.py"));
+    let kernel = std::env::var_os("PERF_GAP_LINUX_KERNEL");
+    // The stock DVM kernel lacks CH's SMP x2APIC support. Keep QEMU
+    // diagnostic collection available, but never report a cross-VMM ratio.
+    let matched = vcpus == 1 || kernel.is_some();
+    if matched {
+        runner.arg("--cloud-hypervisor").arg(&config.cloud_hypervisor_bin);
+    } else {
+        eprintln!("8-vCPU QEMU diagnostic only; set PERF_GAP_LINUX_KERNEL to an x2APIC Linux bzImage for Cloud Hypervisor comparisons");
+    }
+    if let Some(kernel) = kernel {
+        runner.arg("--kernel").arg(kernel);
+    }
     if let Some((path, hash)) = &fixture {
         runner.arg("--seek-fixture").arg(path).arg("--seek-fixture-sha256").arg(hash);
     }
@@ -442,12 +462,16 @@ pub(crate) fn linux_guest(config: &crate::config::Config, suite: &str, vcpus: u8
     let path = std::path::Path::new(log);
     let raw = fs::read_to_string(path)?;
     let run = super::parse_log(&raw)?;
-    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
-        path.parent()
-            .context("Linux log parent")?
-            .join("metadata.json"),
-    )?)?;
+    let manifest = fs::read(path.with_file_name("metadata.json"))?;
+    let metadata: serde_json::Value = serde_json::from_slice(&manifest)?;
     validate_linux_completion(&metadata, &raw)?;
+    ensure!(metadata["vcpus"].as_u64() == Some(u64::from(vcpus))
+        && metadata["suite"].as_str() == Some(suite)
+        && metadata["ipcbench_sha256"].as_str() == Some(hash.as_str()),
+        "Linux collector changed the requested fixture");
+    if matched {
+        validate_linux_vmm(&metadata, &file_hash(&config.cloud_hypervisor_bin)?)?;
+    }
     if let Some((_, hash)) = &fixture {
         ensure!(metadata["seek_fixture_sha256"].as_str() == Some(hash.as_str())
             && seek_fixture(config)?.1 == *hash, "Linux seek fixture mismatch");
@@ -469,10 +493,20 @@ pub(crate) fn linux_guest(config: &crate::config::Config, suite: &str, vcpus: u8
             .context("Linux log parent")?
             .join("source.json"),
         serde_json::to_vec_pretty(
-            &serde_json::json!({"source_tree_hash": source, "ipcbench_sha256": hash, "collection_complete":true}),
+            &serde_json::json!({"source_tree_hash": source, "ipcbench_sha256": hash,
+                "guest_sha256": bytes_hash(raw.as_bytes()),
+                "metadata_sha256": bytes_hash(&manifest),
+                "collection_complete":true}),
         )?,
     )?;
     println!("Linux core-path suite collection COMPLETE (no RustOS IPC emulation)");
+    Ok(())
+}
+
+fn validate_linux_vmm(metadata: &serde_json::Value, digest: &str) -> Result<()> {
+    ensure!(metadata["vmm"].as_str() == Some("cloud-hypervisor")
+        && metadata["vmm_sha256"].as_str() == Some(digest),
+        "Linux baseline did not use the same Cloud Hypervisor binary; no ratio claim");
     Ok(())
 }
 
@@ -485,6 +519,19 @@ fn validate_linux_completion(metadata: &serde_json::Value, raw: &str) -> Result<
         "Linux baseline runner failed or timed out"
     );
     let lines: Vec<_> = raw.lines().map(str::trim).collect();
+    let cpus = metadata["vcpus"].as_u64().unwrap_or(0);
+    let affinity = format!("linux-baseline: affinity-cpus={cpus}");
+    let mut receipts = lines.iter().enumerate().filter(|(_, line)| {
+        line.starts_with("linux-baseline: affinity-cpus=")
+    });
+    let begin = lines.iter().position(|&s| s == super::BEGIN_MARKER);
+    ensure!(
+        matches!(cpus, 1 | 8)
+            && receipts.next().zip(begin).is_some_and(|((index, &line), start)| {
+                index < start && line == affinity
+            })
+            && receipts.next().is_none(),
+        "Linux PID1 did not confirm the requested CPU affinity before the suite");
     let completions: Vec<_> = lines
         .iter()
         .enumerate()
@@ -518,12 +565,10 @@ pub(super) fn compare_linux(
     let raw = fs::read_to_string(path)?;
     let linux = super::parse_log(&raw)?;
     validate(&linux, suite, true)?;
-    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
-        path.parent()
-            .context("Linux baseline parent")?
-            .join("metadata.json"),
-    )?)?;
+    let manifest = fs::read(path.with_file_name("metadata.json"))?;
+    let metadata: serde_json::Value = serde_json::from_slice(&manifest)?;
     validate_linux_completion(&metadata, &raw)?;
+    validate_linux_vmm(&metadata, &file_hash(&config.cloud_hypervisor_bin)?)?;
     let seal: serde_json::Value = serde_json::from_slice(&fs::read(
         path.parent()
             .context("Linux baseline parent")?
@@ -531,7 +576,9 @@ pub(super) fn compare_linux(
     )?)?;
     ensure!(
         seal["collection_complete"].as_bool() == Some(true)
-            && seal["ipcbench_sha256"] == metadata["ipcbench_sha256"],
+            && seal["ipcbench_sha256"] == metadata["ipcbench_sha256"]
+            && seal["guest_sha256"].as_str() == Some(bytes_hash(raw.as_bytes()).as_str())
+            && seal["metadata_sha256"].as_str() == Some(bytes_hash(&manifest).as_str()),
         "Linux archive did not complete source/ELF-bound collection"
     );
     ensure!(
@@ -788,25 +835,38 @@ mod tests {
 
     #[test]
     fn complete_samples_do_not_rescue_a_failed_linux_guest() {
-        let raw = format!("{}linux-baseline: child-complete v=1\n", log());
-        let valid = serde_json::json!({"exit_code":0});
+        let raw = format!("linux-baseline: affinity-cpus=8\n{}linux-baseline: child-complete v=1\n", log());
+        let valid = serde_json::json!({"exit_code":0, "vcpus":8});
         validate_linux_completion(&valid, &raw).unwrap();
         for metadata in [
             serde_json::json!({}),
-            serde_json::json!({"exit_code":1}),
-            serde_json::json!({"exit_code":0,"timeout":true}),
-            serde_json::json!({"exit_code":0,"timeout":0}),
+            serde_json::json!({"exit_code":1,"vcpus":8}),
+            serde_json::json!({"exit_code":0,"vcpus":8,"timeout":true}),
+            serde_json::json!({"exit_code":0,"vcpus":8,"timeout":0}),
+            serde_json::json!({"exit_code":0,"vcpus":1}),
         ] {
             assert!(validate_linux_completion(&metadata, &raw).is_err());
         }
         for broken in [
-            log(),
+            raw.replace("linux-baseline: child-complete v=1", ""),
+            raw.replace("linux-baseline: affinity-cpus=8", ""),
+            format!("{raw}linux-baseline: affinity-cpus=8\n"),
+            format!("{}linux-baseline: affinity-cpus=8\nlinux-baseline: child-complete v=1\n", log()),
             format!("{raw}linux-baseline: child-complete v=1\n"),
             format!("{raw}linux-baseline: FAIL child-status=1\n"),
-            format!("linux-baseline: child-complete v=1\n{}", log()),
+            format!("linux-baseline: affinity-cpus=8\nlinux-baseline: child-complete v=1\n{}", log()),
         ] {
             assert!(validate_linux_completion(&valid, &broken).is_err());
         }
+    }
+
+    #[test]
+    fn matching_guest_cpu_count_is_not_a_vmm_identity() {
+        let ch = serde_json::json!({"vmm":"cloud-hypervisor", "vmm_sha256":"same"});
+        assert!(validate_linux_vmm(&ch, "same").is_ok());
+        assert!(validate_linux_vmm(&ch, "changed").is_err());
+        let qemu = serde_json::json!({"vmm":"qemu", "vmm_sha256":"same"});
+        assert!(validate_linux_vmm(&qemu, "same").is_err());
     }
 
     #[test]

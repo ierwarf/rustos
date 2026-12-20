@@ -1024,7 +1024,7 @@ mod tests {
 
         // Populate all categories: timer, paint, hardware, quit, posted, sent.
         ctx.queue_mut(key).unwrap().timers.push(Timer {
-            win: 0x22, msg: 0x0113, id: 1, lparam: 0, rate_ms: 10, due_ms: 0,
+            win: 0x22, msg: 0x0113, id: 1, lparam: 0, rate_ms: 10, due_ms: 0, published: false,
         });
         ctx.set_queue_bits(key, QS_TIMER);
         let r = call_r(&mut ctx, g::REQ_redraw_window, 0, &[], |b| {

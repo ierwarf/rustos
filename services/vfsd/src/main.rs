@@ -86,6 +86,8 @@ mod bulk_lanes;
 mod bulk_read_worker;
 mod clean_cache;
 mod futex_park;
+mod fsync_lane;
+mod lane_threads;
 mod devmgrd;
 mod early_system;
 mod control_profile;
@@ -523,6 +525,25 @@ fn serve(endpoint: u64, mut state: VfsState) {
                             state.handle_vfs_bulk_read(reply_cap, request)
                         },
                     )
+                } else if request.op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC
+                    && vfsd::vfs_request_flags_admitted(request.flags)
+                    && vfs_request_identity_admitted(request, sender_pid, sender_tid)
+                {
+                    // The device barrier of an fsync is served off this thread,
+                    // so an unrelated request is not queued behind it. The
+                    // lane owns the reply capability until the flush returns.
+                    match state.handle_vfs_fsync(reply_cap, request) {
+                        state_requests::FsyncOutcome::Deferred => Served::Settled(0),
+                        state_requests::FsyncOutcome::Reply(status) => {
+                            let response = reset_vfs_response_slot(request.op, true);
+                            // SAFETY: only this receive owner uses the response slot.
+                            unsafe { (*response).status = status };
+                            Served::Reply(
+                                response.cast::<u8>(),
+                                rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES,
+                            )
+                        }
+                    }
                 } else {
                     turn = control_profile::Turn::begin(request);
                     let small_read = request.wants_small_read_reply();

@@ -2299,27 +2299,35 @@ pub fn endpoint_receiver_process_for_reply(reply: KernelReplyHandle) -> Option<u
 
 
 /// Read-only diagnostic summary of a reply: `(endpoint id, receiver owner,
-/// state bits)`. Bits: 1 live message published to the endpoint queue, 2
-/// request taken by a receiver (`used`), 4 response present, 8 consumed,
-/// 16 fast frame. Grants nothing; for stall reports only.
+/// state bits)`. Bits: 0 live message published / fast `RequestReady`,
+/// 1 request taken/completed (`used`), 2 response or terminal error present,
+/// 3 consumed, 4 fast frame, 5 fast `RequestTaken`, 6 fast `ResponseReady`,
+/// 7 fast `ErrorReady`. Grants nothing; for stall reports only.
 pub fn reply_diagnostic(reply: KernelReplyHandle) -> Option<(u64, u64, u64)> {
     if virtual_rendezvous::is_virtual_reply_token(reply.raw()) {
         return virtual_rendezvous::reply_diagnostic(reply.raw());
     }
-    let (message_id, receiver, mut bits) = REPLIES.with(reply.raw(), |object| {
+    let (message_id, receiver, mut bits, frame_endpoint) = REPLIES.with(reply.raw(), |object| {
         let receiver = match object.receiver_owner {
             Some(EndpointOwner::Process(id)) => id,
             Some(EndpointOwner::Task(id)) => id | (1 << 63),
             None => 0,
         };
-        let bits = u64::from(object.used) << 1
-            | u64::from(object.consumed) << 3
-            | u64::from(object.fast_frame.is_some()) << 4;
-        (object.message_id, receiver, bits)
+        let mut bits = (u64::from(object.used) << 1)
+            | (u64::from(object.consumed) << 3)
+            | (u64::from(object.fast_frame.is_some()) << 4);
+        let frame_endpoint = object.fast_frame.as_ref().map(|frame| {
+            bits |= match frame.state {
+                FastCallState::RequestReady => 1 << 0,
+                FastCallState::RequestTaken => 1 << 5,
+                FastCallState::ResponseReady => (1 << 2) | (1 << 6),
+                FastCallState::ErrorReady => (1 << 2) | (1 << 7),
+            };
+            frame.endpoint_id
+        });
+        (object.message_id, receiver, bits, frame_endpoint)
     })?;
-    let endpoint = if let Some(frame_endpoint) =
-        REPLIES.with(reply.raw(), |object| object.fast_frame.as_ref().map(|frame| frame.endpoint_id)).flatten()
-    {
+    let endpoint = if let Some(frame_endpoint) = frame_endpoint {
         frame_endpoint
     } else {
         ENDPOINT_MESSAGES

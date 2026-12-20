@@ -1,6 +1,5 @@
-//! Virtual `/`, `/dev/{null,zero,urandom,random,full}`, `/proc`, and `/sys`
-//! handling in Ring 0. Non-emulated `/dev/*` nodes (e.g. `/dev`, `/dev/dri*`,
-//! `/dev/input*`) return `None` so callers forward them cleanly to `vfsd`/`devmgrd`.
+//! Virtual `/`, `/proc`, and `/sys` handling in Ring 0. `/dev` nodes (outside
+//! `/dev/shm`) belong to `vfsd`/`devmgrd`.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -13,86 +12,9 @@ use super::super::service_ops::proc_identity;
 use super::super::{linux_abi, multitask, LINUX_ENOENT, LINUX_ENOTDIR};
 use super::early_image;
 use super::types::{
-    makedev, path_inode, VfsDirEntry, VfsMeta, VfsNodeKind, VfsStatFs, VfsTimestamp,
-    LINUX_ELOOP, LINUX_ENOSPC, MOUNT_DEV, MOUNT_PROC, MOUNT_ROOT, MOUNT_SYS, NAME_MAX_BYTES,
-    PROC_SUPER_MAGIC, RAMFS_MAGIC, SYSFS_MAGIC,
+    path_inode, VfsDirEntry, VfsMeta, VfsNodeKind, VfsStatFs, VfsTimestamp, LINUX_ELOOP,
+    MOUNT_PROC, MOUNT_ROOT, MOUNT_SYS, NAME_MAX_BYTES, PROC_SUPER_MAGIC, RAMFS_MAGIC, SYSFS_MAGIC,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VirtualDevKind {
-    Null,
-    Zero,
-    Full,
-    Random,
-    Urandom,
-}
-
-impl VirtualDevKind {
-    /// Nodes the kernel serves itself; every other device node is vfsd's.
-    const NODES: [(&'static str, Self); 5] = [
-        ("/dev/null", Self::Null),
-        ("/dev/zero", Self::Zero),
-        ("/dev/full", Self::Full),
-        ("/dev/random", Self::Random),
-        ("/dev/urandom", Self::Urandom),
-    ];
-
-    pub fn from_path(abs: &str) -> Option<Self> {
-        Self::NODES.iter().find(|(path, _)| *path == abs).map(|(_, kind)| *kind)
-    }
-
-    pub const fn minor(self) -> u32 {
-        match self {
-            Self::Null => 3,
-            Self::Zero => 5,
-            Self::Full => 7,
-            Self::Random => 8,
-            Self::Urandom => 9,
-        }
-    }
-
-    pub fn meta(self, abs: &str) -> VfsMeta {
-        let now = VfsTimestamp::now();
-        VfsMeta {
-            ino: path_inode(MOUNT_DEV, abs),
-            kind: VfsNodeKind::CharDevice,
-            mode: 0o666,
-            nlink: 1,
-            uid: 0,
-            gid: 0,
-            size: 0,
-            blksize: 4096,
-            blocks: 0,
-            rdev: makedev(1, self.minor()),
-            atime: now,
-            mtime: now,
-            ctime: now,
-            dev_major: 0,
-            dev_minor: MOUNT_DEV as u32,
-        }
-    }
-
-    pub fn read(self, buf: &mut [u8]) -> Result<usize, i64> {
-        match self {
-            Self::Null => Ok(0),
-            Self::Zero | Self::Full => {
-                buf.fill(0);
-                Ok(buf.len())
-            }
-            Self::Random | Self::Urandom => {
-                nucleus_core::util::random::Random::new().fill_bytes(buf);
-                Ok(buf.len())
-            }
-        }
-    }
-
-    pub fn write(self, buf: &[u8]) -> Result<usize, i64> {
-        match self {
-            Self::Full => Err(LINUX_ENOSPC),
-            Self::Null | Self::Zero | Self::Random | Self::Urandom => Ok(buf.len()),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VirtualSysNode {

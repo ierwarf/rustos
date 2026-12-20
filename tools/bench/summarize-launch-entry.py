@@ -2,6 +2,8 @@ from pathlib import Path
 import re
 import sys
 
+if not __debug__:
+    raise SystemExit("This verifier requires Python assertions; disable -O/PYTHONOPTIMIZE")
 root=Path(sys.argv[1])
 expected_bytes=(root/"data/apps/perfmore/perfmore.elf").stat().st_size
 kind=(root/"probe-kind.txt").read_text().strip()

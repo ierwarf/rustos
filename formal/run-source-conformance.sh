@@ -1366,7 +1366,7 @@ if ! rg -Uq 'fn with_current_write_address_space<R>\([^)]*UserCopyAddressSpace' 
     || ! rg -Fq 'region.commit_state != VM_COMMIT_COMMITTED' "$copyout_ps_source" \
     || ! rg -Fq 'region.prot & VM_PROT_WRITE == 0' "$copyout_ps_source" \
     || ! rg -Fq 'region.sharing != VM_SHARING_PRIVATE' "$copyout_ps_source" \
-    || ! rg -Uq 'resolve_cow_write_under_mutation\(\s*self\.pml4_frame_phys,\s*start,\s*frame\.as_u64\(\),\s*kind,\s*mutation' "$copyout_cow_source" \
+    || ! sed -n '/^    pub fn resolve_cow_write_for_copyout(/,/^    }$/p' "$copyout_cow_source" | rg -Uq '(?s)let frame = phys::alloc_frame_user\(\);.*begin_address_space_mutation\(PhysAddr::new\(\s*self\.pml4_frame_phys,\s*\)\);\s*let result = resolve_cow_write_under_mutation\(\s*self\.pml4_frame_phys,\s*start,\s*frame,\s*kind,\s*mutation,\s*\);' \
     || [ "$(rg -c 'translate_user_with_flags\(VirtAddr::new\(cursor\)\)' "$copyout_mm_source")" -lt 2 ] \
     || ! rg -Uq 'libc::pread\(stamp\.fd, copyout_page\.cast\(\), 16, 0\)' "$cow_probe_source" \
     || [ "$(rg -c 'ptr::read_volatile\(copyout_page' "$cow_probe_source")" -lt 4 ]; then
@@ -2836,7 +2836,7 @@ ipc-reply-deadline/IpcReplyDeadline|kernel-compat|user::syscall::linux::service_
 ipc-reply-deadline/IpcReplyDeadline|kernel-compat|user::syscall::linux::service_ops::ipc_helpers::tests::only_supported_inet_socket_creation_requires_a_prepared_reply_entry
 ipc-handle-transfer/IpcHandleTransfer|kernel-ps|user::handles::transfer_registry::transfer_registry_tests::failed_reply_binding_reclaims_initial_inet_descriptor_without_deferred_release
 netd-deferred-reply/NetdDeferredReply|netd|packet_provider_state_tests::rejected_prepared_inet_publication_discards_the_unpublished_token_once
-netd-deferred-reply/NetdDeferredReply|netd|hardening_tests::lifecycle_pool_is_required_for_all_charge_bearing_operations
+netd-deferred-reply/NetdDeferredReply|netd|hardening_tests::lifecycle_pool_is_required_only_for_provider_waiting_icmp_socket_create
 netd-deferred-reply/NetdDeferredReply|netd|hardening_tests::lifecycle_pool_has_its_own_bound_and_cannot_borrow_blocking_slots
 netd-deferred-reply/NetdDeferredReply|netd|provider_accounting::tests::refund_custody_is_reserved_before_charge_and_survives_failed_retry
 netd-deferred-reply/NetdDeferredReply|netd|provider_accounting::tests::delayed_charge_and_rejected_reply_never_leave_an_unowned_socket_or_charge

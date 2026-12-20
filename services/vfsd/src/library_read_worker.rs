@@ -1,21 +1,19 @@
 //! Bounded library-read custody: interactive exact faults and background
 //! discovery never consume each other's queue slots or worker threads.
-use core::cell::UnsafeCell;
-use core::mem::{size_of, MaybeUninit};
+use core::mem::size_of;
 
 use rustos_svc_runtime::{ipc, syscall};
 use rustos_user_abi::syscall::{
     decode_vfs_detached_warm_deadline, VfsColdLibraryReadError, VfsIpcRequest,
     VfsIpcResponse, VfsLibraryReadRoute, VFS_IPC_ABI_VERSION, VFS_IPC_OP_LIBRARY_READ,
 };
-use vfsd::{SnapshotWorkerAdmission, SnapshotWorkerSignal};
+use vfsd::reply_lane::ReplyLane;
 
+use super::lane_threads::LaneThreads;
 use super::{
-    futex_park, snapshot_handoff, snapshot_worker, EACCES, EAGAIN, EINVAL, EIO,
-    ETIMEDOUT, IPC_SERVICE_PAGERD,
+    futex_park, snapshot_worker, EACCES, EAGAIN, EINVAL, EIO, ETIMEDOUT, IPC_SERVICE_PAGERD,
 };
 
-const STACK_BYTES: usize = 128 * 1024;
 type Read = fn(&VfsIpcRequest, &mut VfsIpcResponse) -> Result<(), i32>;
 
 struct Job {
@@ -23,116 +21,53 @@ struct Job {
     request: VfsIpcRequest,
 }
 
-struct Slot {
-    admission: SnapshotWorkerAdmission,
-    job: UnsafeCell<MaybeUninit<Job>>,
-    response: UnsafeCell<MaybeUninit<VfsIpcResponse>>,
-}
-
-// SAFETY: admission exclusively owns the job during publication and the
-// response from successful claim through the sole terminal reply.
-unsafe impl Sync for Slot {}
-
-impl Slot {
-    const fn new() -> Self {
-        Self {
-            admission: SnapshotWorkerAdmission::new(),
-            job: UnsafeCell::new(MaybeUninit::uninit()),
-            response: UnsafeCell::new(MaybeUninit::uninit()),
-        }
-    }
-}
-
-#[repr(align(16))]
-struct Stack([u8; STACK_BYTES]);
-
+/// One lane: `N` worker threads over `N` slots, each slot lending its claimant
+/// the full-size response (too large for a worker stack).
 struct Lane<const N: usize> {
-    started: snapshot_handoff::Startup,
-    signal: SnapshotWorkerSignal,
-    slots: [Slot; N],
-    stacks: UnsafeCell<[Stack; N]>,
+    threads: LaneThreads<N>,
+    queue: ReplyLane<Job, VfsIpcResponse, N>,
 }
-
-// SAFETY: only startup's winning caller initializes the fixed worker stack
-// assignments; no slot ever hands its stack to another concurrent thread.
-unsafe impl<const N: usize> Sync for Lane<N> {}
 
 impl<const N: usize> Lane<N> {
     const fn new() -> Self {
-        Self {
-            started: snapshot_handoff::Startup::new(),
-            signal: SnapshotWorkerSignal::new(),
-            slots: [const { Slot::new() }; N],
-            stacks: UnsafeCell::new([const { Stack([0; STACK_BYTES]) }; N]),
-        }
+        Self { threads: LaneThreads::new(), queue: ReplyLane::new() }
     }
 
     fn ensure_started(&'static self, entry: extern "C" fn() -> !) -> Result<(), i64> {
-        self.started.ensure(
-            || {
-                for index in 0..N {
-                    // SAFETY: startup owns the unique stack of each index
-                    // and never spawns a second worker on a live stack.
-                    let top = unsafe {
-                        core::ptr::addr_of_mut!((*self.stacks.get())[index].0)
-                            .cast::<u8>()
-                            .add(STACK_BYTES)
-                    };
-                    if let Err(errno) = snapshot_worker::spawn_thread_on_stack(top as u64, entry) {
-                        if index == 0 {
-                            return Err(errno);
-                        }
-                        // The started worker can claim every slot in this lane.
-                        break;
-                    }
-                }
-                Ok(())
-            },
-            i64::from(EAGAIN),
-        )
+        self.threads.ensure_started(entry)
     }
 
     fn submit(&self, reply_cap: u64, request: &VfsIpcRequest) -> Result<(), i32> {
-        for slot in &self.slots {
-            if snapshot_handoff::publish(&slot.admission, || {
-                // SAFETY: successful reservation owns the slot's job write.
-                unsafe { (*slot.job.get()).write(Job { reply_cap, request: *request }); }
-            }) {
-                futex_park::futex_wake(self.signal.publish(), 1);
-                return Ok(());
+        match self.queue.submit(Job { reply_cap, request: *request }) {
+            Ok(word) => {
+                futex_park::futex_wake(word, 1);
+                Ok(())
             }
+            Err(_) => Err(EAGAIN),
         }
-        Err(EAGAIN)
-    }
-
-    fn claim(&self) -> Option<(&Slot, Job)> {
-        self.slots.iter().find_map(|slot| {
-            snapshot_handoff::claim(&slot.admission, || {
-                // SAFETY: successful claim moves the initialized job once.
-                unsafe { (*slot.job.get()).assume_init_read() }
-            }).map(|job| (slot, job))
-        })
     }
 
     fn serve(&self, read: Read) -> ! {
         loop {
-            let Some((slot, job)) = self.signal.claim_or_wait(|| self.claim(), |word, seen| {
+            let Some(mut claim) = self.queue.claim_or_wait(|word, seen| {
                 futex_park::futex_wait(word, seen, futex_park::PARK_BACKSTOP_NS)
             }) else { continue };
-            // SAFETY: BUSY owns the all-integer response. Zero padding and
-            // the unwritten payload because this wire replies at full size.
+            let (reply_cap, request) = (claim.job.reply_cap, claim.job.request);
+            // SAFETY: the claim owns the slot's all-integer response. Zero
+            // padding and the unwritten payload because this wire replies at
+            // full size.
             let response = unsafe {
-                let ptr = (*slot.response.get()).as_mut_ptr();
+                let ptr = claim.scratch().as_mut_ptr();
                 ptr.cast::<u8>().write_bytes(0, size_of::<VfsIpcResponse>());
                 &mut *ptr
             };
             response.version = VFS_IPC_ABI_VERSION;
             response.op = VFS_IPC_OP_LIBRARY_READ;
             let result = match syscall::try_monotonic_nanos() {
-                Ok(now) if now >= job.request.arg2 => Err(ETIMEDOUT),
+                Ok(now) if now >= request.arg2 => Err(ETIMEDOUT),
                 Err(_) => Err(EIO),
-                Ok(_) if ipc::validate_service_owner(IPC_SERVICE_PAGERD, job.request.pid) < 0 => Err(EACCES),
-                Ok(_) => read(&job.request, response),
+                Ok(_) if ipc::validate_service_owner(IPC_SERVICE_PAGERD, request.pid) < 0 => Err(EACCES),
+                Ok(_) => read(&request, response),
             };
             response.status = result.err().unwrap_or(0);
             if response.status != 0 {
@@ -142,12 +77,12 @@ impl<const N: usize> Lane<N> {
             // transferred to this worker. Never retry a terminal reply.
             let _ = unsafe {
                 ipc::reply_detached(
-                    job.reply_cap,
+                    reply_cap,
                     (response as *const VfsIpcResponse).cast(),
                     size_of::<VfsIpcResponse>(),
                 )
             };
-            slot.admission.release();
+            // Dropping the claim returns the slot to the receive owner.
         }
     }
 }

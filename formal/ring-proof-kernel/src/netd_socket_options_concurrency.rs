@@ -5,6 +5,24 @@ macro_rules! checks {
             use $backend::{sync::Arc, thread};
 
             #[test]
+            fn netd_binding_collision_preserves_identity() {
+                $run(|| {
+                    let slot = Arc::new(Slot::new());
+                    let old = [2, 0, 1, 2, 127, 0, 0, 1];
+                    let new = [2, 0, 1, 3, 127, 0, 0, 1];
+                    slot.store_bound(1, Some(4096), old);
+                    let writer = slot.clone();
+                    let task = thread::spawn(move || writer.store_bound(2, Some(8192), new));
+                    if let Some(name) = slot.local_v4(1) {
+                        assert_eq!(name[..8], old);
+                    }
+                    task.join().unwrap();
+                    assert_eq!(slot.local_v4(1), None);
+                    assert_eq!(slot.local_v4(2).unwrap()[..8], new);
+                });
+            }
+
+            #[test]
             fn netd_option_collision_preserves_identity() {
                 $run(|| {
                     let slot = Arc::new(Slot::new());

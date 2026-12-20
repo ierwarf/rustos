@@ -116,7 +116,7 @@ pub use self::current::{
 };
 pub use self::process_table::{
     any_visible_process, for_each_visible_process, for_each_visible_process_state_mut,
-    live_process_count,
+    live_process_count, live_process_incarnation,
 };
 pub use self::pager_fault::{
     cancel_pager_fault, claim_pager_fault_reply_from_pager, consume_pager_fault_reply,
@@ -238,8 +238,12 @@ pub fn mark_root_idle() {
 pub fn idle_wait_iteration() {
     #[cfg(not(test))]
     {
-        x86_64::instructions::interrupts::disable();
         let cpu = nucleus_core::util::lockdep::current_cpu_index();
+        if scheduler_initialized() && scheduler::idle_poll::adaptive_poll_before_hlt(cpu) {
+            irq::yield_now();
+            return;
+        }
+        x86_64::instructions::interrupts::disable();
         if scheduler_initialized()
             && (scheduler::other_dispatch_work_pending(cpu)
                 || reschedule_observation::request_pending(cpu))
@@ -248,7 +252,11 @@ pub fn idle_wait_iteration() {
             irq::yield_now();
             return;
         }
+        let sleep_start = crate::arch::clock::monotonic_nanos();
         x86_64::instructions::interrupts::enable_and_hlt();
+        if scheduler_initialized() {
+            scheduler::idle_poll::record_idle_hlt_sleep(cpu, sleep_start);
+        }
     }
 }
 

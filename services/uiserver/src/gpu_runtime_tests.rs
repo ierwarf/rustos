@@ -811,3 +811,34 @@ fn cold_zero_credit_is_single_use_and_failed_scene_is_scrubbed() {
     );
     assert_eq!(atlas, [0; 12]);
 }
+
+#[test]
+fn append_damage_rects_preserves_wire_limit_and_covers_union() {
+    let limit = driver_domain_protocol::DVM_GPU_ATLAS_MAX_DAMAGE_RECTS as usize;
+    let mut dst: Vec<DvmGpuAtlasDamage> = (0..limit)
+        .map(|i| DvmGpuAtlasDamage {
+            x: 1,
+            y: (i as u32) * 2,
+            width: 4,
+            height: 1,
+        })
+        .collect();
+    let extra = [DvmGpuAtlasDamage {
+        x: 20,
+        y: 100,
+        width: 10,
+        height: 5,
+    }];
+    super::append_damage_rects(&mut dst, &extra);
+    let expected_height = (((limit as u32) - 1) * 2 + 1).max(105);
+    assert_eq!(dst.len(), 1);
+    assert_eq!(
+        dst[0],
+        DvmGpuAtlasDamage {
+            x: 1,
+            y: 0,
+            width: 29,
+            height: expected_height,
+        }
+    );
+}

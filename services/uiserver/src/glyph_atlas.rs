@@ -114,6 +114,15 @@ impl FallbackRaster {
 }
 
 impl GlyphAtlas {
+    /// True when the printable ASCII raster geometry, metrics, and alpha bitmap match.
+    pub(crate) fn same_ascii_raster(&self, other: &Self) -> bool {
+        self.line_height == other.line_height
+            && self.cell_width == other.cell_width
+            && self.monospace == other.monospace
+            && self.glyphs == other.glyphs
+            && self.alpha == other.alpha
+    }
+
     /// Lets this role draw the characters of `face` that its ASCII atlas lacks.
     pub(crate) fn with_fallback(mut self, face: Arc<Font>, spec: &FontSpec, primary: &Font) -> Self {
         if self.monospace {

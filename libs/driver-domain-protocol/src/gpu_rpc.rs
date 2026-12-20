@@ -26,7 +26,15 @@
 //! (RustOS also destroys it when the owning process dies). GEM handles are the
 //! worker's per-fd handles and are used verbatim as RustOS `bo_handle`s.
 //! Every operation is synchronous from the requester's point of view except
-//! the fence signal that follows an `EXECBUFFER`.
+//! the fence signal that follows an `EXECBUFFER`. Within one context,
+//! consecutive copy-only `TRANSFER_*` requests (`TRANSFER_COPY` without
+//! `TRANSFER_IOCTL`) covering disjoint byte ranges may execute concurrently
+//! across worker threads; every other operation on that context (except
+//! `WAIT`) is a strict FIFO barrier: it runs only after all earlier queued and
+//! active non-`WAIT` operations on the same context have finished, and blocks
+//! later queued operations on that context until it completes. This allows
+//! `EXECBUFFER` to be pipelined immediately behind in-flight copy-only
+//! uploads in ring order without racing the uploads.
 //!
 //! | op | request `args` | request payload (slot) | completion `results` / payload |
 //! |----|----------------|------------------------|--------------------------------|

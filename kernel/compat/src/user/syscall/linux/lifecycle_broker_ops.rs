@@ -145,16 +145,13 @@ fn lifecycle_probe_args_are_valid(args: &LifecycleDrainBrokerArgs) -> bool {
         && args.out_count_ptr != 0
 }
 
-/// Identity of the live process `pid`: its start time (kept across `exec`),
-/// forced non-zero; `0` for a pid that is absent or already exiting. The
-/// process-table accessor only sees a visible (not yet sealed for exit)
-/// process, which is exactly "its exit event has not been produced yet or is
-/// being produced right now".
+/// A temporary exec visibility seal must not release POSIX locks. Probe the
+/// exact process lifetime, not the availability of its replaceable MM.
 fn process_incarnation(pid: u64) -> u64 {
     if pid == 0 {
         return 0;
     }
-    multitask::with_process_state_by_pid(pid, |state| state.start_ns().max(1)).unwrap_or(0)
+    multitask::live_process_incarnation(pid).unwrap_or(0)
 }
 
 /// Fills in every entry's incarnation; returns how many processes are live.

@@ -359,6 +359,13 @@ impl Ctx {
                 self.free_class(index);
             }
         }
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.client_owner.is_some_and(|(owner, _)| owner == pid) {
+                let handle = user_handle(index, slot.generation);
+                assert!(self.free_user_handle_slot(handle));
+            }
+        }
         self.processes.remove(&pid);
     }
 
@@ -564,6 +571,19 @@ mod tests {
         let (next, next_handle) = ctx.alloc_user_handle().unwrap();
         assert_ne!(next, index);
         assert_eq!(next_handle >> 16, 1);
+    }
+
+    #[test]
+    fn process_exit_reclaims_only_its_client_slots() {
+        let mut ctx = Ctx::for_test();
+        let old = ctx.alloc_client_user_handle(1, 3).unwrap();
+        let other = ctx.alloc_client_user_handle(2, 3).unwrap();
+        ctx.process_exited(1);
+        let new = ctx.alloc_client_user_handle(1, 3).unwrap();
+        assert_eq!(handle_index(new), handle_index(old));
+        assert_ne!(new, old);
+        assert!(!ctx.free_client_user_handle(1, 3, old));
+        assert!(ctx.free_client_user_handle(2, 3, other));
     }
 
     #[test]

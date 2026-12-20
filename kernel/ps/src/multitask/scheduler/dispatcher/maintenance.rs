@@ -11,8 +11,9 @@ use super::super::{context_validation, current_identity, dispatch_policy, frame_
     READY_VALIDATION_INTERVAL_TURNS, SYSTEM_CLASS_WEIGHT_FLAG, donation_ledger};
 use crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn;
 use core::sync::atomic::{AtomicU8, Ordering};
-use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
-static OPPORTUNITIES: [AtomicU8; MAX_TRACKED_CPUS] = [const { AtomicU8::new(0) }; MAX_TRACKED_CPUS];
+use nucleus_core::util::{cache_padded::CachePadded, lockdep::MAX_TRACKED_CPUS};
+static OPPORTUNITIES: [CachePadded<AtomicU8>; MAX_TRACKED_CPUS] =
+    [const { CachePadded::new(AtomicU8::new(0)) }; MAX_TRACKED_CPUS];
 
 /// The source frame is borrowed from its original physical allocation. This
 /// is non-Copy and carries an actual reader, not merely an owner generation.

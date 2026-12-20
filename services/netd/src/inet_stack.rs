@@ -241,10 +241,35 @@ impl InetStack {
     }
 
     pub(super) fn add_tcp_socket(&mut self) -> SocketHandle {
-        self.sockets.add(new_tcp_socket(
-            INET_TCP_RX_BUFFER_CAPACITY,
-            INET_TCP_TX_BUFFER_CAPACITY,
-        ))
+        self.sockets.add(tcp_stock::take())
+    }
+
+    /// Removes one listening TCP handle. Untouched `Listen` sockets with
+    /// default buffer capacities are aborted and returned to `tcp_stock`
+    /// without freeing or re-zeroing their 1.5 MiB ring buffers.
+    pub(super) fn remove_listener_handle(
+        &mut self,
+        handle: SocketHandle,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+    ) {
+        let recyclable = {
+            let sock = self.sockets.get::<tcp::Socket>(handle);
+            sock.state() == tcp::State::Listen
+                && sock.remote_endpoint().is_none()
+                && sock.recv_queue() == 0
+                && sock.send_queue() == 0
+                && sock.recv_capacity() == INET_TCP_RX_BUFFER_CAPACITY
+                && sock.send_capacity() == INET_TCP_TX_BUFFER_CAPACITY
+        };
+        if recyclable {
+            if let smoltcp::socket::Socket::Tcp(mut sock) = self.sockets.remove(handle) {
+                inet_tcp::forget_tcp_termination_in(terminations, handle);
+                tcp_stock::recycle_unused_listener(&mut sock);
+                tcp_stock::put_closed(sock);
+                return;
+            }
+        }
+        self.remove(InetTransport::Tcp(handle), true, terminations);
     }
 
     pub(super) fn remove(
@@ -280,7 +305,9 @@ impl InetStack {
     ) {
         let handle = transport.handle();
         if transport.is_datagram() {
-            self.sockets.remove(handle);
+            if let smoltcp::socket::Socket::Udp(sock) = self.sockets.remove(handle) {
+                inet_datagram::udp_stock::recycle_and_put(sock);
+            }
             if let Some(pk) = port_key {
                 retired_ports.push(pk);
             }
@@ -1403,6 +1430,219 @@ impl TxToken for BrokerTxToken<'_> {
 /// Because `poll_turn` drains the full available RX batch before running
 /// `poll_egress`, disabling delayed ACK coalesces per-batch ACKs automatically
 /// while avoiding a 2 ms timer stall on the trailing segment of a peer burst.
+/// Stock of default-sized TCP sockets built off the request path.
+///
+/// Each default socket owns 1.5 MiB of zeroed ring buffers; building one
+/// costs about 50 us of memset. A backlog-8 `listen` used to build eight of
+/// them under the shard lock (measured 255-460 us). The stock moves that work
+/// to one background thread; an empty stock falls back to the synchronous
+/// build, so the stock is an optimization and never an admission gate.
+///
+/// - **Owner:** this module; **Concurrency:** one short mutex, never held
+///   across an allocation; **Failure:** a failed refill thread spawn leaves
+///   the synchronous path; **Forbidden:** handing out a socket that is not
+///   in the freshly built `Closed` state with default-sized buffers.
+pub(super) mod tcp_stock {
+    use super::*;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    /// Sockets kept ready by the refill worker: the common listen uses a
+    /// backlog of 8 or less; the pool accepts recycled unused listeners up to
+    /// `MAX_STOCK` so a `listen(8)`/`close()` loop never hits allocation.
+    pub(super) const TARGET: usize = 8;
+    pub(super) const MAX_STOCK: usize = 16;
+    /// Coalesce window before the background worker allocates replacement
+    /// sockets. Short-lived `listen(8)`/`close()` cycles return recycled
+    /// sockets well inside this window, avoiding 12 MiB alloc/zero/unmap churn.
+    // timing(coalesce): let short-lived listen/close cycles recycle before refilling.
+    // timing(pace): coalesce background refill across short-lived listen/close bursts before allocating 1.5 MiB sockets
+    const REFILL_COALESCE: Duration = Duration::from_millis(2);
+
+    struct StockState {
+        ready: Vec<tcp::Socket<'static>>,
+        urgent: bool,
+    }
+
+    struct Stock {
+        state: Mutex<StockState>,
+        refill: Condvar,
+    }
+
+    fn stock() -> &'static Stock {
+        static STOCK: OnceLock<Stock> = OnceLock::new();
+        static REFILL_STARTED: OnceLock<()> = OnceLock::new();
+        let stock = STOCK.get_or_init(|| Stock {
+            state: Mutex::new(StockState {
+                ready: Vec::new(),
+                urgent: false,
+            }),
+            refill: Condvar::new(),
+        });
+        // Spawn the worker outside `STOCK.get_or_init` so it never re-enters
+        // initialization. The worker is optional: without it take builds inline.
+        REFILL_STARTED.get_or_init(|| {
+            let _ = thread::Builder::new()
+                .name("netd-tcp-stock".into())
+                .spawn(move || {
+                    let mut deadline: Option<StdInstant> = None;
+                    loop {
+                        {
+                            let mut state =
+                                stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            loop {
+                                if state.ready.len() >= TARGET {
+                                    state.urgent = false;
+                                    deadline = None;
+                                    state = stock
+                                        .refill
+                                        .wait(state)
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    continue;
+                                }
+                                if state.urgent {
+                                    deadline = None;
+                                    break;
+                                }
+                                let now = StdInstant::now();
+                                let target_time = *deadline.get_or_insert(now + REFILL_COALESCE);
+                                if now >= target_time {
+                                    deadline = None;
+                                    break;
+                                }
+                                let (next, _) = stock
+                                    .refill
+                                    .wait_timeout(state, target_time.saturating_duration_since(now))
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                state = next;
+                            }
+                        }
+                        loop {
+                            {
+                                let mut state =
+                                    stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+                                if state.ready.len() >= TARGET {
+                                    state.urgent = false;
+                                    break;
+                                }
+                            }
+                            let socket = new_tcp_socket(
+                                INET_TCP_RX_BUFFER_CAPACITY,
+                                INET_TCP_TX_BUFFER_CAPACITY,
+                            );
+                            let mut state =
+                                stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            if state.ready.len() < MAX_STOCK {
+                                state.ready.push(socket);
+                            }
+                            if state.ready.len() >= TARGET {
+                                state.urgent = false;
+                                break;
+                            }
+                        }
+                    }
+                });
+        });
+        stock
+    }
+
+    /// Resets an untouched `Listen` socket back to the exact default `Closed`
+    /// configuration produced by `new_tcp_socket`.
+    pub(super) fn recycle_unused_listener(socket: &mut tcp::Socket<'static>) {
+        debug_assert_eq!(socket.state(), tcp::State::Listen);
+        debug_assert!(socket.remote_endpoint().is_none());
+        debug_assert_eq!(socket.recv_queue(), 0);
+        debug_assert_eq!(socket.send_queue(), 0);
+        socket.abort();
+        socket.set_nagle_enabled(true);
+        socket.set_keep_alive(None);
+        socket.set_hop_limit(None);
+        socket.set_ack_delay(None);
+        socket.set_timeout(None);
+    }
+
+    /// Returns a freshly reset, default-sized `Closed` socket to the stock.
+    pub(super) fn put_closed(socket: tcp::Socket<'static>) {
+        if socket.state() != tcp::State::Closed
+            || socket.is_open()
+            || socket.remote_endpoint().is_some()
+            || socket.recv_queue() != 0
+            || socket.send_queue() != 0
+            || socket.recv_capacity() != INET_TCP_RX_BUFFER_CAPACITY
+            || socket.send_capacity() != INET_TCP_TX_BUFFER_CAPACITY
+        {
+            return;
+        }
+        let stock = stock();
+        let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.ready.len() < MAX_STOCK {
+            state.ready.push(socket);
+        }
+        if state.ready.len() >= TARGET {
+            state.urgent = false;
+        }
+    }
+
+    /// A default-sized `Closed` socket: stocked when available, built otherwise.
+    pub(in crate) fn take() -> tcp::Socket<'static> {
+        let stock = stock();
+        let taken = {
+            let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let taken = state.ready.pop();
+            if taken.is_none() {
+                state.urgent = true;
+                stock.refill.notify_one();
+            } else if state.ready.len() < TARGET {
+                stock.refill.notify_one();
+            }
+            taken
+        };
+        taken.unwrap_or_else(|| new_tcp_socket(INET_TCP_RX_BUFFER_CAPACITY, INET_TCP_TX_BUFFER_CAPACITY))
+    }
+}
+
+#[cfg(test)]
+mod tcp_stock_tests {
+    use super::*;
+
+    #[test]
+    fn stocked_and_synchronous_sockets_are_identical_fresh_closed_sockets() {
+        // The first take may build synchronously; later ones may be stocked.
+        for _ in 0..(tcp_stock::TARGET + 3) {
+            let socket = tcp_stock::take();
+            assert_eq!(socket.state(), tcp::State::Closed);
+            assert_eq!(socket.recv_capacity(), INET_TCP_RX_BUFFER_CAPACITY);
+            assert_eq!(socket.send_capacity(), INET_TCP_TX_BUFFER_CAPACITY);
+            assert!(!socket.is_open());
+        }
+    }
+
+    #[test]
+    fn unused_listener_socket_recycles_cleanly_to_closed_defaults() {
+        let mut socket = tcp_stock::take();
+        socket.set_nagle_enabled(false);
+        socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+        socket.set_hop_limit(Some(42));
+        socket
+            .listen(smoltcp::wire::IpListenEndpoint {
+                addr: Some(IpAddress::Ipv4(Ipv4Address::LOCALHOST)),
+                port: 12345,
+            })
+            .unwrap();
+        assert_eq!(socket.state(), tcp::State::Listen);
+        tcp_stock::recycle_unused_listener(&mut socket);
+        assert_eq!(socket.state(), tcp::State::Closed);
+        assert!(!socket.is_open());
+        assert!(socket.nagle_enabled());
+        assert_eq!(socket.keep_alive(), None);
+        assert_eq!(socket.hop_limit(), None);
+        assert_eq!(socket.ack_delay(), None);
+        assert_eq!(socket.timeout(), None);
+        assert_eq!(socket.local_endpoint(), None);
+        assert_eq!(socket.remote_endpoint(), None);
+        tcp_stock::put_closed(socket);
+    }
+}
+
 pub(super) fn new_tcp_socket(rx_capacity: usize, tx_capacity: usize) -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(vec![0; rx_capacity]);
     let tx = tcp::SocketBuffer::new(vec![0; tx_capacity]);

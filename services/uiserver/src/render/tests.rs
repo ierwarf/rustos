@@ -1040,3 +1040,65 @@ fn focus_only_console_repaint_benchmark() {
         }
     }
 }
+
+#[test]
+fn staged_desktop_chrome_build_keeps_live_cache_valid_until_commit() {
+    let old_bg = vec![0x0011_2233_u32; 64 * 48];
+    let old_pixels = vec![0x00aa_bbcc_u32; 64 * 48];
+    let mut cache = crate::app::DesktopSurfaceCache {
+        width: 64,
+        height: 48,
+        background_pixels: old_bg,
+        pixels: old_pixels.clone(),
+        background_valid: true,
+        chrome_valid: true,
+        content_version: 1,
+        chrome_version: 1,
+        ..Default::default()
+    };
+    let launchers = [crate::app::LauncherProgram {
+        title: "Shell".into(),
+        desktop_file_id: "shell.desktop".into(),
+    }];
+
+    let new_bg = vec![0x0044_5566_u32; 64 * 48];
+    cache.queue_background_upgrade(crate::render::DesktopBackground {
+        width: 64,
+        height: 48,
+        pixels: new_bg.clone(),
+        composite_seed: new_bg.clone(),
+        rail: None,
+    });
+
+    let mut steps = 0;
+    let mut completed = false;
+    while !completed && steps < 64 {
+        assert!(
+            cache.fully_valid(),
+            "live desktop stayed valid during intermediate slice {steps}"
+        );
+        assert_eq!(cache.content_version, 1);
+        completed = super::step_desktop_chrome_build_into(&mut cache, 64, 48, &launchers);
+        steps += 1;
+    }
+    assert!(completed, "staged desktop chrome build must complete");
+    assert!(steps > 1, "staged desktop chrome build must run across multiple slices");
+    assert!(cache.fully_valid());
+    assert_eq!(cache.background_pixels, new_bg);
+    assert_ne!(cache.pixels, old_pixels);
+    assert_eq!(cache.content_version, 2);
+    assert_eq!(cache.chrome_version, 2);
+}
+
+#[test]
+fn chrome_version_mix_separates_versions_from_layout_signature() {
+    let layout = 0x1234_5678_9abc_def0_u64;
+    assert_ne!(
+        super::mix_chrome_version(layout, 1),
+        super::mix_chrome_version(layout, 2)
+    );
+    assert_eq!(
+        super::mix_chrome_version(layout, 2),
+        super::mix_chrome_version(layout, 2)
+    );
+}

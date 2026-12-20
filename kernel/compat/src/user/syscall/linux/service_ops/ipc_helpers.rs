@@ -430,8 +430,25 @@ pub fn procd_fork(
     request.arg3 = ctid_ptr;
     request.arg4 = tls;
     request.registers = frame_to_user_registers(frame);
+    let call = match proc_broker_ops::ForkCall::begin(&mut request) {
+        Ok(call) => call,
+        Err(errno) => return fork_refused(3, errno),
+    };
     let child_pid = match call_procd(&request) {
-        Ok(response) if response.status == 0 => response.result as u64,
+        Ok(response) if response.status == 0 => {
+            if response.result <= 0
+                || response.action != 0
+                || response.signal != 0
+                || ensure_empty_procd_response(&response).is_err()
+            {
+                return fork_refused(3, LINUX_EIO);
+            }
+            let result = call.accept(response.result as u64);
+            if (result as i64) <= 0 {
+                return result;
+            }
+            result
+        }
         Ok(response) => return fork_refused(1, response.status.unsigned_abs() as i64),
         Err(errno) => return fork_refused(2, errno),
     };
@@ -531,11 +548,6 @@ enum ProcdControlOp {
     Execve,
     ExecveAt,
     Fork,
-    Wait4,
-}
-
-pub fn new_procd_wait4_request() -> alloc::boxed::Box<ProcdIpcRequest> {
-    new_procd_control_request(ProcdControlOp::Wait4)
 }
 
 fn new_procd_control_request(op: ProcdControlOp) -> alloc::boxed::Box<ProcdIpcRequest> {
@@ -546,7 +558,6 @@ fn new_procd_control_request(op: ProcdControlOp) -> alloc::boxed::Box<ProcdIpcRe
         ProcdControlOp::Execve => PROCD_OP_EXECVE,
         ProcdControlOp::ExecveAt => PROCD_OP_EXECVEAT,
         ProcdControlOp::Fork => PROCD_OP_FORK,
-        ProcdControlOp::Wait4 => PROCD_OP_WAIT4,
     };
     request.pid = stamp.pid;
     request.tid = stamp.tid;
@@ -879,6 +890,33 @@ mod ipc_helpers_audit_tests {
     }
 
     #[test]
+    fn only_the_fsync_barrier_is_answered_by_a_lane_worker() {
+        use rustos_user_abi::syscall::{
+            VFS_IPC_OP_FSYNC, VFS_IPC_OP_GETDENTS64, VFS_IPC_OP_NEWFSTATAT, VFS_IPC_OP_OPENAT,
+            VFS_IPC_OP_PWRITE64, VFS_IPC_OP_STATX,
+        };
+        // Fsync barriers are completed by a vfsd lane worker, so only the
+        // queued transport is admissible.
+        assert_eq!(vfs_reply_authority(VFS_IPC_OP_FSYNC), ipc_ops::ReplyAuthority::Detachable);
+        assert!(!vfs_reply_authority(VFS_IPC_OP_FSYNC).admits_rendezvous());
+        // Everything else, including GETDENTS64/STATX/NEWFSTATAT, keeps the
+        // audited receive-thread discipline and may rendezvous.
+        for op in [
+            VFS_IPC_OP_OPENAT,
+            VFS_IPC_OP_PWRITE64,
+            VFS_IPC_OP_CLOSE,
+            VFS_IPC_OP_GETDENTS64,
+            VFS_IPC_OP_STATX,
+            VFS_IPC_OP_NEWFSTATAT,
+        ] {
+            assert_eq!(
+                vfs_reply_authority(op),
+                ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_VFSD)
+            );
+        }
+    }
+
+    #[test]
     fn short_vfs_metadata_replies_preserve_exact_typed_payloads() {
         use rustos_user_abi::syscall::{
             LINUX_STAT_SIZE, LINUX_STATX_SIZE, VFS_IPC_OP_FILE_LOCK, VFS_IPC_OP_FSTAT,
@@ -1077,19 +1115,6 @@ pub fn call_vfs_status(request: &VfsIpcRequest) -> LinuxResult<()> {
     ensure_vfs_status(&response)
 }
 
-pub fn call_vfs_path_status(
-    op: u16,
-    dirfd: u64,
-    path_ptr: u64,
-    configure: impl FnOnce(&mut VfsIpcRequest),
-) -> LinuxResult<()> {
-    let path = copy_current_user_path(path_ptr, VFS_IPC_PATH_CAPACITY)?;
-    let mut request = new_vfs_request(op);
-    configure(&mut request);
-    populate_vfs_path_base(&mut request, dirfd, &path)?;
-    call_vfs_status(&request)
-}
-
 pub fn call_vfs_fd_status(
     op: u16,
     fd: u64,
@@ -1164,21 +1189,31 @@ fn vfs_response_needs_reconciliation(request: &VfsIpcRequest, status: i32) -> bo
         && matches!(i64::from(status).abs(), LINUX_EBUSY | LINUX_EPERM | LINUX_EACCES)
 }
 
+/// Who may complete a vfsd reply. Only `FSYNC` barriers are handed to a reply
+/// lane worker and must use the queued (`Detachable`) transport. Every other
+/// operation keeps vfsd's audited receive-thread discipline and may rendezvous.
+fn vfs_reply_authority(op: u16) -> ipc_ops::ReplyAuthority {
+    if op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC {
+        ipc_ops::ReplyAuthority::Detachable
+    } else {
+        ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_VFSD)
+    }
+}
+
 fn call_service_bytes_with_optional_deadline(
     service_id: u64,
     request_bytes: &[u8],
     class: ipc_ops::ServiceIpcClass,
     timeout_ms: Option<u64>,
+    authority: ipc_ops::ReplyAuthority,
 ) -> LinuxResult<Vec<u8>> {
-    match timeout_ms {
-        Some(timeout_ms) => ipc_ops::call_service_endpoint_with_class_deadline(
-            service_id,
-            request_bytes,
-            class,
-            timeout_ms,
-        ),
-        None => ipc_ops::call_service_endpoint_with_class(service_id, request_bytes, class),
-    }
+    ipc_ops::call_service_endpoint_with_authority(
+        service_id,
+        request_bytes,
+        timeout_ms.map_or(class.timeout_ms(), |timeout_ms| class.cap_timeout_ms(timeout_ms)),
+        authority,
+        true,
+    )
 }
 
 fn call_checked_service_rpc_boxed<Req, Resp>(
@@ -1457,6 +1492,7 @@ fn exchange_vfs(
             request_bytes,
             service_class,
             attempt_timeout_ms,
+            vfs_reply_authority(request.op),
         ) {
             Ok(bytes) => {
                 response = Some(bytes);

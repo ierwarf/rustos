@@ -10,83 +10,103 @@
 
 use super::*;
 
-pub(super) fn mint_socket_token() -> Result<u64, i32> {
-    for _ in 0..16 {
-        let mut token = 0_u64;
+const ENTROPY_BATCH_WORDS: usize =
+    rustos_user_abi::syscall::SYSCALL_OFFLOAD_PAYLOAD_CAPACITY / size_of::<u64>();
+const _: () = assert!(
+    ENTROPY_BATCH_WORDS * size_of::<u64>()
+        == rustos_user_abi::syscall::SYSCALL_OFFLOAD_PAYLOAD_CAPACITY
+);
+
+/// Per-thread batch cache of kernel-CSPRNG `u64` socket tokens.
+/// Refills up to 512 bytes (64 tokens) in a single `SYS_RUSTOS_ENTROPY_BROKER`
+/// syscall, zeroing each slot immediately on consumption and wiping the
+/// remainder on thread exit.
+struct EntropyBatch {
+    words: [u64; ENTROPY_BATCH_WORDS],
+    next: usize,
+    len: usize,
+}
+
+impl EntropyBatch {
+    const fn new() -> Self {
+        Self {
+            words: [0; ENTROPY_BATCH_WORDS],
+            next: 0,
+            len: 0,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), i32> {
+        self.next = 0;
+        self.len = 0;
+        let cap = (ENTROPY_BATCH_WORDS * size_of::<u64>()) as u64;
         #[cfg(not(test))]
         let read = syscall2(
             SYS_RUSTOS_ENTROPY_BROKER,
-            (&mut token as *mut u64).cast::<u8>() as u64,
-            size_of::<u64>() as u64,
+            self.words.as_mut_ptr().cast::<u8>() as u64,
+            cap,
         );
         // Host tests do not implement RustOS-private syscalls. Exercise the
         // same rejection/collision logic with the host CSPRNG, never a
         // deterministic fallback.
         #[cfg(test)]
-        // SAFETY: the kernel writes exactly `size_of::<u64>()` bytes into the
-        // live local `token`.
+        // SAFETY: the kernel writes at most `cap` bytes into the live local `self.words`.
         let read = unsafe {
             libc::syscall(
                 libc::SYS_getrandom,
-                (&mut token as *mut u64).cast::<u8>(),
-                size_of::<u64>(),
+                self.words.as_mut_ptr().cast::<u8>(),
+                cap as usize,
                 0,
             )
         };
-        if read == size_of::<u64>() as i64 && token != 0 {
-            return Ok(token);
-        }
         if read < 0 {
             return Err(last_errno());
         }
+        let words = (read as usize).min(ENTROPY_BATCH_WORDS * size_of::<u64>()) / size_of::<u64>();
+        self.len = words;
+        Ok(())
     }
-    Err(libc::EAGAIN)
-}
 
-/// Debug-image-only sampling: measure disjoint phases without putting a
-/// console write inside a state lock or paying clocks in production builds.
-/// Compare traced images only with other traced images; the console emit is
-/// outside these intervals but still adds to the sampled app round trip.
-struct CreatePhases {
-    times: [u64; 6],
-    install_times: [u64; 6],
-    next: usize,
-    pid: u64,
-    base_type: u64,
-}
-impl CreatePhases {
-    fn start(pid: u64, base_type: u64) -> Option<Self> {
-        static CREATES: AtomicUsize = AtomicUsize::new(0);
-        if option_env!("RUSTOS_NETD_SOCKET_PHASE_PROFILE") != Some("1")
-            || CREATES.fetch_add(1, Ordering::Relaxed) % 64 != 0
-        {
-            return None;
+    fn next_token(&mut self) -> Result<u64, i32> {
+        for _ in 0..16 {
+            if self.next >= self.len {
+                self.refill()?;
+            }
+            if self.next < self.len {
+                let idx = self.next;
+                self.next += 1;
+                let token = self.words[idx];
+                // SAFETY: `idx < ENTROPY_BATCH_WORDS`; wipe consumed CSPRNG word immediately.
+                unsafe {
+                    core::ptr::write_volatile(&mut self.words[idx], 0);
+                }
+                if token != 0 {
+                    return Ok(token);
+                }
+            }
         }
-        let mut trace = Self { times: [0; 6], install_times: [0; 6], next: 0, pid, base_type };
-        trace.mark();
-        Some(trace)
+        Err(libc::EAGAIN)
     }
+}
 
-    fn mark(&mut self) {
-        self.times[self.next] = rustos_svc_runtime::syscall::monotonic_nanos();
-        self.next += 1;
+impl Drop for EntropyBatch {
+    fn drop(&mut self) {
+        for word in &mut self.words {
+            // SAFETY: exclusive `&mut self` during Drop; wipe unconsumed entropy.
+            unsafe {
+                core::ptr::write_volatile(word, 0);
+            }
+        }
     }
+}
 
-    fn finish(mut self, status: i32) {
-        self.mark();
-        let [start, provider, token, charge, install, publish] = self.times;
-        let [dir, shard, mutation, settle, dir_released, signals] = self.install_times;
-        debug_line(&format!(
-            "netd: socket-phases pid={} type={} status={} provider_ns={} token_ns={} job_ns={} install_ns={} publish_ns={} dir_wait_ns={} shard_wait_ns={} state_ns={} settle_ns={} outer_release_ns={} signals_ns={}",
-            self.pid, self.base_type, status,
-            provider.saturating_sub(start), token.saturating_sub(provider),
-            charge.saturating_sub(token), install.saturating_sub(charge),
-            publish.saturating_sub(install),
-            dir.saturating_sub(charge), shard.saturating_sub(dir),
-            mutation.saturating_sub(shard), settle.saturating_sub(mutation),
-            dir_released.saturating_sub(settle), signals.saturating_sub(dir_released),
-        ));
-    }
+thread_local! {
+    static SOCKET_TOKEN_POOL: std::cell::RefCell<EntropyBatch> =
+        const { std::cell::RefCell::new(EntropyBatch::new()) };
+}
+
+pub(super) fn mint_socket_token() -> Result<u64, i32> {
+    SOCKET_TOKEN_POOL.with(|pool| pool.borrow_mut().next_token())
 }
 
 pub(super) fn handle_socket(
@@ -107,7 +127,6 @@ pub(super) fn handle_socket_in(
     let socket_type = request.arg1;
     let base_type = socket_type & linux_abi::SOCK_TYPE_MASK;
     if domain == linux_abi::AF_INET || domain == linux_abi::AF_INET6 {
-        let mut phases = CreatePhases::start(request.pid, base_type);
         if let Err(errno) = admit_inet_create(
             request,
             rustos_svc_runtime::syscall::monotonic_nanos,
@@ -115,7 +134,7 @@ pub(super) fn handle_socket_in(
         ) {
             return errno;
         }
-        if let Some(trace) = phases.as_mut() { trace.mark(); }
+        socket_trace::stamp("provider");
         if !cluster.directory.inet_capacity_available() {
             return libc::ENFILE;
         }
@@ -123,23 +142,22 @@ pub(super) fn handle_socket_in(
             Ok(token) => token,
             Err(errno) => return errno,
         };
-        if let Some(trace) = phases.as_mut() { trace.mark(); }
+        socket_trace::stamp("token");
         // Charge the *calling process Job* before publishing a socket
         // identity. No NetState lock is held over the rootd IPC.
         if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid, request.deadline_ns) {
             return errno;
         }
-        if let Some(trace) = phases.as_mut() { trace.mark(); }
+        socket_trace::stamp("job");
         let initial_token = (request.arg2 != libc::IPPROTO_ICMP as u64
             && option_env!("RUSTOS_NETD_SEEDED_SOCKET_PUBLICATION") != Some("0")).then_some(token);
         let (result, initial_generation) = cluster.install_unpublished_inet(initial_token, |step| {
-            if let Some(trace) = phases.as_mut() {
-                trace.install_times[step] = rustos_svc_runtime::syscall::monotonic_nanos();
-            }
+            socket_trace::stamp(["dir_wait", "shard_wait", "install", "settle", "dir_release", "signals"][step]);
         }, |dir, state| {
             if !dir.inet_capacity_available() {
                 return Err(libc::ENFILE);
             }
+            let stack_was_live = state.inet.is_some();
             let token_available = !dir.contains(token) && state.token_available(token);
             let transport = start_inet_socket_provider_at(
                 request,
@@ -151,6 +169,12 @@ pub(super) fn handle_socket_in(
                         .map(|stack| inet_datagram::add_unbound_socket(stack, base_type, request.arg2))
                 },
             )?;
+            // An unbound UDP or closed TCP handle adds neither a packet nor
+            // a deadline to an existing stack. Keep the initial stack wake,
+            // ICMP, readiness publications and post-unlock routing intact.
+            if stack_was_live && matches!(transport, InetTransport::Tcp(_) | InetTransport::Udp(_)) {
+                state.suppress_local_work_wake();
+            }
             dir.insert_inet(token, 0);
             state.inet_sockets.insert(
                 token,
@@ -177,15 +201,11 @@ pub(super) fn handle_socket_in(
             let _ = provider_accounting::retire_final(token);
             return errno;
         }
-        // The mutable Shard 0 guard already captured its owner wake.
-        // A duplicate here adds a second remote notify to each socket().
-        if let Some(trace) = phases.as_mut() { trace.mark(); }
+        // The shard guard owns any required worker signal.
         let status = prepare_socket_publication_impl(
             request, response, reply_cap, token, domain, 0, true, initial_generation,
         );
-        if let Some(phases) = phases {
-            phases.finish(status);
-        }
+        socket_trace::stamp("publish");
         return status;
     }
     if let Err(errno) = netlink_socket_admission(domain, socket_type, request.arg2) {
@@ -259,13 +279,18 @@ pub(super) fn handle_close_in(
             let close_result = cluster.directory.with_write(|dir| {
                 cluster.ports.with_lock(|ports| {
                     let mut state = cluster.lock_shard(shard_id);
-                    let Some(socket) = state.inet_sockets.get_mut(&token) else {
-                        return Ok((false, Vec::new()));
+                    // A directory lookup can precede a cross-shard handoff.
+                    // Missing from this shard is not a committed removal:
+                    // cancel the replay reservation and let the kernel retry.
+                    let Some(socket) = state.inet_sockets.get(&token) else {
+                        return Err(libc::EAGAIN);
                     };
                     if socket.refs > 1 {
+                        let socket = state.inet_sockets.get_mut(&token).unwrap();
                         socket.refs -= 1;
                         response.value = socket.refs as u64;
-                        return Ok((true, Vec::new()));
+                        state.suppress_local_work_wake();
+                        return Ok((true, Vec::new(), None, state.defer_notifications()));
                     }
                     let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
                     let transport = socket.transport;
@@ -306,9 +331,7 @@ pub(super) fn handle_close_in(
                         stream_tx.retire(token)?;
                         VecDeque::new()
                     };
-                    let Some(mut socket) = inet_sockets.remove(&token) else {
-                        return Ok((false, Vec::new()));
-                    };
+                    let mut socket = inet_sockets.remove(&token).expect("close owns the live shard entry");
                     let mut owned_last_flows = Vec::new();
                     for fk in socket.flow_keys.drain(..) {
                         let removed_last = match local_flows.get_mut(&fk) {
@@ -337,11 +360,7 @@ pub(super) fn handle_close_in(
                     if let Some(stack) = inet.as_mut() {
                         if let Some(mut listener) = socket.tcp_listener.take() {
                             for handle in listener.handles.drain(..) {
-                                stack.remove(
-                                    InetTransport::Tcp(handle),
-                                    true,
-                                    terminations,
-                                );
+                                stack.remove_listener_handle(handle, terminations);
                             }
                             if socket.port_registered {
                                 ports.remove(PortOwnerKey::Socket(token));
@@ -378,25 +397,40 @@ pub(super) fn handle_close_in(
                         ports.remove(key);
                     }
                     let drained_flows: Vec<FlowKey> = retired_flows.drain(..).collect();
-                    if matches!(transport, InetTransport::Udp(_)) {
-                        if let Some(local) = socket.local {
-                            inet_datagram::sync_udp_port_routes(&mut *state, local.port);
-                        }
+                    let udp_resync_port = if matches!(transport, InetTransport::Udp(_)) {
+                        socket
+                            .local
+                            .map(|local| local.port)
+                            .filter(|&port| inet_datagram::has_udp_port(&state, port))
+                    } else {
+                        None
+                    };
+                    if matches!(transport, InetTransport::Udp(_))
+                        && state
+                            .inet
+                            .as_ref()
+                            .is_none_or(|s| !s.loopback_pending() && !s.device.tx_blocked())
+                    {
+                        state.suppress_local_work_wake();
                     }
                     dir.remove(token);
-                    Ok((false, drained_flows))
+                    Ok((false, drained_flows, udp_resync_port, state.defer_notifications()))
                 })
             });
-            match close_result {
-                Err(errno) => Err(errno),
-                Ok((true, _)) => Ok(0),
-                Ok((false, drained_flows)) => {
-                    for fk in drained_flows {
-                        cluster.flow_routes.remove(&fk);
-                    }
-                    Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
-                }
+            let (still_live, drained_flows, udp_resync_port, signals) = close_result?;
+            signals.finish(cluster);
+            if still_live {
+                return Ok(0);
             }
+            for fk in drained_flows {
+                cluster.flow_routes.remove(&fk);
+            }
+            if let Some(port) = udp_resync_port {
+                let mut state = cluster.lock_shard(shard_id);
+                state.suppress_local_work_wake();
+                inet_datagram::sync_udp_port_routes(&mut state, port);
+            }
+            Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
         }
         SocketLocation::Netlink => {
             let mut state = cluster.lock_shard(0);
@@ -714,10 +748,6 @@ fn prepare_socket_publication_impl(
             discard_unpublished_socket_token(token)
         }
     };
-    if let Err(errno) = request_deadline_remaining_ns(request) {
-        discard(socket_token);
-        return errno;
-    }
     if reply_cap == 0 || socket_token == 0 {
         discard(socket_token);
         return libc::EINVAL;
@@ -814,4 +844,22 @@ pub(super) fn discard_unpublished_socket_token(socket_token: u64) {
         ..NetdIpcRequest::default()
     };
     let _ = handle_close(&request, &mut NetdIpcResponse::default());
+}
+
+#[cfg(test)]
+mod token_batch_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn entropy_batch_refills_and_zeroes_consumed_words() {
+        let mut batch = EntropyBatch::new();
+        let mut seen = HashSet::new();
+        for i in 0..(ENTROPY_BATCH_WORDS * 2 + 5) {
+            let token = batch.next_token().expect("CSPRNG token");
+            assert_ne!(token, 0);
+            assert!(seen.insert(token), "duplicate token at iteration {i}");
+            assert_eq!(batch.words[batch.next - 1], 0, "consumed slot must be wiped");
+        }
+    }
 }

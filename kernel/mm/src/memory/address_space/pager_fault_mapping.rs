@@ -20,6 +20,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use x86_64::structures::paging::page_table::PageTableEntry;
 
+mod relocation;
+
 /// Software-owned leaf bit for every address-space-owned data frame. It is an
 /// x86 available-to-software PTE bit, never consumed by hardware translation
 /// or protection.
@@ -171,6 +173,8 @@ fn tagged_child_of(
 pub(super) struct LeafTablePage {
     pub(super) base_virtual_address: u64,
     pub(super) table_phys: PhysAddr,
+    /// Set before installing the first owned leaf; used only during unwind.
+    pub(super) child_table: Option<PhysAddr>,
 }
 
 /// The virtual-address bit position each paging level indexes.
@@ -326,14 +330,14 @@ fn install_prepared_data_leaf(
 
 /// Resolves one exact present-write COW fault in the current address space.
 ///
-/// `new_frame_phys` remains caller-owned on `PromotedInPlace`, `Retry`,
+/// `replacement` may be absent under memory pressure. It remains caller-owned on `PromotedInPlace`, `Retry`,
 /// `NotCow`, or `Err`; only `Replaced` consumes it. A sole anonymous survivor
 /// becomes writable without a redundant 4 KiB copy. Exception entry tries the
 /// global TLB protocol once and restarts the instruction if another mutation
 /// owns it.
 pub fn resolve_current_cow_write_at(
     start: VirtAddr,
-    new_frame_phys: u64,
+    replacement: Option<PhysAddr>,
     expected_kind: phys::CowFrameKind,
 ) -> Result<CowWriteResult, AddressSpaceError> {
     let root_phys = kernel_vm::current_root_phys().as_u64();
@@ -344,7 +348,7 @@ pub fn resolve_current_cow_write_at(
     else {
         return Ok(CowWriteResult::Retry);
     };
-    resolve_cow_write_under_mutation(root_phys, start, new_frame_phys, expected_kind, mutation)
+    resolve_cow_write_under_mutation(root_phys, start, replacement, expected_kind, mutation)
 }
 
 /// Shared exact-root transaction for exception faults and retained copyout.
@@ -353,20 +357,30 @@ pub fn resolve_current_cow_write_at(
 fn resolve_cow_write_under_mutation(
     root_phys: u64,
     start: VirtAddr,
-    new_frame_phys: u64,
+    replacement: Option<PhysAddr>,
     expected_kind: phys::CowFrameKind,
     mutation: kernel_hal::api::arch::tlb::AddressSpaceMutationGuard,
 ) -> Result<CowWriteResult, AddressSpaceError> {
     validate_user_page_range(start, 1)?;
-    if new_frame_phys == 0 || !new_frame_phys.is_multiple_of(PAGE_4KIB_U64) {
+    if replacement.is_some_and(|p| p.as_u64() == 0 || !p.as_u64().is_multiple_of(PAGE_4KIB_U64)) {
         return Err(AddressSpaceError::InvalidFrameOwnership);
     }
-    let virtual_address = start.as_u64();
-    let observed = with_prepared_user_leaf_atomic(PhysAddr::new(root_phys), start, |leaf| {
-        // ORDERING: acquire observes the flags and frame identity published by
-        // the latest leaf installer before the descriptor claim is attempted.
-        Ok(leaf.load(Ordering::Acquire))
-    })?;
+    with_prepared_user_leaf_atomic(PhysAddr::new(root_phys), start, |leaf| {
+        resolve_pinned_cow_leaf(root_phys, start.as_u64(), leaf, replacement, expected_kind, mutation)
+    })
+}
+
+/// One pinned PTE from the initial observation through the exact replacement.
+fn resolve_pinned_cow_leaf(
+    root_phys: u64,
+    virtual_address: u64,
+    leaf: &AtomicU64,
+    replacement: Option<PhysAddr>,
+    expected_kind: phys::CowFrameKind,
+    mutation: kernel_hal::api::arch::tlb::AddressSpaceMutationGuard,
+) -> Result<CowWriteResult, AddressSpaceError> {
+    // ORDERING: acquire the complete leaf before claiming its exact descriptor.
+    let observed = leaf.load(Ordering::Acquire);
     let observed_flags = PageTableFlags::from_bits_truncate(observed);
     if observed & TABLE_ENTRY_ADDR_MASK == 0
         || !observed_flags.contains(
@@ -399,46 +413,7 @@ fn resolve_cow_write_under_mutation(
     }
 
     if claim.can_promote_in_place() {
-        let promoted = with_prepared_user_leaf_atomic(PhysAddr::new(root_phys), start, |leaf| {
-            // ORDERING: acquire validates the exact leaf protected by the COW
-            // mapping claim before an in-place permission transition.
-            let mut current = leaf.load(Ordering::Acquire);
-            loop {
-                let flags = PageTableFlags::from_bits_truncate(current);
-                if current & TABLE_ENTRY_ADDR_MASK != old_frame_phys
-                    || !flags.contains(ROOT_OWNED_USER_LEAF | COW_USER_LEAF)
-                    || flags.contains(PageTableFlags::WRITABLE)
-                {
-                    return Ok(false);
-                }
-                let desired_flags = flags
-                    .difference(COW_USER_LEAF)
-                    .union(PageTableFlags::WRITABLE | ROOT_OWNED_USER_LEAF);
-                let desired = old_frame_phys | desired_flags.bits();
-                match leaf.compare_exchange_weak(
-                    current,
-                    desired,
-                    // ORDERING: success publishes the writable promotion after
-                    // the exclusive mapping claim; failure refreshes the leaf.
-                    Ordering::AcqRel,
-                    // ORDERING: acquire makes the refreshed leaf flags and
-                    // identity visible before the retry predicate runs.
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Ok(true),
-                    Err(next) => current = next,
-                }
-            }
-        });
-        let promoted = match promoted {
-            Ok(promoted) => promoted,
-            Err(err) => {
-                phys::cancel_cow_mapping(claim);
-                drop(mutation);
-                return Err(err);
-            }
-        };
-        if !promoted {
+        if !publish_private_cow_leaf(leaf, observed, old_frame_phys) {
             phys::cancel_cow_mapping(claim);
             drop(mutation);
             return Ok(CowWriteResult::Retry);
@@ -448,6 +423,12 @@ fn resolve_cow_write_under_mutation(
         return Ok(CowWriteResult::PromotedInPlace);
     }
 
+    let Some(new_frame_phys) = replacement.map(|frame| frame.as_u64()) else {
+        phys::cancel_cow_mapping(claim);
+        // SAFETY: no PTE was modified; the shared descriptor claim is cancelled.
+        unsafe { mutation.finish_without_flush() };
+        return Err(AddressSpaceError::OutOfFrames);
+    };
     if let Err(error) = data_claim_result(phys::claim_cow_replacement(&claim, new_frame_phys)) {
         phys::cancel_cow_mapping(claim);
         drop(mutation);
@@ -464,41 +445,7 @@ fn resolve_cow_write_under_mutation(
         );
     }
 
-    let replaced = with_prepared_user_leaf_atomic(PhysAddr::new(root_phys), start, |leaf| {
-        // ORDERING: acquire validates that the claimed old mapping still names
-        // this read-only COW leaf before publishing the private replacement.
-        let mut current = leaf.load(Ordering::Acquire);
-        loop {
-            let flags = PageTableFlags::from_bits_truncate(current);
-            if current & TABLE_ENTRY_ADDR_MASK != old_frame_phys
-                || !flags.contains(ROOT_OWNED_USER_LEAF | COW_USER_LEAF)
-                || flags.contains(PageTableFlags::WRITABLE)
-            {
-                return Ok(false);
-            }
-            let desired_flags = flags
-                .difference(COW_USER_LEAF)
-                .union(PageTableFlags::WRITABLE | ROOT_OWNED_USER_LEAF);
-            let desired = new_frame_phys | desired_flags.bits();
-            // ORDERING: success releases the completed page copy through the
-            // new present leaf; failure acquires the competing leaf mutation.
-            match leaf.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Ok(true),
-                Err(next) => current = next,
-            }
-        }
-    });
-    let replaced = match replaced {
-        Ok(replaced) => replaced,
-        Err(err) => {
-            phys::cancel_cow_mapping(claim);
-            phys::cancel_cow_replacement(&claim, new_frame_phys);
-            drop(mutation);
-            return Err(err);
-        }
-    };
-    if !replaced {
+    if !publish_private_cow_leaf(leaf, observed, new_frame_phys) {
         phys::cancel_cow_mapping(claim);
         phys::cancel_cow_replacement(&claim, new_frame_phys);
         drop(mutation);
@@ -511,6 +458,24 @@ fn resolve_cow_write_under_mutation(
         phys::free_frame(PhysAddr::new(old_frame_phys));
     }
     Ok(CowWriteResult::Replaced)
+}
+
+/// Publish only against the exact validated leaf. Hardware A/D updates can
+/// race the copy; preserve them, but never inherit a new frame or permission.
+fn publish_private_cow_leaf(leaf: &AtomicU64, observed: u64, frame: u64) -> bool {
+    const AD: u64 = PageTableFlags::ACCESSED.bits() | PageTableFlags::DIRTY.bits();
+    let mut current = observed;
+    loop {
+        let desired = (current & !(TABLE_ENTRY_ADDR_MASK | COW_USER_LEAF.bits()))
+            | frame | PageTableFlags::WRITABLE.bits();
+        // ORDERING: release publishes the complete copy or promotion; acquire
+        // refreshes A/D and rejects any other change before a retry.
+        match leaf.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) if (next ^ observed) & !AD == 0 => current = next,
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Reads the live 4 KiB user leaf flags for `virt` in the current address space,
@@ -716,7 +681,7 @@ impl ProcessAddressSpace {
         kind: phys::CowFrameKind,
     ) -> Result<(), AddressSpaceError> {
         validate_user_page_range(start, 1)?;
-        let frame = phys::alloc_frame_user().ok_or(AddressSpaceError::OutOfFrames)?;
+        let frame = phys::alloc_frame_user();
         let mut deadline = kernel_hal::api::arch::clock::SpinDeadline::start();
         loop {
             let mutation = kernel_hal::api::arch::tlb::begin_address_space_mutation(PhysAddr::new(
@@ -725,7 +690,7 @@ impl ProcessAddressSpace {
             let result = resolve_cow_write_under_mutation(
                 self.pml4_frame_phys,
                 start,
-                frame.as_u64(),
+                frame,
                 kind,
                 mutation,
             );
@@ -744,7 +709,7 @@ impl ProcessAddressSpace {
                     core::hint::spin_loop();
                 }
                 result => {
-                    phys::free_frame(frame);
+                    if let Some(frame) = frame { phys::free_frame(frame); }
                     return match result {
                         Ok(CowWriteResult::PromotedInPlace | CowWriteResult::NotCow) => Ok(()),
                         Err(error) => Err(error),
@@ -1244,111 +1209,7 @@ impl ProcessAddressSpace {
             return Err(AddressSpaceError::AlreadyMapped);
         }
         self.demote_user_huge_pages(old_start, page_count)?;
-        let root_frame = self.pml4_frame_phys;
-        let mut leaf_flags: Vec<PageTableFlags> = Vec::new();
-        let leaves = scan_present_user_leaves_in_range(
-            self.root_phys(),
-            old_start.as_u64(),
-            old_end,
-            page_count,
-            read_user_table_entry,
-            read_user_leaf_entry,
-            |leaf, flags| {
-                validate_user_unmap_leaf(
-                    leaf,
-                    flags,
-                    &[],
-                    phys::data_leaf_is_owned(root_frame, leaf.virtual_address, leaf.physical_address),
-                )?;
-                leaf_flags
-                    .try_reserve(1)
-                    .map_err(|_| AddressSpaceError::OutOfFrames)?;
-                leaf_flags.push(flags);
-                Ok(())
-            },
-        )?;
-        if leaves.is_empty() {
-            return Ok(0);
-        }
-        let delta_up = new_start.as_u64() >= old_start.as_u64();
-        let delta = new_start.as_u64().abs_diff(old_start.as_u64());
-        let destination = |leaf: &PagerFaultLeaf| {
-            VirtAddr::new(if delta_up {
-                leaf.virtual_address + delta
-            } else {
-                leaf.virtual_address - delta
-            })
-        };
-
-        let mutation = begin_address_space_mutation(self.root_phys());
-        // Build every destination table first; a table left behind by a later
-        // refusal is root-owned and reclaimed with the address space.
-        let root_table = self.root_phys();
-        let mut prepared_block = u64::MAX;
-        for leaf in &leaves {
-            let virt = destination(leaf);
-            let block = virt.as_u64() >> PD_SHIFT;
-            if block == prepared_block {
-                continue;
-            }
-            let pdpt = ensure_next_table(root_frame, root_table, p4_index(virt))?;
-            let pd = ensure_next_table(root_frame, pdpt, p3_index(virt))?;
-            ensure_next_table(root_frame, pd, p2_index(virt))?;
-            prepared_block = block;
-        }
-
-        let mut moved = 0_usize;
-        let mut failure = None;
-        for (leaf, flags) in leaves.iter().zip(leaf_flags.iter().copied()) {
-            let old = VirtAddr::new(leaf.virtual_address);
-            let new = destination(leaf);
-            let frame = PhysAddr::new(leaf.physical_address);
-            if self.unmap_user_page(old) != Some(frame) {
-                failure = Some(AddressSpaceError::NotMapped);
-                break;
-            }
-            if !phys::rekey_data_leaf(root_frame, old.as_u64(), new.as_u64(), frame.as_u64()) {
-                self.map_user_page(old, frame, flags)
-                    .expect("relocation restored a leaf it just removed");
-                failure = Some(AddressSpaceError::InvalidFrameOwnership);
-                break;
-            }
-            if let Err(error) = self.map_user_page(new, frame, flags) {
-                assert!(
-                    phys::rekey_data_leaf(root_frame, new.as_u64(), old.as_u64(), frame.as_u64()),
-                    "relocation lost the claim it just re-keyed"
-                );
-                self.map_user_page(old, frame, flags)
-                    .expect("relocation restored a leaf it just removed");
-                failure = Some(error);
-                break;
-            }
-            moved += 1;
-        }
-        if let Some(error) = failure {
-            for (leaf, flags) in leaves[..moved].iter().zip(leaf_flags.iter().copied()).rev() {
-                let old = VirtAddr::new(leaf.virtual_address);
-                let new = destination(leaf);
-                let frame = PhysAddr::new(leaf.physical_address);
-                assert_eq!(
-                    self.unmap_user_page(new),
-                    Some(frame),
-                    "relocation rollback lost a moved leaf"
-                );
-                assert!(
-                    phys::rekey_data_leaf(root_frame, new.as_u64(), old.as_u64(), frame.as_u64()),
-                    "relocation rollback lost a moved claim"
-                );
-                self.map_user_page(old, frame, flags)
-                    .expect("relocation rollback could not restore a leaf");
-            }
-            let _flushed = mutation.flush_for_reclaim();
-            return Err(error);
-        }
-        // Complete the shootdown before the caller republishes the VMAs: after
-        // this no CPU can reach the frame through the old address.
-        let _flushed = mutation.flush_for_reclaim();
-        Ok(moved)
+        relocation::move_owned(self, old_start, new_start, page_count)
     }
 
     fn unmap_preflighted_user_leaves(
@@ -1469,13 +1330,20 @@ impl ProcessAddressSpace {
                     continue;
                 };
                 // SAFETY: as above for the leaf-bearing table.
-                let pt = unsafe { kernel_vm::phys_to_table_ref(pt_phys) };
+                let pt = unsafe {
+                    core::slice::from_raw_parts(
+                        kernel_vm::higher_half_addr(pt_phys.as_u64()) as *const u64,
+                        ENTRIES_PER_TABLE,
+                    )
+                };
+                const OWNED_BIT: u64 = ROOT_OWNED_USER_LEAF.bits();
+                const PRESENT_BIT: u64 = PageTableFlags::PRESENT.bits();
                 let mut has_owned_leaf = false;
-                for entry in pt.iter() {
-                    if entry.is_unused() || !entry.flags().contains(ROOT_OWNED_USER_LEAF) {
+                for &raw in pt {
+                    if raw == 0 || raw & OWNED_BIT == 0 {
                         continue;
                     }
-                    if !entry.flags().contains(PageTableFlags::PRESENT) {
+                    if raw & PRESENT_BIT == 0 {
                         return Err(AddressSpaceError::InvalidFrameOwnership);
                     }
                     has_owned_leaf = true;
@@ -1491,6 +1359,7 @@ impl ProcessAddressSpace {
                         | ((p3 as u64) << PDPT_SHIFT)
                         | ((p2 as u64) << PD_SHIFT),
                     table_phys: pt_phys,
+                    child_table: None,
                 });
             }
         }
@@ -1601,27 +1470,19 @@ impl ProcessAddressSpace {
                 continue;
             }
             loop {
-                let replacement =
-                    phys::alloc_frame_user().ok_or(AddressSpaceError::OutOfFrames)?;
+                let replacement = phys::alloc_frame_user();
                 let mutation = begin_address_space_mutation(root);
                 match resolve_cow_write_under_mutation(
                     root.as_u64(),
                     va,
-                    replacement.as_u64(),
+                    replacement,
                     phys::CowFrameKind::PrivateFileSection,
                     mutation,
                 ) {
                     Ok(CowWriteResult::Replaced) => break,
-                    Ok(CowWriteResult::PromotedInPlace) | Ok(CowWriteResult::NotCow) => {
-                        phys::free_frame(replacement);
-                        break;
-                    }
-                    Ok(CowWriteResult::Retry) => {
-                        phys::free_frame(replacement);
-                    }
-                    Err(err) => {
-                        phys::free_frame(replacement);
-                        return Err(err);
+                    other => {
+                        if let Some(frame) = replacement { phys::free_frame(frame); }
+                        if other? != CowWriteResult::Retry { break; }
                     }
                 }
             }
@@ -2107,8 +1968,10 @@ fn update_leaf_protection(
             // ORDERING: release publishes the protection change and acquire
             // observes the PTE word used by the masked RMW.
             if desired & PageTableFlags::WRITABLE.bits() == 0 {
+                // ORDERING: AcqRel publishes the read-only transition and preserves hardware A/D.
                 entry.fetch_and(!PageTableFlags::WRITABLE.bits(), Ordering::AcqRel);
             } else {
+                // ORDERING: AcqRel publishes the writable transition and preserves hardware A/D.
                 entry.fetch_or(PageTableFlags::WRITABLE.bits(), Ordering::AcqRel);
             }
             return Ok(());
@@ -2169,7 +2032,7 @@ pub(super) fn update_fork_leaf_mode(
 /// # Safety
 /// `table` is a live user PT pinned for the borrowed lifetime; `first..first + len`
 /// is inside that table. Concurrent fault writers access those leaves atomically.
-unsafe fn prepared_atomic_leaves<'a>(
+pub(super) unsafe fn prepared_atomic_leaves<'a>(
     table: PhysAddr,
     first: usize,
     len: usize,
@@ -2325,6 +2188,29 @@ mod tests {
                        LeafCoverage::PresentOwned), Ok(()));
             // ORDERING: the selective pass never changed either leaf.
             assert_eq!(entry.load(Ordering::Acquire), raw);
+        }
+    }
+
+    #[test]
+    fn cow_publication_tolerates_only_hardware_ad_changes_for_copy_and_promotion() {
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+            | ROOT_OWNED_USER_LEAF | COW_USER_LEAF | PageTableFlags::NO_EXECUTE;
+        let observed = 0x4000 | flags.bits();
+        let ad = PageTableFlags::ACCESSED | PageTableFlags::DIRTY;
+        for destination in [0x4000, 0x6000] {
+            let entry = AtomicU64::new(observed | ad.bits());
+            assert!(publish_private_cow_leaf(&entry, observed, destination));
+            // ORDERING: acquire the complete replacement and surviving A/D.
+            assert_eq!(entry.load(Ordering::Acquire), destination
+                | (flags.difference(COW_USER_LEAF) | PageTableFlags::WRITABLE | ad).bits());
+            for change in [0x2000, PageTableFlags::PRESENT.bits(), PageTableFlags::NO_EXECUTE.bits(),
+                PageTableFlags::USER_ACCESSIBLE.bits(), COW_USER_LEAF.bits(), ROOT_OWNED_USER_LEAF.bits()]
+            {
+                let stale = AtomicU64::new(observed ^ change);
+                assert!(!publish_private_cow_leaf(&stale, observed, destination));
+                // ORDERING: acquire confirms refusal preserved the competing word.
+                assert_eq!(stale.load(Ordering::Acquire), observed ^ change);
+            }
         }
     }
 

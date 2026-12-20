@@ -42,6 +42,7 @@ use rustos_user_abi::syscall::{
 };
 use storage_core::file_io::FileReadMap;
 
+use super::storage_owner;
 use super::{
     clean_cache, close_fd, early_system, lock_vfs_storage, map_range_error, snapshot_cache,
     EAGAIN, EINVAL, EIO, ENOMEM, EOVERFLOW,
@@ -446,7 +447,18 @@ fn read_source_chunk(source: &mut BulkReadSource, pos: u64, out: &mut [u8]) -> R
             if let Some(file) = vfsd::proc_fs::sys_virtual_file(path.as_str()) {
                 return storage.read_sys_file_into(file, path.as_str(), pos, &mut out[..want]);
             }
-            storage.read_file_slice_into(path.as_str(), *file_len, pos, &mut out[..want])
+            match storage.read_file_slice_into_with_drain(path.as_str(), *file_len, pos, &mut out[..want], false) {
+                Ok(Some(read)) => Ok(read),
+                Ok(None) => {
+                    drop(storage);
+                    let _drain = storage_owner::lock_drain_gate();
+                    let mut storage = storage_owner::lock_vfs_storage();
+                    storage
+                        .read_file_slice_into_with_drain(path.as_str(), *file_len, pos, &mut out[..want], true)
+                        .map(|opt| opt.expect("drain_held=true must finish bulk read"))
+                }
+                Err(errno) => Err(errno),
+            }
         }
     }
 }

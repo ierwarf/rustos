@@ -9,6 +9,7 @@ pub(crate) struct EvidenceLog {
 impl EvidenceLog {
     pub(crate) fn new() -> Self {
         Self {
+            // timing(expiry): one shared budget for exporting the frozen batch, not per row.
             end: Instant::now() + Duration::from_secs(2),
         }
     }

@@ -49,9 +49,9 @@ impl DispatchEntry {
         // wake producers (the housekeeping kick is deduplicated), so this ends.
         let mut count = 0;
         loop {
-            while let Some(wakes) = super::super::deferred_wake::take_masked(entry.preemption()) {
+            while let Some(mut wakes) = super::super::deferred_wake::take_masked(entry.preemption()) {
                 count += wakes.len();
-                for id in wakes.iter() {
+                while let Some(id) = wakes.pop_front() {
                     // A refused deferred wake used to be dropped here, leaving its
                     // waiter parked until an unrelated event; retry its exact wait.
                     if !scheduler::wake_publication::wake(

@@ -97,7 +97,7 @@ impl WindowStack {
                 }
             }
         }
-        let mut group = |id: WindowId, visit: &mut dyn FnMut(WindowId)| {
+        let group = |id: WindowId, visit: &mut dyn FnMut(WindowId)| {
             Self::visit_owner_group(wayland, &focus_chain, id, wayland.len(), visit)
         };
         for &id in &self.0 {

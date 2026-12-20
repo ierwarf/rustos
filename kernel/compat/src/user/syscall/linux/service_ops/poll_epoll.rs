@@ -64,11 +64,13 @@ const SELECT_POLLOUT_EVENTS: u32 = (linux_abi::POLLOUT as u32)
 const SELECT_POLLEX_EVENTS: u32 = linux_abi::POLLPRI as u32;
 
 pub fn syscall_linux_poll(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> u64 {
-    linux_result(poll_fds_timeout(fds_ptr, nfds, timeout_ms))
+    let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
+    linux_result(poll_fds_timeout(fds_ptr, nfds, timeout_ms == 0, deadline_at))
 }
 
-fn poll_fds_timeout(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> LinuxResult<u64> {
-    let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
+fn poll_fds_timeout(
+    fds_ptr: u64, nfds: u64, immediate: bool, deadline_at: Option<Deadline>,
+) -> LinuxResult<u64> {
     let nfds = usize::try_from(nfds).map_err(|_| LINUX_EINVAL)?;
     if nfds > MAX_POLL_FDS {
         return Err(LINUX_EINVAL);
@@ -91,7 +93,6 @@ fn poll_fds_timeout(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> LinuxResult<u64
     };
     let mut scan = PollScan::default();
     scan.reserve_entries(nfds)?;
-    let immediate = timeout_ms == 0;
     let result = wait_until_poll_ready(immediate, deadline_at, || {
         collect_poll_readiness(input, deadline_at, !immediate, &mut scan)
     });
@@ -225,6 +226,20 @@ fn wait_until_poll_ready(
                 &first_observations.entries,
             )?)
         };
+        let inotify_waiters = if super::super::kernel_vfs::inotify::has_instances() {
+            let vfsd_epoch = waitset_provider_epoch(WAITSET_PROVIDER_VFSD).unwrap_or(0);
+            super::super::kernel_vfs::inotify::WaiterGuard::register_vfsd_ids(
+                task_id,
+                vfsd_epoch,
+                first_observations
+                    .entries
+                    .iter()
+                    .filter(|obs| obs.provider == WAITSET_PROVIDER_VFSD)
+                    .map(|obs| obs.object_id),
+            )
+        } else {
+            super::super::kernel_vfs::inotify::WaiterGuard::empty()
+        };
 
         let second = match collect() {
             Ok(state) => state,
@@ -269,7 +284,8 @@ fn wait_until_poll_ready(
             multitask::cond_resched();
             continue;
         }
-        if arm.is_some_and(|arm| !waitset_arm_is_live(arm)) {
+        if arm.is_some_and(|arm| !waitset_arm_is_live(arm)) || !inotify_waiters.still_matches() {
+            drop(inotify_waiters);
             super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
             let _ = multitask::cancel_block_current_task();
             continue;
@@ -633,6 +649,16 @@ fn resolve_poll_vfs_batch(
     Ok(())
 }
 
+fn local_inotify_state(epoch: u64, remote_id: u64) -> (usize, u64) {
+    super::super::kernel_vfs::inotify::pending_state(epoch, remote_id).unwrap_or((0, 0))
+}
+
+#[inline]
+fn combine_inotify_generation(provider_gen: u64, local_gen: u64) -> u64 {
+    let combined = provider_gen.saturating_add(local_gen) & 0x7fff_ffff_ffff_ffff;
+    combined.max(1)
+}
+
 fn resolve_poll_vfs_keyed_batch(
     entries: &mut [PollEntry],
     slots: &[usize],
@@ -640,20 +666,40 @@ fn resolve_poll_vfs_keyed_batch(
     deadline_at: Option<Deadline>,
     state: &mut PollReadinessState,
 ) -> Result<(), i64> {
+    let vfsd_epoch = if super::super::kernel_vfs::inotify::has_instances() {
+        waitset_provider_epoch(WAITSET_PROVIDER_VFSD).unwrap_or(0)
+    } else {
+        0
+    };
     for (slot_chunk, query_chunk) in slots
         .chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX)
         .zip(queries.chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX))
     {
         match poll_vfs_keyed_batch(query_chunk, deadline_at) {
             Ok((revents, generation)) => {
-                for ((slot, &(_, _, remote_id)), revents) in
+                for ((slot, &(_, events, remote_id)), revents) in
                     slot_chunk.iter().zip(query_chunk.iter()).zip(revents)
                 {
-                    note_poll_observation(state, WAITSET_PROVIDER_VFSD, remote_id, generation);
+                    let (local_bytes, local_gen) = local_inotify_state(vfsd_epoch, remote_id);
+                    let revents = if local_bytes > 0 {
+                        revents | (events & (linux_abi::POLLIN as u32))
+                    } else {
+                        revents
+                    };
+                    let combined_gen = combine_inotify_generation(generation, local_gen);
+                    note_poll_observation(state, WAITSET_PROVIDER_VFSD, remote_id, combined_gen);
                     entries[*slot].revents = revents;
                 }
             }
-            Err(LINUX_ETIMEDOUT) => state.provider_timed_out = true,
+            Err(LINUX_ETIMEDOUT) => {
+                for (slot, &(_, events, remote_id)) in slot_chunk.iter().zip(query_chunk.iter()) {
+                    let (local_bytes, _) = local_inotify_state(vfsd_epoch, remote_id);
+                    if local_bytes > 0 {
+                        entries[*slot].revents |= events & (linux_abi::POLLIN as u32);
+                    }
+                }
+                state.provider_timed_out = true;
+            }
             Err(errno) if provider_revoke_events(errno).is_some() => {
                 for slot in slot_chunk {
                     entries[*slot].revents = provider_revoke_events(errno).unwrap();
@@ -1021,21 +1067,11 @@ fn read_wait_timespec(timeout_ptr: u64) -> LinuxResult<Option<LinuxTimespecWire>
     Ok(timespec)
 }
 
-fn read_timespec_timeout_ms(timeout_ptr: u64) -> LinuxResult<i64> {
-    Ok(read_wait_timespec(timeout_ptr)?.map_or(-1, timespec_to_timeout_ms))
-}
-
-fn timespec_to_timeout_ms(ts: LinuxTimespecWire) -> i64 {
-    ts.tv_sec
-        .saturating_mul(1000)
-        .saturating_add((ts.tv_nsec + 999_999) / 1_000_000)
-}
-
 fn relative_timespec_nanos(ts: LinuxTimespecWire) -> u128 {
     (ts.tv_sec as u128) * 1_000_000_000 + (ts.tv_nsec as u128)
 }
 
-fn read_pselect6_timeout(timeout_ptr: u64) -> LinuxResult<(bool, Option<Deadline>)> {
+fn read_wait_deadline(timeout_ptr: u64) -> LinuxResult<(bool, Option<Deadline>)> {
     let nanos = read_wait_timespec(timeout_ptr)?.map(relative_timespec_nanos);
     Ok((nanos == Some(0), nanos.map(deadline_from_nanos)))
 }
@@ -1094,19 +1130,13 @@ pub fn syscall_linux_ppoll(
     sigmask_ptr: u64,
     sigset_size: u64,
 ) -> u64 {
-    let timespec = match read_wait_timespec(timeout_ptr) {
-        Ok(timespec) => timespec,
+    let (immediate, deadline_at) = match read_wait_deadline(timeout_ptr) {
+        Ok(timeout) => timeout,
         Err(errno) => return complete_syscall_with_signals(frame, linux_errno(errno), None).0,
     };
-    let timeout_ms = timespec.map_or(-1, timespec_to_timeout_ms);
-    // Keep the existing millisecond blocking policy. The raw remaining-time
-    // output has the requested, unrounded duration and does not feed it back
-    // into scheduler admission. Zero and NULL do not write to user memory.
-    let output_deadline = timespec.map(relative_timespec_nanos)
-        .filter(|&nanos| nanos != 0).map(deadline_from_nanos);
     wait_under_signal_mask(frame, sigmask_ptr, sigset_size, || {
-        let result = poll_fds_timeout(fds_ptr, nfds, timeout_ms);
-        copy_wait_timespec_timeout(timeout_ptr, output_deadline);
+        let result = poll_fds_timeout(fds_ptr, nfds, immediate, deadline_at);
+        copy_wait_timespec_timeout(timeout_ptr, if immediate { None } else { deadline_at });
         result
     })
 }
@@ -1156,7 +1186,7 @@ pub fn syscall_linux_pselect6(
     sigmask_arg_ptr: u64,
 ) -> u64 {
     let prepared = (|| {
-        let (immediate, deadline_at) = read_pselect6_timeout(timeout_ptr)?;
+        let (immediate, deadline_at) = read_wait_deadline(timeout_ptr)?;
         let [ss_ptr, ss_len] =
             read_user_optional_struct::<[u64; 2]>(sigmask_arg_ptr)?.unwrap_or([0, 0]);
         Ok::<_, i64>((immediate, deadline_at, ss_ptr, ss_len))
@@ -1378,17 +1408,13 @@ pub fn syscall_linux_epoll_pwait(
     sigset_size: u64,
 ) -> u64 {
     wait_under_signal_mask(frame, sigmask_ptr, sigset_size, || {
-        let result = syscall_linux_epoll_wait(epfd, events_ptr, maxevents, timeout_ms);
-        if (result as i64) < 0 && (result as i64) >= -4095 {
-            Err(-(result as i64))
-        } else {
-            Ok(result)
-        }
+        let deadline = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
+        epoll_wait_until(epfd, events_ptr, maxevents, timeout_ms == 0, deadline)
     })
 }
 
 /// `epoll_pwait2`: `epoll_pwait` with a `timespec` timeout (`NULL` blocks).
-/// The timeout is rounded up to whole milliseconds, the resolution of the wait.
+/// Keep the same absolute nanosecond deadline across every scan and park.
 pub fn syscall_linux_epoll_pwait2(
     frame: &mut SyscallFrame,
     epfd: u64,
@@ -1398,11 +1424,13 @@ pub fn syscall_linux_epoll_pwait2(
     sigmask_ptr: u64,
     sigset_size: u64,
 ) -> u64 {
-    let timeout_ms = match read_timespec_timeout_ms(timeout_ptr) {
-        Ok(timeout_ms) => timeout_ms,
+    let (immediate, deadline) = match read_wait_deadline(timeout_ptr) {
+        Ok(timeout) => timeout,
         Err(errno) => return complete_syscall_with_signals(frame, linux_errno(errno), None).0,
     };
-    syscall_linux_epoll_pwait(frame, epfd, events_ptr, maxevents, timeout_ms, sigmask_ptr, sigset_size)
+    wait_under_signal_mask(frame, sigmask_ptr, sigset_size, || {
+        epoll_wait_until(epfd, events_ptr, maxevents, immediate, deadline)
+    })
 }
 
 /// Runs `wait` as Linux's `ppoll`/`pselect6`/`epoll_pwait*` do: the temporary
@@ -1639,33 +1667,112 @@ pub fn syscall_linux_epoll_wait(
     maxevents: u64,
     timeout_ms: i64,
 ) -> u64 {
-    linux_result((|| {
-        let maxevents = parse_epoll_maxevents(maxevents)?;
-        validate_user_write(events_ptr, maxevents * EPOLL_EVENT_SIZE)?;
-        let epoll = epoll_handle_or_errno(epfd)?;
-        if timeout_ms == 0
-            && let Some(result) = try_epoll_ready_now(epoll.token_id(), events_ptr, maxevents)?
-        {
-            return Ok(result);
-        }
-        let deadline_at = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
+    let deadline = (timeout_ms >= 0).then(|| deadline_from_ms(timeout_ms as u64));
+    linux_result(epoll_wait_until(epfd, events_ptr, maxevents, timeout_ms == 0, deadline))
+}
 
-        loop {
-            let signal_epoch_before = super::super::broker_ops::waitset_broker_ops::signal_epoch();
-            let first = match collect_epoll_readiness(
+fn epoll_wait_until(
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    immediate: bool,
+    deadline_at: Option<Deadline>,
+) -> LinuxResult<u64> {
+    let maxevents = parse_epoll_maxevents(maxevents)?;
+    validate_user_write(events_ptr, maxevents * EPOLL_EVENT_SIZE)?;
+    let epoll = epoll_handle_or_errno(epfd)?;
+    if immediate && let Some(result) = try_epoll_ready_now(epoll.token_id(), events_ptr, maxevents)?
+    {
+        return Ok(result);
+    }
+    loop {
+        let signal_epoch_before = super::super::broker_ops::waitset_broker_ops::signal_epoch();
+        let inotify_epoch_before = super::super::kernel_vfs::inotify::event_epoch();
+        let first = match collect_epoll_readiness(
+            epoll.token_id(),
+            maxevents,
+            deadline_at,
+            EpollScanMode::Consume,
+            immediate,
+        ) {
+            Ok(state) => state,
+            Err(LINUX_ETIMEDOUT) if deadline_at.is_some_and(|deadline| deadline.reached()) => {
+                return Ok(0);
+            }
+            Err(LINUX_ETIMEDOUT) => {
+                if current_wait_interrupted() {
+                    return Err(LINUX_EINTR);
+                }
+                multitask::cond_resched();
+                continue;
+            }
+            Err(errno) if transient_waitset_scan_error(errno) => {
+                multitask::cond_resched();
+                continue;
+            }
+            Err(errno) => return Err(epoll_wait_failed(1, errno)),
+        };
+        if !first.ready.is_empty() {
+            return write_epoll_ready_events(events_ptr, &first.ready);
+        }
+        if immediate || deadline_at.is_some_and(|deadline| deadline.reached()) {
+            return Ok(0);
+        }
+        if current_wait_interrupted() {
+            return Err(LINUX_EINTR);
+        }
+
+        let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
+        let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
+        let arm = super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
+            task_id,
+            process_id,
+            &first.observations,
+        )
+        .map_err(|errno| epoll_wait_failed(2, errno))?;
+        let inotify_waiters = if super::super::kernel_vfs::inotify::has_instances() {
+            let vfsd_epoch = waitset_provider_epoch(WAITSET_PROVIDER_VFSD).unwrap_or(0);
+            super::super::kernel_vfs::inotify::WaiterGuard::register_vfsd_ids(
+                task_id,
+                vfsd_epoch,
+                first
+                    .observations
+                    .iter()
+                    .filter(|obs| obs.provider == WAITSET_PROVIDER_VFSD)
+                    .map(|obs| obs.object_id),
+            )
+        } else {
+            super::super::kernel_vfs::inotify::WaiterGuard::empty()
+        };
+
+        // If no waitset signal, tmpfs inotify event, or provider revocation
+        // occurred between the epoch samples before `first` and the `SeqCst`
+        // fence closing registration, the second readiness scan cannot
+        // observe a newly ready object and can be skipped without losing wakeups.
+        let armed_observations = if super::super::broker_ops::waitset_broker_ops::signal_epoch()
+            == signal_epoch_before
+            && super::super::kernel_vfs::inotify::event_epoch() == inotify_epoch_before
+        {
+            if deadline_at.is_some_and(|deadline| deadline.reached()) {
+                super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+                continue;
+            }
+            first.observations
+        } else {
+            let second = match collect_epoll_readiness(
                 epoll.token_id(),
                 maxevents,
                 deadline_at,
                 EpollScanMode::Consume,
-                timeout_ms == 0,
+                false,
             ) {
                 Ok(state) => state,
-                Err(LINUX_ETIMEDOUT)
-                    if deadline_at.is_some_and(|deadline| deadline.reached()) =>
-                {
+                Err(LINUX_ETIMEDOUT) if deadline_at.is_some_and(|deadline| deadline.reached()) => {
+                    super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                     return Ok(0);
                 }
                 Err(LINUX_ETIMEDOUT) => {
+                    super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                     if current_wait_interrupted() {
                         return Err(LINUX_EINTR);
                     }
@@ -1673,135 +1780,73 @@ pub fn syscall_linux_epoll_wait(
                     continue;
                 }
                 Err(errno) if transient_waitset_scan_error(errno) => {
+                    super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
                     multitask::cond_resched();
                     continue;
                 }
-                Err(errno) => return Err(epoll_wait_failed(1, errno)),
+                Err(errno) => {
+                    super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+                    return Err(epoll_wait_failed(3, errno));
+                }
             };
-            if !first.ready.is_empty() {
-                return write_epoll_ready_events(events_ptr, &first.ready);
-            }
-            if timeout_ms == 0
+            if !second.ready.is_empty()
+                || second.observations != first.observations
                 || deadline_at.is_some_and(|deadline| deadline.reached())
             {
-                return Ok(0);
+                super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+                if !second.ready.is_empty() {
+                    return write_epoll_ready_events(events_ptr, &second.ready);
+                }
+                continue;
             }
+            second.observations
+        };
+        if !multitask::arm_block_current_task() {
+            super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+            // A prior typed reply wake from the readiness scan can still own
+            // this slot's pending wake phase on another CPU; yield and rescan
+            // rather than turning a transient cross-CPU phase into EINVAL.
+            if multitask::current_task_id() != Some(task_id) {
+                return Err(epoll_wait_failed(4, LINUX_EINVAL));
+            }
+            multitask::cond_resched();
+            continue;
+        }
+        if !waitset_arm_is_live(arm) || !inotify_waiters.still_matches() {
+            drop(inotify_waiters);
+            super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+            let _ = multitask::cancel_block_current_task();
+            continue;
+        }
+        if has_unmasked_pending_signal() {
+            super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+            let _ = multitask::cancel_block_current_task();
             if current_wait_interrupted() {
                 return Err(LINUX_EINTR);
             }
-
-            let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
-            let process_id = multitask::current_user_process_id().ok_or(LINUX_EINVAL)?;
-            let arm = super::super::broker_ops::waitset_broker_ops::register_waitset_waiters(
-                task_id,
-                process_id,
-                &first.observations,
-            )
-            .map_err(|errno| epoll_wait_failed(2, errno))?;
-
-            // If no waitset signal or provider revocation occurred between the
-            // epoch sample before `first` and the `SeqCst` fence closing
-            // `register_waitset_waiters`, the second readiness scan cannot observe
-            // a newly ready object and can be skipped without losing wakeups.
-            let armed_observations = if super::super::broker_ops::waitset_broker_ops::signal_epoch()
-                == signal_epoch_before
-            {
-                if deadline_at.is_some_and(|deadline| deadline.reached()) {
-                    super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                    continue;
-                }
-                first.observations
-            } else {
-                let second = match collect_epoll_readiness(
-                    epoll.token_id(),
-                    maxevents,
-                    deadline_at,
-                    EpollScanMode::Consume,
-                    false,
-                ) {
-                    Ok(state) => state,
-                    Err(LINUX_ETIMEDOUT)
-                        if deadline_at.is_some_and(|deadline| deadline.reached()) =>
-                    {
-                        super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                        return Ok(0);
-                    }
-                    Err(LINUX_ETIMEDOUT) => {
-                        super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                        if current_wait_interrupted() {
-                            return Err(LINUX_EINTR);
-                        }
-                        multitask::cond_resched();
-                        continue;
-                    }
-                    Err(errno) if transient_waitset_scan_error(errno) => {
-                        super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                        multitask::cond_resched();
-                        continue;
-                    }
-                    Err(errno) => {
-                        super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                        return Err(epoll_wait_failed(3, errno));
-                    }
-                };
-                if !second.ready.is_empty()
-                    || second.observations != first.observations
-                    || deadline_at.is_some_and(|deadline| deadline.reached())
-                {
-                    super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                    if !second.ready.is_empty() {
-                        return write_epoll_ready_events(events_ptr, &second.ready);
-                    }
-                    continue;
-                }
-                second.observations
-            };
-            if !multitask::arm_block_current_task() {
-                super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                // A prior typed reply wake from the readiness scan can still own
-                // this slot's pending wake phase on another CPU; yield and rescan
-                // rather than turning a transient cross-CPU phase into EINVAL.
-                if multitask::current_task_id() != Some(task_id) {
-                    return Err(epoll_wait_failed(4, LINUX_EINVAL));
-                }
-                multitask::cond_resched();
-                continue;
-            }
-            if !waitset_arm_is_live(arm) {
-                super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                let _ = multitask::cancel_block_current_task();
-                continue;
-            }
-            if has_unmasked_pending_signal() {
-                super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                let _ = multitask::cancel_block_current_task();
-                if current_wait_interrupted() {
-                    return Err(LINUX_EINTR);
-                }
-                continue;
-            }
-            if let Some(deadline) = effective_sleep_deadline(deadline_at, &armed_observations)
-                && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
-            {
-                super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
-                let _ = multitask::cancel_block_current_task();
-                return Err(LINUX_EBUSY);
-            }
-            match multitask::commit_block_current_task_and_yield() {
-                Some(true) => {}
-                Some(false) => {}
-                None => {
-                    acknowledge_epoll_wait_block(task_id);
-                    return Err(epoll_wait_failed(5, LINUX_EINVAL));
-                }
-            }
-            acknowledge_epoll_wait_block(task_id);
-            super::super::process_termination::retire_if_current_process_exiting();
-            if current_wait_interrupted() {
-                return Err(LINUX_EINTR);
+            continue;
+        }
+        if let Some(deadline) = effective_sleep_deadline(deadline_at, &armed_observations)
+            && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
+        {
+            super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
+            let _ = multitask::cancel_block_current_task();
+            return Err(LINUX_EBUSY);
+        }
+        match multitask::commit_block_current_task_and_yield() {
+            Some(true) => {}
+            Some(false) => {}
+            None => {
+                acknowledge_epoll_wait_block(task_id);
+                return Err(epoll_wait_failed(5, LINUX_EINVAL));
             }
         }
-    })())
+        acknowledge_epoll_wait_block(task_id);
+        super::super::process_termination::retire_if_current_process_exiting();
+        if current_wait_interrupted() {
+            return Err(LINUX_EINTR);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2292,26 +2337,62 @@ fn collect_epoll_readiness(
     }
 
     if !vfs_keyed_queries.is_empty() {
+        let vfsd_epoch = if super::super::kernel_vfs::inotify::has_instances() {
+            waitset_provider_epoch(WAITSET_PROVIDER_VFSD).unwrap_or(0)
+        } else {
+            0
+        };
         for (slot_chunk, query_chunk) in vfs_keyed_slots
             .chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX)
             .zip(vfs_keyed_queries.chunks(rustos_user_abi::syscall::VFS_POLL_KEYED_BATCH_MAX))
         {
             match poll_vfs_keyed_batch(query_chunk, deadline_at) {
                 Ok((outcomes, generation)) => {
-                    for ((slot, &(_, _, remote_id)), revents) in
+                    for ((slot, &(_, provider_events, remote_id)), revents) in
                         slot_chunk.iter().zip(query_chunk.iter()).zip(outcomes)
                     {
+                        let (local_bytes, local_gen) = local_inotify_state(vfsd_epoch, remote_id);
+                        let revents = if local_bytes > 0 {
+                            revents | (provider_events & linux_abi::EPOLLIN)
+                        } else {
+                            revents
+                        };
+                        let combined_gen = combine_inotify_generation(generation, local_gen);
                         observe(ProviderObservation {
                             provider: WAITSET_PROVIDER_VFSD,
                             object_id: remote_id,
-                            generation,
+                            generation: combined_gen,
                         });
-                        scans[*slot] = InterestScan::Ready { revents, generation };
+                        scans[*slot] = InterestScan::Ready {
+                            revents,
+                            generation: combined_gen,
+                        };
                     }
                 }
                 Err(LINUX_ETIMEDOUT) => {
-                    for slot in slot_chunk {
-                        scans[*slot] = InterestScan::TimedOut;
+                    for (slot, &(_, provider_events, remote_id)) in
+                        slot_chunk.iter().zip(query_chunk.iter())
+                    {
+                        let (local_bytes, local_gen) = local_inotify_state(vfsd_epoch, remote_id);
+                        let local_bits = if local_bytes > 0 {
+                            provider_events & linux_abi::EPOLLIN
+                        } else {
+                            0
+                        };
+                        if local_bits != 0 {
+                            let combined_gen = combine_inotify_generation(1, local_gen);
+                            observe(ProviderObservation {
+                                provider: WAITSET_PROVIDER_VFSD,
+                                object_id: remote_id,
+                                generation: combined_gen,
+                            });
+                            scans[*slot] = InterestScan::Ready {
+                                revents: local_bits,
+                                generation: combined_gen,
+                            };
+                        } else {
+                            scans[*slot] = InterestScan::TimedOut;
+                        }
                     }
                 }
                 Err(errno) if provider_revoke_events(errno).is_some() => {
@@ -2550,28 +2631,14 @@ mod audit_tests {
     }
 
     #[test]
-    fn timespec_to_timeout_ms_rounds_up_subms_and_saturates() {
-        assert_eq!(
-            timespec_to_timeout_ms(LinuxTimespecWire {
-                tv_sec: 0,
-                tv_nsec: 0
-            }),
-            0
-        );
-        assert_eq!(
-            timespec_to_timeout_ms(LinuxTimespecWire {
-                tv_sec: 0,
-                tv_nsec: 1
-            }),
-            1
-        );
-        assert_eq!(
-            timespec_to_timeout_ms(LinuxTimespecWire {
-                tv_sec: i64::MAX,
-                tv_nsec: 999_999_999
-            }),
-            i64::MAX
-        );
+    fn wait_timespec_preserves_submillisecond_deadlines_and_saturates() {
+        let now = Deadline::at_monotonic_nanos(42);
+        for ns in [0, 1, 50_000, 250_000, 999_999_999] {
+            let span = relative_timespec_nanos(LinuxTimespecWire { tv_sec: 0, tv_nsec: ns });
+            assert_eq!(deadline_from_nanos_at(span, now).as_nanos(), 42 + ns as u64);
+        }
+        let span = relative_timespec_nanos(LinuxTimespecWire { tv_sec: i64::MAX, tv_nsec: 999_999_999 });
+        assert_eq!(deadline_from_nanos_at(span, now).as_nanos(), u64::MAX);
     }
 
     #[test]

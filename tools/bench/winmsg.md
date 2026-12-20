@@ -10,6 +10,19 @@ separately, since receiver completion can precede sender reply. The first
 256 transfers warm the path; 4,096 following transfers must be exact and in
 order. No trace output occurs inside the measured loop.
 
+The probe runs the 4,096-transfer measurement twice in one process: a `cold`
+phase right after startup and a `warm` phase right after it. Before the first
+phase it waits for the guest to go quiet (`quiesce`: 250 consecutive `Sleep(2)`
+calls that each overshoot by less than 1 ms, 25 s limit). Without that wait the
+1-vCPU p99 is dominated by whichever other task is still running at startup
+(Wine page loading, storage read-ahead), not by the message path. After the
+loops it prints `winmsg: quiesce ...`, one `winmsg: stat <phase> <metric>`
+line per phase and metric, `winmsg: tails <phase> ...` with the count of
+deliveries over 300 us, and up to 96 `winmsg: tail <phase> seq=...` rows. The
+raw trace file and the analyzer keep reading the warm phase only, so the
+analyzer contract is unchanged. The console lines are retried on `-EAGAIN`
+because the debug sink drains at serial speed.
+
 The same PE is built once for both legs. Its only launch-mode difference is
 where it writes the trace and terminal markers. The complete raw trace is
 written and flushed after measurement: fixed-width header, 4,096 QPC/sequence rows and

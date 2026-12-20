@@ -343,6 +343,12 @@ fn choose(turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'st
     // Mailbox custody is independent of the class epoch. In particular, an
     // IPI may be the only notification for this mailbox batch. Receive it
     // even when an odd class epoch prevents this turn from selecting work.
+    // Clear pre-HLT polling with SeqCst before draining so any remote waker
+    // that skipped its IPI after seeing the polling bit is strictly ordered
+    // before this drain (see `idle_poll` Dekker protocol).
+    if runqueue::is_idle_slot(current) {
+        super::idle_poll::clear_polling_before_drain(cpu);
+    }
     let _ = runqueue::drain_remote_wakes(cpu);
     if class_sequence & 1 != 0 { return Decision::Incomplete; }
     let _turn_clock = SelectionTurn::begin(cpu);

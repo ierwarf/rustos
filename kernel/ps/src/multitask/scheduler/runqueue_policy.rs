@@ -10,7 +10,7 @@ const ACTIVE_BALANCE_INTERVAL_OPPORTUNITIES: u8 = 8;
 
 /// The custody conservation check (`runqueue::conservation`) for the periodic
 /// timer/RTC scheduler entry: lock-free, one relaxed load when not due, a full
-/// pass every 256 ticks on one CPU at a time. Report-only; never repairs.
+/// pass every 512 ticks on one CPU at a time. Report-only; never repairs.
 pub(in crate::multitask) fn custody_conservation_scan(now_ticks: u64) {
     runqueue::conservation::scan(now_ticks);
 }
@@ -111,12 +111,24 @@ pub(super) fn affinity_target_cpu(slot: usize, eligible: u64) -> usize {
         nth_set_bit(eligible, slot % online_count).unwrap_or(current)
     };
     // A woken task should not queue behind a running one while an eligible CPU
-    // sits idle: the preferred CPU keeps the task only when it is idle itself.
+    // sits idle: the preferred CPU keeps the task only when it is idle itself
+    // (or, if no eligible CPU is actively polling, avoids waking a HLT'd CPU).
+    // When an eligible CPU is actively polling in `idle_poll`, prefer it over
+    // a deeply HLT'd idle CPU (even a HLT'd `last_cpu`) because a KVM HLT exit
+    // + host scheduler wake costs ~15-40 us, far more than L2 cache refill.
     // Newly placed tasks spread circularly (`first_bit_after`) across CPUs,
     // while already-placed tasks pack onto the lowest warm idle CPU rather than
     // walking forward `preferred -> preferred + 1` across cold host cores.
     let idle_mask = runqueue::idle_cpu_mask();
     let eligible_idle = eligible & idle_mask;
+    let eligible_polling = eligible_idle & idle_poll::polling_idle_cpu_mask();
+    if eligible_polling != 0 && eligible_polling & (1_u64 << preferred) == 0 {
+        return if has_last {
+            eligible_polling.trailing_zeros() as usize
+        } else {
+            first_bit_after(eligible_polling, preferred).unwrap_or(preferred)
+        };
+    }
     if idle_mask & (1_u64 << preferred) == 0 && eligible_idle != 0 {
         return if has_last {
             eligible_idle.trailing_zeros() as usize
@@ -458,6 +470,39 @@ mod tests {
         // If preferred CPU 3 itself is idle, it keeps the task.
         super::runqueue::set_cpu_running_idle(3, true);
         assert_eq!(super::affinity_target_cpu(slot, 0b1111_1111), 3);
+
+        super::runqueue::retire(slot, 100);
+        super::runqueue::release_retired(slot);
+        super::runqueue::reset_before_publication();
+    }
+
+    #[test]
+    fn affinity_target_cpu_prefers_polling_idle_cpu_over_halted_idle_cpu() {
+        let _queue = super::runqueue::test_serial_guard();
+        super::runqueue::reset_before_publication();
+        let slot = 46;
+        super::runqueue::admit_blocked(slot);
+        super::runqueue::affinity_payload::record_last_cpu(slot, 3);
+        // CPUs 1, 2, 3, 5 are idle; only CPU 5 is actively polling.
+        super::runqueue::set_cpu_running_idle(1, true);
+        super::runqueue::set_cpu_running_idle(2, true);
+        super::runqueue::set_cpu_running_idle(3, true);
+        super::runqueue::set_cpu_running_idle(5, true);
+        super::idle_poll::set_test_polling(5, true);
+        // Polling CPU 5 beats halted preferred CPU 3 and lower halted CPU 1.
+        assert_eq!(super::affinity_target_cpu(slot, 0b1111_1111), 5);
+
+        // If preferred CPU 3 is also polling, locality keeps it on CPU 3.
+        super::idle_poll::set_test_polling(3, true);
+        assert_eq!(super::affinity_target_cpu(slot, 0b1111_1111), 3);
+
+        // When preferred CPU 3 is busy, polling CPU 5 still beats halted CPU 1.
+        super::idle_poll::set_test_polling(3, false);
+        super::runqueue::set_cpu_running_idle(3, false);
+        assert_eq!(super::affinity_target_cpu(slot, 0b1111_1111), 5);
+
+        // If polling CPU 5 is outside eligibility, fall back to halted idle CPU 1.
+        assert_eq!(super::affinity_target_cpu(slot, 0b0000_1111), 1);
 
         super::runqueue::retire(slot, 100);
         super::runqueue::release_retired(slot);

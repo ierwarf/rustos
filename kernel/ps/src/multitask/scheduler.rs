@@ -64,6 +64,7 @@ pub(super) mod reaper;
 mod reclaim;
 pub(in crate::multitask) mod retirement_cleanup;
 pub(in crate::multitask) mod runqueue;
+pub(in crate::multitask) mod idle_poll;
 pub(in crate::multitask) mod resident;
 pub(in crate::multitask) mod pair;
 pub(in crate::multitask) mod terminal_quarantine;

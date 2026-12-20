@@ -21,7 +21,11 @@ pub(in crate::user::syscall::linux) fn map(fd: u64) -> Result<u64, i64> {
 
 /// The caller holds a reference to the exact live socket description, not a
 /// numeric fd. Check its provider epoch throughout the bounded sample.
-pub(in crate::user::syscall::linux) fn recv_buffer(token: u64, expected_epoch: u64) -> Option<i32> {
+pub(in crate::user::syscall::linux) fn sample<T>(
+    token: u64,
+    expected_epoch: u64,
+    read: impl FnOnce(&wire::Slot, u64) -> Option<T>,
+) -> Option<T> {
     with_publication(|binding| {
         let (_, _, epoch) = binding?;
         if epoch != expected_epoch {
@@ -39,6 +43,6 @@ pub(in crate::user::syscall::linux) fn recv_buffer(token: u64, expected_epoch: u
                 .add(offset % 4096)
                 .cast::<wire::Slot>()
         };
-        slot.load(token)
+        read(slot, token)
     })
 }

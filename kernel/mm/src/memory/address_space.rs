@@ -119,13 +119,13 @@ pub struct UserRegion {
 struct ClonedLeaf {
     virtual_address: VirtAddr,
     child_frame_phys: u64,
-    shared_alias: Option<phys::SharedAliasTicket>,
+    shared_alias: phys::SharedAliasTicket,
     /// The parent's PTE flags before the fork downgrade (restored on failure).
     parent_flags: PageTableFlags,
 }
 
-/// Blocks keep rollback storage proportional to resident leaves without a
-/// single large contiguous heap allocation just to clone a sparse space.
+/// Blocks keep rollback storage proportional to parent mode changes. Already
+/// protected aliases and eager copies need only the unpublished child PTE.
 struct ForkJournal<T> {
     blocks: Vec<Vec<T>>,
     len: usize,
@@ -170,6 +170,11 @@ struct PendingSharedLeaf {
 }
 
 impl PendingSharedLeaf {
+    fn needs_downgrade(&self) -> bool {
+        !self.parent_flags.contains(COW_USER_LEAF)
+            || self.parent_flags.contains(PageTableFlags::WRITABLE)
+    }
+
     const EMPTY: Self = Self {
         slot: 0,
         parent_flags: PageTableFlags::empty(),
@@ -356,6 +361,8 @@ impl ProcessAddressSpace {
         cow_ranges: &[UserRegion],
         eager_private_ranges: &[UserRegion],
     ) -> Result<Self, AddressSpaceError> {
+        #[cfg(rustos_lifecycle_trace)]
+        let started = kernel_hal::api::arch::clock::monotonic_nanos();
         // Shared descriptors and COW permissions remain 4 KiB granular. A
         // deposited PT makes this split allocation-free, and the complete
         // huge-translation shootdown precedes sharing any constituent frame.
@@ -363,18 +370,24 @@ impl ProcessAddressSpace {
             VirtAddr::new(USER_SPACE_BASE),
             ((USER_SPACE_END_EXCLUSIVE - USER_SPACE_BASE) / PAGE_4KIB_U64) as usize,
         )?;
+        #[cfg(rustos_lifecycle_trace)]
+        let demoted = kernel_hal::api::arch::clock::monotonic_nanos();
         let mut cloned = Self::new()?;
         cloned.exec_memory_policy = self.exec_memory_policy;
         cloned.next_user_addr = self.next_user_addr;
         // Only page-table pages are recorded here; the leaves themselves are
         // read straight from each 512-entry page below, so the walk neither
         // allocates per leaf nor re-translates an address it already holds.
-        let leaf_pages = self.owned_leaf_table_pages()?;
+        let mut leaf_pages = self.owned_leaf_table_pages()?;
         let mut cloned_leaves = ForkJournal { blocks: Vec::new(), len: 0 };
         // The child mapper acquires its own mutation stripe. Clone immutable
         // aliases before taking the parent stripe to avoid nested class-38
         // locks; the caller's fork hold still excludes parent VMA mutation.
+        #[cfg(rustos_lifecycle_trace)]
+        let scanned = kernel_hal::api::arch::clock::monotonic_nanos();
         self.clone_immutable_mappings_into(&mut cloned)?;
+        #[cfg(rustos_lifecycle_trace)]
+        let aliased = kernel_hal::api::arch::clock::monotonic_nanos();
         let mutation = begin_address_space_mutation(self.root_phys());
         let parent_root = self.pml4_frame_phys;
         let child_root = cloned.pml4_frame_phys;
@@ -397,7 +410,7 @@ impl ProcessAddressSpace {
         macro_rules! fail {
             ($error:expr) => {{
                 let error = $error;
-                rollback_cloned_leaves(&mut cloned, &cloned_leaves);
+                rollback_cloned_leaves(&mut cloned, &leaf_pages, &cloned_leaves);
                 drop(mutation);
                 return Err(error);
             }};
@@ -408,7 +421,9 @@ impl ProcessAddressSpace {
                 if pending_len != 0 {
                     let count = pending_len;
                     pending_len = 0;
-                    if let Err(error) = cloned_leaves.reserve_next(count) {
+                    let changes = pending_leaves[..count].iter()
+                        .filter(|leaf| leaf.needs_downgrade()).count();
+                    if changes != 0 && let Err(error) = cloned_leaves.reserve_next(changes) {
                         fail!(error);
                     }
                     if let Err(error) = phys::prepare_shared_alias_run(
@@ -428,25 +443,27 @@ impl ProcessAddressSpace {
                         fail!(mapped);
                     }
                     // SAFETY: `child_table` is the child's own PT, created or
-                    // found by `ensure_leaf_table` under the same mutation
+                    // found by `LeafTableCache::ensure` under the same mutation
                     // stripe; the child root is unpublished and never loaded,
                     // so no CPU can hold a translation that needs a flush.
                     let installed = {
-                        let table = unsafe { kernel_vm::phys_to_table_mut($child_table) };
+                        let table = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                kernel_vm::higher_half_addr($child_table.as_u64()) as *mut u64,
+                                ENTRIES_PER_TABLE,
+                            )
+                        };
                         let mut written = 0_usize;
                         while written < count {
                             let slot = pending_leaves[written].slot as usize;
-                            let entry = &mut table[slot];
-                            if !entry.is_unused() {
+                            if table[slot] != 0 {
                                 for undo in &pending_leaves[..written] {
-                                    table[undo.slot as usize].set_unused();
+                                    table[undo.slot as usize] = 0;
                                 }
                                 break;
                             }
-                            entry.set_addr(
-                                PhysAddr::new(pending_requests[written].frame_phys),
-                                pending_leaves[written].child_flags,
-                            );
+                            table[slot] = pending_requests[written].frame_phys
+                                | pending_leaves[written].child_flags.bits();
                             written += 1;
                         }
                         written == count
@@ -457,10 +474,15 @@ impl ProcessAddressSpace {
                     }
                     phys::publish_shared_alias_run(&pending_tickets[..count]);
                     for i in 0..count {
+                        // The parent's fork hold and mutation stripe exclude
+                        // software writers. A/D updates cannot change its mode.
+                        if !pending_leaves[i].needs_downgrade() {
+                            continue;
+                        }
                         cloned_leaves.push_reserved(ClonedLeaf {
                             virtual_address: VirtAddr::new(pending_requests[i].new_va),
                             child_frame_phys: pending_requests[i].frame_phys,
-                            shared_alias: Some(pending_tickets[i]),
+                            shared_alias: pending_tickets[i],
                             parent_flags: pending_leaves[i].parent_flags,
                         });
                     }
@@ -468,38 +490,52 @@ impl ProcessAddressSpace {
             }};
         }
 
-        for page in &leaf_pages {
-            // One directory walk per page-table page for the child; the parent
+        let mut child_dir_cache = LeafTableCache::new();
+        let eager_empty = eager_private_ranges.is_empty();
+        for page_index in 0..leaf_pages.len() {
+            let page = leaf_pages[page_index];
+            // One directory walk per page-table page for the child (reusing
+            // cached PML4/PDPT/PD across ascending 2 MiB blocks); the parent
             // page is addressed directly through the direct map.
-            let child_table = match cloned.ensure_leaf_table(page.base_virtual_address) {
+            let child_table = match child_dir_cache.ensure(&mut cloned, page.base_virtual_address) {
                 Ok(table) => table,
                 Err(error) => fail!(error),
             };
-            for slot in 0..512_usize {
-                // SAFETY: `page.table_phys` is a present, non-huge parent PT
-                // recorded under the caller's fork hold; the parent mutation
-                // stripe and `&mut self` exclude other normal-time writers and
-                // tables are freed only at retirement. The reference is
-                // dropped before any call that could re-derive this table.
-                let (src_phys, flags) = {
-                    let entry = &unsafe { kernel_vm::phys_to_table_ref(page.table_phys) }[slot];
-                    if entry.is_unused() || !entry.flags().contains(ROOT_OWNED_USER_LEAF) {
-                        continue;
-                    }
-                    if !entry.flags().contains(PageTableFlags::PRESENT) {
-                        fail!(AddressSpaceError::InvalidFrameOwnership);
-                    }
-                    (entry.addr(), entry.flags())
-                };
+            leaf_pages[page_index].child_table = Some(child_table);
+            let page_all_cow =
+                cow_cursor.covers_span(page.base_virtual_address, page.base_virtual_address + ANON_HUGE_BYTES);
+            // SAFETY: `page.table_phys` is a present, non-huge parent PT
+            // recorded under the caller's fork hold; the parent mutation
+            // stripe and `&mut self` exclude other normal-time writers and
+            // tables are freed only at retirement. Pass 1 only reads these
+            // entries and never mutates the parent PT.
+            let parent_entries = unsafe {
+                core::slice::from_raw_parts(
+                    kernel_vm::higher_half_addr(page.table_phys.as_u64()) as *const u64,
+                    ENTRIES_PER_TABLE,
+                )
+            };
+            const PRESENT_BIT: u64 = PageTableFlags::PRESENT.bits();
+            const OWNED_BIT: u64 = ROOT_OWNED_USER_LEAF.bits();
+            const COW_BIT: u64 = COW_USER_LEAF.bits();
+            for (slot, &raw) in parent_entries.iter().enumerate() {
+                if raw == 0 || raw & OWNED_BIT == 0 {
+                    continue;
+                }
+                if raw & PRESENT_BIT == 0 {
+                    fail!(AddressSpaceError::InvalidFrameOwnership);
+                }
+                let src_phys = PhysAddr::new(raw & 0x000f_ffff_ffff_f000);
+                let flags = PageTableFlags::from_bits_truncate(raw);
                 let virt_address = page.base_virtual_address | ((slot as u64) << 12);
                 let virt = VirtAddr::new(virt_address);
 
-                let eager_private = eager_cursor.contains(virt_address);
+                let eager_private = !eager_empty && eager_cursor.contains(virt_address);
                 let shared_mode = if eager_private {
                     None
-                } else if flags.contains(COW_USER_LEAF) {
+                } else if raw & COW_BIT != 0 {
                     Some(phys::SharedAliasMode::InheritShared)
-                } else if cow_cursor.contains(virt_address) {
+                } else if page_all_cow || cow_cursor.contains(virt_address) {
                     Some(phys::SharedAliasMode::AnonymousFork)
                 } else {
                     None
@@ -543,9 +579,6 @@ impl ProcessAddressSpace {
                 }
 
                 flush_shared_run!(child_table);
-                if let Err(error) = cloned_leaves.reserve_next(1) {
-                    fail!(error);
-                }
                 if flags.contains(COW_USER_LEAF)
                     && phys::data_leaf_cow_identity(parent_root, virt_address, src_phys.as_u64())
                         .is_none()
@@ -596,27 +629,25 @@ impl ProcessAddressSpace {
                         fail!(error);
                     }
                 };
-                if let Err(error) = cloned.map_user_page(virt, dst_phys, child_flags) {
+                if let Err(error) = map_user_leaf_in_table(child_table, virt, dst_phys, child_flags) {
                     phys::cancel_data_leaf(child_root, virt_address, dst_phys.as_u64());
                     phys::free_frame(dst_phys);
                     fail!(error);
                 }
                 phys::publish_data_leaf(child_root, virt_address, dst_phys.as_u64());
-                cloned_leaves.push_reserved(ClonedLeaf {
-                    virtual_address: virt,
-                    child_frame_phys: dst_phys.as_u64(),
-                    shared_alias: None,
-                    parent_flags: flags,
-                });
             }
             flush_shared_run!(child_table);
         }
 
-        // Pass 2: write-protect the parent. `cloned_leaves` is in ascending
-        // address order, so each run inside one page-table page costs a single
-        // directory walk. The flag word is re-read from the live PTE (not the
-        // pass-1 snapshot) so hardware accessed/dirty updates are preserved.
+        #[cfg(rustos_lifecycle_trace)]
+        let copied = kernel_hal::api::arch::clock::monotonic_nanos();
+        // Pass 2: write-protect the parent. Both `cloned_leaves` and
+        // `leaf_pages` are in ascending address order, so each run reuses the
+        // already-recorded parent PT physical address without re-walking the
+        // upper directory levels. The flag word is re-read from the live PTE
+        // (not the pass-1 snapshot) so hardware accessed/dirty updates survive.
         let mut done = 0_usize;
+        let mut lp_cursor = 0_usize;
         while done < cloned_leaves.len {
             let first = cloned_leaves.get(done).virtual_address;
             let table_key = first.as_u64() >> 21;
@@ -626,38 +657,96 @@ impl ProcessAddressSpace {
             {
                 run_end += 1;
             }
-            let update = pager_fault_mapping::with_prepared_user_atomic_table(
-                self.root_phys(), first, |table| {
+            while lp_cursor < leaf_pages.len()
+                && (leaf_pages[lp_cursor].base_virtual_address >> 21) < table_key
+            {
+                lp_cursor += 1;
+            }
+            let cached_table = leaf_pages
+                .get(lp_cursor)
+                .filter(|lp| (lp.base_virtual_address >> 21) == table_key)
+                .map(|lp| lp.table_phys);
+            let update = match cached_table {
+                Some(table_phys) => {
+                    // SAFETY: `table_phys` was recorded from this root under
+                    // the active fork hold and mutation guard, so it remains
+                    // pinned and non-huge for the entire pass.
+                    let table = unsafe {
+                        pager_fault_mapping::prepared_atomic_leaves(table_phys, 0, ENTRIES_PER_TABLE)
+                    };
+                    let mut res = Ok(());
                     for index in done..run_end {
                         let leaf = cloned_leaves.get_mut(index);
-                        if leaf.shared_alias.is_none() {
-                            continue;
-                        }
-                        leaf.parent_flags = pager_fault_mapping::update_fork_leaf_mode(
+                        match pager_fault_mapping::update_fork_leaf_mode(
                             &table[p1_index(leaf.virtual_address)],
                             leaf.child_frame_phys,
                             PageTableFlags::empty(),
                             false,
-                        )?;
-                        // Only successful exact CASes are eligible for rollback.
-                        done = index + 1;
+                        ) {
+                            Ok(old_flags) => {
+                                leaf.parent_flags = old_flags;
+                                done = index + 1;
+                            }
+                            Err(error) => {
+                                res = Err(error);
+                                break;
+                            }
+                        }
                     }
-                    Ok(())
-                },
-            );
+                    res
+                }
+                None => pager_fault_mapping::with_prepared_user_atomic_table(
+                    self.root_phys(),
+                    first,
+                    |table| {
+                        for index in done..run_end {
+                            let leaf = cloned_leaves.get_mut(index);
+                            leaf.parent_flags = pager_fault_mapping::update_fork_leaf_mode(
+                                &table[p1_index(leaf.virtual_address)],
+                                leaf.child_frame_phys,
+                                PageTableFlags::empty(),
+                                false,
+                            )?;
+                            // Only successful exact CASes are eligible for rollback.
+                            done = index + 1;
+                        }
+                        Ok(())
+                    },
+                ),
+            };
             if let Err(error) = update {
                 restore_parent_flags(self, &cloned_leaves, done);
-                rollback_cloned_leaves(&mut cloned, &cloned_leaves);
-                drop(mutation);
-                return Err(error);
+                fail!(error);
             }
             done = run_end;
         }
 
-        // Drop performs the one parent-root shootdown and waits for every CPU
-        // that could retain a writable translation before the child can later
-        // become runnable.
-        drop(mutation);
+        if cloned_leaves.len == 0 {
+            // SAFETY: no parent PTE changed since mutation admission. Any
+            // huge demotion completed its own shootdown before admission;
+            // the child has never been loaded on any CPU.
+            unsafe { mutation.finish_without_flush() };
+        } else {
+            // Wait for every potentially writable parent translation.
+            drop(mutation);
+        }
+        #[cfg(rustos_lifecycle_trace)]
+        {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static SAMPLE: AtomicU64 = AtomicU64::new(0);
+            let finished = kernel_hal::api::arch::clock::monotonic_nanos();
+            // ORDERING: Relaxed diagnostic sampling only, never fork authority.
+            if SAMPLE.fetch_add(1, Ordering::Relaxed).is_multiple_of(17) {
+                for (name, a, b) in [
+                    ("fork-setup-ns", demoted - started, scanned - demoted),
+                    ("fork-alias-ns", aliased - scanned, copied - aliased),
+                    ("fork-protect-ns", finished - copied, cloned_leaves.len as u64),
+                    ("fork-share-count", shared_leaves, eager_leaves),
+                ] {
+                    crate::debug::record_milestone(crate::debug::LogCategory::Memory, name, a, b);
+                }
+            }
+        }
         crate::debug::record_milestone(
             crate::debug::LogCategory::Memory,
             "fork-clone-leaves",
@@ -1222,6 +1311,60 @@ fn map_user_leaf_in_table(
 /// ascending address order; each query resumes where the last one stopped, so
 /// a whole fork walk is linear in `regions + leaves` instead of a binary
 /// search per leaf.
+/// Caches upper paging-level lookups (`PML4 -> PDPT -> PD`) across ascending
+/// or spatially local 2 MiB leaf-table creations on one address space.
+pub(super) struct LeafTableCache {
+    p4: usize,
+    pdpt: Option<PhysAddr>,
+    p3: usize,
+    pd: Option<PhysAddr>,
+}
+
+impl LeafTableCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            p4: usize::MAX,
+            pdpt: None,
+            p3: usize::MAX,
+            pd: None,
+        }
+    }
+
+    pub(super) fn ensure(
+        &mut self,
+        space: &mut ProcessAddressSpace,
+        base_virtual_address: u64,
+    ) -> Result<PhysAddr, AddressSpaceError> {
+        let virt = VirtAddr::new(base_virtual_address);
+        validate_user_page_range(virt, 1)?;
+        let root = space.root_phys();
+        let root_phys = root.as_u64();
+        let p4 = p4_index(virt);
+        let pdpt = match self.pdpt {
+            Some(table) if self.p4 == p4 => table,
+            _ => {
+                let table = ensure_next_table(root_phys, root, p4)?;
+                self.p4 = p4;
+                self.pdpt = Some(table);
+                self.p3 = usize::MAX;
+                self.pd = None;
+                table
+            }
+        };
+        let p3 = p3_index(virt);
+        let pd = match self.pd {
+            Some(table) if self.p3 == p3 => table,
+            _ => {
+                let table = ensure_next_table(root_phys, pdpt, p3)?;
+                self.p3 = p3;
+                self.pd = Some(table);
+                table
+            }
+        };
+        ensure_next_table(root_phys, pd, p2_index(virt))
+    }
+}
+
 struct RegionCursor<'a> {
     regions: &'a [UserRegion],
     index: usize,
@@ -1244,12 +1387,27 @@ impl<'a> RegionCursor<'a> {
             .get(self.index)
             .is_some_and(|region| region.start.as_u64() <= address)
     }
+
+    /// True when one region completely covers `[start, end)`. Advances past
+    /// regions ending at or before `start`, leaving the covering region active.
+    fn covers_span(&mut self, start: u64, end: u64) -> bool {
+        while self
+            .regions
+            .get(self.index)
+            .is_some_and(|region| region.end().as_u64() <= start)
+        {
+            self.index += 1;
+        }
+        self.regions
+            .get(self.index)
+            .is_some_and(|region| region.start.as_u64() <= start && region.end().as_u64() >= end)
+    }
 }
 
 /// Re-installs the pre-fork flags of every parent leaf that pass 2 already
 /// downgraded (`leaves` is exactly that prefix).
 fn restore_parent_flags(space: &mut ProcessAddressSpace, leaves: &ForkJournal<ClonedLeaf>, done: usize) {
-    for leaf in (0..done).rev().map(|index| leaves.get(index)).filter(|leaf| leaf.shared_alias.is_some()) {
+    for leaf in (0..done).rev().map(|index| leaves.get(index)) {
         pager_fault_mapping::with_prepared_user_leaf_atomic(
             space.root_phys(), leaf.virtual_address, |entry| {
                 pager_fault_mapping::update_fork_leaf_mode(
@@ -1260,30 +1418,48 @@ fn restore_parent_flags(space: &mut ProcessAddressSpace, leaves: &ForkJournal<Cl
     }
 }
 
-fn rollback_cloned_leaves(space: &mut ProcessAddressSpace, leaves: &ForkJournal<ClonedLeaf>) {
-    for leaf in (0..leaves.len).rev().map(|index| *leaves.get(index)) {
-        let unmapped = space
-            .unmap_user_page(leaf.virtual_address)
-            .expect("fork COW rollback lost a child leaf");
-        assert_eq!(unmapped.as_u64(), leaf.child_frame_phys);
-        if let Some(ticket) = leaf.shared_alias {
-            assert!(
-                phys::rollback_shared_alias(ticket),
-                "fork COW rollback lost a shared alias"
-            );
-        } else {
-            assert_eq!(
-                phys::release_data_leaf(
-                    space.pml4_frame_phys,
-                    leaf.virtual_address.as_u64(),
-                    leaf.child_frame_phys,
-                ),
-                Some(phys::DataLeafRelease::FrameReusable),
-                "fork COW rollback lost an exclusive child leaf"
-            );
-            phys::free_frame(PhysAddr::new(leaf.child_frame_phys));
+fn rollback_cloned_leaves(
+    space: &mut ProcessAddressSpace,
+    pages: &[pager_fault_mapping::LeafTablePage],
+    leaves: &ForkJournal<ClonedLeaf>,
+) {
+    // The unpublished child's owned PTEs are themselves a reverse journal.
+    // Immutable aliases are not root-owned. Only a parent mode change can
+    // require undoing an exclusive -> shared descriptor conversion.
+    let mut remaining = leaves.len;
+    for page in pages.iter().rev() {
+        let Some(child_table) = page.child_table else { continue };
+        // SAFETY: the unpublished child exclusively owns this prepared PT;
+        // no CPU can walk it and no fault installer can target it.
+        let table = unsafe { kernel_vm::phys_to_table_mut(child_table) };
+        for slot in (0..ENTRIES_PER_TABLE).rev() {
+            let entry = &mut table[slot];
+            let flags = entry.flags();
+            if !flags.contains(ROOT_OWNED_USER_LEAF) {
+                continue;
+            }
+            let va = page.base_virtual_address | ((slot as u64) << 12);
+            let frame = entry.addr();
+            entry.set_unused();
+            if remaining != 0 && leaves.get(remaining - 1).virtual_address.as_u64() == va {
+                remaining -= 1;
+                let leaf = leaves.get(remaining);
+                assert_eq!(frame.as_u64(), leaf.child_frame_phys);
+                assert!(phys::rollback_shared_alias(leaf.shared_alias), "fork rollback lost alias");
+                continue;
+            }
+            let released = phys::release_data_leaf(space.pml4_frame_phys, va, frame.as_u64());
+            if flags.contains(COW_USER_LEAF) {
+                // The parent still holds this exact inherited mapping. A third
+                // root may have retired and promoted the child alias inline.
+                assert_eq!(released, Some(phys::DataLeafRelease::FrameRetained));
+            } else {
+                assert_eq!(released, Some(phys::DataLeafRelease::FrameReusable));
+                phys::free_frame(frame);
+            }
         }
     }
+    assert_eq!(remaining, 0, "fork rollback lost a journalled child leaf");
 }
 
 fn ensure_next_table(

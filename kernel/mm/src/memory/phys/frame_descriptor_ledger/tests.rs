@@ -288,6 +288,40 @@ fn anonymous_aliases_are_exact_and_free_only_after_the_last_mapping() {
 }
 
 #[test]
+fn fork_unwind_survives_child_alias_moving_inline_during_third_root_retirement() {
+    for ticket_rollback in [true, false] {
+        let (ledger, _records, _mappings) = ledger();
+        let [original, parent, child, sibling, frame] = [1, 2, 3, 4, 5].map(|n| n * PAGE_SIZE);
+        let va = 0x8000_4000;
+        for root in [original, parent, child, sibling] { ledger.register_root(root); }
+        publish_exclusive(&ledger, original, va, frame);
+        let alias = |owner, target| {
+            let t = ledger.prepare_shared_alias(owner, va, target, va, frame,
+                CowFrameKind::AnonymousFork, 0).unwrap();
+            ledger.publish_shared_alias(t);
+            t
+        };
+        alias(original, parent);
+        alias(original, sibling);
+        // The new child is the middle of three AVL keys, hence the next
+        // inline owner. Its old mapping slot is no longer its identity.
+        let t = alias(parent, child);
+        assert_eq!(ledger.release_data(original, va, frame), Some(DataLeafRelease::FrameRetained));
+        assert_eq!(ledger.record(frame).unwrap().owner_or_table_head.load(Ordering::Relaxed), child);
+        if ticket_rollback {
+            assert!(ledger.rollback_shared_alias(t));
+        } else {
+            assert_eq!(ledger.release_data(child, va, frame), Some(DataLeafRelease::FrameRetained));
+        }
+        assert_eq!(census(&ledger, child), (0, 0, 0));
+        assert_eq!(ledger.release_data(sibling, va, frame), Some(DataLeafRelease::FrameRetained));
+        assert_eq!(census(&ledger, parent), (1, 0, 1));
+        assert_eq!(ledger.release_data(parent, va, frame), Some(DataLeafRelease::FrameReusable));
+        for root in [original, parent, child, sibling] { ledger.unregister_root(root); }
+    }
+}
+
+#[test]
 fn failed_fork_alias_rolls_back_to_the_exact_exclusive_owner() {
     let (ledger, _records, _mappings) = ledger();
     let parent = PAGE_SIZE;
@@ -1580,4 +1614,304 @@ fn claiming_a_mapping_record_survives_a_racing_pop_and_reuse() {
             });
         }
     });
+}
+
+#[test]
+fn publish_shared_alias_run_coalesces_owner_shared_leaf_bumps() {
+    let (ledger, _records, _mappings) = ledger_with_frames(32);
+    let (parent_a, parent_b, child) = (PAGE_SIZE, PAGE_SIZE * 2, PAGE_SIZE * 3);
+    let va_base = 0x8000_0000_u64;
+    ledger.register_root(parent_a);
+    ledger.register_root(parent_b);
+    ledger.register_root(child);
+
+    // 4 exclusive leaves on parent_a, 2 exclusive leaves on parent_b, plus
+    // 1 already-shared anonymous leaf on parent_a (bump_owner_root == 0).
+    let a_frames = [PAGE_SIZE * 4, PAGE_SIZE * 5, PAGE_SIZE * 6, PAGE_SIZE * 7];
+    let b_frames = [PAGE_SIZE * 8, PAGE_SIZE * 9];
+    let a_shared = PAGE_SIZE * 10;
+    for (idx, &f) in a_frames.iter().enumerate() {
+        publish_exclusive(&ledger, parent_a, va_base + idx as u64 * PAGE_SIZE, f);
+    }
+    for (idx, &f) in b_frames.iter().enumerate() {
+        publish_exclusive(&ledger, parent_b, va_base + idx as u64 * PAGE_SIZE, f);
+    }
+    // Make a_shared already shared (count == 2) with parent_b + parent_a so
+    // attaching child produces bump_owner_root == 0.
+    publish_exclusive(&ledger, parent_a, va_base + 0x10_0000, a_shared);
+    let pre = ledger
+        .prepare_shared_alias(
+            parent_a,
+            va_base + 0x10_0000,
+            parent_b,
+            va_base + 0x10_0000,
+            a_shared,
+            CowFrameKind::AnonymousFork,
+            0,
+        )
+        .unwrap();
+    ledger.publish_shared_alias(pre);
+    assert_eq!(census(&ledger, parent_a), (5, 1, 4));
+    assert_eq!(census(&ledger, parent_b), (3, 1, 2));
+
+    // Mixed order: [A, 0, B, A, A, B, A] exercises both zero-skipping and
+    // switching between distinct owner roots in one publish_shared_alias_run.
+    let t_a0 = ledger
+        .prepare_shared_alias(parent_a, va_base, child, va_base, a_frames[0], CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    let t_zero = ledger
+        .prepare_shared_alias(
+            parent_a,
+            va_base + 0x10_0000,
+            child,
+            va_base + 0x10_0000,
+            a_shared,
+            CowFrameKind::AnonymousFork,
+            0,
+        )
+        .unwrap();
+    assert_eq!(t_zero.bump_owner_root, 0);
+    let t_b0 = ledger
+        .prepare_shared_alias(parent_b, va_base, child, va_base + 0x20_0000, b_frames[0], CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    let t_a1 = ledger
+        .prepare_shared_alias(parent_a, va_base + PAGE_SIZE, child, va_base + PAGE_SIZE, a_frames[1], CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    let t_a2 = ledger
+        .prepare_shared_alias(parent_a, va_base + PAGE_SIZE * 2, child, va_base + PAGE_SIZE * 2, a_frames[2], CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    let t_b1 = ledger
+        .prepare_shared_alias(parent_b, va_base + PAGE_SIZE, child, va_base + 0x20_0000 + PAGE_SIZE, b_frames[1], CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    let t_a3 = ledger
+        .prepare_shared_alias(parent_a, va_base + PAGE_SIZE * 3, child, va_base + PAGE_SIZE * 3, a_frames[3], CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+
+    let mixed = [t_a0, t_zero, t_b0, t_a1, t_a2, t_b1, t_a3];
+    ledger.publish_shared_alias_run(&mixed);
+    assert_eq!(census(&ledger, parent_a), (5, 5, 0));
+    assert_eq!(census(&ledger, parent_b), (3, 3, 0));
+    assert_eq!(census(&ledger, child), (7, 7, 0));
+    for t in mixed {
+        assert_eq!(
+            ledger.record(t.frame_phys).unwrap().role.load(DESCRIPTOR_ACQUIRE),
+            ROLE_SHARED_ANONYMOUS_LIVE
+        );
+        assert_eq!(
+            ledger.mapping(t.mapping_id).unwrap().root_and_state.load(DESCRIPTOR_ACQUIRE),
+            child | MAPPING_STATE_LIVE
+        );
+        assert_eq!(
+            ledger.release_data(child, t.virtual_address, t.frame_phys),
+            Some(DataLeafRelease::FrameRetained)
+        );
+    }
+    assert_eq!(ledger.release_data(parent_b, va_base + 0x10_0000, a_shared), Some(DataLeafRelease::FrameRetained));
+    assert_eq!(ledger.release_data(parent_a, va_base + 0x10_0000, a_shared), Some(DataLeafRelease::FrameReusable));
+    for (idx, &f) in a_frames.iter().enumerate() {
+        assert_eq!(ledger.release_data(parent_a, va_base + idx as u64 * PAGE_SIZE, f), Some(DataLeafRelease::FrameReusable));
+    }
+    for (idx, &f) in b_frames.iter().enumerate() {
+        assert_eq!(ledger.release_data(parent_b, va_base + idx as u64 * PAGE_SIZE, f), Some(DataLeafRelease::FrameReusable));
+    }
+    ledger.unregister_root(child);
+    ledger.unregister_root(parent_b);
+    ledger.unregister_root(parent_a);
+}
+
+#[test]
+fn claim_mapping_run_and_release_mapping_run_preserve_pool_invariants() {
+    let (ledger, _records, _mappings) = ledger_with_frames(8);
+    let root = PAGE_SIZE;
+
+    // Empty operations are no-ops.
+    assert!(ledger.claim_mapping_run(root, &mut []));
+    ledger.release_mapping_run(&[]);
+
+    // Under-provisioned request leaves the entire pool untouched.
+    let mut too_big = [0_u32; 9];
+    assert!(!ledger.claim_mapping_run(root, &mut too_big));
+
+    // Exact-fit drain yields 8 distinct claimed IDs and empties the pool.
+    let mut all = [0_u32; 8];
+    assert!(ledger.claim_mapping_run(root, &mut all));
+    for i in 0..all.len() {
+        assert_ne!(all[i], 0);
+        assert_eq!(
+            ledger.mapping(all[i]).unwrap().root_and_state.load(DESCRIPTOR_ACQUIRE),
+            root | MAPPING_STATE_CLAIMED
+        );
+        for j in (i + 1)..all.len() {
+            assert_ne!(all[i], all[j]);
+        }
+    }
+    assert_eq!(ledger.claim_mapping(root, 0x1000), None);
+    let mut one = [0_u32; 1];
+    assert!(!ledger.claim_mapping_run(root, &mut one));
+
+    // Batch release restores every node in one push, enabling 4 + 4 splits.
+    ledger.release_mapping_run(&all);
+    let (mut first_half, mut second_half) = ([0_u32; 4], [0_u32; 4]);
+    assert!(ledger.claim_mapping_run(root, &mut first_half));
+    assert!(ledger.claim_mapping_run(root, &mut second_half));
+    assert_eq!(ledger.claim_mapping(root, 0x1000), None);
+    ledger.release_mapping_run(&first_half);
+    ledger.release_mapping_run(&second_half);
+
+    // Mid-run failure in prepare_shared_alias_run returns both rolled-back
+    // and never-used batch-claimed records to the pool.
+    let (parent, child) = (PAGE_SIZE, PAGE_SIZE * 2);
+    let (f0, f1, f2, f3) = (PAGE_SIZE * 3, PAGE_SIZE * 4, PAGE_SIZE * 5, PAGE_SIZE * 6);
+    let va = 0x8000_0000_u64;
+    ledger.register_root(parent);
+    ledger.register_root(child);
+    publish_exclusive(&ledger, parent, va, f0);
+    publish_exclusive(&ledger, parent, va + PAGE_SIZE, f1);
+    publish_exclusive(&ledger, parent, va + PAGE_SIZE * 3, f3);
+    // f2 is free (unowned), so entry 2 fails while entry 3 was never visited.
+    let requests = [
+        SharedAliasRequest { owner_va: va, new_va: va, frame_phys: f0, mode: SharedAliasMode::AnonymousFork },
+        SharedAliasRequest { owner_va: va + PAGE_SIZE, new_va: va + PAGE_SIZE, frame_phys: f1, mode: SharedAliasMode::AnonymousFork },
+        SharedAliasRequest { owner_va: va + PAGE_SIZE * 2, new_va: va + PAGE_SIZE * 2, frame_phys: f2, mode: SharedAliasMode::AnonymousFork },
+        SharedAliasRequest { owner_va: va + PAGE_SIZE * 3, new_va: va + PAGE_SIZE * 3, frame_phys: f3, mode: SharedAliasMode::AnonymousFork },
+    ];
+    let mut tickets = [SharedAliasTicket::EMPTY; 4];
+    assert_eq!(
+        ledger.prepare_shared_alias_run(parent, child, &requests, &mut tickets),
+        Err(SharedAliasRunError::InvalidFrameOwnership)
+    );
+    assert!(ledger.claim_mapping_run(root, &mut all), "no mapping records may leak on mid-run failure");
+    ledger.release_mapping_run(&all);
+    assert_eq!(ledger.release_data(parent, va, f0), Some(DataLeafRelease::FrameReusable));
+    assert_eq!(ledger.release_data(parent, va + PAGE_SIZE, f1), Some(DataLeafRelease::FrameReusable));
+    assert_eq!(ledger.release_data(parent, va + PAGE_SIZE * 3, f3), Some(DataLeafRelease::FrameReusable));
+    ledger.unregister_root(child);
+    ledger.unregister_root(parent);
+}
+
+#[test]
+fn claiming_a_mapping_run_survives_racing_pop_and_reuse() {
+    use std::sync::Barrier;
+    let threads = 4_usize;
+    let (ledger, _records, _mappings) = ledger_with_frames(64);
+    let barrier = Barrier::new(threads);
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (ledger, barrier) = (&ledger, &barrier);
+            scope.spawn(move || {
+                let mut ids = [0_u32; 8];
+                barrier.wait();
+                for i in 0..50_000_usize {
+                    let count = 1 + (i + t) % 8;
+                    assert!(
+                        ledger.claim_mapping_run(PAGE_SIZE, &mut ids[..count]),
+                        "pool holds 64 free records (max held 32), so batch claim cannot fail"
+                    );
+                    for j in 0..count {
+                        let id = ids[j];
+                        for k in (j + 1)..count {
+                            assert_ne!(id, ids[k], "batch claim returned duplicate mapping id");
+                        }
+                        ledger
+                            .mapping(id)
+                            .unwrap()
+                            .next
+                            .store(pack_mapping_links(id, id), Ordering::Relaxed);
+                    }
+                    if i % 3 == 0 {
+                        for &id in &ids[..count] {
+                            ledger.release_mapping_record(id);
+                        }
+                    } else {
+                        ledger.release_mapping_run(&ids[..count]);
+                    }
+                }
+            });
+        }
+    });
+    // Zero leaks: all 64 records must be reclaimable in one batch.
+    let mut all = [0_u32; 64];
+    assert!(ledger.claim_mapping_run(PAGE_SIZE, &mut all));
+    ledger.release_mapping_run(&all);
+}
+
+#[test]
+fn rekey_data_run_moves_batch_and_rolls_back_on_partial_failure() {
+    let (ledger, _records, _mappings) = ledger_with_frames(16);
+    let (root, child) = (PAGE_SIZE, PAGE_SIZE * 2);
+    let (f0, f1, f_shared, f_bad) = (PAGE_SIZE * 3, PAGE_SIZE * 4, PAGE_SIZE * 5, PAGE_SIZE * 6);
+    let (old0, old1, old_s) = (0x8000_0000_u64, 0x8000_1000, 0x8000_2000);
+    let (new0, new1, new_s) = (0x9000_0000_u64, 0x9000_1000, 0x9000_2000);
+    ledger.register_root(root);
+    ledger.register_root(child);
+
+    // Empty run and invalid root.
+    assert_eq!(ledger.rekey_data_run(root, &[]), Ok(()));
+    let single = [RekeyRequest { old_va: old0, new_va: new0, frame_phys: f0 }];
+    assert_eq!(ledger.rekey_data_run(root + 0x1000_0000, &single), Err(0));
+
+    publish_exclusive(&ledger, root, old0, f0);
+    publish_exclusive(&ledger, root, old1, f1);
+    publish_exclusive(&ledger, root, old_s, f_shared);
+    let t = ledger
+        .prepare_shared_alias(root, old_s, child, old_s, f_shared, CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    ledger.publish_shared_alias(t);
+
+    // Forward batch across exclusive and shared inline descriptors.
+    let batch = [
+        RekeyRequest { old_va: old0, new_va: new0, frame_phys: f0 },
+        RekeyRequest { old_va: old1, new_va: new1, frame_phys: f1 },
+        RekeyRequest { old_va: old_s, new_va: new_s, frame_phys: f_shared },
+    ];
+    let before = census(&ledger, root);
+    assert_eq!(ledger.rekey_data_run(root, &batch), Ok(()));
+    assert_eq!(census(&ledger, root), before);
+    assert!(!ledger.data_is_owned(root, old0, f0) && ledger.data_is_owned(root, new0, f0));
+    assert!(!ledger.data_is_owned(root, old1, f1) && ledger.data_is_owned(root, new1, f1));
+    assert!(!ledger.data_is_owned(root, old_s, f_shared) && ledger.data_is_owned(root, new_s, f_shared));
+    assert!(ledger.data_is_owned(child, old_s, f_shared));
+
+    // Partial failure in the last entry rolls back every earlier move.
+    let failing = [
+        RekeyRequest { old_va: new0, new_va: old0, frame_phys: f0 },
+        RekeyRequest { old_va: new1, new_va: old1, frame_phys: f1 },
+        RekeyRequest { old_va: new_s, new_va: old_s, frame_phys: f_shared },
+        RekeyRequest { old_va: old0, new_va: new0, frame_phys: f_bad },
+    ];
+    assert_eq!(ledger.rekey_data_run(root, &failing), Err(3));
+    assert!(ledger.data_is_owned(root, new0, f0) && !ledger.data_is_owned(root, old0, f0));
+    assert!(ledger.data_is_owned(root, new1, f1) && !ledger.data_is_owned(root, old1, f1));
+    assert!(ledger.data_is_owned(root, new_s, f_shared) && !ledger.data_is_owned(root, old_s, f_shared));
+
+    // Chained duplicate-frame rollback (A -> B -> C, then unaligned failure).
+    let chained = [
+        RekeyRequest { old_va: new0, new_va: old0, frame_phys: f0 },
+        RekeyRequest { old_va: old0, new_va: old0 + 0x4000, frame_phys: f0 },
+        RekeyRequest { old_va: new1, new_va: old1 + 1, frame_phys: f1 },
+    ];
+    assert_eq!(ledger.rekey_data_run(root, &chained), Err(2));
+    assert!(ledger.data_is_owned(root, new0, f0));
+    assert!(!ledger.data_is_owned(root, old0, f0));
+    assert!(!ledger.data_is_owned(root, old0 + 0x4000, f0));
+    assert!(ledger.data_is_owned(root, new1, f1));
+
+    assert_eq!(ledger.release_data(child, old_s, f_shared), Some(DataLeafRelease::FrameRetained));
+    assert_eq!(ledger.release_data(root, new_s, f_shared), Some(DataLeafRelease::FrameReusable));
+    assert_eq!(ledger.release_data(root, new1, f1), Some(DataLeafRelease::FrameReusable));
+    assert_eq!(ledger.release_data(root, new0, f0), Some(DataLeafRelease::FrameReusable));
+    ledger.unregister_root(child);
+    ledger.unregister_root(root);
+}
+
+#[test]
+fn shared_alias_run_max_and_stack_struct_sizes() {
+    assert_eq!(SHARED_ALIAS_RUN_MAX, 256);
+    let per_slot =
+        core::mem::size_of::<SharedAliasRequest>() + core::mem::size_of::<SharedAliasTicket>();
+    assert!(
+        SHARED_ALIAS_RUN_MAX * per_slot <= 24 * 1024,
+        "SHARED_ALIAS_RUN_MAX stack footprint too large: {} bytes",
+        SHARED_ALIAS_RUN_MAX * per_slot
+    );
 }

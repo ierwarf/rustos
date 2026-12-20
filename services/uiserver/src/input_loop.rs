@@ -74,6 +74,12 @@ impl InputReader {
         self.receiver.try_recv()
     }
 
+    /// True when the reader thread has published at least one event not yet
+    /// dequeued by the UI thread.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.stats.delivered_events.load(Ordering::Acquire) > self.consumed.get()
+    }
+
     pub(crate) fn handoff_ready(&self) -> bool {
         self.handoff.ready(self.stats.errors.load(Ordering::Acquire))
     }
@@ -374,7 +380,7 @@ pub(crate) fn start_input_reader(
             next_sequence += sent;
             reader_stats
                 .delivered_events
-                .fetch_add(sent, Ordering::Relaxed);
+                .fetch_add(sent, Ordering::Release);
             if sent > 0 {
                 reader_stats
                     .last_delivery_ms

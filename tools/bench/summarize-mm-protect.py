@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 from statistics import median
 
+if not __debug__:
+    raise SystemExit("This verifier requires Python assertions; disable -O/PYTHONOPTIMIZE")
 p = argparse.ArgumentParser()
 p.add_argument("output", type=Path)
 p.add_argument("--boots", type=int, choices=(1, 3), default=3)

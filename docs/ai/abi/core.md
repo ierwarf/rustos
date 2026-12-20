@@ -445,12 +445,20 @@ not extension points and must continue to return `ENOSYS`.
 
 ### Linux memory and scheduling syscalls (Chrome batch)
 
+- Unhinted committed private anonymous `mmap` may start its next-fit search
+  at the last automatically selected anonymous start if no VMA now covers it.
+  This MM-local hint bounds empty page-table growth on allocate/unmap loops;
+  it never bypasses the VMA, stack, backing or address-window checks. A wrap
+  may span the hint. Reuse must not lower the `brk`/mapping high-water mark.
 - `mremap`: the direct Linux adapter plans under its exact process/MM
   transaction (VmaMap, free target, `MREMAP_FIXED`, shrink tail) and the MM
   broker relocates through `MM_BROKER_OP_MOVE`=12 under the process-state lock:
   source pager VMAs are withdrawn under an odd-epoch `RangeRewrite`, each leaf is
-  unmapped, its frame-ledger claim re-keyed and mapped at the new VA (rollback of
-  the prefix on failure), the mlock ledger moves with it, one TLB flush follows,
+  atomically withdrawn with its live A/D bits, its frame-ledger claim re-keyed
+  and the same word published at the new VA. Preflight stores only paired PT
+  spans containing resident leaves. The destination journals the moved prefix
+  for reverse rollback, including A/D set after movement. The mlock ledger
+  moves with the mapping, one TLB flush follows,
   then destination VMAs publish. No page is copied, so a store through a stale
   TLB entry lands in the moved frame. Lock order: process state, VMA writer,
   installer drain, address-space/TLB, frame descriptor. Anonymous and eager
@@ -490,7 +498,7 @@ not extension points and must continue to return `ENOSYS`.
   those signals wakes the thread although its mask still blocks it; siginfo has
   only `si_signo`. Until 2026-12-14 it polled every ~1 ms, so a sigwait round
   trip cost ~1.02 ms; `waitprobe` `signal_*_pingpong_*` now measures ~10 µs), `getrlimit`/
-  `setrlimit` (prlimit64 storage), `epoll_pwait2` (ms rounding), `sendmmsg`/
+  `setrlimit` (prlimit64 storage), `epoll_pwait2` (like `ppoll` and `pselect6`, one monotonic nanosecond deadline across retries), `sendmmsg`/
   `recvmmsg` (loops over sendmsg/recvmsg, vlen cap 1024), `sched_set*` (only
   SCHED_OTHER/0 plus `SCHED_RESET_ON_FORK`; other classes EPERM; NULL `param`
   EINVAL; another live process or sibling thread is a valid target, writes to a
@@ -728,6 +736,17 @@ no mapping effect), `MM_BROKER_FLAG_NO_STORAGE_WAIT` on the map ops (refuse with
 `MM_BROKER_STATUS_NOT_RESIDENT` = `0x7ff0_0002` before any effect instead of
 filling or eager-copying) and `RustosMmBrokerArgs::deadline_ns` (every nested
 vfsd wait spends only what remains; `0` = none).
+`MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT` (`14`, `ProcessLoader`-only) copies a
+regular executable on a Ring 0 kernel tmpfs mount (`/tmp`, `/dev/shm`, `/run`)
+into a fresh, terminally sealed read-only memfd installed in `loaderd`'s fd table
+and writes `RustosTmpfsExecSnapshotResult` (`fd`, `resolved_path_len`,
+`file_bytes`, `mount_generation`, `resolved_path[VFS_IPC_PATH_CAPACITY]`).
+Non-tmpfs canonical paths return `EOPNOTSUPP`.
+For `SYS_RUSTOS_PROC_FORK_BROKER`, `PROC_FORK_FLAG_NONBLOCKING` (`1 << 0`)
+requests an inline attempt that returns `PROC_FORK_STATUS_WOULD_BLOCK`
+(`0x7ff0_0003`, outside Linux errno `1..=4095`) without side effects instead of
+sleeping for reclaim, frames, or mapping-pool growth, so `procd` can dispatch
+to an executor.
 
 A compact request must carry the caller's own `pid`/`tid`
 (`identity_is_exact_sender`); `syscalld` refuses any other identity, so a
@@ -780,6 +799,12 @@ rather than untyped payload formats.
   application Job limits; class-specific limits and evidence remain distinct.
 - SYS_RUSTOS_JOB_SESSION (0x5255_005b), version 2: provider-PID and exact token
   support; kernel retains token/release watermark and rootd process-crash drain.
+  For netd, kernel-direct broker ops `NET_BROKER_OP_JOB_SESSION_CHARGE`
+  (`0x8025`; `NetPolicy` + live `IPC_SERVICE_NETD`, `arg0` = nonzero socket
+  token, `arg1..=arg5` = 0, returns monotonic charge nonce) and
+  `NET_BROKER_OP_JOB_SESSION_RELEASE` (`0x8026`; `args.process_id` = calling
+  netd PID, `arg0` = charge nonce, `arg1` = optional expected `JobId` or 0,
+  `arg2..=arg5` = 0, returns 1 if refunded / 0 if absent) bypass `rootd` IPC.
 - SYS_RUSTOS_JOB_MEMORY_QOS (0x5255_005c): nonblocking memory.high threshold
   event and conservative memory.min policy controls.
 - SYS_RUSTOS_VFS_DESCRIPTION (0x5255_0075), v1: delegates bounded boot-life

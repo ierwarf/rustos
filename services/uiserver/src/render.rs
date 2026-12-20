@@ -12,7 +12,10 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::app::{AppState, ConsoleWindow, CursorMotion, DesktopSurfaceCache, WindowId};
+use crate::app::{
+    AppState, ConsoleWindow, CursorMotion, DesktopChromeBuild, DesktopChromeBuildPhase,
+    DesktopSurfaceCache, WindowId,
+};
 use crate::canvas::{
     CURSOR_TEXTURE_SIZE, CURSOR_VISUAL_RADIUS, Rect, SurfaceCanvas, cursor_raster_key,
     render_cursor_bgra_strided,
@@ -1147,7 +1150,7 @@ fn cropped_scene_position_key(x: usize, y: usize) -> u64 {
     ((x as u64) << 32) ^ (y as u64)
 }
 
-pub(crate) fn gpu_scene_reuse_signature(state: &AppState, cropped: bool) -> u64 {
+pub(crate) fn gpu_scene_layout_signature(state: &AppState, cropped: bool) -> u64 {
     let mut signature = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |value: u64| {
         signature ^= value;
@@ -1158,7 +1161,6 @@ pub(crate) fn gpu_scene_reuse_signature(state: &AppState, cropped: bool) -> u64 
     mix(crate::font::asset_revision());
     mix(u64::from(state.surface.width));
     mix(u64::from(state.surface.height));
-    mix(state.desktop_cache.chrome_version);
     mix(state.focused_session_handle);
     mix(u64::from(state.focused_wayland_surface_id.unwrap_or(0)));
     state.visit_window_draw_order(|id| match id {
@@ -1210,7 +1212,18 @@ pub(crate) fn gpu_scene_reuse_signature(state: &AppState, cropped: bool) -> u64 
     signature
 }
 
-pub(crate) fn gpu_dock_reuse_signature(state: &AppState) -> u64 {
+fn mix_chrome_version(signature: u64, chrome_version: u64) -> u64 {
+    (signature ^ chrome_version).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+pub(crate) fn gpu_scene_reuse_signature(state: &AppState, cropped: bool) -> u64 {
+    mix_chrome_version(
+        gpu_scene_layout_signature(state, cropped),
+        state.desktop_cache.chrome_version,
+    )
+}
+
+pub(crate) fn gpu_dock_layout_signature(state: &AppState) -> u64 {
     let mut signature = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |value: u64| {
         signature ^= value;
@@ -1219,7 +1232,6 @@ pub(crate) fn gpu_dock_reuse_signature(state: &AppState) -> u64 {
     mix(crate::font::asset_revision());
     mix(u64::from(state.surface.width));
     mix(u64::from(state.surface.height));
-    mix(state.desktop_cache.chrome_version);
     mix(state.focused_session_handle);
     mix(u64::from(state.focused_wayland_surface_id.unwrap_or(0)));
     mix(state.console_windows.len() as u64);
@@ -1239,6 +1251,13 @@ pub(crate) fn gpu_dock_reuse_signature(state: &AppState) -> u64 {
         }
     }
     signature
+}
+
+pub(crate) fn gpu_dock_reuse_signature(state: &AppState) -> u64 {
+    mix_chrome_version(
+        gpu_dock_layout_signature(state),
+        state.desktop_cache.chrome_version,
+    )
 }
 
 /// The scene signature already proves the full chrome version is unchanged.
@@ -3056,8 +3075,12 @@ fn shadow_bounds(rect: Rect, steps: usize) -> Rect {
 
 /// Make `pixels` an exact copy of the clean wallpaper, resizing it if needed.
 fn reset_desktop_pixels(pixels: &mut Vec<u32>, background: &[u32]) {
-    pixels.clear();
-    pixels.extend_from_slice(background);
+    if pixels.len() == background.len() {
+        pixels.copy_from_slice(background);
+    } else {
+        pixels.clear();
+        pixels.extend_from_slice(background);
+    }
 }
 
 /// Lazily rebuilds the cached desktop composite (background + chrome
@@ -3107,6 +3130,215 @@ fn repaint_home_clock(state: &mut AppState) {
     state.desktop_cache.clock_stale = false;
     state.desktop_cache.content_version =
         state.desktop_cache.content_version.wrapping_add(1).max(1);
+}
+
+const DESKTOP_CHROME_COPY_ROWS_PER_STEP: usize = 64;
+
+fn launchers_signature(launchers: &[crate::app::LauncherProgram]) -> u64 {
+    let mut sig = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |v: u64| {
+        sig ^= v;
+        sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(launchers.len() as u64);
+    for p in launchers {
+        mix(p.title.len() as u64);
+        for b in p.title.as_bytes() {
+            mix(u64::from(*b));
+        }
+    }
+    sig
+}
+
+/// Advances any staged wallpaper/chrome rebuild by one small UI-thread slice.
+/// Returns `true` when the build completed and swapped into `desktop_cache`.
+pub(crate) fn step_desktop_chrome_build(state: &mut AppState) -> bool {
+    step_desktop_chrome_build_into(
+        &mut state.desktop_cache,
+        state.surface.width as usize,
+        state.surface.height as usize,
+        &state.launcher_programs,
+    )
+}
+
+fn step_desktop_chrome_build_into(
+    desktop_cache: &mut DesktopSurfaceCache,
+    width: usize,
+    height: usize,
+    launcher_programs: &[crate::app::LauncherProgram],
+) -> bool {
+    if width == 0 || height == 0 || !desktop_cache.background_valid {
+        return false;
+    }
+    let asset_rev = crate::font::asset_revision();
+    let launch_sig = launchers_signature(launcher_programs);
+
+    if desktop_cache.pending_chrome_build.is_none() {
+        if !desktop_cache.pending_chrome_dirty {
+            return false;
+        }
+        let total = width.saturating_mul(height);
+        if desktop_cache.background_pixels.len() != total {
+            desktop_cache.pending_chrome_dirty = false;
+            return false;
+        }
+        desktop_cache.pending_chrome_dirty = false;
+        desktop_cache.pending_chrome_build = Some(DesktopChromeBuild {
+            background_pixels: None,
+            rail: None,
+            pixels: vec![0_u32; total],
+            width,
+            height,
+            phase: DesktopChromeBuildPhase::CopyRows { next_row: 0 },
+            asset_revision: asset_rev,
+            launchers_signature: launch_sig,
+        });
+    }
+
+    let Some(mut build) = desktop_cache.pending_chrome_build.take() else {
+        return false;
+    };
+    if build.width != width || build.height != height {
+        desktop_cache.pending_chrome_dirty = true;
+        return false;
+    }
+    if build.asset_revision == 0 && build.launchers_signature == 0 {
+        build.asset_revision = asset_rev;
+        build.launchers_signature = launch_sig;
+    } else if build.asset_revision != asset_rev || build.launchers_signature != launch_sig {
+        build.asset_revision = asset_rev;
+        build.launchers_signature = launch_sig;
+        build.phase = DesktopChromeBuildPhase::CopyRows { next_row: 0 };
+    }
+
+    let bg = build
+        .background_pixels
+        .as_deref()
+        .unwrap_or(desktop_cache.background_pixels.as_slice());
+    let total = width.saturating_mul(height);
+    if bg.len() != total || build.pixels.len() != total {
+        return false;
+    }
+    let taskbar = taskbar_rail_rect(width, height);
+    let mut done = false;
+    match build.phase {
+        DesktopChromeBuildPhase::CopyRows { next_row } => {
+            let end_row = (next_row + DESKTOP_CHROME_COPY_ROWS_PER_STEP).min(height);
+            let start = next_row * width;
+            let end = end_row * width;
+            build.pixels[start..end].copy_from_slice(&bg[start..end]);
+            build.phase = if end_row < height {
+                DesktopChromeBuildPhase::CopyRows { next_row: end_row }
+            } else {
+                DesktopChromeBuildPhase::DrawRailShadow { step: 0 }
+            };
+        }
+        DesktopChromeBuildPhase::DrawRailShadow { step } => {
+            if !taskbar.is_empty() {
+                let mut canvas = SurfaceCanvas::new(
+                    build.pixels.as_mut_slice(),
+                    width as u32,
+                    height as u32,
+                    width,
+                );
+                chrome::draw_panel_shadow_step(&mut canvas, taskbar, step);
+            }
+            build.phase = if step + 1 < 4 && !taskbar.is_empty() {
+                DesktopChromeBuildPhase::DrawRailShadow { step: step + 1 }
+            } else {
+                DesktopChromeBuildPhase::DrawRailSurface
+            };
+        }
+        DesktopChromeBuildPhase::DrawRailSurface => {
+            if !taskbar.is_empty() {
+                let mut canvas = SurfaceCanvas::new(
+                    build.pixels.as_mut_slice(),
+                    width as u32,
+                    height as u32,
+                    width,
+                );
+                let backdrop = glass::Backdrop {
+                    pixels: bg,
+                    stride: width,
+                };
+                if build.rail.is_none() && build.background_pixels.is_none() {
+                    chrome::draw_rail_surface(
+                        &mut canvas,
+                        backdrop,
+                        taskbar,
+                        &mut desktop_cache.rail,
+                    );
+                } else {
+                    chrome::draw_rail_surface(&mut canvas, backdrop, taskbar, &mut build.rail);
+                }
+            }
+            build.phase = if launcher_programs.is_empty() {
+                DesktopChromeBuildPhase::DrawClock
+            } else {
+                DesktopChromeBuildPhase::DrawLauncher { next_index: 0 }
+            };
+        }
+        DesktopChromeBuildPhase::DrawLauncher { next_index } => {
+            let launcher_count = launcher_programs.len();
+            if let Some(program) = launcher_programs.get(next_index) {
+                if let Some(home) = home_cell(width as u32, height as u32, launcher_count, next_index)
+                {
+                    let mut canvas = SurfaceCanvas::new(
+                        build.pixels.as_mut_slice(),
+                        width as u32,
+                        height as u32,
+                        width,
+                    );
+                    chrome::draw_home_launcher(&mut canvas, home, program.title.as_str());
+                }
+            }
+            build.phase = if next_index + 1 < launcher_count {
+                DesktopChromeBuildPhase::DrawLauncher {
+                    next_index: next_index + 1,
+                }
+            } else {
+                DesktopChromeBuildPhase::DrawClock
+            };
+        }
+        DesktopChromeBuildPhase::DrawClock => {
+            let reading = crate::clock::ClockReading::now();
+            desktop_cache.clock_minute = None;
+            if let (Some(clock), Some(reading)) =
+                (home_clock(width as u32, height as u32), reading.as_ref())
+            {
+                let mut canvas = SurfaceCanvas::new(
+                    build.pixels.as_mut_slice(),
+                    width as u32,
+                    height as u32,
+                    width,
+                );
+                chrome::draw_home_clock(&mut canvas, clock, reading);
+                desktop_cache.clock_minute = Some(reading.minute_key);
+            }
+            done = true;
+        }
+    }
+
+    if done {
+        desktop_cache.width = width;
+        desktop_cache.height = height;
+        if let Some(new_bg) = build.background_pixels {
+            desktop_cache.background_pixels = new_bg;
+            desktop_cache.rail = build.rail;
+        }
+        desktop_cache.pixels = build.pixels;
+        desktop_cache.clean_substrate = false;
+        desktop_cache.background_valid = true;
+        desktop_cache.chrome_valid = true;
+        desktop_cache.clock_stale = false;
+        desktop_cache.content_version =
+            desktop_cache.content_version.wrapping_add(1).max(1);
+        desktop_cache.chrome_version = desktop_cache.content_version;
+        true
+    } else {
+        desktop_cache.pending_chrome_build = Some(build);
+        false
+    }
 }
 
 fn refresh_desktop_surface(state: &mut AppState) {

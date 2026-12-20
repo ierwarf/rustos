@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+use super::state_files::{finish_fsync_target, FsyncPlan};
 use super::state_storage::path_metadata;
+use super::fsync_lane;
 use super::{
     bulk_read_worker, commercial_request_path, fill_handle_descriptors, linux_response_for_op,
     poll_ready_bits, validate_commercial_request, vfs_capability, vfs_descriptor, volume_watch,
@@ -52,6 +54,14 @@ use vfsd::linux_types::{
     validate_linux_request, validate_vfs_request, LinuxSyscallOffloadRequest,
     LinuxSyscallOffloadResponse,
 };
+
+/// How the receive owner settles an `FSYNC`.
+pub(super) enum FsyncOutcome {
+    /// The reply capability now belongs to the fsync lane; send nothing.
+    Deferred,
+    /// Reply with this status (0 or a positive errno).
+    Reply(i32),
+}
 
 impl VfsState {
     pub(super) fn handle_linux_request(
@@ -230,21 +240,17 @@ impl VfsState {
         }
     }
 
-    pub(super) fn handle_vfs_request(
-        &mut self,
-        request: &VfsIpcRequest,
-        large_write_data: Option<&[u8]>,
-        response: &mut VfsIpcResponse,
-    ) {
+    /// The refusal every handle-addressed request meets before its operation
+    /// runs, shared by the inline dispatcher and the deferred-reply paths so
+    /// that both admit exactly the same requests.
+    pub(super) fn request_refusal(&self, request: &VfsIpcRequest) -> Option<i32> {
         if let Err(errno) = validate_vfs_request(request) {
-            response.status = errno;
-            return;
+            return Some(errno);
         }
         if request.op != VFS_IPC_OP_CLOSE
             && self.handles.get(&request.remote_id).is_some_and(|handle| handle.stale)
         {
-            response.status = ESTALE;
-            return;
+            return Some(ESTALE);
         }
         // Restored checkpoint handles are structural descriptions, not a
         // live kernel-funded client session. After a vfsd restart the old
@@ -264,7 +270,50 @@ impl VfsState {
                 | VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL)
             && !self.has_funded_open_description(request.remote_id)
         {
-            response.status=116; // ESTALE, forces reopen against new provider
+            return Some(116); // ESTALE, forces reopen against new provider
+        }
+        None
+    }
+
+    /// Serves `FSYNC`, deferring the device barrier. The receive owner
+    /// performs admission and the in-memory half (`fsync_admit`) and then
+    /// either settles the request itself ([`FsyncOutcome::Reply`]) or moves the
+    /// exact reply capability and the volume to the fsync lane
+    /// ([`FsyncOutcome::Deferred`]), after which an unrelated request is served
+    /// while the barrier is in flight. The barrier is never acknowledged early:
+    /// the lane replies only after `FsVolume::flush` returns. A lane that is
+    /// saturated or cannot start runs the same barrier inline.
+    pub(super) fn handle_vfs_fsync(&mut self, reply_cap: u64, request: &VfsIpcRequest) -> FsyncOutcome {
+        if let Some(errno) = self.request_refusal(request) {
+            return FsyncOutcome::Reply(errno);
+        }
+        match self.fsync_admit(request) {
+            Ok(FsyncPlan::Done) => FsyncOutcome::Reply(0),
+            Ok(FsyncPlan::Inline(target)) => FsyncOutcome::Reply(finish_fsync_target(
+                &target,
+                false,
+                &mut alloc::vec::Vec::new(),
+            )),
+            Ok(FsyncPlan::Barrier(target)) => match fsync_lane::submit(reply_cap, target) {
+                Ok(()) => FsyncOutcome::Deferred,
+                Err(target) => FsyncOutcome::Reply(finish_fsync_target(
+                    &target,
+                    true,
+                    &mut alloc::vec::Vec::new(),
+                )),
+            },
+            Err(errno) => FsyncOutcome::Reply(errno),
+        }
+    }
+
+    pub(super) fn handle_vfs_request(
+        &mut self,
+        request: &VfsIpcRequest,
+        large_write_data: Option<&[u8]>,
+        response: &mut VfsIpcResponse,
+    ) {
+        if let Some(errno) = self.request_refusal(request) {
+            response.status = errno;
             return;
         }
         match request.op {

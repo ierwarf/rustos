@@ -82,9 +82,63 @@ impl<const N: usize> Drop for FenceWait<'_, N> {
     }
 }
 
+/// Bounded adaptive polling budget for fast completions before parking the
+/// caller in `sleep_slice`. Strictly a performance hint: every wait still
+/// validates exact completion under the transport lock and parks in
+/// `sleep_slice` once the window expires.
+pub(super) struct AdaptivePoll {
+    budget_ns: AtomicU64,
+    min_ns: u64,
+    max_ns: u64,
+}
+
+impl AdaptivePoll {
+    pub(super) const fn new(initial_ns: u64, min_ns: u64, max_ns: u64) -> Self {
+        Self { budget_ns: AtomicU64::new(initial_ns), min_ns, max_ns }
+    }
+
+    pub(super) fn budget_ns(&self) -> u64 {
+        self.budget_ns.load(Ordering::Relaxed).clamp(self.min_ns, self.max_ns)
+    }
+
+    pub(super) fn record_hit(&self, elapsed_ns: u64) {
+        let current = self.budget_ns();
+        let target = elapsed_ns.saturating_add(16_000);
+        let next = if target >= current {
+            target
+        } else {
+            // Smoothly decay toward faster hits instead of latching at max_ns.
+            (current.saturating_mul(3).saturating_add(target)) / 4
+        };
+        self.budget_ns.store(next.clamp(self.min_ns, self.max_ns), Ordering::Relaxed);
+    }
+
+    pub(super) fn record_miss(&self) {
+        let next = (self.budget_ns() / 2).clamp(self.min_ns, self.max_ns);
+        self.budget_ns.store(next, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_poll_stays_bounded_and_decays_on_miss() {
+        let poll = AdaptivePoll::new(64_000, 16_000, 200_000);
+        assert_eq!(poll.budget_ns(), 64_000);
+        poll.record_hit(100_000);
+        assert_eq!(poll.budget_ns(), 116_000);
+        poll.record_hit(u64::MAX);
+        assert_eq!(poll.budget_ns(), 200_000);
+        // Fast hits decay smoothly instead of staying pinned at max_ns.
+        poll.record_hit(20_000);
+        assert_eq!(poll.budget_ns(), 159_000);
+        for _ in 0..8 {
+            poll.record_miss();
+        }
+        assert_eq!(poll.budget_ns(), 16_000);
+    }
 
     #[test]
     fn unrelated_irq_disarms_and_ends_wait_slice() {

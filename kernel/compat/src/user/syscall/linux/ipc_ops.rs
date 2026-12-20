@@ -2038,6 +2038,27 @@ fn try_fast_ipc_call_bytes<const N: usize>(
         false
     } else {
         fast_mark = charge_phase(IpcCallPhase::FastArm, fast_mark);
+        // The request became visible at `reserve_fast_call_with_response_capacity`
+        // before the reply wait was armed. A receiver on another CPU can take,
+        // answer, and issue its reply wake (observed as NotWaiting) before
+        // `arm_block_current_task_on_reply` executes. Recheck while armed so we
+        // never commit a sleep or spurious receiver wake for a reply that is
+        // already published and whose wake was already spent.
+        match observe_inline_reply(deadline_at, Deadline::now, || {
+            let response = take_inline_reply::<N>(
+                reply,
+                task_id,
+                reply_capacity,
+                InlineReplyTransport::Rendezvous,
+            );
+            fast_mark = charge_phase(IpcCallPhase::FastTake, fast_mark);
+            response
+        }) {
+            Ok(None) => {}
+            result => {
+                return finish_armed_inline_reply(reply, task_id, true, result).map(Some);
+            }
+        }
         let handoff = match direct_frame {
             // SAFETY: `registers::call` owns no guard below its syscall frame at
             // this point (the SIMD marker is re-adopted by the resume entry); the
@@ -2170,6 +2191,31 @@ fn observe_inline_reply<T>(
     }
 }
 
+fn finish_armed_inline_reply<const N: usize>(
+    reply: KernelReplyHandle,
+    task_id: u64,
+    armed: bool,
+    result: Result<Option<FastCallResponse<N>>, i64>,
+) -> Result<FastCallResponse<N>, i64> {
+    disarm_reply_deadline_waiter(task_id);
+    if armed {
+        let _ = multitask::cancel_block_current_task();
+    }
+    if let Err(errno) = result {
+        let reason = if errno == LINUX_ETIMEDOUT {
+            note_fast_ipc(IpcFastCounter::CallerDeadline);
+            ReplyCancelReason::DeadlineAfterArm
+        } else if errno == LINUX_EOVERFLOW {
+            ReplyCancelReason::TransferCapacity
+        } else {
+            ReplyCancelReason::InvalidCommit
+        };
+        cancel_reply_wait(reply, task_id, reason);
+        return Err(errno);
+    }
+    result.map(|response| response.expect("terminal inline take"))
+}
+
 /// Common inline reply wait, including queued register calls and spurious
 /// resumes. There are at most two takes per turn. Expiry on either side of a
 /// take wins over publication, exactly as in the handle-bearing wait.
@@ -2211,23 +2257,7 @@ fn collect_inline_reply<const N: usize>(
             match take {
                 Ok(None) => {}
                 result => {
-                    disarm_reply_deadline_waiter(task_id);
-                    if armed {
-                        let _ = multitask::cancel_block_current_task();
-                    }
-                    if let Err(errno) = result {
-                        let reason = if errno == LINUX_ETIMEDOUT {
-                            note_fast_ipc(IpcFastCounter::CallerDeadline);
-                            ReplyCancelReason::DeadlineAfterArm
-                        } else if errno == LINUX_EOVERFLOW {
-                            ReplyCancelReason::TransferCapacity
-                        } else {
-                            ReplyCancelReason::InvalidCommit
-                        };
-                        cancel_reply_wait(reply, task_id, reason);
-                        return Err(errno);
-                    }
-                    return result.map(|response| response.expect("terminal inline take"));
+                    return finish_armed_inline_reply(reply, task_id, armed, result);
                 }
             }
             if !armed {
@@ -5193,6 +5223,52 @@ fn log_slow_ipc_reply(
             kind, reply, total_ms, copy_ms, reply_ms, response_len,
         ));
     });
+}
+
+#[cfg(test)]
+mod fast_call_pre_handoff_tests {
+    #[test]
+    fn fast_call_rechecks_published_reply_after_arm_and_before_handoff() {
+        let source = include_str!("ipc_ops.rs");
+        let body = source
+            .split("fn try_fast_ipc_call_bytes<const N: usize>(")
+            .nth(1)
+            .unwrap()
+            .split("enum InlineReplyTransport")
+            .next()
+            .unwrap();
+        let arm = body
+            .find("multitask::arm_block_current_task_on_reply(reply.raw())")
+            .expect("reply wait arm");
+        let deadline = body
+            .find("arm_reply_deadline_waiter(task_id, deadline_at)")
+            .expect("deadline arm");
+        let recheck = body
+            .find("observe_inline_reply(deadline_at, Deadline::now")
+            .expect("pre-handoff inline reply recheck");
+        let take = body
+            .find("take_inline_reply::<N>(")
+            .expect("pre-handoff inline reply take");
+        let finish = body
+            .find("finish_armed_inline_reply(reply, task_id, true, result)")
+            .expect("armed reply completion helper");
+        let park = body
+            .find("park_register_call(")
+            .expect("direct park record");
+        let handoff_direct = body
+            .find("multitask::commit_fast_ipc_call_handoff_direct(")
+            .expect("direct handoff");
+        let handoff_yield = body
+            .find("multitask::commit_fast_ipc_call_handoff_and_yield(")
+            .expect("yield handoff");
+        assert!(arm < deadline);
+        assert!(deadline < recheck);
+        assert!(recheck < take);
+        assert!(take < finish);
+        assert!(finish < park);
+        assert!(park < handoff_direct);
+        assert!(handoff_direct < handoff_yield);
+    }
 }
 
 #[cfg(test)]

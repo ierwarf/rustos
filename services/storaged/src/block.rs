@@ -609,7 +609,13 @@ fn write_group_pipelined_with(
         validate_write_extent(info, run.lba, run.blocks, run.bytes.len())?;
     }
 
-    let mut in_flight = Vec::with_capacity(runs.len().min(WRITE_PIPELINE_DEPTH));
+    let mut in_flight = [PendingPipelineWrite {
+        index: 0,
+        lba: 0,
+        block_count: 0,
+        ticket: DvmBlockTicketWire::default(),
+    }; WRITE_PIPELINE_DEPTH];
+    let mut in_flight_len = 0usize;
     let mut done = [false; MAX_RUNS];
     let mut confirmed_prefix = 0usize;
     let mut next_to_submit = 0usize;
@@ -617,10 +623,10 @@ fn write_group_pipelined_with(
     let deadline = Instant::now() + COMPLETION_TIMEOUT;
     let space_deadline = Instant::now() + RING_SPACE_WAIT;
 
-    while (next_to_submit < runs.len() && submission_stop_err.is_none()) || !in_flight.is_empty() {
+    while (next_to_submit < runs.len() && submission_stop_err.is_none()) || in_flight_len != 0 {
         while submission_stop_err.is_none()
             && next_to_submit < runs.len()
-            && in_flight.len() < WRITE_PIPELINE_DEPTH
+            && in_flight_len < WRITE_PIPELINE_DEPTH
         {
             if is_late() {
                 submission_stop_err = Some(libc::ETIMEDOUT);
@@ -630,15 +636,16 @@ fn write_group_pipelined_with(
             transport.invalidate_range(expected_generation, run.lba, run.blocks);
             match transport.submit_write(expected_generation, run.lba, run.blocks, run.bytes) {
                 Ok(ticket) => {
-                    in_flight.push(PendingPipelineWrite {
+                    in_flight[in_flight_len] = PendingPipelineWrite {
                         index: next_to_submit,
                         lba: run.lba,
                         block_count: run.blocks,
                         ticket,
-                    });
+                    };
+                    in_flight_len += 1;
                     next_to_submit += 1;
                 }
-                Err(libc::EAGAIN) if !in_flight.is_empty() => {
+                Err(libc::EAGAIN) if in_flight_len != 0 => {
                     // DVM ring slots are temporarily full; collect completed
                     // writes to free slots before submitting more runs.
                     break;
@@ -653,7 +660,7 @@ fn write_group_pipelined_with(
             }
         }
 
-        if in_flight.is_empty() {
+        if in_flight_len == 0 {
             if let Some(err) = submission_stop_err {
                 return Err(err);
             }
@@ -662,7 +669,7 @@ fn write_group_pipelined_with(
 
         let mut made_progress = false;
         let mut idx = 0;
-        while idx < in_flight.len() {
+        while idx < in_flight_len {
             let item = in_flight[idx];
             match transport.try_collect_write(item.ticket) {
                 Ok(true) => {
@@ -672,7 +679,8 @@ fn write_group_pipelined_with(
                         confirmed_prefix += 1;
                     }
                     *completed = confirmed_prefix as u64;
-                    in_flight.swap_remove(idx);
+                    in_flight_len -= 1;
+                    in_flight[idx] = in_flight[in_flight_len];
                     made_progress = true;
                 }
                 Ok(false) => {
@@ -682,7 +690,7 @@ fn write_group_pipelined_with(
                     return fail_in_flight_writes(
                         transport,
                         item.ticket,
-                        &in_flight,
+                        &in_flight[..in_flight_len],
                         runs.len(),
                         confirmed_prefix,
                         completed,
@@ -693,10 +701,10 @@ fn write_group_pipelined_with(
             }
         }
 
-        if !in_flight.is_empty() && !made_progress {
+        if in_flight_len != 0 && !made_progress {
             let mut wait_tickets = [DvmBlockTicketWire::default(); WRITE_PIPELINE_DEPTH];
-            let count = in_flight.len();
-            for (dst, item) in wait_tickets[..count].iter_mut().zip(in_flight.iter()) {
+            let count = in_flight_len;
+            for (dst, item) in wait_tickets[..count].iter_mut().zip(in_flight[..count].iter()) {
                 *dst = item.ticket;
             }
             match transport.wait_ticket_set(&wait_tickets[..count], deadline) {
@@ -711,7 +719,7 @@ fn write_group_pipelined_with(
                     return fail_in_flight_writes(
                         transport,
                         in_flight[0].ticket,
-                        &in_flight,
+                        &in_flight[..in_flight_len],
                         runs.len(),
                         confirmed_prefix,
                         completed,

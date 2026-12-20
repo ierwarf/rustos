@@ -31,9 +31,11 @@ impl UiWakeEpoch {
 /// Producers publish the work epoch before testing this gate. The two fences
 /// make it impossible for the owner to miss the epoch AND the producer to
 /// miss the arm (store-buffering); the kernel hint covers the park window.
-#[allow(dead_code)] // compiled into the proof harness, even without the comparison backend
+// TEST-HARNESS: compiled into the proof harness, even without the comparison backend.
+#[allow(dead_code)]
 pub(crate) struct UiEventArm(AtomicBool);
 
+// TEST-HARNESS: compiled into the proof harness, even without the comparison backend.
 #[allow(dead_code)]
 impl UiEventArm {
     pub(crate) const fn new() -> Self {

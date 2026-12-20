@@ -492,6 +492,31 @@ impl AppState {
         self.display_presented_once
     }
 
+    /// True once a frame has been presented or submitted (including the first
+    /// GPU frame while it is in flight awaiting DVM completion).
+    pub(crate) fn display_has_submitted(&self) -> bool {
+        self.display_presented_once
+            || self
+                .gpu_compositor
+                .as_ref()
+                .is_some_and(GpuCompositorRuntime::has_submitted_frame)
+    }
+
+    pub(crate) fn has_pending_desktop_patch_ready(&self) -> bool {
+        self.gpu_compositor
+            .as_ref()
+            .is_some_and(GpuCompositorRuntime::has_pending_desktop_patch_ready)
+    }
+
+    pub(crate) fn advance_pending_desktop_patch(&mut self) -> Result<bool, i32> {
+        let Some(mut runtime) = self.gpu_compositor.take() else {
+            return Ok(false);
+        };
+        let result = runtime.advance_pending_desktop_patch(self);
+        self.gpu_compositor = Some(runtime);
+        result
+    }
+
     pub(crate) fn gpu_admits_cpu_present(&self) -> bool {
         self.gpu_compositor
             .as_ref()
@@ -571,9 +596,13 @@ impl AppState {
         }
         self.launcher_programs = launcher_programs;
         // Background bands are unaffected by launcher changes — only the
-        // topbar chrome holds launcher buttons, so keep the precomputed
-        // gradient/grid pixels and just repaint the chrome strip on top.
-        self.desktop_cache.invalidate_chrome();
+        // chrome layer holds launcher tiles. Once live, stage the repaint so
+        // the UI loop never blocks input dequeue behind a full icon pass.
+        if self.display_presented_once && self.desktop_cache.fully_valid() {
+            self.desktop_cache.queue_chrome_rebuild();
+        } else {
+            self.desktop_cache.invalidate_chrome();
+        }
         true
     }
 }

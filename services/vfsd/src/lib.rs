@@ -26,6 +26,7 @@ pub mod permissions;
 pub mod proc_fs;
 pub mod proc_snapshot;
 pub mod read_ahead;
+pub mod reply_lane;
 pub mod shared_frames_io;
 pub mod snapshot_budget;
 pub mod snapshot_geometry;
@@ -38,6 +39,8 @@ pub mod tmpfs;
 pub mod tmpfs_span;
 pub mod volume_watch_state;
 mod snapshot_lease;
+#[cfg(test)]
+mod fsync_decoupling_tests;
 #[cfg(test)]
 #[path = "snapshot_cache_host.rs"]
 mod snapshot_cache_host;

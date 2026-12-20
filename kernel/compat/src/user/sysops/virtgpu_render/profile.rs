@@ -67,6 +67,22 @@ pub(super) struct Profile {
     exec_shadow_down_bytes: u64,
     /// First-map initialization downloads.
     shadow_sync_bytes: u64,
+    /// `EXECBUFFER` phases: planning plus shadow upload staging, the submit
+    /// RPC until its reply, and the post-fence readback publication.
+    exec_stage_ns: u64,
+    exec_rpc_ns: u64,
+    exec_publish_ns: u64,
+    /// Ring0 memcpy between a shadow and a bounce buffer, by direction.
+    shadow_read_ns: u64,
+    shadow_write_ns: u64,
+}
+
+/// One `EXECBUFFER` phase accounted by [`Profile::record_exec_phase`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExecPhase {
+    Stage,
+    Rpc,
+    Publish,
 }
 
 impl Profile {
@@ -96,6 +112,21 @@ impl Profile {
         self.exec_shadow_whole += whole as u64;
         self.exec_shadow_up_bytes = self.exec_shadow_up_bytes.saturating_add(up as u64);
         self.exec_shadow_down_bytes = self.exec_shadow_down_bytes.saturating_add(down as u64);
+    }
+
+    pub(super) fn record_exec_phase(&mut self, phase: ExecPhase, ns: u64) {
+        let total = match phase {
+            ExecPhase::Stage => &mut self.exec_stage_ns,
+            ExecPhase::Rpc => &mut self.exec_rpc_ns,
+            ExecPhase::Publish => &mut self.exec_publish_ns,
+        };
+        *total = total.saturating_add(ns);
+    }
+
+    /// `write` is true for a bounce-to-shadow publication.
+    pub(super) fn record_shadow_copy(&mut self, write: bool, ns: u64) {
+        let total = if write { &mut self.shadow_write_ns } else { &mut self.shadow_read_ns };
+        *total = total.saturating_add(ns);
     }
 
     pub(super) fn record_shadow_sync(&mut self, bytes: usize) {
@@ -131,7 +162,7 @@ impl Profile {
         }
         let _ = write!(
             line,
-            " slot_wait={}us/max{}us rpc={}/{}us up={}B down={}B fence={}us exec_shadow={}/whole{}/up{}B/down{}B shadow_sync={}B",
+            " slot_wait={}us/max{}us rpc={}/{}us up={}B down={}B fence={}us exec_shadow={}/whole{}/up{}B/down{}B shadow_sync={}B exec_phase=stage{}us/rpc{}us/publish{}us shadow_copy=read{}us/write{}us",
             us(self.slot_wait_ns),
             us(self.slot_wait_max_ns),
             self.rpc_count,
@@ -144,6 +175,11 @@ impl Profile {
             self.exec_shadow_up_bytes,
             self.exec_shadow_down_bytes,
             self.shadow_sync_bytes,
+            us(self.exec_stage_ns),
+            us(self.exec_rpc_ns),
+            us(self.exec_publish_ns),
+            us(self.shadow_read_ns),
+            us(self.shadow_write_ns),
         );
         line
     }

@@ -202,6 +202,13 @@ pub fn rekey_data_leaf(root_phys: u64, old_va: u64, new_va: u64, frame_phys: u64
     super::super::irq_safe(|| FRAME_DESCRIPTORS.rekey_data(root_phys, old_va, new_va, frame_phys))
 }
 
+/// Moves a slice of live data mappings belonging to `root_phys`, verifying the
+/// root and descriptor table once for the run (see `rekey_data_run`).
+/// On `Err(failed_index)`, earlier entries have been rolled back.
+pub fn rekey_data_leaf_run(root_phys: u64, entries: &[RekeyRequest]) -> Result<(), usize> {
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.rekey_data_run(root_phys, entries))
+}
+
 pub fn data_leaf_count(root_phys: u64) -> Option<u64> {
     let root = FRAME_DESCRIPTORS.verify_root(root_phys)?;
     Some(root.data_leaf_count_or_map_head.load(DESCRIPTOR_ACQUIRE))

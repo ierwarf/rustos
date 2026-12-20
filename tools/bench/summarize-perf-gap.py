@@ -8,6 +8,42 @@ from statistics import median
 from typing import NamedTuple
 
 
+# Closed contract of perf-gap-probe.c. Unsupported operations still need an
+# explicit error row; a missing result cannot stand in for one.
+BASE_CASES = {'getpid_control': 512, 'fat_rename_lfn_256': 128}
+for size in (32, 4096, 16384, 65536):
+    BASE_CASES[f'random_{size}'] = 512
+NET_CASES = {'getpid_control': 512}
+for proto, action in [('tcp', 'listen'), ('udp', 'bind')]:
+    for op in ('socket', 'close_unbound', 'socket_close'):
+        NET_CASES[f'{proto}_{op}'] = 256
+    for op in ('get_rcvbuf', 'getsockname'):
+        NET_CASES[f'{proto}_{op}'] = 512
+    NET_CASES[f'{proto}_socket_{action}_close'] = 128
+PHASE_CASES = {
+    'udp_bind': 256,
+    'udp_close_bound': 256,
+    'tcp_bind': 256,
+    'tcp_listen': 256,
+    'tcp_close_listening': 256,
+}
+CASES = dict(BASE_CASES)
+CASES.update(NET_CASES)
+for size in (4, 1024, 16384):
+    for op in ('mprotect_ro', 'mincore_resident', 'discard_resident'):
+        CASES[f'{op}_{size}K'] = 512 if size == 4 else 128
+for fs in ('tmp', 'fat'):
+    CASES[f'{fs}_negative_stat_hot'] = 512
+    for op in ('create_close_unlink', 'rename', 'inotify_create_delivery'):
+        CASES[f'{fs}_{op}'] = 128
+    for count in (16, 256):
+        for size in (1024, 16384):
+            CASES[f'{fs}_getdents_{count}_{size}'] = 128
+ALLOWED_CASES = dict(CASES)
+ALLOWED_CASES.update(PHASE_CASES)
+CHECK = 'gap-check: tcp_option=0 udp_option=0 mincore=0'
+
+
 class Timing(NamedTuple):
     p50: int
     p95: int
@@ -26,13 +62,19 @@ def load(folder, prefix, *, boot_ids=None, announce=True):
         lines = path.read_text().splitlines()
         accepted = exit_path.is_file() and exit_path.read_text().strip() == "0" and (
             lines.count("gap: begin") == lines.count("gap: done") == 1
-            and lines[0] == "gap: begin" and lines[-1] == "gap: done"
+            and lines[0] == "gap: begin" and lines[-2:] == [CHECK, "gap: done"]
+            and lines.count(CHECK) == 1
         )
         if accepted and prefix == "L":
             serial = base.with_suffix(".serial.log")
             text = serial.read_text(errors="replace").splitlines() if serial.is_file() else []
             receipts = [line for line in text if line.startswith("gap-linux: child-status=")]
-            accepted = receipts == ["gap-linux: child-status=0"]
+            cpus = folder / 'requested-cpus.txt'
+            requested = cpus.read_text().strip() if cpus.is_file() else ''
+            affinity = [line for line in text if line.startswith('gap-linux: affinity-cpus=')]
+            accepted = (receipts == ['gap-linux: child-status=0']
+                        and re.fullmatch('[1-9][0-9]*', requested)
+                        and affinity == [f'gap-linux: affinity-cpus={requested}'])
         if accepted and prefix in ("R", "B"):
             debug = base.with_suffix(".debug.log")
             text = debug.read_text(errors="replace") if debug.is_file() else ""
@@ -44,25 +86,42 @@ def load(folder, prefix, *, boot_ids=None, announce=True):
             if announce:
                 print(f"Rejected {path.name}: missing successful exit or complete transcript")
             continue
+        probe_kind_path = folder / "probe-kind.txt"
+        probe_kind = probe_kind_path.read_text().strip() if probe_kind_path.is_file() else "perf-gap"
+        if probe_kind == "socket-phases":
+            expected_cases = dict(NET_CASES)
+            expected_cases.update(PHASE_CASES)
+        else:
+            expected_cases = CASES
         one = set()
-        for line in lines[1:-1]:
-            if line == "gap-check: tcp_option=0 udp_option=0 mincore=0":
-                continue
+        for line in lines[1:-2]:
             if re.fullmatch(r"gap-info: \S+ calls_min=\d+ calls_max=\d+",line):
                 continue
             ok = re.fullmatch(r"gap: (\S+) n=(\d+) p50=(\d+) p95=(\d+) p99=(\d+) max=(\d+) ns", line)
             bad = re.fullmatch(r"gap: (\S+) error=(\d+) after=(\d+)", line)
             m = ok or bad
-            if not m or m[1] in one:
+            if not m or m[1] in one or m[1] not in ALLOWED_CASES:
                 raise ValueError(f"{path}: {line}")
             one.add(m[1])
             if ok:
                 n, p50, p95, p99, maximum = map(int, m.groups()[1:])
-                if n < 1 or not 0 < p50 <= p95 <= p99 <= maximum:
+                if n != ALLOWED_CASES[m[1]] or not 0 < p50 <= p95 <= p99 <= maximum:
                     raise ValueError(f"{path}: {line}")
                 values[m[1]].append(Timing(p50, p95, p99, maximum))
             else:
+                if not int(m[2]) or int(m[3]) > ALLOWED_CASES[m[1]]:
+                    raise ValueError(f'{path}: {line}')
                 errors[m[1]].append(f"{path.stem}: errno={m[2]} after={m[3]}")
+        if probe_kind == "socket-phases":
+            if one != expected_cases.keys():
+                raise ValueError(f'{path}: missing cases {sorted(expected_cases.keys() - one)}')
+        else:
+            required = set(expected_cases.keys())
+            allowed_full = required | set(PHASE_CASES.keys())
+            if not required.issubset(one) or not one.issubset(allowed_full):
+                raise ValueError(f'{path}: missing cases {sorted(required - one)}')
+            if (one & set(PHASE_CASES.keys())) and not set(PHASE_CASES.keys()).issubset(one):
+                raise ValueError(f'{path}: partial phase cases {sorted(set(PHASE_CASES.keys()) - one)}')
         boots.append(path.stem)
     return values, errors, boots
 

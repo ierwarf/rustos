@@ -56,13 +56,22 @@ python3 tools/bench/summarize-vfs-fsync-tail.py build/vfs-fsync-tail-cross-names
 
 The writer still overwrites and fsyncs the preallocated C: FAT32 file. The
 timed foreground instead opens a warmed sentinel at an **absolute**
-`/dev/shm/…/sentinel` path; Linux init mounts a dedicated tmpfs there. On
-RustOS, compat sees the remote `/dev` prefix on the first component and vfsd
-owns the tmpfs overlay below it. Do not use a /dev/shm dirfd with relative
-opens: that can take RustOS's kernel-local tmpfs and bypass the VFS owner.
+`/dev/shm/…/sentinel` path; Linux init mounts a dedicated tmpfs there.
 The run verifies the data in both sentinel files and the writer's file, and
 requires filesystem magic for FAT and tmpfs. The summary refuses mixed
 profile tags and still requires clean probe and guest runner exits.
+
+> **Status note:** After unifying `/dev/shm` under Ring 0 `kernel_vfs::tmpfs`
+> (eliminating the previous split-brain between absolute `/dev/shm` and
+> `dirfd`-relative `/dev/shm`), absolute `/dev/shm/…/sentinel` opens on
+> RustOS now stay in Ring 0 and **no longer enter `vfsd`**. RustOS currently
+> mounts no other writable `vfsd`-owned tmpfs (`/tmp`, `/dev/shm`, and `/run`
+> are all owned by `kernel_vfs::tmpfs`, while `/partitions` is only a
+> 64 KiB / 32-inode `0o755` drive-letter carrier). Until a dedicated
+> `vfsd`-owned namespace is chosen for this probe, treat any new RustOS
+> `vfs-fsync-tail-cross-namespace` run as a Ring-0 tmpfs check rather than a
+> `vfsd` receive-turn isolation test. The Dec 19 baseline below predates the
+> `/dev/shm` unification.
 
 If the cross-namespace opens still track the end of FAT fsync, physical
 same-disk contention alone cannot explain that coupling. A clean result here

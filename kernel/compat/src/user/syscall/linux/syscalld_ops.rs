@@ -562,18 +562,9 @@ pub(super) fn syscall_linux_wait4(pid: i64, status_ptr: u64, options: u64, rusag
         return linux_errno(user_pointer_error_to_linux_errno(err));
     }
 
-    if !ipc_ops::current_process_has_service_capability(ServiceCapability::ProcessPolicy) {
-        let mut request = new_procd_wait4_request();
-        request.arg0 = pid as u64;
-        request.arg1 = options;
-        request.arg2 = status_ptr;
-        request.arg3 = rusage_ptr;
-        if let Err(errno) =
-            call_procd(&request).and_then(|response| ensure_empty_procd_response(&response))
-        {
-            return linux_errno(errno);
-        }
-    }
+    // `PROCD_OP_WAIT4` only repeated the exact option/pid validation above
+    // without touching any service policy state; skipping that synchronous hop
+    // keeps `wait4()` off `procd`'s single receive thread alongside `fork()`.
 
     let parent_pid = match multitask::current_user_process_id() {
         Some(pid) => pid,

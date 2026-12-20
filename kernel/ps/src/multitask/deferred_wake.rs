@@ -31,10 +31,16 @@ impl DeferredWakeBatch {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
         let mut out = alloc::vec::Vec::with_capacity(self.tasks.len());
         self.tasks.for_each(&DEFERRED_WAKE_POOL, |&id| out.push(id));
         out.into_iter()
+    }
+
+    /// Allocation-free FIFO pop used by the IRQ-masked scheduler entry drain.
+    pub(super) fn pop_front(&mut self) -> Option<u64> {
+        self.tasks.pop_front(&DEFERRED_WAKE_POOL)
     }
 
     pub(super) fn len(&self) -> usize {

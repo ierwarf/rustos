@@ -190,7 +190,27 @@ pub(super) fn dispatch_admitted_request(
             Err(errno) => errno,
         }
     } else {
-        dispatch_request(request, response, reply_cap)
+        let trace_inline = socket_trace::ENABLED
+            && matches!(
+                request.op,
+                SYSCALL_OFFLOAD_OP_LINUX_SOCKET | SYSCALL_OFFLOAD_OP_LINUX_ACCEPT
+            );
+        if trace_inline {
+            let now = rustos_svc_runtime::syscall::monotonic_nanos();
+            socket_trace::begin(
+                "create",
+                request.deadline_ns.saturating_sub(
+                    rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS * 1_000_000,
+                ),
+                now,
+            );
+        }
+        let status = dispatch_request(request, response, reply_cap);
+        if trace_inline {
+            socket_trace::stamp("body");
+            socket_trace::end(status);
+        }
+        status
     };
     Some(status)
 }

@@ -36,7 +36,6 @@ pub const MOUNT_DEV_SHM: u64 = 3;
 pub const MOUNT_RUN: u64 = 4;
 pub const MOUNT_PROC: u64 = 5;
 pub const MOUNT_SYS: u64 = 6;
-pub const MOUNT_DEV: u64 = 7;
 
 pub const S_IFMT: u32 = 0o170_000;
 pub const S_IFSOCK: u32 = 0o140_000;
@@ -76,7 +75,6 @@ pub enum VfsNodeKind {
     Symlink,
     Fifo,
     Socket,
-    CharDevice,
 }
 
 impl VfsNodeKind {
@@ -87,7 +85,6 @@ impl VfsNodeKind {
             Self::Symlink => S_IFLNK,
             Self::Fifo => S_IFIFO,
             Self::Socket => S_IFSOCK,
-            Self::CharDevice => S_IFCHR,
         }
     }
 
@@ -98,7 +95,6 @@ impl VfsNodeKind {
             Self::Symlink => DT_LNK,
             Self::Fifo => DT_FIFO,
             Self::Socket => DT_SOCK,
-            Self::CharDevice => DT_CHR,
         }
     }
 }

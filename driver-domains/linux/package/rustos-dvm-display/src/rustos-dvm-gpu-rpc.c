@@ -217,10 +217,32 @@ static pthread_mutex_t completion_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t context_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct context contexts[MAX_CONTEXTS];
 
+struct job {
+    struct request req;
+    bool is_parallel_copy;
+    bool is_wait;
+    bool is_global;
+    uint32_t bo_handle;
+    uint64_t offset;
+    uint64_t end;
+};
+
+struct active_job {
+    bool used;
+    uint32_t context;
+    uint32_t bo_handle;
+    uint64_t offset;
+    uint64_t end;
+    bool is_parallel_copy;
+    bool is_wait;
+    bool is_global;
+};
+
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t job_space = PTHREAD_COND_INITIALIZER;
-static struct request jobs[JOB_QUEUE];
+static struct job jobs[JOB_QUEUE];
+static struct active_job active_jobs[WORKERS];
 static unsigned job_head;
 static unsigned job_count;
 
@@ -240,6 +262,21 @@ static uint64_t now_ms(void)
 
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+static inline void cpu_relax(void)
+{
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
 }
 
 static void on_signal(int signal_number)
@@ -836,6 +873,25 @@ static void post_fence_completion(uint32_t context, uint64_t ticket, int status)
     (void)post_completion(&completion);
 }
 
+/* Fast path after the EXECBUFFER completion is already published in the ring:
+ * if the sync_file is already signaled, post FENCE_SIGNAL directly from this
+ * worker without an eventfd write + fence_thread wake + context switch. */
+static bool fence_complete_if_signaled(unsigned slot, int fd, uint32_t context, uint64_t ticket)
+{
+    struct sync_file_info info = { 0 };
+    int status;
+
+    if (fd < 0 || ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status == 0)
+        return false;
+    status = info.status < 0 ? info.status : 0;
+    pthread_mutex_lock(&fence_lock);
+    fences[slot].used = false;
+    pthread_mutex_unlock(&fence_lock);
+    close(fd);
+    post_fence_completion(context, ticket, status);
+    return true;
+}
+
 static void *fence_thread(void *argument)
 {
     (void)argument;
@@ -939,7 +995,7 @@ static int wait_object(struct context *context, uint32_t handle, uint32_t flags)
 }
 
 static int op_transfer(struct context *context, const struct request *request, bool to_host,
-                       uint32_t *payload_bytes)
+                       bool parallel_copy, uint32_t *payload_bytes)
 {
     const uint32_t handle = (uint32_t)request->args[0];
     const uint64_t offset = request->args[8];
@@ -959,7 +1015,11 @@ static int op_transfer(struct context *context, const struct request *request, b
     if (offset > SIZE_MAX - bytes || (bytes == 0U && (flags & TRANSFER_COPY) != 0U))
         return -EINVAL;
     if ((flags & TRANSFER_COPY) != 0U) {
+        if (parallel_copy)
+            pthread_mutex_lock(&context->serial);
         result = borrow_transfer_map(context, handle, (size_t)(offset + bytes), &mapped, &temporary);
+        if (parallel_copy)
+            pthread_mutex_unlock(&context->serial);
         if (result != 0)
             return result;
     }
@@ -1008,23 +1068,38 @@ static int op_execbuffer(struct context *context, const struct request *request,
     const uint32_t command_bytes = (uint32_t)request->args[0];
     const uint32_t handle_count = (uint32_t)request->args[1];
     const uint8_t *slot = slot_pointer(request->slot);
+    uint8_t cmd_stack[4096];
+    uint32_t handle_stack[32];
     uint8_t *command;
     uint32_t *handles = NULL;
+    bool cmd_heap = false;
+    bool handles_heap = false;
     struct drm_virtgpu_execbuffer exec;
     int result;
 
     /* An in-fence fd cannot cross the domain boundary; RustOS orders itself. */
     if ((flags & ~allowed) != 0U || request->args[3] > UINT32_MAX)
         return -EINVAL;
-    command = malloc(command_bytes);
-    if (command == NULL)
-        return -ENOMEM;
+    if (command_bytes <= sizeof(cmd_stack)) {
+        command = cmd_stack;
+    } else {
+        command = malloc(command_bytes);
+        if (command == NULL)
+            return -ENOMEM;
+        cmd_heap = true;
+    }
     memcpy(command, slot, command_bytes);
     if (handle_count != 0U) {
-        handles = malloc((size_t)handle_count * sizeof(uint32_t));
-        if (handles == NULL) {
-            free(command);
-            return -ENOMEM;
+        if (handle_count <= (sizeof(handle_stack) / sizeof(handle_stack[0]))) {
+            handles = handle_stack;
+        } else {
+            handles = malloc((size_t)handle_count * sizeof(uint32_t));
+            if (handles == NULL) {
+                if (cmd_heap)
+                    free(command);
+                return -ENOMEM;
+            }
+            handles_heap = true;
         }
         memcpy(handles, slot + command_bytes, (size_t)handle_count * sizeof(uint32_t));
     }
@@ -1037,8 +1112,10 @@ static int op_execbuffer(struct context *context, const struct request *request,
     exec.fence_fd = -1;
     exec.ring_idx = (uint32_t)request->args[3];
     result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &exec);
-    free(command);
-    free(handles);
+    if (cmd_heap)
+        free(command);
+    if (handles_heap)
+        free(handles);
     /* The wire reserves ENOBUFS for definite pre-submit backpressure. */
     if (result != 0)
         return result == -ENOBUFS ? -EIO : result;
@@ -1805,7 +1882,7 @@ static int pool_dispatch(struct context *context, const struct request *request,
     }
 }
 
-static void execute(const struct request *request)
+static void execute(const struct request *request, bool parallel_copy)
 {
     uint64_t results[12] = { 0 };
     uint32_t payload_bytes = 0;
@@ -1831,7 +1908,8 @@ static void execute(const struct request *request)
         complete(request, request->op == OP_BO_SHARE ? -ENOENT : -ENOMEM, 0, results, 0);
         return;
     }
-    if (request->op != OP_WAIT)
+    const bool take_serial = request->op != OP_WAIT && !parallel_copy;
+    if (take_serial)
         pthread_mutex_lock(&context->serial);
 
     if (pool_mode)
@@ -1927,10 +2005,10 @@ static void execute(const struct request *request)
         break;
     }
     case OP_TRANSFER_TO_HOST:
-        result = op_transfer(context, request, true, &payload_bytes);
+        result = op_transfer(context, request, true, parallel_copy, &payload_bytes);
         break;
     case OP_TRANSFER_FROM_HOST:
-        result = op_transfer(context, request, false, &payload_bytes);
+        result = op_transfer(context, request, false, parallel_copy, &payload_bytes);
         break;
     case OP_EXECBUFFER:
         if (request->args[2] & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
@@ -2062,11 +2140,12 @@ static void execute(const struct request *request)
     } else if (result == 0 && request->op == OP_RESOURCE_CREATE) {
         context->resources++;
     }
-    if (request->op != OP_WAIT)
+    if (take_serial)
         pthread_mutex_unlock(&context->serial);
     context_release(context);
     complete(request, result, result == 0 ? payload_bytes : 0U, results, 7U);
-    if (fence_slot >= 0)
+    if (fence_slot >= 0 &&
+        !fence_complete_if_signaled((unsigned)fence_slot, fence_fd, request->context, request->ticket))
         fence_arm_or_cancel((unsigned)fence_slot, fence_fd);
 }
 
@@ -2173,46 +2252,159 @@ static bool decode_request(const uint8_t *record, struct request *request)
     return request_valid(request);
 }
 
+static struct job classify_job(const struct request *request)
+{
+    struct job j;
+
+    memset(&j, 0, sizeof(j));
+    j.req = *request;
+    j.is_wait = request->op == OP_WAIT;
+    j.is_global = request->op == OP_PRIME_RELEASE || request->op == OP_BO_UNSHARE ||
+                  request->op == OP_POOL_RELEASE_GENERATION;
+    if (!pool_mode &&
+        (request->op == OP_TRANSFER_TO_HOST || request->op == OP_TRANSFER_FROM_HOST) &&
+        request->args[10] == TRANSFER_COPY &&
+        request->args[0] <= UINT32_MAX &&
+        request->args[8] <= UINT32_MAX &&
+        request->args[9] > 0U &&
+        request->args[8] <= UINT64_MAX - request->args[9]) {
+        j.is_parallel_copy = true;
+        j.bo_handle = (uint32_t)request->args[0];
+        j.offset = request->args[8];
+        j.end = request->args[8] + request->args[9];
+    }
+    return j;
+}
+
+static bool ranges_overlap(uint64_t a_off, uint64_t a_end, uint64_t b_off, uint64_t b_end)
+{
+    return a_off < b_end && b_off < a_end;
+}
+
+/* Under job_lock. Enforces per-context FIFO barriers while allowing
+ * consecutive disjoint copy-only TRANSFER_COPY jobs to execute concurrently. */
+static bool job_runnable_locked(unsigned queue_offset)
+{
+    const struct job *cand = &jobs[(job_head + queue_offset) % JOB_QUEUE];
+
+    if (cand->is_wait || cand->is_global)
+        return true;
+
+    const uint32_t ctx = cand->req.context;
+
+    for (unsigned i = 0; i < WORKERS; ++i) {
+        const struct active_job *act = &active_jobs[i];
+
+        if (!act->used || act->is_wait || act->is_global || act->context != ctx)
+            continue;
+        if (!cand->is_parallel_copy || !act->is_parallel_copy)
+            return false;
+        if (act->bo_handle == cand->bo_handle &&
+            ranges_overlap(act->offset, act->end, cand->offset, cand->end))
+            return false;
+    }
+
+    for (unsigned prev = 0; prev < queue_offset; ++prev) {
+        const struct job *other = &jobs[(job_head + prev) % JOB_QUEUE];
+
+        if (other->is_wait || other->is_global || other->req.context != ctx)
+            continue;
+        if (!cand->is_parallel_copy || !other->is_parallel_copy)
+            return false;
+        if (other->bo_handle == cand->bo_handle &&
+            ranges_overlap(other->offset, other->end, cand->offset, cand->end))
+            return false;
+    }
+    return true;
+}
+
+/* Under job_lock. Removes the job at `queue_offset`, preserving FIFO order of
+ * all remaining entries. */
+static struct job take_job_locked(unsigned queue_offset)
+{
+    const struct job picked = jobs[(job_head + queue_offset) % JOB_QUEUE];
+
+    for (unsigned i = queue_offset; i + 1U < job_count; ++i)
+        jobs[(job_head + i) % JOB_QUEUE] = jobs[(job_head + i + 1U) % JOB_QUEUE];
+    job_count--;
+    return picked;
+}
+
 static void enqueue(const struct request *request)
 {
+    const struct job item = classify_job(request);
+
     pthread_mutex_lock(&job_lock);
     while (job_count == JOB_QUEUE && !stop_requested)
         pthread_cond_wait(&job_space, &job_lock);
     if (job_count < JOB_QUEUE) {
-        jobs[(job_head + job_count) % JOB_QUEUE] = *request;
+        jobs[(job_head + job_count) % JOB_QUEUE] = item;
         job_count++;
-        pthread_cond_signal(&job_ready);
+        if (job_count == 1U)
+            pthread_cond_signal(&job_ready);
+        else
+            pthread_cond_broadcast(&job_ready);
     }
     pthread_mutex_unlock(&job_lock);
 }
 
 static void *worker_thread(void *argument)
 {
-    (void)argument;
-    for (;;) {
-        struct request request;
+    const unsigned worker_slot = (unsigned)(uintptr_t)argument;
 
-        pthread_mutex_lock(&job_lock);
-        while (job_count == 0U && !stop_requested)
+    pthread_mutex_lock(&job_lock);
+    for (;;) {
+        struct job picked;
+        bool found = false;
+
+        for (;;) {
+            if (job_count == 0U && stop_requested) {
+                pthread_mutex_unlock(&job_lock);
+                return NULL;
+            }
+            for (unsigned i = 0; i < job_count; ++i) {
+                if (job_runnable_locked(i)) {
+                    picked = take_job_locked(i);
+                    active_jobs[worker_slot] = (struct active_job){
+                        .used = true,
+                        .context = picked.req.context,
+                        .bo_handle = picked.bo_handle,
+                        .offset = picked.offset,
+                        .end = picked.end,
+                        .is_parallel_copy = picked.is_parallel_copy,
+                        .is_wait = picked.is_wait,
+                        .is_global = picked.is_global,
+                    };
+                    found = true;
+                    break;
+                }
+            }
+            if (found)
+                break;
             pthread_cond_wait(&job_ready, &job_lock);
-        if (job_count == 0U) {
-            pthread_mutex_unlock(&job_lock);
-            return NULL;
         }
-        request = jobs[job_head];
-        job_head = (job_head + 1U) % JOB_QUEUE;
-        job_count--;
+        if (job_count > 0U)
+            pthread_cond_signal(&job_ready);
         pthread_cond_signal(&job_space);
         pthread_mutex_unlock(&job_lock);
-        execute(&request);
+
+        execute(&picked.req, picked.is_parallel_copy);
+
+        pthread_mutex_lock(&job_lock);
+        active_jobs[worker_slot].used = false;
+        /* Only wake peers when multiple jobs remain; a single waiting job is
+         * inspected directly at the top of this loop with zero futex wake. */
+        if (job_count > 1U)
+            pthread_cond_broadcast(&job_ready);
     }
 }
 
 /* Returns false on a protocol violation that makes the ring untrustworthy. */
-static bool drain_requests(void)
+static bool drain_requests(unsigned *drained_out)
 {
     uint64_t consumer = load64(OFF_REQ_CONSUMER);
     const uint64_t producer = load64(OFF_REQ_PRODUCER);
+    unsigned drained = 0U;
 
     if (producer < consumer || producer - consumer > RING_DEPTH)
         return false;
@@ -2232,8 +2424,14 @@ static bool drain_requests(void)
                 complete(&reply, -EINVAL, 0, NULL, 0);
         }
         consumer++;
-        store64(OFF_REQ_CONSUMER, consumer);
+        drained++;
+        if ((drained & 15U) == 0U)
+            store64(OFF_REQ_CONSUMER, consumer);
     }
+    if (drained != 0U && (drained & 15U) != 0U)
+        store64(OFF_REQ_CONSUMER, consumer);
+    if (drained_out != NULL)
+        *drained_out = drained;
     return true;
 }
 
@@ -2383,7 +2581,7 @@ int main(void)
         return EXIT_FAILURE;
     }
     for (; started < WORKERS; ++started)
-        if (pthread_create(&workers[started], NULL, worker_thread, NULL) != 0)
+        if (pthread_create(&workers[started], NULL, worker_thread, (void *)(uintptr_t)started) != 0)
             break;
     if (started == 0U) {
         fprintf(stderr, TAG ": no worker thread\n");
@@ -2434,9 +2632,15 @@ int main(void)
                 pool.node);
 
     bool peer_logged = false;
+    /* Short bounded poll window after draining a request avoids cold uio IRQ
+     * wakes on back-to-back RPC bursts without starving the 2-vCPU DVM or
+     * burning CPU while idle. */
+    const uint64_t idle_poll_ns = 50000ULL;
+    uint64_t poll_until_ns = 0ULL;
 
     while (!stop_requested) {
         struct pollfd poll_fd = { .fd = uio_fd, .events = POLLIN };
+        unsigned drained = 0U;
 
         if (!peer_logged &&
             (__atomic_load_n((uint32_t *)(void *)(base + OFF_FLAGS), __ATOMIC_ACQUIRE) & FLAG_RUSTOS_READY) != 0U) {
@@ -2449,10 +2653,20 @@ int main(void)
         if (restart_requested)
             break;
 #endif
-        if (!drain_requests()) {
+        if (!drain_requests(&drained)) {
             fprintf(stderr, TAG ": request ring cursors violate the protocol; stopping\n");
             break;
         }
+        if (drained > 0U) {
+            poll_until_ns = now_ns() + idle_poll_ns;
+            continue;
+        }
+        if (poll_until_ns != 0U && now_ns() < poll_until_ns) {
+            for (unsigned i = 0; i < 64U; ++i)
+                cpu_relax();
+            continue;
+        }
+        poll_until_ns = 0U;
         /* A coalesced or lost doorbell must only add latency, never wedge. */
         if (poll(&poll_fd, 1, 50) > 0 && (poll_fd.revents & POLLIN)) {
             uint32_t events;
@@ -2464,9 +2678,11 @@ int main(void)
     (void)__atomic_fetch_and((uint32_t *)(void *)(base + OFF_FLAGS),
                              ~(FLAG_DVM_READY | FLAG_POOL_READY | FLAG_POOL_SIM), __ATOMIC_SEQ_CST);
     ring_doorbell();
+    pthread_mutex_lock(&job_lock);
     stop_requested = 1;
     pthread_cond_broadcast(&job_ready);
     pthread_cond_broadcast(&job_space);
+    pthread_mutex_unlock(&job_lock);
     for (unsigned i = 0; i < started; ++i)
         pthread_join(workers[i], NULL);
     pthread_join(watcher, NULL);

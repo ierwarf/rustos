@@ -8,10 +8,14 @@ use core::mem::size_of;
 use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 use rustos_user_abi::performance::EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS;
 use loaderd::snapshot_protocol::{validate_response, SnapshotReply};
-use rustos_user_abi::syscall::{IpcCallWithHandlesArgs, VfsExecutableSnapshotRequest,
-    VfsExecutableSnapshotResponse, IPC_SERVICE_VFSD, SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED,
-    VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES, VFS_EXECUTABLE_SNAPSHOT_OP_POLL,
-    VFS_EXECUTABLE_SNAPSHOT_OP_CANCEL, VFS_IPC_PATH_CAPACITY};
+use rustos_user_abi::syscall::{IpcCallWithHandlesArgs, RustosMmBrokerArgs,
+    RustosTmpfsExecSnapshotResult, VfsExecutableSnapshotRequest, VfsExecutableSnapshotResponse,
+    IPC_SERVICE_VFSD, MM_BROKER_ABI_VERSION, MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT,
+    SYS_RUSTOS_IPC_CALL_WITH_HANDLES_BOUNDED, SYS_RUSTOS_MM_BROKER,
+    VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES, VFS_EXECUTABLE_SNAPSHOT_OP_CANCEL,
+    VFS_EXECUTABLE_SNAPSHOT_OP_POLL, VFS_IPC_PATH_CAPACITY};
+
+const EOPNOTSUPP: i32 = 95;
 
 struct Reply { response: VfsExecutableSnapshotResponse, fds: [u64; 1], count: u16 }
 impl Drop for Reply {
@@ -47,6 +51,74 @@ fn rpc(endpoint: u64, request: &VfsExecutableSnapshotRequest, deadline: Absolute
     if status as usize != size_of::<VfsExecutableSnapshotResponse>() { return Err(EINVAL); }
     Ok(reply)
 }
+fn is_tmpfs_candidate(path: &str, target_pid: u64) -> bool {
+    path == "/tmp"
+        || path.starts_with("/tmp/")
+        || path == "/dev/shm"
+        || path.starts_with("/dev/shm/")
+        || path == "/run"
+        || path.starts_with("/run/")
+        || (!path.starts_with('/') && target_pid != 0)
+}
+fn try_open_tmpfs_snapshot(
+    path: &str,
+    target_pid: u64,
+    dirfd: u64,
+    deadline: AbsoluteDeadline,
+) -> Result<ImmutableFileSnapshot, i32> {
+    if path.is_empty() || path.len() > VFS_IPC_PATH_CAPACITY || path.as_bytes().contains(&0) {
+        return Err(EINVAL);
+    }
+    let mut out = RustosTmpfsExecSnapshotResult::default();
+    let args = RustosMmBrokerArgs {
+        abi_version: MM_BROKER_ABI_VERSION,
+        op: MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT,
+        flags: 0,
+        target_pid,
+        addr: path.as_ptr() as u64,
+        len: path.len() as u64,
+        prot: VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
+        mmap_flags: 0,
+        fd: dirfd,
+        offset: 0,
+        out_ptr: &mut out as *mut _ as u64,
+        out_len: size_of::<RustosTmpfsExecSnapshotResult>() as u64,
+        ticket: 0,
+        deadline_ns: deadline.end_ns(),
+    };
+    let status = syscall1(SYS_RUSTOS_MM_BROKER, &args as *const _ as u64);
+    if status < 0 {
+        return Err((-status) as i32);
+    }
+    if status != 0 {
+        return Err(EINVAL);
+    }
+    let fd = out.fd;
+    let valid = fd >= 0
+        && out.file_bytes > 0
+        && out.file_bytes <= VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES
+        && out.mount_generation != 0
+        && out.resolved_path_len > 0
+        && (out.resolved_path_len as usize) <= out.resolved_path.len();
+    if !valid {
+        if fd >= 0 {
+            let _ = syscall1(SYS_CLOSE, fd as u64);
+        }
+        return Err(EINVAL);
+    }
+    let resolved = match core::str::from_utf8(&out.resolved_path[..out.resolved_path_len as usize]) {
+        Ok(s) if s.starts_with('/') && !s.as_bytes().contains(&0) => String::from(s),
+        _ => {
+            let _ = syscall1(SYS_CLOSE, fd as u64);
+            return Err(EINVAL);
+        }
+    };
+    Ok(ImmutableFileSnapshot {
+        fd,
+        file_bytes: out.file_bytes,
+        resolved_path: resolved,
+    })
+}
 struct JobLease { endpoint: u64, request: VfsExecutableSnapshotRequest, active: bool }
 impl Drop for JobLease {
     fn drop(&mut self) {
@@ -59,8 +131,12 @@ impl Drop for JobLease {
     }
 }
 pub(super) enum Poll { Pending, Ready(ImmutableFileSnapshot) }
+enum TicketState {
+    Local(Option<ImmutableFileSnapshot>),
+    Remote(JobLease),
+}
 pub(super) struct Ticket {
-    lease: JobLease,
+    state: TicketState,
     deadline: AbsoluteDeadline,
     completed: u64,
     total: u64,
@@ -70,8 +146,39 @@ pub(super) struct Ticket {
     _thread_bound: core::marker::PhantomData<alloc::rc::Rc<()>>,
 }
 impl Ticket {
+    fn ready_local(
+        snapshot: ImmutableFileSnapshot,
+        notify_endpoint: u64,
+        deadline: AbsoluteDeadline,
+        path: &str,
+    ) -> Self {
+        let bytes = snapshot.file_bytes;
+        if notify_endpoint != 0 {
+            let _ = rustos_svc_runtime::ipc::notify_endpoint(notify_endpoint);
+        }
+        Self {
+            state: TicketState::Local(Some(snapshot)),
+            deadline,
+            completed: bytes,
+            total: bytes,
+            next_report: u64::MAX,
+            path: String::from(path),
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+    pub(super) fn is_ready(&self) -> bool {
+        matches!(self.state, TicketState::Local(_))
+    }
     pub(super) fn begin(path: &str, target_pid: u64, dirfd: u64, notify_endpoint: u64, deadline: AbsoluteDeadline) -> Result<Self, i32> {
         if path.is_empty() || path.len() > VFS_IPC_PATH_CAPACITY || path.as_bytes().contains(&0) { return Err(EINVAL); }
+        let tried_local = is_tmpfs_candidate(path, target_pid);
+        if tried_local {
+            match try_open_tmpfs_snapshot(path, target_pid, dirfd, deadline) {
+                Ok(snapshot) => return Ok(Self::ready_local(snapshot, notify_endpoint, deadline, path)),
+                Err(EOPNOTSUPP) => {}
+                Err(errno) => return Err(errno),
+            }
+        }
         let endpoint = rustos_svc_runtime::ipc::lookup_service_endpoint(IPC_SERVICE_VFSD);
         if endpoint < 0 { return Err((-endpoint) as i32); }
         let pid = syscall0(SYS_GETPID); let tid = syscall0(SYS_GETTID);
@@ -84,23 +191,36 @@ impl Ticket {
         let reply = rpc(endpoint as u64, &request, deadline)?;
         let id = match validate_response(&reply.response, request.op, 0, reply.count)? {
             SnapshotReply::Pending { id, .. } => id,
-            SnapshotReply::Failed(errno) => return Err(errno), SnapshotReply::Ready => return Err(EINVAL),
+            SnapshotReply::Failed(EOPNOTSUPP) if !tried_local => {
+                match try_open_tmpfs_snapshot(path, target_pid, dirfd, deadline) {
+                    Ok(snapshot) => return Ok(Self::ready_local(snapshot, notify_endpoint, deadline, path)),
+                    Err(errno) => return Err(errno),
+                }
+            }
+            SnapshotReply::Failed(errno) => return Err(errno),
+            SnapshotReply::Ready => return Err(EINVAL),
         };
         Ok(Self {
-            lease: JobLease { endpoint: endpoint as u64, active: true,
+            state: TicketState::Remote(JobLease { endpoint: endpoint as u64, active: true,
                 request: VfsExecutableSnapshotRequest { op: VFS_EXECUTABLE_SNAPSHOT_OP_POLL,
                     requester_pid: pid as u64, requester_tid: tid as u64, job_id: id,
-                    deadline_ns: deadline.end_ns(), ..VfsExecutableSnapshotRequest::default() } },
+                    deadline_ns: deadline.end_ns(), ..VfsExecutableSnapshotRequest::default() } }),
             deadline, completed: 0, total: 0, next_report: 64 * 1024 * 1024, path: String::from(path),
             _thread_bound: core::marker::PhantomData,
         })
     }
     pub(super) fn poll(&mut self) -> Result<Poll, i32> {
-        let mut reply = rpc(self.lease.endpoint, &self.lease.request, self.deadline)?;
-        match validate_response(&reply.response, self.lease.request.op, self.lease.request.job_id, reply.count)? {
-            SnapshotReply::Failed(errno) => { self.lease.active = false; Err(errno) }
+        let lease = match &mut self.state {
+            TicketState::Local(slot) => {
+                return slot.take().map(Poll::Ready).ok_or(EINVAL);
+            }
+            TicketState::Remote(lease) => lease,
+        };
+        let mut reply = rpc(lease.endpoint, &lease.request, self.deadline)?;
+        match validate_response(&reply.response, lease.request.op, lease.request.job_id, reply.count)? {
+            SnapshotReply::Failed(errno) => { lease.active = false; Err(errno) }
             SnapshotReply::Ready => {
-                self.lease.active = false;
+                lease.active = false;
                 if reply.response.file_bytes < self.completed || (self.total != 0 && self.total != reply.response.file_bytes) { return Err(EINVAL); }
                 let path = core::str::from_utf8(&reply.response.resolved_path[..reply.response.resolved_path_len as usize]).map_err(|_| EINVAL)?;
                 let resolved_path = String::from(path);
@@ -127,6 +247,12 @@ pub(super) fn open(path: &str, target_pid: u64, dirfd: u64, deadline: AbsoluteDe
     // read once. Without a wake the loop keeps its fixed cadence.
     let pacer = rustos_svc_runtime::completion_wait::CompletionPacer::new(IPC_SERVICE_VFSD);
     let mut ticket = Ticket::begin(path, target_pid, dirfd, pacer.endpoint(), deadline)?;
+    if ticket.is_ready() {
+        return match ticket.poll()? {
+            Poll::Ready(snapshot) => Ok(snapshot),
+            Poll::Pending => Err(EINVAL),
+        };
+    }
     loop {
         if pacer.event_driven() {
             let remaining = deadline.remaining_ns(rustos_svc_runtime::syscall::monotonic_nanos())

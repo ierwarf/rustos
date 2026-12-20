@@ -728,6 +728,7 @@ pub(super) fn reset_before_publication() {
     weight::reset_before_publication();
     super::pair::reset_before_publication();
     RUNNING_IDLE_CPU_MASK.store(0, Ordering::Release);
+    super::idle_poll::reset_before_publication();
     NONEMPTY_RQ_CPU_MASK.store(0, Ordering::Release);
     MAILBOX_PENDING_CPU_MASK.store(0, Ordering::Release);
     for slot in task_table::allocated_slots() {

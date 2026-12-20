@@ -140,6 +140,30 @@
   devmgrd route under the storage gate, then release it before calling the
   device owner. Memory mount overlays such as `/dev/shm` stay authoritative
   under the gate; compound namespace mutation paths are unchanged.
+- `FSYNC`/`fdatasync` split into an in-memory half and a device barrier.
+  The receive owner (vfsd has one receiver) runs admission and the in-memory
+  half itself: mapped and shared dirty pages of the file are written into its
+  volume under the storage owner, so the volume holds every write that
+  completed before the request. The remainder, `FsVolume::flush` (FAT metadata
+  writeback plus the storaged DVM barrier, unbounded device latency) needs no
+  vfsd state, so the receive owner releases the storage owner and moves the
+  exact one-shot reply capability and the volume `Arc` to the fsync lane
+  (`services/vfsd/src/fsync_lane.rs`, slot protocol `vfsd::reply_lane`: 2
+  workers, 8 slots, started on the first barrier). Unrelated requests to any
+  volume or namespace are then served while the barrier runs. The lane replies
+  only after the flush returns; a barrier is never acknowledged early. This
+  requires the caller to use `ReplyAuthority::Detachable` (queued transport)
+  for `VFS_IPC_OP_FSYNC`; every other vfsd operation keeps the receive-thread
+  rendezvous. A saturated or unstartable lane makes the receive owner run the
+  same flush inline (slower, equally correct). A caller that died or timed out
+  leaves a retired reply capability: the worker still finishes the barrier,
+  treats the reply as `CallerGone` and frees the slot. Memory-backed volumes
+  (tmpfs) flush inline since their flush is a no-op. Residual couplings: the
+  in-memory half still runs on the receive owner and writes mapped dirty
+  pages through the volume (which can itself issue device writes when the FAT
+  write-back cache is full), and `FatVolume::flush` holds the volume's own
+  filesystem and device locks across the barrier, so an *uncached* operation on
+  the same FAT volume still waits for it.
 - `mount`/`umount2` route to vfsd and currently return `EOPNOTSUPP` when
   no actual dynamic mount operation is available. Do not return false success
   by changing only cache epochs, or reintroduce generic-app ring0 mount policy.
@@ -454,7 +478,9 @@ the read-only accelerator; TmpFs has it (next section).
   events or lifecycle queue overflow, `execute_verified` / `verify_all_owners`
   probes kernel process incarnations (`LIFECYCLE_BROKER_MODE_PROBE_PIDS`,
   `VfsPolicy`-only, cached for `LIVENESS_RECHECK_NS`) on conflict/overflow and
-  drops dead or pid-reused owners. Checkpoint decision: the lock table is
+  drops dead or pid-reused owners. The probe uses the live slot and non-wrapping
+  generation, not MM visibility: exec reservation and staging preserve ownership.
+  Checkpoint decision: the lock table is
   intentionally not checkpointed (locks die with a `vfsd` restart just as the
   kernel would drop them with the open descriptions, and clients re-take them
   after reopening).

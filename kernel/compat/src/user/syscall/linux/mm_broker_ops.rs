@@ -37,8 +37,9 @@ use rustos_user_abi::syscall::{ServiceCapability,
     MM_BROKER_OP_MAP_MEMFD_SHARED, MM_BROKER_OP_PROTECT, MM_BROKER_OP_QUERY_LAYOUT, MM_BROKER_OP_QUERY_CONFLICT,
     MM_BROKER_OP_MOVE, MM_BROKER_OP_UNMAP, MM_BROKER_PATH_CAPACITY, VFS_DEVICE_ACCESS_DRM_COMPAT,
     VFS_IPC_PAYLOAD_CAPACITY, RustosMmLibraryBindBrokerResult,
-    MM_BROKER_FLAG_NO_STORAGE_WAIT, MM_BROKER_OP_PREPARE_RESIDENT, MM_BROKER_STATUS_NOT_RESIDENT,
-    SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED,
+    MM_BROKER_FLAG_NO_STORAGE_WAIT, MM_BROKER_OP_PREPARE_RESIDENT, MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT,
+    MM_BROKER_STATUS_NOT_RESIDENT, RustosTmpfsExecSnapshotResult,
+    SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED, VFS_IPC_PATH_CAPACITY,
 };
 
 use rustos_user_abi::pager::MM_BROKER_OP_SET_ANON_POLICY;
@@ -82,7 +83,9 @@ pub(super) fn syscall_linux_rustos_mm_broker(args_ptr: u64) -> u64 {
     let has_mapping_policy =
         ipc_ops::current_process_has_service_capability(ServiceCapability::LinuxSyscallPolicy);
     let owns_pager_endpoint = current_process_owns_pager_endpoint();
-    if !has_mapping_policy && !owns_pager_endpoint {
+    let has_loader =
+        ipc_ops::current_process_has_service_capability(ServiceCapability::ProcessLoader);
+    if !has_mapping_policy && !owns_pager_endpoint && !has_loader {
         return linux_errno(LINUX_EPERM);
     }
 
@@ -93,22 +96,25 @@ pub(super) fn syscall_linux_rustos_mm_broker(args_ptr: u64) -> u64 {
     if args.abi_version != MM_BROKER_ABI_VERSION {
         return linux_errno(LINUX_EINVAL);
     }
-    let authorized = if args.op == MM_BROKER_OP_SET_ANON_POLICY {
-        owns_pager_endpoint
-    } else {
-        has_mapping_policy
+    let authorized = match args.op {
+        MM_BROKER_OP_SET_ANON_POLICY => owns_pager_endpoint,
+        MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT => has_loader,
+        _ => has_mapping_policy,
     };
     if !authorized {
         return linux_errno(LINUX_EPERM);
     }
 
-    // Every operation except the pager's own policy publication acts on a
-    // process on behalf of one live request. The kernel, not syscalld's
-    // `target_pid`, decides which MM that is: the guard holds the request's
-    // lease open (the caller cannot observe the end of its call mid-effect)
-    // and yields the process/MM generations captured when the caller asked.
+    // Every operation except the pager's own policy publication and loaderd's
+    // kernel-tmpfs executable snapshot acts on a process on behalf of one live
+    // request. The kernel, not syscalld's `target_pid`, decides which MM that
+    // is: the guard holds the request's lease open (the caller cannot observe
+    // the end of its call mid-effect) and yields the process/MM generations
+    // captured when the caller asked.
     let result = if args.op == MM_BROKER_OP_SET_ANON_POLICY {
         broker_set_anon_policy(&args)
+    } else if args.op == MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT {
+        broker_tmpfs_exec_snapshot(&args)
     } else {
         match mm_request_lease::begin_apply(args.ticket, args.target_pid) {
             Err(mm_request_lease::LeaseRefusal::NoRequest) => Err(LINUX_ESRCH),
@@ -126,6 +132,75 @@ pub(super) fn syscall_linux_rustos_mm_broker(args_ptr: u64) -> u64 {
             linux_errno(errno)
         }
     }
+}
+
+/// `ProcessLoader`-gated authoritative snapshot of a Ring 0 kernel tmpfs
+/// executable into a fresh, terminally sealed read-only memfd installed in
+/// the caller's descriptor table.
+fn broker_tmpfs_exec_snapshot(args: &RustosMmBrokerArgs) -> Result<(), i64> {
+    use core::mem::size_of;
+    use kernel_object::api::handle::{FileHandleRights, HandleRights};
+    if args.flags != 0
+        || args.mmap_flags != 0
+        || args.offset != 0
+        || args.ticket != 0
+        || args.addr == 0
+        || args.len == 0
+        || args.len as usize > VFS_IPC_PATH_CAPACITY
+        || args.out_ptr == 0
+        || args.out_len as usize != size_of::<RustosTmpfsExecSnapshotResult>()
+    {
+        return Err(LINUX_EINVAL);
+    }
+    if args.deadline_ns != 0 && crate::arch::rtc::monotonic_nanos() >= args.deadline_ns {
+        return Err(LINUX_ETIMEDOUT);
+    }
+    validate_user_write_as(args.out_ptr, size_of::<RustosTmpfsExecSnapshotResult>())?;
+    let mut path_buf = [0_u8; VFS_IPC_PATH_CAPACITY];
+    let path_len = args.len as usize;
+    read_user_bytes(args.addr, &mut path_buf[..path_len])?;
+    let raw_path = core::str::from_utf8(&path_buf[..path_len]).map_err(|_| LINUX_EINVAL)?;
+    let snapshot = super::kernel_vfs::open_tmpfs_exec_snapshot(
+        args.target_pid,
+        args.fd,
+        raw_path,
+        args.prot,
+    )?;
+    if snapshot.canonical.len() > VFS_IPC_PATH_CAPACITY {
+        return Err(LINUX_EINVAL);
+    }
+    let fd = multitask::with_current_user_process_state_mut(|_, _, state| {
+        state
+            .handles_mut()
+            .install_with_open_flags_and_rights(
+                KernelHandle::Memfd(snapshot.memfd),
+                linux_abi::O_CLOEXEC,
+                HandleRights::Memfd(FileHandleRights::READ),
+            )
+            .ok_or(LINUX_EMFILE)
+    })
+    .unwrap_or(Err(LINUX_EBADF))?;
+    let mut out = RustosTmpfsExecSnapshotResult {
+        fd: i32::try_from(fd).map_err(|_| {
+            let _ = multitask::with_current_user_process_state_mut(|_, _, state| {
+                state.handles_mut().close(fd)
+            });
+            LINUX_EMFILE
+        })?,
+        resolved_path_len: snapshot.canonical.len() as u32,
+        file_bytes: snapshot.file_bytes,
+        mount_generation: snapshot.mount_id,
+        resolved_path: [0; VFS_IPC_PATH_CAPACITY],
+    };
+    out.resolved_path[..snapshot.canonical.len()]
+        .copy_from_slice(snapshot.canonical.as_bytes());
+    if let Err(errno) = write_user_bytes(args.out_ptr, as_bytes(&out)) {
+        let _ = multitask::with_current_user_process_state_mut(|_, _, state| {
+            state.handles_mut().close(fd)
+        });
+        return Err(errno);
+    }
+    Ok(())
 }
 
 pub(super) fn execute_mm_broker_op(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {

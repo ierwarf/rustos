@@ -396,47 +396,73 @@ impl<D: BlockDevice> FatVolume<D> {
             return Ok(0);
         }
         let id = map.identity();
-        let (hook, retired_obj, revoked_overlap) = {
+        let needs_preflush = {
+            let dev = self.device.lock();
+            dev.write_batch.is_some()
+                && dev.dirty.resident_bytes().saturating_add(data.len()) >= crate::DIRTY_CACHE_BYTES
+        };
+        if needs_preflush {
+            self.device.flush_dirty_unlocked().map_err(RangeError::Io)?;
+        }
+        let ranges = map.ranges();
+        let mut index = ranges.partition_point(|r| r.offset <= offset).saturating_sub(1);
+        let mut done = 0usize;
+        let mut flushed_once = false;
+        let mut hook = None;
+        let mut retired_obj = None;
+        let mut revoked_overlap = Vec::new();
+        while done < data.len() {
             let mut dev = self.device.lock();
             if dev.identity != id.volume || !dev.write_maps.is_current(id.object, id.generation) {
                 return Err(RangeError::Stale);
             }
-            let hook = dev.clean_cache_retire;
-            let retired_obj = dev.maps.remove_object(id.object);
-            let mut revoked_overlap = Vec::new();
-            let ranges = map.ranges();
-            let mut index = ranges.partition_point(|r| r.offset <= offset).saturating_sub(1);
-            let mut done = 0usize;
-            while done < data.len() {
-                let position = offset + done as u64;
-                let range = ranges.get(index).ok_or(RangeError::Invalid)?;
-                let delta = position.checked_sub(range.offset).ok_or(RangeError::Invalid)?;
-                let remaining = range.len.checked_sub(delta).ok_or(RangeError::Invalid)?;
-                let take = (data.len() - done)
-                    .min(usize::try_from(remaining.min(usize::MAX as u64)).map_err(|_| RangeError::Invalid)?);
-                if take == 0 {
-                    return Err(RangeError::Invalid);
-                }
-                let RangeKind::Data { device_offset } = range.kind else {
-                    return Err(RangeError::Invalid);
-                };
-                let dev_pos = device_offset.checked_add(delta).ok_or(RangeError::Invalid)?;
-                if !dev.maps.is_empty() {
-                    dev.maps.revoke_into(
-                        dev_pos,
-                        dev_pos + take as u64,
-                        hook.is_some().then_some(&mut revoked_overlap),
-                    );
-                }
+            if done == 0 && retired_obj.is_none() {
+                hook = dev.clean_cache_retire;
+                retired_obj = dev.maps.remove_object(id.object);
+            }
+            let position = offset + done as u64;
+            let range = ranges.get(index).ok_or(RangeError::Invalid)?;
+            let delta = position.checked_sub(range.offset).ok_or(RangeError::Invalid)?;
+            let remaining = range.len.checked_sub(delta).ok_or(RangeError::Invalid)?;
+            let take = (data.len() - done)
+                .min(usize::try_from(remaining.min(usize::MAX as u64)).map_err(|_| RangeError::Invalid)?);
+            if take == 0 {
+                return Err(RangeError::Invalid);
+            }
+            let RangeKind::Data { device_offset } = range.kind else {
+                return Err(RangeError::Invalid);
+            };
+            let dev_pos = device_offset.checked_add(delta).ok_or(RangeError::Invalid)?;
+            if !dev.maps.is_empty() {
+                dev.maps.revoke_into(
+                    dev_pos,
+                    dev_pos + take as u64,
+                    hook.is_some().then_some(&mut revoked_overlap),
+                );
+            }
+            let written = if dev.write_batch.is_some() {
+                dev.write_span_step(dev_pos, &data[done..done + take], None, flushed_once)
+                    .map_err(RangeError::Io)?
+            } else {
                 dev.write_span(dev_pos, &data[done..done + take], None)
                     .map_err(RangeError::Io)?;
-                done += take;
+                take
+            };
+            done += written;
+            flushed_once = false;
+            if written > 0 {
+                dev.append_cursor = None;
+                dev.file_pages.observe(0);
+            }
+            if written == take {
                 index += 1;
             }
-            dev.append_cursor = None;
-            dev.file_pages.observe(0);
-            (hook, retired_obj, revoked_overlap)
-        };
+            if done < data.len() && written < take {
+                drop(dev);
+                self.device.flush_dirty_unlocked().map_err(RangeError::Io)?;
+                flushed_once = true;
+            }
+        }
         if let Some(hook) = hook {
             if retire_self_clean_cache
                 && let Some(gen_num) = retired_obj

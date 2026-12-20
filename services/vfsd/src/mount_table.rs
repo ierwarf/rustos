@@ -232,6 +232,23 @@ pub trait ReadMapSupport: Send + Sync {
         retire_hook: Option<fn(u64, u64, u64)>,
         use_local_file_pages: bool,
     );
+    /// Single-lookup open/create returning creation state and parent node id
+    /// when the backing volume supports it (FAT).
+    fn open_prepare_detailed(
+        &self,
+        _path: &str,
+        _opts: storage_core::fs::FsOpenOptions,
+    ) -> Option<Result<storage_fat::FatOpenOutcome, storage_core::fs::FsError>> {
+        None
+    }
+    /// Single-lookup metadata + parent node id when the backing volume
+    /// supports it (FAT).
+    fn metadata_and_parent(
+        &self,
+        _path: &str,
+    ) -> Option<Result<(storage_core::fs::FsMetadata, u64), storage_core::fs::FsError>> {
+        None
+    }
 }
 
 impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
@@ -304,6 +321,21 @@ impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
         use_local_file_pages: bool,
     ) {
         FatVolume::configure_clean_cache(self, retire_hook, use_local_file_pages);
+    }
+
+    fn open_prepare_detailed(
+        &self,
+        path: &str,
+        opts: storage_core::fs::FsOpenOptions,
+    ) -> Option<Result<storage_fat::FatOpenOutcome, storage_core::fs::FsError>> {
+        Some(FatVolume::open_prepare_detailed(self, path, opts))
+    }
+
+    fn metadata_and_parent(
+        &self,
+        path: &str,
+    ) -> Option<Result<(storage_core::fs::FsMetadata, u64), storage_core::fs::FsError>> {
+        Some(FatVolume::metadata_and_parent(self, path))
     }
 }
 
@@ -620,11 +652,52 @@ impl MountTable {
     /// table is the disk's error and assigns nothing.
     pub fn mount_extra_disk<D: BlockDevice + Send + 'static>(
         &mut self,
+        shared_dev: SharedBlockDevice<D>,
+        device_read_only: bool,
+        storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+    ) -> Result<(), i32> {
+        self.mount_extra_disk_with_barrier(
+            shared_dev,
+            device_read_only,
+            storage_epoch,
+            clean_cache_retire,
+            use_local_file_pages,
+            None,
+        )
+    }
+
+    pub fn mount_extra_disk_with_barrier<D: BlockDevice + Send + 'static>(
+        &mut self,
+        shared_dev: SharedBlockDevice<D>,
+        device_read_only: bool,
+        storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+        barrier: Option<storage_fat::BarrierFn>,
+    ) -> Result<(), i32> {
+        self.mount_extra_disk_with_decoupled_io(
+            shared_dev,
+            device_read_only,
+            storage_epoch,
+            clean_cache_retire,
+            use_local_file_pages,
+            barrier,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_extra_disk_with_decoupled_io<D: BlockDevice + Send + 'static>(
+        &mut self,
         mut shared_dev: SharedBlockDevice<D>,
         device_read_only: bool,
         storage_epoch: u64,
         clean_cache_retire: Option<fn(u64, u64, u64)>,
         use_local_file_pages: bool,
+        barrier: Option<storage_fat::BarrierFn>,
+        write_batch: Option<(storage_fat::WriteBatchFn, usize)>,
     ) -> Result<(), i32> {
         let total_blocks = shared_dev.block_count();
         let partitions = detect_partitions(&mut shared_dev).map_err(map_storage_error)?;
@@ -637,6 +710,8 @@ impl MountTable {
                 clean_cache_retire,
                 use_local_file_pages,
                 false,
+                barrier,
+                write_batch,
             );
             return Ok(());
         }
@@ -649,6 +724,8 @@ impl MountTable {
                 clean_cache_retire,
                 use_local_file_pages,
                 false,
+                barrier.clone(),
+                write_batch.clone(),
             ) {
                 break;
             }
@@ -683,16 +760,22 @@ impl MountTable {
         clean_cache_retire: Option<fn(u64, u64, u64)>,
         use_local_file_pages: bool,
         dirty_cache: bool,
+        barrier: Option<storage_fat::BarrierFn>,
+        write_batch: Option<(storage_fat::WriteBatchFn, usize)>,
     ) -> bool {
         let key = Self::volume_key(&dev, &part);
         let Some(letter) = self.letters.letter_for(key) else {
             return false;
         };
         let park = dev.park();
+        let block_size = dev.logical_block_size();
+        let sliced_wb =
+            slice_write_batch(write_batch.as_ref(), block_size, part.start_lba, part.block_count);
         let mounted = BlockSlice::new(dev, part.start_lba, part.block_count)
             .map_err(map_storage_error)
             .and_then(|slice| {
                 FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                    .map(|vol| vol.with_barrier(barrier).with_write_batch(sliced_wb))
                     .map_err(map_fat_err_to_errno)
             });
         match mounted {
@@ -825,30 +908,77 @@ impl MountTable {
 
     pub fn mount_fat_disk_with_clean_cache<D: BlockDevice + Send + 'static>(
         &mut self,
-        mut shared_dev: SharedBlockDevice<D>,
+        shared_dev: SharedBlockDevice<D>,
         device_read_only: bool,
         storage_epoch: u64,
         clean_cache_retire: Option<fn(u64, u64, u64)>,
         use_local_file_pages: bool,
     ) -> Result<DataMountStatus, i32> {
+        self.mount_fat_disk_with_barrier(
+            shared_dev,
+            device_read_only,
+            storage_epoch,
+            clean_cache_retire,
+            use_local_file_pages,
+            None,
+        )
+    }
+
+    pub fn mount_fat_disk_with_barrier<D: BlockDevice + Send + 'static>(
+        &mut self,
+        shared_dev: SharedBlockDevice<D>,
+        device_read_only: bool,
+        storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+        barrier: Option<storage_fat::BarrierFn>,
+    ) -> Result<DataMountStatus, i32> {
+        self.mount_fat_disk_with_decoupled_io(
+            shared_dev,
+            device_read_only,
+            storage_epoch,
+            clean_cache_retire,
+            use_local_file_pages,
+            barrier,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_fat_disk_with_decoupled_io<D: BlockDevice + Send + 'static>(
+        &mut self,
+        mut shared_dev: SharedBlockDevice<D>,
+        device_read_only: bool,
+        storage_epoch: u64,
+        clean_cache_retire: Option<fn(u64, u64, u64)>,
+        use_local_file_pages: bool,
+        barrier: Option<storage_fat::BarrierFn>,
+        write_batch: Option<(storage_fat::WriteBatchFn, usize)>,
+    ) -> Result<DataMountStatus, i32> {
         let park = shared_dev.park();
+        let block_size = shared_dev.logical_block_size();
         let total_blocks = shared_dev.block_count();
         let partitions = detect_partitions(&mut shared_dev).map_err(map_storage_error)?;
         let table = self;
         let mut data = DataMountStatus::NotConfigured;
         if partitions.is_empty() {
+            let sliced_wb = slice_write_batch(write_batch.as_ref(), block_size, 0, total_blocks);
             let slice =
                 BlockSlice::new(shared_dev, 0, total_blocks).map_err(map_storage_error)?;
             let vol = FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                .map(|vol| vol.with_barrier(barrier).with_write_batch(sliced_wb))
                 .map_err(map_fat_err_to_errno)?;
             vol.configure_clean_cache(clean_cache_retire, use_local_file_pages);
             let vol = Arc::new(vol);
             table.mount("/", vol.clone(), Some(vol), storage_epoch);
         } else if partitions.len() == 1 {
             let p0 = partitions[0];
+            let sliced_wb =
+                slice_write_batch(write_batch.as_ref(), block_size, p0.start_lba, p0.block_count);
             let slice = BlockSlice::new(shared_dev, p0.start_lba, p0.block_count)
                 .map_err(map_storage_error)?;
             let vol = FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                .map(|vol| vol.with_barrier(barrier).with_write_batch(sliced_wb))
                 .map_err(map_fat_err_to_errno)?;
             vol.configure_clean_cache(clean_cache_retire, use_local_file_pages);
             let vol = Arc::new(vol);
@@ -866,9 +996,12 @@ impl MountTable {
 
             let p1 = partitions[1];
             let extra_dev = shared_dev.clone();
+            let sliced_wb =
+                slice_write_batch(write_batch.as_ref(), block_size, p1.start_lba, p1.block_count);
             let volume = BlockSlice::new(shared_dev, p1.start_lba, p1.block_count)
                 .map_err(map_storage_error)
                 .and_then(|slice| FatVolume::new_with_park_and_mode(slice, park, device_read_only)
+                    .map(|vol| vol.with_barrier(barrier.clone()).with_write_batch(sliced_wb))
                     .map_err(map_fat_err_to_errno));
             data = match volume {
                 Ok(volume) => {
@@ -899,6 +1032,8 @@ impl MountTable {
                     clean_cache_retire,
                     use_local_file_pages,
                     true,
+                    barrier.clone(),
+                    write_batch.clone(),
                 ) {
                     break;
                 }
@@ -907,6 +1042,33 @@ impl MountTable {
         table.data_mount = data;
         Ok(data)
     }
+}
+
+/// Adapts a disk-absolute `WriteBatchFn` to a partition slice by validating
+/// every run against `[0, block_count)` and offsetting its LBA by `start_lba`.
+fn slice_write_batch(
+    base: Option<&(storage_fat::WriteBatchFn, usize)>,
+    block_size: usize,
+    start_lba: u64,
+    block_count: u64,
+) -> Option<(storage_fat::WriteBatchFn, usize)> {
+    let (wb, max_bytes) = base?;
+    if start_lba == 0 {
+        return Some((wb.clone(), *max_bytes));
+    }
+    let wb = wb.clone();
+    let wrapped: storage_fat::WriteBatchFn = Arc::new(move |group| {
+        storage_core::validate_write_batch(block_size, block_count, group)?;
+        let mut translated = [BlockWrite { lba: 0, bytes: &[] }; storage_core::MAX_WRITE_RUNS];
+        for (out, run) in translated.iter_mut().zip(group) {
+            let lba = start_lba
+                .checked_add(run.lba)
+                .ok_or(storage_core::StorageError::InvalidInput)?;
+            *out = BlockWrite { lba, bytes: run.bytes };
+        }
+        wb(&translated[..group.len()])
+    });
+    Some((wrapped, *max_bytes))
 }
 
 pub fn map_fat_err_to_errno(err: FatError) -> i32 {
@@ -944,6 +1106,9 @@ pub fn cache_key_for_mount(mount_id: u64, case_policy: CasePolicy, rel_path: &st
 /// `O(log n + matches)` range walk where a `retain` over the whole map cost
 /// `O(n)` on every rename and rmdir.
 pub fn descendant_keys<V>(map: &BTreeMap<CacheKey, V>, key: &CacheKey) -> Vec<CacheKey> {
+    if map.is_empty() {
+        return Vec::new();
+    }
     if key.1.is_empty() {
         return map
             .range((key.0, String::new())..)

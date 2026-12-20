@@ -38,7 +38,7 @@ def archive(entries):
 
 def run(args):
     repo = Path(__file__).resolve().parents[2]
-    kernel = repo / "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.bzImage"
+    kernel = args.kernel or repo / "driver-domains/linux/out/artifacts/rustos-linux-dvm-x86_64.bzImage"
     compiler = repo / "driver-domains/linux/out/buildroot-output/host/bin/x86_64-buildroot-linux-musl-cc"
     binary = args.binary.resolve(strict=True)
     kernel.resolve(strict=True)
@@ -49,7 +49,8 @@ def run(args):
     archived_kernel.write_bytes(kernel.read_bytes())
     binary_bytes = binary.read_bytes()
     subprocess.run([str(compiler), "-static", "-Os", "-Wall", "-Wextra", "-Werror",
-                    str(repo / "tools/bench/linux_init.c"), "-o", str(init)], check=True)
+                    f"-DEXPECTED_VCPUS={args.vcpus}", str(repo / "tools/bench/linux_init.c"),
+                    "-o", str(init)], check=True)
     needed = subprocess.run(["ldd", str(binary)], check=True, text=True, capture_output=True).stdout
     libraries = {}
     for line in needed.splitlines():
@@ -93,12 +94,27 @@ def run(args):
         entries.append((name.lstrip("/"), stat.S_IFREG | 0o755, payload, 0, 0))
     initramfs = directory / "initramfs.cpio.gz"
     initramfs.write_bytes(gzip.compress(archive(entries), mtime=0))
-    command = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,hpet=on",
-               "-cpu", "host,+x2apic,+invtsc", "-smp", str(args.vcpus),
-               "-m", "2048M,maxmem=3G,slots=2", "-nodefaults", "-display", "none", "-monitor", "none",
-               "-serial", "stdio", "-no-reboot", "-kernel", str(archived_kernel), "-initrd", str(initramfs),
-               "-append", "console=ttyS0 rdinit=/init panic=-1 quiet"]
-    metadata = {"v": 1, "suite": args.suite, "vcpus": args.vcpus, "cpu": "host,+x2apic,+invtsc", "memory_mib": 2048,
+    log = directory / "guest.log"
+    cmdline = "console=ttyS0 rdinit=/init panic=-1 quiet"
+    if args.cloud_hypervisor:
+        vmm = args.cloud_hypervisor.resolve(strict=True)
+        if ',' in str(log):
+            raise ValueError('Cloud Hypervisor serial path contains an option delimiter')
+        command = [str(vmm), "--cpus", f"boot={args.vcpus},max={args.vcpus}", "--memory", "size=2048M",
+                   "--kernel", str(archived_kernel), "--initramfs", str(initramfs), "--cmdline", cmdline,
+                   "--console", "off", "--serial", f"file={log}"]
+        backend, cpu, vmm_digest = 'cloud-hypervisor', 'host', digest(vmm)
+    else:
+        # Standalone diagnostic only, never an interchangeable CH comparator.
+        cpu = "host,+x2apic,+invtsc"
+        command = ["qemu-system-x86_64", "-machine", "q35,accel=kvm,hpet=on",
+                   "-cpu", cpu, "-smp", str(args.vcpus),
+                   "-m", "2048M,maxmem=3G,slots=2", "-nodefaults", "-display", "none", "-monitor", "none",
+                   "-serial", "stdio", "-no-reboot", "-kernel", str(archived_kernel), "-initrd", str(initramfs),
+                   "-append", cmdline]
+        backend, vmm_digest = 'qemu', None
+    metadata = {"v": 2, "suite": args.suite, "vcpus": args.vcpus, "cpu": cpu, "memory_mib": 2048,
+                "vmm": backend, "vmm_sha256": vmm_digest,
                 "kernel_sha256": digest(archived_kernel), "ipcbench_sha256": hashlib.sha256(binary_bytes).hexdigest(),
                 "init_sha256": digest(init), "initramfs_sha256": digest(initramfs),
                 "libraries": {name: hashlib.sha256(payload).hexdigest() for name, payload in library_bytes.items()},
@@ -107,17 +123,21 @@ def run(args):
                 "host_boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
     # Copy the actual app rather than relying only on a mutable build path.
     (directory / "ipcbench.elf").write_bytes(binary_bytes)
-    log = directory / "guest.log"
     try:
-        with log.open("wb") as output:
-            result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=120)
+        console = directory / 'vmm.log' if args.cloud_hypervisor else log
+        with console.open("wb") as output:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, timeout=120)
         metadata["exit_code"] = result.returncode
     except subprocess.TimeoutExpired:
         metadata["timeout"] = True
     (directory / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(f"linux-baseline archive={directory}")
-    transcript = log.read_text(errors="replace")
-    if metadata.get("exit_code") != 0 or "linux-baseline: child-complete v=1" not in transcript:
+    transcript = log.read_text(errors="replace").splitlines() if log.is_file() else []
+    if (metadata.get("exit_code") != 0 or transcript.count("linux-baseline: child-complete v=1") != 1
+            or [s for s in transcript if s.startswith('linux-baseline: affinity-cpus=')] !=
+            [f'linux-baseline: affinity-cpus={args.vcpus}']
+            or (args.cloud_hypervisor and digest(vmm) != vmm_digest)):
         raise RuntimeError(f"Linux guest failed; inspect {log}")
     print(f"linux-baseline log={log}")
 
@@ -125,6 +145,8 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--cloud-hypervisor", type=Path)
+    parser.add_argument("--kernel", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--vcpus", type=int, choices=(1, 8), required=True)
     parser.add_argument("--suite", choices=("core_syscalls", "core_chrome", "core_abi", "core_seek", "core_memory", "core_data", "core_socket_buffered", "core_state", "core_lifecycle", "core_scheduler", "core_readiness", "core_readiness_placement"), required=True)

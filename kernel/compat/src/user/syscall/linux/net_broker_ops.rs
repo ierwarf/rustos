@@ -2,7 +2,8 @@ use super::*;
 
 use rustos_user_abi::syscall::{
     NET_BROKER_BATCH_BUFFER_BYTES, NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_BATCH_RX_OFFSET,
-    NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
+    NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_JOB_SESSION_CHARGE,
+    NET_BROKER_OP_JOB_SESSION_RELEASE, NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
     NET_BROKER_OP_PACKET_LEASE_RESET, NET_BROKER_OP_PACKET_LEASE_REVOKE,
     NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
     NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PACKET_TX_CAPS, NET_BROKER_OP_PACKET_HOST_SESSION,
@@ -29,6 +30,8 @@ pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
 
 fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     match args.op {
+        NET_BROKER_OP_JOB_SESSION_CHARGE => broker_job_session_charge(args),
+        NET_BROKER_OP_JOB_SESSION_RELEASE => broker_job_session_release(args),
         NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION | NET_BROKER_OP_PREPARE_SOCKET_SEEDED =>
             broker_prepare_socket_publication(args),
         NET_BROKER_OP_READINESS_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
@@ -85,6 +88,49 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
         NET_BROKER_OP_PACKET_LEASE_RESET => broker_packet_lease_reset(args),
         _ => Err(LINUX_EINVAL),
     }
+}
+
+/// Per-boot monotonic nonce generator for direct `netd` Job session charges.
+/// Serializes only the fast `job_charge_client_session_token` call so
+/// concurrent `netd` RPC workers can never arrive out of nonce order and trip
+/// `token <= owner.high_watermark`. Reuses `PROCESS_TABLE.session_tokens`, so
+/// `rootd`'s existing `job_drain_client_session_tokens` reclaims every charge
+/// on `netd` exit or restart.
+static NET_DIRECT_CHARGE_NONCE: spin::Mutex<u64> = spin::Mutex::new(0);
+
+fn broker_job_session_charge(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    if args.arg0 == 0 || [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 5] {
+        return Err(LINUX_EINVAL);
+    }
+    let client_pid = args.process_id;
+    let netd_pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
+    let _ = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
+        .filter(|(owner, _)| *owner == netd_pid)
+        .ok_or(LINUX_EPERM)?;
+    let job = multitask::process_job(client_pid).ok_or(LINUX_ESRCH)?;
+    let mut nonce_guard = NET_DIRECT_CHARGE_NONCE.lock();
+    let nonce = nonce_guard.checked_add(1).ok_or(LINUX_EOVERFLOW)?;
+    multitask::job_charge_client_session_token(netd_pid, nonce, client_pid, job)
+        .map_err(super::job_ops::job_error_errno)?;
+    *nonce_guard = nonce;
+    Ok(nonce)
+}
+
+fn broker_job_session_release(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
+    if args.arg0 == 0 || [args.arg2, args.arg3, args.arg4, args.arg5] != [0; 4] {
+        return Err(LINUX_EINVAL);
+    }
+    let netd_pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
+    let _ = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
+        .filter(|(owner, _)| *owner == netd_pid)
+        .ok_or(LINUX_EPERM)?;
+    if args.process_id != netd_pid {
+        return Err(LINUX_EPERM);
+    }
+    let expected_job = (args.arg1 != 0).then(|| multitask::JobId::from_raw(args.arg1));
+    let released = multitask::job_release_client_session_token(netd_pid, args.arg0, expected_job)
+        .map_err(super::job_ops::job_error_errno)?;
+    Ok(u64::from(released.is_some()))
 }
 
 /// Moves initial netd socket references into the exact reply message.

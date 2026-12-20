@@ -14,7 +14,7 @@ use super::{
     handoff_queue::{FirstTurnHandoff, SlotHandoffQueue},
     MAX_ATOMIC_ACTIVATION_HANDOFFS, MAX_LATENCY_HANDOFF_HINTS,
 };
-use nucleus_core::util::lockdep::{LockClass, MAX_TRACKED_CPUS};
+use nucleus_core::util::{cache_padded::CachePadded, lockdep::{LockClass, MAX_TRACKED_CPUS}};
 use crate::multitask::irq_leaf::{Guard, IrqLeaf};
 
 /// Lock-free "this CPU may have a committed cohort activation waiting".
@@ -32,8 +32,32 @@ use crate::multitask::irq_leaf::{Guard, IrqLeaf};
 /// dispatch paid before - while a stale `false` would lose an activation, and
 /// cannot arise: the only publisher of new work sets the flag under the same
 /// lock the consumer must take to clear it.
-static ATOMIC_ACTIVATION_PENDING: [AtomicBool; MAX_TRACKED_CPUS] =
-    [const { AtomicBool::new(false) }; MAX_TRACKED_CPUS];
+/// Cache-padded per-CPU hot dispatch bytes so independent CPUs never bounce a
+/// shared 64-byte line on every dispatch transition.
+#[repr(C, align(64))]
+struct CpuDispatchHot {
+    system_dispatch_streak: AtomicU8,
+    latency_handoff_streak: AtomicU8,
+    hints_present: AtomicU8,
+    ready_validation_turn: AtomicU8,
+}
+
+impl CpuDispatchHot {
+    const fn new() -> Self {
+        Self {
+            system_dispatch_streak: AtomicU8::new(0),
+            latency_handoff_streak: AtomicU8::new(0),
+            hints_present: AtomicU8::new(0),
+            ready_validation_turn: AtomicU8::new(0),
+        }
+    }
+}
+
+static CPU_DISPATCH_HOT: [CpuDispatchHot; MAX_TRACKED_CPUS] =
+    [const { CpuDispatchHot::new() }; MAX_TRACKED_CPUS];
+
+static ATOMIC_ACTIVATION_PENDING: [CachePadded<AtomicBool>; MAX_TRACKED_CPUS] =
+    [const { CachePadded::new(AtomicBool::new(false)) }; MAX_TRACKED_CPUS];
 
 /// Called by the enqueueing CPU while it holds `cpu`'s policy lock.
 pub(super) fn publish_atomic_activation_pending(cpu: usize) {
@@ -70,17 +94,12 @@ pub(super) fn test_published_atomic_activation_pending(cpu: usize) -> bool {
 /// keeps them outside the hint lock so an otherwise exact handoff does not
 /// acquire a queue lock merely to update two bytes; host fixtures retain the
 /// fields in `CpuDispatchPolicy` for isolated state-machine tests.
-static SYSTEM_DISPATCH_STREAK: [AtomicU8; MAX_TRACKED_CPUS] =
-    [const { AtomicU8::new(0) }; MAX_TRACKED_CPUS];
-static LATENCY_HANDOFF_STREAK: [AtomicU8; MAX_TRACKED_CPUS] =
-    [const { AtomicU8::new(0) }; MAX_TRACKED_CPUS];
-
 pub(super) fn system_dispatch_streak(cpu: usize) -> u8 {
-    SYSTEM_DISPATCH_STREAK[cpu].load(Ordering::Relaxed)
+    CPU_DISPATCH_HOT[cpu].system_dispatch_streak.load(Ordering::Relaxed)
 }
 
 pub(super) fn latency_handoff_streak(cpu: usize) -> u8 {
-    LATENCY_HANDOFF_STREAK[cpu].load(Ordering::Relaxed)
+    CPU_DISPATCH_HOT[cpu].latency_handoff_streak.load(Ordering::Relaxed)
 }
 
 /// Any successful priority arm can satisfy a spawn's first turn. Borrow the
@@ -121,8 +140,8 @@ pub(super) fn record_completed_choice(cpu: usize, system_class: bool, latency_ha
 }
 
 pub(super) fn store_dispatch_streaks(cpu: usize, system: u8, latency: u8) {
-    SYSTEM_DISPATCH_STREAK[cpu].store(system, Ordering::Relaxed);
-    LATENCY_HANDOFF_STREAK[cpu].store(latency, Ordering::Relaxed);
+    CPU_DISPATCH_HOT[cpu].system_dispatch_streak.store(system, Ordering::Relaxed);
+    CPU_DISPATCH_HOT[cpu].latency_handoff_streak.store(latency, Ordering::Relaxed);
 }
 
 pub(super) type CpuDispatchLock =
@@ -142,13 +161,12 @@ const HINT_SPAWN: u8 = 4;
 /// before the producer's release; the hints convey ordering only, so that
 /// dispatch simply runs without it, exactly as if the producer had published a
 /// moment later. A set bit costs the lock the reader paid before.
-static HINTS_PRESENT: [AtomicU8; MAX_TRACKED_CPUS] =
-    [const { AtomicU8::new(0) }; MAX_TRACKED_CPUS];
-
 fn hint_present(cpu: usize, bit: u8) -> bool {
     // ORDERING: acquire pairs with the release in `PolicyGuard::drop`, so a set
     // bit is followed by the queue entry it advertises.
-    HINTS_PRESENT.get(cpu).is_none_or(|bits| bits.load(Ordering::Acquire) & bit != 0)
+    CPU_DISPATCH_HOT
+        .get(cpu)
+        .is_none_or(|hot| hot.hints_present.load(Ordering::Acquire) & bit != 0)
 }
 
 pub(super) fn next_pick_hint_present(cpu: usize) -> bool { hint_present(cpu, HINT_NEXT) }
@@ -173,24 +191,20 @@ impl Drop for PolicyGuard<'_> {
         let bits = u8::from(policy.next_pick_hint.is_some()) * HINT_NEXT
             | u8::from(policy.latency_pick_hint_len != 0) * HINT_LATENCY
             | u8::from(policy.spawn_pick_hints.front().is_some()) * HINT_SPAWN;
-        if let Some(summary) = HINTS_PRESENT.get(self.cpu) {
+        if let Some(hot) = CPU_DISPATCH_HOT.get(self.cpu) {
             // ORDERING: release publishes the queues' state, written under the
             // leaf this guard still holds, before the summary advertises it.
-            summary.store(bits, Ordering::Release);
+            hot.hints_present.store(bits, Ordering::Release);
         }
     }
 }
 
-/// `ready_validation_turn` is dispatch-owned: only the CPU's own dispatcher
-/// advances it, so it is a plain per-CPU byte, not policy-leaf state.
-static READY_VALIDATION_TURN: [AtomicU8; MAX_TRACKED_CPUS] =
-    [const { AtomicU8::new(0) }; MAX_TRACKED_CPUS];
-
 /// Advance this CPU's ready-validation counter; true when a sweep is due.
 pub(super) fn ready_validation_due(cpu: usize, interval: u8) -> bool {
-    let next = READY_VALIDATION_TURN[cpu].load(Ordering::Relaxed).saturating_add(1);
+    let turn = &CPU_DISPATCH_HOT[cpu].ready_validation_turn;
+    let next = turn.load(Ordering::Relaxed).saturating_add(1);
     let due = next >= interval;
-    READY_VALIDATION_TURN[cpu].store(if due { 0 } else { next }, Ordering::Relaxed);
+    turn.store(if due { 0 } else { next }, Ordering::Relaxed);
     due
 }
 
@@ -207,7 +221,7 @@ pub(super) fn lock(cpu: usize) -> PolicyGuard<'static> {
 pub(super) fn reset() {
     for cpu in 0..MAX_TRACKED_CPUS {
         lock(cpu).clear();
-        READY_VALIDATION_TURN[cpu].store(0, Ordering::Relaxed);
+        CPU_DISPATCH_HOT[cpu].ready_validation_turn.store(0, Ordering::Relaxed);
     }
 }
 

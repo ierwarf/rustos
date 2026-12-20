@@ -8,12 +8,14 @@ const WINDOW_BYTES: usize = 4096;
 struct DirtyWindow {
     bytes: Box<[MaybeUninit<u8>]>,
     valid: u8,
+    slot_gen: [u64; 8],
 }
 
 pub(super) struct DirtyCache {
     windows: BTreeMap<u64, DirtyWindow>,
     block_size: usize,
     blocks_per_window: usize,
+    next_gen: u64,
 }
 
 impl DirtyCache {
@@ -23,7 +25,19 @@ impl DirtyCache {
             windows: BTreeMap::new(),
             block_size,
             blocks_per_window: WINDOW_BYTES / block_size,
+            next_gen: 0,
         }
+    }
+
+    #[inline]
+    fn bump_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        self.next_gen
+    }
+
+    #[inline]
+    pub(super) fn current_gen(&self) -> u64 {
+        self.next_gen
     }
 
     fn window_slot(&self, lba: u64) -> (u64, usize) {
@@ -51,6 +65,7 @@ impl DirtyCache {
     /// Store one or more full blocks inside the same window. Copy first,
     /// then make the copied blocks observable to reads and flushes.
     pub(super) fn store(&mut self, lba: u64, bytes: &[u8]) {
+        let write_gen = self.bump_gen();
         let (base, slot) = self.window_slot(lba);
         debug_assert!(!bytes.is_empty() && bytes.len().is_multiple_of(self.block_size));
         let blocks = bytes.len() / self.block_size;
@@ -58,8 +73,10 @@ impl DirtyCache {
         let window = self.windows.entry(base).or_insert_with(|| DirtyWindow {
             bytes: Box::new_uninit_slice(WINDOW_BYTES),
             valid: 0,
+            slot_gen: [0; 8],
         });
         window.bytes[dst..dst + bytes.len()].write_copy_of_slice(bytes);
+        window.slot_gen[slot..slot + blocks].fill(write_gen);
         window.valid |= slot_mask(slot, slot + blocks);
     }
 
@@ -76,10 +93,15 @@ impl DirtyCache {
 
     pub(super) fn get_mut(&mut self, lba: u64) -> Option<&mut [u8]> {
         let (base, slot) = self.window_slot(lba);
-        let window = self.windows.get_mut(&base)?;
-        if window.valid & (1 << slot) == 0 {
-            return None;
+        {
+            let window = self.windows.get(&base)?;
+            if window.valid & (1 << slot) == 0 {
+                return None;
+            }
         }
+        let write_gen = self.bump_gen();
+        let window = self.windows.get_mut(&base)?;
+        window.slot_gen[slot] = write_gen;
         let start = slot * self.block_size;
         // SAFETY: The slot is initialized, and `window` is exclusively borrowed.
         Some(unsafe { window.bytes[start..start + self.block_size].assume_init_mut() })
@@ -133,6 +155,37 @@ impl DirtyCache {
         }
     }
 
+    /// Retire only blocks in `[start_lba, start_lba + blocks)` whose write
+    /// generation is at most `max_gen`, preserving any concurrent overwrite
+    /// that landed after the in-flight flush snapshot was taken.
+    pub(super) fn retire_range_if_gen_le(&mut self, start_lba: u64, blocks: usize, max_gen: u64) {
+        if blocks == 0 {
+            return;
+        }
+        let end_lba = start_lba.saturating_add(blocks as u64);
+        let mut cursor = self.window_slot(start_lba).0;
+        while cursor < end_lba
+            && let Some((&base, _)) = self.windows.range(cursor..end_lba).next()
+        {
+            let lo = start_lba.saturating_sub(base) as usize;
+            let hi = (end_lba - base).min(self.blocks_per_window as u64) as usize;
+            let window = self.windows.get_mut(&base).expect("dirty window");
+            for slot in lo..hi {
+                let bit = 1_u8 << slot;
+                if window.valid & bit != 0 && window.slot_gen[slot] <= max_gen {
+                    window.valid &= !bit;
+                }
+            }
+            if window.valid == 0 {
+                self.windows.remove(&base);
+            }
+            match base.checked_add(self.blocks_per_window as u64) {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+    }
+
     /// Retire only the device-confirmed prefix, even when its final run ends
     /// in the middle of a window or the next run failed ambiguously.
     pub(super) fn discard_prefix(&mut self, mut blocks: usize) {
@@ -181,6 +234,34 @@ mod tests {
         cache.discard(9..13);
         assert_eq!(cache.first_in(0..u64::MAX), Some(13));
         cache.discard_prefix(1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn retire_range_if_gen_le_preserves_concurrent_full_and_partial_overwrites() {
+        let mut cache = DirtyCache::new(512);
+        cache.store(0, &[1; 512]);
+        cache.store(1, &[2; 512]);
+        cache.store(2, &[3; 512]);
+        cache.store(8, &[4; 512]);
+        let snapshot_gen = cache.current_gen();
+
+        // Simulate concurrent overwrites after the snapshot: one full-block
+        // store and one partial in-place mutation in the same 4 KiB window.
+        cache.store(1, &[9; 512]);
+        cache.get_mut(2).unwrap()[17] = 0x77;
+
+        cache.retire_range_if_gen_le(0, 3, snapshot_gen);
+        cache.retire_range_if_gen_le(8, 1, snapshot_gen);
+
+        assert_eq!(cache.get(0), None, "unchanged block 0 should retire");
+        assert_eq!(cache.get(8), None, "unchanged block 8 should retire");
+        assert_eq!(cache.get(1).unwrap()[0], 9, "overwritten block 1 must stay dirty");
+        assert_eq!(cache.get(2).unwrap()[17], 0x77, "mutated block 2 must stay dirty");
+        assert_eq!(cache.get(2).unwrap()[0], 3, "other bytes of block 2 preserved");
+
+        let next_gen = cache.current_gen();
+        cache.retire_range_if_gen_le(1, 2, next_gen);
         assert!(cache.is_empty());
     }
 }

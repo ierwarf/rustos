@@ -90,7 +90,18 @@ pub enum DataLeafRelease {
 }
 
 /// Maximum number of shared-alias leaves prepared in one batched ledger run.
-pub const SHARED_ALIAS_RUN_MAX: usize = 64;
+/// At 256 entries, `clone_user_space_cow`'s stack buffers occupy ~26 KiB
+/// (plus ~1.5 KiB in `prepare_shared_alias_run`) on 256 KiB demand-committed
+/// kernel stacks (and safely under the 64 KiB bootstrap syscall stack).
+pub const SHARED_ALIAS_RUN_MAX: usize = 256;
+
+/// One `(old_va -> new_va)` descriptor relocation entry for `rekey_data_run`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RekeyRequest {
+    pub old_va: u64,
+    pub new_va: u64,
+    pub frame_phys: u64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SharedAliasMode {
@@ -835,6 +846,14 @@ impl FrameDescriptorLedger {
             return Err(SharedAliasRunError::RootQuota);
         }
 
+        // Batch-claim all mapping records for the run in one tagged CAS instead
+        // of popping one global free-list node per leaf.
+        let mut mapping_ids = [0_u32; SHARED_ALIAS_RUN_MAX];
+        if !self.claim_mapping_run(new_root, &mut mapping_ids[..len]) {
+            self.uncharge_root(new_root_record, pages);
+            return Err(SharedAliasRunError::MappingPoolExhausted);
+        }
+
         // Build lock-acquisition order in ascending `frame_phys` so concurrent
         // runs can never AB-BA deadlock and duplicate physical frames in one
         // run are adjacent.
@@ -869,12 +888,16 @@ impl FrameDescriptorLedger {
                 owner_root,
                 new_root,
                 req,
+                mapping_ids[pos],
                 prev_kind,
             ) {
                 Ok(ticket) => {
                     tickets_out[idx] = ticket;
                 }
                 Err(error) => {
+                    // Return the current and all still-unused records in one
+                    // batch push, then unwind prior entries in reverse lock order.
+                    self.release_mapping_run(&mapping_ids[pos..len]);
                     for undo_pos in (0..pos).rev() {
                         let undo_ticket = tickets_out[order[undo_pos] as usize];
                         if undo_ticket.owns_frame_lock {
@@ -897,14 +920,15 @@ impl FrameDescriptorLedger {
         owner_root: u64,
         new_root: u64,
         req: SharedAliasRequest,
+        mapping_id: u32,
         already_locked_kind: Option<CowFrameKind>,
     ) -> Result<SharedAliasTicket, SharedAliasRunError> {
         let frame = self
             .record(req.frame_phys)
             .ok_or(SharedAliasRunError::InvalidFrameOwnership)?;
-        let mapping_id = self
-            .claim_mapping(new_root, req.new_va)
-            .ok_or(SharedAliasRunError::MappingPoolExhausted)?;
+        let mapping = self
+            .mapping(mapping_id)
+            .expect("claimed COW mapping disappeared");
 
         let (kind, converted_exclusive, owns_frame_lock) =
             if let Some(locked_kind) = already_locked_kind {
@@ -925,7 +949,6 @@ impl FrameDescriptorLedger {
                 if !mode_ok
                     || !self.shared_mapping_is_exact_locked(frame, owner_root, req.owner_va)
                 {
-                    self.release_mapping_record(mapping_id);
                     return Err(SharedAliasRunError::InvalidFrameOwnership);
                 }
                 (locked_kind, false, false)
@@ -941,19 +964,16 @@ impl FrameDescriptorLedger {
                                 CowFrameKind::PrivateFileSection
                             }
                             _ => {
-                                self.release_mapping_record(mapping_id);
                                 return Err(SharedAliasRunError::InvalidFrameOwnership);
                             }
                         };
                         if !self.lock_shared(frame, kind, false) {
-                            self.release_mapping_record(mapping_id);
                             return Err(SharedAliasRunError::InvalidFrameOwnership);
                         }
                         if !self.shared_mapping_is_exact_locked(frame, owner_root, req.owner_va) {
                             frame
                                 .role
                                 .store(shared_live_role(kind), DESCRIPTOR_RELEASE);
-                            self.release_mapping_record(mapping_id);
                             return Err(SharedAliasRunError::InvalidFrameOwnership);
                         }
                         (kind, false, true)
@@ -995,12 +1015,10 @@ impl FrameDescriptorLedger {
                                 }
                             }
                             if !acquired {
-                                self.release_mapping_record(mapping_id);
                                 return Err(SharedAliasRunError::InvalidFrameOwnership);
                             }
                             if frame.shared_backing_identity.load(Ordering::Relaxed) != 0 {
                                 frame.role.store(ROLE_EXCLUSIVE_DATA_LIVE, DESCRIPTOR_RELEASE);
-                                self.release_mapping_record(mapping_id);
                                 return Err(SharedAliasRunError::InvalidFrameOwnership);
                             }
                             frame
@@ -1012,7 +1030,6 @@ impl FrameDescriptorLedger {
                             true
                         } else if role == live_role || role == locked_role {
                             if !self.lock_shared(frame, kind, false) {
-                                self.release_mapping_record(mapping_id);
                                 return Err(SharedAliasRunError::InvalidFrameOwnership);
                             }
                             if frame.shared_backing_identity.load(Ordering::Relaxed)
@@ -1024,12 +1041,10 @@ impl FrameDescriptorLedger {
                                 )
                             {
                                 frame.role.store(live_role, DESCRIPTOR_RELEASE);
-                                self.release_mapping_record(mapping_id);
                                 return Err(SharedAliasRunError::InvalidFrameOwnership);
                             }
                             false
                         } else {
-                            self.release_mapping_record(mapping_id);
                             return Err(SharedAliasRunError::InvalidFrameOwnership);
                         };
                         (kind, converted, true)
@@ -1056,9 +1071,12 @@ impl FrameDescriptorLedger {
                         .store(shared_live_role(kind), DESCRIPTOR_RELEASE);
                 }
             }
-            self.release_mapping_record(mapping_id);
             return Err(SharedAliasRunError::AliasCountOverflow);
         };
+        mapping.next.store(pack_mapping_links(0, 0), Ordering::Relaxed);
+        mapping
+            .virtual_address
+            .store(pack_mapping_va(req.new_va, 1), Ordering::Relaxed);
         let new_head =
             self.avl_insert_locked(head, mapping_id, (new_root, req.new_va, mapping_id));
         frame
@@ -1110,8 +1128,31 @@ impl FrameDescriptorLedger {
             .fetch_add(tickets.len() as u64, DESCRIPTOR_ACQ_REL);
         root.shared_backing_identity
             .fetch_add(tickets.len() as u64, DESCRIPTOR_ACQ_REL);
+        // Coalesce owner shared-leaf increments (skipping 0) so a run from
+        // one parent root pays a single verify_root + locked fetch_add instead
+        // of one per ticket. All increments land before any frame unlocks so
+        // no concurrent release of a newly-shared survivor can race ahead.
+        let mut pending_owner = 0_u64;
+        let mut pending_bump = 0_u64;
         for ticket in tickets {
-            self.adjust_shared_leaves(ticket.bump_owner_root, 1);
+            let owner = ticket.bump_owner_root;
+            if owner == 0 {
+                continue;
+            }
+            if owner == pending_owner {
+                pending_bump += 1;
+            } else {
+                if pending_bump != 0 {
+                    self.adjust_shared_leaves(pending_owner, pending_bump as i64);
+                }
+                pending_owner = owner;
+                pending_bump = 1;
+            }
+        }
+        if pending_bump != 0 {
+            self.adjust_shared_leaves(pending_owner, pending_bump as i64);
+        }
+        for ticket in tickets {
             if ticket.owns_frame_lock {
                 let frame = self
                     .record(ticket.frame_phys)
@@ -1260,9 +1301,17 @@ impl FrameDescriptorLedger {
         if !self.lock_shared(frame, ticket.kind, false) {
             return false;
         }
-        if self.find_shared_mapping_locked(frame, ticket.root_phys, ticket.virtual_address)
-            != Some(ticket.mapping_id)
-        {
+        let current = self.find_shared_mapping_locked(frame, ticket.root_phys, ticket.virtual_address);
+        // A third root can retire its inline mapping after publication. The
+        // exact, still-unpublished child alias may now be inline and its old
+        // pool slot reused. Never dereference that slot in this case. A new
+        // exclusive conversion cannot move: fork still pins the inline parent.
+        if current == Some(0) && !ticket.converted_exclusive {
+            return self.release_locked_shared(
+                root, frame, ticket.root_phys, ticket.virtual_address, ticket.kind,
+            ) == Some(DataLeafRelease::FrameRetained);
+        }
+        if current != Some(ticket.mapping_id) {
             frame
                 .role
                 .store(shared_live_role(ticket.kind), DESCRIPTOR_RELEASE);
@@ -1688,12 +1737,85 @@ impl FrameDescriptorLedger {
     /// when no live mapping `(root, old_va)` of `frame_phys` exists, so a caller
     /// that preflighted ownership treats `false` as a ledger-corruption signal.
     fn rekey_data(&self, root_phys: u64, old_va: u64, new_va: u64, frame_phys: u64) -> bool {
-        if !valid_mapping(root_phys, new_va, frame_phys) || self.verify_root(root_phys).is_none() {
+        if self.verify_root(root_phys).is_none() {
             return false;
         }
-        let Some(frame) = self.record(frame_phys) else {
+        let frame_count = self.frame_count.load(DESCRIPTOR_ACQUIRE);
+        let records = self.records.load(DESCRIPTOR_ACQUIRE);
+        if records.is_null() || frame_count == 0 {
+            return false;
+        }
+        self.rekey_data_with_table(root_phys, records, frame_count, old_va, new_va, frame_phys)
+    }
+
+    /// Re-keys a slice of live data mappings belonging to `root_phys`,
+    /// verifying `root_phys` and loading the descriptor table pointer once
+    /// for the entire run.
+    ///
+    /// Returns `Ok(())` when every entry succeeded, or `Err(failed_index)`
+    /// after rolling back entries `0..failed_index` in reverse order so the
+    /// ledger is left unchanged on failure.
+    fn rekey_data_run(&self, root_phys: u64, entries: &[RekeyRequest]) -> Result<(), usize> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if self.verify_root(root_phys).is_none() {
+            return Err(0);
+        }
+        let frame_count = self.frame_count.load(DESCRIPTOR_ACQUIRE);
+        let records = self.records.load(DESCRIPTOR_ACQUIRE);
+        if records.is_null() || frame_count == 0 {
+            return Err(0);
+        }
+        for (idx, req) in entries.iter().enumerate() {
+            if !self.rekey_data_with_table(
+                root_phys,
+                records,
+                frame_count,
+                req.old_va,
+                req.new_va,
+                req.frame_phys,
+            ) {
+                for undo in entries[..idx].iter().rev() {
+                    assert!(
+                        self.rekey_data_with_table(
+                            root_phys,
+                            records,
+                            frame_count,
+                            undo.new_va,
+                            undo.old_va,
+                            undo.frame_phys,
+                        ),
+                        "rekey_data_run rollback lost a re-keyed descriptor"
+                    );
+                }
+                return Err(idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn rekey_data_with_table(
+        &self,
+        root_phys: u64,
+        records: *mut FrameDescriptorRecord,
+        frame_count: usize,
+        old_va: u64,
+        new_va: u64,
+        frame_phys: u64,
+    ) -> bool {
+        if !valid_mapping(root_phys, new_va, frame_phys) || !frame_phys.is_multiple_of(PAGE_SIZE) {
+            return false;
+        }
+        let Ok(index) = usize::try_from(frame_phys / PAGE_SIZE) else {
             return false;
         };
+        if index >= frame_count {
+            return false;
+        }
+        // SAFETY: bootstrap permanently reserves this whole array; caller loaded
+        // `records` and `frame_count` with Acquire after verifying `root_phys`.
+        let frame = unsafe { &*records.add(index) };
         for _ in 0..SHARED_LOCK_SPINS {
             match frame.role.load(DESCRIPTOR_ACQUIRE) {
                 ROLE_EXCLUSIVE_DATA_LIVE => {
@@ -2393,6 +2515,134 @@ impl FrameDescriptorLedger {
                 Err(observed) => head = observed,
             }
         }
+    }
+
+    /// Pops `out.len()` free mapping records from the global Treiber stack in
+    /// one tagged CAS, marking each returned record claimed under `root_phys`.
+    ///
+    /// Returns `false` without popping or mutating any node when fewer than
+    /// `out.len()` free nodes remain. Concurrent pop+reuse during the walk
+    /// produces stale links/states that are detected and retried against the
+    /// reloaded tagged head (exact same ABA envelope as `claim_mapping`).
+    fn claim_mapping_run(&self, root_phys: u64, out: &mut [u32]) -> bool {
+        let want = out.len();
+        if want == 0 {
+            return true;
+        }
+        let mut head = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+        'retry: loop {
+            let mut cur = free_head_id(head);
+            if cur == 0 {
+                return false;
+            }
+            let mut collected = 0_usize;
+            while collected < want {
+                if cur == 0 {
+                    // A premature 0 may be a stale AVL right-child link read
+                    // after a concurrent pop+reuse; retry if head moved.
+                    let current = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+                    if current != head {
+                        head = current;
+                        continue 'retry;
+                    }
+                    return false;
+                }
+                let Some(mapping) = self.mapping(cur) else {
+                    let current = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+                    assert!(
+                        current != head,
+                        "free COW mapping list references invalid node id"
+                    );
+                    head = current;
+                    continue 'retry;
+                };
+                if mapping.root_and_state.load(DESCRIPTOR_ACQUIRE) != MAPPING_STATE_FREE {
+                    let current = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+                    assert!(current != head, "free COW mapping list node is not free");
+                    head = current;
+                    continue 'retry;
+                }
+                let Ok(next) = u32::try_from(mapping.next.load(Ordering::Relaxed)) else {
+                    let current = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+                    assert!(
+                        current != head,
+                        "free COW mapping list node holds in-use links"
+                    );
+                    head = current;
+                    continue 'retry;
+                };
+                out[collected] = cur;
+                collected += 1;
+                cur = next;
+                // Abort immediately on head movement so concurrent pop+repush
+                // cannot trap this bounded walk in a transient free-list cycle.
+                if collected < want && self.free_mapping_head.load(Ordering::Relaxed) != head {
+                    head = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);
+                    continue 'retry;
+                }
+            }
+            let generation = free_head_generation(head).wrapping_add(1);
+            let desired = pack_free_head(generation, cur);
+            match self.free_mapping_head.compare_exchange_weak(
+                head,
+                desired,
+                DESCRIPTOR_ACQ_REL,
+                DESCRIPTOR_ACQUIRE,
+            ) {
+                Ok(_) => {
+                    for &id in out.iter() {
+                        let mapping = self
+                            .mapping(id)
+                            .expect("claimed COW mapping escaped its pool");
+                        debug_assert_eq!(
+                            mapping.root_and_state.load(DESCRIPTOR_ACQUIRE),
+                            MAPPING_STATE_FREE
+                        );
+                        mapping
+                            .next
+                            .store(pack_mapping_links(0, 0), Ordering::Relaxed);
+                        mapping
+                            .root_and_state
+                            .store(root_phys | MAPPING_STATE_CLAIMED, DESCRIPTOR_RELEASE);
+                    }
+                    return true;
+                }
+                Err(observed) => head = observed,
+            }
+        }
+    }
+
+    /// Returns a slice of claimed/unused mapping records to the global free
+    /// list in a single tagged CAS via `prepend_chain`.
+    fn release_mapping_run(&self, ids: &[u32]) {
+        let Some((&first, rest)) = ids.split_first() else {
+            return;
+        };
+        let mut prev = first;
+        for &id in rest {
+            let mapping = self
+                .mapping(prev)
+                .expect("released COW mapping escaped its pool");
+            mapping.virtual_address.store(0, Ordering::Relaxed);
+            mapping
+                .root_and_state
+                .store(MAPPING_STATE_FREE, DESCRIPTOR_RELEASE);
+            mapping.next.store(u64::from(id), Ordering::Relaxed);
+            prev = id;
+        }
+        let tail = self
+            .mapping(prev)
+            .expect("released COW mapping escaped its pool");
+        tail.virtual_address.store(0, Ordering::Relaxed);
+        tail.root_and_state
+            .store(MAPPING_STATE_FREE, DESCRIPTOR_RELEASE);
+        prepend_chain(
+            &self.free_mapping_head,
+            &tail.next,
+            first,
+            free_head_id,
+            |head, id| pack_free_head(free_head_generation(head).wrapping_add(1), id),
+        );
     }
 
     fn release_mapping_record(&self, id: u32) {

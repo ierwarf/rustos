@@ -28,6 +28,12 @@ const USER_STACK_RESERVE_PAGES: usize = 256;
 const USER_STACK_INITIAL_COMMIT_PAGES: usize = USER_STACK_RESERVE_PAGES - USER_STACK_GUARD_PAGES;
 const USER_STACK_TOP_EXCLUSIVE: u64 = paging::USER_SPACE_END_EXCLUSIVE;
 
+/// The committed (usable) part of a release process's initial stack, for the
+/// stack top the loader chose. The guard page below it is never mapped.
+pub(crate) fn initial_stack_commit_range(stack_top: u64) -> (u64, u64) {
+    (stack_top - USER_STACK_INITIAL_COMMIT_PAGES as u64 * PAGE_SIZE, stack_top)
+}
+
 fn bootstrap_stack_top() -> u64 {
     let slots = rustos_user_abi::syscall::PROC_BROKER_STACK_ASLR_BYTES / PAGE_SIZE;
     let slot = nucleus_core::util::random::Random::new().randint(0, slots as i64) as u64;

@@ -22,6 +22,11 @@ pub(crate) fn is_enabled() -> bool {
     cfg!(not(test)) && crate::block::uses_file_pages()
 }
 
+#[inline]
+pub(crate) fn has_writable_bound() -> bool {
+    is_enabled() && WRITABLE_BOUND.load(Ordering::Acquire)
+}
+
 #[cfg(not(test))]
 #[inline]
 fn call_broker(args: &RustosVfsCleanCacheArgs) -> i64 {

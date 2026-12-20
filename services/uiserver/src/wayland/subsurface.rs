@@ -124,7 +124,7 @@ impl Dispatch<wl_subsurface::WlSubsurface, SurfaceData> for WaylandState {
     fn request(
         state: &mut Self,
         _client: &Client,
-        _resource: &wl_subsurface::WlSubsurface,
+        resource: &wl_subsurface::WlSubsurface,
         request: wl_subsurface::Request,
         data: &SurfaceData,
         _handle: &DisplayHandle,
@@ -159,7 +159,12 @@ impl Dispatch<wl_subsurface::WlSubsurface, SurfaceData> for WaylandState {
                 }
             }
             wl_subsurface::Request::Destroy => {
-                if let Ok(mut surface) = data.shared.lock() {
+                // Only the object that owns the current role may retire it.
+                {
+                    let Ok(mut surface) = data.shared.lock() else { return };
+                    if !surface.subsurface.as_ref().is_some_and(|role| role.resource.id() == resource.id()) {
+                        return;
+                    }
                     surface.subsurface = None;
                 }
                 if !state.retire_surface(&data.shared) {

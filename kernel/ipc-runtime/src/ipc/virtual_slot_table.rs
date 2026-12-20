@@ -450,11 +450,13 @@ impl VirtualTable {
             Some(EndpointOwner::Task(id)) => id | (1 << 63),
             None => 0,
         };
-        let response_present = matches!(
-            slot.state,
-            VirtualCallState::ResponseReady | VirtualCallState::ErrorReady
-        );
-        let bits = (u64::from(slot.used) << 1) | (u64::from(response_present) << 2) | (1 << 4);
+        let state_bits = match slot.state {
+            VirtualCallState::RequestReady => 1 << 0,
+            VirtualCallState::RequestTaken => 1 << 5,
+            VirtualCallState::ResponseReady => (1 << 2) | (1 << 6),
+            VirtualCallState::ErrorReady => (1 << 2) | (1 << 7),
+        };
+        let bits = (u64::from(slot.used) << 1) | (1 << 4) | state_bits;
         Some((slot.endpoint_id, receiver, bits))
     }
 

@@ -22,6 +22,7 @@ cargo xtask bench --suite core_state --rustos-vcpus 8
 cargo xtask bench --suite core_gui --rustos-vcpus 8
 
 # 같은 ELF, 같은 호스트에서 별도 Linux KVM 게스트 실행
+# 8 vCPU 비교 시 필수: export PERF_GAP_LINUX_KERNEL=/absolute/path/to/x2apic/bzImage
 cargo xtask bench --suite core_syscalls --linux-guest --rustos-vcpus 1
 # 위 명령이 출력한 guest.log 경로 사용
 cargo xtask bench --suite core_syscalls --rustos-vcpus 1 \
@@ -36,16 +37,19 @@ UI 준비를 제품 부팅 예산 통과로 해석하지 않는다.
 벤치 빌드는 기존 signed xtask 경로를 사용한다. RustOS 원시 로그·실제 app/kernel/UI
 ELF·DVM serial 로그·소스 해시·토폴로지·프로파일 플래그는 `build/bench-core/`의 고유 private
 디렉터리에 남긴다. 실행 중 소스나 ELF 변경, linked/staged 불일치는 거부한다.
-Linux 수집기는 기존 DVM 커널을 읽기만 하고 작은 별도 initramfs를 생성한다.
-DVM rootfs나 서비스를 수정하지 않으며 새 도구를 설치하지 않는다. 동일 app ELF,
-해결된 glibc 라이브러리, PID1, 커널 해시, QEMU 명령과 원시 로그는
-`build/bench-linux/`에 남긴다. Linux는 Q35/KVM, `host,+x2apic,+invtsc`,
-2 GiB 초기 RAM으로 실행한다. Linux 게스트는 최소 토폴로지이므로 RustOS의
+Linux 수집기는 기존 DVM 커널 또는 `PERF_GAP_LINUX_KERNEL`의 비교 커널을
+읽고 별도 initramfs를 생성한다. DVM rootfs나 서비스를 수정하지 않는다.
+동일 app ELF, glibc 라이브러리, PID1, 커널 해시, VMM 명령과 원시 로그는
+`build/bench-linux/`에 남긴다. 1 vCPU 또는 비교 커널 지정 시 RustOS와
+같은 Cloud Hypervisor 바이너리로 실행한다. 8 vCPU에서는 x2APIC 지원
+커널을 지정해야 한다. 미지정 시 기존 Q35/KVM 수집은 진단 전용이며
+비율표에 쓰지 않는다. Linux의 초기 RAM은 2 GiB다. 최소 토폴로지이므로 RustOS의
 살아 있는 데스크톱 부하까지 동일하다는 주장은 하지 않는다.
 
-비율표는 동일 호스트 boot ID, app ELF, suite, vCPU 수와 CPUID p50의 3% 이내
-일치를 요구한다. 또한 runner exit=0, timeout 없음, end 뒤의 정확한 PID1 성공
-기록, source/ELF-bound collection seal이 필요하다. 실패한 아카이브를 나중에
+비율표는 동일 호스트 boot ID, VMM SHA-256, app ELF, suite, vCPU 수와 CPUID p50의 3% 이내
+일치를 요구한다. 또한 runner exit=0, timeout 없음, 시작 전 PID1의 정확한
+CPU 마스크 확인, end 뒤의 정확한 PID1 성공 기록, 원시 로그와 메타데이터
+해시를 포함하는 source/ELF-bound collection seal이 필요하다. 실패한 아카이브를 나중에
 비교 기준선으로 되살리지 않는다. 정규화/이상치 삭제는 하지 않는다. 과거 기준선이나 한 쌍의
 비율만으로 개선을 주장하지 않고, 변경별 토글·재빌드·동시간대 ABAB가 별도로
 필요하다. Linux 부팅/GUI의 동등 워크로드는 아직 이 수집기의 범위가 아니다.

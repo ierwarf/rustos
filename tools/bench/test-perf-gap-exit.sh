@@ -16,7 +16,8 @@ case_run() {
     [[ $(<"$out/L-$label.exit") == "$expected" ]]
     if [[ $expected == 0 ]]; then [[ $run_failed == 0 ]]; else [[ $run_failed == 1 ]]; fi
 }
-case_run good       0   0   $'gap-linux: affinity-cpus=8\r\ngap-linux: child-status=0\r\n'
+case_run good       0   0   $'gap-linux: affinity-cpus=8\r\ncow-fork: end cases=24\r\ngap-linux: child-status=0\r\n'
+case_run empty      0   92  $'gap-linux: affinity-cpus=8\ngap-linux: child-status=0\n'
 case_run app_fail   0   92  $'gap-linux: affinity-cpus=8\ngap-linux: child-status=512\n'
 case_run duplicate  0   92  $'gap-linux: affinity-cpus=8\ngap-linux: child-status=0\ngap-linux: child-status=0\n'
 case_run missing    0   92  $'gap-linux: affinity-cpus=8\n'

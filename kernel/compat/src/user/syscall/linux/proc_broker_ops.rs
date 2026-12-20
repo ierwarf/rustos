@@ -21,6 +21,8 @@ mod activation_batch;
 mod authority;
 mod deferred_activation;
 mod fork;
+mod fork_call;
+pub(super) use fork_call::ForkCall;
 mod job_placement;
 mod scheduling_context_grants;
 
@@ -821,7 +823,7 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
             // VMAs so a later `fork` shares them copy-on-write.
             super::mm_broker_ops::publish_exec_image_regions(
                 spawned.pid,
-                &exec_image_private_ranges(&state.mappings),
+                &exec_private_ranges(&state.mappings, state.stack_top),
             );
         }
         if args.flags & LOADER_SPAWN_FLAG_DEFER_START as u64 != 0 {
@@ -1295,7 +1297,7 @@ pub(super) fn syscall_linux_rustos_proc_exec_target_broker(args_ptr: u64) -> u64
                 if state.format == PROC_BROKER_FORMAT_ELF64 {
                     super::mm_broker_ops::publish_exec_image_regions(
                         args.target_pid,
-                        &exec_image_private_ranges(&state.mappings),
+                        &exec_private_ranges(&state.mappings, state.stack_top),
                     );
                 }
                 offload_ops::record_process_exec(args.target_pid);
@@ -1469,6 +1471,7 @@ pub(super) fn cleanup_proc_broker_state_for_process(process_id: u64) -> (usize, 
     // reused PID cannot inherit an owner or target evidence grant.
     super::smp_qualification_ops::revoke_smp_qualification_for_process(process_id);
     scheduling_context_grants::revoke_for_process(process_id);
+    fork_call::cancel_process(process_id, None);
     let mut deferred_targets = [0_u64; MAX_DEFERRED_ACTIVATIONS];
     let deferred_target_count = {
         let mut activations = DEFERRED_ACTIVATIONS.lock();
@@ -1533,6 +1536,7 @@ pub(super) fn cleanup_proc_broker_exec_state_for_thread(
     process_id: u64,
     thread_id: u64,
 ) -> (usize, usize) {
+    fork_call::cancel_thread(process_id, thread_id);
     let mut tickets = EXEC_TICKETS.lock();
     let tickets_before = tickets.len();
     tickets.retain(|_, state| state.target_pid != process_id || state.target_tid != thread_id);
@@ -1548,6 +1552,7 @@ pub(super) fn cleanup_proc_broker_exec_state_for_thread(
 }
 
 fn cleanup_proc_broker_exec_state_for_siblings(process_id: u64, surviving_thread_id: u64) {
+    fork_call::cancel_process(process_id, Some(surviving_thread_id));
     let mut tickets = EXEC_TICKETS.lock();
     tickets.retain(|_, state| {
         state.target_pid != process_id || state.target_tid == surviving_thread_id
@@ -1700,6 +1705,21 @@ fn initial_elf_mappings(
 /// writable segments, bss and any file prefix that could not be aliased to the
 /// immutable snapshot. Immutable aliases are tracked by the address space itself
 /// and are not listed.
+/// Resident private ranges a new Linux image owns before it runs: its writable
+/// segments and its eagerly committed initial stack. A fork can share a range
+/// copy-on-write only when a VMA names it, so an unpublished 1 MiB stack would
+/// be copied into every child.
+fn exec_private_ranges(mappings: &[Box<MappingEntry>], stack_top: u64) -> Vec<(u64, u64, u64)> {
+    let mut ranges = exec_image_private_ranges(mappings);
+    if rustos_user_abi::syscall::proc_broker_stack_top_valid(stack_top)
+        && ranges.try_reserve(1).is_ok()
+    {
+        let (start, end) = crate::user::process::initial_stack_commit_range(stack_top);
+        ranges.push((start, end, linux_abi::PROT_READ | linux_abi::PROT_WRITE));
+    }
+    ranges
+}
+
 fn exec_image_private_ranges(mappings: &[Box<MappingEntry>]) -> Vec<(u64, u64, u64)> {
     let prot_of = |flags: u64| {
         (if flags & PROC_BROKER_MAP_READ != 0 { linux_abi::PROT_READ } else { 0 })

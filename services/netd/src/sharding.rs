@@ -238,18 +238,17 @@ pub(super) struct PortRegistry {
 pub(super) struct PortRegistryInner {
     by_port: HashMap<u16, Vec<PortEntry>>,
     owner_port: HashMap<PortOwnerKey, u16>,
-    next_ephemeral: u16,
+    next_ephemeral: Option<u16>,
     next_linger_id: u64,
 }
 
 impl PortRegistry {
-    pub(super) fn new(initial_port_seed: u16) -> Self {
-        let start = 49152 + (initial_port_seed % 16384);
+    fn new() -> Self {
         Self {
             inner: Mutex::new(PortRegistryInner {
                 by_port: HashMap::new(),
                 owner_port: HashMap::new(),
-                next_ephemeral: start,
+                next_ephemeral: None,
                 next_linger_id: 1,
             }),
         }
@@ -314,7 +313,7 @@ impl PortRegistryInner {
                 }
             }
         }
-        let mut next = self.next_ephemeral;
+        let mut next = self.next_ephemeral?;
         let by_port = &self.by_port;
         let selected = select_ephemeral_port(&mut next, |port| {
             let offset = port - 49152;
@@ -344,7 +343,7 @@ impl PortRegistryInner {
             })
         });
         if selected.is_some() {
-            self.next_ephemeral = next;
+            self.next_ephemeral = Some(next);
         }
         selected
     }
@@ -961,8 +960,8 @@ impl PostUnlockWork {
     }
 }
 
-/// May enter the kernel or wake unrelated service waiters. Creation sends
-/// these only after both the shard and the socket-directory writer are gone.
+/// May enter the kernel or wake unrelated service waiters. Creation and
+/// final INET close send these after releasing the shard and directory.
 #[must_use = "pending readiness and worker signals must be delivered"]
 pub(super) struct PostUnlockSignals {
     publications: Vec<(u64, u64)>,
@@ -987,7 +986,7 @@ impl PostUnlockSignals {
         Some(generation)
     }
 
-    fn finish(self, cluster: &ShardCluster) {
+    pub(super) fn finish(self, cluster: &ShardCluster) {
         if self.local_work {
             if let Some(shard) = cluster.shards.get(self.shard_id) {
                 shard.notify();
@@ -1012,7 +1011,7 @@ pub(super) struct ShardCluster {
 }
 
 impl ShardCluster {
-    pub(super) fn new(shard_count: usize, port_seed: u16) -> Self {
+    fn new(shard_count: usize) -> Self {
         let count = shard_count.clamp(1, MAX_SHARDS);
         let stream_pool = Arc::new(stream_tx::SlotPool::new());
         let udp_pool = Arc::new(udp_rx::SlotPool::new());
@@ -1022,19 +1021,28 @@ impl ShardCluster {
         Self {
             shards,
             directory: SocketDirectory::new(),
-            ports: PortRegistry::new(port_seed),
+            ports: PortRegistry::new(),
             flow_routes: FlowRouteTable::new(),
             ext_tx_queue: Mutex::new(VecDeque::new()),
         }
     }
 
+    /// Entropy requires registered NetPolicy. Workers are still gated here:
+    /// no request can detach a socket before every destination is ready.
+    pub(super) fn prepare_inet(&self) -> Result<(), i32> {
+        let seed = socket_lifecycle::mint_socket_token()?;
+        for shard in self.shards.iter().skip(1) {
+            shard.state.lock().unwrap_or_else(PoisonError::into_inner).inet_stack()?;
+        }
+        self.ports.with_lock(|ports| ports.next_ephemeral = Some(49152 + (seed as u16 % 16384)));
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn new_for_test(shard_count: usize) -> Self {
-        let cluster = Self::new(shard_count, 1024);
-        for id in 0..cluster.shards.len() {
-            let mut state = cluster.lock_shard_quiet(id);
-            state.inet = Some(InetStack::new_test_for_shard(id));
-        }
+        let cluster = Self::new(shard_count);
+        cluster.prepare_inet().expect("initialize data shards");
+        cluster.lock_shard_quiet(0).inet = Some(InetStack::new_test_for_shard(0));
         cluster
     }
 
@@ -1192,8 +1200,9 @@ impl ShardCluster {
 pub(super) fn global_cluster() -> &'static ShardCluster {
     static CLUSTER: OnceLock<ShardCluster> = OnceLock::new();
     CLUSTER.get_or_init(|| {
-        let count = configured_shard_count();
-        let seed = socket_lifecycle::mint_socket_token().unwrap_or(1) as u16;
-        ShardCluster::new(count, seed)
+        let cluster = ShardCluster::new(configured_shard_count());
+        #[cfg(test)]
+        cluster.prepare_inet().expect("initialize test data shards");
+        cluster
     })
 }

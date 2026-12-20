@@ -344,7 +344,16 @@ impl EpollRegistry {
                 }
                 let count = epoll.interests.len() + 1;
                 if !epoll.lease.resize(epoll_charged_pages(count, epoll.notified.stamps.len())) {
-                    return Err(EpollError::Capacity);
+                    if epoll.notified.stamps.is_empty() {
+                        return Err(EpollError::Capacity);
+                    }
+                    // Growing by one interest needs at most one page. The
+                    // optional FIFO owns at least that much. Drop it before
+                    // converting its charge; ADD advances the snapshot generation.
+                    let old = &mut epoll.notified;
+                    old.candidates = VecDeque::new();
+                    old.stamps.clear();
+                    assert!(epoll.lease.resize(epoll_pages(count)));
                 }
                 if notified {
                     epoll.try_subscribe(record.key, count);
@@ -457,12 +466,23 @@ impl EpollRegistry {
         let count = epoll.interests.len();
         let start = epoll.cursor.min(count.saturating_sub(1));
         let mut entries = Vec::with_capacity(count.min(maxevents));
-        for interest in epoll
-            .interests
-            .values()
-            .skip(start)
+        let notified = &mut epoll.notified;
+        let shared = !notified.exhausted && notified.stamps.len() == count
+            && !notified.candidates.is_empty();
+        // A blocking scan still needs dormant entries for arm/recheck, but
+        // must consume the same LT rotation as a timeout-zero scan.
+        if shared {
+            for key in notified.candidates.iter().take(maxevents) {
+                entries.push((epoll.interests[key], epoll.report.get(key).copied().unwrap_or_default()));
+            }
+            if maxevents != 0 {
+                notified.candidates.rotate_left(1);
+            }
+        }
+        for interest in epoll.interests.values().skip(start)
             .chain(epoll.interests.values().take(start))
-            .take(maxevents)
+            .filter(|interest| !shared || notified.stamps[&interest.key] == 0)
+            .take(maxevents - entries.len())
         {
             let report = epoll.report.get(&interest.key).copied().unwrap_or_default();
             entries.push((*interest, report));
@@ -1048,6 +1068,8 @@ mod tests {
         reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, left, true).unwrap();
         reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, right, true).unwrap();
         assert_eq!(ready_probes(&mut reg, 1).1[0].record, left);
+        assert_eq!(reg.snapshot(1, 1).unwrap().1[0].0, right);
+        assert_eq!(ready_probes(&mut reg, 1).1[0].record, left);
         assert_eq!(ready_probes(&mut reg, 1).1[0].record, right);
         let slow = record(2, WAITSET_PROVIDER_KERNEL, 13, 1, linux_abi::EPOLLONESHOT, 2);
         reg.ctl(1, linux_abi::EPOLL_CTL_ADD, slow).unwrap();
@@ -1078,6 +1100,15 @@ mod tests {
         reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_MOD, rearmed, true).unwrap();
         assert_eq!(charge::usage(group), 3);
         assert_eq!(ready_probes(&mut reg, 1).1[0].record, rearmed);
+        for fd in 1..=16 {
+            reg.ctl_with_notifications(1, linux_abi::EPOLL_CTL_ADD, subscribed_record(fd, fd + 11), true).unwrap();
+        }
+        assert_eq!(reg.snapshot(1, 17).unwrap().1.len(), 17);
+        assert!(reg.ready_snapshot(1).unwrap().is_none());
+        assert_eq!(charge::usage(group), 3);
+        for fd in 1..=16 {
+            reg.ctl(1, linux_abi::EPOLL_CTL_DEL, subscribed_record(fd, fd + 11)).unwrap();
+        }
         reg.ctl(1, linux_abi::EPOLL_CTL_DEL, item).unwrap();
         assert_eq!(charge::usage(group), 1);
         assert!(reg.retire(1).is_some());

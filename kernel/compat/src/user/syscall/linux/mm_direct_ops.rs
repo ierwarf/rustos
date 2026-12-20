@@ -519,7 +519,15 @@ pub(super) fn direct_mmap(
                     .checked_add(PAGE_SIZE - 1)
                     .map(|v| v & !(PAGE_SIZE - 1))
                     .ok_or(LINUX_ENOMEM)?;
-                (lower, linux.mmap_next)
+                // A stream of mmap/munmap pairs otherwise leaves a growing
+                // trail of empty page tables for every subsequent fork to scan.
+                // This is a search hint only, never MAP_FIXED or VMA authority.
+                let hint = if requested_addr == 0 && anonymous && !shared && prot != 0 {
+                    ps.vacant_anonymous_hint().unwrap_or(linux.mmap_next)
+                } else {
+                    linux.mmap_next
+                };
+                (lower, hint)
             };
             ps.vmas()
                 .next_fit_with_wrap(lower_bound, user_range_end, hint, map_len, PAGE_SIZE)
@@ -706,18 +714,21 @@ pub(super) fn direct_mmap(
             kind,
         });
         if use_cursor {
-            ps.advance_linux_mmap_next(addr + map_len);
-        } else if let Some(linux) = ps.address_space_and_linux_process_state_mut().1.as_mut() {
-            linux.mmap_next = mmap_next;
+            // The broker sets its cursor to the installed end. A reused gap
+            // must not lower the high-water mark used by brk and other maps.
+            ps.advance_linux_mmap_next(mmap_next.max(addr + map_len));
+            if requested_addr == 0 && plan == MmapPlan::Anonymous {
+                ps.note_automatic_anonymous_mapping(addr);
+            }
+        } else {
+            ps.set_mapping_cursor(mmap_next);
         }
     });
     Ok(addr)
 }
 
 fn restore_mmap_next_in(ps: &mut multitask::UserProcessState, mmap_next: u64) {
-    if let Some(linux) = ps.address_space_and_linux_process_state_mut().1.as_mut() {
-        linux.mmap_next = mmap_next;
-    }
+    ps.set_mapping_cursor(mmap_next);
 }
 
 type ProtectSegments = InlineList<(u64, u64), 8>;

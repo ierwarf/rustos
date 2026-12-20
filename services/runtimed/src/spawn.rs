@@ -435,18 +435,22 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
                 in_flight.desktop_file_id,
                 in_flight.exec
             );
-            state.retry_after.remove(in_flight.desktop_file_id.as_str());
-            state
-                .launch_failure_counts
-                .remove(in_flight.desktop_file_id.as_str());
+            // Reaping runs before worker progress. A short-lived child may
+            // already have left a retry deadline and released its session.
+            if in_flight.recorded_pid == pid
+                && pid.is_some_and(|recorded| state.running.contains_key(&recorded))
+            {
+                state.retry_after.remove(in_flight.desktop_file_id.as_str());
+                state.launch_failure_counts.remove(in_flight.desktop_file_id.as_str());
+                if let Some(session) = in_flight.session_handle {
+                    super::session::focus_session_after_spawn(state, session);
+                }
+            }
             // A committed one-shot is dependency evidence regardless of who
             // requested it. Catalog and direct RPC launches use the same DAG
             // as catalog launches even after the one-shot process has exited.
             if in_flight.dependency_lifetime == DependencyLifetime::CommittedOnce {
                 state.launched_once.insert(in_flight.package_id);
-            }
-            if let Some(session) = in_flight.session_handle {
-                super::session::focus_session_after_spawn(state, session);
             }
             if in_flight.rpc_transaction.is_none() {
                 super::image_probe::after_launch(in_flight.exec.as_str());

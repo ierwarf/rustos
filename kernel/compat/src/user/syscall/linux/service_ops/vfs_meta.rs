@@ -1715,9 +1715,14 @@ pub fn syscall_linux_net6_with_timeout(
 ) -> u64 {
     if timeout_ms.is_none() && op == SYSCALL_OFFLOAD_OP_LINUX_GETSOCKOPT
         && arg1 == linux_abi::SOL_SOCKET && arg2 == linux_abi::SO_RCVBUF
-        && let Some(result) = try_inet_recv_buffer(arg0, arg3, arg4)
+        && let Some(buffer) = inet_projection(arg0, false, rustos_user_abi::netd_socket_options::Slot::load)
     {
-        return linux_result(result);
+        return linux_result(write_current_sockopt_payload(arg3, arg4, &buffer.to_ne_bytes()).map(|()| 0));
+    }
+    if timeout_ms.is_none() && op == SYSCALL_OFFLOAD_OP_LINUX_GETSOCKNAME
+        && let Some(name) = inet_projection(arg0, true, rustos_user_abi::netd_socket_options::Slot::local_v4)
+    {
+        return linux_result(write_current_sockaddr_payload(arg1, arg2, &name).map(|()| 0));
     }
     if timeout_ms.is_none() && super::super::stream_tx::udp::enabled() {
         if let Some(result) = try_udp_receive(op, arg0, arg1, arg2, arg3, arg4, arg5) {
@@ -1804,7 +1809,11 @@ pub fn syscall_linux_net6_with_timeout(
 
 /// Pin descriptor identity under the same lock used by close. The snapshot
 /// read is scalar and completes before the potentially faulting user copy.
-fn try_inet_recv_buffer(fd: u64, value: u64, len: u64) -> Option<LinuxResult<u64>> {
+fn inet_projection<T>(
+    fd: u64,
+    ipv4_only: bool,
+    read: fn(&rustos_user_abi::netd_socket_options::Slot, u64) -> Option<T>,
+) -> Option<T> {
     use super::vfs_socket::{pin_netd_socket_ref, release_netd_socket_ref};
 
     let (token, epoch) = multitask::with_current_user_process_state(|_, _, state| {
@@ -1812,7 +1821,7 @@ fn try_inet_recv_buffer(fd: u64, value: u64, len: u64) -> Option<LinuxResult<u64
         let multitask::KernelHandle::InetSocket(socket) = entry.handle() else {
             return None;
         };
-        if !matches!(socket.domain(), linux_abi::AF_INET | linux_abi::AF_INET6)
+        if !(socket.domain() == linux_abi::AF_INET || (!ipv4_only && socket.domain() == linux_abi::AF_INET6))
             || !matches!(socket.type_(), linux_abi::SOCK_STREAM | linux_abi::SOCK_DGRAM)
         {
             return None;
@@ -1820,10 +1829,9 @@ fn try_inet_recv_buffer(fd: u64, value: u64, len: u64) -> Option<LinuxResult<u64
         let token = socket.token_id();
         Some((token, pin_netd_socket_ref(token).ok()?))
     }).flatten()?;
-    let buffer = super::super::stream_tx::socket_options::recv_buffer(token, epoch);
+    let result = super::super::stream_tx::socket_options::sample(token, epoch, read);
     release_netd_socket_ref(token);
-    let buffer = buffer?;
-    Some(write_current_sockopt_payload(value, len, &buffer.to_ne_bytes()).map(|()| 0))
+    result
 }
 
 fn pin_stream_socket(

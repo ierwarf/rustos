@@ -305,6 +305,71 @@ pub(crate) fn lock_vfs_storage() -> VfsStorageGuard {
     VfsStorageGuard
 }
 
+/// Serializes Ring 0 dirty-page drains across the receive owner and the fsync
+/// lane without holding [`VFS_STORAGE`] across broker syscalls or storage I/O.
+///
+/// Strict lock order: `DRAIN_GATE` -> `VFS_STORAGE`. A caller that already
+/// holds `VFS_STORAGE` may call [`try_lock_drain_gate`], never
+/// [`lock_drain_gate`]; on contention it must drop `VFS_STORAGE` first.
+static DRAIN_GATE: vfsd::storage_gate::Gate = vfsd::storage_gate::Gate::new();
+
+pub(crate) struct DrainGateGuard;
+
+impl Drop for DrainGateGuard {
+    fn drop(&mut self) {
+        DRAIN_GATE.unlock(|word| {
+            futex_park::futex_wake(word, 1);
+        });
+    }
+}
+
+pub(crate) fn try_lock_drain_gate() -> Option<DrainGateGuard> {
+    DRAIN_GATE.try_lock().then_some(DrainGateGuard)
+}
+
+pub(crate) fn lock_drain_gate() -> DrainGateGuard {
+    let acquired = DRAIN_GATE.lock(
+        STORAGE_ACQUIRE_LIMIT_NS,
+        rustos_svc_runtime::syscall::monotonic_nanos,
+        park_on,
+    );
+    assert!(
+        acquired.is_ok(),
+        "vfsd dirty drain gate was not released within its bounded hold"
+    );
+    DrainGateGuard
+}
+
+/// Runs `f` under [`VFS_STORAGE`]; if `f` returns `Ok(None)` because a dirty
+/// drain contended on [`DRAIN_GATE`], drops `VFS_STORAGE`, waits on
+/// [`DRAIN_GATE`] (preserving strict `DRAIN_GATE -> VFS_STORAGE` order), and
+/// retries once with `drain_held = true`.
+pub(crate) fn run_with_drain_retry<R>(
+    mut f: impl FnMut(&mut VfsStorage, bool) -> Result<Option<R>, i32>,
+) -> Result<R, i32> {
+    if let Some(value) = {
+        let mut storage = lock_vfs_storage();
+        f(&mut storage, false)?
+    } {
+        return Ok(value);
+    }
+    let _drain = lock_drain_gate();
+    let mut storage = lock_vfs_storage();
+    match f(&mut storage, true)? {
+        Some(value) => Ok(value),
+        None => unreachable!("drain_held=true must never request drain retry"),
+    }
+}
+
+/// Everything the fsync lane (or inline fallback) needs to complete an fsync
+/// after releasing [`VFS_STORAGE`].
+pub(crate) struct FsyncTarget {
+    pub(crate) key: CacheKey,
+    pub(crate) volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    pub(crate) mount_generation: u64,
+    pub(crate) memory_only: bool,
+}
+
 /// A fault's caller may run out of time while another worker owns storage;
 /// that is an ordinary refusal, not a fatal violation of the lock invariant.
 pub(crate) fn lock_vfs_storage_before(end_ns: u64) -> Result<VfsStorageGuard, i32> {

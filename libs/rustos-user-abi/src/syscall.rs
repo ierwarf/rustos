@@ -1054,6 +1054,12 @@ pub const MM_BROKER_OP_MOVE: u16 = 12;
 /// `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED` when the range cannot be made
 /// resident; the caller then maps through the waiting eager path.
 pub const MM_BROKER_OP_PREPARE_RESIDENT: u16 = 13;
+/// `ProcessLoader`-only request to copy a regular executable on a Ring 0
+/// kernel tmpfs mount (`/tmp`, `/dev/shm`, `/run`) into a fresh, terminally
+/// sealed read-only memfd snapshot installed in the caller's fd table.
+/// Returns `EOPNOTSUPP` when the canonical path does not resolve to kernel
+/// tmpfs so callers never mask another filesystem's error or fall back.
+pub const MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT: u16 = 14;
 pub const MM_BROKER_FLAG_NONE: u32 = 0;
 /// On a map operation: the commit must not wait on vfsd/storaged. A bound
 /// library range that is not fully resident is refused with
@@ -1927,6 +1933,17 @@ pub const NET_BROKER_OP_SOCKET_OPTIONS_MAP: u16 = 0x8023;
 /// generation in the same broker turn. The normal version-2 descriptor
 /// request is in arg0 and arg1 holds the nonzero initial generation.
 pub const NET_BROKER_OP_PREPARE_SOCKET_SEEDED: u16 = 0x8024;
+/// Charge one netd socket session directly to `args.process_id`'s live Job.
+/// Caller must hold `ServiceCapability::NetPolicy` and be the live
+/// `IPC_SERVICE_NETD` owner. `arg0` is the nonzero socket token; `arg1..=arg5`
+/// must be zero. Returns the kernel-issued monotonic charge nonce.
+pub const NET_BROKER_OP_JOB_SESSION_CHARGE: u16 = 0x8025;
+/// Release one netd socket session previously charged by this exact provider
+/// incarnation. `args.process_id` must equal the calling netd PID; `arg0` is
+/// the nonzero charge nonce returned by `NET_BROKER_OP_JOB_SESSION_CHARGE`;
+/// `arg1` is an optional expected `JobId` raw (0 means any); `arg2..=arg5`
+/// must be zero. Returns 1 if refunded, 0 if already absent.
+pub const NET_BROKER_OP_JOB_SESSION_RELEASE: u16 = 0x8026;
 pub const UDP_RX_FREEZE: u64 = 0;
 pub const UDP_RX_THAW: u64 = 1;
 pub const UDP_RX_RETIRE: u64 = 2;
@@ -2206,6 +2223,8 @@ pub const fn procd_sigchld_is_suppressed(events: u32, action_flags: u64) -> bool
         && action_flags & PROCD_SIGACTION_SA_NOCLDSTOP != 0
 }
 pub const PROC_BROKER_ABI_VERSION: u16 = 5;
+/// Fork alone carries transport custody and the caller's one-shot transaction.
+pub const PROC_FORK_BROKER_ABI_VERSION: u16 = 6;
 pub const PROC_BROKER_PREPARE_FLAG_EXEC_TICKET: u32 = 1 << 0;
 /// `job_handle` is a loader-local Job descriptor with CREATE_PROCESS authority.
 /// Mutually exclusive with EXEC_TICKET: exec never changes process membership.
@@ -5091,6 +5110,14 @@ pub struct RustosUserRegisters {
     pub rflags: u64,
 }
 
+/// Broker execution hint: return `PROC_FORK_STATUS_WOULD_BLOCK` instead of
+/// sleeping for reclaim, frames, or mapping-pool growth, restoring the call
+/// slot to `Waiting` so `procd` can hand it to an executor.
+pub const PROC_FORK_FLAG_NONBLOCKING: u32 = 1 << 0;
+/// Distinct negative broker status (outside Linux errno `1..=4095`) meaning
+/// an inline nonblocking fork attempt deferred without side effects.
+pub const PROC_FORK_STATUS_WOULD_BLOCK: i32 = 0x7ff0_0003;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RustosProcForkBrokerArgs {
@@ -5105,6 +5132,31 @@ pub struct RustosProcForkBrokerArgs {
     pub ctid_ptr: u64,
     pub tls: u64,
     pub registers: RustosUserRegisters,
+    /// PROCD_OP_FORK arg5, assigned by the kernel caller before IPC.
+    pub call_cookie: u64,
+    /// The exact detachable reply received with the request.
+    pub reply_cap: u64,
+}
+
+impl RustosProcForkBrokerArgs {
+    /// The caller seals this plan before transport; procd may only supply the
+    /// received reply handle. No register or child-TID address substitution.
+    pub fn for_request(request: &ProcdIpcRequest, reply_cap: u64) -> Self {
+        Self {
+            abi_version: PROC_FORK_BROKER_ABI_VERSION,
+            source_pid: request.pid,
+            source_tid: request.tid,
+            clone_flags: request.arg0,
+            stack_ptr: request.arg1,
+            ptid_ptr: request.arg2,
+            ctid_ptr: request.arg3,
+            tls: request.arg4,
+            registers: request.registers,
+            call_cookie: request.arg5,
+            reply_cap,
+            ..Self::default()
+        }
+    }
 }
 
 #[repr(C)]
@@ -5289,6 +5341,30 @@ pub struct RustosMmBrokerArgs {
     /// vfsd/storaged must end; zero means "no caller deadline" (the pager's own
     /// publication). Waits spend only what remains of it.
     pub deadline_ns: u64,
+}
+
+/// Output of `MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT`: a sealed read-only memfd
+/// descriptor installed in the caller (`loaderd`) plus canonical identity.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RustosTmpfsExecSnapshotResult {
+    pub fd: i32,
+    pub resolved_path_len: u32,
+    pub file_bytes: u64,
+    pub mount_generation: u64,
+    pub resolved_path: [u8; VFS_IPC_PATH_CAPACITY],
+}
+
+impl Default for RustosTmpfsExecSnapshotResult {
+    fn default() -> Self {
+        Self {
+            fd: -1,
+            resolved_path_len: 0,
+            file_bytes: 0,
+            mount_generation: 0,
+            resolved_path: [0; VFS_IPC_PATH_CAPACITY],
+        }
+    }
 }
 
 #[repr(C)]

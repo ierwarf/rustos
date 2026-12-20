@@ -762,3 +762,66 @@ fn moved_reply_longer_than_capacity_is_terminal_and_short_reply_keeps_exact_leng
         assert_eq!(bytes, std::vec![3_u8; IPC_FAST_INLINE_BYTES + 1]);
     });
 }
+
+#[test]
+fn reply_diagnostic_reports_fast_frame_state_for_slab_and_virtual_replies() {
+    use super::super::*;
+    with_isolated_ipc_test(|| {
+        // Slab fast frame (> VIRTUAL_MAX_BYTES): covers the full lifecycle and
+        // ensures response-present (bit 2) plus exact FastCallState bits (0/5/6/7)
+        // are reported atomically alongside used (bit 1) and fast_frame (bit 4).
+        let endpoint = create_endpoint().unwrap();
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let slab_req = [0x5a_u8; 32];
+        let (reply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, &slab_req, 64, None,
+        ).unwrap();
+        assert!(!virtual_rendezvous::is_virtual_reply_token(reply.raw()));
+        assert_eq!(reply_diagnostic(reply), Some((endpoint.raw(), 0, 0x11)));
+
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        assert_eq!(reply_diagnostic(reply), Some((endpoint.raw(), 0, 0x30)));
+
+        complete_fast_endpoint_reply_for_task(reply, 31, b"ok").unwrap();
+        assert_eq!(reply_diagnostic(reply), Some((endpoint.raw(), 0, 0x56)));
+        assert!(matches!(
+            take_fast_endpoint_response_inline::<64>(reply, 7).unwrap(),
+            FastEndpointResponseTake::Response { response_len: 2, .. }
+        ));
+        assert_eq!(reply_diagnostic(reply), None);
+
+        // Slab fast frame terminal ErrorReady (response oversized for caller capacity).
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let (reply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, &slab_req, 2, None,
+        ).unwrap();
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        let completion = complete_fast_endpoint_reply_for_task(reply, 31, b"toolong").unwrap();
+        assert_eq!(completion.terminal_error, Some(IpcError::BufferTooSmall));
+        assert_eq!(reply_diagnostic(reply), Some((endpoint.raw(), 0, 0x96)));
+        assert_eq!(
+            take_fast_endpoint_response_inline::<64>(reply, 7).unwrap(),
+            FastEndpointResponseTake::Error(IpcError::BufferTooSmall)
+        );
+        assert_eq!(reply_diagnostic(reply), None);
+
+        // Virtual rendezvous slot (<= VIRTUAL_MAX_BYTES) uses the exact same bit layout.
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let (vreply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, b"tiny", 16, None,
+        ).unwrap();
+        assert!(virtual_rendezvous::is_virtual_reply_token(vreply.raw()));
+        assert_eq!(reply_diagnostic(vreply), Some((endpoint.raw(), 0, 0x11)));
+
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        assert_eq!(reply_diagnostic(vreply), Some((endpoint.raw(), 0, 0x30)));
+
+        complete_fast_endpoint_reply_for_task(vreply, 31, b"done").unwrap();
+        assert_eq!(reply_diagnostic(vreply), Some((endpoint.raw(), 0, 0x56)));
+        assert!(matches!(
+            take_fast_endpoint_response_inline::<16>(vreply, 7).unwrap(),
+            FastEndpointResponseTake::Response { response_len: 4, .. }
+        ));
+        assert_eq!(reply_diagnostic(vreply), None);
+    });
+}

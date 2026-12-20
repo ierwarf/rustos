@@ -132,7 +132,7 @@ pub use frame_descriptor_ledger::{
     promote_cow_mapping_in_place, publish_data_leaf, publish_lazy_table_record,
     publish_shared_alias, publish_shared_alias_run,
     register_data_leaf_root,
-    register_lazy_table_root, rekey_data_leaf, release_data_leaf, rollback_shared_alias, try_claim_cow_mapping,
+    register_lazy_table_root, RekeyRequest, rekey_data_leaf, rekey_data_leaf_run, release_data_leaf, rollback_shared_alias, try_claim_cow_mapping,
     unregister_data_leaf_root,
     anon_huge_table, cancel_data_leaf_run, claim_data_leaf_run, deposit_anon_huge_table,
     publish_data_leaf_run, take_anon_huge_table,
@@ -1083,16 +1083,33 @@ impl PhysAllocatorState {
     /// Clearing `used` before `cached` keeps a racing duplicate release
     /// rejected throughout the transition.
     fn return_to_central_locked(&mut self, frame_index: usize) {
+        const WORDS_PER_BLOCK: usize = ANON_HUGE_PAGE_COUNT / BITS_PER_WORD;
         let cached = self.geo.cached;
+        let mut freed_hot_huge_block = None;
         cache_custody::return_claim(
             frame_index,
             |frame| {
                 self.set_free(frame);
                 self.free_frames = self.free_frames.saturating_add(1);
                 self.next_hint = self.next_hint.min(frame);
+                let block = frame / ANON_HUGE_PAGE_COUNT;
+                if block >= 1 && block < self.huge_next_block {
+                    let word = frame / BITS_PER_WORD;
+                    if self.geo.used.load_word(word) == 0 {
+                        let first_word = block * WORDS_PER_BLOCK;
+                        if (first_word..first_word + WORDS_PER_BLOCK)
+                            .all(|w| self.geo.used.load_word(w) == 0)
+                        {
+                            freed_hot_huge_block = Some(block);
+                        }
+                    }
+                }
             },
             |frame| cached.clear(frame),
         );
+        if let Some(block) = freed_hot_huge_block {
+            self.huge_next_block = self.huge_next_block.min(block);
+        }
     }
 
     /// Refills a CPU cache one bitmap word at a time. Publish each cached bit
@@ -2018,6 +2035,23 @@ mod tests {
         assert_eq!(state.huge_next_block, 33);
         assert_eq!(state.try_alloc_anon_huge_frame_locked(),
             Some(PhysAddr::new(33 * ANON_HUGE_PAGE_COUNT as u64 * PAGE_SIZE)));
+    }
+
+    #[test]
+    fn freeing_low_2m_block_rewinds_huge_next_block_to_reuse_hot_ram() {
+        let mut words = [0_u64; 10 * 8];
+        let mut state = test_state(&mut words, 10 * ANON_HUGE_PAGE_COUNT, 0);
+        let first = state.try_alloc_anon_huge_frame_locked().expect("first 2M block");
+        let second = state.try_alloc_anon_huge_frame_locked().expect("second 2M block");
+        assert_eq!(first.as_u64(), ANON_HUGE_PAGE_COUNT as u64 * PAGE_SIZE);
+        assert_eq!(second.as_u64(), 2 * ANON_HUGE_PAGE_COUNT as u64 * PAGE_SIZE);
+        assert_eq!(state.huge_next_block, 3);
+        let base_frame = (first.as_u64() / PAGE_SIZE) as usize;
+        for offset in 0..ANON_HUGE_PAGE_COUNT {
+            state.return_to_central_locked(base_frame + offset);
+        }
+        assert_eq!(state.huge_next_block, 1);
+        assert_eq!(state.try_alloc_anon_huge_frame_locked(), Some(first));
     }
 
     #[test]

@@ -38,6 +38,7 @@ use rustos_user_abi::syscall::{
     PROCD_PAYLOAD_CAPACITY, PROCD_SELECT_SIGNAL_HANDLER, PROCD_SELECT_SIGNAL_IGNORE,
     PROCD_SELECT_SIGNAL_NONE, PROCD_SELECT_SIGNAL_STOP, PROCD_SELECT_SIGNAL_TERMINATE,
     PROCD_SIGCHLD_EVENT_MASK, PROC_BROKER_USER_SPACE_BASE, PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
+    PROC_FORK_FLAG_NONBLOCKING, PROC_FORK_STATUS_WOULD_BLOCK,
     SYS_RUSTOS_PROC_AUTHORIZE_EXEC_BROKER,
     SYS_RUSTOS_PROC_CANCEL_EXEC_BROKER, SYS_RUSTOS_PROC_FORK_BROKER,
     SYS_RUSTOS_PROC_SIGNAL_QUEUE_BROKER,
@@ -51,6 +52,10 @@ const ENOMEM: i32 = 12;
 const ENOSYS: i32 = 38;
 const EOVERFLOW: i64 = 75;
 const ETIMEDOUT: i32 = 110;
+/// Minimum remaining caller budget required to attempt an inline fork on the
+/// receiver thread instead of queuing onto a SLOW executor.
+// timing(expiry): skip inline fork when the caller deadline is too tight to absorb a fast-path attempt before fallback queueing
+const INLINE_FORK_MIN_REMAINING_NS: u64 = 5 * NANOS_PER_MILLI;
 const SYS_GETPID: u64 = 39;
 const AT_FDCWD: u64 = -100_i64 as u64;
 const WNOHANG: u64 = 1;
@@ -95,6 +100,11 @@ struct ForkState {
 static FORKS: Mutex<ForkState> = Mutex::new(ForkState {
     in_flight: BTreeMap::new(), parked: VecDeque::new(),
 });
+/// Total entries across `FORKS.in_flight`. Checked with `Acquire` before
+/// taking `FORKS` on every non-forking request with `parent_pid != 0`, so the
+/// common idle path skips the mutex and `BTreeMap` probe.
+static FORKS_IN_FLIGHT_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 /// Monotonic count of finished forks. Carried in every `InheritPending`
 /// refusal so the caller can tell that a fork completed since its last refusal
 /// and retry at once instead of sleeping.
@@ -178,20 +188,19 @@ fn serve(endpoint: u64) {
         };
         // Reply and receive in one syscall: a receiver already parked on the
         // endpoint is what lets the kernel's same-CPU lane switch directly.
+        // For an inline fork success, verify delivery on pre-commit errors so
+        // an abandoned caller never retains orphaned signal policy.
         // SAFETY: request and response storage are live and disjoint until the
         // fused call returns; every output is exclusively borrowed.
         let next = unsafe {
-            ipc::reply_then_recv(
+            reply_response_then_recv(
                 endpoint,
                 reply_cap,
-                response.as_ptr(),
-                response.len(),
-                request.as_mut_ptr(),
-                request.len(),
-                &mut reply_cap as *mut u64,
-                &mut sender_pid as *mut u64,
-                &mut sender_tid as *mut u64,
-                ipc::debug_line_static,
+                &response,
+                &mut request,
+                &mut reply_cap,
+                &mut sender_pid,
+                &mut sender_tid,
             )
         };
         received = if next < 0 {
@@ -200,6 +209,78 @@ fn serve(endpoint: u64) {
             next
         };
     }
+}
+
+unsafe fn reply_response_then_recv(
+    endpoint: u64,
+    reply_cap: u64,
+    response: &ProcdReply,
+    request: &mut [u8; IPC_MAX_INLINE_BYTES],
+    next_reply_cap: &mut u64,
+    sender_pid: &mut u64,
+    sender_tid: &mut u64,
+) -> i64 {
+    let inline_fork_child = matches!(
+        response,
+        ProcdReply::Ipc(r) if r.op == PROCD_OP_FORK && r.status == 0 && r.result > 0
+    );
+    if !inline_fork_child {
+        return unsafe {
+            ipc::reply_then_recv(
+                endpoint,
+                reply_cap,
+                response.as_ptr(),
+                response.len(),
+                request.as_mut_ptr(),
+                request.len(),
+                next_reply_cap as *mut u64,
+                sender_pid as *mut u64,
+                sender_tid as *mut u64,
+                ipc::debug_line_static,
+            )
+        };
+    }
+    let result = unsafe {
+        ipc::reply_recv_with_sender(
+            endpoint,
+            reply_cap,
+            response.as_ptr(),
+            response.len(),
+            request.as_mut_ptr(),
+            request.len(),
+            next_reply_cap as *mut u64,
+            sender_pid as *mut u64,
+            sender_tid as *mut u64,
+        )
+    };
+    if let rustos_user_abi::syscall::IpcReplyRecvResultKind::PreCommitError(_) =
+        rustos_user_abi::syscall::ipc_reply_recv_result_kind(result)
+    {
+        let ProcdReply::Ipc(ipc_resp) = response else {
+            unreachable!();
+        };
+        let outcome = unsafe { ipc::reply_detached(reply_cap, response.as_ptr(), response.len()) };
+        match outcome {
+            ipc::ReplyOutcome::Delivered => {}
+            ipc::ReplyOutcome::CallerGone => {
+                discard_undelivered_fork(ipc_resp);
+                admission::STATS
+                    .caller_gone
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            ipc::ReplyOutcome::Refused(_) => {
+                discard_undelivered_fork(ipc_resp);
+                if admission::STATS
+                    .reply_refused
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                    == 0
+                {
+                    ipc::debug_line("procd: inline fork fallback reply refused");
+                }
+            }
+        }
+    }
+    result
 }
 
 fn receive_request(
@@ -266,8 +347,16 @@ fn handle_wire_request(
     }
     if received == size_of::<ProcdIpcRequest>() {
         let request = read_unaligned::<ProcdIpcRequest>(bytes);
-        return handle_request(&SLOW_QUEUE, reply_cap, received, &request, sender_pid, sender_tid)
-            .map(ProcdReply::Ipc);
+        return handle_request_with_inline(
+            &SLOW_QUEUE,
+            reply_cap,
+            received,
+            &request,
+            sender_pid,
+            sender_tid,
+            true,
+        )
+        .map(ProcdReply::Ipc);
     }
     Some(ProcdReply::Ipc(ProcdIpcResponse {
         status: EINVAL,
@@ -306,13 +395,14 @@ fn remove_process_threads(threads: &mut BTreeMap<(u64, u64), ThreadSignalPolicy>
     }
 }
 
+fn forget_process_policy(pid: u64) {
+    PROCESS_SIGNAL_POLICY.lock().remove(&pid);
+    remove_process_threads(&mut THREAD_SIGNAL_POLICY.lock(), pid);
+}
+
 fn apply_lifecycle_event(event: &LifecycleEventWire) {
     match event.event {
-        LIFECYCLE_EVENT_EXIT => {
-            PROCESS_SIGNAL_POLICY.lock().remove(&event.pid);
-            let mut threads = THREAD_SIGNAL_POLICY.lock();
-            remove_process_threads(&mut threads, event.pid);
-        }
+        LIFECYCLE_EVENT_EXIT => forget_process_policy(event.pid),
         LIFECYCLE_EVENT_THREAD_EXIT => {
             THREAD_SIGNAL_POLICY.lock().remove(&(event.pid, event.tid));
         }
@@ -343,6 +433,18 @@ fn handle_request(
     sender_pid: u64,
     sender_tid: u64,
 ) -> Option<ProcdIpcResponse> {
+    handle_request_with_inline(queue, reply_cap, received, request, sender_pid, sender_tid, false)
+}
+
+fn handle_request_with_inline(
+    queue: &'static SlowJobQueue,
+    reply_cap: u64,
+    received: usize,
+    request: &ProcdIpcRequest,
+    sender_pid: u64,
+    sender_tid: u64,
+    allow_inline_fork: bool,
+) -> Option<ProcdIpcResponse> {
     let budget_ms = if request.budget_ms == 0 {
         rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS
     } else {
@@ -352,13 +454,24 @@ fn handle_request(
     let relative_end = now_ns.saturating_add(budget_ms.saturating_mul(NANOS_PER_MILLI));
     let wire_end = if cfg!(test) && request.deadline_ns == 0 { relative_end } else { request.deadline_ns };
     let deadline = AbsoluteDeadline::after(now_ns, relative_end.min(wire_end).saturating_sub(now_ns));
-    handle_request_until(queue, reply_cap, received, request, sender_pid, sender_tid, deadline)
+    handle_request_until(
+        queue,
+        reply_cap,
+        received,
+        request,
+        sender_pid,
+        sender_tid,
+        deadline,
+        now_ns,
+        allow_inline_fork,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_request_until(
     queue: &'static SlowJobQueue, reply_cap: u64, received: usize,
     request: &ProcdIpcRequest, sender_pid: u64, sender_tid: u64,
-    deadline: AbsoluteDeadline,
+    deadline: AbsoluteDeadline, now_ns: u64, allow_inline_fork: bool,
 ) -> Option<ProcdIpcResponse> {
     let mut response = ProcdIpcResponse {
         op: request.op,
@@ -372,14 +485,20 @@ fn handle_request_until(
         response.status = errno;
         return Some(response);
     }
-    if deadline.child_timeout_ms(rustos_svc_runtime::syscall::monotonic_nanos(),
+    if deadline.child_timeout_ms(now_ns,
         rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS).is_err() {
         return Some(ProcdIpcResponse::not_accepted(request.op,
             PROCD_NOT_ACCEPTED_QUEUE_EXPIRED, fork_completion_epoch()));
     }
     // Check and park under the same lock as fork completion. The receiver
     // retains no wait: the last fork owner resumes this exact reply capability.
-    if request.op != PROCD_OP_FORK && request.parent_pid != 0 {
+    // Fast-path when no fork is in flight: `FORKS_IN_FLIGHT_COUNT` is raised
+    // with Release before the kernel spawns any child and lowered with AcqRel
+    // only after policy inheritance finishes.
+    if request.op != PROCD_OP_FORK
+        && request.parent_pid != 0
+        && FORKS_IN_FLIGHT_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+    {
         let mut forks = FORKS.lock();
         if forks.in_flight.contains_key(&request.parent_pid) {
             if forks.parked.len() == INHERIT_PARKED_LIMIT {
@@ -397,6 +516,26 @@ fn handle_request_until(
         if request.op == PROCD_OP_FORK && !valid_process_fork_plan(request) {
             response.status = EINVAL;
             return Some(response);
+        }
+        // Inline fast path for uncontended forks: avoids the receiver ->
+        // SLOW_QUEUE -> futex wake -> executor -> reply_detached hops and
+        // replies through the fused `reply_recv_with_sender` syscall.
+        // Falls back to the executor pool whenever other slow work is
+        // queued/running, the parent is already forking, budget is tight, or
+        // the kernel returns `PROC_FORK_STATUS_WOULD_BLOCK` without side effects.
+        if allow_inline_fork && request.op == PROCD_OP_FORK {
+            match try_fork_inline_inner(
+                queue,
+                request,
+                reply_cap,
+                deadline,
+                now_ns,
+                invoke_fork_broker,
+            ) {
+                InlineForkOutcome::Replied(inline_response) => return Some(inline_response),
+                InlineForkOutcome::Queued => return None,
+                InlineForkOutcome::NotAttempted => {}
+            }
         }
         let job = SlowJob {
             reply_cap,
@@ -489,10 +628,19 @@ fn run_slow_job_at(
         // The transport's millisecond timeout rounds up. Do not convert
         // that timeout back into an absolute deadline for loader authority.
         PROCD_OP_EXECVE | PROCD_OP_EXECVEAT => exec(request, job.deadline, &mut response),
-        PROCD_OP_FORK => handle_fork(request, &mut response),
+        PROCD_OP_FORK => handle_fork(request, job.reply_cap, &mut response),
         _ => response.status = EINVAL,
     }
     response
+}
+
+/// The child's exit can be drained before the executor copies policy. If
+/// this sole reply was not delivered the caller cannot activate it. A failed
+/// reply for another op (or a refusal with a fork epoch) names no such PID.
+fn discard_undelivered_fork(response: &ProcdIpcResponse) {
+    if response.op == PROCD_OP_FORK && response.status == 0 && response.result > 0 {
+        forget_process_policy(response.result as u64);
+    }
 }
 
 /// Sends the job's one reply from the executor thread and classifies it.
@@ -511,11 +659,13 @@ fn reply_slow_job(job: &SlowJob, response: &ProcdIpcResponse) {
     match outcome {
         ReplyOutcome::Delivered => {}
         // The caller's deadline ended and the kernel cancelled the capability.
-        // Drop the response; a committed mutation is `Unknown` to that caller.
+        // Exec can already have committed. Fork is still suspended.
         ReplyOutcome::CallerGone => {
+            discard_undelivered_fork(response);
             admission::STATS.caller_gone.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         ReplyOutcome::Refused(_) => {
+            discard_undelivered_fork(response);
             if admission::STATS.reply_refused.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
                 ipc::debug_line("procd: detached reply refused; slow call was not detachable");
             }
@@ -826,31 +976,97 @@ fn execveat_flags_refusal(flags: u64) -> Option<i32> {
     }
 }
 
-fn handle_fork(request: &ProcdIpcRequest, response: &mut ProcdIpcResponse) {
+fn invoke_fork_broker(args: &RustosProcForkBrokerArgs) -> i64 {
+    unsafe {
+        syscall1(
+            SYS_RUSTOS_PROC_FORK_BROKER,
+            (args as *const RustosProcForkBrokerArgs) as u64,
+        )
+    }
+}
+
+fn can_attempt_inline_fork(queue: &SlowJobQueue, deadline: AbsoluteDeadline, now_ns: u64) -> bool {
+    queue.len() == 0
+        && admission::SLOW_EXEC.in_flight() == 0
+        && deadline
+            .remaining_ns(now_ns)
+            .is_some_and(|rem| rem >= INLINE_FORK_MIN_REMAINING_NS)
+}
+
+enum InlineForkOutcome {
+    Replied(ProcdIpcResponse),
+    Queued,
+    NotAttempted,
+}
+
+fn try_fork_inline_inner(
+    queue: &'static SlowJobQueue,
+    request: &ProcdIpcRequest,
+    reply_cap: u64,
+    deadline: AbsoluteDeadline,
+    now_ns: u64,
+    broker: impl FnOnce(&RustosProcForkBrokerArgs) -> i64,
+) -> InlineForkOutcome {
+    if !can_attempt_inline_fork(queue, deadline, now_ns) {
+        return InlineForkOutcome::NotAttempted;
+    }
+    let Some(running) = admission::SLOW_EXEC.try_acquire() else {
+        return InlineForkOutcome::NotAttempted;
+    };
+    let Some(fork_guard) = ForkInFlight::try_begin_if_idle(request.pid) else {
+        return InlineForkOutcome::NotAttempted;
+    };
+    admission::STATS.note_slow_running(admission::SLOW_EXEC.in_flight());
+    let mut args = RustosProcForkBrokerArgs::for_request(request, reply_cap);
+    args.flags |= PROC_FORK_FLAG_NONBLOCKING;
+    let pid = broker(&args);
+    if pid == -(PROC_FORK_STATUS_WOULD_BLOCK as i64) {
+        // Broker returned before spawning or mutating parent state and
+        // reverted `CALLS` to `Waiting`. Drop the guard and permit, then
+        // enqueue onto the SLOW executor pool so the blocking path runs.
+        fork_guard.cancel_without_epoch();
+        drop(running);
+        let job = SlowJob {
+            reply_cap,
+            deadline,
+            request: *request,
+        };
+        return match queue.try_push(job) {
+            Ok(()) => {
+                pool::ensure_executors();
+                InlineForkOutcome::Queued
+            }
+            Err(_refused) => InlineForkOutcome::Replied(ProcdIpcResponse::not_accepted(
+                request.op,
+                admission::slow_queue_full(),
+                fork_completion_epoch(),
+            )),
+        };
+    }
+    let mut response = ProcdIpcResponse {
+        op: request.op,
+        ..ProcdIpcResponse::default()
+    };
+    if pid < 0 {
+        response.status = (-pid) as i32;
+    } else {
+        response.result = pid;
+        inherit_signal_policy_after_fork(request.pid, request.tid, pid as u64, request.arg0);
+    }
+    drop(running);
+    drop(fork_guard);
+    InlineForkOutcome::Replied(response)
+}
+
+fn handle_fork(request: &ProcdIpcRequest, reply_cap: u64, response: &mut ProcdIpcResponse) {
     if !valid_process_fork_plan(request) {
         response.status = EINVAL;
         return;
     }
     let clone_flags = request.arg0;
     let _fork = ForkInFlight::begin(request.pid);
-    let args = RustosProcForkBrokerArgs {
-        abi_version: rustos_user_abi::syscall::PROC_BROKER_ABI_VERSION,
-        source_pid: request.pid,
-        source_tid: request.tid,
-        clone_flags,
-        stack_ptr: request.arg1,
-        ptid_ptr: request.arg2,
-        ctid_ptr: request.arg3,
-        tls: request.arg4,
-        registers: request.registers,
-        ..RustosProcForkBrokerArgs::default()
-    };
-    let pid = unsafe {
-        syscall1(
-            SYS_RUSTOS_PROC_FORK_BROKER,
-            (&args as *const RustosProcForkBrokerArgs) as u64,
-        )
-    };
+    let args = RustosProcForkBrokerArgs::for_request(request, reply_cap);
+    let pid = invoke_fork_broker(&args);
     if pid < 0 {
         response.status = (-pid) as i32;
     } else {
@@ -865,40 +1081,78 @@ struct ForkInFlight(u64);
 
 impl ForkInFlight {
     fn begin(parent: u64) -> Self {
-        *FORKS.lock().in_flight.entry(parent).or_insert(0) += 1;
+        let mut forks = FORKS.lock();
+        *forks.in_flight.entry(parent).or_insert(0) += 1;
+        // ORDERING: Release ensures the counter bump is visible before any
+        // child spawned after `begin` can send a request to procd.
+        FORKS_IN_FLIGHT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
         Self(parent)
     }
-}
 
-impl Drop for ForkInFlight {
-    fn drop(&mut self) {
+    fn try_begin_if_idle(parent: u64) -> Option<Self> {
+        let mut forks = FORKS.lock();
+        if forks.in_flight.contains_key(&parent) {
+            return None;
+        }
+        forks.in_flight.insert(parent, 1);
+        // ORDERING: Release pairs with the Acquire fast-path load in `handle_request_until`.
+        FORKS_IN_FLIGHT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
+        Some(Self(parent))
+    }
+
+    /// Drops a guard for an inline fork attempt that returned
+    /// `PROC_FORK_STATUS_WOULD_BLOCK` before spawning any child.
+    fn cancel_without_epoch(self) {
+        let parent = self.0;
+        core::mem::forget(self);
+        Self::finish_parent(parent, false);
+    }
+
+    fn finish_parent(parent: u64, bump_epoch: bool) {
         let ready = {
             let mut forks = FORKS.lock();
-            if let Some(count) = forks.in_flight.get_mut(&self.0) {
+            if let Some(count) = forks.in_flight.get_mut(&parent) {
                 *count -= 1;
-                if *count == 0 { forks.in_flight.remove(&self.0); }
+                if *count == 0 {
+                    forks.in_flight.remove(&parent);
+                }
+                FORKS_IN_FLIGHT_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
             }
             let mut ready = VecDeque::new();
-            if !forks.in_flight.contains_key(&self.0) {
+            if !forks.in_flight.contains_key(&parent) {
                 let mut remaining = VecDeque::new();
                 while let Some(job) = forks.parked.pop_front() {
-                    if job.request.parent_pid == self.0 { ready.push_back(job); }
-                    else { remaining.push_back(job); }
+                    if job.request.parent_pid == parent {
+                        ready.push_back(job);
+                    } else {
+                        remaining.push_back(job);
+                    }
                 }
                 forks.parked = remaining;
             }
             ready
         };
-        FORK_COMPLETION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
-        for job in ready {
-            let response = handle_request_until(job.queue, job.reply_cap,
-                size_of::<ProcdIpcRequest>(), &job.request, job.request.pid,
-                job.request.tid, job.deadline);
-            if let Some(response) = response {
-                let reply = SlowJob { reply_cap: job.reply_cap, deadline: job.deadline, request: job.request };
-                reply_slow_job(&reply, &response);
+        if bump_epoch {
+            FORK_COMPLETION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
+        }
+        if !ready.is_empty() {
+            let now_ns = rustos_svc_runtime::syscall::monotonic_nanos();
+            for job in ready {
+                let response = handle_request_until(job.queue, job.reply_cap,
+                    size_of::<ProcdIpcRequest>(), &job.request, job.request.pid,
+                    job.request.tid, job.deadline, now_ns, false);
+                if let Some(response) = response {
+                    let reply = SlowJob { reply_cap: job.reply_cap, deadline: job.deadline, request: job.request };
+                    reply_slow_job(&reply, &response);
+                }
             }
         }
+    }
+}
+
+impl Drop for ForkInFlight {
+    fn drop(&mut self) {
+        Self::finish_parent(self.0, true);
     }
 }
 
@@ -1934,6 +2188,28 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_fork_drops_late_inheritance_but_not_a_refusal_epoch() {
+        let epoch = u32::MAX - 411;
+        let child = u64::from(epoch);
+        PROCESS_SIGNAL_POLICY.lock().insert(child, ProcessSignalPolicy::default());
+        THREAD_SIGNAL_POLICY.lock().insert((child, child), ThreadSignalPolicy::default());
+        let mut reply = ProcdIpcResponse::not_accepted(
+            PROCD_OP_FORK, PROCD_NOT_ACCEPTED_QUEUE_EXPIRED, epoch,
+        );
+        discard_undelivered_fork(&reply);
+        assert!(PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
+        reply.status = 0;
+        reply.op = PROCD_OP_EXECVE;
+        discard_undelivered_fork(&reply);
+        assert!(PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
+        reply.op = PROCD_OP_FORK;
+        reply.result = child as i64;
+        discard_undelivered_fork(&reply);
+        assert!(!PROCESS_SIGNAL_POLICY.lock().contains_key(&child));
+        assert!(!THREAD_SIGNAL_POLICY.lock().contains_key(&(child, child)));
+    }
+
+    #[test]
     fn fork_replaces_stale_child_pid_policy() {
         let (parent, child) = (u64::MAX - 10, u64::MAX - 11);
         PROCESS_SIGNAL_POLICY.lock().insert(child, ProcessSignalPolicy::default());
@@ -2258,5 +2534,69 @@ mod tests {
         let mut resp = ProcdIpcResponse::default();
         handle_sigaltstack(&req, &mut resp);
         assert_eq!(resp.status, EINVAL);
+    }
+
+    #[test]
+    fn inline_fork_succeeds_defers_on_would_block_and_skips_when_busy_or_tight() {
+        let queue = leaked_queue();
+        let parent = 7_901;
+        let child = 7_902;
+        let mut policy = ProcessSignalPolicy::default();
+        policy.sigactions[10].handler = 0x5000;
+        PROCESS_SIGNAL_POLICY.lock().insert(parent, policy);
+
+        let mut req = request_for(PROCD_OP_FORK, parent, 0);
+        req.arg0 = SIGCHLD as u64;
+        let now = 100 * NANOS_PER_MILLI;
+        let roomy = AbsoluteDeadline::after(now, 50 * NANOS_PER_MILLI);
+        let tight = AbsoluteDeadline::after(now, NANOS_PER_MILLI);
+
+        // Tight deadline skips inline execution without invoking the broker.
+        let outcome = try_fork_inline_inner(queue, &req, 10, tight, now, |_| {
+            panic!("tight deadline must not invoke broker inline");
+        });
+        assert!(matches!(outcome, InlineForkOutcome::NotAttempted));
+
+        // Busy parent skips inline execution without invoking the broker.
+        let active = ForkInFlight::begin(parent);
+        let outcome = try_fork_inline_inner(queue, &req, 10, roomy, now, |_| {
+            panic!("already-forking parent must not run inline");
+        });
+        assert!(matches!(outcome, InlineForkOutcome::NotAttempted));
+        drop(active);
+
+        // WOULD_BLOCK sets the nonblocking flag, enqueues once, and leaves no
+        // lingering in-flight guard or inherited policy.
+        let epoch_before = fork_completion_epoch();
+        let mut saw_flag = false;
+        let outcome = try_fork_inline_inner(queue, &req, 11, roomy, now, |args| {
+            saw_flag = args.flags == PROC_FORK_FLAG_NONBLOCKING;
+            -(PROC_FORK_STATUS_WOULD_BLOCK as i64)
+        });
+        assert!(saw_flag);
+        assert!(matches!(outcome, InlineForkOutcome::Queued));
+        assert!(!parent_is_forking(parent));
+        assert_eq!(fork_completion_epoch(), epoch_before);
+        assert_eq!(queue.len(), 1);
+        let queued = queue.pop().expect("deferred job queued once");
+        assert_eq!(queued.reply_cap, 11);
+        assert_eq!(queue.len(), 0);
+
+        // Successful inline fork inherits signal policy and clears in-flight.
+        let outcome = try_fork_inline_inner(queue, &req, 12, roomy, now, |args| {
+            assert_eq!(args.flags, PROC_FORK_FLAG_NONBLOCKING);
+            assert_eq!(args.reply_cap, 12);
+            child as i64
+        });
+        match outcome {
+            InlineForkOutcome::Replied(resp) => {
+                assert_eq!((resp.op, resp.status, resp.result), (PROCD_OP_FORK, 0, child as i64));
+            }
+            _ => panic!("expected inline reply"),
+        }
+        assert!(!parent_is_forking(parent));
+        assert_eq!(PROCESS_SIGNAL_POLICY.lock()[&child].sigactions[10].handler, 0x5000);
+        PROCESS_SIGNAL_POLICY.lock().remove(&parent);
+        PROCESS_SIGNAL_POLICY.lock().remove(&child);
     }
 }

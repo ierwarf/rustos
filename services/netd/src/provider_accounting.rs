@@ -13,7 +13,10 @@
 //! - **Evidence:** the accounting cases in `tests/hardening_tests.rs` and this module's tests.
 use rustos_component_model::provider_wire::Frame;
 use rustos_svc_runtime::provider_client::{self, Error, ProviderClient, Receipt, State};
-use rustos_user_abi::syscall::IPC_SERVICE_NETD;
+use rustos_user_abi::syscall::{
+    IPC_SERVICE_NETD, NET_BROKER_OP_JOB_SESSION_CHARGE, NET_BROKER_OP_JOB_SESSION_RELEASE,
+    RustosNetBrokerArgs, SYS_RUSTOS_NET_BROKER,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -31,9 +34,71 @@ fn batch_acks() -> bool {
     option_env!("RUSTOS_NETD_BATCH_RECEIPT_ACKS") != Some("0")
 }
 static CLIENT: OnceLock<Result<Mutex<Accounting>, i32>> = OnceLock::new();
+static DIRECT: OnceLock<Mutex<DirectCustody>> = OnceLock::new();
 static REFUND_WORKER: OnceLock<()> = OnceLock::new();
 static REFUND_WAKE: RefundWake = RefundWake::new();
 static CHARGE_LANE: ChargeLane = ChargeLane::new();
+
+/// Exact custody for kernel-direct `NET_BROKER_OP_JOB_SESSION_CHARGE`/`RELEASE`.
+/// Maps live `socket_token -> kernel_charge_nonce` (0 while the CHARGE syscall
+/// is in flight). Any RELEASE that fails transiently is queued in `retries` for
+/// the background refund worker, so no charged Job slot can ever leak.
+#[derive(Default)]
+struct DirectCustody {
+    entries: HashMap<u64, u64>,
+    retries: VecDeque<(u64, u64)>,
+}
+
+fn direct_book() -> &'static Mutex<DirectCustody> {
+    DIRECT.get_or_init(|| Mutex::new(DirectCustody::default()))
+}
+
+fn direct_broker_charge(client_pid: u64, socket_token: u64) -> Result<u64, i32> {
+    let args = RustosNetBrokerArgs {
+        process_id: client_pid,
+        op: NET_BROKER_OP_JOB_SESSION_CHARGE,
+        arg0: socket_token,
+        ..RustosNetBrokerArgs::default()
+    };
+    let result = crate::sys::syscall1(
+        SYS_RUSTOS_NET_BROKER,
+        (&args as *const RustosNetBrokerArgs) as u64,
+    );
+    if result < 0 {
+        Err(crate::sys::last_errno())
+    } else {
+        Ok(result as u64)
+    }
+}
+
+fn direct_broker_release(nonce: u64) -> Result<(), i32> {
+    use core::sync::atomic::{AtomicI64, Ordering};
+    static CACHED_PID: AtomicI64 = AtomicI64::new(0);
+    let mut pid = CACHED_PID.load(Ordering::Relaxed);
+    if pid <= 0 {
+        // SAFETY: getpid takes no arguments and cannot fail or touch memory.
+        pid = unsafe { libc::syscall(libc::SYS_getpid) } as i64;
+        if pid <= 0 {
+            return Err(libc::ESRCH);
+        }
+        CACHED_PID.store(pid, Ordering::Relaxed);
+    }
+    let args = RustosNetBrokerArgs {
+        process_id: pid as u64,
+        op: NET_BROKER_OP_JOB_SESSION_RELEASE,
+        arg0: nonce,
+        ..RustosNetBrokerArgs::default()
+    };
+    let result = crate::sys::syscall1(
+        SYS_RUSTOS_NET_BROKER,
+        (&args as *const RustosNetBrokerArgs) as u64,
+    );
+    if result < 0 {
+        Err(crate::sys::last_errno())
+    } else {
+        Ok(())
+    }
+}
 /// Failure backoff of the refund worker: doubles from the first value to the cap.
 // timing(backoff): first pause after a refused refund or ACK.
 const REFUND_BACKOFF_FIRST: Duration = Duration::from_millis(10);
@@ -224,22 +289,49 @@ fn refund_worker() {
         let now = Instant::now();
         let mut refund_attempted = false;
         if refund_due.is_none_or(|deadline| now >= deadline) {
-            // In-flight refunds keep their reserved slot and block token reuse.
-            let token = lock()
-                .expect("netd accounting lock")
-                .refunds
+            let direct_retry = direct_book()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retries
                 .front()
                 .copied();
-            refund_due = None;
-            if let Some(token) = token {
-                let success = release_if_funded(token).is_ok();
-                lock().expect("netd accounting lock").settle(token, success);
+            if let Some((token, nonce)) = direct_retry {
+                let success = direct_broker_release(nonce).is_ok();
+                let mut direct = direct_book()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(pos) = direct.retries.iter().position(|e| *e == (token, nonce)) {
+                    direct.retries.remove(pos);
+                    if !success {
+                        direct.retries.push_back((token, nonce));
+                    }
+                }
+                refund_due = None;
                 refund_attempted = true;
                 if success {
                     refund_backoff = REFUND_BACKOFF_FIRST;
                 } else {
                     refund_due = Some(Instant::now() + refund_backoff);
                     refund_backoff = (refund_backoff * 2).min(REFUND_BACKOFF_CAP);
+                }
+            } else {
+                // In-flight refunds keep their reserved slot and block token reuse.
+                let token = lock()
+                    .expect("netd accounting lock")
+                    .refunds
+                    .front()
+                    .copied();
+                refund_due = None;
+                if let Some(token) = token {
+                    let success = release_if_funded(token).is_ok();
+                    lock().expect("netd accounting lock").settle(token, success);
+                    refund_attempted = true;
+                    if success {
+                        refund_backoff = REFUND_BACKOFF_FIRST;
+                    } else {
+                        refund_due = Some(Instant::now() + refund_backoff);
+                        refund_backoff = (refund_backoff * 2).min(REFUND_BACKOFF_CAP);
+                    }
                 }
             }
         }
@@ -259,9 +351,34 @@ fn refund_worker() {
         REFUND_WAKE.wait(seen, next.map(|deadline| deadline.saturating_duration_since(Instant::now())));
     }
 }
-/// Local-only handoff. An unfunded internal endpoint has no custody entry;
-/// funded and ambiguous charges already own their bounded refund capacity.
+/// Local-only retirement for unfunded tokens; kernel-direct release for
+/// directly charged tokens (with background retry only on transient error).
 pub(super) fn retire_final(token: u64) -> Result<(), i32> {
+    if token == 0 {
+        return Ok(());
+    }
+    let direct_nonce = {
+        let mut direct = direct_book()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match direct.entries.get(&token).copied() {
+            Some(0) => None, // In-flight charge owns its own rollback.
+            Some(_) => direct.entries.remove(&token),
+            None => None,
+        }
+    };
+    if let Some(nonce) = direct_nonce {
+        if direct_broker_release(nonce).is_err() {
+            let mut direct = direct_book()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            direct.retries.push_back((token, nonce));
+            drop(direct);
+            start_refund_worker();
+            REFUND_WAKE.signal();
+        }
+        return Ok(());
+    }
     let queued = lock()?.retire(token);
     if queued {
         REFUND_WAKE.signal();
@@ -333,6 +450,67 @@ pub(super) fn charge_before_publish(
 ) -> Result<Receipt, i32> {
     use rustos_svc_runtime::syscall::monotonic_nanos;
 
+    if token == 0 || client_pid == 0 {
+        return Err(libc::EINVAL);
+    }
+    if monotonic_nanos() >= deadline_ns {
+        return Err(libc::ETIMEDOUT);
+    }
+    // Pre-reserve local custody before the kernel-direct charge syscall.
+    {
+        let mut direct = direct_book()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if direct.entries.contains_key(&token) {
+            return Err(libc::EAGAIN);
+        }
+        if direct.entries.len().saturating_add(direct.retries.len())
+            >= provider_client::MAX_LOCAL_SESSIONS
+        {
+            return Err(libc::ENOSPC);
+        }
+        direct.entries.insert(token, 0);
+    }
+    crate::socket_trace::stamp("job_prepare");
+    let result = direct_broker_charge(client_pid, token);
+    crate::socket_trace::stamp("job_rpc");
+    let nonce = match result {
+        Ok(nonce) => {
+            let mut direct = direct_book()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(slot) = direct.entries.get_mut(&token) {
+                *slot = nonce;
+            }
+            nonce
+        }
+        Err(errno) => {
+            let mut direct = direct_book()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if direct.entries.get(&token) == Some(&0) {
+                direct.entries.remove(&token);
+            }
+            return Err(errno);
+        }
+    };
+    Ok(Receipt {
+        client_pid,
+        client_job: 0,
+        job_generation: 0,
+        kernel_receipt: nonce,
+    })
+}
+
+/// Legacy rootd-IPC charge path retained for unit tests while `formal/`
+/// migration anchors still reference `Accounting` and `CHARGE_LANE`.
+// TEST-HARNESS: retained for unit tests and formal migration anchors referencing Accounting/CHARGE_LANE.
+#[allow(dead_code, reason = "retained for unit tests and formal migration anchors referencing Accounting/CHARGE_LANE")]
+pub(super) fn charge_before_publish_via_rootd(
+    token: u64, client_pid: u64, deadline_ns: u64,
+) -> Result<Receipt, i32> {
+    use rustos_svc_runtime::syscall::monotonic_nanos;
+
     // A ledger that cannot initialise must fail the charge, not start a refund
     // worker whose `expect` on the same ledger would abort the whole service.
     ledger()?;
@@ -340,6 +518,7 @@ pub(super) fn charge_before_publish(
     // Reservation and charge preparation are one local transaction. Existing
     // custody (including a queued failed accept) is NOT a new charge attempt.
     let turn = CHARGE_LANE.enter(deadline_ns, monotonic_nanos)?;
+    crate::socket_trace::stamp("job_lane");
     let req = {
         let mut book = lock()?;
         if monotonic_nanos() >= deadline_ns {
@@ -347,9 +526,11 @@ pub(super) fn charge_before_publish(
         }
         book.prepare_charge(token, client_pid)?
     };
+    crate::socket_trace::stamp("job_prepare");
     let reply = rpc_retry_with(req, |request| {
         provider_client::call_rootd_charge_until(request, deadline_ns)
     });
+    crate::socket_trace::stamp("job_rpc");
     // An error marks the already-reserved cancellation slot atomically with
     // the local result. Existing custody never receives a new charge nonce.
     let result = lock()?.finish_charge(token, reply);

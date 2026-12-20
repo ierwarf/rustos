@@ -82,15 +82,14 @@ pub(super) fn is_deferred_local_poll_request(request: &NetdIpcRequest) -> bool {
         && !inet_socket_exists(request.socket_token)
 }
 
-/// All charge-bearing operations run once on the lifecycle pool, even when
-/// the packet provider is active. No rootd IPC may occupy a front-end receiver.
-/// CLOSE stays inline: final retirement only marks pre-reserved refund custody.
+/// Provider-gated ICMP creation still runs on the lifecycle pool because
+/// waiting for the authenticated packet provider may block. Ordinary TCP/UDP/
+/// netlink `socket()` and `accept()` charge through the kernel-direct
+/// NetPolicy broker op (`NET_BROKER_OP_JOB_SESSION_CHARGE`) without blocking
+/// on `rootd`, so they execute inline on the RPC worker.
 pub(super) fn is_accounting_request(request: &NetdIpcRequest) -> bool {
-    matches!(
-        request.op,
-        SYSCALL_OFFLOAD_OP_LINUX_SOCKET
-            | SYSCALL_OFFLOAD_OP_LINUX_ACCEPT
-    )
+    request.op == SYSCALL_OFFLOAD_OP_LINUX_SOCKET
+        && request.arg2 == libc::IPPROTO_ICMP as u64
 }
 
 pub(super) fn is_blocking_request(request: &NetdIpcRequest) -> bool {
@@ -271,7 +270,7 @@ pub(super) fn enqueue_to_pool(
         queue.clients.release(pid);
         return Err(libc::EAGAIN);
     }
-    if queue.requests.push(BlockingRequest { request: Box::new(request), reply_cap }).is_err() {
+    if queue.requests.push(BlockingRequest { request: Box::new(request), reply_cap, enqueued_ns: now_ns }).is_err() {
         release_pending_slot(pending_counter);
         queue.clients.release(pid);
         return Err(libc::EAGAIN);
@@ -289,13 +288,24 @@ pub(super) fn worker_loop(
 ) -> ! {
     loop {
         let job = queue.requests.pop();
+        if socket_trace::ENABLED && is_accounting_request(&job.request) {
+            socket_trace::begin(
+                "create",
+                job.request.deadline_ns.saturating_sub(
+                    rustos_user_abi::performance::IPC_STATE_MUTATION_HARD_LIMIT_MS * 1_000_000,
+                ),
+                job.enqueued_ns,
+            );
+        }
         let mut response = NetdIpcResponse {
             version: NETD_IPC_ABI_VERSION,
             op: job.request.op,
             ..NetdIpcResponse::default()
         };
         response.status = run_blocking_request(&job.request, &mut response, job.reply_cap);
+        socket_trace::stamp("body");
         publish_reply(job.reply_cap, &response);
+        socket_trace::end(response.status);
         service_local_poll_waiters();
         release_pending_slot(pending_counter);
         queue.clients.release(job.request.pid);

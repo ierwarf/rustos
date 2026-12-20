@@ -73,7 +73,6 @@ static int write_loop(int fd, const void *data, size_t len) {
 static int disk_write(const char *dir, size_t bytes, size_t chunk) {
     char path[160];
     snprintf(path, sizeof(path), "%s/dlbench.disk", dir);
-    unlink(path);
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return fail("disk-open");
     uint64_t start = now();
@@ -82,8 +81,7 @@ static int disk_write(const char *dir, size_t bytes, size_t chunk) {
     uint64_t end = now();
     if (fsync(fd) != 0) return fail("disk-fsync");
     uint64_t synced = now();
-    close(fd);
-    unlink(path);
+    if (close(fd) != 0 || unlink(path) != 0) return fail("disk-cleanup");
     result("disk-write", dir, bytes, chunk, end - start, synced - end);
     return 0;
 }
@@ -118,7 +116,6 @@ static int download(const char *dir, size_t bytes, size_t chunk) {
     char path[160];
     if (dir != NULL) {
         snprintf(path, sizeof(path), "%s/dlbench.dl", dir);
-        unlink(path);
         out = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (out < 0) return fail("dl-open");
     }
@@ -139,8 +136,7 @@ static int download(const char *dir, size_t bytes, size_t chunk) {
     if (out >= 0) {
         if (fsync(out) != 0) return fail("dl-fsync");
         synced = now();
-        close(out);
-        unlink(path);
+        if (close(out) != 0 || unlink(path) != 0) return fail("dl-cleanup");
     }
     close(fd);
     result(dir ? "net+write" : "net-only", dir ? dir : "-", bytes, chunk, end - start,
@@ -160,51 +156,55 @@ static int internet(const char *dir) {
     uint64_t t2 = now();
     freeaddrinfo(res);
     char req[160];
-    int len = snprintf(req, sizeof(req), "GET /100MB.zip HTTP/1.1\r\nHost: %s\r\nUser-Agent: dlbench/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", host);
+    int len = snprintf(req, sizeof(req), "GET /100MB.zip HTTP/1.0\r\nHost: %s\r\nUser-Agent: dlbench/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", host);
     if (write_loop(fd, req, (size_t)len) != 0) return fail("inet-send");
     int out = -1;
     char path[160];
     if (dir != NULL) {
         snprintf(path, sizeof(path), "%s/dlbench.inet", dir);
-        unlink(path);
         out = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (out < 0) return fail("inet-open");
     }
     size_t total = 0;
-    int in_body = 0;
+    size_t pending = 0;
     uint64_t body_start = 0;
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
+        ssize_t n = read(fd, buf + pending, sizeof(buf) - pending);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return fail("inet-read");
         if (n == 0) break;
-        size_t off = 0;
-        if (!in_body) {
-            unsigned char *sep = memmem(buf, (size_t)n, "\r\n\r\n", 4);
-            if (sep == NULL) continue;
+        size_t bytes = pending + (size_t)n, off = 0;
+        if (!body_start) {
+            unsigned char *sep = memmem(buf, bytes, "\r\n\r\n", 4);
+            if (!sep && bytes < sizeof(buf)) {
+                pending = bytes;
+                continue;
+            }
+            if (!sep || sep - buf < 13 || (memcmp(buf, "HTTP/1.0 200 ", 13) &&
+                                           memcmp(buf, "HTTP/1.1 200 ", 13))) {
+                errno = EPROTO;
+                return fail("inet-header");
+            }
             off = (size_t)(sep - buf) + 4;
-            in_body = 1;
+            pending = 0;
             body_start = now();
-            char head[200];
-            size_t hl = (size_t)(sep - buf) < sizeof(head) - 1 ? (size_t)(sep - buf) : sizeof(head) - 1;
-            memcpy(head, buf, hl);
-            head[hl] = 0;
-            for (size_t i = 0; i < hl; ++i)
-                if (head[i] == '\r' || head[i] == '\n') head[i] = '|';
-            char hline[260];
-            snprintf(hline, sizeof(hline), "dlbench: http-head %s\n", head);
-            report(hline);
         }
-        if (out >= 0 && write_loop(out, buf + off, (size_t)n - off) != 0) return fail("inet-write");
-        total += (size_t)n - off;
+        if (bytes - off > 100 * MIB - total) {
+            errno = EFBIG;
+            return fail("inet-size");
+        }
+        if (out >= 0 && write_loop(out, buf + off, bytes - off) != 0) return fail("inet-write");
+        total += bytes - off;
     }
     uint64_t end = now();
     if (out >= 0) {
-        fsync(out);
-        close(out);
-        unlink(path);
+        if (fsync(out) != 0 || close(out) != 0 || unlink(path) != 0) return fail("inet-sync");
     }
     close(fd);
+    if ((total != 100 * MIB && total != 100000000) || !body_start || end <= body_start) {
+        errno = EPROTO;
+        return fail("inet-incomplete");
+    }
     char line[224];
     snprintf(line, sizeof(line),
              "dlbench: internet where=%s bytes=%zu dns_ms=%" PRIu64 " connect_ms=%" PRIu64
@@ -283,12 +283,19 @@ static int latency_local(void) {
 /* QUIC-shaped download: datagrams from tools/bench/udp-server.py through the
  * stack's UDP path, counting loss by sequence number. */
 static int udp_probe(unsigned pps, unsigned count) {
+    static unsigned char seen[24000];
+    if (!count || count > sizeof(seen)) {
+        errno = EINVAL;
+        return fail("udp-count");
+    }
+    memset(seen, 0, count);
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return fail("udp-socket");
     struct timeval tv = {.tv_sec = 2};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int rcvbuf = 4 * MIB;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) != 0)
+        return fail("udp-options");
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(SERVER_PORT + 1)};
     inet_pton(AF_INET, SERVER_ADDR, &addr.sin_addr);
     char req[48];
@@ -301,8 +308,19 @@ static int udp_probe(unsigned pps, unsigned count) {
         for (;;) {
             unsigned char pkt[2048];
             ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
-            if (n < 4) break;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            if (n < 0) return fail("udp-recv");
+            if (n != 1252) {
+                errno = EPROTO;
+                return fail("udp-size");
+            }
             unsigned seq = ((unsigned)pkt[0] << 24) | ((unsigned)pkt[1] << 16) | ((unsigned)pkt[2] << 8) | pkt[3];
+            if (seq >= count || seen[seq]) {
+                errno = EPROTO;
+                return fail("udp-sequence");
+            }
+            seen[seq] = 1;
             if (got == 0) first = now();
             last = now();
             ++got;
@@ -311,11 +329,15 @@ static int udp_probe(unsigned pps, unsigned count) {
         }
     }
     close(fd);
+    if (!got) {
+        errno = ETIMEDOUT;
+        return fail("udp-no-data");
+    }
     double secs = (double)(last - first) / 1e9;
     char line[200];
     snprintf(line, sizeof(line),
-             "dlbench: udp pps=%u count=%u got=%u max_seq=%u lost=%d ms=%" PRIu64 " MiBps=%.2f\n",
-             pps, count, got, max_seq, got ? (int)(max_seq + 1 - got) : -1, (last - first) / 1000000,
+             "dlbench: udp pps=%u count=%u got=%u max_seq=%u lost=%u ms=%" PRIu64 " MiBps=%.2f\n",
+             pps, count, got, max_seq, count - got, (last - first) / 1000000,
              secs > 0 ? (double)got * 1252 / MIB / secs : 0.0);
     report(line);
     return 0;
@@ -447,7 +469,10 @@ int main(void) {
     size_t chunks[] = {64 * 1024, 1024 * 1024};
 
     if (udp_probe(1000, 3000) != 0 || udp_probe(8000, 24000) != 0 || udp_probe(0, 20000) != 0) return 1;
-    if (wake_probes() != 0 || latency_local() != 0 || latency() != 0) return 1;
+    const char *opt = getenv("RUSTOS_DLBENCH_INTERNET");
+    int external = opt != NULL && strcmp(opt, "1") == 0;
+    if (wake_probes() != 0 || latency_local() != 0) return 1;
+    if (external && latency() != 0) return 1;
     for (int d = 0; d < 2; ++d) {
         if (access(dirs[d], W_OK) != 0) {
             char line[96];
@@ -465,7 +490,11 @@ int main(void) {
         for (int c = 0; c < 2; ++c)
             if (download(dirs[d], disk_bytes, chunks[c]) != 0) return 1;
     }
-    if (internet(NULL) != 0 || internet("/partitions/C") != 0) return 1;
-    report("dlbench: done\n");
+    if (external) {
+        if (internet(NULL) != 0 || internet("/partitions/C") != 0) return 1;
+        report("dlbench: done\n");
+    } else {
+        report("dlbench: local done internet=disabled\n");
+    }
     return 0;
 }

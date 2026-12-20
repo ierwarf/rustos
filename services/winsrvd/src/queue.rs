@@ -79,6 +79,8 @@ pub struct Timer {
     pub rate_ms: u32,
     /// Absolute monotonic deadline in milliseconds.
     pub due_ms: u64,
+    /// This deadline has already contributed its changed edge.
+    pub published: bool,
 }
 
 /// What a sender learns about its send.
@@ -121,12 +123,8 @@ pub struct Queue {
 }
 
 impl Queue {
-    fn unpublished_timers(&self) -> &[Timer] {
-        if self.wake_bits & QS_TIMER != 0 {
-            &[]
-        } else {
-            &self.timers
-        }
+    fn unpublished_timers(&self) -> impl Iterator<Item = &Timer> {
+        self.timers.iter().filter(|timer| !timer.published)
     }
 
     pub fn is_signaled(&self) -> bool {
@@ -279,14 +277,20 @@ impl Ctx {
     /// Clearing the live wake bit must not erase the independently latched
     /// changed bit.
     pub fn reconcile_timer_readiness(&mut self, key: ThreadKey, now: u64) {
-        let Some(queue) = self.queue(key) else { return };
-        match (
-            queue.wake_bits & QS_TIMER != 0,
-            queue.timers.iter().any(|timer| timer.due_ms <= now),
-        ) {
-            (false, true) => self.set_queue_bits(key, QS_TIMER),
-            (true, false) => self.clear_queue_bits(key, QS_TIMER),
-            _ => {}
+        let Some(queue) = self.queue_mut(key) else { return };
+        let mut pending = false;
+        let mut changed = false;
+        for timer in &mut queue.timers {
+            if timer.due_ms <= now {
+                pending = true;
+                changed |= !timer.published;
+                timer.published = true;
+            }
+        }
+        if changed {
+            self.set_queue_bits(key, QS_TIMER);
+        } else if !pending && queue.wake_bits & QS_TIMER != 0 {
+            self.clear_queue_bits(key, QS_TIMER);
         }
     }
 
@@ -299,12 +303,12 @@ impl Ctx {
                 thread
                     .queue
                     .as_ref()
-                    .is_some_and(|queue| queue.unpublished_timers().iter().any(|timer| timer.due_ms <= now))
+                    .is_some_and(|queue| queue.unpublished_timers().any(|timer| timer.due_ms <= now))
             })
             .map(|(key, _)| *key)
             .collect();
         for key in due {
-            self.set_queue_bits(key, QS_TIMER);
+            self.reconcile_timer_readiness(key, now);
         }
     }
 
@@ -342,15 +346,15 @@ mod timer_tests {
         let (mut ctx, key) = crate::input::tests::gui();
         let queue = ctx.queue_mut(key).unwrap();
         queue.timers.push(Timer {
-            win: 0, msg: WM_TIMER, id: 1, lparam: 0, rate_ms: 5, due_ms: 10,
+            win: 0, msg: WM_TIMER, id: 1, lparam: 0, rate_ms: 5, due_ms: 10, published: false,
         });
         queue.timers.push(Timer {
-            win: 0, msg: WM_TIMER, id: 2, lparam: 0, rate_ms: 5, due_ms: 40,
+            win: 0, msg: WM_TIMER, id: 2, lparam: 0, rate_ms: 5, due_ms: 40, published: false,
         });
         assert_eq!(ctx.next_timer_ms(5), Some(5));
         ctx.fire_timers(10);
         assert_eq!(ctx.queue(key).unwrap().wake_bits & QS_TIMER, QS_TIMER);
-        assert_eq!(ctx.next_timer_ms(10), None);
+        assert_eq!(ctx.next_timer_ms(10), Some(30));
 
         ctx.queue_mut(key).unwrap().timers.retain(|timer| timer.id != 1);
         ctx.reconcile_timer_readiness(key, 12);
@@ -361,5 +365,16 @@ mod timer_tests {
         ctx.fire_timers(40);
         assert_eq!(ctx.queue(key).unwrap().changed_bits & QS_TIMER, QS_TIMER);
         assert_eq!(ctx.next_timer_ms(40), None);
+        ctx.set_queue_masks(key, 0, QS_TIMER);
+        ctx.clear_changed_bits(key, QS_TIMER);
+        ctx.fire_timers(41);
+        assert!(!ctx.queue(key).unwrap().is_signaled());
+        ctx.queue_mut(key).unwrap().timers.push(Timer {
+            win: 0, msg: WM_TIMER, id: 3, lparam: 0, rate_ms: 5, due_ms: 50, published: false,
+        });
+        assert_eq!(ctx.next_timer_ms(41), Some(9));
+        ctx.fire_timers(50);
+        assert!(ctx.queue(key).unwrap().is_signaled());
+        assert_eq!(ctx.next_timer_ms(50), None);
     }
 }

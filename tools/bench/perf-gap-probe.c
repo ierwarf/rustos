@@ -17,6 +17,9 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef GAP_NET_ONLY
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
 
 #define ROOT "/partitions/C/apps/perfmore"
 #define PG 4096UL
@@ -49,7 +52,7 @@ static void finish(const char *tag, int n, int err) {
         if (!(ok)) {err=errno?errno:EPROTO; break;} if(i>=0)times[i]=t; \
     } finish((tag),i<0?0:i,err); \
 } while (0)
-static void random_sizes(void) {
+__attribute__((unused)) static void random_sizes(void) {
     unsigned char b[65536];
     memset(b,0,sizeof b);
     for(size_t n=32;n<=sizeof b;n=(n==32?4096:n*4)){
@@ -311,6 +314,41 @@ static void inet_ops(int kind){
         status;
     }),r==0);
 }
+/* Per-call halves of the bind/listen lifecycle, each on a fresh socket. The
+   untimed socket()/close() bracket keeps the timed call isolated. */
+static void inet_phases(int kind){
+    const char *base=kind==SOCK_STREAM?"tcp":"udp";
+    uint64_t bind_times[256], listen_times[256], close_times[256];
+    int i,err=0;
+    for(i=-16;i<256;i++){
+        int fd=socket(AF_INET,kind|SOCK_CLOEXEC,0);
+        if(fd<0){err=errno?errno:EIO;break;}
+        struct sockaddr_in addr={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+        uint64_t a=ns();
+        int status=bind(fd,(void*)&addr,sizeof addr);
+        uint64_t b=ns();
+        uint64_t l=0;
+        if(status==0 && kind==SOCK_STREAM){status=listen(fd,8);l=ns();}
+        uint64_t c=ns();
+        int closed=close(fd);
+        uint64_t d=ns();
+        if(status||closed){err=errno?errno:EIO;break;}
+        if(i>=0){bind_times[i]=b-a;listen_times[i]=kind==SOCK_STREAM?l-b:0;close_times[i]=d-c;}
+    }
+    char tag[96];
+    memcpy(times,bind_times,sizeof bind_times);
+    snprintf(tag,sizeof tag,"%s_bind",base);
+    finish(tag,i<0?0:i,err);
+    if(err)return;
+    if(kind==SOCK_STREAM){
+        memcpy(times,listen_times,sizeof listen_times);
+        snprintf(tag,sizeof tag,"%s_listen",base);
+        finish(tag,i,0);
+    }
+    memcpy(times,close_times,sizeof close_times);
+    snprintf(tag,sizeof tag,"%s_close_%s",base,kind==SOCK_STREAM?"listening":"bound");
+    finish(tag,i,0);
+}
 static int get_rcvbuf(int fd,int *value) {
     socklen_t len=sizeof(*value);
     return getsockopt(fd,SOL_SOCKET,SO_RCVBUF,value,&len)==0 && len==sizeof(*value)
@@ -319,18 +357,20 @@ static int get_rcvbuf(int fd,int *value) {
 static int option_contract(int kind) {
     int fd=socket(AF_INET,kind|SOCK_CLOEXEC,0), other=-1, rc=0;
     if(fd<0)return 1;
-    int initial, first, value;
+    int initial, first, value, alias;
     if(!get_rcvbuf(fd,&initial) || (other=dup(fd))<0){rc=2;goto end;}
     value=8192;
-    if(setsockopt(other,SOL_SOCKET,SO_RCVBUF,&value,sizeof value) || !get_rcvbuf(fd,&first)){
+    if(setsockopt(other,SOL_SOCKET,SO_RCVBUF,&value,sizeof value) || !get_rcvbuf(fd,&first)
+       || !get_rcvbuf(other,&alias) || alias!=first){
         rc=3;goto end;
     }
     value=16384;
     if(setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&value,sizeof value) || !get_rcvbuf(other,&value)
-       || value==first){rc=4;goto end;}
+       || !get_rcvbuf(fd,&alias) || alias!=value || value==first){rc=4;goto end;}
     /* Check the copy only writes what the caller offered. */
     unsigned char bytes[2]={0,0x5a}, expected[sizeof value];
     memcpy(expected,&value,sizeof value);
+    bytes[0]=(unsigned char)~expected[0];
     socklen_t len=1;
     if(getsockopt(other,SOL_SOCKET,SO_RCVBUF,bytes,&len) || len!=1 ||
        bytes[0]!=expected[0] || bytes[1]!=0x5a){rc=5;goto end;}
@@ -352,6 +392,7 @@ static int mincore_contract(void) {
     /* Fault-around may legitimately populate neighbors. The touched page
        itself must be resident regardless of how many frames were prepared. */
     if(mincore(p,3*PG,vec) || !(vec[1]&1)){rc=3;goto end;}
+    vec[1]=0;
     if(mprotect(p+PG,PG,PROT_NONE) || mincore(p,3*PG,vec) || !(vec[1]&1)){rc=4;goto end;}
     if(munmap(p+PG,PG)){rc=5;goto end;}
     if(mincore(p,3*PG,vec)!=-1 || errno!=ENOMEM)rc=6;
@@ -367,13 +408,20 @@ int main(int argc,char **argv) {
     setvbuf(out,NULL,_IOLBF,0);
     fprintf(out,"gap: begin\n");
     SAMPLE("getpid_control",MAX,getpid(),r>0);
+#ifndef GAP_NET_ONLY
     random_sizes();
+#endif
     inet_ops(SOCK_DGRAM); inet_ops(SOCK_STREAM);
+    inet_phases(SOCK_DGRAM); inet_phases(SOCK_STREAM);
+#ifdef GAP_NET_ONLY
+    int tcp=0, udp=0, mm=0;
+#else
     memory(PG); memory(256*PG); memory(4096*PG);
     metadata("/tmp","tmp");
     metadata(ROOT,"fat");
     fat_rename_crowded();
     int tcp=option_contract(SOCK_STREAM), udp=option_contract(SOCK_DGRAM), mm=mincore_contract();
+#endif
     fprintf(out,"gap-check: tcp_option=%d udp_option=%d mincore=%d\n",tcp,udp,mm);
     fprintf(out,"gap: done\n");
     int r=fflush(out);

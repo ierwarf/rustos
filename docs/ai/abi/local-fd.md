@@ -152,7 +152,7 @@ without changing the authoritative provider path. Slot collision consistency
 and stack-to-ring transfer validation have source-backed Loom/Shuttle
 witnesses in `formal/ring-proofs.d/netd_immediate.tsv`.
 
-### INET receive-buffer option projection
+### INET receive-buffer and bound-name projection
 
 An optional separate, size-sealed netd arena
 (`NET_BROKER_OP_SOCKET_OPTIONS_MAP`) projects the effective `SO_RCVBUF`
@@ -165,7 +165,14 @@ only the live provider epoch. The scalar sample completes before user copy
 and uses the same output-copy helper as IPC. A miss, malformed slot or stale
 epoch retains the existing provider call. No other options, including the
 consuming `SO_ERROR`, use the projection. Socket probes and policy are
-unchanged. Build with `RUSTOS_NETD_SOCKET_OPTIONS_ARENA=0` to compare the
+unchanged. The formerly zero last word also holds the first eight bytes of
+`struct sockaddr_in` after a successful netd `getsockname` on an immutable
+concrete IPv4 TCP/UDP port binding. Zero, wildcard, IPv6 and route-dependent
+names miss. The remaining eight bytes are zero. Replacement, migration,
+retirement and option updates invalidate this hint. A closed TCP or unbound
+UDP insertion into an existing stack needs no packet worker kick; initial
+stack setup, routing and readiness publication retain their own signals.
+Build with `RUSTOS_NETD_SOCKET_OPTIONS_ARENA=0` to compare the
 provider path without changing the kernel ABI.
 
 ### Deferred INET backing
@@ -199,7 +206,12 @@ Build with `RUSTOS_NETD_EAGER_INET_BACKING=1` for the eager reference. A
 separate diagnostic image may set `RUSTOS_NETD_SOCKET_PHASE_PROFILE=1`;
 per-64 admitted INET attempts are sampled, and requests that reach
 publication emit provider/token/Job/install/publication intervals. Do not
-mix traced measurements with untraced latency comparisons.
+mix traced measurements with untraced latency comparisons. The trace
+(`services/netd/src/socket_trace.rs`) reports per-phase p50/p95/p99 every 256
+creates plus any create over 1 ms, and bind/listen/close handler times.
+Default-sized TCP sockets (1.5 MiB of zeroed rings) for `listen` backlog
+spares and connect come from a background-refilled stock (`tcp_stock`); an
+empty stock builds synchronously.
 
 Netd uses the full rootd accounting envelope by default. An optional
 `RUSTOS_NETD_COMPACT_PROVIDER_RPC=1` build uses the compact rootd envelope
@@ -215,9 +227,19 @@ transaction. The shard exit first captures readiness generations and drains
 transport/retirement work in the original order. It delivers the captured
 broker and worker notifications once, after the outer directory writer
 releases, before the reply is made available. This holds on the error path
-as well. It does not change the close, listener, or migration custody path.
-The opt-in phase trace splits directory wait, shard wait, state update,
-shard settlement, writer release, and notification time.
+as well. The opt-in phase trace splits directory wait, shard wait, state
+update, shard settlement, writer release, and notification time.
+
+The entropy broker requires registered NetPolicy. After registration but
+before releasing workers or serving requests, netd seeds ephemeral ports
+and initializes all data stacks. No fixed seed substitutes for failure;
+migration cannot fail stack setup after detaching a socket. If final CLOSE
+finds a directory entry but no socket on the sampled shard, it cancels the
+uncommitted replay reservation and returns EAGAIN, without refunding the
+Job. Kernel maintenance retries the same operation after migration. An INET
+close defers the captured readiness and work signals until the port and
+directory locks are released. Dropping a nonfinal reference skips the worker
+kick; final teardown still signals the owner and publishes the readiness edge.
 
 Standalone provider accounting can coalesce supervision watch updates only
 in rootd's bounded main pass that publishes again before waiting.

@@ -6,6 +6,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PendingState {
     Free,
+    /// Reserved locally while the submitter fills its exclusive payload slot
+    /// outside the transport state lock. No request record exists yet.
+    Staging,
     Waiting,
     Done,
     /// Keep the response slot owned until the matching reply arrives.

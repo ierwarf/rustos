@@ -1,3 +1,4 @@
 source	netd_socket_options	lane_waitset	0	loom,shuttle	libs/rustos-user-abi/src/netd_socket_options.rs	netd option projection and seqlock
 rule	netd_socket_options	const _: () = assert!(size_of::<Slot>() == 32 && 4096 % size_of::<Slot>() == 0);	const _: () = ();
+proof	netd-binding-collision	loom+shuttle	netd_socket_options	netd_binding_collision_preserves_identity	IPv4 name cannot cross socket tokens during collision
 proof	netd-option-collision	loom+shuttle	netd_socket_options	netd_option_collision_preserves_identity	option lookup cannot pair another token with the sampled buffer

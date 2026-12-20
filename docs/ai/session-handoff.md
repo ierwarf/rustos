@@ -5,6 +5,244 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## Linux-gap Phase 1 + Phase 2 + Wave 3, 2026-12-20
+
+Shared checkout, no new worktrees. Full signed build, 1-vCPU smoke, DVM
+`rebuild-display` (50 signed modules, schema-9), and 8-vCPU Cloud Hypervisor
+benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12-20.md)
+(`build/w2/` and `build/w3/`). No PR formal seal yet.
+- **netd socket lifecycle & data path:** Fixed the `tcp_stock` test SIGSEGV
+  root cause (double `munmap` in `sharding_tests.rs`, plus re-entrant
+  `OnceLock` init; 25/25 multi-threaded runs clean). Added `Listen` socket
+  recycling (`MAX_STOCK = 16`), kernel-direct `NetPolicy`-gated Job charge/release
+  broker ops (`0x8025`/`0x8026`) with O(1) `session_index.rs`, inline RPC
+  `socket()`/`accept()` (ICMP stays pooled), and synchronous `fuse_local_streams()`.
+  Results: `udp_socket` 174/2609 → 41–46/110–122 µs; `tcp_socket` 157/3026 →
+  39–45/79–159 µs; `tcp_listen` 157/1368 → 40–51/117–139 µs; `tcp_stream`
+  98/176 → 283–286 MiB/s; `tcp_rr` mean/p99 73/3119 → 17–19/54–62 µs.
+  (`w3` `udp_burst` saw 1541/2000; `w2` was 2000/2000.)
+- **vfsd / FAT / storaged / tmpfs:** Decoupled **both** `barrier_fn` and
+  `write_batch_fn` (`flush_mu` + per-block `slot_gen` in `DirtyCache` +
+  `PageInvalidations`) from `FatVolume::fs` and `DeviceCell::inner`.
+  Same-volume `open_mixed` p50/p99: sweep 18.9 ms → w1 128/4839 → w2 574/960 →
+  **w3 76.7/560.6 µs**; cross-ns 28.3 ms → **67–73/196–275 µs (8/8 boots ok)**.
+  `fat_inotify_create_delivery` 35.8/99.5 → 28.6–29.2/52–99 µs. Implemented
+  `kernel_vfs/inotify.rs` (`tmp_inotify_create_delivery` **2.0–2.1 µs**) and
+  `MM_BROKER_OP_TMPFS_EXEC_SNAPSHOT = 14` (`launch-entry` `/tmp` **256/256 PASS**).
+  `storaged` read-ahead `INITIAL_DEPTH` 4→8, `TOP_UP_BATCH_LIMIT` 12→16,
+  stack write-pipeline array, zero-copy single-slice `flush_dirty()`.
+- **IPC `fast_frame` wake race (`vfstail error=110`):** Fixed missing
+  arm/recheck between `arm_reply_deadline_waiter` and
+  `commit_fast_ipc_call_handoff_*` in `ipc_ops.rs` (`observe_inline_reply` +
+  `take_inline_reply`); enhanced `reply_diagnostic` atomically for slab and
+  virtual fast frames. 8/8 cross-ns boots passed with zero `ETIMEDOUT`.
+  (Note: R-2's history lacked `'r'`; if it ever recurs, add refusal logging on
+  `irq.rs:1041` / `ipc_lane.rs:331`.)
+- **Scheduler wake latency:** Added bounded adaptive pre-HLT polling
+  (`idle_poll.rs`, SeqCst Dekker mask, host-preemption collapse) wired into
+  `multitask/mod.rs::idle_wait_iteration()`; removed duplicate remote-idle
+  `request_target_reschedule`; eliminated false sharing in `dispatch_policy`
+  / `maintenance`; removed IRQ-masked `Vec` alloc in `deferred_wake`.
+  Dispatch source contracts passed.
+- **fork / COW / mremap:** Hoisted `PROC_FORK_FLAG_NONBLOCKING` /
+  `PROC_FORK_STATUS_WOULD_BLOCK` to `rustos-user-abi`; inline fork in `procd`
+  receiver with `unclaim` + fused `reply_recv_with_sender`; `LeafTableCache`,
+  raw PT scan, `covers_span`, `dst_exclusive` + `rekey_data_leaf_run` (128-batch)
+  in `relocation.rs`; `SHARED_ALIAS_RUN_MAX` 64→256, root-coalesced
+  `publish_shared_alias_run`, batched `claim_mapping_run`.
+  `fork-handoff` leader/nonleader p99 3811/2726 → **639/649 µs**;
+  `cow-fork` 4 KiB unt 516/4174 → **365/1941 µs**, 16 MiB res p99 9047 → **1659 µs**.
+- **GUI / GPU:** Parallel disjoint `TRANSFER_COPY` with strict per-context FIFO
+  barriers in `rustos-dvm-gpu-rpc.c` (rebuilt & signed), zero-bounce
+  `submit_with_fill`/`wait_with_consume` removing `ShadowScratch`, pipelined
+  `EXECBUFFER` behind uploads, immediate `uiserver` input drains.
+  `virtgpu` 1024² upload **2.24 → 1.08 ms**, read **3.00 → 1.49 ms** (17/17 PASS).
+  `core_gui` `consume_to_completion` p99 **74.06 → 14.10 ms** (max 15.20 ms),
+  `input handoff` p99 **14.75 → 5.04 ms**, UI CPU 1 ms target **PASS**.
+- **Wave 4 top-3 tail pass (`#2 → #1 → #3`) + input latency (`build/w4/`):**
+  - `#2 cow-fork`: `huge_next_block` rewind on freed 2 MiB blocks (`phys.rs`),
+    removed redundant `PROCD_OP_WAIT4` hop (`syscalld_ops.rs`), fixed
+    `claim_mapping_run` ABA-cycle walk guard (`frame_descriptor_ledger.rs`).
+    `16 MiB unt` sweep p50/p99/max 13.4/86.9/137.2 → **0.77/2.54/7.89 ms**;
+    `16 MiB unt` return max 61.8 → **2.81 ms**; `4 KiB unt` p99/max
+    1,942/9,675 → **822/896 µs**.
+  - `#1 netd`: added `udp_stock` (336 KiB recycling, 8-thread stress 5/5),
+    `suppress_local_work_wake()` on bind/migrate/close, moved `udp_rx` attach
+    and `sync_udp_port_routes` out of `directory.write`/`ports.lock`, added
+    `last_route` cache. `udp_bind` 80.0/178.2 → **36.1/90.7 µs**;
+    `udp_socket_bind_close` 153.0/489.2/750.2 → **114.8/307.1/531.4 µs**;
+    `tcp_listen` 51.2/139.1 → **39.6/106.4 µs**; `tcp_socket` p99 159.4 →
+    **111.7 µs**.
+  - `#3 vfsd/FAT`: moved `drain_dirty_all` + `flush_shared_entry_data` onto
+    `fsync-worker` via `DRAIN_GATE -> VFS_STORAGE`; collapsed warm FAT
+    `open_prepare` to 1 `device.lock()` (`open_dir_and_lookup_warm`).
+    `fat_create_close_unlink` p99/max 154/457 → **73.5/110.5 µs**;
+    `fat_getdents_16_1024` p99/max 77.2/2,562 → **50.8/193.6 µs**;
+    `tmp_inotify` p99/max 5.9/446 → **2.4/19.4 µs**; cross-ns `open_idle`
+    14.9/44.8 → **11.5/35.5 µs**.
+  - Input latency: `core_gui` 8 vCPU (3 boots) `ready_to_dequeue` p50
+    `108–119 µs`, p95 `217–562 µs`, p99 **`0.61 / 6.30 / 10.02 ms`**, max
+    **`10.4–16.6 ms`** (1–5/128 ≥ 1 ms); `consume_to_completion` p99
+    `14.8–20.9 ms`; `UI CPU` p99 `206–371 µs` (3/3 PASS). `winmsg-probe`
+    8 vCPU warm **`70.5 / 223.6 / 2,413.8 µs`** (18 tails), 1 vCPU warm
+    **`56.0 / 108.5 / 1,437.9 µs`** (6 tails; quiesce 513 ms).
+- **Wave 5 `uiserver` input tail + `vfsd` fast paths + formal cleanup (`build/w5/`):**
+  - `uiserver`: `promote_for_scene()` skips redundant invalidation when
+    scale/layout/tz/ASCII match; `DesktopChromeBuild` & `PendingDesktopPatch`
+    time-slice 64 rows per turn only when `!input_events.has_pending()`.
+    `core_gui` 8 vCPU × 3 consecutive boots: `ready_to_dequeue` p99/max
+    **`231/341 µs` (0/128 PASS)**, **`273/3,745 µs` (1/128 PASS)**,
+    **`3,365/9,005 µs` (2/128 FAIL)** — all `ui assets loaded` (`id=10..11`)
+    spikes eliminated; remaining 1–2 spikes sit on the initial
+    `desktop background ready` `full_rebuild`. `uiserver` tests: 435/435.
+  - `vfsd`: lock-free `DIRTY_KEYS_COUNT`/`DIRTY_RETIRE_SEQ`/`DIRTY_VERIFIED_SEQ`
+    skips empty `DRAIN_GATE`/`OP_DRAIN_DIRTY`; `SHARED_PATH_FILES_ACTIVE` skips
+    spinlock when no `MAP_SHARED` backing exists; `invalidate_subtree_caches`
+    skips empty `descendant_keys()`. Same-vol `open_mixed` p99 **1,078 → 260 µs**,
+    cross-ns **463 → 238 µs**, `fat_rename` p99 **107 → 45 µs**,
+    `udp_socket_bind_close` **106/207/289 µs**.
+  - Formal/docs: `ring3_provider_source_audit.py` **0 mismatches (PASS)**;
+    `check-dispatch-source-contracts.py` **PASS**; `formal-contracts`
+    regenerated & **PASS**; `implementation-mutations.tsv:846` &
+    `run-source-conformance.sh:2839` updated to `netd-lifecycle-icmp-inline`;
+    `docs/ai/abi/core.md` updated.
+- **Wave 6 final tail/max hunt (`build/w6/`, 16/16 gates `rc=0`):**
+  - GPU: `AdaptivePoll` + single-lock `try_take_settled` + `fence_status_take`
+    (`dvm_gpu_rpc.rs`), eliminated 8-worker thundering herd, added
+    `fence_complete_if_signaled()`, 50 µs post-burst DVM poll, stack buffers in
+    `op_execbuffer` (`rustos-dvm-gpu-rpc.c`, rebuilt & verified).
+    `upload` 64² p99/max 2,675/3,275 → **468/484 µs**; `clear` 64² 4,089/4,131 →
+    **661/866 µs**; `read` 1024² **1,384/1,858/1,923 µs** (was 8,166/9,213);
+    `virtgpu-profile` `wait` max 2,028–2,391 → **200–231 µs (10.3×)**.
+    *(1 outlier: `copy` 64² max 13.1 ms; `upload` 1024² p99 3.1 ms.)*
+  - `uiserver`: `display_has_submitted()` closes the Run 3 second
+    `desktop background ready` race; `ui_wake.rs` `TEST-HARNESS:` tags added.
+    `core_gui` 8 vCPU × 3 consecutive boots: **`3/3 PASS (< 1 ms)`** —
+    p99/max **`374/1,884 µs` (1/128)**, **`372/821 µs` (0/128)**,
+    **`256/287 µs` (0/128)**.
+  - `netd` & `vfsd`: coalesced `StockState { ready, urgent }` (`REFILL_COALESCE`
+    2 ms) stops runaway 12–24 MiB `tcp_stock`/`udp_stock` refill loops; cached
+    `SYS_getpid` in `direct_broker_release`; `has_pending_unlink` fast check in
+    `visit_directory`; skip `path_metadata` on `O_CREAT|O_EXCL`.
+    `udp_socket_bind_close` **85.9/143.8/238.9 µs**; `tcp_socket`
+    **37.9/81.5/138.4 µs**; `tcp_socket_listen_close` p99 **1,370 → 241 µs**;
+    `fat_getdents_16_1024` p99/max **52.6/2,037 → 23.9/209 µs**; same-vol
+    `open_mixed` p99 **260 → 184 µs**.
+  - All source/contract checks green: **`check-rust-source-contracts.py`
+    `rc=0` (1,726 files)**, `check-dispatch-source-contracts.py` `rc=0`,
+    `ring3_provider_source_audit.py` `rc=0`, `formal-contracts check` `rc=0`.
+- **Wave 7 structural fixes (`#1 /dev/shm`, `#2 vfsd/procd`, `#3 netd/VFS floor`) + GPU tails (`build/w7/`):**
+  - `#1 /dev/shm`: unified `/dev/shm` under Ring 0 `kernel_vfs::tmpfs` and
+    `/dev/{null,zero,full,random,urandom}` under `vfsd`; fixed `..` escaping
+    remote subtrees and `trailing_slash` on `/..`. `chrome-compat-probe` PASS.
+    `vfs-fsync-tail-cross-namespace` now hits Ring 0 `/dev/shm` (`2.0/4.4 µs`
+    idle, `7.8/28.6 µs` mixed) until a replacement writable `vfsd` tmpfs exists.
+  - `#2 vfsd/procd`: added `cold_meta_lane.rs` (`GETDENTS64`/`STATX`/`NEWFSTATAT`
+    switched to `ReplyAuthority::Detachable` in `ipc_helpers.rs` after catching
+    `cold meta reply refused errno=1` in initial w7 boot); `vfs_openat(O_CREAT)`
+    watched FAT `4 locks/4 lookups → 1/1`; warm `open_idle` `2 → 1`; `procd`
+    deduped `monotonic_nanos()` & `FORKS_IN_FLIGHT_COUNT`.
+    **Wins:** `fat_create_close_unlink` p99/max `149/366 → 83/120 µs`,
+    `fat_inotify` `29.4/119/366 → 25.8/79/177 µs`.
+    **Trade-off:** `Detachable` queued transport regressed warm `fat_getdents_16_1024`
+    `15.9/23.9 → 36.8/114.7 µs` and `256_1024` `102.6/249.3 → 220.8/538.5 µs`
+    (revisit keeping warm hits on `ReceiveThread` rendezvous).
+  - `#3 netd + GPU`: `EntropyBatch` (64× CSPRNG words, `write_volatile` wipe),
+    removed dup `SYS_CLOCK_GETTIME`/`locate_socket`, un-nested
+    `PROCESS_TABLE.lock()` from `NET_DIRECT_CHARGE_NONCE.lock()`; fixed
+    `AdaptivePoll` decay, `submit_with_fill_policy()` latent 20 ms lost-wake
+    (`sleep_slice(|| false)`), batched DVM `OFF_REQ_CONSUMER` `sfence` (16×).
+    `net8`: `tcp_stream` **301 MiB/s**, `tcp_stream_blocking` **305 MiB/s**
+    (`gaps=0`, `max_gap=430 µs`), `tcp_rr` **16/15/33/80 µs**, `dvm_tcp` down
+    **49.3 ms**. GPU: `copy` 1024² **251/370/373 µs** (`1.7×` Native), `copy`
+    64² p99 `12,931 → 397 µs`, `clear` 1024² **267/323/417 µs** (beats Native
+    p99 `395 µs`), `read` 64²/512² **322/540 µs**.
+  - `ring3_provider_source_audit.py` anchor updated for `publish_open_handle_inner`.
+- **Wave 8 regression fix + unused-code cleanup (`build/w8/`, 11/11 gates `rc=0`):**
+  - Reverted `GETDENTS64`/`STATX`/`NEWFSTATAT` back to `ReceiveThread`
+    rendezvous (`vfs_reply_authority` returns `Detachable` only for
+    `VFS_IPC_OP_FSYNC`) and deleted `cold_meta_lane.rs` + its hooks.
+  - Removed dead `VirtualDevKind` (`kernel_vfs/mod.rs`, `virtual_fs.rs`),
+    `MOUNT_DEV`/`CharDevice` (`kernel_vfs/types.rs`), `LINUX_ENOENT`
+    (`inotify.rs`), `try_submit_with_fill_for_generation` (`dvm_gpu_rpc.rs`),
+    `ProcdControlOp::Wait4`/`new_procd_wait4_request`/`call_vfs_path_status`
+    (`ipc_helpers.rs`), unused `PROCD_OP_WAIT4` import (`linux.rs`), and
+    narrowed `is_polling` to `#[cfg(test)]` (`idle_poll.rs`).
+  - Kept `vfsd::mount_table::TMPFS_MOUNTS` (still referenced by
+    `state_checkpoint.rs::is_volatile_mount_path`, `proc_fs.rs::format_mounts`,
+    `loaderd` fallback, and `vfsd` tests). Note latent quota drift: `vfsd`
+    `64/64/16 MiB` vs `kernel_vfs` `128/256/16 MiB`.
+  - All-time records: `fat_getdents_16_1024` **`15.8/24.4 µs`**,
+    `fat_getdents_256_1024` **`100.5/135.3 µs`**, `fat_rename`
+    **`25.5/38.5 µs`**, `fat_create_close_unlink` **`47.4/71.6 µs`**,
+    `tmp_inotify` **`2.2/2.5/8.6 µs`**, `udp_socket_bind_close`
+    **`83.2/132.9/155.4 µs`**, `tcp_socket_listen_close`
+    **`135.1/223.1/250.5 µs`**, same-vol `open_mixed` p99 **`182.5 µs`**.
+  - `chrome-compat-probe` PASS; all 4 source/formal contract checks `rc=0`.
+- **Open / unverified:** full PR formal seal (`formal/verify-all.sh --profile pr`);
+  `diskbench` rerun; host `amd-pstate-epp` (`powersave`) governor pinning for
+  `memory()`/`core_*` matched Linux runs; align `vfsd` vs `kernel_vfs` tmpfs
+  quotas (64/64/16 vs 128/256/16 MiB); `udp_socket` max outlier (3.87 ms in w8).
+
+## Fork/COW and relocation, 2026-12-20
+
+- `build/verify/cow20/control` is the signed *post-sweep* control, not HEAD.
+  The `receipt` cohort passed 27 boots, but forced parent rescheduling
+  regressed resident 16 MiB return 3.03→7.85 ms. `parent` removed that nudge;
+  control B-3 hit stage 25 / ETIMEDOUT (probe exit 3), so no cohort claim.
+- Caller-held fork receipt, private COW journal, anonymous address reuse and
+  PT-span relocation are wired. `settle` COW also lost B-3 to stage 25.
+  Fresh `confirm-cow-fork` passed all nine boots. Resident 16 MiB fork return
+  p50/p99 2.81/11.99→0.87/3.40 ms, sweep essentially flat 6.92→7.01 ms.
+  Use `settle-fork-handoff`, `settle-mremap` and `settle-mremap-crowded` for
+  the other three complete cohorts. Do not infer cancellation coverage from
+  successful forks. [Details](../benchmarks/cow-2026-12-20.md).
+- Core Linux comparator now checks actual PID1 affinity, CH identity, and
+  sealed log/metadata. Use `PERF_GAP_LINUX_KERNEL` for CH SMP. The 3%
+  anchor and 1.5× state gates remain unchanged. Matched CH still failed
+  CPUID 6840/6520 (syscalls), 6840/6560 (lifecycle). Three `core_state`
+  runs failed once at fork IPC and twice at the pre-fork null check.
+- Signed build, 1-vCPU COW smoke, static source conformance, `xtask check`,
+  cost, formal contract check and native batch (757 tests), 7 ledger Loom
+  tests and the registry passed. The generated allocator proof harness
+  still emits unrelated E0133 warnings. Full PR seal and hardware checks
+  not run. `build/verify/cow20/` holds reports and task logs.
+
+## Performance sweep and HEAD review, 2026-12-20
+
+- Control a7b4e30f, signed inputs and host receipts in `build/verify/sweep1220/`;
+  raw CH guests in `build/sw20/`. First pass: 18/19 paired guest runners
+  exited cleanly; Linux serial, not the originally empty `.samples` derivatives,
+  supplied the local poll, wait, rights and memory summaries. `socket-ab` B-2
+  failed trace binding during an edit; exclude the whole pair.
+- `launch-entry` fails at `execve` (vfsd snapshot open errno 95), while
+  `launch-entry-fat` completes. `perf-gap` reports tmpfs inotify errno 2.
+  The local compat tmpfs and vfsd namespace do not share inode identity.
+  Need an authoritative snapshot and watch bridge with mount/permission,
+  mutation and lifetime validation, not a retry on a different file system.
+- Mixed-phase p99 on `vfs-fsync-tail-cross-namespace`: foreground open
+  28.33 ms vs Linux 10.51 us; fsync 28.66 ms vs 1.43 ms. Separate VFS
+  request serialization from media cost before changing barrier ordering.
+- Implemented concrete IPv4 binding projection, quiet already-initialized
+  unbound creates, sub-ms raw waits, epoll quota/rotation, process lifetime,
+  restart, USER/timer and receipt corrections. Netd retries close during
+  shard migration; prepare data stacks and seed ports **after** endpoint
+  registration (entropy requires NetPolicy) but before releasing workers.
+  Pre-registration seeding failed boot and was discarded. Removed the
+  experimental suppression of final-close notifications.
+- [Sweep results](../benchmarks/sweep-2026-12-20.md): use `socket-last` and
+  `wait-last`, not the first candidate, for the retained implementation.
+  Three paired boots each: TCP/UDP getsockname 0.72/0.85 µs; 50 µs waits
+  81–91 µs. Creation medians did not reproduce the early improvement.
+  Profile Job RPC/shard install with clock controls. USER handoff p99
+  1946 µs vs host Wine 34.7 µs warrants the phase trace, not policy tuning.
+- All 13 core suites exercised. 11 CPUID comparisons rejected, GUI handoff
+  p99 failed, `core_state` still fails before fork (760→1200 ticks). Both
+  component runs, local downloads, FAT clones, wait/Win32 probes, 11 native
+  microbenchmarks, signed build and 1-vCPU network smoke passed. Check
+  individual stage logs, not just wrapper exits. No public HTTP run,
+  PR-profile seal or hardware qualification.
+
 ## GUI wake regression and input stutter, 2026-12-19
 
 - Preserve the unified soft-hint wake experiment, with the existing GPU
