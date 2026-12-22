@@ -587,6 +587,108 @@ impl FrameDescriptorLedger {
         Some(current)
     }
 
+    /// Removes one specific published lazy table from a live root's list.
+    ///
+    /// The caller must serialize all removals for `root_phys` (for example by
+    /// holding `&mut ProcessAddressSpace`, which excludes retirement and any
+    /// peer unmap). Concurrent `publish_table` pushes onto the list head remain
+    /// safe because pushes only CAS `root.owner_or_table_head` and never unlink
+    /// or modify interior links.
+    fn remove_table(&self, root_phys: u64, table_phys: u64) -> bool {
+        let Some(root) = self.verify_root(root_phys) else {
+            return false;
+        };
+        let Some(table) = self.record(table_phys) else {
+            return false;
+        };
+        if table.role.load(DESCRIPTOR_ACQUIRE) != ROLE_LAZY_TABLE
+            || table.owner_or_table_head.load(Ordering::Relaxed) != root_phys
+        {
+            return false;
+        }
+        let Ok(target_pfn) = u32::try_from(table_phys / PAGE_SIZE) else {
+            return false;
+        };
+        if target_pfn == 0 {
+            return false;
+        }
+        let maximum = self.frame_count.load(DESCRIPTOR_ACQUIRE);
+        loop {
+            let packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);
+            let head_pfn = table_head_pfn(packed);
+            if head_pfn == 0 {
+                return false;
+            }
+            if head_pfn == target_pfn {
+                let count = table_head_count(packed);
+                assert!(count != 0, "nonempty lazy-table list lost its count");
+                let next = table.next_or_virtual_address.load(Ordering::Relaxed);
+                let next_pfn =
+                    u32::try_from(next / PAGE_SIZE).expect("next lazy-table frame index overflow");
+                // ORDERING: AcqRel unlinks the head atomically with its count;
+                // Acquire retries observe any concurrent `publish_table` push.
+                if root
+                    .owner_or_table_head
+                    .compare_exchange(
+                        packed,
+                        pack_table_head(count - 1, next_pfn),
+                        DESCRIPTOR_ACQ_REL,
+                        DESCRIPTOR_ACQUIRE,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
+                continue;
+            }
+            let mut prev_phys = u64::from(head_pfn) * PAGE_SIZE;
+            let mut steps = 0usize;
+            loop {
+                assert!(steps < maximum, "frame-descriptor table cycle");
+                let prev = self
+                    .record(prev_phys)
+                    .expect("table descriptor points outside metadata");
+                let next_phys = prev.next_or_virtual_address.load(Ordering::Relaxed);
+                if next_phys == 0 {
+                    return false;
+                }
+                if next_phys == table_phys {
+                    let after = table.next_or_virtual_address.load(Ordering::Relaxed);
+                    // ORDERING: Release publishes the bypassed link before the
+                    // count drops and before `table` returns to `ROLE_FREE`.
+                    // Because removals are serialized and `prev` is not the head,
+                    // `prev` stays live and `publish_table` never touches it.
+                    prev.next_or_virtual_address
+                        .store(after, DESCRIPTOR_RELEASE);
+                    let mut count_packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);
+                    loop {
+                        let count = table_head_count(count_packed);
+                        assert!(count != 0, "nonempty lazy-table list lost its count");
+                        let cur_head = table_head_pfn(count_packed);
+                        match root.owner_or_table_head.compare_exchange_weak(
+                            count_packed,
+                            pack_table_head(count - 1, cur_head),
+                            DESCRIPTOR_ACQ_REL,
+                            DESCRIPTOR_ACQUIRE,
+                        ) {
+                            Ok(_) => break,
+                            Err(observed) => count_packed = observed,
+                        }
+                    }
+                    break;
+                }
+                prev_phys = next_phys;
+                steps += 1;
+            }
+            break;
+        }
+        table.next_or_virtual_address.store(0, Ordering::Relaxed);
+        table.owner_or_table_head.store(0, Ordering::Relaxed);
+        table.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);
+        self.refund_tables(root_phys, 1);
+        true
+    }
+
     fn claim_exclusive_data(&self, root_phys: u64, va: u64, frame_phys: u64, reserve: bool) -> DataClaim {
         if !valid_mapping(root_phys, va, frame_phys) || self.verify_root(root_phys).is_none() {
             return DataClaim::Invalid;
@@ -1307,9 +1409,13 @@ impl FrameDescriptorLedger {
         // pool slot reused. Never dereference that slot in this case. A new
         // exclusive conversion cannot move: fork still pins the inline parent.
         if current == Some(0) && !ticket.converted_exclusive {
-            return self.release_locked_shared(
-                root, frame, ticket.root_phys, ticket.virtual_address, ticket.kind,
-            ) == Some(DataLeafRelease::FrameRetained);
+            let released = self.release_locked_shared_deferred(
+                frame, ticket.root_phys, ticket.virtual_address, ticket.kind,
+            );
+            if released.is_some() {
+                self.decrement_root_data_count_with(root);
+            }
+            return released == Some(DataLeafRelease::FrameRetained);
         }
         if current != Some(ticket.mapping_id) {
             frame
@@ -1471,6 +1577,27 @@ impl FrameDescriptorLedger {
                 .swap(ROLE_SHARED_PRIVATE_FILE_LIVE, DESCRIPTOR_RELEASE),
             ROLE_SHARED_PRIVATE_FILE_LOCKED
         );
+    }
+
+    /// Lock-free fast path for verifying an exclusively owned live leaf.
+    /// Returns `None` only when the descriptor is shared or transiently locked,
+    /// so callers can defer `irq_safe` masking to [`Self::data_is_owned`].
+    fn try_exclusive_data_is_owned(&self, root_phys: u64, va: u64, frame_phys: u64) -> Option<bool> {
+        let Some(frame) = self.record(frame_phys) else {
+            return Some(false);
+        };
+        match frame.role.load(DESCRIPTOR_ACQUIRE) {
+            ROLE_EXCLUSIVE_DATA_LIVE => Some(
+                frame.owner_or_table_head.load(Ordering::Relaxed) == root_phys
+                    && frame.next_or_virtual_address.load(Ordering::Relaxed) == va,
+            ),
+            ROLE_SHARED_ANONYMOUS_LIVE
+            | ROLE_SHARED_PRIVATE_FILE_LIVE
+            | ROLE_EXCLUSIVE_DATA_CLAIMED
+            | ROLE_SHARED_ANONYMOUS_LOCKED
+            | ROLE_SHARED_PRIVATE_FILE_LOCKED => None,
+            _ => Some(false),
+        }
     }
 
     fn data_is_owned(&self, root_phys: u64, va: u64, frame_phys: u64) -> bool {
@@ -1665,40 +1792,49 @@ impl FrameDescriptorLedger {
         );
     }
 
-    fn release_data(&self, root_phys: u64, va: u64, frame_phys: u64) -> Option<DataLeafRelease> {
-        let root = self.verify_root(root_phys)?;
+    /// Withdraw one exclusive descriptor. The caller still owns the physical
+    /// frame and must settle the root count and charge before allocator reuse.
+    /// A changed role (`Err`) requires redispatch, a stale key (`Ok(false)`)
+    /// is not release authority.
+    fn release_exclusive(frame: &FrameDescriptorRecord, root_phys: u64, va: u64) -> Result<bool, u64> {
+        frame.role.compare_exchange(
+            ROLE_EXCLUSIVE_DATA_LIVE,
+            ROLE_EXCLUSIVE_DATA_CLAIMED,
+            DESCRIPTOR_ACQ_REL,
+            DESCRIPTOR_ACQUIRE,
+        )?;
+        // Check the exact identity *under* the role claim, not only before
+        // its CAS: a rekey can publish the same role with a different VA.
+        if frame.owner_or_table_head.load(Ordering::Relaxed) != root_phys
+            || frame.next_or_virtual_address.load(Ordering::Relaxed) != va
+            || frame.shared_backing_identity.load(Ordering::Relaxed) != 0
+        {
+            frame.role.store(ROLE_EXCLUSIVE_DATA_LIVE, DESCRIPTOR_RELEASE);
+            return Ok(false);
+        }
+        frame.owner_or_table_head.store(0, Ordering::Relaxed);
+        frame.next_or_virtual_address.store(0, Ordering::Relaxed);
+        frame.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);
+        Ok(true)
+    }
+
+    fn release_data_deferred(
+        &self,
+        root_phys: u64,
+        va: u64,
+        frame_phys: u64,
+    ) -> Option<DataLeafRelease> {
         let frame = self.record(frame_phys)?;
         for _ in 0..SHARED_LOCK_SPINS {
             match frame.role.load(DESCRIPTOR_ACQUIRE) {
-                ROLE_EXCLUSIVE_DATA_LIVE => {
-                    if frame.owner_or_table_head.load(Ordering::Relaxed) != root_phys
-                        || frame.next_or_virtual_address.load(Ordering::Relaxed) != va
-                        || frame
-                            .role
-                            .compare_exchange(
-                                ROLE_EXCLUSIVE_DATA_LIVE,
-                                ROLE_EXCLUSIVE_DATA_CLAIMED,
-                                DESCRIPTOR_ACQ_REL,
-                                DESCRIPTOR_ACQUIRE,
-                            )
-                            .is_err()
-                    {
-                        continue;
-                    }
-                    if frame.shared_backing_identity.load(Ordering::Relaxed) != 0 {
-                        frame.role.store(ROLE_EXCLUSIVE_DATA_LIVE, DESCRIPTOR_RELEASE);
-                        return None;
-                    }
-                    self.decrement_root_data_count_with(root);
-                    frame.owner_or_table_head.store(0, Ordering::Relaxed);
-                    frame.next_or_virtual_address.store(0, Ordering::Relaxed);
-                    frame.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);
-                    return Some(DataLeafRelease::FrameReusable);
-                }
+                ROLE_EXCLUSIVE_DATA_LIVE => match Self::release_exclusive(frame, root_phys, va) {
+                    Ok(true) => return Some(DataLeafRelease::FrameReusable),
+                    Ok(false) => return None,
+                    Err(_) => continue,
+                },
                 ROLE_SHARED_ANONYMOUS_LIVE => {
                     if self.lock_shared(frame, CowFrameKind::AnonymousFork, false) {
-                        return self.release_locked_shared(
-                            root,
+                        return self.release_locked_shared_deferred(
                             frame,
                             root_phys,
                             va,
@@ -1708,8 +1844,7 @@ impl FrameDescriptorLedger {
                 }
                 ROLE_SHARED_PRIVATE_FILE_LIVE => {
                     if self.lock_shared(frame, CowFrameKind::PrivateFileSection, false) {
-                        return self.release_locked_shared(
-                            root,
+                        return self.release_locked_shared_deferred(
                             frame,
                             root_phys,
                             va,
@@ -1724,6 +1859,13 @@ impl FrameDescriptorLedger {
             }
         }
         None
+    }
+
+    fn release_data(&self, root_phys: u64, va: u64, frame_phys: u64) -> Option<DataLeafRelease> {
+        let root = self.verify_root(root_phys)?;
+        let result = self.release_data_deferred(root_phys, va, frame_phys)?;
+        self.decrement_root_data_count_with(root);
+        Some(result)
     }
 
     /// Re-keys one live data mapping from `(root, old_va)` to `(root, new_va)`
@@ -1905,9 +2047,8 @@ impl FrameDescriptorLedger {
         false
     }
 
-    fn release_locked_shared(
+    fn release_locked_shared_deferred(
         &self,
-        root: &FrameDescriptorRecord,
         frame: &FrameDescriptorRecord,
         root_phys: u64,
         va: u64,
@@ -1936,9 +2077,7 @@ impl FrameDescriptorLedger {
                 return None;
             }
         }
-        let result = self.remove_shared_mapping_locked(frame, root_phys, va, mapping_id, kind, true);
-        self.decrement_root_data_count_with(root);
-        Some(result)
+        Some(self.remove_shared_mapping_locked(frame, root_phys, va, mapping_id, kind, true))
     }
 
     fn remove_shared_mapping_locked(
@@ -2781,12 +2920,29 @@ impl FrameDescriptorLedger {
         }
     }
 
-    fn decrement_root_data_count_with(&self, root: &FrameDescriptorRecord) {
+    fn settle_released_data_leaves_with(&self, root: &FrameDescriptorRecord, released: u64) {
+        if released == 0 {
+            return;
+        }
         let previous = root
             .data_leaf_count_or_map_head
-            .fetch_sub(1, DESCRIPTOR_ACQ_REL);
-        assert!(previous != 0, "data-leaf root count underflow");
-        self.uncharge_root(root, 1);
+            .fetch_sub(released, DESCRIPTOR_ACQ_REL);
+        assert!(previous >= released, "data-leaf root count underflow");
+        self.uncharge_root(root, released);
+    }
+
+    fn settle_released_data_leaves(&self, root_phys: u64, released: u64) {
+        if released == 0 {
+            return;
+        }
+        let root = self
+            .verify_root(root_phys)
+            .expect("released data-leaf root disappeared");
+        self.settle_released_data_leaves_with(root, released);
+    }
+
+    fn decrement_root_data_count_with(&self, root: &FrameDescriptorRecord) {
+        self.settle_released_data_leaves_with(root, 1);
     }
 }
 

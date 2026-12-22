@@ -1,5 +1,5 @@
 # KVM pvclock reader seqlock (hal/src/arch/pvclock_seqlock.rs).
-source	hal_pvclock_seqlock	root	0	loom	kernel/hal/src/arch/pvclock_seqlock.rs	pvclock per-vCPU seqlock reader: even-version check, Acquire fence, unchanged-version recheck
+source	hal_pvclock_seqlock	root	0	loom,shuttle	kernel/hal/src/arch/pvclock_seqlock.rs	pvclock per-vCPU seqlock reader: even-version check, Acquire fence, unchanged-version recheck
 rule	hal_pvclock_seqlock	pub(super)	pub
-proof	hal-pvclock-seqlock-whole-generation	loom	hal_pvclock_seqlock	hal_pvclock_seqlock_accepts_only_whole_generations	reader racing hypervisor updates accepts only a whole, monotonic generation
-proof	hal-pvclock-seqlock-refusal	loom	hal_pvclock_seqlock	hal_pvclock_seqlock_refuses_unregistered_and_in_progress_slots	version 0 or odd is refused without reading the payload
+proof	hal-pvclock-seqlock-whole-generation	loom+shuttle	hal_pvclock_seqlock	hal_pvclock_seqlock_accepts_only_whole_generations	reader racing hypervisor updates accepts only a whole, monotonic generation
+proof	hal-pvclock-seqlock-refusal	loom+shuttle	hal_pvclock_seqlock	hal_pvclock_seqlock_refuses_unregistered_and_in_progress_slots	version 0 or odd is refused without reading the payload

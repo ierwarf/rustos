@@ -75,21 +75,28 @@ for correctness.
   validation, copying, quota charges and PTE publication still occur. Partial
   fills can require more refills; an error releases both the unused tail and
   the already claimed, unpublished copies.
-- Virtgpu explicit transfers and EXECBUFFER readback reuse one scratch
-  high-water mark (≤1 MiB). A submission additionally retains the exact upload
-  bytes for its distinct mapped BOs, bounded by its render file's visible-byte
-  grant. Fenced readback compares those snapshots so that it publishes only
-  bytes changed by the provider. This adds a comparison and temporary memory
-  in exchange for avoiding lost CPU writes; it is not a throughput claim.
+- Virtgpu explicit transfers fill or consume transport slots directly; the
+  retired `ShadowScratch::prefix` scope is replaced by `RenderFile::read_shadow`.
+  EXECBUFFER still retains an exact upload snapshot for chunks that need
+  preserving readback. Only this arm copies that snapshot into the slot;
+  other uploads read shadow backing into the slot. The wrapper and backing
+  read scopes describe the same read, not two copies. Fenced readback compares
+  snapshots to avoid losing independent CPU writes. Read profiling locks once
+  per read, write profiling once per published run, not once per batch.
   Explicit TRANSFER preserves its chunk order. `WAIT` has no shadow copy.
-EOF
 
 ## Fenced virtgpu readback inventory
 
 The inventory now follows the readback batch, its exact-length publication
 and the virgl span planner rather than treating calls to those helpers as
-free. The reviewed EXECBUFFER path contains one explicit wait and release
-for the submission fence. After it retires, each response is COPY-only;
+free. EXECBUFFER has three phase accounting locks and may try to submit
+behind unshared uploads without waiting for credit. The normal and failed
+upload drains settle a pipelined submission on alternative paths; otherwise
+there is one synchronous call. The two explicit fence releases are disjoint:
+upload failure after successful submission, or a failed fence wait. These
+sites are not two releases per fence. The RPC effects count fill/consume
+and ordinary submit/finish sites separately, not complete round trips.
+After the fence retires, each response is COPY-only;
 one batch has at most four tickets. Additional slots are attempted without
 waiting for credit while the batch holds outstanding responses. Every
 issued ticket is settled even after an error. The per-reply comparison

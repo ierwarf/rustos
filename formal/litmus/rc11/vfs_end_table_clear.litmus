@@ -1,0 +1,15 @@
+C VfsEndTableClear
+"clear Release-stores end_ns=0 before Release-storing tid=0; a subsequent claim CASing tid 0->2 (AcqRel) never observes the previous owner's nonzero end_ns"
+{ tid=1; end_ns=1; zero=0; }
+
+P0(atomic_int *tid, atomic_int *end_ns) {
+    atomic_store_explicit(end_ns, 0, memory_order_release);
+    atomic_store_explicit(tid, 0, memory_order_release);
+}
+
+P1(atomic_int *tid, atomic_int *end_ns, int *zero) {
+    int claimed = atomic_compare_exchange_strong_explicit(tid, zero, 2, memory_order_acq_rel, memory_order_relaxed);
+    int old_end = atomic_load_explicit(end_ns, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:old_end=1)

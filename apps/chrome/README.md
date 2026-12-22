@@ -59,8 +59,13 @@ This is installation/discovery, not proof that Chrome runs. Shared-library,
 Linux syscall, sandbox, writable-profile and Wayland compatibility still need
 separate tests. The checked-in example launches Chrome with `--no-sandbox` as
 an interim measure: RustOS has no user namespaces or setuid sandbox yet, and
-without the flag Chrome aborts in `setuid_sandbox_host.cc`. The profile lives
-on TmpFs (`--user-data-dir=/tmp/chrome-profile`) because `/data` may be absent.
+without the flag Chrome aborts in `setuid_sandbox_host.cc`. The checked-in
+examples omit `--user-data-dir` so Chrome stores its profile under
+`$XDG_CONFIG_HOME/google-chrome` (`/partitions/C/config/google-chrome` when `C:`
+is writable, using persistent FAT32 symlinks for `SingletonLock`/
+`SingletonSocket`/`SingletonCookie`, and falling back to
+`/tmp/rustos-profile-1000/config/google-chrome` when `C:` is absent or
+read-only).
 Do not browse untrusted content until a real sandbox exists. Turning off
 background networking is not a network isolation guarantee.
 No package maintenance

@@ -249,6 +249,17 @@ pub trait ReadMapSupport: Send + Sync {
     ) -> Option<Result<(storage_core::fs::FsMetadata, u64), storage_core::fs::FsError>> {
         None
     }
+    /// Single-lookup rename returning whether the source entry was a directory
+    /// when the backing volume supports it (FAT).
+    fn rename_detailed(
+        &self,
+        _src: &str,
+        _dst: &str,
+        _replace_existing: bool,
+        _no_replace: bool,
+    ) -> Option<Result<bool, storage_core::fs::FsError>> {
+        None
+    }
 }
 
 impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
@@ -336,6 +347,22 @@ impl<D: BlockDevice + Send + 'static> ReadMapSupport for FatVolume<D> {
         path: &str,
     ) -> Option<Result<(storage_core::fs::FsMetadata, u64), storage_core::fs::FsError>> {
         Some(FatVolume::metadata_and_parent(self, path))
+    }
+
+    fn rename_detailed(
+        &self,
+        src: &str,
+        dst: &str,
+        replace_existing: bool,
+        no_replace: bool,
+    ) -> Option<Result<bool, storage_core::fs::FsError>> {
+        Some(FatVolume::rename_detailed(
+            self,
+            src,
+            dst,
+            replace_existing,
+            no_replace,
+        ))
     }
 }
 
@@ -1105,21 +1132,106 @@ pub fn cache_key_for_mount(mount_id: u64, case_policy: CasePolicy, rel_path: &st
 /// root (empty path) owns every other key of its mount. This is an
 /// `O(log n + matches)` range walk where a `retain` over the whole map cost
 /// `O(n)` on every rename and rmdir.
-pub fn descendant_keys<V>(map: &BTreeMap<CacheKey, V>, key: &CacheKey) -> Vec<CacheKey> {
-    if map.is_empty() {
-        return Vec::new();
+pub struct Descendants(CacheKey);
+
+impl Descendants {
+    /// Build one lower bound for all caches invalidated by a mutation. Stop
+    /// at the first non-descendant rather than formatting an upper bound.
+    pub fn of(key: &CacheKey) -> Self {
+        let prefix = if key.1.is_empty() { String::new() } else { format!("{}/", key.1) };
+        Self((key.0, prefix))
     }
-    if key.1.is_empty() {
-        return map
-            .range((key.0, String::new())..)
-            .take_while(|(k, _)| k.0 == key.0)
+
+    pub fn entries<'a, V>(&'a self, map: &'a BTreeMap<CacheKey, V>)
+        -> impl Iterator<Item = (&'a CacheKey, &'a V)>
+    {
+        use core::ops::Bound::{Included, Unbounded};
+        let (mount, prefix) = &self.0;
+        map.range::<CacheKey, _>((Included(&self.0), Unbounded))
+            .take_while(move |(k, _)| k.0 == *mount && k.1.starts_with(prefix))
             .filter(|(k, _)| !k.1.is_empty())
-            .map(|(k, _)| k.clone())
-            .collect();
     }
-    let low = (key.0, format!("{}/", key.1));
-    let high = (key.0, format!("{}0", key.1));
-    map.range(low..high).map(|(k, _)| k.clone()).collect()
+
+    pub fn keys<V>(&self, map: &BTreeMap<CacheKey, V>) -> Vec<CacheKey> {
+        self.entries(map).map(|(key, _)| key.clone()).collect()
+    }
+}
+
+pub fn descendant_keys<V>(map: &BTreeMap<CacheKey, V>, key: &CacheKey) -> Vec<CacheKey> {
+    if map.is_empty() { return Vec::new() }
+    Descendants::of(key).keys(map)
+}
+
+/// Fixed-size, zero-allocation over-approximation of every slash-delimited
+/// proper ancestor prefix that has at least one negative entry cached below it
+/// in `metadata_cache`.
+///
+/// Regular-file mutations (`open(O_CREAT)`, `unlink`, `rename` of a file) can
+/// have no positive cached descendants, so they only need a subtree scan of
+/// `metadata_cache` when a negative entry may lie below `key`. False positives
+/// only trigger the exact `descendant_keys` scan; false negatives are
+/// impossible until [`Self::clear`] accompanies clearing `metadata_cache`.
+pub struct NegativeAncestorFilter {
+    bits: [u64; 8],
+}
+
+impl NegativeAncestorFilter {
+    pub const fn new() -> Self {
+        Self { bits: [0; 8] }
+    }
+
+    pub fn clear(&mut self) {
+        self.bits = [0; 8];
+    }
+
+    fn hashes(mount_id: u64, prefix: &str) -> (usize, usize) {
+        let mut h1 = 0xcbf2_9ce4_8422_2325_u64;
+        let mut h2 = 0x517c_c1b7_2722_0a95_u64;
+        for b in mount_id.to_le_bytes() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x1000_0000_01b3);
+            h2 = h2.wrapping_add(u64::from(b)).rotate_left(11).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        for b in prefix.bytes() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x1000_0000_01b3);
+            h2 = h2.wrapping_add(u64::from(b)).rotate_left(11).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        ((h1 as usize) & 511, (h2 as usize) & 511)
+    }
+
+    fn set_bit(&mut self, idx: usize) {
+        self.bits[idx >> 6] |= 1_u64 << (idx & 63);
+    }
+
+    fn test_bit(&self, idx: usize) -> bool {
+        (self.bits[idx >> 6] & (1_u64 << (idx & 63))) != 0
+    }
+
+    pub fn insert_ancestors(&mut self, key: &CacheKey) {
+        let path = key.1.as_str();
+        for (pos, byte) in path.bytes().enumerate() {
+            if byte == b'/' && pos > 0 {
+                let (b1, b2) = Self::hashes(key.0, &path[..pos]);
+                self.set_bit(b1);
+                self.set_bit(b2);
+            }
+        }
+    }
+
+    pub fn might_contain(&self, key: &CacheKey) -> bool {
+        if key.1.is_empty() {
+            return self.bits.iter().any(|&w| w != 0);
+        }
+        let (b1, b2) = Self::hashes(key.0, &key.1);
+        self.test_bit(b1) && self.test_bit(b2)
+    }
+}
+
+impl Default for NegativeAncestorFilter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub fn parent_rel_path(rel_path: &str) -> Option<&str> {
@@ -1573,10 +1685,14 @@ mod tests {
         let st = data_m.volume.statfs().unwrap();
         assert!(st.total_blocks > 0);
         assert!(st.block_size >= 512);
-        assert_eq!(
-            data_m.volume.symlink("target", "logs/sym"),
-            Err(FsError::Unsupported)
-        );
+        data_m.volume.symlink("target", "logs/sym").unwrap();
+        assert_eq!(data_m.volume.readlink("logs/sym").unwrap(), "target");
+        let link = storage_core::fs::FsNodeKind::Symlink;
+        assert_eq!(data_m.volume.metadata("logs/sym").unwrap().kind, link);
+        let listing = data_m.volume.read_dir("logs").unwrap();
+        assert!(listing.iter().any(|entry| entry.name == "sym" && entry.kind == link));
+        data_m.volume.unlink("logs/sym").unwrap();
+        assert!(!data_m.volume.read_dir("logs").unwrap().iter().any(|entry| entry.name == "sym"));
         data_m
             .volume
             .set_times(
@@ -1642,6 +1758,23 @@ mod tests {
         );
         assert_eq!(below(2, ""), [k(2, "a"), k(2, "a/x")]);
         assert_eq!(below(u64::MAX, ""), []);
+    }
+
+    #[test]
+    fn negative_ancestor_filter_tracks_proper_prefixes_and_clears() {
+        let mut filter = NegativeAncestorFilter::new();
+        let neg_key = (7_u64, String::from("dir/sub/missing.txt"));
+        assert!(!filter.might_contain(&(7, String::from("dir"))));
+        filter.insert_ancestors(&neg_key);
+        assert!(filter.might_contain(&(7, String::from("dir"))));
+        assert!(filter.might_contain(&(7, String::from("dir/sub"))));
+        assert!(filter.might_contain(&(7, String::from(""))));
+        assert!(!filter.might_contain(&(7, String::from("dir/sub/missing.txt"))));
+        assert!(!filter.might_contain(&(7, String::from("dir/other.txt"))));
+        assert!(!filter.might_contain(&(8, String::from("dir/sub"))));
+        filter.clear();
+        assert!(!filter.might_contain(&(7, String::from("dir"))));
+        assert!(!filter.might_contain(&(7, String::from("dir/sub"))));
     }
 
     fn zero_clock() -> FsTimestamp {

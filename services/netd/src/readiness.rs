@@ -25,6 +25,22 @@ use rustos_user_abi::netd_readiness as wire;
 use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
+/// Single-socket create/close publishes one generation; the vector leaves
+/// the lock with the guard, so its heap capacity cannot be reused in state.
+/// Keep the common case inline and spill without truncating a stack sweep.
+pub(super) type Publications = smallvec::SmallVec<[(u64, u64); 2]>;
+
+/// Preserve the tree's root allocation across single-identity turns. Keep
+/// the linear consuming walk for larger batches, including retired tokens.
+fn take_dirty(set: &mut BTreeSet<u64>) -> impl Iterator<Item = u64> {
+    let (one, batch) = if set.len() <= 1 {
+        (set.pop_first(), BTreeSet::new())
+    } else {
+        (None, std::mem::take(set))
+    };
+    one.into_iter().chain(batch)
+}
+
 pub(super) struct SocketTable<T> {
     entries: BTreeMap<u64, T>,
     recv_buffer: Option<fn(&T) -> i32>,
@@ -209,7 +225,7 @@ impl NetState {
     /// the whole table.
     fn observe_netlink(&mut self, changed: &mut Vec<u64>) {
         let table = &mut self.netlink_sockets;
-        let dirty = std::mem::take(&mut table.dirty);
+        let dirty = take_dirty(&mut table.dirty);
         let mut visit = |token, socket: Option<&NetlinkSocket>| {
             let after = socket.map(|socket| {
                 const EVENTS: u32 = linux_abi::POLLIN as u32 | linux_abi::POLLOUT as u32;
@@ -261,7 +277,7 @@ impl NetState {
         }
         let all = stack_advanced || inet_sockets.all_dirty;
         inet_sockets.all_dirty = false;
-        let dirty = std::mem::take(&mut inet_sockets.dirty);
+        let dirty = take_dirty(&mut inet_sockets.dirty);
         let mut visit = |token: u64, socket: Option<&mut InetSocket>| {
             let after = match (inet.as_mut(), socket) {
                 (Some(stack), Some(socket)) => {
@@ -292,7 +308,7 @@ impl NetState {
                         // Listener poll also replenishes handles; preserve its
                         // authoritative query. TCP streams sample live cursor
                         // levels on the consumer side, never cache them.
-                        if socket.tcp_listener.is_none() {
+                        if !socket.listening {
                             let attached = stream_tx.contains(token);
                             let bits = wire::PRESENT | wire::TCP
                                 | if attached { wire::TCP_RING } else { 0 }

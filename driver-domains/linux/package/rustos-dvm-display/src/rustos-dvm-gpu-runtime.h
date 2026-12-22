@@ -20,6 +20,8 @@ struct rustos_gpu_damage {
     uint32_t height;
 };
 
+#define RUSTOS_GPU_REPAIR_MAX 4U
+
 struct rustos_gpu_frame {
     uint32_t framebuffer_id;
     uint32_t output_index;
@@ -38,6 +40,9 @@ struct rustos_gpu_frame {
     uint64_t operation_deadline_ns;
     uint64_t staged_upload_ns;
     uint64_t staged_uploaded_pixels;
+    struct rustos_gpu_damage repair[RUSTOS_GPU_REPAIR_MAX];
+    uint32_t repair_count, repair_pixels;
+    int buffer_age;
     uint32_t budget_us;
 };
 

@@ -16,11 +16,13 @@
 //! - **Granularity:** one generation per persistent volume
 //!   (`/partitions/<drive>`, hashed into [`VOLUME_SLOTS`]) plus a global one.
 //!   A mutation whose volume is known bumps only that volume, so a write on
-//!   `C:` keeps `D:` entries warm; one whose target compat cannot name (a
-//!   rename, a mount, an unresolved descriptor) bumps the global generation,
-//!   which every stamp includes. A slot collision only costs hits. This is
-//!   the per-directory negative-entry generation idea from cluster
-//!   filesystems, coarsened to the volume.
+//!   `C:` keeps `D:` entries warm; a rename whose endpoints are on the same
+//!   drive moves only that drive, while one whose target compat cannot name
+//!   (a cross-drive or ambiguous rename, a mount, a link, a symlink, or an
+//!   unresolved descriptor) bumps the global generation, which every stamp
+//!   includes. A slot collision only costs hits. This is the per-directory
+//!   negative-entry generation idea from cluster filesystems, coarsened to
+//!   the volume.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,15 +46,22 @@ pub(crate) struct Scope(usize);
 impl Scope {
     pub(crate) const GLOBAL: Self = Self(GLOBAL);
 
+    /// The case-insensitive drive name of an absolute, `..`-free
+    /// `/partitions/<drive>/...` path, if any.
+    fn drive_name(path: &str) -> Option<&str> {
+        let rest = path.strip_prefix("/partitions/")?;
+        if rest.split('/').any(|seg| seg == "..") {
+            return None;
+        }
+        let drive = rest.split('/').next().unwrap_or("");
+        (!drive.is_empty()).then_some(drive)
+    }
+
     /// The persistent volume an absolute provider path lies on, if any.
     pub(crate) fn of_path(path: &str) -> Self {
-        let Some(rest) = path.strip_prefix("/partitions/") else {
+        let Some(drive) = Self::drive_name(path) else {
             return Self::GLOBAL;
         };
-        let drive = rest.split('/').next().unwrap_or("");
-        if drive.is_empty() {
-            return Self::GLOBAL;
-        }
         // Drive names are case-insensitive (`C` and `c` are one volume).
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for byte in drive.bytes() {
@@ -72,9 +81,38 @@ impl Scope {
 
     /// The narrowest scope that covers everything `request` may change.
     pub(crate) fn of_request(request: &VfsIpcRequest) -> Self {
+        if request.op == abi::VFS_IPC_OP_RENAMEAT2 {
+            let Ok(len) = usize::try_from(request.payload_len) else {
+                return Self::GLOBAL;
+            };
+            if len > request.payload.len() {
+                return Self::GLOBAL;
+            }
+            let Some((old_bytes, new_bytes)) =
+                abi::decode_two_path_payload(&request.payload[..len])
+            else {
+                return Self::GLOBAL;
+            };
+            let (Ok(old_path), Ok(new_path)) = (
+                core::str::from_utf8(old_bytes),
+                core::str::from_utf8(new_bytes),
+            ) else {
+                return Self::GLOBAL;
+            };
+            let (Some(old_drive), Some(new_drive)) =
+                (Self::drive_name(old_path), Self::drive_name(new_path))
+            else {
+                return Self::GLOBAL;
+            };
+            return if old_drive.eq_ignore_ascii_case(new_drive) {
+                Self::of_path(old_path)
+            } else {
+                Self::GLOBAL
+            };
+        }
         if matches!(
             request.op,
-            abi::VFS_IPC_OP_RENAMEAT2 | abi::VFS_IPC_OP_LINKAT | abi::VFS_IPC_OP_SYMLINKAT
+            abi::VFS_IPC_OP_LINKAT | abi::VFS_IPC_OP_SYMLINKAT
                 | abi::VFS_IPC_OP_MOUNT | abi::VFS_IPC_OP_UMOUNT2
         ) {
             return Self::GLOBAL;
@@ -179,6 +217,35 @@ mod tests {
         assert_eq!(Scope::of_path("/partitions"), Scope::GLOBAL);
         assert_eq!(Scope::of_path("/dev/dri/card0"), Scope::GLOBAL);
         assert_eq!(Scope::of_path("relative/path"), Scope::GLOBAL);
+        assert_eq!(Scope::of_path("/partitions/C/../D/file"), Scope::GLOBAL);
+    }
+
+    #[test]
+    fn rename_uses_volume_scope_only_when_both_paths_share_one_clean_drive() {
+        let rename_req = |old: &str, new: &str| {
+            let mut request = VfsIpcRequest::default();
+            request.op = abi::VFS_IPC_OP_RENAMEAT2;
+            request.payload_len = abi::encode_two_path_payload(
+                old.as_bytes(),
+                new.as_bytes(),
+                &mut request.payload,
+            )
+            .unwrap() as u32;
+            request
+        };
+        let c = Scope::of_path("/partitions/C/a");
+        assert_ne!(c, Scope::GLOBAL);
+        assert_eq!(Scope::of_request(&rename_req("/partitions/C/a", "/partitions/c/b")), c);
+        assert_eq!(Scope::of_request(&rename_req("/partitions/C/a", "/partitions/D/b")), Scope::GLOBAL);
+        assert_eq!(Scope::of_request(&rename_req("/partitions/C/../D/a", "/partitions/C/b")), Scope::GLOBAL);
+        assert_eq!(Scope::of_request(&rename_req("/partitions/C/a", "/dev/shm/b")), Scope::GLOBAL);
+        assert_eq!(Scope::of_request(&rename_req("rel/a", "/partitions/C/b")), Scope::GLOBAL);
+        let mut bad = VfsIpcRequest::default();
+        bad.op = abi::VFS_IPC_OP_RENAMEAT2;
+        bad.payload_len = 2;
+        assert_eq!(Scope::of_request(&bad), Scope::GLOBAL);
+        bad.payload_len = (bad.payload.len() as u32) + 1;
+        assert_eq!(Scope::of_request(&bad), Scope::GLOBAL);
     }
 
     #[test]

@@ -203,6 +203,234 @@ fn valid_address(address: &[u8]) -> bool {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn used_and_cell_offset_handle_wraparound_bounds_and_alignment() {
+        let head: u32 = kani::any();
+        let tail: u32 = kani::any();
+        match used(head, tail) {
+            Some(count) => {
+                kani::cover!();
+                assert!(count <= CELLS);
+                assert_eq!(count, head.wrapping_sub(tail) as usize);
+                if tail > head {
+                    kani::cover!();
+                }
+            }
+            None => {
+                kani::cover!();
+                assert!(head.wrapping_sub(tail) as usize > CELLS);
+            }
+        }
+
+        match tx_used(head, tail) {
+            Some(count) => {
+                kani::cover!();
+                assert!(count <= TX_CELLS);
+                assert_eq!(count, head.wrapping_sub(tail) as usize);
+                if tail > head {
+                    kani::cover!();
+                }
+            }
+            None => {
+                kani::cover!();
+                assert!(head.wrapping_sub(tail) as usize > TX_CELLS);
+            }
+        }
+
+        let seq: u32 = kani::any();
+        let off = cell_offset(seq);
+        assert!(off >= PAGE_BYTES);
+        assert!(off + CELL_BYTES <= TX_OFFSET);
+        assert_eq!((off - PAGE_BYTES) % CELL_BYTES, 0);
+
+        let tx_off = tx_cell_offset(seq);
+        assert!(tx_off >= TX_OFFSET);
+        assert!(tx_off + CELL_BYTES <= REGION_BYTES);
+        assert_eq!((tx_off - TX_OFFSET) % CELL_BYTES, 0);
+    }
+
+    #[kani::proof]
+    fn valid_address_accepts_only_exact_ipv4_and_ipv6_families() {
+        let addr_len: usize = kani::any();
+        kani::assume(addr_len <= ADDRESS_BYTES + 2);
+        let raw: [u8; ADDRESS_BYTES + 2] = kani::any();
+        let addr = &raw[..addr_len];
+        let valid = valid_address(addr);
+        let is_v4 = addr_len == 16 && raw[0] == 2 && raw[1] == 0;
+        let is_v6 = addr_len == 28 && raw[0] == 10 && raw[1] == 0;
+        assert_eq!(valid, is_v4 || is_v6);
+        if is_v4 {
+            kani::cover!();
+        }
+        if is_v6 {
+            kani::cover!();
+        }
+        if !valid {
+            kani::cover!();
+        }
+    }
+
+    fn assert_bytes_eq<const N: usize>(actual: &[u8], expected: &[u8; N]) {
+        assert_eq!(actual.len(), N);
+        let mut i = 0;
+        while i < N {
+            assert_eq!(actual[i], expected[i]);
+            i += 1;
+        }
+    }
+
+    #[kani::proof]
+    fn rx_meta_round_trips_and_rejects_invalid_lengths_or_addresses() {
+        let len: usize = kani::any();
+        let mode: u8 = kani::any();
+        kani::assume(mode < 4);
+        match mode {
+            0 => {
+                // Empty address is always rejected.
+                assert!(encode_meta(len, &[]).is_none());
+                kani::cover!();
+            }
+            1 => {
+                // 1-byte address is always rejected.
+                let b: u8 = kani::any();
+                assert!(encode_meta(len, &[b]).is_none());
+                kani::cover!();
+            }
+            2 => {
+                // Exact 16-byte address (valid iff family == AF_INET (2, 0) and len <= PAYLOAD_MAX).
+                let addr: [u8; 16] = kani::any();
+                match encode_meta(len, &addr) {
+                    Some(meta) => {
+                        assert!(len <= PAYLOAD_MAX && addr[0] == 2 && addr[1] == 0);
+                        let (dec_len, dec_addr) = decode_meta(&meta).unwrap();
+                        assert_eq!(dec_len, len);
+                        assert_bytes_eq(dec_addr, &addr);
+                        kani::cover!();
+                    }
+                    None => {
+                        assert!(len > PAYLOAD_MAX || !(addr[0] == 2 && addr[1] == 0));
+                        kani::cover!();
+                    }
+                }
+            }
+            _ => {
+                // Exact 28-byte address (valid iff family == AF_INET6 (10, 0) and len <= PAYLOAD_MAX).
+                let addr: [u8; 28] = kani::any();
+                match encode_meta(len, &addr) {
+                    Some(meta) => {
+                        assert!(len <= PAYLOAD_MAX && addr[0] == 10 && addr[1] == 0);
+                        let (dec_len, dec_addr) = decode_meta(&meta).unwrap();
+                        assert_eq!(dec_len, len);
+                        assert_bytes_eq(dec_addr, &addr);
+                        kani::cover!();
+                    }
+                    None => {
+                        assert!(len > PAYLOAD_MAX || !(addr[0] == 10 && addr[1] == 0));
+                        kani::cover!();
+                    }
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn tx_meta_round_trips_and_rejects_invalid_lengths_or_addresses() {
+        let len: usize = kani::any();
+        let msg_flags: u32 = kani::any();
+        let mode: u8 = kani::any();
+        kani::assume(mode < 4);
+        match mode {
+            0 => {
+                // Empty address (connected peer) valid iff len <= PAYLOAD_MAX.
+                match encode_tx_meta(len, &[], msg_flags) {
+                    Some(meta) => {
+                        assert!(len <= PAYLOAD_MAX);
+                        let (dec_len, dec_addr, dec_flags) = decode_tx_meta(&meta).unwrap();
+                        assert_eq!(dec_len, len);
+                        assert_eq!(dec_addr.len(), 0);
+                        assert_eq!(dec_flags, msg_flags);
+                        kani::cover!();
+                    }
+                    None => {
+                        assert!(len > PAYLOAD_MAX);
+                        kani::cover!();
+                    }
+                }
+            }
+            1 => {
+                let b: u8 = kani::any();
+                assert!(encode_tx_meta(len, &[b], msg_flags).is_none());
+                kani::cover!();
+            }
+            2 => {
+                let addr: [u8; 16] = kani::any();
+                match encode_tx_meta(len, &addr, msg_flags) {
+                    Some(meta) => {
+                        assert!(len <= PAYLOAD_MAX && addr[0] == 2 && addr[1] == 0);
+                        let (dec_len, dec_addr, dec_flags) = decode_tx_meta(&meta).unwrap();
+                        assert_eq!(dec_len, len);
+                        assert_bytes_eq(dec_addr, &addr);
+                        assert_eq!(dec_flags, msg_flags);
+                        kani::cover!();
+                    }
+                    None => {
+                        assert!(len > PAYLOAD_MAX || !(addr[0] == 2 && addr[1] == 0));
+                        kani::cover!();
+                    }
+                }
+            }
+            _ => {
+                let addr: [u8; 28] = kani::any();
+                match encode_tx_meta(len, &addr, msg_flags) {
+                    Some(meta) => {
+                        assert!(len <= PAYLOAD_MAX && addr[0] == 10 && addr[1] == 0);
+                        let (dec_len, dec_addr, dec_flags) = decode_tx_meta(&meta).unwrap();
+                        assert_eq!(dec_len, len);
+                        assert_bytes_eq(dec_addr, &addr);
+                        assert_eq!(dec_flags, msg_flags);
+                        kani::cover!();
+                    }
+                    None => {
+                        assert!(len > PAYLOAD_MAX || !(addr[0] == 10 && addr[1] == 0));
+                        kani::cover!();
+                    }
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn decode_meta_and_tx_meta_never_accept_unvalidated_bytes() {
+        let rx_meta: [u8; META_BYTES] = kani::any();
+        match decode_meta(&rx_meta) {
+            Some((dec_len, dec_addr)) => {
+                assert!(dec_len <= PAYLOAD_MAX);
+                assert!(valid_address(dec_addr));
+                kani::cover!();
+            }
+            None => {
+                kani::cover!();
+            }
+        }
+
+        let tx_meta: [u8; TX_META_BYTES] = kani::any();
+        match decode_tx_meta(&tx_meta) {
+            Some((dec_len, dec_addr, _)) => {
+                assert!(dec_len <= PAYLOAD_MAX);
+                assert!(dec_addr.is_empty() || valid_address(dec_addr));
+                kani::cover!();
+            }
+            None => {
+                kani::cover!();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

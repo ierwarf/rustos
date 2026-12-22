@@ -293,6 +293,107 @@ pub const fn net_register_recv_shape_valid(
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn compact_request_packs_orthogonally_and_round_trips_bytes() {
+        let op: u8 = kani::any();
+        let budget_ms: u16 = kani::any();
+        let arg: u32 = kani::any();
+        let socket_token: u64 = kani::any();
+        let req = NetdCompactRequest::new(op, budget_ms, arg, socket_token);
+        assert_eq!(req.version(), NETD_COMPACT_ABI_VERSION);
+        assert_eq!(req.op(), op);
+        assert_eq!(req.budget_ms(), budget_ms);
+        assert_eq!(req.arg(), arg);
+        assert_eq!(req.events(), arg);
+        assert_eq!(req.socket_token(), socket_token);
+
+        let bytes = req.to_bytes();
+        let decoded = NetdCompactRequest::from_bytes(&bytes);
+        assert_eq!(decoded, Some(req));
+        kani::cover!();
+
+        let slot_idx: u16 = kani::any();
+        let msg_flags: u16 = kani::any();
+        let tx_req = NetdCompactRequest::udp_tx_slot(socket_token, slot_idx, msg_flags, budget_ms);
+        assert_eq!(tx_req.op(), NETD_COMPACT_OP_UDP_TX_SLOT);
+        assert_eq!(tx_req.udp_tx_slot_and_flags(), (slot_idx, msg_flags));
+        assert_eq!(tx_req.budget_ms(), budget_ms);
+        assert_eq!(tx_req.socket_token(), socket_token);
+        assert_eq!(NetdCompactRequest::from_bytes(&tx_req.to_bytes()), Some(tx_req));
+        kani::cover!();
+    }
+
+    #[kani::proof]
+    fn compact_response_packs_orthogonally_and_round_trips_bytes() {
+        let op: u8 = kani::any();
+        let status: u16 = kani::any();
+        let value: u32 = kani::any();
+        let detail: u64 = kani::any();
+        let resp = NetdCompactResponse::new(op, status, value, detail);
+        assert_eq!(resp.version(), NETD_COMPACT_ABI_VERSION);
+        assert_eq!(resp.op(), op);
+        assert_eq!(resp.status(), status);
+        assert_eq!(resp.value(), value);
+        assert_eq!(resp.detail(), detail);
+        assert_eq!(NetdCompactResponse::from_bytes(&resp.to_bytes()), Some(resp));
+        kani::cover!();
+    }
+
+    #[kani::proof]
+    fn compact_from_bytes_rejects_every_non_register_length() {
+        let len: usize = kani::any();
+        kani::assume(len <= IPC_REGISTER_BYTES + 4);
+        let raw: [u8; IPC_REGISTER_BYTES + 4] = kani::any();
+        let slice = &raw[..len];
+        let req = NetdCompactRequest::from_bytes(slice);
+        let resp = NetdCompactResponse::from_bytes(slice);
+        if len == IPC_REGISTER_BYTES {
+            kani::cover!();
+            assert!(req.is_some());
+            assert!(resp.is_some());
+        } else {
+            kani::cover!();
+            assert!(req.is_none());
+            assert!(resp.is_none());
+        }
+    }
+
+    #[kani::proof]
+    fn net_register_recv_reserved_encoding_always_validates_for_admitted_modes() {
+        let with_net: bool = kani::any();
+        let tx_space: bool = kani::any();
+        let stream_only: bool = kani::any();
+        let timeout_ms: Option<u32> = if kani::any() {
+            Some(kani::any())
+        } else {
+            None
+        };
+        let reserved = net_register_recv_reserved(with_net, tx_space, stream_only, timeout_ms);
+        let reply: u64 = kani::any();
+        kani::assume(reply != 0);
+        let valid = net_register_recv_shape_valid(
+            SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
+            16,
+            0,
+            0,
+            reply,
+            reserved,
+        );
+        let legal_flags = !(with_net && tx_space && stream_only);
+        // Note: `net_register_recv_reserved` drops `tx_space`/`stream_only` when `!with_net`.
+        assert_eq!(valid, legal_flags);
+        if valid {
+            kani::cover!();
+        } else {
+            kani::cover!();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

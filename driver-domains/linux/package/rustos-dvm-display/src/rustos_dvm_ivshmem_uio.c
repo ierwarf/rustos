@@ -13,6 +13,7 @@
  */
 
 #include <linux/io.h>
+#include <linux/capability.h>
 #include <linux/list.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
@@ -109,6 +110,14 @@
 #define RUSTOS_DVM_DMABUF_IOCTL_EXPORT _IOW('R', 0x41, struct rustos_dvm_dmabuf_request)
 #define RUSTOS_DVM_DMABUF_IOCTL_ACQUIRE _IOW('R', 0x42, struct rustos_dvm_acquire_request)
 #define RUSTOS_DVM_APP_IOCTL_TAKE _IOR('R', 0x43, struct rustos_dvm_app_event)
+#define RUSTOS_DVM_DMABUF_IOCTL_COMPLETE _IOW('R', 0x44, struct rustos_dvm_completion_request)
+
+struct rustos_dvm_completion_request {
+	__u64 atlas_generation;
+	__u32 context_epoch;
+	__u32 reserved;
+	__u8 record[RUSTOS_GPU_ATLAS_COMPLETION_BYTES];
+};
 
 struct rustos_dvm_app_event {
 	__u64 sequence;
@@ -160,6 +169,7 @@ struct rustos_dvm_ivshmem {
 	atomic_t torn_down;
 	atomic64_t invitation_generation;
 	atomic64_t control_sequence;
+	u64 atlas_generation;
 	u64 acquired_values[RUSTOS_GPU_ATLAS_SLOT_COUNT];
 	struct mutex control_lock;
 };
@@ -177,6 +187,9 @@ static long rustos_dvm_app_take(struct rustos_dvm_ivshmem *state, unsigned long 
 
 static int rustos_dvm_gpu_acquire_sync_fd(struct rustos_dvm_ivshmem *state,
 					   unsigned long argument);
+
+static long rustos_dvm_gpu_complete_ioctl(struct rustos_dvm_ivshmem *state,
+					  unsigned long argument);
 
 static bool rustos_dvm_pgmap_owns_pfn(struct dev_pagemap *pgmap,
 				      unsigned long pfn)
@@ -320,6 +333,8 @@ static long rustos_dvm_dmabuf_ioctl(struct file *file, unsigned int command,
 		return rustos_dvm_app_take(state, argument);
 	if (command == RUSTOS_DVM_DMABUF_IOCTL_ACQUIRE)
 		return rustos_dvm_gpu_acquire_sync_fd(state, argument);
+	if (command == RUSTOS_DVM_DMABUF_IOCTL_COMPLETE)
+		return rustos_dvm_gpu_complete_ioctl(state, argument);
 	if (command != RUSTOS_DVM_DMABUF_IOCTL_EXPORT ||
 	    copy_from_user(&request, (void __user *)argument, sizeof(request)))
 		return -EINVAL;
@@ -1108,6 +1123,7 @@ static ssize_t rustos_dvm_gpu_prime_store(struct device *dev,
 	memcpy_toio(state->shared + RUSTOS_GPU_ATLAS_PRIME_COMPLETION_OFFSET,
 		    buf, count);
 	wmb();
+	state->atlas_generation = 0;
 	atomic_set(&state->gpu_prime_ready, 1);
 out:
 	mutex_unlock(&state->control_lock);
@@ -1186,8 +1202,9 @@ out:
 }
 static DEVICE_ATTR_WO(rustos_dvm_display_control);
 
-static bool rustos_dvm_valid_gpu_completion(struct rustos_dvm_ivshmem *state,
-					     const u8 *record)
+static bool rustos_dvm_valid_gpu_completion_record(
+	struct rustos_dvm_ivshmem *state, const u8 *record,
+	u32 *out_slot, u64 *out_sequence)
 {
 	u8 command[64];
 	u8 batch_header[64];
@@ -1200,8 +1217,6 @@ static bool rustos_dvm_valid_gpu_completion(struct rustos_dvm_ivshmem *state,
 	u64 generation;
 	u64 sequence;
 	u64 submit_value;
-	u64 invitation;
-	u64 acknowledged;
 	u64 command_phys;
 	u64 damage_bytes;
 	u64 batch_phys;
@@ -1220,14 +1235,6 @@ static bool rustos_dvm_valid_gpu_completion(struct rustos_dvm_ivshmem *state,
 	generation = rustos_dvm_read_le64(record + 24);
 	sequence = rustos_dvm_read_le64(record + 32);
 	if (slot >= RUSTOS_GPU_ATLAS_SLOT_COUNT || !generation || !sequence)
-		return false;
-	invitation = readq(state->shared + RUSTOS_GPU_ATLAS_INVITATION_OFFSET +
-			   slot * sizeof(u64));
-	acknowledged = readq(state->shared + RUSTOS_GPU_ATLAS_COMPLETION_ACK_OFFSET +
-			     slot * sizeof(u64));
-	if (invitation != sequence || acknowledged == sequence ||
-	    readq(state->shared + RUSTOS_GPU_ATLAS_COMPLETION_SEQUENCE_OFFSET +
-		  slot * sizeof(u64)) != acknowledged)
 		return false;
 	if (check_mul_overflow((u64)slot,
 			       (u64)RUSTOS_GPU_ATLAS_COMMAND_SLOT_BYTES,
@@ -1283,55 +1290,106 @@ static bool rustos_dvm_valid_gpu_completion(struct rustos_dvm_ivshmem *state,
 	    rustos_dvm_read_le32(record + 64 + 24) != 1)
 		return false;
 	output_index = rustos_dvm_read_le32(record + 64 + 28);
-	return output_index < RUSTOS_GPU_ATLAS_SLOT_COUNT &&
-	       rustos_dvm_read_le32(record + 128 + 24) == output_index &&
-	       rustos_dvm_read_le64(record + 64 + 32) == submit_value &&
-	       rustos_dvm_read_le64(record + 64 + 40) == submit_value &&
-	       rustos_dvm_read_le64(record + 64 + 48) != 0 &&
-	       rustos_dvm_read_le64(record + 64 + 56) == submit_value &&
-	       rustos_dvm_read_le64(record + 128 + 32) == submit_value &&
-	       rustos_dvm_read_le64(record + 128 + 40) == submit_value &&
-	       rustos_dvm_read_le64(record + 128 + 48) < submit_value &&
-	       rustos_dvm_read_le64(record + 128 + 56) != 0;
+	if (!(output_index < RUSTOS_GPU_ATLAS_SLOT_COUNT &&
+	      rustos_dvm_read_le32(record + 128 + 24) == output_index &&
+	      rustos_dvm_read_le64(record + 64 + 32) == submit_value &&
+	      rustos_dvm_read_le64(record + 64 + 40) == submit_value &&
+	      rustos_dvm_read_le64(record + 64 + 48) != 0 &&
+	      rustos_dvm_read_le64(record + 64 + 56) == submit_value &&
+	      rustos_dvm_read_le64(record + 128 + 32) == submit_value &&
+	      rustos_dvm_read_le64(record + 128 + 40) == submit_value &&
+	      rustos_dvm_read_le64(record + 128 + 48) < submit_value &&
+	      rustos_dvm_read_le64(record + 128 + 56) != 0))
+		return false;
+	*out_slot = slot;
+	*out_sequence = sequence;
+	return true;
 }
 
-static ssize_t rustos_dvm_gpu_completion_store(struct device *dev,
-					       struct device_attribute *attr,
-					       const char *buf, size_t count)
+static int rustos_dvm_publish_gpu_completion(struct rustos_dvm_ivshmem *state,
+					     const u8 *record,
+					     u64 expected_generation,
+					     u32 expected_epoch)
 {
-	struct rustos_dvm_ivshmem *state = dev_get_drvdata(dev);
 	u32 slot;
 	u64 sequence;
-	ssize_t result = count;
+	u64 invitation;
+	u64 acknowledged;
+	u32 live_epoch;
+	u64 record_generation;
+	u32 record_epoch;
+	int result = 0;
 
-	if (!state || count != RUSTOS_GPU_ATLAS_COMPLETION_BYTES ||
-	    !rustos_dvm_valid_gpu_completion(state, (const u8 *)buf))
-		return -EPERM;
-	slot = rustos_dvm_read_le32((const u8 *)buf + 16);
-	sequence = rustos_dvm_read_le64((const u8 *)buf + 32);
+	if (!state || !record || !expected_generation || !expected_epoch)
+		return -EINVAL;
 	mutex_lock(&state->control_lock);
-	if (readq(state->shared + RUSTOS_GPU_ATLAS_INVITATION_OFFSET +
-		  slot * sizeof(u64)) != sequence ||
-	    readq(state->shared + RUSTOS_GPU_ATLAS_COMPLETION_ACK_OFFSET +
-		  slot * sizeof(u64)) == sequence) {
+	if (!atomic_read(&state->relay_ready)) {
 		result = -EAGAIN;
+		goto out;
+	}
+	if (!rustos_dvm_valid_gpu_completion_record(state, record,
+						    &slot, &sequence)) {
+		result = -EPERM;
+		goto out;
+	}
+	live_epoch = readl(state->shared + RUSTOS_GPU_ATLAS_CONTEXT_EPOCH_OFFSET);
+	record_generation = rustos_dvm_read_le64(record + 24);
+	record_epoch = rustos_dvm_read_le32(record + 64 + 20);
+	if (record_generation != expected_generation ||
+	    record_epoch != expected_epoch ||
+	    live_epoch != expected_epoch ||
+	    (state->atlas_generation != 0 &&
+	     state->atlas_generation != expected_generation)) {
+		result = -EPERM;
+		goto out;
+	}
+	invitation = readq(state->shared + RUSTOS_GPU_ATLAS_INVITATION_OFFSET +
+			   slot * sizeof(u64));
+	acknowledged = readq(state->shared + RUSTOS_GPU_ATLAS_COMPLETION_ACK_OFFSET +
+			     slot * sizeof(u64));
+	if (invitation != sequence || acknowledged == sequence) {
+		result = -EAGAIN;
+		goto out;
+	}
+	if (readq(state->shared + RUSTOS_GPU_ATLAS_COMPLETION_SEQUENCE_OFFSET +
+		  slot * sizeof(u64)) != acknowledged) {
+		result = -EPERM;
 		goto out;
 	}
 	memcpy_toio(state->shared + RUSTOS_GPU_ATLAS_COMPLETION_POOL_OFFSET +
 		      slot * RUSTOS_GPU_ATLAS_COMPLETION_BYTES,
-		    buf, count);
+		    record, RUSTOS_GPU_ATLAS_COMPLETION_BYTES);
 	wmb();
 	writeq(sequence,
 	       state->shared + RUSTOS_GPU_ATLAS_COMPLETION_SEQUENCE_OFFSET +
 		       slot * sizeof(u64));
 	wmb();
+	state->atlas_generation = expected_generation;
 	iowrite32(RUSTOS_DVM_HOST_CONTROL_VECTOR,
 		  state->doorbell + RUSTOS_IVSHMEM_DOORBELL_OFFSET);
 out:
 	mutex_unlock(&state->control_lock);
 	return result;
 }
-static DEVICE_ATTR_WO(rustos_dvm_gpu_completion);
+
+static long rustos_dvm_gpu_complete_ioctl(struct rustos_dvm_ivshmem *state,
+					  unsigned long argument)
+{
+	struct rustos_dvm_completion_request request;
+
+	if (!state)
+		return -ENODEV;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&request, (void __user *)argument, sizeof(request)))
+		return -EFAULT;
+	if (request.reserved || !request.atlas_generation ||
+	    !request.context_epoch)
+		return -EINVAL;
+	return rustos_dvm_publish_gpu_completion(state, request.record,
+						 request.atlas_generation,
+						 request.context_epoch);
+}
 
 static ssize_t rustos_dvm_display_offline_store(struct device *dev,
 					 struct device_attribute *attr,
@@ -1346,6 +1404,7 @@ static ssize_t rustos_dvm_display_offline_store(struct device *dev,
 	atomic_set(&state->relay_ready, 0);
 	atomic_set(&state->gpu_prime_ready, 0);
 	atomic64_set(&state->invitation_generation, 0);
+	state->atlas_generation = 0;
 	memset(state->acquired_values, 0, sizeof(state->acquired_values));
 	writeq(0, state->shared + RUSTOS_GUI_POOL_READY_ACK_OFFSET);
 	memset_io(state->shared + RUSTOS_GPU_ATLAS_PRIME_COMPLETION_OFFSET, 0,
@@ -1363,7 +1422,6 @@ static struct attribute *rustos_dvm_ivshmem_attributes[] = {
 	&dev_attr_rustos_dvm_gpu_prime.attr,
 	&dev_attr_rustos_dvm_display_ready.attr,
 	&dev_attr_rustos_dvm_display_control.attr,
-	&dev_attr_rustos_dvm_gpu_completion.attr,
 	&dev_attr_rustos_dvm_display_offline.attr,
 	NULL,
 };

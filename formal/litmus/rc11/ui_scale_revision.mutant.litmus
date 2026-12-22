@@ -1,0 +1,15 @@
+C UiScaleRevisionMutant
+"Weakening SCALE_REVISION fetch_add to Relaxed lets a reader observe the new revision while still reading the previous scale percent"
+{ scale=200; rev=1; }
+
+P0(atomic_int *scale, atomic_int *rev) {
+    int prev = atomic_exchange_explicit(scale, 100, memory_order_acq_rel);
+    atomic_fetch_add_explicit(rev, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *scale, atomic_int *rev) {
+    int r = atomic_load_explicit(rev, memory_order_acquire);
+    int s = atomic_load_explicit(scale, memory_order_relaxed);
+}
+
+exists (1:r=2 /\ 1:s=200)

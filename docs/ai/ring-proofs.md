@@ -329,8 +329,9 @@ remain distinct integration/proof work.
   focused implementation mutation that accepts any unequal generation was
   killed by the native reuse/drain test.
 - **Physical frame return:** `phys_cache_custody.tsv` checks two CPU releases
-  and a release racing cache-to-central return. The same helpers now guard
-  bulk release, cache spill and drain. `frame-cache-handback` checks the
+  and a release racing cache-to-central return. Loom and Shuttle also race
+  a two-bit masked hand-back against a scalar claim, retaining an unrelated
+  neighbour's custody. The same helpers guard bulk release, spill and drain. `frame-cache-handback` checks the
   Release/AcqRel publication independently in RC11. Clearing the cached
   claim before the used bit failed both backend tests. These cover the old
   allocation before reuse, not a stale raw frame number after reallocation,

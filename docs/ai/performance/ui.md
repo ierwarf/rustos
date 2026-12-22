@@ -187,6 +187,15 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   and [EGL format/modifier compatibility](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import_modifiers.txt)
   before enabling a distinct virtual DMA-BUF backend. A staged upload is
   never reported as zero-copy.
+- The Linux DVM relay queues validated frame receipts to its completion worker
+  through a four-entry, single-producer/single-consumer ring. Release/acquire
+  publishes the payload and returns slot custody; the futex arm/recheck also
+  covers stop. The worker owns the bounded RR scheduling window and submits
+  `RUSTOS_DVM_DMABUF_IOCTL_COMPLETE` on the already-open device. Only the
+  module validates the live atlas generation/context and publishes BAR2 plus
+  the doorbell. Ring admission is **not** completion: the first frame waits
+  for the ioctl, later frames drain asynchronously, and RustOS releases a
+  lease only after its exact completion query. Failure cannot advance tail.
 - A `wl_shm` client that redraws a static surface under pointer motion must
   damage only the clipped union of the previous and current pointer marks.
   Switching between fully redrawn buffers does not justify full-surface
@@ -220,7 +229,18 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
 - Until the DVM exports an authenticated vblank deadline, uiserver submits on a
   cumulative 15 ms cadence. This gives nominal 60 Hz scanout 1.67 ms of
   bounded scheduler/render headroom without accumulating timer credit or
-  bursting missed frames. WayClick remains in the ordinary User class and
+  bursting missed frames. Pending visual input may advance one retired slot,
+  never closer than half an interval to its predecessor. Charge the full
+  interval against the cumulative clock even on that early submission;
+  a callback or capacity retry cannot borrow. After interactive work leave
+  up to one nominal scanout from its start for client-only updates to merge
+  with fresh input, without delaying the input slot. When two periodic input turns
+  arrive at the same phase just ahead of a fully borrowed slot, advancing
+  both clocks by 15 ms would repeat that wait forever. Coalesce one turn
+  (bounded by the regular deadline and one nominal scanout from observation)
+  to repay lead and regain alignment. No retry extends that hold; preserve
+  the oldest timestamp even if two drains contribute to the resulting frame.
+  WayClick remains in the ordinary User class and
   declares a 1,000-microsecond fair-share weight; it receives no System-class
   admission. Its sustained gate uses exact aggregate counts across contiguous
   windows, requires every window to retain at least 80% of the target, and
@@ -230,6 +250,23 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   surface across launcher repaints and recomputes only if clipped geometry
   or radius changes. Replacing/invalidation of the wallpaper also replaces
   or drops its rail. The fixed blur radius preserves integer rounding.
+- A launcher refresh during a staged chrome build preserves the incoming
+  wallpaper and rail; the build rechecks its launcher signature. Launcher
+  count is chrome, not window geometry. On incremental full-desktop relayout,
+  only an exact match of both source and atlas rectangles may retain an old
+  desktop version. Advance the pending version in idle slices of at most 64
+  rows, then update the dock. Keep unpublished row damage across relayout:
+  the local atlas may already differ from the last submitted snapshot.
+  A cold or forced snapshot still initializes the entire atlas. Cold chrome
+  uses the worker seed, one rail/launcher step per dispatch. The private,
+  cleared first slot receives at most 64 desktop rows per turn before the
+  scene build. A content change restarts that copy; a geometry change or
+  failed build invalidates reuse. Full damage is mandatory on activation.
+  The boot invitation worker may hold the provider lock during atlas setup.
+  A transient `ENODEV`/`EAGAIN` on the display snapshot, GPU descriptor or
+  atlas allocation drops the partial attempt and retries from the generation
+  check under the existing readiness deadline. Do not retry stale generation,
+  malformed geometry or mapping failures as if the provider were busy.
 - A layer-topology change (for example the first Wayland surface) rebuilds the
   service-owned atlas description, but an already-active compositor compares
   the rebuilt pixels with the retained atlas and copies only the exact changed
@@ -336,21 +373,44 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   one-way `SYS_RUSTOS_SCHED_DEMOTE_SELF` before work. The KVM UI profile gate
   requires a nonzero `background_thread_demotions` count; a demotion failure
   exits uiserver rather than quietly running the wrong scheduling model.
-  Demotion clears the base class and monotonically caps inherited permanent
-  weight at `NICE_0_LOAD`; it never raises an already lower weight. Exact
-  synchronous service work instead receives only reply-scoped priority
-  donation and direct handoff. This separates Linux CFS-style weighted fair
-  share from the bounded message inheritance described by QNX Neutrino and
-  seL4 MCS, so clone inheritance cannot become permanent service authority.
-  The bounded one-shot GPU initialization worker is the sole exception: it
-  retains uiserver's boot-critical class until it publishes the mandatory DVM
-  compositor result and exits, so background work cannot starve product boot.
+  Demotion clears the base class, monotonically caps inherited permanent
+  weight at `NICE_0_LOAD` (never raising an already lower weight), and rebinds
+  the helper's own scheduling context from its parent service domain to the
+  pre-admitted best-effort `USER_WORKLOAD_DOMAIN` (`0x1_000`, criticality 0)
+  without resetting consumed credit or revoking an active reply-scoped IPC
+  donation. The original executing pin transfers with domain membership; the
+  thread retains its own sporadic-server ceiling and pending refills, even
+  though the new shared domain has a full-period budget. A fresh admission
+  cannot substitute for the pin when the final service debit exhausts credit.
+  Exact synchronous service work instead receives only reply-scoped
+  priority donation and direct handoff. This separates Linux CFS-style weighted
+  fair share from the bounded message inheritance described by QNX Neutrino and
+  seL4 MCS, so clone inheritance cannot become permanent service authority or
+  exhaust the parent's service domain bank.
+  Only the dedicated `uiserver-input-reader` (`UiThreadRole::InputReader`,
+  sharing uiserver's now helper-free 6 ms/10 ms domain under
+  `MAX_CONSECUTIVE_SYSTEM_DISPATCHES = 2`), the bounded one-shot GPU
+  initialization and immutable boot-invitation workers (`UiThreadRole::BootstrapGpu`), and the initial desktop
+  seed (`UiThreadRole::BootstrapDesktop`, which self-demotes before the full
+  background build) retain uiserver's boot-critical class. `UiThreadRole::Protocol`
+  (`wayland-accept`, `wayland-readiness`), `DisplayPolicy`, `Watchdog`, and
+  `Background` remain demoted and billed to `USER_WORKLOAD_DOMAIN`
+  (`background_thread_demotions` stays high: one fewer than before because only
+  `uiserver-input-reader` moved out of `Protocol`).
 - `kvm-smoke --gui-dvm-surfaces` admits one complete visible-desktop topology:
   it always attaches the production DVM block provider as well as the display
   control/pixel transports. Desktop executables are deliberately absent from
   the immutable early-system closure, so a display-only launch would otherwise
   produce permanent `ENODEV` retries and could never prove a user-visible UI.
   `--storage-dvm-only` remains the independent storage contract gate.
+- The initial DVM invitation needs a complete boot snapshot. Between 64-row
+  sky-gradient strips and worker launches, service the live FIFO with the same
+  damage, first-input timestamp and handoff collector as normal dispatch.
+  Clip the rows, not the gradient's interpolation span. The one-shot
+  worker retains both display and surface handles through the ioctl. Input
+  and protocol dispatch may proceed, but no surface write, provider handoff,
+  or GPU submit may pass its success receipt. This does not grant frame
+  callbacks or claim that the first compositor frame has been presented.
 - CPU presentation is admitted only when it is the selected display provider.
   A mandatory DVM compositor in `Waiting`, or an active compositor holding its
   15 ms pacing deadline, retains the last valid front buffer and returns

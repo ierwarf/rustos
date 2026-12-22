@@ -258,6 +258,10 @@ impl PortRegistry {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut guard)
     }
+
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, PortRegistryInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl PortRegistryInner {
@@ -898,7 +902,7 @@ pub(super) struct PostUnlockWork {
     pub(super) ext_tx_staged: Vec<ExternalTxFrame>,
     pub(super) arp_broadcast: Vec<Vec<u8>>,
     pub(super) routed_errors: Vec<(usize, inet_datagram::WireError)>,
-    pub(super) publications: Vec<(u64, u64)>,
+    pub(super) publications: readiness::Publications,
     pub(super) local_work: bool,
     pub(super) shard_id: usize,
 }
@@ -964,7 +968,7 @@ impl PostUnlockWork {
 /// final INET close send these after releasing the shard and directory.
 #[must_use = "pending readiness and worker signals must be delivered"]
 pub(super) struct PostUnlockSignals {
-    publications: Vec<(u64, u64)>,
+    publications: readiness::Publications,
     local_work: bool,
     shard_id: usize,
 }

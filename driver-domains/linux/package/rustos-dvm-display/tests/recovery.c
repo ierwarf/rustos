@@ -32,20 +32,22 @@ static void test_fence_deadline(void)
 
 static void test_realtime_admission_requires_confirmed_presentation(void)
 {
-    struct gpu_completion_worker worker = {.client_fd = -1};
-    assert(publish_gpu_completion(&worker, NULL, NULL, 0, 5, 100, 0) == -1 && errno == EPROTO);
-    assert(publish_gpu_completion(&worker, NULL, NULL, 1, 5, 0, 0) == -1 && errno == EPROTO);
-    assert(worker.client_fd == -1);
-    /* An idle worker exits without requiring RT privileges or touching the
-     * parent's scheduler. Keep an alias to model a forked backing worker. */
+    struct gpu_completion_worker worker;
+    gpu_completion_init(&worker);
+    assert(publish_gpu_completion(&worker, NULL, NULL, -1, 0, 1, 5, 100, 0) == -1 && errno == EPROTO);
+    assert(publish_gpu_completion(&worker, NULL, NULL, -1, 1, 1, 5, 0, 0) == -1 && errno == EPROTO);
+    assert(!worker.started);
+    /* An idle worker exits without requiring RT privileges, opening any
+     * socket fd, or touching the parent's scheduler. */
     int original_policy = sched_getscheduler(0);
-    struct shared_display shared = {.pci_bdf = "0000:00:00.0"};
-    assert(original_policy >= 0 && gpu_completion_start(&worker, &shared) == 0);
-    int alias = dup(worker.client_fd);
-    assert(alias >= 0);
-    assert(gpu_completion_stop(&worker) == 0 && worker.client_fd == -1);
+    assert(original_policy >= 0 && gpu_completion_start(&worker, -1) == 0);
+    assert(worker.started);
+    assert(gpu_completion_stop(&worker) == 0 && !worker.started);
     assert(sched_getscheduler(0) == original_policy);
-    close(alias);
+    assert(atomic_load_explicit(&worker.head, memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&worker.tail, memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&worker.completed_tail, memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&worker.fatal_errno, memory_order_acquire) == 0);
 }
 
 static void test_invitation(void)

@@ -22,11 +22,18 @@ pub(super) fn nucleus_debugcon_task(_id: u64) {
         }
         ps_api::yield_now();
     };
+    // A fixed 200 ms nap delayed whole bursts (and could fill the queue).
+    // Follow active streams closely, then back off without requiring any
+    // producer, including an IRQ/locked producer, to enter the scheduler.
+    let mut delay_ms = 1;
     loop {
-        // Poll infrequently when idle rather than having IRQ/locked producers
-        // re-enter the scheduler to kick the logger. No HLT on this worker.
-        finish_background_turn(consumer.drain_turn(), ps_api::yield_now, || {
-            kernel_hal::api::arch::rtc::sleep(200);
+        let work = consumer.drain_turn();
+        if work != 0 {
+            delay_ms = 1;
+        }
+        finish_background_turn(work, ps_api::yield_now, || {
+            kernel_hal::api::arch::rtc::sleep(delay_ms);
+            delay_ms = (delay_ms * 2).min(32);
         });
     }
 }

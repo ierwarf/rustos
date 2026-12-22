@@ -290,6 +290,16 @@ impl LaunchHost for SystemLaunchHost {
     }
 
     fn log(&mut self, line: &str) {
+        if line.contains("reason=persistent-volume-writable") {
+            static LOGGED_PERSISTENT_UIDS: std::sync::Mutex<Vec<u32>> =
+                std::sync::Mutex::new(Vec::new());
+            if let Ok(mut logged) = LOGGED_PERSISTENT_UIDS.lock() {
+                if logged.contains(&self.uid) {
+                    return;
+                }
+                logged.push(self.uid);
+            }
+        }
         super::debug_line(line);
     }
 }

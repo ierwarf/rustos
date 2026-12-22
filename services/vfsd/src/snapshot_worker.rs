@@ -94,7 +94,6 @@ pub(super) fn demote_current_thread(role: &str) -> bool {
         )
     };
     if status == 0 {
-        ipc::debug_line(&format!("vfsd: role={role} scheduling-class=user"));
         return true;
     }
     ipc::debug_line(&format!("vfsd: role={role} scheduling demotion failed"));

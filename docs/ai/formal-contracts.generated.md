@@ -2,12 +2,12 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `4bc4e676dd700ac0e5e1ca80afe954f028393f8673a21637ab7f34de449d4d76`
+- Registry SHA-256: `231ed6048c24b201d073772c096fc4f5ea7cd0cd484be10b45e598e31d2678f6`
 - Models: `162`
 - Whole flows: `86`
 - Transitions: `1051`
 - Product runtime scenarios: `3`
-- Exact source witnesses: `1622`
+- Exact source witnesses: `1629`
 - Apalache pilots: `3`
 - TLAPS theorem models: `2`
 - Runtime-traced models: `7`

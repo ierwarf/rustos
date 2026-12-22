@@ -107,9 +107,23 @@ never lettered) and the real OS on another disk. The disk that holds the OS is
   disk file; keep the signature coverage identical.
 - Windows `drive_map.rs` probes `/drives/<x>` and always reports `C:`; keep it
   consistent with persisted letters.
-- The Chrome profile still lives on tmpfs (`/tmp/chrome-profile`, private
-  manifest); moving it to `C:` (`/data/chrome-profile`) is a separate, untested
-  idea (`SingletonLock` on FAT once failed, see `chrome-software-launch-plan.md`).
+- Chrome's examples omit `--user-data-dir` so its profile lives at
+  `$XDG_CONFIG_HOME/google-chrome` (`/partitions/C/config/google-chrome` when
+  `C:` is writable). FAT32 now supports persistent symlinks (`SYSTEM`-attributed
+  `!<symlink>\0<target>` files in `libs/storage-fat`), so `SingletonLock`,
+  `SingletonSocket` and `SingletonCookie` persist and are replaced cleanly
+  across reboots (verified across two consecutive KVM boots on 2026-12-22).
+  Even UID 0 expands data-drive symlinks; `lstat` and `readlink` leave the
+  final link intact. A child mutation invalidates directory listings, not
+  the FAT parent's zero-length, path-derived directory identity. Removing or
+  renaming the directory itself still invalidates its whole cached subtree.
+  A complete unfiltered listing of at most 4 KiB may retain its encoded
+  getdents page inside the same LRU entry (256 slots). Only a rewind with
+  enough destination space and no overlays, hidden drive or pending unlink
+  may reuse it. Other cursors seek ordered backing positions, not indices;
+  neither EOF nor packed bytes can outlive listing invalidation. A backing
+  cookie at or beyond the live listing's final position proves EOF before
+  scanning mounts: overlay cookies all precede the backing range.
 
 ## Real hardware: the host layer is separate (added after the user asked)
 

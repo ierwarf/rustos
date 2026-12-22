@@ -36,7 +36,7 @@ use rustos_user_abi::syscall::PRODUCT_MILESTONE_DISPLAY_READY;
 use crate::app::{AppState, CursorMotion};
 use crate::canvas::Rect;
 use crate::gpu_scene::{
-    GpuLayerKind, GpuSceneBatch, GpuSceneCompiler, GpuSceneError, GpuSceneLayer,
+    AtlasLayoutPacker, GpuLayerKind, GpuSceneBatch, GpuSceneCompiler, GpuSceneError, GpuSceneLayer,
     GpuTextureCapability,
 };
 use crate::render::{
@@ -119,9 +119,11 @@ const MAX_RECONSTRUCTION_DAMAGE_DENOMINATOR: u64 = 8;
 // Pace the private compositor at 66.7 Hz instead of submitting at the
 // input-source rate. Until the DVM exports a trustworthy vblank deadline, the
 // 1.67 ms lead is the bounded scheduling/render margin needed to complete a
-// nominal 60 Hz frame before scanout. A cumulative deadline avoids drift, and
-// missed slots are skipped rather than burst.
+// nominal 60 Hz frame before scanout. FramePacer accounts for input lead
+// against this same budget; a long idle never accumulates missed frames.
 const GPU_FRAME_INTERVAL: Duration = Duration::from_millis(15);
+// timing(pace): nominal 60 Hz scanout until the provider supplies vblank deadlines.
+const NOMINAL_SCANOUT: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const ETIMEDOUT: i32 = 110;
 const EIO: i32 = 5;
 static GPU_SLOW_SUBMIT_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -214,6 +216,36 @@ fn same_display_contract(expected: DisplayInfo, current: DisplayInfo) -> bool {
         && expected.generation == current.generation
 }
 
+/// Private first-frame work, not a submitted epoch or permission to reuse a
+/// DVM lease. The slot was zeroed by the worker, including all padding.
+struct ColdDesktop {
+    entry: AtlasRegionEntry,
+    next_row: usize,
+}
+
+impl ColdDesktop {
+    fn advance(
+        &mut self, version: u64, source: &[u32], atlas: &mut [u32], stride: usize,
+    ) -> Result<bool, i32> {
+        if self.entry.content_version != version {
+            self.entry.content_version = version;
+            self.next_row = 0;
+        }
+        let rect = self.entry.atlas_rect;
+        let end = (self.next_row + DESKTOP_PATCH_ROWS).min(rect.height);
+        for row in self.next_row..end {
+            let src = row * rect.width;
+            let dst = (rect.y + row) * stride + rect.x;
+            crate::simd::copy_xrgb_opaque_row_u32(
+                source.get(src..src + rect.width).ok_or(EINVAL)?,
+                atlas.get_mut(dst..dst + rect.width).ok_or(EINVAL)?,
+            );
+        }
+        self.next_row = end;
+        Ok(end == rect.height)
+    }
+}
+
 struct GpuAtlasSlot {
     surface: DisplaySurfaceCreate,
     _surface_fd: OwnedFd,
@@ -224,6 +256,7 @@ struct GpuAtlasSlot {
     // The initialization worker prepared this exact, never-submitted mapping.
     // Consume the fact before the first writer, even on a failed build.
     cold_clear_credit: bool,
+    cold_desktop: Option<ColdDesktop>,
     external_holds: Vec<VirglSurfaceSnapshot>,
 }
 
@@ -322,7 +355,7 @@ pub(crate) struct GpuCompositor {
     completion_stall_logged: bool,
     /// Set once the head frame outlived its deadline; throttles re-queries.
     stall_requery_at: Option<Instant>,
-    next_submission_at: Instant,
+    pacing: FramePacer,
     scene_wait_logged: bool,
 }
 
@@ -381,13 +414,15 @@ impl GpuCompositorRuntime {
     /// solely for its frame interval. Returning `Some(deadline)` lets the UI
     /// loop park cleanly until either that deadline or an input/Wayland wake
     /// instead of spin-sleeping on a 1 ms timer.
-    pub(crate) fn next_retry_deadline(&self, now: Instant) -> Option<Instant> {
-        match self {
-            Self::Active(compositor) if compositor.active && compositor.next_submission_at > now => {
-                Some(compositor.next_submission_at)
-            }
-            _ => None,
+    pub(crate) fn next_retry_deadline(&self, now: Instant, interactive: bool) -> Option<Instant> {
+        let Self::Active(compositor) = self else { return None };
+        // A private row slice made progress: return through input dispatch
+        // without a timer delay. No DVM lease is outstanding at this point.
+        if !compositor.active && compositor.slots.iter().any(|slot| slot.cold_desktop.is_some()) {
+            return Some(now);
         }
+        let deadline = compositor.pacing.deadline(interactive, compositor.pending.is_empty());
+        (compositor.active && deadline > now).then_some(deadline)
     }
 
     /// Earliest instant at which `poll` has work that no event announces: the
@@ -514,7 +549,9 @@ impl GpuCompositorRuntime {
                     return Ok(false);
                 }
                 *next_probe = now + GPU_READY_RETRY;
-                let current_display = display_get_info(display_fd)?;
+                let Some(current_display) = provider_snapshot(display_get_info(display_fd))? else {
+                    return Ok(false);
+                };
                 if !same_display_contract(*display, current_display) {
                     return Err(ESTALE);
                 }
@@ -538,9 +575,10 @@ impl GpuCompositorRuntime {
         &mut self,
         state: &mut AppState,
         scene_dirty: bool,
+        interactive: bool,
     ) -> Result<Option<GpuPresentStats>, i32> {
         match self {
-            Self::Active(compositor) => match compositor.present(state, scene_dirty) {
+            Self::Active(compositor) => match compositor.present(state, scene_dirty, interactive) {
                 Ok(presented) => Ok(presented),
                 Err(ENODEV) => {
                     debug_line("uiserver: DVM GPU compositor lost during submit; recovering");
@@ -618,17 +656,31 @@ fn start_gpu_initialization(
     Ok(receiver)
 }
 
+// Boot PRESENT serializes provider replacement while copying the invitation.
+// The kernel's nonblocking snapshot can therefore be unavailable even after
+// GPU_GET_INFO succeeded. Retry only admission ioctls, within the original
+// readiness budget. Dropping a partial attempt releases all slots and the
+// next attempt starts with a fresh generation check, never with slot N.
+fn provider_snapshot<T>(result: Result<T, i32>) -> Result<Option<T>, i32> {
+    match result {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(EAGAIN | ENODEV) => Ok(None),
+        Err(errno) => Err(errno),
+    }
+}
+
 impl GpuCompositor {
     fn try_initialize(display_fd: RawFd, expected_display: DisplayInfo) -> GpuInitializationResult {
-        let current_display = display_get_info(display_fd)?;
+        let Some(current_display) = provider_snapshot(display_get_info(display_fd))? else {
+            return Ok(None);
+        };
         if !same_display_contract(expected_display, current_display) {
             return Err(ESTALE);
         }
         let info = match gpu_provider_admission(current_display) {
-            GpuProviderAdmission::Ready => match display_gpu_get_info(display_fd) {
-                Ok(info) => info,
-                Err(EAGAIN | ENODEV) => return Ok(None),
-                Err(err) => return Err(err),
+            GpuProviderAdmission::Ready => match provider_snapshot(display_gpu_get_info(display_fd))? {
+                Some(info) => info,
+                None => return Ok(None),
             },
             GpuProviderAdmission::WaitForDvmGpu => return Ok(None),
             GpuProviderAdmission::SoftwareFallback | GpuProviderAdmission::Invalid => {
@@ -685,12 +737,16 @@ impl GpuCompositor {
             debug_line(&format!(
                 "uiserver: GPU initialization stage=atlas-create begin slot={slot_index}"
             ));
-            let surface = display_create_gpu_atlas_surface(display_fd, info).map_err(|errno| {
-                debug_line(&format!(
-                    "uiserver: GPU initialization rejected stage=create-atlas slot={slot_index} errno={errno}"
-                ));
-                errno
-            })?;
+            let Some(surface) = provider_snapshot(display_create_gpu_atlas_surface(display_fd, info))
+                .map_err(|errno| {
+                    debug_line(&format!(
+                        "uiserver: GPU initialization rejected stage=create-atlas slot={slot_index} errno={errno}"
+                    ));
+                    errno
+                })?
+            else {
+                return Ok(None);
+            };
             debug_line(&format!(
                 "uiserver: GPU initialization stage=atlas-create done slot={slot_index} bytes={}",
                 surface.mapping_len,
@@ -735,6 +791,7 @@ impl GpuCompositor {
                 mapping,
                 content_epoch: 0,
                 cold_clear_credit: false,
+                cold_desktop: None,
                 external_holds: Vec::new(),
             });
         }
@@ -863,7 +920,7 @@ impl GpuCompositor {
                 last_completion_at: Instant::now(),
                 completion_stall_logged: false,
                 stall_requery_at: None,
-                next_submission_at: Instant::now(),
+                pacing: FramePacer::ready(Instant::now()),
                 scene_wait_logged: false,
             },
         }))
@@ -873,12 +930,16 @@ impl GpuCompositor {
         &mut self,
         state: &mut AppState,
         scene_dirty: bool,
+        interactive: bool,
     ) -> Result<Option<GpuPresentStats>, i32> {
         let total_started = Instant::now();
         // The owner already polls completions at the start of every turn.
         // Do not query a second time from a pacing-blocked presentation.
         // The boot path still polls and checks its activation deadline.
-        if self.active && total_started < self.next_submission_at {
+        if self.active && interactive && self.pending.is_empty() {
+            self.pacing.observe_input(total_started);
+        }
+        if self.active && total_started < self.pacing.deadline(interactive, self.pending.is_empty()) {
             return Err(EAGAIN);
         }
         crate::note_present_step(crate::PRESENT_STEP_RETIRE);
@@ -891,7 +952,7 @@ impl GpuCompositor {
         }
         let retire_elapsed = total_started.elapsed();
         let submission_started = Instant::now();
-        if submission_started < self.next_submission_at {
+        if submission_started < self.pacing.deadline(interactive && self.active, self.pending.is_empty()) {
             return Err(EAGAIN);
         }
         // refresh_desktop_surface cannot build valid chrome without a
@@ -905,6 +966,9 @@ impl GpuCompositor {
             // retained update is retried after the next input/Wayland turn.
             return Err(EAGAIN);
         };
+        if !self.active && !self.stage_cold_desktop(state, slot_index)? {
+            return Err(EAGAIN);
+        }
         let direct = !self.active || self.mapped_atlas_slot == Some(slot_index);
         let result = self.submit_selected(
             state, scene_dirty, slot_index, direct, total_started, submission_started, retire_elapsed,
@@ -923,6 +987,44 @@ impl GpuCompositor {
             self.clear_pending_desktop_patch();
         }
         result
+    }
+
+    fn stage_cold_desktop(&mut self, state: &AppState, index: usize) -> Result<bool, i32> {
+        let cache = &state.desktop_cache;
+        let slot = &mut self.slots[index];
+        let (width, height) = (cache.width, cache.height);
+        if !cache.fully_valid() || cache.clock_stale
+            || width != state.surface.width as usize || height != state.surface.height as usize
+            || slot.cold_desktop.as_ref().is_some_and(|seed| {
+                seed.entry.atlas_rect.width != width || seed.entry.atlas_rect.height != height
+            })
+        {
+            // A partially populated mapping no longer has clear credit. The
+            // ordinary builder must clear it before trying another geometry.
+            slot.cold_desktop = None;
+            return Ok(true);
+        }
+        if slot.cold_clear_credit {
+            let mut layout = AtlasLayoutPacker::new(
+                self.info.atlas_width as usize, self.info.atlas_height as usize,
+            ).map_err(gpu_scene_errno)?;
+            // A desktop that cannot fit may still use the cropped builder.
+            let Ok(atlas_rect) = layout.reserve(width, height) else { return Ok(true) };
+            slot.cold_clear_credit = false;
+            slot.cold_desktop = Some(ColdDesktop {
+                entry: AtlasRegionEntry {
+                    atlas_rect, source_rect: Rect { x: 0, y: 0, width, height },
+                    kind: AtlasRegionKind::Desktop, content_version: cache.content_version,
+                },
+                next_row: 0,
+            });
+        }
+        let Some(seed) = &mut slot.cold_desktop else { return Ok(true) };
+        seed.advance(
+            cache.content_version, &cache.pixels,
+            &mut slot.mapping.pixels_mut()[..self.atlas.len()],
+            self.info.atlas_stride_bytes as usize / size_of::<u32>(),
+        )
     }
 
     fn clear_pending_desktop_patch(&mut self) {
@@ -950,16 +1052,21 @@ impl GpuCompositor {
         let Some(mut patch) = self.pending_desktop_patch else {
             return Ok(false);
         };
-        if !self.active || self.force_full_snapshot || !state.desktop_cache.fully_valid() {
+        if !self.active || self.force_full_snapshot {
             self.clear_pending_desktop_patch();
             return Ok(false);
         }
-        if gpu_scene_layout_signature(state, self.cropped) != self.retained_layout_signature {
-            // Layout changed while slicing; let the next present do a full rebuild.
-            self.clear_pending_desktop_patch();
-            return Ok(false);
+        if !state.desktop_cache.fully_valid()
+            || gpu_scene_layout_signature(state, self.cropped) != self.retained_layout_signature
+        {
+            // The canonical atlas may already contain unpublished rows. A
+            // rebuild diffs against those pixels, not the DVM predecessor.
+            // Preserve the damage until the next successful submission.
+            self.pending_desktop_patch = None;
+            return Ok(true);
         }
         if state.desktop_cache.chrome_version != patch.target_chrome_version
+            || state.desktop_cache.content_version != patch.target_content_version
             || state.desktop_cache.width != patch.desktop_width
             || state.desktop_cache.height != patch.desktop_height
         {
@@ -1265,8 +1372,9 @@ impl GpuCompositor {
             self.mapped_atlas_slot = None;
         }
         let capability = self.capability_for_slot(slot_index, self.next_content_epoch)?;
-        let skip_cold_clear =
-            cold_direct && core::mem::take(&mut self.slots[slot_index].cold_clear_credit);
+        let seeded = self.slots[slot_index].cold_desktop.take().map(|seed| seed.entry);
+        let skip_cold_clear = cold_direct
+            && (core::mem::take(&mut self.slots[slot_index].cold_clear_credit) || seeded.is_some());
         let shared = direct.then(|| &mut self.slots[slot_index].mapping.pixels_mut()[..atlas_len]);
         let mut swap_private_buffers = false;
         let (atlas, scratch) = if cold_direct {
@@ -1427,9 +1535,6 @@ impl GpuCompositor {
             != crate::canvas::cursor_raster_key(self.cursor_motion);
         if full_rebuild {
             self.pending_desktop_patch = None;
-            self.pending_desktop_damage.clear();
-            self.pending_desktop_damage_bounds = Rect::empty();
-            self.pending_desktop_damage_collapsed = false;
             crate::note_present_step(crate::PRESENT_STEP_SCENE);
             let incremental =
                 self.active && !self.force_full_snapshot && !self.retained_regions.is_empty();
@@ -1476,7 +1581,11 @@ impl GpuCompositor {
                 stride_pixels,
                 capability,
                 self.cropped && current_scene_signature == self.retained_scene_signature,
-                incremental.then_some(self.retained_regions.as_slice()),
+                // Seed reuse is a raster optimization only. Activation still
+                // publishes full damage and cannot diff against an unseen epoch.
+                if incremental { Some(self.retained_regions.as_slice()) } else {
+                    seeded.as_ref().map(core::slice::from_ref)
+                },
             ) {
                 Ok(scene) => {
                     self.capacity_pressure_logged_at = None;
@@ -1512,7 +1621,7 @@ impl GpuCompositor {
                     if has_external {
                         self.force_full_snapshot = true;
                         self.retained_regions.clear();
-                        self.next_submission_at = now + GPU_FRAME_INTERVAL;
+                        self.pacing.defer(now);
                         return Err(EAGAIN);
                     }
                     match crate::render::build_composited_gpu_atlas_scene(
@@ -1527,7 +1636,7 @@ impl GpuCompositor {
                         Err(GpuSceneError::AtlasFull | GpuSceneError::CommandLimit) => {
                             self.force_full_snapshot = true;
                             self.retained_regions.clear();
-                            self.next_submission_at = Instant::now() + GPU_FRAME_INTERVAL;
+                            self.pacing.defer(Instant::now());
                             return Err(EAGAIN);
                         }
                         Err(err) => return Err(gpu_scene_errno(err)),
@@ -1603,7 +1712,17 @@ impl GpuCompositor {
             self.retained_scene_signature = gpu_scene_reuse_signature(state, cropped);
             self.retained_layout_signature = gpu_scene_layout_signature(state, cropped);
             self.retained_dock_layout_signature = gpu_dock_layout_signature(state);
-            self.retained_chrome_version = state.desktop_cache.chrome_version;
+            // An incremental relayout can keep the old full desktop in
+            // place. Do not claim its new version until the final row and
+            // dock are committed, even if no other input follows this turn.
+            if used_incremental && !cropped && self.retained_regions.iter().any(|entry| {
+                entry.kind == AtlasRegionKind::Desktop
+                    && entry.content_version != state.desktop_cache.content_version
+            }) {
+                self.pending_desktop_patch = Some(PendingDesktopPatch::new(state));
+            } else {
+                self.retained_chrome_version = state.desktop_cache.chrome_version;
+            }
         } else if cursor_changed {
             let cursor_source_rect = self.cursor_source_rect.ok_or(EINVAL)?;
             update_gpu_cursor_texture(
@@ -1634,7 +1753,7 @@ impl GpuCompositor {
             // The completed private rebuild was rendered in scratch.
             core::mem::swap(&mut self.atlas, &mut self.scratch_atlas);
         }
-        if !full_rebuild && !self.pending_desktop_damage.is_empty() {
+        if !self.pending_desktop_damage.is_empty() {
             append_damage_rects(&mut damage, self.pending_desktop_damage.as_slice());
             self.pending_desktop_damage.clear();
             self.pending_desktop_damage_bounds = Rect::empty();
@@ -1656,6 +1775,7 @@ impl GpuCompositor {
             state.cursor_y,
             state.surface.width,
             state.surface.height,
+            state.cursor_motion,
         ) {
             layers.push(cursor);
         }
@@ -1879,7 +1999,7 @@ impl GpuCompositor {
                 self.damage_scratch.clear();
             }
         }
-        self.next_submission_at = next_frame_deadline(submission_started);
+        self.pacing.accepted(submission_started);
         if !self.active {
             // The activation frame never blocks the UI thread: the first-frame
             // contract allows 5 s, the UI phase watchdog 3 s. Completion is
@@ -2100,12 +2220,84 @@ fn gpu_completion_timed_out(
     }
 }
 
-/// Earliest next submission: a minimum spacing from this one, not a fixed
-/// phase grid. A grid made an input event that wakes an idle compositor wait
-/// for an unrelated slot boundary (up to a whole interval); spacing keeps the
-/// same maximum submission rate while an isolated update presents at once.
-fn next_frame_deadline(submitted_at: Instant) -> Instant {
-    submitted_at + GPU_FRAME_INTERVAL
+/// One virtual frame clock, with at most one frame of input lead. Repeated
+/// relative sleeps drift against a periodic input source. When the provider
+/// has retired the predecessor, fresh visual input may spend the next slot
+/// early. Charge the full interval to the virtual clock, not to the early
+/// start. Client-only frames, activation and capacity retries cannot borrow.
+struct FramePacer {
+    regular: Instant,
+    input: Instant,
+    blocked_input: Option<Instant>,
+    observed: bool,
+    client_deadline: Instant,
+}
+
+impl FramePacer {
+    fn ready(now: Instant) -> Self {
+        Self {
+            regular: now, input: now, blocked_input: None, observed: false, client_deadline: now,
+        }
+    }
+
+    // A periodic source can arrive just before an exhausted lead forever:
+    // both clocks advance exactly 15 ms, so every event pays the same wait.
+    // On successive phase-locked arrivals, coalesce one turn instead of
+    // granting another frame of credit. Keep the oldest input ticket and
+    // the newest visual state. Neither retries nor a faster source should
+    // keep moving the deadline, and the regular clock must never advance.
+    fn observe_input(&mut self, now: Instant) {
+        if self.observed { return; }
+        self.observed = true;
+        let margin = NOMINAL_SCANOUT - GPU_FRAME_INTERVAL;
+        let wait = self.input.saturating_duration_since(now);
+        let prior = self.blocked_input.take();
+        if wait < margin || wait > GPU_FRAME_INTERVAL / 2
+            || self.input + GPU_FRAME_INTERVAL != self.regular
+        {
+            return;
+        }
+        if prior.is_some_and(|t| now.saturating_duration_since(t).abs_diff(GPU_FRAME_INTERVAL) <= margin) {
+            self.input = self.regular.min(now + GPU_FRAME_INTERVAL + margin);
+        } else {
+            self.blocked_input = Some(now);
+        }
+    }
+
+    fn deadline(&self, interactive: bool, retired: bool) -> Instant {
+        if !interactive {
+            self.client_deadline
+        } else if retired {
+            self.input
+        } else {
+            self.regular
+        }
+    }
+
+    fn accepted(&mut self, started: Instant) {
+        // Never catch up missed ticks. No two starts closer than half an
+        // interval, even on a completely idle and immediately retiring GPU.
+        self.input = self.regular.max(started + GPU_FRAME_INTERVAL / 2);
+        self.regular = self.regular.max(started) + GPU_FRAME_INTERVAL;
+        // Do not let an unrelated clock repaint take the next input slot
+        // on the leading edge of a periodic stream. Allow one nominal scanout
+        // for coalescing, never delay the input itself for this reservation.
+        self.client_deadline = if self.observed {
+            self.regular.max(started + NOMINAL_SCANOUT)
+        } else {
+            self.blocked_input = None;
+            self.regular
+        };
+        self.observed = false;
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.regular = self.regular.max(now + GPU_FRAME_INTERVAL);
+        self.input = self.regular;
+        self.client_deadline = self.regular;
+        self.observed = false;
+        self.blocked_input = None;
+    }
 }
 
 fn rebind_layers(layers: &mut [GpuSceneLayer], capability: GpuTextureCapability) {

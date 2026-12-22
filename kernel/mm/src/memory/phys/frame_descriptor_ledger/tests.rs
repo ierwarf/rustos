@@ -50,6 +50,7 @@ fn huge_data_run_preserves_split_table_and_independent_leaf_lifetimes() {
     assert_eq!(census(&ledger, root), (512, 0, 512));
     assert_eq!(ledger.anon_huge_table(root, va, first), Some(table));
     assert_eq!(ledger.anon_huge_table(child, va, first), None);
+    assert_eq!(ledger.release_exclusive_data_prefix(root, va, first, 512), 0);
     assert_eq!(ledger.release_data(root, va, first), None);
     assert!(!ledger.rekey_data(root, va, va + PAGE_SIZE, first));
     assert!(ledger.prepare_shared_alias(root, va, child, va, first, CowFrameKind::AnonymousFork, 0).is_none());
@@ -112,13 +113,42 @@ fn exclusive_run_rolls_back_quota_conflicts_and_cancelled_claims_exactly() {
         ledger.publish_exclusive_data_run(root, va, first, pages);
         assert_eq!(charge::usage(GROUP), pages as u64);
         assert_eq!(census(&ledger, root), (pages as u64, 0, pages as u64));
-        for index in (0..pages).rev() {
+        assert_eq!(ledger.release_exclusive_data_prefix(root, other_va, first, pages), 0);
+        assert_eq!(charge::usage(GROUP), pages as u64);
+        let released = ledger.release_exclusive_data_prefix(root, va, first, pages / 2);
+        assert_eq!(released, pages / 2);
+        assert_eq!(charge::usage(GROUP), (pages - released) as u64);
+        assert_eq!(ledger.release_exclusive_data_prefix(root, va, first, released), 0);
+        for index in (released..pages).rev() {
             let offset = index as u64 * PAGE_SIZE;
             assert_eq!(ledger.release_data(root, va + offset, first + offset), Some(DataLeafRelease::FrameReusable));
-            assert_eq!(charge::usage(GROUP), index as u64);
-            assert_eq!(census(&ledger, root), (index as u64, 0, index as u64));
+            let remaining = (index - released) as u64;
+            assert_eq!(charge::usage(GROUP), remaining);
+            assert_eq!(census(&ledger, root), (remaining, 0, remaining));
         }
     }
+    ledger.unregister_root(root);
+}
+
+#[test]
+fn exclusive_release_stops_at_cow_without_refunding_or_detaching_the_suffix() {
+    let (ledger, _records, _mappings) = ledger();
+    let (root, child, first, va) = (PAGE_SIZE, 2 * PAGE_SIZE, 3 * PAGE_SIZE, 0x8000_0000);
+    ledger.register_root(root);
+    ledger.register_root(child);
+    assert_eq!(ledger.claim_exclusive_data_run(root, va, first, 4), DataClaim::Claimed);
+    ledger.publish_exclusive_data_run(root, va, first, 4);
+    let addr = va + 2 * PAGE_SIZE;
+    let shared = first + 2 * PAGE_SIZE;
+    let ticket = ledger.prepare_shared_alias(root, addr, child, addr, shared, CowFrameKind::AnonymousFork, 0).unwrap();
+    ledger.publish_shared_alias(ticket);
+    assert_eq!(ledger.release_exclusive_data_prefix(child, va, first, 4), 0);
+    assert_eq!(ledger.release_exclusive_data_prefix(root, va, first, 4), 2);
+    assert_eq!(census(&ledger, root), (2, 1, 1));
+    assert_eq!(ledger.release_data(root, addr, shared), Some(DataLeafRelease::FrameRetained));
+    assert_eq!(ledger.release_exclusive_data_prefix(root, addr + PAGE_SIZE, shared + PAGE_SIZE, 1), 1);
+    assert_eq!(ledger.release_data(child, addr, shared), Some(DataLeafRelease::FrameReusable));
+    ledger.unregister_root(child);
     ledger.unregister_root(root);
 }
 
@@ -1914,4 +1944,155 @@ fn shared_alias_run_max_and_stack_struct_sizes() {
         "SHARED_ALIAS_RUN_MAX stack footprint too large: {} bytes",
         SHARED_ALIAS_RUN_MAX * per_slot
     );
+}
+
+#[test]
+fn try_exclusive_data_is_owned_fast_path_matches_exact_roles() {
+    let (ledger, _records, _mappings) = ledger();
+    let (root, child, table, excl, shared) = (
+        PAGE_SIZE,
+        2 * PAGE_SIZE,
+        3 * PAGE_SIZE,
+        4 * PAGE_SIZE,
+        5 * PAGE_SIZE,
+    );
+    let va = 0x8000_0000;
+    ledger.register_root(root);
+    ledger.register_root(child);
+    assert_eq!(ledger.claim_table(root, table), TableClaim::Claimed);
+    ledger.publish_table(root, table);
+    publish_exclusive(&ledger, root, va, excl);
+    publish_exclusive(&ledger, root, va + PAGE_SIZE, shared);
+    let ticket = ledger
+        .prepare_shared_alias(
+            root,
+            va + PAGE_SIZE,
+            child,
+            va + PAGE_SIZE,
+            shared,
+            CowFrameKind::AnonymousFork,
+            0,
+        )
+        .unwrap();
+    ledger.publish_shared_alias(ticket);
+
+    assert_eq!(ledger.try_exclusive_data_is_owned(root, va, excl), Some(true));
+    assert_eq!(ledger.try_exclusive_data_is_owned(child, va, excl), Some(false));
+    assert_eq!(ledger.try_exclusive_data_is_owned(root, va + PAGE_SIZE, excl), Some(false));
+    assert_eq!(ledger.try_exclusive_data_is_owned(root, va, table), Some(false));
+    assert_eq!(ledger.try_exclusive_data_is_owned(root, va, 6 * PAGE_SIZE), Some(false));
+    assert_eq!(ledger.try_exclusive_data_is_owned(root, va, 100 * PAGE_SIZE), Some(false));
+    assert_eq!(ledger.try_exclusive_data_is_owned(root, va + PAGE_SIZE, shared), None);
+    assert!(ledger.data_is_owned(root, va + PAGE_SIZE, shared));
+
+    assert_eq!(ledger.release_data(child, va + PAGE_SIZE, shared), Some(DataLeafRelease::FrameRetained));
+    assert_eq!(ledger.release_data(root, va + PAGE_SIZE, shared), Some(DataLeafRelease::FrameReusable));
+    assert_eq!(ledger.release_data(root, va, excl), Some(DataLeafRelease::FrameReusable));
+    assert_eq!(ledger.pop_table(root), Some(table));
+    ledger.unregister_root(child);
+    ledger.unregister_root(root);
+}
+
+#[test]
+fn deferred_release_coalesces_count_and_charge_settlement() {
+    const GROUP: usize = 44;
+    let (ledger, _records, _mappings) = ledger();
+    let (root, child, first, va) = (PAGE_SIZE, 2 * PAGE_SIZE, 4 * PAGE_SIZE, 0x8000_0000);
+    charge::init_group(GROUP, None);
+    charge::set_limit(GROUP, 16);
+    ledger.register_root(root);
+    ledger.register_root(child);
+    assert!(ledger.bind_charge(root, GROUP));
+
+    assert_eq!(ledger.claim_exclusive_data_run(root, va, first, 4), DataClaim::Claimed);
+    ledger.publish_exclusive_data_run(root, va, first, 4);
+    let shared_va = va + 3 * PAGE_SIZE;
+    let shared_pa = first + 3 * PAGE_SIZE;
+    let ticket = ledger
+        .prepare_shared_alias(root, shared_va, child, shared_va, shared_pa, CowFrameKind::AnonymousFork, 0)
+        .unwrap();
+    ledger.publish_shared_alias(ticket);
+    assert_eq!(census(&ledger, root), (4, 1, 3));
+    assert_eq!(charge::usage(GROUP), 4);
+
+    let prefix = ledger.release_exclusive_data_prefix_deferred(root, va, first, 4);
+    assert_eq!(prefix, 3);
+    // Count and charge remain untouched until settled.
+    assert_eq!(census(&ledger, root), (4, 1, 3));
+    assert_eq!(charge::usage(GROUP), 4);
+    assert_eq!(
+        ledger.release_data_deferred(root, shared_va, shared_pa),
+        Some(DataLeafRelease::FrameRetained)
+    );
+    // The shared alias record is detached, while mapped count and charge stay
+    // held until settled.
+    assert_eq!(census(&ledger, root), (4, 0, 4));
+    assert_eq!(charge::usage(GROUP), 4);
+
+    ledger.settle_released_data_leaves(root, (prefix + 1) as u64);
+    assert_eq!(census(&ledger, root), (0, 0, 0));
+    assert_eq!(charge::usage(GROUP), 0);
+
+    assert_eq!(ledger.release_data(child, shared_va, shared_pa), Some(DataLeafRelease::FrameReusable));
+    ledger.unregister_root(child);
+    ledger.unregister_root(root);
+}
+
+#[test]
+fn remove_table_unlinks_head_middle_tail_and_refunds_kmem() {
+    const GROUP: usize = 45;
+    let (ledger, _records, _mappings) = ledger();
+    let (root, other, t1, t2, t3) = (
+        PAGE_SIZE,
+        2 * PAGE_SIZE,
+        3 * PAGE_SIZE,
+        4 * PAGE_SIZE,
+        5 * PAGE_SIZE,
+    );
+    kmem_charge::init_group(GROUP, None);
+    ledger.register_root(root);
+    ledger.register_root(other);
+    assert!(ledger.bind_charge(root, GROUP));
+    let base_kmem = kmem_charge::usage(kmem_charge::Class::PageTable, GROUP);
+
+    // Push order yields LIFO list: head -> t3 -> t2 -> t1 -> 0.
+    for t in [t1, t2, t3] {
+        assert_eq!(ledger.claim_table(root, t), TableClaim::Claimed);
+        ledger.publish_table(root, t);
+    }
+    assert_eq!(ledger.table_count(root), 3);
+    assert_eq!(ledger.walk_table_count(root), 3);
+    assert_eq!(kmem_charge::usage(kmem_charge::Class::PageTable, GROUP), base_kmem + 3 * PAGE_SIZE);
+
+    // Wrong root / non-table refused without mutating the list.
+    assert!(!ledger.remove_table(other, t2));
+    assert!(!ledger.remove_table(root, 6 * PAGE_SIZE));
+    assert!(!ledger.remove_table(root, 0));
+    assert_eq!(ledger.table_count(root), 3);
+
+    // Middle removal (t2).
+    assert!(ledger.remove_table(root, t2));
+    assert!(!ledger.table_is_owned(root, t2));
+    assert_eq!(ledger.table_count(root), 2);
+    assert_eq!(ledger.walk_table_count(root), 2);
+    assert_eq!(kmem_charge::usage(kmem_charge::Class::PageTable, GROUP), base_kmem + 2 * PAGE_SIZE);
+    assert!(!ledger.remove_table(root, t2));
+
+    // Head removal (t3).
+    assert!(ledger.remove_table(root, t3));
+    assert!(!ledger.table_is_owned(root, t3));
+    assert_eq!(ledger.table_count(root), 1);
+    assert_eq!(ledger.walk_table_count(root), 1);
+    assert_eq!(kmem_charge::usage(kmem_charge::Class::PageTable, GROUP), base_kmem + PAGE_SIZE);
+
+    // Single remaining tail removal (t1).
+    assert!(ledger.remove_table(root, t1));
+    assert!(!ledger.table_is_owned(root, t1));
+    assert_eq!(ledger.table_count(root), 0);
+    assert_eq!(ledger.walk_table_count(root), 0);
+    assert_eq!(kmem_charge::usage(kmem_charge::Class::PageTable, GROUP), base_kmem);
+    assert_eq!(ledger.pop_table(root), None);
+
+    ledger.unregister_root(other);
+    ledger.unregister_root(root);
 }

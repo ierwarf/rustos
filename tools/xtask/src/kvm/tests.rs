@@ -1478,16 +1478,22 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         assert!(close_ready < stop_worker);
         let worker = source.split_once("static void *gpu_completion_main").unwrap().1
             .split_once("static int gpu_completion_start").unwrap().0;
-        let receive = worker.find("completion_recv(").unwrap();
+        let receive = worker.find("atomic_load_explicit(&worker->head, memory_order_acquire)").unwrap();
+        let wait_futex = worker.find("futex_wait_private(&worker->worker_waiting, 1U, NULL)").unwrap();
         let admit = worker.find("display_scheduler_enter(&scheduler)").unwrap();
-        let open = worker.find("publication_fd = open(worker->path,").unwrap();
-        let write = worker.find("pwrite(publication_fd, request.bytes, sizeof(request.bytes), 0)").unwrap();
-        assert!(admit < open && open < write);
+        let submit = worker.find("ioctl(worker->ioctl_fd, RUSTOS_DVM_DMABUF_IOCTL_COMPLETE,").unwrap();
         assert!(worker.contains("atlas_generation != request.atlas_generation"));
         assert!(worker.contains("context_epoch != request.context_epoch"));
-        let reply = worker.find("completion_send(").unwrap();
+        let publish_tail = worker.find("atomic_store_explicit(&worker->completed_tail, tail,").unwrap();
+        let wake = worker[publish_tail..]
+            .find("gpu_completion_notify_producer(worker)")
+            .map(|offset| publish_tail + offset)
+            .unwrap();
         let leave = worker.find("display_scheduler_leave(&scheduler)").unwrap();
-        assert!(receive < admit && admit < write && write < reply && reply < leave);
+        assert!(receive < wait_futex && wait_futex < admit && admit < submit);
+        assert!(submit < publish_tail && publish_tail < wake && wake < leave);
+        assert!(!source.contains("socketpair(AF_UNIX, SOCK_SEQPACKET"));
+        assert!(!source.contains("RUSTOS_DVM_GPU_COMPLETION_ATTRIBUTE"));
         assert!(!source.contains("ftruncate(fd, 0)"));
         assert!(!source.contains("unlink(RUSTOS_DVM_DISPLAY_READY_LOCK)"));
         assert!(init.contains("mkdir -p \"$run_dir\" && chmod 0700 \"$run_dir\" || return 1"));

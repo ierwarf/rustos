@@ -259,7 +259,7 @@ mod tests {
             syscall::COMMERCIAL_MAX_ROOTD_OP_PROVIDER_RECEIPT_ACK_BATCH,
             31
         );
-        assert_eq!(syscall::NETD_IPC_ABI_VERSION, 11);
+        assert_eq!(syscall::NETD_IPC_ABI_VERSION, 12);
         assert_eq!(syscall::SYS_RUSTOS_WAITSET_SIGNAL_BROKER, 0x5255_003f);
         assert_eq!(syscall::SYS_RUSTOS_ENTROPY_BROKER, 0x5255_0040);
         assert_eq!(syscall::SYS_RUSTOS_EARLY_SYSTEM_BROKER, 0x5255_0041);

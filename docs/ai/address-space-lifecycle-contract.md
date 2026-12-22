@@ -533,6 +533,17 @@ The direct path retains exact MM and VMA ownership; a file-backed mapping can
 still enter VFS/storage through the broker implementation. The page/fault
 policy owned by pagerd and the live Win32 syscalld endpoint are separate.
 
+Preflighted leaf withdrawal walks one pinned PT at a time under the existing
+VMA and mutation authority. Every PTE still uses exact-frame/ownership CAS;
+on failure only the withdrawn prefix is reclaimed, after the shootdown ACK.
+Reclaim uses at most 128 leaves per batch. Consecutive exclusive descriptors
+recheck root and VA under each role claim, then settle the exact prefix's
+root count and charge before allocator reuse. Shared, deposited, external or
+noncontiguous leaves retain their individual ownership rules. A central
+bitmap-word return claims the entire mask before clearing used bits and
+publishes that change before releasing its claims. Any conflict falls back
+to scalar return with individual failure accounting.
+
 The following policy state and ticket guard describe the retained
 syscalld MM receiver, **not** the active Linux syscall route. A broker call
 that selected its

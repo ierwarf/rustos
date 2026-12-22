@@ -1,0 +1,17 @@
+C UiEventArmSb
+"UiEventArm::arm stores arm=1 (Release), SeqCst fence, then loads UiWakeEpoch (Acquire); UiWakeEpoch::signal increments epoch (Release), SeqCst fence, then loads arm (Acquire); both cannot miss each other"
+{ arm=0; epoch=0; }
+
+P0(atomic_int *arm, atomic_int *epoch) {
+    atomic_store_explicit(arm, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int seen_epoch = atomic_load_explicit(epoch, memory_order_acquire);
+}
+
+P1(atomic_int *arm, atomic_int *epoch) {
+    atomic_fetch_add_explicit(epoch, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int seen_arm = atomic_load_explicit(arm, memory_order_acquire);
+}
+
+exists (0:seen_epoch=0 /\ 1:seen_arm=0)

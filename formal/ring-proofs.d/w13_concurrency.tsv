@@ -1,0 +1,91 @@
+# Wave 13 concurrency proofs: real compiled sources (`idle_poll`, `vfs_attr_coherence`)
+# and mirror-anchored protocol models (`huge.rs`, `runqueue.rs`, `donation_ledger.rs`,
+# `services/vfsd/src/state_storage.rs`, `services/procd/src/main.rs`).
+
+# Real compiled source: kernel/ps/src/multitask/scheduler/idle_poll.rs
+source	w13_idle_poll	w13_idle_poll	0	shuttle	kernel/ps/src/multitask/scheduler/idle_poll.rs	adaptive idle polling Dekker SeqCst bitmask and wake-suppression check
+rule	w13_idle_poll	use nucleus_core::util::{cache_padded::CachePadded, lockdep::MAX_TRACKED_CPUS};	use super::{CachePadded, MAX_TRACKED_CPUS};
+rule	w13_idle_poll	pub(super)	pub
+rule	w13_idle_poll	#[cfg(not(test))]	#[cfg(any())]
+rule	w13_idle_poll	struct IdlePollState {	pub struct IdlePollState {
+rule	w13_idle_poll	budget_ns: AtomicU64,	pub budget_ns: AtomicU64,
+rule	w13_idle_poll	const fn new() -> Self {	pub fn new() -> Self {
+rule	w13_idle_poll	static POLLING_IDLE_CPU_MASK: AtomicU64 = AtomicU64::new(0);	/* retargeted to ProofTable */
+rule	w13_idle_poll	static IDLE_POLL: [CachePadded<IdlePollState>; MAX_TRACKED_CPUS] =	pub fn _unused_idle_poll() {} /*
+rule	w13_idle_poll	[const { CachePadded::new(IdlePollState::new()) }; MAX_TRACKED_CPUS];	*/
+rule	w13_idle_poll	POLLING_IDLE_CPU_MASK	super::STATE.table().mask
+rule	w13_idle_poll	IDLE_POLL[	super::STATE.table().budget[
+rule	w13_idle_poll	&IDLE_POLL	&super::STATE.table().budget
+proof	w13-idle-poll-dekker-no-lost-wake	shuttle	w13_idle_poll	w13_idle_poll_dekker_no_lost_wake	idle CPU setting polling bit before checking work and clearing before HLT never misses a waker that skipped IPI after target_polling_after_publish
+proof	w13-idle-poll-clear-before-drain	shuttle	w13_idle_poll	w13_idle_poll_clear_before_drain_no_lost_wake	clear_polling_before_drain SeqCst clear before mailbox drain never misses a waker that skipped IPI after target_polling_after_publish
+
+# Real compiled source: kernel/compat/src/user/syscall/linux/service_ops/vfs_attr_coherence.rs
+source	w13_vfs_attr	w13_vfs_attr	0	shuttle	kernel/compat/src/user/syscall/linux/service_ops/vfs_attr_coherence.rs	Ring 0 VFS attribute coherence generations, in-flight guards, and unsettled-mutation fence
+rule	w13_vfs_attr	use super::*;	use super::{VfsIpcRequest, current_remote_vfs_handle, ipc_ops, IPC_SERVICE_VFSD, multitask, linux_abi};
+rule	w13_vfs_attr	pub(crate)	pub
+rule	w13_vfs_attr	static GENERATIONS: [AtomicU64; VOLUME_SLOTS + 1] = [const { AtomicU64::new(1) }; VOLUME_SLOTS + 1];	/* retargeted */
+rule	w13_vfs_attr	static IN_FLIGHT: [AtomicU64; VOLUME_SLOTS + 1] = [const { AtomicU64::new(0) }; VOLUME_SLOTS + 1];	/* retargeted */
+rule	w13_vfs_attr	static SEQUENCE: AtomicU64 = AtomicU64::new(1);	/* retargeted */
+rule	w13_vfs_attr	static UNSETTLED_SINCE: AtomicU64 = AtomicU64::new(0);	/* retargeted */
+rule	w13_vfs_attr	GENERATIONS[	super::VFS_ATTR_STATE.table().generations[
+rule	w13_vfs_attr	IN_FLIGHT[	super::VFS_ATTR_STATE.table().in_flight[
+rule	w13_vfs_attr	SEQUENCE.	super::VFS_ATTR_STATE.table().sequence.
+rule	w13_vfs_attr	UNSETTLED_SINCE.	super::VFS_ATTR_STATE.table().unsettled_since.
+proof	w13-vfs-attr-stable-stamp	shuttle	w13_vfs_attr	w13_vfs_attr_stable_stamp_excludes_mutation	matching stable_stamp observations before and after a read cannot bracket an in-flight MutationGuard
+proof	w13-vfs-attr-unsettled-blocks	shuttle	w13_vfs_attr	w13_vfs_attr_unsettled_blocks_until_later_reply	a reply from a sequence older than UNSETTLED_SINCE never clears it or permits stable_stamp before a strictly newer reply
+
+# Anchor-verified protocol model: kernel/mm/src/memory/address_space/huge.rs::clear_planned_huge_pde
+source	w13_huge_pde	w13_anchor	0	loom,shuttle	kernel/mm/src/memory/address_space/huge.rs	direct huge PDE clear CAS loop tolerating hardware A/D drift
+mirror	w13_huge_pde	kernel/mm/src/memory/address_space/huge.rs	const AD_BITS: u64 = PageTableFlags::ACCESSED.bits() | PageTableFlags::DIRTY.bits();
+mirror	w13_huge_pde	kernel/mm/src/memory/address_space/huge.rs	match entry.compare_exchange_weak(current, 0, Ordering::AcqRel, Ordering::Acquire) {
+mirror	w13_huge_pde	kernel/mm/src/memory/address_space/huge.rs	assert_eq!(\n                            observed & !AD_BITS,\n                            plan.raw & !AD_BITS,\n                            "direct huge unmap lost VMA ownership"\n                        );
+mirror	w13_huge_pde	kernel/mm/src/memory/address_space/huge.rs	current = observed;
+proof	w13-huge-pde-clear-ad-drift	loom+shuttle	w13_huge_pde	huge_pde_clear_handles_concurrent_ad_drift	concurrent HW A/D bit drift during clear_planned_huge_pde retries cleanly and clears all non-A/D bits without losing ownership
+
+# Anchor-verified protocol model: kernel/ps/src/multitask/scheduler/runqueue.rs seqlock
+source	w13_runqueue_seqlock	w13_anchor	0	loom,shuttle	kernel/ps/src/multitask/scheduler/runqueue.rs	runqueue published_sequence/published_count seqlock and odd-sentinel 64-retry fallback
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	let sequence = self.published_sequence.fetch_add(1, Ordering::AcqRel);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	self.published_count.store(idx, Ordering::Release);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	self.published_count.store(pub_len, Ordering::Release);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	self.published_sequence.store(committed_sequence, Ordering::Release);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	let s1 = rq.published_sequence.load(Ordering::Acquire);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	let count = rq.published_count.load(Ordering::Acquire);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	fence(Ordering::Acquire);
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	if rq.published_sequence.load(Ordering::Acquire) == s1 {
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	let s = rq.published_sequence.load(Ordering::Acquire);\n    (s | 1, 0)
+mirror	w13_runqueue_seqlock	kernel/ps/src/multitask/scheduler/runqueue.rs	if rq.published_sequence.load(Ordering::Acquire) != self.seq {
+proof	w13-runqueue-seqlock-untorn	loom+shuttle	w13_runqueue_seqlock	runqueue_seqlock_never_returns_torn_range_or_slots	readers racing publish_load never observe a torn (seq, count) pair or mixed slot slice
+proof	w13-runqueue-seqlock-odd-fallback	loom+shuttle	w13_runqueue_seqlock	runqueue_seqlock_fallback_returns_odd_sentinel_and_empty_count	exhausted retry loop returns odd sentinel (s | 1, 0) and LocalRunnableSlots yields empty without reading slots
+
+# Anchor-verified protocol model: kernel/ps/src/multitask/scheduler/donation_ledger.rs Dekker class exclusion
+source	w13_donation_class	w13_anchor	0	shuttle	kernel/ps/src/multitask/scheduler/donation_ledger.rs	CLASS_CLAIMS/CLASS_PUBLICATION_SEQUENCE Dekker SeqCst read-claim vs publisher exclusion
+mirror	w13_donation_class	kernel/ps/src/multitask/scheduler/donation_ledger.rs	indicator.fetch_add(1, Ordering::SeqCst);
+mirror	w13_donation_class	kernel/ps/src/multitask/scheduler/donation_ledger.rs	if CLASS_PUBLICATION_SEQUENCE.load(Ordering::SeqCst) != expected {
+mirror	w13_donation_class	kernel/ps/src/multitask/scheduler/donation_ledger.rs	indicator.fetch_sub(1, Ordering::Release);
+mirror	w13_donation_class	kernel/ps/src/multitask/scheduler/donation_ledger.rs	CLASS_PUBLICATION_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+mirror	w13_donation_class	kernel/ps/src/multitask/scheduler/donation_ledger.rs	while indicator.load(Ordering::SeqCst) != 0 {
+mirror	w13_donation_class	kernel/ps/src/multitask/scheduler/donation_ledger.rs	CLASS_PUBLICATION_SEQUENCE.fetch_add(1, Ordering::AcqRel);
+proof	w13-donation-class-claim-exclusion	shuttle	w13_donation_class	w13_donation_class_claim_excludes_publication	concurrent CPU claims and a class publisher never let a claim observe a mid-publication or post-publication class under its old sequence
+
+# Anchor-verified protocol model: services/vfsd/src/state_storage.rs dirty-key skip gate
+source	w13_vfsd_dirty_keys	w13_anchor	3	loom,shuttle	services/vfsd/src/state_storage.rs	DIRTY_KEYS_COUNT/DIRTY_RETIRE_SEQ/DIRTY_VERIFIED_SEQ skip-gate ordering
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	DIRTY_KEYS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	DIRTY_RETIRE_SEQ.fetch_add(1, core::sync::atomic::Ordering::AcqRel);\n            DIRTY_KEYS_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	DIRTY_RETIRE_SEQ.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	DIRTY_KEYS_COUNT.store(0, core::sync::atomic::Ordering::Release);
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	if DIRTY_KEYS_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	let retired = DIRTY_RETIRE_SEQ.load(core::sync::atomic::Ordering::Acquire);\n    let verified = DIRTY_VERIFIED_SEQ.load(core::sync::atomic::Ordering::Acquire);
+mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	DIRTY_VERIFIED_SEQ.fetch_max(retired_before, core::sync::atomic::Ordering::Release);
+proof	w13-vfsd-dirty-keys-skip-gate	loom+shuttle	w13_vfsd_dirty_keys	vfsd_dirty_keys_removal_never_skips_unverified_drain	removing a dirty key bumps retire_seq before decrementing count so readers never skip drain before verification and stale drains never hide newer retirements
+proof	w13-vfsd-dirty-keys-retire-all	loom+shuttle	w13_vfsd_dirty_keys	vfsd_dirty_keys_retire_all_never_skips_unverified_drain	retire_all bumps retire_seq before zeroing count so readers never skip drain before verification
+
+# Anchor-verified protocol model: services/procd/src/main.rs PARKED_EXECUTORS/WORK_SEQ and STACK_STATE
+# (procd/src/main.rs has a non-trailing #[cfg(test)] mod pool, so mirrors attach to procd_executor_gate.)
+mirror	procd_executor_gate	services/procd/src/main.rs	if PARKED_EXECUTORS\n            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+mirror	procd_executor_gate	services/procd/src/main.rs	let seq = WORK_SEQ.load(Ordering::SeqCst);
+mirror	procd_executor_gate	services/procd/src/main.rs	PARKED_EXECUTORS.store(0, Ordering::SeqCst);
+mirror	procd_executor_gate	services/procd/src/main.rs	WORK_SEQ.fetch_add(1, Ordering::SeqCst);\n        if PARKED_EXECUTORS.load(Ordering::SeqCst) != 0 {
+mirror	procd_executor_gate	services/procd/src/main.rs	.compare_exchange(STACK_FREE, STACK_BUSY, Ordering::AcqRel, Ordering::Acquire)
+mirror	procd_executor_gate	services/procd/src/main.rs	STACK_STATE[index].store(STACK_FREE, Ordering::Release);
+proof	w13-procd-park-wake-no-lost-wake	shuttle	procd_executor_gate	w13_procd_park_wake_no_lost_wake	PARKED_EXECUTORS and WORK_SEQ Dekker SeqCst pair never strands a parked executor past a producer work publication
+proof	w13-procd-stack-state-exclusive	loom+shuttle	procd_executor_gate	procd_stack_state_grants_exclusive_ownership_and_publishes_reuse	STACK_STATE CAS grants exclusive stack slot ownership, rolls back failed spawns, and publishes prior owner exit before reuse

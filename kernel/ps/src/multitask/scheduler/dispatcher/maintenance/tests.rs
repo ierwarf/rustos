@@ -20,6 +20,15 @@ fn original_migration_reader_spans_exact_owner_cas_and_target_mailbox() {
         let reader = unsafe { stack_resources::frame_readers::acquire(&pin, 0) }.unwrap();
         let frame = MigrationFrame { turn, token, id: 82800, source: 0, _reader: reader };
         assert!(frame.is_current());
+        let original = runqueue::owner(slot);
+        runqueue::with_busy_test_source(0, || {
+            assert_eq!(runqueue::rehome_queued_frame(&frame, 0, 1, runqueue::weight::value(slot)),
+                       runqueue::RemoteWakeOutcome::Rejected);
+        });
+        assert_eq!(runqueue::owner(slot), original);
+        assert!(frame.is_current());
+        assert!(runqueue::published_local_membership(slot, 0));
+        assert_eq!(runqueue::drain_remote_wakes(1), 0);
         let moved = runqueue::rehome_queued_frame(&frame, 0, 1, runqueue::weight::value(slot));
         assert!(matches!(moved, runqueue::RemoteWakeOutcome::Published { cpu: 1, .. }));
         let transferred = runqueue::take_test_local_migrating_owner().unwrap();

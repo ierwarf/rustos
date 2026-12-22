@@ -303,10 +303,6 @@ impl ImageStaging {
         // Only this exact, live POLL is allowed to commit. The entry and its
         // fds are consumed once; process/reply custody remains unchanged.
         self.stats.note_committed();
-        if self.stats.committed.is_power_of_two() {
-            debug_line(&format!("loaderd: staging polls={} pending_polls={} committed={} begun={}",
-                self.stats.polls, self.stats.pending_polls, self.stats.committed, self.stats.begun));
-        }
         let mut handled = application_launch::spawn(&pending_request, owner.0,
             placement.as_ref().map(|fd| fd.0 as u64), applications, Some(staged));
         if let LoaderReply::Spawn(ref mut result) = handled.reply {

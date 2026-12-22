@@ -18,6 +18,9 @@ fn maintenance_requires_exact_live_kernel_sender_and_cannot_create_or_duplicate_
     let now = 1_000_000_000;
     for (sender_pid, sender_tid, op, expected) in [
         (0, 42, SYSCALL_OFFLOAD_OP_LINUX_CLOSE, 0),
+        (0, 42, NETD_IPC_OP_REF_MAINTENANCE, 0),
+        (7, 42, NETD_IPC_OP_REF_MAINTENANCE, libc::EACCES),
+        (0, 0, NETD_IPC_OP_REF_MAINTENANCE, libc::EACCES),
         (7, 42, SYSCALL_OFFLOAD_OP_LINUX_CLOSE, libc::EACCES),
         (0, 0, SYSCALL_OFFLOAD_OP_LINUX_CLOSE, libc::EACCES),
         (0, 42, SYSCALL_OFFLOAD_OP_LINUX_SOCKET, libc::EINVAL),

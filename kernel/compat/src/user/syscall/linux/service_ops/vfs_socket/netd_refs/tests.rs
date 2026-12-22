@@ -62,6 +62,64 @@ fn failed_close_rotates_without_blocking_a_ready_neighbour() {
 }
 
 #[test]
+fn pipelined_turn_separates_epochs_and_never_acks_a_close_in_its_own_reply() {
+    let mut registry = Registry::<16>::new();
+    for token in 1..=11 {
+        registry.reserve(token, if token == 2 { 8 } else { 7 }, token + 100).unwrap();
+        registry.release(token).unwrap();
+    }
+    let first = Turn::claim(&mut registry, 0).unwrap();
+    assert_eq!((first.len, first.acks), (8, 0));
+    assert!(first.work[..8].iter().all(|work| work.epoch == 7));
+    let mut statuses = [0u8; 32];
+    statuses[..4].copy_from_slice(&(LINUX_EBADF as i32).to_le_bytes());
+    statuses[4..8].copy_from_slice(&(LINUX_ESTALE as i32).to_le_bytes());
+    assert_eq!(first.settle(&mut registry, 0, Ok((8, &statuses))), 7);
+    assert_eq!(registry.len, 11);
+    let next = Turn::claim(&mut registry, 1).unwrap();
+    assert_eq!((next.len, next.acks), (9, 7));
+    assert!(next.work[..9].iter().all(|work| work.epoch == 7));
+    let frame = next.request(42, 12345);
+    assert_eq!((frame.pid, frame.tid, frame.deadline_ns), (0, 42, 12345));
+    assert_eq!((frame.arg0, frame.arg1, frame.payload_len), (9, 7, 9 * 32));
+    assert_eq!(frame.wire_bytes().unwrap().len(), NETD_IPC_REQUEST_HEADER_SIZE + 9 * 32);
+    assert_eq!(next.settle(&mut registry, 1, Ok((9, &[0; 36]))), 9);
+    assert_eq!(registry.len, 4); // two new ACKs, backed-off close, old provider
+    let acks = Turn::claim(&mut registry, 2).unwrap();
+    assert_eq!((acks.len, acks.acks), (2, 2));
+    assert_eq!(acks.settle(&mut registry, 2, Ok((2, &[0; 8]))), 2);
+    let stale = Turn::claim(&mut registry, 3).unwrap();
+    assert_eq!((stale.len, stale.work[0].epoch), (1, 8));
+    assert_eq!(stale.settle(&mut registry, 3, Err(LINUX_ESTALE)), 1);
+    let retry = Turn::claim(&mut registry, retry_delay_ns(1)).unwrap();
+    assert_eq!((retry.len, retry.work[0].operation), (1, 103));
+}
+
+#[test]
+fn lost_or_malformed_turn_requeues_both_lanes_without_releasing_capacity() {
+    for failure in [Err(LINUX_ETIMEDOUT), Ok((2, &[0u8; 4][..])), Ok((1, &[0u8; 8][..]))] {
+        let mut registry = Registry::<2>::new();
+        for token in 1..=2 {
+            registry.reserve(token, 7, token).unwrap();
+            registry.release(token).unwrap();
+        }
+        let close = registry.claim(Phase::Close, 0, None).unwrap();
+        registry.confirmed_close(close);
+        let turn = Turn::claim(&mut registry, 0).unwrap();
+        assert_eq!(turn.settle(&mut registry, 0, failure), 0);
+        assert_eq!(registry.reserve(3, 7, 3), Err(LINUX_ENOSPC));
+        assert!(Turn::claim(&mut registry, 0).is_none());
+        let retry = Turn::claim(&mut registry, retry_delay_ns(1)).unwrap();
+        assert_eq!((retry.len, retry.acks), (2, 1));
+        assert_eq!((retry.work[0].operation, retry.work[1].operation), (1, 2));
+        let mut statuses = [0; 8];
+        statuses[..4].copy_from_slice(&(LINUX_EBADF as i32).to_le_bytes());
+        assert_eq!(retry.settle(&mut registry, 1, Ok((2, &statuses))), 1);
+        assert_eq!(registry.len, 2); // EBADF is not a successful ACK
+    }
+}
+
+#[test]
 fn rejected_initial_publication_returns_its_slot_without_provider_close() {
     let mut registry = Registry::<2>::new();
     registry.reserve(11, 7, 1).unwrap();
@@ -148,4 +206,21 @@ fn published_wait_generations_follow_live_custody_not_historical_tokens() {
     registry.note_wait_generation(32, 8, 8);
     assert_eq!(registry.wait_generation(32, 8), Some(8));
     assert_eq!(registry.wait_generation(31, 7), Some(131));
+}
+
+#[test]
+fn release_lane_clear_allows_one_close_and_throttles_when_backlog_grows() {
+    let mut registry = Registry::<16>::new();
+    assert!(registry.release_lane_clear());
+    registry.reserve(1, 7, 1).unwrap();
+    registry.release(1).unwrap();
+    assert!(registry.release_lane_clear());
+    registry.reserve(2, 7, 2).unwrap();
+    registry.release(2).unwrap();
+    assert!(!registry.release_lane_clear());
+    let claimed = registry.claim(Phase::Close, 0, None).unwrap();
+    assert_eq!(claimed.token, 1);
+    assert!(registry.release_lane_clear());
+    registry.confirmed_close(claimed);
+    assert!(registry.release_lane_clear());
 }

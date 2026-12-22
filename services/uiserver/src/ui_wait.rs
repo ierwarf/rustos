@@ -100,9 +100,18 @@ impl UiWakeSender {
                                 crate::sys::debug_line("uiserver: composed software kick accepted");
                             }
                         }
-                        Err(errno) => crate::sys::debug_line(&format!(
-                            "uiserver: composed software kick failed errno={errno}"
-                        )),
+                        Err(errno) => {
+                            use core::sync::atomic::{AtomicBool, Ordering};
+                            static LOGGED_KICK_ERR: AtomicBool = AtomicBool::new(false);
+                            // ORDERING: diagnostic gating only.
+                            if !LOGGED_KICK_ERR.load(Ordering::Relaxed)
+                                && !LOGGED_KICK_ERR.swap(true, Ordering::Relaxed)
+                            {
+                                crate::sys::debug_line(&format!(
+                                    "uiserver: composed software kick failed errno={errno}"
+                                ));
+                            }
+                        }
                     }
                 }
             });

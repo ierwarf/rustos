@@ -150,7 +150,7 @@ fn query_revents(state: &mut NetState, token: u64, events: u32, effects: &mut Po
         // an already scheduled protocol timer later. Datagram staging moves a
         // received packet (or an ICMP error) out of the stack's queue: UDP and
         // ICMP have no window or acknowledgement, so it emits nothing.
-        effects.stack_work |= socket.tcp_listener.is_some() || state.inet.is_none();
+        effects.stack_work |= socket.listening || state.inet.is_none();
         inet_socket_revents(state, token, events)
     } else {
         if !effects.interfaces_refreshed {

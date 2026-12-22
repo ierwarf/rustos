@@ -937,29 +937,6 @@ pub(crate) static REGISTRY: spin::Mutex<Registry> = spin::Mutex::new(Registry::n
 static ALIAS_MAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ALIAS_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-static LAZY_PAGES: AtomicU64 = AtomicU64::new(0);
-static LAZY_READ: AtomicU64 = AtomicU64::new(0);
-static LAZY_FAULTS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn note_lazy_map(pages: u64) {
-    LAZY_PAGES.fetch_add(pages, Ordering::Relaxed);
-}
-
-pub(crate) fn note_lazy_read(bytes: usize) {
-    LAZY_READ.fetch_add(bytes as u64, Ordering::Relaxed);
-}
-
-pub(crate) fn note_lazy_fault() {
-    // ORDERING: advisory boot totals only; never used for correctness.
-    let faults = LAZY_FAULTS.fetch_add(1, Ordering::Relaxed) + 1;
-    if faults.is_power_of_two() || faults % 512 == 0 {
-        nucleus_core::debug::write_debugcon_only_line(alloc::format!(
-            "pager-file: faults={faults} mapped_pages={} supplied_bytes={}",
-            LAZY_PAGES.load(Ordering::Relaxed), LAZY_READ.load(Ordering::Relaxed),
-        ).as_bytes());
-    }
-}
-
 pub(crate) fn note_alias_map(pages: u64) {
     // ORDERING: independent statistics; nothing synchronizes through them.
     ALIAS_MAPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

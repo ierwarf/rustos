@@ -1,0 +1,17 @@
+C FdlAnonRunPublishMutant
+"Weakening the role publication CAS to Relaxed lets anon_huge_head observe LIVE with stale owner or va"
+{ role=3; owner=0; va=0; expected=3; }
+
+P0(atomic_int *role, atomic_int *owner, atomic_int *va, int *expected) {
+    atomic_store_explicit(owner, 1, memory_order_relaxed);
+    atomic_store_explicit(va, 1, memory_order_relaxed);
+    atomic_compare_exchange_strong_explicit(role, expected, 4, memory_order_relaxed, memory_order_relaxed);
+}
+
+P1(atomic_int *role, atomic_int *owner, atomic_int *va) {
+    int r = atomic_load_explicit(role, memory_order_acquire);
+    int o = atomic_load_explicit(owner, memory_order_relaxed);
+    int v = atomic_load_explicit(va, memory_order_relaxed);
+}
+
+exists (1:r=4 /\ (1:o=0 \/ 1:v=0))

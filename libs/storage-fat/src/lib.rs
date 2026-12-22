@@ -38,6 +38,7 @@ const MAX_DIR_SNAPSHOTS_PER_DIR: usize = 1024;
 
 struct IndexedDirEntry {
     begin_offset: u64,
+    short_alias: Option<String>,
     snapshot: Option<alloc::boxed::Box<fatfs::DirEntrySnapshot>>,
 }
 
@@ -97,13 +98,24 @@ impl CachedDirIndex {
             self.disable_index();
             return;
         }
-        if let Some(alias) = alias {
-            if self.short_aliases.insert(alias, lower.clone()).is_some() {
+        if let Some(ref alias) = alias {
+            if self.short_aliases.insert(alias.clone(), lower.clone()).is_some() {
                 self.disable_index();
                 return;
             }
         }
-        if self.entries.insert(lower, IndexedDirEntry { begin_offset, snapshot }).is_some() {
+        if self
+            .entries
+            .insert(
+                lower,
+                IndexedDirEntry {
+                    begin_offset,
+                    short_alias: alias,
+                    snapshot,
+                },
+            )
+            .is_some()
+        {
             self.disable_index();
         }
     }
@@ -586,7 +598,9 @@ struct DeviceCell<D> {
     /// Serializes dirty writeback and media barriers without holding `inner`
     /// across decoupled `write_batch` or `barrier` IPC round trips.
     /// Lock order: `FatVolume::fs` -> `DeviceCell::flush_mu` -> `DeviceCell::inner`.
-    flush_mu: ParkMutex<(), FnPark>,
+    /// Owns the writeback packing scratch buffer so `flush_dirty_under_flush_mu`
+    /// never steals `SharedDevice::scratch` across an unlocked `write_batch` IPC.
+    flush_mu: ParkMutex<Vec<u8>, FnPark>,
     park: FnPark,
 }
 impl<D> DeviceCell<D> {
@@ -598,13 +612,13 @@ impl<D> DeviceCell<D> {
 
 impl<D: BlockDevice> DeviceCell<D> {
     fn flush_dirty_unlocked(&self) -> IoResult<()> {
-        let _flush_guard = self.flush_mu.lock();
-        self.flush_dirty_under_flush_mu()
+        let mut flush_scratch = self.flush_mu.lock();
+        self.flush_dirty_under_flush_mu(&mut flush_scratch)
     }
 
     fn flush_and_barrier(&self, barrier: Option<&BarrierFn>) -> IoResult<()> {
-        let _flush_guard = self.flush_mu.lock();
-        self.flush_dirty_under_flush_mu()?;
+        let mut flush_scratch = self.flush_mu.lock();
+        self.flush_dirty_under_flush_mu(&mut flush_scratch)?;
         if let Some(barrier) = barrier {
             barrier()
         } else {
@@ -612,29 +626,22 @@ impl<D: BlockDevice> DeviceCell<D> {
         }
     }
 
-    fn flush_dirty_under_flush_mu(&self) -> IoResult<()> {
+    fn flush_dirty_under_flush_mu(&self, scratch: &mut Vec<u8>) -> IoResult<()> {
         use storage_core::MAX_WRITE_RUNS;
 
         struct InFlightGuard<'a, D> {
             cell: &'a DeviceCell<D>,
-            scratch: Vec<u8>,
-            block_size: usize,
             active: bool,
         }
         impl<D> Drop for InFlightGuard<'_, D> {
             fn drop(&mut self) {
-                let mut bytes = core::mem::take(&mut self.scratch);
-                bytes.clear();
-                bytes.resize(self.block_size, 0);
-                let mut dev = self.cell.inner.lock();
                 if self.active {
-                    dev.flush_in_flight = false;
+                    self.cell.inner.lock().flush_in_flight = false;
                 }
-                dev.scratch = bytes;
             }
         }
 
-        let (write_batch_fn, configured_max_bytes, block_size, scratch, needed_bytes) = {
+        let (write_batch_fn, configured_max_bytes, block_size, needed_bytes) = {
             let mut dev = self.inner.lock();
             if dev.dirty.is_empty() {
                 return Ok(());
@@ -642,9 +649,8 @@ impl<D: BlockDevice> DeviceCell<D> {
             let Some((wb, max_bytes)) = dev.write_batch.clone() else {
                 return dev.flush_dirty();
             };
-            let scratch = core::mem::take(&mut dev.scratch);
             let needed = dev.dirty.resident_bytes();
-            (wb, max_bytes, dev.block_size, scratch, needed)
+            (wb, max_bytes, dev.block_size, needed)
         };
         let max_bytes = configured_max_bytes.max(FLUSH_BATCH_BYTES).max(block_size);
         let per_run_blocks = if max_bytes > FLUSH_BATCH_BYTES {
@@ -654,13 +660,11 @@ impl<D: BlockDevice> DeviceCell<D> {
         };
         let mut guard = InFlightGuard {
             cell: self,
-            scratch,
-            block_size,
             active: false,
         };
         let want_cap = needed_bytes.max(block_size).min(max_bytes);
-        if guard.scratch.capacity() < want_cap {
-            guard.scratch.reserve(want_cap - guard.scratch.capacity());
+        if scratch.capacity() < want_cap {
+            scratch.reserve(want_cap - scratch.capacity());
         }
 
         let mut cursor_lba = 0_u64;
@@ -670,7 +674,7 @@ impl<D: BlockDevice> DeviceCell<D> {
             let snapshot_gen;
             {
                 let mut dev = self.inner.lock();
-                guard.scratch.clear();
+                scratch.clear();
                 if dev.dirty.is_empty() {
                     break;
                 }
@@ -680,7 +684,7 @@ impl<D: BlockDevice> DeviceCell<D> {
                     let mut cur = data;
                     while !cur.is_empty() {
                         let total_rem_blocks =
-                            (max_bytes.saturating_sub(guard.scratch.len())) / block_size;
+                            (max_bytes.saturating_sub(scratch.len())) / block_size;
                         if total_rem_blocks == 0 {
                             break 'pack;
                         }
@@ -691,7 +695,7 @@ impl<D: BlockDevice> DeviceCell<D> {
                             if count == MAX_WRITE_RUNS {
                                 break 'pack;
                             }
-                            runs[count] = (cur_lba, guard.scratch.len(), 0);
+                            runs[count] = (cur_lba, scratch.len(), 0);
                             count += 1;
                         }
                         let run_rem_blocks = per_run_blocks - runs[count - 1].2;
@@ -703,7 +707,7 @@ impl<D: BlockDevice> DeviceCell<D> {
                         }
                         let n = take_blocks * block_size;
                         runs[count - 1].2 += take_blocks;
-                        guard.scratch.extend_from_slice(&cur[..n]);
+                        scratch.extend_from_slice(&cur[..n]);
                         cur_lba += take_blocks as u64;
                         cur = &cur[n..];
                     }
@@ -722,7 +726,7 @@ impl<D: BlockDevice> DeviceCell<D> {
             for (out, &(lba, start, blocks)) in group.iter_mut().zip(&runs[..count]) {
                 *out = BlockWrite {
                     lba,
-                    bytes: &guard.scratch[start..start + blocks * block_size],
+                    bytes: &scratch[start..start + blocks * block_size],
                 };
             }
             let result = write_batch_fn(&group[..count]);
@@ -809,7 +813,7 @@ impl<D: BlockDevice> FatDisk<D> {
                     read_only: false,
                     immutable_generation: 0,
                 }, park),
-                flush_mu: ParkMutex::new((), park),
+                flush_mu: ParkMutex::new(Vec::new(), park),
                 park,
             }),
             pos: 0,
@@ -1630,14 +1634,19 @@ impl<D: BlockDevice> FatVolume<D> {
         let mut lower_stack = [0_u8; 64];
         let mut lower_owned = None;
         let lower = lowercase_ascii_into(child, &mut lower_stack, &mut lower_owned);
-        let removed_key = if index.entries.contains_key(lower) {
-            Some(String::from(lower))
+        let removed_entry = if let Some(entry) = index.entries.remove(lower) {
+            Some(entry)
+        } else if let Some(canon_lower) = index.short_aliases.remove(lower) {
+            index.entries.remove(&canon_lower)
         } else {
-            index.short_aliases.remove(lower)
+            None
         };
-        if let Some(canon_lower) = removed_key {
-            index.entries.remove(&canon_lower);
-            index.short_aliases.retain(|_, v| v != &canon_lower);
+        if let Some(entry) = removed_entry {
+            if let Some(alias) = entry.short_alias {
+                if alias != lower {
+                    index.short_aliases.remove(&alias);
+                }
+            }
         }
         index.short_names.remove(&short_name);
         let slots = ((end_offset.saturating_sub(start_offset)) / 32) as u32;
@@ -2400,6 +2409,57 @@ mod tests {
     }
 
     #[test]
+    fn remove_indexed_entry_drops_short_alias_in_log_time() {
+        let disk = format_disk(512, 4096, 0x0A0B_0C0E);
+        let mut volume = FatVolume::new(disk).expect("open FAT volume");
+        {
+            let mut f1 = volume.create_file("Very Long Alpha.txt").expect("create f1");
+            f1.write_all(b"a").expect("write f1");
+            f1.flush().expect("flush f1");
+        }
+        {
+            let mut f2 = volume.create_file("Very Long Beta.txt").expect("create f2");
+            f2.write_all(b"b").expect("write f2");
+            f2.flush().expect("flush f2");
+        }
+        // Populate the directory index and capture both 8.3 aliases.
+        assert_eq!(volume.metadata("Very Long Alpha.txt").unwrap().len, 1);
+        assert_eq!(volume.metadata("Very Long Beta.txt").unwrap().len, 1);
+        let (alpha_alias, beta_alias, cluster, alpha_off, alpha_sfn) = {
+            let dev = volume.device.lock();
+            let (&cluster, index) = dev.dir_index.iter().next().expect("indexed root");
+            let alpha = index.find("very long alpha.txt").expect("alpha indexed");
+            let beta = index.find("very long beta.txt").expect("beta indexed");
+            let alpha_alias = alpha.short_alias.clone().expect("alpha short alias");
+            let beta_alias = beta.short_alias.clone().expect("beta short alias");
+            (alpha_alias, beta_alias, cluster, alpha.begin_offset, [0_u8; 11])
+        };
+        // Unlink by canonical long name removes its short alias and keeps beta's.
+        volume.remove_indexed_entry(cluster, "Very Long Alpha.txt", alpha_off, alpha_off, alpha_sfn);
+        {
+            let dev = volume.device.lock();
+            let index = dev.dir_index.get(&cluster).expect("index kept");
+            assert!(index.find("very long alpha.txt").is_none());
+            assert!(index.find(&alpha_alias).is_none());
+            assert!(!index.short_aliases.contains_key(&alpha_alias));
+            assert!(index.short_aliases.contains_key(&beta_alias));
+            assert!(index.find(&beta_alias).is_some());
+        }
+        // Unlink by short alias removes both canonical entry and alias.
+        let beta_off = {
+            let dev = volume.device.lock();
+            dev.dir_index.get(&cluster).unwrap().find(&beta_alias).unwrap().begin_offset
+        };
+        volume.remove_indexed_entry(cluster, &beta_alias, beta_off, beta_off, [0_u8; 11]);
+        {
+            let dev = volume.device.lock();
+            let index = dev.dir_index.get(&cluster).expect("index kept");
+            assert!(index.entries.is_empty());
+            assert!(index.short_aliases.is_empty());
+        }
+    }
+
+    #[test]
     fn case_variants_and_short_aliases_resolve_to_one_canonical_path() {
         let disk = format_disk(512, 4096, 0x0A0B_0C0D);
         let mut volume = FatVolume::new(disk).expect("open FAT volume");
@@ -2961,6 +3021,13 @@ mod tests {
         }
 
         // 1. Same-volume metadata and cached reads complete while write_batch is blocked.
+        // Mapped reads also depend on `dev.scratch` remaining block-sized while
+        // `flush_dirty_under_flush_mu` packs into `flush_mu`'s separate buffer.
+        assert_eq!(vol.device.lock().scratch.len(), 512);
+        let sentinel_map = vol.plan_read("sentinel.txt", 4096).unwrap();
+        let mut sbuf_mapped = [0_u8; 2];
+        assert_eq!(vol.read_mapped_at(&sentinel_map, 0, &mut sbuf_mapped).unwrap(), 2);
+        assert_eq!(&sbuf_mapped, b"ok");
         assert_eq!(vol.metadata("sentinel.txt").unwrap().len, 2);
         let mut sbuf = [0_u8; 2];
         assert_eq!(vol.read_at("sentinel.txt", 0, &mut sbuf).unwrap(), 2);

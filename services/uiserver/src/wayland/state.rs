@@ -439,12 +439,6 @@ impl WaylandState {
                     self.callback_profile_max_wait_micros.max(wait_micros);
                 completed = completed.saturating_add(1);
                 max_wait_micros = max_wait_micros.max(wait_micros);
-                if take_callback_id_log_slot(&WAYLAND_CALLBACK_ID_LOG_COUNT) {
-                    crate::sys::debug_line(&format!(
-                        "uiserver: wayland frame callback done frame_seq={frame_seq} id={:?}",
-                        pending.callback.id()
-                    ));
-                }
                 pending.callback.done(time);
             }
             if let Ok(mut state) = surface.shared.lock() {

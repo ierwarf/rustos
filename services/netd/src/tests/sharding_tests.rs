@@ -41,7 +41,7 @@ fn insert_test_socket(
             refs: 1,
             options: SocketOptions::inet_default(),
             transport,
-            tcp_listener: None,
+            listening: false,
             local: None,
             peer: None,
             received: None,
@@ -245,6 +245,109 @@ fn build_arp_reply_frame(sender_mac: [u8; 6], sender_ip: [u8; 4], target_mac: [u
     frame[32..38].copy_from_slice(&target_mac);
     frame[38..42].copy_from_slice(&target_ip);
     frame
+}
+
+#[test]
+fn overlapping_listener_backlogs_keep_distinct_live_handles_until_final_close() {
+    let cluster = ShardCluster::new_for_test(2);
+    let mut live = Vec::new();
+    for token in 201..=203 {
+        create_test_socket(&cluster, token, linux_abi::AF_INET, linux_abi::SOCK_STREAM, 0);
+        assert_eq!(inet_tcp::listen_tcp_in_cluster(&cluster, token, 8), 0);
+        assert_eq!(inet_tcp::listen_tcp_in_cluster(&cluster, token, 8), 0);
+        let state = cluster.lock_shard_quiet(0);
+        assert!(state.inet_sockets[&token].listening);
+        let listener = &state.inet.as_ref().unwrap().listeners[&token];
+        assert_eq!(listener.backlog, 8);
+        assert_eq!(listener.handles.len(), 1);
+        for &handle in &listener.handles {
+            assert!(!live.contains(&handle));
+            live.push(handle);
+            let socket = state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(handle);
+            assert_eq!(socket.state(), tcp::State::Listen);
+            assert_eq!(socket.recv_capacity(), INET_TCP_RX_BUFFER_CAPACITY);
+            assert_eq!(socket.send_capacity(), INET_TCP_TX_BUFFER_CAPACITY);
+        }
+    }
+    for token in 201..=203 {
+        let close = NetdIpcRequest { socket_token: token, ..NetdIpcRequest::default() };
+        assert_eq!(socket_lifecycle::handle_close_in(&cluster, &close, &mut NetdIpcResponse::default()), Ok(0));
+        assert_eq!(inet_tcp::listen_tcp_in_cluster(&cluster, token, 8), libc::EBADF);
+        assert!(!cluster.lock_shard_quiet(0).inet.as_ref().unwrap().listeners.contains_key(&token));
+    }
+    assert_eq!(cluster.lock_shard_quiet(0).inet.as_ref().unwrap().sockets.iter().count(), 0);
+}
+
+#[test]
+fn closed_socket_with_pending_rst_does_not_consume_listener_backlog_slot() {
+    let cluster = ShardCluster::new_for_test(1);
+    let server = 301;
+    let client = 302;
+    create_test_socket(&cluster, server, linux_abi::AF_INET, linux_abi::SOCK_STREAM, 0);
+    create_test_socket(&cluster, client, linux_abi::AF_INET, linux_abi::SOCK_STREAM, 0);
+    let mut state = cluster.lock_shard_quiet(0);
+    assert_eq!(inet_tcp::listen_tcp_in_state(&mut state, server, 1), 0);
+    let port = state.inet_sockets[&server].local.unwrap().port;
+    let status = inet_tcp::begin_inet_connect_in_state(
+        &mut state,
+        client,
+        IpAddress::Ipv4(Ipv4Address::LOCALHOST),
+        port,
+        Duration::from_secs(5),
+        5000,
+    );
+    assert!(matches!(status, 0 | libc::EINPROGRESS), "{status}");
+    for _ in 0..2 {
+        let ShardState { inet, terminations, .. } = &mut *state;
+        inet.as_mut().unwrap().poll_budget(16, terminations);
+    }
+    let accepted = state.inet.as_ref().unwrap().listeners[&server].handles[0];
+    assert_eq!(
+        state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(accepted).state(),
+        tcp::State::Established
+    );
+    // Abort the established server slot without calling egress, leaving it
+    // Closed with a remote endpoint (pending single RST).
+    state.inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(accepted).abort();
+    assert_eq!(
+        state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(accepted).state(),
+        tcp::State::Closed
+    );
+    assert!(
+        state.inet.as_ref().unwrap().sockets.get::<tcp::Socket>(accepted).remote_endpoint().is_some()
+    );
+    let passive = {
+        let ShardState { inet, terminations, .. } = &mut *state;
+        let stack = inet.as_mut().unwrap();
+        let listener = stack.listeners.get_mut(&server).unwrap();
+        assert!(!listener.arm_next(&mut stack.sockets, terminations, true));
+        assert_eq!(listener.handles.len(), 2);
+        // Pending-RST handle must not have been reset/reused, and a new passive
+        // Listen slot must be armed despite backlog == 1.
+        assert_eq!(stack.sockets.get::<tcp::Socket>(accepted).state(), tcp::State::Closed);
+        assert!(stack.sockets.get::<tcp::Socket>(accepted).remote_endpoint().is_some());
+        let passive = listener.handles[1];
+        assert_eq!(stack.sockets.get::<tcp::Socket>(passive).state(), tcp::State::Listen);
+        // Non-allocating arm_next with custom buffers sets needs_arm instead of allocating.
+        listener.options.recv_buffer = (INET_TCP_RX_BUFFER_CAPACITY * 2) as i32;
+        listener.handles.pop_back().unwrap()
+    };
+    {
+        let ShardState { inet, terminations, .. } = &mut *state;
+        let stack = inet.as_mut().unwrap();
+        stack.remove(InetTransport::Tcp(passive), true, terminations);
+        let listener = stack.listeners.get_mut(&server).unwrap();
+        assert!(listener.arm_next(&mut stack.sockets, terminations, false));
+        assert!(listener.needs_arm);
+        let custom = inet_tcp::fresh_tcp_socket(listener.options);
+        assert!(listener.arm_with_socket(&mut stack.sockets, terminations, custom).is_none());
+        assert!(!listener.needs_arm);
+        assert_eq!(listener.handles.len(), 2);
+        assert_eq!(
+            stack.sockets.get::<tcp::Socket>(listener.handles[1]).state(),
+            tcp::State::Listen
+        );
+    }
 }
 
 #[test]
@@ -528,6 +631,22 @@ fn cross_shard_port_conflict_reuseaddr_and_ephemeral_uniqueness() {
     let close2 = NetdIpcRequest { socket_token: udp_rp2, ..NetdIpcRequest::default() };
     assert_eq!(socket_lifecycle::handle_close_in(&cluster, &close2, &mut close_resp), Ok(0));
     assert_eq!(cluster.flow_routes.read().get(&fk).copied(), None);
+}
+
+#[test]
+fn udp_last_close_releases_the_bound_port_without_a_linger_turn() {
+    let cluster = ShardCluster::new_for_test(4);
+    for token in 901..=905 {
+        create_test_socket(&cluster, token, linux_abi::AF_INET, linux_abi::SOCK_DGRAM, 17);
+        let bind = ipv4_sockaddr_request(
+            SYSCALL_OFFLOAD_OP_LINUX_BIND, token, [127, 0, 0, 1], 19117,
+        );
+        assert_eq!(inet_datagram::bind_request_in_cluster(&cluster, &bind), 0);
+        let mut remaining = 0;
+        assert_eq!(socket_lifecycle::close_token_in(&cluster, token, &mut remaining), Ok(0));
+        assert_eq!(remaining, 0);
+        assert_eq!(cluster.locate_socket(token), None);
+    }
 }
 
 #[test]

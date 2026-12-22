@@ -14,17 +14,13 @@ pub(crate) use runtime::{
 
 use std::os::fd::OwnedFd;
 use std::string::String;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use std::vec::Vec;
 
 use crate::canvas;
 use crate::cursor_sprites::CURSOR_SPRITE_MAX_DISTANCE;
 use crate::gpu_runtime::GpuCompositorRuntime;
-use crate::profile;
-use crate::sys::{
-    ConsoleSessionHandle, DisplayInfo, DisplaySurfaceCreate, SurfaceMapping, diag_line,
-};
+use crate::sys::{ConsoleSessionHandle, DisplayInfo, DisplaySurfaceCreate, SurfaceMapping};
 use crate::terminal::TerminalState;
 use crate::wayland::WaylandWindowSnapshot;
 
@@ -74,9 +70,6 @@ const PARTIAL_RECT_MERGE_NUMERATOR: u64 = 5;
 const PARTIAL_RECT_MERGE_DENOMINATOR: u64 = 4;
 const FULL_REDRAW_PROMOTION_NUMERATOR: u64 = 9;
 const FULL_REDRAW_PROMOTION_DENOMINATOR: u64 = 10;
-const MAX_WAYLAND_SYNC_LOGS: usize = 8;
-
-static WAYLAND_SYNC_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VisualUpdate {
@@ -401,8 +394,10 @@ impl DesktopSurfaceCache {
 
     pub(crate) fn queue_chrome_rebuild(&mut self) {
         if self.fully_valid() {
-            self.pending_chrome_dirty = true;
-            self.pending_chrome_build = None;
+            // A build in progress owns the incoming wallpaper and its rail.
+            // Its next slice checks the launcher signature and restarts from
+            // that substrate; dropping it here would lose the upgrade.
+            self.pending_chrome_dirty = self.pending_chrome_build.is_none();
         } else {
             self.invalidate_chrome();
         }
@@ -601,12 +596,12 @@ impl AppState {
 pub(crate) struct AppState {
     pub(crate) display: DisplayInfo,
     pub(crate) surface: DisplaySurfaceCreate,
-    display_fd: OwnedFd,
+    display_fd: std::sync::Arc<OwnedFd>,
     gpu_compositor: Option<GpuCompositorRuntime>,
     display_presented_once: bool,
     pub(crate) input_fds: Vec<OwnedFd>,
     console_commands: ConsoleCommandDispatcher,
-    surface_fd: OwnedFd,
+    surface_fd: std::sync::Arc<OwnedFd>,
     pub(crate) frame: SurfaceMapping,
     pub(crate) cursor_x: u32,
     pub(crate) cursor_y: u32,
@@ -801,28 +796,6 @@ impl AppState {
         } else {
             dirty
         };
-        if profile::enabled() && has_damage {
-            let log_index = WAYLAND_SYNC_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
-            if log_index < MAX_WAYLAND_SYNC_LOGS {
-                diag_line(
-                    format!(
-                        "uiserver: wayland sync damage dirty={}x{}@{},{} returned={}x{}@{},{} stack_included={} windows={} focused_wayland={:?}",
-                        dirty.width,
-                        dirty.height,
-                        dirty.x,
-                        dirty.y,
-                        returned_dirty.width,
-                        returned_dirty.height,
-                        returned_dirty.x,
-                        returned_dirty.y,
-                        focus_or_drag_changed,
-                        self.wayland_windows.len(),
-                        self.focused_wayland_surface_id,
-                    )
-                    .as_str(),
-                );
-            }
-        }
         returned_dirty
     }
 

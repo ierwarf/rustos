@@ -465,13 +465,7 @@ fn call(
     if reply_deadline_expired(deadline) {
         return Err(LINUX_ETIMEDOUT);
     }
-    let reply = enqueue_call_and_wake_or_wait_queue(
-        enqueue_call_and_wake(endpoint, request),
-        endpoint,
-        request,
-        &[],
-        deadline,
-    )?;
+    let reply = enqueue_call_and_wake(endpoint, request, deadline)?;
     let response = collect_inline_reply::<IPC_REGISTER_BYTES>(
         reply, task_id, deadline, IPC_REGISTER_BYTES, phase_mark(),
         InlineReplyTransport::Queued, Some(core::ptr::from_mut(frame)),
@@ -993,7 +987,11 @@ mod tests {
 
     #[test]
     fn direct_blocks_describe_themselves_before_they_can_abandon_their_frames() {
-        let source = include_str!("../ipc_ops.rs");
+        // The pre-handoff witness at the end of ipc_ops.rs quotes the
+        // direct commit symbol. Count production calls, not test literals.
+        let (source, _) = include_str!("../ipc_ops.rs")
+            .split_once("#[cfg(test)]\nmod fast_call_pre_handoff_tests {")
+            .expect("end of production IPC code");
         let call = source
             .find("park_register_call(frame, endpoint.raw(), reply.raw(), deadline_at);")
             .expect("call park record");

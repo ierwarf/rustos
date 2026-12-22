@@ -1,0 +1,17 @@
+C FdlAnonHugeTableDeposit
+"deposit_anon_huge_table Release-CASes shared_backing_identity after verifying table ownership; take_anon_huge_table Acquire-loading the deposited table observes its initialized role and owner"
+{ tbl_role=0; tbl_owner=0; backing=0; expected=0; }
+
+P0(atomic_int *tbl_role, atomic_int *tbl_owner, atomic_int *backing, int *expected) {
+    atomic_store_explicit(tbl_owner, 1, memory_order_relaxed);
+    atomic_store_explicit(tbl_role, 2, memory_order_release);
+    atomic_compare_exchange_strong_explicit(backing, expected, 1, memory_order_release, memory_order_acquire);
+}
+
+P1(atomic_int *tbl_role, atomic_int *tbl_owner, atomic_int *backing) {
+    int b = atomic_load_explicit(backing, memory_order_acquire);
+    int r = atomic_load_explicit(tbl_role, memory_order_acquire);
+    int o = atomic_load_explicit(tbl_owner, memory_order_relaxed);
+}
+
+exists (1:b=1 /\ (1:r=0 \/ 1:o=0))

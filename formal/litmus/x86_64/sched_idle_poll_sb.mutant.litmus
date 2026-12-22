@@ -1,0 +1,10 @@
+X86_64 SchedIdlePollSbMutant
+"Dropping mfence in target_polling_after_publish lets the idle CPU miss pending work while the waker misses the polling bit"
+{
+uint64_t polling=0; uint64_t work=0;
+uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                      | P1                 ;
+lock addq $1,(polling)  | movq $1,(work)     ;
+movq (work),%rax        | movq (polling),%rax;
+exists (0:rax=0 /\ 1:rax=0)

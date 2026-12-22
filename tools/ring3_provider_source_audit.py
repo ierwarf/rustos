@@ -118,7 +118,12 @@ def review_service(path: str, findings: list[Finding]) -> None:
     text = source(path)
     if path.endswith("/netd/src/socket_lifecycle.rs"):
         sock = lexical_block(text, "pub(super) fn handle_socket_in(")
-        close = lexical_block(text, "pub(super) fn handle_close_in(")
+        scalar = lexical_block(text, "pub(super) fn handle_close_in(")
+        batch = lexical_block(source("services/netd/src/ref_replay.rs"), "pub(super) fn service_ref_batch(")
+        check("close_token_in(cluster, request.socket_token, &mut response.value)" in scalar
+              and ordered(batch, "service_ref_batch_in(", "socket_lifecycle::close_token_in(global_cluster(), token, remaining)"),
+              path, "close-routing", "scalar and replayed maintenance CLOSE must share retirement", findings)
+        close = lexical_block(text, "pub(super) fn close_token_in(")
         accept = lexical_block(text, "pub(super) fn handle_accept_in(")
         for label, body, markers in [
             ("inet-charge", sock, ("provider_accounting::charge_before_publish(", "state.inet_sockets.insert(")),

@@ -200,7 +200,14 @@ not imply outside reachability. ICMP retains its existing provider wait.
   backing on their own.
 - An unbacked UDP final close cannot owe a wire datagram. It need not flush
   other sockets' egress, while an attached UDP ring always uses the original
-  retirement fence.
+  retirement fence. Datagram final close removes the port directly (no
+  TCP linger transfer), detaches the UDP backing under the shard guard,
+  publishes readiness and route changes, then recycles or drops that backing
+  outside the directory, port and shard locks. Reuse requires default
+  capacities, a closed endpoint, empty queues and cleared hop limit.
+  Start the optional UDP stock worker before serving binds, not beneath
+  the ownership locks. Refill at half stock or on an urgent miss, not on
+  the first checkout of every short-lived bind/close cycle.
 
 Build with `RUSTOS_NETD_EAGER_INET_BACKING=1` for the eager reference. A
 separate diagnostic image may set `RUSTOS_NETD_SOCKET_PHASE_PROFILE=1`;
@@ -211,9 +218,19 @@ mix traced measurements with untraced latency comparisons. The trace
 creates plus any create over 1 ms, and bind/listen/close handler times.
 Default-sized TCP sockets (1.5 MiB of zeroed rings) for `listen` backlog
 spares and connect come from a background-refilled stock (`tcp_stock`); an
-empty stock builds synchronously.
+empty stock builds synchronously. The target is 16 sockets (24 MiB); the
+return cap is 24 (36 MiB). A quiet shard snapshot sizes private scratch for
+initial listen, never authorizes it. Materialize before the port/shard locks,
+then recheck the live primary and options under those locks. Final close
+remains asynchronous: only unused, reset default listeners return to stock,
+after directory/port/shard unlock and readiness notification. TCP and UDP
+refill wake on crossing below target or the first urgent miss. Readiness
+batches keep up to two publications inline and spill in sorted token order;
+there is no limit of two events, including on final close.
 
-Netd uses the full rootd accounting envelope by default. An optional
+Ordinary socket creation charges the calling Job via the kernel-direct
+NetPolicy broker before publication. The retained rootd accounting path
+uses the full rootd accounting envelope by default. An optional
 `RUSTOS_NETD_COMPACT_PROVIDER_RPC=1` build uses the compact rootd envelope
 for standalone charge/release/cancel/receipt acknowledgments on matched
 netd/rootd images. The canonical provider frame, exact sender, Job authority,

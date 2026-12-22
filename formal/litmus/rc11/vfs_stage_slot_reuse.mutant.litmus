@@ -1,0 +1,16 @@
+C VfsStageSlotReuseMutant
+"Weakening reset_idle to Relaxed lets a new claimant observing STACK_FREE and STAGE_IDLE still see the previous generation's task cell"
+{ task=1; stage=3; stack=0; free=0; }
+
+P0(atomic_int *task, atomic_int *stage) {
+    atomic_store_explicit(task, 0, memory_order_relaxed);
+    atomic_store_explicit(stage, 0, memory_order_relaxed);
+}
+
+P1(atomic_int *task, atomic_int *stage, atomic_int *stack, int *free) {
+    int claimed = atomic_compare_exchange_strong_explicit(stack, free, 1, memory_order_acq_rel, memory_order_acquire);
+    int s = atomic_load_explicit(stage, memory_order_acquire);
+    int t = atomic_load_explicit(task, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:s=0 /\ 1:t=1)

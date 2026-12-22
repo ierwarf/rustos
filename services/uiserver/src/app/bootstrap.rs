@@ -417,12 +417,12 @@ impl AppState {
         Ok(Self {
             display: surface_state.display,
             surface: surface_state.surface,
-            display_fd,
+            display_fd: display_fd.into(),
             gpu_compositor,
             display_presented_once: false,
             input_fds,
             console_commands,
-            surface_fd: surface_state.surface_fd,
+            surface_fd: surface_state.surface_fd.into(),
             frame: surface_state.frame,
             cursor_x: surface_state.display.width / 2,
             cursor_y: surface_state.display.height / 2,
@@ -453,7 +453,7 @@ impl AppState {
         let surface_state = fetch_surface_state(self.display_fd.as_raw_fd(), true)?;
         self.display = surface_state.display;
         self.surface = surface_state.surface;
-        self.surface_fd = surface_state.surface_fd;
+        self.surface_fd = surface_state.surface_fd.into();
         self.frame = surface_state.frame;
         self.gpu_compositor = Some(GpuCompositorRuntime::new(
             self.display_fd.as_raw_fd(),
@@ -472,9 +472,10 @@ impl AppState {
     pub(crate) fn present_gpu_update(
         &mut self,
         scene_dirty: bool,
+        interactive: bool,
     ) -> Result<Option<crate::gpu_runtime::GpuPresentStats>, i32> {
         let mut runtime = self.gpu_compositor.take().ok_or(22)?;
-        let result = runtime.present(self, scene_dirty);
+        let result = runtime.present(self, scene_dirty, interactive);
         self.gpu_compositor = Some(runtime);
         result
     }
@@ -523,10 +524,10 @@ impl AppState {
             .is_some_and(GpuCompositorRuntime::admits_cpu_present)
     }
 
-    pub(crate) fn gpu_retry_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(crate) fn gpu_retry_deadline(&self, now: Instant, interactive: bool) -> Option<Instant> {
         self.gpu_compositor
             .as_ref()
-            .and_then(|runtime| runtime.next_retry_deadline(now))
+            .and_then(|runtime| runtime.next_retry_deadline(now, interactive))
     }
 
     /// When the home clock must next be checked for a new minute.
@@ -547,6 +548,22 @@ impl AppState {
         let result = runtime.poll(self.display_fd.as_raw_fd(), &mut self.display);
         self.gpu_compositor = Some(runtime);
         result
+    }
+
+    /// Publish the immutable invitation snapshot without blocking input on
+    /// the first cold 20 MiB copy. Both handles remain owned through ioctl,
+    /// including on early UI teardown. No GPU submission or surface mutation
+    /// may overtake the result; the normal startup deadline still applies.
+    pub(crate) fn start_boot_present(&self) -> Result<Receiver<Result<(), i32>>, i32> {
+        let display = self.display_fd.clone();
+        let surface = self.surface_fd.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        spawn_ui_thread(UiThreadRole::BootstrapGpu, "uiserver-boot-present", move || {
+            let result = display_present(display.as_raw_fd(), surface.as_raw_fd() as u32);
+            let _ = tx.send(result);
+            crate::ui_wait::wake_main_loop();
+        }).map_err(|err| err.raw_os_error().unwrap_or(EAGAIN))?;
+        Ok(rx)
     }
 
     pub(crate) fn present(&self) -> Result<(), i32> {
@@ -598,7 +615,7 @@ impl AppState {
         // Background bands are unaffected by launcher changes — only the
         // chrome layer holds launcher tiles. Once live, stage the repaint so
         // the UI loop never blocks input dequeue behind a full icon pass.
-        if self.display_presented_once && self.desktop_cache.fully_valid() {
+        if (self.display_presented_once || self.display_has_submitted()) && self.desktop_cache.fully_valid() {
             self.desktop_cache.queue_chrome_rebuild();
         } else {
             self.desktop_cache.invalidate_chrome();

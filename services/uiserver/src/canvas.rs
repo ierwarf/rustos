@@ -263,8 +263,8 @@ impl<'a> SurfaceCanvas<'a> {
         }
     }
 
-    pub(crate) fn fill_v_gradient(&mut self, rect: Rect, top_color: u32, bottom_color: u32) {
-        let rect = rect.intersect(self.clip_rect);
+    pub(crate) fn fill_v_gradient(&mut self, gradient: Rect, top_color: u32, bottom_color: u32) {
+        let rect = gradient.intersect(self.clip_rect);
         if rect.is_empty() {
             return;
         }
@@ -274,9 +274,10 @@ impl<'a> SurfaceCanvas<'a> {
         let bot_r = ((bottom_color >> 16) & 0xff) as i32;
         let bot_g = ((bottom_color >> 8) & 0xff) as i32;
         let bot_b = (bottom_color & 0xff) as i32;
-        let span = rect.height.max(1) as i32;
+        // Clipping selects rows; it must not restart interpolation in every strip.
+        let span = gradient.height as i32;
         for dy in 0..rect.height {
-            let t = dy as i32;
+            let t = (rect.y - gradient.y + dy) as i32;
             let inv = span - t;
             let r = ((top_r * inv + bot_r * t) / span) as u32 & 0xff;
             let g = ((top_g * inv + bot_g * t) / span) as u32 & 0xff;
@@ -933,6 +934,23 @@ mod tests {
         }
         samples.sort_by(f64::total_cmp);
         println!("cursor_raster_cost raster_ns={samples:?}");
+    }
+
+    #[test]
+    fn boot_gradient_strips_match_one_pass_including_padding() {
+        let mut full = vec![u32::MAX; 11 * 143];
+        let mut sliced = full.clone();
+        let paint = |canvas: &mut SurfaceCanvas<'_>| {
+            canvas.fill_v_gradient(Rect { x: 0, y: 0, width: 9, height: 73 }, 0x123456, 0x785671);
+            canvas.fill_v_gradient(Rect { x: 0, y: 73, width: 9, height: 70 }, 0x785671, 0x010203);
+        };
+        paint(&mut SurfaceCanvas::new(&mut full, 9, 143, 11));
+        for y in (0..143).step_by(64) {
+            let clip = Rect { x: 0, y, width: 9, height: 64 };
+            paint(&mut SurfaceCanvas::with_clip(&mut sliced, 9, 143, 11, clip));
+        }
+        assert_eq!(full, sliced);
+        assert!(sliced.chunks_exact(11).all(|row| row[9..] == [u32::MAX; 2]));
     }
 
     #[test]

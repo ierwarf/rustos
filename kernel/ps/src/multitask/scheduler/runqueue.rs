@@ -687,6 +687,12 @@ fn record_test_local_migrating_owner(owner: RunOwnerSnapshot) {
 }
 
 #[cfg(test)]
+pub(super) fn with_busy_test_source(cpu: usize, check: impl FnOnce()) {
+    let _source = RUN_QUEUES[cpu].inner.lock();
+    check();
+}
+
+#[cfg(test)]
 pub(super) fn take_test_local_migrating_owner() -> Option<RunOwnerSnapshot> {
     TEST_LOCAL_MIGRATING_OWNER.lock().unwrap().take()
 }
@@ -1153,11 +1159,13 @@ fn snapshot_published_range(cpu: usize) -> (u64, usize) {
             return (s1, count);
         }
     }
-    // ORDERING: Acquire observes current epoch if writer continuously contended.
+    // Never pair a sequence epoch with an unvalidated count load. Returning an
+    // odd sentinel sequence signals "no stable snapshot" to LocalRunnableSlots,
+    // which yields empty rather than walking a torn range.
+    // ORDERING: Acquire observes the current sequence epoch so the returned
+    // odd sentinel stays consistent with observed publications.
     let s = rq.published_sequence.load(Ordering::Acquire);
-    // ORDERING: Acquire observes current published_count.
-    let count = if s & 1 != 0 { 0 } else { rq.published_count.load(Ordering::Acquire) };
-    (s, count)
+    (s | 1, 0)
 }
 
 /// Lazily walks one CPU's dense published runnable slots, O(runnable on `cpu`).

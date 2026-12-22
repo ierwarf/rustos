@@ -1125,7 +1125,7 @@ impl VfsState {
 
     pub(super) fn vfs_getdents64(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
         let mut profile = control_profile::Span::new(control_profile::Kind::Getdents, request.pid);
-        let Some(handle) = self.handles.get(&request.remote_id).cloned() else {
+        let Some(handle) = self.handles.get(&request.remote_id) else {
             response.status = EBADF;
             return;
         };
@@ -1139,7 +1139,7 @@ impl VfsState {
         }
         let replayed = !positioned
             && self.checkpoint_operation_replayed(request, checkpoint_handle_key(request.remote_id));
-        if cursor_mutation_prepared(&handle) && !replayed {
+        if cursor_mutation_prepared(handle) && !replayed {
             response.status = EBUSY;
             return;
         }
@@ -1157,8 +1157,8 @@ impl VfsState {
         } else {
             handle.cursor
         };
-        let (written, end) = match self.render_getdents_payload(
-            request.remote_id,
+        let (written, end) = match Self::render_getdents_payload(
+            handle,
             request.pid,
             start,
             requested,
@@ -1190,7 +1190,8 @@ impl VfsState {
                 response.status = EOVERFLOW;
                 return;
             };
-            let mut candidate = handle;
+            // Only a fresh checkpoint changes the service-owned handle.
+            let mut candidate = handle.clone();
             candidate.cursor = end;
             candidate.checkpoint_version = VFSD_OPEN_CHECKPOINT_VERSION;
             candidate.last_mutation = VFSD_OPEN_MUTATION_GETDENTS;
@@ -1844,10 +1845,10 @@ impl VfsState {
                     }
                     storage = lock_vfs_storage();
                 }
-                response.status = match storage.metadata(path.as_str()) {
-                    Ok(_) => EINVAL,
-                    Err(errno) => errno,
-                };
+                match storage.readlink_path(path.as_str()) {
+                    Ok(target) => write_vfs_payload_bytes(response, target.as_bytes()),
+                    Err(errno) => response.status = errno,
+                }
                 mark_path_reply_cacheable(response, cacheable);
                 return;
             }
@@ -1940,25 +1941,35 @@ impl VfsState {
             return;
         }
         let remove_dir = (request.flags & linux_abi::AT_REMOVEDIR as u32) != 0;
-        let mut storage = lock_vfs_storage();
-        if let Err(e) = check_parent(&mut storage, &path, request, true) { response.status = e; return; }
-        if rollback {
+        let check_rollback = |storage: &mut storage_owner::VfsStorage| -> Result<(), i32> {
             // A delayed bind rollback may not unlink a replacement inode.
             if request.arg1 == 0 || request.arg2 == 0 {
-                response.status = EINVAL;
-                return;
+                return Err(EINVAL);
             }
             match storage.metadata(path.as_str()) {
                 Ok(metadata) if vfsd::socket_rollback_matches(
                     (request.arg1, request.arg2),
                     (metadata.dev, metadata.fs.map_or(0, |fs| fs.node_id)),
                     metadata.kind == RemoteKind::Socket,
-                ) => {}
-                Ok(_) => { response.status = ESTALE; return; }
-                Err(errno) => { response.status = errno; return; }
+                ) => Ok(()),
+                Ok(_) => Err(ESTALE),
+                Err(errno) => Err(errno),
+            }
+        };
+        let mut storage = lock_vfs_storage();
+        if !storage.can_skip_parent_perm_check(&path) {
+            if let Err(e) = check_parent(&mut storage, &path, request, true) {
+                response.status = e;
+                return;
             }
         }
-        let pre_ctx = if self.inotify.total_watch_count() > 0 {
+        if rollback {
+            if let Err(e) = check_rollback(&mut storage) {
+                response.status = e;
+                return;
+            }
+        }
+        let mut pre_ctx = if self.inotify.total_watch_count() > 0 {
             Some(storage.inotify_path_context_locked(path.as_str()))
         } else {
             None
@@ -1972,9 +1983,31 @@ impl VfsState {
                 drop(storage);
                 let _drain = storage_owner::lock_drain_gate();
                 let mut storage = lock_vfs_storage();
-                storage
-                    .unlink_path_with_drain(path.as_str(), remove_dir, true)
-                    .expect("drain_held=true must finish unlink")
+                // Dropping storage invalidated the parent/sticky check, the
+                // socket rollback identity check, and the inotify context.
+                // Recheck them under the drain gate before unlinking.
+                let perm = if storage.can_skip_parent_perm_check(&path) {
+                    Ok(())
+                } else {
+                    check_parent(&mut storage, &path, request, true)
+                };
+                match perm.and_then(|()| {
+                    if rollback {
+                        check_rollback(&mut storage)
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                    Err(e) => e,
+                    Ok(()) => {
+                        if pre_ctx.is_some() {
+                            pre_ctx = Some(storage.inotify_path_context_locked(path.as_str()));
+                        }
+                        storage
+                            .unlink_path_with_drain(path.as_str(), remove_dir, true)
+                            .expect("drain_held=true must finish unlink")
+                    }
+                }
             }
         };
         response.status = status;
@@ -2356,7 +2389,7 @@ impl VfsState {
             Err(errno) => { response.status = errno; return; }
         };
         let mut storage = lock_vfs_storage();
-        let pre_old_ctx = if self.inotify.total_watch_count() > 0 {
+        let mut pre_old_ctx = if self.inotify.total_watch_count() > 0 {
             Some(storage.inotify_path_context_locked(&old_path))
         } else {
             None
@@ -2370,9 +2403,18 @@ impl VfsState {
                     drop(storage);
                     let _drain = storage_owner::lock_drain_gate();
                     storage = lock_vfs_storage();
-                    storage
-                        .rename_paths_with_drain(&old_path, &new_path, no_replace, true)
-                        .expect("drain_held=true must finish rename")
+                    // Dropping storage invalidated the permission check and
+                    // the observed victim. Recheck under the mutation gate.
+                    match check_rename_permissions(&mut storage, &old_path, &new_path, request) {
+                        Err(errno) => errno,
+                        Ok(()) => {
+                            if pre_old_ctx.is_some() {
+                                pre_old_ctx = Some(storage.inotify_path_context_locked(&old_path));
+                            }
+                            storage.rename_paths_with_drain(&old_path, &new_path, no_replace, true)
+                                .expect("drain_held=true must finish rename")
+                        }
+                    }
                 }
             },
             Err(e) => e,

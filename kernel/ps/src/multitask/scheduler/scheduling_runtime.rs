@@ -133,8 +133,8 @@ pub(super) fn release(slot: usize, identity: ObjectIdentity) {
 /// The CPUs a slot's budgeted scheduling context may be funded on, or `None`
 /// for an unbudgeted task. Placement (affinity) must stay inside this mask:
 /// admission refuses a funded dispatch on any other CPU as an unresolved
-/// observation, so a task placed there never runs. The policy is immutable for
-/// the context's life; the caller's binding pin names the live context.
+/// observation, so a task placed there never runs. Self-demotion cannot narrow
+/// this mask; the caller's binding pin names the live context.
 pub(super) fn context_cpu_mask(slot: usize) -> Option<u64> {
     let runtime = cell(slot)?.lock();
     runtime.live_identity?;
@@ -513,6 +513,12 @@ impl FundingPin {
         (self.owner_task_id, self.reply)
     }
 
+    /// True when this pin directly charges `slot`/`task_id`'s own context
+    /// rather than a reply-scoped IPC donation borrowed from another task.
+    pub(super) fn is_own_unborrowed(&self, slot: usize, task_id: u64) -> bool {
+        self.context_slot == slot && self.owner_task_id == task_id && self.reply == 0
+    }
+
     pub(super) fn charge(self, now_ns: u64, elapsed_ns: u64) -> (u64, ChargeOutcome) {
         let (context, domain) =
             charge_published_stamp_pair(self.stamp, self.cpu, now_ns, elapsed_ns, self.reply)
@@ -567,6 +573,137 @@ pub(super) fn close_for_reclaim(slot: usize, identity: ObjectIdentity) -> bool {
     }
     runtime.closing = true;
     runtime.active_intervals == 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct UserDomainRebind {
+    pub(super) policy: SchedulingContextPolicy,
+    pub(super) domain_slot: usize,
+    pub(super) domain_generation: u32,
+    pub(super) stamp: PagerChargeStamp,
+}
+
+fn find_user_workload_domain(cpu: usize) -> Option<(usize, u32, SchedulingContextPolicy)> {
+    let cpu_bit = 1_u64.checked_shl(u32::try_from(cpu).ok()?)?;
+    for slot in 0..MAX_SCHEDULING_DOMAINS {
+        let runtime = domain_cell(slot)?.lock();
+        let Some(policy) = runtime.policy else {
+            continue;
+        };
+        if policy.domain == rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN
+            && policy.criticality == 0
+            && policy.cpu_mask & cpu_bit != 0
+            && runtime.generation != 0
+            && runtime.bank(cpu).is_some()
+        {
+            return Some((slot, runtime.generation, policy));
+        }
+    }
+    None
+}
+
+fn validate_user_domain_rebind(
+    runtime: &ContextBudgetRuntime,
+    identity: ObjectIdentity,
+    cpu: usize,
+    expected_active_intervals: u32,
+) -> Option<(usize, u32, SchedulingContextPolicy, usize, u32, SchedulingContextPolicy, BudgetState)> {
+    if runtime.live_identity != Some(identity)
+        || runtime.closing
+        || runtime.active_intervals != expected_active_intervals
+    {
+        return None;
+    }
+    let old_policy = runtime.policy?;
+    let old_slot = usize::from(runtime.domain_slot?);
+    let old_generation = runtime.domain_generation?;
+    if old_policy.domain == rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN
+        || old_policy.criticality == 0
+    {
+        return None;
+    }
+    let (new_slot, new_generation, new_policy) = find_user_workload_domain(cpu)?;
+    if old_slot == new_slot || old_policy.cpu_mask & !new_policy.cpu_mask != 0 {
+        return None;
+    }
+    let mut next_budget = runtime.budget?;
+    if !next_budget.set_policy_preserving_usage(new_policy) {
+        return None;
+    }
+    Some((
+        old_slot,
+        old_generation,
+        old_policy,
+        new_slot,
+        new_generation,
+        new_policy,
+        next_budget,
+    ))
+}
+
+/// Transfer membership and, if present, the sole original executing pin. Never
+/// create a fresh grant or let a second interval retain an obsolete stamp.
+/// Lock order: registry57 → context48 → domain49 (one domain at a time).
+pub(super) fn rebind_to_user_domain(
+    slot: usize,
+    identity: ObjectIdentity,
+    cpu: usize,
+    own: Option<&mut FundingPin>,
+) -> Option<UserDomainRebind> {
+    let cell = cell(slot)?;
+    super::domain_admission::with(|_turn| {
+        let mut runtime = cell.lock();
+        let (old_slot, old_generation, old_policy, new_slot, new_generation, new_policy, next_budget) =
+            validate_user_domain_rebind(&runtime, identity, cpu, u32::from(own.is_some()))?;
+        let domain_index = u16::try_from(new_slot).ok()?;
+        if let Some(pin) = own.as_ref() {
+            if pin.context_slot != slot || pin.domain_slot != old_slot || pin.cpu != cpu
+                || pin.reply != 0 || pin.stamp.domain_generation != u64::from(old_generation)
+            {
+                return None;
+            }
+        }
+        {
+            let mut new_domain = domain_cell(new_slot)?.lock();
+            if new_domain.generation != new_generation
+                || new_domain.policy != Some(new_policy)
+                || new_domain.bank(cpu).is_none()
+            {
+                return None;
+            }
+            let members = new_domain.members.checked_add(1)?;
+            new_domain.active_intervals = new_domain.active_intervals.checked_add(runtime.active_intervals)?;
+            new_domain.members = members;
+        }
+        if own.is_some() {
+            let mut old = domain_cell(old_slot).expect("lost pinned domain").lock();
+            assert_eq!(old.generation, old_generation);
+            old.active_intervals = old.active_intervals.checked_sub(1).expect("lost domain pin");
+        }
+        release_domain_member(old_slot, old_generation, old_policy);
+        runtime.policy = Some(new_policy);
+        runtime.domain_slot = Some(domain_index);
+        runtime.domain_generation = Some(new_generation);
+        runtime.budget = Some(next_budget);
+        let stamp = PagerChargeStamp {
+            context_slot: identity.slot(),
+            context_generation: identity.generation(),
+            scheduling_domain: new_policy.domain,
+            domain_generation: u64::from(new_generation),
+            policy_epoch: new_policy.policy_epoch,
+            period_ns: new_policy.period_ns,
+        };
+        if let Some(pin) = own {
+            pin.domain_slot = new_slot;
+            pin.stamp = stamp;
+        }
+        Some(UserDomainRebind {
+            policy: new_policy,
+            domain_slot: new_slot,
+            domain_generation: new_generation,
+            stamp,
+        })
+    })
 }
 
 pub(super) fn pin_published_funding(

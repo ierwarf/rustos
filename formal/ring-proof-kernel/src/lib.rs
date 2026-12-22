@@ -11,6 +11,8 @@
 #![allow(dead_code, unused_imports)]
 // The Loom/Shuttle DVM waiter lane retains the production fallible Box allocation.
 #![cfg_attr(test, feature(allocator_api))]
+// Kani's pinned toolchain predates stabilization of MaybeUninit slice helpers used by dirty_cache.rs.
+#![cfg_attr(kani, feature(maybe_uninit_slice, maybe_uninit_write_slice))]
 
 extern crate alloc;
 
@@ -713,3 +715,43 @@ mod w3_svc_civil_date_kani;
 mod w3_svc_canvas_geometry_kani;
 #[cfg(kani)]
 mod w3_svc_pe_runtime_kani;
+
+// w13: Wave 13 concurrency proofs (formal/ring-proofs.d/w13_concurrency.tsv).
+#[cfg(test)]
+pub mod w13_idle_poll {
+    pub mod sv {
+        include!("w13_idle_poll_shim.rs");
+        include!(concat!(env!("OUT_DIR"), "/mods_shuttle_w13_idle_poll.rs"));
+    }
+}
+#[cfg(test)]
+pub mod w13_vfs_attr {
+    pub mod sv {
+        include!("w13_vfs_attr_shim.rs");
+        include!(concat!(env!("OUT_DIR"), "/mods_shuttle_w13_vfs_attr.rs"));
+    }
+}
+#[cfg(test)]
+mod w13_concurrency;
+
+// w13_kani: Wave 13 Kani proofs (formal/ring-proofs.d/w13_kani.tsv).
+#[cfg(kani)]
+pub mod w13_kani_src {
+    include!(concat!(env!("OUT_DIR"), "/mods_kani_w13_kani.rs"));
+}
+#[cfg(kani)]
+pub mod w13_kani_vfs_attr {
+    pub mod kv {
+        include!("w13_kani_vfs_attr_shim.rs");
+        include!(concat!(env!("OUT_DIR"), "/mods_kani_w13_kani_vfs_attr.rs"));
+    }
+}
+#[cfg(kani)]
+pub mod w13_kani_symlink {
+    pub mod kv {
+        include!("w13_kani_symlink_shim.rs");
+        include!(concat!(env!("OUT_DIR"), "/mods_kani_w13_kani_symlink.rs"));
+    }
+}
+#[cfg(kani)]
+mod w13_kani;

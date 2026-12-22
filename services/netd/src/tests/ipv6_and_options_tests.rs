@@ -21,6 +21,8 @@ fn loopback_test_state() -> NetState {
         closing: Vec::new(),
         readiness_dirty: false,
         last_timer_sweep: StdInstant::now(),
+        listeners: HashMap::new(),
+        has_deferred_listener_arm: false,
     };
     stack.poll_budget(4, &mut state.terminations);
     state.inet = Some(stack);
@@ -36,7 +38,7 @@ fn insert_inet_sock(state: &mut NetState, token: u64, domain: u64, type_: u64) {
             refs: 1,
             options: SocketOptions::inet_default(),
             transport,
-            tcp_listener: None,
+            listening: false,
             local: None,
             peer: None,
             received: None,
@@ -752,7 +754,8 @@ fn simultaneous_connects_within_backlog_are_all_queued_without_a_listener_poll()
         0
     );
     assert_eq!(inet_tcp::listen_tcp_in_state(&mut state, listener, 8), 0);
-    let clients: Vec<u64> = (1..=5).map(|i| 0x90_0100 + i).collect();
+    assert_eq!(state.inet.as_ref().unwrap().listeners[&listener].handles.len(), 1);
+    let clients: Vec<u64> = (1..=8).map(|i| 0x90_0100 + i).collect();
     for &client in &clients {
         insert_inet_sock(&mut state, client, linux_abi::AF_INET, linux_abi::SOCK_STREAM);
         let status = inet_tcp::begin_inet_connect_in_state(
@@ -769,13 +772,35 @@ fn simultaneous_connects_within_backlog_are_all_queued_without_a_listener_poll()
     for _ in 0..4 {
         { let ShardState { inet, terminations, .. } = &mut state; inet.as_mut().unwrap().poll_budget(16, terminations); }
     }
-    let mut refused = 0;
     for &client in &clients {
-        if inet_tcp::inet_connect_status(&mut state, client) == libc::ECONNREFUSED {
-            refused += 1;
-        }
+        assert_eq!(inet_tcp::inet_connect_status(&mut state, client), 0);
     }
-    assert_eq!(refused, 0, "{refused} of 5 connects within backlog 8 were refused");
+    let stack = state.inet.as_ref().unwrap();
+    let queue = &stack.listeners[&listener];
+    assert_eq!(queue.handles.len(), 8);
+    assert!(queue.handles.iter().all(|&h| stack.sockets.get::<tcp::Socket>(h).state() == tcp::State::Established));
+    // Shrinking a full queue must not discard completed opens. Growing it
+    // again restores exactly one passive socket, not a second full backlog.
+    assert_eq!(inet_tcp::listen_tcp_in_state(&mut state, listener, 2), 0);
+    assert_eq!(state.inet.as_ref().unwrap().listeners[&listener].handles.len(), 8);
+    assert_eq!(inet_tcp::listen_tcp_in_state(&mut state, listener, 16), 0);
+    let stack = state.inet.as_ref().unwrap();
+    assert_eq!(stack.listeners[&listener].handles.len(), 9);
+    let spare = *stack.listeners[&listener].handles.back().unwrap();
+    assert_eq!(stack.sockets.get::<tcp::Socket>(spare).state(), tcp::State::Listen);
+    for enabled in [1, 0] {
+        assert_eq!(set_inet_int_option(&mut state, listener, linux_abi::SOL_SOCKET,
+                                       linux_abi::SO_KEEPALIVE, enabled), 0);
+        let stack = state.inet.as_ref().unwrap();
+        assert_eq!(stack.sockets.get::<tcp::Socket>(spare).keep_alive().is_some(), enabled != 0);
+        assert_eq!(stack.listeners[&listener].options.keepalive, enabled != 0);
+    }
+    assert_eq!(inet_tcp::listen_tcp_in_state(&mut state, listener, 8), 0);
+    let stack = state.inet.as_ref().unwrap();
+    assert_eq!(stack.listeners[&listener].handles.len(), 8);
+    assert!(stack.listeners[&listener].handles.iter().all(|&h| {
+        stack.sockets.get::<tcp::Socket>(h).state() == tcp::State::Established
+    }));
 }
 
 #[test]

@@ -468,6 +468,38 @@ impl BudgetState {
         self.refills.next_eligible_ns()
     }
 
+    /// Change domain metadata, not the thread's existing sporadic-server cap.
+    /// Switching a partially spent context to the domain's 100%-share fast
+    /// path would both restore full credit and later pay its pending refills.
+    pub(super) fn set_policy_preserving_usage(
+        &mut self,
+        policy: SchedulingContextPolicy,
+    ) -> bool {
+        if !policy.is_valid()
+            || policy.criticality != 0
+            || policy.period_ns != self.policy.period_ns
+            || policy.budget_ns < self.policy.budget_ns
+            || policy.refill_capacity < self.policy.refill_capacity
+        {
+            return false;
+        }
+        let Some(pending) = self.refills.total_ns() else {
+            return false;
+        };
+        let Some(total) = self.available_ns.checked_add(pending) else {
+            return false;
+        };
+        if total != self.policy.budget_ns {
+            return false;
+        }
+        self.policy = SchedulingContextPolicy {
+            budget_ns: self.policy.budget_ns,
+            refill_capacity: self.policy.refill_capacity,
+            ..policy
+        };
+        true
+    }
+
     pub(super) fn is_eligible(&self, now_ns: u64) -> bool {
         self.available_ns != 0
             || self
@@ -663,6 +695,25 @@ impl SchedulingContext {
                 domain_generation,
             )
         {
+            return false;
+        }
+        self.policy = Some(policy);
+        self.domain_slot = Some(domain_slot);
+        self.domain_generation = Some(domain_generation);
+        true
+    }
+
+    pub(super) fn rebind_admitted(
+        &mut self,
+        expected: ObjectIdentity,
+        policy: SchedulingContextPolicy,
+        domain_slot: usize,
+        domain_generation: u32,
+    ) -> bool {
+        let Ok(domain_slot) = u16::try_from(domain_slot) else {
+            return false;
+        };
+        if self.identity != expected || domain_generation == 0 {
             return false;
         }
         self.policy = Some(policy);

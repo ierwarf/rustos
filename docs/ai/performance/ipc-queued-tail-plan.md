@@ -217,6 +217,31 @@ largest removable cost. Accept a measured improvement larger than repeat
 noise with correctness and no reproducible regression in the relevant p99 or
 ordinary fallback; no fixed saving, floor or benchmark-only fast route.
 
+## Current service queue architecture (2026-12-21)
+
+`ipc_ops::publish_queued_call` is the single publication boundary for ordinary
+service bytes, register fallback, timed user calls and descriptor service
+transfers. Materialize a borrowed buffer once, after raw-context refusal.
+Reserve priority and scheduling-context custody on **each** attempt, cancel
+on rejection, and reuse the returned allocation only for that attempt's
+queue saturation. `queue_full_hits` is telemetry, not admission evidence.
+A published receipt supplies the exact reply, reserved receiver and process
+hint. Ordinary wake and direct switch have separate collectors but never
+republish or restart the deadline. The register continuation remains pinned
+to its original frame. See [IPC](../abi/ipc.md).
+
+One netd v12 cleanup call pipelines earlier ACKs ahead of new CLOSEs for a
+single epoch. Netd descriptor transfers may offer a direct switch only while
+there are no unclaimed final CLOSEs at admission. This is not a service
+priority, wait for reclamation or permission to bypass the queue. Transport
+correctness is independent of this snapshot. Other service transfers keep
+ordinary wake. A blanket direct switch traded creation p50 for unstable
+lifecycle p99. The shared publisher fixes ambiguous backpressure but does
+not establish a full-pressure latency win. See the [paired results and failed
+boots](../../benchmarks/perf-wave-2026-12-20.md#shared-publication--final-comparison).
+Next attribution must correlate receipt → first receiver run, cleanup claim
+and replay settlement on the same operation, including host descheduling.
+
 ## 5. Implemented Q0–Q4 & T0–T3 results (2026-11-28)
 
 ### Implemented changes

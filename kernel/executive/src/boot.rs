@@ -109,28 +109,26 @@ fn write_panic_site_marker(info: &PanicInfo<'_>) {
         emergency_debugcon_bytes(b"\n!PANIC-SITE:<unknown>\n");
         return;
     };
-    emergency_debugcon_bytes(b"\n!PANIC-SITE:");
-    for shift in (0..8).rev() {
-        let nibble = ((location.line() >> (shift * 4)) & 0xf) as usize;
-        emergency_debugcon_bytes(&[HEX[nibble]]);
+    let mut prefix = *b"\n!PANIC-SITE:00000000:";
+    for (shift, digit) in prefix[13..21].iter_mut().rev().enumerate() {
+        *digit = HEX[((location.line() >> (shift * 4)) & 0xf) as usize];
     }
-    emergency_debugcon_bytes(b":");
+    emergency_debugcon_bytes(&prefix);
     emergency_debugcon_bytes(location.file().as_bytes());
     emergency_debugcon_bytes(b"\n");
 }
 
 fn emergency_debugcon_bytes(bytes: &[u8]) {
-    for &byte in bytes {
-        // SAFETY: port 0xE9 is the QEMU/Bochs debug console; a byte write has
-        // no memory effect and is ignored on hardware without the device.
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") 0x00e9_u16,
-                in("al") byte,
-                options(nomem, nostack, preserves_flags)
-            );
-        }
+    // SAFETY: same byte port as the normal sink; RSI/RCX cover this live
+    // slice, DF is clear by ABI. Keep the panic path lock- and queue-free.
+    unsafe {
+        core::arch::asm!(
+            "rep outsb",
+            in("dx") 0x00e9_u16,
+            inout("rsi") bytes.as_ptr() => _,
+            inout("rcx") bytes.len() => _,
+            options(nostack, preserves_flags)
+        );
     }
 }
 
@@ -150,7 +148,7 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
     };
 
     io_services::gui_init(boot_info_ptr);
-    debug::init(boot_info_ptr);
+    debug::init(mm_api::paging::kernel_virtual_to_physical_addr);
     boot_log!(
         debug::LogLevel::Info,
         100,
@@ -765,7 +763,7 @@ pub(crate) fn finalize_kernel_initialization() {
     flow_info(14, "kernel finalize: DVM-only driver topology active");
 
     if debug::background_debugcon_supported() {
-        // Lowest useful fair share (load ~88 of 1024): every debugcon byte is a VM
+        // Lowest useful fair share (load ~88 of 1024): port output can cause a VM
         // exit, so a full-weight drain took ~40% of a vCPU from the services it
         // reports on. It still gets all idle time.
         ps_api::Thread::new(tasks::nucleus_debugcon_task, 10).start();

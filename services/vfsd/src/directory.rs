@@ -4,12 +4,71 @@
 //! a disjoint high range so a mount appearing/disappearing never rebases them.
 //! Cookies are opaque, signed-positive `d_off` values, not entry counts.
 
+use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 pub const FILE_COOKIE_BASE: u64 = 1 << 62;
 
 pub fn backing_cookie(position: u64) -> Option<u64> {
     (position > 0 && position < FILE_COOKIE_BASE).then(|| FILE_COOKIE_BASE + position)
+}
+
+/// A packed page lives and dies with the listing that produced it. Only
+/// complete, unfiltered listings fit here: never memoize a short buffer,
+/// a visibility decision or EOF independently of the backing snapshot.
+pub struct CachedDirectory<T> {
+    entries: Vec<T>,
+    packed: Option<(Vec<u8>, u64)>,
+}
+
+impl<T> CachedDirectory<T> {
+    pub fn new(entries: Vec<T>) -> Self {
+        Self { entries, packed: None }
+    }
+
+    pub fn entries(&self) -> &[T] {
+        &self.entries
+    }
+
+    pub fn unfiltered_page<E>(
+        &mut self,
+        cursor: u64,
+        dest: &mut [u8],
+        position: impl Fn(&T) -> u64,
+        render: impl FnOnce(&[T], &mut [u8]) -> Result<(usize, u64), E>,
+    ) -> Result<(usize, u64), E> {
+        if cursor == 0 {
+            if let Some((bytes, end)) = &self.packed {
+                if bytes.len() <= dest.len() {
+                    dest[..bytes.len()].copy_from_slice(bytes);
+                    return Ok((bytes.len(), *end));
+                }
+            }
+        }
+        let suffix = backing_suffix(&self.entries, cursor, &position);
+        if suffix.is_empty() {
+            return Ok((0, cursor));
+        }
+        let (written, end) = render(suffix, dest)?;
+        // At most one extra page per LRU slot (1 MiB overall).
+        if cursor == 0 && written != 0 && written <= 4096
+            && suffix.last().and_then(|entry| backing_cookie(position(entry))) == Some(end)
+        {
+            self.packed = Some((dest[..written].to_vec(), end));
+        }
+        Ok((written, end))
+    }
+}
+
+/// Seek an ordered backing snapshot without replaying the entire prefix on
+/// every page. Positions are stable stream offsets, not dense entry indices.
+/// Namespace cookies precede all backing positions, even after a remount.
+pub fn backing_suffix<T>(entries: &[T], after: u64, position: impl Fn(&T) -> u64) -> &[T] {
+    if after < FILE_COOKIE_BASE {
+        return entries;
+    }
+    let start = entries.partition_point(|entry| position(entry) <= after - FILE_COOKIE_BASE);
+    &entries[start..]
 }
 
 /// Emit namespace entries first; they shadow backing names for every backend.
@@ -31,6 +90,32 @@ pub fn visit_merged<T, E>(
         let Some(cookie) = backing_cookie(position) else { continue };
         if cookie > after && !namespace.iter().any(|(_, overlay)| shadows(overlay, &entry))
             && !visit(cookie, &entry)?
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Like [`visit_merged`], but pairs owned namespace entries with borrowed
+/// backing items so callers avoid allocating a temporary `Vec<(u64, &T)>`.
+pub fn visit_merged_borrowed<'a, T: 'a, E>(
+    after: u64,
+    namespace: &[(u64, T)],
+    backing: impl IntoIterator<Item = (u64, &'a T)>,
+    shadows: impl Fn(&T, &T) -> bool,
+    mut visit: impl FnMut(u64, &T) -> Result<bool, E>,
+) -> Result<(), E> {
+    for (cookie, entry) in namespace {
+        if *cookie > after && !visit(*cookie, entry)? {
+            return Ok(());
+        }
+    }
+    for (position, entry) in backing {
+        let Some(cookie) = backing_cookie(position) else { continue };
+        if cookie > after
+            && !namespace.iter().any(|(_, overlay)| shadows(overlay, entry))
+            && !visit(cookie, entry)?
         {
             break;
         }
@@ -76,6 +161,42 @@ mod tests {
     }
 
     #[test]
+    fn packed_page_requires_a_complete_rewind_and_dies_with_the_listing() {
+        let mut cached = CachedDirectory::new(alloc::vec![32, 96]);
+        let render = |entries: &[u64], out: &mut [u8]| -> Result<_, ()> {
+            let n = entries.len().min(out.len());
+            for (byte, &cookie) in out.iter_mut().zip(entries) { *byte = cookie as u8; }
+            Ok((n, backing_cookie(entries[n - 1]).unwrap()))
+        };
+        let mut buf = [0; 3];
+        let first = (1, FILE_COOKIE_BASE + 32);
+        let full = (2, FILE_COOKIE_BASE + 96);
+        assert_eq!(cached.unfiltered_page(0, &mut buf[..1], |v| *v, render), Ok(first));
+        assert_eq!(cached.unfiltered_page(0, &mut buf, |v| *v, render), Ok(full));
+        buf.fill(0xaa);
+        assert_eq!(cached.unfiltered_page::<()>(0, &mut buf, |v| *v, |_, _| panic!()), Ok(full));
+        assert_eq!(buf, [32, 96, 0xaa]);
+        assert_eq!(cached.unfiltered_page(0, &mut buf[..1], |v| *v, render), Ok(first));
+        assert_eq!(cached.unfiltered_page(first.1, &mut buf, |v| *v, render), Ok((1, full.1)));
+        assert_eq!(cached.unfiltered_page(full.1, &mut buf, |v| *v, render), Ok((0, full.1)));
+        let mut replaced = CachedDirectory::new(alloc::vec![32, 128]);
+        assert_eq!(replaced.unfiltered_page(full.1, &mut buf, |v| *v, render), Ok((1, FILE_COOKIE_BASE + 128)));
+    }
+
+    #[test]
+    fn cached_page_seek_respects_sparse_positions_deleted_entries_and_eof() {
+        let entries = [32, 96, 4096, 4128];
+        for (after, start) in [
+            (0, 0), (42, 0), (FILE_COOKIE_BASE, 0),
+            (FILE_COOKIE_BASE + 32, 1), (FILE_COOKIE_BASE + 64, 1),
+            (FILE_COOKIE_BASE + 4096, 3), (FILE_COOKIE_BASE + 4128, 4),
+            (i64::MAX as u64, 4),
+        ] {
+            assert_eq!(backing_suffix(&entries, after, |&pos| pos), &entries[start..]);
+        }
+    }
+
+    #[test]
     fn overlay_shadows_backing_and_mutations_do_not_rebase_the_cursor() {
         let mut page = alloc::vec::Vec::new();
         let mut visit = |cookie, name: &&'static str| {
@@ -89,6 +210,25 @@ mod tests {
         visit_merged(FILE_COOKIE_BASE + 64, &[(5, "other")], [(96, "b")],
             |a, b| a == b, |cookie, name| { page.push((cookie, *name)); Ok::<_, ()>(true) }).unwrap();
         assert_eq!(page, [(FILE_COOKIE_BASE + 96, "b")]);
+    }
+
+    #[test]
+    fn visit_merged_borrowed_matches_owned_overlay_semantics() {
+        let overlay = [(4, "data")];
+        let backing = [(32, "DATA"), (64, "a"), (96, "b")];
+        let mut page = alloc::vec::Vec::new();
+        visit_merged_borrowed(
+            0,
+            &overlay,
+            backing.iter().map(|(cookie, entry)| (*cookie, entry)),
+            |a, b| a.eq_ignore_ascii_case(b),
+            |cookie, name| {
+                page.push((cookie, *name));
+                Ok::<_, ()>(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(page, [(4, "data"), (FILE_COOKIE_BASE + 64, "a"), (FILE_COOKIE_BASE + 96, "b")]);
     }
 
     #[test]

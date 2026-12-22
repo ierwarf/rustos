@@ -539,21 +539,27 @@ pub(crate) enum UiThreadRole {
     Protocol,
     DisplayPolicy,
     Watchdog,
+    /// Dedicated input-event reader; retains the budgeted service class so
+    /// helper demotion cannot delay input ingestion without starving User work.
+    InputReader,
     BootstrapGpu,
     BootstrapDesktop,
 }
 
 impl UiThreadRole {
     const fn retains_boot_class(self) -> bool {
-        matches!(self, Self::BootstrapGpu | Self::BootstrapDesktop)
+        matches!(
+            self,
+            Self::InputReader | Self::BootstrapGpu | Self::BootstrapDesktop
+        )
     }
 }
 
 /// The only production thread-spawn boundary in uiserver. A role is selected
 /// before the child can execute service work, so inherited process priority
-/// never becomes implicit authority. Only the bounded GPU initializer and
-/// first-scene desktop seed may retain boot class; the desktop seed explicitly
-/// self-demotes before the optional full background build.
+/// never becomes implicit authority. Only the dedicated input reader, bounded
+/// GPU initializer, and first-scene desktop seed may retain boot class; the
+/// desktop seed explicitly self-demotes before the optional full background build.
 pub(crate) fn spawn_ui_thread<F, T>(
     role: UiThreadRole,
     name: impl Into<String>,

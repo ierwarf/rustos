@@ -81,6 +81,13 @@ pub(super) mod udp_stock {
 
     pub(super) const TARGET: usize = 8;
     pub(super) const MAX_STOCK: usize = 16;
+    const LOW_WATER: usize = TARGET / 2;
+
+    /// Thread creation crosses procd. Start before receiving bind requests,
+    /// not while holding the directory, port and packet-owner locks.
+    pub(in crate) fn start_refill() {
+        let _ = stock();
+    }
     /// Coalesce window before the background worker allocates replacement
     /// sockets. Short-lived `bind()`/`close()` cycles return recycled sockets
     /// well inside this window, avoiding 336 KiB alloc/zero/free churn.
@@ -103,7 +110,7 @@ pub(super) mod udp_stock {
         static REFILL_STARTED: OnceLock<()> = OnceLock::new();
         let stock = STOCK.get_or_init(|| Stock {
             state: Mutex::new(StockState {
-                ready: Vec::new(),
+                ready: Vec::with_capacity(MAX_STOCK),
                 urgent: false,
             }),
             refill: Condvar::new(),
@@ -221,10 +228,13 @@ pub(super) mod udp_stock {
         let taken = {
             let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
             let taken = state.ready.pop();
-            if taken.is_none() {
+            // Hysteresis: an isolated bind/close cycles TARGET -> TARGET-1
+            // -> TARGET. Waking at TARGET-1 made every such bind pay for
+            // a condvar wake even if no allocation was necessary.
+            if taken.is_none() && !state.urgent {
                 state.urgent = true;
                 stock.refill.notify_one();
-            } else if state.ready.len() < TARGET {
+            } else if state.ready.len() == LOW_WATER {
                 stock.refill.notify_one();
             }
             taken
@@ -625,7 +635,8 @@ fn bind_in_cluster_inner(
             local: IpEndpoint,
         },
     }
-    let outcome = cluster.ports.with_lock(|ports| {
+    let outcome: Outcome = {
+        let mut ports = cluster.ports.lock();
         let mut state = cluster.lock_shard(shard_id);
         let socket = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
         if !socket.transport.is_datagram() {
@@ -739,48 +750,53 @@ fn bind_in_cluster_inner(
                     remote: None,
                 };
                 inet_sock.flow_keys.push(flow_key);
-                return Ok(Outcome::Migrate {
+                Outcome::Migrate {
                     inet_sock,
                     udp_sock,
                     target_shard,
                     flow_key,
                     local,
-                });
+                }
+            } else {
+                let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
+                socket.local = Some(local);
+                socket.port_registered = true;
+                // Freshly bound UDP sockets have no queued packets or timers.
+                state.suppress_local_work_wake();
+                let flow_route = if cluster.shard_count() > 1 {
+                    let flow_key = FlowKey {
+                        proto: 17,
+                        local,
+                        remote: None,
+                    };
+                    state.add_local_flow(flow_key);
+                    if let Some(s) = state.inet_sockets.get_mut(&token) {
+                        s.flow_keys.push(flow_key);
+                    }
+                    Some((shard_id, flow_key))
+                } else {
+                    None
+                };
+                // Release `ports` before broker attach/route syscalls so
+                // unrelated binds proceed, while keeping this shard lock held
+                // to avoid a second lock_shard acquisition.
+                drop(ports);
+                attach_and_sync_udp_after_bind(&mut state, token, local.port);
+                Outcome::Done {
+                    attach_udp: None,
+                    flow_route,
+                }
             }
-        }
-        {
+        } else {
             let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
             socket.local = Some(local);
             socket.port_registered = true;
+            Outcome::Done {
+                attach_udp: None,
+                flow_route: None,
+            }
         }
-        if matches!(transport, InetTransport::Udp(_)) {
-            // Freshly bound UDP sockets have no queued packets or timers; the
-            // udp_rx attach and route broker syscalls run after releasing `ports`.
-            state.suppress_local_work_wake();
-            let flow_route = if cluster.shard_count() > 1 {
-                let flow_key = FlowKey {
-                    proto: 17,
-                    local,
-                    remote: None,
-                };
-                state.add_local_flow(flow_key);
-                if let Some(s) = state.inet_sockets.get_mut(&token) {
-                    s.flow_keys.push(flow_key);
-                }
-                Some((shard_id, flow_key))
-            } else {
-                None
-            };
-            return Ok(Outcome::Done {
-                attach_udp: Some((shard_id, local.port)),
-                flow_route,
-            });
-        }
-        Ok(Outcome::Done {
-            attach_udp: None,
-            flow_route: None,
-        })
-    })?;
+    };
 
     match outcome {
         Outcome::Done {
@@ -825,6 +841,9 @@ fn bind_in_cluster_inner(
 }
 
 fn attach_and_sync_udp_after_bind(state: &mut NetState, token: u64, port: u16) {
+    if !udp_rx::enabled() {
+        return;
+    }
     let Some(socket) = state.inet_sockets.get(&token) else {
         return;
     };
@@ -935,7 +954,7 @@ fn bind_in_state(state: &mut NetState, token: u64, mut local: IpEndpoint) -> Res
                         s.options.ipv6_only,
                         s.options.reuse_addr,
                         s.options.reuse_port,
-                        s.tcp_listener.is_some(),
+                        s.listening,
                         ep,
                     )
                 })
@@ -1968,7 +1987,7 @@ mod tests {
             refs: 1,
             options: SocketOptions::default(),
             transport,
-            tcp_listener: None,
+            listening: false,
             local: None,
             peer: Some(source),
             received: Some(ReceivedPacket {
@@ -2104,6 +2123,8 @@ mod connect_tests {
             closing: Vec::new(),
             readiness_dirty: false,
             last_timer_sweep: StdInstant::now(),
+            listeners: HashMap::new(),
+            has_deferred_listener_arm: false,
         };
         let transport = add_socket(&mut stack, linux_abi::SOCK_DGRAM, 17);
         let mut state = NetState::new();
@@ -2114,7 +2135,7 @@ mod connect_tests {
                 refs: 1,
                 options: SocketOptions::default(),
                 transport,
-                tcp_listener: None,
+                listening: false,
                 local: None,
                 peer: None,
                 received: None,
@@ -2340,7 +2361,7 @@ mod connect_tests {
                 refs: 1,
                 options: SocketOptions { reuse_port: true, ..SocketOptions::inet_default() },
                 transport: InetTransport::Udp(h2),
-                tcp_listener: None,
+                listening: false,
                 local: Some(IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 5100)),
                 peer: None,
                 received: None,
@@ -2372,7 +2393,7 @@ mod connect_tests {
                     refs: 1,
                     options: SocketOptions::inet_default(),
                     transport,
-                    tcp_listener: None,
+                    listening: false,
                     local: None,
                     peer: None,
                     received: None,

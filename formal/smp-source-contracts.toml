@@ -132,7 +132,7 @@ path = "kernel/ps/src/multitask/scheduler/dispatcher/maintenance.rs"
 tokens = ["struct MigrationFrame<'a>", "turn: &'a CpuDispatchTurn", "token: frame_publication::StableFrameToken", "_reader: stack_resources::frame_readers::FrameReader<'a>", "fn transfer(", "frame_publication::pin_for_identity(token, id)", "frame_readers::acquire(&pin, cpu)", "context_validation::validate_published_saved_context", "MigrationFrame { turn, token, id, source, _reader: reader }", "runqueue::rehome_queued_frame(&frame", "drop(frame)", "drop(pin)", "request_target_reschedule(cpu)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/ipc_handoff.rs"
-tokens = ["fn rehome_queued_frame(", "frame: &super::super::dispatcher::maintenance::MigrationFrame", "owner.generation != frame.token.owner_generation", "RUN_QUEUES[source_cpu].inner.lock()", "!source.contains(slot) || !frame.is_current()", "with_rehome_admission(slot, target_cpu, None", "if !frame.is_current()", "transition(slot, owner, OwnerEvent::Rehome, Some(target_cpu))", "source.remove(slot, weight)", "publish_load(&mut source)", "drop(source)", "publish_migration(committed, weight)"]
+tokens = ["fn rehome_queued_frame(", "frame: &super::super::dispatcher::maintenance::MigrationFrame", "owner.generation != frame.token.owner_generation", "RUN_QUEUES[source_cpu].inner.try_lock()", "return RemoteWakeOutcome::Rejected;", "!source.contains(slot) || !frame.is_current()", "with_rehome_admission(slot, target_cpu, None", "if !frame.is_current()", "transition(slot, owner, OwnerEvent::Rehome, Some(target_cpu))", "source.remove(slot, weight)", "publish_load(&mut source)", "drop(source)", "publish_migration(committed, weight)"]
 
 # Actual selected transaction retains UID/frame/funding, with final epoch
 # qualification inside BOTH resource-excluded owner CAS branches. These are
@@ -1027,7 +1027,9 @@ tokens = [
 # What this sequence pins is unchanged: admission is sampled before the IPC slot
 # lock is taken. The admission helper returns before this file enters IPC.
     "ipc_call_admission::reserve(task_id)?",
-    "enqueue_endpoint_call_with_handles_priority_custody_in_group(",
+    "enqueue_endpoint_call_with_handles_priority_custody_owned(",
+    "admission.scheduling_context,",
+    "multitask::current_user_job_charge_group(),",
 # The cold producer now retains original Current/funding/receiver and a single
 # exact endpoint pending phase through billing-before-wake and optional FIFO.
 # It never arms the sender; raw callers refuse before IPC publication and a

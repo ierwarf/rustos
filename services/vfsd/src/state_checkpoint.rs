@@ -388,6 +388,7 @@ impl VfsStorage {
         if self.cache_generation != self.mount_generation {
             self.metadata_cache.clear();
             self.metadata_cache_lru.clear();
+            self.metadata_neg_ancestors.clear();
             self.dir_entries_cache.clear();
             self.dir_entries_cache_lru.clear();
             self.file_bytes_cache.clear();

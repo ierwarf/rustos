@@ -155,7 +155,7 @@ pub(super) fn handle_getsockopt_in_state(
                         return write_timeval_opt(response, socket.options.snd_timeout);
                     }
                     linux_abi::SO_ACCEPTCONN => {
-                        if socket.tcp_listener.is_some() {
+                        if socket.listening {
                             1
                         } else {
                             match socket.transport {
@@ -367,6 +367,26 @@ pub(super) fn handle_setsockopt_in(cluster: &ShardCluster, request: &NetdIpcRequ
 }
 
 pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
+    let status = set_option(state, request);
+    if status == 0 {
+        if let Some(stack) = state.inet.as_mut() {
+            if let Some(listener) = stack.listeners.get_mut(&request.socket_token) {
+                // The public primary can be an older pending open. Update
+                // every armed slot as well as the future refill template.
+                listener.options = state.inet_sockets[&request.socket_token].options;
+                for &handle in &listener.handles {
+                    let sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+                    if sock.state() == tcp::State::Listen {
+                        inet_tcp::configure_accepted_or_listening_tcp(sock, listener.options);
+                    }
+                }
+            }
+        }
+    }
+    status
+}
+
+fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
     if (request.arg1 == libc::SOL_IP as u64 && request.arg2 == libc::IP_RECVERR as u64)
         || (request.arg1 == linux_abi::IPPROTO_IPV6 && request.arg2 == linux_abi::IPV6_RECVERR)
     {
@@ -859,7 +879,7 @@ fn write_tcp_info_opt(
     response: &mut NetdIpcResponse,
 ) -> i32 {
     let mut info = [0_u8; TCP_INFO_LEN];
-    let (tcpi_state, rcv_space) = if socket.tcp_listener.is_some() {
+    let (tcpi_state, rcv_space) = if socket.listening {
         (10_u8, socket.options.recv_buffer.max(0) as u32)
     } else if let Some(stack) = stack {
         let tcp_sock = stack.sockets.get::<tcp::Socket>(tcp_handle);
@@ -935,7 +955,7 @@ pub(super) fn handle_ioctl_in_state(
             0
         };
         let socket = &state.inet_sockets[&request.socket_token];
-        if socket.tcp_listener.is_some() {
+        if socket.listening {
             return libc::EINVAL;
         }
         let available = match socket.transport {

@@ -74,6 +74,7 @@ trap 'rm -rf -- "$staging"' EXIT
 mkdir "$staging/src"
 tar -xJf "$source_tar" -C "$staging/src" --strip-components=1
 patch -d "$staging/src" -p1 --batch --forward < "$patch_file"
+patch -d "$staging/src" -p1 --batch --forward < "$root/tools/cloud-hypervisor/debugcon-page.patch"
 (
     cd "$staging/src"
     CARGO_TARGET_DIR="$target" cargo +1.96.0 build --locked --offline --release \

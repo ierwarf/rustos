@@ -349,11 +349,31 @@ concurrent block-relay printk output could split a tty write. A truncated or
 failed record is a publication failure. The host still requires one intact
 record and fresh health samples; it never joins partial lines. Display atlas staging, GPU
 rendering, and KMS presentation stay under normal scheduling with the same
-startup/frame watchdogs. After authenticating the host and finishing both
-fences, the relay synchronously hands off just the completion write to a
-separate RR9 worker with the same 50/100 ms continuous RT CPU limits. The
-worker sleeps waiting for requests; neither rendering nor draining a parent
-batch consumes its RT budget. Its successful first write gates active readiness.
+startup/frame watchdogs. After authenticating the host and finishing both fences, the relay hands off
+the completion write through an in-process 4-slot power-of-2 `alignas(64)` SPSC
+ring synchronized with C11 atomics (Dekker `SeqCst`-fenced `worker_waiting` +
+`FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`) to a separate RR9 worker with the
+same 50/100 ms continuous RT CPU limits. No `AF_UNIX SOCK_SEQPACKET` socket or
+sysfs completion `pwrite` hop is used, so forked children inherit zero
+completion sockets. Both `direct-dmabuf` and `staged-copy` modes open and
+strictly `fstat`-validate `/dev/rustos-dvm-display-dmabuf` (`S_ISCHR`,
+`st_uid == 0`, `(st_mode & 077) == 0`, fail closed if missing). The worker
+publishes each validated 256-byte completion record through
+`RUSTOS_DVM_DMABUF_IOCTL_COMPLETE` (`_IOW('R', 0x44, struct rustos_dvm_completion_request)`),
+carrying `{ u64 atlas_generation; u32 context_epoch; u32 reserved; u8 record[256]; }`.
+`rustos_dvm_ivshmem_uio.c` remains the sole trusted writer of BAR2 and the
+doorbell: under `control_lock`, it requires `CAP_SYS_ADMIN`, `relay_ready`,
+matching `atlas_generation` and live `context_epoch`, full record validation,
+and exact `invitation`/`acknowledged`/`completion_sequence` checks before
+writing BAR2 (`1024..1792`, `2080..2104`, `2112..2136`) and ringing the
+doorbell. The superseded `rustos_dvm_gpu_completion` sysfs write attribute is
+removed. The worker sleeps on futex between completions; neither rendering nor
+draining a parent batch consumes its RT budget. The first frame synchronously
+waits for `completed_tail` so its RR9 admission and first ioctl write gate
+active readiness; steady-state frames pipeline asynchronously into the ring,
+skipping queued slot sequences during submission selection and holding
+`frame_in_flight` until `completed_tail` catches up (or quarantining on
+`fatal_errno`/incomplete shutdown).
 KVM requires confirmation, `scope=completion-worker` admission, and active
 readiness in order for the current attempt; an RT overrun invalidates the run.
 A display/input admission rollback or restore mismatch is fatal to the process
@@ -404,6 +424,13 @@ never sufficient identity. A DVM guest-root compromise remains
 inside the DVM trusted-computing base and must be contained by its device/IOMMU
 boundary; this handshake prevents ordinary same-CID guest processes from
 impersonating the agent.
+For a CPU `PRESENT` or `PRESENT_RECT`, compat checks the display ioctl
+right or exact remote DRM device identity, copies the request, resolves the
+surface fd and pins its generational shared region under the process guard.
+On both direct and brokered paths it releases that guard before snapshotting
+pixels. The retained object, never a second fd lookup or a user pointer,
+backs the copy even after close/munmap. Generation, geometry and mapping
+coverage are checked at use. GPU atlas submission has distinct lease rules.
 The display backend serializes provider replacement with an active DVM present:
 the V3 pool cannot be detached while a host slot is being copied and its fixed
 `PRESENT` record is committed. A missing or revoked GUI-DVM provider returns

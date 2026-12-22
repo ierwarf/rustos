@@ -1316,7 +1316,7 @@ if ! rg -Uq 'struct ReplyObject \{[^}]*scheduling_context: Option<ReplySchedulin
     || [ "$(rg -c 'reply_object\.scheduling_context\.take\(\)|reply\.scheduling_context\.take\(\)' "$ipc_runtime_source")" -ne 6 ] \
     || ! rg -Fq 'pub scheduling_context: Option<ReplySchedulingContextCustody>' "$ipc_runtime_source" \
     || ! rg -Fq 'ensure_reply_has_no_scheduling_context(reply)?;' "$ipc_runtime_source" \
-    || ! rg -Fq 'enqueue_endpoint_call_with_handles_priority_custody_in_group(' kernel/compat/src/user/syscall/linux/ipc_ops.rs \
+    || ! rg -Fq 'enqueue_endpoint_call_with_handles_priority_custody_owned(' kernel/compat/src/user/syscall/linux/ipc_ops.rs \
     || ! rg -Fq 'settle_endpoint_scheduling_contexts(&wake_set);' kernel/ps/src/multitask/scheduler/reclaim.rs; then
     echo 'reply-owned scheduling-context custody no longer covers reply, cancel, owner failure, and retirement exactly once' >&2
     static_failures=$((static_failures + 1))
@@ -2339,6 +2339,9 @@ userspace-wait-set/UserspaceWaitSet|kernel-compat|user::syscall::linux::service_
 service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::vfs_socket::tests::remote_vfs_refs_are_local_and_provider_close_is_final_only
 service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::vfs_socket::netd_refs::tests::local_socket_dup_releases_only_the_last_reference_to_the_provider
 service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::vfs_socket::netd_refs::tests::final_close_and_ack_keep_initial_capacity_even_while_in_flight
+service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::vfs_socket::netd_refs::tests::pipelined_turn_separates_epochs_and_never_acks_a_close_in_its_own_reply
+service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::vfs_socket::netd_refs::tests::lost_or_malformed_turn_requeues_both_lanes_without_releasing_capacity
+ipc-reply-deadline/IpcReplyDeadline|kernel-compat|user::syscall::linux::ipc_ops::tests::queued_calls_stamp_send_before_wait_and_keep_the_original_deadline
 service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::ipc_helpers::deadline::tests::netd_reference_mutations_use_state_mutation_lease
 ipc-reply-deadline/IpcReplyDeadline|kernel-compat|user::syscall::linux::service_ops::ipc_helpers::diagnostics::tests::terminal_failure_diagnostic_has_an_independent_bounded_lane
 ipc-reply-deadline/IpcReplyDeadline|kernel-compat|user::syscall::linux::service_ops::ipc_helpers::deadline::tests::vfs_timeout_diagnostic_identifies_the_exact_epoll_control_operation
@@ -2346,6 +2349,10 @@ service-mutation-recovery/ServiceMutationRecovery|kernel-ps|user::epoll::tests::
 service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::ipc_helpers::tests::housekeeping_vfs_maintenance_is_one_bounded_replay_turn
 service-mutation-recovery/ServiceMutationRecovery|kernel-compat|user::syscall::linux::service_ops::poll_epoll::control::tests::persistent_epoll_mutation_uses_the_state_mutation_lease
 service-mutation-recovery/ServiceMutationRecovery|netd|ref_replay_tests::close_retry_replays_exact_result_and_rejects_operation_alias
+service-mutation-recovery/ServiceMutationRecovery|netd|ref_replay::tests::maintenance_replay_retries_only_uncommitted_neighbors_and_never_holds_log_across_close
+service-mutation-recovery/ServiceMutationRecovery|netd|ref_replay::tests::maintenance_rejects_aliases_and_mixed_epochs_before_consuming_any_ack
+netd-deferred-reply/NetdDeferredReply|netd|ref_replay::tests::maintenance_deadline_expires_between_closes_without_losing_committed_prefix
+netd-deferred-reply/NetdDeferredReply|rustos-user-abi|syscall::syscall_tests::netd_v12_reference_maintenance_keeps_the_fixed_header_layout
 service-mutation-recovery/ServiceMutationRecovery|rootd|service_checkpoint::tests::exact_retry_is_idempotent_and_stale_retry_cannot_rollback|host-test
 service-mutation-recovery/ServiceMutationRecovery|rootd|service_checkpoint::tests::parent_tombstone_atomically_revokes_children|host-test
 service-mutation-recovery/ServiceMutationRecovery|rootd|tests::service_lookup_uses_the_declared_dependency_edge_not_generic_liveness|host-test

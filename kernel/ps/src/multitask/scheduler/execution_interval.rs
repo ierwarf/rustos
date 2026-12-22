@@ -215,6 +215,72 @@ pub(super) fn open_claimed(
     open_interval(cpu, slot, receipt.id, receipt.running_generation, funding);
 }
 
+/// The caller holds masked physical Current custody throughout. Move only the
+/// executing task's own pin out of Interval52 while acquiring the budget leaves;
+/// borrowed donations and their charge baselines stay exactly where they were.
+pub(super) fn with_own_funding_for_rebind<T>(
+    cpu: usize,
+    slot: usize,
+    task_id: u64,
+    rebind: impl FnOnce(Option<&mut FundingPin>) -> Option<T>,
+) -> Option<T> {
+    #[cfg(rustos_boot_image)]
+    let (now_ticks, now_local_ns, now_ns) = (
+        crate::arch::rtc::ticks(),
+        crate::arch::clock::scheduler_local_nanos(),
+        crate::arch::clock::monotonic_nanos(),
+    );
+    let extracted = with_interval(cpu, |cell| {
+        if cell.current_borrowed {
+            return None;
+        }
+        let interval = cell.active.as_mut()?;
+        if interval.slot != slot || interval.task_id != task_id {
+            return None;
+        }
+        let is_own = interval
+            .funding
+            .as_ref()
+            .is_some_and(|pin| pin.is_own_unborrowed(slot, task_id));
+        if !is_own {
+            return None;
+        }
+        #[cfg(rustos_boot_image)]
+        let span = interval.charge_elapsed_ns(now_ticks, now_local_ns, |start, end| {
+            end.saturating_sub(start)
+                .saturating_mul(1_000_000_000)
+                .saturating_div(crate::arch::rtc::ticks_per_second().max(1))
+        });
+        #[cfg(not(rustos_boot_image))]
+        let span = 0_u64;
+        #[cfg(rustos_boot_image)]
+        {
+            interval.charge_from_ticks = now_ticks;
+            interval.charge_from_local_ns = now_local_ns.unwrap_or(0);
+        }
+        Some((interval.funding.take()?, span))
+    });
+    let Some((mut funding, _span)) = extracted else {
+        return rebind(None);
+    };
+    #[cfg(rustos_boot_image)]
+    if _span != 0 {
+        let (owner_id, outcome, _) = funding.charge_in_place(now_ns, _span)
+            .expect("Current lost funding before demotion");
+        if outcome.exhausted && outcome.charged_ns != 0 {
+            super::scheduling_context::latch_budget_exhaustion(owner_id, outcome.charged_ns);
+        }
+    }
+    let result = rebind(Some(&mut funding));
+    with_interval(cpu, |cell| {
+        let interval = cell.active.as_mut().expect("demoting Current lost interval");
+        assert_eq!((interval.slot, interval.task_id), (slot, task_id));
+        assert!(interval.funding.is_none());
+        interval.funding = Some(funding);
+    });
+    result
+}
+
 /// Whether the Current interval can be handed straight to the next task of its
 /// donation chain: it is `slot`/`task_id`'s, and its funding is rooted at
 /// `owner`. Read-only; the lane forwards it after its claim succeeds.

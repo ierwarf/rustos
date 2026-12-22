@@ -46,6 +46,11 @@ transition execution owner, target task-and-process affinity, handoff
 admission, and a valid immutable frame before the existing source-owner CAS
 publishes the target mailbox. Applying the local target-dispatch predicate to a
 foreign source is forbidden because it would reject every valid steal.
+Idle steal and periodic balancing are speculative: while the original physical
+frame reader is live with IRQs masked, source admission uses one nonblocking
+runqueue acquisition. A busy queue rejects this opportunity before the owner
+CAS, without moving membership or publishing a mailbox. Mandatory affinity
+changes and committed migration duties do not use that refusal path.
 
 A stable affinity snapshot's pending-migration intent is not an in-progress
 mask publication. It forbids retaining `Current` on the old CPU, but must not

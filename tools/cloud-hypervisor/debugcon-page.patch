@@ -1,0 +1,98 @@
+--- a/devices/src/debug_console.rs
++++ b/devices/src/debug_console.rs
+@@ -12,6 +12,8 @@
+ use log::error;
++use vm_allocator::GuestMemory;
+ use vm_device::BusDevice;
++use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic};
+ use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+ 
+ /// I/O-port.
+ pub const DEFAULT_PORT: u64 = 0xe9;
+@@ -29,17 +31,45 @@
+     id: String,
+     out: Box<dyn io::Write + Send>,
++    memory: GuestMemoryAtomic<GuestMemory>,
+ }
+ 
+ impl DebugConsole {
+-    pub fn new(id: String, out: Box<dyn io::Write + Send>) -> Self {
+-        Self { id, out }
++    pub fn new(id: String, out: Box<dyn io::Write + Send>, memory: GuestMemoryAtomic<GuestMemory>) -> Self {
++        Self { id, out, memory }
+     }
+ }
+ 
+ impl BusDevice for DebugConsole {
+-    fn read(&mut self, _base: u64, _offset: u64, _data: &mut [u8]) {}
++    fn read(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
++        if offset == 1 && data.len() == 4 {
++            data.copy_from_slice(b"RDB1");
++        }
++    }
+ 
+-    fn write(&mut self, _base: u64, _offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
++    fn write(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
++        // Offset zero remains the byte-compatible debug console. RustOS
++        // submits a single guest page number at offset one. Snapshot through
++        // the guest-memory API before parsing: no host pointer, nested guest
++        // addresses, unbounded allocations or deferred guest custody.
++        let mut page = [0_u8; 4096];
++        let data = if offset == 1 {
++            let Ok(word) = data.try_into() else {
++                return None;
++            };
++            let addr = GuestAddress(u64::from(u32::from_le_bytes(word)) << 12);
++            if let Err(e) = self.memory.memory().read_slice(&mut page, addr) {
++                error!("debug-console: unreadable guest page: {e:?}");
++                return None;
++            }
++            let len = u32::from_le_bytes(page[..4].try_into().unwrap()) as usize;
++            let Some(bytes) = page[4..].get(..len) else {
++                error!("debug-console: invalid guest record length {len}");
++                return None;
++            };
++            bytes
++        } else {
++            data
++        };
+         if let Err(e) = self.out.write_all(data) {
+             // unlikely
+             error!("debug-console: failed writing data: {e:?}");
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -2443,6 +2443,7 @@
+         let debug_console = Arc::new(Mutex::new(DebugConsole::new(
+             id.clone(),
+             debug_console_writer,
++            self.memory_manager.lock().unwrap().guest_memory(),
+         )));
+ 
+         let port = self
+@@ -2453,6 +2454,8 @@
+             .clone()
+             .iobase
+             .map_or(debug_console::DEFAULT_PORT, |port| port as u64);
++        // Reserve the negotiated page doorbell only at the RustOS base.
++        let ports = if port == debug_console::DEFAULT_PORT { 2 } else { 1 };
+ 
+         self.bus_devices
+             .push(Arc::clone(&debug_console) as Arc<dyn BusDeviceSync>);
+@@ -2461,7 +2464,7 @@
+             .allocator
+             .lock()
+             .unwrap()
+-            .allocate_io_addresses(Some(GuestAddress(port)), 0x1, None)
++            .allocate_io_addresses(Some(GuestAddress(port)), ports, None)
+             .ok_or(DeviceManagerError::AllocateIoPort)?;
+ 
+         self.address_manager
+@@ -2469,7 +2472,7 @@
+             .insert(
+                 Arc::clone(&debug_console) as Arc<dyn BusDeviceSync>,
+                 port,
+-                0x1,
++                ports,
+             )
+             .map_err(DeviceManagerError::BusError)?;
+ 

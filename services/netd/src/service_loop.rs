@@ -107,6 +107,7 @@ pub(super) fn run() {
     }
 
     debug_line("netd: network policy endpoint registered");
+    crate::inet_datagram::udp_stock::start_refill();
     start_extra_request_workers(endpoint, request_worker_count(cluster.shard_count()));
     serve_request_loop(endpoint, true);
 }
@@ -336,10 +337,71 @@ pub(super) fn run_readiness_turn_in(
         let deadline = closing.map(|d| d.saturating_duration_since(now));
         protocol.into_iter().chain(deadline).min()
     });
+    let mut deferred_arms = smallvec::SmallVec::<[(u64, SocketOptions); 4]>::new();
+    if state
+        .inet
+        .as_ref()
+        .is_some_and(|stack| stack.has_deferred_listener_arm)
+    {
+        if let Some(stack) = state.inet.as_mut() {
+            for (&token, listener) in &stack.listeners {
+                if listener.needs_arm {
+                    deferred_arms.push((token, listener.options));
+                }
+            }
+            if deferred_arms.is_empty() {
+                stack.has_deferred_listener_arm = false;
+            }
+        }
+    }
     // Release flow_routes read guard BEFORE ShardStateGuard drops so
     // PostUnlockWork::finish can update flow_routes without self-deadlock.
     drop(routes_guard);
     drop(state);
+    if !deferred_arms.is_empty() {
+        let mut prepared = smallvec::SmallVec::<[(u64, tcp::Socket<'static>); 4]>::new();
+        for (token, opts) in deferred_arms {
+            prepared.push((token, inet_tcp::fresh_tcp_socket(opts)));
+        }
+        let mut unused = smallvec::SmallVec::<[tcp::Socket<'static>; 4]>::new();
+        {
+            let mut state = cluster.lock_shard_quiet(0);
+            let ShardState {
+                inet,
+                terminations,
+                ..
+            } = &mut *state;
+            if let Some(stack) = inet.as_mut() {
+                let mut still_needs_arm = false;
+                for (token, sock) in prepared {
+                    if let Some(listener) = stack.listeners.get_mut(&token) {
+                        if let Some(returned) =
+                            listener.arm_with_socket(&mut stack.sockets, terminations, sock)
+                        {
+                            if listener.needs_arm {
+                                still_needs_arm = true;
+                            }
+                            unused.push(returned);
+                        }
+                    } else {
+                        unused.push(sock);
+                    }
+                }
+                if !still_needs_arm && !stack.listeners.values().any(|l| l.needs_arm) {
+                    stack.has_deferred_listener_arm = false;
+                }
+            } else {
+                for (_, sock) in prepared {
+                    unused.push(sock);
+                }
+            }
+        }
+        // Return excess/stale sockets outside the shard lock so unmapping
+        // MiBs never stalls Shard 0 users.
+        for sock in unused {
+            inet_stack::tcp_stock::put_closed(sock);
+        }
+    }
     if outcome.ingress {
         // Segments adding bytes to an already readable socket change no
         // readiness bit; blocking callers also observe the state epoch.

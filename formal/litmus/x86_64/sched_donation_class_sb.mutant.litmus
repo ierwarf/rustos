@@ -1,0 +1,10 @@
+X86_64 SchedDonationClassSbMutant
+"Replacing begin_class_publication's locked RMW with a plain store without a barrier lets both CPUs miss each other"
+{
+uint64_t claimed=0; uint64_t seq=0;
+uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                      | P1                      ;
+lock addq $1,(claimed)  | movq $1,(seq)           ;
+movq (seq),%rax         | movq (claimed),%rax     ;
+exists (0:rax=0 /\ 1:rax=0)

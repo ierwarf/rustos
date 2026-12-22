@@ -862,6 +862,7 @@ dependencies = [
  "rustos-component-model",
  "rustos-svc-runtime",
  "rustos-user-abi",
+ "smallvec",
  "smoltcp",
 ]
 

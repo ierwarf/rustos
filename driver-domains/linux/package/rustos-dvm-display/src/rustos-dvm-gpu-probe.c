@@ -874,26 +874,36 @@ static int wait_source_acquire(struct gpu_executor *executor, uint64_t acquire_v
 // not admitted frame work. Prime the built-in pipeline once with a separate,
 // bounded fence so the 16.667 ms frame SLA measures steady-state submissions.
 static int prime_pipeline(struct gpu_executor *executor, uint64_t started_ns,
-                          uint64_t *duration_ns) {
+                          uint64_t *duration_ns, const char **fail_stage,
+                          uint64_t *open_ns_out, uint64_t *elapsed_ns_out) {
     GLsync fence;
     GLenum wait_result;
     uint64_t completed_ns;
     uint64_t elapsed_ns;
     uint64_t remaining_ns;
-    if (executor == NULL || duration_ns == NULL) {
+    if (executor == NULL || duration_ns == NULL || fail_stage == NULL ||
+        open_ns_out == NULL || elapsed_ns_out == NULL) {
         errno = EINVAL;
         return -1;
     }
+    *fail_stage = "clock";
+    *open_ns_out = 0U;
+    *elapsed_ns_out = 0U;
     if (monotonic_ns(&completed_ns) != 0 || completed_ns < started_ns)
         return -1;
     elapsed_ns = completed_ns - started_ns;
+    *open_ns_out = elapsed_ns;
+    *elapsed_ns_out = elapsed_ns;
     if (elapsed_ns >= (uint64_t)GPU_PIPELINE_PRIME_TIMEOUT_US * 1000ULL) {
+        *fail_stage = "open-budget";
         errno = ETIMEDOUT;
         return -1;
     }
     remaining_ns = (uint64_t)GPU_PIPELINE_PRIME_TIMEOUT_US * 1000ULL - elapsed_ns;
-    if (wait_source_acquire(executor, 1U, remaining_ns) != 0)
+    if (wait_source_acquire(executor, 1U, remaining_ns) != 0) {
+        *fail_stage = "acquire";
         return -1;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, executor->framebuffer);
     glUseProgram(executor->program);
     glBindVertexArray(executor->vertex_array);
@@ -912,21 +922,26 @@ static int prime_pipeline(struct gpu_executor *executor, uint64_t started_ns,
     glUniform1i(executor->use_texture_uniform, 1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (glGetError() != GL_NO_ERROR) {
+        *fail_stage = "draw";
         errno = EIO;
         return -1;
     }
     fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0U);
     if (fence == NULL) {
+        *fail_stage = "fence-create";
         errno = EIO;
         return -1;
     }
     glFlush();
     if (monotonic_ns(&completed_ns) != 0 || completed_ns < started_ns) {
+        *fail_stage = "clock";
         glDeleteSync(fence);
         return -1;
     }
     elapsed_ns = completed_ns - started_ns;
+    *elapsed_ns_out = elapsed_ns;
     if (elapsed_ns >= (uint64_t)GPU_PIPELINE_PRIME_TIMEOUT_US * 1000ULL) {
+        *fail_stage = "fence-budget";
         glDeleteSync(fence);
         errno = ETIMEDOUT;
         return -1;
@@ -935,15 +950,19 @@ static int prime_pipeline(struct gpu_executor *executor, uint64_t started_ns,
     wait_result = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, (GLuint64)remaining_ns);
     glDeleteSync(fence);
     if (wait_result != GL_ALREADY_SIGNALED && wait_result != GL_CONDITION_SATISFIED) {
+        *fail_stage = "fence-wait";
         errno = wait_result == GL_TIMEOUT_EXPIRED ? ETIMEDOUT : EIO;
         return -1;
     }
     if (monotonic_ns(&completed_ns) != 0 || completed_ns <= started_ns) {
+        *fail_stage = "clock";
         errno = EIO;
         return -1;
     }
     *duration_ns = completed_ns - started_ns;
+    *elapsed_ns_out = *duration_ns;
     if (*duration_ns > (uint64_t)GPU_PIPELINE_PRIME_TIMEOUT_US * 1000ULL) {
+        *fail_stage = "final-budget";
         errno = ETIMEDOUT;
         return -1;
     }
@@ -1525,9 +1544,16 @@ static int serve(void) {
         close_executor(&executor);
         return -1;
     }
-    if (prime_pipeline(&executor, prime_started_ns, &prime_ns) != 0) {
-        fprintf(stderr, "rustos-dvm-gpu: pipeline prime failed driver=%s renderer=%s errno=%d\n",
-                executor.driver, executor.renderer, errno);
+    const char *prime_fail_stage = "unknown";
+    uint64_t prime_open_ns = 0U;
+    uint64_t prime_elapsed_ns = 0U;
+    if (prime_pipeline(&executor, prime_started_ns, &prime_ns, &prime_fail_stage,
+                       &prime_open_ns, &prime_elapsed_ns) != 0) {
+        fprintf(stderr,
+                "rustos-dvm-gpu: pipeline prime failed driver=%s renderer=%s stage=%s open_us=%llu elapsed_us=%llu errno=%d\n",
+                executor.driver, executor.renderer, prime_fail_stage,
+                (unsigned long long)((prime_open_ns + 999U) / 1000U),
+                (unsigned long long)((prime_elapsed_ns + 999U) / 1000U), errno);
         close_executor(&executor);
         return -1;
     }

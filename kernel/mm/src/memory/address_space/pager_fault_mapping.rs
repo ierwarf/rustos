@@ -1140,12 +1140,24 @@ impl ProcessAddressSpace {
             self.immutable_unmap_plan(start.as_u64(), range_end, external_segments)?;
         let external_segments = external_segments.as_slice();
         validate_external_user_segments(external_segments)?;
-        self.demote_user_huge_pages(start, page_count)?;
-        let leaves = scan_present_user_leaves_in_range(
+        let direct_huge = match self.plan_user_huge_pages_for_unmap(
+            start,
+            range_end,
+            external_segments,
+        )? {
+            huge::HugeUnmapPlan::None => Vec::new(),
+            huge::HugeUnmapPlan::Direct(planned) => planned,
+            huge::HugeUnmapPlan::NeedsDemote => {
+                self.demote_user_huge_pages(start, page_count)?;
+                Vec::new()
+            }
+        };
+        let leaves = scan_present_user_leaves_inner(
             self.root_phys(),
             start.as_u64(),
             range_end,
             page_count,
+            &direct_huge,
             read_user_table_entry,
             read_user_leaf_entry,
             |leaf, flags| {
@@ -1161,7 +1173,8 @@ impl ProcessAddressSpace {
                 )
             },
         )?;
-        let unmapped = self.unmap_preflighted_user_leaves(leaves, external_segments)?;
+        let unmapped =
+            self.unmap_preflighted_user_leaves_and_huge(leaves, &direct_huge, external_segments)?;
         self.immutable = remaining_immutable;
         Ok(unmapped)
     }
@@ -1217,8 +1230,20 @@ impl ProcessAddressSpace {
         leaves: Vec<PagerFaultLeaf>,
         external_segments: &[(u64, u64)],
     ) -> Result<usize, AddressSpaceError> {
-        let unmapped_count = leaves.len();
-        if unmapped_count == 0 {
+        self.unmap_preflighted_user_leaves_and_huge(leaves, &[], external_segments)
+    }
+
+    fn unmap_preflighted_user_leaves_and_huge(
+        &mut self,
+        mut leaves: Vec<PagerFaultLeaf>,
+        direct_huge: &[huge::DirectHugeUnmap],
+        external_segments: &[(u64, u64)],
+    ) -> Result<usize, AddressSpaceError> {
+        let leaf_count = leaves.len();
+        let huge_page_count = direct_huge
+            .len()
+            .saturating_mul(phys::ANON_HUGE_PAGE_COUNT);
+        if leaf_count == 0 && direct_huge.is_empty() {
             // Nothing was withdrawn, so a shootdown cannot protect reclaim.
             return Ok(0);
         }
@@ -1228,48 +1253,150 @@ impl ProcessAddressSpace {
         // prefix only, after the shootdown ACK and before returning its error.
         let mut removed = 0usize;
         let result = (|| {
-            for leaf in leaves.iter().copied() {
-                let virt = VirtAddr::new(leaf.virtual_address);
-                let expected_owned = !in_external_user_segment(leaf.virtual_address, external_segments);
-                with_prepared_user_leaf_atomic(root, virt, |entry| {
-                    withdraw_exact_user_leaf(entry, leaf.physical_address, expected_owned)
+            for group in
+                leaves.chunk_by(|a, b| a.virtual_address >> PD_SHIFT == b.virtual_address >> PD_SHIFT)
+            {
+                with_prepared_user_atomic_table(root, VirtAddr::new(group[0].virtual_address), |table| {
+                    for leaf in group {
+                        let entry = &table[p1_index(VirtAddr::new(leaf.virtual_address))];
+                        let owned = !in_external_user_segment(leaf.virtual_address, external_segments);
+                        withdraw_exact_user_leaf(entry, leaf.physical_address, owned)?;
+                        removed += 1;
+                    }
+                    Ok(())
                 })?;
-                removed += 1;
             }
             Ok(())
         })();
-        let _flushed_mutation = mutation.flush_for_reclaim();
-        let mut batch = [PhysAddr::new(0); FRAME_BATCH_CHUNK];
-        let mut failures = [(PhysAddr::new(0), phys::FreeFrameError::AlreadyFree); FRAME_BATCH_CHUNK];
-        let mut batch_len = 0usize;
-        for leaf in leaves[..removed].iter().copied() {
-            if in_external_user_segment(leaf.virtual_address, external_segments) {
-                continue;
+        // Only clear full 2 MiB huge PDEs once all 4 KiB withdrawals succeeded
+        // so a stale 4 KiB leaf never leaves huge blocks partially unmapped.
+        let mut cleared_huge = 0usize;
+        if result.is_ok() {
+            for plan in direct_huge {
+                self.clear_planned_huge_pde(plan);
+                cleared_huge += 1;
             }
-            match phys::release_data_leaf(
-                self.pml4_frame_phys,
-                leaf.virtual_address,
-                leaf.physical_address,
-            ) {
-                Some(phys::DataLeafRelease::FrameReusable) => {
-                    batch[batch_len] = PhysAddr::new(leaf.physical_address);
-                    batch_len += 1;
-                    if batch_len == FRAME_BATCH_CHUNK {
-                        let failed =
-                            phys::try_free_frames_batch(&batch[..batch_len], &mut failures);
-                        assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
-                        batch_len = 0;
+        }
+        // Drop the mutation guard immediately after shootdown ACK completes.
+        // Every withdrawn leaf/huge PDE has been atomically cleared and flushed
+        // on all active CPUs/PCIDs holding `root`. The caller holds `&mut self`
+        // (process state lock + VMA writer authority), excluding fork, munmap,
+        // mprotect, mremap, and retirement. Any concurrent fault on a cleared VA
+        // allocates a distinct frame (ours remain marked used in PHYS_POOL until
+        // freed below), and peer-root COW transitions serialize on `frame.role`
+        // CAS independently of `SPACE_LOCKS`. Dropping here avoids holding
+        // `IF=0`, a shared `GATE` slot, and `SPACE_LOCKS[stripe(root)]` across
+        // descriptor release and central allocator locking.
+        let flushed_mutation = mutation.flush_for_reclaim();
+        drop(flushed_mutation);
+
+        // Coalesce descriptor releases across the entire unmap so root
+        // `data_leaf_count` and `charge::uncharge` execute once, strictly
+        // before any withdrawn frame returns to `PHYS_POOL`.
+        const IRQ_RELEASE_CHUNK: usize = 128;
+        let mut deferred = phys::DeferredDataRelease::new(self.pml4_frame_phys);
+        if removed != 0 {
+            let allow_prefix = external_segments.is_empty();
+            for chunk in leaves[..removed].chunks_mut(IRQ_RELEASE_CHUNK) {
+                deferred.with_irq_batch(|batch| {
+                    let mut idx = 0usize;
+                    while idx < chunk.len() {
+                        let mut run_end = idx + 1;
+                        while run_end < chunk.len()
+                            && chunk[run_end - 1].virtual_address + PAGE_4KIB_U64
+                                == chunk[run_end].virtual_address
+                            && chunk[run_end - 1].physical_address + PAGE_4KIB_U64
+                                == chunk[run_end].physical_address
+                        {
+                            run_end += 1;
+                        }
+                        let mut cursor = idx;
+                        if allow_prefix && run_end - idx > 1 {
+                            while cursor < run_end {
+                                let span = (run_end - cursor).min(phys::ANON_HUGE_PAGE_COUNT);
+                                let released = batch.release_exclusive_prefix(
+                                    chunk[cursor].virtual_address,
+                                    chunk[cursor].physical_address,
+                                    span,
+                                );
+                                cursor += released;
+                                if released < span {
+                                    break;
+                                }
+                            }
+                        }
+                        for leaf in &mut chunk[cursor..run_end] {
+                            if in_external_user_segment(leaf.virtual_address, external_segments) {
+                                leaf.physical_address = 0;
+                                continue;
+                            }
+                            match batch.release_leaf(leaf.virtual_address, leaf.physical_address) {
+                                Some(phys::DataLeafRelease::FrameReusable) => {}
+                                Some(phys::DataLeafRelease::FrameRetained) => {
+                                    leaf.physical_address = 0;
+                                }
+                                None => panic!("unmapped pager leaf lost exact data descriptor"),
+                            }
+                        }
+                        idx = run_end;
                     }
-                }
-                Some(phys::DataLeafRelease::FrameRetained) => {}
-                None => panic!("unmapped pager leaf lost exact data descriptor"),
+                });
             }
         }
-        if batch_len != 0 {
-            let failed = phys::try_free_frames_batch(&batch[..batch_len], &mut failures);
-            assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
+        if cleared_huge != 0 {
+            self.release_cleared_huge_descriptors(&direct_huge[..cleared_huge], &mut deferred);
         }
-        result.map(|()| unmapped_count)
+        deferred.finish();
+
+        // Free reusable 4 KiB frames in bounded bulk batches (>= cache_high) so
+        // they go straight to the central allocator with far fewer lock holds.
+        if removed != 0 {
+            const RECLAIM_BULK_CAP: usize = 1024;
+            const RECLAIM_STACK_CAP: usize = 128;
+            let cap = removed.min(RECLAIM_BULK_CAP);
+            let mut bulk: Vec<PhysAddr> = Vec::new();
+            if bulk.try_reserve(cap).is_ok() {
+                for leaf in &leaves[..removed] {
+                    if leaf.physical_address == 0 {
+                        continue;
+                    }
+                    if bulk.len() == cap {
+                        let failed = phys::try_free_frames_batch(&bulk, &mut []);
+                        assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
+                        bulk.clear();
+                    }
+                    bulk.push(PhysAddr::new(leaf.physical_address));
+                }
+                if !bulk.is_empty() {
+                    let failed = phys::try_free_frames_batch(&bulk, &mut []);
+                    assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
+                }
+            } else {
+                // OOM fallback: bounded stack batch without heap allocation.
+                let mut stack_batch = [PhysAddr::new(0); RECLAIM_STACK_CAP];
+                let mut count = 0usize;
+                for leaf in &leaves[..removed] {
+                    if leaf.physical_address == 0 {
+                        continue;
+                    }
+                    if count == RECLAIM_STACK_CAP {
+                        let failed = phys::try_free_frames_batch(&stack_batch, &mut []);
+                        assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
+                        count = 0;
+                    }
+                    stack_batch[count] = PhysAddr::new(leaf.physical_address);
+                    count += 1;
+                }
+                if count != 0 {
+                    let failed = phys::try_free_frames_batch(&stack_batch[..count], &mut []);
+                    assert_eq!(failed, 0, "unmap rejected an exactly owned frame batch");
+                }
+            }
+        }
+        if cleared_huge != 0 {
+            huge::free_cleared_huge_frames(&direct_huge[..cleared_huge]);
+        }
+        result.map(|()| leaf_count + huge_page_count)
     }
 
     fn pager_fault_leaves_in_range(
@@ -1666,6 +1793,28 @@ fn scan_present_user_leaves_in_range(
     start: u64,
     end: u64,
     maximum_count: usize,
+    read_table: impl FnMut(PhysAddr, usize) -> Result<Option<PhysAddr>, AddressSpaceError>,
+    read_leaf: impl FnMut(PhysAddr, usize) -> PageTableEntry,
+    validate_leaf: impl FnMut(PagerFaultLeaf, PageTableFlags) -> Result<(), AddressSpaceError>,
+) -> Result<Vec<PagerFaultLeaf>, AddressSpaceError> {
+    scan_present_user_leaves_inner(
+        root_phys,
+        start,
+        end,
+        maximum_count,
+        &[],
+        read_table,
+        read_leaf,
+        validate_leaf,
+    )
+}
+
+fn scan_present_user_leaves_inner(
+    root_phys: PhysAddr,
+    start: u64,
+    end: u64,
+    maximum_count: usize,
+    skip_huge: &[huge::DirectHugeUnmap],
     mut read_table: impl FnMut(PhysAddr, usize) -> Result<Option<PhysAddr>, AddressSpaceError>,
     mut read_leaf: impl FnMut(PhysAddr, usize) -> PageTableEntry,
     mut validate_leaf: impl FnMut(PagerFaultLeaf, PageTableFlags) -> Result<(), AddressSpaceError>,
@@ -1679,12 +1828,13 @@ fn scan_present_user_leaves_in_range(
     };
     // A large sparse reservation used to perform two complete four-level
     // translations per absent page. Cache the two directory decisions that
-    // change only at 1-GiB and 2-MiB boundaries, then inspect each leaf PTE
-    // once. The caller serializes VMA/PTE mutation for this root.
+    // change only at 1-GiB and 2-MiB boundaries, then walk each present PT
+    // directly. The caller serializes VMA/PTE mutation for this root.
     let mut cached_p3 = usize::MAX;
     let mut pd_phys = None;
     let mut cached_p2 = usize::MAX;
     let mut pt_phys = None;
+    let mut huge_idx = 0usize;
     let mut virtual_address = start;
     while virtual_address < end {
         let virt = VirtAddr::new(virtual_address);
@@ -1702,6 +1852,17 @@ fn scan_present_user_leaves_in_range(
         };
         let p2 = p2_index(virt);
         if p2 != cached_p2 {
+            let block_base = virtual_address & !(huge::ANON_HUGE_BYTES - 1);
+            while huge_idx < skip_huge.len() && skip_huge[huge_idx].base < block_base {
+                huge_idx += 1;
+            }
+            if huge_idx < skip_huge.len() && skip_huge[huge_idx].base == block_base {
+                huge_idx += 1;
+                cached_p2 = p2;
+                pt_phys = None;
+                virtual_address = next_level_boundary(virtual_address, PD_SHIFT)?;
+                continue;
+            }
             pt_phys = read_table(pd_phys, p2)?;
             cached_p2 = p2;
         }
@@ -1710,28 +1871,46 @@ fn scan_present_user_leaves_in_range(
             virtual_address = next_level_boundary(virtual_address, PD_SHIFT)?;
             continue;
         };
-        let entry = read_leaf(pt_phys, p1_index(virt));
-        if !entry.is_unused() {
-            let flags = entry.flags();
-            if !flags.contains(PageTableFlags::PRESENT) {
-                return Err(AddressSpaceError::InvalidFrameOwnership);
+        let pt_end = next_level_boundary(virtual_address, PD_SHIFT)?.min(end);
+        let mut leaf_va = virtual_address;
+        let mut p1 = p1_index(virt);
+        while leaf_va < pt_end {
+            let entry = read_leaf(pt_phys, p1);
+            if !entry.is_unused() {
+                let flags = entry.flags();
+                if !flags.contains(PageTableFlags::PRESENT) {
+                    return Err(AddressSpaceError::InvalidFrameOwnership);
+                }
+                let leaf = PagerFaultLeaf {
+                    virtual_address: leaf_va,
+                    physical_address: entry.addr().as_u64(),
+                };
+                validate_leaf(leaf, flags)?;
+                if leaves.len() == maximum_count {
+                    return Err(AddressSpaceError::InvalidFrameOwnership);
+                }
+                if leaves.capacity() == leaves.len() {
+                    let hint = if leaves.is_empty() {
+                        ((end - leaf_va) / PAGE_4KIB_U64)
+                            .min(maximum_count as u64)
+                            .min(4096) as usize
+                    } else {
+                        1
+                    };
+                    if hint <= 1 || leaves.try_reserve(hint).is_err() {
+                        leaves
+                            .try_reserve(1)
+                            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+                    }
+                }
+                leaves.push(leaf);
             }
-            let leaf = PagerFaultLeaf {
-                virtual_address,
-                physical_address: entry.addr().as_u64(),
-            };
-            validate_leaf(leaf, flags)?;
-            if leaves.len() == maximum_count {
-                return Err(AddressSpaceError::InvalidFrameOwnership);
-            }
-            leaves
-                .try_reserve(1)
-                .map_err(|_| AddressSpaceError::OutOfFrames)?;
-            leaves.push(leaf);
+            p1 += 1;
+            leaf_va = leaf_va
+                .checked_add(PAGE_4KIB_U64)
+                .ok_or(AddressSpaceError::AddressOverflow)?;
         }
-        virtual_address = virtual_address
-            .checked_add(PAGE_4KIB_U64)
-            .ok_or(AddressSpaceError::AddressOverflow)?;
+        virtual_address = pt_end;
     }
     Ok(leaves)
 }
@@ -1985,7 +2164,7 @@ fn update_leaf_protection(
     }
 }
 
-/// Visit the whole live PT once per fork downgrade run. The caller keeps the
+/// Visit the whole live PT once per fork downgrade or unmap run. The caller keeps the
 /// same VMA and address-space mutation authority as the individual PTE helper.
 pub(super) fn with_prepared_user_atomic_table<R>(
     pml4_phys: PhysAddr,
@@ -1993,7 +2172,7 @@ pub(super) fn with_prepared_user_atomic_table<R>(
     f: impl FnOnce(&[AtomicU64]) -> Result<R, AddressSpaceError>,
 ) -> Result<R, AddressSpaceError> {
     with_prepared_user_leaf_table(pml4_phys, virt, |table| {
-        // SAFETY: the fork hold and mutation authority pin the whole PT.
+        // SAFETY: the VMA hold and mutation authority pin the whole PT.
         f(unsafe { prepared_atomic_leaves(table, 0, ENTRIES_PER_TABLE) })
     })
 }

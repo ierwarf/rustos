@@ -62,7 +62,7 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
         let Some(inet) = state.inet_sockets.get(&token) else {
             return Some(libc::EBADF);
         };
-        if inet.tcp_listener.is_some() {
+        if inet.listening {
             return Some(libc::EISCONN);
         }
         let InetTransport::Tcp(tcp_handle) = inet.transport else {
@@ -335,7 +335,7 @@ pub(super) fn begin_inet_connect_in_state(
     let Some(inet) = state.inet_sockets.get(&token) else {
         return libc::EBADF;
     };
-    if inet.tcp_listener.is_some() {
+    if inet.listening {
         return libc::EISCONN;
     }
     let InetTransport::Tcp(tcp_handle) = inet.transport else {
@@ -475,11 +475,16 @@ fn abortive_close(previous: tcp::State, now: tcp::State) -> bool {
         )
 }
 
-fn note_tcp_state(table: &mut HashMap<SocketHandle, TcpTermination>, handle: SocketHandle, now: tcp::State) {
+fn note_tcp_state(table: &mut HashMap<SocketHandle, TcpTermination>, handle: SocketHandle, now: tcp::State) -> bool {
     let entry = table.entry(handle).or_insert(TcpTermination {
         last: tcp::State::Closed,
         reset: false,
     });
+    // A half-open RST returns smoltcp to Listen; an established RST
+    // frees a pending slot. Both matter before the next ingress packet.
+    let passive_changed = entry.last != now && (now == tcp::State::SynReceived
+        || (entry.last == tcp::State::SynReceived && now == tcp::State::Listen)
+        || abortive_close(entry.last, now));
     if abortive_close(entry.last, now) {
         entry.reset = true;
     }
@@ -487,19 +492,21 @@ fn note_tcp_state(table: &mut HashMap<SocketHandle, TcpTermination>, handle: Soc
     if now == tcp::State::Closed && !entry.reset {
         table.remove(&handle);
     }
+    passive_changed
 }
 
-/// Records state transitions of every TCP socket; called after the stack made
-/// progress so a reset is seen before its socket is next touched.
+/// Record all transitions, including resets. Ordinary data needs no listener scan.
 pub(super) fn observe_tcp_states_in(
     table: &mut HashMap<SocketHandle, TcpTermination>,
     sockets: &SocketSet<'_>,
-) {
+) -> bool {
+    let mut consumed = false;
     for (handle, socket) in sockets.iter() {
         if let smoltcp::socket::Socket::Tcp(tcp) = socket {
-            note_tcp_state(table, handle, tcp.state());
+            consumed |= note_tcp_state(table, handle, tcp.state());
         }
     }
+    consumed
 }
 
 #[cfg(test)]
@@ -922,14 +929,10 @@ pub(super) fn inet_socket_revents(state: &mut NetState, token: u64, requested: u
     if transport.is_datagram() {
         return inet_datagram::revents(state, token, requested);
     }
-    if inet.tcp_listener.is_some() {
+    if inet.listening {
         replenish_tcp_listener_in_state(state, token);
-        let listener = state
-            .inet_sockets
-            .get(&token)
-            .and_then(|s| s.tcp_listener.as_ref())
-            .ok_or(libc::EBADF)?;
         let stack = state.inet.as_ref().ok_or(libc::ENODEV)?;
+        let listener = &stack.listeners[&token];
         let accept_ready = listener.handles.iter().any(|&h| {
             let s = stack.sockets.get::<tcp::Socket>(h);
             matches!(s.state(), tcp::State::Established | tcp::State::CloseWait)
@@ -1050,7 +1053,7 @@ pub(super) fn bind_tcp_in_cluster(cluster: &ShardCluster, request: &NetdIpcReque
         let InetTransport::Tcp(tcp_handle) = inet.transport else {
             return libc::EOPNOTSUPP;
         };
-        if inet.local.is_some() || inet.tcp_listener.is_some() {
+        if inet.local.is_some() || inet.listening {
             return libc::EINVAL;
         }
         let domain = inet.domain;
@@ -1126,7 +1129,7 @@ pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) 
     let InetTransport::Tcp(tcp_handle) = inet.transport else {
         return libc::EOPNOTSUPP;
     };
-    if inet.local.is_some() || inet.tcp_listener.is_some() {
+    if inet.local.is_some() || inet.listening {
         return libc::EINVAL;
     }
     let domain = inet.domain;
@@ -1168,7 +1171,7 @@ pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) 
                         s.options.ipv6_only,
                         s.options.reuse_addr,
                         s.options.reuse_port,
-                        s.tcp_listener.is_some(),
+                        s.listening,
                         ep,
                     )
                 })
@@ -1207,23 +1210,35 @@ pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) 
 fn materialize_tcp_socket(socket: &mut tcp::Socket<'static>, options: SocketOptions) {
     if socket.send_capacity() == 0 {
         debug_assert_eq!(socket.state(), tcp::State::Closed);
-        *socket = if options.recv_buffer as usize == INET_TCP_RX_BUFFER_CAPACITY
-            && options.send_buffer as usize == INET_TCP_TX_BUFFER_CAPACITY
-        {
-            inet_stack::tcp_stock::take()
-        } else {
-            new_tcp_socket(options.recv_buffer as usize, options.send_buffer as usize)
-        };
+        *socket = fresh_tcp_socket(options);
+    }
+}
+
+pub(super) fn try_fresh_tcp_socket(options: SocketOptions) -> Option<tcp::Socket<'static>> {
+    if options.recv_buffer as usize == INET_TCP_RX_BUFFER_CAPACITY
+        && options.send_buffer as usize == INET_TCP_TX_BUFFER_CAPACITY
+    {
+        inet_stack::tcp_stock::try_take()
+    } else {
+        None
+    }
+}
+
+pub(super) fn fresh_tcp_socket(options: SocketOptions) -> tcp::Socket<'static> {
+    if options.recv_buffer as usize == INET_TCP_RX_BUFFER_CAPACITY
+        && options.send_buffer as usize == INET_TCP_TX_BUFFER_CAPACITY
+    {
+        inet_stack::tcp_stock::take()
+    } else {
+        new_tcp_socket(options.recv_buffer as usize, options.send_buffer as usize)
     }
 }
 
 pub(super) fn configure_accepted_or_listening_tcp(socket: &mut tcp::Socket, options: SocketOptions) {
     socket.set_nagle_enabled(!options.nodelay);
-    if options.keepalive {
-        socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
-            options.tcp_keepidle.max(1) as u64,
-        )));
-    }
+    socket.set_keep_alive(options.keepalive.then(|| {
+        smoltcp::time::Duration::from_secs(options.tcp_keepidle.max(1) as u64)
+    }));
     if let Ok(ttl) = u8::try_from(options.ip_ttl) {
         if ttl > 0 {
             socket.set_hop_limit(Some(ttl));
@@ -1231,139 +1246,311 @@ pub(super) fn configure_accepted_or_listening_tcp(socket: &mut tcp::Socket, opti
     }
 }
 
-pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_arg: u64) -> i32 {
-    let mut flow_key_to_add: Option<FlowKey> = None;
-    let status = cluster.ports.with_lock(|ports| {
-        let mut state = cluster.lock_shard(0);
-        let Some(inet) = state.inet_sockets.get(&token) else {
-            return libc::EBADF;
-        };
-        let InetTransport::Tcp(primary) = inet.transport else {
-            return libc::EOPNOTSUPP;
-        };
-        let backlog = usize::try_from(backlog_arg).unwrap_or(usize::MAX).clamp(1, 16);
-        if inet.tcp_listener.is_some() {
-            state
-                .inet_sockets
-                .get_mut(&token)
-                .unwrap()
-                .tcp_listener
-                .as_mut()
-                .unwrap()
-                .backlog = backlog;
-            replenish_tcp_listener_in_state(&mut state, token);
-            return 0;
-        }
-        let domain = inet.domain;
-        let options = inet.options;
-        let local = match inet.local {
-            Some(ep) => ep,
-            None => {
-                let addr = if domain == linux_abi::AF_INET6 {
-                    IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
-                } else {
-                    IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
-                };
-                if state.inet.is_none() {
-                    return libc::ENODEV;
-                }
-                let Some(port) = ports.allocate_ephemeral(
-                    libc::IPPROTO_TCP,
-                    domain,
-                    addr,
-                    options.ipv6_only,
-                    options.reuse_addr,
-                    options.reuse_port,
-                    token,
-                ) else {
-                    return libc::EADDRNOTAVAIL;
-                };
-                let ep = IpEndpoint::new(addr, port);
-                ports.register(PortEntry {
-                    owner: PortOwnerKey::Socket(token),
-                    protocol: libc::IPPROTO_TCP,
-                    domain,
-                    ipv6_only: options.ipv6_only,
-                    reuse_addr: options.reuse_addr,
-                    reuse_port: options.reuse_port,
-                    listening: true,
-                    local: ep,
-                });
-                let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
-                sock_mut.local = Some(ep);
-                sock_mut.port_registered = true;
-                ep
-            }
-        };
-        let listen_addr = (!local.addr.is_unspecified()).then_some(local.addr);
-        let NetState { inet, .. } = &mut *state;
-        let Some(stack) = inet.as_mut() else {
-            return libc::ENODEV;
-        };
-        let trace_t0 = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
-        {
-            let sock = stack.sockets.get_mut::<tcp::Socket>(primary);
-            if sock.state() != tcp::State::Closed {
-                return libc::EINVAL;
-            }
-            materialize_tcp_socket(sock, options);
-            configure_accepted_or_listening_tcp(sock, options);
-            if sock
-                .listen(smoltcp::wire::IpListenEndpoint {
-                    addr: listen_addr,
-                    port: local.port,
-                })
-                .is_err()
-            {
-                return libc::EINVAL;
-            }
-        }
-        let trace_t1 = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
-        let mut handles = VecDeque::new();
+impl TcpListenerState {
+    fn new(backlog: usize, primary: SocketHandle, local: IpEndpoint, options: SocketOptions) -> Self {
+        let mut handles = VecDeque::with_capacity(backlog);
         handles.push_back(primary);
-        for _ in 1..backlog {
-            let h = stack.add_tcp_socket();
-            let sock = stack.sockets.get_mut::<tcp::Socket>(h);
-            configure_accepted_or_listening_tcp(sock, options);
-            if sock
-                .listen(smoltcp::wire::IpListenEndpoint {
-                    addr: listen_addr,
-                    port: local.port,
-                })
-                .is_ok()
-            {
-                handles.push_back(h);
-            } else {
-                stack.sockets.remove(h);
-                break;
+        Self {
+            backlog, handles, options,
+            endpoint: smoltcp::wire::IpListenEndpoint {
+                addr: (!local.addr.is_unspecified()).then_some(local.addr),
+                port: local.port,
+            },
+            needs_arm: false,
+        }
+    }
+
+    /// Classifies existing listener handles and enforces the backlog cap on
+    /// any currently passive `Listen` slot. Returns `true` when the listener
+    /// needs a fresh passive socket (no passive slot exists, `pending < backlog`,
+    /// and no idle `Closed` slot can be reused).
+    fn classify_and_maybe_reuse(
+        &mut self,
+        sockets: &mut SocketSet<'static>,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
+    ) -> bool {
+        let mut pending = 0;
+        let mut passive = None;
+        let mut reusable = None;
+        for &h in &self.handles {
+            let sock = sockets.get_mut::<tcp::Socket>(h);
+            match sock.state() {
+                tcp::State::Listen if passive.is_none() => passive = Some(h),
+                // SYN-RST may have returned a second socket to Listen.
+                // Disarm it without invalidating the token's primary handle.
+                tcp::State::Listen => sock.abort(),
+                tcp::State::Closed if sock.remote_endpoint().is_none() => reusable = Some(h),
+                // Closed with a remote endpoint still owes a single RST on
+                // egress: neither reusable (listen() would reset its tuple and
+                // swallow the RST) nor a pending backlog slot.
+                tcp::State::Closed => {}
+                _ => pending += 1,
             }
         }
-        if let (Some(t0), Some(t1)) = (trace_t0, trace_t1) {
-            let t2 = rustos_svc_runtime::syscall::monotonic_nanos();
-            socket_trace::op_sample("listen_primary", t1.saturating_sub(t0));
-            socket_trace::op_sample("listen_spares", t2.saturating_sub(t1));
+        if let Some(h) = passive {
+            if pending >= self.backlog {
+                sockets.get_mut::<tcp::Socket>(h).abort();
+            }
+            return false;
         }
-        ports.set_listening(token, true);
-        let fk = FlowKey {
-            proto: 6,
-            local,
-            remote: None,
+        if pending >= self.backlog {
+            return false;
+        }
+        if let Some(h) = reusable {
+            let socket = sockets.get_mut::<tcp::Socket>(h);
+            forget_tcp_termination_in(terminations, h);
+            configure_accepted_or_listening_tcp(socket, self.options);
+            socket.listen(self.endpoint).expect("validated endpoint and closed listener slot");
+            return false;
+        }
+        true
+    }
+
+    /// Backlog is a bound on pending opens, not a request for N pairs of
+    /// buffers. Keep one passive socket while space remains. No readiness
+    /// or accept syscall is needed to progress another SYN in this RX turn.
+    ///
+    /// When `allow_alloc` is false, a stock miss or custom buffer size marks
+    /// `self.needs_arm = true` and returns `true` instead of allocating and
+    /// zeroing a socket under the shard lock.
+    pub(super) fn arm_next(
+        &mut self,
+        sockets: &mut SocketSet<'static>,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
+        allow_alloc: bool,
+    ) -> bool {
+        if !self.classify_and_maybe_reuse(sockets, terminations) {
+            self.needs_arm = false;
+            return false;
+        }
+        let mut next = if let Some(sock) = try_fresh_tcp_socket(self.options) {
+            sock
+        } else if allow_alloc {
+            fresh_tcp_socket(self.options)
+        } else {
+            self.needs_arm = true;
+            return true;
         };
-        flow_key_to_add = Some(fk);
-        let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
-        sock_mut.flow_keys.push(fk);
-        sock_mut.tcp_listener = Some(TcpListenerState {
-            backlog,
-            listen_addr,
-            listen_port: local.port,
-            handles,
-        });
-        0
-    });
+        configure_accepted_or_listening_tcp(&mut next, self.options);
+        next.listen(self.endpoint).expect("validated passive endpoint and fresh closed socket");
+        self.handles.push_back(sockets.add(next));
+        self.needs_arm = false;
+        false
+    }
+
+    /// Completes a deferred `arm_next(..., false)` using a socket built
+    /// outside the shard lock. Returns `Some(socket)` if the listener no
+    /// longer needs it (or if live options changed concurrently) so the
+    /// caller can return it to stock after dropping the shard lock.
+    pub(super) fn arm_with_socket(
+        &mut self,
+        sockets: &mut SocketSet<'static>,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
+        mut socket: tcp::Socket<'static>,
+    ) -> Option<tcp::Socket<'static>> {
+        if !self.needs_arm {
+            return Some(socket);
+        }
+        if !self.classify_and_maybe_reuse(sockets, terminations) {
+            self.needs_arm = false;
+            return Some(socket);
+        }
+        if socket.recv_capacity() != self.options.recv_buffer as usize
+            || socket.send_capacity() != self.options.send_buffer as usize
+        {
+            // Keep `needs_arm = true` so the next pass builds for the new options.
+            return Some(socket);
+        }
+        configure_accepted_or_listening_tcp(&mut socket, self.options);
+        socket.listen(self.endpoint).expect("validated passive endpoint and fresh closed socket");
+        self.handles.push_back(sockets.add(socket));
+        self.needs_arm = false;
+        None
+    }
+}
+
+pub(super) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_arg: u64) -> i32 {
+    enum ListenAttempt {
+        Done(i32, Option<FlowKey>),
+        NeedPrimary(SocketOptions),
+    }
+
+    let backlog = usize::try_from(backlog_arg).unwrap_or(usize::MAX).clamp(1, 16);
+    let mut prepared_primary: Option<tcp::Socket<'static>> = None;
+    let mut primary_elapsed = None;
+
+    let attempt = |prepared_primary: &mut Option<tcp::Socket<'static>>,
+                   primary_elapsed: &mut Option<u64>,
+                   allow_stock_miss: bool|
+     -> ListenAttempt {
+        cluster.ports.with_lock(|ports| {
+            let mut state = cluster.lock_shard(0);
+            let Some(inet) = state.inet_sockets.get(&token) else {
+                return ListenAttempt::Done(libc::EBADF, None);
+            };
+            let InetTransport::Tcp(primary) = inet.transport else {
+                return ListenAttempt::Done(libc::EOPNOTSUPP, None);
+            };
+            if inet.listening {
+                let Some(stack) = state.inet.as_mut() else {
+                    return ListenAttempt::Done(libc::ENODEV, None);
+                };
+                stack.listeners.get_mut(&token).unwrap().backlog = backlog;
+                replenish_tcp_listener_in_state(&mut state, token);
+                if state.inet.as_ref().is_none_or(|s| {
+                    s.closing.is_empty() && !s.loopback_pending() && !s.device.tx_blocked()
+                }) {
+                    state.suppress_local_work_wake();
+                }
+                return ListenAttempt::Done(0, None);
+            }
+            let domain = inet.domain;
+            let options = inet.options;
+            let initial_local = inet.local;
+            if allow_stock_miss {
+                let Some(stack) = state.inet.as_ref() else {
+                    return ListenAttempt::Done(libc::ENODEV, None);
+                };
+                let sock = stack.sockets.get::<tcp::Socket>(primary);
+                if sock.state() != tcp::State::Closed {
+                    return ListenAttempt::Done(libc::EINVAL, None);
+                }
+                // Try a non-allocating stock hit before touching `ports` so
+                // the common case runs under a single Shard 0 lock while a
+                // stock miss/custom buffer drops locks cleanly to allocate.
+                if sock.send_capacity() == 0 && prepared_primary.is_none() {
+                    if let Some(stock_sock) = try_fresh_tcp_socket(options) {
+                        *prepared_primary = Some(stock_sock);
+                    } else {
+                        return ListenAttempt::NeedPrimary(options);
+                    }
+                }
+            }
+            let local = match initial_local {
+                Some(ep) => ep,
+                None => {
+                    let addr = if domain == linux_abi::AF_INET6 {
+                        IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
+                    } else {
+                        IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
+                    };
+                    if state.inet.is_none() {
+                        return ListenAttempt::Done(libc::ENODEV, None);
+                    }
+                    let Some(port) = ports.allocate_ephemeral(
+                        libc::IPPROTO_TCP,
+                        domain,
+                        addr,
+                        options.ipv6_only,
+                        options.reuse_addr,
+                        options.reuse_port,
+                        token,
+                    ) else {
+                        return ListenAttempt::Done(libc::EADDRNOTAVAIL, None);
+                    };
+                    let ep = IpEndpoint::new(addr, port);
+                    ports.register(PortEntry {
+                        owner: PortOwnerKey::Socket(token),
+                        protocol: libc::IPPROTO_TCP,
+                        domain,
+                        ipv6_only: options.ipv6_only,
+                        reuse_addr: options.reuse_addr,
+                        reuse_port: options.reuse_port,
+                        listening: true,
+                        local: ep,
+                    });
+                    let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
+                    sock_mut.local = Some(ep);
+                    sock_mut.port_registered = true;
+                    ep
+                }
+            };
+            let listen_addr = (!local.addr.is_unspecified()).then_some(local.addr);
+            let NetState { inet, .. } = &mut *state;
+            let Some(stack) = inet.as_mut() else {
+                return ListenAttempt::Done(libc::ENODEV, None);
+            };
+            let trace_t0 = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
+            {
+                let sock = stack.sockets.get_mut::<tcp::Socket>(primary);
+                if sock.state() != tcp::State::Closed {
+                    return ListenAttempt::Done(libc::EINVAL, None);
+                }
+                // Recheck the live options after a concurrent setsockopt. An
+                // already materialized primary always retains its own buffers.
+                if sock.send_capacity() == 0
+                    && prepared_primary.as_ref().is_some_and(|s| {
+                        s.recv_capacity() == options.recv_buffer as usize
+                            && s.send_capacity() == options.send_buffer as usize
+                    })
+                {
+                    *sock = prepared_primary.take().unwrap();
+                } else {
+                    materialize_tcp_socket(sock, options);
+                }
+                configure_accepted_or_listening_tcp(sock, options);
+                if sock
+                    .listen(smoltcp::wire::IpListenEndpoint {
+                        addr: listen_addr,
+                        port: local.port,
+                    })
+                    .is_err()
+                {
+                    return ListenAttempt::Done(libc::EINVAL, None);
+                }
+            }
+            stack.listeners.insert(token, TcpListenerState::new(backlog, primary, local, options));
+            *primary_elapsed = trace_t0.map(|start| {
+                rustos_svc_runtime::syscall::monotonic_nanos().saturating_sub(start)
+            });
+            ports.set_listening(token, true);
+            let fk = FlowKey {
+                proto: 6,
+                local,
+                remote: None,
+            };
+            let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
+            sock_mut.flow_keys.push(fk);
+            sock_mut.listening = true;
+            // Transitioning Closed -> Listen enqueues neither a packet nor a timer.
+            if state
+                .inet
+                .as_ref()
+                .is_none_or(|s| !s.loopback_pending() && !s.device.tx_blocked())
+            {
+                state.suppress_local_work_wake();
+            }
+            ListenAttempt::Done(0, Some(fk))
+        })
+    };
+
+    let (status, flow_key_to_add) = match attempt(&mut prepared_primary, &mut primary_elapsed, true) {
+        ListenAttempt::Done(status, fk) => (status, fk),
+        ListenAttempt::NeedPrimary(options) => {
+            let preparing = socket_trace::ENABLED.then(rustos_svc_runtime::syscall::monotonic_nanos);
+            prepared_primary = Some(fresh_tcp_socket(options));
+            if let Some(start) = preparing {
+                socket_trace::op_sample(
+                    "listen_prepare",
+                    rustos_svc_runtime::syscall::monotonic_nanos().saturating_sub(start),
+                );
+            }
+            match attempt(&mut prepared_primary, &mut primary_elapsed, false) {
+                ListenAttempt::Done(status, fk) => (status, fk),
+                ListenAttempt::NeedPrimary(_) => unreachable!("allow_stock_miss is false"),
+            }
+        }
+    };
     if status == 0 {
         if let Some(fk) = flow_key_to_add {
             cluster.flow_routes.insert(fk, 0);
         }
+    }
+    if let Some(socket) = prepared_primary {
+        inet_stack::tcp_stock::put_closed(socket);
+    }
+    if let Some(primary) = primary_elapsed {
+        socket_trace::op_sample("listen_primary", primary);
     }
     status
 }
@@ -1376,15 +1563,8 @@ pub(super) fn listen_tcp_in_state(state: &mut NetState, token: u64, backlog_arg:
         return libc::EOPNOTSUPP;
     };
     let backlog = usize::try_from(backlog_arg).unwrap_or(usize::MAX).clamp(1, 16);
-    if inet.tcp_listener.is_some() {
-        state
-            .inet_sockets
-            .get_mut(&token)
-            .unwrap()
-            .tcp_listener
-            .as_mut()
-            .unwrap()
-            .backlog = backlog;
+    if inet.listening {
+        state.inet.as_mut().unwrap().listeners.get_mut(&token).unwrap().backlog = backlog;
         replenish_tcp_listener_in_state(state, token);
         return 0;
     }
@@ -1432,36 +1612,8 @@ pub(super) fn listen_tcp_in_state(state: &mut NetState, token: u64, backlog_arg:
             return libc::EINVAL;
         }
     }
-    let mut handles = VecDeque::new();
-    handles.push_back(primary);
-    // smoltcp has no accept queue: each pending handshake consumes one
-    // listening socket and an unmatched SYN is answered with RST. Replenishing
-    // happens only on poll/accept, so a burst of connects between two requests
-    // would be refused unless the whole backlog is listening up front.
-    let initial = backlog;
-    for _ in 1..initial {
-        let h = stack.add_tcp_socket();
-        let sock = stack.sockets.get_mut::<tcp::Socket>(h);
-        configure_accepted_or_listening_tcp(sock, options);
-        if sock
-            .listen(smoltcp::wire::IpListenEndpoint {
-                addr: listen_addr,
-                port: local.port,
-            })
-            .is_ok()
-        {
-            handles.push_back(h);
-        } else {
-            stack.sockets.remove(h);
-            break;
-        }
-    }
-    state.inet_sockets.get_mut(&token).unwrap().tcp_listener = Some(TcpListenerState {
-        backlog,
-        listen_addr,
-        listen_port: local.port,
-        handles,
-    });
+    stack.listeners.insert(token, TcpListenerState::new(backlog, primary, local, options));
+    state.inet_sockets.get_mut(&token).unwrap().listening = true;
     0
 }
 
@@ -1475,44 +1627,32 @@ pub(super) fn replenish_tcp_listener_in_state(state: &mut NetState, token: u64) 
     let Some(inet_sock) = inet_sockets.get_mut(&token) else {
         return;
     };
-    let Some(listener) = inet_sock.tcp_listener.as_mut() else {
-        return;
-    };
-    let Some(stack) = inet.as_mut() else {
-        return;
-    };
-    let options = inet_sock.options;
-    let listen_ep = smoltcp::wire::IpListenEndpoint {
-        addr: listener.listen_addr,
-        port: listener.listen_port,
-    };
-    // Drop dead Closed sockets that reset before accept().
+    if !inet_sock.listening { return; }
+    let Some(stack) = inet.as_mut() else { return; };
+    let listener = stack.listeners.get_mut(&token).expect("live listener queue");
+    let mut dead = smallvec::SmallVec::<[SocketHandle; 16]>::new();
+    // First enforce a shrink, including any passive slot left over after
+    // a half-open reset. Only retire handles here where we can repoint
+    // the public primary in the same shard transaction.
+    listener.arm_next(&mut stack.sockets, terminations, true);
     let mut i = 0;
     while i < listener.handles.len() {
         let h = listener.handles[i];
         if stack.sockets.get::<tcp::Socket>(h).state() == tcp::State::Closed {
             listener.handles.remove(i);
-            stack.remove(InetTransport::Tcp(h), true, terminations);
+            dead.push(h);
         } else {
             i += 1;
         }
     }
-    let has_listening = listener
-        .handles
-        .iter()
-        .any(|&h| stack.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen);
-    if !has_listening && listener.handles.len() < listener.backlog {
-        let h = stack.add_tcp_socket();
-        let sock = stack.sockets.get_mut::<tcp::Socket>(h);
-        configure_accepted_or_listening_tcp(sock, options);
-        if sock.listen(listen_ep).is_ok() {
-            listener.handles.push_back(h);
-        } else {
-            stack.sockets.remove(h);
-        }
+    // A Closed socket still owning a reset tuple cannot be reused above.
+    // Its retirement may now have made room for a new passive slot.
+    if !dead.is_empty() {
+        listener.arm_next(&mut stack.sockets, terminations, true);
     }
-    if let Some(&first) = listener.handles.front() {
-        inet_sock.transport = InetTransport::Tcp(first);
+    inet_sock.transport = InetTransport::Tcp(listener.handles[0]);
+    for h in dead {
+        stack.remove(InetTransport::Tcp(h), true, terminations);
     }
 }
 
@@ -1562,24 +1702,14 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
         let Some(inet) = state.inet_sockets.get(&listener_token) else {
             return Err(libc::EBADF);
         };
-        if inet.tcp_listener.is_none() {
+        if !inet.listening {
             return Err(libc::EINVAL);
         }
         let domain = inet.domain;
         let options = inet.options;
         let ipv6_only = options.ipv6_only;
-        let NetState {
-            inet,
-            inet_sockets,
-            ..
-        } = &mut *state;
-        let stack = inet.as_mut().ok_or(libc::ENODEV)?;
-        let listener = inet_sockets
-            .get_mut(&listener_token)
-            .unwrap()
-            .tcp_listener
-            .as_mut()
-            .unwrap();
+        let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
+        let listener = stack.listeners.get_mut(&listener_token).unwrap();
         let ready_idx = listener.handles.iter().position(|&h| {
             let s = stack.sockets.get::<tcp::Socket>(h);
             matches!(s.state(), tcp::State::Established | tcp::State::CloseWait)
@@ -1636,7 +1766,7 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
                     refs: 1,
                     options,
                     transport: InetTransport::Tcp(accepted_handle),
-                    tcp_listener: None,
+                    listening: false,
                     local: local_ep,
                     peer: remote_ep,
                     received: None,
@@ -1790,7 +1920,7 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
                     refs: 1,
                     options,
                     transport: InetTransport::Tcp(new_handle),
-                    tcp_listener: None,
+                    listening: false,
                     local: local_ep,
                     peer: remote_ep,
                     received: None,
@@ -1845,24 +1975,14 @@ pub(super) fn pop_ready_tcp_accept_in_state(
     let Some(inet) = state.inet_sockets.get(&listener_token) else {
         return Err(libc::EBADF);
     };
-    if inet.tcp_listener.is_none() {
+    if !inet.listening {
         return Err(libc::EINVAL);
     }
     let domain = inet.domain;
     let options = inet.options;
     let ipv6_only = options.ipv6_only;
-    let NetState {
-        inet,
-        inet_sockets,
-        ..
-    } = state;
-    let stack = inet.as_mut().ok_or(libc::ENODEV)?;
-    let listener = inet_sockets
-        .get_mut(&listener_token)
-        .unwrap()
-        .tcp_listener
-        .as_mut()
-        .unwrap();
+    let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
+    let listener = stack.listeners.get_mut(&listener_token).unwrap();
     let ready_idx = listener.handles.iter().position(|&h| {
         let s = stack.sockets.get::<tcp::Socket>(h);
         matches!(s.state(), tcp::State::Established | tcp::State::CloseWait)
@@ -1906,7 +2026,7 @@ pub(super) fn pop_ready_tcp_accept_in_state(
             refs: 1,
             options,
             transport: InetTransport::Tcp(accepted_handle),
-            tcp_listener: None,
+            listening: false,
             local: local_ep,
             peer: remote_ep,
             received: None,
@@ -2051,13 +2171,15 @@ pub(super) mod tests {
             closing: Vec::new(),
             readiness_dirty: false,
             last_timer_sweep: StdInstant::now(),
+            listeners: HashMap::new(),
+            has_deferred_listener_arm: false,
         });
         state.inet_sockets.insert(7, InetSocket {
             domain: linux_abi::AF_INET,
             refs: 1,
             options: SocketOptions::default(),
             transport: InetTransport::Tcp(handle),
-            tcp_listener: None,
+            listening: false,
             local: None,
             peer: None,
             received: None,

@@ -45,6 +45,7 @@ pub(super) use netd_refs::{pin as pin_netd_socket_ref, release as release_netd_s
 pub(in crate::user::syscall::linux) use netd_refs::{
     cancel_initial as cancel_initial_netd_socket_ref,
     is_live as live_netd_socket_ref,
+    release_lane_clear as netd_release_lane_clear,
     note_wait_generation as note_netd_wait_generation,
     wait_generation as netd_wait_generation,
     reserve_initial as reserve_initial_netd_socket_ref,

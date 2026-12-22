@@ -1,0 +1,15 @@
+C VfsDirtyRetireGate
+"Retirer bumps DIRTY_RETIRE_SEQ (AcqRel) before decrementing DIRTY_KEYS_COUNT (AcqRel); a lock-free reader Acquire-loading count==0 then DIRTY_RETIRE_SEQ cannot miss the bumped retire sequence"
+{ count=1; retired=0; }
+
+P0(atomic_int *count, atomic_int *retired) {
+    atomic_fetch_add_explicit(retired, 1, memory_order_acq_rel);
+    atomic_fetch_sub_explicit(count, 1, memory_order_acq_rel);
+}
+
+P1(atomic_int *count, atomic_int *retired) {
+    int c = atomic_load_explicit(count, memory_order_acquire);
+    int r = atomic_load_explicit(retired, memory_order_acquire);
+}
+
+exists (1:c=0 /\ 1:r=0)

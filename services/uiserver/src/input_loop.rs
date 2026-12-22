@@ -226,7 +226,7 @@ pub(crate) fn start_input_reader(
     let (sender, receiver) = mpsc::sync_channel::<InputEvent>(INPUT_READER_QUEUE_CAPACITY);
     let stats = Arc::new(InputReaderStats::new());
     let reader_stats = Arc::clone(&stats);
-    spawn_ui_thread(UiThreadRole::Protocol, "uiserver-input-reader", move || {
+    spawn_ui_thread(UiThreadRole::InputReader, "uiserver-input-reader", move || {
         boot_line("uiserver: input reader worker enter");
         let startup = crate::startup::global();
         let input_wait_epoll = match startup.drive(

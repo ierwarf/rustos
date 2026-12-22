@@ -11,6 +11,9 @@ pub const SCHEDULING_CONTEXT_CRITICALITY_USER: u8 = 0;
 pub const SCHEDULING_CONTEXT_CRITICALITY_SYSTEM: u8 = 1;
 pub const SCHEDULING_CONTEXT_CRITICALITY_DEADLINE: u8 = 2;
 pub const SCHEDULING_CONTEXT_MAX_REFILLS: u8 = 8;
+/// Best-effort scheduling domain shared by ordinary User-class tasks and
+/// permanently self-demoted service helpers.
+pub const USER_WORKLOAD_DOMAIN: u64 = 0x1_000;
 pub const SCHEDULING_CONTEXT_SNAPSHOT_ABI_VERSION: u16 = 2;
 pub const SCHEDULING_CONTEXT_TIMEOUT_ACTION_NONE: u64 = 0;
 pub const SCHEDULING_CONTEXT_TIMEOUT_ACTION_MISSING_HANDLER_THROTTLE: u64 = 1;

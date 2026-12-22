@@ -58,6 +58,7 @@ fn only_bounded_bootstrap_roles_retain_inherited_boot_class() {
     ] {
         assert!(!role.retains_boot_class(), "unexpected boot role {role:?}");
     }
+    assert!(UiThreadRole::InputReader.retains_boot_class());
     assert!(UiThreadRole::BootstrapGpu.retains_boot_class());
     assert!(UiThreadRole::BootstrapDesktop.retains_boot_class());
 }

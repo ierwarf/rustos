@@ -70,8 +70,11 @@
 
 - **Never render a debug-sink record inside a tracked lock.** Even batched
   `rep outsb` output is synchronous virtual-device work. Once the fair debugcon
-  worker owns the sink, producers only enqueue; the worker takes at most eight
-  records per turn with IRQs enabled. Before takeover, a producer may drain up
+  worker owns the sink, producers only enqueue; the worker selects up to 32
+  records in one ready-bitmap scan per turn, and sends whole records in up to
+  4 KiB batches with IRQs enabled. It yields after work and backs off from 1
+  to 32 ms on empty turns, without scheduler calls from IRQ producers. Before
+  takeover, a producer may drain up
   to eight parked records before its own line. The scheduler
   emitted one budget-exhaustion marker from inside the global guard about sixty
   times a second; it cost 5.9-27 microseconds *per dispatch* and 59% of the
@@ -82,8 +85,8 @@
   using bounded per-CPU storage; early scheduler measurements try once. The
   worker uses that same storage after takeover. Occupied and ready bitmaps
   avoid scanning empty slot payloads. The per-CPU storage starts zero-filled
-  in `.bss`: 512 slots on the BSP for single-vCPU boot bursts and 256 per AP,
-  with 32 reserved per CPU for required evidence. Early sink guards
+  in `.bss`: 512 slots on every CPU, including 32 reserved for required
+  evidence. The 386-record completion + handoff burst can originate on any AP. Early sink guards
   unlock before restoring IRQs. Exhaustion still increments
   loss counters, and required milestone loss fails KVM. `dropped` refers to
   lost output custody, not wrapping of the separate 128-record history. These

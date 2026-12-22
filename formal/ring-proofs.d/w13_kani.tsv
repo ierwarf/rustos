@@ -1,0 +1,107 @@
+# Wave 13 Kani harnesses (formal/ring-proof-kernel/src/w13_kani.rs).
+# Covers real compiled sources (`directory.rs`, `vfs_attr_coherence.rs`, `dirty_cache.rs`,
+# and existing `r3_path_normalize`) plus mirror-anchored helpers (`fs_volume.rs`, `dir_entry.rs`,
+# `huge.rs`, `ref_replay.rs`, `ref_replay_ack.rs`, `netd_refs.rs`, `mount_table.rs`, `canvas.rs`).
+
+# 1. FAT32 symlink helpers (libs/storage-fat/src/fs_volume.rs)
+source	w13_kani_fat_symlink	w13_kani_anchor	3	kani	libs/storage-fat/src/fs_volume.rs	FAT32 symlink payload parser and target validator
+mirror	w13_kani_fat_symlink	libs/storage-fat/src/fs_volume.rs	const FAT_SYMLINK_MAGIC: &[u8] = b"!<symlink>\x00";
+mirror	w13_kani_fat_symlink	libs/storage-fat/src/fs_volume.rs	const FAT_SYMLINK_MAX_BYTES: usize = 4096;
+mirror	w13_kani_fat_symlink	libs/storage-fat/src/fs_volume.rs	pub fn parse_fat_symlink_payload(buf: &[u8]) -> Option<&str> {
+mirror	w13_kani_fat_symlink	libs/storage-fat/src/fs_volume.rs	pub fn validate_fat_symlink_target(target: &str) -> Result<(), FsError> {
+proof	w13-kani-fat-symlink	kani	w13_kani_fat_symlink	w13_kani_fat_symlink_parse_and_validate	for short (0/10/11), corrupted-magic, and 1-byte symbolic target bytes, parse_fat_symlink_payload matches an independent ASCII/NUL spec and validate_fat_symlink_target
+proof	w13-kani-fat-symlink-utf8-2b	kani	w13_kani_fat_symlink	w13_kani_fat_symlink_utf8_two_byte	for ALL 65,536 2-byte target pairs, parse_fat_symlink_payload matches an independent UTF-8/NUL spec and validate_fat_symlink_target
+proof	w13-kani-fat-symlink-cap	kani	w13_kani_fat_symlink	w13_kani_fat_symlink_length_cap	validate_fat_symlink_target rejects empty targets and 4097-byte (> FAT_SYMLINK_MAX_BYTES) targets with NotFound/NameTooLong
+
+# 2. FAT DOS attribute mask (vendor/rust-fatfs/src/dir_entry.rs)
+source	w13_kani_dos_attrs	w13_kani_anchor	3	kani	vendor/rust-fatfs/src/dir_entry.rs	FAT DOS attribute mask preserving DIRECTORY and VOLUME_ID
+mirror	w13_kani_dos_attrs	vendor/rust-fatfs/src/dir_entry.rs	pub const fn mask_dos_attributes(current: u8, requested: u8) -> u8 {
+mirror	w13_kani_dos_attrs	vendor/rust-fatfs/src/dir_entry.rs	let kind_mask = FileAttributes::DIRECTORY.bits() | FileAttributes::VOLUME_ID.bits();
+mirror	w13_kani_dos_attrs	vendor/rust-fatfs/src/dir_entry.rs	(current & kind_mask) | (requested & mutable_mask)
+proof	w13-kani-dos-attrs	kani	w13_kani_dos_attrs	w13_kani_fat_dos_attribute_mask_preserves_kind	for ALL u8 (current, requested) pairs, mask_dos_attributes preserves DIRECTORY/VOLUME_ID, updates only mutable DOS flags, clears reserved upper bits, prevents forging LFN, and is idempotent
+
+# 3. Huge-page alignment & span helpers (kernel/mm/src/memory/address_space/huge.rs)
+source	w13_kani_huge_math	w13_kani_anchor	0	kani	kernel/mm/src/memory/address_space/huge.rs	2 MiB huge-page alignment, span end, full-coverage, overlap, and next-boundary helpers
+mirror	w13_kani_huge_math	kernel/mm/src/memory/address_space/huge.rs	pub(super) const fn align_down_huge(addr: u64) -> u64 {
+mirror	w13_kani_huge_math	kernel/mm/src/memory/address_space/huge.rs	pub(super) const fn huge_span_end(base: u64) -> Option<u64> {
+mirror	w13_kani_huge_math	kernel/mm/src/memory/address_space/huge.rs	pub(super) const fn huge_span_fully_covered(
+mirror	w13_kani_huge_math	kernel/mm/src/memory/address_space/huge.rs	pub(super) const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+mirror	w13_kani_huge_math	kernel/mm/src/memory/address_space/huge.rs	pub(super) const fn next_aligned_boundary(cursor: u64, shift: u32) -> Option<u64> {
+mirror	w13_kani_huge_math	kernel/mm/src/memory/address_space/huge.rs	if shift == 0 || shift >= 64 {\n        return None;\n    }
+proof	w13-kani-huge-math	kani	w13_kani_huge_math	w13_kani_huge_alignment_and_span_exact	for ALL u64 operands, shifts 0 / >=64 (None), and shifts 30/39, align_down_huge, huge_span_end, huge_span_fully_covered, ranges_overlap, and next_aligned_boundary are overflow-free and match exact arithmetic specs
+
+# 4. netd ABI v12 decode_ref_ack_batch & acknowledge_ref_result_in
+source	w13_kani_netd_ref_replay	w13_kani_anchor	3	kani	services/netd/src/ref_replay.rs	netd ABI v12 ref-ACK batch header/record validation and single-entry retirement
+mirror	w13_kani_netd_ref_replay	services/netd/src/ref_replay.rs	fn decode_ref_ack_batch(request: &NetdIpcRequest) -> Result<RefBatch, i32> {
+mirror	w13_kani_netd_ref_replay	services/netd/src/ref_replay.rs	|| request.arg1 > request.arg0 || request.arg0 - request.arg1 > NETD_REF_CLOSE_MAX as u64)
+mirror	w13_kani_netd_ref_replay	services/netd/src/ref_replay.rs	if count == 0 || count > NETD_REF_ACK_BATCH_MAX\n        || request.payload_len as usize != count * size_of::<NetdRefAckWire>()
+mirror	w13_kani_netd_ref_replay	services/netd/src/ref_replay.rs	if maintenance && (ack.op != SYSCALL_OFFLOAD_OP_LINUX_CLOSE || ack.socket_token == 0
+mirror	w13_kani_netd_ref_replay	services/netd/src/ref_replay_ack.rs	if entry.op != ack.op || entry.socket_token != ack.socket_token {\n        return libc::EPROTO;\n    }
+proof	w13-kani-netd-ref-ack-header	kani	w13_kani_netd_ref_replay	w13_kani_netd_ref_ack_header_arithmetic	for ALL header fields, decode_ref_ack_batch header checks never overflow, enforce NETD_REF_ACK_BATCH_MAX=32 and NETD_REF_CLOSE_MAX=8, require root kernel pid=0 for maintenance, and fit NETD_IPC_PAYLOAD_CAPACITY
+proof	w13-kani-netd-ref-ack-records	kani	w13_kani_netd_ref_replay	w13_kani_netd_ref_ack_batch_records_bounded	for bounded count<=2 symbolic NetdRefAckWire records, nonzero reserved fields, invalid ops, mixed epochs, and duplicate tokens/operations are rejected
+proof	w13-kani-netd-ref-ack-retire	kani	w13_kani_netd_ref_replay	w13_kani_netd_ref_ack_retire_exact	single-slot acknowledge_ref_result_in ignores foreign keys, rejects metadata mismatches with EPROTO, keeps incomplete entries with EBUSY, and retires only exact completed entries
+
+# 5. kernel/compat netd_refs Registry / Turn / retry_delay_ns
+source	w13_kani_netd_refs	w13_kani_anchor	0	kani	kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/netd_refs.rs	socket final-release Registry state machine, Turn::settle, and retry_delay_ns backoff
+mirror	w13_kani_netd_refs	kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/netd_refs.rs	const fn retry_delay_ns(failures: u8) -> u64 {\n    let shift = if failures > 8 { 8 } else { failures };\n    (4_u64 << shift) * 1_000_000\n}
+mirror	w13_kani_netd_refs	kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/netd_refs.rs	Err(LINUX_ESTALE) => {\n                    registry.complete(work);\n                    completed += 1;\n                    continue;\n                }
+mirror	w13_kani_netd_refs	kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/netd_refs.rs	Phase::Closing if status == 0 || status == LINUX_EBADF => {
+proof	w13-kani-netd-refs-backoff	kani	w13_kani_netd_refs	w13_kani_netd_refs_retry_delay_monotonic_and_capped	for ALL failures: u8, retry_delay_ns is positive, monotonically non-decreasing, overflow-free, and capped at 1_024_000_000 ns
+proof	w13-kani-netd-refs-lifecycle	kani	w13_kani_netd_refs	w13_kani_netd_refs_lifecycle_and_settle	Registry<4> preserves slot custody across Empty->Live->Close->Closing->Ack->Acking->Empty, ESTALE retirement, mismatched reply len/count retries, backoff gating, and reuse
+
+# 6. vfsd NegativeAncestorFilter (services/vfsd/src/mount_table.rs:1174-1235)
+source	w13_kani_neg_ancestor	w13_kani_anchor	3	kani	services/vfsd/src/mount_table.rs	NegativeAncestorFilter bloom-like ancestor bitset
+mirror	w13_kani_neg_ancestor	services/vfsd/src/mount_table.rs	pub struct NegativeAncestorFilter {\n    bits: [u64; 8],\n}
+mirror	w13_kani_neg_ancestor	services/vfsd/src/mount_table.rs	((h1 as usize) & 511, (h2 as usize) & 511)
+mirror	w13_kani_neg_ancestor	services/vfsd/src/mount_table.rs	pub fn insert_ancestors(&mut self, key: &CacheKey) {
+mirror	w13_kani_neg_ancestor	services/vfsd/src/mount_table.rs	pub fn might_contain(&self, key: &CacheKey) -> bool {
+proof	w13-kani-neg-ancestor	kani	w13_kani_neg_ancestor	w13_kani_neg_ancestor_zero_false_negatives	across 5 slash-delimited path shapes up to 6 bytes, insert_ancestors produces zero false negatives for every proper ancestor, insertions are monotonic across mounts, and clear resets all bits
+proof	w13-kani-neg-ancestor-hash	kani	w13_kani_neg_ancestor	w13_kani_neg_ancestor_hash_index_bounds	for ANY mount_id: u64 and ANY byte, NegativeAncestorFilter::hashes produces bit indices strictly in 0..512
+
+# 7. vfsd directory.rs (REAL SOURCE, Sha256 body excluded)
+source	w13_kani_directory	w13_kani	3	kani	services/vfsd/src/directory.rs	vfsd directory cookies, backing_suffix, visit_merged equivalence, and checkpoint reply bounds (Sha256 body excluded)
+rule	w13_kani_directory	use sha2::{Digest, Sha256};	/* Sha256 body excluded for Kani */
+rule	w13_kani_directory	let digest = Sha256::digest(bytes);	let digest = [bytes.len() as u8; 6];
+proof	w13-kani-directory-cookies	kani	w13_kani_directory	w13_kani_directory_cookies_and_suffix	backing_cookie accepts iff 0 < pos < FILE_COOKIE_BASE and stays positive; backing_suffix matches exact threshold filtering on sorted 4-element slices
+proof	w13-kani-directory-merged	kani	w13_kani_directory	w13_kani_directory_visit_merged_equiv_and_checkpoint	visit_merged and visit_merged_borrowed emit identical (cookie, entry) sequences including early stop; checkpoint_reply/request_size/replay_matches enforce u16 size bounds and exact end/size match
+
+# 8. vfs_attr_coherence::Scope (REAL SOURCE)
+source	w13_kani_vfs_attr	w13_kani_vfs_attr	0	kani	kernel/compat/src/user/syscall/linux/service_ops/vfs_attr_coherence.rs	Ring 0 VFS attribute coherence Scope::of_path and RENAMEAT2 Scope::of_request
+rule	w13_kani_vfs_attr	use super::*;	use super::{VfsIpcRequest, current_remote_vfs_handle, ipc_ops, IPC_SERVICE_VFSD, multitask, linux_abi, split_slash, utf8_str};
+rule	w13_kani_vfs_attr	rest.split('/')	split_slash(rest)
+rule	w13_kani_vfs_attr	core::str::from_utf8(	utf8_str(
+rule	w13_kani_vfs_attr	pub(crate)	pub
+proof	w13-kani-vfs-attr-path	kani	w13_kani_vfs_attr	w13_kani_vfs_attr_scope_path_and_case	Scope::of_path is ASCII case-insensitive on drive names and fails closed to GLOBAL on traversal, empty drive, non-/partitions path, or relative path
+proof	w13-kani-vfs-attr-rename	kani	w13_kani_vfs_attr	w13_kani_vfs_attr_renameat2_fails_closed	Scope::of_request keeps volume scope only for clean same-drive RENAMEAT2 and fails closed to GLOBAL on cross-drive, traversal, oversized/truncated payload, and link/symlink/mount/umount
+
+# 9. uiserver project_cursor_support / cursor_raster_bounds (services/uiserver/src/canvas.rs)
+source	w13_kani_cursor_bounds	w13_kani_anchor	3	kani	services/uiserver/src/canvas.rs	cursor rotation and projected raster bounds arithmetic
+mirror	w13_kani_cursor_bounds	services/uiserver/src/canvas.rs	fn cursor_motion_rotation(motion: CursorMotion) -> (i32, i32) {
+mirror	w13_kani_cursor_bounds	services/uiserver/src/canvas.rs	fn project_cursor_support([left, top, right, bottom]: [i32; 4], cos: i32, sin: i32) -> Rect {
+mirror	w13_kani_cursor_bounds	services/uiserver/src/canvas.rs	let det = cos * cos + sin * sin;
+proof	w13-kani-cursor-project	kani	w13_kani_cursor_bounds	w13_kani_cursor_project_support_bounds_and_det	for any support within the sprite envelope and any nonzero (cos, sin) in [-1024, 1024]^2, det > 0 and no i32 overflow occurs; over a 4-angle axes/negative-quadrant/det=2 grid, the resulting Rect lies strictly inside CURSOR_TEXTURE_SIZE
+proof	w13-kani-cursor-rotation-extremes	kani	w13_kani_cursor_bounds	w13_kani_cursor_motion_rotation_extremes	cursor_motion_rotation stays in [-1024, 1024] with det > 0 across extreme i32::MIN/MAX corners
+proof	w13-kani-cursor-rotation	kani	w13_kani_cursor_bounds	w13_kani_cursor_motion_rotation_nonzero_det	cursor_motion_rotation stays in [-1024, 1024] with det > 0 across all small vectors in [-8, 8]^2
+
+# 10. storage-fat dirty_cache.rs (REAL SOURCE)
+source	w13_kani_dirty_cache	w13_kani	3	kani	libs/storage-fat/src/dirty_cache.rs	DirtyCache window_slot, blocks_to_boundary, discard, and retire_range_if_gen_le
+rule	w13_kani_dirty_cache	pub(super)	pub
+rule	w13_kani_dirty_cache	fn window_slot(	pub fn window_slot(
+rule	w13_kani_dirty_cache	fn slot_mask(	pub fn slot_mask(
+mirror	w13_kani_dirty_cache	libs/storage-fat/src/dirty_cache.rs	pub(super) fn discard(&mut self, range: Range<u64>) {
+mirror	w13_kani_dirty_cache	libs/storage-fat/src/dirty_cache.rs	pub(super) fn retire_range_if_gen_le(&mut self, start_lba: u64, blocks: usize, max_gen: u64) {
+mirror	w13_kani_dirty_cache	libs/storage-fat/src/dirty_cache.rs	if window.valid & bit != 0 && window.slot_gen[slot] <= max_gen {
+proof	w13-kani-dirty-cache-slot	kani	w13_kani_dirty_cache	w13_kani_dirty_cache_window_slot_and_boundary	for block_size in {512, 1024, 2048, 4096} and ALL lba: u64, window_slot and blocks_to_boundary partition every window without overflow
+proof	w13-kani-dirty-cache-retire	kani	w13_kani_dirty_cache	w13_kani_dirty_cache_discard_and_retire_gen	mirror-anchored single-window model (8 slots, avoiding BTreeMap pointer chasing): retire_range_if_gen_le never drops a block with slot_gen > max_gen, and discard handles partial ranges and u64::MAX without overflow or panic
+
+# 11. vfsd path_normalize.rs SymlinkComponents (REAL SOURCE, byte-scan helpers avoid memchr/slice_error_fail blowup in CBMC)
+source	w13_kani_symlink_components	w13_kani_symlink	3	kani	services/vfsd/src/path_normalize.rs	SymlinkComponents traversal with byte-scan helpers for CBMC tractability
+rule	w13_kani_symlink_components	use crate::EINVAL;	use super::{EINVAL, find_slash_from, leading_slashes, slice_str};
+rule	w13_kani_symlink_components	crate::ENAMETOOLONG	super::ENAMETOOLONG
+rule	w13_kani_symlink_components	path.len() - path.trim_start_matches('/').len()	leading_slashes(path)
+rule	w13_kani_symlink_components	target.len() - target.trim_start_matches('/').len()	leading_slashes(&target)
+rule	w13_kani_symlink_components	self.current[start..].find('/').map_or(self.current.len(), |n| start + n)	find_slash_from(&self.current, start).unwrap_or(self.current.len())
+rule	w13_kani_symlink_components	let remaining = &self.current[end..];	let remaining = slice_str(&self.current, end, self.current.len());
+rule	w13_kani_symlink_components	self.offset = end + remaining.len() - remaining.trim_start_matches('/').len();	self.offset = end + leading_slashes(remaining);
+rule	w13_kani_symlink_components	Some(&self.current[start..end])	Some(slice_str(&self.current, start, end))
+proof	w13-kani-symlink-components	kani	w13_kani_symlink_components	w13_kani_symlink_components_invariants	across 10 (path, target) edge cases (empty, slash-only, leading/trailing/repeated slash, dot, multi-component), SymlinkComponents yields no empty components, preserves suffixes across prepend_target, matches is_empty() with next_component().is_none(), and never panics

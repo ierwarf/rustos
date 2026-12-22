@@ -60,8 +60,8 @@ mod tests {
         let args = direct.find("jobs::bootstrap_args(path, weight_micros, job_handle, service)").unwrap();
         let syscall = direct.find("syscall1(SYS_RUSTOS_SPAWN_EXEC, &args").unwrap();
         let check = direct.find("jobs::process_job(result as u64) != Ok(expected_job)").unwrap();
-        let milestone = direct.find("rootd: direct job placement ok").unwrap();
-        assert!(expected < args && args < syscall && syscall < check && check < milestone);
+        let ret = direct.find("Ok(result as u64)").unwrap();
+        assert!(expected < args && args < syscall && syscall < check && check < ret);
     }
 
     #[test]

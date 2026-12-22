@@ -155,8 +155,11 @@ pub(crate) struct VfsStorage {
     /// of common missing libc paths return without touching the volume.
     pub(crate) metadata_cache: BTreeMap<CacheKey, Result<Metadata, i32>>,
     pub(crate) metadata_cache_lru: LruIndex<CacheKey>,
+    /// Over-approximation of slash-delimited ancestors with negative entries in
+    /// `metadata_cache`, letting file mutations skip `descendant_keys` scans.
+    pub(crate) metadata_neg_ancestors: vfsd::mount_table::NegativeAncestorFilter,
     /// Cached directory listings, keyed by `(mount_id, canonical_rel_path)`.
-    pub(crate) dir_entries_cache: BTreeMap<CacheKey, Vec<DirEntry>>,
+    pub(crate) dir_entries_cache: BTreeMap<CacheKey, vfsd::directory::CachedDirectory<DirEntry>>,
     pub(crate) dir_entries_cache_lru: LruIndex<CacheKey>,
     /// Complete bytes for bounded files on the current mount generation,
     /// invalidated on any mutation or remount.
@@ -178,6 +181,8 @@ pub(crate) struct VfsStorage {
     /// Per-canonical-node open reference count, live length, and deferred
     /// unlink state for backends where `!supports_unlink_while_open`.
     pub(crate) open_nodes: BTreeMap<CacheKey, OpenNodeState>,
+    /// Exact count of entries in `open_nodes` with `pending_unlink == true`.
+    pub(crate) pending_unlink_count: usize,
     pub(crate) mount_generation: u64,
     /// Exact storaged DVM block-provider generation that backs `mounts`.
     pub(crate) dvm_storage_epoch: u64,
@@ -201,6 +206,7 @@ impl VfsStorage {
             mounts: MountTable::new(),
             metadata_cache: BTreeMap::new(),
             metadata_cache_lru: LruIndex::new(),
+            metadata_neg_ancestors: vfsd::mount_table::NegativeAncestorFilter::new(),
             dir_entries_cache: BTreeMap::new(),
             dir_entries_cache_lru: LruIndex::new(),
             file_bytes_cache: BTreeMap::new(),
@@ -215,6 +221,7 @@ impl VfsStorage {
             executable_snapshot_cache_seq: 0,
             retired_snapshot_fds: vfsd::snapshot_retire::RetiredSnapshotFds::new(),
             open_nodes: BTreeMap::new(),
+            pending_unlink_count: 0,
             mount_generation: 1,
             dvm_storage_epoch: 0,
             dvm_cache_proof: None,
@@ -784,24 +791,25 @@ pub(crate) fn open_executable_snapshot(
         snapshot_cache::register(key, open.fd());
     }
     let committed_ns = monotonic_nanos();
-    // Emitted for every snapshot, not only slow ones. The caller can only ever
-    // report "the reply did not arrive"; without a provider-side split of plan,
-    // read, and commit there is no way to tell a slow device from a contended
-    // lock from a descheduled worker, and that ambiguity is what kept
-    // `V5-VFSD-HOL-007` open on inference.
-    ipc::debug_line(
-        format!(
-            "vfsd: executable snapshot phases path={path} bytes={file_len} plan_us={} read_us={} commit_us={} total_us={} status={}",
-            (planned_ns.saturating_sub(started_ns)) / 1_000,
-            (read_ns.saturating_sub(planned_ns)) / 1_000,
-            (committed_ns.saturating_sub(read_ns)) / 1_000,
-            (committed_ns.saturating_sub(started_ns)) / 1_000,
-            match &result {
-                Ok(_) => 0,
-                Err(errno) => *errno,
-            }
-        )
-        .as_str(),
-    );
+    let total_us = (committed_ns.saturating_sub(started_ns)) / 1_000;
+    let status = match &result {
+        Ok(_) => 0,
+        Err(errno) => *errno,
+    };
+    // Keep the provider-side split of plan, read, and commit for failures and
+    // slow snapshots (`V5-VFSD-HOL-007`) without logging every fast boot load.
+    // timing(pace): diagnostic slow-snapshot log threshold; never waits or gates progress.
+    const SLOW_SNAPSHOT_LOG_US: u64 = 50_000;
+    if status != 0 || total_us >= SLOW_SNAPSHOT_LOG_US {
+        ipc::debug_line(
+            format!(
+                "vfsd: executable snapshot phases path={path} bytes={file_len} plan_us={} read_us={} commit_us={} total_us={total_us} status={status}",
+                (planned_ns.saturating_sub(started_ns)) / 1_000,
+                (read_ns.saturating_sub(planned_ns)) / 1_000,
+                (committed_ns.saturating_sub(read_ns)) / 1_000,
+            )
+            .as_str(),
+        );
+    }
     result
 }

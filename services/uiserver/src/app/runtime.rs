@@ -488,38 +488,6 @@ fn refresh_needs_ui_wake(delivered: bool, produced_output: bool, graph_changed: 
     delivered && (produced_output || graph_changed)
 }
 
-/// Reports what one collect saw, against what it already had.
-///
-/// Rate limited to the first samples plus a sparse tail: this runs on every
-/// round of a loop that is meant to be idle most of the time.
-fn report_collect_generations(
-    sessions: &[ConsoleSessionInfo],
-    output_generations: &BTreeMap<ConsoleSessionHandle, u64>,
-) {
-    const EARLY_SAMPLES: u64 = 24;
-    static COLLECTS: AtomicU64 = AtomicU64::new(0);
-    let total = COLLECTS.fetch_add(1, Ordering::Relaxed) + 1;
-    if total > EARLY_SAMPLES && total % 32 != 0 {
-        return;
-    }
-    let Some(session) = sessions.first() else {
-        crate::sys::debug_line(&format!("uiserver: collect sessions=0 seq={total}"));
-        return;
-    };
-    let held = output_generations
-        .get(&session.session_handle)
-        .copied()
-        .unwrap_or(0);
-    crate::sys::debug_line(&format!(
-        "uiserver: collect sessions={} handle={} reported={} held={} fresh={} seq={total}",
-        sessions.len(),
-        session.session_handle,
-        session.output_generation,
-        held,
-        u8::from(session.output_generation != held),
-    ));
-}
-
 /// Reports a console collect that failed.
 ///
 /// This used to be `if let Ok(refresh)`, which discarded the error and every
@@ -563,10 +531,6 @@ fn collect_console_refresh(
     });
     let mut outputs = Vec::new();
     let mut failed_session = None;
-    // Compare the graph generation carried by each session with the output
-    // snapshot held here. The graph also moves for focus and membership, so a
-    // changed token does not by itself prove that output bytes have changed.
-    report_collect_generations(&sessions, output_generations);
     for session in &sessions {
         let previous_generation = output_generations
             .get(&session.session_handle)

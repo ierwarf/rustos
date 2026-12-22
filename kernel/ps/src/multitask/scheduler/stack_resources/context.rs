@@ -24,6 +24,37 @@ pub(in crate::multitask::scheduler) fn retained_scheduling_context(
     })
 }
 
+/// Updates the task's copied scheduling-context descriptor after the runtime
+/// budget cell has moved the context to a new admitted domain.
+pub(in crate::multitask::scheduler) fn rebind_scheduling_context(
+    slot: usize,
+    task_id: u64,
+    expected: kernel_object::api::identity::ObjectIdentity,
+    policy: super::super::scheduling_context::SchedulingContextPolicy,
+    domain_slot: usize,
+    domain_generation: u32,
+) -> bool {
+    try_resource(slot)
+        .and_then(|cell| {
+            cell.with(|resources| {
+                if resources.start.map(|start| start.id) != Some(task_id) {
+                    return Some(false);
+                }
+                let context = resources.context.as_mut()?;
+                if !context.scheduling_context.is_bound_to(task_id) {
+                    return Some(false);
+                }
+                Some(context.scheduling_context.rebind_admitted(
+                    expected,
+                    policy,
+                    domain_slot,
+                    domain_generation,
+                ))
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// [`retained_scheduling_context`] for the task a masked CPU is executing, whose
 /// own Current bank retains it in place of a binding permit.
 #[cfg(rustos_boot_image)]

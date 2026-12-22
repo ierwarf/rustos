@@ -18,6 +18,28 @@
 //! - **Evidence:** `physical-frame-lifecycle/PhysicalFrameLifecycle` and the
 //!   `memory::phys` allocator tests.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Try a single-word bulk hand-back under the central lock. A conflicting
+/// cache claim or a changed word leaves the entire run to scalar release.
+/// `commit` must check all used bits before changing any of them.
+#[inline]
+pub(super) fn try_return_mask(cached: &AtomicU64, mask: u64, commit: impl FnOnce() -> bool) -> bool {
+    // ORDERING: the snapshot is only a CAS operand. Acquire observes the last
+    // hand-back, Release publishes custody to concurrent scalar releasers.
+    let old = cached.load(Ordering::Relaxed);
+    if old & mask != 0 || cached.compare_exchange(
+        old, old | mask, Ordering::AcqRel, Ordering::Relaxed,
+    ).is_err() {
+        return false;
+    }
+    let committed = commit();
+    // ORDERING: publish the used-word change before dropping custody. Bits
+    // outside the run may have been claimed or returned on another CPU.
+    cached.fetch_and(!mask, Ordering::Release);
+    committed
+}
+
 /// Claim an allocated frame for release. On refusal, clear our own provisional
 /// claim only; never clear the bit belonging to a cache, refill or other release.
 #[inline]

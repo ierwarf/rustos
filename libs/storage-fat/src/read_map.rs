@@ -274,14 +274,14 @@ impl<D: BlockDevice> FatVolume<D> {
 
     fn build_extent_map(
         &self,
+        fs: &FatFs<D>,
         path: &str,
         metadata_budget: usize,
         for_write: bool,
     ) -> Result<(FileReadMap, Vec<Span>, u64, FatGeometry), RangeError> {
-        let fs = self.lock_fs();
-        let geometry = self.fat_geometry(&fs)?;
+        let geometry = self.fat_geometry(fs)?;
         let (mut file, len) =
-            self.open_file_with_len_indexed_in(&fs, path).map_err(range_error)?;
+            self.open_file_with_len_indexed_in(fs, path).map_err(range_error)?;
         let entry_offset = file.0.directory_entry_offset().ok_or(RangeError::Invalid)?;
         let object = entry_offset.checked_add(1).ok_or(RangeError::Invalid)?;
         if len > self.device_bytes || len > self.read_capabilities().max_file_bytes {
@@ -334,20 +334,24 @@ impl<D: BlockDevice> FatVolume<D> {
     /// admission, so a contiguous large file needs one range rather than a map
     /// entry per cluster. Temporary overlap-validation memory is also budgeted.
     pub fn plan_read(&self, path: &str, metadata_budget: usize) -> Result<FileReadMap, RangeError> {
-        let (map, physical, entry_offset, geometry) =
-            self.build_extent_map(path, metadata_budget, false)?;
-        if self.read_only {
-            return Ok(map);
-        }
-        let object = map.identity().object;
-        let generation = map.identity().generation;
-        let deps = geometry.dependencies(&physical, entry_offset)?;
-        let (identity, hook, evicted) = {
+        // Hold `fs` across extent discovery and `admit_into` so neither a
+        // concurrent `plan_read` (advancing `next_generation`) nor a mutation
+        // can invalidate `generation` or the discovered extents before admission.
+        let (map, identity, hook, evicted) = {
+            let fs = self.lock_fs();
+            let (map, physical, entry_offset, geometry) =
+                self.build_extent_map(&fs, path, metadata_budget, false)?;
+            if self.read_only {
+                return Ok(map);
+            }
+            let object = map.identity().object;
+            let generation = map.identity().generation;
+            let deps = geometry.dependencies(&physical, entry_offset)?;
             let mut dev = self.device.lock();
             let hook = dev.clean_cache_retire;
             let mut evicted = Vec::new();
             dev.maps.admit_into(object, generation, deps, hook.is_some().then_some(&mut evicted))?;
-            (dev.identity, hook, evicted)
+            (map, dev.identity, hook, evicted)
         };
         if let Some(hook) = hook {
             for (ev_obj, ev_gen) in evicted {
@@ -361,8 +365,10 @@ impl<D: BlockDevice> FatVolume<D> {
         if self.read_only {
             return Err(RangeError::Invalid);
         }
+        // Hold `fs` across extent discovery and `admit_into`; see `plan_read`.
+        let fs = self.lock_fs();
         let (map, physical, entry_offset, geometry) =
-            self.build_extent_map(path, metadata_budget, true)?;
+            self.build_extent_map(&fs, path, metadata_budget, true)?;
         let object = map.identity().object;
         let generation = map.identity().generation;
         let deps = geometry.metadata_dependencies(&physical, entry_offset)?;

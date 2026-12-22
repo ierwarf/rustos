@@ -908,6 +908,16 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "dvm-completion-arm-sb"
+invariant = "The DVM producer publishing head (or stop) and a completion worker arming its futex cannot both miss each other"
+herd_test = "formal/litmus/rc11/dvm_completion_arm_sb.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_completion_arm_sb.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-display.c", text = ["atomic_store_explicit(&worker->head, next_head, memory_order_release);\n    gpu_completion_wake_worker(worker);", "atomic_thread_fence(memory_order_seq_cst);\n    if (atomic_load_explicit(&worker->worker_waiting,", "atomic_store_explicit(&worker->worker_waiting, 1U,\n                                  memory_order_seq_cst);\n            atomic_thread_fence(memory_order_seq_cst);", "head = atomic_load_explicit(&worker->head, memory_order_acquire);", "futex_wait_private(&worker->worker_waiting, 1U, NULL)"] },
+]
+
+[[atomic_edge]]
 id = "dvm-display-gpu-completion-body"
 invariant = "RustOS reads the DVM's GPU completion sequence word before the completion body, so a sequence it acts on implies the body the DVM stored first; x86-TSO store-store and load-load order, which rests on the sequence read preceding the body read in program order"
 herd_test = "formal/litmus/x86_64/dvm_display_gpu_completion_body.litmus"
@@ -965,6 +975,28 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "dvm-display-invitation-fence"
+invariant = "after observing a GPU atlas invitation word, the DVM's __atomic_thread_fence(__ATOMIC_ACQUIRE) keeps every memcpy(record, shared_record, ...) load after the invitation load relative to RustOS's SeqCst fence before write_u64"
+herd_test = "formal/litmus/rc11/dvm_display_invitation_fence.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_display_invitation_fence.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_display.rs", text = ["fence(Ordering::SeqCst);\n    true", "write_u64(invitation_offset, sequence);"] },
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-display.c", text = ["uint64_t invitation = read_le64(shared->base + GPU_ATLAS_INVITATION_OFFSET +", "__atomic_thread_fence(__ATOMIC_ACQUIRE);", "memcpy(record, shared_record, sizeof(record));"] },
+]
+
+[[atomic_edge]]
+id = "dvm-gpu-rpc-ready-metadata"
+invariant = "RustOS Acquire-loading OFF_FLAGS observes capset, PCI identity and pool descriptor metadata written before store_fence() and SeqCst fetch_or of ready flags"
+herd_test = "formal/litmus/rc11/dvm_gpu_rpc_ready_metadata.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_gpu_rpc_ready_metadata.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["store64(OFF_CAPSET_MASK, capsets);", "store_fence();", "store64(OFF_POOL + i * 8U, descriptor[i]);", "(void)__atomic_fetch_or((uint32_t *)(void *)(base + OFF_FLAGS), ready_flags, __ATOMIC_SEQ_CST);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).load(Ordering::Acquire)", "self.aperture.word64(DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET).load(Ordering::Acquire)", "self.aperture.word64(DVM_GPU_RPC_TRANSPORT_POOL_OFFSET + index * 8).load(Ordering::Acquire)"] },
+]
+
+[[atomic_edge]]
 id = "dvm-gpu-watchdog-publish"
 invariant = "acquiring an armed GPU watchdog deadline observes the generation, attempt and start-time metadata stored before release"
 herd_test = "formal/litmus/rc11/dvm_gpu_watchdog_publish.litmus"
@@ -1000,6 +1032,17 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "dvm-net-ready-metadata"
+invariant = "RustOS Acquire-loading FLAGS and then TX_CAPS_OFFSET observes the capabilities published by put32(TX_CAPS_OFFSET) before mark_dvm_ready's AcqRel fetch_or of FLAG_DVM_READY"
+herd_test = "formal/litmus/rc11/dvm_net_ready_metadata.litmus"
+herd_mutant = "formal/litmus/rc11/dvm_net_ready_metadata.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "driver-domains/linux/package/rustos-dvm-net/src/rustos-dvm-net.c", text = ["put32(net.base + TX_CAPS_OFFSET, raw.tx_caps);\n        mark_dvm_ready(&net);", "(void)__atomic_fetch_or((volatile uint32_t *)(net->base + FLAGS), FLAG_DVM_READY, __ATOMIC_ACQ_REL);"] },
+  { source = "kernel/io-manager/src/io/dvm_network.rs", text = ["let flags = read_u32(base, FLAGS_OFFSET);\n    if flags & DVM_NET_FLAG_DVM_READY == 0 {\n        return 0;\n    }\n    let caps = read_u32(base, DVM_NET_TX_CAPS_OFFSET);", "unsafe { (&*base.add(offset).cast::<AtomicU32>()).load(Ordering::Acquire) }.to_le()"] },
+]
+
+[[atomic_edge]]
 id = "dvm-network-doorbell"
 invariant = "a waiter observes cursor progress or the producer observes the arm, for Linux TX work and RustOS RX/TX-space waits; WB aperture only"
 herd_test = "formal/litmus/x86_64/dvm_network_doorbell.litmus"
@@ -1013,14 +1056,65 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "fdl-anon-huge-table-deposit"
+invariant = "take_anon_huge_table Acquire-loading a deposited split table observes its initialized lazy-table role and root owner"
+herd_test = "formal/litmus/rc11/fdl_anon_huge_table_deposit.litmus"
+herd_mutant = "formal/litmus/rc11/fdl_anon_huge_table_deposit.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.shared_backing_identity.compare_exchange(0, table_phys, DESCRIPTOR_RELEASE, DESCRIPTOR_ACQUIRE,)", "let table = frame.shared_backing_identity.load(DESCRIPTOR_ACQUIRE);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["table.role.load(DESCRIPTOR_ACQUIRE) == ROLE_LAZY_TABLE", "table.owner_or_table_head.load(Ordering::Relaxed) == root_phys"] },
+]
+
+[[atomic_edge]]
+id = "fdl-anon-run-publish"
+invariant = "anon_huge_head Acquire-loading ROLE_EXCLUSIVE_DATA_LIVE observes both owner and va written before publish_exclusive_data_run's Release CAS"
+herd_test = "formal/litmus/rc11/fdl_anon_run_publish.litmus"
+herd_mutant = "formal/litmus/rc11/fdl_anon_run_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.owner_or_table_head.store(root_phys, Ordering::Relaxed);", "frame.next_or_virtual_address.store(va + index as u64 * PAGE_SIZE, Ordering::Relaxed);", "frame.role.compare_exchange(ROLE_EXCLUSIVE_DATA_CLAIMED, ROLE_EXCLUSIVE_DATA_LIVE, DESCRIPTOR_RELEASE, DESCRIPTOR_ACQUIRE,)", "matches!(frame.role.load(DESCRIPTOR_ACQUIRE), ROLE_EXCLUSIVE_DATA_CLAIMED | ROLE_EXCLUSIVE_DATA_LIVE)"] },
+]
+
+[[atomic_edge]]
 id = "frame-cache-handback"
 invariant = "when a duplicate release acquires the cleared cache claim the central used bit is already clear; excludes allocation of a successor"
 herd_test = "formal/litmus/rc11/frame_cache_handback.litmus"
 herd_mutant = "formal/litmus/rc11/frame_cache_handback.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/cache_custody.rs", text = ["commit_central_free(frame);\n    clear_claim(frame);", "if already_claimed() {", "if !is_used() {"] },
-  { source = "kernel/mm/src/memory/phys.rs", text = ["self.set_free(frame);\n                self.free_frames", ".fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release);", ".fetch_or(bit, Ordering::AcqRel)", "self.word(index).store(value, Ordering::Relaxed);"] },
+  { source = "kernel/mm/src/memory/phys/cache_custody.rs", text = ["commit_central_free(frame);\n    clear_claim(frame);", "if already_claimed() {", "if !is_used() {", "old, old | mask, Ordering::AcqRel, Ordering::Relaxed,", "let committed = commit();", "cached.fetch_and(!mask, Ordering::Release);"] },
+  { source = "kernel/mm/src/memory/phys.rs", text = ["self.set_free(frame);\n                self.account_word_release(frame, 1);", "self.store_used_word(word, used, used & !mask);\n            self.account_word_release(first, frames.len());", ".fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release);", ".fetch_or(bit, Ordering::AcqRel)", "self.word(index).store(value, Ordering::Relaxed);"] },
+]
+
+[[atomic_edge]]
+id = "frame-cache-handback-mask"
+invariant = "try_return_mask frees a 2-bit run while leaving an unrelated cached bit held; Release fetch_and publishes both cleared used bits to a concurrent scalar AcqRel claimer"
+herd_test = "formal/litmus/rc11/frame_cache_handback_mask.litmus"
+herd_mutant = "formal/litmus/rc11/frame_cache_handback_mask.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/cache_custody.rs", text = ["old, old | mask, Ordering::AcqRel, Ordering::Relaxed,", "cached.fetch_and(!mask, Ordering::Release);"] },
+]
+
+[[atomic_edge]]
+id = "frame-descriptor-table-publish"
+invariant = "a reader Acquire-loading a new lazy-table head published by publish_table observes its initialized next link"
+herd_test = "formal/litmus/rc11/frame_descriptor_table_publish.litmus"
+herd_mutant = "formal/litmus/rc11/frame_descriptor_table_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["table.next_or_virtual_address.store(head_phys, Ordering::Relaxed);", "root.owner_or_table_head.compare_exchange_weak(packed, pack_table_head(next_count, table_pfn), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "let packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);", "let next = table.next_or_virtual_address.load(Ordering::Relaxed);"] },
+]
+
+[[atomic_edge]]
+id = "frame-descriptor-table-unlink"
+invariant = "remove_table publishes the bypassed prev.next link before decrementing root count and releasing table.role to FREE"
+herd_test = "formal/litmus/rc11/frame_descriptor_table_unlink.litmus"
+herd_mutant = "formal/litmus/rc11/frame_descriptor_table_unlink.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["prev.next_or_virtual_address.store(after, DESCRIPTOR_RELEASE);", "root.owner_or_table_head.compare_exchange_weak(count_packed, pack_table_head(count - 1, cur_head), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "table.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);"] },
 ]
 
 [[atomic_edge]]
@@ -1065,8 +1159,19 @@ herd_mutant = "formal/litmus/rc11/gpu_rpc_request_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["core::ptr::copy_nonoverlapping(payload.as_ptr(), inner.aperture.slot_ptr(slot), payload.len())", "inner.publish_request(&record);", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["state: PendingState::Staging,", "fill(slot_slice).map_err(GpuRpcClosureError::Caller)?;", "inner.pending[index].state = PendingState::Waiting;\n                    WAITERS[index].store(task, Ordering::Release);\n                    inner.publish_request(&record);\n                    staging.armed = false;", "core::ptr::copy_nonoverlapping(record.as_ptr(), entry, record.len())", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
   { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t producer = load64(OFF_REQ_PRODUCER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "enqueue(&request);"] },
+]
+
+[[atomic_edge]]
+id = "gpu-wake-sb"
+invariant = "arm_gpu_wake and latch_gpu_wake separate GPU_WAKE_TASK and GPU_WAKE_EPOCH with SeqCst fences so waiter and publisher cannot both miss each other"
+herd_test = "formal/litmus/rc11/gpu_wake_sb.litmus"
+herd_mutant = "formal/litmus/rc11/gpu_wake_sb.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/io-manager/src/io/dvm_display.rs", text = ["GPU_WAKE_TASK.compare_exchange(old, tid, Ordering::AcqRel, Ordering::Acquire).is_ok()", "core::sync::atomic::fence(Ordering::SeqCst);", "GPU_WAKE_EPOCH.fetch_update(Ordering::Release, Ordering::Relaxed,", "GPU_WAKE_TASK.load(Ordering::Acquire)"] },
+  { source = "kernel/compat/src/user/syscall/linux/gpu_control_wait.rs", text = ["if !gpu_control::arm(tid)", "if gpu_control::epoch() != observed || !authorized()"] },
 ]
 
 [[atomic_edge]]
@@ -1123,6 +1228,17 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "netd-tx-gso-generation"
+invariant = "retire_packet_batches resets TX_GSO_ENABLED to false with Release before AcqRel-bumping PACKET_BATCH_GENERATION so a reader Acquire-loading the new generation observes TX_GSO_ENABLED=false"
+herd_test = "formal/litmus/rc11/netd_tx_gso_generation.litmus"
+herd_mutant = "formal/litmus/rc11/netd_tx_gso_generation.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/netd/src/packet_provider.rs", text = ["TX_GSO_ENABLED.load(std::sync::atomic::Ordering::Acquire)", "PACKET_BATCH_GENERATION.load(std::sync::atomic::Ordering::Acquire)", "TX_GSO_ENABLED.store(false, std::sync::atomic::Ordering::Release);\n    PACKET_BATCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);"] },
+  { source = "services/netd/src/inet_stack.rs", text = ["self.tx.flush(packet_batch_generation(), |r, f| submit_staged_frames(r, f, mapped));\n        self.sync_tx_gso_cap(true);"] },
+]
+
+[[atomic_edge]]
 id = "netd-work-epoch"
 invariant = "the netd owner that acquires a published work sequence must observe the earlier work before it considers that generation serviced"
 herd_test = "formal/litmus/rc11/netd_work_epoch.litmus"
@@ -1163,6 +1279,16 @@ herd_cat = "rc11.cat"
 source_anchors = [
   { source = "services/pagerd/src/worker_gate.rs", text = [".compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)", "self.locked.store(false, Ordering::Release);"] },
   { source = "services/pagerd/src/main.rs", text = ["PAGER_LOCK.with_lock(|| {"] },
+]
+
+[[atomic_edge]]
+id = "procd-executor-park-sb"
+invariant = "park_briefly's SeqCst CAS on PARKED_EXECUTORS and SeqCst load of WORK_SEQ pair with ensure_executors' SeqCst fetch_add on WORK_SEQ and SeqCst load of PARKED_EXECUTORS so parking and waking cannot both miss"
+herd_test = "formal/litmus/rc11/procd_executor_park_sb.litmus"
+herd_mutant = "formal/litmus/rc11/procd_executor_park_sb.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/procd/src/main.rs", text = ["PARKED_EXECUTORS.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)", "let seq = WORK_SEQ.load(Ordering::SeqCst);", "WORK_SEQ.fetch_add(1, Ordering::SeqCst);\n        if PARKED_EXECUTORS.load(Ordering::SeqCst) != 0"] },
 ]
 
 [[atomic_edge]]
@@ -1215,6 +1341,27 @@ herd_mutant = "formal/litmus/rc11/rootd_pressure_snapshot.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "services/rootd/src/pressure_gate.rs", text = ["self.seq.store(start, Ordering::Release);\n        core::sync::atomic::fence(Ordering::Release);", "self.realm_job.store(job, Ordering::Relaxed);\n        self.seq.store(start.wrapping_add(1), Ordering::Release);", "let before = self.seq.load(Ordering::Acquire);", "let realm_job = self.realm_job.load(Ordering::Relaxed);", "core::sync::atomic::fence(Ordering::Acquire);\n            if self.seq.load(Ordering::Relaxed) == before {"] },
+]
+
+[[atomic_edge]]
+id = "sched-donation-class-sb"
+invariant = "with_class_claim raises CLASS_CLAIMS (SeqCst) before loading CLASS_PUBLICATION_SEQUENCE (SeqCst) and begin_class_publication bumps CLASS_PUBLICATION_SEQUENCE (SeqCst) before loading CLASS_CLAIMS (SeqCst); x86-TSO projection"
+herd_test = "formal/litmus/x86_64/sched_donation_class_sb.litmus"
+herd_mutant = "formal/litmus/x86_64/sched_donation_class_sb.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "kernel/ps/src/multitask/scheduler/donation_ledger.rs", text = ["indicator.fetch_add(1, Ordering::SeqCst);", "if CLASS_PUBLICATION_SEQUENCE.load(Ordering::SeqCst) != expected", "CLASS_PUBLICATION_SEQUENCE.fetch_add(1, Ordering::SeqCst);", "while indicator.load(Ordering::SeqCst) != 0"] },
+]
+
+[[atomic_edge]]
+id = "sched-idle-poll-sb"
+invariant = "PollGuard::enter sets POLLING_IDLE_CPU_MASK (SeqCst) followed by fence(SeqCst) before checking pending work and target_polling_after_publish executes fence(SeqCst) before loading POLLING_IDLE_CPU_MASK; x86-TSO projection"
+herd_test = "formal/litmus/x86_64/sched_idle_poll_sb.litmus"
+herd_mutant = "formal/litmus/x86_64/sched_idle_poll_sb.mutant.litmus"
+herd_cat = "x86tso-mixed.cat"
+source_anchors = [
+  { source = "kernel/ps/src/multitask/scheduler/idle_poll.rs", text = ["POLLING_IDLE_CPU_MASK.fetch_or(bit, Ordering::SeqCst);\n        fence(Ordering::SeqCst);", "fence(Ordering::SeqCst);\n    POLLING_IDLE_CPU_MASK.load(Ordering::Relaxed) & (1_u64 << target) != 0"] },
+  { source = "kernel/ps/src/multitask/scheduler/runqueue.rs", text = ["RUN_QUEUES[cpu].published_count.load(Ordering::Acquire);", "runnable_count != 0 || MAILBOX_PENDING[cpu].load(Ordering::Acquire) != 0"] },
 ]
 
 [[atomic_edge]]
@@ -1297,6 +1444,27 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "ui-event-arm-sb"
+invariant = "UiEventArm::arm and UiWakeEpoch::signal separate arm and epoch with SeqCst fences so the UI owner and producer cannot both miss each other"
+herd_test = "formal/litmus/rc11/ui_event_arm_sb.litmus"
+herd_mutant = "formal/litmus/rc11/ui_event_arm_sb.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/uiserver/src/ui_wake.rs", text = ["self.0.store(true, Ordering::Release);", "fence(Ordering::SeqCst);", "self.0.fetch_add(1, Ordering::Release);", "self.0.load(Ordering::Acquire)"] },
+  { source = "services/uiserver/src/ui_wait.rs", text = ["arm.arm();", "if epoch.changed(&mut self.observed_generation)", "if arm.should_signal()"] },
+]
+
+[[atomic_edge]]
+id = "ui-scale-revision"
+invariant = "ui_scale::set AcqRel-swaps CURRENT_SCALE_PERCENT before Release-incrementing SCALE_REVISION so a reader Acquire-loading revision() and then Relaxed-loading current() observes the new scale"
+herd_test = "formal/litmus/rc11/ui_scale_revision.litmus"
+herd_mutant = "formal/litmus/rc11/ui_scale_revision.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/uiserver/src/ui_scale.rs", text = ["let percent = CURRENT_SCALE_PERCENT.load(Ordering::Relaxed);", "SCALE_REVISION.load(Ordering::Acquire)", "let previous = CURRENT_SCALE_PERCENT.swap(scale.percent(), Ordering::AcqRel);", "SCALE_REVISION.fetch_add(1, Ordering::Release);"] },
+]
+
+[[atomic_edge]]
 id = "ui-wayland-readiness-publish"
 invariant = "a callback-only UI turn acquiring a new wake epoch before claiming an edge cannot miss its readiness publication"
 herd_test = "formal/litmus/rc11/ui_wayland_readiness_publish.litmus"
@@ -1309,6 +1477,46 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "vfs-attr-coherence-seqcst"
+invariant = "MutationGuard::begin increments IN_FLIGHT before GENERATIONS (SeqCst) and stable_stamp reads GENERATIONS before IN_FLIGHT (SeqCst); observing the bumped generation without seeing IN_FLIGHT nonzero is forbidden"
+herd_test = "formal/litmus/rc11/vfs_attr_coherence_seqcst.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_attr_coherence_seqcst.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/compat/src/user/syscall/linux/service_ops/vfs_attr_coherence.rs", text = ["IN_FLIGHT[scope.0].fetch_add(1, Ordering::SeqCst);\n        GENERATIONS[scope.0].fetch_add(1, Ordering::SeqCst);\n        SEQUENCE.fetch_add(1, Ordering::SeqCst);", "let scope_generation = GENERATIONS[scope.0].load(Ordering::SeqCst);\n    if IN_FLIGHT[GLOBAL].load(Ordering::SeqCst) != 0\n        || IN_FLIGHT[scope.0].load(Ordering::SeqCst) != 0\n        || UNSETTLED_SINCE.load(Ordering::SeqCst) != 0", "UNSETTLED_SINCE.fetch_max(SEQUENCE.load(Ordering::SeqCst), Ordering::SeqCst);", "UNSETTLED_SINCE.compare_exchange(since, 0, Ordering::SeqCst, Ordering::SeqCst);"] },
+]
+
+[[atomic_edge]]
+id = "vfs-bulk-lanes-slot-publish"
+invariant = "a helper pinning a published JobSlot observes the non-null job pointer stored before fetch_or(PUBLISHED, Release)"
+herd_test = "formal/litmus/rc11/vfs_bulk_lanes_slot_publish.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_bulk_lanes_slot_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/vfsd/src/bulk_lanes_slot.rs", text = ["self.job.store(core::ptr::from_ref(job).cast_mut(), Ordering::Relaxed);", "self.state.fetch_or(PUBLISHED, Ordering::Release);", "self.state.compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)", "self.job.load(Ordering::Acquire)"] },
+]
+
+[[atomic_edge]]
+id = "vfs-dirty-retire-gate"
+invariant = "a lock-free reader Acquire-loading DIRTY_KEYS_COUNT==0 observes the DIRTY_RETIRE_SEQ bumped before the AcqRel decrement"
+herd_test = "formal/litmus/rc11/vfs_dirty_retire_gate.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_dirty_retire_gate.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/vfsd/src/state_storage.rs", text = ["DIRTY_RETIRE_SEQ.fetch_add(1, core::sync::atomic::Ordering::AcqRel);", "DIRTY_KEYS_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);", "DIRTY_KEYS_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0", "DIRTY_RETIRE_SEQ.load(core::sync::atomic::Ordering::Acquire)"] },
+]
+
+[[atomic_edge]]
+id = "vfs-end-table-clear"
+invariant = "clear Release-stores end_ns=0 before tid=0 so a subsequent claimant winning tid 0->2 never observes the prior owner's nonzero end_ns"
+herd_test = "formal/litmus/rc11/vfs_end_table_clear.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_end_table_clear.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/vfsd/src/end_table.rs", text = ["slot.tid.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)", "slot.end_ns.store(0, Ordering::Release);", "slot.tid.store(0, Ordering::Release);"] },
+]
+
+[[atomic_edge]]
 id = "vfs-snapshot-ready-epoch"
 invariant = "a VFS worker that samples a new wake epoch before checking admission cannot sleep without observing the READY publication for its still-unclaimed job"
 herd_test = "formal/litmus/rc11/vfs_snapshot_ready_epoch.litmus"
@@ -1318,6 +1526,26 @@ source_anchors = [
   { source = "services/vfsd/src/snapshot_signal.rs", text = ["SNAPSHOT_ADMISSION_WRITING,\n                SNAPSHOT_ADMISSION_READY,\n                Ordering::Release,", "SNAPSHOT_ADMISSION_READY,\n                SNAPSHOT_ADMISSION_BUSY,\n                Ordering::AcqRel,", "self.0.fetch_add(1, Ordering::Release);", "let observed = self.0.load(Ordering::Acquire);\n        let job = claim();"] },
   { source = "services/vfsd/src/snapshot_handoff.rs", text = ["write();\n    admission.publish_ready();"] },
   { source = "services/vfsd/src/snapshot_worker.rs", text = ["snapshot_handoff::publish(admission, || {", "wake_snapshot_workers(SNAPSHOT_WORK_SIGNAL.publish());\n    let response =", "SNAPSHOT_WORK_SIGNAL.claim_or_wait(claim_any_ready_job, wait_snapshot_work)"] },
+]
+
+[[atomic_edge]]
+id = "vfs-stage-slot-publish"
+invariant = "begin_running winning READY->RUNNING (AcqRel CAS) observes the task cell written before publish_ready's Release store"
+herd_test = "formal/litmus/rc11/vfs_stage_slot_publish.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_stage_slot_publish.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/vfsd/src/stage_slot.rs", text = ["stage.store(STAGE_READY, Ordering::Release);", "stage.compare_exchange(STAGE_READY, STAGE_RUNNING, Ordering::AcqRel, Ordering::Acquire)"] },
+]
+
+[[atomic_edge]]
+id = "vfs-stage-slot-reuse"
+invariant = "try_claim_stage_stack observing STACK_FREE and STAGE_IDLE happens-after reset_idle cleared the previous generation's task cell"
+herd_test = "formal/litmus/rc11/vfs_stage_slot_reuse.litmus"
+herd_mutant = "formal/litmus/rc11/vfs_stage_slot_reuse.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "services/vfsd/src/stage_slot.rs", text = ["stack.compare_exchange(STACK_FREE, STACK_BUSY, Ordering::AcqRel, Ordering::Acquire)", "if stage.load(Ordering::Acquire) == STAGE_IDLE", "stage.store(STAGE_IDLE, Ordering::Release);"] },
 ]
 
 [[atomic_edge]]

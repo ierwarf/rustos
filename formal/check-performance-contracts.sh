@@ -228,7 +228,9 @@ if [[ "$(rg -Fc 'netd_refs::service()' "$vfs_socket")" != 1 ]]; then
 fi
 netd_refs=kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/netd_refs.rs
 for custody_anchor in \
-    'const CLOSES_PER_TURN: usize = 8;' \
+    'const CLOSES_PER_TURN: usize = NETD_REF_CLOSE_MAX;' \
+    '(Phase::Close, CLOSES_PER_TURN),' \
+    'NETD_IPC_OP_REF_MAINTENANCE, task, deadline_ns,' \
     'IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;' \
     'ipc_sender_ids_for_task(task) != Some((0, task))' \
     'registry.confirmed_close(work);' \
@@ -381,6 +383,17 @@ rg -Fq 'runqueue::weight::replace(pin.slot(), (weight & LOAD_WEIGHT_MASK).min(NI
     echo "scheduler self-demotion no longer caps inherited permanent fair weight" >&2
     exit 1
 }
+input_reader_role_hits=$(rg -n 'UiThreadRole::InputReader' services/uiserver/src/ \
+    | grep -v '^services/uiserver/src/sys\.rs:' \
+    | grep -v '^services/uiserver/src/sys/tests\.rs:' || true)
+input_reader_role_count=$(printf '%s\n' "$input_reader_role_hits" | sed '/^$/d' | wc -l)
+if [[ "$input_reader_role_count" -ne 1 ]] \
+    || ! grep -Fq 'services/uiserver/src/input_loop.rs:' <<<"$input_reader_role_hits" \
+    || ! grep -Fq '"uiserver-input-reader"' <<<"$input_reader_role_hits"; then
+    echo "UiThreadRole::InputReader must be used solely by uiserver-input-reader in input_loop.rs" >&2
+    printf '%s\n' "$input_reader_role_hits" >&2
+    exit 1
+fi
 scheduler_context=$(sed -n '/^struct TaskContext {/,/^}/p' kernel/ps/src/multitask/scheduler.rs)
 for field in ready_since_ticks blocked blocked_since_ticks; do
     if grep -Eq "^[[:space:]]+$field:" <<<"$scheduler_context"; then

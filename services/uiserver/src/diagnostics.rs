@@ -6,23 +6,19 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::app::{AppState, VisualUpdate};
-use crate::{canvas, loop_timing, profile};
+use crate::app::AppState;
+use crate::loop_timing;
 use crate::sys::{boot_line, boot_trace_enabled, diag_line};
 
 const MAX_FRAME_SAMPLE_LOGS: usize = 8;
 const MAX_SLOW_CONSOLE_REFRESH_LOGS: usize = 4;
 const MAX_SLOW_PRESENT_LOGS: usize = 8;
 const MAX_SLOW_RUNTIME_REFRESH_LOGS: usize = 8;
-const MAX_WAYLAND_CALLBACK_ONLY_LOGS: usize = 8;
-const MAX_CURSOR_PIPELINE_LOGS: usize = 32;
 static FRAME_SAMPLE_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SLOW_CONSOLE_REFRESH_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SLOW_PRESENT_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RUNTIME_REFRESH_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
-static WAYLAND_CALLBACK_ONLY_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static POINTER_MOVED_LOGGED: AtomicUsize = AtomicUsize::new(0);
-static CURSOR_PIPELINE_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -189,70 +185,5 @@ pub(super) fn log_pointer_moved_once(state: &AppState) {
             state.cursor_x, state.cursor_y
         ));
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn log_cursor_pipeline_sample(
-    phase: &str,
-    state: &AppState,
-    update: &VisualUpdate,
-    deferred_rects: usize,
-    presented_cursor_x: u32,
-    presented_cursor_y: u32,
-    cursor_mismatch: bool,
-    rendered: bool,
-) {
-    if !profile::enabled() {
-        return;
-    }
-    if !cursor_mismatch && update.is_empty() {
-        return;
-    }
-    let index = CURSOR_PIPELINE_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
-    if index >= MAX_CURSOR_PIPELINE_LOGS {
-        return;
-    }
-    diag_line(format!(
-        "uiserver: cursor pipeline phase={} rendered={} cursor={},{} presented={},{} mismatch={} full={} rects={} deferred_rects={} update_empty={}",
-        phase,
-        rendered,
-        state.cursor_x,
-        state.cursor_y,
-        presented_cursor_x,
-        presented_cursor_y,
-        cursor_mismatch,
-        update.needs_full_redraw,
-        update.partial_rects().len(),
-        deferred_rects,
-        update.is_empty(),
-    ));
-}
-
-pub(super) fn wayland_callback_only_log_pending() -> bool {
-    profile::enabled()
-        && WAYLAND_CALLBACK_ONLY_LOG_COUNT.load(Ordering::Relaxed) < MAX_WAYLAND_CALLBACK_ONLY_LOGS
-}
-
-pub(super) fn log_wayland_callback_only(state: &AppState, rect: canvas::Rect) {
-    if !wayland_callback_only_log_pending() {
-        return;
-    }
-    if WAYLAND_CALLBACK_ONLY_LOG_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-        (used < MAX_WAYLAND_CALLBACK_ONLY_LOGS).then(|| used + 1)
-    }).is_err() {
-        return;
-    }
-    diag_line(format!(
-        "uiserver: wayland callback-only frame_seq={} dispatch rect={}x{}@{},{} console_windows={} wayland_windows={} focused_session={} focused_wayland={:?}",
-        loop_timing::current_frame_seq(),
-        rect.width,
-        rect.height,
-        rect.x,
-        rect.y,
-        state.console_windows.len(),
-        state.wayland_windows.len(),
-        state.focused_session_handle,
-        state.focused_wayland_surface_id,
-    ));
 }
 

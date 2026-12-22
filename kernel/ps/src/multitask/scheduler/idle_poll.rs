@@ -139,8 +139,10 @@ impl PollGuard {
     #[inline]
     fn enter(cpu: usize) -> Self {
         let bit = 1_u64 << cpu;
-        // ORDERING: SeqCst publishes polling before the first work check.
+        // ORDERING: SeqCst publishes polling before the first work check; the
+        // trailing SeqCst fence orders the following Acquire work loads under RC11.
         POLLING_IDLE_CPU_MASK.fetch_or(bit, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         Self { cpu, bit }
     }
 }

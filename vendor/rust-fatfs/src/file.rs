@@ -1,6 +1,6 @@
 use core::convert::TryFrom;
 
-use crate::dir_entry::DirEntryEditor;
+use crate::dir_entry::{DirEntryEditor, FileAttributes};
 use crate::error::Error;
 use crate::fs::{FileSystem, ReadWriteSeek};
 use crate::io::{IoBase, Read, Seek, SeekFrom, Write};
@@ -233,6 +233,16 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
     pub fn set_modified(&mut self, date_time: DateTime) {
         if let Some(ref mut e) = self.entry {
             e.set_modified(date_time);
+            self.dirty = true;
+        }
+    }
+
+    /// Sets DOS metadata attribute flags (`READ_ONLY`, `HIDDEN`, `SYSTEM`, `ARCHIVE`).
+    ///
+    /// Structural kind bits (`DIRECTORY`, `VOLUME_ID`) are always preserved.
+    pub fn set_attributes(&mut self, attrs: FileAttributes) {
+        if let Some(ref mut e) = self.entry {
+            e.set_attributes(attrs);
             self.dirty = true;
         }
     }

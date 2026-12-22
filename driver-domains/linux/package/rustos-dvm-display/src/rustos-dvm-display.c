@@ -17,6 +17,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <sched.h>
+#include <stdalign.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,7 +28,6 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include <drm_fourcc.h>
+#include <linux/futex.h>
 #include <linux/sync_file.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -53,7 +54,6 @@
 #define RUSTOS_DVM_DISPLAY_READY_ATTRIBUTE "rustos_dvm_display_ready"
 #define RUSTOS_DVM_DISPLAY_OFFLINE_ATTRIBUTE "rustos_dvm_display_offline"
 #define RUSTOS_DVM_GPU_PRIME_ATTRIBUTE "rustos_dvm_gpu_prime"
-#define RUSTOS_DVM_GPU_COMPLETION_ATTRIBUTE "rustos_dvm_gpu_completion"
 #define RUSTOS_DVM_STATE_DIR "/run/rustos-dvm"
 #define RUSTOS_DVM_DISPLAY_READY_NAME "display-ready.lock"
 #define RUSTOS_DVM_DISPLAY_OWNER_NAME "display-owner.lock"
@@ -123,10 +123,21 @@ struct rustos_dvm_acquire_request {
     uint64_t acquire_value;
 };
 
+struct rustos_dvm_completion_request {
+    uint64_t atlas_generation;
+    uint32_t context_epoch;
+    uint32_t reserved;
+    uint8_t record[GPU_ATLAS_COMPLETION_BYTES];
+};
+_Static_assert(sizeof(struct rustos_dvm_completion_request) == 272U,
+               "completion ioctl request ABI drift");
+
 #define RUSTOS_DVM_DMABUF_IOCTL_EXPORT \
     _IOW('R', 0x41, struct rustos_dvm_dmabuf_request)
 #define RUSTOS_DVM_DMABUF_IOCTL_ACQUIRE \
     _IOW('R', 0x42, struct rustos_dvm_acquire_request)
+#define RUSTOS_DVM_DMABUF_IOCTL_COMPLETE \
+    _IOW('R', 0x44, struct rustos_dvm_completion_request)
 
 struct rustos_dvm_app_event {
     uint64_t sequence;
@@ -2073,12 +2084,7 @@ static int atomic_gpu_page_flip(struct kms_display *display,
                                 uint64_t *atomic_commit_time_ns,
                                 uint64_t *atomic_commit_measurements) {
     drmModeAtomicReq *request;
-    struct drm_mode_rect damage_clip = {
-        .x1 = 0,
-        .y1 = 0,
-        .x2 = (int32_t)display->source_width,
-        .y2 = (int32_t)display->source_height,
-    };
+    struct drm_mode_rect damage_clips[RUSTOS_GPU_REPAIR_MAX];
     uint32_t damage_blob_id = 0U;
     struct gpu_flip_wait wait = {0};
     drmEventContext event = {
@@ -2101,9 +2107,21 @@ static int atomic_gpu_page_flip(struct kms_display *display,
         errno = EINVAL;
         return -1;
     }
+    uint32_t clips = frame->repair_count <= RUSTOS_GPU_REPAIR_MAX ? frame->repair_count : 0;
+    for (uint32_t i = 0; i < clips; ++i) {
+        const struct rustos_gpu_damage *repair = &frame->repair[i];
+        if (!repair->width || !repair->height ||
+            (uint64_t)repair->x + repair->width > display->source_width ||
+            (uint64_t)repair->y + repair->height > display->source_height) {
+            clips = 0; /* no hint: KMS must consume the complete framebuffer */
+            break;
+        }
+        damage_clips[i] = (struct drm_mode_rect){(int32_t)repair->x, (int32_t)repair->y,
+            (int32_t)(repair->x + repair->width), (int32_t)(repair->y + repair->height)};
+    }
     display->setup_stage = "gpu-frame-atomic-request";
-    if (drmModeCreatePropertyBlob(display->fd, &damage_clip, sizeof(damage_clip),
-                                  &damage_blob_id) != 0)
+    if (clips && drmModeCreatePropertyBlob(display->fd, damage_clips, clips * sizeof(*damage_clips),
+                                            &damage_blob_id) != 0)
         damage_blob_id = 0U;
     request = drmModeAtomicAlloc();
     if (request == NULL) {
@@ -2270,6 +2288,22 @@ static void terminal_gpu_quarantine(const struct shared_display *shared,
         pause();
 }
 
+static int open_validated_dmabuf_device(void) {
+    struct stat state;
+    int exporter;
+    exporter = open(RUSTOS_DVM_DMABUF_DEVICE,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (exporter < 0 || fstat(exporter, &state) != 0 || !S_ISCHR(state.st_mode) ||
+        state.st_uid != 0 || (state.st_mode & 077U) != 0) {
+        int saved = errno == 0 ? EPERM : errno;
+        if (exporter >= 0)
+            close(exporter);
+        errno = saved;
+        return -1;
+    }
+    return exporter;
+}
+
 static int open_gpu_kms_display(const struct shared_display *shared,
                                 struct kms_display *display,
                                 struct rustos_gpu_runtime **runtime_out,
@@ -2329,21 +2363,13 @@ static int open_gpu_kms_display(const struct shared_display *shared,
         errno = EOPNOTSUPP;
         goto fail_runtime;
     }
+    display->setup_stage = "gpu-dmabuf-exporter";
+    display->source_exporter_fd = open_validated_dmabuf_device();
+    if (display->source_exporter_fd < 0)
+        goto fail_runtime;
     if (backend->source_mode == GPU_SOURCE_DIRECT_DMABUF) {
-        struct stat state;
         size_t slot;
-        int exporter;
-        display->setup_stage = "gpu-dmabuf-exporter";
-        exporter = open(RUSTOS_DVM_DMABUF_DEVICE,
-                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (exporter < 0 || fstat(exporter, &state) != 0 || !S_ISCHR(state.st_mode) ||
-            state.st_uid != 0 || (state.st_mode & 077U) != 0) {
-            saved = errno == 0 ? EPERM : errno;
-            if (exporter >= 0)
-                close(exporter);
-            errno = saved;
-            goto fail_runtime;
-        }
+        int exporter = display->source_exporter_fd;
         for (slot = 0U; slot < GPU_ATLAS_SLOT_COUNT; slot++) {
             struct rustos_dvm_dmabuf_request request = {
                 .slot = (uint32_t)slot,
@@ -2354,7 +2380,6 @@ static int open_gpu_kms_display(const struct shared_display *shared,
             if (source_fds[slot] < 0 ||
                 (fcntl(source_fds[slot], F_GETFD) & FD_CLOEXEC) == 0) {
                 saved = errno == 0 ? EPROTO : errno;
-                close(exporter);
                 errno = saved;
                 goto fail_runtime;
             }
@@ -2363,8 +2388,7 @@ static int open_gpu_kms_display(const struct shared_display *shared,
         if (rustos_gpu_runtime_import_dmabuf_sources(
                 *runtime_out, source_fds, GPU_ATLAS_SLOT_COUNT) != 0) {
             saved = errno == 0 ? EIO : errno;
-		    display->setup_stage = rustos_gpu_runtime_stage(*runtime_out);
-            close(exporter);
+            display->setup_stage = rustos_gpu_runtime_stage(*runtime_out);
             errno = saved;
             goto fail_runtime;
         }
@@ -2372,7 +2396,6 @@ static int open_gpu_kms_display(const struct shared_display *shared,
             close(source_fds[slot]);
             source_fds[slot] = -1;
         }
-        display->source_exporter_fd = exporter;
     }
     display->setup_stage = "gpu-initial-bootstrap";
     if (rustos_gpu_runtime_render_bootstrap(*runtime_out, &bootstrap) != 0) {
@@ -2502,7 +2525,8 @@ static const uint8_t *gpu_pixel_pointer(const struct shared_display *shared,
 
 static int select_gpu_submission(const struct shared_display *shared,
                                  struct gpu_submission *submission,
-                                 int dmabuf_sources) {
+                                 int dmabuf_sources,
+                                 uint64_t queued_sequence[GPU_ATLAS_SLOT_COUNT]) {
     uint64_t selected_sequence = UINT64_MAX;
     uint32_t selected_slot = UINT32_MAX;
     uint32_t slot;
@@ -2521,7 +2545,11 @@ static int select_gpu_submission(const struct shared_display *shared,
                                           slot * sizeof(uint64_t));
         uint64_t completed = read_le64(shared->base + GPU_ATLAS_COMPLETION_SEQUENCE_OFFSET +
                                        slot * sizeof(uint64_t));
+        if (queued_sequence != NULL && queued_sequence[slot] != 0U &&
+            (completed == queued_sequence[slot] || acknowledged == queued_sequence[slot]))
+            queued_sequence[slot] = 0U;
         if (invitation != 0U && invitation != acknowledged && invitation != completed &&
+            (queued_sequence == NULL || invitation != queued_sequence[slot]) &&
             invitation < selected_sequence) {
             selected_sequence = invitation;
             selected_slot = slot;
@@ -2653,139 +2681,274 @@ static void rttime_soft_limit_exceeded(int signal_number) {
     errno = saved_errno;
 }
 
+#define GPU_COMPLETION_RING_CAPACITY 4U
+#define GPU_COMPLETION_RING_MASK (GPU_COMPLETION_RING_CAPACITY - 1U)
+#define GPU_COMPLETION_WAIT_MS 1000U
+
+_Static_assert((GPU_COMPLETION_RING_CAPACITY & GPU_COMPLETION_RING_MASK) == 0U,
+               "completion ring capacity must be a power of two");
+
 struct gpu_completion_request {
     uint64_t atlas_generation;
     uint32_t context_epoch;
-    uint8_t bytes[GPU_ATLAS_COMPLETION_BYTES];
+    uint32_t reserved;
+    uint8_t record[GPU_ATLAS_COMPLETION_BYTES];
 };
+_Static_assert(sizeof(struct gpu_completion_request) ==
+                   sizeof(struct rustos_dvm_completion_request),
+               "completion ring entry size mismatch");
 
 struct gpu_completion_worker {
     pthread_t thread;
-    int client_fd;
-    int server_fd;
+    int started;
+    int ioctl_fd; /* Borrowed from kms_display; valid until gpu_completion_stop returns. */
     int restore_errno; /* Read only after pthread_join. */
-    char path[PATH_MAX]; /* Initialized before starting the worker. */
+    alignas(64) _Atomic uint64_t head;
+    alignas(64) _Atomic uint64_t tail;
+    alignas(64) _Atomic uint64_t completed_tail;
+    alignas(64) _Atomic uint32_t completed_seq_futex;
+    alignas(64) _Atomic uint32_t worker_waiting;
+    alignas(64) _Atomic uint32_t stop;
+    alignas(64) _Atomic int fatal_errno;
+    alignas(64) struct gpu_completion_request ring[GPU_COMPLETION_RING_CAPACITY];
 };
 
-static ssize_t completion_recv(int fd, void *data, size_t len) {
-    ssize_t n;
-    do {
-        n = recv(fd, data, len, MSG_TRUNC);
-    } while (n < 0 && errno == EINTR);
-    return n;
+static void gpu_completion_init(struct gpu_completion_worker *worker) {
+    memset(worker, 0, sizeof(*worker));
+    worker->ioctl_fd = -1;
 }
 
-static int completion_send(int fd, const void *data, size_t len) {
-    ssize_t n;
-    do {
-        n = send(fd, data, len, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
-    if (n == (ssize_t)len)
-        return 0;
-    if (n >= 0)
-        errno = EIO;
-    return -1;
+static int futex_wait_private(_Atomic uint32_t *addr, uint32_t expected,
+                              const struct timespec *timeout) {
+    return (int)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected,
+                        timeout, NULL, 0);
 }
 
-/* One synchronous handoff at a time. Only this worker owns its cached
- * capability fd, scoped to the exact atlas generation and compositor epoch.
- * Blocking between completions preserves Linux's RT runtime accounting. */
+static int futex_wake_private(_Atomic uint32_t *addr, int count) {
+    return (int)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, count,
+                        NULL, NULL, 0);
+}
+
+static void gpu_completion_wake_worker(struct gpu_completion_worker *worker) {
+    // ORDERING: Dekker SB half (producer/stopper). The full SeqCst fence
+    // after Release-storing head or stop orders against the consumer's SeqCst
+    // store of worker_waiting=1 and fence before its head/stop recheck.
+    // Clearing worker_waiting with exchange before FUTEX_WAKE guarantees a
+    // consumer not yet inside the kernel returns EAGAIN instead of sleeping.
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&worker->worker_waiting,
+                             memory_order_seq_cst) != 0U &&
+        atomic_exchange_explicit(&worker->worker_waiting, 0U,
+                                 memory_order_acq_rel) != 0U) {
+        (void)futex_wake_private(&worker->worker_waiting, 1);
+    }
+}
+
+static void gpu_completion_notify_producer(struct gpu_completion_worker *worker) {
+    // ORDERING: Advance completed_seq_futex with Release after publishing
+    // tail/completed_tail or fatal_errno, then SeqCst fence before FUTEX_WAKE
+    // so a producer that loaded the previous sequence sees the updated state.
+    atomic_fetch_add_explicit(&worker->completed_seq_futex, 1U, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    (void)futex_wake_private(&worker->completed_seq_futex, 1);
+}
+
+static int gpu_completion_is_drained(const struct gpu_completion_worker *worker) {
+    uint64_t head = atomic_load_explicit(&worker->head, memory_order_relaxed);
+    uint64_t completed = atomic_load_explicit(&worker->completed_tail,
+                                              memory_order_acquire);
+    return completed >= head;
+}
+
+static int gpu_completion_wait_progress(struct gpu_completion_worker *worker,
+                                        uint64_t required_tail,
+                                        int wait_completed,
+                                        uint64_t deadline_ns) {
+    for (;;) {
+        uint32_t seen = atomic_load_explicit(&worker->completed_seq_futex,
+                                             memory_order_acquire);
+        // ORDERING: SeqCst fence pairs with gpu_completion_notify_producer()
+        // so producer either observes the new fatal_errno/tail or futex_wait
+        // observes the bumped completed_seq_futex word and returns EAGAIN.
+        atomic_thread_fence(memory_order_seq_cst);
+        int fatal = atomic_load_explicit(&worker->fatal_errno,
+                                         memory_order_acquire);
+        if (fatal != 0) {
+            errno = fatal;
+            return -1;
+        }
+        uint64_t observed = atomic_load_explicit(
+            wait_completed ? &worker->completed_tail : &worker->tail,
+            memory_order_acquire);
+        if (observed >= required_tail)
+            return 0;
+        if (atomic_load_explicit(&worker->stop, memory_order_acquire) != 0U) {
+            errno = ESHUTDOWN;
+            return -1;
+        }
+        uint64_t now_ns = 0U;
+        uint64_t remaining_ns = 0U;
+        if (monotonic_time_ns(&now_ns) != 0)
+            return -1;
+        if (gpu_deadline_remaining(now_ns, deadline_ns, &remaining_ns) != 0)
+            return -1;
+        struct timespec timeout = {
+            .tv_sec = (time_t)(remaining_ns / 1000000000ULL),
+            .tv_nsec = (long)(remaining_ns % 1000000000ULL),
+        };
+        int waited = futex_wait_private(&worker->completed_seq_futex, seen,
+                                        &timeout);
+        if (waited < 0 && errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT)
+            return -1;
+    }
+}
+
+/* Single-consumer SPSC completion worker. Reads fixed requests from the
+ * in-process 4-slot ring and publishes them through the validated root-only
+ * /dev/rustos-dvm-display-dmabuf ioctl. Sleeping on futex between completions
+ * preserves Linux's RLIMIT_RTTIME accounting and avoids per-frame socket/sysfs
+ * round-trips. */
 static void *gpu_completion_main(void *arg) {
     struct gpu_completion_worker *worker = arg;
     struct display_scheduler_guard scheduler = {0};
-    struct gpu_completion_request request;
-    int publication_fd = -1;
     uint64_t atlas_generation = 0U;
     uint32_t context_epoch = 0U;
-    while (completion_recv(worker->server_fd, &request, sizeof(request)) ==
-           (ssize_t)sizeof(request)) {
+    uint64_t tail = 0U;
+    for (;;) {
+        uint64_t head;
+        for (;;) {
+            if (atomic_load_explicit(&worker->stop, memory_order_acquire) != 0U)
+                goto out;
+            // ORDERING: Acquire head to observe the producer's ring slot
+            // payload before reading it.
+            head = atomic_load_explicit(&worker->head, memory_order_acquire);
+            if (head != tail)
+                break;
+            // ORDERING: Dekker SB half (consumer). Publish worker_waiting=1,
+            // execute a full SeqCst fence, then recheck stop and head before
+            // entering FUTEX_WAIT_PRIVATE so no wake from producer/stopper can
+            // be lost.
+            atomic_store_explicit(&worker->worker_waiting, 1U,
+                                  memory_order_seq_cst);
+            atomic_thread_fence(memory_order_seq_cst);
+            if (atomic_load_explicit(&worker->stop, memory_order_acquire) != 0U) {
+                atomic_store_explicit(&worker->worker_waiting, 0U,
+                                      memory_order_relaxed);
+                goto out;
+            }
+            head = atomic_load_explicit(&worker->head, memory_order_acquire);
+            if (head != tail) {
+                atomic_store_explicit(&worker->worker_waiting, 0U,
+                                      memory_order_relaxed);
+                break;
+            }
+            (void)futex_wait_private(&worker->worker_waiting, 1U, NULL);
+            atomic_store_explicit(&worker->worker_waiting, 0U,
+                                  memory_order_relaxed);
+        }
+        struct gpu_completion_request request =
+            worker->ring[tail & GPU_COMPLETION_RING_MASK];
         int result = 0;
         if (!scheduler.active && display_scheduler_enter(&scheduler) != 0) {
-            result = errno;
-        } else if (request.atlas_generation == 0U || request.context_epoch == 0U) {
+            result = errno != 0 ? errno : EPERM;
+        } else if (worker->ioctl_fd < 0) {
+            result = EBADF;
+        } else if (request.atlas_generation == 0U ||
+                   request.context_epoch == 0U ||
+                   request.reserved != 0U) {
             result = EINVAL;
+        } else if (atlas_generation != 0U &&
+                   (atlas_generation != request.atlas_generation ||
+                    context_epoch != request.context_epoch)) {
+            result = EPERM;
         } else {
-            if (publication_fd < 0 || atlas_generation != request.atlas_generation ||
-                context_epoch != request.context_epoch) {
-                if (publication_fd >= 0)
-                    close(publication_fd);
-                publication_fd = open(worker->path, O_WRONLY | O_CLOEXEC);
-                if (publication_fd < 0) {
-                    result = errno;
-                } else {
-                    atlas_generation = request.atlas_generation;
-                    context_epoch = request.context_epoch;
-                }
-            }
-            if (result == 0) {
-                /* Each fixed-size message is one sysfs transaction at offset
-                 * zero. Never replay a failed/ambiguous publication. */
-                ssize_t n = pwrite(publication_fd, request.bytes, sizeof(request.bytes), 0);
-                if (n != (ssize_t)sizeof(request.bytes))
-                    result = n < 0 ? errno : EIO;
+            struct rustos_dvm_completion_request ioctl_request = {
+                .atlas_generation = request.atlas_generation,
+                .context_epoch = request.context_epoch,
+                .reserved = 0U,
+            };
+            memcpy(ioctl_request.record, request.record,
+                   sizeof(ioctl_request.record));
+            if (ioctl(worker->ioctl_fd, RUSTOS_DVM_DMABUF_IOCTL_COMPLETE,
+                      &ioctl_request) != 0) {
+                result = errno != 0 ? errno : EIO;
+            } else if (atlas_generation == 0U) {
+                atlas_generation = request.atlas_generation;
+                context_epoch = request.context_epoch;
             }
         }
-        if (completion_send(worker->server_fd, &result, sizeof(result)) != 0 || result != 0)
+        if (result != 0) {
+            atomic_store_explicit(&worker->fatal_errno, result,
+                                  memory_order_release);
+            gpu_completion_notify_producer(worker);
             break;
+        }
+        tail++;
+        // ORDERING: Release tail so the producer may reuse this ring slot, and
+        // Release completed_tail so readiness/watchdog accounting sees the
+        // completed BAR2 ioctl.
+        atomic_store_explicit(&worker->tail, tail, memory_order_release);
+        atomic_store_explicit(&worker->completed_tail, tail,
+                              memory_order_release);
+        gpu_completion_notify_producer(worker);
     }
-    if (publication_fd >= 0)
-        close(publication_fd);
+out:
     if (display_scheduler_leave(&scheduler) != 0)
         worker->restore_errno = errno != 0 ? errno : EIO;
-    close(worker->server_fd);
     return NULL;
 }
 
 static int gpu_completion_start(struct gpu_completion_worker *worker,
-                                const struct shared_display *shared) {
-    int fds[2];
-    int path_len = snprintf(worker->path, sizeof(worker->path),
-                            "/sys/bus/pci/devices/%s/%s", shared->pci_bdf,
-                            RUSTOS_DVM_GPU_COMPLETION_ATTRIBUTE);
-    if (path_len < 0 || (size_t)path_len >= sizeof(worker->path)) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0)
-        return -1;
-    worker->server_fd = fds[1];
+                                int ioctl_fd) {
+    if (worker->started)
+        return 0;
+    worker->ioctl_fd = ioctl_fd;
+    worker->restore_errno = 0;
+    atomic_store_explicit(&worker->head, 0U, memory_order_relaxed);
+    atomic_store_explicit(&worker->tail, 0U, memory_order_relaxed);
+    atomic_store_explicit(&worker->completed_tail, 0U, memory_order_relaxed);
+    atomic_store_explicit(&worker->completed_seq_futex, 0U, memory_order_relaxed);
+    atomic_store_explicit(&worker->worker_waiting, 0U, memory_order_relaxed);
+    atomic_store_explicit(&worker->stop, 0U, memory_order_relaxed);
+    atomic_store_explicit(&worker->fatal_errno, 0, memory_order_relaxed);
     int error = pthread_create(&worker->thread, NULL, gpu_completion_main, worker);
     if (error != 0) {
-        close(fds[0]);
-        close(fds[1]);
+        worker->ioctl_fd = -1;
         errno = error;
         return -1;
     }
-    worker->client_fd = fds[0];
+    worker->started = 1;
     return 0;
 }
 
 static int gpu_completion_stop(struct gpu_completion_worker *worker) {
-    if (worker->client_fd < 0)
+    if (!worker->started)
         return worker->restore_errno;
-    /* shutdown also wakes the worker if a forked backing child briefly owns a
-     * copy of the client fd. The worker closes its own endpoint before join. */
-    (void)shutdown(worker->client_fd, SHUT_RDWR);
-    close(worker->client_fd);
-    worker->client_fd = -1;
+    // ORDERING: Release-store stop before waking the futex consumer so the
+    // consumer observes stop==1 on wakeup or before sleeping.
+    atomic_store_explicit(&worker->stop, 1U, memory_order_release);
+    gpu_completion_wake_worker(worker);
     int error = pthread_join(worker->thread, NULL);
     if (error != 0) {
         /* The worker borrows this stack object. Never continue if join did
          * not establish that it has surrendered the borrow. */
         _exit(EXIT_FAILURE);
     }
+    worker->started = 0;
+    worker->ioctl_fd = -1;
     return worker->restore_errno;
 }
 
 static int publish_gpu_completion(struct gpu_completion_worker *worker,
                                   const struct shared_display *shared,
                                   const struct rustos_gpu_frame *frame,
+                                  int ioctl_fd,
                                   int peer_confirmed,
+                                  int wait_for_completion,
                                   uint64_t render_time_ns, uint64_t presented_ns,
                                   uint64_t previous_submit_value) {
     struct gpu_completion_request request = {0};
-    uint8_t *completion = request.bytes;
-    int result;
+    uint8_t *completion = request.record;
     int error = 0;
     if (!peer_confirmed || presented_ns == 0U) {
         errno = EPROTO;
@@ -2796,6 +2959,10 @@ static int publish_gpu_completion(struct gpu_completion_worker *worker,
         frame->generation == 0U || frame->sequence == 0U || render_time_ns == 0U ||
         previous_submit_value >= frame->submit_value) {
         errno = EINVAL;
+        return -1;
+    }
+    if (ioctl_fd < 0) {
+        errno = EBADF;
         return -1;
     }
     memcpy(completion, GPU_ATLAS_COMPLETION_MAGIC, 8U);
@@ -2834,27 +3001,59 @@ static int publish_gpu_completion(struct gpu_completion_worker *worker,
     write_le64(completion + 184U, presented_ns);
     request.atlas_generation = frame->generation;
     request.context_epoch = frame->context_epoch;
-    if (worker->client_fd < 0 && gpu_completion_start(worker, shared) != 0)
+    request.reserved = 0U;
+    if (!worker->started && gpu_completion_start(worker, ioctl_fd) != 0)
         return -1;
-    if (completion_send(worker->client_fd, &request, sizeof(request)) != 0) {
-        error = errno;
-    } else {
-        ssize_t n = completion_recv(worker->client_fd, &result, sizeof(result));
-        if (n != (ssize_t)sizeof(result))
-            error = n < 0 ? errno : EIO;
-        else
-            error = result;
+    error = atomic_load_explicit(&worker->fatal_errno, memory_order_acquire);
+    if (error != 0)
+        goto fail;
+    uint64_t head = atomic_load_explicit(&worker->head, memory_order_relaxed);
+    uint64_t tail = atomic_load_explicit(&worker->tail, memory_order_acquire);
+    if (head - tail >= GPU_COMPLETION_RING_CAPACITY) {
+        uint64_t now_ns = 0U;
+        uint64_t deadline_ns = 0U;
+        if (monotonic_time_ns(&now_ns) != 0 ||
+            gpu_deadline_after(now_ns, GPU_COMPLETION_WAIT_MS * 1000000ULL,
+                               &deadline_ns) != 0) {
+            error = errno;
+            goto fail;
+        }
+        if (gpu_completion_wait_progress(
+                worker, head + 1U - GPU_COMPLETION_RING_CAPACITY, 0,
+                deadline_ns) != 0) {
+            error = errno;
+            goto fail;
+        }
     }
-    if (error != 0) {
-        int restore_errno = gpu_completion_stop(worker);
-        if (restore_errno != 0)
-            error = restore_errno;
-    }
-    if (error != 0) {
-        errno = error;
-        return -1;
+    worker->ring[head & GPU_COMPLETION_RING_MASK] = request;
+    uint64_t next_head = head + 1U;
+    // ORDERING: Release-store head after writing the complete ring slot so
+    // the consumer's Acquire load of head sees the initialized request.
+    atomic_store_explicit(&worker->head, next_head, memory_order_release);
+    gpu_completion_wake_worker(worker);
+    if (wait_for_completion) {
+        uint64_t now_ns = 0U;
+        uint64_t deadline_ns = 0U;
+        if (monotonic_time_ns(&now_ns) != 0 ||
+            gpu_deadline_after(now_ns, GPU_COMPLETION_WAIT_MS * 1000000ULL,
+                               &deadline_ns) != 0) {
+            error = errno;
+            goto fail;
+        }
+        if (gpu_completion_wait_progress(worker, next_head, 1,
+                                         deadline_ns) != 0) {
+            error = errno;
+            goto fail;
+        }
     }
     return 0;
+fail: {
+    int restore_errno = gpu_completion_stop(worker);
+    if (restore_errno != 0)
+        error = restore_errno;
+    errno = error != 0 ? error : EIO;
+    return -1;
+}
 }
 
 static int publish_gpu_prime(const struct shared_display *shared,
@@ -2930,7 +3129,9 @@ static void bind_recovery_generation(const struct shared_display *shared) {
 
 static int serve_gpu_display(struct shared_display *shared) {
     struct kms_display display;
-    struct gpu_completion_worker completion_worker = {.client_fd = -1};
+    struct gpu_completion_worker completion_worker;
+    uint64_t queued_sequence[GPU_ATLAS_SLOT_COUNT] = {0U, 0U, 0U};
+    gpu_completion_init(&completion_worker);
     struct rustos_gpu_runtime *runtime = NULL;
     uint64_t front_submit_value = 0U;
     uint64_t presented_frames = 0U;
@@ -2959,7 +3160,6 @@ static int serve_gpu_display(struct shared_display *shared) {
     uint64_t diag_last_slow_ns = 0U;
     uint64_t startup_now, startup_deadline;
     struct app_export *app_exports = NULL;
-    int app_exporter = -1;
     const char *backing_mode = app_backing_mode();
     pid_t backing_worker = 0;
     struct gpu_watchdog watchdog = {.shared = shared};
@@ -2986,15 +3186,10 @@ static int serve_gpu_display(struct shared_display *shared) {
     }
     gpu_watchdog_arm(startup_deadline);
     const int dmabuf_sources = rustos_gpu_runtime_uses_dmabuf_sources(runtime);
-    /* The app exporter is optional until the host publishes an app request;
-     * its absence must not change the existing atlas composition path. */
-    app_exporter = open(RUSTOS_DVM_DMABUF_DEVICE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     shared->uio_fd = open_uio_interrupt(shared);
     if (shared->uio_fd < 0 || map_gpu_pixel_pool(shared) != 0) {
         relay_log("rustos-dvm-display: GPU read-only pixel mapping unavailable errno=%d\n",
                   errno);
-        if (app_exporter >= 0)
-            close(app_exporter);
         close_gpu_kms_display(&display, runtime);
         gpu_watchdog_stop(&watchdog);
         return -1;
@@ -3022,6 +3217,20 @@ static int serve_gpu_display(struct shared_display *shared) {
                                                     dmabuf_sources) != 0)
                     break;
                 peer_ready_sent = 1;
+            }
+        }
+        if (completion_worker.started) {
+            int fatal = atomic_load_explicit(&completion_worker.fatal_errno,
+                                             memory_order_acquire);
+            if (fatal != 0) {
+                errno = fatal;
+                goto fail;
+            }
+            if (frame_in_flight && gpu_completion_is_drained(&completion_worker)) {
+                frame_in_flight = 0;
+                if (ready_marker_generation == recovery_generation &&
+                    recovery_generation != 0U)
+                    gpu_watchdog_arm(0U);
             }
         }
         {
@@ -3071,8 +3280,6 @@ static int serve_gpu_display(struct shared_display *shared) {
         }
         if (!peer_ready_confirmed)
             continue;
-        service_app_export(app_exporter, &app_exports);
-        service_app_backing(backing_mode, app_exports, &backing_worker);
         for (;;) {
             struct gpu_submission submission;
             struct rustos_gpu_frame frame;
@@ -3081,7 +3288,8 @@ static int serve_gpu_display(struct shared_display *shared) {
             int acquire_fence_fd = -1;
             uint64_t frame_started_ns = 0U;
             uint64_t frame_finished_ns = 0U;
-            int selected = select_gpu_submission(shared, &submission, dmabuf_sources);
+            int selected = select_gpu_submission(shared, &submission, dmabuf_sources,
+                                                 queued_sequence);
             if (selected < 0)
                 goto fail;
             if (selected == 0)
@@ -3125,12 +3333,19 @@ static int serve_gpu_display(struct shared_display *shared) {
                                      &atomic_commit_measurements) != 0)
                 goto fail;
             display.setup_stage = "gpu-completion-publish";
-            if (publish_gpu_completion(&completion_worker, shared, &frame, peer_ready_confirmed,
-                                       render_time_ns, presented_ns, front_submit_value) != 0)
+            if (publish_gpu_completion(&completion_worker, shared, &frame,
+                                       display.source_exporter_fd, peer_ready_confirmed,
+                                       ready_lock < 0, render_time_ns, presented_ns,
+                                       front_submit_value) != 0)
                 goto fail;
-            frame_in_flight = 0;
-            gpu_watchdog_arm(ready_marker_generation == recovery_generation &&
-                             recovery_generation != 0U ? 0U : startup_deadline);
+            queued_sequence[frame.source_slot] = frame.sequence;
+            if (gpu_completion_is_drained(&completion_worker)) {
+                frame_in_flight = 0;
+                gpu_watchdog_arm(ready_marker_generation == recovery_generation &&
+                                 recovery_generation != 0U ? 0U : startup_deadline);
+            } else {
+                frame_in_flight = 1;
+            }
             front_submit_value = frame.submit_value;
             presented_frames++;
             if (frame_started_ns != 0U && monotonic_time_ns(&frame_finished_ns) == 0 &&
@@ -3200,14 +3415,15 @@ static int serve_gpu_display(struct shared_display *shared) {
                 relay_log("rustos-dvm-display: gpu-frame sequence=%llu submit=%llu "
                           "output=%u render_us=%llu source-path=%s zero-copy=%u "
                           "gpu-fence=1 present-fence=1 "
-                          "staged_upload_us=%llu staged_upload_pixels=%llu\n",
+                          "staged_upload_us=%llu staged_upload_pixels=%llu buffer_age=%d repair_pixels=%u\n",
                           (unsigned long long)frame.sequence,
                           (unsigned long long)frame.submit_value, frame.output_index,
                           (unsigned long long)((render_time_ns + 999U) / 1000U),
                           dmabuf_sources ? "dmabuf" : "staged-copy",
                           dmabuf_sources ? 1U : 0U,
                           (unsigned long long)(frame.staged_upload_ns / 1000ULL),
-                          (unsigned long long)frame.staged_uploaded_pixels);
+                          (unsigned long long)frame.staged_uploaded_pixels, frame.buffer_age,
+                          frame.repair_pixels);
             }
             if (active_logged && recovery_generation != 0U &&
                 ready_marker_generation != recovery_generation) {
@@ -3225,6 +3441,10 @@ static int serve_gpu_display(struct shared_display *shared) {
                                    &gpu_metrics) != 0)
                 goto fail;
         }
+        /* Service app-buffer control requests after draining pending frames so
+         * the ioctl/BAR2 check does not sit ahead of GPU frame dispatch. */
+        service_app_export(display.source_exporter_fd, &app_exports);
+        service_app_backing(backing_mode, app_exports, &backing_worker);
         if (presented_frames != frames_before || event_pass) {
             uint64_t diag_now_ns;
             if (report_relay_stats(&display, dmabuf_sources, presented_frames,
@@ -3261,6 +3481,13 @@ fail:
         if (completion_worker.restore_errno != 0)
             relay_log("rustos-dvm-display: scheduler restore failed errno=%d\n",
                       completion_worker.restore_errno);
+        if (atomic_load_explicit(&completion_worker.fatal_errno,
+                                 memory_order_acquire) != 0 ||
+            atomic_load_explicit(&completion_worker.completed_tail,
+                                 memory_order_acquire) <
+                atomic_load_explicit(&completion_worker.head,
+                                     memory_order_acquire))
+            frame_in_flight = 1;
         errno = relay_errno;
     }
     relay_log("rustos-dvm-display: gpu-compositor offline frames=%llu stage=%s "
@@ -3281,8 +3508,6 @@ fail:
             pause();
     }
     close_app_exports(app_exports);
-    if (app_exporter >= 0)
-        close(app_exporter);
     close_gpu_kms_display(&display, runtime);
     return completion_worker.restore_errno != 0 ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;
 }

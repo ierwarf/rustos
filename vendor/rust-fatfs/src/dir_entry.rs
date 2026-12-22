@@ -142,6 +142,18 @@ pub(crate) struct DirFileEntryData {
     size: u32,
 }
 
+/// Preserves structural entry kind bits (`DIRECTORY`, `VOLUME_ID`) from
+/// `current` while applying only mutable DOS metadata flags (`READ_ONLY`,
+/// `HIDDEN`, `SYSTEM`, `ARCHIVE`) from `requested`.
+pub const fn mask_dos_attributes(current: u8, requested: u8) -> u8 {
+    let kind_mask = FileAttributes::DIRECTORY.bits() | FileAttributes::VOLUME_ID.bits();
+    let mutable_mask = FileAttributes::READ_ONLY.bits()
+        | FileAttributes::HIDDEN.bits()
+        | FileAttributes::SYSTEM.bits()
+        | FileAttributes::ARCHIVE.bits();
+    (current & kind_mask) | (requested & mutable_mask)
+}
+
 impl DirFileEntryData {
     pub(crate) fn new(name: [u8; SFN_SIZE], attrs: FileAttributes) -> Self {
         Self {
@@ -249,6 +261,13 @@ impl DirFileEntryData {
     pub(crate) fn set_modified(&mut self, date_time: DateTime) {
         self.modify_date = date_time.date.encode();
         self.modify_time = date_time.time.encode().0;
+    }
+
+    pub(crate) fn set_attributes(&mut self, attrs: FileAttributes) {
+        self.attrs = FileAttributes::from_bits_truncate(mask_dos_attributes(
+            self.attrs.bits(),
+            attrs.bits(),
+        ));
     }
 
     pub(crate) fn serialize<W: Write>(&self, wrt: &mut W) -> Result<(), W::Error> {
@@ -510,6 +529,18 @@ impl DirEntryEditor {
     pub(crate) fn set_modified(&mut self, date_time: DateTime) {
         if date_time != self.data.modified() {
             self.data.set_modified(date_time);
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn set_attributes(&mut self, attrs: FileAttributes) {
+        let next = (self.data.attrs & (FileAttributes::DIRECTORY | FileAttributes::VOLUME_ID))
+            | (attrs & (FileAttributes::READ_ONLY
+                | FileAttributes::HIDDEN
+                | FileAttributes::SYSTEM
+                | FileAttributes::ARCHIVE));
+        if next != self.data.attrs {
+            self.data.set_attributes(attrs);
             self.dirty = true;
         }
     }
@@ -831,5 +862,25 @@ mod tests {
         assert_eq!(raw_entry.lowercase_name().to_string(&oem_cp_conv), "FOO.rs");
         raw_entry.reserved_0 = 0;
         assert_eq!(raw_entry.lowercase_name().to_string(&oem_cp_conv), "FOO.RS");
+    }
+
+    #[test]
+    fn mask_dos_attributes_preserves_kind_and_filters_requested() {
+        let dir = FileAttributes::DIRECTORY.bits();
+        let vol = FileAttributes::VOLUME_ID.bits();
+        let ro = FileAttributes::READ_ONLY.bits();
+        let sys = FileAttributes::SYSTEM.bits();
+        let hid = FileAttributes::HIDDEN.bits();
+        let arch = FileAttributes::ARCHIVE.bits();
+
+        // Directory kind preserved even when caller passes 0 or VOLUME_ID;
+        // unknown high bits (0xC0) are masked off.
+        assert_eq!(mask_dos_attributes(dir | ro, sys | vol | 0xC0), dir | sys);
+        // Volume ID preserved and mutable flags updated.
+        assert_eq!(mask_dos_attributes(vol | arch, hid), vol | hid);
+        // Regular file cannot acquire DIRECTORY or VOLUME_ID via set_attributes.
+        let mut entry = DirFileEntryData::new(*b"FILE    TXT", FileAttributes::ARCHIVE);
+        entry.set_attributes(FileAttributes::DIRECTORY | FileAttributes::SYSTEM);
+        assert_eq!(entry.attrs, FileAttributes::SYSTEM);
     }
 }

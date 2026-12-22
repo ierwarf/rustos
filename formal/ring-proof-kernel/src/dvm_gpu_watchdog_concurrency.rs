@@ -10,6 +10,57 @@ macro_rules! dvm_gpu_watchdog_tests {
             use $tool::sync::Arc;
             use $tool::thread;
 
+            // Mirrored C protocol, one slot projected across head 1 -> 5.
+            // The consumer must see the published payload and the producer
+            // cannot overwrite it until the validated ioctl has completed.
+            #[test]
+            fn dvm_completion_slot_publication_and_reuse() {
+                use $tool::sync::atomic::{AtomicUsize, Ordering::*};
+                $run(|| {
+                    let ring = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
+                    let worker = ring.clone();
+                    let consumer = thread::spawn(move || {
+                        let (head, tail, slot) = &*worker;
+                        if head.load(Acquire) != 0 {
+                            assert_eq!(slot.load(Relaxed), 1);
+                            tail.store(1, Release);
+                        }
+                    });
+                    let (head, tail, slot) = &*ring;
+                    slot.store(1, Relaxed);
+                    head.store(1, Release);
+                    // Intervening slots are disjoint. At head=4 only tail=1
+                    // releases credit to reuse slot zero.
+                    if tail.load(Acquire) == 1 {
+                        slot.store(5, Relaxed);
+                    }
+                    consumer.join().unwrap();
+                });
+            }
+
+            #[test]
+            fn dvm_completion_worker_arm_cannot_lose_published_head() {
+                use $tool::sync::atomic::{AtomicUsize, Ordering::*, fence};
+                $run(|| {
+                    let state = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+                    let worker = state.clone();
+                    let consumer = thread::spawn(move || {
+                        let (head, waiting) = &*worker;
+                        waiting.store(1, SeqCst);
+                        fence(SeqCst);
+                        head.load(Acquire) == 0
+                    });
+                    let (head, waiting) = &*state;
+                    head.store(1, Release);
+                    fence(SeqCst);
+                    let wake = waiting.load(SeqCst) != 0 && waiting.swap(0, AcqRel) != 0;
+                    let would_wait = consumer.join().unwrap();
+                    // Wake before FUTEX_WAIT changes the expected word; wake
+                    // after FUTEX_WAIT releases the already blocked worker.
+                    assert!(!would_wait || (wake && waiting.load(Acquire) == 0));
+                });
+            }
+
             #[test]
             fn dvm_gpu_watchdog_tighten_never_loosens_or_resurrects() {
                 $run(|| {

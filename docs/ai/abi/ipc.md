@@ -527,16 +527,34 @@ no cell/epoch state to refine.
   into revoked-reply queue pressure.
 - Deferred netd reference reconciliation is one-attempt and
   service-cleanup-owned. Descriptor DUP and final CLOSE are local reference
-  transitions; the netd CLOSE/ACK calls run only in the maintenance turn, whose
+  transitions; one netd v12 `REF_MAINTENANCE` call runs per nonempty turn. It
+  pipelines acknowledgements of earlier confirmed releases ahead of new CLOSEs
+  for the same publication epoch. Each slot keeps its own operation and retry
+  state. The exact envelope and independent results are described in
+  [policy-display](policy-display.md). The executor's
   single absolute deadline is `MAINTENANCE_TURN_MS` =
   `IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS` (100 ms) from the turn start. Each call
   is classed `StateMutation` (5 s ceiling) but spends only the remainder of that
   turn. Only early transport failures may retry within the remaining time, never
   a real timeout; a timeout leaves the operation `Unknown` and the same
   operation identity is replayed in a later turn. Exact operation replay and
-  acknowledgement are separate housekeeping turns. The 16 ms rail is for
+  acknowledgement are separate cleanup turns. The 16 ms rail is for
   non-consuming readiness queries, not reference mutations. Eight-entry
-  operation-plus-ack bursts or retries that restart the deadline are forbidden.
+  operation-plus-ack RPC bursts or retries that restart the deadline are forbidden.
+- Descriptor transfers, byte-service and register fallbacks share the owned
+  queue publication and receipt with user CALLs. Rejections return the payload;
+  only the exact attempt's queue-full rejection permits retry. A transient earlier
+  saturation or a peer's counter cannot turn a Job refusal into a retry.
+  Netd may hand off to the reserved receiver **after publication** when the
+  kernel final-release queue was empty at admission. A claimed turn can overlap
+  creation, but queued CLOSEs suppress producer acceleration. This is only a
+  scheduling hint: no wait for cleanup, admission failure or authority change.
+  Other transfer services use ordinary wake. This does not grant byte rendezvous or
+  change process reply ownership. Fallback waits on the same reply, absolute
+  end and handle capacity. The descriptor-call send stamp follows publication,
+  before either handoff or ordinary wake; transfer extraction is separate.
+  Borrowed byte requests with no reservation retain process hints and pager
+  wake; a reserved receiver needs no additional reply owner lookup.
 - Performance diagnostics are bounded evidence: early-call samples and
   threshold crossings only. They may not print per request, hold a policy
   lock, allocate an unbounded record, or become a prerequisite for forward

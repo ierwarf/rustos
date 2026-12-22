@@ -143,7 +143,9 @@ impl DirtyCache {
             return;
         }
         let mut cursor = self.window_slot(range.start).0;
-        while let Some((&base, _)) = self.windows.range(cursor..range.end).next() {
+        while cursor < range.end
+            && let Some((&base, _)) = self.windows.range(cursor..range.end).next()
+        {
             let lo = range.start.saturating_sub(base) as usize;
             let hi = (range.end - base).min(self.blocks_per_window as u64) as usize;
             let window = self.windows.get_mut(&base).expect("dirty window");
@@ -151,7 +153,10 @@ impl DirtyCache {
             if window.valid == 0 {
                 self.windows.remove(&base);
             }
-            cursor = base + 1;
+            match base.checked_add(self.blocks_per_window as u64) {
+                Some(next) => cursor = next,
+                None => break,
+            }
         }
     }
 
@@ -263,5 +268,34 @@ mod tests {
         let next_gen = cache.current_gen();
         cache.retire_range_if_gen_le(1, 2, next_gen);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn discard_handles_partial_window_tail_and_max_lba_without_overflow() {
+        let mut cache = DirtyCache::new(512);
+        let top_base = u64::MAX - 7;
+        cache.store(8, &[1; 1024]);
+        cache.store(top_base, &[2; 512]);
+        cache.store(top_base + 1, &[3; 512]);
+
+        // Unaligned end inside window [8, 16) advances cursor past range.end
+        // without panicking in BTreeMap::range.
+        cache.discard(8..9);
+        assert_eq!(cache.get(8), None);
+        assert_eq!(cache.get(9).unwrap()[0], 1);
+
+        // Near u64::MAX, base.checked_add(blocks_per_window) breaks cleanly
+        // instead of wrapping around or panicking.
+        cache.discard(top_base..u64::MAX);
+        assert_eq!(cache.get(top_base), None);
+        assert_eq!(cache.get(top_base + 1), None);
+
+        // With 4096-byte logical blocks (blocks_per_window == 1), discard near
+        // u64::MAX must also avoid overflow.
+        let mut cache_4k = DirtyCache::new(4096);
+        let last_lba = u64::MAX - 1;
+        cache_4k.store(last_lba, &[7; 4096]);
+        cache_4k.discard(last_lba..u64::MAX);
+        assert!(cache_4k.is_empty());
     }
 }

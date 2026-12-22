@@ -143,17 +143,6 @@ const MAX_WAYLAND_POINTER_RESOURCES: usize = 64;
 const MAX_WAYLAND_KEYBOARD_RESOURCES: usize = 64;
 const MAX_WAYLAND_FRAME_CALLBACKS_PER_SURFACE: usize = 8;
 const MAX_WAYLAND_DISPATCH_LOGS: usize = 16;
-/// Per-callback identity lines are bounded like every other diagnostic here.
-///
-/// They were unbounded, so a client running at 60 Hz put 60 lines per second on
-/// the debug transport for `done` alone. Every debugcon byte is a port write
-/// that exits to the host, under one global lock held with interrupts disabled,
-/// and the acceptance proof reads the same transport - so the frame evidence
-/// was crowding out the window records the proof counts. The identity of an
-/// individual callback mattered once, for the `Invalid new_id: 15` failure the
-/// comment in `send_frame_callbacks` records; a bounded prefix keeps that
-/// evidence for the case it was built for.
-const MAX_WAYLAND_CALLBACK_ID_LOGS: usize = 32;
 const MAX_WAYLAND_SLOW_TICK_LOGS: usize = 8;
 const SLOW_WAYLAND_TICK_MS: u128 = 16;
 // Coalesce high-rate pointer motion independently of display pacing. A
@@ -165,19 +154,8 @@ const WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT: usize = 8;
 const WAYLAND_READINESS_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 static WAYLAND_DISPATCH_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
-static WAYLAND_CALLBACK_ID_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_SLOW_TICK_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAYLAND_READINESS_WAKE_LOGGED: AtomicBool = AtomicBool::new(false);
-
-fn take_callback_id_log_slot(counter: &AtomicUsize) -> bool {
-    // The limit is lifetime-wide for both creation and completion. Once it
-    // is reached, leave the counter untouched on the hot frame path.
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            (used < MAX_WAYLAND_CALLBACK_ID_LOGS).then(|| used + 1)
-        })
-        .is_ok()
-}
 
 /// Observe the backend epoll descriptor without removing a client event.
 /// The dispatch owner is the only consumer of the backend ready list.
@@ -726,13 +704,6 @@ impl WaylandCompositor {
             {
                 diag_line(format!("uiserver: wayland client dropped: {err}"));
             }
-        }
-        if ui_profile_enabled()
-            && dispatched_requests > 0
-            && WAYLAND_DISPATCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < MAX_WAYLAND_DISPATCH_LOGS
-        {
-            diag_line(format!("uiserver: wayland dispatched count={dispatched_requests}"));
-            crate::sys::debug_line("uiserver: wayland dispatched");
         }
         let dispatch_elapsed = dispatch_started.elapsed();
         crate::profile::record_wayland_dispatch(crate::profile::WaylandDispatchSample {

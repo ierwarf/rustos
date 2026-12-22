@@ -814,13 +814,17 @@ mod tests {
             .split_once("pub(super) fn syscall_linux_memfd_create(")
             .expect("wait4 boundary")
             .0;
-        let policy = wait.find("call_procd(&request)").expect("procd validation");
-        let consume = wait.find("multitask::wait_for_child(").expect("exact child status");
+        let shape = wait.find("options & !WAIT4_SUPPORTED_OPTIONS != 0 || pid < -1 || pid == 0")
+            .expect("local ABI validation");
+        let parent = wait.find("multitask::current_user_process_id()").expect("caller identity");
+        let consume = wait.find("multitask::wait_for_child(parent_pid, pid, include_stopped, include_continued)")
+            .expect("exact child status");
         let status = wait
             .find("usermem::write_current_user_struct(status_ptr, &status)")
             .expect("status copyout");
         let returned = wait.find("return child_pid").expect("terminal wait return");
-        assert!(policy < consume && consume < status && status < returned);
+        assert!(shape < parent && parent < consume && consume < status && status < returned);
+        assert!(!wait.contains("call_procd("));
         assert!(!wait.contains("service_retired_task_runtime_cleanup("));
         assert!(!wait.contains("multitask::service_deferred_work()"));
     }

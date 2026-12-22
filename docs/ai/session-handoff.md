@@ -5,6 +5,81 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## Wave 14 — DVM SPSC Ring, UI/Input Isolation, FAT/UDP Tails & `RDB1` Debugcon, 2026-12-22
+
+- **Completed and verified (no PR formal seal or commit):**
+  - **DVM SPSC completion relay (`RUSTOS_DVM_DMABUF_IOCTL_COMPLETE`):** Replaced `AF_UNIX SOCK_SEQPACKET` + sysfs `pwrite` with a 4-slot `alignas(64)` SPSC ring + Dekker `SeqCst` futex + `scope=completion-worker` RR9 (`RLIMIT_RTTIME` 50/100 ms); `rustos_dvm_ivshmem_uio.c` remains sole trusted BAR2/doorbell writer. `S48rustos-dvm-net` updated to replace 20 s `stop_relay gpu` on unprimed EGL hangs with bounded `abort_gpu_prime` (`kill -KILL` + `wchan` log + reap) and extra shell-poll slack (`attempts -lt 10`, probe keeps strict 500 ms monotonic budget). Rebuilt & verified (`50` signed modules, schema-9, `cargo xtask verify-dvm` PASS).
+  - **Budgeted UI/input scheduling isolation:** Repaired the `trace1` pinned-funding panic (`scheduling_runtime.rs:525`) and subsequent TLB timeouts by preserving context cap and pending refills on transfer to `USER_WORKLOAD_DOMAIN = 0x1_000` (transferring the executing pin, not a second admission). Removed all `TEMP_W14_TRACE` markers. `build/w14/img` is the broken pre-fix image; do not reuse.
+  - **Composed wait (`RUSTOS_UI_COMPOSED_WAIT=1`) & `FramePacer`:** Verified no wake bug in `ui_wait.rs`/`ui_wake.rs`/`soft-hint-v2` (under `yield/50-{1,2,3}`, `c2w` p50/p99/max = **`44/98/121`**, **`44/85/113`**, **`45/138/240 µs`**, **0 >1 ms**, `c2c` **0 >16.7 ms**). Remaining rare 16.7 ms `c2w` spikes (e.g., `yield/0-1` `id=39, 106` `drains=2 events=2`) align with startup `cursor_mismatches` 15 ms phase-lock/coalescing and recover to `cm=0`.
+  - **FAT / UDP tails (`build/w14/pg-yield`, `build/w14/vt-yield`, 3 pairs each, 6/6 accepted):** Removed FAT root symlink bypass regression (`services/vfsd/src/state_storage.rs`). `fat_rename` **`28.4 → 19.9 µs` (1.43×)**, `fat_rename_lfn_256` **`32.1 → 25.2 µs` (1.27×, max `2,176.6 → 100.1 µs`)**, `fat_create_close_unlink` **`51.9 → 47.3 µs` (1.10×)**, `udp_socket` **`44.1 → 34.6 µs` (1.28×)**, `udp_socket_bind_close` **`81.3 → 73.1 µs` (p99 `207.2 → 157.4`, max `869.6 → 262.3 µs`)**, `udp_socket_close` **`50.7 → 46.2 µs` (max `571.9 → 201.4 µs`)**, `getpid_control` **`0.852 → 0.541 µs` (1.57×)**.
+  - **Debug port (`RDB1` 4 KiB page sink + batching):** Negotiated port `0xEA` `RDB1` page snapshot in `kernel/nucleus-core/src/debug/page_sink.rs` + `tools/cloud-hypervisor/debugcon-page.patch` (legacy `0xE9` kept for fallback and panic writer), run-based ASCII escaping, uniform 512 slots/CPU, bounded 32-record ready-snapshot batching, and adaptive worker wait. Milestone arrival lag: legacy `0xE9` fallback `0-1` **p50 222.0 / p99 702.1 ms (1,188 chunks)** → `RDB1` `yield` `0-{1,2,3}` **p50 1.95–2.31 / p99 15.8–41.1 ms (89–92 chunks, ~100× faster)**; `100-1` `control` **p50 562.2 / p99 1,679.8 ms** → `RDB1` **`2.83 / 22.9 ms` (~199× faster)** with **`dropped=0`, `discarded_bytes=0`** on every run.
+  - **Verification:** `yield-ui` **445 pass / 0 fail**, `yield-vfs` **353 pass / 0 fail**, `netd` **207 pass / 0 fail**, `yield-pacer` **39 pass / 0 fail**, `xtask check` (14.4 s), `check-rust-source-contracts.py` (1,733 files), `check-dispatch-source-contracts.py`, `check-performance-contracts.sh`, `formal-contracts check` (`162/86/1051/1629`), `check-concurrency-triangle.py` (`45/94/103`), `check-proof-index.py` (`31`), `check-ring-proofs` (`253 sources, 744 proofs`), `cost-check` (30 boundaries), `git diff --check`. Live KVM: `dvmfix` (`gpu8`, `0-1`, `100-1/2/3`) **5/5 PASS** (`prime_us` 28–64 ms, `drop=0 disc=0 slow=0`); Chrome 4-vCPU `boot9` **PASS** (disposable `os.img` copy deleted, `0` `Error 11`/GPU/Network crash/`FATAL`, `xdg first configure acked surface=3 serial=11`, `completion-worker` admitted).
+- **Open / unverified:**
+  - PR formal seal (`formal/verify-all.sh --profile pr`) and full 744-proof `run-ring-proofs.sh` were not run.
+  - `yield/100-3` hit host-pressure noise in `ipcbench: uaccess-recovery post-fork-syscall-ticks 56980` (`dvmfix/100-3` passed cleanly); `yield/100-2` hit the pre-`abort_gpu_prime` GPU prime timeout (`dvmfix/100-{1,2,3}` all passed before `abort_gpu_prime` needed to trigger).
+  - `FramePacer` `id=63 → 64` paradox explained: `FramePacer::accepted` sets `input = regular.max(started + 7.5 ms)` (1-frame lead when `retired == true`), so consecutive starts can be `< 15 ms` apart after a late frame; `observe_input` intentionally coalesces 1 frame (`merged=1`) to break periodic 3 ms phase-lock (`periodic_input_escapes_a_fixed_three_ms_phase_without_extra_submits`). `RUSTOS_UI_COMPOSED_WAIT` is now **default on** in `services/uiserver/build.rs` (`=0` selects forwarding-worker control).
+  - `gui100` shows host-preemption `handoff_ns` tails (14–28 ms) under 16/16 host worker saturation; interactive Chrome login/cookie round-trip was not manually exercised.
+
+## Wave 13 — Bug Fixes, `dev.scratch` Race & Formal Expansion, 2026-12-22
+
+- **Fixed Chrome 4-vCPU `Error 11` / `Unable to map Index file` / GPU & Network service crashes:**
+  - Root cause: `libs/storage-fat/src/lib.rs::flush_dirty_under_flush_mu` stole `dev.scratch` (`len=0`) across an unlocked `write_batch` IPC; concurrent `read_mapped_at` calls hit `libs/storage-core/src/file_io.rs:140` (`scratch.len() < block`), misreported as `RangeError::Stale` (`Error 11`).
+  - Fix: Moved writeback packing buffer into `flush_mu: ParkMutex<Vec<u8>, FnPark>` (keeping `dev.scratch` block-sized strictly under `inner`), split `scratch.len() < block` to `RangeError::Budget`, and added concurrent mapped-read + `scratch.len() == 512` regression assertions in `decoupled_write_batch_releases_device_lock_and_preserves_concurrent_overwrites`.
+  - Also fixed: pager deadline decoupled from 10 ms CPU period to 5 s bounded I/O budget (`pager.rs`, `hal_hooks.rs`); `storaged` AIMD + hysteresis (`read_engine.rs`); `runqueue.rs` seqlock odd fallback `(s | 1, 0)`; `huge.rs` `ORDERING:` window + `next_aligned_boundary` `shift == 0 || shift >= 64` guard; `dirty_cache.rs` `discard()` overflow guard; `vfsd/src/block.rs` bounded `EAGAIN` retry; `read_map.rs` holding `fs` across `admit_into`; `state_storage.rs` 3× `Stale` retry; DVM BAR2 `readq` dedup + deferred `service_app_export`; `uiserver/src/ui_wait.rs` one-shot kick error log; RC11 `SeqCst` fixes in `donation_ledger.rs:960` (and `w13_concurrency.rs:605` mirror) and `idle_poll.rs:143`.
+  - Verified: `storage-core` (15), `storage-fat` (77 + `mutation_fuzz` + doctest), `kernel-mm --lib huge` (13), `w13_donation_class` Shuttle test, `cargo xtask build`, Chrome 4-vCPU `boot8` (`boot8_rc=0`, **0** `Error 11`, **0** `Unable to map Index file`, **0** `GPU process launch failed`, **0** `Network service crashed`, **0** `storaged errno=110`, **0** `FATAL`, `xdg first configure acked surface=3 serial=11`), and 8-vCPU `core_gui` × 3 (`ready_to_dequeue` **3/3 PASS**: `252/290`, `268/351`, `286/325 µs`, `0/128 ≥ 1 ms`; `UI CPU 1ms` **3/3 PASS**). See `docs/benchmarks/perf-wave-2026-12-20.md`.
+- **Formal proof expansion (verified):**
+  - herd7: +21 pairs (42 `.litmus` files) → `bash formal/run-herd.sh` PASS (`scenarios=45 atomic_edges=93 herd_litmus=102`).
+  - Loom & Shuttle: 5 entries (8 proofs) upgraded to `loom+shuttle` + 14 new proofs (`lf_c.tsv`, `w13_concurrency.tsv`).
+  - Kani: +11 `rustos-user-abi` harnesses (11/11 PASS) + 22 `w13_kani_*` harnesses in `formal/ring-proof-kernel/` (22/22 PASS, 0 failures, 2m 26s).
+  - Registry & checks: `check-ring-proofs.py --compiled` PASS (`253 sources, 742 proofs: 192 Kani, 415 loom+shuttle, 37 loom-only, 41 shuttle-only, 57 exhaustive`); `check-rust-source-contracts.py` (1731 files, 0 warnings), `check-dispatch-source-contracts.py`, `cargo xtask formal-contracts check` (`models=162 flows=86 transitions=1051 witnesses=1629`), `ring3_provider_source_audit.py`, `check-concurrency-triangle.py`, `check-proof-index.py` all PASS.
+- **Open / unverified:**
+  - PR formal seal (`formal/verify-all.sh --profile pr`) and full `run-ring-proofs.sh` across all 742 proofs were not run.
+  - `perf-gap` / `vfs-fsync-tail` / `gpu8` were not rerun post-Wave 13.
+  - `RUSTOS_UI_COMPOSED_WAIT=1` stays opt-in pending diagnosis of `build/w12/composed/gui50-guest.log` `consume_to_work_start` jump (`45 → 1,748 µs p50`).
+  - Remaining structural tails: DVM shared-memory completion ring redesign (~298–336 µs post-submit gap), `gui100` preemption noise, `fat_getdents_16_16384` tail, `udp_socket_close`/`bind_close` idle max.
+  - Pre-existing dead-code warning in `kernel/mm/src/memory/phys/frame_descriptor_ledger/api.rs:204` (`release_exclusive_data_prefix`).
+  - Interactive Chrome login/cookie round-trip in the live GUI window was not manually exercised.
+
+## FAT32 symlinks & persistent Chrome profile, 2026-12-22
+
+- **Root cause:** The user's `~/.local/share/rustos-disks/os.img` Chrome entry
+  (`C:\apps\chrome\app.tsv`) passed `--user-data-dir=/tmp/chrome-profile`
+  (tmpfs), and `libs/storage-fat` had `supports_symlinks: false`
+  (`SingletonLock` failed with `EOPNOTSUPP`).
+- **Implemented:** General persistent FAT32 symlinks (`SYSTEM`-attributed
+  `!<symlink>\0<target>` files, zero I/O for non-`SYSTEM` entries) across
+  `vendor/rust-fatfs/src/{dir_entry,file}.rs`,
+  `libs/storage-fat/src/fs_volume.rs`, and
+  `services/vfsd/src/{state_files,mount_table}.rs`. Fixed a regression in
+  `services/vfsd/src/state_storage.rs::resolve_path_follow` where enabling
+  `supports_symlinks` on the root FAT mount caused virtual paths (`/dev/*`,
+  `/proc/*`, `/sys/*`) and mountless carrier parents (`/partitions`, `/drives`)
+  to return `ENOENT` (fixing Chrome child `Failed to open /dev/null` and all 9
+  `chromeprobe: fileops.stat-directory-tail` checks). Removed
+  `--user-data-dir=/tmp/chrome-profile|` from real
+  `~/.local/share/rustos-disks/os.img` (`1609→1573` bytes,
+  `sha256=cb95f572429d7d72`; backup at `build/chrome-persist-test/app.tsv.orig`;
+  `/partitions/C/home/Downloads` intact) and from
+  `apps/chrome/{app.tsv.example,RUSTOS.package.toml.example,README.md}` and
+  `docs/ai/disk-layout-redesign.md`.
+- **Verified:** `cargo test -p storage-fat` (75 pass),
+  `cargo test -p vfsd --lib` (352 pass, 1 ignored), `cargo xtask build`,
+  1-vCPU `kvm-smoke --chrome-compat-probe` (all 515 checks pass), and two
+  consecutive 4-vCPU `--dvm-gpu-rpc --launch-desktop chrome.desktop` boots on a
+  disposable copy of `os.img` (Boot 1 created `Singleton*` symlinks,
+  `Local State`, `Default/{History,Web Data,Login Data,Preferences,...}`; Boot 2
+  replaced `SingletonCookie`, preserved `Default/{Preferences,History,Web Data,Login Data}`
+  byte-for-byte with identical SHA-256, and reached `xdg first configure acked`
+  on `surface=3`).
+- **Observed / unverified:** During the 4-vCPU boot bursts without
+  `--dvm-network-shmem`, `storaged` logged transient `dvm read rejected errno=110`
+  causing Chrome `Network service` / `libEGL` `EAGAIN` retries and two
+  `Unable to map Index file` errors on Boot 2 (GPU process recovered and Chrome
+  stayed alive 15 s on both boots). PR formal profile is unsealed; interactive
+  login/cookie round-trip in the live GUI window was not manually exercised.
+  A full `perf-gap` run after enabling FAT32 `supports_symlinks` has not yet
+  been done.
+
 ## Linux-gap Phase 1 + Phase 2 + Wave 3, 2026-12-20
 
 Shared checkout, no new worktrees. Full signed build, 1-vCPU smoke, DVM
@@ -179,10 +254,124 @@ benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12
     **`83.2/132.9/155.4 µs`**, `tcp_socket_listen_close`
     **`135.1/223.1/250.5 µs`**, same-vol `open_mixed` p99 **`182.5 µs`**.
   - `chrome-compat-probe` PASS; all 4 source/formal contract checks `rc=0`.
+- **Wave 9 non-diagnostic log cleanup (`build/w9/`, 15/15 gates `rc=0`):**
+  - Removed `uiserver` per-frame/per-callback chatter (10 files, 434/434 tests),
+    `virtgpu-render: EXECBUFFER output fence returned`, `pager-file: faults=...`
+    + dead `LAZY_*` / `note_lazy_*` helpers (`library_cache.rs` + 4 callers),
+    `rootd`/`loaderd`/`snapshot_worker` boot chatter; deduplicated
+    `runtimed: profile root=` per `uid`; gated `vfsd: executable snapshot phases`
+    on `status != 0 || total_us >= 50_000` (`// timing(pace):`). Preserved all
+    acceptance markers and `kernel-ibt`.
+  - Log sizes (zero removed markers remaining): `pg/R-1.debug.log`
+    `895→786` lines (`-12.2%/-8.1%`), `vt/R-1.debug.log` `892→782`
+    (`-12.3%/-7.9%`), `gpu/debugcon.log` `951→829` (`-12.8%/-7.8%`),
+    `core_gui` `guest.log` `1,284→1,046` (`-18.5%/-15.8%`).
+  - `smoke1`, `gpu8` (17/17 PASS), `core_gui8` **3/3 PASS** (`ready_to_dequeue`
+    p99 `388/212/483 µs`, `UI CPU 1ms` 0/128), `chrome8` PASS, all 4 contract
+    checks `rc=0`. Note: steady-state `user-debug` uses the deferred ring
+    (background `rep outsb` port `0xE9`), and `w9` `getpid_control` shifted
+    `0.531→0.321 µs` (**0.60×**) from host `amd-pstate-epp` (`powersave`) clock
+    scaling, so raw `perf-gap` drops are dominated by CPU frequency, not logging.
+- **Wave 10 tail work (`build/w10/`):** `opt/pg` 6 complete alternating
+  Wave 9 pairs, TCP listen/close p99 624→296 µs and 16 MiB discard 668→568 µs.
+  `trace/pg` is diagnostic only. `final/` adds inline readiness batches and
+  FAT cookie seeks/mount routing reuse. Rejected `q3`, `balanced`, `release`
+  handoff trials and `seeded` cold GPU slicing. `retained` is the signed
+  pre-redesign control. `turn` implements v12 epoch-bounded final release:
+  previous ACKs and new CLOSEs in one RPC. `pipeline` adds netd transfer
+  handoff after publication. `flow` also suppresses producer acceleration
+  when unclaimed final CLOSEs are queued. `wave10/` measured `flow`, not
+  the final image. **Current: `shared/img`** unifies register, byte-service,
+  timed and descriptor publication. Only an exact unpublished rejection can
+  authorize queue retry. No new direct-switch authority. See the [final paired
+  results](../benchmarks/perf-wave-2026-12-20.md#shared-publication--final-comparison).
+  Wave 9 → shared (6 ordinary pairs): discard p99/max 602/6366→393/1047 µs;
+  TCP create 92/289→84/153; UDP create 78/138→94/184; listen/close
+  234/3877→237/2345. At 50%/100% pressure (3 pairs each) discard p99 improved
+  6/6, TCP listen/close worsened 5/6. FAT and mixed fsync split by topology.
+  Keep clocks, per-boot tails and separate profiles; no blanket acceptance.
+  `shared/contracts.log`: workspace, cost, provider, dispatch, source, selftest,
+  ring registry and native witnesses passed. 82 routed TLC cache hits (prior
+  `wave10` 34 fresh/48 hits); batch-specific guarantees are native, not a new
+  TLC refinement. Seven focused mutants killed then reused. No PR seal.
+- **Unresolved GUI startup / handoff**: `shared/gui100.log` failed at 160 s
+  without DVM GPU/bootstrap or network readiness. RustOS observed DVM block;
+  mandatory GPU wait timed out, then surface EINVAL and launch EAGAIN after
+  repeated respawns. See `shared/gui100-{failure-summary.json,guest.log}`.
+  The original DVM serial was overwritten by the next run; archive both logs
+  before another boot if this recurs. `shared/gui/bench2.log` independently
+  missed `ipcbench: end` (post-fork getpid 93488 ticks vs 20000; copyout
+  already passed). `shared-recheck` collected all three ordinary boots and
+  100% stress without a waiver. Four valid ordinary boots passed UI CPU but
+  failed completion ratios. Full-pressure handoff p99/max 116/117 ms, worst
+  116.984 ms after input prep. Correlate scheduler run delay with present,
+  not just ioctl CPU. Keep the readiness and post-fork gates intact.
 - **Open / unverified:** full PR formal seal (`formal/verify-all.sh --profile pr`);
   `diskbench` rerun; host `amd-pstate-epp` (`powersave`) governor pinning for
   `memory()`/`core_*` matched Linux runs; align `vfsd` vs `kernel_vfs` tmpfs
-  quotas (64/64/16 vs 128/256/16 MiB); `udp_socket` max outlier (3.87 ms in w8).
+  quotas (64/64/16 vs 128/256/16 MiB); `udp_socket` max outlier (3.87 ms in w8);
+  `w9` `tcp_socket_listen_close` p99 spikes (`R-2` 4.39 ms, `R-3` 1.85 ms vs
+  `R-1` 167 µs) and `discard_resident_16384K` `R-2` max 21.7 ms.
+- **Wave 12 + 12b tail fixes (`build/w12/`, `build/w12/composed/`, `build/w12b/`, 2026-12-21):**
+  Continuing Wave 11 (`build/w11/regions/`). Verified `repair/gui100` panics
+  (`0x70` = `lean_acquire.rs:112` at pre-fix `ipc_handoff.rs:368`; `0x509` =
+  `tlb_shootdown.rs:1289` secondary watchdog after halted panic CPU). Emitted
+  `tlb-ack-liveness-timeout` directly to port `0xE9`. See
+  [Wave 12 results](../benchmarks/perf-wave-2026-12-20.md#wave-12--12b--cross-subsystem-tail-fixes-2026-12-21).
+  - **GUI/DVM:** tight `cursor_raster_bounds` + 1 px halo in `gpu_cursor_layer`
+    (`repair_pixels` **48,391 → 9,991 px**), cached `u_source` uniform.
+    `gpu_completion_worker` (`evidence.rs:504`, `RLIMIT_RTTIME`) and
+    `uiserver-input-reader` demotion (`V5-UI-CLASS-010`) kept intact.
+    `RUSTOS_UI_COMPOSED_WAIT=1` (`build/w12/composed/`, all 5 boots emitted
+    all 3 markers): ordinary `ready_to_dequeue` **3/3 PASS (0/128 >1 ms,
+    p99/max 268/277, 285/326, 579/884 µs)**; `consume_to_completion` p99
+    `2,833/2,804/2,837 →` **`2,274/2,171/2,468 µs`**; `gui100` gap p50
+    `1,186 → 678 µs` (`>1 ms` `73 → 54`). Remains opt-in pending multi-boot
+    `gui100` check. Note `cargo xtask bench --suite core_gui` rebuilds
+    `uiserver` without `RUSTOS_UI_COMPOSED_WAIT=1` unless set in env.
+  - **MM (`discard_resident_16384K`):** dropped `flushed_mutation` immediately
+    after `flush_for_reclaim()`, lock-free `try_exclusive_data_is_owned`,
+    per-PT preflight walk + lazy `Vec::with_capacity`, `DeferredDataRelease`
+    (1× `fetch_sub` + 1× `charge::uncharge`), `RECLAIM_BULK_CAP = 1024` (32 → 4
+    `PHYS_POOL` locks), direct 2 MiB huge-page unmap (`remove_table`).
+    `w12/pg` **264.0/401.5/25,344.4 → 232.4/341.9/422.1 µs** (all 6 boots
+    ≤ 422 µs); `w12b/pg` **275.5/656.6 → 219.2/426.8 µs (6/6 lower p99)**;
+    `w12b/pressure50` **193.8/422.4/588.6 µs** (vs `331.9/1,068.5/3,584.5`).
+  - **VFS/FAT:** fixed `vfs_unlinkat` drain-retry missing `check_parent` +
+    rollback + inotify recheck; skipped redundant `FatVolume::lock_fs()` on
+    non-POSIX rename/unlink; `unlink_path_with_drain` uses
+    `resolve_mount_for_read`; `rename_detailed` + `NegativeAncestorFilter`
+    (512-bit) skip subtree `BTreeMap` scans for regular files;
+    `pending_unlink_count` + `visit_merged_borrowed`; `O(log n)`
+    `short_alias` removal in `storage-fat`; per-volume `RENAMEAT2` `Scope` in
+    `vfs_attr_coherence.rs`. `w12b/pg`: `fat_rename_lfn_256` **6/6** (`82.7 →
+    50.5 µs`), `fat_create_close_unlink` **5/6** (`46.8 → 41.0 µs` p50),
+    `fat_getdents_256_1024` **4/6** (`max 1,061 → 619 µs`).
+  - **netd + `netd_refs`:** `tcp_stock::try_take()` non-allocating RX arm +
+    `needs_arm` deferred off-lock refill + fixed `Closed`-with-remote backlog
+    count + `TARGET` 16→8; Shard 0 wake suppression + single-lock `listen()`;
+    batched `ref_replay_log()` locks in `service_ref_batch_in`; `SmallVec` in
+    `socket_lifecycle.rs`; `closes.len() < 8` (`w12`) swept `pressure100`
+    3/3 on all 7 socket metrics but regressed `udp_socket_close`/`bind_close`
+    0/6 at idle; **final `w12b` uses `closes.len() < 2`**: `udp_socket_close`
+    0/6→**3/6** (`w12` 168.2→**141.0 µs**; `pressure50` 0/3→**2/3**, max
+    `6,860→140.7 µs`), `udp_socket_bind_close` 0/6→**3/6** (`249.3→173.9 µs`,
+    beats B `205.7`), `tcp_listen` **5/6** (`26.5/93.7 µs`; `pressure100`
+    **31.0/1,567 µs**, 3/3).
+  - **Verified:** unit tests **1,350 passed, 0 failed** (`kernel-mm` 261,
+    `netd` 206, `storage-fat` 75, `uiserver` 439, `vfsd` 353, `netd_refs` 11,
+    `vfs_attr_coherence` 5); `dvm-plan`, `dvm-timeout-tests`,
+    `rebuild-display`, `verify-dvm`, signed builds, `smoke1`, `net8`, `gpu8`,
+    and all 5 source/formal contracts (`rust`, `dispatch`, `provider-audit`,
+    `perf`, `formal-contracts check`) `rc=0`.
+  - **Remaining structural items:** DVM `gpu_completion_worker`
+    `SOCK_SEQPACKET` + sysfs `pwrite` hop (needs shared-memory completion ring
+    to cut `gap` below ~300 µs p50 / 1–1.5 ms p99); `vfsd` and
+    `uiserver-input-reader` `class=user` demotion contracts under 100% CPU
+    pressure; absence of a real VirtIO-GPU cursor plane (irreducible
+    `dvm_render_wall` floor); Ring 3 per-socket `directory.with_write`/Job RPC
+    floor vs Linux; `handle_kernel_panic` sibling stop-IPI; unsealed PR formal
+    profile.
 
 ## Fork/COW and relocation, 2026-12-20
 

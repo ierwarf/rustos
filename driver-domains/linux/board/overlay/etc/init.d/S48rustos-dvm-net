@@ -7,6 +7,7 @@ start_relay() {
     name=$1
     command=$2
     pid_file="$run_dir/$name.pid"
+    relay_child=
 
     if [ -r "$pid_file" ] && kill -0 "$(cat "$pid_file")" 2>/dev/null; then
         return 0
@@ -18,7 +19,8 @@ start_relay() {
     # relay makes a failed capability handshake indistinguishable from a
     # healthy idle relay and invalidates the host readiness gate.
     "$command" serve </dev/null >/dev/console 2>&1 &
-    echo "$!" >"$pid_file"
+    relay_child=$!
+    echo "$relay_child" >"$pid_file"
 }
 
 stop_relay() {
@@ -46,6 +48,29 @@ stop_relay() {
     rm -f "$pid_file"
 }
 
+# No display consumer has been admitted yet. The normal 20 s graceful
+# shutdown is for *live* relays: a probe stuck inside EGL cannot observe
+# its SIGTERM flag. Kill only our own failed child, never a PID read from a
+# stale file. Do not let a previous attempt publish into the next one's slot.
+abort_gpu_prime() {
+    if kill -0 "$relay_child" 2>/dev/null; then
+        wait_site=$(cat "/proc/$relay_child/wchan" 2>/dev/null || echo unknown)
+        echo "rustos-dvm: aborting unprimed GPU child pid=$relay_child wait=$wait_site" >&2
+        kill -KILL "$relay_child" 2>/dev/null || true
+        attempts=0
+        while kill -0 "$relay_child" 2>/dev/null; do
+            if [ "$attempts" -ge 10 ]; then
+                echo "rustos-dvm: GPU child did not stop; refusing overlapping probe" >&2
+                return 1
+            fi
+            sleep 0.1
+            attempts=$((attempts + 1))
+        done
+    fi
+    wait "$relay_child" 2>/dev/null || true
+    rm -f "$run_dir/gpu.pid"
+}
+
 wait_gpu_compositor_ready() {
     pid_file="$run_dir/gpu.pid"
     attempts=0
@@ -61,12 +86,13 @@ wait_gpu_compositor_ready() {
 }
 
 # EGL/context/program setup is part of the GPU pipeline prime, not of a
-# best-effort first frame.  A successful steady-state proof is not accepted
-# until this separate, atomic marker arrives within the 500 ms contract.
+# best-effort first frame.  The probe itself enforces the strict 500 ms
+# monotonic admission budget; allow extra shell polling slack only for
+# fork/exec and atomic evidence publication jitter.
 wait_gpu_pipeline_prime() {
     pid_file="$run_dir/gpu.pid"
     attempts=0
-    while [ "$attempts" -lt 5 ]; do
+    while [ "$attempts" -lt 10 ]; do
         [ -r "$run_dir/gpu-pipeline-prime-v1.env" ] && return 0
         if [ ! -r "$pid_file" ] || ! kill -0 "$(cat "$pid_file")" 2>/dev/null; then
             return 1
@@ -143,12 +169,29 @@ start_relays() {
     fi
     # Remove a prior run's completion before forking: readiness must be fresh
     # evidence from this exact GPU relay PID, never a stale /run artifact.
-    rm -f "$run_dir/gpu-pipeline-prime-v1.env" "$run_dir/gpu-pipeline-prime-v1.env.tmp" \
-        "$run_dir/gpu-compositor-evidence-v1.env" "$run_dir/gpu-compositor-evidence-v1.env.tmp"
-    start_relay gpu /usr/libexec/rustos-dvm-gpu-probe
-    if ! wait_gpu_pipeline_prime; then
-        echo "rustos-dvm: GPU pipeline prime exceeded its 500 ms admission budget" >&2
-        stop_relay gpu
+    # A cold Radeon/virgl wakeup under concurrent multi-vCPU boot contention can
+    # exceed the strict 500 ms prime budget on the very first attempt; retry up
+    # to three independent, freshly measured attempts before failing closed.
+    if [ -r "$run_dir/gpu.pid" ] && kill -0 "$(cat "$run_dir/gpu.pid")" 2>/dev/null; then
+        echo "rustos-dvm: existing GPU relay still live; refusing to replace its evidence" >&2
+        return 1
+    fi
+    prime_attempt=1
+    prime_ready=0
+    while [ "$prime_attempt" -le 3 ]; do
+        rm -f "$run_dir/gpu-pipeline-prime-v1.env" "$run_dir/gpu-pipeline-prime-v1.env.tmp" \
+            "$run_dir/gpu-compositor-evidence-v1.env" "$run_dir/gpu-compositor-evidence-v1.env.tmp"
+        start_relay gpu /usr/libexec/rustos-dvm-gpu-probe || return 1
+        [ -n "$relay_child" ] || return 1
+        if wait_gpu_pipeline_prime; then
+            prime_ready=1
+            break
+        fi
+        echo "rustos-dvm: GPU pipeline prime missing or failed (500 ms admission budget, attempt $prime_attempt/3)" >&2
+        abort_gpu_prime || return 1
+        prime_attempt=$((prime_attempt + 1))
+    done
+    if [ "$prime_ready" -ne 1 ]; then
         return 1
     fi
     if ! wait_gpu_compositor_ready; then

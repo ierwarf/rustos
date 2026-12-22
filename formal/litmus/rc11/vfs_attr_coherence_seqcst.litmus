@@ -1,0 +1,15 @@
+C VfsAttrCoherenceSeqcst
+"MutationGuard::begin increments IN_FLIGHT before GENERATIONS (SeqCst) and stable_stamp reads GENERATIONS before IN_FLIGHT (SeqCst); observing the bumped generation without seeing IN_FLIGHT is forbidden"
+{ in_flight=0; gen=1; }
+
+P0(atomic_int *in_flight, atomic_int *gen) {
+    atomic_fetch_add_explicit(in_flight, 1, memory_order_seq_cst);
+    atomic_fetch_add_explicit(gen, 1, memory_order_seq_cst);
+}
+
+P1(atomic_int *in_flight, atomic_int *gen) {
+    int g = atomic_load_explicit(gen, memory_order_seq_cst);
+    int f = atomic_load_explicit(in_flight, memory_order_seq_cst);
+}
+
+exists (1:g=2 /\ 1:f=0)

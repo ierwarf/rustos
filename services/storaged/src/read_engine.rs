@@ -65,10 +65,16 @@ const WINDOW_LIMIT: usize = 192;
 /// Read-ahead and demand fetches together stay below the transport's 64 data
 /// slots so writes and flushes are never starved of a slot.
 const IN_FLIGHT_LIMIT: usize = 54;
+/// Speculative read-ahead stops below `IN_FLIGHT_LIMIT` so demand reads always
+/// retain dedicated headroom without competing behind queued read-ahead.
+const AHEAD_IN_FLIGHT_LIMIT: usize = 40;
+const _: () = assert!(AHEAD_IN_FLIGHT_LIMIT < IN_FLIGHT_LIMIT);
 const _: () = assert!(IN_FLIGHT_LIMIT < WINDOW_LIMIT);
 const STREAM_LIMIT: usize = 8;
 const INITIAL_DEPTH: u64 = 8;
 const MAX_DEPTH: u64 = 48;
+/// Additive step when increasing `depth_cap` on a low-waste epoch (AIMD).
+const DEPTH_STEP_UP: u64 = 4;
 /// Parallel lanes reading one multi-megabyte window arrive out of order. A
 /// cold stream only accepts tight reordering; once sequential motion is proven
 /// (`depth > 0`) a lagging lane may fall further behind without splitting into
@@ -90,8 +96,9 @@ const EARLY_STOP_CONSECUTIVE_PENDING: usize = 3;
 const FREE_BUFFER_LIMIT: usize = 64;
 // timing(pace): diagnostic report spacing counted in reads, not a wait
 const REPORT_INTERVAL_READS: u64 = 1024;
-/// Resolved speculative windows per feedback epoch.
-const FEEDBACK_EPOCH: u64 = 32;
+/// Resolved speculative windows per feedback epoch. Larger than `MAX_DEPTH`
+/// so a single stream burst or phase change cannot collapse `depth_cap`.
+const FEEDBACK_EPOCH: u64 = 64;
 
 /// Device geometry a read is validated against. A change of any field drops
 /// every cached and in-flight window.
@@ -396,7 +403,10 @@ impl Inner {
         self.streams.clear();
     }
 
-    /// Feeds speculative-window outcomes back into the depth cap.
+    /// Feeds speculative-window outcomes back into the depth cap using AIMD
+    /// with a wide hysteresis deadband (`> 50%` wasted shrinks gently by 25%;
+    /// `<= 12.5%` wasted grows additively by `DEPTH_STEP_UP`) to avoid
+    /// `MAX_DEPTH <-> INITIAL_DEPTH` oscillation under multi-stream startup.
     fn resolve_ahead(&mut self, used: u64, wasted: u64) {
         self.epoch_used += used;
         self.epoch_wasted += wasted;
@@ -407,12 +417,21 @@ impl Inner {
             return;
         }
         if self.epoch_wasted * 2 > total {
-            self.depth_cap = (self.depth_cap / 2).max(INITIAL_DEPTH);
-        } else if self.epoch_wasted * 4 <= total {
-            self.depth_cap = (self.depth_cap * 2).min(MAX_DEPTH);
+            self.depth_cap = (self.depth_cap * 3 / 4).max(INITIAL_DEPTH);
+        } else if self.epoch_wasted * 8 <= total {
+            self.depth_cap = (self.depth_cap + DEPTH_STEP_UP).min(MAX_DEPTH);
         }
         self.epoch_used = 0;
         self.epoch_wasted = 0;
+    }
+
+    /// Effective read-ahead depth for one stream, capped by both the global
+    /// feedback `depth_cap` and a fair share of `AHEAD_IN_FLIGHT_LIMIT` across
+    /// concurrently active sequential streams.
+    fn effective_stream_depth(&self, stream: &Stream) -> u64 {
+        let active = self.streams.iter().filter(|s| s.depth > 0).count().max(1) as u64;
+        let fair_share = (AHEAD_IN_FLIGHT_LIMIT as u64 / active).max(INITIAL_DEPTH);
+        stream.depth.min(self.depth_cap).min(fair_share)
     }
 
     /// Rebinds to `geometry`, dropping state of any other generation or shape.
@@ -651,7 +670,10 @@ impl Engine {
         let Some(stream) = inner.streams.iter().find(|s| s.id == stream_id) else {
             return false;
         };
-        let depth = stream.depth.min(inner.depth_cap);
+        if stream.depth == 0 {
+            return false;
+        }
+        let depth = inner.effective_stream_depth(stream);
         if depth == 0 {
             return false;
         }
@@ -663,7 +685,7 @@ impl Engine {
         let target = (stream.last_window + depth).min(geometry.last_window());
         let mut next = stream.ahead_end.max(stream.last_window) + 1;
         let mut submitted = 0usize;
-        while next <= target && inner.in_flight < IN_FLIGHT_LIMIT && submitted < budget {
+        while next <= target && inner.in_flight < AHEAD_IN_FLIGHT_LIMIT && submitted < budget {
             if !inner.windows.contains_key(&next) {
                 if self.submit(inner, transport, next, false).is_err() {
                     break;
@@ -675,7 +697,7 @@ impl Engine {
         if let Some(stream) = inner.streams.iter_mut().find(|s| s.id == stream_id) {
             stream.ahead_end = stream.ahead_end.max(next - 1);
         }
-        submitted >= budget && next <= target && inner.in_flight < IN_FLIGHT_LIMIT
+        submitted >= budget && next <= target && inner.in_flight < AHEAD_IN_FLIGHT_LIMIT
     }
 
     /// Reads `block_count` blocks at `lba` into `out`, returning the byte count.
@@ -825,9 +847,8 @@ impl Engine {
             .streams
             .iter()
             .any(|s| s.id == stream_id && s.depth > 0);
-        let cap = inner.depth_cap;
         let low = inner.streams.iter().any(|s| {
-            let depth = s.depth.min(cap);
+            let depth = inner.effective_stream_depth(s);
             s.id == stream_id
                 && depth > 0
                 && s.ahead_end.saturating_sub(s.last_window)
@@ -1548,36 +1569,83 @@ mod tests {
     fn wasted_read_ahead_lowers_the_depth_cap_and_used_read_ahead_restores_it() {
         let mut inner = Inner::new();
         assert_eq!(inner.depth_cap, MAX_DEPTH);
+        // One high-waste epoch shrinks gently (25%) instead of halving sharply.
         for _ in 0..FEEDBACK_EPOCH {
             inner.resolve_ahead(0, 1);
         }
-        assert_eq!(inner.depth_cap, MAX_DEPTH / 2);
-        for _ in 0..8 {
+        assert_eq!(inner.depth_cap, MAX_DEPTH * 3 / 4);
+        // Sustained waste walks down to INITIAL_DEPTH and never below.
+        for _ in 0..10 {
             for _ in 0..FEEDBACK_EPOCH {
                 inner.resolve_ahead(0, 1);
             }
         }
         assert_eq!(inner.depth_cap, INITIAL_DEPTH, "never below the initial depth");
-        for _ in 0..8 {
+        // Recovery is additive (DEPTH_STEP_UP per low-waste epoch), not doubling.
+        for _ in 0..FEEDBACK_EPOCH {
+            inner.resolve_ahead(1, 0);
+        }
+        assert_eq!(inner.depth_cap, INITIAL_DEPTH + DEPTH_STEP_UP);
+        for _ in 0..12 {
             for _ in 0..FEEDBACK_EPOCH {
                 inner.resolve_ahead(1, 0);
             }
         }
         assert_eq!(inner.depth_cap, MAX_DEPTH);
-        // A mixed epoch (a third wasted) holds the cap where it is.
-        inner.depth_cap = 10;
+        // A mixed epoch in the hysteresis deadband (25% wasted) holds steady.
+        inner.depth_cap = 20;
         for index in 0..FEEDBACK_EPOCH {
-            if index % 3 == 0 {
+            if index % 4 == 0 {
                 inner.resolve_ahead(0, 1);
             } else {
                 inner.resolve_ahead(1, 0);
             }
         }
-        assert_eq!(inner.depth_cap, 10);
+        assert_eq!(inner.depth_cap, 20);
         assert_eq!(
             inner.ahead_used_total + inner.ahead_wasted_total,
-            18 * FEEDBACK_EPOCH
+            25 * FEEDBACK_EPOCH
         );
+    }
+
+    #[test]
+    fn read_ahead_reserves_demand_headroom_and_shares_across_active_streams() {
+        let engine = Engine::new();
+        let fake = Fake::default();
+        let geo = geometry(256 * WINDOW_BLOCKS);
+        fake.hold.store(true, Ordering::Relaxed);
+        {
+            let mut inner = engine.lock();
+            inner.bind(geo);
+            for stream_idx in 0..4_u64 {
+                let id = inner.next_stream_id;
+                inner.next_stream_id += 1;
+                inner.streams.push(Stream {
+                    id,
+                    contiguous_end: stream_idx * 64,
+                    seen_ahead: 0,
+                    last_window: stream_idx * 64,
+                    ahead_end: stream_idx * 64,
+                    depth: MAX_DEPTH,
+                    run: 8,
+                    stamp: stream_idx + 1,
+                });
+            }
+            for stream_idx in 1..=4_u64 {
+                engine.read_ahead(&mut inner, &fake, stream_idx, false, TOP_UP_BATCH_LIMIT);
+            }
+            // Four active streams each get fair share 40/4 = 10, so total in-flight
+            // stays capped at AHEAD_IN_FLIGHT_LIMIT (leaving headroom for demand).
+            assert_eq!(inner.in_flight, AHEAD_IN_FLIGHT_LIMIT);
+            assert!(inner.in_flight < IN_FLIGHT_LIMIT);
+            // A further read-ahead call cannot exceed AHEAD_IN_FLIGHT_LIMIT.
+            let before = inner.in_flight;
+            engine.read_ahead(&mut inner, &fake, 1, false, TOP_UP_BATCH_LIMIT);
+            assert_eq!(inner.in_flight, before);
+            // A demand fetch can still use the reserved headroom.
+            engine.submit(&mut inner, &fake, 255, true).unwrap();
+            assert_eq!(inner.in_flight, AHEAD_IN_FLIGHT_LIMIT + 1);
+        }
     }
 
     #[test]

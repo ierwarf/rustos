@@ -6,7 +6,7 @@ use super::{
     GpuCompositorRuntime, GpuProviderAdmission, Rect, completion_query_deadline, completion_wait_origin, GPU_STALL_REQUERY,
     copy_atlas_damage_to_slot, diff_and_commit_incremental_rebuild, difference_bounds,
     difference_damage_into, gpu_completion_timed_out, gpu_provider_admission,
-    gpu_ready_retry_backoff, next_frame_deadline, reconstruction_damage_within_budget,
+    gpu_ready_retry_backoff, FramePacer, reconstruction_damage_within_budget,
     rebase_private_atlas, snapshot_damage_for_slot,
 };
 use crate::sys::DisplayInfo;
@@ -24,6 +24,18 @@ fn display_with_flags(flags: u32) -> DisplayInfo {
         flags,
         generation: 1,
     }
+}
+
+#[test]
+fn boot_present_contention_retries_provider_admission_but_not_stale_generation() {
+    use super::{EAGAIN, EINVAL, ENODEV, ESTALE, provider_snapshot};
+    for errno in [EAGAIN, ENODEV] {
+        assert_eq!(provider_snapshot::<u32>(Err(errno)), Ok(None));
+    }
+    for errno in [ESTALE, EINVAL] {
+        assert_eq!(provider_snapshot::<u32>(Err(errno)), Err(errno));
+    }
+    assert_eq!(provider_snapshot(Ok(7)), Ok(Some(7)));
 }
 
 #[test]
@@ -193,12 +205,116 @@ fn difference_damage_ignores_stride_padding_and_handles_a_short_final_row() {
 }
 
 #[test]
+fn cold_desktop_slices_restart_on_version_change_and_leave_padding_clear() {
+    let height = super::DESKTOP_PATCH_ROWS + 1;
+    let width = 19;
+    let mut seed = super::ColdDesktop {
+        entry: super::AtlasRegionEntry {
+            atlas_rect: Rect { x: 1, y: 1, width, height },
+            source_rect: Rect { x: 0, y: 0, width, height },
+            kind: super::AtlasRegionKind::Desktop,
+            content_version: 1,
+        },
+        next_row: 0,
+    };
+    let stride = width + 5;
+    let mut atlas = vec![0; stride * (height + 2)];
+    let mut pixels = vec![1; width * height];
+    assert!(!seed.advance(1, &pixels, &mut atlas, stride).unwrap());
+    assert_eq!(atlas[height * stride + 1], 0);
+    pixels.fill(2);
+    assert!(!seed.advance(2, &pixels, &mut atlas, stride).unwrap());
+    assert!(seed.advance(2, &pixels, &mut atlas, stride).unwrap());
+    assert_eq!(seed.entry.content_version, 2);
+    for (y, row) in atlas.chunks_exact(stride).enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            let inside = (1..=width).contains(&x) && (1..=height).contains(&y);
+            assert_eq!(*pixel, if inside { 0xff00_0002 } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn frame_deadline_is_spacing_from_submission_not_a_phase_grid() {
     let origin = Instant::now();
-    assert_eq!(next_frame_deadline(origin), origin + GPU_FRAME_INTERVAL);
-    // An update after a long idle gap is never delayed by a stale grid slot.
+    let mut pace = FramePacer::ready(origin);
+    pace.accepted(origin);
+    assert_eq!(pace.deadline(false, true), origin + GPU_FRAME_INTERVAL);
     let later = origin + Duration::from_millis(49);
-    assert!(next_frame_deadline(origin) < later);
+    assert!(pace.deadline(false, true) < later);
+    pace.accepted(later);
+    assert_eq!(pace.deadline(false, true), later + GPU_FRAME_INTERVAL);
+}
+
+#[test]
+fn input_can_advance_only_a_retired_frame_and_repays_the_entire_interval() {
+    let origin = Instant::now();
+    let mut pace = FramePacer::ready(origin);
+    let mut previous = origin;
+    pace.accepted(origin);
+    for turn in 1..=128 {
+        let regular = origin + GPU_FRAME_INTERVAL * turn;
+        assert_eq!(pace.deadline(false, true), regular);
+        assert_eq!(pace.deadline(true, false), regular);
+        let early = pace.deadline(true, true);
+        assert!(early >= previous + GPU_FRAME_INTERVAL / 2);
+        assert!(early < regular && early + GPU_FRAME_INTERVAL >= regular);
+        pace.accepted(early);
+        previous = early;
+    }
+    pace.defer(previous);
+    assert_eq!(pace.deadline(true, true), pace.deadline(false, true));
+    assert!(pace.deadline(true, true) >= previous + GPU_FRAME_INTERVAL);
+}
+
+#[test]
+fn client_repaint_does_not_preempt_the_next_periodic_input() {
+    let origin = Instant::now();
+    let mut pace = FramePacer::ready(origin);
+    pace.observe_input(origin);
+    pace.accepted(origin);
+    let arrival = origin + GPU_FRAME_INTERVAL + Duration::from_micros(400);
+    assert!(pace.deadline(false, true) > arrival);
+    assert!(pace.deadline(true, true) <= arrival);
+    let client = pace.deadline(false, true);
+    assert!(client <= origin + Duration::from_secs(1) / 60);
+    pace.accepted(client);
+    assert_eq!(pace.deadline(false, true), client + GPU_FRAME_INTERVAL);
+}
+
+#[test]
+fn periodic_input_escapes_a_fixed_three_ms_phase_without_extra_submits() {
+    let origin = Instant::now();
+    let mut pace = FramePacer::ready(origin);
+    let half = GPU_FRAME_INTERVAL / 2;
+    pace.accepted(origin);
+    pace.accepted(origin + half);
+    pace.accepted(origin + GPU_FRAME_INTERVAL);
+    let mut previous = origin + GPU_FRAME_INTERVAL;
+    let mut event = origin + GPU_FRAME_INTERVAL * 2 - Duration::from_millis(3);
+    let mut merged = 0;
+    for frame in 2..130 {
+        let regular = origin + GPU_FRAME_INTERVAL * (frame + 1);
+        assert_eq!(pace.regular, regular);
+        assert_eq!(pace.deadline(false, true), regular.max(previous + Duration::from_secs(1) / 60));
+        pace.observe_input(event);
+        let deadline = pace.deadline(true, true);
+        pace.observe_input(event + Duration::from_micros(100));
+        assert_eq!(pace.deadline(true, true), deadline, "retry cannot extend a hold");
+        assert_eq!(pace.deadline(true, false), regular);
+        let start = deadline.max(event);
+        assert!(start >= previous + half && start + GPU_FRAME_INTERVAL >= regular);
+        assert!(start - event <= Duration::from_secs(1) / 60);
+        if frame > 4 { assert_eq!(start, event); }
+        pace.accepted(start);
+        previous = start;
+        event += GPU_FRAME_INTERVAL;
+        if event <= start {
+            merged += 1;
+            event += GPU_FRAME_INTERVAL;
+        }
+    }
+    assert_eq!(merged, 1);
 }
 
 #[test]

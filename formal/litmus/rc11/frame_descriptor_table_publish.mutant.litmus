@@ -1,0 +1,15 @@
+C FrameDescriptorTablePublishMutant
+"Weakening the head CAS to Relaxed lets a reader observe the new head with an uninitialized next link"
+{ head=1; next=0; expected=1; }
+
+P0(atomic_int *head, atomic_int *next, int *expected) {
+    atomic_store_explicit(next, 1, memory_order_relaxed);
+    int published = atomic_compare_exchange_strong_explicit(head, expected, 2, memory_order_relaxed, memory_order_relaxed);
+}
+
+P1(atomic_int *head, atomic_int *next) {
+    int h = atomic_load_explicit(head, memory_order_acquire);
+    int n = atomic_load_explicit(next, memory_order_relaxed);
+}
+
+exists (1:h=2 /\ 1:n=0)

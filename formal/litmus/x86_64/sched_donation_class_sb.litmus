@@ -1,0 +1,10 @@
+X86_64 SchedDonationClassSb
+"with_class_claim raises CLASS_CLAIMS (lock add) before loading sequence; begin_class_publication bumps sequence (lock add) before loading CLASS_CLAIMS (x86-TSO projection; Acquire load in begin_class_publication is not RC11 SeqCst)"
+{
+uint64_t claimed=0; uint64_t seq=0;
+uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                      | P1                      ;
+lock addq $1,(claimed)  | lock addq $1,(seq)      ;
+movq (seq),%rax         | movq (claimed),%rax     ;
+exists (0:rax=0 /\ 1:rax=0)

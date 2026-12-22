@@ -1,0 +1,16 @@
+C VfsBulkLanesSlotPublish
+"JobSlot::publish stores the job pointer (Relaxed) before fetch_or(PUBLISHED, Release); JobSlot::pin acquires PUBLISHED via CAS and Acquire-loads job, so it never observes a null job"
+{ job=0; state=0; expected=2; }
+
+P0(atomic_int *job, atomic_int *state) {
+    atomic_store_explicit(job, 1, memory_order_relaxed);
+    atomic_fetch_or_explicit(state, 2, memory_order_release);
+}
+
+P1(atomic_int *job, atomic_int *state, int *expected) {
+    int s = atomic_load_explicit(state, memory_order_acquire);
+    int pinned = atomic_compare_exchange_strong_explicit(state, expected, 3, memory_order_acq_rel, memory_order_acquire);
+    int j = atomic_load_explicit(job, memory_order_acquire);
+}
+
+exists (1:pinned=1 /\ 1:j=0)

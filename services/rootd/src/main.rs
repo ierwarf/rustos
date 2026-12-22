@@ -700,7 +700,6 @@ fn spawn_exec(path: &'static [u8], weight_micros: u64, job_handle: u64, service:
         let _ = jobs::kill(job_handle);
         return Err(5);
     }
-    debug_line(b"rootd: direct job placement ok\n");
     Ok(result as u64)
 }
 
@@ -1423,9 +1422,6 @@ fn reply_commercial_max_request(
         value0: reply_preamble_value0(request.header.op, leases.len()),
         ..CommercialMaxProtocolResponse::default()
     };
-    if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL {
-        debug_line(b"rootd: readiness request received\n");
-    }
     response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
     response.status = match validate_commercial_max_request(request, sender) {
         Ok(()) => match fill_commercial_max_response(
@@ -1486,12 +1482,6 @@ fn reply_commercial_max_request(
     control_profile::finish(request.header.op, request.header.ticket, profile_start, profile_end);
     if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL && replied < 0 {
         debug_line(b"rootd: readiness reply failed\n");
-    }
-    if request.header.op == COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL
-        && response.status == 0
-        && replied >= 0
-    {
-        debug_line(b"rootd: readiness replied ok\n");
     }
 }
 
@@ -1947,17 +1937,6 @@ fn fill_commercial_max_response(
             let deadline = service_checkpoints.health.report(
                 pulse.service, sender.pid, pulse.sequence, now_ns,
             )?;
-            if !duplicate && pulse.sequence == 1 {
-                // One line per service incarnation proves its heartbeat
-                // source really runs; later pulses are deliberately silent.
-                debug_line(
-                    alloc::format!(
-                        "rootd: health first pulse service={} pid={}\n",
-                        pulse.service, sender.pid
-                    )
-                    .as_bytes(),
-                );
-            }
             if !duplicate {
                 // A copyout-lost ACK may repeat an already accepted pulse.
                 // Such a replay must never counterfeit 3 health witnesses

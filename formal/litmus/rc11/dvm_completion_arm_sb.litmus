@@ -1,0 +1,17 @@
+C DvmCompletionArmSb
+"The completion worker cannot sleep on an empty ring when the producer missed its futex arm"
+{ arm=0; head=0; }
+
+P0(atomic_int *arm, atomic_int *head) {
+    atomic_store_explicit(arm, 1, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+    int empty = atomic_load_explicit(head, memory_order_acquire);
+}
+
+P1(atomic_int *arm, atomic_int *head) {
+    atomic_store_explicit(head, 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    int asleep = atomic_load_explicit(arm, memory_order_seq_cst);
+}
+
+exists (0:empty=0 /\ 1:asleep=0)

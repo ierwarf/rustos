@@ -166,6 +166,21 @@ pub fn try_map_current_anon_huge_at(
     }
 }
 
+const HUGE_RECLAIM_BULK_CAP: usize = 1024;
+
+pub(super) struct DirectHugeUnmap {
+    pub(super) base: u64,
+    pub(super) raw: u64,
+    pub(super) head: u64,
+    pub(super) table: u64,
+}
+
+pub(super) enum HugeUnmapPlan {
+    None,
+    Direct(Vec<DirectHugeUnmap>),
+    NeedsDemote,
+}
+
 fn free_huge_run(head: u64) {
     // Small bounded stack batches also preserve the allocator's per-frame
     // ownership validation; no 512-entry failure buffer lives on the IRQ stack.
@@ -182,6 +197,56 @@ fn free_huge_run(head: u64) {
     }
 }
 
+pub(super) fn free_cleared_huge_frames(cleared: &[DirectHugeUnmap]) {
+    if cleared.is_empty() {
+        return;
+    }
+    let total = cleared.len().saturating_mul(HUGE_PAGES + 1);
+    let mut bulk: Vec<PhysAddr> = Vec::new();
+    let cap = total.min(HUGE_RECLAIM_BULK_CAP);
+    if bulk.try_reserve(cap).is_ok() {
+        for item in cleared {
+            for offset in 0..HUGE_PAGES {
+                if bulk.len() == cap {
+                    assert_eq!(
+                        phys::try_free_frames_batch(&bulk, &mut []),
+                        0,
+                        "direct huge unmap rejected an owned frame batch"
+                    );
+                    bulk.clear();
+                }
+                bulk.push(PhysAddr::new(item.head + offset as u64 * PAGE_4KIB_U64));
+            }
+            if bulk.len() == cap {
+                assert_eq!(
+                    phys::try_free_frames_batch(&bulk, &mut []),
+                    0,
+                    "direct huge unmap rejected an owned frame batch"
+                );
+                bulk.clear();
+            }
+            bulk.push(PhysAddr::new(item.table));
+        }
+        if !bulk.is_empty() {
+            assert_eq!(
+                phys::try_free_frames_batch(&bulk, &mut []),
+                0,
+                "direct huge unmap rejected an owned frame batch"
+            );
+        }
+        return;
+    }
+    // OOM fallback: bounded stack batches without heap allocation.
+    for item in cleared {
+        free_huge_run(item.head);
+        assert_eq!(
+            phys::try_free_frames_batch(&[PhysAddr::new(item.table)], &mut []),
+            0,
+            "direct huge unmap rejected its deposited split table"
+        );
+    }
+}
+
 fn prepare_split_table(pt: &mut PageTable, leaf: HugeLeaf) {
     // A CPU can still set huge A/D until the shootdown. Conservatively retain
     // both for every child; the final flush ends the mixed-size interval.
@@ -191,7 +256,196 @@ fn prepare_split_table(pt: &mut PageTable, leaf: HugeLeaf) {
     }
 }
 
+#[inline]
+pub(super) const fn align_down_huge(addr: u64) -> u64 {
+    addr & !(ANON_HUGE_BYTES - 1)
+}
+
+#[inline]
+pub(super) const fn huge_span_end(base: u64) -> Option<u64> {
+    base.checked_add(ANON_HUGE_BYTES)
+}
+
+#[inline]
+pub(super) const fn huge_span_fully_covered(
+    base: u64,
+    huge_end: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    base >= start && huge_end <= end
+}
+
+#[inline]
+pub(super) const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && a_end > b_start
+}
+
+#[inline]
+pub(super) const fn next_aligned_boundary(cursor: u64, shift: u32) -> Option<u64> {
+    if shift == 0 || shift >= 64 {
+        return None;
+    }
+    match (cursor >> shift).checked_add(1) {
+        Some(next) => {
+            if next < (1_u64 << (64 - shift)) {
+                Some(next << shift)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
 impl ProcessAddressSpace {
+    /// Inspects 2 MiB PDEs overlapping `[start, end)` without mutating page
+    /// tables. When every huge PDE in the range is fully covered, free of
+    /// external/immutable segments, and carries an intact owned deposit, returns
+    /// [`HugeUnmapPlan::Direct`] so unmap can clear the PDEs directly with one
+    /// shootdown and zero splits. Any partial, external, invalid, or OOM case
+    /// falls back to [`HugeUnmapPlan::NeedsDemote`].
+    pub(super) fn plan_user_huge_pages_for_unmap(
+        &self,
+        start: VirtAddr,
+        end: u64,
+        external_segments: &[(u64, u64)],
+    ) -> Result<HugeUnmapPlan, AddressSpaceError> {
+        let root = self.root_phys();
+        let start_addr = start.as_u64();
+        let mut cursor = align_down_huge(start_addr);
+        let mut direct: Vec<DirectHugeUnmap> = Vec::new();
+        let mut cached_p4 = usize::MAX;
+        let mut cached_pdpt: Option<PhysAddr> = None;
+        let mut cached_p3 = usize::MAX;
+        let mut cached_pd: Option<PhysAddr> = None;
+        while cursor < end {
+            let virt = VirtAddr::new(cursor);
+            let p4 = p4_index(virt);
+            if p4 != cached_p4 {
+                cached_pdpt = read_user_table_entry(root, p4)?;
+                cached_p4 = p4;
+                cached_p3 = usize::MAX;
+                cached_pd = None;
+            }
+            let Some(pdpt) = cached_pdpt else {
+                let Some(next) = next_aligned_boundary(cursor, 39) else {
+                    break;
+                };
+                cursor = next;
+                continue;
+            };
+            let p3 = p3_index(virt);
+            if p3 != cached_p3 {
+                cached_pd = read_user_table_entry(pdpt, p3)?;
+                cached_p3 = p3;
+            }
+            let Some(pd) = cached_pd else {
+                let Some(next) = next_aligned_boundary(cursor, 30) else {
+                    break;
+                };
+                cursor = next;
+                continue;
+            };
+            let raw = read_user_pt_entry_word(pd, p2_index(virt));
+            if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
+                let huge_end =
+                    huge_span_end(cursor).ok_or(AddressSpaceError::AddressOverflow)?;
+                if !huge_span_fully_covered(cursor, huge_end, start_addr, end)
+                    || external_segments
+                        .iter()
+                        .any(|&(seg_start, seg_end)| ranges_overlap(seg_start, seg_end, cursor, huge_end))
+                {
+                    return Ok(HugeUnmapPlan::NeedsDemote);
+                }
+                let Ok(leaf) = decode_huge_leaf(raw) else {
+                    return Ok(HugeUnmapPlan::NeedsDemote);
+                };
+                let Some(table) = phys::anon_huge_table(self.pml4_frame_phys, cursor, leaf.head)
+                else {
+                    return Ok(HugeUnmapPlan::NeedsDemote);
+                };
+                if direct.try_reserve(1).is_err() {
+                    return Ok(HugeUnmapPlan::NeedsDemote);
+                }
+                direct.push(DirectHugeUnmap {
+                    base: cursor,
+                    raw,
+                    head: leaf.head,
+                    table,
+                });
+            }
+            cursor = huge_span_end(cursor).ok_or(AddressSpaceError::AddressOverflow)?;
+        }
+        if direct.is_empty() {
+            Ok(HugeUnmapPlan::None)
+        } else {
+            Ok(HugeUnmapPlan::Direct(direct))
+        }
+    }
+
+    /// Clears one preflighted 2 MiB anonymous huge PDE under a held
+    /// `AddressSpaceMutationGuard`. Only hardware A/D bits may drift while the
+    /// caller holds `&mut ProcessAddressSpace` and VMA writer authority.
+    pub(super) fn clear_planned_huge_pde(&self, plan: &DirectHugeUnmap) {
+        let root = self.root_phys();
+        let virt = VirtAddr::new(plan.base);
+        let pdpt = read_user_table_entry(root, p4_index(virt))
+            .expect("planned huge PDPT lookup failed")
+            .expect("planned huge PDPT vanished");
+        let pd = read_user_table_entry(pdpt, p3_index(virt))
+            .expect("planned huge PD lookup failed")
+            .expect("planned huge PD vanished");
+        with_user_table_entry_atomic(pd, p2_index(virt), |entry| {
+            let mut current = plan.raw;
+            loop {
+                // ORDERING: AcqRel publishes clearing of the huge PDE to peer
+                // software readers; Acquire refreshes hardware A/D updates.
+                match entry.compare_exchange_weak(current, 0, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(observed) => {
+                        assert_eq!(
+                            observed & !AD_BITS,
+                            plan.raw & !AD_BITS,
+                            "direct huge unmap lost VMA ownership"
+                        );
+                        current = observed;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Releases deposited split tables and all 512 exclusive data descriptors
+    /// for each cleared huge PDE after shootdown ACK has completed. Call
+    /// `deferred.finish()` before freeing the frames returned by
+    /// [`free_cleared_huge_frames`].
+    pub(super) fn release_cleared_huge_descriptors(
+        &self,
+        cleared: &[DirectHugeUnmap],
+        deferred: &mut phys::DeferredDataRelease,
+    ) {
+        let root_phys = self.pml4_frame_phys;
+        for item in cleared {
+            assert_eq!(
+                phys::take_anon_huge_table(root_phys, item.base, item.head),
+                Some(item.table),
+                "direct huge unmap lost deposited split table"
+            );
+            assert!(
+                phys::remove_lazy_table_record(root_phys, item.table),
+                "direct huge unmap failed to unlink deposited split table"
+            );
+            deferred.with_irq_batch(|batch| {
+                let released = batch.release_exclusive_prefix(item.base, item.head, HUGE_PAGES);
+                assert_eq!(
+                    released, HUGE_PAGES,
+                    "direct huge unmap lost exclusive data descriptors"
+                );
+            });
+        }
+    }
+
     /// Restore ordinary PTE topology before a 4 KiB-granular mutation. The
     /// caller holds VMA writer/fork authority, excluding fault publication for
     /// these blocks. Deposits make the operation allocation-free even at OOM.
@@ -199,7 +453,7 @@ impl ProcessAddressSpace {
         validate_user_page_range(start, page_count)?;
         let end = start.as_u64() + page_count as u64 * PAGE_4KIB_U64;
         let root = self.root_phys();
-        let mut cursor = start.as_u64() & !(ANON_HUGE_BYTES - 1);
+        let mut cursor = align_down_huge(start.as_u64());
         // Acquire lazily: ordinary 4 KiB ranges add no TLB lock or shootdown.
         let mut mutation: Option<AddressSpaceMutationGuard> = None;
         let mut cached_p4 = usize::MAX;
@@ -216,7 +470,10 @@ impl ProcessAddressSpace {
                 cached_pd = None;
             }
             let Some(pdpt) = cached_pdpt else {
-                cursor = ((cursor >> 39) + 1) << 39;
+                let Some(next) = next_aligned_boundary(cursor, 39) else {
+                    break;
+                };
+                cursor = next;
                 continue;
             };
             let p3 = p3_index(virt);
@@ -225,7 +482,10 @@ impl ProcessAddressSpace {
                 cached_p3 = p3;
             }
             let Some(pd) = cached_pd else {
-                cursor = ((cursor >> 30) + 1) << 30;
+                let Some(next) = next_aligned_boundary(cursor, 30) else {
+                    break;
+                };
+                cursor = next;
                 continue;
             };
             let index = p2_index(virt);
@@ -263,7 +523,7 @@ impl ProcessAddressSpace {
                 });
                 assert_eq!(phys::take_anon_huge_table(self.pml4_frame_phys, cursor, leaf.head), Some(table));
             }
-            cursor += ANON_HUGE_BYTES;
+            cursor = huge_span_end(cursor).ok_or(AddressSpaceError::AddressOverflow)?;
         }
         // Includes the entire old huge translation on every relevant CPU/PCID.
         // No caller may change a subpage or release a frame before this ends.
@@ -321,5 +581,20 @@ mod tests {
         ] {
             assert!(decode_huge_leaf(raw).is_err());
         }
+    }
+
+    #[test]
+    fn pure_huge_alignment_and_span_helpers_handle_boundaries() {
+        assert_eq!(align_down_huge(0x20_0000 + 0x1234), 0x20_0000);
+        assert_eq!(huge_span_end(0x20_0000), Some(0x40_0000));
+        assert_eq!(huge_span_end(u64::MAX - 0xfff), None);
+        assert!(huge_span_fully_covered(0x20_0000, 0x40_0000, 0x20_0000, 0x40_0000));
+        assert!(!huge_span_fully_covered(0x20_0000, 0x40_0000, 0x20_1000, 0x40_0000));
+        assert!(!huge_span_fully_covered(0x20_0000, 0x40_0000, 0x20_0000, 0x3f_f000));
+        assert!(ranges_overlap(0x20_0000, 0x40_0000, 0x3f_f000, 0x41_0000));
+        assert!(!ranges_overlap(0x20_0000, 0x40_0000, 0x40_0000, 0x60_0000));
+        assert_eq!(next_aligned_boundary(0, 39), Some(1_u64 << 39));
+        assert_eq!(next_aligned_boundary(u64::MAX, 39), None);
+        assert_eq!(next_aligned_boundary(u64::MAX, 30), None);
     }
 }

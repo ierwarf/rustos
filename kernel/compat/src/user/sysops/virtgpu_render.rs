@@ -404,7 +404,6 @@ struct DeadRenderContext {
 static DEAD_CONTEXTS: spin::Mutex<Vec<DeadRenderContext>> = spin::Mutex::new(Vec::new());
 static NEXT_CONTEXT: AtomicU32 = AtomicU32::new(1);
 static RENDER_IOCTL_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
-static RENDER_EXEC_FENCE_LOGS: AtomicU32 = AtomicU32::new(0);
 static RENDER_EXEC_IN_FENCE_LOGS: AtomicU32 = AtomicU32::new(0);
 
 /// Queue a closed render file of another backend for `CONTEXT_DESTROY` and
@@ -1799,16 +1798,10 @@ impl RenderFile {
         if exec.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
             // The fd is typed, non-consuming, and transferable, not an
             // eventfd counter that happens to be readable.
-            let fd = crate::user::syscall::linux::export_completed_virtgpu_fence(fence_timestamp_ns, |fd| {
+            crate::user::syscall::linux::export_completed_virtgpu_fence(fence_timestamp_ns, |fd| {
                 exec.fence_fd = fd;
                 write_current_struct(arg, &exec).map_err(|_| 14) // EFAULT
             }).map_err(errno)?;
-            if RENDER_EXEC_FENCE_LOGS.fetch_add(1, Ordering::Relaxed) < 12 {
-                nucleus_core::debug::write_debugcon_only_line(alloc::format!(
-                    "virtgpu-render: EXECBUFFER output fence returned pid={:?} ticket={} fd={fd}",
-                    multitask::current_user_process_id(), reply.ticket,
-                ).as_bytes());
-            }
         }
         Ok(0)
     }

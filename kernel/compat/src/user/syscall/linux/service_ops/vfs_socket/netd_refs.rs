@@ -18,16 +18,20 @@
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nucleus_core::util::ring::RingBuffer;
-use rustos_user_abi::syscall::{NETD_IPC_OP_REF_ACK_BATCH, NETD_REF_ACK_BATCH_MAX, NetdRefAckWire};
+use rustos_user_abi::syscall::{
+    NETD_IPC_OP_REF_MAINTENANCE, NETD_REF_ACK_BATCH_MAX, NETD_REF_CLOSE_MAX, NetdRefAckWire,
+};
 
 // Includes live descriptions and all pending/in-flight final releases. This
 // exceeds netd's 8192 netlink + 1024 INET live socket ceilings without creating
 // an unbounded post-close allocation. Admission fails before reply binding.
 const SOCKET_CUSTODY_CAPACITY: usize = 16 * 1024;
-const CLOSES_PER_TURN: usize = 8;
+const CLOSES_PER_TURN: usize = NETD_REF_CLOSE_MAX;
+const TURN_BYTES: usize = NETD_REF_ACK_BATCH_MAX * size_of::<NetdRefAckWire>();
+const _: () = assert!(CLOSES_PER_TURN * 2 <= NETD_REF_ACK_BATCH_MAX);
 const QUEUE_SCAN_PER_CLAIM: usize = 32;
 const NO_SLOT: u16 = u16::MAX;
-// All calls in one turn share this end. A failed exact idempotent close/ACK
+// One RPC per turn. A failed exact idempotent close/ACK
 // rotates and backs off; it cannot occupy this executor for a fresh 5 s lease.
 const MAINTENANCE_TURN_MS: u64 =
     rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
@@ -69,7 +73,7 @@ impl Work {
         index: 0, token: 0, epoch: 0, operation: 0, phase: Phase::Empty,
     };
 
-    fn acknowledgement(self) -> NetdRefAckWire {
+    fn wire_key(self) -> NetdRefAckWire {
         NetdRefAckWire {
             operation_hi: self.epoch,
             operation_lo: self.operation,
@@ -210,6 +214,10 @@ impl<const N: usize> Registry<N> {
         Ok(true)
     }
 
+    fn release_lane_clear(&self) -> bool {
+        self.closes.len() < 2
+    }
+
     fn queue(&mut self, phase: Phase) -> &mut RingBuffer<u16, N> {
         match phase {
             Phase::Close => &mut self.closes,
@@ -304,6 +312,15 @@ pub(in crate::user::syscall::linux) fn note_wait_generation(token: u64, epoch: u
     REFERENCES.lock().note_wait_generation(token, epoch, generation);
 }
 
+/// Admission hint only: allow direct handoff while at most one unclaimed
+/// close is queued so a caller's own just-finished close does not suppress
+/// overlap. As soon as two or more closes pile up, throttle producer
+/// acceleration so cleanup is not starved behind an 8-close batch cliff.
+/// The snapshot grants neither transfer nor cleanup authority.
+pub(in crate::user::syscall::linux) fn release_lane_clear() -> bool {
+    REFERENCES.lock().release_lane_clear()
+}
+
 pub(super) fn acquire(token: u64) -> Result<(), i64> {
     pin(token).map(|_| ())
 }
@@ -332,10 +349,80 @@ impl Drop for DrainClaim {
     }
 }
 
-fn request(op: u16, task: u64, deadline_ns: u64) -> NetdStagedRequest<1024> {
-    // `service` already authenticated this exact kernel executor. No process
-    // credential lookup or entropy generation belongs in a maintenance frame.
-    NetdStagedRequest::new_kernel_maintenance(op, task, deadline_ns)
+/// A single provider generation owns the whole turn. The ACK prefix frees
+/// space in the provider log before any new CLOSE reservation. Keep space
+/// for both lanes even when one has a large backlog of expired retries.
+struct Turn {
+    work: [Work; NETD_REF_ACK_BATCH_MAX],
+    len: usize,
+    acks: usize,
+}
+
+impl Turn {
+    fn claim<const N: usize>(registry: &mut Registry<N>, now: u64) -> Option<Self> {
+        let mut turn = Self { work: [Work::EMPTY; NETD_REF_ACK_BATCH_MAX], len: 0, acks: 0 };
+        let mut epoch = None;
+        for (phase, limit) in [
+            (Phase::Ack, NETD_REF_ACK_BATCH_MAX - CLOSES_PER_TURN),
+            (Phase::Close, CLOSES_PER_TURN),
+        ] {
+            for _ in 0..limit {
+                let Some(work) = registry.claim(phase, now, epoch) else { break };
+                epoch = Some(work.epoch);
+                turn.work[turn.len] = work;
+                turn.len += 1;
+            }
+            if phase == Phase::Ack { turn.acks = turn.len; }
+        }
+        epoch.map(|_| turn)
+    }
+
+    fn request(&self, task: u64, deadline_ns: u64) -> NetdStagedRequest<TURN_BYTES> {
+        let mut request = NetdStagedRequest::new_kernel_maintenance(
+            NETD_IPC_OP_REF_MAINTENANCE, task, deadline_ns,
+        );
+        request.arg0 = self.len as u64;
+        request.arg1 = self.acks as u64;
+        request.payload_len = (self.len * size_of::<NetdRefAckWire>()) as u32;
+        // Statically bounded inline storage: no allocation or fallible exit
+        // between claiming the first slot and accounting for every result.
+        for (dst, work) in request.inline_payload.chunks_exact_mut(size_of::<NetdRefAckWire>())
+            .zip(&self.work[..self.len])
+        {
+            dst.copy_from_slice(as_bytes(&work.wire_key()));
+        }
+        request
+    }
+
+    fn settle<const N: usize>(
+        self, registry: &mut Registry<N>, now: u64, result: Result<(u64, &[u8]), i64>,
+    ) -> usize {
+        let mut completed = 0;
+        for (i, &work) in self.work[..self.len].iter().enumerate() {
+            let status = match result {
+                // Only the epoch-bound transport can certify retirement.
+                // Never interpret an in-band provider errno as that proof.
+                Err(LINUX_ESTALE) => {
+                    registry.complete(work);
+                    completed += 1;
+                    continue;
+                }
+                Ok((count, bytes)) if count == self.len as u64 && bytes.len() == self.len * 4 => {
+                    i32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap()) as i64
+                }
+                _ => { registry.retry(work, now); continue; }
+            };
+            match work.phase {
+                Phase::Closing if status == 0 || status == LINUX_EBADF => {
+                    registry.confirmed_close(work);
+                }
+                Phase::Acking if status == 0 => registry.complete(work),
+                _ => { registry.retry(work, now); continue; }
+            }
+            completed += 1;
+        }
+        completed
+    }
 }
 
 pub(super) fn service() -> usize {
@@ -350,86 +437,22 @@ pub(super) fn service() -> usize {
         return 0;
     }
     let _claim = DrainClaim;
-    let deadline_ns = vfs_meta::netd_deadline_after_ms(vfs_meta::netd_monotonic_nanos(), MAINTENANCE_TURN_MS);
-    let mut completed = service_acks(task, deadline_ns);
-    for _ in 0..CLOSES_PER_TURN {
-        let Some(timeout) = vfs_meta::netd_deadline_remaining_ms(deadline_ns) else { break; };
-        let now = vfs_meta::netd_monotonic_nanos();
-        let Some(work) = REFERENCES.lock().claim(Phase::Close, now, None)
-        else { break; };
-        let mut request = request(SYSCALL_OFFLOAD_OP_LINUX_CLOSE, task, deadline_ns);
-        request.socket_token = work.token;
-        request.operation_hi = work.epoch;
-        request.operation_lo = work.operation;
-        let result = ipc_helpers::call_netd_ref_maintenance(&mut request, work.epoch, timeout);
-        let now = vfs_meta::netd_monotonic_nanos();
-        let mut registry = REFERENCES.lock();
-        match &result {
-            Ok(response) if matches!(response.status.unsigned_abs() as i64, 0 | LINUX_EBADF)
-                && response.payload_len == 0 =>
-            {
-                registry.confirmed_close(work);
-                completed += 1;
-            }
-            // Exact provider retirement invalidates its socket and replay log;
-            // never send old tokens to the replacement provider.
-            Err(LINUX_ESTALE) => { registry.complete(work); completed += 1; }
-            _ => registry.retry(work, now),
-        }
-    }
-    completed.saturating_add(service_acks(task, deadline_ns))
-}
-
-fn service_acks(task: u64, deadline_ns: u64) -> usize {
-    let Some(timeout) = vfs_meta::netd_deadline_remaining_ms(deadline_ns) else { return 0; };
-    let mut batch = [Work::EMPTY; NETD_REF_ACK_BATCH_MAX];
     let now = vfs_meta::netd_monotonic_nanos();
-    let count = {
-        let mut registry = REFERENCES.lock();
-        let mut count = 0;
-        let mut epoch = None;
-        for target in &mut batch {
-            let Some(work) = registry.claim(Phase::Ack, now, epoch) else { break; };
-            epoch = Some(work.epoch);
-            *target = work;
-            count += 1;
-        }
-        count
+    let deadline_ns = vfs_meta::netd_deadline_after_ms(now, MAINTENANCE_TURN_MS);
+    let Some(turn) = Turn::claim(&mut REFERENCES.lock(), now) else { return 0 };
+    let mut request = turn.request(task, deadline_ns);
+    let result = vfs_meta::netd_deadline_remaining_ms(deadline_ns)
+        .ok_or(LINUX_ETIMEDOUT)
+        .and_then(|timeout| ipc_helpers::call_netd_ref_maintenance(
+            &mut request, turn.work[0].epoch, timeout,
+        ));
+    let outcome = match &result {
+        Ok(response) if response.status == 0 => Ok((response.value, response.payload())),
+        Ok(_) => Err(LINUX_EIO),
+        Err(errno) => Err(*errno),
     };
-    if count == 0 { return 0; }
-    let mut request = request(NETD_IPC_OP_REF_ACK_BATCH, task, deadline_ns);
-    request.arg0 = count as u64;
-    let payload_len = count * core::mem::size_of::<NetdRefAckWire>();
-    let payload = match request.payload_mut(payload_len) {
-        Ok(payload) => payload,
-        Err(_) => return 0,
-    };
-    for (index, work) in batch[..count].iter().enumerate() {
-        let ack = work.acknowledgement();
-        let start = index * core::mem::size_of::<NetdRefAckWire>();
-        payload[start..start + core::mem::size_of::<NetdRefAckWire>()]
-            .copy_from_slice(as_bytes(&ack));
-    }
-    request.payload_len = payload_len as u32;
-    let result = ipc_helpers::call_netd_ref_maintenance(&mut request, batch[0].epoch, timeout);
     let now = vfs_meta::netd_monotonic_nanos();
-    let mut registry = REFERENCES.lock();
-    let mut completed = 0;
-    for (index, work) in batch[..count].iter().copied().enumerate() {
-        let acknowledged = match &result {
-            Ok(response) if response.status == 0 && response.value == count as u64
-                && response.payload_len as usize == count * core::mem::size_of::<i32>() =>
-            {
-                let start = index * core::mem::size_of::<i32>();
-                i32::from_le_bytes(response.payload()[start..start + 4].try_into().unwrap()) == 0
-            }
-            Err(LINUX_ESTALE) => true,
-            _ => false,
-        };
-        if acknowledged { registry.complete(work); completed += 1; }
-        else { registry.retry(work, now); }
-    }
-    completed
+    turn.settle(&mut REFERENCES.lock(), now, outcome)
 }
 
 #[cfg(test)]

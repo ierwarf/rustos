@@ -57,6 +57,9 @@ pub(super) fn dispatch_request(
     if request.op == NETD_IPC_OP_REF_ACK_BATCH {
         return acknowledge_ref_batch(request, response);
     }
+    if request.op == NETD_IPC_OP_REF_MAINTENANCE {
+        return service_ref_batch(request, response);
+    }
     let replay_safe_ref = matches!(
         request.op,
         SYSCALL_OFFLOAD_OP_LINUX_DUP | SYSCALL_OFFLOAD_OP_LINUX_CLOSE
@@ -274,7 +277,9 @@ pub(super) fn validate_request(received: usize, request: &NetdIpcRequest) -> Res
         || request.deadline_ns == 0
         || request.tid == 0
         || request.pid == 0 && !matches!(request.op,
-            SYSCALL_OFFLOAD_OP_LINUX_CLOSE | NETD_IPC_OP_REF_ACK | NETD_IPC_OP_REF_ACK_BATCH)
+            SYSCALL_OFFLOAD_OP_LINUX_CLOSE | NETD_IPC_OP_REF_ACK | NETD_IPC_OP_REF_ACK_BATCH
+                | NETD_IPC_OP_REF_MAINTENANCE)
+        || request.op == NETD_IPC_OP_REF_MAINTENANCE && request.pid != 0
         || request.payload_len as usize > request.payload.len()
     {
         return Err(libc::EINVAL);
@@ -315,7 +320,8 @@ pub(super) fn validate_request(received: usize, request: &NetdIpcRequest) -> Res
         | NETD_IPC_OP_POLL_BATCH
         | NETD_IPC_OP_DVM_SESSION
         | NETD_IPC_OP_REF_ACK
-        | NETD_IPC_OP_REF_ACK_BATCH => Ok(()),
+        | NETD_IPC_OP_REF_ACK_BATCH
+        | NETD_IPC_OP_REF_MAINTENANCE => Ok(()),
         _ => Err(libc::EINVAL),
     }
 }

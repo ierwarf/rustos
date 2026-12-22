@@ -1,0 +1,16 @@
+C FrameDescriptorTableUnlinkMutant
+"Weakening the prev.next bypass and count CAS to Relaxed lets a reader observe the decremented count with the stale unlinked pointer"
+{ prev_next=1; count=2; role=2; expected=2; }
+
+P0(atomic_int *prev_next, atomic_int *count, atomic_int *role, int *expected) {
+    atomic_store_explicit(prev_next, 2, memory_order_relaxed);
+    atomic_compare_exchange_strong_explicit(count, expected, 1, memory_order_relaxed, memory_order_relaxed);
+    atomic_store_explicit(role, 0, memory_order_release);
+}
+
+P1(atomic_int *prev_next, atomic_int *count, atomic_int *role) {
+    int c = atomic_load_explicit(count, memory_order_acquire);
+    int n = atomic_load_explicit(prev_next, memory_order_relaxed);
+}
+
+exists (1:c=1 /\ 1:n=1)

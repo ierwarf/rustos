@@ -3989,18 +3989,3 @@ mod budgeted_dispatch {
         assert_eq!(harness.done[0].len(), 3, "surviving client unaffected");
     }
 }
-
-#[test]
-fn callback_id_log_budget_stays_saturated() {
-    let counter = std::sync::atomic::AtomicUsize::new(0);
-    for _ in 0..super::MAX_WAYLAND_CALLBACK_ID_LOGS {
-        assert!(super::take_callback_id_log_slot(&counter));
-    }
-    for _ in 0..10 {
-        assert!(!super::take_callback_id_log_slot(&counter));
-    }
-    assert_eq!(
-        counter.load(std::sync::atomic::Ordering::Relaxed),
-        super::MAX_WAYLAND_CALLBACK_ID_LOGS
-    );
-}

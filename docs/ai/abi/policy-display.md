@@ -161,8 +161,11 @@ counted provider reference. Before initial reply binding, the broker reserves
 one of 16384 fixed socket-custody slots; failure leaves the unpublished socket
 owned by netd. Final release marks that slot for deferred CLOSE, then exact
 ACK, without a second allocation or queue admission. A single kernel executor
-uses one shared 100 ms turn end, at most eight closes, and batches of at most
-32 ACK entries. Uncertain attempts retain the same operation identity, rotate
+spends one 100 ms absolute end on **one** epoch-bound `REF_MAINTENANCE`
+RPC per turn. Up to 24 ACKs for previous turns precede up to eight new or
+retried CLOSEs, never for the same token or operation. A successful CLOSE
+moves its existing slot to the ACK lane for a subsequent turn. No IPC runs
+under the registry lock. Uncertain attempts retain the same operation identity, rotate
 behind other ready work, and back off from 8 ms to 1024 ms. ACKs have their own
 lane, so one failed close cannot prevent reclaiming completed mutations.
 The endpoint is captured under its publication epoch before IPC; replacement
@@ -170,7 +173,8 @@ netd instances never receive old close tokens. This transport bookkeeping
 does not move socket/network policy out of netd.
 
 Since v10, netd admits kernel maintenance only as kernel-attested `(pid=0,
-tid=exact_live_kernel_task_id)` and only for CLOSE/ACK/ACK_BATCH. Ordinary,
+tid=exact_live_kernel_task_id)` and only for CLOSE/ACK/ACK_BATCH or v12's
+kernel-only REF_MAINTENANCE. Ordinary,
 register and handle-bearing queued receive paths use the same exact task
 identity. Missing, stale and incomplete identities stay `(0,0)` and are
 rejected. The replay key includes the authenticated PID namespace together
@@ -297,7 +301,13 @@ retried. Of the bounded 4096 replay entries, 64 are reserved from user
 admission so a user backlog cannot consume all kernel-release capacity. A
 32-byte `NetdRefAckWire` carries the operation pair, token and original op;
 ACK_BATCH validates its entire bounded envelope before applying entries and
-returns an independent status for each. An unknown exact ACK is idempotent;
+returns an independent status for each. REF_MAINTENANCE uses the same
+32-byte keys (`arg0` total, `arg1` ACK prefix), all CLOSE, with a single
+nonzero epoch. Validate the whole frame before retiring the first ACK.
+Reserve each CLOSE against the same replay log under the original deadline;
+drop the log before socket or Job work. Committed absence (`EBADF`) counts
+as a confirmed CLOSE, never as an ACK. Cancel uncommitted reservations and
+report `EAGAIN`. An unknown exact ACK is idempotent;
 an incomplete or mismatching entry cannot prevent its valid neighbors from
 retiring. A kernel-rejected reply (`EINVAL` from a
 length-checked response) means the caller abandoned the call; it is counted
@@ -387,7 +397,7 @@ end-to-end test of these TCP edge cases; they have focused host regressions.
   initial provider reference to the exact timely reply; it does not parse DNS
   or generate IP/UDP/ICMP packets. Stack randomness, like socket capabilities,
   is seeded from the admitted entropy broker without a deterministic fallback.
-- Netd v11 retains the 136/32-byte fixed request/response headers and the v7
+- Netd v12 retains the 136/32-byte fixed request/response headers and the v7
   absolute-deadline discipline. Datagram `sendto`/`recvfrom` and
   `sendmsg`/`recvmsg` use a 16-byte envelope: four native-endian u32 fields
   (data length, control length, output flags, address length), followed by data,

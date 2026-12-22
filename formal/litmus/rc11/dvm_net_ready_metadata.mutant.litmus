@@ -1,0 +1,15 @@
+C DvmNetReadyMetadataMutant
+"Weakening mark_dvm_ready's FLAG_DVM_READY fetch_or to Relaxed lets RustOS observe FLAG_DVM_READY before TX_CAPS_OFFSET"
+{ tx_caps=0; flags=0; }
+
+P0(atomic_int *tx_caps, atomic_int *flags) {
+    atomic_store_explicit(tx_caps, 1, memory_order_release);
+    atomic_fetch_or_explicit(flags, 2, memory_order_relaxed);
+}
+
+P1(atomic_int *tx_caps, atomic_int *flags) {
+    int f = atomic_load_explicit(flags, memory_order_acquire);
+    int c = atomic_load_explicit(tx_caps, memory_order_acquire);
+}
+
+exists (1:f=2 /\ 1:c=0)

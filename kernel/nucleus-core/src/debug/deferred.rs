@@ -30,21 +30,19 @@ use super::{CurrentUserLogContext, MilestoneOutputClass, MilestoneRecord};
 /// A parker now only ever touches its own CPU's slots, so the claim is
 /// uncontended and a burst is charged to the CPU that produced it. Total depth
 /// also rises with the topology instead of being shared out.
-// A single-vCPU boot can produce over a hundred records before the fair
-// consumer runs again. Do not put peak storage in the file-backed boot ELF.
+// The 128-sample completion + handoff burst is 386 ordinary records on
+// whichever CPU owns the UI. Cover it plus the required reserve on every
+// CPU, in zero-filled .bss rather than the file-backed boot image.
 const BITS_PER_WORD: usize = u64::BITS as usize;
-const DEFERRED_SLOTS_PER_CPU: usize = 4 * BITS_PER_WORD;
-// CPU0 absorbs the entire burst when there is no spare vCPU for the
-// consumer. Provision extra storage on that CPU only.
-const BSP_SLOTS: usize = 8 * BITS_PER_WORD;
-const BITMAP_WORDS: usize = BSP_SLOTS / BITS_PER_WORD;
+const BITMAP_WORDS: usize = 8;
+const DEFERRED_SLOTS_PER_CPU: usize = BITMAP_WORDS * BITS_PER_WORD;
 /// Ordinary diagnostics cannot consume these final slots. Required milestone
 /// evidence is produced from scheduler/IRQ contexts where waiting for the
 /// sink is forbidden, so it needs a bounded private reserve during the dense
 /// multi-vCPU startup burst.
 const DEFERRED_REQUIRED_RESERVE_PER_CPU: usize = 32;
 #[cfg(test)]
-const BSP_GENERAL_SLOTS: usize = BSP_SLOTS - DEFERRED_REQUIRED_RESERVE_PER_CPU;
+const BSP_GENERAL_SLOTS: usize = DEFERRED_SLOTS_PER_CPU - DEFERRED_REQUIRED_RESERVE_PER_CPU;
 /// Longest line the ring accepts, matching the serialized diagnostic bound.
 pub(super) const DEFERRED_LINE_BYTES: usize = 512;
 
@@ -95,7 +93,6 @@ struct DeferredRing {
     /// lets the drainer merge the rings back into the order the records were
     /// parked in, across CPUs.
     cpu_slots: [[Slot; DEFERRED_SLOTS_PER_CPU]; MAX_TRACKED_CPUS],
-    bsp_extra: [Slot; BSP_SLOTS - DEFERRED_SLOTS_PER_CPU],
     occupied: [CachePadded<[AtomicU64; BITMAP_WORDS]>; MAX_TRACKED_CPUS],
     // Ready is final publication; it must clear before occupied clears, so
     // the next producer cannot have its publication erased by retirement.
@@ -108,7 +105,6 @@ impl DeferredRing {
         Self {
             cpu_slots: [const { [const { Slot::new() }; DEFERRED_SLOTS_PER_CPU] };
                 MAX_TRACKED_CPUS],
-            bsp_extra: [const { Slot::new() }; BSP_SLOTS - DEFERRED_SLOTS_PER_CPU],
             occupied: [const { CachePadded::new([const { AtomicU64::new(0) }; BITMAP_WORDS]) };
                 MAX_TRACKED_CPUS],
             ready: [const { CachePadded::new([const { AtomicU64::new(0) }; BITMAP_WORDS]) };
@@ -123,22 +119,10 @@ impl DeferredRing {
         if cpu < MAX_TRACKED_CPUS { cpu } else { 0 }
     }
 
-    const fn slot_count(cpu: usize) -> usize {
-        if cpu == 0 { BSP_SLOTS } else { DEFERRED_SLOTS_PER_CPU }
-    }
-
-    fn slot(&self, cpu: usize, index: usize) -> &Slot {
-        if cpu == 0 && index >= DEFERRED_SLOTS_PER_CPU {
-            &self.bsp_extra[index - DEFERRED_SLOTS_PER_CPU]
-        } else {
-            &self.cpu_slots[cpu][index]
-        }
-    }
-
     fn enqueue(&self, required: bool, fill: impl FnOnce(&Slot)) -> bool {
         let cpu = self.local_cpu();
         let reserved = if required { 0 } else { DEFERRED_REQUIRED_RESERVE_PER_CPU };
-        let capacity = Self::slot_count(cpu) - reserved;
+        let capacity = DEFERRED_SLOTS_PER_CPU - reserved;
         for (word, occupied) in self.occupied[cpu].iter().enumerate() {
             let base = word * BITS_PER_WORD;
             let allowed = match capacity.saturating_sub(base) {
@@ -156,7 +140,7 @@ impl DeferredRing {
                 if occupied.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
                     continue;
                 }
-                let slot = self.slot(cpu, base + offset);
+                let slot = &self.cpu_slots[cpu][base + offset];
                 // ORDERING: AcqRel allocation and an Acquire batch cutoff
                 // order already-published cross-CPU predecessors.
                 slot.sequence.store(
@@ -204,10 +188,11 @@ pub(super) enum ReadyRecord<'a> {
     Milestone(ParkedMilestone),
 }
 
-/// Consume at most `limit` ready records, oldest currently published first.
-/// A single cutoff excludes records allocated while scanning, so a freshly
-/// published cross-CPU successor cannot jump over an earlier scanned CPU.
-/// The caller owns the sink. Producers may continue publishing.
+/// Consume at most `limit` ready records, oldest in each ready snapshot first.
+/// A single cutoff excludes records allocated while scanning. Select a whole
+/// bounded batch in one bitmap pass, not one full scan per emitted record.
+/// The sole sink retains every selected occupied bit through its callback;
+/// a reservation published after its word was sampled waits for another scan.
 pub(super) fn drain(limit: usize, mut emit: impl FnMut(ReadyRecord<'_>)) -> usize {
     // ORDERING: Acquire pairs with the AcqRel sequence allocation in `enqueue`:
     // only sequence numbers allocated before the observed increment enter
@@ -215,46 +200,60 @@ pub(super) fn drain(limit: usize, mut emit: impl FnMut(ReadyRecord<'_>)) -> usiz
     let cutoff = DEFERRED.next_sequence.load(Ordering::Acquire);
     let mut emitted = 0;
     while emitted < limit {
-        let mut oldest: Option<(u64, usize, usize)> = None;
+        // (age, cpu, slot), largest age first. Wrapping subtraction keeps the
+        // cutoff valid even across sequence wrap. No allocator or shared heap.
+        let mut batch = [(0_u64, 0_usize, 0_usize); super::BACKGROUND_DRAIN_RECORDS];
+        let capacity = (limit - emitted).min(batch.len());
+        let mut len = 0;
         for (cpu, ready) in DEFERRED.ready.iter().enumerate() {
-            let words = DeferredRing::slot_count(cpu) / BITS_PER_WORD;
-            for (word, ready) in ready[..words].iter().enumerate() {
+            for (word, ready) in ready.iter().enumerate() {
                 // ORDERING: Acquire observes complete records published by enqueue.
                 let mut pending = ready.load(Ordering::Acquire);
                 while pending != 0 {
                     let index = word * BITS_PER_WORD + pending.trailing_zeros() as usize;
                     pending &= pending - 1;
-                    let slot = DEFERRED.slot(cpu, index);
+                    let slot = &DEFERRED.cpu_slots[cpu][index];
                     let sequence = slot.sequence.load(Ordering::Relaxed);
-                    if sequence < cutoff
-                        && oldest.is_none_or(|(oldest_sequence, _, _)| sequence < oldest_sequence)
+                    let age = cutoff.wrapping_sub(sequence);
+                    if age == 0 || age > i64::MAX as u64
+                        || (len == capacity && age <= batch[len - 1].0)
                     {
-                        oldest = Some((sequence, cpu, index));
+                        continue;
                     }
+                    let at = if len == 0 || age < batch[len - 1].0 {
+                        len
+                    } else {
+                        batch[..len].partition_point(|entry| entry.0 > age)
+                    };
+                    len = (len + 1).min(capacity);
+                    if at + 1 < len {
+                        batch.copy_within(at..len - 1, at + 1);
+                    }
+                    batch[at] = (age, cpu, index);
                 }
             }
         }
-        let Some((_, cpu, index)) = oldest else { break; };
-        let slot = DEFERRED.slot(cpu, index);
-        // SAFETY: the sink is held, so this is the only drainer. Publication
-        // was acquired above and this slot stays Ready until emission ends.
-        if slot.kind.load(Ordering::Relaxed) == KIND_MILESTONE {
-            // SAFETY: this kind was published together with a fully filled
-            // milestone, and the occupied bit excludes reuse.
-            let parked = unsafe { (*slot.milestone.get()).assume_init_read() };
-            emit(ReadyRecord::Milestone(parked));
-        } else {
-            let len = (slot.len.load(Ordering::Relaxed) as usize).min(DEFERRED_LINE_BYTES);
-            // SAFETY: as above; len is clamped to the buffer size.
-            let bytes = unsafe { core::slice::from_raw_parts(slot.bytes.get().cast::<u8>(), len) };
-            emit(ReadyRecord::Line(bytes));
+        for &(_, cpu, index) in &batch[..len] {
+            let slot = &DEFERRED.cpu_slots[cpu][index];
+            // SAFETY: the sole sink acquired Ready in this batch's scan.
+            // Occupied prevents reuse until after this callback completes.
+            if slot.kind.load(Ordering::Relaxed) == KIND_MILESTONE {
+                let parked = unsafe { (*slot.milestone.get()).assume_init_read() };
+                emit(ReadyRecord::Milestone(parked));
+            } else {
+                let size = (slot.len.load(Ordering::Relaxed) as usize).min(DEFERRED_LINE_BYTES);
+                // SAFETY: as above; size is clamped to the buffer size.
+                let bytes = unsafe { core::slice::from_raw_parts(slot.bytes.get().cast::<u8>(), size) };
+                emit(ReadyRecord::Line(bytes));
+            }
+            let word = index / BITS_PER_WORD;
+            let bit = 1_u64 << (index % BITS_PER_WORD);
+            // ORDERING: clear publication before returning ownership for reuse.
+            DEFERRED.ready[cpu][word].fetch_and(!bit, Ordering::Relaxed);
+            DEFERRED.occupied[cpu][word].fetch_and(!bit, Ordering::Release);
         }
-        let word = index / BITS_PER_WORD;
-        let bit = 1_u64 << (index % BITS_PER_WORD);
-        // ORDERING: clear publication before returning ownership for reuse.
-        DEFERRED.ready[cpu][word].fetch_and(!bit, Ordering::Relaxed);
-        DEFERRED.occupied[cpu][word].fetch_and(!bit, Ordering::Release);
-        emitted += 1;
+        emitted += len;
+        if len < capacity { break; }
     }
     emitted
 }
@@ -288,6 +287,35 @@ mod tests {
             }
         });
         seen
+    }
+
+    /// Native queue cost only; never issues a port instruction. Run in release
+    /// with `--ignored --nocapture` on an otherwise idle host.
+    #[test]
+    #[ignore = "diagnostic microbenchmark"]
+    fn debugcon_burst_cost() {
+        let _serial = serialized();
+        let line = [b'x'; 192];
+        for count in [1, 32, 256] {
+            let mut samples = [0_u128; 101];
+            for ns in &mut samples {
+                for _ in 0..count {
+                    assert!(park(&line));
+                }
+                let start = std::time::Instant::now();
+                let mut left = count;
+                while left > 0 {
+                    let n = drain(super::super::BACKGROUND_DRAIN_RECORDS, |record| {
+                        std::hint::black_box(record);
+                    });
+                    assert!(n > 0);
+                    left -= n;
+                }
+                *ns = start.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            std::eprintln!("debugcon drain records={count} p50_ns={} p95_ns={}", samples[50], samples[95]);
+        }
     }
 
     #[test]
@@ -325,6 +353,23 @@ mod tests {
         assert!(DEFERRED.ready.iter().all(|words| words.iter().all(|bits| bits.load(core::sync::atomic::Ordering::Acquire) == 0)));
         assert!(park(b"reused"));
         assert_eq!(drain_all(), vec![b"reused".to_vec()]);
+    }
+
+    #[test]
+    fn reused_low_slots_do_not_displace_older_records_across_batches() {
+        let _serial = serialized();
+        for n in 0..96_u8 { assert!(park(&[n])); }
+        let mut next = 0_u8;
+        for limit in [32, 8, 31, 32, 25] {
+            let emitted = drain(limit, |record| {
+                assert!(matches!(record, ReadyRecord::Line(bytes) if bytes == [next]));
+                if next < 32 { assert!(park(&[96 + next])); }
+                next += 1;
+            });
+            assert_eq!(emitted, limit);
+        }
+        assert_eq!(next, 128);
+        assert!(drain_all().is_empty());
     }
 
     #[test]

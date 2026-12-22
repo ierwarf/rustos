@@ -122,55 +122,62 @@ mod loom_lfd_pair {
     }
 }
 
-mod loom_lfd_turn {
-    use crate::lane_lf::lv::lfd_turn_phase::TurnPhase;
-    use loom::sync::Arc;
-    use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use loom::thread;
+macro_rules! lfd_turn_claim_announcement {
+    ($module:ident, $variant:ident, $tool:ident, $run:path) => {
+        mod $module {
+            use crate::lane_lf::$variant::lfd_turn_phase::TurnPhase;
+            use $tool::sync::Arc;
+            use $tool::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            use $tool::thread;
 
-    const SLOT: usize = 9;
-    const IDLE: u64 = 0;
-    const RUNNING: u64 = 1;
+            const SLOT: usize = 9;
+            const IDLE: u64 = 0;
+            const RUNNING: u64 = 1;
 
-    /// The owner CAS that claims a slot happens after the announcement. A remote
-    /// that sees the slot Running must see the announcement, or the installation
-    /// that ends it (the ghost flag is set before the announcement is cleared).
-    #[test]
-    fn a_claim_announcement_is_seen_by_whoever_sees_the_claimed_owner() {
-        crate::ring3_concurrency::loom_run(|| {
-            let turn = Arc::new(TurnPhase::new());
-            let owner = Arc::new(AtomicU64::new(IDLE));
-            let installed = Arc::new(AtomicBool::new(false));
-            let claimant = {
-                let (turn, owner, installed) = (turn.clone(), owner.clone(), installed.clone());
-                thread::spawn(move || {
-                    assert!(turn.begin());
-                    turn.announce(SLOT);
-                    owner
-                        .compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                        .expect("the sole claimant wins the owner word");
-                    installed.store(true, Ordering::Release);
-                    turn.publish_installed();
-                })
-            };
-            let remote = {
-                let (turn, owner, installed) = (turn.clone(), owner.clone(), installed.clone());
-                thread::spawn(move || {
-                    if owner.load(Ordering::Acquire) == RUNNING {
-                        let announced = turn.claims(SLOT);
-                        let done = installed.load(Ordering::Acquire);
-                        assert!(
-                            announced || done,
-                            "a remote saw the claimed owner with neither the announcement nor the installation"
-                        );
-                    }
-                })
-            };
-            claimant.join().unwrap();
-            remote.join().unwrap();
-        });
-    }
+            /// The owner CAS that claims a slot happens after the announcement. A remote
+            /// that sees the slot Running must see the announcement, or the installation
+            /// that ends it (the ghost flag is set before the announcement is cleared).
+            #[test]
+            fn a_claim_announcement_is_seen_by_whoever_sees_the_claimed_owner() {
+                $run(|| {
+                    let turn = Arc::new(TurnPhase::new());
+                    let owner = Arc::new(AtomicU64::new(IDLE));
+                    let installed = Arc::new(AtomicBool::new(false));
+                    let claimant = {
+                        let (turn, owner, installed) = (turn.clone(), owner.clone(), installed.clone());
+                        thread::spawn(move || {
+                            assert!(turn.begin());
+                            turn.announce(SLOT);
+                            owner
+                                .compare_exchange(IDLE, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                                .expect("the sole claimant wins the owner word");
+                            installed.store(true, Ordering::Release);
+                            turn.publish_installed();
+                        })
+                    };
+                    let remote = {
+                        let (turn, owner, installed) = (turn.clone(), owner.clone(), installed.clone());
+                        thread::spawn(move || {
+                            if owner.load(Ordering::Acquire) == RUNNING {
+                                let announced = turn.claims(SLOT);
+                                let done = installed.load(Ordering::Acquire);
+                                assert!(
+                                    announced || done,
+                                    "a remote saw the claimed owner with neither the announcement nor the installation"
+                                );
+                            }
+                        })
+                    };
+                    claimant.join().unwrap();
+                    remote.join().unwrap();
+                });
+            }
+        }
+    };
 }
+
+lfd_turn_claim_announcement!(loom_lfd_turn, lv, loom, crate::ring3_concurrency::loom_run);
+lfd_turn_claim_announcement!(shuttle_lfd_turn, sv, shuttle, crate::ring3_concurrency::shuttle_run);
 
 macro_rules! lfd_turn_admission {
     ($module:ident, $variant:ident, $tool:ident, $run:path) => {

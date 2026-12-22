@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+smallvec = "1.15"
 rustos-svc-runtime = { path = "../../libs/rustos-svc-runtime" }
 rustos-component-model = { path = "../../libs/rustos-component-model" }
 rustos-user-abi = { path = "../../libs/rustos-user-abi", features = ["linux-compat-state"] }

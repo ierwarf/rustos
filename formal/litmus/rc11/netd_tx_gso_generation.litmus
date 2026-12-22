@@ -1,0 +1,15 @@
+C NetdTxGsoGeneration
+"retire_packet_batches stores TX_GSO_ENABLED=false with Release before AcqRel-incrementing PACKET_BATCH_GENERATION; a reader Acquire-loading the new generation and then TX_GSO_ENABLED never observes the stale true capability"
+{ gso=1; gen=0; }
+
+P0(atomic_int *gso, atomic_int *gen) {
+    atomic_store_explicit(gso, 0, memory_order_release);
+    atomic_fetch_add_explicit(gen, 1, memory_order_acq_rel);
+}
+
+P1(atomic_int *gso, atomic_int *gen) {
+    int g = atomic_load_explicit(gen, memory_order_acquire);
+    int e = atomic_load_explicit(gso, memory_order_acquire);
+}
+
+exists (1:g=1 /\ 1:e=1)

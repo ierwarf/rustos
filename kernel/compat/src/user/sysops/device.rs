@@ -246,7 +246,7 @@ pub(crate) fn ioctl_process_device_handle(
         return Err(DeviceSysopError::Unsupported);
     };
 
-    result
+    result?.finish()
 }
 
 /// Direct, no-IPC ioctl entry for the currently running user process. Used by the
@@ -306,7 +306,7 @@ pub(crate) fn ioctl_current_process_fd(
     }) else {
         return Err(DeviceSysopError::Unsupported);
     };
-    result
+    result?.finish()
 }
 
 fn is_drm_compat_entry(entry: &crate::user::handles::HandleEntry) -> bool {
@@ -351,29 +351,54 @@ fn handle_targets_display(handle: &KernelHandle) -> bool {
     }
 }
 
+enum DeviceIoctl {
+    Complete(u64),
+    Present(kernel_io_manager::api::device::PinnedDisplayPresent),
+}
+
+impl DeviceIoctl {
+    // Called only after the process state guard has been released.
+    fn finish(self) -> Result<u64, DeviceSysopError> {
+        match self {
+            Self::Complete(value) => Ok(value),
+            Self::Present(present) => present.submit().map_err(map_device_error),
+        }
+    }
+}
+
 fn ioctl_via_process_state(
     process_id: u64,
     process_state: &mut UserProcessState,
     fd: u64,
     request: u64,
     arg: u64,
-) -> Result<u64, DeviceSysopError> {
+) -> Result<DeviceIoctl, DeviceSysopError> {
     let Some(entry) = process_state.handles().get_entry(fd) else {
         return Err(DeviceSysopError::BadFileDescriptor);
     };
+    if matches!(entry.handle(), KernelHandle::Device(_)) && !entry.rights().allows_device_ioctl() {
+        return Err(DeviceSysopError::Unsupported);
+    }
+    // Preserve the exact device/remote-DRM admission above the split. Only
+    // CPU snapshots can be detached; atlas submission retains its own leases.
+    if handle_targets_display(entry.handle())
+        && matches!(request, device_abi::DISPLAY_IOCTL_PRESENT | device_abi::DISPLAY_IOCTL_PRESENT_RECT)
+    {
+        return kernel_io_manager::api::device::PinnedDisplayPresent::capture(process_state, request, arg)
+            .map(DeviceIoctl::Present)
+            .map_err(map_device_error);
+    }
     match entry.handle() {
         KernelHandle::Device(device_handle) => {
-            if !entry.rights().allows_device_ioctl() {
-                return Err(DeviceSysopError::Unsupported);
-            }
             device_ns::ioctl_from_user(*device_handle, process_id, process_state, request, arg)
+                .map(DeviceIoctl::Complete)
                 .map_err(map_device_error)
         }
         KernelHandle::RemoteVfs(remote)
             if remote.kind() == RemoteVfsHandleKind::Device
                 && remote.device_access() == VFS_DEVICE_ACCESS_DRM_COMPAT =>
         {
-            ioctl_display_device(process_id, process_state, request, arg)
+            ioctl_display_device(process_id, process_state, request, arg).map(DeviceIoctl::Complete)
         }
         _ => Err(DeviceSysopError::Unsupported),
     }

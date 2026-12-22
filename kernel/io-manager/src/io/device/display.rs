@@ -277,41 +277,54 @@ pub(crate) fn ioctl(
                 }
             }
         }
-        device::DISPLAY_IOCTL_PRESENT => {
-            let request =
-                read_user_struct::<DisplayPresentRequest>(process_state.address_space(), arg)?;
-            if request.reserved != 0 {
-                return Err(DeviceError::InvalidArgument);
-            }
-            let surface_fd = u64::from(request.surface_handle);
-            let surface = match process_state.handles().get(surface_fd) {
-                Some(KernelHandle::DisplaySurface(surface)) => *surface,
-                Some(_) | None => return Err(DeviceError::InvalidArgument),
-            };
-            present_surface(surface)?;
-            Ok(0)
-        }
-        device::DISPLAY_IOCTL_PRESENT_RECT => {
-            let request =
-                read_user_struct::<DisplayPresentRectRequest>(process_state.address_space(), arg)?;
-            if request.reserved != 0 {
-                return Err(DeviceError::InvalidArgument);
-            }
-            let surface_fd = u64::from(request.surface_handle);
-            let surface = match process_state.handles().get(surface_fd) {
-                Some(KernelHandle::DisplaySurface(surface)) => *surface,
-                Some(_) | None => return Err(DeviceError::InvalidArgument),
-            };
-            present_surface_rect(
-                surface,
-                request.x as usize,
-                request.y as usize,
-                request.width as usize,
-                request.height as usize,
-            )?;
-            Ok(0)
+        device::DISPLAY_IOCTL_PRESENT | device::DISPLAY_IOCTL_PRESENT_RECT => {
+            PinnedDisplayPresent::capture(process_state, request, arg)?.submit()
         }
         _ => Err(DeviceError::Unsupported),
+    }
+}
+
+/// A full snapshot can take tens of milliseconds on the first cold mapping.
+/// Copy the arguments and retain the exact backing under the process guard;
+/// after unlock neither an fd number nor a userspace address is dereferenced.
+/// The pin is a lifetime guarantee, not a claim that a client cannot draw.
+pub struct PinnedDisplayPresent {
+    surface: DisplaySurfaceHandle,
+    rect: Option<DisplayPresentRectRequest>,
+    _hold: crate::ipc::KernelSharedRegionMappingHold,
+}
+
+impl PinnedDisplayPresent {
+    pub fn capture(state: &UserProcessState, op: u64, arg: u64) -> Result<Self, DeviceError> {
+        let (fd, reserved, rect) = match op {
+            device::DISPLAY_IOCTL_PRESENT => {
+                let req = read_user_struct::<DisplayPresentRequest>(state.address_space(), arg)?;
+                (req.surface_handle, req.reserved, None)
+            }
+            device::DISPLAY_IOCTL_PRESENT_RECT => {
+                let req = read_user_struct::<DisplayPresentRectRequest>(state.address_space(), arg)?;
+                (req.surface_handle, req.reserved, Some(req))
+            }
+            _ => return Err(DeviceError::Unsupported),
+        };
+        if reserved != 0 { return Err(DeviceError::InvalidArgument); }
+        let Some(KernelHandle::DisplaySurface(surface)) = state.handles().get(u64::from(fd)) else {
+            return Err(DeviceError::InvalidArgument);
+        };
+        let hold = surface.shared_region().and_then(crate::ipc::acquire_shared_region_mapping)
+            .ok_or(DeviceError::InvalidArgument)?;
+        Ok(Self { surface: *surface, rect, _hold: hold })
+    }
+
+    pub fn submit(self) -> Result<u64, DeviceError> {
+        // Revalidate live provider geometry and generation at use, while the
+        // region remains retained even across concurrent close and munmap.
+        match self.rect {
+            Some(r) => present_surface_rect(self.surface, r.x as usize, r.y as usize,
+                r.width as usize, r.height as usize)?,
+            None => present_surface(self.surface)?,
+        }
+        Ok(0)
     }
 }
 

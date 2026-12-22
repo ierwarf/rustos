@@ -41,7 +41,7 @@ item against the current tree before treating it as an open release gate.
 | `V5-DVM-LIFECYCLE-005` | `TransportState::Activating` and packed `(epoch, state)` CAS in `io-manager/transport_lifecycle.rs` |
 | `V5-DVM-INPUT-MAP-006` | `TransportMappingClaim` gating every `SHARED_ADDR` load in `io-manager/input/dvm_ring.rs` |
 | `V5-WAITSET-HERD-008` | `wake_matching(provider, Some(object_id), Some(generation))`; the provider-wide form is reached only from `revoke_waitset_provider`, which is the terminal HUP the design requires |
-| `V5-UI-CLASS-010` | `spawn_ui_thread(UiThreadRole, ...)` is the only spawn path in `uiserver/sys.rs` and `uiserver/app/runtime.rs` |
+| `V5-UI-CLASS-010` | `spawn_ui_thread(UiThreadRole, ...)` is the only spawn path in `uiserver/sys.rs` and `uiserver/app/runtime.rs`; only `uiserver-input-reader` uses `UiThreadRole::InputReader`, and demoted helpers rebind from the service domain to `USER_WORKLOAD_DOMAIN` in `current_class::demote_with` |
 | `V5-FORMAL-RESCHED-016` | `SmpRescheduleIpi.tla` carries `requestSeq`/`notifySeq` and a claim action; the vacuous `selfIpiSent` invariant is gone |
 | `V5-FORMAL-DVM-017` | `DvmTransportLifecycle.tla` carries `Activating`, `claims`, and `activationCancelled` |
 | `V5-FORMAL-EXEC-020` | `publicationFailed' = TRUE` is reachable from an action in `ExecAddressSpaceTransaction.tla` |

@@ -298,4 +298,137 @@ mod loom_lfc_fdl {
             }
         });
     }
+
+    /// Removing the current head of a root's lazy-table list while another
+    /// thread publishes a new table onto the head preserves exact count,
+    /// frees only the removed table, and never drops the concurrent push.
+    #[test]
+    fn remove_table_head_racing_publish_preserves_all_remaining_tables() {
+        let _serial = FRAME_DESCRIPTORS.exclusive();
+        loom_run(|| {
+            fresh(8, 4);
+            register(&[ROOT_A]);
+            assert_eq!(fdl::claim_lazy_table_record(ROOT_A, TABLE_1), TableClaim::Claimed);
+            assert_eq!(fdl::claim_lazy_table_record(ROOT_A, TABLE_2), TableClaim::Claimed);
+            assert_eq!(fdl::claim_lazy_table_record(ROOT_A, FRAME_3), TableClaim::Claimed);
+            fdl::publish_lazy_table_record(ROOT_A, TABLE_1);
+            fdl::publish_lazy_table_record(ROOT_A, TABLE_2);
+            // List is [TABLE_2 (head) -> TABLE_1]. Remove head while publishing FRAME_3.
+            let remover = thread::spawn(|| fdl::remove_lazy_table_record(ROOT_A, TABLE_2));
+            let publisher = thread::spawn(|| fdl::publish_lazy_table_record(ROOT_A, FRAME_3));
+            assert!(remover.join().unwrap(), "head removal must succeed");
+            publisher.join().unwrap();
+
+            assert!(!fdl::lazy_table_record_is_owned(ROOT_A, TABLE_2), "removed head remained owned");
+            assert_eq!(fdl::lazy_table_record_count(ROOT_A), 2, "lazy-table count drifted");
+            let mut popped = [
+                fdl::pop_lazy_table_record(ROOT_A).expect("first surviving table"),
+                fdl::pop_lazy_table_record(ROOT_A).expect("second surviving table"),
+            ];
+            popped.sort_unstable();
+            assert_eq!(popped, [TABLE_1, FRAME_3]);
+            assert_eq!(fdl::pop_lazy_table_record(ROOT_A), None);
+            assert_eq!(fdl::lazy_table_record_count(ROOT_A), 0);
+            // Removed table frame is claimable again.
+            assert_eq!(fdl::claim_lazy_table_record(ROOT_A, TABLE_2), TableClaim::Claimed);
+        });
+    }
+
+    /// Removing an interior node of a root's lazy-table list while another
+    /// thread publishes a new table onto the head bypasses only the removed
+    /// node and preserves exact count and membership of all remaining tables.
+    #[test]
+    fn remove_table_interior_racing_publish_preserves_all_remaining_tables() {
+        const TABLE_4: u64 = 0x7000;
+        let _serial = FRAME_DESCRIPTORS.exclusive();
+        loom_run(|| {
+            fresh(8, 4);
+            register(&[ROOT_A]);
+            for table in [TABLE_1, TABLE_2, FRAME_3, TABLE_4] {
+                assert_eq!(fdl::claim_lazy_table_record(ROOT_A, table), TableClaim::Claimed);
+            }
+            fdl::publish_lazy_table_record(ROOT_A, TABLE_1);
+            fdl::publish_lazy_table_record(ROOT_A, TABLE_2);
+            fdl::publish_lazy_table_record(ROOT_A, FRAME_3);
+            // List is [FRAME_3 (head) -> TABLE_2 (interior) -> TABLE_1].
+            let remover = thread::spawn(|| fdl::remove_lazy_table_record(ROOT_A, TABLE_2));
+            let publisher = thread::spawn(|| fdl::publish_lazy_table_record(ROOT_A, TABLE_4));
+            assert!(remover.join().unwrap(), "interior removal must succeed");
+            publisher.join().unwrap();
+
+            assert!(!fdl::lazy_table_record_is_owned(ROOT_A, TABLE_2), "removed interior node remained owned");
+            assert_eq!(fdl::lazy_table_record_count(ROOT_A), 3, "lazy-table count drifted");
+            let mut popped = [
+                fdl::pop_lazy_table_record(ROOT_A).expect("first surviving table"),
+                fdl::pop_lazy_table_record(ROOT_A).expect("second surviving table"),
+                fdl::pop_lazy_table_record(ROOT_A).expect("third surviving table"),
+            ];
+            popped.sort_unstable();
+            assert_eq!(popped, [TABLE_1, FRAME_3, TABLE_4]);
+            assert_eq!(fdl::pop_lazy_table_record(ROOT_A), None);
+            assert_eq!(fdl::lazy_table_record_count(ROOT_A), 0);
+            assert_eq!(fdl::claim_lazy_table_record(ROOT_A, TABLE_2), TableClaim::Claimed);
+        });
+    }
+
+    /// Deferred bulk release (`release_data_deferred` + `settle_released_data_leaves`)
+    /// of one exclusive leaf and one shared leaf racing a sibling alias release
+    /// returns the shared frame exactly once and settles both roots cleanly.
+    #[test]
+    fn deferred_bulk_release_racing_sibling_release_settles_exact_counts() {
+        let _serial = FRAME_DESCRIPTORS.exclusive();
+        loom_run(|| {
+            fresh(8, 4);
+            register(&[ROOT_A, ROOT_B, ROOT_C]);
+            assert_eq!(fdl::claim_data_leaf(ROOT_A, VA_A, FRAME), DataClaim::Claimed);
+            fdl::publish_data_leaf(ROOT_A, VA_A, FRAME);
+            assert_eq!(fdl::claim_data_leaf(ROOT_A, VA_A + PAGE, FRAME_2), DataClaim::Claimed);
+            fdl::publish_data_leaf(ROOT_A, VA_A + PAGE, FRAME_2);
+            let alias = fdl::prepare_shared_alias(
+                ROOT_A,
+                VA_A + PAGE,
+                ROOT_B,
+                VA_B,
+                FRAME_2,
+                CowFrameKind::AnonymousFork,
+                0,
+            )
+            .expect("sole owner admits sibling alias");
+            fdl::publish_shared_alias(alias);
+
+            let deferred_thread = thread::spawn(|| {
+                let mut deferred = fdl::DeferredDataRelease::new(ROOT_A);
+                let mut outcomes = (None, None);
+                deferred.with_irq_batch(|batch| {
+                    outcomes.0 = batch.release_leaf(VA_A, FRAME);
+                    outcomes.1 = batch.release_leaf(VA_A + PAGE, FRAME_2);
+                });
+                // Before finish(), ROOT_A still carries its unsettled count.
+                assert_eq!(fdl::data_leaf_count(ROOT_A), Some(2));
+                assert_eq!(deferred.finish(), 2);
+                outcomes
+            });
+            let sibling_thread = thread::spawn(|| fdl::release_data_leaf(ROOT_B, VA_B, FRAME_2));
+
+            let (excl, shared_a) = deferred_thread.join().unwrap();
+            let shared_b = sibling_thread.join().unwrap();
+            assert_eq!(excl, Some(DataLeafRelease::FrameReusable), "exclusive leaf must be reusable");
+            let shared_reusable = [shared_a, shared_b]
+                .iter()
+                .filter(|r| **r == Some(DataLeafRelease::FrameReusable))
+                .count();
+            assert!(
+                shared_a.is_some() && shared_b.is_some(),
+                "shared release lost: a={shared_a:?} b={shared_b:?}"
+            );
+            assert_eq!(
+                shared_reusable, 1,
+                "shared frame must be returned exactly once: a={shared_a:?} b={shared_b:?}"
+            );
+            settled(ROOT_A);
+            settled(ROOT_B);
+            assert_eq!(fdl::claim_data_leaf(ROOT_C, VA_C, FRAME), DataClaim::Claimed);
+            assert_eq!(fdl::claim_data_leaf(ROOT_C, VA_C + PAGE, FRAME_2), DataClaim::Claimed);
+        });
+    }
 }

@@ -42,6 +42,12 @@ pub fn pop_lazy_table_record(root_phys: u64) -> Option<u64> {
     FRAME_DESCRIPTORS.pop_table(root_phys)
 }
 
+/// Removes one specific published lazy table from a live root's list. Caller
+/// must serialize removals for `root_phys` (e.g. hold `&mut ProcessAddressSpace`).
+pub(crate) fn remove_lazy_table_record(root_phys: u64, table_phys: u64) -> bool {
+    super::super::irq_safe(|| FRAME_DESCRIPTORS.remove_table(root_phys, table_phys))
+}
+
 pub fn claim_data_leaf(root_phys: u64, virtual_address: u64, frame_phys: u64) -> DataClaim {
     FRAME_DESCRIPTORS.claim_exclusive_data(root_phys, virtual_address, frame_phys, true)
 }
@@ -157,6 +163,11 @@ pub fn release_private_file_cache_frame(frame_phys: u64, backing_identity: u64) 
 }
 
 pub fn data_leaf_is_owned(root_phys: u64, virtual_address: u64, frame_phys: u64) -> bool {
+    if let Some(owned) =
+        FRAME_DESCRIPTORS.try_exclusive_data_is_owned(root_phys, virtual_address, frame_phys)
+    {
+        return owned;
+    }
     super::super::irq_safe(|| FRAME_DESCRIPTORS.data_is_owned(root_phys, virtual_address, frame_phys))
 }
 
@@ -194,6 +205,102 @@ pub fn release_data_leaf(
     frame_phys: u64,
 ) -> Option<DataLeafRelease> {
     super::super::irq_safe(|| FRAME_DESCRIPTORS.release_data(root_phys, virtual_address, frame_phys))
+}
+
+/// Coalesces descriptor releases for one already-withdrawn, TLB-safe unmap so
+/// root leaf count and charge-group uncharging execute once instead of per
+/// chunk or per leaf. `Drop` settles any pending count on early return.
+pub(crate) struct DeferredDataRelease {
+    root_phys: u64,
+    released: u64,
+}
+
+pub(crate) struct DeferredDataReleaseBatch<'a> {
+    root_phys: u64,
+    valid: bool,
+    released: &'a mut u64,
+}
+
+impl DeferredDataRelease {
+    pub(crate) fn new(root_phys: u64) -> Self {
+        Self {
+            root_phys,
+            released: 0,
+        }
+    }
+
+    /// Runs `f` with local interrupts masked across one bounded chunk of
+    /// descriptor releases, verifying `root_phys` once for the chunk.
+    pub(crate) fn with_irq_batch(&mut self, f: impl FnOnce(&mut DeferredDataReleaseBatch<'_>)) {
+        let root_phys = self.root_phys;
+        let released = &mut self.released;
+        super::super::irq_safe(|| {
+            let valid = FRAME_DESCRIPTORS.verify_root(root_phys).is_some();
+            let mut batch = DeferredDataReleaseBatch {
+                root_phys,
+                valid,
+                released,
+            };
+            f(&mut batch);
+        });
+    }
+
+    /// Applies the accumulated `data_leaf_count` decrement and `charge::uncharge`
+    /// once. Call this before returning any released frame to `PHYS_POOL`.
+    pub(crate) fn finish(mut self) -> u64 {
+        let count = core::mem::take(&mut self.released);
+        if count != 0 {
+            FRAME_DESCRIPTORS.settle_released_data_leaves(self.root_phys, count);
+        }
+        count
+    }
+}
+
+impl Drop for DeferredDataRelease {
+    fn drop(&mut self) {
+        if self.released != 0 {
+            let count = core::mem::take(&mut self.released);
+            FRAME_DESCRIPTORS.settle_released_data_leaves(self.root_phys, count);
+        }
+    }
+}
+
+impl DeferredDataReleaseBatch<'_> {
+    pub(crate) fn release_exclusive_prefix(
+        &mut self,
+        virtual_address: u64,
+        first_frame: u64,
+        page_count: usize,
+    ) -> usize {
+        if !self.valid {
+            return 0;
+        }
+        let released = FRAME_DESCRIPTORS.release_exclusive_data_prefix_deferred(
+            self.root_phys,
+            virtual_address,
+            first_frame,
+            page_count,
+        );
+        *self.released += released as u64;
+        released
+    }
+
+    pub(crate) fn release_leaf(
+        &mut self,
+        virtual_address: u64,
+        frame_phys: u64,
+    ) -> Option<DataLeafRelease> {
+        if !self.valid {
+            return None;
+        }
+        let result = FRAME_DESCRIPTORS.release_data_deferred(
+            self.root_phys,
+            virtual_address,
+            frame_phys,
+        )?;
+        *self.released += 1;
+        Some(result)
+    }
 }
 
 /// Moves one live data mapping's ledger key from `old_va` to `new_va` of the

@@ -1,0 +1,15 @@
+C DvmNetReadyMetadata
+"DVM writes TX_CAPS_OFFSET with Release before mark_dvm_ready's AcqRel fetch_or of FLAG_DVM_READY; RustOS Acquire-loading FLAGS and then TX_CAPS_OFFSET observes the published capabilities whenever FLAG_DVM_READY is set"
+{ tx_caps=0; flags=0; }
+
+P0(atomic_int *tx_caps, atomic_int *flags) {
+    atomic_store_explicit(tx_caps, 1, memory_order_release);
+    atomic_fetch_or_explicit(flags, 2, memory_order_acq_rel);
+}
+
+P1(atomic_int *tx_caps, atomic_int *flags) {
+    int f = atomic_load_explicit(flags, memory_order_acquire);
+    int c = atomic_load_explicit(tx_caps, memory_order_acquire);
+}
+
+exists (1:f=2 /\ 1:c=0)

@@ -848,8 +848,27 @@ fn endpoint_queue_limit_is_bounded() {
             super::endpoint_queue_full_hits(endpoint),
             Some(hits_before + 1)
         );
+        // An earlier saturation (or a concurrent producer) must not make
+        // a subsequent allocator refusal retryable. Exercise a heap payload
+        // so recovery also proves that the same allocation survives.
+        let payload = super::EndpointPayload::try_from_slice(&[7; 1024]).unwrap();
+        let allocation = payload.as_slice().as_ptr();
+        let attempt = |req, injected| super::enqueue_endpoint_call_with_handles_owned_faultable(
+            endpoint, 1000, req, &[], super::EndpointCallPriority::Ordinary, None, None, injected,
+        );
+        let Err((IpcError::NoMemory, true, payload)) = attempt(payload, false) else {
+            panic!("full queue did not return retryable custody");
+        };
+        assert_eq!(payload.as_slice().as_ptr(), allocation);
+        let Err((IpcError::NoMemory, false, payload)) = attempt(payload, true) else {
+            panic!("injected allocation failure mistaken for queue pressure");
+        };
+        assert_eq!(payload.as_slice().as_ptr(), allocation);
+        assert_eq!(super::endpoint_queue_full_hits(endpoint), Some(hits_before + 2));
         let _ = recv_endpoint(endpoint).expect("recv endpoint").expect("message queued");
         assert!(!super::endpoint_pending_queue_full(endpoint));
+        assert!(attempt(payload, false).is_ok());
+        assert!(super::endpoint_pending_queue_full(endpoint));
     });
 }
 

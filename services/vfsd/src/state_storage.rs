@@ -56,8 +56,8 @@ static DATA_FAT_MOUNTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Whether `path` lies inside an admitted FAT data drive (`C:` after dirty
-/// recovery, or any mounted lettered drive): no `/proc`, tmpfs or symlink
-/// handling applies there.
+/// recovery, or any mounted lettered drive). These paths exclude `/proc` and
+/// tmpfs only AFTER symlink expansion. FAT links can cross mount boundaries.
 fn on_admitted_data_drive(path: &str) -> bool {
     (DATA_FAT_MOUNTED.load(core::sync::atomic::Ordering::Acquire)
         && path.starts_with("/partitions/C/"))
@@ -433,6 +433,9 @@ pub(super) fn check_rename_permissions(
     new: &str,
     request: &VfsIpcRequest,
 ) -> Result<(), i32> {
+    if storage.can_skip_rename_perm_check(old, new) {
+        return Ok(());
+    }
     let old_parent = parent_for_permission(old);
     let new_parent = parent_for_permission(new);
     let old_dir = writable_parent(storage, old_parent, request)?;
@@ -523,17 +526,8 @@ impl VfsState {
         {
             return Err(EINVAL);
         }
-        if request.euid == 0
-            && on_admitted_data_drive(path)
-            && !path.ends_with('/')
-            && !path.contains("//")
-            && !path.ends_with("/.")
-            && !path.ends_with("/..")
-            && !path.contains("/./")
-            && !path.contains("/../")
-        {
-            return Ok(path.to_string());
-        }
+        // Root bypasses DAC, not symlink traversal. An admitted data drive
+        // can now contain persistent links at any component.
         use alloc::borrow::Cow;
         let raw = if path.starts_with('/') {
             Cow::Borrowed(path)
@@ -541,17 +535,6 @@ impl VfsState {
             let base = self.resolve_path_with_base(request.pid, dirfd, request.remote_id, ".")?;
             Cow::Owned(if base == "/" { format!("/{path}") } else { format!("{base}/{path}") })
         };
-        if request.euid == 0
-            && on_admitted_data_drive(&raw)
-            && !raw.ends_with('/')
-            && !raw.contains("//")
-            && !raw.ends_with("/.")
-            && !raw.ends_with("/..")
-            && !raw.contains("/./")
-            && !raw.contains("/../")
-        {
-            return Ok(raw.into_owned());
-        }
         // Check search at every step, including before `..` and on each
         // symlink target, rather than only on the normalized final path.
         let mut pending = vfsd::path::SymlinkComponents::new(&raw);
@@ -572,10 +555,27 @@ impl VfsState {
             if current.len() > 1 { current.push('/'); }
             current.push_str(component);
             vfsd::path::check_path_capacity(current.len())?;
+            // Virtual namespaces (`/dev`, `/proc`, `/sys`, excluding tmpfs
+            // overlays such as `/dev/shm`) are not stored on the root volume;
+            // skip probing `/` for them even when `/` supports symlinks.
+            if storage.is_virtual_path(&current) { continue; }
+            if !follow_last && pending.is_empty() { continue; }
             let Some((entry, rel)) = storage.mounts.resolve(&current) else { continue; };
-            if !entry.volume.capabilities().supports_symlinks { continue; }
-            match entry.volume.metadata(rel) {
-                Ok(meta) if meta.kind == FsNodeKind::Symlink && (follow_last || !pending.is_empty()) => {
+            let caps = entry.volume.capabilities();
+            if !caps.supports_symlinks { continue; }
+            let mount_id = entry.id;
+            let key = cache_key_for_mount(mount_id, caps.case_policy, rel);
+            if storage.open_nodes.get(&key).is_some_and(|n| n.pending_unlink) {
+                if pending.is_empty() { continue; }
+                return Err(ENOENT);
+            }
+            if matches!(storage.metadata_cache.get(&key), Some(Ok(meta)) if meta.kind == RemoteKind::Directory) {
+                storage.metadata_cache_lru.touch(&key);
+                continue;
+            }
+            let meta_result = entry.volume.metadata(rel);
+            match meta_result {
+                Ok(meta) if meta.kind == FsNodeKind::Symlink => {
                     expansions += 1;
                     if expansions > vfsd::SYMLINK_FOLLOW_MAX { return Err(ELOOP); }
                     let target = entry.volume.readlink(rel).map_err(vfsd::map_fs_error)?;
@@ -585,9 +585,25 @@ impl VfsState {
                     pending.prepend_target(target);
                 }
                 Ok(meta) if !pending.is_empty() && meta.kind != FsNodeKind::Directory => return Err(ENOTDIR),
-                Ok(_) => {},
+                Ok(meta) => {
+                    // Cache non-POSIX (FAT) directory hits so repeated ancestor
+                    // walks for symlink-capable volumes avoid `lock_fs()`.
+                    // Only directories prove a reusable ancestor traversal.
+                    if meta.kind == FsNodeKind::Directory && !caps.posix_nodes() {
+                        let inode = vfsd::path::path_inode_for_policy(current.as_bytes(), caps.case_policy);
+                        storage.insert_metadata_cache(key, Ok(Metadata::plain(RemoteKind::Directory, 0, inode)));
+                    }
+                },
                 Err(storage_core::FsError::NotFound) if pending.is_empty() => {},
-                Err(storage_core::FsError::NotFound) => return Err(ENOENT),
+                Err(storage_core::FsError::NotFound) => {
+                    // Synthetic carrier directories (e.g. `/partitions` or
+                    // `/drives`) may have child mounts even without an on-disk
+                    // directory entry on `/`.
+                    if !storage.mounts.submounts_at(&current).is_empty() {
+                        continue;
+                    }
+                    return Err(ENOENT);
+                }
                 Err(e) => return Err(vfsd::map_fs_error(e)),
             }
         }
@@ -2099,15 +2115,28 @@ impl VfsStorage {
                 }
             }
         }
-        self.ensure_read_map(rel_path, key, read_map_source, len)?;
-        let map = self.read_maps.get(key).cloned().ok_or(EIO)?;
-        if map.len() != len {
-            return Err(EIO);
+        for _attempt in 0..3 {
+            self.ensure_read_map(rel_path, key, read_map_source, len)?;
+            let map = self.read_maps.get(key).cloned().ok_or(EIO)?;
+            if map.len() != len {
+                return Err(EIO);
+            }
+            self.last_read_map_key = Some(key.clone());
+            match self.read_mapped_with_readahead(
+                read_map_source,
+                &map,
+                remote_id,
+                len,
+                offset,
+                output,
+                small_immutable_stream,
+            ) {
+                Ok(bytes) => return Ok(bytes),
+                Err(storage_core::file_io::RangeError::Stale) => continue,
+                Err(err) => return Err(map_range_error(err)),
+            }
         }
-        self.last_read_map_key = Some(key.clone());
-        self.read_mapped_with_readahead(
-            read_map_source, &map, remote_id, len, offset, output, small_immutable_stream,
-        ).map_err(map_range_error)
+        Err(EAGAIN)
     }
 
     /// Resolves a snapshot request into either a warm cache hit or an
@@ -2393,8 +2422,7 @@ impl VfsStorage {
 
 impl VfsState {
     pub(super) fn render_getdents_payload(
-        &mut self,
-        id: u64,
+        handle: &RemoteHandle,
         caller_pid: u64,
         cursor: u64,
         user_len: usize,
@@ -2403,7 +2431,6 @@ impl VfsState {
         if user_len < 24 {
             return Err(EINVAL);
         }
-        let handle = self.handles.get(&id).ok_or(EBADF)?;
         if handle.kind != RemoteKind::Directory {
             return Err(ENOTDIR);
         }
@@ -2415,17 +2442,7 @@ impl VfsState {
             None
         };
         let limit = user_len.min(payload.len());
-        let mut written = 0;
-        let mut next = cursor;
-        lock_vfs_storage().visit_directory(handle, virtual_entries, cursor, |cookie, entry| {
-            let Some(len) = encode_dirent_into(entry, cookie, &mut payload[written..limit]) else {
-                return if written == 0 { Err(EINVAL) } else { Ok(false) };
-            };
-            written += len;
-            next = cookie;
-            Ok(true)
-        })?;
-        Ok((written, next))
+        lock_vfs_storage().visit_directory(handle, virtual_entries, cursor, &mut payload[..limit])
     }
 }
 
@@ -2833,8 +2850,9 @@ impl VfsStorage {
     ) {
         self.invalidate_path_exact(key);
         // A node change can also change cached negative answers below it
-        // (e.g. ENOENT becomes ENOTDIR).
-        if !key.1.is_empty() {
+        // (e.g. ENOENT becomes ENOTDIR). Skip the range scan and prefix
+        // allocation when no negative entry can lie below `key`.
+        if !key.1.is_empty() && self.metadata_neg_ancestors.might_contain(key) {
             for k in vfsd::mount_table::descendant_keys(&self.metadata_cache, key) {
                 self.metadata_cache.remove(&k);
                 self.metadata_cache_lru.remove(&k);
@@ -2848,8 +2866,15 @@ impl VfsStorage {
     fn invalidate_parent_metadata(&mut self, key: &CacheKey) {
         self.dir_entries_cache.remove(key);
         self.dir_entries_cache_lru.remove(key);
-        self.metadata_cache.remove(key);
-        self.metadata_cache_lru.remove(key);
+        // A child change invalidates the listing, not a FAT directory's
+        // path-derived identity and zero length. Direct rename/unlink and
+        // remount still retire the directory itself and its descendants.
+        if !matches!(self.metadata_cache.get(key), Some(Ok(meta))
+            if meta.kind == RemoteKind::Directory && meta.fs.is_none() && meta.len == 0)
+        {
+            self.metadata_cache.remove(key);
+            self.metadata_cache_lru.remove(key);
+        }
     }
 
     fn invalidate_path_exact(&mut self, key: &CacheKey) {
@@ -2883,20 +2908,21 @@ impl VfsStorage {
     // once per cache; exact entries (including dirty custody) are handled here.
     fn invalidate_subtree_caches(&mut self, key: &CacheKey) {
         self.invalidate_path_exact(key);
+        let descendants = vfsd::mount_table::Descendants::of(key);
         if !self.metadata_cache.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.metadata_cache, key) {
+            for k in descendants.keys(&self.metadata_cache) {
                 self.metadata_cache.remove(&k);
                 self.metadata_cache_lru.remove(&k);
             }
         }
         if !self.dir_entries_cache.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.dir_entries_cache, key) {
+            for k in descendants.keys(&self.dir_entries_cache) {
                 self.dir_entries_cache.remove(&k);
                 self.dir_entries_cache_lru.remove(&k);
             }
         }
         if !self.file_bytes_cache.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.file_bytes_cache, key) {
+            for k in descendants.keys(&self.file_bytes_cache) {
                 self.file_bytes_cache_lru.remove(&k);
                 if let Some(bytes) = self.file_bytes_cache.remove(&k) {
                     self.file_bytes_cache_bytes =
@@ -2905,7 +2931,7 @@ impl VfsStorage {
             }
         }
         if !self.read_maps.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.read_maps, key) {
+            for k in descendants.keys(&self.read_maps) {
                 self.read_maps_lru.remove(&k);
                 if self.last_read_map_key.as_ref() == Some(&k) {
                     self.last_read_map_key = None;
@@ -2919,12 +2945,12 @@ impl VfsStorage {
             }
         }
         if !self.write_maps.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.write_maps, key) {
+            for k in descendants.keys(&self.write_maps) {
                 self.write_maps.remove(&k);
             }
         }
         if !self.executable_snapshot_cache.is_empty() {
-            for k in vfsd::mount_table::descendant_keys(&self.executable_snapshot_cache, key) {
+            for k in descendants.keys(&self.executable_snapshot_cache) {
                 if let Some(snapshot) = self.executable_snapshot_cache.remove(&k) {
                     self.retire_snapshot_fd(snapshot.fd);
                     self.executable_snapshot_cache_bytes = self
@@ -3322,6 +3348,9 @@ impl VfsStorage {
                 if entry.refs == 0 {
                     last_ref_closed = true;
                     should_unlink = entry.pending_unlink;
+                    if should_unlink {
+                        self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                    }
                     self.open_nodes.remove(key);
                 }
             }
@@ -3734,6 +3763,51 @@ impl VfsStorage {
                 || p.starts_with("/sys/"))
     }
 
+    /// True when `path` and its immediate parent resolve to the same writable,
+    /// non-POSIX mount (where `Metadata::plain` has `fs: None` and the volume
+    /// itself enforces parent existence and `ENOTDIR`).
+    pub(super) fn can_skip_parent_perm_check(&mut self, path: &str) -> bool {
+        if self.is_virtual_path(path) {
+            return false;
+        }
+        if !self.tmpfs_owns(path) && !matches!(early_system::file_len(path), Ok(None)) {
+            return false;
+        }
+        match self.resolve_mount_for_read(path) {
+            Ok(resolved) => {
+                resolved.parent_key.is_some()
+                    && !resolved.caps.posix_nodes()
+                    && !resolved.caps.read_only
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// True when both rename paths and their immediate parents resolve to the
+    /// same writable, non-POSIX mount.
+    pub(super) fn can_skip_rename_perm_check(&mut self, old: &str, new: &str) -> bool {
+        if self.is_virtual_path(old) || self.is_virtual_path(new) {
+            return false;
+        }
+        if (!self.tmpfs_owns(old) && !matches!(early_system::file_len(old), Ok(None)))
+            || (!self.tmpfs_owns(new) && !matches!(early_system::file_len(new), Ok(None)))
+        {
+            return false;
+        }
+        let (old_r, new_r) = match (
+            self.resolve_mount_for_read(old),
+            self.resolve_mount_for_read(new),
+        ) {
+            (Ok(o), Ok(n)) => (o, n),
+            _ => return false,
+        };
+        old_r.mount_id == new_r.mount_id
+            && old_r.parent_key.is_some()
+            && new_r.parent_key.is_some()
+            && !old_r.caps.posix_nodes()
+            && !old_r.caps.read_only
+    }
+
     pub(super) fn mkdir_path(&mut self, abs_path: &str, attrs: FsCreateAttrs, request: &VfsIpcRequest) -> i32 {
         if self.tmpfs_owns(abs_path) {
             let end = abs_path.rfind('/').unwrap_or(0);
@@ -3794,13 +3868,22 @@ impl VfsStorage {
         if !self.tmpfs_owns(abs_path) && matches!(early_system::file_len(abs_path), Ok(Some(_))) {
             return Some(EROFS);
         }
-        let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
-            match self.resolve_mount(abs_path) {
-                Ok(resolved) => resolved,
-                Err(errno) => return Some(errno),
-            };
+        let resolved = match self.resolve_mount_for_read(abs_path) {
+            Ok(resolved) => resolved,
+            Err(errno) => return Some(errno),
+        };
+        let (rel_path, key, parent_key, caps, volume) = (
+            &resolved.rel_path,
+            &resolved.key,
+            &resolved.parent_key,
+            resolved.caps,
+            &resolved.volume,
+        );
         if caps.read_only {
             return Some(EROFS);
+        }
+        if self.open_nodes.get(key).is_some_and(|n| n.pending_unlink) {
+            return Some(ENOENT);
         }
         if remove_dir {
             if rel_path.is_empty() {
@@ -3809,9 +3892,9 @@ impl VfsStorage {
             if !self.try_drain_dirty_all(false, drain_held).unwrap_or(true) {
                 return None;
             }
-            return Some(match volume.rmdir(&rel_path) {
+            return Some(match volume.rmdir(rel_path) {
                 Ok(()) => {
-                    self.invalidate_subtree_caches(&key);
+                    self.invalidate_subtree_caches(key);
                     if let Some(parent) = parent_key.as_ref() {
                         self.invalidate_parent_metadata(parent);
                     }
@@ -3821,26 +3904,24 @@ impl VfsStorage {
             });
         }
         if !caps.supports_unlink_while_open {
-            if let Some(node) = self.open_nodes.get_mut(&key) {
-                if node.pending_unlink {
-                    return Some(ENOENT);
-                }
+            if let Some(node) = self.open_nodes.get_mut(key) {
                 if node.refs > 0 {
                     node.pending_unlink = true;
-                    self.invalidate_path_caches(&key, parent_key.as_ref());
+                    self.pending_unlink_count = self.pending_unlink_count.saturating_add(1);
+                    self.invalidate_path_caches(key, parent_key.as_ref());
                     return Some(0);
                 }
             }
         }
-        if !self.try_drain_dirty_key(&key, drain_held).unwrap_or(true) {
+        if !self.try_drain_dirty_key(key, drain_held).unwrap_or(true) {
             return None;
         }
-        Some(match volume.unlink(&rel_path) {
+        Some(match volume.unlink(rel_path) {
             Ok(()) => {
                 with_active_shared_path_files(self.mount_generation, |shared| {
-                    shared.remove(&key);
+                    shared.remove(key);
                 });
-                self.invalidate_path_caches(&key, parent_key.as_ref());
+                self.invalidate_path_caches(key, parent_key.as_ref());
                 0
             }
             Err(err) => vfsd::map_fs_error(err),
@@ -3863,38 +3944,48 @@ impl VfsStorage {
         {
             return Some(EROFS);
         }
-        let (old_mid, old_rel, old_key, old_pk, old_caps, _imm1, volume, _rms1) =
-            match self.resolve_mount(old_abs) {
-                Ok(r) => r,
-                Err(e) => return Some(e),
-            };
-        let (new_mid, new_rel, new_key, new_pk, _new_caps, _imm2, _vol2, _rms2) =
-            match self.resolve_mount(new_abs) {
-                Ok(r) => r,
-                Err(e) => return Some(e),
-            };
-        if old_mid != new_mid {
+        // Only mount routing and normalized keys are generation-cached.
+        // Permissions, open nodes, writeback and the rename stay live.
+        let old = match self.resolve_mount_for_read(old_abs) {
+            Ok(r) => r,
+            Err(e) => return Some(e),
+        };
+        let new = match self.resolve_mount_for_read(new_abs) {
+            Ok(r) => r,
+            Err(e) => return Some(e),
+        };
+        let (old_key, new_key) = (&old.key, &new.key);
+        let (old_rel, new_rel) = (&old.rel_path, &new.rel_path);
+        let (old_pk, new_pk) = (&old.parent_key, &new.parent_key);
+        let (old_caps, volume) = (old.caps, &old.volume);
+        if old.mount_id != new.mount_id {
             return Some(EXDEV);
         }
         if old_caps.read_only {
             return Some(EROFS);
         }
-        if self.open_nodes.get(&old_key).is_some_and(|n| n.pending_unlink) {
+        if self.open_nodes.get(old_key).is_some_and(|n| n.pending_unlink) {
             return Some(ENOENT);
         }
         if !old_caps.supports_unlink_while_open
-            && (self.open_nodes.get(&old_key).is_some_and(|n| n.refs > 0)
-                || self.open_nodes.get(&new_key).is_some_and(|n| n.refs > 0))
+            && (self.open_nodes.get(old_key).is_some_and(|n| n.refs > 0)
+                || self.open_nodes.get(new_key).is_some_and(|n| n.refs > 0))
         {
             return Some(EBUSY);
         }
+        let old_known_file = matches!(
+            self.metadata_cache.get(old_key),
+            Some(Ok(meta)) if meta.kind == RemoteKind::File
+        );
         // A path-addressed volume cannot rename a directory out from under
         // descriptors that name their file by path.
         if !old_caps.supports_unlink_while_open
+            && !old_known_file
             && !old_key.1.is_empty()
-            && vfsd::mount_table::descendant_keys(&self.open_nodes, &old_key)
-                .iter()
-                .any(|k| self.open_nodes.get(k).is_some_and(|node| node.refs > 0))
+            && !self.open_nodes.is_empty()
+            && vfsd::mount_table::Descendants::of(old_key)
+                .entries(&self.open_nodes)
+                .any(|(_, node)| node.refs > 0)
         {
             return Some(EBUSY);
         }
@@ -3908,24 +3999,54 @@ impl VfsStorage {
                 Err(errno) => return Some(errno),
             }
         }
+        let rms = old.read_map_source.as_ref();
+        let mut renamed_is_dir = true;
+        let do_rename = |is_dir: &mut bool| match rms {
+            Some(rms) => match rms.rename_detailed(old_rel, new_rel, !no_replace, no_replace) {
+                Some(res) => match res {
+                    Ok(dir) => {
+                        *is_dir = dir;
+                        Ok(())
+                    }
+                    Err(err) => Err(vfsd::map_fs_error(err)),
+                },
+                None => volume
+                    .rename(old_rel, new_rel, !no_replace, no_replace)
+                    .map(|()| {
+                        *is_dir = !old_known_file;
+                    })
+                    .map_err(vfsd::map_fs_error),
+            },
+            None => volume
+                .rename(old_rel, new_rel, !no_replace, no_replace)
+                .map(|()| {
+                    *is_dir = !old_known_file;
+                })
+                .map_err(vfsd::map_fs_error),
+        };
         let renamed = if drain_held {
             vfsd::rename_after_dirty_drain(
                 || self.try_drain_dirty_all(false, true).map(|_| ()),
-                || volume.rename(&old_rel, &new_rel, !no_replace, no_replace)
-                    .map_err(vfsd::map_fs_error),
+                || do_rename(&mut renamed_is_dir),
             )
         } else {
-            volume.rename(&old_rel, &new_rel, !no_replace, no_replace)
-                .map_err(vfsd::map_fs_error)
+            do_rename(&mut renamed_is_dir)
         };
         Some(match renamed {
             Ok(()) => {
                 with_active_shared_path_files(self.mount_generation, |shared| {
-                    shared.rename(&old_key, new_key.clone(), new_rel);
+                    shared.rename(old_key, new_key.clone(), new_rel.clone());
                 });
-                self.invalidate_subtree_caches(&old_key);
-                if old_key != new_key {
-                    self.invalidate_subtree_caches(&new_key);
+                if renamed_is_dir {
+                    self.invalidate_subtree_caches(old_key);
+                    if old_key != new_key {
+                        self.invalidate_subtree_caches(new_key);
+                    }
+                } else {
+                    self.invalidate_path_caches(old_key, None);
+                    if old_key != new_key {
+                        self.invalidate_path_caches(new_key, None);
+                    }
                 }
                 if let Some(parent) = old_pk.as_ref() {
                     self.invalidate_parent_metadata(parent);
@@ -4503,13 +4624,7 @@ impl VfsStorage {
         }
         let result = match mount.volume.metadata(rel_path) {
             Ok(meta) => Ok(Metadata::plain(
-                match meta.kind {
-                    FsNodeKind::File
-                    | FsNodeKind::Symlink
-                    | FsNodeKind::Socket
-                    | FsNodeKind::Fifo => RemoteKind::File,
-                    FsNodeKind::Directory => RemoteKind::Directory,
-                },
+                RemoteKind::from_fs(meta.kind),
                 shared_len.unwrap_or(meta.len),
                 vfsd::path::path_inode_for_policy(path.as_bytes(), case_policy),
             )),
@@ -4536,11 +4651,15 @@ impl VfsStorage {
         {
             let Some(evict_key) = self.metadata_cache_lru.pop_lru() else {
                 self.metadata_cache.clear();
+                self.metadata_neg_ancestors.clear();
                 break;
             };
             self.metadata_cache.remove(&evict_key);
         }
         self.metadata_cache_lru.touch(&key);
+        if result.is_err() {
+            self.metadata_neg_ancestors.insert_ancestors(&key);
+        }
         self.metadata_cache.insert(key, result);
     }
 
@@ -4579,7 +4698,7 @@ impl VfsStorage {
             self.dir_entries_cache.remove(&evict_key);
         }
         self.dir_entries_cache_lru.touch(&key);
-        self.dir_entries_cache.insert(key, entries);
+        self.dir_entries_cache.insert(key, vfsd::directory::CachedDirectory::new(entries));
     }
 
     /// Returns `(mount_id, mount_generation, node, parent_node, is_dir)` for `path`.
@@ -4629,14 +4748,14 @@ impl VfsStorage {
         handle: &RemoteHandle,
         virtual_entries: Option<Vec<DirEntry>>,
         cursor: u64,
-        visit: impl FnMut(u64, &DirEntry) -> Result<bool, i32>,
-    ) -> Result<(), i32> {
+        payload: &mut [u8],
+    ) -> Result<(usize, u64), i32> {
         use storage_core::fs::CasePolicy;
         self.ensure_tmpfs_mounts();
         if let Some(entries) = virtual_entries {
             return visit_directory_entries(
                 cursor, &self.directory_overlay(Some(&handle.path)), CasePolicy::Exact,
-                entries.iter().enumerate().map(|(i, entry)| (i as u64 + 1, entry)), visit,
+                entries.iter().enumerate().map(|(i, entry)| (i as u64 + 1, entry)), payload,
             );
         }
         if handle.node != 0 {
@@ -4654,40 +4773,64 @@ impl VfsStorage {
                 .map_err(vfsd::map_fs_error)?.into_iter().map(DirEntry::from_fs).collect();
             return visit_directory_entries(
                 cursor, &self.directory_overlay(path.as_deref()), mount.volume.capabilities().case_policy,
-                entries.iter().map(|entry| (entry.cookie, entry)), visit,
+                entries.iter().map(|entry| (entry.cookie, entry)), payload,
             );
         }
-        self.invalidate_caches_if_remounted();
-        let (mount_id, rel_path, key, _pk, caps, _imm, volume, _rms) = self.resolve_mount(&handle.path)?;
+        let resolved = self.resolve_mount_for_read(&handle.path)?;
+        let (mount_id, caps, key) = (resolved.mount_id, resolved.caps, &resolved.key);
+        let (rel_path, volume) = (&resolved.rel_path, &resolved.volume);
+        // The second call after a complete FAT page normally probes EOF.
+        // All overlay cookies precede backing cookies; once past the last
+        // position neither shadowing nor a visibility filter can add rows.
+        // Recheck the live listing under the owner lock on *every* call:
+        // mutation or remount removes it and must force fresh enumeration.
+        if !caps.posix_nodes() && cursor >= vfsd::directory::FILE_COOKIE_BASE
+            && self.dir_entries_cache.get(key).is_some_and(|cached| {
+                cached.entries().last().is_none_or(|last| {
+                    vfsd::directory::backing_cookie(last.cookie).is_some_and(|end| cursor >= end)
+                })
+            })
+        {
+            self.dir_entries_cache_lru.touch(key);
+            return Ok((0, cursor));
+        }
         let overlay = self.directory_overlay(Some(&handle.path));
         if caps.posix_nodes() {
-            let entries: Vec<_> = volume.read_dir(&rel_path).map_err(vfsd::map_fs_error)?
+            let entries: Vec<_> = volume.read_dir(rel_path).map_err(vfsd::map_fs_error)?
                 .into_iter().map(DirEntry::from_fs).collect();
             return visit_directory_entries(
-                cursor, &overlay, caps.case_policy, entries.iter().map(|entry| (entry.cookie, entry)), visit,
+                cursor, &overlay, caps.case_policy, entries.iter().map(|entry| (entry.cookie, entry)), payload,
             );
         }
-        if !self.dir_entries_cache.contains_key(&key) {
-            let resolved = volume.read_dir(&rel_path).map_err(vfsd::map_fs_error)?
-                .into_iter().map(DirEntry::from_fs).collect();
-            self.insert_dir_entries_cache(key.clone(), resolved);
+        let cached = if let Some(entries) = self.dir_entries_cache.get_mut(key) {
+            self.dir_entries_cache_lru.touch(key);
+            entries
         } else {
-            self.dir_entries_cache_lru.touch(&key);
-        }
-        let cached = self.dir_entries_cache.get(&key).ok_or(EIO)?;
+            let entries = volume.read_dir(rel_path).map_err(vfsd::map_fs_error)?;
+            // Directory positions are stable, strictly increasing offsets;
+            // validate once, before admitting a snapshot for binary seeks.
+            if !entries.windows(2).all(|pair| pair[0].cookie < pair[1].cookie) {
+                return Err(EIO);
+            }
+            self.insert_dir_entries_cache(key.clone(), entries.into_iter().map(DirEntry::from_fs).collect());
+            self.dir_entries_cache.get_mut(key).ok_or(EIO)?
+        };
         let hide_failed_data = handle.path == vfsd::drive_letters::DRIVES_ROOT
             && self.mounts.data_mount_error(vfsd::drive_letters::DRIVE_C_MOUNT).is_some();
-        // Avoid constructing two heap Strings + lowercasing + BTreeMap lookups
-        // per directory entry when no open node is pending unlink (common case).
-        let has_pending_unlink = self.open_nodes.values().any(|node| node.pending_unlink);
-        let visible = cached.iter().filter(|entry| {
+        // Avoid scanning `open_nodes` or constructing per-entry keys when no
+        // open node is pending unlink (common case).
+        let has_pending_unlink = self.pending_unlink_count != 0;
+        if overlay.is_empty() && !hide_failed_data && !has_pending_unlink {
+            return cached.unfiltered_page(cursor, payload, |entry| entry.cookie, |entries, dest| {
+                visit_directory_entries(cursor, &[], caps.case_policy,
+                    entries.iter().map(|entry| (entry.cookie, entry)), dest)
+            });
+        }
+        let remaining = vfsd::directory::backing_suffix(cached.entries(), cursor, |entry| entry.cookie);
+        let visible = remaining.iter().filter(|entry| {
             // A configured but failed data mount must not masquerade as a
             // same-name placeholder on the carrier filesystem.
             if hide_failed_data && entry.name.eq_ignore_ascii_case("C") {
-                return false;
-            }
-            // Skip past cookies before constructing any path keys.
-            if vfsd::directory::backing_cookie(entry.cookie).is_none_or(|cookie| cookie <= cursor) {
                 return false;
             }
             if !has_pending_unlink {
@@ -4699,7 +4842,7 @@ impl VfsStorage {
             !self.open_nodes.get(&child).is_some_and(|node| node.pending_unlink)
         });
         visit_directory_entries(cursor, &overlay, caps.case_policy,
-            visible.map(|entry| (entry.cookie, entry)), visit)
+            visible.map(|entry| (entry.cookie, entry)), payload)
     }
 
     fn directory_overlay(&self, path: Option<&str>) -> Vec<(u64, DirEntry)> {
@@ -4726,15 +4869,24 @@ fn visit_directory_entries<'a>(
     overlay: &'a [(u64, DirEntry)],
     case_policy: storage_core::fs::CasePolicy,
     entries: impl IntoIterator<Item = (u64, &'a DirEntry)>,
-    mut visit: impl FnMut(u64, &DirEntry) -> Result<bool, i32>,
-) -> Result<(), i32> {
-    let overlay: Vec<_> = overlay.iter().map(|(cookie, entry)| (*cookie, entry)).collect();
-    vfsd::directory::visit_merged(cursor, &overlay, entries, |a, b| match case_policy {
+    payload: &mut [u8],
+) -> Result<(usize, u64), i32> {
+    let mut written = 0;
+    let mut next = cursor;
+    vfsd::directory::visit_merged_borrowed(cursor, overlay, entries, |a, b| match case_policy {
         storage_core::fs::CasePolicy::Exact => a.name == b.name,
         storage_core::fs::CasePolicy::AsciiInsensitive => a.name.eq_ignore_ascii_case(&b.name),
         storage_core::fs::CasePolicy::UnicodePreservingInsensitive =>
             a.name.eq_ignore_ascii_case(&b.name) || a.name.to_lowercase() == b.name.to_lowercase(),
-    }, |cookie, entry| visit(cookie, entry))
+    }, |cookie, entry| {
+        let Some(len) = encode_dirent_into(entry, cookie, &mut payload[written..]) else {
+            return if written == 0 { Err(EINVAL) } else { Ok(false) };
+        };
+        written += len;
+        next = cookie;
+        Ok(true)
+    })?;
+    Ok((written, next))
 }
 
 /// The virtual directories here and devmgrd's advertised device directory

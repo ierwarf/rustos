@@ -1,0 +1,15 @@
+C GpuWakeSbMutant
+"Dropping the SeqCst fences lets an armed GPU waiter miss the bumped epoch while latch_gpu_wake misses the waiter"
+{ task=0; epoch=1; expected=0; }
+
+P0(atomic_int *task, atomic_int *epoch, int *expected) {
+    int armed = atomic_compare_exchange_strong_explicit(task, expected, 1, memory_order_acq_rel, memory_order_acquire);
+    int seen_epoch = atomic_load_explicit(epoch, memory_order_acquire);
+}
+
+P1(atomic_int *task, atomic_int *epoch) {
+    atomic_fetch_add_explicit(epoch, 1, memory_order_release);
+    int seen_task = atomic_load_explicit(task, memory_order_acquire);
+}
+
+exists (0:armed=1 /\ 0:seen_epoch=1 /\ 1:seen_task=0)

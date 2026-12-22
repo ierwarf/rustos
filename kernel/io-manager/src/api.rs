@@ -662,6 +662,7 @@ pub mod input {
 }
 
 pub mod device {
+    pub use crate::io::device::display::PinnedDisplayPresent;
     pub use crate::io::device::{DeviceAccessKind, DeviceError, DeviceHandle, DeviceId};
 
     pub fn ioctl_from_user(

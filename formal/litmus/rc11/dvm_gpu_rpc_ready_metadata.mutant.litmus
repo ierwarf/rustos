@@ -1,0 +1,19 @@
+C DvmGpuRpcReadyMetadataMutant
+"Dropping store_fence() and weakening OFF_FLAGS fetch_or to Relaxed lets RustOS observe DVM_READY|POOL_READY before metadata"
+{ capsets=0; identity=0; desc=0; flags=0; }
+
+P0(atomic_int *capsets, atomic_int *identity, atomic_int *desc, atomic_int *flags) {
+    atomic_store_explicit(capsets, 1, memory_order_release);
+    atomic_store_explicit(identity, 1, memory_order_release);
+    atomic_store_explicit(desc, 1, memory_order_release);
+    atomic_fetch_or_explicit(flags, 6, memory_order_relaxed);
+}
+
+P1(atomic_int *capsets, atomic_int *identity, atomic_int *desc, atomic_int *flags) {
+    int f = atomic_load_explicit(flags, memory_order_acquire);
+    int c = atomic_load_explicit(capsets, memory_order_acquire);
+    int i = atomic_load_explicit(identity, memory_order_acquire);
+    int d = atomic_load_explicit(desc, memory_order_acquire);
+}
+
+exists (1:f=6 /\ (1:c=0 \/ 1:i=0 \/ 1:d=0))

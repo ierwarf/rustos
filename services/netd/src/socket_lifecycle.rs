@@ -183,7 +183,7 @@ pub(super) fn handle_socket_in(
                     refs: 1,
                     options: SocketOptions::inet_default(),
                     transport,
-                    tcp_listener: None,
+                    listening: false,
                     local: None,
                     peer: None,
                     received: None,
@@ -270,12 +270,21 @@ pub(super) fn handle_close_in(
     request: &NetdIpcRequest,
     response: &mut NetdIpcResponse,
 ) -> Result<i32, i32> {
-    let token = request.socket_token;
+    close_token_in(cluster, request.socket_token, &mut response.value)
+}
+
+/// The scalar and pipelined protocols share one reference transition. No
+/// synthetic 32 KiB request/response is needed per maintenance entry.
+pub(super) fn close_token_in(
+    cluster: &ShardCluster, token: u64, remaining: &mut u64,
+) -> Result<i32, i32> {
     let Some(loc) = cluster.locate_socket(token) else {
         return Ok(libc::EBADF);
     };
     match loc {
         SocketLocation::Inet(shard_id) => {
+            let mut recycled = smallvec::SmallVec::<[tcp::Socket<'static>; 16]>::new();
+            let mut detached_udp = None;
             let close_result = cluster.directory.with_write(|dir| {
                 cluster.ports.with_lock(|ports| {
                     let mut state = cluster.lock_shard(shard_id);
@@ -288,12 +297,28 @@ pub(super) fn handle_close_in(
                     if socket.refs > 1 {
                         let socket = state.inet_sockets.get_mut(&token).unwrap();
                         socket.refs -= 1;
-                        response.value = socket.refs as u64;
+                        *remaining = socket.refs as u64;
                         state.suppress_local_work_wake();
-                        return Ok((true, Vec::new(), None, state.defer_notifications()));
+                        return Ok((
+                            true,
+                            smallvec::SmallVec::<[FlowKey; 8]>::new(),
+                            None,
+                            state.defer_notifications(),
+                        ));
                     }
                     let immediate_abort = socket.options.linger.0 && socket.options.linger.1 == 0;
                     let transport = socket.transport;
+                    // Empty TCP shells and wholly unused passive queues have
+                    // neither FIN/RST nor a linger timer to service. Do not
+                    // schedule a packet-owner turn just for their teardown.
+                    let mut no_tcp_work = match (transport, state.inet.as_ref()) {
+                        (InetTransport::Tcp(h), Some(stack)) if !socket.listening => {
+                            let tcp = stack.sockets.get::<tcp::Socket>(h);
+                            tcp.state() == tcp::State::Closed && tcp.send_capacity() == 0
+                                && tcp.remote_endpoint().is_none()
+                        }
+                        _ => false,
+                    };
                     if let InetTransport::Udp(handle) = transport {
                         let has_backing = state.inet.as_ref().is_some_and(|stack| {
                             stack.sockets.get::<udp::Socket>(handle).packet_send_capacity() != 0
@@ -332,7 +357,7 @@ pub(super) fn handle_close_in(
                         VecDeque::new()
                     };
                     let mut socket = inet_sockets.remove(&token).expect("close owns the live shard entry");
-                    let mut owned_last_flows = Vec::new();
+                    let mut owned_last_flows = smallvec::SmallVec::<[FlowKey; 4]>::new();
                     for fk in socket.flow_keys.drain(..) {
                         let removed_last = match local_flows.get_mut(&fk) {
                             Some(count) if *count > 1 => {
@@ -358,21 +383,31 @@ pub(super) fn handle_close_in(
                     // Erasing it here turns the final close into an invisible None→None
                     // transition and strands clients waiting on the previous generation.
                     if let Some(stack) = inet.as_mut() {
-                        if let Some(mut listener) = socket.tcp_listener.take() {
+                        if socket.listening {
+                            let mut listener = stack.listeners.remove(&token).expect("live listener queue");
+                            let slots = listener.handles.len();
                             for handle in listener.handles.drain(..) {
-                                stack.remove_listener_handle(handle, terminations);
+                                if let Some(socket) = stack.remove_listener_handle(handle, terminations) {
+                                    recycled.push(socket);
+                                }
                             }
+                            no_tcp_work = slots == recycled.len();
                             if socket.port_registered {
                                 ports.remove(PortOwnerKey::Socket(token));
                             }
                             retired_flows.extend(owned_last_flows);
                         } else {
-                            let port_key = if socket.port_registered {
-                                ports.transfer_to_linger(token)
-                            } else {
+                            // Datagram close has no FIN/TIME-WAIT owner. The
+                            // ring fence above retired its last possible send.
+                            let port_key = if !socket.port_registered {
                                 None
+                            } else if transport.is_datagram() {
+                                ports.remove(PortOwnerKey::Socket(token));
+                                None
+                            } else {
+                                ports.transfer_to_linger(token)
                             };
-                            stack.remove_with_pending_tx(
+                            detached_udp = stack.remove_with_pending_tx(
                                 socket.transport,
                                 immediate_abort,
                                 pending_tx,
@@ -396,7 +431,8 @@ pub(super) fn handle_close_in(
                     for key in retired_ports.drain(..) {
                         ports.remove(key);
                     }
-                    let drained_flows: Vec<FlowKey> = retired_flows.drain(..).collect();
+                    let drained_flows: smallvec::SmallVec<[FlowKey; 8]> =
+                        retired_flows.drain(..).collect();
                     let udp_resync_port = if matches!(transport, InetTransport::Udp(_)) {
                         socket
                             .local
@@ -405,7 +441,7 @@ pub(super) fn handle_close_in(
                     } else {
                         None
                     };
-                    if matches!(transport, InetTransport::Udp(_))
+                    if (no_tcp_work || matches!(transport, InetTransport::Udp(_)))
                         && state
                             .inet
                             .as_ref()
@@ -419,6 +455,11 @@ pub(super) fn handle_close_in(
             });
             let (still_live, drained_flows, udp_resync_port, signals) = close_result?;
             signals.finish(cluster);
+            // Overflow can unmap MiBs; do not block directory users or
+            // delay readiness publication while dropping excess buffers.
+            for socket in recycled {
+                inet_stack::tcp_stock::put_closed(socket);
+            }
             if still_live {
                 return Ok(0);
             }
@@ -430,6 +471,9 @@ pub(super) fn handle_close_in(
                 state.suppress_local_work_wake();
                 inet_datagram::sync_udp_port_routes(&mut state, port);
             }
+            if let Some(socket) = detached_udp {
+                inet_datagram::udp_stock::recycle_and_put(socket);
+            }
             Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
         }
         SocketLocation::Netlink => {
@@ -439,7 +483,7 @@ pub(super) fn handle_close_in(
             };
             if socket.refs > 1 {
                 socket.refs -= 1;
-                response.value = socket.refs as u64;
+                *remaining = socket.refs as u64;
                 return Ok(0);
             }
             retire_netlink_socket(&mut state, token);

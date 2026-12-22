@@ -1,0 +1,17 @@
+C DvmDisplayInvitationFence
+"RustOS writes the GPU atlas command record before its SeqCst fence and invitation store; the DVM loads the invitation word, executes __atomic_thread_fence(__ATOMIC_ACQUIRE), and only then copies shared_record so it never reads a stale record behind a live invitation"
+{ record=0; invitation=0; }
+
+P0(atomic_int *record, atomic_int *invitation) {
+    atomic_store_explicit(record, 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_store_explicit(invitation, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *record, atomic_int *invitation) {
+    int inv = atomic_load_explicit(invitation, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    int rec = atomic_load_explicit(record, memory_order_relaxed);
+}
+
+exists (1:inv=1 /\ 1:rec=0)

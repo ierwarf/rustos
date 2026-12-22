@@ -1,0 +1,11 @@
+X86_64 SchedIdlePollSb
+"Idle CPU publishes polling bit with SeqCst fetch_or (projected as lock addq because herd7 7.58 lacks lock orq) before checking work; waker publishes work, executes mfence, then loads polling mask (x86-TSO projection; Acquire work load is not RC11 SeqCst)"
+{
+uint64_t polling=0; uint64_t work=0;
+uint64_t 0:rax; uint64_t 1:rax;
+}
+P0                      | P1                 ;
+lock addq $1,(polling)  | movq $1,(work)     ;
+movq (work),%rax        | mfence             ;
+                        | movq (polling),%rax;
+exists (0:rax=0 /\ 1:rax=0)

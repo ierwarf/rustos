@@ -464,6 +464,89 @@ macro_rules! lane_p2_shuttle {
     };
 }
 
+/// Loom 0.7.2 double-panics in `rt/thread.rs:276` (`active.unwrap()`) when a
+/// `deadlock` panic unwinds a `MutexGuard` held inside `Condvar::wait`, which
+/// aborts the test binary with SIGABRT. For `loom_p2_latch`'s negative control
+/// (`stale == false`), detect the exact stranded-waiter state immediately after
+/// the single notification is consumed while `done` is still false — re-entering
+/// `latch.wait()` from that state is guaranteed to deadlock.
+mod loom_p2_latch {
+    use loom::sync::atomic::{AtomicBool, Ordering};
+    use loom::sync::{Arc, Condvar, Mutex};
+    use loom::thread;
+
+    struct Latch {
+        bit: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Latch {
+        fn new(latched: bool) -> Self {
+            Self { bit: Mutex::new(latched), cv: Condvar::new() }
+        }
+        fn notify(&self) {
+            *self.bit.lock().unwrap() = true;
+            self.cv.notify_one();
+        }
+        fn wait(&self) {
+            let mut bit = self.bit.lock().unwrap();
+            while !*bit {
+                bit = self.cv.wait(bit).unwrap();
+            }
+            *bit = false;
+        }
+    }
+
+    fn wait_for_completion(latch: &Latch, done: &AtomicBool) {
+        loop {
+            latch.wait();
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn publish_then_notify_never_strands_the_waiter() {
+        for stale in [false, true] {
+            crate::ring3_concurrency::loom_run(move || {
+                let latch = Arc::new(Latch::new(stale));
+                let done = Arc::new(AtomicBool::new(false));
+                let provider = {
+                    let (latch, done) = (latch.clone(), done.clone());
+                    thread::spawn(move || {
+                        done.store(true, Ordering::Release);
+                        latch.notify();
+                    })
+                };
+                wait_for_completion(&latch, &done);
+                provider.join().unwrap();
+            });
+        }
+    }
+
+    #[should_panic(expected = "deadlock")]
+    #[test]
+    fn notify_before_publish_can_strand_the_waiter() {
+        crate::ring3_concurrency::loom_run(|| {
+            let latch = Arc::new(Latch::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let provider = {
+                let (latch, done) = (latch.clone(), done.clone());
+                thread::spawn(move || {
+                    latch.notify();
+                    done.store(true, Ordering::Release);
+                })
+            };
+            latch.wait();
+            assert!(
+                done.load(Ordering::Acquire),
+                "deadlock: waiter consumed the only notification while done was still false"
+            );
+            provider.join().unwrap();
+        });
+    }
+}
+
 lane_p2_concurrency!(loom_p2, loom, lv, loom_src, crate::ring3_concurrency::loom_run);
 lane_p2_concurrency!(shuttle_p2, shuttle, sv, shuttle_src, crate::ring3_concurrency::shuttle_run);
 lane_p2_shuttle!(shuttle_p2_latch, shuttle, sv, crate::ring3_concurrency::shuttle_run);

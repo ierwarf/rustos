@@ -503,6 +503,28 @@ pub(super) fn update_live_lifecycle(
     .unwrap_or(false)
 }
 
+/// Updates only the published scheduling-context stamp for an exact live task.
+/// Caller retains execution custody so neither identity nor slot can recycle.
+pub(super) fn publish_pager_charge(
+    slot: usize,
+    task_id: u64,
+    stamp: PagerChargeStamp,
+) -> bool {
+    with_writer(slot, |writer| {
+        let Some(mut identity) = writer.identity else {
+            return false;
+        };
+        if writer.bound_task_id != Some(task_id) || identity.task_id != Some(task_id) {
+            return false;
+        }
+        identity.pager_charge = Some(stamp);
+        writer.identity = Some(identity);
+        commit_writer(slot, writer);
+        true
+    })
+    .unwrap_or(false)
+}
+
 pub(super) fn lifecycle(slot: usize) -> DispatchLifecycle {
     with_writer(slot, |writer| writer.lifecycle).unwrap_or(DispatchLifecycle {
         retired: true,

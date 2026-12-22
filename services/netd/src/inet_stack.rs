@@ -162,6 +162,8 @@ impl Device for StackDevice {
 pub(super) struct InetStack {
     pub(super) iface: Interface,
     pub(super) sockets: SocketSet<'static>,
+    pub(super) listeners: HashMap<u64, TcpListenerState>,
+    pub(super) has_deferred_listener_arm: bool,
     pub(super) device: StackDevice,
     pub(super) next_port: u16,
     /// The application no longer owns these sockets. Keep the TCP tuple
@@ -179,7 +181,7 @@ pub(super) struct ClosingSocket {
     reset_pending: bool,
     pending_tx: VecDeque<u8>,
     port_key: Option<PortOwnerKey>,
-    flow_keys: Vec<FlowKey>,
+    flow_keys: smallvec::SmallVec<[FlowKey; 4]>,
 }
 
 impl InetStack {
@@ -223,6 +225,8 @@ impl InetStack {
             device,
             // Unpredictable start so off-path peers cannot guess the next source port.
             next_port: 49152 + (seed % 16384) as u16,
+            listeners: HashMap::new(),
+            has_deferred_listener_arm: false,
             closing: Vec::new(),
             readiness_dirty: false,
             last_timer_sweep: StdInstant::now(),
@@ -245,13 +249,13 @@ impl InetStack {
     }
 
     /// Removes one listening TCP handle. Untouched `Listen` sockets with
-    /// default buffer capacities are aborted and returned to `tcp_stock`
-    /// without freeing or re-zeroing their 1.5 MiB ring buffers.
+    /// default buffer capacities are aborted and returned to the caller for
+    /// recycling after releasing the directory, port and shard locks.
     pub(super) fn remove_listener_handle(
         &mut self,
         handle: SocketHandle,
         terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
-    ) {
+    ) -> Option<tcp::Socket<'static>> {
         let recyclable = {
             let sock = self.sockets.get::<tcp::Socket>(handle);
             sock.state() == tcp::State::Listen
@@ -265,11 +269,11 @@ impl InetStack {
             if let smoltcp::socket::Socket::Tcp(mut sock) = self.sockets.remove(handle) {
                 inet_tcp::forget_tcp_termination_in(terminations, handle);
                 tcp_stock::recycle_unused_listener(&mut sock);
-                tcp_stock::put_closed(sock);
-                return;
+                return Some(sock);
             }
         }
         self.remove(InetTransport::Tcp(handle), true, terminations);
+        None
     }
 
     pub(super) fn remove(
@@ -280,18 +284,22 @@ impl InetStack {
     ) {
         let mut ports = Vec::new();
         let mut flows = Vec::new();
-        self.remove_with_pending_tx(
+        if let Some(socket) = self.remove_with_pending_tx(
             transport,
             immediate_abort,
             VecDeque::new(),
             terminations,
             None,
-            Vec::new(),
+            smallvec::SmallVec::new(),
             &mut ports,
             &mut flows,
-        );
+        ) {
+            inet_datagram::udp_stock::recycle_and_put(socket);
+        }
     }
 
+    /// Return owned UDP backing to the closer. Recycling or unmapping queue
+    /// storage is not part of the directory/port/shard transaction.
     pub(super) fn remove_with_pending_tx(
         &mut self,
         transport: InetTransport,
@@ -299,20 +307,21 @@ impl InetStack {
         mut pending_tx: VecDeque<u8>,
         terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
         port_key: Option<PortOwnerKey>,
-        flow_keys: Vec<FlowKey>,
+        flow_keys: smallvec::SmallVec<[FlowKey; 4]>,
         retired_ports: &mut Vec<PortOwnerKey>,
         retired_flows: &mut Vec<FlowKey>,
-    ) {
+    ) -> Option<udp::Socket<'static>> {
         let handle = transport.handle();
         if transport.is_datagram() {
-            if let smoltcp::socket::Socket::Udp(sock) = self.sockets.remove(handle) {
-                inet_datagram::udp_stock::recycle_and_put(sock);
-            }
+            let detached = self.sockets.remove(handle);
             if let Some(pk) = port_key {
                 retired_ports.push(pk);
             }
             retired_flows.extend(flow_keys);
-            return;
+            return match detached {
+                smoltcp::socket::Socket::Udp(socket) => Some(socket),
+                _ => None,
+            };
         }
         if self.closing.len() == INET_CLOSING_CAPACITY {
             self.reap_closing(StdInstant::now(), terminations, retired_ports, retired_flows);
@@ -337,7 +346,7 @@ impl InetStack {
                     port_key,
                     flow_keys,
                 });
-                return;
+                return None;
             }
             // No unbounded teardown queue. Under saturation make one
             // best-effort reset attempt, but never reset a graceful TIME-WAIT.
@@ -353,6 +362,7 @@ impl InetStack {
             retired_ports.push(pk);
         }
         retired_flows.extend(flow_keys);
+        None
     }
 
     /// Frames this stack addressed to itself that no ingress pass delivered yet.
@@ -515,7 +525,18 @@ impl InetStack {
                 if poll_turn_changes_readiness(ingress, PollResult::None) {
                     // Keep TCP terminal observations in ingress order: a
                     // following frame must not hide an intermediate transition.
-                    inet_tcp::observe_tcp_states_in(terminations, &self.sockets);
+                    if inet_tcp::observe_tcp_states_in(terminations, &self.sockets) {
+                        // smoltcp consumes at most one packet per call. Arm
+                        // before the next SYN, not at the end of the RX batch,
+                        // using only non-allocating stock hits. On stock miss
+                        // or custom buffer sizes, defer allocation outside the
+                        // shard lock via `has_deferred_listener_arm`.
+                        for listener in self.listeners.values_mut() {
+                            if listener.arm_next(&mut self.sockets, terminations, false) {
+                                self.has_deferred_listener_arm = true;
+                            }
+                        }
+                    }
                     changed = true;
                 }
             }
@@ -612,20 +633,39 @@ impl InetStack {
         let mut routed_tx = Vec::new();
         let mut arp_broadcast = Vec::new();
         let mut routed_errors = Vec::new();
-        self.poll_turn(
-            budget,
-            wall,
-            smol_instant_at(wall),
-            false,
-            terminations,
-            &mut ports,
-            &mut flows,
-            None,
-            &mut routed_tx,
-            &mut arp_broadcast,
-            &mut routed_errors,
-        )
-        .0
+        let outcome = self
+            .poll_turn(
+                budget,
+                wall,
+                smol_instant_at(wall),
+                false,
+                terminations,
+                &mut ports,
+                &mut flows,
+                None,
+                &mut routed_tx,
+                &mut arp_broadcast,
+                &mut routed_errors,
+            )
+            .0;
+        #[cfg(test)]
+        if self.has_deferred_listener_arm {
+            self.replenish_deferred_listeners(terminations);
+        }
+        outcome
+    }
+
+    #[cfg(test)]
+    fn replenish_deferred_listeners(
+        &mut self,
+        terminations: &mut HashMap<SocketHandle, inet_tcp::TcpTermination>,
+    ) {
+        for listener in self.listeners.values_mut() {
+            if listener.needs_arm {
+                listener.arm_next(&mut self.sockets, terminations, true);
+            }
+        }
+        self.has_deferred_listener_arm = false;
     }
 
     pub(super) fn poll_owner_budget_at(
@@ -1446,11 +1486,10 @@ pub(super) mod tcp_stock {
     use super::*;
     use std::sync::{Condvar, Mutex, OnceLock};
 
-    /// Sockets kept ready by the refill worker: the common listen uses a
-    /// backlog of 8 or less; the pool accepts recycled unused listeners up to
-    /// `MAX_STOCK` so a `listen(8)`/`close()` loop never hits allocation.
+    /// One typical backlog-8 (12 MiB) warmed off the request path. Keep
+    /// room for one more returned backlog burst without unmapping immediately.
     pub(super) const TARGET: usize = 8;
-    pub(super) const MAX_STOCK: usize = 16;
+    pub(super) const MAX_STOCK: usize = TARGET + 8;
     /// Coalesce window before the background worker allocates replacement
     /// sockets. Short-lived `listen(8)`/`close()` cycles return recycled
     /// sockets well inside this window, avoiding 12 MiB alloc/zero/unmap churn.
@@ -1473,7 +1512,7 @@ pub(super) mod tcp_stock {
         static REFILL_STARTED: OnceLock<()> = OnceLock::new();
         let stock = STOCK.get_or_init(|| Stock {
             state: Mutex::new(StockState {
-                ready: Vec::new(),
+                ready: Vec::with_capacity(MAX_STOCK),
                 urgent: false,
             }),
             refill: Condvar::new(),
@@ -1516,19 +1555,26 @@ pub(super) mod tcp_stock {
                                 state = next;
                             }
                         }
+                        let mut built = 0usize;
                         loop {
-                            {
+                            let is_urgent = {
                                 let mut state =
                                     stock.state.lock().unwrap_or_else(PoisonError::into_inner);
                                 if state.ready.len() >= TARGET {
                                     state.urgent = false;
                                     break;
                                 }
+                                state.urgent
+                            };
+                            if built > 0 && !is_urgent {
+                                // timing(pace): let active socket requests run between speculative stock allocations.
+                                thread::yield_now();
                             }
                             let socket = new_tcp_socket(
                                 INET_TCP_RX_BUFFER_CAPACITY,
                                 INET_TCP_TX_BUFFER_CAPACITY,
                             );
+                            built += 1;
                             let mut state =
                                 stock.state.lock().unwrap_or_else(PoisonError::into_inner);
                             if state.ready.len() < MAX_STOCK {
@@ -1561,7 +1607,7 @@ pub(super) mod tcp_stock {
     }
 
     /// Returns a freshly reset, default-sized `Closed` socket to the stock.
-    pub(super) fn put_closed(socket: tcp::Socket<'static>) {
+    pub(in crate) fn put_closed(socket: tcp::Socket<'static>) {
         if socket.state() != tcp::State::Closed
             || socket.is_open()
             || socket.remote_endpoint().is_some()
@@ -1582,21 +1628,29 @@ pub(super) mod tcp_stock {
         }
     }
 
-    /// A default-sized `Closed` socket: stocked when available, built otherwise.
-    pub(in crate) fn take() -> tcp::Socket<'static> {
+    /// Non-allocating take of a default-sized `Closed` socket from the stock.
+    /// Signals the background refill worker on threshold crossing.
+    pub(in crate) fn try_take() -> Option<tcp::Socket<'static>> {
         let stock = stock();
-        let taken = {
-            let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let taken = state.ready.pop();
-            if taken.is_none() {
+        let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = state.ready.pop();
+        // Wake on a threshold crossing, not on every spare in a backlog.
+        if taken.is_none() {
+            if !state.urgent {
                 state.urgent = true;
                 stock.refill.notify_one();
-            } else if state.ready.len() < TARGET {
-                stock.refill.notify_one();
             }
-            taken
-        };
-        taken.unwrap_or_else(|| new_tcp_socket(INET_TCP_RX_BUFFER_CAPACITY, INET_TCP_TX_BUFFER_CAPACITY))
+        } else if state.ready.len() == TARGET - 1 {
+            stock.refill.notify_one();
+        }
+        taken
+    }
+
+    /// A default-sized `Closed` socket: stocked when available, built otherwise.
+    pub(in crate) fn take() -> tcp::Socket<'static> {
+        try_take().unwrap_or_else(|| {
+            new_tcp_socket(INET_TCP_RX_BUFFER_CAPACITY, INET_TCP_TX_BUFFER_CAPACITY)
+        })
     }
 }
 
@@ -1695,6 +1749,8 @@ mod tests {
             closing: Vec::new(),
             readiness_dirty: false,
             last_timer_sweep: wall,
+            listeners: HashMap::new(),
+            has_deferred_listener_arm: false,
         };
         let first = stack.poll_owner_budget_at(budget, wall, now);
         assert!(first.ingress && first.exhausted);
@@ -1721,6 +1777,8 @@ mod tests {
             closing: Vec::new(),
             readiness_dirty: false,
             last_timer_sweep: wall,
+            listeners: HashMap::new(),
+            has_deferred_listener_arm: false,
         };
         // Deliver the seeded neighbour entries.
         stack.poll_owner_budget_at(64, wall, now);
@@ -1812,6 +1870,8 @@ mod tests {
         let mut stack = InetStack {
             iface, device: StackDevice::Dvm(device), sockets: SocketSet::new(Vec::new()),
             next_port: 50000, closing: Vec::new(), readiness_dirty: false, last_timer_sweep: wall,
+            listeners: HashMap::new(),
+            has_deferred_listener_arm: false,
         };
         let server = stack.add_tcp_socket();
         stack.sockets.get_mut::<tcp::Socket>(server).listen(6000).unwrap();

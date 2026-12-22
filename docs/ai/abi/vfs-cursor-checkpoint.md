@@ -28,8 +28,15 @@ That costs **4 synchronous IPCs per 64 KiB chunk** (2 kernelâ†”`vfsd`, 2 `vfsd`â
 | Handle kind | Live sequential cursor owner | Read wire path | Checkpoint model |
 | --- | --- | --- | --- |
 | `RemoteVfsHandleKind::File` (FAT, TmpFs, `/proc` snapshots) | **Kernel** (`RemoteVfsOpenDescription`) | Stateless `VFS_IPC_OP_PREAD64` / `VFS_IPC_OP_BULK_READ` | Settled at explicit settle points only; **0 checkpoints per read** |
-| `RemoteVfsHandleKind::Directory` | `vfsd` + `rootd` (unchanged) | `VFS_IPC_OP_GETDENTS64` + `VFS_IPC_OP_CURSOR_SETTLE` (`COMMIT`/`CANCEL`) | Unchanged: opaque directory cookies remain `vfsd`-owned |
+| `RemoteVfsHandleKind::Directory` | Kernel cursor for positioned opens, otherwise `vfsd` + `rootd` | `VFS_IPC_OP_GETDENTS64`, plus `VFS_IPC_OP_CURSOR_SETTLE` only for non-positioned opens | `vfsd` defines opaque cookies; positioned copyout commits the returned cookie under the kernel cursor gate |
 | `RemoteVfsHandleKind::Device` / `Inotify` | Non-seekable / stream (unchanged) | Compat virtual devices, `inputd`, or `VFS_IPC_OP_READ` (inotify) | No file-offset cursor |
+
+For cached path-backed directories, `vfsd` validates strictly increasing
+stream positions at fill and seeks past the supplied cookie, never an entry
+count. Mount overlays still shadow backing names and pending unlinks remain
+hidden. The mount-generation cache supplies routing and normalized path keys,
+not directory contents or mutation permissions. Rename rechecks permissions
+and the watched victim after dropping storage to acquire the drain gate.
 
 ### Kernel Open-Description State (`RemoteVfsOpenDescription`)
 

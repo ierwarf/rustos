@@ -1,11 +1,14 @@
 //! Owner: irreversible self-demotion under original physical Current/CPU custody.
 //! Boundary: masked CPU -> Current bank -> Terminal50/Identity51/Resources53 loan.
-//! Lifecycle: candidate -> original bank binding -> user check -> monotonic weight cap.
+//! Lifecycle: candidate -> original bank binding -> user check -> monotonic weight cap
+//!            -> best-effort USER_WORKLOAD_DOMAIN rebind (without resetting usage).
 //! Concurrency: no raw leaf spans class work; original bank and loan exclude reuse.
-//! Failure: unmasked/foreign CPU, missing bank/binding or kernel context refuse.
-//! Forbidden: scalar Current as lifetime grant, base promotion or donation revocation.
+//! Failure: unmasked/foreign CPU, missing bank/binding or kernel context refuse;
+//!          unavailable USER_WORKLOAD_DOMAIN leaves the base-class drop intact.
+//! Forbidden: scalar Current as lifetime grant, base promotion, usage reset or
+//!            donation revocation.
 //! Evidence: actual born Current resources; native CPU/IRQ entry remains modeled.
-use super::{runqueue, stack_resources, LOAD_WEIGHT_MASK, NICE_0_LOAD};
+use super::{execution_interval, runqueue, scheduling_runtime, stack_resources, LOAD_WEIGHT_MASK, NICE_0_LOAD};
 use crate::multitask::{cpu_local, current_identity as identity};
 use nucleus_core::util::lockdep::DispatchPreemption;
 
@@ -44,7 +47,32 @@ pub(super) fn demote_with(scope: &DispatchPreemption<'_>) -> bool {
     // Reply-scoped effective class/funding remains owned by the original ledger.
     let weight = runqueue::weight::value(pin.slot());
     runqueue::weight::replace(pin.slot(), (weight & LOAD_WEIGHT_MASK).min(NICE_0_LOAD));
+    rebind_own_domain_to_user(scope.cpu(), &pin, &context);
     true
+}
+
+fn rebind_own_domain_to_user(
+    cpu: usize,
+    pin: &identity::execution::BindingPin,
+    context: &super::TaskContext,
+) {
+    let sc = context.scheduling_context;
+    if !sc.is_bound_to(pin.id()) || sc.policy().is_none_or(|policy| policy.criticality == 0) {
+        return;
+    }
+    // Split accounting at the demotion boundary. Keep the original grant even
+    // when this last debit exhausts it: a fresh dispatch would be refused.
+    let rebound = execution_interval::with_own_funding_for_rebind(cpu, pin.slot(), pin.id(), |own| {
+        scheduling_runtime::rebind_to_user_domain(pin.slot(), sc.identity(), cpu, own)
+    });
+    if let Some(rebound) = rebound {
+        assert!(stack_resources::context::rebind_scheduling_context(
+            pin.slot(), pin.id(), sc.identity(), rebound.policy,
+            rebound.domain_slot, rebound.domain_generation,
+        ), "Current lost its bound scheduling context");
+        assert!(identity::publish_pager_charge(pin.slot(), pin.id(), rebound.stamp),
+            "Current lost its bound charge identity");
+    }
 }
 
 #[cfg(test)]

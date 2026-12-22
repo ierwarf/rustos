@@ -365,7 +365,12 @@ pub(in crate::multitask::scheduler) fn rehome_queued_frame(
         || owner.generation != frame.token.owner_generation {
         return RemoteWakeOutcome::Rejected;
     }
-    let mut source = RUN_QUEUES[source_cpu].inner.lock();
+    // Maintenance borrows a physical frame with IRQs masked. Never wait
+    // behind a busy (possibly host-descheduled) source while holding that
+    // reader. This is still speculative: no owner CAS or migration duty.
+    let Some(mut source) = RUN_QUEUES[source_cpu].inner.try_lock() else {
+        return RemoteWakeOutcome::Rejected;
+    };
     if !source.contains(slot) || !frame.is_current() { return RemoteWakeOutcome::Rejected; }
     let admitted = super::affinity_payload::with_rehome_admission(slot, target_cpu, None, || {
         // The original physical reader is still live here; this cannot spend

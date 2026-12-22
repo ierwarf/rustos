@@ -1239,6 +1239,26 @@ fn note_wait_under_lock(class: u8) {
 
 #[cfg(rustos_boot_image)]
 #[cold]
+fn write_raw_debugcon_line(bytes: &[u8]) {
+    for &byte in core::iter::once(&b'\n')
+        .chain(bytes.iter())
+        .chain(core::iter::once(&b'\n'))
+    {
+        // SAFETY: port 0xE9 is the debug console; a single byte write touches
+        // no memory or stack, preserves flags, and is ignored if absent.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0x00e9_u16,
+                in("al") byte,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+}
+
+#[cfg(rustos_boot_image)]
+#[cold]
 fn fail_ack_liveness_timeout(
     sender_cpu: usize,
     target: usize,
@@ -1258,8 +1278,9 @@ fn fail_ack_liveness_timeout(
     let sender_lock_class =
         nucleus_core::util::lockdep::first_held_spin_class_except(LockClass::TlbShootdown as u8);
     // The panic text below is lost when another CPU, blocked behind the lock
-    // this CPU still holds, panics concurrently and prints a nested panic. A
-    // lock-free debugcon line + milestone survive that.
+    // this CPU still holds, panics concurrently and prints a nested panic. Emit
+    // directly to port 0xE9 instead of `write_debugcon_only_line` so this fatal
+    // marker cannot be dropped under debugcon lock contention.
     let mut diag = StackLine::new();
     let _ = core::fmt::write(
         &mut diag,
@@ -1279,7 +1300,7 @@ fn fail_ack_liveness_timeout(
             sender_lock_class,
         ),
     );
-    crate::debug::write_debugcon_only_line(diag.as_bytes());
+    write_raw_debugcon_line(diag.as_bytes());
     crate::debug::record_milestone(
         crate::debug::LogCategory::Sched,
         "tlb-ack-liveness-timeout",

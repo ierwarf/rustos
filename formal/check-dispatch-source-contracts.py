@@ -364,7 +364,8 @@ ordered(body(maintenance, 'transfer'), ['frame_publication::pin_for_identity(tok
     'runqueue::rehome_queued_frame(&frame', 'drop(frame)', 'drop(pin)',
     'request_target_reschedule(cpu)'], 'original migration reader through mailbox, outside-leaf IPI')
 ordered(body(owner, 'rehome_queued_frame'), ['owner.generation != frame.token.owner_generation',
-    'RUN_QUEUES[source_cpu].inner.lock()', '!source.contains(slot) || !frame.is_current()',
+    'RUN_QUEUES[source_cpu].inner.try_lock()', 'return RemoteWakeOutcome::Rejected;',
+    '!source.contains(slot) || !frame.is_current()',
     'with_rehome_admission(slot, target_cpu, None', 'if !frame.is_current()',
     'transition(slot, owner, OwnerEvent::Rehome, Some(target_cpu))', 'source.remove(slot, weight)',
     'publish_load(&mut source)', 'drop(source)',
@@ -564,7 +565,7 @@ ordered(body(ledger, 'with_class_claim'), ['expected & 1 != 0', 'return None',
     'per-CPU class claim section validates the sequence after raising its indicator')
 ordered(body(ledger, 'begin_class_publication'), [
     'CLASS_PUBLICATION_SEQUENCE.fetch_add(1, Ordering::SeqCst)', 'for indicator in &CLASS_CLAIMS',
-    'while indicator.load(Ordering::Acquire) != 0'],
+    'while indicator.load(Ordering::SeqCst) != 0'],
     'class publisher makes the sequence odd before waiting out every claim section')
 ordered(body(ledger, 'publish_base_class'), ['DONATION_LEDGER.lock()',
     'begin_class_publication()', 'effect()', 'end_class_publication()'],
@@ -709,18 +710,22 @@ ordered(body((base / 'runqueue/ipc_handoff.rs').read_text(), 'publish_remote_wak
     'remote wait retirement follows the owner claim and precedes mailbox publication')
 ipc_ops_text = Path('kernel/compat/src/user/syscall/linux/ipc_ops.rs').read_text()
 enqueue_wake = body(ipc_ops_text, 'enqueue_wake_after_published')
-enqueue = body(ipc_ops_text, 'enqueue_call_and_wake_with_handles_for_task')
-ordered(enqueue, ['preemption_disabled()', 'held_spin_lock_depth()',
-    'ipc_call_admission::reserve(task_id)?', 'enqueue_endpoint_call_with_handles_priority_custody_in_group(',
-    'enqueue_wake_after_published('],
-    'actual IPC caller prepublication raw refusal and enqueue-before-wake order')
+enqueue = body(ipc_ops_text, 'publish_queued_call')
+ordered(enqueue, ['preemption_disabled()', 'held_spin_lock_depth()', 'payload().map_err(',
+    'ipc_call_admission::reserve(task_id)?', 'enqueue_endpoint_call_with_handles_priority_custody_owned(',
+    'admission.scheduling_context', 'multitask::current_user_job_charge_group()',
+    'Err((error, queue_full, rejected_req))', 'cancel_ipc_priority_reservation(task_id)',
+    'if !queue_full { return Err(LINUX_ENOMEM); }', 'req = rejected_req;'],
+    'common IPC publication refuses raw callers, reserves funding and retries only its own queue rejection')
+ordered(body(ipc_ops_text, 'enqueue_call_and_wake'), ['publish_queued_call(',
+    'enqueue_wake_after_published(', 'enqueued.reply', 'enqueued.receiver_to_wake', 'enqueued.receiver_owner_process'],
+    'ordinary wake consumes the publication receipt without another receiver lookup')
 ordered(enqueue_wake, ['multitask::commit_ipc_call_handoff(', 'endpoint.raw(), reply.raw(), task_id, receiver_task_id',
     'ipc_call_admission::refused_wake_can_keep_delivered_reply(', 'reply, task_id, donation_admitted',
     'cancel_reply_wait(reply, task_id, ReplyCancelReason::SchedulingCustody)'],
     'actual IPC caller prepublication raw refusal, independent receipt proof or exact bounded cancellation')
-ordered(body(ipc_ops_text, 'call_queued_and_wait_payload'), ['preemption_disabled()', 'held_spin_lock_depth()',
-    'ipc_call_admission::reserve(task_id)?', 'enqueue_endpoint_call_with_handles_priority_custody_owned(',
-    'enqueue_wake_after_published('],
+ordered(body(ipc_ops_text, 'call_queued_and_wait_payload'), ['publish_queued_call(',
+    'commit_fast_ipc_call_handoff_and_yield(', 'enqueue_wake_after_published('],
     'actual queued direct-switch IPC caller prepublication raw refusal and enqueue-before-wake/handoff')
 ordered(body(Path('kernel/compat/src/user/syscall/linux/ipc_call_admission.rs').read_text(),
     'refused_wake_can_keep_delivered_reply'), [

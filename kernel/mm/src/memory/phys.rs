@@ -117,6 +117,7 @@ pub(crate) const fn min_free_for(free_frames: usize) -> usize {
 
 
 mod frame_descriptor_ledger;
+pub(crate) use frame_descriptor_ledger::{DeferredDataRelease, remove_lazy_table_record};
 pub use frame_descriptor_ledger::{
     CowFrameKind, CowMappingClaim, DataClaim, DataLeafCensus, DataLeafRelease, SHARED_ALIAS_RUN_MAX,
     SharedAliasMode, SharedAliasRequest, SharedAliasRunError, SharedAliasTicket, bind_root_charge,
@@ -1083,33 +1084,63 @@ impl PhysAllocatorState {
     /// Clearing `used` before `cached` keeps a racing duplicate release
     /// rejected throughout the transition.
     fn return_to_central_locked(&mut self, frame_index: usize) {
-        const WORDS_PER_BLOCK: usize = ANON_HUGE_PAGE_COUNT / BITS_PER_WORD;
         let cached = self.geo.cached;
-        let mut freed_hot_huge_block = None;
         cache_custody::return_claim(
             frame_index,
             |frame| {
                 self.set_free(frame);
-                self.free_frames = self.free_frames.saturating_add(1);
-                self.next_hint = self.next_hint.min(frame);
-                let block = frame / ANON_HUGE_PAGE_COUNT;
-                if block >= 1 && block < self.huge_next_block {
-                    let word = frame / BITS_PER_WORD;
-                    if self.geo.used.load_word(word) == 0 {
-                        let first_word = block * WORDS_PER_BLOCK;
-                        if (first_word..first_word + WORDS_PER_BLOCK)
-                            .all(|w| self.geo.used.load_word(w) == 0)
-                        {
-                            freed_hot_huge_block = Some(block);
-                        }
-                    }
-                }
+                self.account_word_release(frame, 1);
             },
             |frame| cached.clear(frame),
         );
-        if let Some(block) = freed_hot_huge_block {
-            self.huge_next_block = self.huge_next_block.min(block);
+    }
+
+    /// All returned frames are in one bitmap word and hence one huge block.
+    fn account_word_release(&mut self, first: usize, count: usize) {
+        const WORDS_PER_BLOCK: usize = ANON_HUGE_PAGE_COUNT / BITS_PER_WORD;
+        self.free_frames = self.free_frames.saturating_add(count);
+        self.next_hint = self.next_hint.min(first);
+        let block = first / ANON_HUGE_PAGE_COUNT;
+        if block >= 1 && block < self.huge_next_block
+            && block < self.geo.frame_count / ANON_HUGE_PAGE_COUNT
+            && self.geo.used.load_word(first / BITS_PER_WORD) == 0
+        {
+            let start = block * WORDS_PER_BLOCK;
+            if (start..start + WORDS_PER_BLOCK).all(|w| self.geo.used.load_word(w) == 0) {
+                self.huge_next_block = block;
+            }
         }
+    }
+
+    /// The caller groups physically consecutive addresses within one word.
+    /// Refuse the entire group on any invalid key so the scalar path still
+    /// reports each individual failure and releases every valid neighbour.
+    fn try_free_word_run(&mut self, frames: &[PhysAddr]) -> bool {
+        if frames.len() < 2 || self.geo.cached.is_empty() {
+            return false;
+        }
+        let Ok(first) = self.geo.validate_release(frames[0]) else { return false };
+        let end = first + frames.len();
+        if end > self.geo.frame_count || !self.geo.contains_boot_usable_range(first, end) {
+            return false;
+        }
+        // A run starting inside the reserved bitmaps already failed above.
+        let bitmap = self.geo.bitmap_phys_start;
+        if frames[0].as_u64() < bitmap && end as u64 * PAGE_SIZE > bitmap {
+            return false;
+        }
+        let word = first / BITS_PER_WORD;
+        let mask = (u64::MAX >> (BITS_PER_WORD - frames.len())) << (first % BITS_PER_WORD);
+        let cached = self.geo.cached;
+        cache_custody::try_return_mask(cached.word(word), mask, || {
+            let used = self.geo.used.load_word(word);
+            if used & mask != mask {
+                return false;
+            }
+            self.store_used_word(word, used, used & !mask);
+            self.account_word_release(first, frames.len());
+            true
+        })
     }
 
     /// Refills a CPU cache one bitmap word at a time. Publish each cached bit
@@ -1150,12 +1181,21 @@ impl PhysAllocatorState {
         failures: &mut [(PhysAddr, FreeFrameError)],
     ) -> usize {
         let mut failed = 0;
-        for &phys in frames {
-            if let Err(err) = self.free_frame_locked(phys) {
-                if let Some(slot) = failures.get_mut(failed) {
-                    *slot = (phys, err);
+        const WORD_BYTES: u64 = BITS_PER_WORD as u64 * PAGE_SIZE;
+        for run in frames.chunk_by(|a, b| {
+            a.as_u64() + PAGE_SIZE == b.as_u64()
+                && a.as_u64() / WORD_BYTES == b.as_u64() / WORD_BYTES
+        }) {
+            if self.try_free_word_run(run) {
+                continue;
+            }
+            for &phys in run {
+                if let Err(err) = self.free_frame_locked(phys) {
+                    if let Some(slot) = failures.get_mut(failed) {
+                        *slot = (phys, err);
+                    }
+                    failed += 1;
                 }
-                failed += 1;
             }
         }
         failed
@@ -2422,6 +2462,32 @@ mod tests {
             filled,
             "a second rollback must reject every already-returned frame"
         );
+    }
+
+    #[test]
+    fn word_release_preserves_neighbour_claims_and_falls_back_at_reserved_or_free_bits() {
+        let mut bitmap = [0; 4];
+        let mut cached = [0; 4];
+        let mut state = test_state(&mut bitmap, 256, 0);
+        state.geo.cached = BitmapView::from_raw(cached.as_mut_ptr(), cached.len());
+        state.geo.bitmap_phys_start = 130 * PAGE_SIZE;
+        state.geo.bitmap_page_count = 1;
+        state.mark_range_used(0, 256);
+        state.free_frames = 0;
+        state.next_hint = 200;
+        assert!(!state.geo.cached.test_and_set(1));
+        assert!(!state.geo.cached.test_and_set(133));
+        let frames: alloc::vec::Vec<_> = (2..144).map(|i| PhysAddr::new(i * PAGE_SIZE)).collect();
+        let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 2];
+        assert_eq!(state.free_frames_locked(&frames, &mut failures), 2);
+        assert_eq!(failures[0], (PhysAddr::new(130 * PAGE_SIZE), FreeFrameError::BitmapBacking));
+        assert_eq!(failures[1], (PhysAddr::new(133 * PAGE_SIZE), FreeFrameError::AlreadyFree));
+        assert_eq!(state.free_frames, frames.len() - 2);
+        assert_eq!(state.next_hint, 2);
+        assert!(state.geo.cached.get(1) && state.geo.cached.get(133));
+        assert_eq!(state.free_frames_locked(&frames, &mut []), frames.len());
+        assert_eq!(state.free_frames, frames.len() - 2);
+        assert_index_matches_bitmap(&state);
     }
 
     #[test]

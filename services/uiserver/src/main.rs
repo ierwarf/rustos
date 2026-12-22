@@ -44,7 +44,7 @@ use app::{
     start_console_refresh_worker, start_launcher_program_loader, AppState, VisualUpdate,
     CURSOR_BLINK_INTERVAL, CURSOR_MOTION_SETTLE_INTERVAL,
 };
-use diagnostics::{install_panic_hook, log_frame_sample, log_slow_console_refresh, log_slow_runtime_refresh, log_slow_present, log_boot_stage, phase_result, log_pointer_moved_once, log_cursor_pipeline_sample, log_wayland_callback_only};
+use diagnostics::{install_panic_hook, log_frame_sample, log_slow_console_refresh, log_slow_runtime_refresh, log_slow_present, log_boot_stage, phase_result, log_pointer_moved_once};
 use loop_timing::{log_slow_loop_iteration, LoopPhaseTimings};
 use render::start_desktop_background_loader;
 use render::{render_boot_frame, render_frame, render_rect};
@@ -344,13 +344,14 @@ fn apply_ready_desktop_backgrounds(
 fn present_drawable_update(
     state: &mut AppState,
     drawable_update: &VisualUpdate,
+    interactive: bool,
 ) -> Result<PresentUpdateResult, i32> {
     if !drawable_update.needs_full_redraw && drawable_update.partial_rects().is_empty() {
         return Ok(PresentUpdateResult::Idle);
     }
 
     let gpu_started = Instant::now();
-    match state.present_gpu_update(drawable_update.scene_dirty()) {
+    match state.present_gpu_update(drawable_update.scene_dirty(), interactive) {
         Ok(Some(stats)) => {
             let elapsed = gpu_started.elapsed();
             let rect_count = stats.damage_rects.max(1);
@@ -555,7 +556,6 @@ fn drain_extra_input(
 
 #[allow(clippy::too_many_arguments)]
 fn commit_rendered_update(
-    phase: &str,
     state: &AppState,
     pending_update: &mut VisualUpdate,
     deferred_update: VisualUpdate,
@@ -569,7 +569,6 @@ fn commit_rendered_update(
     let previous_presented_cursor_y = *presented_cursor_y;
     let cursor_moved = previous_presented_cursor_x != state.cursor_x
         || previous_presented_cursor_y != state.cursor_y;
-    let deferred_rects = deferred_update.partial_rects().len();
     pending_update.clear();
     pending_update.absorb(deferred_update);
     *presented_cursor_x = state.cursor_x;
@@ -577,16 +576,6 @@ fn commit_rendered_update(
     if cursor_moved {
         *cursor_moves_window = cursor_moves_window.saturating_add(1);
         log_pointer_moved_once(state);
-        log_cursor_pipeline_sample(
-            phase,
-            state,
-            pending_update,
-            deferred_rects,
-            previous_presented_cursor_x,
-            previous_presented_cursor_y,
-            cursor_moved,
-            true,
-        );
     }
 }
 
@@ -674,6 +663,29 @@ fn run() -> Result<(), i32> {
     sys::publish_display_policy_metadata(state.display);
     diag_line("uiserver: run initialize done");
     log_boot_stage(boot_started, "initialize");
+    // The reader is live. Keep one input timeline across the invitation and
+    // steady-state dispatch, including pending damage and the first timestamp.
+    let mut pending_update = VisualUpdate::default();
+    if !state.gpu_admits_cpu_present() {
+        pending_update.request_full();
+    }
+    let mut presented_cursor_x = state.cursor_x;
+    let mut presented_cursor_y = state.cursor_y;
+    let mut input_events_window = 0_u64;
+    let mut last_input_processed_at = None;
+    let mut input_awaiting_present = None;
+    let mut max_input_gap_ms_window = 0_u64;
+    let watchdog = UiLoopWatchdog::start(boot_started);
+    let mut boot_input = app::InputProcessingResult::default();
+    let mut boot_timings = LoopPhaseTimings::default();
+    let mut drain_boot_input = |state: &mut AppState| {
+        drain_extra_input(
+            state, &mut wayland, &input_events, &watchdog, &mut boot_input,
+            &mut pending_update, &mut input_events_window, &mut last_input_processed_at,
+            &mut max_input_gap_ms_window, &mut input_awaiting_present, &mut boot_timings,
+        )
+    };
+    drain_boot_input(&mut state)?;
     boot_line("uiserver: desktop background worker spawn begin");
     let desktop_background = start_desktop_background_loader(
         state.surface.width as usize,
@@ -682,7 +694,8 @@ fn run() -> Result<(), i32> {
     boot_line("uiserver: desktop background worker spawn done");
     boot_line("uiserver: boot frame begin");
     diag_line("uiserver: boot frame begin");
-    render_boot_frame(&mut state);
+    render_boot_frame(&mut state, &mut drain_boot_input)?;
+    drain_boot_input(&mut state)?;
     log_frame_sample("boot", &mut state);
     diag_line("uiserver: boot frame done");
     boot_line("uiserver: boot frame done");
@@ -690,30 +703,21 @@ fn run() -> Result<(), i32> {
     diag_line("uiserver: first present begin");
     boot_line("uiserver: first present begin");
     let first_present_started = Instant::now();
-    state.present()?;
-    diag_line("uiserver: first present done");
-    boot_line("uiserver: first present done");
-    log_boot_stage(first_present_started, "first_present");
+    let mut boot_present = if state.gpu_admits_cpu_present() {
+        state.present()?;
+        log_boot_stage(first_present_started, "first_present");
+        None
+    } else {
+        Some(state.start_boot_present()?)
+    };
 
-    // GPU admission and atlas construction already belong to the bootstrap
-    // worker. Do one nonblocking handoff check, then publish UI readiness and
-    // let the normal event loop consume the eventual completion. Polling here
-    // used to yield every millisecond for the full activation budget; on SMP
-    // that manufactured thousands of software-scheduler entries before the
-    // runtime could launch the first desktop client. Waiting/Active still
-    // forbid a CPU full-scene fallback and retain the last valid front.
-    let gpu_initialized = state.poll_gpu_completions()?;
-    let background_ready = apply_ready_desktop_backgrounds(&mut state, &desktop_background);
-    if gpu_initialized || background_ready {
-        let _ = state.present_gpu_update(true)?;
-    }
-
+    // The first GPU submission follows the ordinary input drain and retry
+    // path, too. An eager submit here could block the entire reader queue
+    // and treated a valid activation EAGAIN as a fatal startup error.
     diag_line("uiserver: post-present init begin");
-    let mut pending_update = VisualUpdate::default();
+    drain_boot_input(&mut state)?;
     let mut drawable_update = VisualUpdate::default();
     let mut split_scratch = Vec::new();
-    let mut presented_cursor_x = state.cursor_x;
-    let mut presented_cursor_y = state.cursor_y;
     // The runtime link (ready notification and running-set watch) runs on its
     // own worker under the `Runtime` dependency's retry policy; nothing on this
     // thread waits for runtimed.
@@ -723,7 +727,9 @@ fn run() -> Result<(), i32> {
     sys::mark_display_policy_ready();
     diag_line("uiserver: post-present init done");
     log_boot_stage(boot_started, "post_present_init");
+    drain_boot_input(&mut state)?;
     let launcher_programs = start_launcher_program_loader();
+    drain_boot_input(&mut state)?;
     let console_refreshes = start_console_refresh_worker(ui_wait.sender());
     let mut next_cursor_blink = Instant::now() + CURSOR_BLINK_INTERVAL;
     let mut next_cursor_motion_settle = Instant::now() + CURSOR_MOTION_SETTLE_INTERVAL;
@@ -736,13 +742,7 @@ fn run() -> Result<(), i32> {
     let mut total_loop_count = 0_u64;
     let mut frames_rendered_window = 0_u64;
     let mut cursor_moves_window = 0_u64;
-    let mut input_events_window = 0_u64;
-    let mut last_input_processed_at: Option<Instant> = None;
-    // Armed by the first input-bearing iteration since the last present,
-    // disarmed by the present that carries it. See the arming site.
-    let mut input_awaiting_present: Option<Instant> = None;
-    let mut max_input_gap_ms_window = 0_u64;
-    let watchdog = UiLoopWatchdog::start(boot_started);
+    drain_boot_input(&mut state)?;
 
     sys::debug_line("uiserver: main loop entered");
     'main_loop: loop {
@@ -765,7 +765,20 @@ fn run() -> Result<(), i32> {
         };
 
         let gpu_completion_started = Instant::now();
-        if phase_result("gpu-completion", state.poll_gpu_completions())? {
+        if let Some(pending) = &boot_present {
+            match pending.try_recv() {
+                Ok(result) => {
+                    phase_result("boot-present", result)?;
+                    boot_present = None;
+                    diag_line("uiserver: first present done");
+                    boot_line("uiserver: first present done");
+                    log_boot_stage(first_present_started, "first_present");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(libc::EIO),
+            }
+        }
+        if boot_present.is_none() && phase_result("gpu-completion", state.poll_gpu_completions())? {
             pending_update.request_full();
         }
         phase_timings.gpu_completion = gpu_completion_started.elapsed();
@@ -852,7 +865,8 @@ fn run() -> Result<(), i32> {
             cursor_before_input != (state.cursor_x, state.cursor_y),
         );
         pending_update.absorb(std::mem::take(&mut input.visual_update));
-        // MEASUREMENT: input consumption to the next accepted display submit
+        // Keep input urgency through backpressure, independently of whether
+        // profiling is enabled. Measure up to the next accepted display submit
         // for inputs that actually produce compositor visual work (cursor
         // motion, drag/resize, focus/chrome updates, console scroll/reveal).
         // Non-visual inputs forwarded to clients (e.g. launcher clicks, key
@@ -902,16 +916,7 @@ fn run() -> Result<(), i32> {
                 update.add_partial_rect(focus_dirty);
                 pending_update.absorb(update);
             }
-            let collect_geometry = display_presented
-                && pending_update.is_empty()
-                && diagnostics::wayland_callback_only_log_pending();
-            let frame_callback_work = wayland.pending_frame_callback_work(collect_geometry);
-            wayland_callback_pending = frame_callback_work.is_some();
-            if collect_geometry {
-                if let Some(rect) = frame_callback_work.filter(|rect| !rect.is_empty()) {
-                    log_wayland_callback_only(&state, rect);
-                }
-            }
+            wayland_callback_pending = wayland.pending_frame_callback_work(false).is_some();
             if wayland_callbacks.take(Instant::now(), display_presented, wayland_callback_pending) {
                 wayland.consume_frame_callback_permit();
                 wayland_callback_pending = false;
@@ -1046,26 +1051,32 @@ fn run() -> Result<(), i32> {
         phase_timings.cursor = cursor_phase_started.elapsed();
 
         let main_present_started = Instant::now();
-        log_cursor_pipeline_sample(
-            "main-present-ready",
-            &state,
-            &drawable_update,
-            0,
-            presented_cursor_x,
-            presented_cursor_y,
-            state.cursor_x != presented_cursor_x || state.cursor_y != presented_cursor_y,
-            false,
-        );
         watchdog.enter(UI_PHASE_MAIN_PRESENT);
         let mut backpressured = false;
-        let rendered = match phase_result(
-            "main-present",
-            present_drawable_update(&mut state, &drawable_update),
-        )? {
+        // The cold GPU desktop has no live predecessor. Build its rail and
+        // launcher tiles one step per input turn, even under continuous input.
+        let cold_chrome = !state.display_has_submitted()
+            && state.desktop_cache.background_valid
+            && !state.desktop_cache.chrome_valid;
+        let present = if cold_chrome {
+            if state.desktop_cache.background_pixels.len()
+                != (state.surface.width as usize).saturating_mul(state.surface.height as usize)
+            {
+                return Err(libc::EINVAL);
+            }
+            if render::step_desktop_chrome_build(&mut state) {
+                pending_update.request_full();
+            }
+            Ok(PresentUpdateResult::Backpressured)
+        } else if boot_present.is_some() {
+            Ok(PresentUpdateResult::Backpressured)
+        } else {
+            present_drawable_update(&mut state, &drawable_update, input_awaiting_present.is_some())
+        };
+        let rendered = match phase_result("main-present", present)? {
             PresentUpdateResult::Rendered { deferred_update } => {
                 note_present_step(PRESENT_STEP_COMMIT);
                 commit_rendered_update(
-                    "main-present",
                     &state,
                     &mut pending_update,
                     deferred_update,
@@ -1079,7 +1090,7 @@ fn run() -> Result<(), i32> {
             }
             PresentUpdateResult::StaleSurface => {
                 note_present_step(PRESENT_STEP_NONE);
-        watchdog.leave();
+                watchdog.leave();
                 pending_update.request_full();
                 continue 'main_loop;
             }
@@ -1224,7 +1235,7 @@ fn run() -> Result<(), i32> {
                 pending_update.request_full();
             }
         }
-        let background_slice_ready = (state.display_has_presented()
+        let background_slice_ready = cold_chrome || (state.display_has_presented()
             && state.desktop_cache.has_pending_chrome_build())
             || state.has_pending_desktop_patch_ready();
         let sleep_started = Instant::now();
@@ -1279,9 +1290,9 @@ fn run() -> Result<(), i32> {
             if state.cursor_motion_active() {
                 sleep_deadline = sleep_deadline.min(next_cursor_motion_settle);
             }
-            if backpressure_wait {
+            if backpressure_wait && boot_present.is_none() {
                 let retry_deadline = state
-                    .gpu_retry_deadline(now)
+                    .gpu_retry_deadline(now, input_awaiting_present.is_some())
                     .unwrap_or(now + DISPLAY_BACKPRESSURE_RETRY_DELAY);
                 sleep_deadline = sleep_deadline.min(retry_deadline);
             }
@@ -1310,7 +1321,6 @@ fn run() -> Result<(), i32> {
                 input.backlog_remaining,
             );
         }
-        loop_timing::log_frame_sample(&phase_timings, iteration_elapsed);
         profile::maybe_emit();
     }
 }

@@ -1,0 +1,17 @@
+C FrameCacheHandbackMask
+"try_return_mask frees a 2-bit run (mask 3) while unrelated bit 4 stays held; clearing cached with fetch_and(4, Release) publishes both cleared used bits to a concurrent scalar AcqRel claimer of bit 1"
+{ used0=1; used1=1; cached=7; }
+
+P0(atomic_int *used0, atomic_int *used1, atomic_int *cached) {
+    atomic_store_explicit(used0, 0, memory_order_relaxed);
+    atomic_store_explicit(used1, 0, memory_order_relaxed);
+    atomic_fetch_and_explicit(cached, 4, memory_order_release);
+}
+
+P1(atomic_int *used0, atomic_int *used1, atomic_int *cached) {
+    int prior = atomic_fetch_or_explicit(cached, 1, memory_order_acq_rel);
+    int live0 = atomic_load_explicit(used0, memory_order_relaxed);
+    int live1 = atomic_load_explicit(used1, memory_order_relaxed);
+}
+
+exists (1:prior=4 /\ (1:live0=1 \/ 1:live1=1))

@@ -11,6 +11,17 @@ tools/build-cloud-hypervisor.sh
 ```
 
 That script applies [v55.0-rustos.patch](../../../tools/cloud-hypervisor/v55.0-rustos.patch) (inter-VM `ivshmem-doorbell`, `fw_cfg`, `virtio-gpu` + `libvirglrenderer` with `virgl_renderer_get_fd_for_texture2` DMA-BUF export + screendump, `virtio-input`, and GPU/input thread seccomp rules) to pinned v55.0 sources and compiles [rustos-ch-display.c](../../../tools/rustos-ch-display.c) (`GTK3` `GtkGLArea` Desktop GL / GLES2 DMA-BUF viewer + keyboard/tablet input forwarding). Use `CLOUDHV.fd` from that directory rather than QEMU `OVMF.fd`.
+The same build applies `tools/cloud-hypervisor/debugcon-page.patch`. With the
+standard 0xe9 debug console only, `inl(0xea)` returns the little-endian `RDB1`
+signature. `outl(0xea, pfn)` asks the VMM to snapshot one 4 KiB page of this
+VM's RAM, validate its little-endian u32 length (0–4092), then write exactly
+that many following bytes to the same sink before returning. There is no host
+pointer, guest writeback or asynchronous loan. The guest uses one permanently
+aligned image page under sink custody. Unsupported VMMs, early boot and
+lock-free emergency output use the unchanged 0xe9 byte stream. An older VMM
+can still boot a new image; rebuild the VMM for bulk transport. A viewer-only
+build does not install the extension.
+
 `tools/build-cloud-hypervisor.sh --display-only` refreshes just the host viewer
 without rebuilding the VMM or the Linux DVM.
 

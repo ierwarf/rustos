@@ -1180,9 +1180,7 @@ fn map_library_alias(
     };
     match mapped {
         Ok(result) => {
-            if lazy.is_some() {
-                crate::library_cache::note_lazy_map(alias_pages);
-            } else {
+            if lazy.is_none() {
                 crate::library_cache::note_alias_map(alias_pages);
             }
             Ok(Some(result))

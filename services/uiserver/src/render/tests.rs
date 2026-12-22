@@ -1042,6 +1042,48 @@ fn focus_only_console_repaint_benchmark() {
 }
 
 #[test]
+fn relayout_defers_only_an_exact_desktop_predecessor() {
+    use super::{AtlasRegionEntry, AtlasRegionKind, desktop_for_relayout};
+    let old = AtlasRegionEntry {
+        atlas_rect: Rect { x: 1, y: 1, width: 64, height: 48 },
+        source_rect: Rect { x: 0, y: 0, width: 64, height: 48 },
+        content_version: 2,
+        kind: AtlasRegionKind::Desktop,
+    };
+    let next = AtlasRegionEntry { content_version: 3, ..old };
+    assert_eq!(desktop_for_relayout(None, next), next);
+    assert_eq!(desktop_for_relayout(Some(&[old]), next), old);
+    for other in [
+        AtlasRegionEntry { kind: AtlasRegionKind::Dock, ..old },
+        AtlasRegionEntry { source_rect: Rect { x: 1, ..old.source_rect }, ..old },
+        AtlasRegionEntry { atlas_rect: Rect { y: 2, ..old.atlas_rect }, ..old },
+    ] {
+        assert_eq!(desktop_for_relayout(Some(&[other]), next), next);
+    }
+}
+
+#[test]
+fn first_chrome_reuses_the_worker_seed_and_commits_only_after_the_last_slice() {
+    let pixels = vec![0x0033_2211; 64 * 48];
+    let seed = pixels.as_ptr();
+    let mut cache = crate::app::DesktopSurfaceCache {
+        width: 64, height: 48, background_valid: true, clean_substrate: true,
+        background_pixels: pixels.clone(), pixels, ..Default::default()
+    };
+    assert!(!super::step_desktop_chrome_build_into(&mut cache, 64, 48, &[]));
+    assert!(!cache.fully_valid());
+    assert!(!cache.clean_substrate);
+    assert_eq!(cache.pending_chrome_build.as_ref().unwrap().pixels.as_ptr(), seed);
+    for _ in 0..12 {
+        if super::step_desktop_chrome_build_into(&mut cache, 64, 48, &[]) { break; }
+        assert_eq!(cache.content_version, 0);
+    }
+    assert!(cache.fully_valid());
+    assert_eq!(cache.content_version, 1);
+    assert_eq!(cache.pixels.as_ptr(), seed);
+}
+
+#[test]
 fn staged_desktop_chrome_build_keeps_live_cache_valid_until_commit() {
     let old_bg = vec![0x0011_2233_u32; 64 * 48];
     let old_pixels = vec![0x00aa_bbcc_u32; 64 * 48];
@@ -1070,6 +1112,9 @@ fn staged_desktop_chrome_build_keeps_live_cache_valid_until_commit() {
         rail: None,
     });
 
+    assert!(!super::step_desktop_chrome_build_into(&mut cache, 64, 48, &[]));
+    // A launcher refresh during the background upgrade must not discard it.
+    cache.queue_chrome_rebuild();
     let mut steps = 0;
     let mut completed = false;
     while !completed && steps < 64 {
@@ -1100,5 +1145,306 @@ fn chrome_version_mix_separates_versions_from_layout_signature() {
     assert_eq!(
         super::mix_chrome_version(layout, 2),
         super::mix_chrome_version(layout, 2)
+    );
+}
+
+fn cursor_test_atlas() -> GpuTextureCapability {
+    GpuTextureCapability {
+        token: 1,
+        generation: 1,
+        content_epoch: 1,
+        binding_slot: 0,
+        width: 2048,
+        height: 2048,
+        stride_bytes: 2048 * 4,
+    }
+}
+
+fn cursor_test_source_rect() -> Rect {
+    Rect {
+        x: 317,
+        y: 409,
+        width: super::CURSOR_TEXTURE_SIZE,
+        height: super::CURSOR_TEXTURE_SIZE,
+    }
+}
+
+fn full_cursor_layer_reference(
+    atlas: GpuTextureCapability,
+    source_rect: Rect,
+    cursor_x: u32,
+    cursor_y: u32,
+    output_width: u32,
+    output_height: u32,
+) -> Option<GpuSceneLayer> {
+    let radius = super::CURSOR_VISUAL_RADIUS as i64;
+    let left = i64::from(cursor_x) - radius;
+    let top = i64::from(cursor_y) - radius;
+    let right = left + super::CURSOR_TEXTURE_SIZE as i64;
+    let bottom = top + super::CURSOR_TEXTURE_SIZE as i64;
+    let visible_left = left.max(0);
+    let visible_top = top.max(0);
+    let visible_right = right.min(i64::from(output_width));
+    let visible_bottom = bottom.min(i64::from(output_height));
+    if visible_left >= visible_right || visible_top >= visible_bottom {
+        return None;
+    }
+    let source = Rect {
+        x: source_rect.x + usize::try_from(visible_left - left).ok()?,
+        y: source_rect.y + usize::try_from(visible_top - top).ok()?,
+        width: usize::try_from(visible_right - visible_left).ok()?,
+        height: usize::try_from(visible_bottom - visible_top).ok()?,
+    };
+    Some(GpuSceneLayer {
+        destination: Rect {
+            x: usize::try_from(visible_left).ok()?,
+            y: usize::try_from(visible_top).ok()?,
+            width: source.width,
+            height: source.height,
+        },
+        opacity: u8::MAX,
+        source_over: true,
+        transform: GpuLayerTransform::flat(),
+        kind: GpuLayerKind::Texture {
+            region: GpuTextureRegion {
+                atlas,
+                source_rect: source,
+            },
+        },
+    })
+}
+
+fn assert_cursor_layer_pixel_equivalent(
+    motion: crate::app::CursorMotion,
+    cursor_x: u32,
+    cursor_y: u32,
+    output_width: u32,
+    output_height: u32,
+) {
+    let atlas = cursor_test_atlas();
+    let atlas_rect = cursor_test_source_rect();
+    let size = super::CURSOR_TEXTURE_SIZE;
+    let mut pixels = vec![0_u32; size * size];
+    assert!(crate::canvas::render_cursor_bgra(&mut pixels, motion));
+
+    let tight = super::gpu_cursor_layer(
+        atlas,
+        atlas_rect,
+        cursor_x,
+        cursor_y,
+        output_width,
+        output_height,
+        motion,
+    );
+    let reference = full_cursor_layer_reference(
+        atlas,
+        atlas_rect,
+        cursor_x,
+        cursor_y,
+        output_width,
+        output_height,
+    );
+    let sample_at = |layer: Option<GpuSceneLayer>, sx: usize, sy: usize| -> u32 {
+        let Some(layer) = layer else {
+            return 0;
+        };
+        if !layer.destination.contains(sx as u32, sy as u32) {
+            return 0;
+        }
+        let region = match layer.kind {
+            GpuLayerKind::Texture { region } => region,
+            _ => panic!("expected textured cursor layer"),
+        };
+        assert_eq!(region.atlas, atlas);
+        assert_eq!(region.source_rect.width, layer.destination.width);
+        assert_eq!(region.source_rect.height, layer.destination.height);
+        assert_eq!(layer.opacity, u8::MAX);
+        assert!(layer.source_over);
+        assert_eq!(layer.transform, GpuLayerTransform::flat());
+        let local_x = region.source_rect.x + (sx - layer.destination.x) - atlas_rect.x;
+        let local_y = region.source_rect.y + (sy - layer.destination.y) - atlas_rect.y;
+        assert!(local_x < size && local_y < size);
+        pixels[local_y * size + local_x]
+    };
+
+    if let Some(ref_layer) = reference {
+        let dst = ref_layer.destination;
+        for sy in dst.y..dst.y + dst.height {
+            for sx in dst.x..dst.x + dst.width {
+                assert_eq!(
+                    sample_at(tight, sx, sy),
+                    sample_at(reference, sx, sy),
+                    "pixel mismatch for {motion:?} cursor=({cursor_x},{cursor_y}) at ({sx},{sy})"
+                );
+            }
+        }
+    } else {
+        assert!(tight.is_none());
+    }
+    if let Some(tight_layer) = tight {
+        let region = match tight_layer.kind {
+            GpuLayerKind::Texture { region } => region,
+            _ => panic!("expected textured cursor layer"),
+        };
+        assert!(region.source_rect.x >= atlas_rect.x);
+        assert!(region.source_rect.y >= atlas_rect.y);
+        assert!(region.source_rect.x + region.source_rect.width <= atlas_rect.x + atlas_rect.width);
+        assert!(
+            region.source_rect.y + region.source_rect.height <= atlas_rect.y + atlas_rect.height
+        );
+    }
+}
+
+#[test]
+fn gpu_cursor_layer_emits_tight_bounds_with_margin_and_hotspot_alignment() {
+    let atlas = cursor_test_atlas();
+    let atlas_rect = cursor_test_source_rect();
+    let motion = crate::app::CursorMotion::stationary();
+    let bounds = crate::canvas::cursor_raster_bounds(motion);
+    let layer = super::gpu_cursor_layer(atlas, atlas_rect, 640, 360, 1280, 720, motion)
+        .expect("cursor inside output should emit a layer");
+    let region = match layer.kind {
+        GpuLayerKind::Texture { region } => region,
+        _ => panic!("expected textured cursor layer"),
+    };
+    let expected_lx = bounds.x.saturating_sub(1);
+    let expected_ly = bounds.y.saturating_sub(1);
+    let expected_r = (bounds.x + bounds.width + 1).min(super::CURSOR_TEXTURE_SIZE);
+    let expected_b = (bounds.y + bounds.height + 1).min(super::CURSOR_TEXTURE_SIZE);
+    let expected_w = expected_r - expected_lx;
+    let expected_h = expected_b - expected_ly;
+    assert_eq!(region.source_rect.x, atlas_rect.x + expected_lx);
+    assert_eq!(region.source_rect.y, atlas_rect.y + expected_ly);
+    assert_eq!(region.source_rect.width, expected_w);
+    assert_eq!(region.source_rect.height, expected_h);
+    assert!(
+        expected_w * expected_h < super::CURSOR_TEXTURE_SIZE * super::CURSOR_TEXTURE_SIZE / 4,
+        "stationary cursor quad must be dramatically smaller than full 217x217 quad"
+    );
+    let radius = super::CURSOR_VISUAL_RADIUS;
+    assert_eq!(layer.destination.x, 640 - radius + expected_lx);
+    assert_eq!(layer.destination.y, 360 - radius + expected_ly);
+    assert_eq!(layer.destination.width, expected_w);
+    assert_eq!(layer.destination.height, expected_h);
+    // Hotspot (640, 360) must map to atlas center (radius, radius).
+    assert!(layer.destination.contains(640, 360));
+    let hot_sx = region.source_rect.x + (640 - layer.destination.x);
+    let hot_sy = region.source_rect.y + (360 - layer.destination.y);
+    assert_eq!(hot_sx, atlas_rect.x + radius);
+    assert_eq!(hot_sy, atlas_rect.y + radius);
+    assert_cursor_layer_pixel_equivalent(motion, 640, 360, 1280, 720);
+}
+
+#[test]
+fn gpu_cursor_layer_clips_edges_and_matches_full_quad_for_motion_blur() {
+    let motions = [
+        crate::app::CursorMotion::stationary(),
+        crate::app::CursorMotion {
+            dx: 4,
+            dy: -3,
+            sprite_index: 5,
+        },
+        crate::app::CursorMotion {
+            dx: -12,
+            dy: 7,
+            sprite_index: 25,
+        },
+        crate::app::CursorMotion {
+            dx: 1,
+            dy: 9,
+            sprite_index: 60,
+        },
+    ];
+    for motion in motions {
+        for (cx, cy) in [(0, 0), (1, 15), (640, 360), (1279, 719), (1260, 0), (0, 710)] {
+            assert_cursor_layer_pixel_equivalent(motion, cx, cy, 1280, 720);
+        }
+    }
+    // Off-screen cursor emits no layer.
+    let atlas = cursor_test_atlas();
+    let atlas_rect = cursor_test_source_rect();
+    let stationary = crate::app::CursorMotion::stationary();
+    assert!(
+        super::gpu_cursor_layer(
+            atlas,
+            atlas_rect,
+            1280 + super::CURSOR_VISUAL_RADIUS as u32 + 5,
+            360,
+            1280,
+            720,
+            stationary,
+        )
+        .is_none()
+    );
+    // Just past the right edge where the full 217x217 padding would overlap
+    // the output, but the tight cursor quad is completely off-screen.
+    let bounds = crate::canvas::cursor_raster_bounds(stationary);
+    let tight_left_from_hot = super::CURSOR_VISUAL_RADIUS as i64 - bounds.x.saturating_sub(1) as i64;
+    let just_offscreen_x = (1280_i64 + tight_left_from_hot) as u32;
+    assert!(
+        just_offscreen_x < 1280 + super::CURSOR_VISUAL_RADIUS as u32,
+        "test setup must fall inside the old full-quad overhang"
+    );
+    assert!(
+        super::gpu_cursor_layer(atlas, atlas_rect, just_offscreen_x, 360, 1280, 720, stationary)
+            .is_none()
+    );
+}
+
+#[test]
+fn gpu_cursor_layer_returns_none_for_empty_bounds_or_output() {
+    let atlas = cursor_test_atlas();
+    let atlas_rect = cursor_test_source_rect();
+    let full_bounds = Rect {
+        x: 50,
+        y: 50,
+        width: 20,
+        height: 20,
+    };
+    assert!(
+        super::gpu_cursor_layer_for_bounds(atlas, atlas_rect, 100, 100, 1280, 720, Rect::empty())
+            .is_none()
+    );
+    assert!(
+        super::gpu_cursor_layer_for_bounds(atlas, atlas_rect, 100, 100, 0, 720, full_bounds)
+            .is_none()
+    );
+    assert!(
+        super::gpu_cursor_layer_for_bounds(atlas, atlas_rect, 100, 100, 1280, 0, full_bounds)
+            .is_none()
+    );
+    assert!(
+        super::gpu_cursor_layer_for_bounds(
+            atlas,
+            Rect {
+                x: 10,
+                y: 10,
+                width: 0,
+                height: 0,
+            },
+            100,
+            100,
+            1280,
+            720,
+            full_bounds,
+        )
+        .is_none()
+    );
+    assert!(
+        super::gpu_cursor_layer_for_bounds(
+            atlas,
+            atlas_rect,
+            100,
+            100,
+            1280,
+            720,
+            Rect {
+                x: super::CURSOR_TEXTURE_SIZE,
+                y: super::CURSOR_TEXTURE_SIZE,
+                width: 10,
+                height: 10,
+            },
+        )
+        .is_none()
     );
 }

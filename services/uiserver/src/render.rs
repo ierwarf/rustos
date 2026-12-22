@@ -17,8 +17,8 @@ use crate::app::{
     DesktopSurfaceCache, WindowId,
 };
 use crate::canvas::{
-    CURSOR_TEXTURE_SIZE, CURSOR_VISUAL_RADIUS, Rect, SurfaceCanvas, cursor_raster_key,
-    render_cursor_bgra_strided,
+    CURSOR_TEXTURE_SIZE, CURSOR_VISUAL_RADIUS, Rect, SurfaceCanvas, cursor_raster_bounds,
+    cursor_raster_key, render_cursor_bgra_strided,
 };
 use crate::gpu_scene::{
     AtlasLayoutPacker, GpuAtlasPacker, GpuExternalVirglRegion, GpuLayerKind, GpuLayerTransform,
@@ -235,6 +235,21 @@ pub(super) fn padded_outer_rect(inner: Rect) -> Rect {
         width: inner.width.saturating_add(AtlasLayoutPacker::PADDING * 2),
         height: inner.height.saturating_add(AtlasLayoutPacker::PADDING * 2),
     }
+}
+
+/// A window relayout can coincide with a new wallpaper. The full desktop
+/// is always packed first. Keep its actual predecessor version only when
+/// both its source and its atlas placement match exactly. The submitter
+/// schedules the outstanding version through the bounded desktop patcher.
+fn desktop_for_relayout(
+    retained: Option<&[AtlasRegionEntry]>,
+    next: AtlasRegionEntry,
+) -> AtlasRegionEntry {
+    retained.unwrap_or_default().iter().copied().find(|previous| {
+        previous.kind == AtlasRegionKind::Desktop
+            && previous.atlas_rect == next.atlas_rect
+            && previous.source_rect == next.source_rect
+    }).unwrap_or(next)
 }
 
 pub(super) fn classify_retained_atlas_region(
@@ -720,12 +735,12 @@ fn build_full_gpu_atlas_scene(
     let mut changed_outer_rects = Vec::new();
     let mut border_only_rects = Vec::new();
 
-    let desktop_entry = AtlasRegionEntry {
+    let desktop_entry = desktop_for_relayout(retained_regions, AtlasRegionEntry {
         atlas_rect: desktop_source_rect,
         source_rect: desktop_dest,
         kind: AtlasRegionKind::Desktop,
         content_version: state.desktop_cache.content_version,
-    };
+    });
     region_entries.push(desktop_entry);
     match classify_retained_atlas_region(retained_regions, &desktop_entry) {
         RetainedAtlasAction::ReuseAll => {}
@@ -1199,7 +1214,8 @@ pub(crate) fn gpu_scene_layout_signature(state: &AppState, cropped: bool) -> u64
             }
         }
     }
-    mix(state.launcher_programs.len() as u64);
+    // Launcher tiles are baked into desktop chrome, not window geometry.
+    // Its committed chrome_version covers count, title and icon changes.
     if cropped {
         for window in &state.wayland_windows {
             let outer = wayland_window_outer_rect(window);
@@ -2262,19 +2278,50 @@ pub(crate) fn update_gpu_cursor_texture(
     Ok(())
 }
 
-pub(crate) fn gpu_cursor_layer(
+fn gpu_cursor_layer_for_bounds(
     atlas: GpuTextureCapability,
     source_rect: Rect,
     cursor_x: u32,
     cursor_y: u32,
     output_width: u32,
     output_height: u32,
+    local_bounds: Rect,
 ) -> Option<GpuSceneLayer> {
+    let full_local = Rect {
+        x: 0,
+        y: 0,
+        width: source_rect.width,
+        height: source_rect.height,
+    };
+    let tight = local_bounds.intersect(full_local);
+    if tight.is_empty() {
+        return None;
+    }
+    // Expand by 1 px inside the cursor atlas region as a safety margin for
+    // UV quantization and any linear-filtering halo. The padded texels lie
+    // inside the cleared CURSOR_TEXTURE_SIZE region and remain transparent.
+    let local_x = tight.x.saturating_sub(1);
+    let local_y = tight.y.saturating_sub(1);
+    let local_right = tight
+        .x
+        .checked_add(tight.width)?
+        .saturating_add(1)
+        .min(full_local.width);
+    let local_bottom = tight
+        .y
+        .checked_add(tight.height)?
+        .saturating_add(1)
+        .min(full_local.height);
+    if local_x >= local_right || local_y >= local_bottom {
+        return None;
+    }
     let radius = CURSOR_VISUAL_RADIUS as i64;
-    let left = i64::from(cursor_x) - radius;
-    let top = i64::from(cursor_y) - radius;
-    let right = left + CURSOR_TEXTURE_SIZE as i64;
-    let bottom = top + CURSOR_TEXTURE_SIZE as i64;
+    let origin_x = i64::from(cursor_x) - radius;
+    let origin_y = i64::from(cursor_y) - radius;
+    let left = origin_x.checked_add(i64::try_from(local_x).ok()?)?;
+    let top = origin_y.checked_add(i64::try_from(local_y).ok()?)?;
+    let right = origin_x.checked_add(i64::try_from(local_right).ok()?)?;
+    let bottom = origin_y.checked_add(i64::try_from(local_bottom).ok()?)?;
     let visible_left = left.max(0);
     let visible_top = top.max(0);
     let visible_right = right.min(i64::from(output_width));
@@ -2283,8 +2330,14 @@ pub(crate) fn gpu_cursor_layer(
         return None;
     }
     let source = Rect {
-        x: source_rect.x + usize::try_from(visible_left - left).ok()?,
-        y: source_rect.y + usize::try_from(visible_top - top).ok()?,
+        x: source_rect
+            .x
+            .checked_add(local_x)?
+            .checked_add(usize::try_from(visible_left - left).ok()?)?,
+        y: source_rect
+            .y
+            .checked_add(local_y)?
+            .checked_add(usize::try_from(visible_top - top).ok()?)?,
         width: usize::try_from(visible_right - visible_left).ok()?,
         height: usize::try_from(visible_bottom - visible_top).ok()?,
     };
@@ -2305,6 +2358,27 @@ pub(crate) fn gpu_cursor_layer(
             },
         },
     })
+}
+
+pub(crate) fn gpu_cursor_layer(
+    atlas: GpuTextureCapability,
+    source_rect: Rect,
+    cursor_x: u32,
+    cursor_y: u32,
+    output_width: u32,
+    output_height: u32,
+    motion: CursorMotion,
+) -> Option<GpuSceneLayer> {
+    let bounds = cursor_raster_bounds(motion);
+    gpu_cursor_layer_for_bounds(
+        atlas,
+        source_rect,
+        cursor_x,
+        cursor_y,
+        output_width,
+        output_height,
+        bounds,
+    )
 }
 
 fn render_dock_gpu_texture(state: &AppState) -> Result<(Rect, Vec<u32>), GpuSceneError> {
@@ -2882,16 +2956,25 @@ fn composite_wayland_client(
     Ok(())
 }
 
-pub(crate) fn render_boot_frame(state: &mut AppState) {
+pub(crate) fn render_boot_frame(
+    state: &mut AppState,
+    mut drain: impl FnMut(&mut AppState) -> Result<(), i32>,
+) -> Result<(), i32> {
     let width = state.surface.width;
     let height = state.surface.height;
     let stride_pixels = state.surface.stride_bytes as usize / 4;
-    let pixels = state.frame.pixels_mut();
-    let mut canvas = SurfaceCanvas::new(pixels, width, height, stride_pixels);
-    // Fast boot fill — just the vertical sky gradient with no glow/star
-    // passes. The full Aurora desktop background loads asynchronously and
-    // takes over once it's ready.
-    background::paint_sky_gradient(&mut canvas, width as usize, height as usize);
+    // Input is live before the cold fill. Yield between strips, not while
+    // borrowing pixels; only the completed invitation may reach PRESENT.
+    const ROWS: usize = 64;
+    for y in (0..height as usize).step_by(ROWS) {
+        drain(state)?;
+        let clip = Rect { x: 0, y, width: width as usize, height: ROWS };
+        let mut canvas = SurfaceCanvas::with_clip(
+            state.frame.pixels_mut(), width, height, stride_pixels, clip,
+        );
+        background::paint_sky_gradient(&mut canvas, width as usize, height as usize);
+    }
+    Ok(())
 }
 
 pub(crate) fn render_rect(state: &mut AppState, rect: Rect) {
@@ -3174,7 +3257,7 @@ fn step_desktop_chrome_build_into(
     let launch_sig = launchers_signature(launcher_programs);
 
     if desktop_cache.pending_chrome_build.is_none() {
-        if !desktop_cache.pending_chrome_dirty {
+        if !desktop_cache.pending_chrome_dirty && desktop_cache.chrome_valid {
             return false;
         }
         let total = width.saturating_mul(height);
@@ -3183,13 +3266,23 @@ fn step_desktop_chrome_build_into(
             return false;
         }
         desktop_cache.pending_chrome_dirty = false;
+        // The initial worker already supplied a complete second copy. Only
+        // move it when there is no live desktop whose pixels must be retained.
+        let (pixels, phase) = if !desktop_cache.chrome_valid
+            && core::mem::take(&mut desktop_cache.clean_substrate)
+            && desktop_cache.pixels.len() == total
+        {
+            (core::mem::take(&mut desktop_cache.pixels), DesktopChromeBuildPhase::DrawRailShadow { step: 0 })
+        } else {
+            (vec![0_u32; total], DesktopChromeBuildPhase::CopyRows { next_row: 0 })
+        };
         desktop_cache.pending_chrome_build = Some(DesktopChromeBuild {
             background_pixels: None,
             rail: None,
-            pixels: vec![0_u32; total],
+            pixels,
             width,
             height,
-            phase: DesktopChromeBuildPhase::CopyRows { next_row: 0 },
+            phase,
             asset_revision: asset_rev,
             launchers_signature: launch_sig,
         });

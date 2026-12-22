@@ -174,7 +174,7 @@ fn fault_control(pid: u64, args: &RustosLibraryObjectArgs) -> LinuxResult<u64> {
                         let byte_end = (byte_start + PAGE_BYTES as usize).min(bytes.len());
                         let page = &bytes[byte_start..byte_end];
                         match registry.supply_claimed(&KernelSources, object, owner, start + i, group, page) {
-                            Ok(_) => crate::library_cache::note_lazy_read(page.len()),
+                            Ok(_) => {}
                             Err(error) => {
                                 registry.unclaim(object, start + i, pages - i);
                                 if start + i <= fault_page {

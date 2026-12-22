@@ -3018,6 +3018,7 @@ pub(super) fn netd_reply_authority(
         rustos_user_abi::syscall::NETD_IPC_OP_POLL_BATCH
         | rustos_user_abi::syscall::NETD_IPC_OP_REF_ACK
         | rustos_user_abi::syscall::NETD_IPC_OP_REF_ACK_BATCH
+        | rustos_user_abi::syscall::NETD_IPC_OP_REF_MAINTENANCE
         | rustos_user_abi::syscall::NETD_IPC_OP_DVM_SESSION
         | SYSCALL_OFFLOAD_OP_LINUX_DUP
         | SYSCALL_OFFLOAD_OP_LINUX_CLOSE
@@ -3069,8 +3070,8 @@ pub(super) fn call_netd_ref_maintenance<const INLINE: usize>(
     epoch: u64,
     timeout_ms: u64,
 ) -> Result<NetdResponseView, i64> {
-    if !matches!(request.op, SYSCALL_OFFLOAD_OP_LINUX_CLOSE
-        | rustos_user_abi::syscall::NETD_IPC_OP_REF_ACK_BATCH)
+    if request.op != rustos_user_abi::syscall::NETD_IPC_OP_REF_MAINTENANCE
+        || request.pid != 0 || request.tid == 0 || epoch == 0
     {
         return Err(LINUX_EINVAL);
     }
@@ -3081,8 +3082,12 @@ pub(super) fn call_netd_ref_maintenance<const INLINE: usize>(
         timeout_ms,
         ipc_ops::ReplyAuthority::ReceiveThread,
     )?;
-    let mut response = decode_netd_response_view(request.op, request.flags, bytes)?;
-    super::vfs_meta::consume_netd_release_payload_header(&mut response.header)?;
+    let response = decode_netd_response_view(request.op, request.flags, bytes)?;
+    // A maintenance reply carries only per-key status words. Never accept a
+    // data-plane handoff or treat a malformed prefix as a confirmed release.
+    if response.reserved0 != 0 || response.reserved1 != 0 || response.reserved2 != 0 {
+        return Err(LINUX_EINVAL);
+    }
     Ok(response)
 }
 

@@ -8,10 +8,10 @@
 //!   together, releasing unused claims or consuming deposit on demotion/exit.
 //! - **Concurrency:** Serializes run claims against the global descriptor array
 //!   under ledger acquire/release descriptor transitions.
-//! - **Failure:** Out-of-bounds, unaligned, or mismatched-state runs fail
-//!   closed without partial descriptor mutation.
+//! - **Failure:** Claims are all-or-nothing. Post-shootdown release returns
+//!   the exact reclaimed prefix; the caller still owns the entire suffix.
 //! - **Forbidden:** Compound non-4-KiB frame ownership, un-preallocated split
-//!   table demotion, or partial range commits.
+//!   table demotion, or partial range publication.
 //! - **Evidence:** `kernel-mm` huge-run unit tests and `PageTableMapTransaction`.
 
 use super::*;
@@ -110,6 +110,48 @@ impl FrameDescriptorLedger {
                 DESCRIPTOR_ACQUIRE,
             ), Ok(ROLE_EXCLUSIVE_DATA_CLAIMED), "data-leaf run lost its descriptor claim");
         }
+    }
+
+    /// Release only already-withdrawn, TLB-safe leaves without updating the
+    /// root leaf count or charge group yet. Callers must settle the returned
+    /// total via `settle_released_data_leaves` before freeing frames.
+    pub(super) fn release_exclusive_data_prefix_deferred(
+        &self,
+        root_phys: u64,
+        va: u64,
+        first_frame: u64,
+        page_count: usize,
+    ) -> usize {
+        if self.verify_root(root_phys).is_none() {
+            return 0;
+        }
+        let Some(frames) = self.exclusive_run_records(root_phys, va, first_frame, page_count) else {
+            return 0;
+        };
+        let mut released = 0;
+        for frame in frames {
+            if Self::release_exclusive(frame, root_phys, va + released * PAGE_SIZE) != Ok(true) {
+                break;
+            }
+            released += 1;
+        }
+        released as usize
+    }
+
+    /// Release only already-withdrawn, TLB-safe leaves. Never hold more than
+    /// one role claim, wait for a busy frame, or cross a shared/deposited key.
+    #[cfg(test)]
+    pub(super) fn release_exclusive_data_prefix(
+        &self,
+        root_phys: u64,
+        va: u64,
+        first_frame: u64,
+        page_count: usize,
+    ) -> usize {
+        let Some(root) = self.verify_root(root_phys) else { return 0 };
+        let released = self.release_exclusive_data_prefix_deferred(root_phys, va, first_frame, page_count);
+        self.settle_released_data_leaves_with(root, released as u64);
+        released
     }
 
     pub(super) fn cancel_exclusive_data_run(

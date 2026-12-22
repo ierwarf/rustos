@@ -1,0 +1,15 @@
+C VfsStageSlotPublish
+"publish_ready stores STAGE_READY (Release) after writing the task cell; begin_running claiming READY->RUNNING (AcqRel CAS) observes the initialized task"
+{ task=0; stage=0; ready=1; }
+
+P0(atomic_int *task, atomic_int *stage) {
+    atomic_store_explicit(task, 1, memory_order_relaxed);
+    atomic_store_explicit(stage, 1, memory_order_release);
+}
+
+P1(atomic_int *task, atomic_int *stage, int *ready) {
+    int won = atomic_compare_exchange_strong_explicit(stage, ready, 2, memory_order_acq_rel, memory_order_acquire);
+    int t = atomic_load_explicit(task, memory_order_relaxed);
+}
+
+exists (1:won=1 /\ 1:t=0)

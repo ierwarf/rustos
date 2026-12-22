@@ -47,7 +47,8 @@ use rustos_user_abi::syscall::{
     NET_BROKER_PACKET_STATUS_ACTIVE, NET_BROKER_PACKET_STATUS_AWAITING_AUTHENTICATED_CONTROL,
     NET_BROKER_PACKET_STATUS_UNAVAILABLE, NET_BROKER_SOCKET_PUBLICATION_VERSION,
     NETD_DVM_SESSION_GRANT, NETD_DVM_SESSION_REVOKE, NETD_IPC_ABI_VERSION, NETD_IPC_OP_DVM_SESSION,
-    NETD_IPC_OP_POLL_BATCH, NETD_IPC_OP_REF_ACK, NETD_IPC_OP_REF_ACK_BATCH, NETD_REF_ACK_BATCH_MAX,
+    NETD_IPC_OP_POLL_BATCH, NETD_IPC_OP_REF_ACK, NETD_IPC_OP_REF_ACK_BATCH,
+    NETD_IPC_OP_REF_MAINTENANCE, NETD_REF_ACK_BATCH_MAX, NETD_REF_CLOSE_MAX,
     NetdRefAckWire, NETD_IPC_REQUEST_HEADER_SIZE, NETD_IPC_RESPONSE_FLAG_LATENCY_HANDOFF,
     NETD_IPC_RESPONSE_HEADER_SIZE, NETD_POLL_MODE_QUERY, NETD_POLL_MODE_WAIT,
     NETD_POLL_BATCH_MAX, NETD_RECVMSG_PAYLOAD_HEADER_SIZE, NETD_SENDMSG_PAYLOAD_HEADER_SIZE,
@@ -294,12 +295,14 @@ struct NetlinkSocket {
     state: netlink::NetlinkState,
 }
 
-#[derive(Debug, Default)]
+/// Owned by the ingress stack, under the same shard guard as the token.
+#[derive(Debug)]
 struct TcpListenerState {
     backlog: usize,
-    listen_addr: Option<IpAddress>,
-    listen_port: u16,
+    endpoint: smoltcp::wire::IpListenEndpoint,
+    options: SocketOptions,
     handles: VecDeque<SocketHandle>,
+    needs_arm: bool,
 }
 
 struct InetSocket {
@@ -307,7 +310,8 @@ struct InetSocket {
     refs: usize,
     options: SocketOptions,
     transport: InetTransport,
-    tcp_listener: Option<TcpListenerState>,
+    /// Exactly one entry in this shard's `InetStack::listeners` iff true.
+    listening: bool,
     local: Option<IpEndpoint>,
     peer: Option<IpEndpoint>,
     received: Option<inet_datagram::ReceivedPacket>,
@@ -483,7 +487,7 @@ struct ShardState {
     /// the socket tables; a missing entry reads as generation 1.
     readiness_generations: BTreeMap<u64, u64>,
     readiness_observations: BTreeMap<u64, readiness::Readiness>,
-    readiness_publications: Vec<(u64, u64)>,
+    readiness_publications: readiness::Publications,
     readiness_changed_scratch: Vec<u64>,
     retired_ports: Vec<PortOwnerKey>,
     retired_flows: Vec<FlowKey>,
@@ -506,7 +510,7 @@ impl ShardState {
             terminations: HashMap::new(),
             readiness_generations: BTreeMap::new(),
             readiness_observations: BTreeMap::new(),
-            readiness_publications: Vec::new(),
+            readiness_publications: readiness::Publications::new(),
             readiness_changed_scratch: Vec::new(),
             retired_ports: Vec::new(),
             retired_flows: Vec::new(),
@@ -533,7 +537,7 @@ impl ShardState {
             terminations: HashMap::new(),
             readiness_generations: BTreeMap::new(),
             readiness_observations: BTreeMap::new(),
-            readiness_publications: Vec::new(),
+            readiness_publications: readiness::Publications::new(),
             readiness_changed_scratch: Vec::new(),
             retired_ports: Vec::new(),
             retired_flows: Vec::new(),

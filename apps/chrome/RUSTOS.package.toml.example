@@ -24,9 +24,11 @@ launch = "new-session"
 # granted exactly or the launch is refused naming the limit (see "Application
 # Job request and grant" in docs/architecture/job-model.md); set one only to cap
 # the browser deliberately. Peak thread/process counts have not been measured.
-# Interim: RustOS has no user namespaces or setuid sandbox yet, and /data may be
-# absent, so Chrome runs unsandboxed with its profile on tmpfs.
-args = ["/apps/chrome/chrome", "--ozone-platform=wayland", "--enable-wayland-ime", "--no-sandbox", "--disable-background-networking", "--user-data-dir=/tmp/chrome-profile", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-component-update", "--disable-sync", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--metrics-recording-only", "--disable-breakpad", "--disable-audio-output", "--disable-features=Translate,MediaRouter,OptimizationHints", "about:blank"]
+# Interim: RustOS has no user namespaces or setuid sandbox yet, so Chrome runs
+# unsandboxed. Omit --user-data-dir so Chrome uses $XDG_CONFIG_HOME/google-chrome
+# (/partitions/C/config/google-chrome when C: is writable, falling back to
+# /tmp/rustos-profile-1000/config/google-chrome otherwise).
+args = ["/apps/chrome/chrome", "--ozone-platform=wayland", "--enable-wayland-ime", "--no-sandbox", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--disable-component-update", "--disable-sync", "--disable-default-apps", "--disable-component-extensions-with-background-pages", "--disable-domain-reliability", "--metrics-recording-only", "--disable-breakpad", "--disable-audio-output", "--disable-features=Translate,MediaRouter,OptimizationHints", "about:blank"]
 # Startup work Chrome would otherwise do on every launch against services this
 # image does not have (all names verified present in the 157 binary; none touch
 # the sandbox policy): `--no-first-run` skips the first-run flow, including the

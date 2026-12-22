@@ -4,8 +4,8 @@ use core::cmp::min;
 
 use fatfs::{Date, DateTime, FileAttributes, Read, Seek, SeekFrom, Time, Write};
 use storage_core::fs::{
-    dos_attrs, CasePolicy, FsCapabilities, FsDirEntry, FsError, FsMetadata, FsNodeKind,
-    FsOpenOptions, FsStatFs, FsTimestamp, FsVolume,
+    dos_attrs, CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsError, FsMetadata,
+    FsNodeKind, FsOpenOptions, FsStatFs, FsTimestamp, FsVolume,
 };
 use storage_core::{BlockDevice, StorageError};
 
@@ -17,6 +17,66 @@ use crate::{
 const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 const FAT_MAX_NAME_LEN: u32 = 255;
 const ZERO_FILL_CHUNK: [u8; 64 * 1024] = [0; 64 * 1024];
+/// On-disk marker for POSIX symbolic links stored as `SYSTEM`-attributed FAT32
+/// files. Regular files without `FileAttributes::SYSTEM` never pay any read.
+const FAT_SYMLINK_MAGIC: &[u8] = b"!<symlink>\x00";
+const FAT_SYMLINK_MAX_BYTES: usize = 4096;
+
+/// Validates and extracts the UTF-8 target string from a raw FAT symlink file
+/// payload prefixed with [`FAT_SYMLINK_MAGIC`].
+pub fn parse_fat_symlink_payload(buf: &[u8]) -> Option<&str> {
+    if buf.len() <= FAT_SYMLINK_MAGIC.len()
+        || buf.len() > FAT_SYMLINK_MAGIC.len() + FAT_SYMLINK_MAX_BYTES
+    {
+        return None;
+    }
+    let target_bytes = buf.strip_prefix(FAT_SYMLINK_MAGIC)?;
+    if target_bytes.contains(&0) {
+        return None;
+    }
+    core::str::from_utf8(target_bytes).ok()
+}
+
+/// Validates a POSIX symlink target before storing it as a FAT symlink file.
+pub fn validate_fat_symlink_target(target: &str) -> Result<(), FsError> {
+    if target.is_empty() {
+        return Err(FsError::NotFound);
+    }
+    if target.len() > FAT_SYMLINK_MAX_BYTES || target.contains('\0') {
+        return Err(FsError::NameTooLong);
+    }
+    Ok(())
+}
+
+/// Reads a validated symlink target if `entry` is a `SYSTEM`-attributed file
+/// carrying [`FAT_SYMLINK_MAGIC`]. Returns `None` with zero I/O for ordinary
+/// files and directories.
+fn read_symlink_target_from_entry<
+    IO: fatfs::ReadWriteSeek,
+    TP: fatfs::TimeProvider,
+    OCC: fatfs::OemCpConverter,
+>(
+    entry: &fatfs::DirEntry<'_, IO, TP, OCC>,
+) -> Option<String> {
+    if entry.is_dir() || !entry.attributes().contains(FileAttributes::SYSTEM) {
+        return None;
+    }
+    let len = usize::try_from(entry.len()).ok()?;
+    if len <= FAT_SYMLINK_MAGIC.len() || len > FAT_SYMLINK_MAGIC.len() + FAT_SYMLINK_MAX_BYTES {
+        return None;
+    }
+    let mut buf = alloc::vec![0u8; len];
+    let mut file = entry.to_file();
+    let mut offset = 0usize;
+    while offset < len {
+        let n = file.read(&mut buf[offset..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        offset += n;
+    }
+    parse_fat_symlink_payload(&buf).map(ToString::to_string)
+}
 
 pub(crate) fn map_fat_error(err: FatError) -> FsError {
     match err {
@@ -117,16 +177,29 @@ fn entry_to_metadata<D: BlockDevice>(
     read_only_volume: bool,
 ) -> FsMetadata {
     let is_dir = entry.is_dir();
-    let len = if is_dir { 0 } else { entry.len() };
+    let symlink_len = if !is_dir && entry.attributes().contains(FileAttributes::SYSTEM) {
+        read_symlink_target_from_entry(entry).map(|target| target.len() as u64)
+    } else {
+        None
+    };
+    let len = if is_dir {
+        0
+    } else if let Some(target_len) = symlink_len {
+        target_len
+    } else {
+        entry.len()
+    };
     let allocation_size = if len == 0 || cluster_size == 0 {
         0
     } else {
-        len.div_ceil(cluster_size) * cluster_size
+        entry.len().div_ceil(cluster_size) * cluster_size
     };
     let attrs = entry.attributes();
     let dos = u32::from(attrs.bits());
     let ro = read_only_volume || attrs.contains(FileAttributes::READ_ONLY);
-    let mode = if is_dir {
+    let mode = if symlink_len.is_some() {
+        0o120777
+    } else if is_dir {
         if ro { 0o040555 } else { 0o040755 }
     } else if ro {
         0o100444
@@ -138,7 +211,9 @@ fn entry_to_metadata<D: BlockDevice>(
     let atime = date_to_timestamp(entry.accessed());
     FsMetadata {
         node_id: node_id_for_canonical(canonical),
-        kind: if is_dir {
+        kind: if symlink_len.is_some() {
+            FsNodeKind::Symlink
+        } else if is_dir {
             FsNodeKind::Directory
         } else {
             FsNodeKind::File
@@ -241,6 +316,13 @@ impl<D: BlockDevice> FatVolume<D> {
                 }
                 let canon = append_canonical(&parent_canon, &entry.file_name());
                 let mut meta = entry_to_metadata(&entry, &canon, cluster_size, self.read_only);
+                if meta.kind == FsNodeKind::Symlink {
+                    return Ok(FatOpenOutcome {
+                        metadata: meta,
+                        created: false,
+                        parent_node_id,
+                    });
+                }
                 if opts.truncate {
                     let mut file = entry.to_file();
                     file.truncate().map_err(map_fat_error)?;
@@ -418,6 +500,201 @@ impl<D: BlockDevice> FatVolume<D> {
         }
         Ok(())
     }
+
+    /// Renames `src` to `dst` in a single lookup/lock and reports whether the
+    /// moved entry was a directory so callers can avoid subtree cache scans
+    /// for regular files.
+    pub fn rename_detailed(
+        &self,
+        src: &str,
+        dst: &str,
+        replace_existing: bool,
+        no_replace: bool,
+    ) -> Result<bool, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let src_norm = normalize_fat_path_cow(src);
+        let dst_norm = normalize_fat_path_cow(dst);
+        if src_norm.is_empty() || dst_norm.is_empty() {
+            return Err(FsError::InvalidInput);
+        }
+        let (src_parent, src_name) =
+            split_parent_child(src_norm.as_ref()).ok_or(FsError::InvalidInput)?;
+        let (dst_parent, dst_name) =
+            split_parent_child(dst_norm.as_ref()).ok_or(FsError::InvalidInput)?;
+        let fs = self.lock_fs();
+        let (src_dir, src_parent_canon, src_entry) = match self
+            .open_dir_and_lookup_warm(&fs, src_parent, src_name, true)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit {
+                dir,
+                parent_canon,
+                entry,
+            } => (dir, parent_canon, entry.map_err(map_fat_error)?),
+            crate::WarmDirLookup::DirOnly { dir, parent_canon } => {
+                let entry = self
+                    .lookup_rename_entry_in_dir(&dir, src_name)
+                    .map_err(map_fat_error)?;
+                (dir, parent_canon, entry)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, parent_canon) = self.open_dir_checked(&fs, src_parent)?;
+                let entry = self
+                    .lookup_rename_entry_in_dir(&dir, src_name)
+                    .map_err(map_fat_error)?;
+                (dir, parent_canon, entry)
+            }
+        };
+        let src_is_dir = src_entry.is_dir();
+        let src_exact = src_entry.file_name();
+        let src_canon = append_canonical(&src_parent_canon, &src_exact);
+        let src_slot = src_entry.dir_stream_start();
+        let src_sfn = src_entry.short_name_raw();
+        drop(src_entry);
+
+        let same_parent = src_parent == dst_parent;
+        let (dst_dir, dst_parent_canon, pre_dst_lookup) = if same_parent {
+            (src_dir.clone(), src_parent_canon, None)
+        } else {
+            match self
+                .open_dir_and_lookup_warm(&fs, dst_parent, dst_name, true)
+                .map_err(map_fat_error)?
+            {
+                crate::WarmDirLookup::Hit {
+                    dir,
+                    parent_canon,
+                    entry,
+                } => (dir, parent_canon, Some(entry)),
+                crate::WarmDirLookup::DirOnly { dir, parent_canon } => (dir, parent_canon, None),
+                crate::WarmDirLookup::Miss => {
+                    let (dir, parent_canon) = self.open_dir_checked(&fs, dst_parent)?;
+                    (dir, parent_canon, None)
+                }
+            }
+        };
+        // Moving a directory below itself would detach the subtree into an
+        // unreachable cycle that fatfs does not detect.
+        if src_is_dir
+            && (dst_parent_canon == src_canon
+                || dst_parent_canon
+                    .strip_prefix(src_canon.as_str())
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            return Err(FsError::InvalidInput);
+        }
+        let src_cluster = src_dir.dir_cluster_key();
+        let dst_cluster = dst_dir.dir_cluster_key();
+        let invalidate_mutation = || {
+            let mut dev = self.device.lock();
+            if src_is_dir {
+                // A moved directory can change path-cache keys and parent
+                // relationships of entries reached through independent aliases.
+                dev.dir_cache.clear();
+                dev.dir_index.clear();
+            } else {
+                // File moves change directory slots only in the two parents;
+                // ancestor directory names and other directory indices stand.
+                dev.dir_index.remove(&src_cluster);
+                dev.dir_index.remove(&dst_cluster);
+            }
+        };
+        let dst_lookup = match pre_dst_lookup {
+            Some(entry) => entry,
+            None => self.lookup_rename_entry_in_dir(&dst_dir, dst_name),
+        };
+        match dst_lookup {
+            Ok(dst_entry) => {
+                let dst_canon = append_canonical(&dst_parent_canon, &dst_entry.file_name());
+                if dst_canon == src_canon {
+                    if no_replace {
+                        return Err(FsError::AlreadyExists);
+                    }
+                    return Ok(src_is_dir);
+                }
+                if no_replace || !replace_existing {
+                    return Err(FsError::AlreadyExists);
+                }
+                let dst_is_dir = dst_entry.is_dir();
+                drop(dst_entry);
+                if dst_is_dir && !src_is_dir {
+                    return Err(FsError::IsADirectory);
+                }
+                if !dst_is_dir && src_is_dir {
+                    return Err(FsError::NotADirectory);
+                }
+                if let Err(err) = dst_dir.remove(dst_name) {
+                    // The media may have changed before an I/O error.
+                    invalidate_mutation();
+                    return Err(map_fat_error(err));
+                }
+            }
+            Err(fatfs::Error::NotFound) => {
+                if same_parent && !src_is_dir && src_name.is_ascii() && dst_name.is_ascii() {
+                    // Use the negative lookup only if this complete index
+                    // can reproduce the media lookup's ASCII fold exactly.
+                    // Source slot identity is still verified in the adapter.
+                    let verified_sfn = {
+                        let dev = self.device.lock();
+                        dev.dir_index.get(&src_cluster).and_then(|index| {
+                            if !index.proves_ascii_absence(dst_name) {
+                                return None;
+                            }
+                            src_dir.generate_short_name_with(dst_name, |candidate| {
+                                index.has_sfn_collision(candidate)
+                            }).ok()
+                        })
+                    };
+                    match src_dir.rewrite_file_name_in_place(src_slot, src_name, dst_name, verified_sfn) {
+                        Ok(Some(entry)) => {
+                            if let Err(err) = fs.flush_disk() {
+                                invalidate_mutation();
+                                return Err(map_fat_error(err));
+                            }
+                            let mut dev = self.device.lock();
+                            if let Some(index) = dev.dir_index.get_mut(&src_cluster) {
+                                if !index.scan_only {
+                                    let key = src_exact.to_ascii_lowercase();
+                                    match index.entries.remove(&key) {
+                                        Some(old) if old.begin_offset == src_slot => {
+                                            if let Some(alias) = old.short_alias {
+                                                index.short_aliases.remove(&alias);
+                                            }
+                                            index.short_names.remove(&src_sfn);
+                                            index.insert_entry(
+                                                &entry.file_name(),
+                                                &entry.short_file_name(),
+                                                entry.short_name_raw(),
+                                                src_slot,
+                                                None,
+                                            );
+                                        }
+                                        _ => {
+                                            dev.dir_index.remove(&src_cluster);
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok(false);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            invalidate_mutation();
+                            return Err(map_fat_error(err));
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(map_fat_error(err)),
+        }
+
+        let renamed = src_dir.rename(src_name, &dst_dir, dst_name);
+        invalidate_mutation();
+        renamed.map_err(map_fat_error)?;
+        fs.flush_disk().map_err(map_fat_error)?;
+        Ok(src_is_dir)
+    }
 }
 
 impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
@@ -425,7 +702,7 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         FsCapabilities {
             read_only: self.read_only,
             case_policy: CasePolicy::AsciiInsensitive,
-            supports_symlinks: false,
+            supports_symlinks: true,
             supports_hardlinks: false,
             supports_unlink_while_open: false,
             supports_sparse: false,
@@ -466,20 +743,122 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
                 .map_err(|_| FsError::NoSpace)?;
             let canon = append_canonical(&parent_canon, &name);
             let is_dir = entry.is_dir();
+            let symlink_len = if !is_dir && entry.attributes().contains(FileAttributes::SYSTEM) {
+                read_symlink_target_from_entry(&entry).map(|target| target.len() as u64)
+            } else {
+                None
+            };
             entries.push(FsDirEntry {
                 cookie: entry.dir_stream_end(),
                 name,
                 node_id: node_id_for_canonical(&canon),
-                kind: if is_dir {
+                kind: if symlink_len.is_some() {
+                    FsNodeKind::Symlink
+                } else if is_dir {
                     FsNodeKind::Directory
                 } else {
                     FsNodeKind::File
                 },
-                len: if is_dir { 0 } else { entry.len() },
+                len: if is_dir {
+                    0
+                } else if let Some(target_len) = symlink_len {
+                    target_len
+                } else {
+                    entry.len()
+                },
                 dos_attrs: u32::from(entry.attributes().bits()),
             });
         }
         Ok(entries)
+    }
+
+    fn symlink(&self, target: &str, linkpath: &str) -> Result<(), FsError> {
+        self.symlink_with(target, linkpath, FsCreateAttrs::new(0o777, 0, 0))
+    }
+
+    fn symlink_with(
+        &self,
+        target: &str,
+        linkpath: &str,
+        _attrs: FsCreateAttrs,
+    ) -> Result<(), FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        validate_fat_symlink_target(target)?;
+        let normalized = normalize_fat_path_cow(linkpath);
+        if normalized.is_empty() {
+            return Err(FsError::AlreadyExists);
+        }
+        let (parent, child) =
+            split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
+        let fs = self.lock_fs();
+        let (dir, _parent_canon) = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, true)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { entry: Ok(_), .. } => {
+                return Err(FsError::AlreadyExists);
+            }
+            crate::WarmDirLookup::Hit { dir, .. } => (dir, String::new()),
+            crate::WarmDirLookup::DirOnly { dir, parent_canon } => {
+                if self.lookup_entry_in_dir(&dir, child).is_ok() {
+                    return Err(FsError::AlreadyExists);
+                }
+                (dir, parent_canon)
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, parent_canon) = self.open_dir_checked(&fs, parent)?;
+                if self.lookup_entry_in_dir(&dir, child).is_ok() {
+                    return Err(FsError::AlreadyExists);
+                }
+                (dir, parent_canon)
+            }
+        };
+        let write_result = (|| -> Result<(), FsError> {
+            if child.is_ascii() {
+                self.create_file_in_indexed_dir(&dir, child)
+            } else {
+                self.create_file_in_dir(&dir, child)
+            }
+            .map_err(map_fat_error)?;
+            let mut file = dir.open_file(child).map_err(map_fat_error)?;
+            file.write_all(FAT_SYMLINK_MAGIC).map_err(map_fat_error)?;
+            file.write_all(target.as_bytes()).map_err(map_fat_error)?;
+            file.set_attributes(FileAttributes::SYSTEM);
+            file.flush().map_err(map_fat_error)?;
+            fs.flush_disk().map_err(map_fat_error)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = dir.remove(child);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn readlink(&self, path: &str) -> Result<String, FsError> {
+        let normalized = normalize_fat_path_cow(path);
+        if normalized.is_empty() {
+            return Err(FsError::InvalidInput);
+        }
+        let (parent, child) =
+            split_parent_child(normalized.as_ref()).ok_or(FsError::InvalidInput)?;
+        let fs = self.lock_fs();
+        let entry = match self
+            .open_dir_and_lookup_warm(&fs, parent, child, false)
+            .map_err(map_fat_error)?
+        {
+            crate::WarmDirLookup::Hit { entry, .. } => entry.map_err(map_fat_error)?,
+            crate::WarmDirLookup::DirOnly { dir, .. } => {
+                self.lookup_entry_in_dir(&dir, child).map_err(map_fat_error)?
+            }
+            crate::WarmDirLookup::Miss => {
+                let (dir, _) = self.open_dir_checked(&fs, parent)?;
+                self.lookup_entry_in_dir(&dir, child).map_err(map_fat_error)?
+            }
+        };
+        read_symlink_target_from_entry(&entry).ok_or(FsError::InvalidInput)
     }
 
     fn statfs(&self) -> Result<FsStatFs, FsError> {
@@ -825,187 +1204,8 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         replace_existing: bool,
         no_replace: bool,
     ) -> Result<(), FsError> {
-        if self.read_only {
-            return Err(FsError::ReadOnly);
-        }
-        let src_norm = normalize_fat_path_cow(src);
-        let dst_norm = normalize_fat_path_cow(dst);
-        if src_norm.is_empty() || dst_norm.is_empty() {
-            return Err(FsError::InvalidInput);
-        }
-        let (src_parent, src_name) =
-            split_parent_child(src_norm.as_ref()).ok_or(FsError::InvalidInput)?;
-        let (dst_parent, dst_name) =
-            split_parent_child(dst_norm.as_ref()).ok_or(FsError::InvalidInput)?;
-        let fs = self.lock_fs();
-        let (src_dir, src_parent_canon, src_entry) = match self
-            .open_dir_and_lookup_warm(&fs, src_parent, src_name, true)
-            .map_err(map_fat_error)?
-        {
-            crate::WarmDirLookup::Hit {
-                dir,
-                parent_canon,
-                entry,
-            } => (dir, parent_canon, entry.map_err(map_fat_error)?),
-            crate::WarmDirLookup::DirOnly { dir, parent_canon } => {
-                let entry = self
-                    .lookup_rename_entry_in_dir(&dir, src_name)
-                    .map_err(map_fat_error)?;
-                (dir, parent_canon, entry)
-            }
-            crate::WarmDirLookup::Miss => {
-                let (dir, parent_canon) = self.open_dir_checked(&fs, src_parent)?;
-                let entry = self
-                    .lookup_rename_entry_in_dir(&dir, src_name)
-                    .map_err(map_fat_error)?;
-                (dir, parent_canon, entry)
-            }
-        };
-        let src_is_dir = src_entry.is_dir();
-        let src_exact = src_entry.file_name();
-        let src_canon = append_canonical(&src_parent_canon, &src_exact);
-        let src_slot = src_entry.dir_stream_start();
-        let src_sfn = src_entry.short_name_raw();
-        let src_alias = src_entry.short_file_name();
-        drop(src_entry);
-
-        let same_parent = src_parent == dst_parent;
-        let (dst_dir, dst_parent_canon, pre_dst_lookup) = if same_parent {
-            (src_dir.clone(), src_parent_canon, None)
-        } else {
-            match self
-                .open_dir_and_lookup_warm(&fs, dst_parent, dst_name, true)
-                .map_err(map_fat_error)?
-            {
-                crate::WarmDirLookup::Hit {
-                    dir,
-                    parent_canon,
-                    entry,
-                } => (dir, parent_canon, Some(entry)),
-                crate::WarmDirLookup::DirOnly { dir, parent_canon } => (dir, parent_canon, None),
-                crate::WarmDirLookup::Miss => {
-                    let (dir, parent_canon) = self.open_dir_checked(&fs, dst_parent)?;
-                    (dir, parent_canon, None)
-                }
-            }
-        };
-        // Moving a directory below itself would detach the subtree into an
-        // unreachable cycle that fatfs does not detect.
-        if src_is_dir
-            && (dst_parent_canon == src_canon
-                || dst_parent_canon
-                    .strip_prefix(src_canon.as_str())
-                    .is_some_and(|rest| rest.starts_with('/')))
-        {
-            return Err(FsError::InvalidInput);
-        }
-        let src_cluster = src_dir.dir_cluster_key();
-        let dst_cluster = dst_dir.dir_cluster_key();
-        let invalidate_mutation = || {
-            let mut dev = self.device.lock();
-            if src_is_dir {
-                // A moved directory can change path-cache keys and parent
-                // relationships of entries reached through independent aliases.
-                dev.dir_cache.clear();
-                dev.dir_index.clear();
-            } else {
-                // File moves change directory slots only in the two parents;
-                // ancestor directory names and other directory indices stand.
-                dev.dir_index.remove(&src_cluster);
-                dev.dir_index.remove(&dst_cluster);
-            }
-        };
-        let dst_lookup = match pre_dst_lookup {
-            Some(entry) => entry,
-            None => self.lookup_rename_entry_in_dir(&dst_dir, dst_name),
-        };
-        match dst_lookup {
-            Ok(dst_entry) => {
-                let dst_canon = append_canonical(&dst_parent_canon, &dst_entry.file_name());
-                if dst_canon == src_canon {
-                    if no_replace {
-                        return Err(FsError::AlreadyExists);
-                    }
-                    return Ok(());
-                }
-                if no_replace || !replace_existing {
-                    return Err(FsError::AlreadyExists);
-                }
-                let dst_is_dir = dst_entry.is_dir();
-                drop(dst_entry);
-                if dst_is_dir && !src_is_dir {
-                    return Err(FsError::IsADirectory);
-                }
-                if !dst_is_dir && src_is_dir {
-                    return Err(FsError::NotADirectory);
-                }
-                if let Err(err) = dst_dir.remove(dst_name) {
-                    // The media may have changed before an I/O error.
-                    invalidate_mutation();
-                    return Err(map_fat_error(err));
-                }
-            }
-            Err(fatfs::Error::NotFound) => {
-                if same_parent && !src_is_dir && src_name.is_ascii() && dst_name.is_ascii() {
-                    // Use the negative lookup only if this complete index
-                    // can reproduce the media lookup's ASCII fold exactly.
-                    // Source slot identity is still verified in the adapter.
-                    let verified_sfn = {
-                        let dev = self.device.lock();
-                        dev.dir_index.get(&src_cluster).and_then(|index| {
-                            if !index.proves_ascii_absence(dst_name) {
-                                return None;
-                            }
-                            src_dir.generate_short_name_with(dst_name, |candidate| {
-                                index.has_sfn_collision(candidate)
-                            }).ok()
-                        })
-                    };
-                    match src_dir.rewrite_file_name_in_place(src_slot, src_name, dst_name, verified_sfn) {
-                        Ok(Some(entry)) => {
-                            if let Err(err) = fs.flush_disk() {
-                                invalidate_mutation();
-                                return Err(map_fat_error(err));
-                            }
-                            let mut dev = self.device.lock();
-                            if let Some(index) = dev.dir_index.get_mut(&src_cluster)
-                                && !index.scan_only
-                            {
-                                let key = src_exact.to_ascii_lowercase();
-                                if index.entries.remove(&key).is_some_and(|old| old.begin_offset == src_slot) {
-                                    if src_alias.is_ascii() {
-                                        index.short_aliases.remove(&src_alias.to_ascii_lowercase());
-                                    }
-                                    index.short_names.remove(&src_sfn);
-                                    index.insert_entry(
-                                        &entry.file_name(),
-                                        &entry.short_file_name(),
-                                        entry.short_name_raw(),
-                                        src_slot,
-                                        None,
-                                    );
-                                } else {
-                                    dev.dir_index.remove(&src_cluster);
-                                }
-                            }
-                            return Ok(());
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            invalidate_mutation();
-                            return Err(map_fat_error(err));
-                        }
-                    }
-                }
-            }
-            Err(err) => return Err(map_fat_error(err)),
-        }
-
-        let renamed = src_dir.rename(src_name, &dst_dir, dst_name);
-        invalidate_mutation();
-        renamed.map_err(map_fat_error)?;
-        fs.flush_disk().map_err(map_fat_error)?;
-        Ok(())
+        self.rename_detailed(src, dst, replace_existing, no_replace)
+            .map(|_| ())
     }
 
     fn set_times(
@@ -1176,11 +1376,14 @@ mod tests {
         assert_eq!(nested_parent, dir_meta.node_id);
 
         // Warm rename and unlink succeed and preserve lookup accuracy.
-        FsVolume::rename(&vol, "subdir/item.bin", "subdir/moved.bin", true, true).unwrap();
+        assert!(!vol.rename_detailed("subdir/item.bin", "subdir/moved.bin", true, true).unwrap());
         assert_eq!(FsVolume::metadata(&vol, "subdir/item.bin"), Err(FsError::NotFound));
         assert!(vol.metadata_and_parent("subdir/moved.bin").is_ok());
-        FsVolume::unlink(&vol, "subdir/moved.bin").unwrap();
-        assert_eq!(FsVolume::metadata(&vol, "subdir/moved.bin"), Err(FsError::NotFound));
+        assert!(vol.rename_detailed("subdir", "subdir2", true, true).unwrap());
+        assert_eq!(FsVolume::metadata(&vol, "subdir"), Err(FsError::NotFound));
+        assert!(vol.metadata_and_parent("subdir2/moved.bin").is_ok());
+        FsVolume::unlink(&vol, "subdir2/moved.bin").unwrap();
+        assert_eq!(FsVolume::metadata(&vol, "subdir2/moved.bin"), Err(FsError::NotFound));
 
         // Root has parent_node_id 0.
         let (root_meta, root_parent) = vol.metadata_and_parent("").unwrap();
@@ -1923,5 +2126,101 @@ mod tests {
         let mut short_out = [0_u8; 2];
         assert_eq!(vol.read_at("batch/reused_slot.txt", 0, &mut short_out).unwrap(), 2);
         assert_eq!(&short_out, b"ok");
+    }
+
+    #[test]
+    fn fat_symlinks_persist_and_keep_ordinary_system_files_regular() {
+        let disk = crate::tests::format_disk(512, 4096, 0x1122_3344);
+        let vol = FatVolume::new(disk).expect("open FAT volume");
+        assert!(vol.capabilities().supports_symlinks);
+        vol.create_dir("profile").unwrap();
+        vol.symlink("rustos-159", "profile/SingletonLock").unwrap();
+        assert_eq!(
+            vol.symlink("other", "profile/SingletonLock"),
+            Err(FsError::AlreadyExists)
+        );
+        let meta = FsVolume::metadata(&vol, "profile/SingletonLock").unwrap();
+        assert_eq!(meta.kind, FsNodeKind::Symlink);
+        assert_eq!(meta.mode, 0o120777);
+        assert_eq!(meta.len, "rustos-159".len() as u64);
+        assert_eq!(vol.readlink("profile/SingletonLock").unwrap(), "rustos-159");
+
+        // Regular file with SYSTEM attribute but without magic stays a regular file.
+        {
+            let fs = vol.lock_fs();
+            let dir = fs.root_dir().open_dir("profile").unwrap();
+            let mut f = dir.create_file("plain-sys.bin").unwrap();
+            f.write_all(b"not a symlink payload").unwrap();
+            f.set_attributes(FileAttributes::SYSTEM);
+            f.flush().unwrap();
+            drop(f);
+            drop(dir);
+            fs.flush_disk().unwrap();
+        }
+        vol.device.lock().dir_index.clear();
+        let plain_meta = FsVolume::metadata(&vol, "profile/plain-sys.bin").unwrap();
+        assert_eq!(plain_meta.kind, FsNodeKind::File);
+        assert_eq!(
+            vol.readlink("profile/plain-sys.bin"),
+            Err(FsError::InvalidInput)
+        );
+
+        let entries = FsVolume::read_dir(&vol, "profile").unwrap();
+        let sym = entries.iter().find(|e| e.name == "SingletonLock").unwrap();
+        assert_eq!(sym.kind, FsNodeKind::Symlink);
+        assert_eq!(sym.len, "rustos-159".len() as u64);
+        let reg = entries.iter().find(|e| e.name == "plain-sys.bin").unwrap();
+        assert_eq!(reg.kind, FsNodeKind::File);
+
+        let opened = vol
+            .open_prepare_detailed(
+                "profile/SingletonLock",
+                FsOpenOptions {
+                    write: true,
+                    truncate: true,
+                    ..FsOpenOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(opened.metadata.kind, FsNodeKind::Symlink);
+        assert_eq!(vol.readlink("profile/SingletonLock").unwrap(), "rustos-159");
+
+        vol.unlink("profile/SingletonLock").unwrap();
+        assert_eq!(
+            FsVolume::metadata(&vol, "profile/SingletonLock"),
+            Err(FsError::NotFound)
+        );
+    }
+
+    #[test]
+    fn fat_symlink_pure_helpers_validate_and_parse_round_trip() {
+        assert_eq!(validate_fat_symlink_target(""), Err(FsError::NotFound));
+        assert_eq!(
+            validate_fat_symlink_target("a\0b"),
+            Err(FsError::NameTooLong)
+        );
+        let too_long = "x".repeat(FAT_SYMLINK_MAX_BYTES + 1);
+        assert_eq!(
+            validate_fat_symlink_target(&too_long),
+            Err(FsError::NameTooLong)
+        );
+        let max_target = "x".repeat(FAT_SYMLINK_MAX_BYTES);
+        assert_eq!(validate_fat_symlink_target(&max_target), Ok(()));
+
+        let mut payload = Vec::from(FAT_SYMLINK_MAGIC);
+        payload.extend_from_slice(b"dir/target");
+        assert_eq!(parse_fat_symlink_payload(&payload), Some("dir/target"));
+
+        assert_eq!(parse_fat_symlink_payload(FAT_SYMLINK_MAGIC), None);
+        assert_eq!(parse_fat_symlink_payload(b"wrongmagic\x00a"), None);
+        let mut with_nul = Vec::from(FAT_SYMLINK_MAGIC);
+        with_nul.extend_from_slice(b"a\0b");
+        assert_eq!(parse_fat_symlink_payload(&with_nul), None);
+        let mut invalid_utf8 = Vec::from(FAT_SYMLINK_MAGIC);
+        invalid_utf8.extend_from_slice(&[0xff, 0xfe]);
+        assert_eq!(parse_fat_symlink_payload(&invalid_utf8), None);
+        let mut oversized = Vec::from(FAT_SYMLINK_MAGIC);
+        oversized.extend_from_slice(too_long.as_bytes());
+        assert_eq!(parse_fat_symlink_payload(&oversized), None);
     }
 }

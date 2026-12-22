@@ -1822,18 +1822,15 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
             return Err(LINUX_ETIMEDOUT);
         }
         cycle_mark = charge_phase(IpcCallPhase::EnqueueDeadline, cycle_mark);
-        let enqueue_mark = phase_mark();
-        let (response, _) = call_queued_and_wait_payload(
+        let QueuedReply { response, send_ticks, .. } = call_queued_and_wait_payload(
             endpoint,
             request,
             &[],
             0,
             reply_deadline,
-            timeout_ms,
-            enqueue_mark,
+            QueuedOrigin::Timed(timeout_ms),
         )?;
         let wait_ticks = crate::arch::rtc::ticks();
-        let send_ticks = wait_ticks;
         let _ = charge_phase(IpcCallPhase::Enqueue, cycle_mark);
         ipc_trace!("ipc call completed: endpoint={}", endpoint.raw());
         finish_ipc_call_response(
@@ -3298,14 +3295,13 @@ fn syscall_linux_rustos_ipc_call_with_handles_timeout(args_ptr: u64, timeout_ms:
         };
         let export_ticks = crate::arch::rtc::ticks();
         let enqueue_mark = charge_phase(IpcCallPhase::CallExportHandles, export_mark);
-        let (response, reply_handles) = match call_queued_and_wait_payload(
+        let QueuedReply { response, handles: reply_handles, send_ticks } = match call_queued_and_wait_payload(
             endpoint,
             request,
             send_handles.as_slice(),
             recv_fd_capacity,
             reply_deadline,
-            timeout_ms,
-            enqueue_mark,
+            QueuedOrigin::Timed(timeout_ms),
         ) {
             Ok(done) => done,
             Err(errno) => {
@@ -3313,8 +3309,7 @@ fn syscall_linux_rustos_ipc_call_with_handles_timeout(args_ptr: u64, timeout_ms:
                 return Err(errno);
             }
         };
-        let send_ticks = crate::arch::rtc::ticks();
-        let wait_ticks = send_ticks;
+        let wait_ticks = crate::arch::rtc::ticks();
         let _ = charge_phase(IpcCallPhase::CallHandlesEnqueue, enqueue_mark);
         let install_mark = phase_mark();
         let finished = finish_ipc_call_response(
@@ -3481,19 +3476,16 @@ pub(super) fn call_linux_syscall_endpoint(request: &[u8]) -> Result<Vec<u8>, i64
     let reply_deadline = service_ipc_deadline_after(SERVICE_IPC_TIMEOUT_MS);
     let payload = kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request)
         .map_err(ipc_error_to_linux_errno)?;
-    let (response, _) = call_queued_and_wait_payload(
+    let QueuedReply { response, .. } = call_queued_and_wait_payload(
         endpoint,
         payload,
         &[],
         0,
         reply_deadline,
-        SERVICE_IPC_TIMEOUT_MS,
-        phase_mark(),
+        QueuedOrigin::Timed(SERVICE_IPC_TIMEOUT_MS),
     )?;
     let total_ms = ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks());
     maybe_log_slow_ipc(total_ms, || {
-        // The queued helper includes the wait; no send-only stamp is
-        // available here. Report the measured round trip, not a fake phase.
         let pid = multitask::current_user_process_id().unwrap_or(0);
         let tid = multitask::current_task_id().unwrap_or(0);
         debug::println_serialized(format_args!(
@@ -3758,13 +3750,7 @@ fn call_bound_service_endpoint_with_timeout(
         }
         return Ok(response);
     }
-    let reply = enqueue_call_and_wake_or_wait_queue(
-        enqueue_call_and_wake(endpoint, request),
-        endpoint,
-        request,
-        &[],
-        reply_deadline,
-    )?;
+    let reply = enqueue_call_and_wake(endpoint, request, reply_deadline)?;
     #[cfg(rustos_ipc_phase_profile)]
     diagnostics::tag_queued_service_call(reply, service_id, request);
     let send_ticks = log_slow.then(crate::arch::rtc::ticks);
@@ -3968,17 +3954,21 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
 ) -> Result<(Vec<u8>, Vec<multitask::TransferredHandleEntry>), i64> {
     let endpoint = service_endpoint(service_id).ok_or(LINUX_ENOSYS)?;
     let start_ticks = crate::arch::rtc::ticks();
-    let reply = enqueue_call_and_wake_or_wait_queue(
-        enqueue_call_and_wake(endpoint, request),
-        endpoint,
-        request,
-        &[],
-        reply_deadline,
+    if nucleus_core::util::lockdep::preemption_disabled()
+        || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+    {
+        return Err(LINUX_ENOSPC);
+    }
+    let payload = kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request)
+        .map_err(ipc_error_to_linux_errno)?;
+    // A queued CLOSE waiting for a turn signals producer pressure. Fall back
+    // to the ordinary receiver wake, never wait for cleanup on the caller.
+    let handoff = service_id == linux_abi::IPC_SERVICE_NETD
+        && service_ops::vfs_socket::netd_release_lane_clear();
+    let QueuedReply { response, handles: descriptors, send_ticks } = call_queued_and_wait_payload(
+        endpoint, payload, &[], handle_capacity, reply_deadline,
+        QueuedOrigin::ServiceTransfer { service_id, request, handoff },
     )?;
-    #[cfg(rustos_ipc_phase_profile)]
-    diagnostics::tag_queued_service_call(reply, service_id, request);
-    let (response, descriptors) =
-        wait_for_reply_with_deadline(reply, handle_capacity, reply_deadline)?;
     let response = response.into_vec();
     let reply_ticks = crate::arch::rtc::ticks();
     let entries = match take_transfer_entries(descriptors.as_slice()) {
@@ -3994,9 +3984,9 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
         start_ticks,
         start_ticks,
         start_ticks,
+        send_ticks,
         reply_ticks,
-        reply_ticks,
-        reply_ticks,
+        crate::arch::rtc::ticks(),
         request.len(),
         response.len(),
     );
@@ -4146,37 +4136,56 @@ pub(super) fn take_pending_pager_control_request() -> bool {
     PAGER_CONTROL_REQUEST_PENDING.take()
 }
 
-pub(crate) fn enqueue_call_and_wake(
+/// Byte-service and register fallbacks keep their own reply collectors and
+/// ordinary wake. Publication, priority custody and backpressure are shared.
+fn enqueue_call_and_wake(
     endpoint: KernelEndpointHandle,
     request: &[u8],
+    deadline_at: Deadline,
 ) -> Result<KernelReplyHandle, i64> {
-    enqueue_call_and_wake_with_handles(endpoint, request, &[])
+    let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
+    let enqueued = publish_queued_call(
+        endpoint, task_id, || kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request),
+        &[], deadline_at,
+    )?;
+    enqueue_wake_after_published(
+        endpoint, task_id, enqueued.reply, enqueued.receiver_to_wake,
+        enqueued.receiver_owner_process, phase_mark(),
+    )
 }
 
-/// Retries an endpoint call that failed with `ENOMEM` when the target
-/// endpoint's pending queue is transiently saturated, sleeping briefly until
-/// either queue space opens or `deadline_at` expires. Permanent `ENOMEM`
-/// failures (e.g. sender Job quota exhaustion) return `ENOMEM` immediately.
-fn call_queued_and_wait_payload(
+/// Service transfers bring an absolute end, not a relative timeout. Keep
+/// their trace association on the exact reply returned by publication.
+#[derive(Clone, Copy)]
+enum QueuedOrigin<'a> {
+    Timed(u64),
+    ServiceTransfer { service_id: u64, request: &'a [u8], handoff: bool },
+}
+
+struct QueuedReply {
+    response: kernel_ipc_runtime::api::EndpointPayload,
+    handles: Vec<KernelTransferredHandle>,
+    /// Publication precedes both the ordinary wake and a blocking handoff.
+    send_ticks: u64,
+}
+
+/// Materialize a borrowed request only after raw-context refusal. Retain the
+/// exact payload on saturation; success transfers it irrevocably to IPC.
+fn publish_queued_call(
     endpoint: KernelEndpointHandle,
-    request: kernel_ipc_runtime::api::EndpointPayload,
+    task_id: u64,
+    payload: impl FnOnce() -> Result<kernel_ipc_runtime::api::EndpointPayload, kernel_ipc_runtime::api::IpcError>,
     attached_handles: &[KernelTransferredHandle],
-    handle_capacity: usize,
     deadline_at: Deadline,
-    timeout_ms: u64,
-    _wake_phase_mark: u64,
-) -> Result<(kernel_ipc_runtime::api::EndpointPayload, Vec<KernelTransferredHandle>), i64> {
-    let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
+) -> Result<kernel_ipc_runtime::api::EnqueuedCall, i64> {
     if nucleus_core::util::lockdep::preemption_disabled()
         || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
     {
         return Err(LINUX_ENOSPC);
     }
-    let mut payload_attempt = Some(request);
-    let mut prior_hits: Option<u64> = None;
+    let mut req = payload().map_err(ipc_error_to_linux_errno)?;
     let mut retries: u64 = 0;
-    let enqueued = loop {
-        let req = payload_attempt.take().unwrap_or_default();
+    loop {
         let admission = ipc_call_admission::reserve(task_id)?;
         let enqueue_mark = phase_mark();
         match kernel_ipc_runtime::api::enqueue_endpoint_call_with_handles_priority_custody_owned(
@@ -4190,54 +4199,56 @@ fn call_queued_and_wait_payload(
         ) {
             Ok(enqueued) => {
                 let _ = charge_phase(IpcCallPhase::EnqueueRuntime, enqueue_mark);
-                break enqueued;
+                return Ok(enqueued);
             }
             Err((error, queue_full, rejected_req)) => {
                 let _ = multitask::cancel_ipc_priority_reservation(task_id);
                 if error != kernel_ipc_runtime::api::IpcError::NoMemory {
                     return Err(ipc_error_to_linux_errno(error));
                 }
+                // A Job refusal and an allocator failure are terminal even
+                // if another producer saturated this endpoint concurrently.
+                if !queue_full { return Err(LINUX_ENOMEM); }
                 let retry_mark = phase_mark();
                 retries = retries.saturating_add(1);
                 nucleus_core::debug::ipc_tail::record_task_tail_event(
                     nucleus_core::debug::ipc_tail::IpcTailEventKind::QueueFullRetry,
-                    u8::from(queue_full),
+                    1,
                     0,
                     endpoint.raw(),
                     retries,
                 );
-                if (!queue_full && prior_hits.is_none()) || reply_deadline_expired(deadline_at) {
-                    return Err(if reply_deadline_expired(deadline_at) {
-                        LINUX_ETIMEDOUT
-                    } else {
-                        LINUX_ENOMEM
+                if reply_deadline_expired(deadline_at) { return Err(LINUX_ETIMEDOUT); }
+                if retries == 1 {
+                    multitask::yield_now();
+                } else {
+                    crate::arch::rtc::sleep_unless(1, || {
+                        reply_deadline_expired(deadline_at)
+                            || !kernel_ipc_runtime::api::endpoint::pending_queue_full(endpoint)
                     });
-                }
-                let Some(current_hits) =
-                    kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint)
-                else {
-                    return Err(LINUX_EINVAL);
-                };
-                match prior_hits {
-                    None => multitask::yield_now(),
-                    Some(prev) if queue_full || current_hits != prev => {
-                        crate::arch::rtc::sleep_unless(1, || {
-                            reply_deadline_expired(deadline_at)
-                                || !kernel_ipc_runtime::api::endpoint::pending_queue_full(endpoint)
-                        });
-                    }
-                    Some(_) => return Err(LINUX_ENOMEM),
                 }
                 if reply_deadline_expired(deadline_at) {
                     return Err(LINUX_ETIMEDOUT);
                 }
-                prior_hits = kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint);
-                payload_attempt = Some(rejected_req);
+                req = rejected_req;
                 let _ = charge_phase(IpcCallPhase::CallQueueFullRetry, retry_mark);
             }
         }
-    };
+    }
+}
 
+/// Both handoff and ordinary wake consume the same published reply, including
+/// transfer custody. Neither path may retry publication.
+fn call_queued_and_wait_payload(
+    endpoint: KernelEndpointHandle,
+    request: kernel_ipc_runtime::api::EndpointPayload,
+    attached_handles: &[KernelTransferredHandle],
+    handle_capacity: usize,
+    deadline_at: Deadline,
+    origin: QueuedOrigin<'_>,
+) -> Result<QueuedReply, i64> {
+    let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
+    let enqueued = publish_queued_call(endpoint, task_id, || Ok(request), attached_handles, deadline_at)?;
     let wake_mark = phase_mark();
     let kernel_ipc_runtime::api::EnqueuedCall {
         reply,
@@ -4245,12 +4256,36 @@ fn call_queued_and_wait_payload(
         receiver_owner_process,
     } = enqueued;
 
+    let send_ticks = crate::arch::rtc::ticks();
+    let allow_handoff = match origin {
+        QueuedOrigin::Timed(_) => true,
+        QueuedOrigin::ServiceTransfer { service_id, request, handoff } => {
+            #[cfg(rustos_ipc_phase_profile)]
+            diagnostics::tag_queued_service_call(reply, service_id, request);
+            #[cfg(not(rustos_ipc_phase_profile))]
+            let _ = (service_id, request);
+            handoff
+        }
+    };
+    let wait = |reply| {
+        let (response, handles) = match origin {
+            QueuedOrigin::Timed(timeout_ms) => wait_for_service_reply_with_handles_and_deadline_payload(
+                reply, handle_capacity, deadline_at, timeout_ms,
+            ),
+            QueuedOrigin::ServiceTransfer { .. } => {
+                wait_for_reply_with_deadline(reply, handle_capacity, deadline_at)
+            }
+        }?;
+        Ok(QueuedReply { response, handles, send_ticks })
+    };
+
     // Q3 fast queued handoff: when an idle server task was popped from the endpoint
     // and we can directly arm + switch to it before any response exists, reuse the
     // scheduler's direct same-CPU IPC switch (`ipc_lane`) instead of doing a
     // generic wakeup followed by a separate blocking yield.
     let mut receiver_to_wake = receiver_to_wake;
-    if let Some(receiver_task_id) = receiver_to_wake.as_ref().map(|claim| claim.task_id())
+    if allow_handoff
+        && let Some(receiver_task_id) = receiver_to_wake.as_ref().map(|claim| claim.task_id())
         && !reply_deadline_expired(deadline_at)
         && multitask::arm_block_current_task_on_reply(reply.raw())
     {
@@ -4274,12 +4309,7 @@ fn call_queued_and_wait_payload(
                 let _ = charge_phase(IpcCallPhase::EnqueueWake, wake_mark);
                 // The handoff can resume at the deadline. Use the same
                 // first poll and retirement rules as an ordinary queued wait.
-                return wait_for_service_reply_with_handles_and_deadline_payload(
-                    reply,
-                    handle_capacity,
-                    deadline_at,
-                    timeout_ms,
-                );
+                return wait(reply);
             }
             kernel_ipc_runtime::api::endpoint::note_endpoint_event(endpoint, b'q', handoff as u8, receiver_task_id);
         }
@@ -4294,130 +4324,7 @@ fn call_queued_and_wait_payload(
         receiver_owner_process,
         wake_mark,
     )?;
-    wait_for_service_reply_with_handles_and_deadline_payload(
-        reply,
-        handle_capacity,
-        deadline_at,
-        timeout_ms,
-    )
-}
-
-pub(super) fn enqueue_call_and_wake_or_wait_queue(
-    first_attempt: Result<KernelReplyHandle, i64>,
-    endpoint: KernelEndpointHandle,
-    request: &[u8],
-    attached_handles: &[KernelTransferredHandle],
-    deadline_at: Deadline,
-) -> Result<KernelReplyHandle, i64> {
-    let mut result = first_attempt;
-    let mut prior_hits: Option<u64> = None;
-    let mut retries: u64 = 0;
-    loop {
-        match result {
-            Ok(reply) => return Ok(reply),
-            Err(LINUX_ENOMEM) => {
-                let retry_mark = phase_mark();
-                retries = retries.saturating_add(1);
-                nucleus_core::debug::ipc_tail::record_task_tail_event(
-                    nucleus_core::debug::ipc_tail::IpcTailEventKind::QueueFullRetry,
-                    prior_hits.is_some() as u8,
-                    0,
-                    endpoint.raw(),
-                    retries,
-                );
-                if reply_deadline_expired(deadline_at) {
-                    return Err(LINUX_ETIMEDOUT);
-                }
-                let Some(current_hits) = kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint)
-                else {
-                    return Err(LINUX_EINVAL);
-                };
-                match prior_hits {
-                    None => {
-                        // First failure came from `first_attempt` before we
-                        // sampled `queue_full_hits`; yield once and confirm.
-                        multitask::yield_now();
-                    }
-                    Some(prev) if current_hits != prev => {
-                        // Confirmed under the endpoint lock that this failure
-                        // (or concurrent contention) hit the pending queue cap.
-                        crate::arch::rtc::sleep_unless(1, || {
-                            reply_deadline_expired(deadline_at)
-                                || !kernel_ipc_runtime::api::endpoint::pending_queue_full(endpoint)
-                        });
-                    }
-                    Some(_) => {
-                        // Confirmed `NoMemory` did not observe queue saturation.
-                        return Err(LINUX_ENOMEM);
-                    }
-                }
-                if reply_deadline_expired(deadline_at) {
-                    return Err(LINUX_ETIMEDOUT);
-                }
-                prior_hits = kernel_ipc_runtime::api::endpoint::queue_full_hits(endpoint);
-                result = enqueue_call_and_wake_with_handles(endpoint, request, attached_handles);
-                let _ = charge_phase(IpcCallPhase::CallQueueFullRetry, retry_mark);
-            }
-            Err(errno) => return Err(errno),
-        }
-    }
-}
-
-fn enqueue_call_and_wake_with_handles(
-    endpoint: KernelEndpointHandle,
-    request: &[u8],
-    attached_handles: &[KernelTransferredHandle],
-) -> Result<KernelReplyHandle, i64> {
-    let task_id = multitask::current_task_id().ok_or(LINUX_EINVAL)?;
-    enqueue_call_and_wake_with_handles_for_task(endpoint, task_id, request, attached_handles)
-}
-
-fn enqueue_call_and_wake_with_handles_for_task(
-    endpoint: KernelEndpointHandle,
-    task_id: u64,
-    request: &[u8],
-    attached_handles: &[KernelTransferredHandle],
-) -> Result<KernelReplyHandle, i64> {
-    if nucleus_core::util::lockdep::preemption_disabled()
-        || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
-    {
-        return Err(LINUX_ENOSPC);
-    }
-    let admission = ipc_call_admission::reserve(task_id)?;
-    let priority = admission.priority;
-    let scheduling_context = admission.scheduling_context;
-    let enqueue_mark = phase_mark();
-    let (reply, receiver_to_wake) =
-        match kernel_ipc_runtime::api::enqueue_endpoint_call_with_handles_priority_custody_in_group(
-            endpoint,
-            task_id,
-            request,
-            attached_handles,
-            priority,
-            scheduling_context,
-            multitask::current_user_job_charge_group(),
-        ) {
-            Ok(enqueued) => enqueued,
-            Err(error) => {
-                let _ = multitask::cancel_ipc_priority_reservation(task_id);
-                return Err(ipc_error_to_linux_errno(error));
-            }
-        };
-    let wake_mark = charge_phase(IpcCallPhase::EnqueueRuntime, enqueue_mark);
-    ipc_trace!(
-        "ipc call queued: endpoint={} receiver_to_wake={:?}",
-        endpoint.raw(),
-        receiver_to_wake
-    );
-    let receiver_process_id = kernel_ipc_runtime::api::endpoint::receiver_process_for_reply(reply);
-    enqueue_wake_after_published(
-        endpoint,
-        task_id,
-        reply,
-        receiver_to_wake,
-        receiver_process_id,
-        wake_mark,
-    )
+    wait(reply)
 }
 
 fn enqueue_wake_after_published(

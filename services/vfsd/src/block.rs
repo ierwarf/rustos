@@ -1235,6 +1235,12 @@ fn validate_bulk_reply<'a>(
 /// the sooner of that and `VFS_STORAGED_CALL_LIMIT_MS`, and stamps that instant
 /// in `arg3` so storaged bounds its ticket by the same end and drops a request
 /// that is already late.
+///
+/// `storaged` never blocks its receiver when all `READ_LIMIT` media permits are
+/// busy; it returns `EAGAIN` immediately so control requests stay responsive.
+/// Retry transient `EAGAIN` here with bounded backoff inside the caller's one
+/// `wait_end_ns` so bursty concurrent readers (e.g. Chrome binary + `.so` faults)
+/// wait briefly instead of failing with `Error 11`.
 pub(super) fn call_storaged_bulk(
     request: &mut CommercialMaxProtocolRequest,
     operation_end_ns: u64,
@@ -1258,49 +1264,89 @@ pub(super) fn call_storaged_bulk(
         rustos_user_abi::timeouts::VFS_STORAGED_CALL_LIMIT_MS * 1_000_000,
     );
     request.arg3 = wait_end_ns;
-    let request = &*request;
-    let (mut endpoint, mut cached) = storaged_endpoint().inspect_err(|errno| {
-        if should_log_storage_failure(*errno) {
-            super::debug_line(&format!(
-                "vfsd: storaged bulk call rejected stage=lookup errno={errno}"
-            ));
-        }
-    })?;
-    // SAFETY: u64 storage has sufficient size/alignment (asserted above),
-    // is exclusively borrowed, and the all-integer wire type admits any bits.
-    let response = response_words
-        .as_mut_ptr()
-        .cast::<StoragedBulkReadResponse>();
-    let received = loop {
-        // SAFETY: `response` is the exclusive, large-enough reply buffer.
-        let received = unsafe { bulk_read_round_trip(endpoint, request, response, wait_end_ns) };
-        if received >= 0 {
-            break received;
-        }
-        if cached {
-            if let Some(fresh) = retry_with_fresh_endpoint(endpoint) {
-                endpoint = fresh;
-                cached = false;
-                continue;
+    let mut overload_attempt = 0_u32;
+    loop {
+        let request = &*request;
+        let (mut endpoint, mut cached) = storaged_endpoint().inspect_err(|errno| {
+            if should_log_storage_failure(*errno) {
+                super::debug_line(&format!(
+                    "vfsd: storaged bulk call rejected stage=lookup errno={errno}"
+                ));
             }
-        } else {
-            STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
+        })?;
+        // SAFETY: u64 storage has sufficient size/alignment (asserted above),
+        // is exclusively borrowed, and the all-integer wire type admits any bits.
+        let response = response_words
+            .as_mut_ptr()
+            .cast::<StoragedBulkReadResponse>();
+        let received = loop {
+            // SAFETY: `response` is the exclusive, large-enough reply buffer.
+            let received = unsafe { bulk_read_round_trip(endpoint, request, response, wait_end_ns) };
+            if received >= 0 {
+                break received;
+            }
+            if cached {
+                if let Some(fresh) = retry_with_fresh_endpoint(endpoint) {
+                    endpoint = fresh;
+                    cached = false;
+                    continue;
+                }
+            } else {
+                STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
+            }
+            let errno = (-received) as i32;
+            if should_log_storage_failure(errno) {
+                super::debug_line(&format!(
+                    "vfsd: storaged bulk call rejected stage=ipc-call errno={errno}"
+                ));
+            }
+            return Err(errno);
+        };
+        // SAFETY: the buffer is initialized u64 storage and outlives this borrow.
+        let response_ref = unsafe { &*response };
+        match validate_bulk_reply(request, response_ref, received as usize, out.len()) {
+            Ok(payload) => {
+                // The one copy: the kernel reply is a single contiguous header + payload
+                // message, so the payload cannot land in `out` directly.
+                out.copy_from_slice(payload);
+                return Ok(());
+            }
+            Err(EAGAIN) => {
+                let Some(backoff_ms) = bulk_read_eagain_backoff_ms(
+                    overload_attempt,
+                    rustos_svc_runtime::syscall::monotonic_nanos(),
+                    wait_end_ns,
+                ) else {
+                    return Err(EAGAIN);
+                };
+                overload_attempt += 1;
+                // timing(backoff): bounded retry against storaged READ_LIMIT load-shedding inside wait_end_ns
+                rustos_svc_runtime::syscall::sleep_millis(backoff_ms);
+            }
+            Err(errno) => return Err(errno),
         }
-        let errno = (-received) as i32;
-        if should_log_storage_failure(errno) {
-            super::debug_line(&format!(
-                "vfsd: storaged bulk call rejected stage=ipc-call errno={errno}"
-            ));
-        }
-        return Err(errno);
+    }
+}
+
+// timing(backoff): cap busy-provider retries even with a distant caller deadline;
+// every individual delay is also clamped to the remaining request budget.
+const BULK_READ_EAGAIN_MAX_RETRIES: u32 = 24;
+
+fn bulk_read_eagain_backoff_ms(attempt: u32, now_ns: u64, wait_end_ns: u64) -> Option<u64> {
+    if attempt >= BULK_READ_EAGAIN_MAX_RETRIES || now_ns >= wait_end_ns {
+        return None;
+    }
+    let remaining_ms = wait_end_ns.saturating_sub(now_ns) / 1_000_000;
+    if remaining_ms == 0 {
+        return None;
+    }
+    let ms = match attempt {
+        0..=1 => 1,
+        2..=3 => 2,
+        4..=7 => 4,
+        _ => 8,
     };
-    // SAFETY: the buffer is initialized u64 storage and outlives this borrow.
-    let response_ref = unsafe { &*response };
-    let payload = validate_bulk_reply(request, response_ref, received as usize, out.len())?;
-    // The one copy: the kernel reply is a single contiguous header + payload
-    // message, so the payload cannot land in `out` directly.
-    out.copy_from_slice(payload);
-    Ok(())
+    Some(ms.min(remaining_ms))
 }
 
 /// A transport failure does not prove that the write was never accepted.
@@ -1745,5 +1791,21 @@ mod tests {
         assert!(is_transient_storage_not_ready(ENODEV));
         assert!(is_transient_storage_not_ready(ENOSYS));
         assert!(!is_transient_storage_not_ready(EIO));
+    }
+
+    #[test]
+    fn bulk_read_eagain_backoff_is_bounded_and_respects_wait_end() {
+        assert_eq!(bulk_read_eagain_backoff_ms(0, 0, 100_000_000), Some(1));
+        assert_eq!(bulk_read_eagain_backoff_ms(1, 0, 100_000_000), Some(1));
+        assert_eq!(bulk_read_eagain_backoff_ms(2, 0, 100_000_000), Some(2));
+        assert_eq!(bulk_read_eagain_backoff_ms(4, 0, 100_000_000), Some(4));
+        assert_eq!(bulk_read_eagain_backoff_ms(8, 0, 100_000_000), Some(8));
+        assert_eq!(bulk_read_eagain_backoff_ms(8, 0, 3_000_000), Some(3));
+        assert_eq!(bulk_read_eagain_backoff_ms(1, 0, 500_000), None);
+        assert_eq!(bulk_read_eagain_backoff_ms(1, 100, 100), None);
+        assert_eq!(
+            bulk_read_eagain_backoff_ms(BULK_READ_EAGAIN_MAX_RETRIES, 0, 100_000_000),
+            None
+        );
     }
 }

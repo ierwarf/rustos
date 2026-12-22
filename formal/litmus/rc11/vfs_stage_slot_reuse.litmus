@@ -1,0 +1,16 @@
+C VfsStageSlotReuse
+"reset_idle clears task before Release-storing STAGE_IDLE; try_claim_stage_stack claims STACK_FREE->STACK_BUSY (AcqRel CAS) then Acquire-loads stage==STAGE_IDLE, so it cannot observe the cleared IDLE without the cleared task"
+{ task=1; stage=3; stack=0; free=0; }
+
+P0(atomic_int *task, atomic_int *stage) {
+    atomic_store_explicit(task, 0, memory_order_relaxed);
+    atomic_store_explicit(stage, 0, memory_order_release);
+}
+
+P1(atomic_int *task, atomic_int *stage, atomic_int *stack, int *free) {
+    int claimed = atomic_compare_exchange_strong_explicit(stack, free, 1, memory_order_acq_rel, memory_order_acquire);
+    int s = atomic_load_explicit(stage, memory_order_acquire);
+    int t = atomic_load_explicit(task, memory_order_relaxed);
+}
+
+exists (1:claimed=1 /\ 1:s=0 /\ 1:t=1)

@@ -3,7 +3,7 @@
 
 #include "rustos-dvm-gpu-runtime.h"
 #include "rustos-dvm-gpu-deadline.h"
-#include "rustos-dvm-atlas-upload.h"
+#include "rustos-dvm-output-damage.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -42,7 +42,7 @@
 #define GPU_SOURCE_BYTES 64U
 #define GPU_COMMAND_BYTES 64U
 #define GPU_MAX_SOURCES 9U
-#define GPU_MAX_COMMANDS 512U
+_Static_assert(sizeof(struct gpu_command) == GPU_COMMAND_BYTES, "decoded commands have no padding");
 #define GPU_MAX_BATCH_BYTES (GPU_HEADER_BYTES + GPU_MAX_SOURCES * GPU_SOURCE_BYTES + GPU_MAX_COMMANDS * GPU_COMMAND_BYTES)
 #define GPU_MAX_BUDGET_US 500000U
 #define GPU_WATCHDOG_FIRED UINT64_MAX
@@ -58,9 +58,6 @@
 #define GPU_EXT_CACHE_CAP 32U
 #define GPU_PRIME_SOCKET_PATH "/run/rustos-dvm/gpu-rpc-prime.sock"
 #define GPU_NO_SOURCE UINT32_MAX
-#define GPU_COMMAND_CLEAR 1U
-#define GPU_COMMAND_SOLID_QUAD 2U
-#define GPU_COMMAND_TEXTURED_QUAD 3U
 #define GPU_BLEND_REPLACE 1U
 #define GPU_BLEND_SOURCE_OVER 2U
 #define GPU_COMMAND_FLAG_CLIP_OUTPUT 1U
@@ -102,27 +99,6 @@ struct gpu_ext_texture {
     EGLImageKHR image;
     GLuint texture;
     uint64_t last_used;
-};
-
-struct gpu_command {
-    uint32_t kind;
-    uint32_t flags;
-    uint32_t source_index;
-    uint32_t blend_mode;
-    int32_t destination_x;
-    int32_t destination_y;
-    uint32_t destination_width;
-    uint32_t destination_height;
-    uint16_t source_u;
-    uint16_t source_v;
-    uint16_t source_width;
-    uint16_t source_height;
-    uint32_t rgba;
-    int32_t depth;
-    int32_t rotation;
-    int32_t tilt_x;
-    int32_t tilt_y;
-    int32_t perspective;
 };
 
 struct gpu_framebuffer_cache {
@@ -170,12 +146,17 @@ struct rustos_gpu_runtime {
     GLint perspective_uniform;
     GLint uv_rect_uniform;
     GLint use_texture_uniform;
+    GLint source_uniform;
     uint32_t output_width;
     uint32_t output_height;
     uint32_t atlas_width;
     uint32_t atlas_height;
     uint32_t atlas_stride_bytes;
     uint32_t staged_atlas_rows;
+    bool buffer_age;
+    struct gpu_command commands[2][GPU_MAX_COMMANDS];
+    uint32_t current_commands, previous_count;
+    struct output_region previous_delta[2];
     uint64_t expected_submit;
     uint64_t completed_acquire;
     const char *stage;
@@ -331,10 +312,11 @@ static int create_program(struct rustos_gpu_runtime *runtime) {
     runtime->perspective_uniform = glGetUniformLocation(runtime->program, "u_perspective");
     runtime->uv_rect_uniform = glGetUniformLocation(runtime->program, "u_uv_rect");
     runtime->use_texture_uniform = glGetUniformLocation(runtime->program, "u_use_texture");
+    runtime->source_uniform = glGetUniformLocation(runtime->program, "u_source");
     if (runtime->rect_uniform < 0 || runtime->output_size_uniform < 0 ||
         runtime->color_uniform < 0 || runtime->transform_uniform < 0 ||
         runtime->perspective_uniform < 0 || runtime->uv_rect_uniform < 0 ||
-        runtime->use_texture_uniform < 0) {
+        runtime->use_texture_uniform < 0 || runtime->source_uniform < 0) {
         errno = EPROTO;
         return -1;
     }
@@ -1023,6 +1005,8 @@ int rustos_gpu_runtime_open(int drm_fd, uint32_t output_width, uint32_t output_h
     runtime->front_output = UINT32_MAX;
     runtime->output_width = output_width;
     runtime->output_height = output_height;
+    runtime->previous_delta[0] = runtime->previous_delta[1] =
+        single_region((struct output_box){0, 0, output_width, output_height});
     runtime->atlas_width = atlas_width;
     runtime->atlas_height = atlas_height;
     runtime->atlas_stride_bytes = atlas_stride_bytes;
@@ -1060,6 +1044,7 @@ int rustos_gpu_runtime_open(int drm_fd, uint32_t output_width, uint32_t output_h
         !eglBindAPI(EGL_OPENGL_ES_API) || select_egl_config(runtime->egl_display, &config) != 0)
         goto fail;
     egl_extensions = eglQueryString(runtime->egl_display, EGL_EXTENSIONS);
+    runtime->buffer_age = extension_present(egl_extensions, "EGL_EXT_buffer_age");
     if (!extension_present(egl_extensions, "EGL_ANDROID_native_fence_sync")) {
         errno = EOPNOTSUPP;
         goto fail;
@@ -1331,25 +1316,23 @@ fail:
  * Any growth reads the full new rows from this submission's immutable
  * snapshot, regardless of the damage list. Existing rows receive all damage
  * even when not sampled by this frame, so hiding a layer cannot stale it. */
-static int staged_atlas_sample_extent(struct rustos_gpu_runtime *runtime,
-                                      const uint8_t *batch,
-                                      const struct gpu_batch_header *header,
-                                      uint32_t *rows)
+static int decode_scene(struct rustos_gpu_runtime *runtime, const uint8_t *batch,
+                        const struct gpu_batch_header *header, uint32_t *rows)
 {
     uint32_t extent = runtime->staged_atlas_rows;
     bool has_texture = false;
     for (uint32_t i = 0U; i < header->command_count; i++) {
-        struct gpu_command command;
+        struct gpu_command *command = &runtime->commands[runtime->current_commands][i];
         const uint8_t *encoded = batch + GPU_HEADER_BYTES +
             (size_t)header->source_count * GPU_SOURCE_BYTES +
             (size_t)i * GPU_COMMAND_BYTES;
-        if (parse_command(runtime, header->source_count, encoded, i, &command) != 0)
+        if (parse_command(runtime, header->source_count, encoded, i, command) != 0)
             return -1;
-        if (command.kind == GPU_COMMAND_TEXTURED_QUAD) {
+        if (command->kind == GPU_COMMAND_TEXTURED_QUAD) {
             has_texture = true;
-            if (command.source_index == 0U) {
+            if (command->source_index == 0U) {
                 uint32_t needed = rustos_atlas_sample_rows(
-                    (uint32_t)command.source_v + command.source_height, runtime->atlas_height);
+                    (uint32_t)command->source_v + command->source_height, runtime->atlas_height);
                 if (needed > extent)
                     extent = needed;
             }
@@ -1385,6 +1368,11 @@ static void upload_staged_atlas_rect(const struct rustos_gpu_runtime *runtime,
             (void)nanosleep(&rttime_yield, NULL);
         }
     }
+}
+
+static void scissor_output(struct output_box b, uint32_t height)
+{
+    glScissor((GLint)b.x1, (GLint)(height - b.y2), (GLsizei)(b.x2 - b.x1), (GLsizei)(b.y2 - b.y1));
 }
 
 int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
@@ -1475,9 +1463,8 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         runtime->stage = "gpu-batch-initial-damage";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
-    if (!runtime->dmabuf_sources_ready &&
-        staged_atlas_sample_extent(runtime, batch, &header, &staged_rows) != 0) {
-        runtime->stage = "gpu-batch-staged-sample-extent";
+    if (decode_scene(runtime, batch, &header, &staged_rows) != 0) {
+        runtime->stage = "gpu-batch-scene";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
     memset(frame, 0, sizeof(*frame));
@@ -1584,19 +1571,42 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
             ;
     }
     runtime->stage = "gpu-batch-command-draw";
+    const struct gpu_command *commands = runtime->commands[runtime->current_commands];
+    const struct output_box full = {0, 0, runtime->output_width, runtime->output_height};
+    bool staged_only = !runtime->dmabuf_sources_ready && header.source_count == 1U;
+    struct output_region delta = single_region(full);
+    EGLint age = 0;
+    if (staged_only && runtime->buffer_age) {
+        delta = scene_delta(full, runtime->commands[1U - runtime->current_commands],
+                            runtime->previous_count, commands, header.command_count,
+                            runtime->atlas_width, runtime->atlas_height, damage, damage_count);
+        if (!eglQuerySurface(runtime->egl_display, runtime->egl_surface, EGL_BUFFER_AGE_EXT, &age)) {
+            (void)eglGetError();
+            runtime->buffer_age = false;
+            age = 0;
+        }
+    }
+    struct output_region repair = output_repair(full, delta, runtime->previous_delta, age);
+    /* No-change submissions still issue the normal draw/fence/swap. KMS
+     * gets a conservative superset of the front-to-front change. */
+    if (!repair.count) repair = single_region((struct output_box){0, 0, 1, 1});
+    frame->repair_count = repair.count;
+    frame->buffer_age = age;
+    for (uint32_t i = 0; i < repair.count; ++i) {
+        struct output_box b = repair.boxes[i];
+        frame->repair[i] = (struct rustos_gpu_damage){b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1};
+        frame->repair_pixels += (b.x2 - b.x1) * (b.y2 - b.y1);
+    }
+    bool partial = frame->repair_pixels != full.x2 * full.y2;
+    if (partial) glEnable(GL_SCISSOR_TEST);
     glUseProgram(runtime->program);
     glBindVertexArray(runtime->vertex_array);
     glUniform2f(runtime->output_size_uniform, (GLfloat)runtime->output_width,
                 (GLfloat)runtime->output_height);
-    glUniform1i(glGetUniformLocation(runtime->program, "u_source"), 0);
+    glUniform1i(runtime->source_uniform, 0);
     for (index = 0U; index < header.command_count; index++) {
-        const uint8_t *encoded = batch + GPU_HEADER_BYTES +
-                                 (size_t)header.source_count * GPU_SOURCE_BYTES +
-                                 (size_t)index * GPU_COMMAND_BYTES;
-        struct gpu_command command;
+        const struct gpu_command command = commands[index];
         GLfloat color[4];
-        if (parse_command(runtime, header.source_count, encoded, index, &command) != 0)
-            return -1;
         if (command.kind == GPU_COMMAND_TEXTURED_QUAD) {
             source_referenced = 1;
             external_source_drawn |= command.source_index != 0U;
@@ -1609,7 +1619,10 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         if (command.kind == GPU_COMMAND_CLEAR) {
             glDisable(GL_BLEND);
             glClearColor(color[0], color[1], color[2], color[3]);
-            glClear(GL_COLOR_BUFFER_BIT);
+            for (uint32_t i = 0; i < repair.count; ++i) {
+                if (partial) scissor_output(repair.boxes[i], full.y2);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
             continue;
         }
         if (command.blend_mode == GPU_BLEND_SOURCE_OVER) {
@@ -1637,8 +1650,16 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                     (GLfloat)command.source_height / (GLfloat)UINT16_MAX);
         glUniform1i(runtime->use_texture_uniform,
                     command.kind == GPU_COMMAND_TEXTURED_QUAD ? 1 : 0);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        struct output_box bounds = command_bounds(&command, full);
+        for (uint32_t i = 0; i < repair.count; ++i) {
+            struct output_box b = repair.boxes[i];
+            if (bounds.x2 <= b.x1 || b.x2 <= bounds.x1 || bounds.y2 <= b.y1 || b.y2 <= bounds.y1)
+                continue;
+            if (partial) scissor_output(b, full.y2);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
     }
+    if (partial) glDisable(GL_SCISSOR_TEST);
     if (!source_referenced || glGetError() != GL_NO_ERROR) {
         errno = EPROTO;
         return -1;
@@ -1650,6 +1671,12 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                 (unsigned long long)sequence);
         runtime->logged_virgl_draw = true;
     }
+    /* The EGL swap succeeded. A later KMS failure tears down the context;
+     * its replacement always starts with an invalid scene and full delta. */
+    runtime->previous_delta[1] = runtime->previous_delta[0];
+    runtime->previous_delta[0] = delta;
+    runtime->previous_count = staged_only ? header.command_count : 0U;
+    runtime->current_commands = 1U - runtime->current_commands;
     runtime->expected_submit = header.submit_value;
     runtime->staged_atlas_rows = staged_rows;
     runtime->atlas_generation = generation;

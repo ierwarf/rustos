@@ -437,8 +437,40 @@ fn generic_service_call_tries_the_rendezvous_before_the_queued_transport() {
         .expect("generic call body");
     let deadline = body.find("service_reply_deadline_for_service").expect("deadline");
     let fast = body.find("try_service_rendezvous_call(").expect("rendezvous attempt");
-    let queued = body.find("enqueue_call_and_wake(endpoint, request)").expect("queued fallback");
+    let queued = body.find("enqueue_call_and_wake(endpoint, request, reply_deadline)").expect("queued fallback");
     assert!(deadline < fast && fast < queued);
+}
+
+#[test]
+fn queued_calls_stamp_send_before_wait_and_keep_the_original_deadline() {
+    let source = include_str!("../ipc_ops.rs");
+    let call = source.split_once("fn call_service_endpoint_with_received_entries_until(").unwrap().1
+        .split_once("pub(super) fn call_netd_endpoint_with_authority(").unwrap().0;
+    assert!(!call.contains("rendezvous_call("));
+    assert!(!call.contains("deadline_after("));
+    let waited = call.find("call_queued_and_wait_payload(").unwrap();
+    assert!(call.contains("endpoint, payload, &[], handle_capacity, reply_deadline,"));
+    let take = call.find("take_transfer_entries(descriptors.as_slice())").unwrap();
+    let rollback = call.find("drop_transfer_descriptors(descriptors.as_slice())").unwrap();
+    assert!(waited < take && take < rollback);
+    let (before, after) = source.split_once("fn call_queued_and_wait_payload(").unwrap();
+    let body = after.split_once("fn enqueue_wake_after_published(").unwrap().0;
+    let publish = body.find("publish_queued_call(endpoint, task_id, || Ok(request), attached_handles, deadline_at)").unwrap();
+    let arm = body.find("arm_reply_deadline_waiter(task_id, deadline_at)").unwrap();
+    let commit = body.find("commit_fast_ipc_call_handoff_and_yield(").unwrap();
+    let fallback = body.find("enqueue_wake_after_published(").unwrap();
+    let sent = body.find("let send_ticks =").unwrap();
+    assert!(publish < sent && sent < arm && arm < commit && commit < fallback);
+    assert!(body.contains("wait_for_reply_with_deadline(reply, handle_capacity, deadline_at)"));
+    let common = before.split_once("fn publish_queued_call(").unwrap().1;
+    let rejected = common.find("Err((error, queue_full, rejected_req))").unwrap();
+    let cancel = common.find("cancel_ipc_priority_reservation(task_id)").unwrap();
+    let terminal = common.find("if !queue_full { return Err(LINUX_ENOMEM); }").unwrap();
+    let retry = common.find("multitask::yield_now()").unwrap();
+    assert!(rejected < cancel && cancel < terminal && terminal < retry);
+    assert!(common.contains("req = rejected_req;"));
+    assert!(!source.contains("queue_full_hits("));
+    assert_eq!(body.matches("wait(reply)").count(), 2);
 }
 
 #[test]

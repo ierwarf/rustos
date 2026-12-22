@@ -74,6 +74,101 @@ pub fn encode(
     Some(end)
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn assert_bytes_eq<const N: usize>(actual: &[u8], expected: &[u8; N]) {
+        assert_eq!(actual.len(), N);
+        let mut i = 0;
+        while i < N {
+            assert_eq!(actual[i], expected[i]);
+            i += 1;
+        }
+    }
+
+    #[kani::proof]
+    fn netd_message_encode_decode_round_trips_within_bounds() {
+        const CAP: usize = HEADER_SIZE + 3 + 2 + IPV6_ADDRESS_SIZE;
+        let flags: u32 = kani::any();
+        let data_buf: [u8; 3] = kani::any();
+        let ctrl_buf: [u8; 2] = kani::any();
+        let addr_v4: [u8; IPV4_ADDRESS_SIZE] = kani::any();
+        let addr_v6: [u8; IPV6_ADDRESS_SIZE] = kani::any();
+        let mut output = [0_u8; CAP];
+
+        let mode: u8 = kani::any();
+        kani::assume(mode < 5);
+        match mode {
+            0 => {
+                // Empty datagram, no control, no address.
+                let written = encode(&mut output, &[], &[], flags, &[]).unwrap();
+                assert_eq!(written, HEADER_SIZE);
+                let decoded = decode(&output[..written]).unwrap();
+                assert_eq!(decoded.data.len(), 0);
+                assert_eq!(decoded.control.len(), 0);
+                assert_eq!(decoded.flags, flags);
+                assert_eq!(decoded.address.len(), 0);
+                kani::cover!();
+            }
+            1 => {
+                // IPv4 address with payload and control.
+                let written = encode(&mut output, &data_buf, &ctrl_buf, flags, &addr_v4).unwrap();
+                assert_eq!(written, HEADER_SIZE + 3 + 2 + IPV4_ADDRESS_SIZE);
+                let decoded = decode(&output[..written]).unwrap();
+                assert_bytes_eq(decoded.data, &data_buf);
+                assert_bytes_eq(decoded.control, &ctrl_buf);
+                assert_eq!(decoded.flags, flags);
+                assert_bytes_eq(decoded.address, &addr_v4);
+                kani::cover!();
+            }
+            2 => {
+                // IPv6 address with payload and no control.
+                let written = encode(&mut output, &data_buf, &[], flags, &addr_v6).unwrap();
+                assert_eq!(written, HEADER_SIZE + 3 + IPV6_ADDRESS_SIZE);
+                let decoded = decode(&output[..written]).unwrap();
+                assert_bytes_eq(decoded.data, &data_buf);
+                assert_eq!(decoded.control.len(), 0);
+                assert_eq!(decoded.flags, flags);
+                assert_bytes_eq(decoded.address, &addr_v6);
+                kani::cover!();
+            }
+            3 => {
+                // Invalid address length (1 byte) is rejected.
+                assert!(encode(&mut output, &data_buf, &[], flags, &[addr_v4[0]]).is_none());
+                kani::cover!();
+            }
+            _ => {
+                // Output buffer too small is rejected.
+                assert!(encode(&mut output[..HEADER_SIZE + 2], &data_buf, &[], flags, &[]).is_none());
+                kani::cover!();
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn netd_message_decode_rejects_short_invalid_address_and_overflow() {
+        let len: usize = kani::any();
+        kani::assume(len <= 20);
+        let raw: [u8; 20] = kani::any();
+        let slice = &raw[..len];
+        match decode(slice) {
+            Some(msg) => {
+                kani::cover!();
+                assert!(len >= HEADER_SIZE);
+                assert!(valid_address_len(msg.address.len()));
+                assert_eq!(
+                    HEADER_SIZE + msg.data.len() + msg.control.len() + msg.address.len(),
+                    len
+                );
+            }
+            None => {
+                kani::cover!();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

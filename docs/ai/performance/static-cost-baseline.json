@@ -359,12 +359,6 @@
           1,
           0
         ],
-        "opaque:fn:ShadowScratch::default": [
-          1,
-          0,
-          1,
-          0
-        ],
         "opaque:fn:errno": [
           2,
           0,
@@ -437,41 +431,35 @@
       "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
       "symbol": "RenderFile::transfer_shadow_chunk",
       "costs": {
-        "effect:scratch_prefix": [
-          1,
-          0,
-          1,
-          0
-        ],
         "effect:service_roundtrip": [
-          2,
+          3,
           0,
-          2,
+          3,
           0
         ],
         "effect:shadow_read": [
           1,
-          0,
           1,
-          0
+          0,
+          1
         ],
         "opaque:fn:Err": [
           2,
-          0,
-          2,
-          0
+          1,
+          1,
+          1
         ],
         "opaque:fn:Ok": [
+          2,
           1,
-          0,
           1,
-          0
+          1
         ],
         "opaque:fn:errno": [
           4,
-          2,
-          2,
-          2
+          3,
+          1,
+          3
         ],
         "opaque:fn:usize::try_from": [
           2,
@@ -569,6 +557,12 @@
       "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
       "symbol": "RenderFile::finish_shadow_readback",
       "costs": {
+        "effect:lock": [
+          1,
+          1,
+          0,
+          1
+        ],
         "effect:service_roundtrip": [
           1,
           0,
@@ -582,40 +576,46 @@
           1
         ],
         "opaque:fn:Err": [
+          3,
           2,
-          0,
-          2,
-          0
+          1,
+          2
         ],
         "opaque:fn:Ok": [
+          2,
           1,
-          0,
           1,
-          0
+          1
         ],
         "opaque:fn:errno": [
+          4,
           3,
           1,
+          3
+        ],
+        "opaque:fn:now_ns": [
           2,
-          1
+          2,
+          0,
+          2
         ],
         "opaque:fn:put": [
           1,
-          0,
           1,
-          0
+          0,
+          1
         ],
         "opaque:fn:shadow_delta::try_for_each_changed_run": [
           1,
-          0,
           1,
-          0
+          0,
+          1
         ],
-        "opaque:method:buffer.len": [
+        "opaque:method:bytes.len": [
+          2,
           2,
           0,
-          2,
-          0
+          2
         ],
         "opaque:method:map_err": [
           1,
@@ -623,17 +623,29 @@
           0,
           1
         ],
-        "opaque:method:self.lose": [
+        "opaque:method:record_shadow_copy": [
+          1,
           1,
           0,
+          1
+        ],
+        "opaque:method:saturating_sub": [
           1,
+          1,
+          0,
+          1
+        ],
+        "opaque:method:self.lose": [
+          2,
+          0,
+          2,
           0
         ],
         "opaque:method:uploaded.len": [
           1,
-          0,
           1,
-          0
+          0,
+          1
         ]
       }
     },
@@ -793,47 +805,35 @@
         ]
       }
     },
-    "gpu-shadow-scratch": {
+    "gpu-shadow-read": {
       "path": "kernel/compat/src/user/sysops/virtgpu_render.rs",
-      "symbol": "ShadowScratch::prefix",
+      "symbol": "RenderFile::read_shadow",
       "costs": {
-        "opaque:fn:Err": [
+        "effect:lock": [
           1,
           0,
           1,
           0
         ],
-        "opaque:fn:Ok": [
+        "effect:shadow_read": [
           1,
           0,
           1,
           0
         ],
-        "opaque:fn:errno": [
-          2,
-          1,
-          1,
-          1
-        ],
-        "opaque:method:len": [
+        "opaque:fn:now_ns": [
           2,
           0,
           2,
           0
         ],
-        "opaque:method:map_err": [
+        "opaque:method:record_shadow_copy": [
           1,
           0,
           1,
           0
         ],
-        "opaque:method:resize": [
-          1,
-          0,
-          1,
-          0
-        ],
-        "opaque:method:try_reserve_exact": [
+        "opaque:method:saturating_sub": [
           1,
           0,
           1,
@@ -851,6 +851,12 @@
           0,
           1
         ],
+        "effect:copy": [
+          1,
+          1,
+          0,
+          1
+        ],
         "effect:loop": [
           4,
           2,
@@ -862,12 +868,6 @@
           3,
           0,
           3
-        ],
-        "effect:scratch_prefix": [
-          1,
-          1,
-          0,
-          1
         ],
         "effect:service_roundtrip": [
           3,
@@ -888,10 +888,10 @@
           3
         ],
         "opaque:fn:Ok": [
+          3,
+          2,
           1,
-          0,
-          1,
-          0
+          2
         ],
         "opaque:fn:Some": [
           1,
@@ -1008,12 +1008,6 @@
           1
         ],
         "opaque:fn:Ok": [
-          1,
-          0,
-          1,
-          0
-        ],
-        "opaque:fn:ShadowScratch::default": [
           1,
           0,
           1,
@@ -1296,9 +1290,9 @@
           0
         ],
         "effect:gpu_fence_release": [
-          1,
+          2,
           0,
-          1,
+          2,
           0
         ],
         "effect:gpu_fence_wait": [
@@ -1307,10 +1301,16 @@
           1,
           0
         ],
-        "effect:lock": [
-          6,
+        "effect:gpu_try_publish": [
+          1,
           0,
-          6,
+          1,
+          0
+        ],
+        "effect:lock": [
+          9,
+          0,
+          9,
           0
         ],
         "effect:loop": [
@@ -1319,16 +1319,10 @@
           4,
           0
         ],
-        "effect:scratch_prefix": [
-          1,
-          0,
-          1,
-          0
-        ],
         "effect:service_roundtrip": [
-          1,
+          3,
           0,
-          1,
+          3,
           0
         ],
         "effect:shadow_transfer": [
@@ -1338,28 +1332,22 @@
           1
         ],
         "opaque:fn:Err": [
-          9,
-          2,
-          7,
-          2
+          11,
+          1,
+          10,
+          1
         ],
         "opaque:fn:Ok": [
-          2,
+          1,
           0,
-          2,
-          0
-        ],
-        "opaque:fn:ShadowScratch::default": [
-          2,
-          0,
-          2,
+          1,
           0
         ],
         "opaque:fn:Some": [
+          3,
+          2,
           1,
-          1,
-          0,
-          1
+          2
         ],
         "opaque:fn:Vec::new": [
           4,
@@ -1410,15 +1398,15 @@
           0
         ],
         "opaque:fn:now_ns": [
-          2,
+          5,
           0,
-          2,
+          5,
           0
         ],
         "opaque:fn:nucleus_core::debug::write_debugcon_only_line": [
-          2,
+          1,
           0,
-          2,
+          1,
           0
         ],
         "opaque:fn:read_current_struct": [
@@ -1457,12 +1445,6 @@
           0,
           1
         ],
-        "opaque:macro:alloc::format#e343a82e1a2b41b53cfbe728d57c52724fe0ed67153ee17e608728a2822a5a2c": [
-          1,
-          0,
-          1,
-          0
-        ],
         "opaque:macro:alloc::format#e3d8fbb7fc5d1f3b6bbb966fb6bec8bf04b123a67a8951a1b35d81a034d84d5b": [
           1,
           0,
@@ -1481,12 +1463,6 @@
           0,
           1
         ],
-        "opaque:method:RENDER_EXEC_FENCE_LOGS.fetch_add": [
-          1,
-          0,
-          1,
-          0
-        ],
         "opaque:method:RENDER_EXEC_IN_FENCE_LOGS.fetch_add": [
           1,
           0,
@@ -1500,9 +1476,9 @@
           0
         ],
         "opaque:method:as_bytes": [
-          2,
+          1,
           0,
-          2,
+          1,
           0
         ],
         "opaque:method:clone": [
@@ -1522,6 +1498,12 @@
           1,
           0,
           1
+        ],
+        "opaque:method:fence_started_ns.saturating_sub": [
+          1,
+          0,
+          1,
+          0
         ],
         "opaque:method:fence_timestamp_ns.saturating_sub": [
           1,
@@ -1547,11 +1529,23 @@
           1,
           0
         ],
+        "opaque:method:in_flight.is_empty": [
+          1,
+          0,
+          1,
+          0
+        ],
         "opaque:method:is_multiple_of": [
           1,
           0,
           1,
           0
+        ],
+        "opaque:method:is_none": [
+          1,
+          1,
+          0,
+          1
         ],
         "opaque:method:is_some_and": [
           1,
@@ -1590,9 +1584,9 @@
           1
         ],
         "opaque:method:map": [
-          3,
+          2,
           0,
-          3,
+          2,
           0
         ],
         "opaque:method:map_err": [
@@ -1631,16 +1625,16 @@
           0,
           1
         ],
-        "opaque:method:max": [
+        "opaque:method:plan.iter": [
           1,
           0,
           1,
           0
         ],
-        "opaque:method:plan.iter": [
-          1,
+        "opaque:method:record_exec_phase": [
+          3,
           0,
-          1,
+          3,
           0
         ],
         "opaque:method:record_exec_shadow": [
@@ -1655,22 +1649,34 @@
           1,
           0
         ],
+        "opaque:method:rpc_started_ns.saturating_sub": [
+          1,
+          0,
+          1,
+          0
+        ],
         "opaque:method:saturating_abs": [
           1,
           0,
           1,
           0
         ],
-        "opaque:method:self.drain_uploads": [
+        "opaque:method:saturating_sub": [
           1,
           0,
           1,
           0
         ],
-        "opaque:method:self.lose": [
-          4,
+        "opaque:method:self.drain_uploads": [
+          3,
           0,
-          4,
+          3,
+          0
+        ],
+        "opaque:method:self.lose": [
+          5,
+          0,
+          5,
           0
         ],
         "opaque:method:self.readback_exec_shadows": [
@@ -1686,9 +1692,21 @@
           1
         ],
         "opaque:method:staged.iter": [
-          2,
+          1,
           0,
-          2,
+          1,
+          0
+        ],
+        "opaque:method:staging_error.is_none": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "opaque:method:status.is_err": [
+          1,
+          0,
+          1,
           0
         ],
         "opaque:method:sum": [

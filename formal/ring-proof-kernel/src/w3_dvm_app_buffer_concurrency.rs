@@ -248,50 +248,80 @@ app_buffer_cases!(
     |c: &shuttle::sync::atomic::AtomicUsize, v| c.store(v, shuttle::sync::atomic::Ordering::Relaxed)
 );
 
-mod shuttle_scrub {
-    use crate::shuttle_src::w3_dvm_app_buffer::{next_scrub_chunk, scrub_commit_fence};
-    use shuttle::sync::Arc;
-    use shuttle::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use shuttle::thread;
+macro_rules! app_buffer_scrub_cases {
+    ($module:ident, $tool:ident, $source:ident, $run:expr, $cell:ty, $new:expr, $read:expr, $write:expr) => {
+        mod $module {
+            use crate::$source::w3_dvm_app_buffer::{next_scrub_chunk, scrub_commit_fence};
+            use $tool::sync::Arc;
+            use $tool::sync::atomic::{AtomicBool, Ordering};
+            use $tool::thread;
 
-    /// Scrubbing a quarantined range zeroes every chunk, issues the production
-    /// `scrub_commit_fence()` (`SeqCst`), and only then hands the range back to
-    /// custody; a subsequent allocator never observes pre-scrub bytes.
-    #[test]
-    fn w3_dvm_app_buffer_scrub_fence_orders_zeroing_before_custody_reuse() {
-        shuttle::check_random(
-            || {
-                struct Range {
-                    buf: AtomicUsize,
-                    reclaimed: AtomicBool,
-                }
-                let range = Arc::new(Range {
-                    buf: AtomicUsize::new(0xDEAD_BEEF),
-                    reclaimed: AtomicBool::new(false),
-                });
-                let scrubber = range.clone();
-                let h = thread::spawn(move || {
-                    let mut done = 0u64;
-                    let len = 4096u64;
-                    while let Some(chunk) = next_scrub_chunk(done, len) {
-                        scrubber.buf.store(0, Ordering::Relaxed);
-                        done += chunk;
+            struct Tracked($cell);
+            unsafe impl Sync for Tracked {}
+
+            /// Scrubbing a quarantined range zeroes every chunk, issues the production
+            /// `scrub_commit_fence()` (`SeqCst`), and only then hands the range back to
+            /// custody; a subsequent allocator never observes pre-scrub bytes.
+            #[test]
+            fn w3_dvm_app_buffer_scrub_fence_orders_zeroing_before_custody_reuse() {
+                $run(|| {
+                    struct Range {
+                        buf: Tracked,
+                        reclaimed: AtomicBool,
                     }
-                    scrub_commit_fence();
-                    scrubber.reclaimed.store(true, Ordering::Release);
+                    let range = Arc::new(Range {
+                        buf: Tracked(($new)(0xDEAD_BEEF)),
+                        reclaimed: AtomicBool::new(false),
+                    });
+                    let scrubber = range.clone();
+                    let h = thread::spawn(move || {
+                        let mut done = 0u64;
+                        let len = 4096u64;
+                        while let Some(chunk) = next_scrub_chunk(done, len) {
+                            ($write)(&scrubber.buf.0, 0);
+                            done += chunk;
+                        }
+                        scrub_commit_fence();
+                        scrubber.reclaimed.store(true, Ordering::Release);
+                    });
+                    if range.reclaimed.load(Ordering::Acquire) {
+                        assert_eq!(
+                            ($read)(&range.buf.0),
+                            0,
+                            "re-allocator observed pre-scrub data"
+                        );
+                    }
+                    h.join().unwrap();
+                    assert!(range.reclaimed.load(Ordering::Acquire));
+                    assert_eq!(($read)(&range.buf.0), 0);
                 });
-                if range.reclaimed.load(Ordering::Acquire) {
-                    assert_eq!(
-                        range.buf.load(Ordering::Relaxed),
-                        0,
-                        "re-allocator observed pre-scrub data"
-                    );
-                }
-                h.join().unwrap();
-                assert!(range.reclaimed.load(Ordering::Acquire));
-                assert_eq!(range.buf.load(Ordering::Relaxed), 0);
-            },
-            1000,
-        );
-    }
+            }
+        }
+    };
 }
+
+app_buffer_scrub_cases!(
+    loom_scrub,
+    loom,
+    loom_src,
+    |f| {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(f);
+    },
+    loom::cell::UnsafeCell<usize>,
+    |v| loom::cell::UnsafeCell::new(v),
+    |c: &loom::cell::UnsafeCell<usize>| c.with(|p| unsafe { *p }),
+    |c: &loom::cell::UnsafeCell<usize>, v| c.with_mut(|p| unsafe { *p = v })
+);
+
+app_buffer_scrub_cases!(
+    shuttle_scrub,
+    shuttle,
+    shuttle_src,
+    |f| shuttle::check_random(f, 1000),
+    shuttle::sync::atomic::AtomicUsize,
+    |v| shuttle::sync::atomic::AtomicUsize::new(v),
+    |c: &shuttle::sync::atomic::AtomicUsize| c.load(shuttle::sync::atomic::Ordering::Relaxed),
+    |c: &shuttle::sync::atomic::AtomicUsize, v| c.store(v, shuttle::sync::atomic::Ordering::Relaxed)
+);

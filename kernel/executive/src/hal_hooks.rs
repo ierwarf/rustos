@@ -301,10 +301,20 @@ fn try_handle_current_user_page_fault(
         };
     }
     // Other external object types also require the fixed rendezvous.
+    // Decouple the fault/I/O deadline from the CPU scheduler period
+    // (`charge.period_ns`, e.g. 10 ms) while keeping scheduling-domain billing.
+    const PAGER_FAULT_DEADLINE_BUDGET_NS: u64 =
+        rustos_user_abi::timeouts::PAGER_LIBRARY_READ_CALL_LIMIT_MS.saturating_mul(1_000_000);
+    const _: () = assert!(PAGER_FAULT_DEADLINE_BUDGET_NS > 0);
+    const _: () = assert!(
+        rustos_user_abi::timeouts::PAGER_LIBRARY_READ_CALL_LIMIT_MS
+            <= rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS
+    );
     let Some(charge) = ps_api::current_pager_charge_snapshot() else {
         return hal_api::UserFaultDisposition::Unhandled;
     };
-    let deadline_ns = hal_api::arch::clock::monotonic_nanos().saturating_add(charge.period_ns);
+    let deadline_ns = hal_api::arch::clock::monotonic_nanos()
+        .saturating_add(PAGER_FAULT_DEADLINE_BUDGET_NS);
     if deadline_ns == 0 {
         return hal_api::UserFaultDisposition::Unhandled;
     }

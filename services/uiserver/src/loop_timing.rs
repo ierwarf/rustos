@@ -115,28 +115,6 @@ pub(crate) fn frame_seq_is_sampled(frame_seq: u64) -> bool {
     crate::profile::enabled() && frame_seq != 0 && frame_seq.is_multiple_of(FRAME_SAMPLE_INTERVAL)
 }
 
-/// Emits one attribution record per sample interval.
-pub(crate) fn log_frame_sample(timings: &LoopPhaseTimings, iteration_elapsed: Duration) {
-    if !frame_seq_is_sampled(timings.frame_seq) {
-        return;
-    }
-    let attributed = timings.total_excluding_sleep() + timings.sleep;
-    diag_line(format!(
-        "uiserver: frame frame_seq={} iter_us={} gpu_completion_us={} input_us={} wayland_us={} runtime_us={} console_us={} cursor_us={} present_us={} sleep_us={} unattributed_us={}",
-        timings.frame_seq,
-        iteration_elapsed.as_micros(),
-        timings.gpu_completion.as_micros(),
-        timings.input.as_micros(),
-        timings.wayland.as_micros(),
-        timings.runtime.as_micros(),
-        timings.console.as_micros(),
-        timings.cursor.as_micros(),
-        timings.main_present.as_micros(),
-        timings.sleep.as_micros(),
-        iteration_elapsed.saturating_sub(attributed).as_micros(),
-    ));
-}
-
 #[cfg(test)]
 mod tests {
     use super::LoopPhaseTimings;

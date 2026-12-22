@@ -33,6 +33,8 @@ run_test() {
         return "$status"
     fi
 }
+"$compiler" "${flags[@]}" "$display/tests/output-damage.c" -o "$out/output-damage"
+run_test output-damage "$out/output-damage"
 run_test block-selftest "$out/block-selftest" selftest
 run_test block-watchdog "$out/block-watchdog"
 run_test gpu-recovery "$out/gpu-recovery"

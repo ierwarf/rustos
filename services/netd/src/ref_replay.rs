@@ -39,13 +39,31 @@ pub(super) fn begin_ref_result_in(
     request: &NetdIpcRequest,
     response: &mut NetdIpcResponse,
 ) -> Result<RefReplayAction, i32> {
+    let key = NetdRefAckWire {
+        operation_hi: request.operation_hi, operation_lo: request.operation_lo,
+        op: request.op, socket_token: request.socket_token, ..NetdRefAckWire::default()
+    };
+    reserve_ref(log, request.pid, &key, |entry| {
+        response.value = entry.value;
+        response.payload[..entry.release.len()].copy_from_slice(entry.release.as_slice());
+        response.payload_len = entry.release.len() as u32;
+        response.reserved0 = entry.release.len() as u32;
+    })
+}
+
+type ReplayLog = HashMap<(u64, u64, u64), RefReplayEntry>;
+
+fn reserve_ref(
+    log: &mut ReplayLog, pid: u64, request: &NetdRefAckWire,
+    replay: impl FnOnce(&RefReplayEntry),
+) -> Result<RefReplayAction, i32> {
     if request.operation_hi == 0 && request.operation_lo == 0 {
         return Err(libc::EINVAL);
     }
     // Receive admission matched this PID to the IPC-stamped sender. Kernel
     // PID zero is a separate namespace: a guessed sequence cannot poison or
     // acknowledge another caller's reference mutation.
-    let key = (request.pid, request.operation_hi, request.operation_lo);
+    let key = (pid, request.operation_hi, request.operation_lo);
     if let Some(entry) = log.get(&key) {
         if entry.operation_hi != request.operation_hi
             || entry.operation_lo != request.operation_lo
@@ -57,13 +75,10 @@ pub(super) fn begin_ref_result_in(
         if !entry.complete {
             return Err(libc::EBUSY);
         }
-        response.value = entry.value;
-        response.payload[..entry.release.len()].copy_from_slice(entry.release.as_slice());
-        response.payload_len = entry.release.len() as u32;
-        response.reserved0 = entry.release.len() as u32;
+        replay(entry);
         return Ok(RefReplayAction::Replay(entry.status));
     }
-    let limit = if request.pid == 0 { REF_REPLAY_CAPACITY }
+    let limit = if pid == 0 { REF_REPLAY_CAPACITY }
         else { REF_REPLAY_CAPACITY - REF_REPLAY_KERNEL_RESERVE };
     if log.len() >= limit {
         return Err(libc::ENOSPC);
@@ -85,30 +100,36 @@ pub(super) fn begin_ref_result_in(
 }
 
 pub(super) fn cancel_uncommitted_close(request: &NetdIpcRequest) {
-    let mut log = ref_replay_log().lock().expect("ref replay cancellation lock");
-    let key = (request.pid, request.operation_hi, request.operation_lo);
+    cancel_close(ref_replay_log(), (request.pid, request.operation_hi, request.operation_lo));
+}
+
+fn cancel_close(replay: &Mutex<ReplayLog>, key: (u64, u64, u64)) {
+    let mut log = replay.lock().expect("ref replay cancellation lock");
     let entry = log.remove(&key).expect("reserved close replay record");
     assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
 }
 
 pub(super) fn complete_ref_result(request: &NetdIpcRequest, response: &NetdIpcResponse, status: i32) {
-    let Ok(mut log) = ref_replay_log().lock() else {
+    let release_len = (response.reserved0 as usize).min(response.payload.len());
+    finish_ref(ref_replay_log(), (request.pid, request.operation_hi, request.operation_lo),
+        status, response.value, &response.payload[..release_len]);
+}
+
+fn finish_ref(
+    replay: &Mutex<ReplayLog>, key: (u64, u64, u64), status: i32, value: u64, release: &[u8],
+) {
+    let Ok(mut log) = replay.lock() else {
         debug_line("netd: ref replay completion lock poisoned");
         std::process::exit(134);
     };
-    let Some(entry) = log.get_mut(&(request.pid, request.operation_hi, request.operation_lo)) else {
+    let Some(entry) = log.get_mut(&key) else {
         debug_line("netd: ref replay reservation lost");
         std::process::exit(134);
     };
     entry.status = status;
-    entry.value = response.value;
-    // `reserved0` is handler-written; clamp so a handler bug cannot turn the
-    // replay bookkeeping into an out-of-range slice panic that aborts netd.
-    let release_len = (response.reserved0 as usize).min(response.payload.len());
+    entry.value = value;
     entry.release.clear();
-    entry
-        .release
-        .extend_from_slice(&response.payload[..release_len]);
+    entry.release.extend_from_slice(release);
     entry.complete = true;
 }
 
@@ -137,17 +158,26 @@ pub(super) fn acknowledge_ref_result(request: &NetdIpcRequest) -> i32 {
 }
 
 
-fn decode_ref_ack_batch(request: &NetdIpcRequest) -> Result<Vec<NetdRefAckWire>, i32> {
+type RefBatch = smallvec::SmallVec<[NetdRefAckWire; NETD_REF_ACK_BATCH_MAX]>;
+
+fn decode_ref_ack_batch(request: &NetdIpcRequest) -> Result<RefBatch, i32> {
     let count = usize::try_from(request.arg0).map_err(|_| libc::EINVAL)?;
+    let maintenance = request.op == NETD_IPC_OP_REF_MAINTENANCE;
+    if maintenance && (request.pid != 0 || request.tid == 0
+        || request.uid != 0 || request.euid != 0 || request.gid != 0 || request.egid != 0
+        || request.arg1 > request.arg0 || request.arg0 - request.arg1 > NETD_REF_CLOSE_MAX as u64)
+    {
+        return Err(libc::EINVAL);
+    }
     if count == 0 || count > NETD_REF_ACK_BATCH_MAX
         || request.payload_len as usize != count * size_of::<NetdRefAckWire>()
         || request.socket_token != 0 || request.operation_hi != 0 || request.operation_lo != 0
-        || request.arg1 != 0 || request.arg2 != 0 || request.arg3 != 0
+        || (!maintenance && request.arg1 != 0) || request.arg2 != 0 || request.arg3 != 0
         || request.arg4 != 0 || request.arg5 != 0 || request.status_flags != 0
     {
         return Err(libc::EINVAL);
     }
-    let mut batch = Vec::with_capacity(count);
+    let mut batch = RefBatch::new();
     for bytes in request.payload[..request.payload_len as usize].chunks_exact(size_of::<NetdRefAckWire>()) {
         // SAFETY: exact bounded wire record; every field is an integer and the
         // payload need not be naturally aligned for this copied value.
@@ -155,6 +185,15 @@ fn decode_ref_ack_batch(request: &NetdIpcRequest) -> Result<Vec<NetdRefAckWire>,
         if ack.reserved0 != 0 || ack.reserved1 != 0
             || ack.operation_hi == 0 && ack.operation_lo == 0
             || !matches!(ack.op, SYSCALL_OFFLOAD_OP_LINUX_DUP | SYSCALL_OFFLOAD_OP_LINUX_CLOSE)
+        {
+            return Err(libc::EINVAL);
+        }
+        // An ACK and a CLOSE must never name the same slot or operation:
+        // replaying that frame could otherwise erase its own result first.
+        if maintenance && (ack.op != SYSCALL_OFFLOAD_OP_LINUX_CLOSE || ack.socket_token == 0
+            || ack.operation_hi == 0 || ack.operation_lo == 0
+            || batch.iter().any(|prior| prior.operation_hi != ack.operation_hi
+                || prior.operation_lo == ack.operation_lo || prior.socket_token == ack.socket_token))
         {
             return Err(libc::EINVAL);
         }
@@ -189,6 +228,116 @@ fn apply_ref_ack_batch(
     response.value = batch.len() as u64;
     response.payload_len = (batch.len() * size_of::<i32>()) as u32;
     response.reserved0 = 0;
+}
+
+/// One stamped kernel call: ACK results observed on earlier turns, then
+/// reserve/replay independent CLOSEs. Never hold the log across socket locks,
+/// notification delivery, or Job retirement. Expiry stops fresh mutations.
+pub(super) fn service_ref_batch(request: &NetdIpcRequest, response: &mut NetdIpcResponse) -> i32 {
+    service_ref_batch_in(request, response, ref_replay_log(),
+        rustos_svc_runtime::syscall::monotonic_nanos,
+        |token, remaining| socket_lifecycle::close_token_in(global_cluster(), token, remaining))
+}
+
+enum ClosePlan {
+    Execute,
+    Done(i32),
+    Finish(i32, u64),
+    Cancel(i32),
+}
+
+fn service_ref_batch_in(
+    request: &NetdIpcRequest, response: &mut NetdIpcResponse, replay: &Mutex<ReplayLog>,
+    mut now: impl FnMut() -> u64, mut close: impl FnMut(u64, &mut u64) -> Result<i32, i32>,
+) -> i32 {
+    if request.op != NETD_IPC_OP_REF_MAINTENANCE { return libc::EINVAL; }
+    let keys = match decode_ref_ack_batch(request) {
+        Ok(keys) => keys,
+        Err(errno) => return errno,
+    };
+    let (acks, closes) = keys.split_at(request.arg1 as usize);
+    let mut plans = smallvec::SmallVec::<[ClosePlan; NETD_REF_CLOSE_MAX]>::new();
+    {
+        let Ok(mut log) = replay.lock() else { return libc::EIO };
+        // Apply previous ACKs strictly before reserving any new CLOSE so
+        // freed replay capacity is immediately visible within this batch.
+        if !acks.is_empty() {
+            if request_deadline_remaining_ns_at(request, now()).is_err() {
+                return libc::ETIMEDOUT;
+            }
+            apply_ref_ack_batch(&mut log, 0, acks, response);
+        }
+        for key in closes {
+            let outcome = request_deadline_remaining_ns_at(request, now())
+                .and_then(|_| reserve_ref(&mut log, 0, key, |_| {}));
+            let plan = match outcome {
+                Ok(RefReplayAction::Execute) => ClosePlan::Execute,
+                Ok(RefReplayAction::Replay(errno)) | Err(errno) => ClosePlan::Done(errno),
+            };
+            plans.push(plan);
+        }
+    }
+    let mut needs_settle = false;
+    let mut executed = 0usize;
+    for (index, key) in closes.iter().enumerate() {
+        if !matches!(plans[index], ClosePlan::Execute) {
+            continue;
+        }
+        // If an earlier close in this batch consumed the remaining budget,
+        // cancel subsequent reserved closes before touching socket/Job state.
+        if executed > 0 && request_deadline_remaining_ns_at(request, now()).is_err() {
+            plans[index] = ClosePlan::Cancel(libc::ETIMEDOUT);
+            needs_settle = true;
+            continue;
+        }
+        executed += 1;
+        let mut remaining = 0;
+        plans[index] = match close(key.socket_token, &mut remaining) {
+            Ok(status) => ClosePlan::Finish(status, remaining),
+            // Even an EBADF from an uncommitted broker operation
+            // must not be mistaken for a confirmed absent socket.
+            Err(_) => ClosePlan::Cancel(libc::EAGAIN),
+        };
+        needs_settle = true;
+    }
+    if needs_settle {
+        let Ok(mut log) = replay.lock() else {
+            debug_line("netd: ref replay completion lock poisoned");
+            std::process::exit(134);
+        };
+        for (key, plan) in closes.iter().zip(plans.iter()) {
+            let identity = (0, key.operation_hi, key.operation_lo);
+            match *plan {
+                ClosePlan::Finish(status, remaining) => {
+                    let Some(entry) = log.get_mut(&identity) else {
+                        debug_line("netd: ref replay reservation lost");
+                        std::process::exit(134);
+                    };
+                    entry.status = status;
+                    entry.value = remaining;
+                    entry.release.clear();
+                    entry.complete = true;
+                }
+                ClosePlan::Cancel(_) => {
+                    let entry = log.remove(&identity).expect("reserved close replay record");
+                    assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
+                }
+                ClosePlan::Done(_) | ClosePlan::Execute => {}
+            }
+        }
+    }
+    for (index, plan) in plans.iter().enumerate() {
+        let status = match *plan {
+            ClosePlan::Done(errno) | ClosePlan::Finish(errno, _) | ClosePlan::Cancel(errno) => errno,
+            ClosePlan::Execute => unreachable!("all executed plans are settled"),
+        };
+        let start = (acks.len() + index) * size_of::<i32>();
+        response.payload[start..start + 4].copy_from_slice(&status.to_le_bytes());
+    }
+    response.value = keys.len() as u64;
+    response.payload_len = (keys.len() * size_of::<i32>()) as u32;
+    response.reserved0 = 0;
+    0
 }
 
 pub(super) fn handle_dup(request: &NetdIpcRequest) -> i32 {
@@ -289,7 +438,7 @@ mod tests {
         let mut encoded = ack(1, 9);
         // SAFETY: the exact initialized integer-only C record fits the payload.
         unsafe { core::ptr::write_unaligned(request.payload.as_mut_ptr().cast::<NetdRefAckWire>(), encoded); }
-        assert_eq!(decode_ref_ack_batch(&request).unwrap(), [encoded]);
+        assert_eq!(decode_ref_ack_batch(&request).unwrap().as_slice(), &[encoded]);
         request.arg0 = u64::MAX;
         assert!(matches!(decode_ref_ack_batch(&request), Err(libc::EINVAL)));
         request.arg0 = 1;
@@ -300,6 +449,125 @@ mod tests {
         // SAFETY: same bounded initialized wire storage as above.
         unsafe { core::ptr::write_unaligned(request.payload.as_mut_ptr().cast::<NetdRefAckWire>(), encoded); }
         assert!(matches!(decode_ref_ack_batch(&request), Err(libc::EINVAL)));
+    }
+
+    fn maintenance(acks: usize, keys: &[NetdRefAckWire]) -> NetdIpcRequest {
+        let mut request = NetdIpcRequest {
+            version: NETD_IPC_ABI_VERSION, op: NETD_IPC_OP_REF_MAINTENANCE, tid: 42,
+            arg0: keys.len() as u64, arg1: acks as u64, deadline_ns: 10,
+            payload_len: core::mem::size_of_val(keys) as u32, ..NetdIpcRequest::default()
+        };
+        for (bytes, key) in request.payload.chunks_exact_mut(size_of::<NetdRefAckWire>()).zip(keys) {
+            // SAFETY: a complete integer-only wire key fits this exact chunk.
+            unsafe { core::ptr::write_unaligned(bytes.as_mut_ptr().cast::<NetdRefAckWire>(), *key); }
+        }
+        request
+    }
+
+    #[test]
+    fn maintenance_replay_retries_only_uncommitted_neighbors_and_never_holds_log_across_close() {
+        let log = Mutex::new(ReplayLog::new());
+        log.lock().unwrap().insert((0, 7, 1), entry(ack(1, 11), true));
+        let keys = [ack(1, 11), ack(2, 12), ack(3, 13), ack(4, 14)];
+        let request = maintenance(1, &keys);
+        let mut calls = Vec::new();
+        for attempt in 0..2 {
+            let mut reply = NetdIpcResponse::default();
+            assert_eq!(service_ref_batch_in(&request, &mut reply, &log, || 1, |token, _| {
+                assert!(log.try_lock().is_ok());
+                calls.push(token);
+                match token {
+                    12 => Ok(libc::EBADF),
+                    13 if attempt == 0 => Err(libc::EBADF),
+                    _ => Ok(0),
+                }
+            }), 0);
+            assert_eq!((reply.value, reply.payload_len), (4, 16));
+            let statuses: Vec<_> = reply.payload[..16].chunks_exact(4)
+                .map(|s| i32::from_le_bytes(s.try_into().unwrap())).collect();
+            assert_eq!(statuses, [0, libc::EBADF, if attempt == 0 { libc::EAGAIN } else { 0 }, 0]);
+        }
+        assert_eq!(calls, [12, 13, 14, 13]);
+        let acks = maintenance(3, &keys[1..]);
+        for _ in 0..2 {
+            assert_eq!(service_ref_batch_in(&acks, &mut NetdIpcResponse::default(), &log,
+                || 1, |_, _| unreachable!()), 0);
+            assert!(log.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn maintenance_rejects_aliases_and_mixed_epochs_before_consuming_any_ack() {
+        let log = Mutex::new(ReplayLog::new());
+        log.lock().unwrap().insert((0, 7, 1), entry(ack(1, 11), true));
+        for other in [ack(1, 12), ack(2, 11), ack(0, 12), ack(2, 0),
+            NetdRefAckWire { operation_hi: 8, ..ack(2, 12) },
+            NetdRefAckWire { op: SYSCALL_OFFLOAD_OP_LINUX_DUP, ..ack(2, 12) }]
+        {
+            let request = maintenance(1, &[ack(1, 11), other]);
+            assert_eq!(service_ref_batch_in(&request, &mut NetdIpcResponse::default(), &log,
+                || 1, |_, _| unreachable!()), libc::EINVAL);
+            assert_eq!(log.lock().unwrap().len(), 1);
+        }
+        let keys: Vec<_> = (1..=9).map(|i| ack(i, i + 10)).collect();
+        assert!(decode_ref_ack_batch(&maintenance(0, &keys)).is_err());
+        assert!(decode_ref_ack_batch(&maintenance(10, &keys)).is_err());
+        let mut forged = maintenance(1, &keys);
+        forged.pid = 7;
+        assert!(decode_ref_ack_batch(&forged).is_err());
+        assert_eq!(validate_request(NETD_IPC_REQUEST_HEADER_SIZE + forged.payload_len as usize,
+            &forged), Err(libc::EINVAL));
+    }
+
+    #[test]
+    fn maintenance_deadline_expires_between_closes_without_losing_committed_prefix() {
+        let log = Mutex::new(ReplayLog::new());
+        let request = maintenance(0, &[ack(1, 11), ack(2, 12)]);
+        let mut times = [9, 10].into_iter();
+        let mut response = NetdIpcResponse::default();
+        assert_eq!(service_ref_batch_in(&request, &mut response, &log, || times.next().unwrap(),
+            |token, _| { assert_eq!(token, 11); Ok(0) }), 0);
+        assert_eq!(response.payload[..4], 0i32.to_le_bytes());
+        assert_eq!(response.payload[4..8], libc::ETIMEDOUT.to_le_bytes());
+        let log = log.lock().unwrap();
+        assert!(log[&(0, 7, 1)].complete);
+        assert!(!log.contains_key(&(0, 7, 2)));
+    }
+
+    #[test]
+    fn maintenance_mid_execution_deadline_cancels_remaining_and_acks_precede_closes() {
+        let log = Mutex::new(ReplayLog::new());
+        let request = maintenance(0, &[ack(1, 11), ack(2, 12)]);
+        // Reserve passes both (t=8, 9 < 10); after first close runs, t=10 cancels second.
+        let mut times = [8, 9, 10].into_iter();
+        let mut response = NetdIpcResponse::default();
+        assert_eq!(service_ref_batch_in(&request, &mut response, &log, || times.next().unwrap(),
+            |token, _| { assert_eq!(token, 11); Ok(0) }), 0);
+        assert_eq!(response.payload[..4], 0i32.to_le_bytes());
+        assert_eq!(response.payload[4..8], libc::ETIMEDOUT.to_le_bytes());
+        {
+            let log = log.lock().unwrap();
+            assert!(log[&(0, 7, 1)].complete);
+            assert!(!log.contains_key(&(0, 7, 2)));
+        }
+
+        // Fill the log to capacity; ACK of (0, 7, 1) must run strictly before CLOSE of (0, 7, 2).
+        let mut full = ReplayLog::with_capacity(REF_REPLAY_CAPACITY);
+        full.insert((0, 7, 1), entry(ack(1, 11), true));
+        for op in 100..(100 + REF_REPLAY_CAPACITY as u64 - 1) {
+            full.insert((0, 7, op), entry(ack(op, op + 1000), true));
+        }
+        assert_eq!(full.len(), REF_REPLAY_CAPACITY);
+        let full = Mutex::new(full);
+        let batch = maintenance(1, &[ack(1, 11), ack(2, 12)]);
+        let mut reply = NetdIpcResponse::default();
+        assert_eq!(service_ref_batch_in(&batch, &mut reply, &full, || 1,
+            |token, _| { assert_eq!(token, 12); Ok(0) }), 0);
+        assert_eq!(reply.payload[..4], 0i32.to_le_bytes());
+        assert_eq!(reply.payload[4..8], 0i32.to_le_bytes());
+        let full = full.lock().unwrap();
+        assert!(!full.contains_key(&(0, 7, 1)));
+        assert!(full[&(0, 7, 2)].complete);
     }
 
     #[test]

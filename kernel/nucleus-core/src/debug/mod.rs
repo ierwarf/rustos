@@ -1,6 +1,8 @@
 pub mod boot_trace;
 #[cfg(rustos_debug_print_enabled)]
 mod deferred;
+#[cfg(rustos_debug_print_enabled)]
+mod page_sink;
 pub mod ipc_tail;
 mod kdiag_macros;
 #[cfg(rustos_debug_print_enabled)]
@@ -18,7 +20,6 @@ use milestone_class::{
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use boot_protocol::BootInfo;
 use core::fmt;
 #[cfg(rustos_debug_print_enabled)]
 use core::fmt::Write as _;
@@ -66,7 +67,7 @@ const BACKGROUND_DRAIN_RECORDS: usize = 32;
 #[cfg(rustos_debug_print_enabled)]
 const SERIALIZED_DEBUGCON_LINE_CAPACITY: usize = deferred::DEFERRED_LINE_BYTES;
 #[cfg(rustos_debug_print_enabled)]
-const DEBUGCON_BATCH_BYTES: usize = 4 * 1024;
+const DEBUGCON_BATCH_BYTES: usize = page_sink::CAPACITY;
 #[cfg(rustos_debug_print_enabled)]
 const USER_DEBUG_ESCAPED_PAYLOAD_BYTES: usize = 480;
 // Milestones duplicate their semantic record in the self-framing evidence
@@ -266,7 +267,7 @@ struct DebugconWriter;
 impl fmt::Write for DebugconWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if !s.is_empty() {
-            print_bytes_unlocked(s.as_bytes());
+            print_legacy_bytes(s.as_bytes());
         }
         Ok(())
     }
@@ -341,6 +342,14 @@ fn print_byte(byte: u8) {
 
 #[cfg(rustos_debug_print_enabled)]
 fn print_bytes_unlocked(bytes: &[u8]) {
+    if bytes.is_empty() { return; }
+    #[cfg(all(rustos_boot_image, not(test)))]
+    if page_sink::send(bytes) { return; }
+    print_legacy_bytes(bytes);
+}
+
+#[cfg(rustos_debug_print_enabled)]
+fn print_legacy_bytes(bytes: &[u8]) {
     // `cfg(test)` is not the question "does this build own the hardware".
     // It is true only while compiling *this* crate under test, so every
     // dependent's test binary links this crate with `cfg(test)` false - and a
@@ -553,7 +562,10 @@ fn rate_limit_clock_micros() -> u64 {
 
 pub const DEFAULT_LOG_RATE_LIMIT_INTERVAL_MICROS: u64 = 1_000_000;
 
-pub fn init(_boot_info_ptr: *const BootInfo) {}
+pub fn init(_image_physical: fn(u64) -> u64) {
+    #[cfg(all(rustos_debug_print_enabled, rustos_boot_image, not(test)))]
+    page_sink::probe(_image_physical);
+}
 
 #[cfg(rustos_debug_print_enabled)]
 pub fn register_runtime_hooks(hooks: DebugRuntimeHooks) {
@@ -1115,18 +1127,27 @@ fn bounded_user_debug_payload_prefix(payload: &[u8]) -> usize {
 #[cfg(rustos_debug_print_enabled)]
 impl fmt::Display for EscapedUserDebugPayload<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for &byte in self.0 {
+        // Most service records are printable ASCII with a single trailing
+        // newline. Copy whole runs instead of invoking fmt once per byte.
+        let mut start = 0;
+        for (i, &byte) in self.0.iter().enumerate() {
+            if escaped_user_debug_byte_width(byte) == 1 {
+                continue;
+            }
+            if start < i {
+                formatter.write_str(core::str::from_utf8(&self.0[start..i]).map_err(|_| fmt::Error)?)?;
+            }
+            start = i + 1;
             match byte {
                 b'\n' => formatter.write_str("\\n")?,
                 b'\r' => formatter.write_str("\\r")?,
                 b'\t' => formatter.write_str("\\t")?,
                 b'"' => formatter.write_str("\\\"")?,
                 b'\\' => formatter.write_str("\\\\")?,
-                0x20..=0x7e => formatter.write_char(char::from(byte))?,
                 _ => write!(formatter, "\\x{byte:02x}")?,
             }
         }
-        Ok(())
+        formatter.write_str(core::str::from_utf8(&self.0[start..]).map_err(|_| fmt::Error)?)
     }
 }
 

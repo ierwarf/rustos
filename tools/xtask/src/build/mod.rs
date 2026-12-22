@@ -271,12 +271,13 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
     }
     for token in [
         "return completion_worker.restore_errno != 0 ? DISPLAY_SERVE_FATAL : DISPLAY_SERVE_RETRY;",
-        "ssize_t n = pwrite(publication_fd, request.bytes, sizeof(request.bytes), 0);",
-        "context_epoch != request.context_epoch) {",
+        "if (ioctl(worker->ioctl_fd, RUSTOS_DVM_DMABUF_IOCTL_COMPLETE,",
+        "context_epoch != request.context_epoch)) {",
         "atlas_generation = request.atlas_generation;",
         "#define RUSTOS_DVM_DISPLAY_OWNER_NAME \"display-owner.lock\"",
         "#define RUSTOS_DVM_DISPLAY_READY_CANDIDATE \".display-ready.next\"",
         "#define RUSTOS_DVM_DMABUF_DEVICE \"/dev/rustos-dvm-display-dmabuf\"",
+        "#define RUSTOS_DVM_DMABUF_IOCTL_COMPLETE \\",
         "owner_fd = claim_display_process_owner();",
         "candidate_crtc = select_connector_crtc(fd, resources, connector);",
         "exporter = open(RUSTOS_DVM_DMABUF_DEVICE,",
@@ -330,6 +331,7 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
     )?;
     for token in [
         "#define RUSTOS_DVM_DMABUF_IOCTL_ACQUIRE _IOW('R', 0x42, struct rustos_dvm_acquire_request)",
+        "#define RUSTOS_DVM_DMABUF_IOCTL_COMPLETE _IOW('R', 0x44, struct rustos_dvm_completion_request)",
         "!atomic_read(&state->relay_ready) ||",
         "dma_rmb();",
         "sync_file = sync_file_create(fence);",

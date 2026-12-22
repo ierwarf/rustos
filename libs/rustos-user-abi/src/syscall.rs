@@ -1702,10 +1702,11 @@ pub const ROOTD_LEASE_STATE_RUNNING: u16 = 1;
 pub const ROOTD_LEASE_STATE_EXITED: u16 = 2;
 pub const ROOTD_LEASE_STATE_RESTART_PENDING: u16 = 3;
 pub const ROOTD_LEASE_STATE_FAILED: u16 = 4;
-pub const NETD_IPC_ABI_VERSION: u16 = 11;
+pub const NETD_IPC_ABI_VERSION: u16 = 12;
 pub mod netd_message;
 pub const NETD_IPC_PAYLOAD_CAPACITY: usize = 32 * 1024;
-/// Netd v11 adds the opt-in stream RX ring handoff; v10 added exact batched
+/// Netd v12 pipelines final releases with preceding acknowledgements.
+/// v11 added the opt-in stream RX ring handoff; v10 added exact batched
 /// reference acknowledgements and authenticated kernel maintenance identities.
 /// Only the header plus `payload_len` is sent; the unused tail of
 /// the in-memory transport buffer is not copied through the kernel IPC path.
@@ -2038,6 +2039,14 @@ pub const NETD_POLL_BATCH_MAX: usize = WAITSET_MAX_INTERESTS;
 /// affects only that entry and does not prevent progress of its neighbours.
 pub const NETD_IPC_OP_REF_ACK_BATCH: u16 = 0x8007;
 pub const NETD_REF_ACK_BATCH_MAX: usize = 32;
+
+/// Kernel-only maintenance turn. `arg0` counts all NetdRefAckWire keys;
+/// `arg1` counts the ACK prefix for previously confirmed CLOSEs. The suffix
+/// requests new/retried CLOSEs. All keys have one nonzero provider epoch,
+/// distinct operations and tokens. Reply: `value=arg0` and one little-endian
+/// i32 errno per key in order. No operation is acknowledged by its own turn.
+pub const NETD_IPC_OP_REF_MAINTENANCE: u16 = 0x8008;
+pub const NETD_REF_CLOSE_MAX: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

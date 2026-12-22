@@ -10,9 +10,9 @@
 //!
 //! [`Startup`] wraps the machine for the real process. It is the one place that
 //! decides "ready": the canonical `uiserver: readiness v1 ...` line is printed
-//! from it on every transition and the harness (and `runtimed`) read that line
-//! instead of inferring readiness from unrelated log text. Design, prior art
-//! and invariants: `docs/ai/ui-startup-readiness.md`.
+//! from it on failure, expiry, and terminal state transitions, and the harness
+//! (and `runtimed`) read that line instead of inferring readiness from unrelated
+//! log text. Design, prior art and invariants: `docs/ai/ui-startup-readiness.md`.
 
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -464,7 +464,12 @@ impl Startup {
         let generation = machine.generation;
         let attempt = machine.begin_attempt(dep, now);
         // Beginning an attempt may also expire another pending dependency.
-        if machine.generation != generation {
+        // Only publish non-starting transitions here; per-dependency
+        // `state=starting` records add startup noise and acceptance only
+        // consumes terminal/failure records.
+        if machine.generation != generation
+            && !matches!(machine.readiness(), Readiness::Starting)
+        {
             let line = machine.report();
             drop(machine);
             self.publish(&line);
@@ -477,7 +482,9 @@ impl Startup {
         let now = self.now();
         let generation = machine.generation;
         let changed = machine.succeed(dep, now);
-        if changed || machine.generation != generation {
+        if (changed || machine.generation != generation)
+            && !matches!(machine.readiness(), Readiness::Starting)
+        {
             let line = machine.report();
             drop(machine);
             self.publish(&line);

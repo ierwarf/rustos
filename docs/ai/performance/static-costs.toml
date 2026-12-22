@@ -13,7 +13,7 @@ scalar_frame_draw = ["fn:phys::alloc_frame_user"]
 batch_frame_draw = ["fn:phys::alloc_frames_batch_user"]
 local_frame_take = ["method:batch.take"]
 copy = ["fn:ptr::copy_nonoverlapping", "fn:core::ptr::copy_nonoverlapping", "method:copy_from_slice", "method:copy_from_user", "method:copy_to_user", "fn:copy_exact_payload_to_user", "fn:copy_from_user", "fn:copy_to_user", "fn:copy_tx_from_user", "fn:copy_rx_to_user", "fn:copy_rx_from_user", "fn:copy_tx_to_rx", "method:extend_from_slice", "fn:read_user_bytes_as", "fn:usermem::copy_from_current_user_to_vec", "fn:rep_movsb", "method:copy_from_shared"]
-service_roundtrip = ["fn:call_vfs_ipc_request_within", "fn:call_vfs_ipc_request", "method:control", "method:control_retry", "method:rpc", "method:rpc_submit", "method:rpc_finish", "fn:call_service_endpoint_with_class", "fn:call_service_endpoint_with_class_deadline", "fn:call_service_endpoint_at_epoch_with_deadline"]
+service_roundtrip = ["fn:call_vfs_ipc_request_within", "fn:call_vfs_ipc_request", "method:control", "method:control_retry", "method:rpc", "method:rpc_submit", "method:rpc_finish", "method:rpc_submit_fill", "method:rpc_finish_consume", "fn:call_service_endpoint_with_class", "fn:call_service_endpoint_with_class_deadline", "fn:call_service_endpoint_at_epoch_with_deadline"]
 syscall = ["fn:syscall1"]
 block_read = ["fn:read_direct", "method:read_before"]
 runnable_scan = ["fn:runqueue::local_runnable_slots"]
@@ -21,11 +21,10 @@ blocking_wait = ["fn:wait_for_reply", "method:wait_ticket_set", "fn:wait_for_tic
 block_submit = ["method:submit_read", "method:submit_write"]
 gpu_submit = ["fn:display_gpu_submit_ext"]
 shadow_transfer = ["method:self.sync_shadow", "method:self.stage_exec_shadow"]
-shadow_read = ["method:read_exact_at"]
+shadow_read = ["method:read_exact_at", "method:self.read_shadow"]
 shadow_publish = ["method:write_exact_at"]
-scratch_prefix = ["method:scratch.prefix", "method:shadow_scratch.prefix"]
 shadow_chunk = ["method:self.transfer_shadow_chunk"]
-gpu_try_publish = ["fn:gpu_rpc::try_submit_for_generation"]
+gpu_try_publish = ["fn:gpu_rpc::try_submit_for_generation", "method:self.rpc_try_submit"]
 gpu_fence_wait = ["fn:gpu_rpc::fence_wait_for_generation"]
 gpu_fence_release = ["fn:gpu_rpc::fence_release"]
 port_queue = ["method:queue.pop_batch", "method:queue.requeue_front"]
@@ -169,11 +168,11 @@ symbol = "try_for_each_changed_run"
 unit = "compare one fenced reply with its exact outbound chunk"
 
 [[scope]]
-id = "gpu-shadow-scratch"
+id = "gpu-shadow-read"
 domain = "gpu"
 path = "kernel/compat/src/user/sysops/virtgpu_render.rs"
-symbol = "ShadowScratch::prefix"
-unit = "bounded per-ioctl bounce buffer growth"
+symbol = "RenderFile::read_shadow"
+unit = "one shadow read into a transport slot or exact outbound snapshot"
 
 [[scope]]
 id = "gpu-shadow-chunk"

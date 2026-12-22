@@ -494,6 +494,22 @@ fn try_serve_cached_file_hit_fast(
     page0_resident.then_some(PopulateOutcome::Resident)
 }
 
+/// End-to-end fault/I/O deadline budget for external pager faults.
+/// Decoupled from the CPU scheduler period (`charge.period_ns`, e.g. 10 ms)
+/// because a cold file fault traverses `pagerd -> vfsd -> storaged -> DVM`.
+const PAGER_FAULT_DEADLINE_BUDGET_NS: u64 =
+    rustos_user_abi::timeouts::PAGER_LIBRARY_READ_CALL_LIMIT_MS.saturating_mul(1_000_000);
+const _: () = assert!(PAGER_FAULT_DEADLINE_BUDGET_NS > 0);
+const _: () = assert!(
+    rustos_user_abi::timeouts::PAGER_LIBRARY_READ_CALL_LIMIT_MS
+        <= rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS
+);
+
+#[inline]
+const fn fault_deadline_ns(now_ns: u64) -> u64 {
+    now_ns.saturating_add(PAGER_FAULT_DEADLINE_BUDGET_NS)
+}
+
 fn dispatch_file_fault(mut request: PagerFaultRequestWire, region: PagerVmRegionWire, continuation: ps_api::PagerContinuation) -> PopulateOutcome {
     let page = VirtAddr::new(request.virtual_address);
     if mm_api::paging::current_user_leaf_flags_at(page).is_some() {
@@ -503,7 +519,7 @@ fn dispatch_file_fault(mut request: PagerFaultRequestWire, region: PagerVmRegion
         return outcome;
     }
     let Some(charge) = ps_api::current_pager_charge_snapshot() else { return PopulateOutcome::NotPopulatable };
-    request.deadline_ns = crate::arch::clock::monotonic_nanos().saturating_add(charge.period_ns);
+    request.deadline_ns = fault_deadline_ns(crate::arch::clock::monotonic_nanos());
     request.scheduling_domain = charge.scheduling_domain;
     request.charge_token = charge.charge_token;
     let res = match ps_api::reserve_pager_fault_with_dispatch_grant(request, region.fault_endpoint, |_, _| Ok((0, region.prot))) {
@@ -1803,6 +1819,19 @@ mod tests {
         // Landing exactly on the boundary reports once, not twice.
         assert!(crosses_report_boundary(255, 256, 256));
         assert!(!crosses_report_boundary(256, 258, 256));
+    }
+
+    #[test]
+    fn fault_deadline_uses_bounded_io_budget_not_scheduler_period() {
+        let now = 1_000_000_000_u64;
+        let expected_budget =
+            rustos_user_abi::timeouts::PAGER_LIBRARY_READ_CALL_LIMIT_MS * 1_000_000;
+        let deadline = super::fault_deadline_ns(now);
+        assert_eq!(deadline, now + expected_budget);
+        assert!(deadline - now >= 1_000_000_000, "disk fault deadline must far exceed 10ms scheduler period");
+        assert!(deadline - now <= rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS * 1_000_000);
+        assert_eq!(super::fault_deadline_ns(u64::MAX - 1), u64::MAX);
+        assert!(super::fault_deadline_ns(0) > 0);
     }
 
     #[test]

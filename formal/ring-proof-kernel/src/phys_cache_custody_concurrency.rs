@@ -3,7 +3,7 @@
 macro_rules! frames {
     ($name:ident, $tool:ident, $src:ident, $run:path) => {
         mod $name {
-            use crate::$src::phys_cache_custody::{claim_release, return_claim};
+            use crate::$src::phys_cache_custody::{claim_release, return_claim, try_return_mask};
             use $tool::sync::{Arc, atomic::{AtomicU64, Ordering}};
             use $tool::thread;
 
@@ -39,6 +39,22 @@ macro_rules! frames {
                     assert_eq!(central_free, 1);
                     assert_eq!(frame.cached.load(Ordering::Relaxed), 0);
                     assert_eq!(frame.used.load(Ordering::Relaxed), 0);
+                });
+            }
+
+            #[test]
+            fn bulk_return_and_scalar_release_have_disjoint_custody() {
+                $run(|| {
+                    let frame = Arc::new(Frame { cached: AtomicU64::new(4), used: AtomicU64::new(7) });
+                    let peer = frame.clone();
+                    let scalar = thread::spawn(move || peer.claim());
+                    let bulk = try_return_mask(&frame.cached, 3, || {
+                        frame.used.store(4, Ordering::Relaxed);
+                        true
+                    });
+                    assert_ne!(bulk, scalar.join().unwrap());
+                    assert_eq!(frame.cached.load(Ordering::Relaxed), if bulk { 4 } else { 5 });
+                    assert_eq!(frame.used.load(Ordering::Relaxed), if bulk { 4 } else { 7 });
                 });
             }
 

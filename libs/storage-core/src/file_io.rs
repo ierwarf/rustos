@@ -137,8 +137,11 @@ impl FileReadMap {
         if self.covered != self.len { return Err(RangeError::Invalid); }
         if output.is_empty() || offset >= self.len { return Ok(0); }
         let block = dev.logical_block_size();
-        if block == 0 || scratch.len() < block || dev.block_count().checked_mul(block as u64) != Some(self.device_bytes) {
+        if block == 0 || dev.block_count().checked_mul(block as u64) != Some(self.device_bytes) {
             return Err(RangeError::Stale);
+        }
+        if scratch.len() < block {
+            return Err(RangeError::Budget);
         }
         let count = output.len().min(usize::try_from((self.len - offset).min(usize::MAX as u64)).map_err(|_| RangeError::Invalid)?);
         let mut done = 0;

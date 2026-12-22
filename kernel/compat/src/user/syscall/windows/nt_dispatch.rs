@@ -5283,7 +5283,6 @@ fn map_win32_file_slice_shared_or_stream(
             );
             match admitted {
                 Ok(()) if prepared.lazy.is_some() => {
-                    crate::library_cache::note_lazy_map(aliased_here);
                     cursor_va = chunk_end;
                     cursor_file += chunk_bytes;
                     remaining_pages -= aliased_here;

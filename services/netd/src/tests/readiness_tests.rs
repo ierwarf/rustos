@@ -153,7 +153,8 @@ fn a_named_inet_request_publishes_only_the_socket_whose_readiness_changed() {
     socket.received = Some(inet_datagram::ReceivedPacket::test_packet());
     state.record_readiness_changes();
     let generation = state.socket_readiness_generation(1003);
-    assert_eq!(state.readiness_publications, vec![(1003, generation)]);
+    assert!(!state.readiness_publications.spilled());
+    assert_eq!(state.readiness_publications.as_slice(), &[(1003, generation)]);
     assert!(generation > before.get(&1003).copied().unwrap_or(1));
     // A request that changes nothing publishes nothing.
     state.readiness_publications.clear();
@@ -185,8 +186,8 @@ fn a_stack_advance_stamps_every_inet_socket_it_changed_and_only_those() {
     state.record_readiness_changes();
     let generation = state.readiness_generations[&1002];
     assert_eq!(
-        state.readiness_publications,
-        vec![(1002, generation), (1006, generation)]
+        state.readiness_publications.as_slice(),
+        &[(1002, generation), (1006, generation)]
     );
 }
 
@@ -202,6 +203,28 @@ fn retiring_an_inet_socket_during_a_stack_advance_publishes_its_final_close() {
     assert_eq!(state.readiness_publications[0].0, 1001);
     assert!(!state.readiness_observations.contains_key(&1001));
     assert!(!state.readiness_generations.contains_key(&1001));
+}
+
+#[test]
+fn readiness_spill_retains_sorted_distinct_tokens_across_single_and_batch_turns() {
+    let mut state = bench_state(5, 0);
+    for token in [1004, 1000, 1003, 1000, 1001] {
+        state.inet_sockets.get_mut(&token).unwrap().received =
+            Some(inet_datagram::ReceivedPacket::test_packet());
+    }
+    state.record_readiness_changes();
+    let batch = std::mem::take(&mut state.readiness_publications);
+    assert!(batch.spilled());
+    let generation = batch[0].1;
+    assert_eq!(batch.as_slice(), &[1000, 1001, 1003, 1004].map(|id| (id, generation)));
+    for token in [1003, 1001, 1000, 1004] {
+        state.inet_sockets.get_mut(&token).unwrap().received = None;
+        state.record_readiness_changes();
+        let single = std::mem::take(&mut state.readiness_publications);
+        assert!(!single.spilled());
+        assert_eq!(single.as_slice(), &[(token, state.readiness_generations[&token])]);
+        assert!(single[0].1 > generation);
+    }
 }
 
 #[test]
@@ -232,6 +255,8 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
         closing: Vec::new(),
         readiness_dirty: false,
         last_timer_sweep: StdInstant::now(),
+        listeners: HashMap::new(),
+        has_deferred_listener_arm: false,
     };
     let mut state = NetState::new();
     for i in 0..inet as u64 {
@@ -253,7 +278,7 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
                 refs: 1,
                 options: SocketOptions::default(),
                 transport,
-                tcp_listener: None,
+                listening: false,
                 local: None,
                 peer: None,
                 received: None,
@@ -271,7 +296,9 @@ fn bench_state(inet: usize, netlink_sockets: u64) -> NetState {
     }
     state.inet = Some(stack);
     state.record_readiness_changes();
-    state.readiness_publications.clear();
+    // Like NetStateGuard::take_post_unlock, transfer the batch out of state.
+    // clear() would retain a spilled vector from initial population.
+    drop(std::mem::take(&mut state.readiness_publications));
     state
 }
 

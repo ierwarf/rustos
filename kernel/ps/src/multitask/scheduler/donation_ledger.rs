@@ -956,8 +956,9 @@ fn begin_class_publication() {
     CLASS_PUBLICATION_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     for indicator in &CLASS_CLAIMS {
         let mut spins = 0_u64;
-        // ORDERING: Acquire joins the claim's Release end-of-section update.
-        while indicator.load(Ordering::Acquire) != 0 {
+        // ORDERING: SeqCst matches `begin_class_publication`'s SeqCst sequence bump
+        // under RC11 as well as x86-TSO, and joins the claim's Release end update.
+        while indicator.load(Ordering::SeqCst) != 0 {
             spins += 1;
             assert!(spins < CLASS_CLAIM_WAIT_SPINS, "class publication waited on a stalled claim");
             core::hint::spin_loop();

@@ -21,8 +21,11 @@ mod shared {
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rustc-check-cfg=cfg(rustos_ui_soft_wake)");
     println!("cargo:rerun-if-env-changed=RUSTOS_UI_COMPOSED_WAIT");
-    if env::var("RUSTOS_UI_COMPOSED_WAIT").as_deref() == Ok("1") {
-        println!("cargo:rustc-cfg=rustos_ui_soft_wake");
+    // The forwarding worker remains available for signed A/B builds only.
+    match env::var("RUSTOS_UI_COMPOSED_WAIT").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("1") => println!("cargo:rustc-cfg=rustos_ui_soft_wake"),
+        Ok("0") => {}
+        _ => return Err("RUSTOS_UI_COMPOSED_WAIT must be 0 or 1".into()),
     }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let repo_root = manifest_dir

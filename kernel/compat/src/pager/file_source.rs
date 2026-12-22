@@ -118,7 +118,6 @@ pub(super) fn complete_cached_file_reply(
                 _ => ps_api::PagerFaultSlotError::Stale,
             })
         });
-    if result.is_ok() { crate::library_cache::note_lazy_fault(); }
     cancel_grant(claimed);
     let _ = ps_api::consume_pager_fault_reply(claimed.token);
     let _ = wake_fault_owner(claimed.token, claimed.request.task_id);
