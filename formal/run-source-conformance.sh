@@ -601,26 +601,23 @@ if ! grep -Fq 'earliest_console_read_deadline()' <<<"$runtimed_delay_body" \
     echo 'the runtimed idle budget must include every reply deadline it is holding' >&2
     static_failures=$((static_failures + 1))
 fi
-# devmgrd answers the ioctl routing question with a pure function of the request
-# number - no fd, pid, credentials, or session reach it - so re-asking per call
-# spends a broker round trip deriving a constant. It must be memoized, and the
-# memo must be keyed by devmgrd's registration epoch, because the table is
-# compiled into that service. Authorization is the opposite and must never join
-# it: it reads the caller, and the forwarded path pays it every call.
+# The ioctl routing question is a pure function of the request number - no fd,
+# pid, credentials, or session reach it - so it is shared directly from
+# `rustos-user-abi` instead of paying a devmgrd IPC round trip. Authorization
+# is the opposite and must never join it: it reads the caller, and the
+# forwarded path pays it every call.
 route_memo_body="$(
     sed -n '/^pub fn ioctl_route_via_devmgrd(/,/^}/p' \
         kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers.rs
 )"
-if ! grep -Fq 'memoized_ioctl_route(request_number, epoch)' <<<"$route_memo_body" \
-    || ! grep -Fq 'ipc_ops::service_endpoint_epoch(linux_abi::IPC_SERVICE_DEVMGRD)' \
-        <<<"$route_memo_body"; then
-    echo 'the devmgrd ioctl route must be memoized against its registration epoch, not re-asked per call' >&2
+if ! grep -Fq 'rustos_user_abi::syscall::devmgrd_ioctl_route(request_number)' <<<"$route_memo_body"; then
+    echo 'the devmgrd ioctl route must use the shared pure ABI table instead of an IPC round trip' >&2
     static_failures=$((static_failures + 1))
 fi
-if rg -Fq 'memoized_ioctl_route' \
+if rg -Fq 'devmgrd_ioctl_route' \
     <<<"$(sed -n '/^pub fn ioctl_device_via_devmgrd(/,/^}/p' \
         kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers.rs)"; then
-    echo 'ioctl authorization reads the caller and must never be served from the routing memo' >&2
+    echo 'ioctl authorization reads the caller and must never be served from the static routing table' >&2
     static_failures=$((static_failures + 1))
 fi
 
@@ -738,8 +735,9 @@ if ! grep -Fq 'let view = state.running.wire();' <<<"$watch_service_body" \
     || ! grep -Fq 'OP_WATCH_RUNNING_PROGRAMS, programs' <<<"$watch_service_body" \
     || ! grep -Fq 'self.project_into(&mut programs);' <<<"$watch_wire_body" \
     || ! grep -Fq 'digest: running_programs_digest(&programs), programs' <<<"$watch_wire_body" \
-    || ! grep -Fq 'self.records.values().take(MAX_RUNTIME_PROGRAMS)' <<<"$watch_projection_body" \
-    || [[ $(grep -Fc 'self.wire.take()' <<<"$watch_mutation_body") != 4 ]] \
+    || ! grep -Fq '.filter(|process| process.pending_launch.is_none())' <<<"$watch_projection_body" \
+    || ! grep -Fq '.take(MAX_RUNTIME_PROGRAMS)' <<<"$watch_projection_body" \
+    || [[ $(grep -Fc 'self.wire.take()' <<<"$watch_mutation_body") != 5 ]] \
     || grep -Eq 'impl .*DerefMut for RunningProcesses' services/runtimed/src/main.rs \
     || ! grep -Fq 'now < watcher.deadline' <<<"$watch_service_body"; then
     echo 'a parked watch must be judged by the digest of the reply itself and re-armed at its deadline' >&2
@@ -1115,7 +1113,7 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! grep -Fq 'settle_retired_child(pid, Some(watch.generation))' <<<"$runtimed_terminal_reap_body" \
     || ! rg -Fq 'UNRETIRED.defer_refund(pid, session)' services/runtimed/src/spawn.rs \
     || ! grep -Fq 'smp_qualification_bind_shape_valid(&args)' <<<"$smp_bind_body" \
-    || ! grep -Fq 'live_user_process_identity_with_exact_exec_path(' <<<"$smp_bind_body" \
+    || ! grep -Fq 'live_user_process_identity_by_pid(args.target_pid)' <<<"$smp_bind_body" \
     || ! grep -Fq 'live_sessiond_endpoint_matches(owner_identity, endpoint_epoch)' <<<"$smp_bind_body" \
     || ! grep -Fq 'with_deferred_activation_authority_for_smp_bind(' <<<"$smp_bind_body" \
     || ! grep -Fq 'if !qualification_required' <<<"$smp_activation_body" \

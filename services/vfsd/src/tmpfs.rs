@@ -58,7 +58,23 @@ pub const TMPFS_MAX_FILE_SIZE: u64 = i64::MAX as u64;
 /// Linux reports a directory's size as `entries * BOGO_DIRENT_SIZE`.
 const BOGO_DIRENT_SIZE: u64 = 20;
 const CHUNK: usize = TMPFS_BLOCK_SIZE as usize;
+/// Transfer buffer size for materializing and flushing `MAP_SHARED` path
+/// backings. `TMPFS_BLOCK_SIZE` (4 KiB) forces thousands of synchronous
+/// `read_at`/`pwrite64` round-trips for Chrome's `.pak` and ICU files;
+/// 256 KiB cuts those round-trips by 64x while staying inside
+/// `LOCAL_MEMFD_WRITE_CHUNK_BYTES` (1 MiB).
+const SHARED_PATH_IO_CHUNK_BYTES: usize = 256 * 1024;
 const ROOT_NODE: u64 = 1;
+
+fn alloc_shared_path_io_buf(len: u64) -> Option<Vec<u8>> {
+    let want = usize::try_from(len.min(SHARED_PATH_IO_CHUNK_BYTES as u64))
+        .ok()?
+        .max(CHUNK);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(want).ok()?;
+    buf.resize(want, 0);
+    Some(buf)
+}
 
 pub const TMP_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEV_SHM_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
@@ -1467,6 +1483,68 @@ pub struct SharedPathEntry {
     pub frames: Box<dyn SharedFrames>,
     pub rel_path: String,
     pub len: u64,
+    /// True once a writable `MAP_SHARED` backing was granted or any
+    /// `write_at`/`truncate` mutated this entry. Read-only entries never need
+    /// FAT writeback on close or `fsync`.
+    pub dirty: bool,
+}
+
+/// Validates volume capabilities and file metadata before creating or
+/// reusing a shared backing for `rel_path`.
+pub fn validate_shared_path_access(
+    volume: &dyn FsVolume,
+    rel_path: &str,
+    writable: bool,
+) -> Result<FsMetadata, FsError> {
+    let caps = volume.capabilities();
+    if writable && caps.read_only {
+        return Err(FsError::ReadOnly);
+    }
+    let meta = volume.metadata(rel_path)?;
+    if meta.kind != FsNodeKind::File {
+        return Err(FsError::IsADirectory);
+    }
+    if writable && (meta.dos_attrs & storage_core::fs::dos_attrs::READONLY != 0) {
+        return Err(FsError::PermissionDenied);
+    }
+    Ok(meta)
+}
+
+/// Allocates and populates a complete [`SharedFrames`] object of `len` bytes
+/// using `read` without holding `SharedPathStore` or any filesystem lock.
+/// Never returns a partially populated object.
+pub fn populate_shared_frames(
+    len: u64,
+    factory: SharedFramesFactory,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, FsError>,
+) -> Result<Box<dyn SharedFrames>, FsError> {
+    let mut frames = factory(len)?;
+    let mut heap_buf = (len > CHUNK as u64)
+        .then(|| alloc_shared_path_io_buf(len))
+        .flatten();
+    let mut stack_buf = [0u8; CHUNK];
+    let buf: &mut [u8] = heap_buf.as_deref_mut().unwrap_or(&mut stack_buf);
+    let chunk_len = buf.len();
+    let mut offset = 0u64;
+    while offset < len {
+        let want = (len - offset).min(chunk_len as u64) as usize;
+        let n = read(offset, &mut buf[..want])?;
+        if n == 0 || n > want {
+            // Do not publish a partially initialized mapping as a
+            // complete snapshot of the metadata's declared file size.
+            return Err(FsError::Io(storage_core::StorageError::DeviceFault));
+        }
+        let mut copied = 0usize;
+        while copied < n {
+            let count = frames.write_at(offset + copied as u64, &buf[copied..n])?;
+            if count == 0 || count > n - copied {
+                return Err(FsError::Io(storage_core::StorageError::DeviceFault));
+            }
+            copied += count;
+        }
+        offset += n as u64;
+    }
+    Ok(frames)
 }
 
 pub struct SharedPathStore<K: Ord + Clone> {
@@ -1514,6 +1592,74 @@ impl<K: Ord + Clone> SharedPathStore<K> {
             |offset, output| volume.read_at(rel_path, offset, output))
     }
 
+    /// Returns an existing shared backing for `key`, marking it dirty when
+    /// `writable` is requested so future closes/fsyncs flush direct page edits.
+    pub fn get_shared(
+        &mut self,
+        key: &K,
+        writable: bool,
+        mount_generation: u64,
+    ) -> Option<FsSharedBacking> {
+        self.sync_generation(mount_generation);
+        let entry = self.entries.get_mut(key)?;
+        if writable {
+            entry.dirty = true;
+        }
+        let (token, object) = entry.frames.identity();
+        Some(FsSharedBacking {
+            token,
+            object,
+            len: entry.len,
+        })
+    }
+
+    /// Publishes pre-populated `frames` for `key`. If a racer already inserted
+    /// an entry for `key`, returns `(winning_backing, Some(frames))` so the
+    /// caller can drop the unused frames outside any storage lock.
+    pub fn publish_shared(
+        &mut self,
+        key: K,
+        rel_path: &str,
+        frames: Box<dyn SharedFrames>,
+        len: u64,
+        writable: bool,
+        mount_generation: u64,
+    ) -> (FsSharedBacking, Option<Box<dyn SharedFrames>>) {
+        self.sync_generation(mount_generation);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if writable {
+                entry.dirty = true;
+            }
+            let (token, object) = entry.frames.identity();
+            return (
+                FsSharedBacking {
+                    token,
+                    object,
+                    len: entry.len,
+                },
+                Some(frames),
+            );
+        }
+        let (token, object) = frames.identity();
+        self.entries.insert(
+            key,
+            SharedPathEntry {
+                frames,
+                rel_path: String::from(rel_path),
+                len,
+                dirty: writable,
+            },
+        );
+        (
+            FsSharedBacking {
+                token,
+                object,
+                len,
+            },
+            None,
+        )
+    }
+
     /// The backing uses the caller's authoritative read path to seed the same
     /// bytes as read()/private mapping fills, before becoming the live shared
     /// backing. Never publish a partially populated memfd.
@@ -1526,64 +1672,24 @@ impl<K: Ord + Clone> SharedPathStore<K> {
         factory: SharedFramesFactory,
         writable: bool,
         mount_generation: u64,
-        mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, FsError>,
+        read: impl FnMut(u64, &mut [u8]) -> Result<usize, FsError>,
     ) -> Result<FsSharedBacking, FsError> {
         self.sync_generation(mount_generation);
-        let caps = volume.capabilities();
-        if writable && caps.read_only {
-            return Err(FsError::ReadOnly);
+        let meta = validate_shared_path_access(volume, rel_path, writable)?;
+        if let Some(existing) = self.get_shared(&key, writable, mount_generation) {
+            return Ok(existing);
         }
-        let meta = volume.metadata(rel_path)?;
-        if meta.kind != FsNodeKind::File {
-            return Err(FsError::IsADirectory);
-        }
-        if writable && (meta.dos_attrs & storage_core::fs::dos_attrs::READONLY != 0) {
-            return Err(FsError::PermissionDenied);
-        }
-        if let Some(entry) = self.entries.get(&key) {
-            let (token, object) = entry.frames.identity();
-            return Ok(FsSharedBacking {
-                token,
-                object,
-                len: entry.len,
-            });
-        }
-
-        let mut frames = factory(meta.len)?;
-        let mut buf = [0u8; CHUNK];
-        let mut offset = 0u64;
-        while offset < meta.len {
-            let want = (meta.len - offset).min(CHUNK as u64) as usize;
-            let n = read(offset, &mut buf[..want])?;
-            if n == 0 || n > want {
-                // Do not publish a partially initialized mapping as a
-                // complete snapshot of the metadata's declared file size.
-                return Err(FsError::Io(storage_core::StorageError::DeviceFault));
-            }
-            let mut copied = 0usize;
-            while copied < n {
-                let count = frames.write_at(offset + copied as u64, &buf[copied..n])?;
-                if count == 0 || count > n - copied {
-                    return Err(FsError::Io(storage_core::StorageError::DeviceFault));
-                }
-                copied += count;
-            }
-            offset += n as u64;
-        }
-        let (token, object) = frames.identity();
-        self.entries.insert(
+        let frames = populate_shared_frames(meta.len, factory, read)?;
+        let (backing, unused) = self.publish_shared(
             key,
-            SharedPathEntry {
-                frames,
-                rel_path: String::from(rel_path),
-                len: meta.len,
-            },
+            rel_path,
+            frames,
+            meta.len,
+            writable,
+            mount_generation,
         );
-        Ok(FsSharedBacking {
-            token,
-            object,
-            len: meta.len,
-        })
+        drop(unused);
+        Ok(backing)
     }
 
     pub fn read_at(&self, key: &K, offset: u64, out: &mut [u8]) -> Option<Result<usize, FsError>> {
@@ -1626,6 +1732,9 @@ impl<K: Ord + Clone> SharedPathStore<K> {
             }
         };
         let landed = entry.len.max(offset + written as u64);
+        if written > 0 {
+            entry.dirty = true;
+        }
         if landed < end && end > entry.len {
             // A short frame write must not leave the frames longer than the
             // file (the tmpfs path shrinks back the same way).
@@ -1649,6 +1758,7 @@ impl<K: Ord + Clone> SharedPathStore<K> {
             return Some(Err(err));
         }
         entry.len = new_len;
+        entry.dirty = true;
         Some(Ok(new_len))
     }
 
@@ -1669,23 +1779,18 @@ impl<K: Ord + Clone> SharedPathStore<K> {
         flush_shared_entry_data(entry, volume)
     }
 
-    pub fn flush_by_object_id(
-        &mut self,
-        object_id: u64,
-        mut resolve_volume: impl FnMut(&K) -> Option<alloc::sync::Arc<dyn FsVolume>>,
-    ) -> Result<(), FsError> {
+    pub fn matching_keys_by_object_id(&self, object_id: u64) -> Vec<K> {
+        let mut out = Vec::new();
         for (key, entry) in &self.entries {
             if object_id != 0 && entry.frames.identity().1 != object_id {
                 continue;
             }
-            if let Some(volume) = resolve_volume(key) {
-                flush_shared_entry(entry, &*volume)?;
-            }
+            out.push(key.clone());
             if object_id != 0 {
                 break;
             }
         }
-        Ok(())
+        out
     }
 
     pub fn remove(&mut self, key: &K) {
@@ -1723,7 +1828,7 @@ impl SharedPathStore<(u64, String)> {
 }
 
 fn flush_shared_entry(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<(), FsError> {
-    if volume.capabilities().read_only {
+    if !entry.dirty || volume.capabilities().read_only {
         return Ok(());
     }
     flush_shared_entry_data(entry, volume)?;
@@ -1731,7 +1836,7 @@ fn flush_shared_entry(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<
 }
 
 fn flush_shared_entry_data(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<(), FsError> {
-    if volume.capabilities().read_only {
+    if !entry.dirty || volume.capabilities().read_only {
         return Ok(());
     }
     let on_disk_len = volume.metadata(&entry.rel_path)?.len;
@@ -1744,10 +1849,13 @@ fn flush_shared_entry_data(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Re
     if on_disk_len > entry.len {
         volume.truncate(&entry.rel_path, entry.len)?;
     }
-    let mut buf = [0u8; CHUNK];
+    let mut heap_buf = (entry.len > CHUNK as u64).then(|| alloc_shared_path_io_buf(entry.len)).flatten();
+    let mut stack_buf = [0u8; CHUNK];
+    let buf: &mut [u8] = heap_buf.as_deref_mut().unwrap_or(&mut stack_buf);
+    let chunk_len = buf.len();
     let mut offset = 0u64;
     while offset < entry.len {
-        let want = (entry.len - offset).min(CHUNK as u64) as usize;
+        let want = (entry.len - offset).min(chunk_len as u64) as usize;
         let n = entry.frames.read_at(offset, &mut buf[..want])?;
         if n == 0 || n > want {
             // Unexpected EOF in a known-length frame object is not a
@@ -2822,9 +2930,9 @@ mod tests {
         assert_eq!(read_all(&vol, "fat_file"), b"initial-data");
 
         // Flush by object id (msync path) persists the shared bytes to the volume.
-        store
-            .flush_by_object_id(backing.object, |_| Some(vol.clone()))
-            .unwrap();
+        for target in store.matching_keys_by_object_id(backing.object) {
+            store.flush_entry(&target, &*vol).unwrap();
+        }
         assert_eq!(read_all(&vol, "fat_file"), b"initial-BYTES!");
 
         // Truncate shrink + flush_entry (fsync/close path) persists the shorter length.
@@ -2936,7 +3044,9 @@ mod tests {
         assert!(!store.contains(&old));
         assert!(store.contains(&other));
         assert_eq!(store.ensure_shared(new.clone(), "New/sub/file", &*vol, fake_factory, true, 1).unwrap(), backing);
-        store.flush_by_object_id(backing.object, |_| Some(vol.clone())).unwrap();
+        for target in store.matching_keys_by_object_id(backing.object) {
+            store.flush_entry(&target, &*vol).unwrap();
+        }
         assert_eq!(read_all(&vol, "New/sub/file"), b"changed!");
         assert_eq!(read_all(&vol, "Oldish/file"), b"other");
     }
@@ -3106,5 +3216,55 @@ mod tests {
         let mut got = [0u8; 1];
         vol.read_at("paged", (CHUNK + 8) as u64, &mut got).unwrap();
         assert_eq!(got[0], 0x5C);
+    }
+
+    #[test]
+    fn shared_path_readonly_entry_skips_flush_until_upgraded_writable() {
+        let vol = alloc::sync::Arc::new(fs());
+        let initial = alloc::vec![0x11_u8; 2 * CHUNK];
+        put(&vol, "ro", &initial);
+        let mut store: SharedPathStore<(u64, String)> = SharedPathStore::new();
+        let key = (1, String::from("ro"));
+        let backing = store
+            .ensure_shared(key.clone(), "ro", &*vol, fake_factory, false, 1)
+            .unwrap();
+        // Simulate an external change to verify read-only flush is a no-op.
+        fake(backing.object).lock().data[4] = 0x99;
+        store.flush_entry(&key, &*vol).unwrap();
+        let mut got = [0u8; 1];
+        vol.read_at("ro", 4, &mut got).unwrap();
+        assert_eq!(got[0], 0x11);
+
+        // Upgrading to writable marks the entry dirty so subsequent flush persists it.
+        let upgraded = store.get_shared(&key, true, 1).unwrap();
+        assert_eq!(upgraded.object, backing.object);
+        store.flush_entry(&key, &*vol).unwrap();
+        vol.read_at("ro", 4, &mut got).unwrap();
+        assert_eq!(got[0], 0x99);
+    }
+
+    #[test]
+    fn shared_path_publish_returns_existing_winner_and_unused_frames() {
+        let vol = alloc::sync::Arc::new(fs());
+        put(&vol, "race", b"hello");
+        let mut store: SharedPathStore<(u64, String)> = SharedPathStore::new();
+        let key = (1, String::from("race"));
+        let winner = populate_shared_frames(5, fake_factory, |off, out| {
+            vol.read_at("race", off, out)
+        })
+        .unwrap();
+        let winner_id = winner.identity();
+        let (first, unused_first) = store.publish_shared(key.clone(), "race", winner, 5, false, 1);
+        assert!(unused_first.is_none());
+        assert_eq!((first.token, first.object), winner_id);
+
+        let loser = populate_shared_frames(5, fake_factory, |off, out| {
+            vol.read_at("race", off, out)
+        })
+        .unwrap();
+        let loser_id = loser.identity();
+        let (second, unused_second) = store.publish_shared(key, "race", loser, 5, true, 1);
+        assert_eq!((second.token, second.object), winner_id);
+        assert_eq!(unused_second.unwrap().identity(), loser_id);
     }
 }

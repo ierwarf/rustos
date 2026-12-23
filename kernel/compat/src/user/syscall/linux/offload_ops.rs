@@ -6,8 +6,7 @@ use lazy_static::lazy_static;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::syscall::{
     LIFECYCLE_DRAIN_MAX_EVENTS, LIFECYCLE_EVENT_EXIT, LIFECYCLE_EVENT_FORK,
-    LIFECYCLE_EVENT_THREAD_EXIT, LIFECYCLE_EVENT_THREAD_EXIT_LOST, LifecycleDrainBrokerArgs,
-    LifecycleEventWire,
+    LifecycleDrainBrokerArgs, LifecycleEventWire,
     VFS_IPC_OP_FILE_IDENTITY, VFS_IPC_OP_PREAD64, VFS_IPC_PAYLOAD_CAPACITY, VfsFileIdentityWire,
 };
 
@@ -138,33 +137,16 @@ pub(super) fn call_remote_vfs_read_bytes(
 lazy_static! {
     static ref ROOTD_LIFECYCLE_EVENTS: TrackedSpinLock<ProcessEventQueue, { LockClass::CompatLifecycle as u8 }> =
         TrackedSpinLock::new(ProcessEventQueue::new());
-    static ref PROCD_LIFECYCLE_EVENTS: TrackedSpinLock<ProcessEventQueue, { LockClass::CompatLifecycle as u8 }> =
-        TrackedSpinLock::new(ProcessEventQueue::new());
     static ref SYSCALLD_LIFECYCLE_EVENTS: TrackedSpinLock<ProcessEventQueue, { LockClass::CompatLifecycle as u8 }> =
         TrackedSpinLock::new(ProcessEventQueue::new());
     static ref VFSD_LIFECYCLE_EVENTS: TrackedSpinLock<ProcessEventQueue, { LockClass::CompatLifecycle as u8 }> =
         TrackedSpinLock::new(ProcessEventQueue::new());
-    /// procd's per-thread exit evidence. Thread exit is orders of magnitude more
-    /// frequent than process exit, so it must not share the process queue: a
-    /// full process queue makes procd forget every process's signal policy.
-    static ref PROCD_THREAD_EXIT_EVENTS: TrackedSpinLock<ThreadExitQueue, { LockClass::CompatLifecycle as u8 }> =
-        TrackedSpinLock::new(ThreadExitQueue::new());
 }
-/// Set (under the thread-exit queue lock) when a thread exit could not be
-/// queued. The next drain reports it as `LIFECYCLE_EVENT_THREAD_EXIT_LOST`
-/// after the queued exits, so procd can reclaim what it can prove stale.
-static PROCD_THREAD_EXIT_LOST: AtomicBool = AtomicBool::new(false);
-/// Thread exits buffered for procd between two drains. procd drains before
-/// every request, so this only bounds a burst of exits with no procd traffic.
-const THREAD_EXIT_QUEUE_CAPACITY: usize = 256;
 type ProcessEventQueue = LifecycleEventQueue<LIFECYCLE_DRAIN_MAX_EVENTS>;
-type ThreadExitQueue = LifecycleEventQueue<THREAD_EXIT_QUEUE_CAPACITY>;
 static ROOTD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
-static PROCD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
 static SYSCALLD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
 static VFSD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
 static ROOTD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-static PROCD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SYSCALLD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static VFSD_LIFECYCLE_DRAIN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -311,6 +293,33 @@ impl<const CAPACITY: usize> LifecycleEventQueue<CAPACITY> {
         self.events[self.len..].fill(LifecycleEventWire::default());
     }
 
+    fn push_coalescing_unobserved_exit(&mut self, event: LifecycleEventWire) -> bool {
+        if event.event == LIFECYCLE_EVENT_EXIT && event.pid != 0 {
+            if let Some(fork_pos) = self.events[..self.len]
+                .iter()
+                .rposition(|e| e.event == LIFECYCLE_EVENT_FORK && e.pid == event.pid)
+            {
+                // Since `syscalld` drains before serving any request, a process
+                // whose `FORK` event is still un-drained has never been observed
+                // by `syscalld`; canceling events at or after that `FORK` (while
+                // preserving any earlier `EXIT` from a prior incarnation of a
+                // reused pid) prevents fork/exit bursts from overflowing the
+                // bounded queue without losing live state.
+                let mut write = fork_pos;
+                for read in fork_pos..self.len {
+                    if self.events[read].pid != event.pid {
+                        self.events[write] = self.events[read];
+                        write += 1;
+                    }
+                }
+                self.events[write..self.len].fill(LifecycleEventWire::default());
+                self.len = write;
+                return true;
+            }
+        }
+        self.push(event)
+    }
+
     fn clear(&mut self) {
         self.events[..self.len].fill(LifecycleEventWire::default());
         self.len = 0;
@@ -320,7 +329,6 @@ impl<const CAPACITY: usize> LifecycleEventQueue<CAPACITY> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LifecycleConsumer {
     RootSupervisor,
-    ProcessPolicy,
     LinuxSyscallPolicy,
     /// vfsd prunes and inherits its per-pid cwd from exit and fork evidence.
     VfsPolicy,
@@ -332,7 +340,6 @@ impl LifecycleConsumer {
     ) -> &'static TrackedSpinLock<ProcessEventQueue, { LockClass::CompatLifecycle as u8 }> {
         match self {
             Self::RootSupervisor => &ROOTD_LIFECYCLE_EVENTS,
-            Self::ProcessPolicy => &PROCD_LIFECYCLE_EVENTS,
             Self::LinuxSyscallPolicy => &SYSCALLD_LIFECYCLE_EVENTS,
             Self::VfsPolicy => &VFSD_LIFECYCLE_EVENTS,
         }
@@ -341,7 +348,6 @@ impl LifecycleConsumer {
     fn overflowed(self) -> &'static AtomicBool {
         match self {
             Self::RootSupervisor => &ROOTD_LIFECYCLE_EVENTS_OVERFLOWED,
-            Self::ProcessPolicy => &PROCD_LIFECYCLE_EVENTS_OVERFLOWED,
             Self::LinuxSyscallPolicy => &SYSCALLD_LIFECYCLE_EVENTS_OVERFLOWED,
             Self::VfsPolicy => &VFSD_LIFECYCLE_EVENTS_OVERFLOWED,
         }
@@ -350,7 +356,6 @@ impl LifecycleConsumer {
     fn drain_in_progress(self) -> &'static AtomicBool {
         match self {
             Self::RootSupervisor => &ROOTD_LIFECYCLE_DRAIN_IN_PROGRESS,
-            Self::ProcessPolicy => &PROCD_LIFECYCLE_DRAIN_IN_PROGRESS,
             Self::LinuxSyscallPolicy => &SYSCALLD_LIFECYCLE_DRAIN_IN_PROGRESS,
             Self::VfsPolicy => &VFSD_LIFECYCLE_DRAIN_IN_PROGRESS,
         }
@@ -387,12 +392,18 @@ pub(crate) fn record_process_exit(pid: u64, parent_pid: u64, exit_status: i32) {
     };
     for consumer in [
         LifecycleConsumer::RootSupervisor,
-        LifecycleConsumer::ProcessPolicy,
         LifecycleConsumer::LinuxSyscallPolicy,
         LifecycleConsumer::VfsPolicy,
     ] {
         let mut events = consumer.events().lock();
-        if !events.push(event) {
+        let pushed = if consumer == LifecycleConsumer::LinuxSyscallPolicy
+            && !consumer.drain_in_progress().load(Ordering::Acquire)
+        {
+            events.push_coalescing_unobserved_exit(event)
+        } else {
+            events.push(event)
+        };
+        if !pushed {
             // Each consumer owns independent evidence. Rootd treats overflow
             // as terminal; policy services discard all cached per-process
             // state after observing their private overflow and then resume
@@ -410,48 +421,6 @@ pub(crate) fn record_process_exit(pid: u64, parent_pid: u64, exit_status: i32) {
     // The creator of a watched start-suspended child learns the exact terminal
     // status only after every policy service has its own queue entry.
     super::proc_exit_watch::publish_process_exit(pid, exit_status);
-}
-
-/// Publish a non-last thread's exit to procd so it can free that thread's
-/// signal state without waiting for the whole process to exit. A full queue is
-/// remembered as a sticky loss marker instead of an overflow: only the lost
-/// thread-exit evidence is affected, never the process-lifecycle queue.
-pub(crate) fn record_thread_exit(pid: u64, tid: u64) {
-    let event = LifecycleEventWire {
-        event: LIFECYCLE_EVENT_THREAD_EXIT,
-        pid,
-        tid,
-        ..LifecycleEventWire::default()
-    };
-    let mut events = PROCD_THREAD_EXIT_EVENTS.lock();
-    if !events.push(event) {
-        // The flag is only ever cleared by the drain, which takes this lock.
-        PROCD_THREAD_EXIT_LOST.store(true, Ordering::Release);
-    }
-    notify_lifecycle_consumer(LifecycleConsumer::ProcessPolicy);
-}
-
-/// Appends as many queued thread exits as fit in `room`, then the loss marker
-/// once every queued exit has been taken. Returns how many queue entries were
-/// taken and whether the marker was consumed (and so must be restored if the
-/// copy-out fails).
-fn take_thread_exit_snapshot(
-    events: &mut ThreadExitQueue,
-    lost: &AtomicBool,
-    room: usize,
-    out: &mut Vec<LifecycleEventWire>,
-) -> (usize, bool) {
-    let taken = room.min(events.len());
-    out.extend_from_slice(events.prefix(taken));
-    let drained_all = taken == events.len();
-    if drained_all && room > taken && lost.swap(false, Ordering::AcqRel) {
-        out.push(LifecycleEventWire {
-            event: LIFECYCLE_EVENT_THREAD_EXIT_LOST,
-            ..LifecycleEventWire::default()
-        });
-        return (taken, true);
-    }
-    (taken, false)
 }
 
 /// Publish replacement-MM evidence before the blocked exec caller resumes.
@@ -474,7 +443,14 @@ pub(crate) fn record_process_exec(pid: u64) {
 fn push_lifecycle_event(consumers: &[LifecycleConsumer], event: LifecycleEventWire) {
     for &consumer in consumers {
         let mut events = consumer.events().lock();
-        if !events.push(event) {
+        let pushed = if consumer == LifecycleConsumer::LinuxSyscallPolicy
+            && !consumer.drain_in_progress().load(Ordering::Acquire)
+        {
+            events.push_coalescing_unobserved_exit(event)
+        } else {
+            events.push(event)
+        };
+        if !pushed {
             consumer.overflowed().store(true, Ordering::Release);
         }
         notify_lifecycle_consumer(consumer);
@@ -552,44 +528,17 @@ pub(super) fn drain_lifecycle_events(
         }
     }
     let process_count = snapshot_len;
-    // procd's thread exits ride behind its process events. The two queues are
-    // never locked together, so each keeps its own producer-visible order.
-    let (thread_count, thread_loss_taken) = if consumer == LifecycleConsumer::ProcessPolicy {
-        let mut extra = Vec::new();
-        let taken = take_thread_exit_snapshot(
-            &mut PROCD_THREAD_EXIT_EVENTS.lock(),
-            &PROCD_THREAD_EXIT_LOST,
-            capacity - process_count,
-            &mut extra,
-        );
-        let extra_copy = extra.len().min(capacity - snapshot_len);
-        snapshot[snapshot_len..snapshot_len + extra_copy].copy_from_slice(&extra[..extra_copy]);
-        snapshot_len += extra_copy;
-        taken
-    } else {
-        (0, false)
-    };
-    let restore_thread_loss = |taken: bool| {
-        if taken {
-            PROCD_THREAD_EXIT_LOST.store(true, Ordering::Release);
-        }
-    };
     let out_count = snapshot_len as u32;
     if out_count != 0 {
         if let Err(error) =
             usermem::write_current_user_slice(args.out_events_ptr, &snapshot[..snapshot_len])
         {
-            restore_thread_loss(thread_loss_taken);
             return Err(user_pointer_error_to_linux_errno(error));
         }
     }
     if let Err(error) = usermem::write_current_user_bytes(args.out_count_ptr, &out_count.to_le_bytes())
     {
-        restore_thread_loss(thread_loss_taken);
         return Err(user_pointer_error_to_linux_errno(error));
-    }
-    if thread_count != 0 {
-        PROCD_THREAD_EXIT_EVENTS.lock().drain_prefix(thread_count);
     }
     if process_count != 0 {
         let mut events = queue.lock();
@@ -642,6 +591,25 @@ mod tests {
         }));
         assert_eq!(events.len(), LIFECYCLE_DRAIN_MAX_EVENTS);
         assert_eq!(events.prefix(1)[0].pid, 1);
+    }
+
+    #[test]
+    fn syscalld_unobserved_fork_exit_burst_never_overflows() {
+        let mut events = ProcessEventQueue::new();
+        for pid in 100..20_100_u64 {
+            assert!(events.push(LifecycleEventWire {
+                event: LIFECYCLE_EVENT_FORK,
+                pid,
+                parent_pid: 1,
+                ..LifecycleEventWire::default()
+            }));
+            assert!(events.push_coalescing_unobserved_exit(LifecycleEventWire {
+                event: LIFECYCLE_EVENT_EXIT,
+                pid,
+                ..LifecycleEventWire::default()
+            }));
+        }
+        assert_eq!(events.len(), 0);
     }
 
     #[test]
@@ -698,28 +666,15 @@ mod tests {
             ..LifecycleEventWire::default()
         };
         let mut rootd = ProcessEventQueue::new();
-        let mut procd = ProcessEventQueue::new();
         let mut syscalld = ProcessEventQueue::new();
         assert!(rootd.push(event));
-        assert!(procd.push(event));
         assert!(syscalld.push(event));
 
         rootd.drain_prefix(1);
 
         assert_eq!(rootd.len(), 0);
-        assert_eq!(procd.len(), 1);
-        assert_eq!(procd.prefix(1)[0].pid, 7);
         assert_eq!(syscalld.len(), 1);
         assert_eq!(syscalld.prefix(1)[0].pid, 7);
-
-        let procd_overflow = AtomicBool::new(true);
-        assert!(lifecycle_overflow_requires_rebase(
-            LifecycleConsumer::ProcessPolicy,
-            &mut procd,
-            &procd_overflow,
-        ));
-        assert_eq!(procd.len(), 0);
-        assert!(!procd_overflow.load(Ordering::Acquire));
 
         let syscalld_overflow = AtomicBool::new(true);
         assert!(lifecycle_overflow_requires_rebase(
@@ -741,69 +696,6 @@ mod tests {
         assert!(rootd_overflow.load(Ordering::Acquire));
     }
 
-    fn thread_exit(tid: u64) -> LifecycleEventWire {
-        LifecycleEventWire {
-            event: LIFECYCLE_EVENT_THREAD_EXIT,
-            pid: 5,
-            tid,
-            ..LifecycleEventWire::default()
-        }
-    }
-
-    #[test]
-    fn thread_exit_snapshot_takes_queued_exits_then_loss_marker() {
-        let mut events = ThreadExitQueue::new();
-        let lost = AtomicBool::new(false);
-        for tid in 1..=THREAD_EXIT_QUEUE_CAPACITY as u64 {
-            assert!(events.push(thread_exit(tid)));
-        }
-        // The producer observed a full queue and recorded a loss.
-        assert!(!events.push(thread_exit(u64::MAX)));
-        lost.store(true, Ordering::Release);
-
-        let mut out = Vec::new();
-        let (taken, loss) =
-            take_thread_exit_snapshot(&mut events, &lost, LIFECYCLE_DRAIN_MAX_EVENTS, &mut out);
-        assert_eq!((taken, loss), (LIFECYCLE_DRAIN_MAX_EVENTS, false));
-        assert_eq!(out.len(), LIFECYCLE_DRAIN_MAX_EVENTS);
-        assert!(lost.load(Ordering::Acquire), "marker waits for the backlog");
-        events.drain_prefix(taken);
-
-        // Drain the remaining backlog in batches; the marker comes last.
-        loop {
-            out.clear();
-            let (taken, loss) =
-                take_thread_exit_snapshot(&mut events, &lost, LIFECYCLE_DRAIN_MAX_EVENTS, &mut out);
-            events.drain_prefix(taken);
-            if loss {
-                assert_eq!(out.last().unwrap().event, LIFECYCLE_EVENT_THREAD_EXIT_LOST);
-                assert_eq!(events.len(), 0);
-                break;
-            }
-            assert!(events.len() != 0 || taken == out.len());
-        }
-        assert!(!lost.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn thread_exit_snapshot_marker_needs_room_and_survives_restore() {
-        let mut events = ThreadExitQueue::new();
-        let lost = AtomicBool::new(true);
-        assert!(events.push(thread_exit(9)));
-        let mut out = Vec::new();
-        // Exactly one slot: the exit fits, the marker must wait.
-        let (taken, loss) = take_thread_exit_snapshot(&mut events, &lost, 1, &mut out);
-        assert_eq!((taken, loss), (1, false));
-        assert!(lost.load(Ordering::Acquire));
-        events.drain_prefix(taken);
-        // Room for the marker: it is consumed and the caller can restore it.
-        out.clear();
-        let (taken, loss) = take_thread_exit_snapshot(&mut events, &lost, 1, &mut out);
-        assert_eq!((taken, loss), (0, true));
-        assert_eq!(out[0].event, LIFECYCLE_EVENT_THREAD_EXIT_LOST);
-        assert!(!lost.load(Ordering::Acquire));
-    }
-
     #[test]
     fn lifecycle_event_wire_layout_is_stable() {
         assert_eq!(core::mem::size_of::<LifecycleEventWire>(), 32);
@@ -818,8 +710,9 @@ mod tests {
         record_process_fork(42, 7);
         record_process_fork_abandoned(42);
 
-        for consumer in [LifecycleConsumer::LinuxSyscallPolicy, LifecycleConsumer::VfsPolicy] {
-            let mut events = consumer.events().lock();
+        // vfsd always observes the exact fork + exit pair.
+        {
+            let mut events = LifecycleConsumer::VfsPolicy.events().lock();
             assert_eq!(events.len(), 2);
             let slice = events.prefix(2);
             assert_eq!(slice[0].event, LIFECYCLE_EVENT_FORK);
@@ -829,5 +722,38 @@ mod tests {
             assert_eq!(slice[1].pid, 42);
             events.drain_prefix(2);
         }
+        // syscalld drains before every request, so an unobserved fork+exit
+        // pair cancels cleanly instead of occupying queue slots.
+        {
+            let events = LifecycleConsumer::LinuxSyscallPolicy.events().lock();
+            assert_eq!(events.len(), 0);
+        }
+    }
+
+    #[test]
+    fn coalesced_unobserved_exit_preserves_prior_reused_pid_exit() {
+        let mut queue = LifecycleEventQueue::<8>::new();
+        assert!(queue.push(LifecycleEventWire {
+            event: LIFECYCLE_EVENT_EXIT,
+            pid: 42,
+            exit_status: 1,
+            ..LifecycleEventWire::default()
+        }));
+        assert!(queue.push(LifecycleEventWire {
+            event: LIFECYCLE_EVENT_FORK,
+            pid: 42,
+            parent_pid: 7,
+            ..LifecycleEventWire::default()
+        }));
+        assert!(queue.push_coalescing_unobserved_exit(LifecycleEventWire {
+            event: LIFECYCLE_EVENT_EXIT,
+            pid: 42,
+            exit_status: 2,
+            ..LifecycleEventWire::default()
+        }));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.prefix(1)[0].event, LIFECYCLE_EVENT_EXIT);
+        assert_eq!(queue.prefix(1)[0].pid, 42);
+        assert_eq!(queue.prefix(1)[0].exit_status, 1);
     }
 }

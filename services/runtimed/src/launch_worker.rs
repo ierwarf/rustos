@@ -4,7 +4,7 @@
 //!   owns only the blocking service calls a launch makes.
 //! - **Boundary:** The worker never sees `BrokerState`. Everything it needs is
 //!   copied into the job, and everything it learns comes back as a message.
-//! - **Lifecycle:** One launch is in flight at a time: submit, spawn, record,
+//! - **Lifecycle:** One launch per pool lane: submit, spawn, record,
 //!   admit the session charge, activate, finish.
 //! - **Concurrency:** The worker blocks on the loop's acknowledgement before it
 //!   may activate a child, so the ordering the supervisor depends on is a
@@ -83,12 +83,13 @@ pub(crate) enum RecordAck {
     /// Recorded, including cancellation custody. The worker may charge the
     /// session and activate only after that admission succeeds.
     Recorded,
-    /// Refused - the loop already has this pid. The worker retires the child.
+    /// Refused - this PID is not ours to activate or signal.
     Duplicate,
 }
 
 /// The blocking calls a launch makes, injected so the protocol can be tested
 /// without a loader, a console, or ring0.
+#[derive(Clone, Copy)]
 pub(crate) struct LaunchCalls {
     pub(crate) spawn: fn(&LaunchEntry, u64, Option<u64>) -> Result<i32, i32>,
     pub(crate) charge_session: fn(u64, i32, Option<u64>) -> Result<(), i32>,
@@ -102,19 +103,32 @@ pub(crate) struct LaunchCalls {
     pub(crate) retire: fn(i32, &str),
 }
 
+/// Non-reused broker-local identity, independent of PID and RPC replay keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LaunchId(pub(crate) u64);
+
 pub(crate) struct LaunchWorker {
-    jobs: SyncSender<LaunchJob>,
-    progress: Receiver<LaunchProgress>,
+    jobs: SyncSender<(LaunchId, LaunchJob)>,
+    progress: Receiver<(LaunchId, LaunchProgress)>,
     /// If the worker exits, its progress channel closes. The supervisor
     /// must not confuse that terminal edge with a still-running job.
     disconnected: Cell<bool>,
 }
 
 impl LaunchWorker {
+    #[cfg(test)]
+    pub(crate) fn closed_for_test() -> Self {
+        Self {
+            jobs: mpsc::sync_channel(1).0,
+            progress: mpsc::sync_channel(1).1,
+            disconnected: Cell::new(false),
+        }
+    }
+
     /// Hand a launch to the worker. Refuses rather than blocks: the loop must
     /// never wait on the thread whose whole purpose is to wait for it.
-    pub(crate) fn submit(&self, job: LaunchJob) -> Result<(), i32> {
-        match self.jobs.try_send(job) {
+    pub(crate) fn submit(&self, id: LaunchId, job: LaunchJob) -> Result<(), i32> {
+        match self.jobs.try_send((id, job)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(libc::EBUSY),
             Err(TrySendError::Disconnected(_)) => {
@@ -126,7 +140,7 @@ impl LaunchWorker {
 
     /// Take whatever the worker has said, without waiting. A closed result
     /// channel is a terminal worker failure, not an empty progress queue.
-    pub(crate) fn poll(&self) -> Option<LaunchProgress> {
+    pub(crate) fn poll(&self) -> Option<(LaunchId, LaunchProgress)> {
         match self.progress.try_recv() {
             Ok(progress) => Some(progress),
             Err(TryRecvError::Empty) => None,
@@ -159,43 +173,39 @@ impl ProgressSink for SyncSender<LaunchProgress> {
     }
 }
 
-struct WakingProgress {
-    sender: SyncSender<LaunchProgress>,
-    wake: Wake,
+struct WakingProgress<'a> {
+    id: LaunchId,
+    sender: &'a SyncSender<(LaunchId, LaunchProgress)>,
+    wake: &'a Wake,
 }
 
-impl ProgressSink for WakingProgress {
+impl ProgressSink for WakingProgress<'_> {
     fn send(&self, progress: LaunchProgress) -> Result<(), ()> {
         crate::progress_notify::publish_then_notify(
-            || self.sender.send(progress).map_err(|_| ()),
+            || self.sender.send((self.id, progress)).map_err(|_| ()),
             || self.wake.notify(),
         )
     }
 }
 
-/// Start the worker. Thread creation failure returns `None`; the broker then
-/// refuses launches with EAGAIN instead of blocking its control loop inline.
+/// A missing lane is retried by the pool, never run inline by the broker.
 pub(crate) fn start(calls: LaunchCalls) -> Option<LaunchWorker> {
     start_with(calls, crate::wake::handle())
 }
 
 pub(crate) fn start_with(calls: LaunchCalls, wake: Wake) -> Option<LaunchWorker> {
-    // One launch in flight, one answer outstanding. A deeper queue would only
-    // let the loop run ahead of a supervisor transaction it has to stay in step
-    // with.
-    let (job_sender, job_receiver) = mpsc::sync_channel::<LaunchJob>(1);
-    let (progress_sender, progress_receiver) = mpsc::sync_channel::<LaunchProgress>(2);
+    // The pool keeps one job per lane through its terminal progress. Each
+    // worker stays on the same thread through loader BEGIN/POLL and activation.
+    let (job_sender, job_receiver) = mpsc::sync_channel(1);
+    let (progress_sender, progress_receiver) = mpsc::sync_channel(2);
     let spawned = thread::Builder::new()
         .name(String::from("runtimed-launch"))
         .spawn(move || {
-            run(
-                job_receiver,
-                WakingProgress {
-                    sender: progress_sender,
-                    wake,
-                },
-                calls,
-            )
+            while let Ok((id, job)) = job_receiver.recv() {
+                let progress = WakingProgress { id, sender: &progress_sender, wake: &wake };
+                let outcome = execute(&job, &progress, &calls);
+                let _ = progress.send(outcome);
+            }
         });
     if spawned.is_err() {
         return None;
@@ -205,13 +215,6 @@ pub(crate) fn start_with(calls: LaunchCalls, wake: Wake) -> Option<LaunchWorker>
         progress: progress_receiver,
         disconnected: Cell::new(false),
     })
-}
-
-fn run(jobs: Receiver<LaunchJob>, progress: WakingProgress, calls: LaunchCalls) {
-    while let Ok(job) = jobs.recv() {
-        let outcome = execute(&job, &progress, &calls);
-        let _ = ProgressSink::send(&progress, outcome);
-    }
 }
 
 /// Run one launch, reporting the terminal outcome.
@@ -295,10 +298,11 @@ fn execute(
     match acks.recv_timeout(ack_budget) {
         Ok(RecordAck::Recorded) => {}
         Ok(RecordAck::Duplicate) => {
-            (calls.retire)(pid, "duplicate-pid");
+            // RustOS PIDs are non-reused. A duplicate is not evidence of a
+            // second child: killing by this PID would target the first owner.
             return LaunchProgress::Finished {
                 pid: Some(pid),
-                result: Err(libc::EEXIST),
+                result: Err(libc::EOWNERDEAD),
             };
         }
         Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
@@ -322,8 +326,8 @@ fn execute(
     }
     if let Some(token) = job.session_handle {
         // The loop already owns the suspended PID and the obligation to
-        // release this token. Rootd admission can take a whole IPC deadline;
-        // it must not stop that same loop from answering console requests.
+        // release this token. Install the charge nonce before watch enrollment
+        // so the reaper cannot request a refund ahead of the charge.
         if let Err(errno) = (calls.charge_session)(token, pid, job.deadline_ns) {
             (calls.retire)(pid, "session-admission");
             return LaunchProgress::Finished {
@@ -489,7 +493,7 @@ mod tests {
         };
         let worker = super::start(calls).expect("worker starts");
         worker
-            .submit(LaunchJob {
+            .submit(LaunchId(1), LaunchJob {
                 entry: entry(),
                 qualification_contract: None,
                 session_handle: Some(88),
@@ -550,7 +554,7 @@ mod tests {
         let wake = Wake::detached();
         let worker = super::start_with(calls(), wake.clone()).expect("worker starts");
         worker
-            .submit(LaunchJob {
+            .submit(LaunchId(1), LaunchJob {
                 entry: entry(),
                 qualification_contract: None,
                 session_handle: None,
@@ -563,9 +567,9 @@ mod tests {
 
         // Started, then Spawned (which parks the worker on the custody ack).
         await_notifications(&wake, 1);
-        assert!(matches!(worker.poll(), Some(LaunchProgress::Started)));
+        assert!(matches!(worker.poll(), Some((LaunchId(1), LaunchProgress::Started))));
         await_notifications(&wake, 2);
-        let Some(LaunchProgress::Spawned { pid, record_ack }) = worker.poll() else {
+        let Some((LaunchId(1), LaunchProgress::Spawned { pid, record_ack })) = worker.poll() else {
             panic!("the wake for the spawn must find the spawn record");
         };
         assert_eq!(pid, 41);
@@ -576,7 +580,7 @@ mod tests {
         await_notifications(&wake, 3);
         assert!(matches!(
             worker.poll(),
-            Some(LaunchProgress::Finished { pid: Some(41), result: Ok(()) })
+            Some((LaunchId(1), LaunchProgress::Finished { pid: Some(41), result: Ok(()) }))
         ));
     }
 
@@ -593,7 +597,7 @@ mod tests {
         };
         let worker = super::start(calls).expect("worker starts");
         worker
-            .submit(LaunchJob {
+            .submit(LaunchId(1), LaunchJob {
                 entry: entry(),
                 qualification_contract: None,
                 session_handle: Some(88),
@@ -629,7 +633,7 @@ mod tests {
             RETIRED.store(pid, Ordering::SeqCst);
         };
         let worker = super::start(calls).expect("worker starts");
-        worker.submit(LaunchJob {
+        worker.submit(LaunchId(1), LaunchJob {
             entry: entry(),
             qualification_contract: None,
             session_handle: Some(99),
@@ -650,9 +654,8 @@ mod tests {
         assert_eq!(RETIRED.load(Ordering::SeqCst), 41);
     }
 
-    /// A pid the loop already owns is retired rather than activated.
     #[test]
-    fn a_duplicate_pid_is_retired_instead_of_becoming_a_second_owner() {
+    fn a_duplicate_pid_neither_activates_nor_signals_the_original_child() {
         static RETIRED: AtomicI32 = AtomicI32::new(0);
         RETIRED.store(0, Ordering::SeqCst);
         let mut calls = calls();
@@ -662,7 +665,7 @@ mod tests {
         calls.bind_and_activate = |_, _, _| panic!("a duplicate must never be activated");
         let worker = super::start(calls).expect("worker starts");
         worker
-            .submit(LaunchJob {
+            .submit(LaunchId(1), LaunchJob {
                 entry: entry(),
                 qualification_contract: None,
                 session_handle: None,
@@ -687,13 +690,13 @@ mod tests {
             Some(41),
             "terminal bookkeeping preserves the child even when the loop refused it"
         );
-        assert_eq!(result, Err(libc::EEXIST));
-        assert_eq!(RETIRED.load(Ordering::SeqCst), 1);
+        assert_eq!(result, Err(libc::EOWNERDEAD));
+        assert_eq!(RETIRED.load(Ordering::SeqCst), 0);
     }
 
     /// The loop is never made to wait on the worker.
     #[test]
-    fn a_second_launch_is_refused_rather_than_queued_behind_the_first() {
+    fn the_lane_transport_refuses_beyond_its_single_queue_slot() {
         let worker = super::start(calls()).expect("worker starts");
         let job = || LaunchJob {
             entry: entry(),
@@ -704,15 +707,15 @@ mod tests {
             deadline_ns: None,
             report_started: false,
         };
-        worker.submit(job()).expect("the first job is accepted");
+        worker.submit(LaunchId(1), job()).expect("the first job is accepted");
         // The first job occupies the worker until it is acknowledged, so the
         // queue slot is the only place a second could go.
         let LaunchProgress::Spawned { record_ack, .. } = wait_for_progress(&worker) else {
             panic!("the child was spawned");
         };
-        worker.submit(job()).expect("the queue slot takes one more");
+        worker.submit(LaunchId(2), job()).expect("the queue slot takes one more");
         assert_eq!(
-            worker.submit(job()),
+            worker.submit(LaunchId(3), job()),
             Err(libc::EBUSY),
             "beyond that the loop is told no, rather than blocked"
         );
@@ -747,7 +750,7 @@ mod tests {
             deadline_ns: None,
             report_started: false,
         };
-        worker.submit(job(41)).expect("A submitted");
+        worker.submit(LaunchId(1), job(41)).expect("A submitted");
         let LaunchProgress::Spawned {
             pid: 41,
             record_ack: ack_a,
@@ -767,7 +770,7 @@ mod tests {
             ack_a.try_send(RecordAck::Recorded),
             Err(TrySendError::Disconnected(_))
         ));
-        worker.submit(job(42)).expect("B submitted");
+        worker.submit(LaunchId(2), job(42)).expect("B submitted");
         let LaunchProgress::Spawned {
             pid: 42,
             record_ack: ack_b,
@@ -794,19 +797,11 @@ mod tests {
 
     #[test]
     fn disconnected_launch_worker_is_not_mistaken_for_idle_progress() {
-        let (jobs, job_rx) = std::sync::mpsc::sync_channel::<LaunchJob>(1);
-        drop(job_rx);
-        let (progress_tx, progress) = std::sync::mpsc::sync_channel::<LaunchProgress>(1);
-        drop(progress_tx);
-        let worker = LaunchWorker {
-            jobs,
-            progress,
-            disconnected: Cell::new(false),
-        };
+        let worker = LaunchWorker::closed_for_test();
         assert!(worker.poll().is_none());
         assert!(worker.disconnected());
         assert_eq!(
-            worker.submit(LaunchJob {
+            worker.submit(LaunchId(1), LaunchJob {
                 entry: entry(),
                 qualification_contract: None,
                 session_handle: None,
@@ -823,6 +818,6 @@ mod tests {
         worker
             .progress
             .recv_timeout(RECORD_ACK_BUDGET + Duration::from_secs(2))
-            .expect("the worker reports progress")
+            .expect("the worker reports progress").1
     }
 }

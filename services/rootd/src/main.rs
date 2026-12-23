@@ -106,7 +106,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_ROOTD_OP_UPDATE_ROLLBACK, COMMERCIAL_MAX_ROOTD_OP_UPDATE_SEAL,
     COMMERCIAL_MAX_ROOTD_OP_UPDATE_INSPECT,
     IPC_SERVICE_INITD, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
-    IPC_SERVICE_NETD, IPC_SERVICE_PAGERD, IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD,
+    IPC_SERVICE_NETD, IPC_SERVICE_PAGERD, IPC_SERVICE_ROOTD,
     IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_VFSD,
     LIFECYCLE_DRAIN_BROKER_ABI_VERSION, LIFECYCLE_DRAIN_MAX_EVENTS, LIFECYCLE_EVENT_EXIT,
     LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_ARG_BYTES,
@@ -321,6 +321,7 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
     // Delegate service routing authority to the kernel before any service
     // exists to ask for it.
     kernel_policy::install();
+    scheduling_policy::install_policy_table();
     // Both live lease inventories come from the validated, immutable service
     // manifest. Adding a declared service no longer requires another hand-
     // maintained bootstrap array or matching list of initial zero states.
@@ -357,8 +358,7 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
                 0 => debug_line(b"rootd: spawn syscalld\n"),
                 1 => debug_line(b"rootd: spawn vfsd\n"),
                 2 => debug_line(b"rootd: spawn loaderd\n"),
-                3 => debug_line(b"rootd: spawn procd\n"),
-                4 => debug_line(b"rootd: spawn pagerd\n"),
+                3 => debug_line(b"rootd: spawn pagerd\n"),
                 _ => {}
             }
             spawn_core_service_without_wait(&mut leases[index]);
@@ -862,7 +862,6 @@ fn service_dependencies_ready(index: usize) -> bool {
     (mask & DEP_SYSCALLD == 0 || service_ready(IPC_SERVICE_LINUX_SYSCALLD))
         && (mask & DEP_VFSD == 0 || service_ready(IPC_SERVICE_VFSD))
         && (mask & DEP_LOADERD == 0 || service_ready(IPC_SERVICE_LOADERD))
-        && (mask & DEP_PROCD == 0 || service_ready(IPC_SERVICE_PROCD))
         && (mask & DEP_PAGERD == 0 || service_ready(IPC_SERVICE_PAGERD))
 }
 
@@ -4781,15 +4780,8 @@ mod tests {
         assert_eq!(validate_commercial_max_request(&request, sender), Err(22));
     }
 
-    fn leases_with_live_initd(initd_pid: u64) -> [Lease; 6] {
-        let mut leases = [
-            lease(BOOTSTRAP_MANIFEST[0]),
-            lease(BOOTSTRAP_MANIFEST[1]),
-            lease(BOOTSTRAP_MANIFEST[2]),
-            lease(BOOTSTRAP_MANIFEST[3]),
-            lease(BOOTSTRAP_MANIFEST[4]),
-            lease(BOOTSTRAP_MANIFEST[5]),
-        ];
+    fn leases_with_live_initd(initd_pid: u64) -> [Lease; BOOTSTRAP_MANIFEST.len()] {
+        let mut leases = BOOTSTRAP_MANIFEST.map(lease);
         leases[INITD_LEASE_INDEX].pid = initd_pid;
         leases[INITD_LEASE_INDEX].state = ROOTD_LEASE_STATE_RUNNING;
         leases
@@ -4903,7 +4895,6 @@ mod tests {
             IPC_SERVICE_LINUX_SYSCALLD,
             IPC_SERVICE_VFSD,
             IPC_SERVICE_LOADERD,
-            IPC_SERVICE_PROCD,
             IPC_SERVICE_PAGERD,
         ] {
             assert!(component_policy::bootstrap_route_allowed(INITD_LEASE_ID, service_id));
@@ -4934,7 +4925,7 @@ mod tests {
         );
         assert_ne!(
             current_service_id_for_sender(&leases, &post_init, sender),
-            Ok(IPC_SERVICE_PROCD)
+            Ok(IPC_SERVICE_LOADERD)
         );
     }
 

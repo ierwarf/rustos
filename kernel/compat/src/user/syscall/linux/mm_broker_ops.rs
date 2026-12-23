@@ -771,7 +771,7 @@ fn broker_bind_library_inner(
         (BindDecision::NotEligible { .. }, file)
             if demand_requested && file.allows_demand_map() && file.len == snapshot.len =>
         {
-            match create_demand_object(&file) {
+            match create_demand_object(&file, snapshot.path.as_str()) {
                 Some(object) => BindDecision::Bound(object),
                 None => decision,
             }
@@ -1235,7 +1235,10 @@ fn drain_retired_frame_sources(max_batches: usize) {
 
 /// Creates (or finds) the demand object of an attested immutable file.
 /// `None` leaves the description unbound and the eager copy in force.
-fn create_demand_object(file: &rustos_user_abi::syscall::VfsFileIdentityWire) -> Option<u64> {
+fn create_demand_object(
+    file: &rustos_user_abi::syscall::VfsFileIdentityWire,
+    locator: &str,
+) -> Option<u64> {
     let Some(owner) = pager_frame_owner() else {
         demand_decline(1, 0);
         return None;
@@ -1244,7 +1247,8 @@ fn create_demand_object(file: &rustos_user_abi::syscall::VfsFileIdentityWire) ->
         demand_decline(2, 0);
         return None;
     };
-    let created = REGISTRY.lock().create_demand(&KernelSources, owner, group, file);
+    let created =
+        REGISTRY.lock().create_demand_with_locator(&KernelSources, owner, group, file, Some(locator));
     // Eviction inside create may have withdrawn up to a full demand object;
     // drain retired slots outside any registry lock so frames/slots return promptly.
     drain_retired_frame_sources(16);
@@ -1252,7 +1256,10 @@ fn create_demand_object(file: &rustos_user_abi::syscall::VfsFileIdentityWire) ->
         Ok(object) => Some(object),
         // Another mapper of the same file won the race.
         Err(crate::library_cache::LibraryError::Exists) => {
-            REGISTRY.lock().find(file).map(|view| view.handle)
+            let mut registry = REGISTRY.lock();
+            let handle = registry.find(file).map(|view| view.handle)?;
+            registry.set_locator(handle, alloc::string::String::from(locator));
+            Some(handle)
         }
         Err(error) => {
             demand_decline(3, library_error_detail(error));

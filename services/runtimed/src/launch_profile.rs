@@ -322,8 +322,12 @@ fn is_volatile_tmpfs(path: &str) -> std::io::Result<bool> {
 /// sees a read-only or full volume; removal is best effort because a leftover
 /// empty marker does not change whether the directory is writable.
 pub(super) fn probe_writable(dir: &str) -> std::io::Result<()> {
-    let probe = format!("{dir}/.rustos-launch-probe-{}", std::process::id());
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe)?;
+    // Concurrent launches can probe the same profile. Own a fresh marker;
+    // never truncate or unlink a file that another launch (or user) owns.
+    let stamp = runtime_control::monotonic_nanos().map_err(std::io::Error::from_raw_os_error)?;
+    let probe = format!("{dir}/.rustos-launch-probe-{}-{:?}-{stamp}",
+        std::process::id(), std::thread::current().id());
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
 }
@@ -336,6 +340,11 @@ pub(super) fn probe_writable(dir: &str) -> std::io::Result<()> {
 /// never trusted by name.
 pub(super) fn ensure_owned_private_dir(dir: &str, uid: u32, gid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt, PermissionsExt};
+    // Do not let a sibling launch observe the root-owned window between
+    // mkdir and chown. Only the private-directory handoff is serialized;
+    // persistent storage, profile probes and loader work remain independent.
+    static HANDOFF: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = HANDOFF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {
             let handed_over = chown(dir, Some(uid), Some(gid))

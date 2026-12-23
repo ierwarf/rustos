@@ -437,11 +437,6 @@
         state.terminate_worker = None;
         state.terminate_worker_retry_at = Some(now + ms(25));
         assert!(super::next_idle_delay(&state, None) <= ms(25));
-
-        // The launch worker's, likewise, but only while it is absent.
-        let mut state = crate::BrokerState::default();
-        state.launch_worker_retry_at = Some(now + ms(30));
-        assert!(state.launch_worker.is_some() || super::next_idle_delay(&state, None) <= ms(30));
     }
 
     #[test]

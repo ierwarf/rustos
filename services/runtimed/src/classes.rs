@@ -15,13 +15,12 @@
 //!
 //! # Execution limits
 //! Queue limits bound what waits for the broker. What *executes* is bounded by
-//! structure, not a counter: one launch (`BrokerState::launch_in_flight`) and
-//! one termination (`BrokerState::terminate_in_flight`) at a time, each a
-//! single `Option` slot owned by its worker. A second one is refused with
-//! `EBUSY` before any side effect, which is `NotAccepted`.
+//! structure: a fixed launch pool (one flight per worker) and one termination
+//! (`BrokerState::terminate_in_flight`). Excess launches wait on the bounded
+//! broker queue, not on a worker; excess terminations are refused with `EBUSY`.
 //!
 //! # Why classes (R1, R8)
-//! A launch can occupy the single launch worker for seconds and a terminate
+//! A launch can occupy a launch worker for seconds and a terminate
 //! waits on procd. If every request shared one queue, a burst of either would
 //! sit in front of a snapshot, a watch or a transaction *query*, and a client
 //! that only wants a bounded local answer would wait on a peer it never named.

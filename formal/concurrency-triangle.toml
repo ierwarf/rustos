@@ -1281,26 +1281,7 @@ source_anchors = [
   { source = "services/pagerd/src/main.rs", text = ["PAGER_LOCK.with_lock(|| {"] },
 ]
 
-[[atomic_edge]]
-id = "procd-executor-park-sb"
-invariant = "park_briefly's SeqCst CAS on PARKED_EXECUTORS and SeqCst load of WORK_SEQ pair with ensure_executors' SeqCst fetch_add on WORK_SEQ and SeqCst load of PARKED_EXECUTORS so parking and waking cannot both miss"
-herd_test = "formal/litmus/rc11/procd_executor_park_sb.litmus"
-herd_mutant = "formal/litmus/rc11/procd_executor_park_sb.mutant.litmus"
-herd_cat = "rc11.cat"
-source_anchors = [
-  { source = "services/procd/src/main.rs", text = ["PARKED_EXECUTORS.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)", "let seq = WORK_SEQ.load(Ordering::SeqCst);", "WORK_SEQ.fetch_add(1, Ordering::SeqCst);\n        if PARKED_EXECUTORS.load(Ordering::SeqCst) != 0"] },
-]
-
-[[atomic_edge]]
-id = "procd-executor-retire"
-invariant = "an executor that left the live count or a spawn that failed cannot miss the job of a producer that still read the old count"
-herd_test = "formal/litmus/rc11/procd_executor_retire.litmus"
-herd_mutant = "formal/litmus/rc11/procd_executor_retire.mutant.litmus"
-herd_cat = "rc11.cat"
-source_anchors = [
-  { source = "services/procd/src/executor_gate.rs", text = ["self.live.fetch_sub(1, Ordering::SeqCst);\n        fence(Ordering::SeqCst);\n        if queued() != 0 {", "self.live.fetch_sub(1, Ordering::SeqCst);\n                // The caller now refuses", "fence(Ordering::SeqCst);\n        loop {\n            let need = need();"] },
-  { source = "services/procd/src/main.rs", text = ["GATE.retire_if_idle(|| SLOW_QUEUE.len())", "let staffed = GATE.ensure("] },
-]
+# `procd-executor-park-sb` and `procd-executor-retire` were retired with `services/procd/`.
 
 [[atomic_edge]]
 id = "process-state-wait"

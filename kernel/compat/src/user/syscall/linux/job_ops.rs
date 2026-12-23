@@ -350,9 +350,15 @@ pub(super) fn syscall_linux_rustos_job(args_ptr: u64) -> u64 {
 /// the authenticated rootd supervisor keeps the exact-token ledger.
 fn job_session_args_valid(args: &rustos_user_abi::syscall::RustosJobSessionArgs) -> bool {
     use rustos_user_abi::syscall::*;
+    let is_provider_op = matches!(
+        args.op,
+        JOB_SESSION_OP_PROVIDER_CHARGE | JOB_SESSION_OP_PROVIDER_RELEASE
+    );
     if args.abi_version != JOB_SESSION_ABI_VERSION
         || args.flags != 0 || args.reserved != 0
-        || args.job_handle == 0 || args.effective != 0 || args.usage != 0
+        || (is_provider_op && args.job_handle != 0)
+        || (!is_provider_op && args.job_handle == 0)
+        || args.effective != 0 || args.usage != 0
     {
         return false;
     }
@@ -367,15 +373,80 @@ fn job_session_args_valid(args: &rustos_user_abi::syscall::RustosJobSessionArgs)
             && args.provider_pid != 0 && args.token != 0,
         JOB_SESSION_OP_DRAIN => args.client_pid == 0 && args.job_id == 0
             && args.limit == 0 && args.token == 0,
+        JOB_SESSION_OP_PROVIDER_CHARGE => args.client_pid != 0 && args.job_id == 0
+            && args.limit == 0 && args.provider_pid == 0 && args.token == 0,
+        JOB_SESSION_OP_PROVIDER_RELEASE => args.client_pid == 0 && args.limit == 0
+            && args.provider_pid == 0 && args.token != 0,
         _ => false,
     }
 }
+
+fn authorize_direct_session_provider(caller: u64) -> Result<(), i64> {
+    // Only `runtimed` uses kernel-direct session nonces here; `vfsd` shares
+    // its provider PID with `rootd`'s `ProviderClient` checkpoint nonce
+    // watermark and must not mix two independent nonce streams.
+    if ipc_ops::live_service_endpoint_owner_and_epoch(
+        rustos_user_abi::syscall::IPC_SERVICE_SESSION_RUNTIME,
+    )
+        .is_some_and(|(owner, _)| owner == caller)
+    {
+        Ok(())
+    } else {
+        Err(LINUX_EPERM)
+    }
+}
+
+/// Per-boot monotonic nonce allocator for direct provider session charges.
+/// Serializes only the fast `job_charge_client_session_token` call so
+/// concurrent workers never trip `token <= owner.high_watermark`.
+static PROVIDER_DIRECT_CHARGE_NONCE: spin::Mutex<u64> = spin::Mutex::new(0);
 
 fn execute_job_session(
     args: &mut rustos_user_abi::syscall::RustosJobSessionArgs,
     caller: u64,
 ) -> Result<(), i64> {
     use rustos_user_abi::syscall::*;
+    if matches!(args.op, JOB_SESSION_OP_PROVIDER_CHARGE | JOB_SESSION_OP_PROVIDER_RELEASE) {
+        authorize_direct_session_provider(caller)?;
+        match args.op {
+            JOB_SESSION_OP_PROVIDER_CHARGE => {
+                let job = multitask::process_job(args.client_pid).ok_or(LINUX_ESRCH)?;
+                let mut nonce_guard = PROVIDER_DIRECT_CHARGE_NONCE.lock();
+                let nonce = nonce_guard.checked_add(1).ok_or(LINUX_EOVERFLOW)?;
+                let info = multitask::job_charge_client_session_token(
+                    caller, nonce, args.client_pid, job,
+                ).map_err(job_error_errno)?;
+                *nonce_guard = nonce;
+                args.provider_pid = caller;
+                args.token = nonce;
+                args.job_id = info.job.to_raw();
+                args.limit = info.limit;
+                args.effective = info.effective_limit;
+                args.usage = info.usage;
+            }
+            JOB_SESSION_OP_PROVIDER_RELEASE => {
+                let expected = (args.job_id != 0).then(|| multitask::JobId::from_raw(args.job_id));
+                let info = multitask::job_release_client_session_token(
+                    caller, args.token, expected,
+                ).map_err(job_error_errno)?;
+                args.provider_pid = caller;
+                if let Some(info) = info {
+                    args.job_id = info.job.to_raw();
+                    args.limit = info.limit;
+                    args.effective = info.effective_limit;
+                    args.usage = info.usage;
+                } else {
+                    args.job_id = 0;
+                    args.limit = 0;
+                    args.effective = 0;
+                    args.usage = 0;
+                }
+            }
+            _ => unreachable!(),
+        }
+        args.client_pid = 0;
+        return Ok(());
+    }
     let required = match args.op {
         JOB_SESSION_OP_INSPECT => JobHandleRights::INSPECT,
         JOB_SESSION_OP_SET_LIMIT => JobHandleRights::SET_LIMITS,

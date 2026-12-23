@@ -1,4 +1,4 @@
-//! Transactional loader/procd broker operations for Linux and Windows tasks.
+//! Transactional loader and fork broker operations for Linux and Windows tasks.
 //!
 //! - **Owner:** Compat owns privileged process substrate brokerage;
 //!   `loaderd`/`procd` own parsing and lifecycle policy.
@@ -48,7 +48,7 @@ use rustos_user_abi::syscall::{ServiceCapability,
     RustosProcPrepareBrokerArgs, RustosProcSetLinuxRuntimeBrokerArgs,
     RustosProcSetWindowsRuntimeBrokerArgs, RustosProcSignalQueueBrokerArgs,
     RustosProcValidateDeferredSpawnBrokerArgs, RustosUserRegisters, IPC_SERVICE_INITD,
-    IPC_SERVICE_PROCD, IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND, LOADER_SPAWN_ARG_BYTES,
+    IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND, LOADER_SPAWN_ARG_BYTES,
     LOADER_SPAWN_ENV_BYTES, LOADER_SPAWN_FLAG_DEFER_START, LOADER_SPAWN_FLAG_IMMEDIATE_HANDOFF,
     LOADER_SPAWN_MAX_ARG_COUNT, LOADER_SPAWN_MAX_ENV_COUNT, PROC_BROKER_ABI_VERSION,
     PROC_BROKER_BATCH_CAPACITY, PROC_BROKER_FORMAT_ELF64, PROC_BROKER_FORMAT_PE64,
@@ -719,8 +719,7 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
             args.requester_pid,
             exec_path.as_str(),
         )?;
-        let qualification_required =
-            super::smp_qualification_ops::smp_qualification_exec_path_matches(exec_path.as_str());
+        let qualification_required = false;
         let argv_refs = vectors.argv.iter().map(String::as_str).collect::<Vec<_>>();
         let env_refs = vectors.env.iter().map(String::as_str).collect::<Vec<_>>();
         let linux_launch = crate::user::linux::LinuxProcessLaunch {
@@ -1089,6 +1088,57 @@ pub(super) fn syscall_linux_rustos_proc_validate_deferred_spawn_broker(args_ptr:
     })())
 }
 
+pub(super) fn authorize_exec_ticket_for_current(
+    target_pid: u64,
+    target_tid: u64,
+) -> Result<u64, i64> {
+    if target_pid == 0 || target_tid == 0 {
+        return Err(LINUX_EINVAL);
+    }
+    if multitask::linux_thread_snapshot_by_ids(target_pid, target_tid).is_none()
+        || multitask::is_user_process_exiting(target_pid)
+    {
+        return Err(LINUX_ESRCH);
+    }
+    let ticket = {
+        let mut tickets = EXEC_TICKETS.lock();
+        if tickets.len() >= MAX_EXEC_TICKETS {
+            return Err(LINUX_EAGAIN);
+        }
+        let ticket = allocate_exec_ticket(&tickets).ok_or(LINUX_EAGAIN)?;
+        tickets
+            .insert(
+                ticket,
+                ExecTicketState {
+                    target_pid,
+                    target_tid,
+                },
+            )
+            .map_err(|_| LINUX_EAGAIN)?;
+        ticket
+    };
+    if multitask::linux_thread_snapshot_by_ids(target_pid, target_tid).is_none()
+        || multitask::is_user_process_exiting(target_pid)
+    {
+        EXEC_TICKETS.lock().remove(&ticket);
+        return Err(LINUX_ESRCH);
+    }
+    Ok(ticket)
+}
+
+pub(super) fn cancel_exec_ticket_direct(exec_ticket: u64, target_pid: u64, target_tid: u64) {
+    if exec_ticket == 0 || target_pid == 0 || target_tid == 0 {
+        return;
+    }
+    let mut tickets = EXEC_TICKETS.lock();
+    if let Some(ticket) = tickets.get(&exec_ticket).copied()
+        && ticket.target_pid == target_pid
+        && ticket.target_tid == target_tid
+    {
+        tickets.remove(&exec_ticket);
+    }
+}
+
 pub(super) fn syscall_linux_rustos_proc_authorize_exec_broker(args_ptr: u64) -> u64 {
     linux_result((|| {
         if !current_process_can_policy() {
@@ -1103,38 +1153,7 @@ pub(super) fn syscall_linux_rustos_proc_authorize_exec_broker(args_ptr: u64) -> 
         {
             return Err(LINUX_EINVAL);
         }
-        if multitask::linux_thread_snapshot_by_ids(args.target_pid, args.target_tid).is_none()
-            || multitask::is_user_process_exiting(args.target_pid)
-        {
-            return Err(LINUX_ESRCH);
-        }
-        let ticket = {
-            let mut tickets = EXEC_TICKETS.lock();
-            if tickets.len() >= MAX_EXEC_TICKETS {
-                return Err(LINUX_EAGAIN);
-            }
-            let ticket = allocate_exec_ticket(&tickets).ok_or(LINUX_EAGAIN)?;
-            tickets
-                .insert(
-                    ticket,
-                    ExecTicketState {
-                        target_pid: args.target_pid,
-                        target_tid: args.target_tid,
-                    },
-                )
-                .map_err(|_| LINUX_EAGAIN)?;
-            ticket
-        };
-        // Process teardown runs independently of procd authorization. Recheck
-        // after publication so an exit between the first snapshot and insertion
-        // cannot retain one of the bounded ticket slots.
-        if multitask::linux_thread_snapshot_by_ids(args.target_pid, args.target_tid).is_none()
-            || multitask::is_user_process_exiting(args.target_pid)
-        {
-            EXEC_TICKETS.lock().remove(&ticket);
-            return Err(LINUX_ESRCH);
-        }
-        Ok(ticket)
+        authorize_exec_ticket_for_current(args.target_pid, args.target_tid)
     })())
 }
 
@@ -1180,7 +1199,7 @@ pub(super) fn syscall_linux_rustos_proc_exec_target_broker(args_ptr: u64) -> u64
         if multitask::is_user_process_exiting(args.requester_pid) {
             return Err(LINUX_ESRCH);
         }
-        if !ipc_ops::process_owns_live_service_endpoint(args.requester_pid, IPC_SERVICE_PROCD) {
+        if args.requester_pid != args.target_pid {
             return Err(LINUX_EPERM);
         }
         {
@@ -1584,7 +1603,7 @@ fn requester_owns_live_spawn_role(requester_pid: u64) -> bool {
 }
 
 fn current_process_can_policy() -> bool {
-    ipc_ops::current_process_has_service_capability(ServiceCapability::ProcessPolicy)
+    ipc_ops::current_process_has_service_capability(ServiceCapability::LinuxSyscallPolicy)
 }
 
 fn user_registers_to_task_registers(
@@ -2111,15 +2130,16 @@ pub(super) fn with_deferred_activation_authority_for_smp_bind<R>(
     target: multitask::ProcessIdentity,
     register: impl FnOnce() -> Result<R, i64>,
 ) -> Result<R, i64> {
-    let activations = DEFERRED_ACTIVATIONS.lock();
-    if !deferred_spawn_authority_matches(&activations, target_pid, owner, target)
-        || !activations
-            .get(&target_pid)
-            .is_some_and(|authority| authority.qualification_required)
-    {
+    let mut activations = DEFERRED_ACTIVATIONS.lock();
+    if !deferred_spawn_authority_matches(&activations, target_pid, owner, target) {
         return Err(LINUX_EPERM);
     }
     let result = register();
+    if result.is_ok()
+        && let Some(authority) = activations.get_mut(&target_pid)
+    {
+        authority.qualification_required = true;
+    }
     // Keep the authority guard live until the registration has returned. This
     // is the bind-vs-activate serialization edge, not a best-effort lookup.
     let _still_bound = activations.get(&target_pid).is_some();

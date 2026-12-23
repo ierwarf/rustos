@@ -1,6 +1,7 @@
 # boundary_id	owner	source	identity_evidence	delegation_evidence	object_authority	response_admission
 rootd-supervisor	rootd	services/rootd/src/main.rs	sender\.pid	-	lease-generation-and-dependency-edge	exact-commercial-response
-process-policy	procd	services/procd/src/main.rs	identity_is_exact_sender|subject_is_exact_sender	-	process-ticket-and-lifecycle-generation	exact-versioned-response
+process-policy	syscalld	services/syscalld/src/main.rs	fork_lane::dispatch_fork	services/syscalld/src/fork_lane.rs::identity_is_exact_sender	process-ticket-and-lifecycle-generation	exact-versioned-response
+win32-bulk	syscalld	services/syscalld/src/main.rs	win32_lane::dispatch	services/syscalld/src/win32_lane.rs::identity_is_exact_sender	caller-bound-bulk-transfer	exact-versioned-response
 syscall-policy	syscalld	services/syscalld/src/main.rs	identity_is_exact_sender|subject_is_exact_sender	-	per-process-policy-state	exact-versioned-response
 pager-fault-policy	pagerd	services/pagerd/src/main.rs	request_sender_is_authorized	-	pager-region-and-fault-epoch-state	exact-versioned-response
 filesystem-policy	vfsd	services/vfsd/src/main.rs	sender_pid	-	open-description-and-provider-epoch	exact-versioned-response

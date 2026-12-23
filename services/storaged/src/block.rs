@@ -392,8 +392,8 @@ pub(super) fn run_read_pump() -> ! {
             idle_wakes = 0;
             retry.reset();
             // Refill read-ahead right after freeing in-flight slots so the DVM
-            // pipeline stays saturated and receive threads can stay on the
-            // fused REPLY_RECV fast path without stalling on top_up.
+            // pipeline stays saturated; demand headroom is enforced by
+            // `AHEAD_IN_FLIGHT_LIMIT` rather than halting all streams.
             ENGINE.top_up(&DvmTransport);
         }
         if status.in_flight == 0 {
@@ -450,6 +450,14 @@ fn submit_waiting_for_space<T>(
     }
 }
 
+/// Once submitted, a failed collect cannot be reported as a retryable
+/// zero-byte rejection, even for a one-ticket write.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct WriteFailure {
+    pub errno: i32,
+    pub submitted: bool,
+}
+
 pub(super) fn write_with_info(
     info: BlockInfo,
     expected_generation: u64,
@@ -458,7 +466,8 @@ pub(super) fn write_with_info(
     bytes: &[u8],
     fua: bool,
     before_submit: impl FnMut() -> Result<(), i32>,
-) -> Result<(), i32> {
+) -> Result<(), WriteFailure> {
+    let mut submitted = false;
     write_admitted_with(info, expected_generation, lba, block_count, bytes, || {
         let space_deadline = Instant::now() + RING_SPACE_WAIT;
         let ticket = submit_waiting_for_space(
@@ -475,6 +484,7 @@ pub(super) fn write_with_info(
             ),
             || wait_for_ring_space(space_deadline).is_ok(),
         )?;
+        submitted = true;
         // A write that times out or fails may still land later, and a read
         // between the pre-write clear and that landing would repopulate the
         // cache with old bytes. Drop the cache on error; on success only the
@@ -490,6 +500,7 @@ pub(super) fn write_with_info(
         }
         result
     })
+    .map_err(|errno| WriteFailure { errno, submitted })
 }
 
 trait WritePipelineTransport {
@@ -692,7 +703,6 @@ fn write_group_pipelined_with(
                         item.ticket,
                         &in_flight[..in_flight_len],
                         runs.len(),
-                        confirmed_prefix,
                         completed,
                         "write-outcome-unknown",
                         err,
@@ -721,7 +731,6 @@ fn write_group_pipelined_with(
                         in_flight[0].ticket,
                         &in_flight[..in_flight_len],
                         runs.len(),
-                        confirmed_prefix,
                         completed,
                         cause,
                         err,
@@ -743,7 +752,6 @@ fn fail_in_flight_writes(
     failed_ticket: DvmBlockTicketWire,
     in_flight: &[PendingPipelineWrite],
     total_runs: usize,
-    confirmed_prefix: usize,
     completed: &mut u64,
     cause: &str,
     err: i32,
@@ -753,11 +761,9 @@ fn fail_in_flight_writes(
     for item in in_flight {
         transport.cancel(item.ticket);
     }
-    *completed = if in_flight.len() > 1 || in_flight.iter().any(|item| item.index > confirmed_prefix) {
-        total_runs as u64
-    } else {
-        confirmed_prefix as u64
-    };
+    // Error + full count is vfsd's uncertain-batch marker. Even one
+    // unconfirmed ticket can still land; a short prefix permits replay.
+    *completed = total_runs as u64;
     Err(err)
 }
 
@@ -810,21 +816,31 @@ pub(super) fn flush_with_info_before(
     deadline: Instant,
 ) -> Result<(), i32> {
     require_generation(info, expected_generation)?;
-    let mut ticket = DvmBlockTicketWire::default();
-    let args = RustosBlockBrokerArgs {
-        abi_version: BLOCK_BROKER_ABI_VERSION,
-        op: BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH,
-        disk: info.disk,
-        expected_generation,
-        out_ticket_ptr: (&mut ticket as *mut DvmBlockTicketWire) as u64,
-        ..RustosBlockBrokerArgs::default()
-    };
-    require_unquarantined_for(&QUARANTINED_GENERATION, expected_generation)?;
-    if Instant::now() >= deadline {
-        return Err(libc::ETIMEDOUT);
-    }
-    syscall_block(&args)?;
-    validate_ticket(ticket)?;
+    // Other disks' pipelines can occupy the shared ring even after this
+    // disk's writes have drained. Retry only a pre-publication refusal,
+    // under the original deadline and without surrendering this disk's turn.
+    let space_deadline = Instant::now() + RING_SPACE_WAIT;
+    let ticket = submit_waiting_for_space(
+        || {
+            if Instant::now() >= deadline {
+                return Err(libc::ETIMEDOUT);
+            }
+            Ok(())
+        },
+        || {
+            submit(
+                info.disk,
+                expected_generation,
+                BLOCK_BROKER_OP_DVM_SUBMIT_FLUSH,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+                0,
+            )
+        },
+        || wait_for_ring_space(space_deadline).is_ok(),
+    )?;
     wait_and_collect_before(ticket, None, deadline)
 }
 
@@ -1183,6 +1199,12 @@ mod tests {
         assert_eq!(require_unquarantined_for(&q, 8), Ok(()));
         // ORDERING: single-threaded test; the orderings mirror production.
         QUARANTINED_GENERATION.store(7, Ordering::Release);
+        // The signed transport has one epoch. A quarantine on the boot
+        // disk must stop even a flush that holds another disk's turn.
+        let secondary = BlockInfo { disk: 1, disk_count: 2, ..info() };
+        let deadline = Instant::now() + COMPLETION_TIMEOUT;
+        assert_eq!(flush_with_info_before(secondary, 7, deadline), Err(libc::EIO));
+        assert_eq!(flush_with_info_before(secondary, 6, deadline), Err(libc::ESTALE));
         clear_quarantine_for_new_generation(7);
         // ORDERING: single-threaded test read.
         assert_eq!(QUARANTINED_GENERATION.load(Ordering::Acquire), 7);
@@ -1194,6 +1216,7 @@ mod tests {
             "an older generation never lifts quarantine"
         );
         clear_quarantine_for_new_generation(8);
+        assert_eq!(flush_with_info_before(secondary, 7, Instant::now()), Err(libc::ETIMEDOUT));
         // ORDERING: single-threaded test read.
         assert_eq!(QUARANTINED_GENERATION.load(Ordering::Acquire), 0);
     }
@@ -1217,7 +1240,7 @@ mod tests {
         assert_eq!(side_effects, 0);
         assert_eq!(
             write_with_info(ro_info, 7, 0, 1, &bytes, false, || Ok(())),
-            Err(libc::EROFS)
+            Err(WriteFailure { errno: libc::EROFS, submitted: false })
         );
     }
 
@@ -1376,6 +1399,26 @@ mod tests {
         assert_eq!(failing_mock.quarantined.borrow().as_slice(), &[(3, "write-outcome-unknown")]);
         assert!(*failing_mock.cleared.borrow());
         assert_eq!(failing_mock.cancelled.borrow().len(), 4);
+
+        // A staged batch can be a single run. Failure of that lone ticket
+        // is still uncertain, not a zero-prefix rejection eligible for retry.
+        let lone = MockTransport {
+            ring_cap: RefCell::new(1),
+            next_id: RefCell::new(0),
+            ring: RefCell::new(BTreeMap::new()),
+            fail_request_id: Some(1),
+            quarantined: RefCell::new(Vec::new()),
+            cancelled: RefCell::new(Vec::new()),
+            ..failing_mock
+        };
+        let mut lone_completed = 0;
+        assert_eq!(
+            write_group_pipelined_with(&lone, rw_info, rw_info.generation, &runs[..1], &mut lone_completed, || false),
+            Err(libc::EIO)
+        );
+        assert_eq!(lone_completed, 1);
+        assert_eq!(lone.quarantined.borrow().as_slice(), &[(1, "write-outcome-unknown")]);
+        assert_eq!(lone.cancelled.borrow().as_slice(), &[1]);
 
         // A ring full of other requests' slots: the write waits instead of
         // failing before it ever started.

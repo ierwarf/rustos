@@ -242,35 +242,7 @@ pub(super) fn nt_fs_control_file(frame: &SyscallFrame) -> u64 {
     status
 }
 
-pub(super) fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
-    if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
-        return true;
-    }
-    let p: Vec<u8> = pattern.bytes().map(|b| b.to_ascii_lowercase()).collect();
-    let t: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
+pub(super) use rustos_user_abi::windows::wildcard_match_ci;
 
 fn parse_linux_dirent64_chunk(raw: &[u8]) -> Vec<Win32DirEntrySnapshot> {
     let mut out = Vec::new();
@@ -414,15 +386,19 @@ pub(super) fn nt_query_directory_file(frame: &SyscallFrame) -> u64 {
         let mut is_dir = ent.d_type == 4;
         let mut file_size = 0_i64;
         let mut mtime = FILE_EPOCH_BIAS_100NS;
-        let full_path = if dir_path == "/" {
-            alloc::format!("/{}", ent.name)
-        } else {
-            alloc::format!("{}/{}", dir_path.trim_end_matches('/'), ent.name)
-        };
-        if let Ok(stx) = vfs_meta::kernel_vfs_statx_path(&full_path) {
-            is_dir = (stx.stx_mode & 0o170_000) == 0o040_000;
-            file_size = stx.stx_size as i64;
-            mtime = (stx.stx_mtime.tv_sec.saturating_mul(10_000_000)) + FILE_EPOCH_BIAS_100NS;
+        // FileNamesInformation (12) does not expose size, timestamps, or attributes;
+        // skipping the per-entry statx avoids N extra VFS round-trips.
+        if info_class != 12 {
+            let full_path = if dir_path == "/" {
+                alloc::format!("/{}", ent.name)
+            } else {
+                alloc::format!("{}/{}", dir_path.trim_end_matches('/'), ent.name)
+            };
+            if let Ok(stx) = vfs_meta::kernel_vfs_statx_path(&full_path) {
+                is_dir = (stx.stx_mode & 0o170_000) == 0o040_000;
+                file_size = stx.stx_size as i64;
+                mtime = (stx.stx_mtime.tv_sec.saturating_mul(10_000_000)) + FILE_EPOCH_BIAS_100NS;
+            }
         }
         let alloc_size = (file_size + 4095) & !4095;
         let attrs = if is_dir { 0x10_u32 } else { 0x80_u32 };

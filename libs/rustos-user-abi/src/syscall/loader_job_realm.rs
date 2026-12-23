@@ -47,7 +47,7 @@ mod tests {
             LoaderJobRealmRequest { reserved: 1, ..request },
         ] { assert!(!bad.is_valid(42)); }
         assert!(loader_service_role_allows_operation(LOADER_OP_CONFIGURE_JOB_REALM, IPC_SERVICE_ROOTD));
-        for role in [IPC_SERVICE_LOADERD, IPC_SERVICE_INITD, IPC_SERVICE_SESSIOND, IPC_SERVICE_PROCD, 0] {
+        for role in [IPC_SERVICE_LOADERD, IPC_SERVICE_INITD, IPC_SERVICE_SESSIOND, 0] {
             assert!(!loader_service_role_allows_operation(LOADER_OP_CONFIGURE_JOB_REALM, role));
         }
         assert_eq!(LOADER_APPLICATION_REALM_RIGHTS & (JOB_RIGHT_SET_POLICY | JOB_RIGHT_SET_CRITICAL | JOB_RIGHT_WAIT), 0);

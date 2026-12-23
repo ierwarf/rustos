@@ -1769,8 +1769,18 @@ models = [
     "service-call-authority/ServiceCallAuthority",
 ]
 
+# Keep deletion diffs covered after the standalone process service retired.
 [[source_mappings]]
 path = "services/procd/src/main.rs"
+replaced_by = "services/syscalld/src/fork_lane.rs"
+models = [
+    "process-signal-delivery/ProcessSignalDelivery",
+    "sigchld-notification/SigchldNotification",
+    "loader-request-authority/LoaderRequestAuthority",
+]
+
+[[source_mappings]]
+path = "services/syscalld/src/fork_lane.rs"
 models = [
     "process-signal-delivery/ProcessSignalDelivery",
     "sigchld-notification/SigchldNotification",

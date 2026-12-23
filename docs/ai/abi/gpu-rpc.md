@@ -122,7 +122,10 @@ Per-operation words are in the module documentation of `gpu_rpc.rs`.
 * Provider custody: `rustos-dvm-gpu-rpc` increments the shared-header
   `generation` monotonically before publishing `DVM_READY`; `dvm_gpu_rpc` and
   `virtgpu_render` bind calls and fence waits to that provider generation so a
-  restarted worker cannot receive stale contexts or handles.
+  restarted worker cannot receive stale contexts or handles. `ENODEV` before
+  publication on a never-bound render fd leaves discovery retryable on that
+  fd. A bound generation disappearing or an unavailable completion after
+  publication still loses the context, even on the first call.
 * State: one `RenderFile` per admitted open file description (`RemoteVfsOpenDescription::
   device_state`), shared by dup/fork, dropped with the last close. It owns the
   DVM context id and the buffer-object table. Context IDs do not wrap. Dropping

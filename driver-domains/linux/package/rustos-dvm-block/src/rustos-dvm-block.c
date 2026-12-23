@@ -7,6 +7,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -26,6 +27,11 @@
 #include <unistd.h>
 
 #include <linux/fs.h>
+#if defined(__linux__)
+#include <linux/io_uring.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#endif
 
 #if defined(__x86_64__)
 #include <smmintrin.h>
@@ -202,7 +208,12 @@ struct prefetch_range {
     uint64_t bytes;
 };
 
-/* Worker-private read accounting; the supervisor never touches it. */
+/* Worker-private read accounting; the supervisor never touches it.
+ * Note: `pread_ns` sums per-request admission-to-reap residence time. Under
+ * concurrent/coalesced `io_uring` or the pthread pool, multiple overlapping
+ * requests each contribute their full elapsed time, so `pread_us` exceeds
+ * aggregate wall-clock I/O time by the concurrency/coalescing factor.
+ * `pread_ns_max` is the longest single-request residence time in the interval. */
 struct read_stats {
     uint64_t reads;
     uint64_t bytes;
@@ -233,15 +244,36 @@ struct relay_state {
 
 /* Unacknowledged completions between doorbell rings inside one batch. */
 #define COMPLETION_NOTIFY_EVERY 8U
+/* Bounded concurrent read workers inside the watchdog-supervised worker
+ * process. Each worker owns a private 64 KiB bounce buffer and writes only to
+ * its request's disjoint data slot. Writes/flushes drain all in-flight reads
+ * first so mutation/durability ordering stays strictly linearizable. */
+#define DVM_BLOCK_READ_WORKERS 4U
+/* When set on a begin==1 watchdog event, the worker already decoded the read
+ * request from the ring and the supervisor advances REQUEST_CONSUMER_OFFSET
+ * immediately so pipelined reads can be admitted and completed out of order. */
+#define WATCHDOG_FLAG_REQ_CONSUMED 1U
+/* When set on a completion event, REQUEST_CONSUMER_OFFSET was already advanced
+ * on the matching begin==1 event. */
+#define WATCHDOG_FLAG_REQ_PRECONSUMED 2U
+/* Maximum watchdog events packed into a single SOCK_SEQPACKET datagram.
+ * Keeps every send() below a single 4 KiB page while collapsing per-read
+ * begin/completion syscall overhead on burst drains. */
+#define WATCHDOG_BATCH_MAX 32U
 
 struct watchdog_event {
     uint64_t request_id;
     uint32_t operation;
     uint32_t begin;
+    uint32_t flags;
+    uint32_t reserved0;
     uint64_t request_consumer;
     uint64_t completion_producer;
     uint8_t completion[DVM_BLOCK_RECORD_BYTES];
 };
+
+_Static_assert(WATCHDOG_BATCH_MAX * sizeof(struct watchdog_event) <= 4096U,
+               "watchdog batch datagram must stay within one page");
 
 static volatile sig_atomic_t stop_requested;
 
@@ -1466,17 +1498,38 @@ static int verify_live_header(struct relay_state *state)
     return 0;
 }
 
-static int watchdog_event_send(int fd, const struct watchdog_event *event)
+static int watchdog_event_batch_send(int fd,
+                                     const struct watchdog_event *events,
+                                     size_t event_count)
 {
-    ssize_t count;
-    do {
-        count = send(fd, event, sizeof(*event), MSG_NOSIGNAL);
-    } while (count < 0 && errno == EINTR);
-    if (count != (ssize_t)sizeof(*event)) {
-        if (count >= 0) errno = EIO;
-        return -1;
+    size_t offset = 0U;
+
+    if (event_count == 0U)
+        return 0;
+    while (offset < event_count) {
+        size_t chunk = event_count - offset;
+        size_t bytes;
+        ssize_t count;
+
+        if (chunk > WATCHDOG_BATCH_MAX)
+            chunk = WATCHDOG_BATCH_MAX;
+        bytes = chunk * sizeof(*events);
+        do {
+            count = send(fd, events + offset, bytes, MSG_NOSIGNAL);
+        } while (count < 0 && errno == EINTR);
+        if (count != (ssize_t)bytes) {
+            if (count >= 0)
+                errno = EIO;
+            return -1;
+        }
+        offset += chunk;
     }
     return 0;
+}
+
+static int watchdog_event_send(int fd, const struct watchdog_event *event)
+{
+    return watchdog_event_batch_send(fd, event, 1U);
 }
 
 /* Only the supervisor publishes cursors.  A stopped worker cannot hold up
@@ -1489,8 +1542,12 @@ static int publish_watchdog_completion(struct relay_state *state,
         errno = EIO;
         return -1;
     }
-    if (load_cursor(state->transport.base, REQUEST_CONSUMER_OFFSET, __ATOMIC_ACQUIRE) != event->request_consumer ||
-        load_cursor(state->transport.base, COMPLETION_PRODUCER_OFFSET, __ATOMIC_ACQUIRE) != event->completion_producer) {
+    if ((event->flags & WATCHDOG_FLAG_REQ_PRECONSUMED) == 0U &&
+        load_cursor(state->transport.base, REQUEST_CONSUMER_OFFSET, __ATOMIC_ACQUIRE) != event->request_consumer) {
+        errno = EPROTO;
+        return -1;
+    }
+    if (load_cursor(state->transport.base, COMPLETION_PRODUCER_OFFSET, __ATOMIC_ACQUIRE) != event->completion_producer) {
         errno = EPROTO;
         return -1;
     }
@@ -1498,9 +1555,870 @@ static int publish_watchdog_completion(struct relay_state *state,
              (event->completion_producer % DVM_BLOCK_QUEUE_DEPTH) * DVM_BLOCK_RECORD_BYTES;
     write_record(record, event->completion);
     wc_store_fence();
-    store_cursor(state->transport.base, REQUEST_CONSUMER_OFFSET, event->request_consumer + 1U, __ATOMIC_RELEASE);
+    if ((event->flags & WATCHDOG_FLAG_REQ_PRECONSUMED) == 0U) {
+        store_cursor(state->transport.base, REQUEST_CONSUMER_OFFSET, event->request_consumer + 1U, __ATOMIC_RELEASE);
+    }
     store_cursor(state->transport.base, COMPLETION_PRODUCER_OFFSET, event->completion_producer + 1U, __ATOMIC_RELEASE);
     return 0;
+}
+
+/* Forward declarations for helpers shared by the io_uring and pthread paths. */
+static uint64_t monotonic_ns(void);
+static void account_read(struct relay_state *state, uint32_t bytes,
+                         uint64_t elapsed_ns);
+
+/* -------------------------------------------------------------------------
+ * Raw Linux io_uring read backend (no external liburing dependency).
+ * Coalesces adjacent contiguous reads into larger fixed-buffer SQEs and
+ * batches watchdog begin/completion events. Falls back cleanly to the
+ * 4-worker pthread pool if io_uring_setup fails (ENOSYS/EPERM/EINVAL).
+ * ------------------------------------------------------------------------- */
+#define DVM_BLOCK_URING_DEPTH DVM_BLOCK_QUEUE_DEPTH
+#define DVM_BLOCK_URING_MAX_COALESCE_BYTES (512U * 1024U)
+#define DVM_BLOCK_URING_ARENA_BYTES \
+    ((size_t)DVM_BLOCK_QUEUE_DEPTH * (size_t)DVM_BLOCK_DATA_SLOT_BYTES)
+
+static bool uring_alloc_slots(uint64_t *used_mask, uint32_t count,
+                              uint32_t *start_out)
+{
+    uint64_t run_mask;
+    uint32_t start;
+
+    if (count == 0U || count > DVM_BLOCK_QUEUE_DEPTH)
+        return false;
+    run_mask = (count == 64U) ? UINT64_MAX : ((UINT64_C(1) << count) - 1U);
+    for (start = 0U; start + count <= DVM_BLOCK_QUEUE_DEPTH; start++) {
+        uint64_t mask = run_mask << start;
+        if ((*used_mask & mask) == 0U) {
+            *used_mask |= mask;
+            *start_out = start;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void uring_free_slots(uint64_t *used_mask, uint32_t start,
+                             uint32_t count)
+{
+    uint64_t run_mask;
+
+    if (count == 0U || start + count > DVM_BLOCK_QUEUE_DEPTH)
+        return;
+    run_mask = (count == 64U) ? UINT64_MAX : ((UINT64_C(1) << count) - 1U);
+    *used_mask &= ~(run_mask << start);
+}
+
+#if defined(__linux__) && defined(SYS_io_uring_setup) && \
+    defined(SYS_io_uring_enter) && defined(SYS_io_uring_register)
+#define DVM_BLOCK_HAVE_IO_URING 1
+
+struct read_uring_op {
+    bool active;
+    uint32_t req_count;
+    struct block_request reqs[DVM_BLOCK_QUEUE_DEPTH];
+    uint64_t started_ns[DVM_BLOCK_QUEUE_DEPTH];
+    uint64_t offset;
+    uint64_t total_bytes;
+    uint64_t bytes_done;
+    uint32_t disk;
+    int fd;
+    uint32_t slot_start;
+    uint32_t slot_count;
+    uint8_t *buf;
+};
+
+struct read_uring {
+    int fd;
+    bool ready;
+    bool failed;
+    bool fixed_buffers;
+    bool fixed_files;
+    int registered_fds[DVM_BLOCK_MAX_DISKS];
+    uint32_t registered_fd_count;
+    void *sq_ptr;
+    size_t sq_bytes;
+    void *cq_ptr;
+    size_t cq_bytes;
+    struct io_uring_sqe *sqes;
+    size_t sqe_bytes;
+    uint32_t *sq_head;
+    uint32_t *sq_tail;
+    uint32_t *sq_mask;
+    uint32_t *sq_array;
+    uint32_t *cq_head;
+    uint32_t *cq_tail;
+    uint32_t *cq_mask;
+    struct io_uring_cqe *cqes;
+    uint32_t sq_entries;
+    uint32_t cq_entries;
+    uint32_t local_sq_tail;
+    uint8_t *arena;
+    uint64_t used_mask;
+    struct read_uring_op ops[DVM_BLOCK_URING_DEPTH];
+    uint32_t in_flight_ops;
+    uint32_t in_flight_reqs;
+    uint32_t pending_submit;
+};
+
+static struct read_uring g_read_uring = {.fd = -1};
+
+static void read_uring_destroy(struct read_uring *ring)
+{
+    if (ring->sqes != NULL && ring->sqes != MAP_FAILED)
+        (void)munmap(ring->sqes, ring->sqe_bytes);
+    if (ring->cq_ptr != NULL && ring->cq_ptr != MAP_FAILED &&
+        ring->cq_ptr != ring->sq_ptr)
+        (void)munmap(ring->cq_ptr, ring->cq_bytes);
+    if (ring->sq_ptr != NULL && ring->sq_ptr != MAP_FAILED)
+        (void)munmap(ring->sq_ptr, ring->sq_bytes);
+    if (ring->fd >= 0)
+        close(ring->fd);
+    free(ring->arena);
+    memset(ring, 0, sizeof(*ring));
+    ring->fd = -1;
+}
+
+static int read_uring_setup_fd(struct io_uring_params *params)
+{
+    int fd;
+
+    memset(params, 0, sizeof(*params));
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_COOP_TASKRUN)
+    params->flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+    fd = (int)syscall(SYS_io_uring_setup, DVM_BLOCK_URING_DEPTH, params);
+    if (fd >= 0 || errno != EINVAL)
+        return fd;
+    memset(params, 0, sizeof(*params));
+#endif
+    return (int)syscall(SYS_io_uring_setup, DVM_BLOCK_URING_DEPTH, params);
+}
+
+static bool read_uring_ensure(struct read_uring *ring,
+                              const struct relay_state *state)
+{
+    struct io_uring_params params;
+    struct iovec iov;
+    uint32_t disk_count;
+    int setup_errno = 0;
+
+    if (ring->ready)
+        return true;
+    if (ring->failed)
+        return false;
+    memset(ring, 0, sizeof(*ring));
+    ring->fd = -1;
+    ring->fd = read_uring_setup_fd(&params);
+    if (ring->fd < 0) {
+        setup_errno = errno;
+        relay_log("rustos-dvm-block: io_uring unavailable errno=%d fallback=pthread-pool\n",
+                  setup_errno);
+        ring->failed = true;
+        return false;
+    }
+    if (params.sq_entries < DVM_BLOCK_URING_DEPTH ||
+        params.cq_entries < DVM_BLOCK_URING_DEPTH) {
+        relay_log("rustos-dvm-block: io_uring queue too small sq=%u cq=%u fallback=pthread-pool\n",
+                  params.sq_entries, params.cq_entries);
+        read_uring_destroy(ring);
+        ring->failed = true;
+        return false;
+    }
+    ring->sq_entries = params.sq_entries;
+    ring->cq_entries = params.cq_entries;
+    ring->sq_bytes = params.sq_off.array +
+                     (size_t)params.sq_entries * sizeof(uint32_t);
+    ring->cq_bytes = params.cq_off.cqes +
+                     (size_t)params.cq_entries * sizeof(struct io_uring_cqe);
+    if (params.features & IORING_FEAT_SINGLE_MMAP) {
+        if (ring->cq_bytes > ring->sq_bytes)
+            ring->sq_bytes = ring->cq_bytes;
+        ring->cq_bytes = ring->sq_bytes;
+    }
+    ring->sq_ptr = mmap(NULL, ring->sq_bytes, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_POPULATE, ring->fd,
+                        IORING_OFF_SQ_RING);
+    if (ring->sq_ptr == MAP_FAILED) {
+        ring->sq_ptr = NULL;
+        setup_errno = errno;
+        read_uring_destroy(ring);
+        relay_log("rustos-dvm-block: io_uring sq mmap failed errno=%d fallback=pthread-pool\n",
+                  setup_errno);
+        ring->failed = true;
+        return false;
+    }
+    if (params.features & IORING_FEAT_SINGLE_MMAP) {
+        ring->cq_ptr = ring->sq_ptr;
+    } else {
+        ring->cq_ptr = mmap(NULL, ring->cq_bytes, PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_POPULATE, ring->fd,
+                            IORING_OFF_CQ_RING);
+        if (ring->cq_ptr == MAP_FAILED) {
+            ring->cq_ptr = NULL;
+            setup_errno = errno;
+            read_uring_destroy(ring);
+            relay_log("rustos-dvm-block: io_uring cq mmap failed errno=%d fallback=pthread-pool\n",
+                      setup_errno);
+            ring->failed = true;
+            return false;
+        }
+    }
+    ring->sqe_bytes = (size_t)params.sq_entries * sizeof(struct io_uring_sqe);
+    ring->sqes = mmap(NULL, ring->sqe_bytes, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_POPULATE, ring->fd, IORING_OFF_SQES);
+    if (ring->sqes == MAP_FAILED) {
+        ring->sqes = NULL;
+        setup_errno = errno;
+        read_uring_destroy(ring);
+        relay_log("rustos-dvm-block: io_uring sqe mmap failed errno=%d fallback=pthread-pool\n",
+                  setup_errno);
+        ring->failed = true;
+        return false;
+    }
+    ring->sq_head = (uint32_t *)((uint8_t *)ring->sq_ptr + params.sq_off.head);
+    ring->sq_tail = (uint32_t *)((uint8_t *)ring->sq_ptr + params.sq_off.tail);
+    ring->sq_mask = (uint32_t *)((uint8_t *)ring->sq_ptr + params.sq_off.ring_mask);
+    ring->sq_array = (uint32_t *)((uint8_t *)ring->sq_ptr + params.sq_off.array);
+    ring->cq_head = (uint32_t *)((uint8_t *)ring->cq_ptr + params.cq_off.head);
+    ring->cq_tail = (uint32_t *)((uint8_t *)ring->cq_ptr + params.cq_off.tail);
+    ring->cq_mask = (uint32_t *)((uint8_t *)ring->cq_ptr + params.cq_off.ring_mask);
+    ring->cqes = (struct io_uring_cqe *)((uint8_t *)ring->cq_ptr + params.cq_off.cqes);
+    ring->local_sq_tail = __atomic_load_n(ring->sq_tail, __ATOMIC_RELAXED);
+
+    if (posix_memalign((void **)&ring->arena, 4096U,
+                       DVM_BLOCK_URING_ARENA_BYTES) != 0) {
+        setup_errno = errno;
+        ring->arena = NULL;
+        read_uring_destroy(ring);
+        relay_log("rustos-dvm-block: io_uring arena alloc failed errno=%d fallback=pthread-pool\n",
+                  setup_errno);
+        ring->failed = true;
+        return false;
+    }
+    iov.iov_base = ring->arena;
+    iov.iov_len = DVM_BLOCK_URING_ARENA_BYTES;
+    if (syscall(SYS_io_uring_register, ring->fd, IORING_REGISTER_BUFFERS,
+                &iov, 1U) == 0) {
+        ring->fixed_buffers = true;
+    }
+    disk_count = state->header.extra_disks + 1U;
+    if (disk_count > DVM_BLOCK_MAX_DISKS)
+        disk_count = DVM_BLOCK_MAX_DISKS;
+    for (uint32_t i = 0U; i < disk_count; i++)
+        ring->registered_fds[i] = state->devices[i].fd;
+    if (disk_count > 0U &&
+        syscall(SYS_io_uring_register, ring->fd, IORING_REGISTER_FILES,
+                ring->registered_fds, disk_count) == 0) {
+        ring->fixed_files = true;
+        ring->registered_fd_count = disk_count;
+    }
+    ring->ready = true;
+    relay_log("rustos-dvm-block: io_uring enabled depth=%u fixed_buffers=%d fixed_files=%d\n",
+              ring->sq_entries, ring->fixed_buffers ? 1 : 0,
+              ring->fixed_files ? 1 : 0);
+    return true;
+}
+
+static int read_uring_alloc_op(const struct read_uring *ring)
+{
+    for (uint32_t i = 0U; i < DVM_BLOCK_URING_DEPTH; i++) {
+        if (!ring->ops[i].active)
+            return (int)i;
+    }
+    return -1;
+}
+
+static void read_uring_queue_sqe(struct read_uring *ring, uint32_t op_idx)
+{
+    struct read_uring_op *op = &ring->ops[op_idx];
+    uint32_t sq_idx = ring->local_sq_tail & (*ring->sq_mask);
+    struct io_uring_sqe *sqe = &ring->sqes[sq_idx];
+
+    memset(sqe, 0, sizeof(*sqe));
+    if (ring->fixed_buffers) {
+        sqe->opcode = IORING_OP_READ_FIXED;
+        sqe->buf_index = 0U;
+    } else {
+        sqe->opcode = IORING_OP_READ;
+    }
+    if (ring->fixed_files && op->disk < ring->registered_fd_count &&
+        ring->registered_fds[op->disk] == op->fd) {
+        sqe->flags = IOSQE_FIXED_FILE;
+        sqe->fd = (int32_t)op->disk;
+    } else {
+        sqe->fd = (int32_t)op->fd;
+    }
+    sqe->off = (__u64)(op->offset + op->bytes_done);
+    sqe->addr = (__u64)(uintptr_t)(op->buf + op->bytes_done);
+    sqe->len = (uint32_t)(op->total_bytes - op->bytes_done);
+    sqe->user_data = (uint64_t)op_idx;
+    ring->sq_array[sq_idx] = sq_idx;
+    ring->local_sq_tail++;
+    ring->pending_submit++;
+}
+
+static int read_uring_enter(struct read_uring *ring, uint32_t min_complete)
+{
+    if (ring->pending_submit > 0U) {
+        __atomic_store_n(ring->sq_tail, ring->local_sq_tail, __ATOMIC_RELEASE);
+    }
+    while (ring->pending_submit > 0U) {
+        uint32_t flags = (min_complete > 0U) ? IORING_ENTER_GETEVENTS : 0U;
+        long ret = syscall(SYS_io_uring_enter, ring->fd, ring->pending_submit,
+                           min_complete, flags, NULL, (size_t)0);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                uint32_t head = __atomic_load_n(ring->sq_head, __ATOMIC_ACQUIRE);
+                ring->pending_submit = ring->local_sq_tail - head;
+                continue;
+            }
+            return -1;
+        }
+        if ((uint32_t)ret >= ring->pending_submit)
+            ring->pending_submit = 0U;
+        else
+            ring->pending_submit -= (uint32_t)ret;
+        if (min_complete > 0U && ring->pending_submit == 0U)
+            return 0;
+    }
+    if (min_complete > 0U) {
+        for (;;) {
+            uint32_t cq_tail = __atomic_load_n(ring->cq_tail, __ATOMIC_ACQUIRE);
+            if (cq_tail != *ring->cq_head)
+                return 0;
+            long ret = syscall(SYS_io_uring_enter, ring->fd, 0U, min_complete,
+                               IORING_ENTER_GETEVENTS, NULL, (size_t)0);
+            if (ret < 0 && errno == EINTR)
+                continue;
+            return ret < 0 ? -1 : 0;
+        }
+    }
+    return 0;
+}
+
+static void read_uring_finish_op_error_isolated(struct relay_state *state,
+                                                const struct read_uring_op *op,
+                                                struct watchdog_event *events,
+                                                size_t *event_count,
+                                                uint64_t *completion_producer)
+{
+    uint64_t pos = 0U;
+
+    for (uint32_t i = 0U; i < op->req_count; i++) {
+        const struct block_request *req = &op->reqs[i];
+        struct block_completion completion;
+        struct watchdog_event *ev = &events[*event_count];
+        volatile uint8_t *slot =
+            state->transport.base + DVM_BLOCK_DATA_OFFSET +
+            (uint64_t)req->data_slot * DVM_BLOCK_DATA_SLOT_BYTES;
+        int rc = -1;
+
+        memset(&completion, 0, sizeof(completion));
+        completion.generation = req->generation;
+        completion.request_id = req->request_id;
+        completion.operation_id = 0U;
+        completion.data_slot = req->data_slot;
+        if (op->req_count > 1U) {
+            rc = pread_full(op->fd, op->buf + pos, req->data_len,
+                            (off_t)(op->offset + pos));
+        }
+        if (rc == 0) {
+            memcpy((void *)slot, op->buf + pos, req->data_len);
+            completion.status = DVM_BLOCK_STATUS_SUCCESS;
+            completion.completed_bytes = req->data_len;
+        } else {
+            completion.status = DVM_BLOCK_STATUS_IO_ERROR;
+            completion.completed_bytes = 0U;
+        }
+        account_read(state, req->data_len, monotonic_ns() - op->started_ns[i]);
+        memset(ev, 0, sizeof(*ev));
+        ev->request_id = req->request_id;
+        ev->operation = DVM_BLOCK_OP_READ;
+        ev->begin = 2U;
+        ev->flags = WATCHDOG_FLAG_REQ_PRECONSUMED;
+        ev->completion_producer = (*completion_producer)++;
+        encode_completion(ev->completion, &completion);
+        (*event_count)++;
+        pos += req->data_len;
+    }
+}
+
+static int read_uring_flush_comp_batch(struct relay_state *state,
+                                       struct watchdog_event *events,
+                                       size_t event_count,
+                                       bool ack_final)
+{
+    uint8_t ack;
+
+    if (event_count == 0U)
+        return 0;
+    wc_store_fence();
+    if (atomic_load_explicit(state->quarantined, memory_order_acquire)) {
+        errno = EIO;
+        return -1;
+    }
+    if (ack_final)
+        events[event_count - 1U].begin = 0U;
+    if (watchdog_event_batch_send(state->watchdog_fd, events,
+                                  event_count) != 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (ack_final && (read(state->watchdog_fd, &ack, 1) != 1 || ack != 1U)) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int read_uring_reap(struct relay_state *state,
+                           struct read_uring *ring,
+                           uint64_t *completion_producer,
+                           bool ack_if_idle)
+{
+    struct watchdog_event comp_batch[DVM_BLOCK_QUEUE_DEPTH];
+    size_t comp_count = 0U;
+    uint32_t cq_head = *ring->cq_head;
+    uint32_t cq_tail = __atomic_load_n(ring->cq_tail, __ATOMIC_ACQUIRE);
+
+    while (cq_head != cq_tail) {
+        struct io_uring_cqe *cqe = &ring->cqes[cq_head & (*ring->cq_mask)];
+        uint32_t op_idx = (uint32_t)cqe->user_data;
+        int32_t res = cqe->res;
+        struct read_uring_op *op;
+        uint64_t remaining;
+
+        cq_head++;
+        if (op_idx >= DVM_BLOCK_URING_DEPTH || !ring->ops[op_idx].active) {
+            errno = EPROTO;
+            __atomic_store_n(ring->cq_head, cq_head, __ATOMIC_RELEASE);
+            return -1;
+        }
+        op = &ring->ops[op_idx];
+        remaining = op->total_bytes - op->bytes_done;
+        if (res == -EINTR) {
+            read_uring_queue_sqe(ring, op_idx);
+            continue;
+        }
+        if (res > 0 && (uint64_t)res < remaining) {
+            op->bytes_done += (uint64_t)res;
+            read_uring_queue_sqe(ring, op_idx);
+            continue;
+        }
+        if (res > 0 && (uint64_t)res == remaining) {
+            uint64_t pos = 0U;
+            uint64_t now = monotonic_ns();
+
+            for (uint32_t i = 0U; i < op->req_count; i++) {
+                const struct block_request *req = &op->reqs[i];
+                struct block_completion completion;
+                struct watchdog_event *ev = &comp_batch[comp_count++];
+                volatile uint8_t *slot =
+                    state->transport.base + DVM_BLOCK_DATA_OFFSET +
+                    (uint64_t)req->data_slot * DVM_BLOCK_DATA_SLOT_BYTES;
+
+                memcpy((void *)slot, op->buf + pos, req->data_len);
+                memset(&completion, 0, sizeof(completion));
+                completion.generation = req->generation;
+                completion.request_id = req->request_id;
+                completion.operation_id = 0U;
+                completion.data_slot = req->data_slot;
+                completion.status = DVM_BLOCK_STATUS_SUCCESS;
+                completion.completed_bytes = req->data_len;
+                account_read(state, req->data_len, now - op->started_ns[i]);
+                memset(ev, 0, sizeof(*ev));
+                ev->request_id = req->request_id;
+                ev->operation = DVM_BLOCK_OP_READ;
+                ev->begin = 2U;
+                ev->flags = WATCHDOG_FLAG_REQ_PRECONSUMED;
+                ev->completion_producer = (*completion_producer)++;
+                encode_completion(ev->completion, &completion);
+                pos += req->data_len;
+            }
+        } else {
+            read_uring_finish_op_error_isolated(state, op, comp_batch,
+                                                &comp_count,
+                                                completion_producer);
+        }
+        uring_free_slots(&ring->used_mask, op->slot_start, op->slot_count);
+        ring->in_flight_ops--;
+        ring->in_flight_reqs -= op->req_count;
+        op->active = false;
+    }
+    __atomic_store_n(ring->cq_head, cq_head, __ATOMIC_RELEASE);
+    if (comp_count > 0U) {
+        bool ack_final = ack_if_idle && (ring->in_flight_ops == 0U);
+        if (read_uring_flush_comp_batch(state, comp_batch, comp_count,
+                                        ack_final) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int drain_reads_uring(struct relay_state *state,
+                             struct read_uring *ring,
+                             uint64_t *request_consumer_io,
+                             uint64_t *request_producer_io,
+                             uint64_t batch_limit,
+                             uint64_t *completion_producer)
+{
+    uint64_t request_consumer = *request_consumer_io;
+    uint64_t request_producer = *request_producer_io;
+
+    for (;;) {
+        struct watchdog_event begin_batch[DVM_BLOCK_QUEUE_DEPTH];
+        size_t begin_count = 0U;
+        uint32_t queued_ops[DVM_BLOCK_URING_DEPTH];
+        size_t queued_op_count = 0U;
+        int cur_op_idx = -1;
+        bool stop_admit = false;
+
+        /* Reap any already-completed CQEs without blocking first. */
+        if (ring->in_flight_ops > 0U) {
+            if (read_uring_reap(state, ring, completion_producer,
+                                request_consumer >= request_producer) != 0)
+                return -1;
+        }
+        while (!stop_admit && request_consumer < request_producer) {
+            uint64_t ccons = load_cursor(state->transport.base,
+                                         COMPLETION_CONSUMER_OFFSET,
+                                         __ATOMIC_ACQUIRE);
+            volatile uint8_t *rrec;
+            struct block_request rreq;
+            off_t offset = 0;
+
+            if (!valid_cursor_pair(*completion_producer, ccons) ||
+                (*completion_producer - ccons) + ring->in_flight_reqs +
+                        begin_count >=
+                    DVM_BLOCK_QUEUE_DEPTH) {
+                /* Completion ring full: flush and reap before decoding more. */
+                stop_admit = true;
+                break;
+            }
+            rrec = state->transport.base + DVM_BLOCK_REQUEST_RING_OFFSET +
+                   (request_consumer % DVM_BLOCK_QUEUE_DEPTH) *
+                       DVM_BLOCK_RECORD_BYTES;
+            if (decode_request(rrec, &rreq) != 0 ||
+                rreq.operation != DVM_BLOCK_OP_READ ||
+                !valid_request(state, &rreq, request_consumer) ||
+                checked_offset(&rreq, &offset) != 0) {
+                stop_admit = true;
+                break;
+            }
+            if (cur_op_idx >= 0) {
+                struct read_uring_op *op = &ring->ops[cur_op_idx];
+                uint64_t new_total = op->total_bytes + rreq.data_len;
+                uint32_t new_slots =
+                    (uint32_t)((new_total + DVM_BLOCK_DATA_SLOT_BYTES - 1U) /
+                               DVM_BLOCK_DATA_SLOT_BYTES);
+                bool can_merge =
+                    rreq.disk == op->disk &&
+                    (uint64_t)offset == op->offset + op->total_bytes &&
+                    new_total <= DVM_BLOCK_URING_MAX_COALESCE_BYTES &&
+                    op->req_count < DVM_BLOCK_QUEUE_DEPTH;
+                if (can_merge && new_slots > op->slot_count) {
+                    uint32_t extra = new_slots - op->slot_count;
+                    uint32_t end_slot = op->slot_start + op->slot_count;
+                    uint64_t extra_mask =
+                        (extra == 64U) ? UINT64_MAX
+                                       : ((UINT64_C(1) << extra) - 1U);
+                    if (end_slot + extra <= DVM_BLOCK_QUEUE_DEPTH &&
+                        (ring->used_mask & (extra_mask << end_slot)) == 0U) {
+                        ring->used_mask |= (extra_mask << end_slot);
+                        op->slot_count = new_slots;
+                    } else {
+                        can_merge = false;
+                    }
+                }
+                if (can_merge) {
+                    uint32_t sub = op->req_count++;
+                    struct watchdog_event *ev = &begin_batch[begin_count++];
+
+                    op->reqs[sub] = rreq;
+                    op->started_ns[sub] = monotonic_ns();
+                    op->total_bytes = new_total;
+                    state->last_request_id = rreq.request_id;
+                    memset(ev, 0, sizeof(*ev));
+                    ev->request_id = rreq.request_id;
+                    ev->operation = DVM_BLOCK_OP_READ;
+                    ev->begin = 1U;
+                    ev->flags = WATCHDOG_FLAG_REQ_CONSUMED;
+                    ev->request_consumer = request_consumer;
+                    ring->in_flight_reqs++;
+                    request_consumer++;
+                    continue;
+                }
+                cur_op_idx = -1;
+            }
+            {
+                int next_idx = read_uring_alloc_op(ring);
+                uint32_t need_slots =
+                    (uint32_t)((rreq.data_len + DVM_BLOCK_DATA_SLOT_BYTES - 1U) /
+                               DVM_BLOCK_DATA_SLOT_BYTES);
+                uint32_t slot_start = 0U;
+                struct read_uring_op *op;
+                struct watchdog_event *ev;
+
+                if (next_idx < 0 ||
+                    !uring_alloc_slots(&ring->used_mask, need_slots,
+                                       &slot_start)) {
+                    stop_admit = true;
+                    break;
+                }
+                op = &ring->ops[next_idx];
+                memset(op, 0, sizeof(*op));
+                op->active = true;
+                op->req_count = 1U;
+                op->reqs[0] = rreq;
+                op->started_ns[0] = monotonic_ns();
+                op->offset = (uint64_t)offset;
+                op->total_bytes = rreq.data_len;
+                op->bytes_done = 0U;
+                op->disk = rreq.disk;
+                op->fd = state->devices[rreq.disk].fd;
+                op->slot_start = slot_start;
+                op->slot_count = need_slots;
+                op->buf = ring->arena +
+                          (size_t)slot_start * DVM_BLOCK_DATA_SLOT_BYTES;
+                ring->in_flight_ops++;
+                ring->in_flight_reqs++;
+                queued_ops[queued_op_count++] = (uint32_t)next_idx;
+                cur_op_idx = next_idx;
+                state->last_request_id = rreq.request_id;
+                ev = &begin_batch[begin_count++];
+                memset(ev, 0, sizeof(*ev));
+                ev->request_id = rreq.request_id;
+                ev->operation = DVM_BLOCK_OP_READ;
+                ev->begin = 1U;
+                ev->flags = WATCHDOG_FLAG_REQ_CONSUMED;
+                ev->request_consumer = request_consumer;
+                request_consumer++;
+            }
+        }
+        if (begin_count > 0U) {
+            if (atomic_load_explicit(state->quarantined,
+                                     memory_order_acquire) ||
+                watchdog_event_batch_send(state->watchdog_fd, begin_batch,
+                                          begin_count) != 0)
+                return -1;
+            for (size_t i = 0U; i < queued_op_count; i++)
+                read_uring_queue_sqe(ring, queued_ops[i]);
+        }
+        if (ring->in_flight_ops == 0U)
+            break;
+        /* Submit any newly queued SQEs; wait for at least one completion if we
+         * cannot admit more reads right now. */
+        if (request_consumer == request_producer &&
+            request_producer < batch_limit) {
+            uint64_t observed = load_cursor(state->transport.base,
+                                            REQUEST_PRODUCER_OFFSET,
+                                            __ATOMIC_ACQUIRE);
+            if (observed > request_producer &&
+                valid_cursor_pair(observed, request_consumer)) {
+                request_producer =
+                    observed < batch_limit ? observed : batch_limit;
+            }
+        }
+        if (read_uring_enter(
+                ring, (stop_admit || request_consumer >= request_producer)
+                          ? 1U
+                          : 0U) != 0)
+            return -1;
+        /* Decide whether this reap could end the entire batch. */
+        if (request_consumer >= request_producer &&
+            request_producer < batch_limit) {
+            uint64_t observed = load_cursor(state->transport.base,
+                                            REQUEST_PRODUCER_OFFSET,
+                                            __ATOMIC_ACQUIRE);
+            if (observed > request_producer &&
+                valid_cursor_pair(observed, request_consumer)) {
+                request_producer =
+                    observed < batch_limit ? observed : batch_limit;
+            }
+        }
+        if (read_uring_reap(state, ring, completion_producer,
+                            request_consumer >= request_producer) != 0)
+            return -1;
+        if (ring->in_flight_ops == 0U &&
+            (stop_admit || request_consumer >= request_producer))
+            break;
+    }
+    *request_consumer_io = request_consumer;
+    *request_producer_io = request_producer;
+    return 0;
+}
+#endif /* DVM_BLOCK_HAVE_IO_URING */
+
+/* -------------------------------------------------------------------------
+ * Bounded parallel read worker pool (dispatcher-owned, out-of-order done).
+ * ------------------------------------------------------------------------- */
+struct read_job {
+    struct block_request request;
+    struct block_completion completion;
+    uint64_t started_ns;
+    int fd;
+    volatile uint8_t *slot;
+};
+
+struct read_pool {
+    pthread_mutex_t mu;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    pthread_t threads[DVM_BLOCK_READ_WORKERS];
+    uint8_t bounce[DVM_BLOCK_READ_WORKERS][DVM_BLOCK_DATA_SLOT_BYTES]
+        __attribute__((aligned(4096)));
+    struct read_job work[DVM_BLOCK_QUEUE_DEPTH];
+    size_t work_head;
+    size_t work_tail;
+    size_t work_count;
+    struct read_job done[DVM_BLOCK_QUEUE_DEPTH];
+    size_t done_head;
+    size_t done_tail;
+    size_t done_count;
+    size_t in_flight;
+    bool started;
+    bool stop;
+};
+
+static struct read_pool g_read_pool;
+
+struct read_worker_arg {
+    struct read_pool *pool;
+    unsigned int index;
+};
+
+static struct read_worker_arg g_read_worker_args[DVM_BLOCK_READ_WORKERS];
+
+static void *read_worker_main(void *opaque)
+{
+    struct read_worker_arg *arg = (struct read_worker_arg *)opaque;
+    struct read_pool *pool = arg->pool;
+    uint8_t *bounce = pool->bounce[arg->index];
+
+    for (;;) {
+        struct read_job job;
+        off_t offset = 0;
+        int result = 0;
+
+        pthread_mutex_lock(&pool->mu);
+        while (pool->work_count == 0U && !pool->stop)
+            pthread_cond_wait(&pool->work_cv, &pool->mu);
+        if (pool->work_count == 0U && pool->stop) {
+            pthread_mutex_unlock(&pool->mu);
+            return NULL;
+        }
+        job = pool->work[pool->work_head];
+        pool->work_head = (pool->work_head + 1U) % DVM_BLOCK_QUEUE_DEPTH;
+        pool->work_count--;
+        pthread_mutex_unlock(&pool->mu);
+
+        memset(&job.completion, 0, sizeof(job.completion));
+        job.completion.generation = job.request.generation;
+        job.completion.request_id = job.request.request_id;
+        job.completion.operation_id = 0U;
+        job.completion.data_slot = job.request.data_slot;
+        job.completion.status = DVM_BLOCK_STATUS_SUCCESS;
+
+        if (checked_offset(&job.request, &offset) != 0 ||
+            job.request.data_len > DVM_BLOCK_DATA_SLOT_BYTES) {
+            errno = EINVAL;
+            result = -1;
+        } else {
+            result = pread_full(job.fd, bounce, job.request.data_len, offset);
+            if (result == 0) {
+                memcpy((void *)job.slot, bounce, job.request.data_len);
+                wc_store_fence();
+            }
+        }
+        if (result != 0) {
+            job.completion.status = DVM_BLOCK_STATUS_IO_ERROR;
+            job.completion.completed_bytes = 0U;
+        } else {
+            job.completion.completed_bytes = job.request.data_len;
+        }
+        job.completion.durable_through_operation_id = 0U;
+
+        pthread_mutex_lock(&pool->mu);
+        pool->done[pool->done_tail] = job;
+        pool->done_tail = (pool->done_tail + 1U) % DVM_BLOCK_QUEUE_DEPTH;
+        pool->done_count++;
+        pthread_cond_signal(&pool->done_cv);
+        pthread_mutex_unlock(&pool->mu);
+    }
+}
+
+static bool read_pool_ensure(struct read_pool *pool)
+{
+    unsigned int started = 0U;
+
+    if (pool->started)
+        return true;
+    memset(pool, 0, sizeof(*pool));
+    if (pthread_mutex_init(&pool->mu, NULL) != 0)
+        return false;
+    if (pthread_cond_init(&pool->work_cv, NULL) != 0) {
+        pthread_mutex_destroy(&pool->mu);
+        return false;
+    }
+    if (pthread_cond_init(&pool->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&pool->work_cv);
+        pthread_mutex_destroy(&pool->mu);
+        return false;
+    }
+    for (unsigned int i = 0U; i < DVM_BLOCK_READ_WORKERS; i++) {
+        g_read_worker_args[i].pool = pool;
+        g_read_worker_args[i].index = i;
+        if (pthread_create(&pool->threads[i], NULL, read_worker_main,
+                           &g_read_worker_args[i]) != 0) {
+            break;
+        }
+        started++;
+    }
+    if (started != DVM_BLOCK_READ_WORKERS) {
+        pthread_mutex_lock(&pool->mu);
+        pool->stop = true;
+        pthread_cond_broadcast(&pool->work_cv);
+        pthread_mutex_unlock(&pool->mu);
+        for (unsigned int i = 0U; i < started; i++)
+            pthread_join(pool->threads[i], NULL);
+        pthread_cond_destroy(&pool->done_cv);
+        pthread_cond_destroy(&pool->work_cv);
+        pthread_mutex_destroy(&pool->mu);
+        memset(pool, 0, sizeof(*pool));
+        return false;
+    }
+    pool->started = true;
+    return true;
+}
+
+static void read_pool_submit(struct read_pool *pool, const struct read_job *job)
+{
+    pthread_mutex_lock(&pool->mu);
+    pool->work[pool->work_tail] = *job;
+    pool->work_tail = (pool->work_tail + 1U) % DVM_BLOCK_QUEUE_DEPTH;
+    pool->work_count++;
+    pool->in_flight++;
+    pthread_cond_signal(&pool->work_cv);
+    pthread_mutex_unlock(&pool->mu);
+}
+
+static bool read_pool_pop_done(struct read_pool *pool, struct read_job *out,
+                               bool block)
+{
+    bool got = false;
+
+    pthread_mutex_lock(&pool->mu);
+    while (pool->done_count == 0U && block)
+        pthread_cond_wait(&pool->done_cv, &pool->mu);
+    if (pool->done_count > 0U) {
+        *out = pool->done[pool->done_head];
+        pool->done_head = (pool->done_head + 1U) % DVM_BLOCK_QUEUE_DEPTH;
+        pool->done_count--;
+        pool->in_flight--;
+        got = true;
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return got;
 }
 
 static uint64_t monotonic_ns(void)
@@ -1623,6 +2541,9 @@ static void prefetch_pending_reads(struct relay_state *state,
 }
 
 
+/* Accumulates per-request admission-to-reap latency (see `struct read_stats`);
+ * on concurrent `io_uring`/pthread-pool paths, `pread_us` is a sum of
+ * overlapping request lifetimes rather than wall-clock I/O duration. */
 static void account_read(struct relay_state *state, uint32_t bytes,
                          uint64_t elapsed_ns)
 {
@@ -1651,6 +2572,47 @@ static uint64_t extended_write_snapshot(uint64_t consumer, uint64_t snapshot,
     if (snapshot >= limit || observed <= snapshot || !valid_cursor_pair(observed, consumer))
         return snapshot;
     return observed < limit ? observed : limit;
+}
+
+static int flush_done_reads_batch(struct relay_state *state,
+                                  const struct read_job *jobs,
+                                  size_t count,
+                                  uint64_t *completion_producer,
+                                  bool ack_last)
+{
+    struct watchdog_event events[DVM_BLOCK_QUEUE_DEPTH];
+    uint8_t ack;
+
+    if (count == 0U)
+        return 0;
+    for (size_t i = 0U; i < count; i++) {
+        const struct read_job *done = &jobs[i];
+        struct watchdog_event *event = &events[i];
+        bool is_last = ack_last && (i + 1U == count);
+
+        account_read(state, done->request.data_len,
+                     monotonic_ns() - done->started_ns);
+        memset(event, 0, sizeof(*event));
+        event->request_id = done->request.request_id;
+        event->operation = DVM_BLOCK_OP_READ;
+        event->begin = is_last ? 0U : 2U;
+        event->flags = WATCHDOG_FLAG_REQ_PRECONSUMED;
+        event->completion_producer = (*completion_producer)++;
+        encode_completion(event->completion, &done->completion);
+    }
+    if (atomic_load_explicit(state->quarantined, memory_order_acquire)) {
+        errno = EIO;
+        return -1;
+    }
+    if (watchdog_event_batch_send(state->watchdog_fd, events, count) != 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (ack_last && (read(state->watchdog_fd, &ack, 1) != 1 || ack != 1U)) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
 }
 
 static int drain_requests(struct relay_state *state)
@@ -1710,6 +2672,140 @@ static int drain_requests(struct relay_state *state)
                 !valid_request(state, &request, request_consumer)) {
                 errno = EPROTO;
                 return -1;
+            }
+            /* Pipeline consecutive READ requests through io_uring (with
+             * contiguous coalescing and batched watchdog events) when
+             * available; otherwise fall back to the bounded 4-worker pthread
+             * pool. Any non-READ request drains all in-flight reads first so
+             * write and flush durability ordering stays strictly linearizable. */
+#ifdef DVM_BLOCK_HAVE_IO_URING
+            if (request.operation == DVM_BLOCK_OP_READ &&
+                read_uring_ensure(&g_read_uring, state)) {
+                if (drain_reads_uring(state, &g_read_uring, &request_consumer,
+                                      &request_producer, batch_limit,
+                                      &completion_producer) != 0)
+                    return -1;
+                continue;
+            }
+#endif
+            if (request.operation == DVM_BLOCK_OP_READ &&
+                request_consumer + 1U < request_producer &&
+                read_pool_ensure(&g_read_pool)) {
+                struct read_job done_batch[DVM_BLOCK_QUEUE_DEPTH];
+                size_t done_count = 0U;
+
+                prefetch_pending_reads(state, request_consumer);
+                while (request_consumer < request_producer) {
+                    struct block_request rreq;
+                    struct read_job job;
+                    volatile uint8_t *rrec;
+                    uint64_t ccons = load_cursor(state->transport.base,
+                        COMPLETION_CONSUMER_OFFSET, __ATOMIC_ACQUIRE);
+
+                    if (!valid_cursor_pair(completion_producer, ccons) ||
+                        (completion_producer - ccons) + g_read_pool.in_flight >=
+                            DVM_BLOCK_QUEUE_DEPTH) {
+                        /* Completion ring is full: reap one finished read. */
+                        if (g_read_pool.in_flight == 0U) {
+                            errno = EPROTO;
+                            return -1;
+                        }
+                        if (read_pool_pop_done(&g_read_pool, &job, true)) {
+                            done_batch[done_count++] = job;
+                            while (done_count < DVM_BLOCK_QUEUE_DEPTH &&
+                                   read_pool_pop_done(&g_read_pool, &job,
+                                                      false))
+                                done_batch[done_count++] = job;
+                            if (flush_done_reads_batch(state, done_batch,
+                                                       done_count,
+                                                       &completion_producer,
+                                                       false) != 0)
+                                return -1;
+                            done_count = 0U;
+                        }
+                        continue;
+                    }
+                    rrec = state->transport.base + DVM_BLOCK_REQUEST_RING_OFFSET +
+                        (request_consumer % DVM_BLOCK_QUEUE_DEPTH) *
+                            DVM_BLOCK_RECORD_BYTES;
+                    if (decode_request(rrec, &rreq) != 0 ||
+                        rreq.operation != DVM_BLOCK_OP_READ ||
+                        !valid_request(state, &rreq, request_consumer))
+                        break;
+                    /* Drain any already-finished reads before submitting more. */
+                    while (done_count < DVM_BLOCK_QUEUE_DEPTH &&
+                           read_pool_pop_done(&g_read_pool, &job, false)) {
+                        done_batch[done_count++] = job;
+                    }
+                    if (done_count > 0U) {
+                        if (flush_done_reads_batch(state, done_batch,
+                                                   done_count,
+                                                   &completion_producer,
+                                                   false) != 0)
+                            return -1;
+                        done_count = 0U;
+                    }
+                    while (g_read_pool.in_flight >= DVM_BLOCK_READ_WORKERS) {
+                        if (read_pool_pop_done(&g_read_pool, &job, true)) {
+                            done_batch[done_count++] = job;
+                            while (done_count < DVM_BLOCK_QUEUE_DEPTH &&
+                                   read_pool_pop_done(&g_read_pool, &job,
+                                                      false))
+                                done_batch[done_count++] = job;
+                            if (flush_done_reads_batch(state, done_batch,
+                                                       done_count,
+                                                       &completion_producer,
+                                                       false) != 0)
+                                return -1;
+                            done_count = 0U;
+                        }
+                    }
+                    state->last_request_id = rreq.request_id;
+                    memset(&event, 0, sizeof(event));
+                    event.request_id = rreq.request_id;
+                    event.operation = DVM_BLOCK_OP_READ;
+                    event.begin = 1U;
+                    event.flags = WATCHDOG_FLAG_REQ_CONSUMED;
+                    event.request_consumer = request_consumer;
+                    if (atomic_load_explicit(state->quarantined, memory_order_acquire) ||
+                        watchdog_event_send(state->watchdog_fd, &event) != 0)
+                        return -1;
+                    memset(&job, 0, sizeof(job));
+                    job.request = rreq;
+                    job.started_ns = monotonic_ns();
+                    job.fd = state->devices[rreq.disk].fd;
+                    job.slot = state->transport.base + DVM_BLOCK_DATA_OFFSET +
+                        (uint64_t)rreq.data_slot * DVM_BLOCK_DATA_SLOT_BYTES;
+                    read_pool_submit(&g_read_pool, &job);
+                    request_consumer++;
+                    if (request_consumer == request_producer && request_producer < batch_limit) {
+                        uint64_t observed = load_cursor(state->transport.base,
+                            REQUEST_PRODUCER_OFFSET, __ATOMIC_ACQUIRE);
+                        if (observed > request_producer && valid_cursor_pair(observed, request_consumer)) {
+                            request_producer = observed < batch_limit ? observed : batch_limit;
+                            prefetch_pending_reads(state, request_consumer);
+                        }
+                    }
+                }
+                while (g_read_pool.in_flight > 0U) {
+                    struct read_job job;
+                    bool last;
+
+                    if (!read_pool_pop_done(&g_read_pool, &job, true))
+                        return -1;
+                    done_batch[done_count++] = job;
+                    while (done_count < DVM_BLOCK_QUEUE_DEPTH &&
+                           read_pool_pop_done(&g_read_pool, &job, false))
+                        done_batch[done_count++] = job;
+                    last = (g_read_pool.in_flight == 0U &&
+                            request_consumer >= request_producer);
+                    if (flush_done_reads_batch(state, done_batch, done_count,
+                                               &completion_producer,
+                                               last) != 0)
+                        return -1;
+                    done_count = 0U;
+                }
+                continue;
             }
             state->last_request_id = request.request_id;
             if (request.operation != DVM_BLOCK_OP_READ)
@@ -1961,32 +3057,73 @@ static void withdraw_ready(struct relay_state *state)
 
 /* The supervisor remains alive and retains the lock after a failure. SIGKILL
  * cannot establish that a task in D state has stopped touching the device. */
+struct watchdog_active {
+    uint64_t request_id;
+    uint32_t operation;
+    struct timespec deadline;
+    bool occupied;
+};
+
+static int find_active_slot(const struct watchdog_active active[DVM_BLOCK_QUEUE_DEPTH],
+                            uint64_t request_id)
+{
+    for (unsigned int i = 0U; i < DVM_BLOCK_QUEUE_DEPTH; i++) {
+        if (active[i].occupied && active[i].request_id == request_id)
+            return (int)i;
+    }
+    return -1;
+}
+
+static int find_free_active_slot(const struct watchdog_active active[DVM_BLOCK_QUEUE_DEPTH])
+{
+    for (unsigned int i = 0U; i < DVM_BLOCK_QUEUE_DEPTH; i++) {
+        if (!active[i].occupied)
+            return (int)i;
+    }
+    return -1;
+}
+
 static void supervise_worker(struct relay_state *state, int event_fd, pid_t worker,
                              unsigned int timeout_ms)
 {
-    struct watchdog_event active = {0};
-    struct timespec deadline = {0};
+    struct watchdog_active active[DVM_BLOCK_QUEUE_DEPTH] = {0};
+    uint64_t failed_request_id = 0U;
+    uint32_t failed_operation = 0U;
     unsigned int unnotified = 0U;
     const char *cause = "worker-lost";
     for (;;) {
         struct pollfd pfd = {.fd = event_fd, .events = POLLIN};
         int timeout = -1;
         int result;
-        if (active.request_id != 0U) {
-            struct timespec now;
+        struct timespec now;
+        bool has_active = false;
+        bool timed_out = false;
+        for (unsigned int i = 0U; i < DVM_BLOCK_QUEUE_DEPTH; i++) {
             int64_t remaining;
-            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-                cause = "clock-error";
-                break;
+            if (!active[i].occupied)
+                continue;
+            if (!has_active) {
+                if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                    cause = "clock-error";
+                    timed_out = true;
+                    break;
+                }
+                has_active = true;
             }
-            remaining = (deadline.tv_sec - now.tv_sec) * INT64_C(1000) +
-                        (deadline.tv_nsec - now.tv_nsec + 999999) / 1000000;
+            remaining = (active[i].deadline.tv_sec - now.tv_sec) * INT64_C(1000) +
+                        (active[i].deadline.tv_nsec - now.tv_nsec + 999999) / 1000000;
             if (remaining <= 0) {
+                failed_request_id = active[i].request_id;
+                failed_operation = active[i].operation;
                 cause = "io-timeout";
+                timed_out = true;
                 break;
             }
-            timeout = remaining > INT_MAX ? INT_MAX : (int)remaining;
+            if (timeout < 0 || remaining < timeout)
+                timeout = remaining > INT_MAX ? INT_MAX : (int)remaining;
         }
+        if (timed_out)
+            break;
         result = poll(&pfd, 1, timeout);
         if (result < 0 && errno == EINTR && !stop_requested)
             continue;
@@ -1997,68 +3134,127 @@ static void supervise_worker(struct relay_state *state, int event_fd, pid_t work
         if (result <= 0 || !(pfd.revents & POLLIN))
             break;
         {
-            struct watchdog_event event;
-            ssize_t count = read(event_fd, &event, sizeof(event));
-            if (count != (ssize_t)sizeof(event) || event.request_id == 0U ||
-                event.begin > 2U ||
-                (event.begin == 1U && active.request_id != 0U) ||
-                (event.begin != 1U && (event.request_id != active.request_id ||
-                                       event.operation != active.operation))) {
+            struct watchdog_event batch[WATCHDOG_BATCH_MAX];
+            ssize_t count = read(event_fd, batch, sizeof(batch));
+            size_t event_count;
+            bool failed = false;
+
+            if (count <= 0 || (size_t)count > sizeof(batch) ||
+                ((size_t)count % sizeof(batch[0])) != 0U) {
                 cause = "watchdog-protocol";
                 break;
             }
-            if (event.begin == 1U) {
-                active = event;
-                if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-                    cause = "clock-error";
+            event_count = (size_t)count / sizeof(batch[0]);
+            for (size_t event_idx = 0U; event_idx < event_count; event_idx++) {
+                const struct watchdog_event *event = &batch[event_idx];
+
+                if (event->request_id == 0U || event->begin > 2U ||
+                    event->reserved0 != 0U) {
+                    cause = "watchdog-protocol";
+                    failed = true;
                     break;
                 }
-                deadline.tv_sec += timeout_ms / 1000U;
-                deadline.tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
-                if (deadline.tv_nsec >= 1000000000L) {
-                    deadline.tv_sec++;
-                    deadline.tv_nsec -= 1000000000L;
-                }
-            } else {
-                struct timespec now;
-                uint8_t ack = 1U;
-                if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
-                    now.tv_sec > deadline.tv_sec ||
-                    (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
-                    cause = "io-timeout";
+                if (event->begin == 0U && event_idx + 1U != event_count) {
+                    cause = "watchdog-protocol";
+                    failed = true;
                     break;
                 }
-                if (publish_watchdog_completion(state, &event) != 0) {
-                    cause = "completion-publication";
-                    break;
-                }
-                /* The last completion of a batch rings the doorbell and is
-                 * acknowledged; earlier ones ring it every NOTIFY_EVERY
-                 * completions so RustOS can consume a long batch while it is
-                 * still running instead of only at its end. */
-                if (event.begin == 0U) {
-                    unnotified = 0U;
-                    if (notify_host(&state->transport) != 0 ||
-                        send(event_fd, &ack, 1, MSG_NOSIGNAL) != 1) {
-                        cause = "completion-publication";
+                if (event->begin == 1U) {
+                    int slot = find_free_active_slot(active);
+                    if (slot < 0 ||
+                        find_active_slot(active, event->request_id) >= 0) {
+                        cause = "watchdog-protocol";
+                        failed = true;
                         break;
                     }
-                } else if (++unnotified >= COMPLETION_NOTIFY_EVERY) {
-                    unnotified = 0U;
-                    if (notify_host(&state->transport) != 0) {
-                        cause = "completion-publication";
+                    if (event->flags & WATCHDOG_FLAG_REQ_CONSUMED) {
+                        if (event->operation != DVM_BLOCK_OP_READ ||
+                            load_cursor(state->transport.base,
+                                        REQUEST_CONSUMER_OFFSET,
+                                        __ATOMIC_ACQUIRE) !=
+                                event->request_consumer) {
+                            cause = "watchdog-protocol";
+                            failed = true;
+                            break;
+                        }
+                        store_cursor(state->transport.base,
+                                     REQUEST_CONSUMER_OFFSET,
+                                     event->request_consumer + 1U,
+                                     __ATOMIC_RELEASE);
+                    }
+                    if (clock_gettime(CLOCK_MONOTONIC,
+                                      &active[slot].deadline) != 0) {
+                        cause = "clock-error";
+                        failed = true;
                         break;
                     }
+                    active[slot].deadline.tv_sec += timeout_ms / 1000U;
+                    active[slot].deadline.tv_nsec +=
+                        (long)(timeout_ms % 1000U) * 1000000L;
+                    if (active[slot].deadline.tv_nsec >= 1000000000L) {
+                        active[slot].deadline.tv_sec++;
+                        active[slot].deadline.tv_nsec -= 1000000000L;
+                    }
+                    active[slot].request_id = event->request_id;
+                    active[slot].operation = event->operation;
+                    active[slot].occupied = true;
+                } else {
+                    uint8_t ack = 1U;
+                    int slot = find_active_slot(active, event->request_id);
+                    if (slot < 0 ||
+                        active[slot].operation != event->operation) {
+                        cause = "watchdog-protocol";
+                        failed = true;
+                        break;
+                    }
+                    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+                        now.tv_sec > active[slot].deadline.tv_sec ||
+                        (now.tv_sec == active[slot].deadline.tv_sec &&
+                         now.tv_nsec >= active[slot].deadline.tv_nsec)) {
+                        failed_request_id = active[slot].request_id;
+                        failed_operation = active[slot].operation;
+                        cause = "io-timeout";
+                        failed = true;
+                        break;
+                    }
+                    if (publish_watchdog_completion(state, event) != 0) {
+                        cause = "completion-publication";
+                        failed = true;
+                        break;
+                    }
+                    /* The last completion of a batch rings the doorbell and is
+                     * acknowledged; earlier ones ring it every NOTIFY_EVERY
+                     * completions so RustOS can consume a long batch while it
+                     * is still running instead of only at its end. */
+                    if (event->begin == 0U) {
+                        unnotified = 0U;
+                        if (notify_host(&state->transport) != 0 ||
+                            send(event_fd, &ack, 1, MSG_NOSIGNAL) != 1) {
+                            cause = "completion-publication";
+                            failed = true;
+                            break;
+                        }
+                    } else if (++unnotified >= COMPLETION_NOTIFY_EVERY) {
+                        unnotified = 0U;
+                        if (notify_host(&state->transport) != 0) {
+                            cause = "completion-publication";
+                            failed = true;
+                            break;
+                        }
+                    }
+                    active[slot].occupied = false;
+                    active[slot].request_id = 0U;
                 }
-                active.request_id = 0U;
             }
+            if (failed)
+                break;
         }
     }
     atomic_store_explicit(state->quarantined, true, memory_order_release);
     withdraw_ready(state);
     relay_log("rustos-dvm-block: quarantine generation=%" PRIu64
               " request_id=%" PRIu64 " operation=%u cause=%s outcome=unknown quiescence=unproven\n",
-              state->header.generation, active.request_id, active.operation, cause);
+              state->header.generation, failed_request_id, failed_operation, cause);
     (void)kill(worker, SIGKILL);
     close(event_fd);
     /* Keep lock and mappings pinned. Hostd must not restart/reassign this
@@ -2644,6 +3840,158 @@ static int selftest_write_fast_paths(void)
     return 0;
 }
 
+static int selftest_uring_slots_and_batch(void)
+{
+    uint64_t mask = 0U;
+    uint32_t s0 = 99U, s1 = 99U, s2 = 99U;
+
+    if (!uring_alloc_slots(&mask, 4U, &s0) || s0 != 0U)
+        return -1;
+    if (!uring_alloc_slots(&mask, 8U, &s1) || s1 != 4U)
+        return -1;
+    uring_free_slots(&mask, s0, 4U);
+    if (!uring_alloc_slots(&mask, 5U, &s2) || s2 != 12U)
+        return -1;
+    if (!uring_alloc_slots(&mask, 4U, &s0) || s0 != 0U)
+        return -1;
+    uring_free_slots(&mask, 0U, 4U);
+    uring_free_slots(&mask, 4U, 8U);
+    uring_free_slots(&mask, 12U, 5U);
+    if (mask != 0U)
+        return -1;
+    if (!uring_alloc_slots(&mask, 64U, &s0) || s0 != 0U || mask != UINT64_MAX)
+        return -1;
+    if (uring_alloc_slots(&mask, 1U, &s1))
+        return -1;
+    uring_free_slots(&mask, 0U, 64U);
+    if (mask != 0U)
+        return -1;
+
+#ifdef DVM_BLOCK_HAVE_IO_URING
+    {
+        struct relay_state state;
+        struct read_uring ring;
+        int sockets[2] = {-1, -1};
+        int doorbell[2] = {-1, -1};
+        pid_t sup = -1;
+        int status = 0;
+        FILE *backing = NULL;
+        uint8_t disk_bytes[4U * 4096U];
+        uint64_t req_cons = 0U;
+        uint64_t req_prod = 4U;
+        uint64_t comp_prod = 0U;
+        int rc = -1;
+
+        memset(&state, 0, sizeof(state));
+        memset(&ring, 0, sizeof(ring));
+        ring.fd = -1;
+        state.transport.base = mmap(NULL, DVM_BLOCK_APERTURE_BYTES,
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        state.transport.bytes = DVM_BLOCK_APERTURE_BYTES;
+        state.quarantined = mmap(NULL, sizeof(*state.quarantined),
+                                 PROT_READ | PROT_WRITE,
+                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (state.transport.base == MAP_FAILED ||
+            state.quarantined == MAP_FAILED)
+            goto uring_out;
+        atomic_init(state.quarantined, false);
+        backing = tmpfile();
+        if (backing == NULL)
+            goto uring_out;
+        for (size_t i = 0U; i < sizeof(disk_bytes); i++)
+            disk_bytes[i] = (uint8_t)((i * 31U + 7U) & 0xffU);
+        if (pwrite(fileno(backing), disk_bytes, sizeof(disk_bytes), 0) !=
+            (ssize_t)sizeof(disk_bytes))
+            goto uring_out;
+        state.devices[0].fd = fileno(backing);
+        state.header.queue_depth = DVM_BLOCK_QUEUE_DEPTH;
+        state.header.data_slot_bytes = DVM_BLOCK_DATA_SLOT_BYTES;
+        state.header.generation = 7U;
+        state.header.capacity_sectors = 128U;
+        state.header.logical_block_size = 4096U;
+        state.header.physical_block_size = 4096U;
+        state.header.features = DVM_BLOCK_FEATURE_FLUSH;
+        state.header.flags =
+            DVM_BLOCK_FLAG_RUSTOS_READY | DVM_BLOCK_FLAG_DVM_READY;
+
+        if (!read_uring_ensure(&ring, &state)) {
+            /* Environment disallows io_uring: fallback path is valid. */
+            rc = 0;
+            goto uring_out;
+        }
+        /* Queue 3 contiguous reads (coalesced into 1 SQE) + 1 non-contiguous
+         * read (2nd SQE, re-reading sector 0), and supervise them with batched
+         * watchdog events. */
+        put_request(&state, 0U, 7U, DVM_BLOCK_OP_READ, 0U, 4096U);
+        put_request(&state, 1U, 7U, DVM_BLOCK_OP_READ, 8U, 4096U);
+        put_request(&state, 2U, 7U, DVM_BLOCK_OP_READ, 16U, 4096U);
+        put_request(&state, 3U, 7U, DVM_BLOCK_OP_READ, 0U, 4096U);
+        store_cursor(state.transport.base, REQUEST_PRODUCER_OFFSET, 4U,
+                     __ATOMIC_RELEASE);
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+                       sockets) != 0 ||
+            pipe(doorbell) != 0)
+            goto uring_out;
+        state.transport.uio_fd = doorbell[1];
+        sup = fork();
+        if (sup < 0)
+            goto uring_out;
+        if (sup == 0) {
+            close(sockets[1]);
+            supervise_worker(&state, sockets[0], getppid(), 5000U);
+            _exit(2);
+        }
+        close(sockets[0]);
+        sockets[0] = -1;
+        state.watchdog_fd = sockets[1];
+        if (drain_reads_uring(&state, &ring, &req_cons, &req_prod,
+                              DVM_BLOCK_QUEUE_DEPTH, &comp_prod) != 0)
+            goto uring_out;
+        if (req_cons != 4U || comp_prod != 4U ||
+            load_cursor(state.transport.base, REQUEST_CONSUMER_OFFSET,
+                        __ATOMIC_ACQUIRE) != 4U ||
+            load_cursor(state.transport.base, COMPLETION_PRODUCER_OFFSET,
+                        __ATOMIC_ACQUIRE) != 4U)
+            goto uring_out;
+        for (uint32_t s = 0U; s < 4U; s++) {
+            const volatile uint8_t *slot =
+                state.transport.base + DVM_BLOCK_DATA_OFFSET +
+                (uint64_t)s * DVM_BLOCK_DATA_SLOT_BYTES;
+            size_t expect_off = (s == 3U) ? 0U : (size_t)s * 4096U;
+            if (memcmp((const void *)slot, disk_bytes + expect_off,
+                       4096U) != 0)
+                goto uring_out;
+        }
+        rc = 0;
+uring_out:
+        if (sup > 0) {
+            (void)kill(sup, SIGKILL);
+            (void)waitpid(sup, &status, 0);
+        }
+        if (sockets[0] >= 0)
+            close(sockets[0]);
+        if (sockets[1] >= 0)
+            close(sockets[1]);
+        if (doorbell[0] >= 0)
+            close(doorbell[0]);
+        if (doorbell[1] >= 0)
+            close(doorbell[1]);
+        read_uring_destroy(&ring);
+        if (backing != NULL)
+            fclose(backing);
+        if (state.transport.base != NULL &&
+            state.transport.base != MAP_FAILED)
+            munmap((void *)state.transport.base, DVM_BLOCK_APERTURE_BYTES);
+        if (state.quarantined != NULL && state.quarantined != MAP_FAILED)
+            munmap(state.quarantined, sizeof(*state.quarantined));
+        if (rc != 0)
+            return -1;
+    }
+#endif
+    return 0;
+}
+
 static int selftest(void)
 {
     struct relay_state state;
@@ -2761,6 +4109,8 @@ static int selftest(void)
     if (selftest_prefetch_plan(&state) != 0)
         goto out;
     if (selftest_quarantine_publication() != 0)
+        goto out;
+    if (selftest_uring_slots_and_batch() != 0)
         goto out;
     result = 0;
 out:

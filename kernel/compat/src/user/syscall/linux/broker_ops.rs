@@ -1,6 +1,11 @@
 // RING3-MIGRATION-REFERENCE START: rootd service capability policy should own
 // broker dispatch admission. Ring0 keeps the syscall demux and capability-gated
 // broker entry substrate.
+// NOTE: Sibling broker files are mounted via `#[path = "..."]` instead of
+// moving them under `broker_ops/` because formal contracts, mutation
+// witnesses, ring-proof mirrors, fault scenarios, and TLA+ specs anchor
+// directly on `kernel/compat/src/user/syscall/linux/*_broker_ops.rs`.
+// Keep these paths stable unless migrating `formal/` in the same change.
 use super::*;
 
 #[path = "app_buffer_broker_ops.rs"]
@@ -10,7 +15,7 @@ use app_buffer_broker_ops::*;
 #[path = "clean_cache_ops.rs"]
 mod clean_cache_ops;
 #[path = "device_broker_ops.rs"]
-mod device_broker_ops;
+pub(in crate::user::syscall::linux) mod device_broker_ops;
 #[path = "early_system_broker_ops.rs"]
 mod early_system_broker_ops;
 #[path = "entropy_broker_ops.rs"]

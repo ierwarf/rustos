@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod linux_types;
 pub mod snapshot_retire;
 pub mod locks;
+pub mod lookup;
 pub mod lru;
 pub mod mount_ready;
 pub mod mount_table;

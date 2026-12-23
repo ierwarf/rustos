@@ -39,7 +39,7 @@ use rustos_user_abi::performance::IPC_BOOT_CONTROL_HARD_LIMIT_MS;
 use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR,
     COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_SNAPSHOT_BATCH, COMMERCIAL_MAX_ROOTD_OP_POST_INIT_LEASE_RECLAIM_IDL,
-    COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL, COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT,
+    COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL,
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse,
     IPC_SERVICE_INITD, IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD,
     IPC_SERVICE_ROOTD,
@@ -64,6 +64,7 @@ mod scheduling_context;
 
 use scheduling_context::request_scheduling_context_authority;
 mod boot_order;
+mod spawn_cohort;
 mod bootstrap_barrier;
 mod endpoint_admission;
 
@@ -337,7 +338,8 @@ fn main() {
         }
         let now = Instant::now();
         let mut launched_this_round = false;
-        for entry in startup_entries.iter() {
+        let mut entries = startup_entries.iter().peekable();
+        while let Some(entry) = entries.next() {
             if !runtime_deps_satisfied(
                 &entry.runtime_deps,
                 &ready_packages,
@@ -355,149 +357,168 @@ fn main() {
                         &mut ready_packages,
                         &mut launched_once_packages,
                         &mut defer_secondary_services_until,
-                        parent_deadline, &mut initially_admitted,
+                        parent_deadline,
+                        &mut initially_admitted,
                     );
                 }
                 settle_bootstrap_endpoint_barrier(
                     &mut running,
                     &mut ready_packages,
                     &mut launched_once_packages,
-                    parent_deadline, &mut initially_admitted,
+                    parent_deadline,
+                    &mut initially_admitted,
                 );
             }
-            if !launch_gate_satisfied(entry.exec.as_str(), &running) {
+            // Both candidates must pass the same gates against the same
+            // admitted dependency snapshot. Never speculate past a consumer.
+            let eligible = |candidate: &StartupLaunchEntry| {
+                let exec = candidate.exec.as_str();
+                let blocked = rootd_service_id_for_exec(exec).is_some_and(|id| {
+                    // Neither an untrusted rollback nor an older PID awaiting
+                    // adoption may be replaced by a fresh auto-launch.
+                    update_recovery.blocks_auto_launch(id) || rootd_lease_recovery.recovering(id)
+                });
+                !blocked
+                    && !spawned_packages.contains(&candidate.package_id)
+                    && (candidate.restart
+                        || !launched_once_packages.contains(&candidate.package_id))
+                    && !retry_state
+                        .get(exec)
+                        .is_some_and(|state| now < state.next_attempt)
+                    && !secondary_service_deferred(exec, now, defer_secondary_services_until)
+                    && runtime_deps_satisfied(
+                        &candidate.runtime_deps,
+                        &ready_packages,
+                        &launched_once_packages,
+                    )
+                    && launch_gate_satisfied(exec, &running)
+            };
+            if !eligible(entry) {
                 continue;
             }
-            if secondary_service_deferred(entry.exec.as_str(), now, defer_secondary_services_until)
-            {
-                continue;
-            }
-
-            if retry_state
-                .get(entry.exec.as_str())
-                .is_some_and(|state| now < state.next_attempt)
-            {
-                continue;
-            }
-
-            if rootd_service_id_for_exec(entry.exec.as_str())
-                .is_some_and(|service_id| update_recovery.blocks_auto_launch(service_id))
-            {
-                // A candidate failed its supervised trial, but no trusted
-                // restored previous image was admitted. Never restart an
-                // arbitrary current path and mislabel it as a rollback.
-                continue;
-            }
-
-            if rootd_service_id_for_exec(entry.exec.as_str())
-                .is_some_and(|service_id| rootd_lease_recovery.recovering(service_id))
-            {
-                // rootd has an older admitted PID whose exact endpoint is
-                // still within the bounded adoption window.  Do not create a
-                // duplicate service or overwrite its authority lease.
-                continue;
-            }
-
-            if entry.restart {
-                if spawned_packages.contains(&entry.package_id) {
-                    continue;
-                }
-            } else if spawned_packages.contains(&entry.package_id)
-                || launched_once_packages.contains(entry.package_id.as_str())
-            {
-                continue;
-            }
-
-            if pending_activations.len() == LOADER_ACTIVATE_BATCH_MAX_TARGETS {
+            let partner = entries.next_if(|next| {
+                parent_deadline.is_some()
+                    && spawn_cohort::independent(entry, next)
+                    && !retry_state.contains_key(&entry.exec)
+                    && !retry_state.contains_key(&next.exec)
+                    && eligible(next)
+            });
+            let cohort_size = 1 + usize::from(partner.is_some());
+            if pending_activations.len() + cohort_size > LOADER_ACTIVATE_BATCH_MAX_TARGETS {
                 activate_pending_services(
                     &mut pending_activations,
                     &mut running,
                     &mut ready_packages,
                     &mut launched_once_packages,
                     &mut defer_secondary_services_until,
-                    parent_deadline, &mut initially_admitted,
+                    parent_deadline,
+                    &mut initially_admitted,
                 );
             }
             let entry_deadline = parent_deadline;
-            match spawn_exec(entry.exec.as_str(), &init_env, entry_deadline) {
-                Ok(pid) => {
-                    running.insert(
-                        pid,
-                        RunningService {
-                            package_id: entry.package_id.clone(),
-                            exec: entry.exec.clone(),
-                            restart: entry.restart,
-                            endpoint_ready: false,
-                        },
-                    );
-                    CHILD_HUB.note_spawn();
-                    spawned_packages.insert(entry.package_id.clone());
-                    if let Some(retry) = retry_state.get_mut(entry.exec.as_str()) {
-                        retry.note_spawned(Instant::now());
+            let cohort = spawn_cohort::launch(entry, partner, &init_env, entry_deadline);
+            // Take custody of every suspended child before any fallible lease
+            // report. Failure on the first must also withdraw its sibling.
+            pending_activations.extend(
+                cohort
+                    .iter()
+                    .filter_map(|(_, result)| result.as_ref().ok().copied()),
+            );
+            for (entry, result) in cohort {
+                let pid = match result {
+                    Ok(pid) => pid,
+                    Err(err) => {
+                        if entry_deadline.is_some_and(|end| Instant::now() >= end) {
+                            let mut pids = running.keys().copied().collect::<BTreeSet<_>>();
+                            pids.extend(pending_activations.iter().copied());
+                            fail_closed_after_children_cleanup(
+                                &Vec::from_iter(pids),
+                                &format!(
+                                    "initd: fatal startup timeout v=1 phase=spawn exec={} errno={}",
+                                    entry.exec,
+                                    libc::ETIMEDOUT
+                                ),
+                            );
+                        }
+                        observability_client::error!(
+                            "initd",
+                            service,
+                            "launch {} failed: errno={err}",
+                            entry.exec
+                        );
+                        record_launch_failure(&mut retry_state, entry.exec.as_str(), "spawn", err);
+                        continue;
                     }
-                    pending_activations.push(pid);
-                    if let Err(err) = report_rootd_service_lease(entry.exec.as_str(), pid, entry_deadline) {
-                        if entry_deadline.is_none()
-                            && lease_reconciliation::is_slow_peer_errno(err)
-                        {
-                            // rootd is slow, not gone. initd stays up; this
-                            // unreported child is withdrawn (it holds no
-                            // authority without a lease) and relaunched after
-                            // a backoff that does not spend the crash budget.
-                            boot_line(&format!(
+                };
+                running.insert(
+                    pid,
+                    RunningService {
+                        package_id: entry.package_id.clone(),
+                        exec: entry.exec.clone(),
+                        restart: entry.restart,
+                        endpoint_ready: false,
+                    },
+                );
+                CHILD_HUB.note_spawn();
+                spawned_packages.insert(entry.package_id.clone());
+                if let Some(retry) = retry_state.get_mut(entry.exec.as_str()) {
+                    retry.note_spawned(Instant::now());
+                }
+                if let Err(err) =
+                    report_rootd_service_lease(entry.exec.as_str(), pid, entry_deadline)
+                {
+                    if entry_deadline.is_none() && lease_reconciliation::is_slow_peer_errno(err) {
+                        // rootd is slow, not gone. initd stays up; this
+                        // unreported child is withdrawn (it holds no
+                        // authority without a lease) and relaunched after
+                        // a backoff that does not spend the crash budget.
+                        boot_line(&format!(
                                 "initd: rootd lease report timed out exec={} pid={pid} errno={err} degraded=1 action=withdraw-and-retry",
                                 entry.exec
                             ));
-                            withdraw_unreported_child(pid, entry.exec.as_str(), &mut running, &mut retry_state, &mut pending_activations, &mut spawned_packages);
-                            continue;
-                        }
-                        if entry_deadline.is_some() {
-                            fail_closed_after_children_cleanup(&pending_activations, &format!("initd: fatal startup failure v=1 phase=lease-report exec={} pid={pid} errno={err}", entry.exec));
-                        }
-                        fail_closed_after_children_cleanup(
-                            &pending_activations,
-                            &format!(
-                                "initd: fatal rootd lease report failed exec={} pid={pid} errno={err}",
-                                entry.exec
-                            ),
-                        );
-                    }
-                    boot_line(&format!(
-                        "initd: rootd lease report ok exec={} pid={pid}",
-                        entry.exec
-                    ));
-                    if requires_immediate_activation_after_spawn(entry.exec.as_str()) {
-                        // Runtimed owns the immutable early-image UI path and
-                        // is independent of storaged. Publish it immediately
-                        // so uiserver preparation overlaps the following
-                        // DVM-storage child preparation instead of waiting in
-                        // the same atomic activation cohort. Dependency-bound
-                        // cohorts still use the normal batch below.
-                        activate_pending_services(
-                            &mut pending_activations,
+                        withdraw_unreported_child(
+                            pid,
+                            entry.exec.as_str(),
                             &mut running,
-                            &mut ready_packages,
-                            &mut launched_once_packages,
-                            &mut defer_secondary_services_until,
-                            parent_deadline, &mut initially_admitted,
+                            &mut retry_state,
+                            &mut pending_activations,
+                            &mut spawned_packages,
                         );
+                        continue;
                     }
-                    launched_this_round = true;
-                    continue;
-                }
-                Err(err) => {
-                    if entry_deadline.is_some_and(|end| Instant::now() >= end) {
-                        let pids = running.keys().copied().collect::<Vec<_>>();
-                        fail_closed_after_children_cleanup(&pids, &format!("initd: fatal startup timeout v=1 phase=spawn exec={} errno={}", entry.exec, libc::ETIMEDOUT));
+                    if entry_deadline.is_some() {
+                        fail_closed_after_children_cleanup(&pending_activations, &format!("initd: fatal startup failure v=1 phase=lease-report exec={} pid={pid} errno={err}", entry.exec));
                     }
-                    observability_client::error!(
-                        "initd",
-                        service,
-                        "launch {} failed: errno={err}",
-                        entry.exec
+                    fail_closed_after_children_cleanup(
+                        &pending_activations,
+                        &format!(
+                            "initd: fatal rootd lease report failed exec={} pid={pid} errno={err}",
+                            entry.exec
+                        ),
                     );
-                    record_launch_failure(&mut retry_state, entry.exec.as_str(), "spawn", err);
                 }
+                boot_line(&format!(
+                    "initd: rootd lease report ok exec={} pid={pid}",
+                    entry.exec
+                ));
+                if requires_immediate_activation_after_spawn(entry.exec.as_str()) {
+                    // Runtimed owns the immutable early-image UI path and
+                    // is independent of storaged. Publish it immediately
+                    // so uiserver preparation overlaps the following
+                    // DVM-storage child preparation instead of waiting in
+                    // the same atomic activation cohort. Dependency-bound
+                    // cohorts still use the normal batch below.
+                    activate_pending_services(
+                        &mut pending_activations,
+                        &mut running,
+                        &mut ready_packages,
+                        &mut launched_once_packages,
+                        &mut defer_secondary_services_until,
+                        parent_deadline,
+                        &mut initially_admitted,
+                    );
+                }
+                launched_this_round = true;
             }
         }
 
@@ -1299,8 +1320,7 @@ fn fail_closed_after_children_cleanup(pids: &[i32], message: &str) -> ! {
     fail_closed(message)
 }
 
-fn spawn_exec(exec_path: &str, env: &[CString], deadline: Option<Instant>) -> Result<i32, i32> {
-    boot_line(&format!("initd: spawn begin exec={exec_path}"));
+fn live_loader_endpoint() -> Result<u64, i32> {
     // Use the endpoint that actually passed the live check. Testing readiness
     // and then consulting an old cached endpoint can select another generation.
     let status = service_ready_status(IPC_SERVICE_LOADERD);
@@ -1315,6 +1335,16 @@ fn spawn_exec(exec_path: &str, env: &[CString], deadline: Option<Instant>) -> Re
         )),
     };
     LOADER_ENDPOINT_CACHE.store(endpoint, Ordering::Relaxed);
+    Ok(endpoint)
+}
+
+fn spawn_exec(
+    endpoint: u64,
+    exec_path: &str,
+    env: &[CString],
+    deadline: Option<Instant>,
+) -> Result<i32, i32> {
+    boot_line(&format!("initd: spawn begin exec={exec_path}"));
     let argv = [CString::new(exec_path).map_err(|_| libc::EINVAL)?];
     let mut request = build_loader_spawn_request(exec_path, &argv, env, deadline)?;
     boot_line(&format!("initd: loader call begin exec={exec_path} endpoint={endpoint}"));

@@ -34,7 +34,6 @@ use super::{
 };
 
 const ELF_DYN_LOAD_BASE: u64 = paging::USER_SPACE_BASE + 0x0040_0000;
-const ELF_INTERP_LOAD_BASE: u64 = paging::USER_SPACE_BASE + (1 << 37);
 const ELF_RELOC_X86_64_RELATIVE: u32 = 8;
 const ELF_RELOC_X86_64_IRELATIVE: u32 = 37;
 const LINUX_STACK_RANDOM_BYTES: usize = 16;
@@ -109,8 +108,7 @@ pub(super) fn load_elf(image: &[u8]) -> Result<LoadedProcessImage, ProcessLoadEr
     validate_elf_kind(image)?;
     let header = validate_elf_header(image)?;
     let elf = ElfFile::new(image).map_err(ProcessLoadError::InvalidElf)?;
-    let interpreter_path = elf_interpreter_path(image, &elf)?;
-    let runtime_search_paths = elf_runtime_search_paths(image, &elf)?;
+    ensure_no_elf_interpreter(&elf)?;
     let load_bias = choose_elf_load_bias(&elf, header.image_type, ELF_DYN_LOAD_BASE)?;
     let mut address_space = ProcessAddressSpace::new()?;
     let mut image_mappings = Vec::new();
@@ -128,44 +126,11 @@ pub(super) fn load_elf(image: &[u8]) -> Result<LoadedProcessImage, ProcessLoadEr
         &mut mapped_page_ranges,
         &mut loaded_segments,
         &mut image_mappings,
-        interpreter_path.is_none(),
+        true,
     )?;
 
-    let interpreter_path_owned = interpreter_path.clone();
     let (entry, interpreter_base, max_loaded_end) =
-        if let Some(interpreter_path) = interpreter_path.as_deref() {
-            let interpreter_image = load_interpreter_image(interpreter_path)?;
-            validate_elf_kind(interpreter_image.as_slice())?;
-            let interpreter_header = validate_elf_header(interpreter_image.as_slice())?;
-            let interpreter_elf =
-                ElfFile::new(interpreter_image.as_slice()).map_err(ProcessLoadError::InvalidElf)?;
-            ensure_no_elf_interpreter(&interpreter_elf)?;
-            let interpreter_load_bias = choose_elf_load_bias(
-                &interpreter_elf,
-                interpreter_header.image_type,
-                ELF_INTERP_LOAD_BASE,
-            )?;
-            let interpreter = map_elf_image(
-                &interpreter_elf,
-                &interpreter_header,
-                interpreter_image.as_slice(),
-                interpreter_header.image_type,
-                interpreter_load_bias,
-                LinuxImageMappingPathKind::Interpreter,
-                &mut address_space,
-                &mut mapped_page_ranges,
-                &mut loaded_segments,
-                &mut image_mappings,
-                false,
-            )?;
-            (
-                interpreter.entry,
-                interpreter.load_bias,
-                main_image.max_loaded_end.max(interpreter.max_loaded_end),
-            )
-        } else {
-            (main_image.entry, 0, main_image.max_loaded_end)
-        };
+        (main_image.entry, 0, main_image.max_loaded_end);
 
     let mut linux_image = build_linux_process_image(
         &elf,
@@ -175,14 +140,12 @@ pub(super) fn load_elf(image: &[u8]) -> Result<LoadedProcessImage, ProcessLoadEr
         max_loaded_end,
         main_image.entry.as_u64(),
         interpreter_base,
-        interpreter_path_owned,
+        None,
         image_mappings,
-        runtime_search_paths,
+        Vec::new(),
     )?;
 
-    if linux_image.interpreter_path.is_none() {
-        reserve_bootstrap_heap(&mut address_space, &mut linux_image)?;
-    }
+    reserve_bootstrap_heap(&mut address_space, &mut linux_image)?;
 
     Ok(LoadedProcessImage {
         // abi(identity): the image format decides the ABI of the process it creates
@@ -253,7 +216,7 @@ fn ensure_no_elf_interpreter(elf: &ElfFile<'_>) -> Result<(), ProcessLoadError> 
         let ph_type = ph.get_type().map_err(ProcessLoadError::InvalidElf)?;
         if ph_type == ProgramType::Interp {
             return Err(ProcessLoadError::InvalidElf(
-                "nested ELF interpreters are not supported",
+                "dynamic ELF interpreters require loaderd",
             ));
         }
     }
@@ -323,44 +286,6 @@ fn validate_entry_point(
         ));
     }
     Ok(VirtAddr::new(entry))
-}
-
-fn elf_interpreter_path(
-    image: &[u8],
-    elf: &ElfFile<'_>,
-) -> Result<Option<String>, ProcessLoadError> {
-    for ph in elf.program_iter() {
-        let ph_type = ph.get_type().map_err(ProcessLoadError::InvalidElf)?;
-        if ph_type != ProgramType::Interp {
-            continue;
-        }
-
-        let offset = usize::try_from(ph.offset())
-            .map_err(|_| ProcessLoadError::InvalidElf("PT_INTERP file offset is out of range"))?;
-        let size = usize::try_from(ph.file_size())
-            .map_err(|_| ProcessLoadError::InvalidElf("PT_INTERP size is out of range"))?;
-        let bytes = image
-            .get(
-                offset
-                    ..offset
-                        .checked_add(size)
-                        .ok_or(ProcessLoadError::InvalidElf("PT_INTERP bounds overflow"))?,
-            )
-            .ok_or(ProcessLoadError::InvalidElf("PT_INTERP is truncated"))?;
-        let nul = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .ok_or(ProcessLoadError::InvalidElf(
-                "PT_INTERP path is not terminated",
-            ))?;
-        let raw_path = core::str::from_utf8(&bytes[..nul])
-            .map_err(|_| ProcessLoadError::InvalidElf("PT_INTERP path is not valid UTF-8"))?;
-        let normalized = vfs::normalize_kernel_path(raw_path)
-            .map_err(|_| ProcessLoadError::InvalidElf("PT_INTERP path is invalid"))?;
-        return Ok(Some(normalized));
-    }
-
-    Ok(None)
 }
 
 #[allow(
@@ -588,9 +513,6 @@ pub(super) fn build_runtime_profile(
     for entry in &image.runtime_search_paths {
         for path in expand_runtime_search_entry(entry.as_str(), launch.exec_path) {
             profile.allow_loader_search_dir(path.as_str());
-            if runtime_access_dir_allowed(path.as_str(), launch.exec_path) {
-                profile.allow_kernel_runtime_access_dir(path.as_str());
-            }
         }
     }
 
@@ -847,33 +769,6 @@ fn program_header_table_addr(
     ))
 }
 
-fn runtime_access_dir_allowed(path: &str, exec_path: &str) -> bool {
-    is_under_trusted_runtime_root(path) || is_exec_private_runtime_dir(path, exec_path)
-}
-
-fn is_under_trusted_runtime_root(path: &str) -> bool {
-    ["/lib", "/lib64", "/usr/lib", "/usr/lib64"]
-        .iter()
-        .any(|root| path == *root || path_is_under_directory(path, root))
-}
-
-fn is_exec_private_runtime_dir(path: &str, exec_path: &str) -> bool {
-    let Some(exec_dir) = exec_path.rsplit_once('/').map(|(dir, _)| dir) else {
-        return false;
-    };
-    path == exec_dir || path_is_under_directory(path, exec_dir)
-}
-
-fn path_is_under_directory(path: &str, directory: &str) -> bool {
-    if directory == "/" {
-        return path.starts_with('/') && path.len() > 1;
-    }
-
-    path.strip_prefix(directory)
-        .map(|suffix| suffix.starts_with('/'))
-        .unwrap_or(false)
-}
-
 fn apply_elf_dynamic_relocations(
     elf: &ElfFile<'_>,
     image: &[u8],
@@ -992,99 +887,6 @@ fn parse_elf_dynamic_relocations(
     }
 
     Ok(Some(info))
-}
-
-fn elf_runtime_search_paths(
-    image: &[u8],
-    elf: &ElfFile<'_>,
-) -> Result<Vec<String>, ProcessLoadError> {
-    let Some(dynamic_segment) = elf.program_iter().find(|ph| {
-        ph.get_type()
-            .map(|kind| kind == ProgramType::Dynamic)
-            .unwrap_or(false)
-    }) else {
-        return Ok(Vec::new());
-    };
-
-    let entries = match dynamic_segment
-        .get_data(elf)
-        .map_err(ProcessLoadError::InvalidElf)?
-    {
-        SegmentData::Dynamic64(entries) => entries,
-        _ => {
-            return Err(ProcessLoadError::InvalidElf(
-                "dynamic segment is not 64-bit",
-            ));
-        }
-    };
-
-    let mut strtab_addr = 0_u64;
-    let mut strtab_size = 0_u64;
-    let mut rpath_offset = None;
-    let mut runpath_offset = None;
-    for entry in entries {
-        match entry.get_tag().map_err(ProcessLoadError::InvalidElf)? {
-            DynamicTag::StrTab => {
-                strtab_addr = entry.get_ptr().map_err(ProcessLoadError::InvalidElf)?;
-            }
-            DynamicTag::StrSize => {
-                strtab_size = entry.get_val().map_err(ProcessLoadError::InvalidElf)?;
-            }
-            DynamicTag::RPath => {
-                rpath_offset = Some(entry.get_val().map_err(ProcessLoadError::InvalidElf)?);
-            }
-            DynamicTag::RunPath => {
-                runpath_offset = Some(entry.get_val().map_err(ProcessLoadError::InvalidElf)?);
-            }
-            DynamicTag::Null => break,
-            _ => {}
-        }
-    }
-
-    let Some(search_offset) = runpath_offset.or(rpath_offset) else {
-        return Ok(Vec::new());
-    };
-    if strtab_addr == 0 || strtab_size == 0 {
-        return Err(ProcessLoadError::InvalidElf(
-            "dynamic string table metadata is incomplete",
-        ));
-    }
-
-    let strtab = elf_file_slice_from_virtual_address(
-        image,
-        elf,
-        strtab_addr,
-        usize::try_from(strtab_size)
-            .map_err(|_| ProcessLoadError::InvalidElf("dynamic string table is too large"))?,
-    )?;
-    let encoded = elf_dynamic_string(
-        strtab,
-        usize::try_from(search_offset)
-            .map_err(|_| ProcessLoadError::InvalidElf("runtime search path offset is invalid"))?,
-    )?;
-
-    let mut paths = Vec::new();
-    for entry in encoded.split(':') {
-        let entry = entry.trim();
-        if entry.is_empty() || paths.iter().any(|current| current == entry) {
-            continue;
-        }
-        paths.push(entry.to_string());
-    }
-    Ok(paths)
-}
-
-fn elf_dynamic_string(strtab: &[u8], offset: usize) -> Result<&str, ProcessLoadError> {
-    let bytes = strtab.get(offset..).ok_or(ProcessLoadError::InvalidElf(
-        "runtime search path offset is outside the string table",
-    ))?;
-    let Some(len) = bytes.iter().position(|&byte| byte == 0) else {
-        return Err(ProcessLoadError::InvalidElf(
-            "dynamic string table entry is not terminated",
-        ));
-    };
-    core::str::from_utf8(&bytes[..len])
-        .map_err(|_| ProcessLoadError::InvalidElf("dynamic string table entry is not valid UTF-8"))
 }
 
 fn linux_env_value<'a>(env: &'a [&'a str], key: &str) -> Option<&'a str> {
@@ -1515,16 +1317,6 @@ fn push_stack_bytes(
     Ok(aligned)
 }
 
-fn make_interpreter_load_error(path: &str, error: vfs::VfsError) -> ProcessLoadError {
-    ProcessLoadError::InterpreterLoad {
-        path: path.to_string(),
-        error,
-    }
-}
-
-fn load_interpreter_image(path: &str) -> Result<Vec<u8>, ProcessLoadError> {
-    vfs::read_path_to_vec_for_kernel(path).map_err(|error| make_interpreter_load_error(path, error))
-}
 // RING3-MIGRATION-REFERENCE END: loaderd/procd-owned bootstrap Linux ELF substrate exception.
 
 #[cfg(test)]
@@ -1782,12 +1574,6 @@ mod tests {
                 String::from("/opt/private"),
             ]
         );
-        assert_eq!(
-            profile.kernel_runtime_access_dirs(),
-            &[
-                String::from("/services/uiserver/lib"),
-                String::from("/usr/lib/custom"),
-            ]
-        );
+        assert!(profile.kernel_runtime_access_dirs().is_empty());
     }
 }

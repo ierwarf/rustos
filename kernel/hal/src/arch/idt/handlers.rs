@@ -251,6 +251,48 @@ fn rustos_default_handler_aligned(
     );
 }
 
+/// Reports and retires an already-attempted unhandled user page fault using
+/// the `cr2` latched at exception entry. Calling this directly from
+/// `rustos_try_user_exception` avoids re-reading a hardware `CR2` clobbered by
+/// another task while a file fault was parked and avoids calling the pager
+/// fault handler twice.
+pub(super) fn handle_unhandled_user_page_fault(
+    error_code: Option<u64>,
+    cr2: u64,
+    rip: u64,
+    rsp: u64,
+    cs: u16,
+) -> ! {
+    exception_marker_with(
+        true,
+        14,
+        |vector| crate::debug::println_serialized(format_args!("!EX:{vector:02x}")),
+        emergency_exception_marker,
+    );
+    crate::debug::println_serialized(format_args!(
+        "user exception detail: vector=14 ec={error_code:?} rip={rip:#x} rsp={rsp:#x} cr2={cr2:#x}"
+    ));
+    crate::debug::dump_recent_trace_locations_tail("user-exception", 8);
+    log_page_fault_details(error_code.unwrap_or(0), cr2, rip, rsp);
+    match crate::hooks::retire_current_user_task_due_to_fault(14, error_code, cr2, rip, rsp) {
+        crate::hooks::UserFaultDisposition::Resumed => {
+            emergency_exception_marker(14);
+            panic!(
+                "user-mode #PF handler resumed from terminal retirement: rip={rip:#x}, cs={cs:#x}, cr2={cr2:#x}"
+            );
+        }
+        crate::hooks::UserFaultDisposition::Retired => {
+            crate::hooks::halt_current_retired_task();
+        }
+        crate::hooks::UserFaultDisposition::Unhandled
+        | crate::hooks::UserFaultDisposition::GuardPage => {}
+    }
+    emergency_exception_marker(14);
+    panic!(
+        "user-mode #PF was raised without an active user task: rip={rip:#x}, cs={cs:#x}, cr2={cr2:#x}"
+    );
+}
+
 pub extern "x86-interrupt" fn non_maskable_interrupt_handler(_stack_frame: InterruptStackFrame) {
     // NMI can interrupt the owner of every kernel lock. Keep this leaf free of
     // formatted logging, hook-registry access, process-state access,

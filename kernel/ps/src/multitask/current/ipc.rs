@@ -106,6 +106,15 @@ pub fn demote_current_user_task_to_user_class() -> bool {
     scheduler::current_class::demote()
 }
 
+/// Pre-admits the best-effort `USER_WORKLOAD_DOMAIN` in the scheduler's domain
+/// bank table so early service self-demotions actually rebind off their parent
+/// service domain.
+pub fn pre_admit_user_workload_domain(
+    policy: crate::multitask::SchedulingContextAdmission,
+) -> bool {
+    scheduler::current_class::pre_admit_user_workload_domain(policy)
+}
+
 /// Reports whether `task_id` currently carries the kernel's effective System
 /// class, including a live reply-scoped donation. This value is sampled before
 /// endpoint enqueue; the reply capability remains the authoritative donation

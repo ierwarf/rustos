@@ -77,20 +77,8 @@ pub(super) fn dos_device_letter(name: &str) -> Option<char> {
     }
 }
 
-/// `PROCESS_DEVICEMAP_INFORMATION.Query`: the letter bitmap, then one drive
-/// type per letter (`DRIVE_FIXED` for a volume, `DRIVE_UNKNOWN` otherwise).
-pub(super) const DEVICE_MAP_QUERY_BYTES: usize = 36;
-
-pub(super) fn encode_device_map(map: DriveMap) -> [u8; DEVICE_MAP_QUERY_BYTES] {
-    let mut out = [0_u8; DEVICE_MAP_QUERY_BYTES];
-    out[0..4].copy_from_slice(&map.to_le_bytes());
-    for (index, slot) in out[4..].iter_mut().enumerate().take(26) {
-        if map & (1 << index) != 0 {
-            *slot = DRIVE_FIXED;
-        }
-    }
-    out
-}
+/// `PROCESS_DEVICEMAP_INFORMATION.Query`: shared canonical encoder in `rustos-user-abi`.
+pub(super) use rustos_user_abi::windows::encode_device_map;
 
 /// Entries of the `\??` object directory: one symbolic link per drive.
 pub(super) fn dos_device_entries(map: DriveMap) -> Vec<String> {

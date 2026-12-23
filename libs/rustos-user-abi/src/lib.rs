@@ -195,7 +195,6 @@ mod tests {
 
     #[test]
     fn procd_abi_layout_fits_inline_ipc() {
-        assert_eq!(syscall::IPC_SERVICE_PROCD, 9);
         assert_eq!(syscall::SYS_RUSTOS_PROC_AUTHORIZE_EXEC_BROKER, 0x5255_002a);
         assert!(size_of::<syscall::ProcdIpcRequest>() <= syscall::IPC_MAX_INLINE_BYTES);
         assert!(size_of::<syscall::ProcdIpcResponse>() <= syscall::IPC_MAX_INLINE_BYTES);

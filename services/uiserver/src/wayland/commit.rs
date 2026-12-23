@@ -9,7 +9,7 @@
 //! Mutter a transaction: a commit becomes visible only once its content
 //! dependency is satisfied. Nothing in this file waits on a client fd.
 
-use super::snapshot::{blit_damage, Completion, PremapSpec, Premapped, SnapshotLayout};
+use super::snapshot::{blit_damage, Completion, DamageSnapshot, PremapSpec, Premapped, SnapshotLayout};
 use super::snapshot_queue::{JobId, Refused};
 use super::viewport::{damage_scale, filter_upscale_damage, map_buffer_for_output, ViewportError};
 use super::*;
@@ -319,14 +319,14 @@ impl WaylandState {
                     surface.current_buffer.as_ref().map(|buf| {
                         (
                             buf.clone(),
-                            buf.shared.has_alpha,
+                            surface.buffer_opaque,
                             surface.original_pixels.clone(),
                             surface.original_width,
                             surface.original_height,
                         )
                     })
                 });
-                if let Some((buf, has_alpha, pixels, width, height)) = retained {
+                if let Some((buf, opaque, pixels, width, height)) = retained {
                     if let Some(virgl) = buf.shared.virgl_dmabuf.clone() {
                         if !self.present_virgl(
                             resource,
@@ -344,7 +344,7 @@ impl WaylandState {
                         pixels,
                         width,
                         height,
-                        has_alpha,
+                        opaque,
                         None,
                         &mut outcome,
                     ) {
@@ -471,7 +471,7 @@ impl WaylandState {
                 Arc::new(vec![pixel]),
                 1,
                 1,
-                source.shared.has_alpha,
+                pixel >> 24 == 0xff,
                 None,
                 &mut present_outcome,
             ) {
@@ -615,13 +615,13 @@ impl WaylandState {
             ..Outcome::default()
         };
         match completion.result {
-            Ok(SnapshotPixels::Damage { damage, rows }) => {
+            Ok(SnapshotPixels::Damage(patch)) => {
                 if !self.apply_damage_snapshot(
-                    &flight.resource, &shared, &flight.source, damage, &rows, &mut outcome,
+                    &flight.resource, &shared, &flight.source, &patch, &mut outcome,
                 ) {
                     return;
                 }
-                let bytes = std::mem::size_of_val(rows.as_slice());
+                let bytes = std::mem::size_of_val(patch.rows.as_slice());
                 super::dmabuf::note_snapshot(&flight.source, bytes);
                 // Include the UI-side application of the completed read;
                 // measuring before blit hid copy-on-write and patch costs.
@@ -632,6 +632,7 @@ impl WaylandState {
                 pixels,
                 width,
                 height,
+                opaque,
                 premapped,
             }) => {
                 let bytes = pixels.len().saturating_mul(std::mem::size_of::<u32>());
@@ -641,7 +642,7 @@ impl WaylandState {
                     Arc::new(pixels),
                     width,
                     height,
-                    flight.source.shared.has_alpha,
+                    opaque,
                     premapped,
                     &mut outcome,
                 ) {
@@ -675,10 +676,10 @@ impl WaylandState {
         resource: &wl_surface::WlSurface,
         shared: &Arc<Mutex<WaylandSurfaceState>>,
         source: &BufferData,
-        damage: Rect,
-        rows: &[u32],
+        patch: &DamageSnapshot,
         outcome: &mut Outcome,
     ) -> bool {
+        let damage = patch.damage;
         let Ok(mut surface) = shared.lock() else {
             return false;
         };
@@ -693,7 +694,7 @@ impl WaylandState {
         if aliased {
             surface.pixels = Arc::default();
         }
-        if !blit_damage(&mut surface.original_pixels, width, height, damage, rows) {
+        if !blit_damage(&mut surface.original_pixels, width, height, damage, &patch.rows) {
             if aliased {
                 surface.pixels = surface.original_pixels.clone();
             }
@@ -703,6 +704,9 @@ impl WaylandState {
             );
             return false;
         }
+        // A new attachment may change formats. Even an XRGB patch cannot
+        // certify the untouched pixels of a previously translucent buffer.
+        surface.buffer_opaque &= patch.opaque;
         let physical_damage = match factor {
             Some(1) if (physical_width, physical_height) == (width, height) => {
                 surface.pixels = surface.original_pixels.clone();
@@ -719,7 +723,6 @@ impl WaylandState {
         if let Some(physical_damage) = physical_damage {
             surface.virgl_dmabuf = None;
             surface.current_buffer = Some(source.clone());
-            surface.buffer_opaque = !source.shared.has_alpha;
             surface.last_damage = surface.last_damage.union(physical_damage);
             surface.content_version = next_content_version(surface.content_version);
             outcome.mapped = true;
@@ -731,6 +734,7 @@ impl WaylandState {
         // The output scale can change while the worker is reading. Rebase
         // from the patched original if the new mapping cannot take a patch.
         let original = surface.original_pixels.clone();
+        let opaque = surface.buffer_opaque;
         drop(surface);
         if !self.present_original(
             resource,
@@ -738,7 +742,7 @@ impl WaylandState {
             original,
             width,
             height,
-            source.shared.has_alpha,
+            opaque,
             None,
             outcome,
         ) {
@@ -860,7 +864,7 @@ impl WaylandState {
         original: Arc<Vec<u32>>,
         width: usize,
         height: usize,
-        has_alpha: bool,
+        opaque: bool,
         premapped: Option<Premapped>,
         outcome: &mut Outcome,
     ) -> bool {
@@ -946,7 +950,7 @@ impl WaylandState {
             surface.width = width;
             surface.height = height;
             surface.stride_pixels = width;
-            surface.buffer_opaque = !has_alpha;
+            surface.buffer_opaque = opaque;
             surface.content_version = next_content_version(surface.content_version);
             Self::apply_committed_buffer_frame(
                 &mut surface,

@@ -7,18 +7,24 @@
 //! - **Boundary:** All callers, offsets, lengths, file/volume IDs, and page
 //!   generations come from `VfsPolicy`-authenticated `vfsd` or Ring 0 VFS read
 //!   paths. No paths or filesystem semantics live here.
-//! - **Lifecycle:** Frames grow on demand in 64-frame batches up to 8,192
-//!   frames (32 MiB) and recycle via clock eviction or explicit `retire`. A
-//!   pinned frame cannot be evicted or overwritten until its copyout finishes.
+//! - **Lifecycle:** Frames grow on demand in 64-frame batches up to a dynamic
+//!   ceiling derived from usable physical RAM (8 MiB on tiny guests, 256 MiB at
+//!   4 GiB, capped at 512 MiB), and shrink via `reclaim_clean_pages` /
+//!   `reclaim_under_pressure` when `memory_pressure` or free-frame watermarks
+//!   report low memory. Hash buckets grow dynamically (power of 2, load <= 0.5).
+//!   A pinned frame cannot be evicted, reclaimed, or overwritten until its
+//!   copyout finishes.
 //! - **Concurrency:** One `spin::Mutex<CacheState>`; never held across frame
-//!   allocation, user copyin/copyout, DVM checks, or service lease lookups.
-//! - **Failure:** Allocation pressure caps growth cleanly; stale proof/epoch,
-//!   active `inotify` watches, or retired generations fail closed to `Miss` so
-//!   reads fall back to `vfsd`.
+//!   allocation/free, bucket allocation, `memory_pressure` checks, user
+//!   copyin/copyout, DVM checks, or service lease lookups.
+//! - **Failure:** Allocation pressure caps growth cleanly and reclaims unpinned
+//!   clean pages without touching dirty or pinned pages; stale proof/epoch,
+//!   active `inotify` watches, dirty files, or retired generations fail closed
+//!   to `Miss` so reads fall back to `vfsd` / `pagerd`.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 #[path = "vfs_clean_cache_identity.rs"]
@@ -26,16 +32,146 @@ mod identity;
 use identity::{DirtyIdentity, dirty_identity_allows_rebind};
 
 pub(crate) const PAGE_SIZE: usize = 4096;
-pub(crate) const MAX_CLEAN_PAGES: usize = 8192;
+pub(crate) const MIN_CLEAN_PAGES: usize = 2048; // 8 MiB floor for tiny RAM guests.
+pub(crate) const DEFAULT_CLEAN_PAGES: usize = 8192; // 32 MiB fallback when usable RAM is unknown/tests.
+pub(crate) const HARD_MAX_CLEAN_PAGES: usize = 131_072; // 512 MiB hard ceiling.
 pub(crate) const MAX_DIRTY_PAGES: usize = 2048;
 const SLAB_ALLOC_PAGES: usize = 64;
-const BUCKET_COUNT: usize = 16384; // Power of 2, load <= 0.5 for 8,192 frames.
+const RECLAIM_BATCH: usize = 256;
+const INITIAL_BUCKET_COUNT: usize = 1024; // Power of 2; grows dynamically to keep load <= 0.5.
 const EMPTY_BUCKET: u32 = u32::MAX;
 const NO_SLOT: u32 = u32::MAX;
 const PIN_BATCH: usize = 64;
 const DRAIN_BATCH: usize = rustos_user_abi::syscall::VFS_CLEAN_CACHE_MAX_DRAIN_PAGES;
 const MAX_RETIRED_TOMBSTONES: usize = 1024;
+#[cfg(test)]
+const MIB: u64 = 1024 * 1024;
 static POOL_AT_CAPACITY: AtomicBool = AtomicBool::new(false);
+static CACHED_MAX_CLEAN_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Dynamic clean-page ceiling derived from total usable physical RAM:
+/// 1/16 of usable RAM rounded down to a `SLAB_ALLOC_PAGES` multiple, clamped
+/// to `[MIN_CLEAN_PAGES, HARD_MAX_CLEAN_PAGES]` (8 MiB ..= 512 MiB).
+/// - < 256 MiB: 2,048 pages (8 MiB)
+/// - 256 MiB: 4,096 pages (16 MiB)
+/// - 512 MiB: 8,192 pages (32 MiB)
+/// - 1 GiB: 16,384 pages (64 MiB)
+/// - 2 GiB: 32,768 pages (128 MiB)
+/// - 4 GiB: 65,536 pages (256 MiB)
+/// - >= 8 GiB: 131,072 pages (512 MiB)
+pub(crate) fn max_clean_pages_for_usable(usable_bytes: u64) -> usize {
+    if usable_bytes == 0 {
+        return DEFAULT_CLEAN_PAGES;
+    }
+    let raw = usable_bytes / (16 * PAGE_SIZE as u64);
+    let clamped = usize::try_from(raw)
+        .unwrap_or(HARD_MAX_CLEAN_PAGES)
+        .clamp(MIN_CLEAN_PAGES, HARD_MAX_CLEAN_PAGES);
+    (clamped / SLAB_ALLOC_PAGES) * SLAB_ALLOC_PAGES
+}
+
+#[inline]
+const fn bucket_count_for(slot_capacity: usize) -> usize {
+    let min_for_load = slot_capacity.saturating_mul(2);
+    let base = if min_for_load < INITIAL_BUCKET_COUNT {
+        INITIAL_BUCKET_COUNT
+    } else {
+        min_for_load
+    };
+    base.next_power_of_two()
+}
+
+/// Computes how many *additional* frames may be allocated right now without
+/// exceeding the usable-RAM ceiling or eating into `2 * min_free_bytes`.
+pub(crate) fn compute_additional_growth_pages(
+    backed_frames: usize,
+    usable_bytes: u64,
+    free_bytes: u64,
+    min_free_bytes: u64,
+) -> usize {
+    let ceiling = max_clean_pages_for_usable(usable_bytes);
+    let cap_headroom = ceiling.saturating_sub(backed_frames);
+    if cap_headroom == 0 || (free_bytes == 0 && min_free_bytes == 0) {
+        return cap_headroom;
+    }
+    let reserve = min_free_bytes.saturating_mul(2);
+    if free_bytes <= reserve {
+        return 0;
+    }
+    let free_headroom =
+        usize::try_from((free_bytes - reserve) / PAGE_SIZE as u64).unwrap_or(cap_headroom);
+    cap_headroom.min(free_headroom)
+}
+
+#[inline]
+fn low_pressure_from_watermarks(free_bytes: u64, min_free_bytes: u64, subscriber_low: bool) -> bool {
+    subscriber_low || (min_free_bytes > 0 && free_bytes <= min_free_bytes.saturating_mul(2))
+}
+
+#[cfg(not(test))]
+fn memory_snapshot() -> (u64, u64, u64, bool) {
+    let usable = kernel_mm::api::phys::usable_bytes();
+    let free = kernel_mm::api::phys::free_bytes();
+    let min_free = kernel_mm::api::phys::min_free_bytes();
+    let sub_low = crate::memory_pressure::is_low(crate::memory_pressure::Subscriber::Pager)
+        || crate::memory_pressure::is_low(crate::memory_pressure::Subscriber::Rootd);
+    (usable, free, min_free, sub_low)
+}
+
+#[cfg(test)]
+struct TestMemOverride {
+    active: AtomicBool,
+    usable_bytes: core::sync::atomic::AtomicU64,
+    free_bytes: core::sync::atomic::AtomicU64,
+    min_free_bytes: core::sync::atomic::AtomicU64,
+    subscriber_low: AtomicBool,
+}
+
+#[cfg(test)]
+static TEST_MEM_OVERRIDE: TestMemOverride = TestMemOverride {
+    active: AtomicBool::new(false),
+    usable_bytes: core::sync::atomic::AtomicU64::new(0),
+    free_bytes: core::sync::atomic::AtomicU64::new(0),
+    min_free_bytes: core::sync::atomic::AtomicU64::new(0),
+    subscriber_low: AtomicBool::new(false),
+};
+
+#[cfg(test)]
+fn memory_snapshot() -> (u64, u64, u64, bool) {
+    if TEST_MEM_OVERRIDE.active.load(Ordering::Acquire) {
+        (
+            TEST_MEM_OVERRIDE.usable_bytes.load(Ordering::Acquire),
+            TEST_MEM_OVERRIDE.free_bytes.load(Ordering::Acquire),
+            TEST_MEM_OVERRIDE.min_free_bytes.load(Ordering::Acquire),
+            TEST_MEM_OVERRIDE.subscriber_low.load(Ordering::Acquire),
+        )
+    } else {
+        (0, 0, 0, false)
+    }
+}
+
+pub(crate) fn max_clean_pages() -> usize {
+    #[cfg(test)]
+    if TEST_MEM_OVERRIDE.active.load(Ordering::Acquire) {
+        return max_clean_pages_for_usable(TEST_MEM_OVERRIDE.usable_bytes.load(Ordering::Acquire));
+    }
+    let cached = CACHED_MAX_CLEAN_PAGES.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let (usable, _, _, _) = memory_snapshot();
+    let computed = max_clean_pages_for_usable(usable);
+    if usable != 0 {
+        CACHED_MAX_CLEAN_PAGES.store(computed, Ordering::Relaxed);
+    }
+    computed
+}
+
+#[inline]
+pub(crate) fn is_under_pressure() -> bool {
+    let (_, free, min_free, sub_low) = memory_snapshot();
+    low_pressure_from_watermarks(free, min_free, sub_low)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CleanCacheError {
@@ -58,6 +194,33 @@ pub(crate) enum CacheWriteOutcome {
     Hit { written: usize },
 }
 
+/// Canonical identity for read-only demand-map lookups into Ring 0 clean pages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CleanFileKey {
+    pub volume: u64,
+    pub object: u64,
+    pub generation: u64,
+    pub storage_epoch: u64,
+    pub file_len: u64,
+}
+
+impl CleanFileKey {
+    pub(crate) const fn from_vfs_identity(
+        file: &rustos_user_abi::syscall::VfsFileIdentityWire,
+    ) -> Option<Self> {
+        if !file.is_canonical() || !file.allows_demand_map() || file.volume == 0 {
+            return None;
+        }
+        Some(Self {
+            volume: file.volume,
+            object: file.object,
+            generation: file.generation,
+            storage_epoch: file.storage_epoch,
+            file_len: file.len,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SlotState {
     Free,
@@ -68,19 +231,29 @@ enum SlotState {
 }
 
 #[cfg(not(test))]
-struct FrameBacking {
+pub(crate) struct FrameBacking {
     phys: x86_64::PhysAddr,
 }
 
 #[cfg(not(test))]
 impl FrameBacking {
     #[inline]
+    pub(crate) fn from_phys(phys: x86_64::PhysAddr) -> Self {
+        Self { phys }
+    }
+
+    #[inline]
+    pub(crate) fn into_phys(self) -> x86_64::PhysAddr {
+        self.phys
+    }
+
+    #[inline]
     fn addr_token(&self) -> u64 {
         kernel_mm::api::virt::higher_half_addr(self.phys.as_u64())
     }
 
     #[inline]
-    unsafe fn slice_from_token<'a>(token: u64) -> &'a [u8] {
+    pub(crate) unsafe fn slice_from_token<'a>(token: u64) -> &'a [u8] {
         unsafe { core::slice::from_raw_parts(token as *const u8, PAGE_SIZE) }
     }
 
@@ -105,7 +278,7 @@ impl FrameBacking {
 }
 
 #[cfg(test)]
-struct FrameBacking {
+pub(crate) struct FrameBacking {
     ptr: *mut [u8; PAGE_SIZE],
 }
 
@@ -121,7 +294,7 @@ impl FrameBacking {
     }
 
     #[inline]
-    unsafe fn slice_from_token<'a>(token: u64) -> &'a [u8] {
+    pub(crate) unsafe fn slice_from_token<'a>(token: u64) -> &'a [u8] {
         let ptr = token as usize as *const u8;
         unsafe { core::slice::from_raw_parts(ptr, PAGE_SIZE) }
     }
@@ -166,7 +339,7 @@ impl Drop for FrameBacking {
 }
 
 struct Slot {
-    frame: FrameBacking,
+    frame: Option<FrameBacking>,
     volume: u64,
     object: u64,
     page_index: u64,
@@ -184,7 +357,7 @@ struct Slot {
 impl Slot {
     fn new(frame: FrameBacking) -> Self {
         Self {
-            frame,
+            frame: Some(frame),
             volume: 0,
             object: 0,
             page_index: 0,
@@ -264,9 +437,12 @@ struct CacheState {
     last_vfsd_epoch: u64,
     clock_hand: usize,
     next_write_seq: u64,
+    indexed_count: usize,
+    backed_frames: usize,
     buckets: Vec<u32>,
     slots: Vec<Slot>,
     free_slots: Vec<u32>,
+    unbacked_slots: Vec<u32>,
     dirty_index: BTreeMap<(u64, u64, u64), u32>,
     files: BTreeMap<(u64, u64), FileMeta>,
     bindings: BTreeMap<u64, RemoteBinding>,
@@ -279,9 +455,12 @@ impl CacheState {
             last_vfsd_epoch: 0,
             clock_hand: 0,
             next_write_seq: 1,
+            indexed_count: 0,
+            backed_frames: 0,
             buckets: Vec::new(),
             slots: Vec::new(),
             free_slots: Vec::new(),
+            unbacked_slots: Vec::new(),
             dirty_index: BTreeMap::new(),
             files: BTreeMap::new(),
             bindings: BTreeMap::new(),
@@ -289,10 +468,36 @@ impl CacheState {
         }
     }
 
-    fn ensure_buckets(&mut self) {
-        if self.buckets.is_empty() {
-            self.buckets = alloc::vec![EMPTY_BUCKET; BUCKET_COUNT];
+    #[inline]
+    fn can_hash_insert(&self) -> bool {
+        !self.buckets.is_empty() && self.indexed_count < self.buckets.len()
+    }
+
+    fn insert_index(&mut self, slot_idx: u32) {
+        debug_assert!(self.can_hash_insert());
+        hash_insert(&mut self.buckets, &self.slots, slot_idx);
+        self.indexed_count += 1;
+    }
+
+    fn remove_index(&mut self, volume: u64, object: u64, page_index: u64) {
+        if hash_remove(&mut self.buckets, &self.slots, volume, object, page_index) {
+            self.indexed_count = self.indexed_count.saturating_sub(1);
         }
+    }
+
+    fn install_buckets(&mut self, mut new_buckets: Vec<u32>) {
+        if !new_buckets.len().is_power_of_two() || new_buckets.len() <= self.buckets.len() {
+            return;
+        }
+        let mut count = 0usize;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if matches!(slot.state, SlotState::Resident | SlotState::Dirty) {
+                hash_insert(&mut new_buckets, &self.slots, idx as u32);
+                count += 1;
+            }
+        }
+        self.buckets = new_buckets;
+        self.indexed_count = count;
     }
 
     fn alloc_write_seq(&mut self) -> u64 {
@@ -345,6 +550,8 @@ impl CacheState {
         self.tombstones.clear();
         self.dirty_index.clear();
         self.free_slots.clear();
+        self.unbacked_slots.clear();
+        self.indexed_count = 0;
         if !self.buckets.is_empty() {
             self.buckets.fill(EMPTY_BUCKET);
         }
@@ -363,10 +570,18 @@ impl CacheState {
                     slot.proof_serial = 0;
                     slot.valid_bytes = 0;
                     slot.referenced = false;
-                    self.free_slots.push(idx as u32);
+                    if slot.frame.is_some() {
+                        self.free_slots.push(idx as u32);
+                    } else {
+                        self.unbacked_slots.push(idx as u32);
+                    }
                 }
                 SlotState::Free => {
-                    self.free_slots.push(idx as u32);
+                    if slot.frame.is_some() {
+                        self.free_slots.push(idx as u32);
+                    } else {
+                        self.unbacked_slots.push(idx as u32);
+                    }
                 }
                 SlotState::Filling | SlotState::RetiredPinned => {}
             }
@@ -437,7 +652,7 @@ impl CacheState {
             self.dirty_index.remove(&(volume, object, page_index));
         }
         // Unlink from hash table first.
-        hash_remove(&mut self.buckets, &self.slots, volume, object, page_index);
+        self.remove_index(volume, object, page_index);
         // Unlink from file doubly-linked list if still attached.
         if prev != NO_SLOT {
             self.slots[prev as usize].file_next = next;
@@ -585,16 +800,16 @@ fn hash_remove(
     volume: u64,
     object: u64,
     page_index: u64,
-) {
+) -> bool {
     if buckets.is_empty() {
-        return;
+        return false;
     }
     let mask = buckets.len() - 1;
     let mut pos = hash_key(volume, object, page_index) & mask;
     loop {
         let idx = buckets[pos];
         if idx == EMPTY_BUCKET {
-            return;
+            return false;
         }
         let slot = &slots[idx as usize];
         if slot.volume == volume && slot.object == object && slot.page_index == page_index {
@@ -620,6 +835,7 @@ fn hash_remove(
         }
         cur = (cur + 1) & mask;
     }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -824,51 +1040,197 @@ fn ensure_pool_frames(
     target_total: usize,
     retired_check: Option<((u64, u64), u64)>,
 ) -> bool {
-    let limit = target_total.min(MAX_CLEAN_PAGES);
+    enum Step {
+        Done,
+        GrowBuckets(usize),
+        AllocFrames(usize),
+    }
+
     loop {
-        let need_alloc = {
+        let (usable, free, min_free_bytes, sub_low) = memory_snapshot();
+        let ceiling = max_clean_pages_for_usable(usable);
+        let under_pressure = low_pressure_from_watermarks(free, min_free_bytes, sub_low);
+        if under_pressure {
+            let _ = reclaim_clean_pages(RECLAIM_BATCH);
+            return true;
+        }
+        let limit = target_total.min(ceiling);
+        let step = {
             let mut cache = CACHE.lock();
             cache.sync_epoch(vfsd_epoch);
-            cache.ensure_buckets();
             if let Some((key, generation)) = retired_check {
                 if generation <= cache.tombstones.retired_through(key) {
                     return false;
                 }
             }
             let free_deficit = min_free.saturating_sub(cache.free_slots.len());
-            let total_deficit = limit.saturating_sub(cache.slots.len());
-            let headroom = MAX_CLEAN_PAGES.saturating_sub(cache.slots.len());
-            if headroom == 0 {
+            let total_deficit = limit.saturating_sub(cache.backed_frames);
+            let headroom =
+                compute_additional_growth_pages(cache.backed_frames, usable, free, min_free_bytes);
+            if cache.backed_frames >= ceiling {
                 POOL_AT_CAPACITY.store(true, Ordering::Release);
+            } else {
+                POOL_AT_CAPACITY.store(false, Ordering::Release);
             }
-            if headroom == 0 || (free_deficit == 0 && total_deficit == 0) {
+            let need_alloc = if headroom == 0 || (free_deficit == 0 && total_deficit == 0) {
                 0
+            } else if free_deficit == 0 {
+                total_deficit.min(headroom).min(SLAB_ALLOC_PAGES)
             } else {
                 headroom.min(SLAB_ALLOC_PAGES)
+            };
+            let extra_slots = need_alloc.saturating_sub(cache.unbacked_slots.len());
+            let desired_slot_cap = cache.slots.len().saturating_add(extra_slots);
+            let want_buckets = if desired_slot_cap == 0 && cache.buckets.is_empty() {
+                0
+            } else {
+                bucket_count_for(desired_slot_cap)
+            };
+            if want_buckets > cache.buckets.len() {
+                Step::GrowBuckets(want_buckets)
+            } else if need_alloc > 0 {
+                Step::AllocFrames(need_alloc)
+            } else {
+                Step::Done
             }
         };
-        if need_alloc == 0 {
-            return true;
-        }
-        let mut batch = Vec::new();
-        FrameBacking::alloc_batch(need_alloc, &mut batch);
-        if batch.is_empty() {
-            return true;
-        }
-        let mut cache = CACHE.lock();
-        cache.sync_epoch(vfsd_epoch);
-        for frame in batch {
-            if cache.slots.len() >= MAX_CLEAN_PAGES {
-                frame.release();
-                continue;
+        match step {
+            Step::Done => return true,
+            Step::GrowBuckets(new_len) => {
+                let mut new_buckets = Vec::new();
+                if new_buckets.try_reserve_exact(new_len).is_err() {
+                    return true;
+                }
+                new_buckets.resize(new_len, EMPTY_BUCKET);
+                let mut cache = CACHE.lock();
+                cache.sync_epoch(vfsd_epoch);
+                cache.install_buckets(new_buckets);
             }
-            let idx = cache.slots.len() as u32;
-            cache.slots.push(Slot::new(frame));
-            cache.free_slots.push(idx);
+            Step::AllocFrames(need_alloc) => {
+                let mut batch = Vec::new();
+                FrameBacking::alloc_batch(need_alloc, &mut batch);
+                if batch.is_empty() {
+                    return true;
+                }
+                let mut overflow = Vec::new();
+                {
+                    let mut cache = CACHE.lock();
+                    cache.sync_epoch(vfsd_epoch);
+                    for frame in batch {
+                        if cache.backed_frames >= ceiling {
+                            overflow.push(frame);
+                            continue;
+                        }
+                        if let Some(idx) = cache.unbacked_slots.pop() {
+                            let slot = &mut cache.slots[idx as usize];
+                            debug_assert_eq!(slot.state, SlotState::Free);
+                            debug_assert!(slot.frame.is_none());
+                            slot.frame = Some(frame);
+                            cache.free_slots.push(idx);
+                            cache.backed_frames += 1;
+                        } else {
+                            let idx = cache.slots.len() as u32;
+                            cache.slots.push(Slot::new(frame));
+                            cache.free_slots.push(idx);
+                            cache.backed_frames += 1;
+                        }
+                    }
+                    if cache.backed_frames >= ceiling {
+                        POOL_AT_CAPACITY.store(true, Ordering::Release);
+                    }
+                }
+                for frame in overflow {
+                    frame.release();
+                }
+            }
         }
-        if cache.slots.len() >= MAX_CLEAN_PAGES {
-            POOL_AT_CAPACITY.store(true, Ordering::Release);
+    }
+}
+
+/// Reclaims up to `max_pages` unpinned clean or free frames back to the
+/// physical allocator. Never touches `Dirty`, `Filling`, `RetiredPinned`, or
+/// pinned (`pin_count > 0`) slots, and never frees frames under `CACHE.lock()`.
+pub(crate) fn reclaim_clean_pages(max_pages: usize) -> usize {
+    if max_pages == 0 {
+        return 0;
+    }
+    let mut total_reclaimed = 0usize;
+    while total_reclaimed < max_pages {
+        let want = (max_pages - total_reclaimed).min(RECLAIM_BATCH);
+        let mut chunk = Vec::with_capacity(want);
+        {
+            let mut cache = CACHE.lock();
+            while chunk.len() < want {
+                let Some(idx) = cache.free_slots.pop() else {
+                    break;
+                };
+                let slot = &mut cache.slots[idx as usize];
+                debug_assert_eq!(slot.state, SlotState::Free);
+                debug_assert_eq!(slot.pin_count, 0);
+                if let Some(frame) = slot.frame.take() {
+                    cache.unbacked_slots.push(idx);
+                    cache.backed_frames = cache.backed_frames.saturating_sub(1);
+                    chunk.push(frame);
+                }
+            }
+            let len = cache.slots.len();
+            if chunk.len() < want && len > 0 {
+                let max_steps = len * 2;
+                let mut steps = 0usize;
+                while chunk.len() < want && steps < max_steps {
+                    steps += 1;
+                    let idx = cache.clock_hand % len;
+                    cache.clock_hand = (idx + 1) % len;
+                    let (is_victim, referenced) = {
+                        let slot = &cache.slots[idx];
+                        (
+                            slot.state == SlotState::Resident && slot.pin_count == 0,
+                            slot.referenced,
+                        )
+                    };
+                    if !is_victim {
+                        continue;
+                    }
+                    if referenced {
+                        cache.slots[idx].referenced = false;
+                        continue;
+                    }
+                    cache.detach_slot(idx as u32, false);
+                    let pos = cache.free_slots.iter().rposition(|&s| s == idx as u32);
+                    if let Some(free_pos) = pos {
+                        let free_idx = cache.free_slots.swap_remove(free_pos);
+                        let slot = &mut cache.slots[free_idx as usize];
+                        if let Some(frame) = slot.frame.take() {
+                            cache.unbacked_slots.push(free_idx);
+                            cache.backed_frames = cache.backed_frames.saturating_sub(1);
+                            chunk.push(frame);
+                        }
+                    }
+                }
+            }
+            if !chunk.is_empty() {
+                POOL_AT_CAPACITY.store(false, Ordering::Release);
+            }
         }
+        let got = chunk.len();
+        for frame in chunk {
+            frame.release();
+        }
+        if got == 0 {
+            break;
+        }
+        total_reclaimed += got;
+    }
+    total_reclaimed
+}
+
+/// Reclaims up to `max_pages` clean unpinned frames only when `memory_pressure`
+/// or physical free-page watermarks report low memory.
+pub(crate) fn reclaim_under_pressure(max_pages: usize) -> usize {
+    if is_under_pressure() {
+        reclaim_clean_pages(max_pages)
+    } else {
+        0
     }
 }
 
@@ -932,7 +1294,6 @@ pub(crate) fn supply_pages(
     {
         let mut cache = CACHE.lock();
         cache.sync_epoch(vfsd_epoch);
-        cache.ensure_buckets();
         if generation <= cache.tombstones.retired_through(key) {
             return Ok(());
         }
@@ -1008,6 +1369,10 @@ pub(crate) fn supply_pages(
                 break;
             };
             let slot = &mut cache.slots[slot_idx as usize];
+            let Some(frame) = slot.frame.as_ref() else {
+                continue;
+            };
+            let frame_token = frame.addr_token();
             slot.state = SlotState::Filling;
             slot.volume = volume;
             slot.object = object;
@@ -1019,7 +1384,7 @@ pub(crate) fn supply_pages(
             slot.referenced = false;
             prepared.push(PreparedPage {
                 slot_idx,
-                frame_token: slot.frame.addr_token(),
+                frame_token,
                 page_index,
                 valid_bytes,
                 src_offset,
@@ -1046,7 +1411,6 @@ pub(crate) fn supply_pages(
 
     let mut cache_guard = CACHE.lock();
     let cache = &mut *cache_guard;
-    cache.ensure_buckets();
     let aborted = copy_err.is_some()
         || cache.last_vfsd_epoch != vfsd_epoch
         || generation <= cache.tombstones.retired_through(key)
@@ -1092,16 +1456,427 @@ pub(crate) fn supply_pages(
             }
             cache.detach_slot(dup_idx, false);
         }
+        if !cache.can_hash_insert() {
+            let slot = &mut cache.slots[item.slot_idx as usize];
+            slot.state = SlotState::Free;
+            slot.volume = 0;
+            slot.object = 0;
+            slot.generation = 0;
+            slot.proof_serial = 0;
+            slot.valid_bytes = 0;
+            slot.file_prev = NO_SLOT;
+            slot.file_next = NO_SLOT;
+            cache.free_slots.push(item.slot_idx);
+            continue;
+        }
         {
             let slot = &mut cache.slots[item.slot_idx as usize];
             slot.state = SlotState::Resident;
             slot.valid_bytes = item.valid_bytes as u16;
             slot.referenced = true;
         }
-        hash_insert(&mut cache.buckets, &cache.slots, item.slot_idx);
+        cache.insert_index(item.slot_idx);
         cache.link_slot_to_file(volume, object, item.slot_idx);
     }
     Ok(())
+}
+
+/// Maximum contiguous pages transferred or pinned in one clean-cache ->
+/// `library_cache` bridge pass.
+pub(crate) const CLEAN_BRIDGE_MAX_PAGES: usize = 8;
+
+/// One clean page prepared for bridging into a `library_cache` demand object.
+pub(crate) enum BridgedCleanPage {
+    /// Exclusively detached clean frame owned by the caller until either
+    /// transferred into `frame_source::supply_frame_source_owned` or restored
+    /// via [`restore_unbacked_frames`]. Zero 4 KiB memcpy and zero frame alloc.
+    Owned {
+        page_index: u64,
+        valid_bytes: usize,
+        frame: FrameBacking,
+    },
+    /// Pinned clean frame that could not be detached (e.g. a concurrent reader
+    /// holds another pin). Valid until the owning [`CleanBridgeBatch`] drops.
+    Copy {
+        page_index: u64,
+        frame_token: u64,
+        valid_bytes: usize,
+    },
+}
+
+/// Allocation-free batch of clean pages prepared for `library_cache` bridging.
+/// Dropping unpins every `Copy` slot and restores any unconsumed `Owned`
+/// frames outside any `library_cache` lock.
+pub(crate) struct CleanBridgeBatch {
+    pages: [Option<BridgedCleanPage>; CLEAN_BRIDGE_MAX_PAGES],
+    count: usize,
+    copy_slots: [u32; CLEAN_BRIDGE_MAX_PAGES],
+    copy_count: usize,
+}
+
+impl CleanBridgeBatch {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub(crate) fn take(&mut self, index: usize) -> Option<BridgedCleanPage> {
+        self.pages.get_mut(index).and_then(Option::take)
+    }
+}
+
+impl Drop for CleanBridgeBatch {
+    fn drop(&mut self) {
+        if self.copy_count > 0 {
+            let mut cache = CACHE.lock();
+            for &slot_idx in &self.copy_slots[..self.copy_count] {
+                let slot = &mut cache.slots[slot_idx as usize];
+                debug_assert!(slot.pin_count > 0);
+                slot.pin_count -= 1;
+                if slot.pin_count == 0 && slot.state == SlotState::RetiredPinned {
+                    slot.state = SlotState::Free;
+                    slot.volume = 0;
+                    slot.object = 0;
+                    slot.generation = 0;
+                    slot.proof_serial = 0;
+                    slot.file_prev = NO_SLOT;
+                    slot.file_next = NO_SLOT;
+                    cache.free_slots.push(slot_idx);
+                }
+            }
+            self.copy_count = 0;
+        }
+        let mut leftovers = [const { None::<FrameBacking> }; CLEAN_BRIDGE_MAX_PAGES];
+        let mut n = 0;
+        for slot in &mut self.pages[..self.count] {
+            if let Some(BridgedCleanPage::Owned { frame, .. }) = slot.take() {
+                leftovers[n] = Some(frame);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            restore_unbacked_frames(&mut leftovers[..n]);
+        }
+    }
+}
+
+/// Returns unconsumed or rejected detached frames back to `vfs_clean_cache`'s
+/// free frame pool (respecting the usable-RAM ceiling) and frees any overflow
+/// strictly outside `CACHE.lock()`.
+pub(crate) fn restore_unbacked_frames(frames: &mut [Option<FrameBacking>]) {
+    let mut overflow = [const { None::<FrameBacking> }; CLEAN_BRIDGE_MAX_PAGES];
+    let mut overflow_len = 0;
+    let ceiling = max_clean_pages();
+    {
+        let mut cache = CACHE.lock();
+        for item in frames.iter_mut() {
+            let Some(frame) = item.take() else { continue };
+            if cache.backed_frames >= ceiling {
+                if overflow_len < overflow.len() {
+                    overflow[overflow_len] = Some(frame);
+                    overflow_len += 1;
+                } else {
+                    drop(cache);
+                    frame.release();
+                    cache = CACHE.lock();
+                }
+                continue;
+            }
+            if let Some(idx) = cache.unbacked_slots.pop() {
+                let slot = &mut cache.slots[idx as usize];
+                debug_assert_eq!(slot.state, SlotState::Free);
+                debug_assert!(slot.frame.is_none());
+                slot.frame = Some(frame);
+                cache.free_slots.push(idx);
+                cache.backed_frames += 1;
+            } else {
+                let idx = cache.slots.len() as u32;
+                cache.slots.push(Slot::new(frame));
+                cache.free_slots.push(idx);
+                cache.backed_frames += 1;
+            }
+        }
+        if cache.backed_frames < ceiling {
+            POOL_AT_CAPACITY.store(false, Ordering::Release);
+        }
+    }
+    for slot in &mut overflow[..overflow_len] {
+        if let Some(frame) = slot.take() {
+            frame.release();
+        }
+    }
+}
+
+/// Prepares up to `max_pages` (capped at [`CLEAN_BRIDGE_MAX_PAGES`]) clean
+/// resident pages for zero-copy transfer into `library_cache`.
+///
+/// Only pages whose bit is set in `missing_mask` are detached or returned.
+/// When a page has no competing reader (`pin_count == 1`), its exclusive
+/// `FrameBacking` is detached directly (`BridgedCleanPage::Owned`) so
+/// `library_cache` adopts the physical frame with zero 4 KiB memcpy and zero
+/// `alloc_frame()`. Concurrent-reader pages fall back cleanly to
+/// `BridgedCleanPage::Copy`. Never holds `CACHE.lock()` across
+/// `verify_live_proof` or any `library_cache` operation.
+pub(crate) fn prepare_clean_bridge_batch(
+    key: CleanFileKey,
+    first_page: u64,
+    max_pages: usize,
+    missing_mask: u8,
+    mut verify_live_proof: impl FnMut(u64, u64, u64) -> bool,
+) -> Option<CleanBridgeBatch> {
+    if max_pages == 0
+        || missing_mask == 0
+        || inotify_active()
+        || key.volume == 0
+        || key.object == 0
+        || key.generation == 0
+        || key.storage_epoch == 0
+        || key.file_len == 0
+    {
+        return None;
+    }
+    let start_offset = first_page.checked_mul(PAGE_SIZE as u64)?;
+    if start_offset >= key.file_len {
+        return None;
+    }
+    let limit = max_pages.min(CLEAN_BRIDGE_MAX_PAGES);
+    let mut guard = PinBatchGuard::new();
+
+    let batch_meta = {
+        let mut cache = CACHE.lock();
+        if inotify_active() {
+            return None;
+        }
+        let fkey = (key.volume, key.object);
+        if key.generation <= cache.tombstones.retired_through(fkey) {
+            return None;
+        }
+        if cache
+            .dirty_index
+            .range((key.volume, key.object, 0)..=(key.volume, key.object, u64::MAX))
+            .next()
+            .is_some()
+        {
+            return None;
+        }
+        let file = cache.files.get(&fkey).copied()?;
+        if file.vfsd_epoch == 0
+            || file.vfsd_epoch != cache.last_vfsd_epoch
+            || file.generation != key.generation
+            || file.dvm_generation != key.storage_epoch
+            || file.proof_serial == 0
+            || file.file_len != key.file_len
+        {
+            return None;
+        }
+        let mut count = 0usize;
+        while count < limit {
+            let Some(page_index) = first_page.checked_add(count as u64) else {
+                break;
+            };
+            let Some(page_offset) = page_index.checked_mul(PAGE_SIZE as u64) else {
+                break;
+            };
+            if page_offset >= key.file_len {
+                break;
+            }
+            let expected_valid = (key.file_len - page_offset).min(PAGE_SIZE as u64) as usize;
+            let Some(slot_idx) =
+                hash_lookup(&cache.buckets, &cache.slots, key.volume, key.object, page_index)
+            else {
+                break;
+            };
+            let slot = &mut cache.slots[slot_idx as usize];
+            if slot.state != SlotState::Resident
+                || slot.generation != key.generation
+                || slot.proof_serial != file.proof_serial
+                || slot.valid_bytes as usize != expected_valid
+            {
+                break;
+            }
+            let Some(frame) = slot.frame.as_ref() else {
+                break;
+            };
+            slot.pin_count += 1;
+            slot.referenced = true;
+            guard.slices[count].write(PinnedSlice {
+                slot_idx,
+                frame_token: frame.addr_token(),
+                page_off: 0,
+                len: expected_valid,
+            });
+            count += 1;
+        }
+        if count == 0 {
+            None
+        } else {
+            guard.count = count;
+            guard.active = true;
+            Some((file.vfsd_epoch, file.dvm_generation, file.proof_serial))
+        }
+    };
+
+    let (vfsd_epoch, dvm_generation, proof_serial) = batch_meta?;
+    if !verify_live_proof(vfsd_epoch, dvm_generation, proof_serial) {
+        guard.release();
+        return None;
+    }
+
+    let pinned_count = guard.count;
+    // Take ownership of the pin batch manually so each slot is either detached
+    // (dropping our pin to 0), retained in `batch.copy_slots`, or unpinned here.
+    guard.active = false;
+    guard.count = 0;
+
+    let mut batch = CleanBridgeBatch {
+        pages: [const { None }; CLEAN_BRIDGE_MAX_PAGES],
+        count: 0,
+        copy_slots: [0; CLEAN_BRIDGE_MAX_PAGES],
+        copy_count: 0,
+    };
+
+    let mut unpin_only = [0_u32; CLEAN_BRIDGE_MAX_PAGES];
+    let mut unpin_only_count = 0;
+
+    {
+        let mut cache = CACHE.lock();
+        let fkey = (key.volume, key.object);
+        let still_valid = !inotify_active()
+            && cache.last_vfsd_epoch == vfsd_epoch
+            && key.generation > cache.tombstones.retired_through(fkey)
+            && cache
+                .dirty_index
+                .range((key.volume, key.object, 0)..=(key.volume, key.object, u64::MAX))
+                .next()
+                .is_none()
+            && cache.files.get(&fkey).is_some_and(|file| {
+                file.vfsd_epoch == vfsd_epoch
+                    && file.generation == key.generation
+                    && file.dvm_generation == dvm_generation
+                    && file.proof_serial == proof_serial
+                    && file.file_len == key.file_len
+            });
+
+        for i in 0..pinned_count {
+            // SAFETY: `0..pinned_count` were initialized under `CACHE.lock()`.
+            let item = unsafe { guard.slices[i].assume_init() };
+            let want = (missing_mask & (1_u8 << i)) != 0;
+            if !still_valid || !want {
+                unpin_only[unpin_only_count] = item.slot_idx;
+                unpin_only_count += 1;
+                continue;
+            }
+            let can_steal = {
+                let slot = &cache.slots[item.slot_idx as usize];
+                slot.state == SlotState::Resident
+                    && slot.pin_count == 1
+                    && slot.generation == key.generation
+                    && slot.proof_serial == proof_serial
+                    && slot.valid_bytes as usize == item.len
+                    && slot.frame.is_some()
+            };
+            if can_steal {
+                let (vol, obj, page_idx, prev, next) = {
+                    let slot = &cache.slots[item.slot_idx as usize];
+                    (slot.volume, slot.object, slot.page_index, slot.file_prev, slot.file_next)
+                };
+                cache.remove_index(vol, obj, page_idx);
+                if prev != NO_SLOT {
+                    cache.slots[prev as usize].file_next = next;
+                } else if let Some(file) = cache.files.get_mut(&(vol, obj))
+                    && file.head == item.slot_idx
+                {
+                    file.head = next;
+                }
+                if next != NO_SLOT {
+                    cache.slots[next as usize].file_prev = prev;
+                }
+                let frame = {
+                    let slot = &mut cache.slots[item.slot_idx as usize];
+                    slot.pin_count = 0;
+                    slot.state = SlotState::Free;
+                    slot.volume = 0;
+                    slot.object = 0;
+                    slot.generation = 0;
+                    slot.proof_serial = 0;
+                    slot.valid_bytes = 0;
+                    slot.referenced = false;
+                    slot.file_prev = NO_SLOT;
+                    slot.file_next = NO_SLOT;
+                    slot.frame.take().expect("checked above")
+                };
+                cache.unbacked_slots.push(item.slot_idx);
+                cache.backed_frames = cache.backed_frames.saturating_sub(1);
+                batch.pages[batch.count] = Some(BridgedCleanPage::Owned {
+                    page_index: first_page + i as u64,
+                    valid_bytes: item.len,
+                    frame,
+                });
+                batch.count += 1;
+            } else {
+                let can_copy = {
+                    let slot = &cache.slots[item.slot_idx as usize];
+                    slot.state == SlotState::Resident
+                        && slot.generation == key.generation
+                        && slot.proof_serial == proof_serial
+                        && slot.valid_bytes as usize == item.len
+                };
+                if can_copy {
+                    batch.copy_slots[batch.copy_count] = item.slot_idx;
+                    batch.copy_count += 1;
+                    batch.pages[batch.count] = Some(BridgedCleanPage::Copy {
+                        page_index: first_page + i as u64,
+                        frame_token: item.frame_token,
+                        valid_bytes: item.len,
+                    });
+                    batch.count += 1;
+                } else {
+                    unpin_only[unpin_only_count] = item.slot_idx;
+                    unpin_only_count += 1;
+                }
+            }
+        }
+
+        for &slot_idx in &unpin_only[..unpin_only_count] {
+            let slot = &mut cache.slots[slot_idx as usize];
+            debug_assert!(slot.pin_count > 0);
+            slot.pin_count -= 1;
+            if slot.pin_count == 0 && slot.state == SlotState::RetiredPinned {
+                slot.state = SlotState::Free;
+                slot.volume = 0;
+                slot.object = 0;
+                slot.generation = 0;
+                slot.proof_serial = 0;
+                slot.file_prev = NO_SLOT;
+                slot.file_next = NO_SLOT;
+                cache.free_slots.push(slot_idx);
+            }
+        }
+        if cache.backed_frames < max_clean_pages() {
+            POOL_AT_CAPACITY.store(false, Ordering::Release);
+        }
+    }
+
+    // Defense-in-depth: guarantee any short EOF tail is strictly zeroed on our
+    // now-exclusively-owned detached frame before handing it to `frame_source`.
+    for slot in &batch.pages[..batch.count] {
+        if let Some(BridgedCleanPage::Owned {
+            valid_bytes, frame, ..
+        }) = slot
+            && *valid_bytes < PAGE_SIZE
+        {
+            // SAFETY: detached exclusively owned frame; no other reader can reach it.
+            let buf = unsafe { FrameBacking::mut_slice_from_token(frame.addr_token()) };
+            buf[*valid_bytes..PAGE_SIZE].fill(0);
+        }
+    }
+
+    if batch.count == 0 {
+        None
+    } else {
+        Some(batch)
+    }
 }
 
 pub(crate) fn try_read_range(
@@ -1173,11 +1948,15 @@ pub(crate) fn try_read_range(
                     {
                         break;
                     }
+                    let Some(frame) = slot.frame.as_ref() else {
+                        break;
+                    };
+                    let frame_token = frame.addr_token();
                     slot.pin_count += 1;
                     slot.referenced = true;
                     guard.slices[count].write(PinnedSlice {
                         slot_idx,
-                        frame_token: slot.frame.addr_token(),
+                        frame_token,
                         page_off,
                         len: take,
                     });
@@ -1376,8 +2155,11 @@ pub(crate) fn try_write_range(
             }
             let seq = cache.alloc_write_seq();
             let slot = &mut cache.slots[slot_idx as usize];
+            let Some(frame) = slot.frame.as_ref() else {
+                break;
+            };
             let frame_slice =
-                unsafe { FrameBacking::mut_slice_from_token(slot.frame.addr_token()) };
+                unsafe { FrameBacking::mut_slice_from_token(frame.addr_token()) };
             frame_slice[page_off..page_off + take].copy_from_slice(page_slice);
             slot.valid_bytes = slot.valid_bytes.max((page_off + take) as u16);
             slot.write_seq = seq;
@@ -1390,7 +2172,11 @@ pub(crate) fn try_write_range(
             continue;
         }
 
-        if page_off != 0 || take != PAGE_SIZE || cache.dirty_index.len() >= MAX_DIRTY_PAGES {
+        if page_off != 0
+            || take != PAGE_SIZE
+            || cache.dirty_index.len() >= MAX_DIRTY_PAGES
+            || !cache.can_hash_insert()
+        {
             break;
         }
         let Some(slot_idx) = cache.acquire_free_or_evict() else {
@@ -1399,8 +2185,11 @@ pub(crate) fn try_write_range(
         let seq = cache.alloc_write_seq();
         {
             let slot = &mut cache.slots[slot_idx as usize];
+            let Some(frame) = slot.frame.as_ref() else {
+                break;
+            };
             let frame_slice =
-                unsafe { FrameBacking::mut_slice_from_token(slot.frame.addr_token()) };
+                unsafe { FrameBacking::mut_slice_from_token(frame.addr_token()) };
             frame_slice.copy_from_slice(page_slice);
             slot.state = SlotState::Dirty;
             slot.volume = volume;
@@ -1413,7 +2202,7 @@ pub(crate) fn try_write_range(
             slot.pin_count = 0;
             slot.referenced = true;
         }
-        hash_insert(&mut cache.buckets, &cache.slots, slot_idx);
+        cache.insert_index(slot_idx);
         cache.link_slot_to_file(volume, object, slot_idx);
         cache.dirty_index.insert((volume, object, page_index), slot_idx);
         written += take;
@@ -1468,6 +2257,10 @@ pub(crate) fn drain_dirty(
             if slot.state != SlotState::Dirty {
                 continue;
             }
+            let Some(frame) = slot.frame.as_ref() else {
+                continue;
+            };
+            let frame_token = frame.addr_token();
             let valid = (slot.valid_bytes as usize).clamp(1, PAGE_SIZE);
             slot.pin_count += 1;
             entries[picked] = rustos_user_abi::syscall::RustosVfsCleanDirtyEntry {
@@ -1480,7 +2273,7 @@ pub(crate) fn drain_dirty(
             };
             slices[picked] = PinnedSlice {
                 slot_idx,
-                frame_token: slot.frame.addr_token(),
+                frame_token,
                 page_off: 0,
                 len: valid,
             };
@@ -1557,14 +2350,31 @@ mod tests {
         let guard = TEST_SERIAL.lock();
         set_inotify_active(false);
         POOL_AT_CAPACITY.store(false, Ordering::Release);
+        CACHED_MAX_CLEAN_PAGES.store(0, Ordering::Relaxed);
+        TEST_MEM_OVERRIDE.active.store(false, Ordering::Release);
+        TEST_MEM_OVERRIDE.usable_bytes.store(0, Ordering::Release);
+        TEST_MEM_OVERRIDE.free_bytes.store(0, Ordering::Release);
+        TEST_MEM_OVERRIDE.min_free_bytes.store(0, Ordering::Release);
+        TEST_MEM_OVERRIDE.subscriber_low.store(false, Ordering::Release);
         let mut cache = CACHE.lock();
         cache.clear_all(1);
         cache.last_vfsd_epoch = 0;
         cache.slots.clear();
         cache.free_slots.clear();
+        cache.unbacked_slots.clear();
         cache.buckets.clear();
+        cache.indexed_count = 0;
+        cache.backed_frames = 0;
         cache.clock_hand = 0;
         guard
+    }
+
+    fn set_test_memory(usable_bytes: u64, free_bytes: u64, min_free_bytes: u64, sub_low: bool) {
+        TEST_MEM_OVERRIDE.usable_bytes.store(usable_bytes, Ordering::Release);
+        TEST_MEM_OVERRIDE.free_bytes.store(free_bytes, Ordering::Release);
+        TEST_MEM_OVERRIDE.min_free_bytes.store(min_free_bytes, Ordering::Release);
+        TEST_MEM_OVERRIDE.subscriber_low.store(sub_low, Ordering::Release);
+        TEST_MEM_OVERRIDE.active.store(true, Ordering::Release);
     }
 
     #[test]
@@ -1986,5 +2796,353 @@ mod tests {
         let ack_entries: Vec<_> = after_restart.into_iter().map(|(e, _)| e).collect();
         ack_dirty(6, &ack_entries).unwrap();
         assert_eq!(drain_dirty(6, 0, 0, 8, |_, _, _| Ok(())).unwrap(), 0);
+    }
+
+    #[test]
+    fn dynamic_capacity_scales_with_ram_and_respects_watermarks() {
+        let _test_guard = reset_test_cache();
+        assert_eq!(max_clean_pages(), DEFAULT_CLEAN_PAGES);
+        assert_eq!(max_clean_pages_for_usable(0), DEFAULT_CLEAN_PAGES);
+        assert_eq!(max_clean_pages_for_usable(64 * MIB), MIN_CLEAN_PAGES);
+        assert_eq!(max_clean_pages_for_usable(128 * MIB), MIN_CLEAN_PAGES);
+        assert_eq!(max_clean_pages_for_usable(256 * MIB), 4096); // 16 MiB
+        assert_eq!(max_clean_pages_for_usable(512 * MIB), 8192); // 32 MiB
+        assert_eq!(max_clean_pages_for_usable(1024 * MIB), 16_384); // 64 MiB
+        assert_eq!(max_clean_pages_for_usable(2048 * MIB), 32_768); // 128 MiB
+        assert_eq!(max_clean_pages_for_usable(4096 * MIB), 65_536); // 256 MiB
+        assert_eq!(max_clean_pages_for_usable(8192 * MIB), HARD_MAX_CLEAN_PAGES); // 512 MiB
+        assert_eq!(max_clean_pages_for_usable(32_768 * MIB), HARD_MAX_CLEAN_PAGES);
+
+        for pages in [MIN_CLEAN_PAGES, 4096, 8192, 16_384, 65_536, HARD_MAX_CLEAN_PAGES] {
+            let b = bucket_count_for(pages);
+            assert!(b.is_power_of_two());
+            assert!(pages * 2 <= b);
+        }
+
+        // Watermark headroom prevents cache growth into 2 * min_free_bytes.
+        let four_gib = 4096 * MIB;
+        assert_eq!(compute_additional_growth_pages(0, four_gib, 16 * MIB, 8 * MIB), 0);
+        assert_eq!(
+            compute_additional_growth_pages(0, four_gib, 16 * MIB + 10 * 4096, 8 * MIB),
+            10
+        );
+        assert_eq!(
+            compute_additional_growth_pages(65_536, four_gib, 2048 * MIB, 8 * MIB),
+            0
+        );
+
+        // Dynamic bucket rehash grows cleanly above INITIAL_BUCKET_COUNT (1024 -> 2048).
+        set_test_memory(512 * MIB, 400 * MIB, 8 * MIB, false);
+        assert_eq!(max_clean_pages(), 8192);
+        prewarm(1, 600).unwrap();
+        {
+            let cache = CACHE.lock();
+            assert!(cache.backed_frames >= 600);
+            assert!(cache.buckets.len() >= 2048);
+            assert!(cache.buckets.len().is_power_of_two());
+            assert!(cache.indexed_count * 2 <= cache.buckets.len());
+        }
+    }
+
+    #[test]
+    fn low_memory_reclaim_keeps_dirty_and_pinned_pages_intact() {
+        let _test_guard = reset_test_cache();
+        set_test_memory(512 * MIB, 400 * MIB, 8 * MIB, false);
+
+        // Populate 2 clean pages on file (1, 10) and 1 dirty page on file (1, 20).
+        let clean0 = vec![0xa1_u8; 4096];
+        let clean1 = vec![0xb2_u8; 4096];
+        let dirty0 = vec![0xc3_u8; 4096];
+        let mut clean_joined = Vec::with_capacity(8192);
+        clean_joined.extend_from_slice(&clean0);
+        clean_joined.extend_from_slice(&clean1);
+        supply_pages(9, 1, 10, 1, 2, 5, 8192, 0, 8192, 501, |off, dst| {
+            dst.copy_from_slice(&clean_joined[off..off + dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+        bind_remote_with_mode(9, 502, 1, 20, 1, 2, 5, 4096, true).unwrap();
+        assert_eq!(
+            try_write_range(
+                502,
+                0,
+                4096,
+                |_, _, _| true,
+                |off, dst| {
+                    let len = dst.len();
+                    for (d, &s) in dst.iter_mut().zip(&dirty0[off..off + len]) {
+                        d.write(s);
+                    }
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            CacheWriteOutcome::Hit { written: 4096 }
+        );
+
+        // Trigger low-memory reclaim while clean0 is pinned by an active reader.
+        let mut seen_clean0 = Vec::new();
+        let before_backed = CACHE.lock().backed_frames;
+        assert!(before_backed >= 64);
+
+        set_test_memory(512 * MIB, 12 * MIB, 8 * MIB, true);
+        let read_res = try_read_range(
+            501,
+            0,
+            4096,
+            |_, _, _| true,
+            |_, bytes| {
+                // Reclaim everything possible while page 0 of file (1, 10) is pinned.
+                let reclaimed = reclaim_under_pressure(512);
+                assert!(reclaimed >= before_backed - 2);
+                seen_clean0.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_res,
+            CacheReadOutcome::Hit {
+                copied: 4096,
+                eof: false
+            }
+        );
+        assert_eq!(seen_clean0, clean0);
+
+        // Only the dirty page and the previously pinned clean page survived.
+        {
+            let cache = CACHE.lock();
+            assert!(cache.backed_frames <= 2, "backed={}", cache.backed_frames);
+            assert_eq!(cache.dirty_index.len(), 1);
+            assert_eq!(
+                cache.backed_frames + cache.unbacked_slots.len(),
+                cache.slots.len()
+            );
+        }
+
+        // Dirty page contents remain intact and drainable.
+        let mut drained = Vec::new();
+        let count = drain_dirty(9, 1, 20, 4, |_, entry, bytes| {
+            assert_eq!(bytes, &dirty0);
+            drained.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+
+        // Pool does not allocate new frames while under pressure, and reclaims
+        // the now-unpinned clean page while keeping the dirty page intact.
+        let backed_during_pressure = CACHE.lock().backed_frames;
+        assert_eq!(backed_during_pressure, 2);
+        prewarm(9, 256).unwrap();
+        assert_eq!(CACHE.lock().backed_frames, 1);
+        assert_eq!(CACHE.lock().dirty_index.len(), 1);
+
+        // Once pressure clears, unbacked slots are reused without inflating slots.len().
+        let slots_before = CACHE.lock().slots.len();
+        set_test_memory(512 * MIB, 400 * MIB, 8 * MIB, false);
+        prewarm(9, 64).unwrap();
+        {
+            let cache = CACHE.lock();
+            assert!(cache.backed_frames >= 64);
+            assert_eq!(cache.slots.len(), slots_before);
+            assert_eq!(
+                cache.backed_frames + cache.unbacked_slots.len(),
+                cache.slots.len()
+            );
+        }
+    }
+
+    #[test]
+    fn clean_bridge_rechecks_identity_proof_dirty_state_and_inotify() {
+        let _test_guard = reset_test_cache();
+        let mut p0 = vec![0x12_u8; 4096];
+        p0[7] = 0xfe;
+        let p1 = vec![0x34_u8; 500];
+        let mut joined = Vec::with_capacity(4596);
+        joined.extend_from_slice(&p0);
+        joined.extend_from_slice(&p1);
+        supply_pages(11, 42, 99, 7, 3, 19, 4596, 0, 4596, 0, |off, dst| {
+            dst.copy_from_slice(&joined[off..off + dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+
+        let wire = rustos_user_abi::syscall::VfsFileIdentityWire {
+            volume: 42,
+            object: 99,
+            generation: 7,
+            storage_epoch: 3,
+            mount_generation: 1,
+            len: 4596,
+            flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
+        };
+        let key = CleanFileKey::from_vfs_identity(&wire).expect("immutable identity is eligible");
+
+        // Plain mutable without DEMAND_MAP is refused.
+        let mut_wire = rustos_user_abi::syscall::VfsFileIdentityWire {
+            flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME,
+            ..wire
+        };
+        assert_eq!(CleanFileKey::from_vfs_identity(&mut_wire), None);
+
+        // Exercise the actual transfer path, including races during its
+        // off-lock proof check, rather than a second test-only lookup.
+        let lookup = |key| prepare_clean_bridge_batch(key, 0, 2, 0b11, |_, _, _| true);
+        for bad in [
+            CleanFileKey { volume: 43, ..key },
+            CleanFileKey { object: 100, ..key },
+            CleanFileKey { generation: 8, ..key },
+            CleanFileKey { storage_epoch: 4, ..key },
+            CleanFileKey { file_len: 4595, ..key },
+        ] {
+            assert!(lookup(bad).is_none());
+        }
+        assert!(prepare_clean_bridge_batch(key, 0, 2, 0b11, |_, _, _| false).is_none());
+        assert!(prepare_clean_bridge_batch(key, 0, 2, 0b11, |e, g, s| {
+            assert_eq!((e, g, s), (11, 3, 19));
+            set_inotify_active(true);
+            true
+        }).is_none());
+        assert!(inotify_active());
+        assert!(lookup(key).is_none());
+        set_inotify_active(false);
+
+        // A file with any dirty buffered page fails closed to Miss.
+        bind_remote_with_mode(11, 600, 42, 99, 7, 3, 19, 4596, true).unwrap();
+        assert_eq!(
+            try_write_range(
+                600,
+                0,
+                4,
+                |_, _, _| true,
+                |_, dst| {
+                    for b in dst {
+                        b.write(0xff);
+                    }
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            CacheWriteOutcome::Hit { written: 4 }
+        );
+        assert!(lookup(key).is_none());
+        retire(11, 42, 99, 7);
+        assert!(lookup(key).is_none());
+    }
+
+    #[test]
+    fn clean_bridge_batch_detaches_uncontended_pages_falls_back_when_pinned_and_restores_unused() {
+        let _guard = reset_test_cache();
+        let p0 = alloc::vec![0x11_u8; PAGE_SIZE];
+        let p1 = alloc::vec![0x22_u8; 777];
+        let mut raw = Vec::with_capacity(PAGE_SIZE + 777);
+        raw.extend_from_slice(&p0);
+        raw.extend_from_slice(&p1);
+        supply_pages(13, 50, 100, 9, 4, 21, raw.len() as u64, 0, raw.len(), 700, |off, dst| {
+            dst.copy_from_slice(&raw[off..off + dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+
+        let key = CleanFileKey {
+            volume: 50,
+            object: 100,
+            generation: 9,
+            storage_epoch: 4,
+            file_len: raw.len() as u64,
+        };
+        let (backed_before, unbacked_before) = {
+            let c = CACHE.lock();
+            (c.backed_frames, c.unbacked_slots.len())
+        };
+
+        // Hold a simulated concurrent reader pin on page 0 so page 0 must fall
+        // back to `Copy`, while page 1 (pin_count == 1) detaches zero-copy!
+        let p0_slot = {
+            let mut c = CACHE.lock();
+            let idx = hash_lookup(&c.buckets, &c.slots, 50, 100, 0).unwrap();
+            c.slots[idx as usize].pin_count += 1;
+            idx
+        };
+
+        let mut batch = prepare_clean_bridge_batch(key, 0, 4, 0b11, |e, g, s| {
+            (e, g, s) == (13, 4, 21)
+        })
+        .expect("bridge batch succeeds");
+        assert_eq!(batch.len(), 2);
+
+        match batch.take(0).expect("page 0") {
+            BridgedCleanPage::Copy {
+                page_index,
+                frame_token,
+                valid_bytes,
+            } => {
+                assert_eq!(page_index, 0);
+                assert_eq!(valid_bytes, PAGE_SIZE);
+                let slice = unsafe { FrameBacking::slice_from_token(frame_token) };
+                assert_eq!(&slice[..valid_bytes], &p0[..]);
+            }
+            BridgedCleanPage::Owned { .. } => panic!("concurrently pinned page must fall back to Copy"),
+        }
+
+        let detached_p1 = match batch.take(1).expect("page 1") {
+            BridgedCleanPage::Owned {
+                page_index,
+                valid_bytes,
+                frame,
+            } => {
+                assert_eq!(page_index, 1);
+                assert_eq!(valid_bytes, 777);
+                let slice = unsafe { FrameBacking::slice_from_token(frame.addr_token()) };
+                assert_eq!(&slice[..777], &p1[..]);
+                assert!(slice[777..].iter().all(|&b| b == 0), "EOF tail must stay zeroed");
+                frame
+            }
+            BridgedCleanPage::Copy { .. } => panic!("uncontended page should detach zero-copy"),
+        };
+
+        {
+            let c = CACHE.lock();
+            assert_eq!(c.backed_frames, backed_before - 1);
+            assert_eq!(c.unbacked_slots.len(), unbacked_before + 1);
+        }
+
+        // Dropping batch unpins page 0's copy borrow; release our extra pin.
+        drop(batch);
+        {
+            let mut c = CACHE.lock();
+            c.slots[p0_slot as usize].pin_count -= 1;
+            assert_eq!(c.slots[p0_slot as usize].pin_count, 0);
+        }
+
+        // Restore the detached frame back to the pool: accounting returns exactly.
+        let mut back = [Some(detached_p1)];
+        restore_unbacked_frames(&mut back);
+        assert!(back[0].is_none());
+        {
+            let c = CACHE.lock();
+            assert_eq!(c.backed_frames, backed_before);
+            assert_eq!(c.unbacked_slots.len(), unbacked_before);
+        }
+
+        // missing_mask = 0 skips everything cleanly and leaves page 0 resident.
+        assert!(prepare_clean_bridge_batch(key, 0, 2, 0, |_, _, _| true).is_none());
+        // Stale proof fails closed and leaves page 0 unpinned and resident.
+        assert!(prepare_clean_bridge_batch(key, 0, 2, 1, |_, _, _| false).is_none());
+        {
+            let c = CACHE.lock();
+            assert_eq!(c.slots[p0_slot as usize].pin_count, 0);
+            assert!(hash_lookup(&c.buckets, &c.slots, 50, 100, 0).is_some());
+        }
+
+        // Uncontended page 0 now detaches zero-copy too, and dropping the
+        // batch without taking it automatically restores the frame!
+        let auto_batch = prepare_clean_bridge_batch(key, 0, 1, 1, |_, _, _| true)
+            .expect("uncontended page 0 detaches");
+        assert_eq!(auto_batch.len(), 1);
+        assert_eq!(CACHE.lock().backed_frames, backed_before - 1);
+        drop(auto_batch);
+        assert_eq!(CACHE.lock().backed_frames, backed_before);
     }
 }

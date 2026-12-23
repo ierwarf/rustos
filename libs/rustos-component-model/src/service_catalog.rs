@@ -34,7 +34,6 @@ service_exec_paths! {
     SYSCALLD => "services/syscalld/syscalld.elf",
     VFSD => "services/vfsd/vfsd.elf",
     LOADERD => "services/loaderd/loaderd.elf",
-    PROCD => "services/procd/procd.elf",
     PAGERD => "services/pagerd/pagerd.elf",
     INITD => "services/initd/initd.elf",
     NETD => "services/netd/netd.elf",
@@ -47,11 +46,10 @@ service_exec_paths! {
 
 // Only one declaration of the supervisor-parent edges and executable names.
 // Non-boot descendants must be parent-before-child in this slice.
-pub const SERVICES: [Service; 12] = [
+pub const SERVICES: [Service; 11] = [
     Service { id: 1, parent_id: ROOT_SERVICE_ID, exec: exec::SYSCALLD, critical: true, bootstrap: true },
     Service { id: 2, parent_id: ROOT_SERVICE_ID, exec: exec::VFSD, critical: true, bootstrap: true },
     Service { id: 6, parent_id: ROOT_SERVICE_ID, exec: exec::LOADERD, critical: true, bootstrap: true },
-    Service { id: 9, parent_id: ROOT_SERVICE_ID, exec: exec::PROCD, critical: true, bootstrap: true },
     Service { id: 12, parent_id: ROOT_SERVICE_ID, exec: exec::PAGERD, critical: true, bootstrap: true },
     Service { id: 15, parent_id: ROOT_SERVICE_ID, exec: exec::INITD, critical: true, bootstrap: true },
     Service { id: 3, parent_id: INIT_SERVICE_ID, exec: exec::NETD, critical: false, bootstrap: false },
@@ -112,6 +110,6 @@ mod tests {
         assert_eq!(exec_nul::RUNTIMED.strip_suffix(&[0]), Some(exec::RUNTIMED.as_bytes()));
         assert_eq!(initd_owned_id_for_exec("services/uiserver/uiserver.elf"), None);
         assert_eq!(service_parent(14), Some(11));
-        assert_eq!(SERVICES.len(), 12);
+        assert_eq!(SERVICES.len(), 11);
     }
 }

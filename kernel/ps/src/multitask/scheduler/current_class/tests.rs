@@ -384,3 +384,61 @@ fn actual_self_demotion_drops_class_cleanly_when_user_domain_is_not_admitted() {
         root_creation::tests::release,
     );
 }
+
+#[test]
+fn pre_admit_user_workload_domain_rejects_non_user_and_enables_early_demotion_rebind() {
+    let p = user_domain_policy();
+    let admission = crate::multitask::SchedulingContextAdmission {
+        budget_ns: p.budget_ns,
+        period_ns: p.period_ns,
+        refill_capacity: p.refill_capacity,
+        cpu_mask: p.cpu_mask,
+        criticality: p.criticality,
+        domain: p.domain,
+        policy_epoch: p.policy_epoch,
+        timeout_endpoint_cap: p.timeout_endpoint_cap,
+    };
+    assert!(!pre_admit_user_workload_domain(
+        crate::multitask::SchedulingContextAdmission {
+            domain: rustos_user_abi::syscall::IPC_SERVICE_VFSD,
+            ..admission
+        }
+    ));
+    assert!(!pre_admit_user_workload_domain(
+        crate::multitask::SchedulingContextAdmission {
+            criticality: 1,
+            ..admission
+        }
+    ));
+    root_creation::tests::exec_root_with_admission(
+        ID,
+        true,
+        boot(),
+        uiserver_policy(),
+        |slot, _| {
+            assert!(pre_admit_user_workload_domain(admission));
+            // Idempotent when rootd reinstalls the same default policy.
+            assert!(pre_admit_user_workload_domain(admission));
+            execution_interval::test_open_captured(slot, 10);
+            let scope = scope();
+            runqueue::weight::replace(slot, SYSTEM_CLASS_WEIGHT_FLAG | 4 * NICE_0_LOAD);
+            assert!(demote_with(&scope));
+            assert_eq!(
+                identity::read_dispatch(slot)
+                    .unwrap()
+                    .pager_charge
+                    .unwrap()
+                    .scheduling_domain,
+                rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN
+            );
+            let execution_interval::ConsumedInterval::Active(interval) =
+                execution_interval::consume(0, slot, ID)
+            else {
+                panic!("interval lost during demotion into pre-admitted user domain");
+            };
+            drop(interval);
+            drop(scope);
+        },
+        root_creation::tests::release,
+    );
+}

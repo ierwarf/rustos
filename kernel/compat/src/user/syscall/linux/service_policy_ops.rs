@@ -23,9 +23,11 @@
 use super::*;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::syscall::{
-    RustosServicePolicyArgs, ServiceCapability, ServiceCapabilitySet, SERVICE_POLICY_ABI_VERSION,
-    SERVICE_POLICY_MAX_CAPABILITIES, SERVICE_POLICY_MAX_ROUTES, SERVICE_POLICY_MAX_SERVICES,
-    SERVICE_POLICY_OP_BIND_PRINCIPAL, SERVICE_POLICY_OP_INSTALL,
+    RustosServicePolicyArgs, ServiceCapability, ServiceCapabilitySet, SERVICE_PERSONALITY_LINUX,
+    SERVICE_PERSONALITY_NATIVE, SERVICE_PERSONALITY_WINDOWS, SERVICE_POLICY_ABI_VERSION,
+    SERVICE_POLICY_MAX_CAPABILITIES, SERVICE_POLICY_MAX_PERSONALITY_GRANTS,
+    SERVICE_POLICY_MAX_ROUTES, SERVICE_POLICY_MAX_SERVICES, SERVICE_POLICY_OP_BIND_PRINCIPAL,
+    SERVICE_POLICY_OP_CHECK_PERSONALITY, SERVICE_POLICY_OP_INSTALL,
 };
 
 const SERVICES: usize = SERVICE_POLICY_MAX_SERVICES;
@@ -48,6 +50,7 @@ pub(super) struct Policy {
     generation: u64,
     routes: [[bool; SERVICES]; SERVICES],
     capabilities: [ServiceCapabilitySet; SERVICES],
+    personalities: [[bool; 4]; SERVICES],
     /// `(pid, service)`; a zero pid is an empty slot.
     principals: [(u64, u8); MAX_PRINCIPALS],
 }
@@ -58,6 +61,7 @@ impl Policy {
             generation: 0,
             routes: [[false; SERVICES]; SERVICES],
             capabilities: [ServiceCapabilitySet::EMPTY; SERVICES],
+            personalities: [[false; 4]; SERVICES],
             principals: [(0, 0); MAX_PRINCIPALS],
         }
     }
@@ -71,6 +75,8 @@ impl Policy {
         if args.generation <= self.generation
             || usize::from(args.route_count) > SERVICE_POLICY_MAX_ROUTES
             || usize::from(args.capability_count) > SERVICE_POLICY_MAX_SERVICES
+            || usize::from(args.personality_grant_count) > SERVICE_POLICY_MAX_PERSONALITY_GRANTS
+            || args.reserved0 != [0; 3]
         {
             return Err(if args.generation <= self.generation { ESTALE } else { LINUX_EINVAL });
         }
@@ -101,8 +107,26 @@ impl Policy {
             }
             capabilities[service] = set;
         }
+        let mut personalities = [[false; 4]; SERVICES];
+        for grant in &args.personality_grants[..usize::from(args.personality_grant_count)] {
+            let service = usize::from(grant.service);
+            let personality = usize::from(grant.personality);
+            if service == 0
+                || service >= SERVICES
+                || !matches!(
+                    grant.personality,
+                    SERVICE_PERSONALITY_LINUX
+                        | SERVICE_PERSONALITY_WINDOWS
+                        | SERVICE_PERSONALITY_NATIVE
+                )
+            {
+                return Err(LINUX_EINVAL);
+            }
+            personalities[service][personality] = true;
+        }
         self.routes = routes;
         self.capabilities = capabilities;
+        self.personalities = personalities;
         self.generation = args.generation;
         Ok(())
     }
@@ -144,6 +168,26 @@ impl Policy {
             .map(|(_, service)| usize::from(*service))
     }
 
+    /// Checks whether bound principal `pid` may launch `personality`.
+    pub(super) fn personality_allowed(&self, pid: u64, personality: u64) -> Decision {
+        let Some(subject) = self.principal_service(pid).filter(|_| self.installed()) else {
+            return Decision::Unbound;
+        };
+        match u8::try_from(personality) {
+            Ok(p)
+                if matches!(
+                    p,
+                    SERVICE_PERSONALITY_LINUX
+                        | SERVICE_PERSONALITY_WINDOWS
+                        | SERVICE_PERSONALITY_NATIVE
+                ) && self.personalities[subject][usize::from(p)] =>
+            {
+                Decision::Allowed
+            }
+            _ => Decision::Denied,
+        }
+    }
+
     pub(super) fn lookup(&self, pid: u64, target: u64) -> Decision {
         let Some(subject) = self.principal_service(pid).filter(|_| self.installed()) else {
             return Decision::Unbound;
@@ -169,6 +213,10 @@ impl Policy {
 
 static POLICY: TrackedSpinLock<Policy, { LockClass::ProcBrokerRegistry as u8 }> =
     TrackedSpinLock::new(Policy::new());
+
+pub(in crate::user::syscall::linux) fn is_installed() -> bool {
+    POLICY.lock().installed()
+}
 
 pub(in crate::user::syscall::linux) fn lookup_decision(pid: u64, target: u64) -> Decision {
     POLICY.lock().lookup(pid, target)
@@ -199,11 +247,27 @@ pub(super) fn with_registration_capability<T>(
 
 pub(super) fn syscall_linux_rustos_service_policy(ptr: u64) -> u64 {
     linux_unit_result((|| {
-        let args: RustosServicePolicyArgs =
-            require_capability_and_read_args(ServiceCapability::RootSupervisor, ptr)?;
-        if args.abi_version != SERVICE_POLICY_ABI_VERSION {
+        let args: RustosServicePolicyArgs = read_user_struct_as(ptr)?;
+        if args.abi_version != SERVICE_POLICY_ABI_VERSION || args.reserved0 != [0; 3] {
             return Err(LINUX_EINVAL);
         }
+        if args.op == SERVICE_POLICY_OP_CHECK_PERSONALITY {
+            let caller = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
+            if args.principal_pid != caller
+                || args.route_count != 0
+                || args.capability_count != 0
+                || args.personality_grant_count != 0
+                || args.generation != 0
+            {
+                return Err(LINUX_EPERM);
+            }
+            return match POLICY.lock().personality_allowed(caller, args.principal_service) {
+                Decision::Allowed => Ok(()),
+                Decision::Denied | Decision::Unbound => Err(EACCES),
+            };
+        }
+        let args: RustosServicePolicyArgs =
+            require_capability_and_read_args(ServiceCapability::RootSupervisor, ptr)?;
         let mut policy = POLICY.lock();
         match args.op {
             SERVICE_POLICY_OP_INSTALL => policy.install(&args),
@@ -324,5 +388,34 @@ mod tests {
     #[test]
     fn the_abi_struct_is_small_and_carries_no_mask_field() {
         assert!(size_of::<RustosServicePolicyArgs>() < 1024);
+    }
+
+    #[test]
+    fn personality_grants_enforce_exact_bound_principal_and_fail_closed() {
+        let mut policy = Policy::new();
+        assert_eq!(
+            policy.personality_allowed(41, u64::from(SERVICE_PERSONALITY_LINUX)),
+            Decision::Unbound
+        );
+        let mut a = args(1);
+        a.personality_grants[0] = rustos_user_abi::syscall::ServicePersonalityGrantWire {
+            service: 6,
+            personality: SERVICE_PERSONALITY_LINUX,
+        };
+        a.personality_grant_count = 1;
+        policy.install(&a).unwrap();
+        policy.bind(1, 41, 6, alive).unwrap();
+        assert_eq!(
+            policy.personality_allowed(41, u64::from(SERVICE_PERSONALITY_LINUX)),
+            Decision::Allowed
+        );
+        assert_eq!(
+            policy.personality_allowed(41, u64::from(SERVICE_PERSONALITY_WINDOWS)),
+            Decision::Denied
+        );
+        assert_eq!(
+            policy.personality_allowed(42, u64::from(SERVICE_PERSONALITY_LINUX)),
+            Decision::Unbound
+        );
     }
 }

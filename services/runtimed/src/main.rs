@@ -26,6 +26,7 @@ mod ingress;
 mod kvm_chrome_gpu_profile;
 mod kvm_launch_desktop;
 mod kvm_smp_qualification;
+mod launch_pool;
 mod launch_profile;
 mod launch_worker;
 mod progress_notify;
@@ -128,6 +129,9 @@ pub(crate) struct LaunchEntry {
 
 #[derive(Clone, Debug)]
 pub(crate) struct RunningProcess {
+    /// The suspended record belongs exclusively to this launch until its
+    /// terminal reply. An early exit removes it without committing it.
+    pub(crate) pending_launch: Option<launch_worker::LaunchId>,
     pub(crate) pid: i32,
     pub(crate) package_id: String,
     pub(crate) desktop_file_id: String,
@@ -178,6 +182,16 @@ impl RunningProcesses {
         Some(value)
     }
 
+    fn commit_launch(&mut self, pid: i32, id: launch_worker::LaunchId) -> bool {
+        let Some(process) = self.records.get_mut(&pid) else { return false };
+        if process.pending_launch != Some(id) { return false; }
+        // The console already has custody, but only committed launches are
+        // visible in running-program replies and dependency snapshots.
+        process.pending_launch = None;
+        let _ = self.wire.take();
+        true
+    }
+
     #[cfg(test)]
     fn get_mut(&mut self, pid: &i32) -> Option<&mut RunningProcess> {
         let _ = self.wire.take();
@@ -193,7 +207,10 @@ impl RunningProcesses {
     fn project_into(&self, programs: &mut Vec<runtime_control::protocol::RuntimeRunningProgram>) {
         programs.clear();
         programs.reserve(self.records.len().min(MAX_RUNTIME_PROGRAMS));
-        for program in self.records.values().take(MAX_RUNTIME_PROGRAMS) {
+        for program in self.records.values()
+            .filter(|process| process.pending_launch.is_none())
+            .take(MAX_RUNTIME_PROGRAMS)
+        {
             let mut snapshot = runtime_control::protocol::RuntimeRunningProgram::default();
             snapshot.pid = program.pid as u64;
             snapshot.program_id = 0;
@@ -232,9 +249,9 @@ pub(crate) struct BrokerState {
     /// Production mutations use session's insert/remove helpers so console
     /// membership and its readiness generation are published together.
     pub(crate) running: RunningProcesses,
-    /// Tokens whose admission may reach rootd. Recording precedes the worker's
-    /// charge; every failed/retired launch owes an idempotent release even if
-    /// its charge acknowledgement is lost. Separate from local console slots.
+    /// Tokens whose admission may reach the kernel. Recording precedes the
+    /// worker's charge; removal transfers exclusive refund custody to cleanup.
+    /// Separate from local console slots.
     pub(crate) charged_sessions: BTreeSet<u64>,
     pub(crate) launched_once: BTreeSet<String>,
     pub(crate) retry_after: BTreeMap<String, Instant>,
@@ -253,15 +270,7 @@ pub(crate) struct BrokerState {
     pub(crate) qualification_catalog_retry_after: Option<Instant>,
     pub(crate) qualification_catalog_last_error: Option<i32>,
     pub(crate) qualification_catalog_failures: u32,
-    /// The thread that performs a launch's blocking service calls, and the one
-    /// launch it currently has in flight.
-    ///
-    /// Absent after thread-creation failure or a terminal worker exit.
-    /// The supervisor retries creation on a bounded backoff; it never performs
-    /// worker-owned blocking launches inline on the console receiver.
-    pub(crate) launch_worker: Option<launch_worker::LaunchWorker>,
-    pub(crate) launch_worker_retry_at: Option<Instant>,
-    pub(crate) launch_in_flight: Option<spawn::InFlightLaunch>,
+    pub(crate) launches: launch_pool::LaunchPool,
     /// The thread that performs a termination's `kill` service calls and the
     /// one termination in flight (`classes::TERMINATE_EXEC_LIMIT`). Absent
     /// after thread-creation failure; recreated on `RETRY_BACKOFF`.
@@ -317,9 +326,7 @@ impl Default for BrokerState {
             qualification_catalog_retry_after: None,
             qualification_catalog_last_error: None,
             qualification_catalog_failures: 0,
-            launch_worker: launch_worker::start(spawn::launch_calls()),
-            launch_worker_retry_at: None,
-            launch_in_flight: None,
+            launches: launch_pool::LaunchPool::new(spawn::launch_calls()),
             terminate_worker: terminate_worker::start(),
             terminate_worker_retry_at: None,
             terminate_in_flight: None,
@@ -755,6 +762,7 @@ fn drain_bounded_requests(budget: usize, mut serve_one: impl FnMut() -> bool) ->
 
 fn ensure_ui_bootstrap(state: &mut BrokerState) -> bool {
     if state.ui_ready
+        || state.launches.active().any(|flight| flight.exec == UI_SERVER_EXEC_PATH)
         || state
             .running
             .values()

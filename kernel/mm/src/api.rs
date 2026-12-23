@@ -97,7 +97,7 @@ pub mod frame_source {
     pub use crate::memory::frame_source::{
         FrameSourceError, FrameSourceKey, FrameSourceOwner, FrameSourcePin,
         MAX_FRAME_SOURCES, pin_frame_source, reclaim_frame_sources, retire_frame_source,
-        retire_frame_sources_for_owner, supply_frame_source,
+        retire_frame_sources_for_owner, supply_frame_source, supply_frame_source_owned,
     };
 }
 
@@ -130,6 +130,42 @@ pub mod phys {
 
     pub fn free_frame(phys: PhysAddr) {
         crate::memory::phys::free_frame(phys);
+    }
+
+    pub fn try_pop_zeroed_frame() -> Option<PhysAddr> {
+        crate::memory::phys::try_pop_zeroed_frame()
+    }
+
+    pub fn try_pop_zeroed_frames_batch(out: &mut [PhysAddr]) -> usize {
+        crate::memory::phys::try_pop_zeroed_frames_batch(out)
+    }
+
+    pub fn zero_pool_scrub_step(max_frames: usize) -> usize {
+        crate::memory::phys::zero_pool_scrub_step(max_frames)
+    }
+
+    pub fn drain_zero_pool() -> usize {
+        crate::memory::phys::drain_zero_pool()
+    }
+
+    pub fn zero_pool_stats() -> ZeroPoolStats {
+        crate::memory::phys::zero_pool_stats()
+    }
+
+    pub fn try_pop_zeroed_huge_block() -> Option<PhysAddr> {
+        crate::memory::phys::try_pop_zeroed_huge_block()
+    }
+
+    pub fn zero_huge_pool_scrub_step(max_blocks: usize) -> usize {
+        crate::memory::phys::zero_huge_pool_scrub_step(max_blocks)
+    }
+
+    pub fn drain_zero_huge_pool() -> usize {
+        crate::memory::phys::drain_zero_huge_pool()
+    }
+
+    pub fn zero_huge_pool_stats() -> ZeroPoolStats {
+        crate::memory::phys::zero_huge_pool_stats()
     }
 }
 

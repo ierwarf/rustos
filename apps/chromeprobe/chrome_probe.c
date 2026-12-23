@@ -1575,6 +1575,41 @@ static void fdkind_sendfile_copy(void) {
     case_end();
 }
 
+/* A zero file mtime loses fontconfig's newest-cache selection on FAT,
+ * even when the baked directory checksum is valid. Exercise both lookups
+ * and the open description; do not depend on a particular font set. */
+static void baked_cache_stat(void) {
+    case_begin("fileops.baked-cache-stat");
+    const char *root = "/usr/share/fontconfig-cache";
+    DIR *dir = opendir(root);
+    CHECK(dir != NULL);
+    if (dir) {
+        unsigned caches = 0;
+        struct dirent *de;
+        while ((de = readdir(dir)) != NULL) {
+            if (!strstr(de->d_name, "-le64.cache-12")) continue;
+            char path[512];
+            int n = snprintf(path, sizeof(path), "%s/%s", root, de->d_name);
+            CHECK(n > 0 && (size_t)n < sizeof(path));
+            if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            CHECK(fd >= 0);
+            if (fd < 0) continue;
+            struct stat by_fd = {0}, by_name = {0};
+            struct statx sx = {0};
+            CHECK(fstat(fd, &by_fd) == 0 && S_ISREG(by_fd.st_mode) && by_fd.st_mtime > 0);
+            CHECK(stat(path, &by_name) == 0 && by_name.st_mtime == by_fd.st_mtime);
+            CHECK(syscall(SYS_statx, AT_FDCWD, path, 0, STATX_MTIME, &sx) == 0 &&
+                  (sx.stx_mask & STATX_MTIME) && sx.stx_mtime.tv_sec == by_fd.st_mtime);
+            CHECK(close(fd) == 0);
+            ++caches;
+        }
+        CHECK(caches > 0);
+        CHECK(closedir(dir) == 0);
+    }
+    case_end();
+}
+
 static void stat_directory_tail(void) {
     case_begin("fileops.stat-directory-tail");
     struct stat st;
@@ -1839,6 +1874,7 @@ int main(int argc, char **argv) {
     fdkind_sendfile_copy();
     fileops_extended();
     stat_directory_tail();
+    baked_cache_stat();
 
     if (failures == 0) {
         say("chromeprobe: PASS (%d checks, 0 failures)", checks);

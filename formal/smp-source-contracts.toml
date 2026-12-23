@@ -1133,7 +1133,7 @@ tokens = [
     "current_user_process_identity()",
     "live_service_endpoint_owner_and_epoch(IPC_SERVICE_SESSIOND)",
     "live_sessiond_endpoint_matches(owner_identity, endpoint_epoch)",
-    "live_user_process_identity_with_exact_exec_path(",
+    "live_user_process_identity_by_pid(args.target_pid)",
     "with_deferred_activation_authority_for_smp_bind(",
     "install_bound_smp_qualification(&mut SMP_QUALIFICATION_BINDING.lock(), binding)",
 ]
@@ -1172,7 +1172,7 @@ tokens = [
 path = "kernel/compat/src/user/syscall/linux/proc_broker_ops.rs"
 tokens = [
     "let qualification_required =",
-    "smp_qualification_exec_path_matches(exec_path.as_str())",
+    "let qualification_required = false;",
     "register_deferred_activation(",
     "qualification_required,",
     "let authority = DeferredActivationAuthority { owner, target, qualification_required };",

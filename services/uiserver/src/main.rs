@@ -739,6 +739,7 @@ fn run() -> Result<(), i32> {
     let mut next_wayland_backlog_service = Instant::now();
     let mut wayland_callback_pending = false;
     let mut wayland_callbacks = WaylandCallbackPacer::new(Instant::now());
+    let mut cursor_preparation = std::cell::OnceCell::<canvas::CursorPreparation>::new();
     let mut total_loop_count = 0_u64;
     let mut frames_rendered_window = 0_u64;
     let mut cursor_moves_window = 0_u64;
@@ -878,6 +879,14 @@ fn run() -> Result<(), i32> {
             input_awaiting_present = Some(input_started);
         }
         phase_timings.input = input_started.elapsed();
+
+        // Overlap the motion raster with protocol, runtime and console work.
+        // This is only a cache hint: it never consumes pending damage.
+        if state.cursor_motion_active() && !pending_update.is_empty() {
+            if let Some(preparation) = cursor_preparation.get_mut() {
+                preparation.request(state.cursor_motion);
+            }
+        }
 
         let wayland_started = Instant::now();
         let now = wayland_started;
@@ -1071,6 +1080,10 @@ fn run() -> Result<(), i32> {
         } else if boot_present.is_some() {
             Ok(PresentUpdateResult::Backpressured)
         } else {
+            if let Some(preparation) = cursor_preparation.get_mut() {
+                // Both extra input drains and motion settle can supersede the hint.
+                preparation.collect(state.cursor_motion);
+            }
             present_drawable_update(&mut state, &drawable_update, input_awaiting_present.is_some())
         };
         let rendered = match phase_result("main-present", present)? {
@@ -1225,6 +1238,9 @@ fn run() -> Result<(), i32> {
         // Advance staged desktop/chrome work in small slices only when no
         // input event is waiting, keeping input dequeue latency sub-millisecond.
         if !input_events.has_pending() {
+            if display_presented && !state.gpu_admits_cpu_present() {
+                cursor_preparation.get_or_init(canvas::CursorPreparation::start);
+            }
             if state.display_has_presented() && state.desktop_cache.has_pending_chrome_build() {
                 if render::step_desktop_chrome_build(&mut state) {
                     pending_update.request_full();

@@ -18,6 +18,32 @@ pub(in crate::multitask) fn demote() -> bool {
     demote_with(&scope)
 }
 
+/// Pre-admits the best-effort `USER_WORKLOAD_DOMAIN` in `DOMAIN_BUDGETS` before
+/// bootstrap services call `SYS_RUSTOS_SCHED_DEMOTE_SELF`. Without this, early
+/// self-demotion finds no user domain and silently leaves service threads on
+/// their parent service domain until the first non-manifest app spawns.
+pub(in crate::multitask) fn pre_admit_user_workload_domain(
+    policy: super::super::SchedulingContextAdmission,
+) -> bool {
+    if policy.domain != rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN || policy.criticality != 0 {
+        return false;
+    }
+    let policy = super::scheduling_context::SchedulingContextPolicy {
+        budget_ns: policy.budget_ns,
+        period_ns: policy.period_ns,
+        refill_capacity: policy.refill_capacity,
+        cpu_mask: policy.cpu_mask,
+        criticality: policy.criticality,
+        domain: policy.domain,
+        policy_epoch: policy.policy_epoch,
+        timeout_endpoint_cap: policy.timeout_endpoint_cap,
+    };
+    // Dropping the temporary `Admission` releases only the member count; the
+    // initialized domain slot and per-CPU banks stay live for demotions and
+    // later app launches.
+    super::domain_admission::admit(policy).is_some()
+}
+
 pub(super) fn demote_with(scope: &DispatchPreemption<'_>) -> bool {
     if !scope.is_masked() || scope.cpu() != nucleus_core::util::lockdep::current_cpu_index() {
         return false;

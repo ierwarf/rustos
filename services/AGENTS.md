@@ -2,6 +2,13 @@
 
 Inherits the repo root `AGENTS.md`. Add-only overrides below.
 
+## Safe service changes
+
+Make concurrency safe to maintain without prior session context. Name the
+owner of admission, work, reply and cleanup. Hide ordering and cancellation
+rules behind typed operations; test saturation, stale replies and early exits.
+Prefer the simplest design that keeps independent work moving.
+
 ## Bootstrap Ordering Traps
 
 ### `runtimed` / `bootstrap_ui_server`
@@ -32,8 +39,8 @@ miss the first vsync, producing a visible black frame.
 - Linux DVM: Linux driver enumeration and driver lifetime
 - `storaged`: block/partition layer
 - `inputd`: HID + input routing
-- `procd`: process lifecycle and signal policy; executable admission and
-  image preparation belong to `loaderd`
+- `syscalld` owns the fork lane; `loaderd` owns self-exec admission and image
+  preparation. The standalone `procd` has been retired.
 - `runtimed`: session/login boundary and sole signed automatic launch owner
 - `rootd`: kernel-launched first user process, bootstrap authority
 

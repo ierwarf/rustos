@@ -95,15 +95,11 @@ hardware compositing is not claimed (see the handoff for what is verified).
 ### Startup work removed from every launch
 
 - **Font cache.** `cargo xtask stage` runs the host `fc-cache` against the image
-  and ships `/usr/share/fontconfig-cache` (first `<cachedir>` of the staged
-  `/etc/fonts/fonts.conf`), one `*-le64.cache-12` per font directory, so Chrome's
-  bundled fontconfig reads parsed font data instead of scanning every font file
-  and failing to write the result. fontconfig accepts a cache when its recorded
-  directory mtime equals the directory's mtime or the directory's mtime is `0`
-  (the image's FAT directories carry the zero FAT date, which the FAT driver
-  reports as unset), so the cache stays valid whatever time the host staged it.
-  A guest that reports a non-zero directory mtime rejects the caches and falls
-  back to scanning into the writable cache directory (the previous behaviour).
+  and ships `/usr/share/fontconfig-cache` after the writable cache directories
+  in `/etc/fonts/fonts.conf`. Each `*-le64.cache-12` records the FAT directory
+  checksum. The cache file itself has a reproducible, nonzero modification time
+  so fontconfig can select it without scanning every font. The guest probe
+  `fileops.baked-cache-stat` checks this through the Linux stat interfaces.
   Staging fails if `fc-cache` is missing or writes a cache format other than 12.
 - **Probes and background services.** The manifest passes `--no-first-run`,
   `--no-default-browser-check`, `--password-store=basic` (no keyring D-Bus

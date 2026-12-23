@@ -1,6 +1,6 @@
 # Wave 13 concurrency proofs: real compiled sources (`idle_poll`, `vfs_attr_coherence`)
 # and mirror-anchored protocol models (`huge.rs`, `runqueue.rs`, `donation_ledger.rs`,
-# `services/vfsd/src/state_storage.rs`, `services/procd/src/main.rs`).
+# `services/vfsd/src/state_storage.rs`).
 
 # Real compiled source: kernel/ps/src/multitask/scheduler/idle_poll.rs
 source	w13_idle_poll	w13_idle_poll	0	shuttle	kernel/ps/src/multitask/scheduler/idle_poll.rs	adaptive idle polling Dekker SeqCst bitmask and wake-suppression check
@@ -78,14 +78,3 @@ mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	let retired = DIRT
 mirror	w13_vfsd_dirty_keys	services/vfsd/src/state_storage.rs	DIRTY_VERIFIED_SEQ.fetch_max(retired_before, core::sync::atomic::Ordering::Release);
 proof	w13-vfsd-dirty-keys-skip-gate	loom+shuttle	w13_vfsd_dirty_keys	vfsd_dirty_keys_removal_never_skips_unverified_drain	removing a dirty key bumps retire_seq before decrementing count so readers never skip drain before verification and stale drains never hide newer retirements
 proof	w13-vfsd-dirty-keys-retire-all	loom+shuttle	w13_vfsd_dirty_keys	vfsd_dirty_keys_retire_all_never_skips_unverified_drain	retire_all bumps retire_seq before zeroing count so readers never skip drain before verification
-
-# Anchor-verified protocol model: services/procd/src/main.rs PARKED_EXECUTORS/WORK_SEQ and STACK_STATE
-# (procd/src/main.rs has a non-trailing #[cfg(test)] mod pool, so mirrors attach to procd_executor_gate.)
-mirror	procd_executor_gate	services/procd/src/main.rs	if PARKED_EXECUTORS\n            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-mirror	procd_executor_gate	services/procd/src/main.rs	let seq = WORK_SEQ.load(Ordering::SeqCst);
-mirror	procd_executor_gate	services/procd/src/main.rs	PARKED_EXECUTORS.store(0, Ordering::SeqCst);
-mirror	procd_executor_gate	services/procd/src/main.rs	WORK_SEQ.fetch_add(1, Ordering::SeqCst);\n        if PARKED_EXECUTORS.load(Ordering::SeqCst) != 0 {
-mirror	procd_executor_gate	services/procd/src/main.rs	.compare_exchange(STACK_FREE, STACK_BUSY, Ordering::AcqRel, Ordering::Acquire)
-mirror	procd_executor_gate	services/procd/src/main.rs	STACK_STATE[index].store(STACK_FREE, Ordering::Release);
-proof	w13-procd-park-wake-no-lost-wake	shuttle	procd_executor_gate	w13_procd_park_wake_no_lost_wake	PARKED_EXECUTORS and WORK_SEQ Dekker SeqCst pair never strands a parked executor past a producer work publication
-proof	w13-procd-stack-state-exclusive	loom+shuttle	procd_executor_gate	procd_stack_state_grants_exclusive_ownership_and_publishes_reuse	STACK_STATE CAS grants exclusive stack slot ownership, rolls back failed spawns, and publishes prior owner exit before reuse

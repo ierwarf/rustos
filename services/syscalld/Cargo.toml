@@ -8,7 +8,7 @@ build = "build.rs"
 [dependencies]
 rustos-svc-runtime = { path = "../../libs/rustos-svc-runtime" }
 rustos-user-abi = { path = "../../libs/rustos-user-abi" }
-spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once"] }
+spin = { version = "0.10", default-features = false, features = ["spin_mutex", "rwlock", "once"] }
 
 [[bin]]
 name = "syscalld"

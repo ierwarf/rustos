@@ -145,8 +145,14 @@ mod cache_custody;
 mod frame_cache;
 mod free_word_index;
 mod refill_transition;
+mod zero_pool;
+pub use zero_pool::{ZERO_HUGE_POOL_CAPACITY, ZERO_POOL_CAPACITY, ZeroPoolStats};
 use frame_cache::{FRAME_CACHE_SLOTS, PHYS_POOL, frame_cache_params};
 use free_word_index::FreeRunIndex;
+use zero_pool::{
+    ZERO_HUGE_BLOCK_BYTES, ZERO_HUGE_POOL, ZERO_HUGE_POOL_HIGH_HEADROOM,
+    ZERO_HUGE_POOL_LOW_HEADROOM, ZERO_POOL,
+};
 
 #[inline]
 pub(super) fn irq_safe<T>(f: impl FnOnce() -> T) -> T {
@@ -1621,6 +1627,219 @@ pub(super) fn alloc_frames_batch_for_pager_refill(out: &mut [PhysAddr]) -> usize
     });
     frame_batch_profile::record_allocation(out.len(), filled);
     filled
+}
+
+/// Current advisory occupancy (in 4 KiB frames) across both the 4 KiB and
+/// 2 MiB background pre-zeroed pools.
+#[inline]
+pub(super) fn zero_pool_len() -> usize {
+    ZERO_POOL.queued() + ZERO_HUGE_POOL.queued().saturating_mul(ANON_HUGE_PAGE_COUNT)
+}
+
+/// Diagnostic snapshot of the background pre-zeroed 4 KiB frame pool.
+pub fn zero_pool_stats() -> ZeroPoolStats {
+    ZERO_POOL.stats()
+}
+
+/// Diagnostic snapshot of the background pre-zeroed 2 MiB contiguous block pool.
+pub fn zero_huge_pool_stats() -> ZeroPoolStats {
+    ZERO_HUGE_POOL.stats()
+}
+
+/// Pops one already-zeroed 4 KiB frame from the background pool without
+/// entering the physical allocator or running `memset`.
+///
+/// Respects the kernel-reserve watermark and fault injection: if free memory
+/// has dropped to or below the reserve, returns all pooled frames to
+/// `PHYS_POOL` and returns `None`.
+pub fn try_pop_zeroed_frame() -> Option<PhysAddr> {
+    if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
+        return None;
+    }
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    if min_free != 0 && PHYS_POOL.free_total() <= min_free {
+        drain_zero_pool();
+        return None;
+    }
+    ZERO_POOL.try_pop_zeroed()
+}
+
+/// Pops up to `out.len()` already-zeroed 4 KiB frames from the background pool.
+///
+/// Returns the filled prefix; callers allocate and zero only the remainder.
+/// Respects the kernel-reserve watermark and fault injection.
+pub fn try_pop_zeroed_frames_batch(out: &mut [PhysAddr]) -> usize {
+    if out.is_empty() || nucleus_core::util::fault_injection::should_fail("alloc.frame") {
+        return 0;
+    }
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    if min_free != 0 && PHYS_POOL.free_total() <= min_free {
+        drain_zero_pool();
+        return 0;
+    }
+    ZERO_POOL.try_pop_zeroed_batch(out)
+}
+
+/// Pops one pre-zeroed, naturally aligned 2 MiB contiguous block from the
+/// background pool without entering the physical allocator or running `memset`.
+///
+/// Normal-context callers: drains the 2 MiB pool if free memory has dropped to
+/// or below `min_free_frames`.
+pub fn try_pop_zeroed_huge_block() -> Option<PhysAddr> {
+    if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
+        return None;
+    }
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    if min_free != 0 && PHYS_POOL.free_total() <= min_free {
+        drain_zero_huge_pool();
+        return None;
+    }
+    ZERO_HUGE_POOL.try_pop_zeroed()
+}
+
+/// Non-blocking fault-context variant of [`try_pop_zeroed_huge_block`]: never
+/// acquires allocator locks or triggers a drain.
+pub(crate) fn try_pop_zeroed_huge_block_nonblocking() -> Option<PhysAddr> {
+    if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
+        return None;
+    }
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    if min_free != 0 && PHYS_POOL.free_total() <= min_free {
+        return None;
+    }
+    ZERO_HUGE_POOL.try_pop_zeroed()
+}
+
+/// Drains pre-zeroed 2 MiB contiguous blocks directly back into the central
+/// bitmap (bypassing per-CPU magazines so contiguous runs stay intact).
+/// Returns the number of 2 MiB blocks drained.
+pub fn drain_zero_huge_pool() -> usize {
+    if ZERO_HUGE_POOL.queued() == 0 {
+        return 0;
+    }
+    ZERO_HUGE_POOL.drain_with(|blocks| {
+        for &block in blocks {
+            irq_safe(|| PHYS_POOL.release_huge_block(block));
+        }
+    })
+}
+
+/// Drains both the 2 MiB and 4 KiB pre-zeroed pools back into `PHYS_POOL`.
+/// Returns total 4 KiB-equivalent frames drained. Safe from normal context and
+/// whenever no `PHYS_POOL` or frame-cache lock is held.
+pub fn drain_zero_pool() -> usize {
+    let huge_blocks = drain_zero_huge_pool();
+    let small_frames = if ZERO_POOL.queued() == 0 {
+        0
+    } else {
+        ZERO_POOL.drain_with(|frames| {
+            let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 4];
+            let failed =
+                irq_safe(|| PHYS_POOL.release_frames(current_cache_slot(), frames, &mut failures));
+            assert_eq!(failed, 0, "zero pool drain rejected an owned frame");
+        })
+    };
+    small_frames.saturating_add(huge_blocks.saturating_mul(ANON_HUGE_PAGE_COUNT))
+}
+
+/// Advances background 2 MiB block zeroing by at most `max_blocks` blocks.
+///
+/// Uses the non-blocking huge probe so idle maintenance never drains CPU
+/// magazines or stalls on the central lock, and zeroes strictly outside any
+/// lock. Drains back to the central bitmap if free RAM drops below the low
+/// watermark.
+pub fn zero_huge_pool_scrub_step(max_blocks: usize) -> usize {
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    ZERO_HUGE_POOL.scrub_step_with(
+        max_blocks,
+        || PHYS_POOL.free_total(),
+        min_free,
+        |out| {
+            let mut filled = 0;
+            for slot in out.iter_mut() {
+                if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
+                    break;
+                }
+                let Some(head) = irq_safe(|| PHYS_POOL.try_alloc_anon_huge_frame()) else {
+                    break;
+                };
+                *slot = head;
+                filled += 1;
+            }
+            filled
+        },
+        |block| {
+            // SAFETY: `block` is an exclusively owned direct-mapped 2 MiB span
+            // allocated above and not published until `try_push_zeroed`.
+            unsafe {
+                ptr::write_bytes(
+                    higher_half_addr(block.as_u64()) as *mut u8,
+                    0,
+                    ZERO_HUGE_BLOCK_BYTES as usize,
+                );
+            }
+        },
+        |blocks| {
+            for &block in blocks {
+                irq_safe(|| PHYS_POOL.release_huge_block(block));
+            }
+        },
+    )
+}
+
+/// Advances background frame zeroing by at most `max_frames` 4 KiB pages, and
+/// gently maintains (or drains on low memory) the 2 MiB contiguous zeroed-block
+/// pool when free RAM is well above its watermark.
+///
+/// Intended for idle CPU loops in normal kernel context (with no allocator or
+/// frame-cache lock held). Allocates a bounded batch, releases the allocator
+/// lock before zeroing, and drains back to `PHYS_POOL` if free memory falls
+/// below the low watermark.
+pub fn zero_pool_scrub_step(max_frames: usize) -> usize {
+    if max_frames == 0 {
+        return 0;
+    }
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    let scrubbed = ZERO_POOL.scrub_step_with(
+        max_frames,
+        || PHYS_POOL.free_total(),
+        min_free,
+        |out| {
+            irq_safe(|| {
+                PHYS_POOL.alloc_zero_scrub_frames(current_cache_slot(), out, || {
+                    nucleus_core::util::fault_injection::should_fail("alloc.frame")
+                })
+            })
+        },
+        |frame| {
+            // SAFETY: `frame` is an exclusively owned direct-mapped 4 KiB page
+            // allocated above and not published until `try_push_zeroed`.
+            unsafe {
+                ptr::write_bytes(
+                    higher_half_addr(frame.as_u64()) as *mut u8,
+                    0,
+                    PAGE_SIZE as usize,
+                );
+            }
+        },
+        |frames| {
+            let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 4];
+            let failed =
+                irq_safe(|| PHYS_POOL.release_frames(current_cache_slot(), frames, &mut failures));
+            assert_eq!(failed, 0, "zero pool scrub rejected an owned frame");
+        },
+    );
+    let free = PHYS_POOL.free_total();
+    let huge_queued = ZERO_HUGE_POOL.queued();
+    let huge_low = min_free.saturating_add(ZERO_HUGE_POOL_LOW_HEADROOM);
+    let huge_high = min_free.saturating_add(ZERO_HUGE_POOL_HIGH_HEADROOM);
+    if (huge_queued > 0 && free < huge_low)
+        || (huge_queued < ZERO_HUGE_POOL_CAPACITY
+            && free > huge_high.saturating_add(ANON_HUGE_PAGE_COUNT))
+    {
+        let _ = zero_huge_pool_scrub_step(1);
+    }
+    scrubbed
 }
 
 /// Frames the kernel withholds from user-class allocation.

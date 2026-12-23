@@ -141,6 +141,9 @@ pub(crate) fn service() -> usize {
             REFUSED.fetch_add(1, Ordering::Relaxed);
         }
     }
+    if count > 0 {
+        crate::vfs_clean_cache::reclaim_under_pressure(256);
+    }
     count
 }
 

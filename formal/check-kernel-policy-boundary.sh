@@ -98,7 +98,7 @@ for source in \
     services/loaderd/src/pe_loader.rs \
     services/loaderd/src/pe_runtime.rs \
     services/loaderd/src/commit.rs \
-    services/procd/src/main.rs; do
+    services/syscalld/src/fork_lane.rs; do
     test -s "$source" || fail "native ELF/PE policy source missing: $source"
 done
 rg -q 'PROC_BROKER_FORMAT_ELF64.*PROC_BROKER_FORMAT_PE64' services/loaderd/src/lib.rs ||

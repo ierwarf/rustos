@@ -5,7 +5,7 @@
 //! on RustOS a vfsd-backed file makes that `pread` one service call that can
 //! take a whole IPC deadline. Doing it on the UI thread let one slow or hostile
 //! client stall input, presentation and every other client. This module moves
-//! the read (and the BGRA->u32 conversion) to a small bounded worker pool:
+//! the read, BGRA conversion and opacity proof to a small bounded worker pool:
 //!
 //! * the UI thread only *plans* a commit and later *applies* the finished pixels
 //!   (a memcpy), so it never waits on a client fd;
@@ -94,10 +94,18 @@ pub(super) enum SnapshotPixels {
         pixels: Vec<u32>,
         width: usize,
         height: usize,
+        opaque: bool,
         premapped: Option<Premapped>,
     },
-    /// `rows` is `damage.width * damage.height` pixels, row-major.
-    Damage { damage: Rect, rows: Vec<u32> },
+    Damage(DamageSnapshot),
+}
+
+/// The proof belongs to exactly these packed rows, not the whole surface.
+#[derive(Debug)]
+pub(super) struct DamageSnapshot {
+    pub(super) damage: Rect,
+    pub(super) rows: Vec<u32>,
+    pub(super) opaque: bool,
 }
 
 /// Worker-side cost of one snapshot job. Filled only while the UI profiler is
@@ -179,6 +187,10 @@ impl SnapshotSpec {
             } => (damage.width, damage.height, stride, has_alpha),
         };
         let pixels = self.read_pixels(width, height, stride, has_alpha, scratch)?;
+        // Prove opacity on these exact owned pixels, not on the client fd or
+        // just the visible viewport. Any crop, rotation or bilinear remap of
+        // a fully opaque original remains opaque. A patch proves only its rows.
+        let opaque = !has_alpha || crate::simd::all_pixels_opaque_u32(&pixels);
         Ok(match self.layout {
             SnapshotLayout::Full { .. } => {
                 // A mapping error is not reported here: the UI thread maps again
@@ -202,13 +214,15 @@ impl SnapshotSpec {
                     pixels,
                     width,
                     height,
+                    opaque,
                     premapped,
                 }
             }
-            SnapshotLayout::Damage { damage, .. } => SnapshotPixels::Damage {
+            SnapshotLayout::Damage { damage, .. } => SnapshotPixels::Damage(DamageSnapshot {
                 damage,
                 rows: pixels,
-            },
+                opaque,
+            }),
         })
     }
 
@@ -776,6 +790,7 @@ mod tests {
                         pixels: vec![spec.read_start as u32],
                         width: 1,
                         height: 1,
+                        opaque: false,
                         premapped: None,
                     })
                 })
@@ -853,9 +868,9 @@ mod tests {
             .run()
             .unwrap()
         };
-        let SnapshotPixels::Full { pixels, .. } = run(false, 8, 16, &fd) else { panic!() };
+        let SnapshotPixels::Full { pixels, opaque: true, .. } = run(false, 8, 16, &fd) else { panic!() };
         assert_eq!(pixels, [0xff00_0000, 0xff00_0001, 0xff00_0002, 0xff00_0003]);
-        let SnapshotPixels::Full { pixels, .. } = run(true, 8, 16, &fd) else { panic!() };
+        let SnapshotPixels::Full { pixels, opaque: false, .. } = run(true, 8, 16, &fd) else { panic!() };
         assert_eq!(pixels, [0, 1, 2, 3]);
 
         // Rows padded to 12 bytes: the padding must not leak into pixels.
@@ -915,9 +930,10 @@ mod tests {
             premap: None,
         };
         let mut scratch = vec![0x5a; 32];
-        let SnapshotPixels::Damage { damage, rows } =
+        let SnapshotPixels::Damage(DamageSnapshot { damage, rows, opaque }) =
             spec(tempfile_with(&contents)).run_with_scratch(&mut scratch).unwrap()
         else { panic!("damage remains damage") };
+        assert!(opaque);
         assert_eq!((damage.x, damage.y), (5, 7));
         assert_eq!(rows, (0..16_u32).map(|value| value | 0xff00_0000).collect::<Vec<_>>());
         assert_eq!(scratch, vec![0x5a; 32], "sparse reads never stage full padded rows");
@@ -940,7 +956,7 @@ mod tests {
             layout: SnapshotLayout::Full { width: 2, height: 2, stride: 8, has_alpha: true },
             premap: Some(premap),
         };
-        let SnapshotPixels::Full { pixels, width, height, premapped } = spec().run().unwrap() else { panic!() };
+        let SnapshotPixels::Full { pixels, width, height, premapped, .. } = spec().run().unwrap() else { panic!() };
         let premapped = premapped.expect("a mappable full snapshot is premapped");
         assert!(premapped.spec == premap);
         let expected = super::super::viewport::map_buffer_for_output(

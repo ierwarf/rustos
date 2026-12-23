@@ -1881,7 +1881,7 @@ fn copy_wayland_damage_to_fragments(
     // (e.g. CSD rounded corners or drop-shadow borders) never occluded layers
     // below and must not force a full atlas rebuild on every commit.
     let opaque_overlap = changed.intersect(binding.opaque_local);
-    if !opaque_overlap.is_empty() {
+    if window.has_alpha && !opaque_overlap.is_empty() {
         for row in opaque_overlap.y..opaque_overlap.y + opaque_overlap.height {
             let range = row_range(row, opaque_overlap.x, opaque_overlap.width)
                 .ok_or(GpuSceneError::InvalidLayer)?;
@@ -1898,7 +1898,7 @@ fn copy_wayland_damage_to_fragments(
     // A translucent texel outside the opaque interior still needs chrome
     // recomposition, not a raw client copy.
     let mut translucent = false;
-    if window.server_decoration {
+    if window.has_alpha && window.server_decoration && opaque_overlap != changed {
         for row in changed.y..changed.y + changed.height {
             let range =
                 row_range(row, changed.x, changed.width).ok_or(GpuSceneError::InvalidLayer)?;
@@ -2142,7 +2142,7 @@ fn copy_wayland_damage_to_atlas(
     if window.stride_pixels < visible.width {
         return Ok(None);
     }
-    if window.server_decoration || !allow_translucent {
+    if window.has_alpha && (window.server_decoration || !allow_translucent) {
         for row in changed.y..changed.y + changed.height {
             let start = row
                 .checked_mul(window.stride_pixels)

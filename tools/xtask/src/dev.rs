@@ -455,7 +455,7 @@ mod tests {
     fn service_plan_uses_each_manifest_once_with_its_own_host_features() {
         let root = tempfile::tempdir().unwrap();
         for (service, manifest) in [
-            ("procd", "[package]\nname = 'procd'\n[features]\nhost-test = []"),
+            ("rootd", "[package]\nname = 'rootd'\n[features]\nhost-test = []"),
             ("loaderd", "[package]\nname = 'loaderd'"),
         ] {
             let dir = root.path().join("services").join(service);
@@ -463,12 +463,12 @@ mod tests {
             fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         }
         let plan = classify_changes(root.path(), &[
-            PathBuf::from("services/procd/src/main.rs"),
-            PathBuf::from("services/procd/Cargo.toml"),
+            PathBuf::from("services/rootd/src/main.rs"),
+            PathBuf::from("services/rootd/Cargo.toml"),
             PathBuf::from("services/loaderd/src/main.rs"),
         ]);
         let tests: Vec<_> = plan.now.iter().filter(|cmd| cmd.starts_with("cargo test -p ")).map(String::as_str).collect();
-        assert_eq!(tests, ["cargo test -p loaderd", "cargo test -p procd --features host-test"]);
+        assert_eq!(tests, ["cargo test -p loaderd", "cargo test -p rootd --features host-test"]);
         assert!(plan.notes.iter().any(|note| note.contains("do not prove the signed binary")));
     }
 

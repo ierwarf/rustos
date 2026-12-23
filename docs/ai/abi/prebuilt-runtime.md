@@ -124,9 +124,13 @@ routes CJK (`ko`, `ja`, `zh-cn`, `zh-tw`, `zh-hk`) `sans-serif`/`serif`/`monospa
 requests to the corresponding `Noto {Sans,Serif,Sans Mono} CJK {KR,JP,SC,TC,HK}`
 family, configures Noto fallbacks (`Noto Sans`, `Noto Serif`, `Maple Mono`,
 `Noto Sans Mono`, `Noto Color Emoji`), and pins `emoji` to `Noto Color Emoji`.
-A cache is valid for fontconfig when its recorded checksum equals the
-directory mtime or the directory mtime is 0; the image FAT writes no timestamps,
-so staged directories report mtime 0. Not verified in a guest screenshot:
+On FAT, fontconfig replaces the directory time with a checksum of directory
+entries. Staging reproduces this checksum before baking. Separately, the newest
+valid cache file must have a modification time greater than zero. The image
+writer uses the reproducible FAT epoch (1980-01-01 UTC) and `vfsd` exposes
+that on immutable `stat`, `statx` and `fstat` without importing POSIX node
+identity or mode bits from FAT. `chromeprobe: fileops.baked-cache-stat ok`
+checks the guest-visible timestamps. Not verified in a guest screenshot:
 rasterized Korean/world glyph pixels inside the Chrome compositor frame.
 
 ## Provenance and updates

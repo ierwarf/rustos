@@ -4,6 +4,10 @@ Route table from task to owner doc.
 
 ## Source-work routing
 
+For every implementation or review, apply [Safe maintenance](core-engineering-contract.md#safe-maintenance).
+Choose readable, misuse-resistant interfaces that a future human or agent can
+modify safely without reconstructing hidden assumptions.
+
 Use `rg` for exact text and Serena for symbol/reference-aware navigation and
 editing. Serena is preferred when it helps, but is not a mandatory gate. The
 scope of a task is set by the requested goal and its real dependencies: read

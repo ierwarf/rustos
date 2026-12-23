@@ -103,8 +103,11 @@ pub(crate) fn begin(
             let pid = i32::try_from(target_value).map_err(|_| libc::EINVAL)?;
             // Runtime policy owns only the programs it launched. A pid it does
             // not track (service, reused pid) is never a kill target.
-            if !state.running.contains_key(&pid) {
-                return Err(libc::ESRCH);
+            let process = state.running.get(&pid).ok_or(libc::ESRCH)?;
+            // A launch still owns charge, activation and possible retirement.
+            // Do not race it with a second cleanup or an early refund.
+            if process.pending_launch.is_some() {
+                return Err(libc::EBUSY);
             }
             vec![pid]
         }
@@ -112,12 +115,17 @@ pub(crate) fn begin(
             if target_value == 0 {
                 return Err(libc::EINVAL);
             }
+            if state.launches.active().any(|f| f.session_handle == Some(target_value)) {
+                return Err(libc::EBUSY);
+            }
             let mut pids: Vec<i32> = state
                 .running
                 .values()
                 .filter(|program| program.session_handle == target_value)
                 .map(|program| program.pid)
                 .collect();
+            // Never arm cleanup for a guessed, not-yet-issued session handle.
+            if pids.is_empty() { return Err(libc::ESRCH); }
             pids.sort_unstable();
             pids
         }
@@ -209,6 +217,9 @@ fn apply(state: &mut BrokerState, result: &TerminateResult) -> Result<(), i32> {
                 match outcome {
                     Ok(()) => terminated = true,
                     Err(errno) if *errno == libc::ESRCH => {
+                        if !state.running.get(pid).is_some_and(|process| process.session_handle == target_value) {
+                            continue;
+                        }
                         if let Some(process) = crate::session::remove_running_process(state, *pid) {
                             // Removing the record prevents the reaper from
                             // refunding it later; settle its session now.
@@ -319,6 +330,7 @@ mod tests {
             state.running.insert(
                 *pid,
                 crate::RunningProcess {
+                    pending_launch: None,
                     pid: *pid,
                     package_id: String::from("pkg"),
                     desktop_file_id: format!("p{pid}.desktop"),

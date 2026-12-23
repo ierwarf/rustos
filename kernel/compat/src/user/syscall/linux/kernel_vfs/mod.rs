@@ -1,8 +1,9 @@
-//! Ring 0 POSIX Virtual File System (`/`, `/tmp`, `/dev/shm`, `/run`,
-//! `early_system`, `/proc`, and `/sys`).
+//! Ring 0 POSIX Virtual File System (`/`, `/tmp`, `/dev/shm`, `/run`, and
+//! `early_system`).
 //!
-//! Persistent FAT32 `/partitions/*` and `/dev` nodes (outside `/dev/shm`) route
-//! explicitly to `vfsd` so driver domains and block isolation stay in Ring 3.
+//! Persistent FAT32 `/partitions/*`, `/dev` nodes (outside `/dev/shm`), `/proc`,
+//! and `/sys` route explicitly to Ring 3 `vfsd` so driver domains, block
+//! isolation, and virtual namespace formatting stay outside Ring 0.
 
 pub mod early_image;
 pub mod inotify;
@@ -25,7 +26,6 @@ use kernel_ps::api::{
     KernelHandle, KernelVfsHandle, KernelVfsObject, MemfdHandle, RemoteVfsHandleKind,
 };
 use rustos_user_abi::desktop_session::{DESKTOP_SESSION_GID, DESKTOP_SESSION_UID};
-use rustos_user_abi::procfs::{self as abi_procfs, ProcKernelNode};
 use rustos_user_abi::syscall::{
     VfsFileIdentityWire, VFS_EARLY_SYSTEM_VOLUME_ID, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
 };
@@ -45,10 +45,9 @@ use types::{
     check_errno_exist, check_errno_isdir, check_errno_loop, check_errno_notdir, check_errno_rofs,
     check_errno_xdev, dirent64_record_len, path_inode, split_parent, write_dirent64_record,
     VfsDirEntry, VfsIdentity, VfsMeta, VfsNodeKind, VfsStatFs, VfsTimestamp, LINUX_ENAMETOOLONG,
-    LINUX_ENODEV, LINUX_EOPNOTSUPP, MAX_SYMLINKS, MOUNT_DEV_SHM, MOUNT_PROC,
-    MOUNT_ROOT, MOUNT_RUN, MOUNT_SYS, MOUNT_TMP, NAME_MAX_BYTES, PATH_MAX_BYTES, R_OK, W_OK, X_OK,
+    LINUX_ENODEV, LINUX_EOPNOTSUPP, MAX_SYMLINKS, MOUNT_DEV_SHM, MOUNT_ROOT, MOUNT_RUN,
+    MOUNT_TMP, NAME_MAX_BYTES, PATH_MAX_BYTES, R_OK, W_OK, X_OK,
 };
-use virtual_fs::VirtualProcNode;
 
 pub const AT_FDCWD: i64 = -100;
 pub(super) const TMPFS_GETDENTS_MAX_BYTES: usize = 16 * 1024;
@@ -121,10 +120,6 @@ pub enum KernelVfsBacking {
     EarlyFile { slice: &'static [u8] },
     EarlyDir { abs_path: String },
     VirtualRootDir,
-    VirtualProcFile { bytes: Vec<u8> },
-    VirtualProcDir { entries: Vec<VfsDirEntry> },
-    VirtualSysFile { bytes: Vec<u8> },
-    VirtualSysDir { entries: Vec<VfsDirEntry> },
     OPathOnly { mount_id: u64, node_id: u64, meta: VfsMeta },
 }
 
@@ -199,8 +194,6 @@ impl KernelVfsObject for KernelVfsDescription {
         match &self.backing {
             KernelVfsBacking::TmpFile { fs, ino } => fs.stat_ino(*ino).map(|m| m.size).unwrap_or(0),
             KernelVfsBacking::EarlyFile { slice } => slice.len() as u64,
-            KernelVfsBacking::VirtualProcFile { bytes }
-            | KernelVfsBacking::VirtualSysFile { bytes } => bytes.len() as u64,
             _ => self.initial_len,
         }
     }
@@ -337,74 +330,6 @@ impl KernelVfsDescription {
             KernelVfsBacking::EarlyDir { abs_path } => early_image::stat_path(abs_path)?
                 .ok_or(LINUX_ENOENT),
             KernelVfsBacking::VirtualRootDir => Ok(virtual_fs::root_meta()),
-            KernelVfsBacking::VirtualProcFile { bytes } => Ok(VfsMeta {
-                ino: self.node_id,
-                kind: VfsNodeKind::Regular,
-                mode: 0o444,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                size: bytes.len() as u64,
-                blksize: 4096,
-                blocks: 0,
-                rdev: 0,
-                atime: VfsTimestamp::now(),
-                mtime: VfsTimestamp::now(),
-                ctime: VfsTimestamp::now(),
-                dev_major: 0,
-                dev_minor: MOUNT_PROC as u32,
-            }),
-            KernelVfsBacking::VirtualProcDir { .. } => Ok(VfsMeta {
-                ino: self.node_id,
-                kind: VfsNodeKind::Directory,
-                mode: 0o555,
-                nlink: 2,
-                uid: 0,
-                gid: 0,
-                size: 0,
-                blksize: 4096,
-                blocks: 0,
-                rdev: 0,
-                atime: VfsTimestamp::now(),
-                mtime: VfsTimestamp::now(),
-                ctime: VfsTimestamp::now(),
-                dev_major: 0,
-                dev_minor: MOUNT_PROC as u32,
-            }),
-            KernelVfsBacking::VirtualSysFile { bytes } => Ok(VfsMeta {
-                ino: self.node_id,
-                kind: VfsNodeKind::Regular,
-                mode: 0o444,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                size: bytes.len() as u64,
-                blksize: 4096,
-                blocks: 0,
-                rdev: 0,
-                atime: VfsTimestamp::now(),
-                mtime: VfsTimestamp::now(),
-                ctime: VfsTimestamp::now(),
-                dev_major: 0,
-                dev_minor: MOUNT_SYS as u32,
-            }),
-            KernelVfsBacking::VirtualSysDir { .. } => Ok(VfsMeta {
-                ino: self.node_id,
-                kind: VfsNodeKind::Directory,
-                mode: 0o555,
-                nlink: 2,
-                uid: 0,
-                gid: 0,
-                size: 0,
-                blksize: 4096,
-                blocks: 0,
-                rdev: 0,
-                atime: VfsTimestamp::now(),
-                mtime: VfsTimestamp::now(),
-                ctime: VfsTimestamp::now(),
-                dev_major: 0,
-                dev_minor: MOUNT_SYS as u32,
-            }),
             KernelVfsBacking::OPathOnly { meta, .. } => Ok(*meta),
         }
     }
@@ -432,21 +357,9 @@ impl KernelVfsDescription {
                 dest[..n].copy_from_slice(&slice[off..off + n]);
                 Ok(n)
             }
-            KernelVfsBacking::VirtualProcFile { bytes }
-            | KernelVfsBacking::VirtualSysFile { bytes } => {
-                let off = usize::try_from(offset).unwrap_or(usize::MAX);
-                if off >= bytes.len() || dest.is_empty() {
-                    return Ok(0);
-                }
-                let n = dest.len().min(bytes.len() - off);
-                dest[..n].copy_from_slice(&bytes[off..off + n]);
-                Ok(n)
-            }
             KernelVfsBacking::TmpDir { .. }
             | KernelVfsBacking::EarlyDir { .. }
-            | KernelVfsBacking::VirtualRootDir
-            | KernelVfsBacking::VirtualProcDir { .. }
-            | KernelVfsBacking::VirtualSysDir { .. } => Err(check_errno_isdir()),
+            | KernelVfsBacking::VirtualRootDir => Err(check_errno_isdir()),
             KernelVfsBacking::OPathOnly { .. } => Err(LINUX_EBADF),
             KernelVfsBacking::TmpSpecial { .. } => Err(LINUX_EINVAL),
         }
@@ -481,12 +394,8 @@ impl KernelVfsDescription {
             }
             KernelVfsBacking::TmpDir { .. }
             | KernelVfsBacking::EarlyDir { .. }
-            | KernelVfsBacking::VirtualRootDir
-            | KernelVfsBacking::VirtualProcDir { .. }
-            | KernelVfsBacking::VirtualSysDir { .. } => Err(check_errno_isdir()),
-            KernelVfsBacking::EarlyFile { .. }
-            | KernelVfsBacking::VirtualProcFile { .. }
-            | KernelVfsBacking::VirtualSysFile { .. } => Err(LINUX_EACCES),
+            | KernelVfsBacking::VirtualRootDir => Err(check_errno_isdir()),
+            KernelVfsBacking::EarlyFile { .. } => Err(LINUX_EACCES),
             KernelVfsBacking::OPathOnly { .. } => Err(LINUX_EBADF),
             KernelVfsBacking::TmpSpecial { .. } => Err(LINUX_EINVAL),
         }
@@ -536,10 +445,6 @@ impl KernelVfsDescription {
             KernelVfsBacking::VirtualRootDir => virtual_fs::with_root_dir_entries(|entries| {
                 Self::encode_dirent64_slice(self.node_id, &self.cursor, entries, dst)
             }),
-            KernelVfsBacking::VirtualProcDir { entries }
-            | KernelVfsBacking::VirtualSysDir { entries } => {
-                Self::encode_dirent64_slice(self.node_id, &self.cursor, entries, dst)
-            }
             KernelVfsBacking::OPathOnly { .. } => Err(LINUX_EBADF),
             _ => Err(check_errno_notdir()),
         }
@@ -642,9 +547,7 @@ impl KernelVfsDescription {
             KernelVfsBacking::TmpFile { fs, ino } => fs.truncate(*ino, len),
             KernelVfsBacking::TmpDir { .. }
             | KernelVfsBacking::EarlyDir { .. }
-            | KernelVfsBacking::VirtualRootDir
-            | KernelVfsBacking::VirtualProcDir { .. }
-            | KernelVfsBacking::VirtualSysDir { .. } => Err(check_errno_isdir()),
+            | KernelVfsBacking::VirtualRootDir => Err(check_errno_isdir()),
             KernelVfsBacking::OPathOnly { .. } => Err(LINUX_EBADF),
             _ => Err(LINUX_EINVAL),
         }
@@ -655,9 +558,7 @@ impl KernelVfsDescription {
             KernelVfsBacking::TmpFile { fs, ino } => fs.fallocate(*ino, offset, len, keep_size),
             KernelVfsBacking::TmpDir { .. }
             | KernelVfsBacking::EarlyDir { .. }
-            | KernelVfsBacking::VirtualRootDir
-            | KernelVfsBacking::VirtualProcDir { .. }
-            | KernelVfsBacking::VirtualSysDir { .. } => Err(check_errno_isdir()),
+            | KernelVfsBacking::VirtualRootDir => Err(check_errno_isdir()),
             KernelVfsBacking::OPathOnly { .. } => Err(LINUX_EBADF),
             _ => Err(LINUX_EOPNOTSUPP),
         }
@@ -765,30 +666,6 @@ impl KernelVfsDescription {
                 KernelVfsBacking::EarlyDir { abs_path: abs_path.clone() }
             }
             KernelVfsBacking::VirtualRootDir => KernelVfsBacking::VirtualRootDir,
-            KernelVfsBacking::VirtualProcFile { bytes } => {
-                if wants_write {
-                    return Err(LINUX_EACCES);
-                }
-                KernelVfsBacking::VirtualProcFile { bytes: bytes.clone() }
-            }
-            KernelVfsBacking::VirtualProcDir { entries } => {
-                if wants_write {
-                    return Err(check_errno_isdir());
-                }
-                KernelVfsBacking::VirtualProcDir { entries: entries.clone() }
-            }
-            KernelVfsBacking::VirtualSysFile { bytes } => {
-                if wants_write {
-                    return Err(LINUX_EACCES);
-                }
-                KernelVfsBacking::VirtualSysFile { bytes: bytes.clone() }
-            }
-            KernelVfsBacking::VirtualSysDir { entries } => {
-                if wants_write {
-                    return Err(check_errno_isdir());
-                }
-                KernelVfsBacking::VirtualSysDir { entries: entries.clone() }
-            }
         };
         Ok(Self::new(
             self.mount_id,
@@ -868,10 +745,10 @@ fn is_tmp_mount_ancestor(abs: &str) -> bool {
 /// relative lookups never split across two owners.
 const VFSD_ROOTS: [&str; 4] = [
     "/dev",
-    // Device-identity sysfs (`/sys/dev/char/<maj>:<min>/...`, `/sys/bus/*`) is
-    // vfsd policy fed by kernel facts; the kernel serves only the CPU tree.
-    "/sys/dev",
-    "/sys/bus",
+    // `/proc` and `/sys` namespace policy and ASCII formatting belong to Ring 3
+    // `vfsd` (fed by `SYS_RUSTOS_PROC_FACTS_BROKER`).
+    "/proc",
+    "/sys",
     // The partition/drive-letter namespace (`/partitions/C`, `/partitions/D`, ...)
     // belongs to vfsd.
     rustos_user_abi::platform::layout::DRIVES_ROOT,
@@ -969,24 +846,12 @@ fn canonical_view(resolved: &str) -> &str {
     if resolved.is_empty() { "/" } else { resolved }
 }
 
-fn check_symlink_at(cand: &str, caller_pid_cache: &mut Option<u64>) -> Result<Option<String>, i64> {
+fn check_symlink_at(cand: &str, _caller_pid_cache: &mut Option<u64>) -> Result<Option<String>, i64> {
     if let Some((kind, rel)) = match_tmp_mount(cand) {
         if !rel.is_empty() {
             return lookup_tmp_symlink(kind.fs(), rel);
         }
         return Ok(None);
-    }
-    if cand == "/proc" || cand.starts_with("/proc/") {
-        let caller_pid = *caller_pid_cache
-            .get_or_insert_with(|| multitask::current_user_process_id().unwrap_or(1));
-        if let Some(pnode) = virtual_fs::lookup_proc(cand, caller_pid) {
-            if matches!(
-                pnode,
-                VirtualProcNode::SelfLink | VirtualProcNode::ExeLink(_)
-            ) {
-                return Ok(virtual_fs::proc_readlink(pnode, caller_pid).ok());
-            }
-        }
     }
     Ok(None)
 }
@@ -1274,10 +1139,6 @@ fn file_rights_for_open(flags: u64) -> HandleRights {
 
 fn is_rofs_virtual_mount(abs: &str) -> bool {
     abs == "/"
-        || abs == "/proc"
-        || abs.starts_with("/proc/")
-        || abs == "/sys"
-        || abs.starts_with("/sys/")
 }
 
 fn is_exclusive_ring0_namespace(abs: &str) -> bool {
@@ -1575,135 +1436,6 @@ fn open_canonical(
         );
     }
 
-    if canonical == "/sys" || canonical.starts_with("/sys/") {
-        let snode = virtual_fs::lookup_sys(canonical).ok_or(LINUX_ENOENT)?;
-        if o_creat && o_excl {
-            return Err(check_errno_exist());
-        }
-        if let Some(entries) = virtual_fs::sys_dir_entries(snode) {
-            if wants_write {
-                return Err(check_errno_isdir());
-            }
-            return install_kvfs_handle(
-                KernelVfsDescription::new(
-                    MOUNT_SYS,
-                    path_inode(MOUNT_SYS, canonical),
-                    RemoteVfsHandleKind::Directory,
-                    String::from(canonical),
-                    0,
-                    true,
-                    KernelVfsBacking::VirtualSysDir { entries },
-                    status,
-                ),
-                flags,
-                file_rights_for_open(flags),
-            );
-        }
-        if o_directory || trailing_slash {
-            return Err(check_errno_notdir());
-        }
-        if wants_write {
-            return Err(LINUX_EACCES);
-        }
-        let bytes = virtual_fs::sys_file_bytes(snode);
-        let len = bytes.len() as u64;
-        return install_kvfs_handle(
-            KernelVfsDescription::new(
-                MOUNT_SYS,
-                path_inode(MOUNT_SYS, canonical),
-                RemoteVfsHandleKind::File,
-                String::from(canonical),
-                len,
-                true,
-                KernelVfsBacking::VirtualSysFile { bytes },
-                status,
-            ),
-            flags,
-            file_rights_for_open(flags),
-        );
-    }
-
-    if canonical == "/proc" || canonical.starts_with("/proc/") {
-        let pnode = virtual_fs::lookup_proc(canonical, caller_pid).ok_or(LINUX_ENOENT)?;
-        if o_creat && o_excl {
-            return Err(check_errno_exist());
-        }
-        if let VirtualProcNode::KernelDelegate { node, number, .. } = pnode {
-            if node == ProcKernelNode::FdLink && o_nofollow && !o_path {
-                return Err(check_errno_loop());
-            }
-            let aux = abi_procfs::encode_delegate(node, number);
-            if let Some(res) = proc_identity::complete_open(aux, flags) {
-                return res;
-            }
-        }
-        let meta = virtual_fs::proc_meta(canonical, pnode, caller_pid);
-        if meta.kind == VfsNodeKind::Symlink {
-            if !o_path {
-                return Err(if o_nofollow { check_errno_loop() } else { LINUX_EINVAL });
-            }
-            return install_kvfs_handle(
-                KernelVfsDescription::new(
-                    MOUNT_PROC,
-                    meta.ino,
-                    RemoteVfsHandleKind::File,
-                    String::from(canonical),
-                    meta.size,
-                    true,
-                    KernelVfsBacking::OPathOnly {
-                        mount_id: MOUNT_PROC,
-                        node_id: meta.ino,
-                        meta,
-                    },
-                    0,
-                ),
-                flags,
-                file_rights_for_open(flags),
-            );
-        }
-        if let Some(entries) = virtual_fs::proc_dir_entries(pnode, caller_pid) {
-            if wants_write {
-                return Err(check_errno_isdir());
-            }
-            return install_kvfs_handle(
-                KernelVfsDescription::new(
-                    MOUNT_PROC,
-                    meta.ino,
-                    RemoteVfsHandleKind::Directory,
-                    String::from(canonical),
-                    0,
-                    true,
-                    KernelVfsBacking::VirtualProcDir { entries },
-                    status,
-                ),
-                flags,
-                file_rights_for_open(flags),
-            );
-        }
-        if o_directory || trailing_slash {
-            return Err(check_errno_notdir());
-        }
-        if wants_write {
-            return Err(LINUX_EACCES);
-        }
-        let bytes = virtual_fs::proc_virtual_bytes(pnode);
-        let len = bytes.len() as u64;
-        return install_kvfs_handle(
-            KernelVfsDescription::new(
-                MOUNT_PROC,
-                meta.ino,
-                RemoteVfsHandleKind::File,
-                String::from(canonical),
-                len,
-                true,
-                KernelVfsBacking::VirtualProcFile { bytes },
-                status,
-            ),
-            flags,
-            file_rights_for_open(flags),
-        );
-    }
-
     if let Some(slice) = early_image::read_verified_slice(canonical)? {
         if o_directory || trailing_slash {
             return Err(check_errno_notdir());
@@ -1788,27 +1520,6 @@ pub fn lookup_meta(dirfd: i64, raw_path: &str, follow_last: bool) -> MetaLookupO
             Ok((meta, fs.mount_id()))
         })());
     }
-    if canonical == "/sys" || canonical.starts_with("/sys/") {
-        return MetaLookupOutcome::Local(
-            virtual_fs::lookup_sys(&canonical)
-                .map(|n| (virtual_fs::sys_meta(&canonical, n), MOUNT_SYS))
-                .ok_or(LINUX_ENOENT),
-        );
-    }
-    if canonical == "/proc" || canonical.starts_with("/proc/") {
-        let Some(pnode) = virtual_fs::lookup_proc(&canonical, caller_pid) else {
-            return MetaLookupOutcome::Local(Err(LINUX_ENOENT));
-        };
-        if let VirtualProcNode::KernelDelegate { node, number, .. } = pnode {
-            return MetaLookupOutcome::ProcDelegate {
-                aux: abi_procfs::encode_delegate(node, number),
-            };
-        }
-        return MetaLookupOutcome::Local(Ok((
-            virtual_fs::proc_meta(&canonical, pnode, caller_pid),
-            MOUNT_PROC,
-        )));
-    }
     match early_image::stat_path(&canonical) {
         Ok(Some(meta)) => MetaLookupOutcome::Local(Ok((meta, MOUNT_ROOT))),
         Ok(None) => MetaLookupOutcome::Remote { canonical },
@@ -1840,12 +1551,6 @@ pub fn readlinkat(dirfd: i64, raw_path: &str) -> ReadlinkOutcome {
                 return Err(LINUX_EINVAL);
             }
             fs.read_symlink(ino)
-        })());
-    }
-    if canonical == "/proc" || canonical.starts_with("/proc/") {
-        return ReadlinkOutcome::Local((|| {
-            let pnode = virtual_fs::lookup_proc(&canonical, caller_pid).ok_or(LINUX_ENOENT)?;
-            virtual_fs::proc_readlink(pnode, caller_pid)
         })());
     }
     if is_rofs_virtual_mount(&canonical) {
@@ -2511,7 +2216,7 @@ pub fn statfs_path(raw_path: &str) -> StatfsOutcome {
     match lookup_meta(AT_FDCWD, &canonical, true) {
         MetaLookupOutcome::Remote { canonical } => StatfsOutcome::Remote { canonical },
         MetaLookupOutcome::ProcDelegate { .. } => {
-            StatfsOutcome::Local(Ok(virtual_fs::statfs_for_mount(MOUNT_PROC)))
+            StatfsOutcome::Remote { canonical }
         }
         MetaLookupOutcome::Local(res) => StatfsOutcome::Local(res.map(|(_, mid)| {
             virtual_fs::statfs_for_mount(mid)
@@ -2619,7 +2324,7 @@ mod routing_tests {
 
     #[test]
     fn vfsd_roots_exclude_kernel_mounts_and_nodes_below_them() {
-        for local in ["/tmp", "/tmp/a", "/run/user", "/dev/shm", "/dev/shm/x", "/proc/1", "/etc"] {
+        for local in ["/tmp", "/tmp/a", "/run/user", "/dev/shm", "/dev/shm/x", "/etc"] {
             assert!(!is_remote_namespace_path(local), "{local} is kernel-held");
         }
         for remote in [
@@ -2635,6 +2340,11 @@ mod routing_tests {
             "/dev/tty",
             "/dev/null/x",
             "/dev/dri/renderD128",
+            "/proc",
+            "/proc/1",
+            "/proc/cpuinfo",
+            "/sys",
+            "/sys/devices",
             "/sys/dev/char/1:3",
             "/sys/bus/pci",
             "/sys/bus",
@@ -2645,10 +2355,13 @@ mod routing_tests {
 
     #[test]
     fn a_shared_textual_prefix_is_not_below_the_root() {
-        for sibling in ["/tmpfoo", "/devx", "/dev/shmx", "/partitionsx", "/sys/devices", "/sys/busy"] {
+        for sibling in ["/tmpfoo", "/devx", "/dev/shmx", "/partitionsx", "/procx", "/sysx"] {
             assert!(match_tmp_mount(sibling).is_none(), "{sibling}");
         }
-        assert!(!is_remote_namespace_path("/devx") && !is_remote_namespace_path("/sys/devices"));
+        for sibling in ["/devx", "/partitionsx", "/procx", "/sysx"] {
+            assert!(!is_remote_namespace_path(sibling), "{sibling}");
+        }
+        assert!(is_remote_namespace_path("/dev/shmx"));
         assert!(is_tmp_mount_ancestor("/dev"));
         assert!(!is_tmp_mount_ancestor("/dev/shm"));
         assert!(!is_tmp_mount_ancestor("/devx"));

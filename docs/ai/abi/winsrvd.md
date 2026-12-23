@@ -203,7 +203,7 @@ table covers exactly that set, with the refused ones answering
   table per process.
 - `close_winstation`/`close_desktop` are the only closers. `NtClose` and
   `NtDuplicateObject` on this range return `STATUS_INVALID_HANDLE`
-  (`nt_close` in `kernel/compat/src/user/syscall/windows/nt_dispatch.rs` has no
+  (`nt_close` in `kernel/compat/src/user/syscall/windows/nt_dispatch/file_io.rs` has no
   branch for it today, and forwarding a kernel close to a Ring3 service would
   add a kernel-to-service call for a case Windows programs essentially never
   use: they close desktops with `CloseDesktop`/`CloseWindowStation`). Known

@@ -5,6 +5,25 @@ This document defines product intent, ownership, lifecycle, concurrency,
 comment, refactoring, and evidence rules. It does not replace the exact ABI,
 system-flow, API-map, or commercial-quality contracts.
 
+## Safe maintenance
+
+Design for a future human or less capable agent making a local edit without
+this conversation. Lower development difficulty by making the ordinary path
+obvious and mistakes hard to express, not by skipping checks.
+
+- Put each rule at one owner. Use descriptive units, explicit states and small
+  purpose-named operations. Avoid boolean combinations, duplicated policy and
+  abstractions whose only benefit is fewer lines.
+- Make the safe operation the default API. Keep raw handles, lock order,
+  publication and rollback private. Prefer scoped guards and consuming state
+  transitions so early returns cannot leak resources or complete work twice.
+- Explain *why* a surprising constraint exists next to the code that enforces
+  it. Give the next editor a focused regression test for likely mistakes, e.g.
+  stale completion, cancellation during handoff or failure after reservation.
+- In review ask: can a newcomer locate the owner, trace success and failure,
+  and change one rule without synchronizing scattered edits? Simplify where
+  not. Keep necessary fast paths measurable and test against the same contract.
+
 ## Product intent
 
 RustOS is a modern, small-core operating system with all of these properties:
@@ -17,7 +36,7 @@ RustOS is a modern, small-core operating system with all of these properties:
   privileged mechanism needed for memory, interrupts, scheduling, IPC,
   capability transfer, and explicitly admitted device apertures.
 - User-visible policy belongs to named services such as `rootd`, `syscalld`,
-  `vfsd`, `loaderd`, `procd`, `netd`, `inputd`, `storaged`, and `uiserver`.
+  `vfsd`, `loaderd`, `netd`, `inputd`, `storaged`, and `uiserver`.
   Ring0 must not become a compatibility-policy cache or a service fallback.
 - Domain separation follows the Qubes lesson: cross-domain communication is a
   narrow, named, policy-admitted operation, not ambient connectivity. A DVM

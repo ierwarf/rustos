@@ -2883,7 +2883,10 @@ pub fn poll_netd_socket_batch(
         if let Some(resp) = ipc_ops::try_netd_compact_call(
             &compact_req,
             ipc_ops::ServiceIpcClass::ReadinessQuery,
-            Some(timeout_ms),
+            // Keep `budget_ms` as the caller's wait budget while giving the
+            // transport round-trip the full `ReadinessQuery` ceiling (16 ms),
+            // avoiding spurious 1 ms `ETIMEDOUT` aborts under burst load.
+            None,
         )? {
             if resp.version() != rustos_user_abi::syscall::NETD_COMPACT_ABI_VERSION
                 || resp.op() != rustos_user_abi::syscall::NETD_COMPACT_OP_POLL_ONE
@@ -2901,12 +2904,13 @@ pub fn poll_netd_socket_batch(
             return Ok(alloc::vec![outcome]);
         }
     }
+    let transport_timeout_ms = ipc_ops::ServiceIpcClass::ReadinessQuery.cap_timeout_ms(u64::MAX);
     let mut request: NetdStagedRequest<512> = new_netd_socket_staged_request(
         NETD_IPC_OP_POLL_BATCH,
         0,
         super::vfs_meta::netd_deadline_after_class(
             ipc_ops::ServiceIpcClass::ReadinessQuery,
-            Some(timeout_ms),
+            None,
         ),
     );
     let total_bytes = queries.len() * QUERY;
@@ -2918,7 +2922,7 @@ pub fn poll_netd_socket_batch(
         payload[offset + 12..offset + 16].copy_from_slice(&0_u32.to_le_bytes());
     }
     request.payload_len = total_bytes as u32;
-    let response = call_netd_staged_request_with_timeout(&mut request, timeout_ms)?;
+    let response = call_netd_staged_request_with_timeout(&mut request, transport_timeout_ms)?;
     if response.value != queries.len() as u64
         || response.payload_len as usize != queries.len() * RESULT
     {

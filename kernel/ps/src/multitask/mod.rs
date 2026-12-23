@@ -84,7 +84,7 @@ pub use self::current::{
     current_user_id, current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows, current_user_log_ids, current_user_process_id, current_user_process_identity,
     current_user_process_thread_count, current_user_snapshot, current_user_stack_state,
     current_user_thread_id, current_user_wait_binding, current_windows_exception_dispatcher,
-    demote_current_user_task_to_user_class,
+    demote_current_user_task_to_user_class, pre_admit_user_workload_domain,
     endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process, exec_user_process_by_pid,
     exec_user_process_by_pid_checked, exit_current_user_process, exit_current_user_task,
     halt_current_retired_task, inherit_ipc_priority, inherit_pager_fault_priority,
@@ -242,6 +242,9 @@ pub fn idle_wait_iteration() {
         if scheduler_initialized() && scheduler::idle_poll::adaptive_poll_before_hlt(cpu) {
             irq::yield_now();
             return;
+        }
+        if scheduler_initialized() {
+            let _ = kernel_mm::api::phys::zero_pool_scrub_step(16);
         }
         x86_64::instructions::interrupts::disable();
         if scheduler_initialized()

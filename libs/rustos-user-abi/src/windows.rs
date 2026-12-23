@@ -216,9 +216,89 @@ const _: () = {
     assert!(core::mem::offset_of!(WindowsSystemInfo, number_of_processors) == 32);
 };
 
+/// `PROCESS_DEVICEMAP_INFORMATION.Query`: 4-byte drive bitmap followed by
+/// one `DRIVE_*` byte per letter slot (`A`..`Z`) plus trailing reserved bytes.
+pub const DEVICE_MAP_QUERY_BYTES: usize = 36;
+pub const DRIVE_FIXED: u8 = 3;
+
+pub fn encode_device_map(map: u32) -> [u8; DEVICE_MAP_QUERY_BYTES] {
+    let mut out = [0_u8; DEVICE_MAP_QUERY_BYTES];
+    out[0..4].copy_from_slice(&map.to_le_bytes());
+    for (index, slot) in out[4..].iter_mut().enumerate().take(26) {
+        if map & (1 << index) != 0 {
+            *slot = DRIVE_FIXED;
+        }
+    }
+    out
+}
+
+/// Allocation-free, ASCII-case-insensitive Windows wildcard match (`*`, `?`).
+/// Operates on UTF-8 character boundaries so multi-byte filenames never split.
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
+        return true;
+    }
+    let pb = pattern.as_bytes();
+    let tb = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
+    let next_char = |s: &str, idx: usize| -> Option<(char, usize)> {
+        let ch = s[idx..].chars().next()?;
+        Some((ch.to_ascii_lowercase(), idx + ch.len_utf8()))
+    };
+    while ti < tb.len() {
+        if pi < pb.len() {
+            if let (Some((pc, pnext)), Some((tc, tnext))) = (next_char(pattern, pi), next_char(text, ti)) {
+                if pc == '?' || pc == tc {
+                    pi = pnext;
+                    ti = tnext;
+                    continue;
+                }
+                if pc == '*' {
+                    star_p = Some(pi);
+                    star_t = ti;
+                    pi = pnext;
+                    continue;
+                }
+            }
+        }
+        if let Some(sp) = star_p {
+            let Some((_, next_ti)) = next_char(text, star_t) else {
+                return false;
+            };
+            star_t = next_ti;
+            ti = star_t;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_windows_helpers_match_device_map_and_wildcards() {
+        let encoded = encode_device_map(0b1_0100);
+        assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), 0b1_0100);
+        assert_eq!(encoded[4 + 2], DRIVE_FIXED);
+        assert_eq!(encoded[4 + 4], DRIVE_FIXED);
+        assert_eq!(encoded[4 + 3], 0);
+        assert!(wildcard_match_ci("*", "ntdll.dll"));
+        assert!(wildcard_match_ci("*.*", "README.md"));
+        assert!(wildcard_match_ci("*.EXE", "userdemo2.exe"));
+        assert!(wildcard_match_ci("userdemo?.exe", "userdemo2.exe"));
+        assert!(!wildcard_match_ci("*.dll", "userdemo2.exe"));
+        assert!(wildcard_match_ci("한*.txt", "한글파일.txt"));
+        assert!(!wildcard_match_ci("한?.txt", "한글파일.txt"));
+    }
 
     #[test]
     fn basic_information_never_reports_more_processors_than_the_mask_holds() {

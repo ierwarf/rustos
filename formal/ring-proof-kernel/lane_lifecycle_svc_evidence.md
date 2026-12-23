@@ -26,7 +26,7 @@ unless explicitly stated):
   real wait4 integration require a production-seam witness.
 - `services/initd/src/supervision_watch.rs`: changed flag, notification and
   resubscription/reconciliation require an integration witness.
-- `services/procd/src/admission.rs`: queue permits, FIFO custody and reply
+- `services/syscalld/src/fork_lane.rs`: queue permits, FIFO custody and reply (retired `procd`)
   ownership need a witness of the actual queue and consumers.
 - `services/pagerd/src/main.rs`: pager service dispatch and reply/cancel need
   end-to-end evidence; kernel pager-fault proofs are not service proofs.

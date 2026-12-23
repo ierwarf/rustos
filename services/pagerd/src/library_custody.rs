@@ -8,9 +8,8 @@
 //! - **Lifecycle:** `record` after seal, `plan` on a pressure sample, `forget`
 //!   once the retire call has been issued. Retirement is permanent for this
 //!   pager lease; re-warming is a separate policy decision.
-//! - **Concurrency:** owned by the single warm/custodian thread.
-//! - **Failure:** a full table refuses to record (the object stays published
-//!   until the lease ends, never silently untracked-and-evicted).
+//! - **Concurrency:** only the coordinator records both warm streams, then reclaims.
+//! - **Failure:** on a full table the coordinator retires the new object.
 //! - **Forbidden:** any frame, mapping or path decision; heat claims the kernel
 //!   does not measure (order is the manifest's static priority).
 
@@ -91,7 +90,7 @@ impl Custody {
     /// handle is already tracked.
     pub fn record(&mut self, object: u64, pages: u64, rank: u16) -> bool {
         let Ok(pages) = u32::try_from(pages) else { return false };
-        if object == 0 || pages == 0 || self.held.iter().flatten().any(|held| held.object == object) {
+        if object == 0 || pages == 0 || self.holds(object) {
             return false;
         }
         match self.held.iter_mut().find(|slot| slot.is_none()) {
@@ -102,6 +101,15 @@ impl Custody {
             }
             None => false,
         }
+    }
+
+    pub(crate) fn holds(&self, object: u64) -> bool {
+        self.held.iter().flatten().any(|held| held.object == object)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records(&self) -> alloc::vec::Vec<(u16, u64, u64)> {
+        self.held.iter().flatten().map(|h| (h.rank, h.object, u64::from(h.pages))).collect()
     }
 
     pub fn forget(&mut self, object: u64) {

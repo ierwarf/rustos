@@ -476,10 +476,10 @@ fn queued_calls_stamp_send_before_wait_and_keep_the_original_deadline() {
 #[test]
 fn only_receive_thread_replying_services_take_the_rendezvous() {
     assert!(service_replies_on_receive_thread(linux_abi::IPC_SERVICE_VFSD));
-    assert!(service_replies_on_receive_thread(linux_abi::IPC_SERVICE_PROCD));
     assert!(service_replies_on_receive_thread(linux_abi::IPC_SERVICE_LOADERD));
-    // devmgrd hands reply capabilities to ioctl workers; a pinned frame would
-    // answer them PermissionDenied.
+    // syscalld and devmgrd hand reply capabilities to workers; a pinned frame
+    // would answer them PermissionDenied.
+    assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_LINUX_SYSCALLD));
     assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_DEVMGRD));
     assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_NETD));
 }

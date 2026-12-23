@@ -1883,7 +1883,6 @@ pub const IPC_SERVICE_DEVMGRD: u64 = crate::syscall::IPC_SERVICE_DEVMGRD;
 pub const IPC_SERVICE_LOADERD: u64 = crate::syscall::IPC_SERVICE_LOADERD;
 pub const IPC_SERVICE_STORAGED: u64 = crate::syscall::IPC_SERVICE_STORAGED;
 pub const IPC_SERVICE_INPUTD: u64 = crate::syscall::IPC_SERVICE_INPUTD;
-pub const IPC_SERVICE_PROCD: u64 = crate::syscall::IPC_SERVICE_PROCD;
 pub const IPC_SERVICE_ROOTD: u64 = crate::syscall::IPC_SERVICE_ROOTD;
 pub const IPC_SERVICE_SESSIOND: u64 = crate::syscall::IPC_SERVICE_SESSIOND;
 pub const IPC_SERVICE_PAGERD: u64 = crate::syscall::IPC_SERVICE_PAGERD;

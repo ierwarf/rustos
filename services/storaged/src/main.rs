@@ -25,16 +25,21 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_STORAGED, COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA,
     COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
     COMMERCIAL_MAX_STORAGED_OP_PARTITION_SCAN, COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH,
+    COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE,
     COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE,
     COMMERCIAL_MAX_STORAGED_OP_ROOT_VOLUME_SELECT,
     COMMERCIAL_MAX_STORAGED_OP_VOLUME_METADATA, IPC_ABI_VERSION, IPC_MAX_INLINE_BYTES,
     IPC_SERVICE_STORAGED, IPC_SERVICE_VFSD, IpcRecvWithHandlesAndSenderArgs,
     PRODUCT_MILESTONE_STORAGE_READY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
-    STORAGED_WRITE_STAGE_BYTES, STORAGE_FLAG_READONLY, STORAGE_TRANSPORT_DVM_BLOCK,
-    SYS_RUSTOS_IPC_REPLY,
+    STORAGED_READ_STAGE_BYTES, STORAGED_READ_STAGE_SLOTS, STORAGED_READ_STAGE_SLOT_BYTES,
+    STORAGED_WRITE_STAGE_BYTES, STORAGE_FLAG_READONLY,
+    STORAGE_TRANSPORT_DVM_BLOCK,
+    SYS_RUSTOS_IPC_REPLY, storaged_read_stage_slot,
 };
 
 /// First delay before re-checking DVM readiness after a hard failure; doubles
@@ -178,6 +183,9 @@ fn supervise_dvm_block_readiness() {
             // wait_until_ready already supplied the exact live geometry.
             // Submit independently checks its generation; keep the post-
             // barrier INFO, since publishing admission needs current state.
+            // A same-generation recovery can overlap the tail of a revoked
+            // request. Its proof barrier must not split a boot-disk batch.
+            let _turn = MEDIA_ADMISSION.mutation(info.disk, Some(deadline))?;
             block::flush_with_info_before(info, info.generation, deadline)?;
             let confirmed = block::info()?;
             if confirmed.generation != info.generation {
@@ -339,6 +347,8 @@ struct WriteStageMapping {
     base: *mut u8,
     len: usize,
     generation: u64,
+    owner_pid: u64,
+    in_use: std::sync::Mutex<()>,
 }
 
 // SAFETY: `base` points to an `mmap`ped sealed memfd of `len` bytes that stays
@@ -358,15 +368,106 @@ impl Drop for WriteStageMapping {
 }
 
 impl WriteStageMapping {
+    // This registration is one synchronous buffer, not one buffer per disk.
+    // Never queue a second user or hold the registration lock across I/O.
+    fn claim(&self, owner_pid: u64, generation: u64) -> Result<WriteStageClaim<'_>, i32> {
+        if self.owner_pid != owner_pid || self.generation != generation {
+            return Err(libc::EAGAIN);
+        }
+        let guard = self.in_use.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => libc::EBUSY,
+            std::sync::TryLockError::Poisoned(_) => libc::EIO,
+        })?;
+        Ok(WriteStageClaim { mapping: self, _guard: guard })
+    }
+}
+
+struct WriteStageClaim<'a> {
+    mapping: &'a WriteStageMapping,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl WriteStageClaim<'_> {
     fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.base` is mapped for `self.len` readable bytes.
-        unsafe { slice::from_raw_parts(self.base, self.len) }
+        // SAFETY: the Arc pins the size-sealed mapping. The authenticated
+        // vfsd owner freezes the bytes until reply and retires the memfd on
+        // uncertain IPC. No run may outlive this exclusive registration claim.
+        unsafe { slice::from_raw_parts(self.mapping.base, self.mapping.len) }
     }
 }
 
 static WRITE_STAGE: std::sync::RwLock<Option<std::sync::Arc<WriteStageMapping>>> =
     std::sync::RwLock::new(None);
 static NEXT_WRITE_STAGE_GEN: AtomicU64 = AtomicU64::new(1);
+
+struct ReadStageMapping {
+    base: *mut u8,
+    len: usize,
+    generation: u64,
+    slot_busy: [AtomicBool; STORAGED_READ_STAGE_SLOTS],
+}
+
+// SAFETY: `ReadStageMapping` stays mapped for the lifetime of its `Arc`.
+// Concurrent storaged receive threads may access it simultaneously only via
+// `try_claim_slot`, which enforces exclusive ownership of disjoint
+// `STORAGED_READ_STAGE_SLOT_BYTES` regions using `slot_busy`.
+unsafe impl Send for ReadStageMapping {}
+unsafe impl Sync for ReadStageMapping {}
+
+impl Drop for ReadStageMapping {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: `self.base` came from `libc::mmap(..., self.len, ...)`.
+            unsafe {
+                let _ = libc::munmap(self.base.cast(), self.len);
+            }
+        }
+    }
+}
+
+struct ReadStageSlotGuard<'a> {
+    mapping: &'a ReadStageMapping,
+    slot: usize,
+    len: usize,
+}
+
+impl ReadStageSlotGuard<'_> {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        let offset = self.slot * STORAGED_READ_STAGE_SLOT_BYTES;
+        // SAFETY: `try_claim_slot` verified `slot < STORAGED_READ_STAGE_SLOTS`,
+        // `len <= STORAGED_READ_STAGE_SLOT_BYTES`, `offset + len <= mapping.len`,
+        // and exclusively acquired `slot_busy[slot]`.
+        unsafe { slice::from_raw_parts_mut(self.mapping.base.add(offset), self.len) }
+    }
+}
+
+impl Drop for ReadStageSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.mapping.slot_busy[self.slot].store(false, Ordering::Release);
+    }
+}
+
+impl ReadStageMapping {
+    fn try_claim_slot(&self, offset: usize, len: usize) -> Result<ReadStageSlotGuard<'_>, i32> {
+        let slot = storaged_read_stage_slot(offset, len).ok_or(libc::EINVAL)?;
+        let end = offset.checked_add(len).ok_or(libc::EINVAL)?;
+        if end > self.len {
+            return Err(libc::EINVAL);
+        }
+        self.slot_busy[slot]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| libc::EBUSY)?;
+        Ok(ReadStageSlotGuard {
+            mapping: self,
+            slot,
+            len,
+        })
+    }
+}
+
+static READ_STAGE: std::sync::RwLock<Option<std::sync::Arc<ReadStageMapping>>> =
+    std::sync::RwLock::new(None);
+static NEXT_READ_STAGE_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn serve(endpoint: u64) {
     let mut bulk_slot = BulkReplySlot::new();
@@ -526,6 +627,10 @@ fn serve(endpoint: u64) {
             reply_register_write_stage(reply_cap, request, transferred_fd);
             continue;
         }
+        if request.header.op == COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE {
+            reply_register_read_stage(reply_cap, request, transferred_fd);
+            continue;
+        }
         if transferred_fd.is_some() {
             close_unexpected_fd(transferred_fd);
             reply_commercial_error(reply_cap, request, libc::EINVAL);
@@ -554,13 +659,16 @@ struct MediaPermit {
     _mutation: Option<admission::MutationTurn<'static>>,
 }
 
-fn enter_mutation(end_ns: u64, sender_pid: u64) -> Result<admission::MutationTurn<'static>, i32> {
+fn enter_mutation(
+    header: &CommercialMaxProtocolHeader,
+    end_ns: u64,
+) -> Result<admission::MutationTurn<'static>, i32> {
     let deadline = (end_ns != 0).then(|| request_deadline(end_ns)).transpose()?;
-    let turn = MEDIA_ADMISSION.mutation(deadline)?;
+    let turn = MEDIA_ADMISSION.mutation(header.storaged_disk(), deadline)?;
     // The receiver authenticated the exact sender before admission. Only a
     // request that parked needs to rebind that authority after the wait.
     if turn.waited
-        && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_VFSD, sender_pid) < 0
+        && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_VFSD, header.subject_pid) < 0
     {
         return Err(libc::EACCES);
     }
@@ -570,7 +678,8 @@ fn enter_mutation(end_ns: u64, sender_pid: u64) -> Result<admission::MutationTur
 
 fn admit_commercial_media(request: &CommercialMaxProtocolRequest) -> Result<MediaPermit, i32> {
     let permit = match request.header.op {
-        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ => MediaPermit {
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ
+        | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED => MediaPermit {
             _read: Some(MEDIA_ADMISSION.try_read()?),
             ..MediaPermit::default()
         },
@@ -583,7 +692,7 @@ fn admit_commercial_media(request: &CommercialMaxProtocolRequest) -> Result<Medi
                 0
             };
             MediaPermit {
-                _mutation: Some(enter_mutation(end_ns, request.header.subject_pid)?),
+                _mutation: Some(enter_mutation(&request.header, end_ns)?),
                 ..MediaPermit::default()
             }
         }
@@ -608,7 +717,7 @@ fn reply_bulk_write_request(
             return Err(libc::EINVAL);
         }
         let payload = request.payload_of_request(received).ok_or(libc::EINVAL)?;
-        let _turn = enter_mutation(request.end_ns, request.header.subject_pid)?;
+        let _turn = enter_mutation(&request.header, request.end_ns)?;
         // A queued request may outlive the provider it originally targeted.
         dvm_e2e_ready_cached(cached_info).and_then(|boot| {
             let info = select_disk(request.header.storaged_disk(), boot)?;
@@ -632,7 +741,15 @@ fn reply_bulk_write_request(
                     payload,
                     fua,
                     || reject_if_late(request.end_ns),
-                )?;
+                )
+                .map_err(|failure| {
+                    // Error + nonzero count tells vfsd not to replay a write
+                    // whose completion was lost after publication.
+                    if failure.submitted {
+                        response.value1 = request.payload_len as u64;
+                    }
+                    failure.errno
+                })?;
                 response.value1 = request.payload_len as u64;
                 Ok(())
             }
@@ -710,12 +827,10 @@ fn write_ordered_group_pipelined(
             .ok()
             .and_then(|guard| guard.clone())
             .ok_or(libc::EAGAIN)?;
-        if stage.generation != request.lba {
-            return Err(libc::EAGAIN);
-        }
+        let claim = stage.claim(request.header.subject_pid, request.lba)?;
         let parsed = storage_write_batch::parse_staged(
             payload,
-            stage.as_slice(),
+            claim.as_slice(),
             request.block_count,
             info.logical_block_size as usize,
             total_blocks,
@@ -821,6 +936,12 @@ fn reply_commercial_request(
     if reply < 0 {
         let _ = writeln!(std::io::stderr(), "storaged: reply failed errno={}", -reply);
     }
+    if request.header.op == COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED
+        && block::needs_read_ahead_top_up()
+    {
+        // Refill read-ahead after replying so submits overlap vfsd's copy and next IPC.
+        block::service_read_ahead();
+    }
     None
 }
 
@@ -896,6 +1017,8 @@ fn admit_write_stage(
         base: ptr.cast(),
         len: STORAGED_WRITE_STAGE_BYTES,
         generation,
+        owner_pid: request.header.subject_pid,
+        in_use: std::sync::Mutex::new(()),
     });
     match WRITE_STAGE.write() {
         Ok(mut guard) => {
@@ -938,6 +1061,110 @@ fn reply_register_write_stage(
         let _ = writeln!(
             std::io::stderr(),
             "storaged: write-stage reply failed errno={}",
+            -reply
+        );
+    }
+}
+
+fn validate_register_read_stage_request(request: &CommercialMaxProtocolRequest) -> Result<(), i32> {
+    if request.has_valid_envelope()
+        && request.header.protocol == COMMERCIAL_MAX_PROTOCOL_STORAGED
+        && request.header.op == COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE
+        && request.path_len == 0
+        && request.payload_len == 0
+        && request.arg0 == STORAGED_READ_STAGE_BYTES as u64
+        && request.arg1 == 0
+        && request.arg2 == 0
+        && request.arg3 == 0
+    {
+        Ok(())
+    } else {
+        Err(libc::EINVAL)
+    }
+}
+
+fn admit_read_stage(
+    request: &CommercialMaxProtocolRequest,
+    transferred_fd: Option<i32>,
+) -> Result<(u64, usize), i32> {
+    let owned_fd = transferred_fd.filter(|&fd| fd >= 0).map(OwnedTransferFd);
+    validate_register_read_stage_request(request)?;
+    let fd = owned_fd.as_ref().ok_or(libc::EINVAL)?.0;
+
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: `fd` is a valid open descriptor and `stat` is writable.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 || stat.st_size != STORAGED_READ_STAGE_BYTES as i64
+    {
+        return Err(libc::EINVAL);
+    }
+    // SAFETY: `fd` is an open memfd descriptor; `F_GET_SEALS` has no pointer args.
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    let required_seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+    if seals < 0 || (seals & required_seals) != required_seals {
+        return Err(libc::EINVAL);
+    }
+    // SAFETY: mapping read/write shared view of validated `STORAGED_READ_STAGE_BYTES` memfd.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            STORAGED_READ_STAGE_BYTES,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(libc::ENOMEM);
+    }
+    let generation = NEXT_READ_STAGE_GEN.fetch_add(1, Ordering::Relaxed);
+    let mapping = std::sync::Arc::new(ReadStageMapping {
+        base: ptr.cast(),
+        len: STORAGED_READ_STAGE_BYTES,
+        generation,
+        slot_busy: [const { AtomicBool::new(false) }; STORAGED_READ_STAGE_SLOTS],
+    });
+    match READ_STAGE.write() {
+        Ok(mut guard) => {
+            *guard = Some(mapping);
+            Ok((generation, STORAGED_READ_STAGE_BYTES))
+        }
+        Err(_) => Err(libc::EIO),
+    }
+}
+
+/// Register vfsd's size-sealed shared read-stage memfd so large sequential
+/// reads fill shared memory directly instead of many ~60 KiB inline IPCs.
+fn reply_register_read_stage(
+    reply_cap: u64,
+    request: &CommercialMaxProtocolRequest,
+    transferred_fd: Option<i32>,
+) {
+    let mut response = CommercialMaxProtocolResponse {
+        header: request.header,
+        ..CommercialMaxProtocolResponse::default()
+    };
+    response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
+    match admit_read_stage(request, transferred_fd) {
+        Ok((generation, size)) => {
+            response.status = 0;
+            response.value0 = size as u64;
+            response.value1 = generation;
+        }
+        Err(errno) => {
+            response.status = errno;
+        }
+    }
+    let reply = syscall3(
+        SYS_RUSTOS_IPC_REPLY,
+        reply_cap,
+        (&response as *const CommercialMaxProtocolResponse) as u64,
+        size_of::<CommercialMaxProtocolResponse>() as u64,
+    );
+    if reply < 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "storaged: read-stage reply failed errno={}",
             -reply
         );
     }
@@ -1167,6 +1394,43 @@ fn dispatch_commercial(
             response.payload_len = written as u32;
             Ok(())
         }
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED => {
+            if disk != 0 {
+                return Err(libc::EOPNOTSUPP);
+            }
+            require_request_generation(request, info)?;
+            let deadline = request_deadline(request.arg3)?;
+            let stage_gen = u64::from_le_bytes(request.payload[0..8].try_into().unwrap());
+            let stage_offset =
+                usize::try_from(u64::from_le_bytes(request.payload[8..16].try_into().unwrap()))
+                    .map_err(|_| libc::EINVAL)?;
+            let byte_len = request
+                .arg2
+                .checked_mul(info.logical_block_size as u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(libc::EINVAL)?;
+            let stage = READ_STAGE
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .ok_or(libc::EAGAIN)?;
+            if stage.generation != stage_gen {
+                return Err(libc::EAGAIN);
+            }
+            let mut slot_guard = stage.try_claim_slot(stage_offset, byte_len)?;
+            let written = block::read_into_with_info(
+                info,
+                request.arg0,
+                request.arg1,
+                request.arg2,
+                slot_guard.as_mut_slice(),
+                deadline,
+            )?;
+            core::sync::atomic::fence(Ordering::Release);
+            response.value0 = request.arg0;
+            response.value1 = written as u64;
+            Ok(())
+        }
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE => {
             require_request_generation(request, info)?;
             if info.flags & rustos_user_abi::syscall::BLOCK_BROKER_INFO_FLAG_READ_ONLY != 0 {
@@ -1177,7 +1441,8 @@ fn dispatch_commercial(
                 .get(..request.payload_len as usize)
                 .ok_or(libc::EINVAL)?;
             let fua = request.arg3 & COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA != 0;
-            block::write_with_info(info, request.arg0, request.arg1, request.arg2, payload, fua, || Ok(()))?;
+            block::write_with_info(info, request.arg0, request.arg1, request.arg2, payload, fua, || Ok(()))
+                .map_err(|failure| failure.errno)?;
             response.value0 = request.arg0;
             response.value1 = request.payload_len as u64;
             Ok(())
@@ -1288,6 +1553,14 @@ fn validate_commercial_request(request: &CommercialMaxProtocolRequest) -> Result
         COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK
             if request.path_len == 0
                 && request.payload_len == 0
+                && request.arg0 != 0
+                && request.arg2 != 0 =>
+        {
+            Ok(())
+        }
+        COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED
+            if request.path_len == 0
+                && request.payload_len == 16
                 && request.arg0 != 0
                 && request.arg2 != 0 =>
         {
@@ -1649,7 +1922,32 @@ mod tests {
         let reads: Vec<_> = (0..admission::READ_LIMIT)
             .map(|_| MEDIA_ADMISSION.try_read().unwrap())
             .collect();
-        let write = MEDIA_ADMISSION.mutation(None).unwrap();
+        let mut write = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE);
+        write.arg0 = 21;
+        write.arg1 = 1024;
+        write.arg2 = 1;
+        write.payload_len = 512;
+        validate_commercial_request(&write).unwrap();
+        let first = admit_commercial_media(&write).unwrap();
+        // Another partition/LBA and even a different requested generation
+        // must not bypass the write; a flush on a different disk can run.
+        write.arg0 = 22;
+        write.arg1 += write.arg2; // adjacent non-overlapping LBA, same ordering domain
+        assert!(matches!(admit_commercial_media(&write), Err(libc::EAGAIN)));
+        let mut flush = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH);
+        flush.header.set_storaged_disk(1);
+        flush.arg0 = 21;
+        validate_commercial_request(&flush).unwrap();
+        let second = admit_commercial_media(&flush).unwrap();
+        let mut bulk = StoragedBulkWriteRequest::default();
+        bulk.header.set_storaged_disk(1);
+        bulk.generation = 21;
+        bulk.block_count = 1;
+        bulk.payload_len = 512;
+        assert!(bulk.has_valid_shape());
+        assert!(matches!(enter_mutation(&bulk.header, bulk.end_ns), Err(libc::EAGAIN)));
+        let third = MEDIA_ADMISSION.mutation(2, None).unwrap();
+        let fourth = MEDIA_ADMISSION.mutation(3, None).unwrap();
         for op in [
             COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO,
             COMMERCIAL_MAX_STORAGED_OP_BLOCK_INVENTORY,
@@ -1658,21 +1956,81 @@ mod tests {
             COMMERCIAL_MAX_STORAGED_OP_VOLUME_METADATA,
             COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH,
             COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE,
+            COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE,
         ] {
             assert!(admit_commercial_media(&request(op)).is_ok());
         }
         for op in [
             COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ,
+            COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED,
             COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE,
             COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH,
         ] {
             assert!(matches!(admit_commercial_media(&request(op)), Err(libc::EAGAIN)));
         }
         drop(reads);
-        drop(write);
+        drop((first, second, third, fourth));
         let mut fua = request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE);
         fua.arg3 = COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA;
         assert!(admit_commercial_media(&fua).is_ok(), "FUA is not a deadline");
+    }
+
+    #[test]
+    fn read_stage_slots_enforce_disjoint_bounds_and_exclusive_claims() {
+        let mut backing = vec![0_u8; STORAGED_READ_STAGE_BYTES];
+        let mapping = ReadStageMapping {
+            base: backing.as_mut_ptr(),
+            len: backing.len(),
+            generation: 1,
+            slot_busy: [const { AtomicBool::new(false) }; STORAGED_READ_STAGE_SLOTS],
+        };
+        assert_eq!(
+            mapping.try_claim_slot(0, 0).err(),
+            Some(libc::EINVAL),
+            "zero-length staged read must be rejected"
+        );
+        assert_eq!(
+            mapping.try_claim_slot(4096, 4096).err(),
+            Some(libc::EINVAL),
+            "unaligned slot offset must be rejected"
+        );
+        assert_eq!(
+            mapping
+                .try_claim_slot(0, STORAGED_READ_STAGE_SLOT_BYTES + 1)
+                .err(),
+            Some(libc::EINVAL),
+            "read crossing slot boundary must be rejected"
+        );
+        assert_eq!(
+            mapping.try_claim_slot(STORAGED_READ_STAGE_BYTES, 4096).err(),
+            Some(libc::EINVAL),
+            "out-of-range slot index must be rejected"
+        );
+
+        let mut s0 = mapping
+            .try_claim_slot(0, STORAGED_READ_STAGE_SLOT_BYTES)
+            .expect("slot 0 claimed");
+        assert_eq!(
+            mapping.try_claim_slot(0, 4096).err(),
+            Some(libc::EBUSY),
+            "double claim of slot 0 must fail with EBUSY"
+        );
+        let mut s1 = mapping
+            .try_claim_slot(STORAGED_READ_STAGE_SLOT_BYTES, STORAGED_READ_STAGE_SLOT_BYTES)
+            .expect("slot 1 claimed concurrently with slot 0");
+        s0.as_mut_slice()[0] = 0xAA;
+        s1.as_mut_slice()[0] = 0x55;
+        drop(s0);
+        let s0_again = mapping
+            .try_claim_slot(0, 4096)
+            .expect("slot 0 reusable after drop");
+        drop(s0_again);
+        drop(s1);
+        // Prevent Drop from calling munmap on the Vec-backed test buffer.
+        let mut mapping = mapping;
+        mapping.base = std::ptr::null_mut();
+        assert_eq!(backing[0], 0xAA);
+        assert_eq!(backing[STORAGED_READ_STAGE_SLOT_BYTES], 0x55);
     }
 
     #[test]
@@ -1826,6 +2184,18 @@ mod tests {
         let (gen, size) = admit_write_stage(&req, Some(sealed)).expect("admit sealed stage");
         assert!(gen > 0);
         assert_eq!(size, STORAGED_WRITE_STAGE_BYTES);
+        let stage = WRITE_STAGE.read().unwrap().clone().unwrap();
+        let pid = req.header.subject_pid;
+        assert!(matches!(stage.claim(pid + 1, gen), Err(libc::EAGAIN)));
+        assert!(matches!(stage.claim(pid, gen + 1), Err(libc::EAGAIN)));
+        let claim = stage.claim(pid, gen).unwrap();
+        assert!(matches!(stage.claim(pid, gen), Err(libc::EBUSY)));
+        // Replacing the registration never waits on an old disk's I/O or
+        // unmaps the data still borrowed by that receiver.
+        *WRITE_STAGE.try_write().unwrap() = None;
+        assert_eq!(claim.as_slice()[size - 1], 0);
+        drop(claim);
+        assert!(stage.claim(pid, gen).is_ok());
     }
 }
 

@@ -1,5 +1,5 @@
 --------------------------- MODULE DvmBlockTransport ---------------------------
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, FiniteSets
 
 (*******************************************************************************
 Models the fixed RustOS/storage-DVM block queue and its durability boundary.
@@ -35,13 +35,13 @@ SeqToSet(sequence) == {sequence[index] : index \in 1..Len(sequence)}
 
 VARIABLES generation, epochSigned, forgedEpochRejected, dvmReady,
           nextRequestId, nextOperationId, requestQueue,
-          active, completionQueue, durableThrough, staleEpoch,
+          activeSet, completionQueue, durableThrough, staleEpoch,
           staleCompletionRejected, requestSignal, completionSignal,
           dvmArmed, hostArmed
 
 vars == <<generation, epochSigned, forgedEpochRejected, dvmReady,
           nextRequestId, nextOperationId, requestQueue,
-          active, completionQueue, durableThrough, staleEpoch,
+          activeSet, completionQueue, durableThrough, staleEpoch,
           staleCompletionRejected, requestSignal, completionSignal,
           dvmArmed, hostArmed>>
 
@@ -53,7 +53,7 @@ Init ==
     /\ nextRequestId = 1
     /\ nextOperationId = 1
     /\ requestQueue = <<>>
-    /\ active = NoRequest
+    /\ activeSet = {}
     /\ completionQueue = <<>>
     /\ durableThrough = 0
     /\ staleEpoch = 0
@@ -81,7 +81,7 @@ SubmitRead ==
     /\ requestSignal' = TRUE
     /\ dvmArmed' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
-                   nextOperationId, active,
+                   nextOperationId, activeSet,
                    completionQueue, durableThrough, staleEpoch,
                    staleCompletionRejected, completionSignal, hostArmed>>
 
@@ -100,7 +100,7 @@ SubmitWrite(fua) ==
     /\ requestSignal' = TRUE
     /\ dvmArmed' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
-                   active, completionQueue,
+                   activeSet, completionQueue,
                    durableThrough, staleEpoch, staleCompletionRejected,
                    completionSignal, hostArmed>>
 
@@ -119,25 +119,33 @@ SubmitFlush ==
     /\ requestSignal' = TRUE
     /\ dvmArmed' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
-                   active, completionQueue,
+                   activeSet, completionQueue,
                    durableThrough, staleEpoch, staleCompletionRejected,
                    completionSignal, hostArmed>>
 
 DvmArm ==
     /\ Len(requestQueue) = 0
-    /\ active = NoRequest
+    /\ activeSet = {}
     /\ dvmArmed' = TRUE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
                    nextRequestId, nextOperationId,
-                   requestQueue, active, completionQueue, durableThrough,
+                   requestQueue, activeSet, completionQueue, durableThrough,
                    staleEpoch, staleCompletionRejected, requestSignal,
                    completionSignal, hostArmed>>
 
+\* Multiple READ requests may execute concurrently and complete out of order.
+\* Any non-READ request (WRITE / FLUSH) drains all active reads first and runs
+\* alone as a strict barrier, preserving linearizable mutation and durability
+\* ordering.
 Consume ==
     /\ dvmReady
-    /\ active = NoRequest
     /\ Len(requestQueue) > 0
-    /\ active' = Head(requestQueue)
+    /\ Cardinality(activeSet) + Len(completionQueue) < QueueDepth
+    /\ LET req == Head(requestQueue) IN
+       /\ (IF req.kind = "read"
+           THEN \A r \in activeSet: r.kind = "read"
+           ELSE activeSet = {})
+       /\ activeSet' = activeSet \cup {req}
     /\ requestQueue' = Tail(requestQueue)
     /\ requestSignal' = FALSE
     /\ dvmArmed' = FALSE
@@ -158,21 +166,23 @@ NextDurable(request) ==
     THEN request.operationId
     ELSE durableThrough
 
+\* Any request in activeSet may complete next (out-of-order read completions).
 Complete ==
     /\ dvmReady
-    /\ active # NoRequest
-    /\ active.epoch = generation
+    /\ activeSet # {}
     /\ Len(completionQueue) < QueueDepth
-    /\ completionQueue' = Append(completionQueue, [
-           id |-> active.id,
-           epoch |-> active.epoch,
-           kind |-> active.kind,
-           operationId |-> active.operationId,
-           fua |-> active.fua,
-           durable |-> CompletionReport(active)
-       ])
-    /\ durableThrough' = NextDurable(active)
-    /\ active' = NoRequest
+    /\ \E req \in activeSet:
+       /\ req.epoch = generation
+       /\ completionQueue' = Append(completionQueue, [
+              id |-> req.id,
+              epoch |-> req.epoch,
+              kind |-> req.kind,
+              operationId |-> req.operationId,
+              fua |-> req.fua,
+              durable |-> CompletionReport(req)
+          ])
+       /\ durableThrough' = NextDurable(req)
+       /\ activeSet' = activeSet \ {req}
     /\ completionSignal' = TRUE
     /\ hostArmed' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
@@ -185,7 +195,7 @@ HostArm ==
     /\ hostArmed' = TRUE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
                    nextRequestId, nextOperationId,
-                   requestQueue, active, completionQueue, durableThrough,
+                   requestQueue, activeSet, completionQueue, durableThrough,
                    staleEpoch, staleCompletionRejected, requestSignal,
                    completionSignal, dvmArmed>>
 
@@ -196,7 +206,7 @@ ConsumeCompletion ==
     /\ hostArmed' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
                    nextRequestId, nextOperationId,
-                   requestQueue, active, durableThrough, staleEpoch,
+                   requestQueue, activeSet, durableThrough, staleEpoch,
                    staleCompletionRejected, requestSignal, dvmArmed>>
 
 CoalesceRequestSignal ==
@@ -204,7 +214,7 @@ CoalesceRequestSignal ==
     /\ requestSignal' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
                    nextRequestId, nextOperationId,
-                   requestQueue, active, completionQueue, durableThrough,
+                   requestQueue, activeSet, completionQueue, durableThrough,
                    staleEpoch, staleCompletionRejected, completionSignal,
                    dvmArmed, hostArmed>>
 
@@ -213,7 +223,7 @@ CoalesceCompletionSignal ==
     /\ completionSignal' = FALSE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
                    nextRequestId, nextOperationId,
-                   requestQueue, active, completionQueue, durableThrough,
+                   requestQueue, activeSet, completionQueue, durableThrough,
                    staleEpoch, staleCompletionRejected, requestSignal,
                    dvmArmed, hostArmed>>
 
@@ -224,7 +234,7 @@ Restart ==
     /\ epochSigned' = FALSE
     /\ dvmReady' = FALSE
     /\ requestQueue' = <<>>
-    /\ active' = NoRequest
+    /\ activeSet' = {}
     /\ completionQueue' = <<>>
     /\ durableThrough' = 0
     /\ nextRequestId' = 1
@@ -240,7 +250,7 @@ HostSignEpoch ==
     /\ ~epochSigned
     /\ epochSigned' = TRUE
     /\ UNCHANGED <<generation, forgedEpochRejected, dvmReady,
-                   nextRequestId, nextOperationId, requestQueue, active,
+                   nextRequestId, nextOperationId, requestQueue, activeSet,
                    completionQueue, durableThrough, staleEpoch,
                    staleCompletionRejected, requestSignal, completionSignal,
                    dvmArmed, hostArmed>>
@@ -250,7 +260,7 @@ RejectForgedEpoch ==
     /\ ~epochSigned
     /\ forgedEpochRejected' = TRUE
     /\ UNCHANGED <<generation, epochSigned, dvmReady, nextRequestId,
-                   nextOperationId, requestQueue, active, completionQueue,
+                   nextOperationId, requestQueue, activeSet, completionQueue,
                    durableThrough, staleEpoch, staleCompletionRejected,
                    requestSignal, completionSignal, dvmArmed, hostArmed>>
 
@@ -260,7 +270,7 @@ Readmit ==
     /\ dvmReady' = TRUE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected,
                    nextRequestId, nextOperationId, requestQueue,
-                   active, completionQueue, durableThrough, staleEpoch,
+                   activeSet, completionQueue, durableThrough, staleEpoch,
                    staleCompletionRejected, requestSignal, completionSignal,
                    dvmArmed, hostArmed>>
 
@@ -270,7 +280,7 @@ RejectStaleCompletion ==
     /\ staleCompletionRejected' = TRUE
     /\ UNCHANGED <<generation, epochSigned, forgedEpochRejected, dvmReady,
                    nextRequestId, nextOperationId,
-                   requestQueue, active, completionQueue, durableThrough,
+                   requestQueue, activeSet, completionQueue, durableThrough,
                    staleEpoch, requestSignal, completionSignal, dvmArmed,
                    hostArmed>>
 
@@ -316,7 +326,8 @@ TypeOK ==
     /\ nextOperationId \in 1..(MaxOperationId + 1)
     /\ Len(requestQueue) \in 0..QueueDepth
     /\ \A request \in SeqToSet(requestQueue): RequestType(request)
-    /\ RequestType(active)
+    /\ \A request \in activeSet: RequestType(request)
+    /\ Cardinality(activeSet) \in 0..QueueDepth
     /\ Len(completionQueue) \in 0..QueueDepth
     /\ \A completion \in SeqToSet(completionQueue): CompletionType(completion)
     /\ durableThrough \in 0..MaxOperationId
@@ -330,10 +341,14 @@ TypeOK ==
 QueuesAreBounded ==
     /\ Len(requestQueue) <= QueueDepth
     /\ Len(completionQueue) <= QueueDepth
+    /\ Cardinality(activeSet) + Len(completionQueue) <= QueueDepth
+
+BarrierIsolation ==
+    (\E r \in activeSet: r.kind # "read") => Cardinality(activeSet) = 1
 
 LiveRequestsBindCurrentEpoch ==
     /\ \A request \in SeqToSet(requestQueue): request.epoch = generation
-    /\ (active # NoRequest => active.epoch = generation)
+    /\ \A request \in activeSet: request.epoch = generation
 
 CompletionsBindCurrentEpoch ==
     \A completion \in SeqToSet(completionQueue):
@@ -355,7 +370,7 @@ DurabilityIsBoundedByAcceptedMutation ==
 RestartRevokesOldQueues ==
     ~dvmReady =>
         /\ requestQueue = <<>>
-        /\ active = NoRequest
+        /\ activeSet = {}
         /\ completionQueue = <<>>
 
 ReadyEpochIsHostSigned == dvmReady => epochSigned

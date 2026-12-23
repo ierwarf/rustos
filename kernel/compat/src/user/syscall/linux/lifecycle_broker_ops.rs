@@ -191,16 +191,13 @@ fn probe_lifecycle_pids(args: &LifecycleDrainBrokerArgs) -> Result<u64, i64> {
 
 pub(super) fn syscall_linux_rustos_lifecycle_drain_broker(args_ptr: u64) -> u64 {
     linux_result((|| {
-        let is_process_policy =
-            ipc_ops::current_process_has_service_capability(ServiceCapability::ProcessPolicy);
         let is_root_supervisor =
             ipc_ops::current_process_has_service_capability(ServiceCapability::RootSupervisor);
         let is_linux_syscall_policy =
             ipc_ops::current_process_has_service_capability(ServiceCapability::LinuxSyscallPolicy);
         let is_vfs_policy =
             ipc_ops::current_process_has_service_capability(ServiceCapability::VfsPolicy);
-        if !is_process_policy
-            && !is_root_supervisor
+        if !is_root_supervisor
             && !is_linux_syscall_policy
             && !is_vfs_policy
         {
@@ -222,8 +219,6 @@ pub(super) fn syscall_linux_rustos_lifecycle_drain_broker(args_ptr: u64) -> u64 
             offload_ops::LifecycleConsumer::RootSupervisor
         } else if is_linux_syscall_policy {
             offload_ops::LifecycleConsumer::LinuxSyscallPolicy
-        } else if is_process_policy {
-            offload_ops::LifecycleConsumer::ProcessPolicy
         } else {
             offload_ops::LifecycleConsumer::VfsPolicy
         };

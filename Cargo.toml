@@ -46,7 +46,6 @@ members = [
     "services/netd",
     "services/devmgrd",
     "services/loaderd",
-    "services/procd",
     "services/runtimed",
     "services/uiserver",
     "services/winsrvd",

@@ -47,6 +47,51 @@ pub(super) fn register_scheduling_context_authority(
     })
 }
 
+/// Pushes the immutable scheduling manifest (`BOOTSTRAP_MANIFEST`,
+/// `POST_INIT_MANIFEST`, and default user workload policy) into Ring 0 once at
+/// boot so `runtimed`/`initd` can obtain `rootd_epoch`-sealed launch grants
+/// without a per-spawn `rootd` IPC round trip.
+pub(super) fn install_policy_table() {
+    use rustos_user_abi::syscall::SCHEDULING_GRANT_FLAG_INSTALL_POLICY;
+
+    let install_one = |exec_path: Option<&[u8]>, policy: RustosSchedulingContextPolicy| {
+        let (ptr, len) = match exec_path {
+            Some(bytes) => {
+                let trimmed = trim_nul(bytes);
+                (trimmed.as_ptr() as u64, trimmed.len() as u64)
+            }
+            None => (0, 0),
+        };
+        let args = RustosSchedulingContextGrantBrokerArgs {
+            abi_version: rustos_user_abi::syscall::SCHEDULING_CONTEXT_POLICY_ABI_VERSION,
+            flags: SCHEDULING_GRANT_FLAG_INSTALL_POLICY,
+            requester_pid: 0,
+            exec_path_ptr: ptr,
+            exec_path_len: len,
+            policy,
+            ..RustosSchedulingContextGrantBrokerArgs::default()
+        };
+        syscall1(
+            SYS_RUSTOS_SCHEDULING_CONTEXT_GRANT_BROKER,
+            (&args as *const RustosSchedulingContextGrantBrokerArgs) as u64,
+        )
+    };
+    if install_one(None, USER_WORKLOAD_SCHEDULING_POLICY) < 0 {
+        super::fail_closed(b"rootd: fatal default scheduling policy install failed\n");
+    }
+    for service in &BOOTSTRAP_MANIFEST {
+        if install_one(Some(service.exec_path), service.scheduling) < 0 {
+            super::fail_closed(b"rootd: fatal bootstrap scheduling policy install failed\n");
+        }
+    }
+    for service in &POST_INIT_MANIFEST {
+        if install_one(Some(service.exec_path), service.scheduling) < 0 {
+            super::fail_closed(b"rootd: fatal post-init scheduling policy install failed\n");
+        }
+    }
+    super::debug_line(b"rootd: scheduling policy table installed in kernel\n");
+}
+
 pub(super) fn scheduling_context_policy_for_exec(path: &[u8]) -> RustosSchedulingContextPolicy {
     let normalized = trim_nul(path.strip_prefix(b"/").unwrap_or(path));
     BOOTSTRAP_MANIFEST

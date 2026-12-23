@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(
             native,
             [
-                "devmgrd", "initd", "inputd", "ipcbench", "loaderd", "netd", "pagerd", "procd",
+                "devmgrd", "initd", "inputd", "ipcbench", "loaderd", "netd", "pagerd",
                 "rootd", "runtimed", "storaged", "syscalld", "uiserver", "vfsd", "wayclick", "winsrvd"
             ]
         );

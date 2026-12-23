@@ -1660,11 +1660,21 @@ pub fn validate_fault_request(
 }
 
 /// Account a cache miss to the exact faulting process, not the pager worker.
-pub fn fault_charge_group(request: rustos_user_abi::pager::PagerFaultRequestWire) -> Option<usize> {
-    let handle = ProcessHandle::new(usize::try_from(request.process_handle.checked_sub(1)?).ok()?, u32::try_from(request.process_generation).ok()?);
-    let job = super::process_table::published_process_job(handle)?;
-    validate_fault_request(request).ok()?;
-    (super::process_table::published_process_job(handle) == Some(job)).then(|| job.charge_group())
+pub fn fault_charge_group(
+    request: rustos_user_abi::pager::PagerFaultRequestWire,
+) -> Result<usize, PagerVmaError> {
+    let handle = ProcessHandle::new(
+        usize::try_from(request.process_handle.checked_sub(1).ok_or(PagerVmaError::Stale)?)
+            .map_err(|_| PagerVmaError::Stale)?,
+        u32::try_from(request.process_generation).map_err(|_| PagerVmaError::Stale)?,
+    );
+    let job = super::process_table::published_process_job(handle).ok_or(PagerVmaError::Stale)?;
+    // Preserve `PagerVmaError::Unstable` so a concurrent mmap/munmap/mprotect
+    // in a multi-threaded process triggers a retry instead of a fatal ESTALE denial.
+    validate_fault_request(request)?;
+    (super::process_table::published_process_job(handle) == Some(job))
+        .then(|| job.charge_group())
+        .ok_or(PagerVmaError::Stale)
 }
 
 /// Executes one address-space mutation while process, MM, VMA, object, and

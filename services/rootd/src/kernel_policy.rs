@@ -10,11 +10,13 @@
 //! activated, so it can never ask first). The kernel then decides from its own
 //! table. Nothing here is a mask: capabilities cross as typed discriminants.
 use core::sync::atomic::{AtomicU64, Ordering};
+use rustos_component_model::personality::{Personality, SlowRequest};
 use rustos_user_abi::syscall::{
-    RustosServicePolicyArgs, ServiceCapabilityListWire, ServiceRouteWire,
-    SERVICE_POLICY_MAX_ROUTES,
-    SERVICE_POLICY_MAX_SERVICES, SERVICE_POLICY_OP_BIND_PRINCIPAL, SERVICE_POLICY_OP_INSTALL,
-    SYS_RUSTOS_SERVICE_POLICY,
+    RustosServicePolicyArgs, ServiceCapabilityListWire, ServicePersonalityGrantWire,
+    ServiceRouteWire, SERVICE_PERSONALITY_LINUX, SERVICE_PERSONALITY_NATIVE,
+    SERVICE_PERSONALITY_WINDOWS, SERVICE_POLICY_MAX_PERSONALITY_GRANTS,
+    SERVICE_POLICY_MAX_ROUTES, SERVICE_POLICY_MAX_SERVICES, SERVICE_POLICY_OP_BIND_PRINCIPAL,
+    SERVICE_POLICY_OP_INSTALL, SYS_RUSTOS_SERVICE_POLICY,
 };
 
 use super::{component_policy, service_policy};
@@ -78,6 +80,33 @@ pub(super) fn build_policy(generation: u64) -> Result<RustosServicePolicyArgs, i
         lists += 1;
     }
     args.capability_count = lists as u16;
+    let mut grants = 0_usize;
+    for service in 1..SERVICE_POLICY_MAX_SERVICES as u64 {
+        let Some(row) = service_policy::policy_of(service) else {
+            continue;
+        };
+        for grant in row.personalities {
+            if grant.request != SlowRequest::ExecutableImage
+                || grant.namespace != super::service_manifest::DEFAULT_NAMESPACE
+            {
+                continue;
+            }
+            if grants == SERVICE_POLICY_MAX_PERSONALITY_GRANTS {
+                return Err(28);
+            }
+            let personality = match grant.personality {
+                Personality::Linux => SERVICE_PERSONALITY_LINUX,
+                Personality::Windows => SERVICE_PERSONALITY_WINDOWS,
+                Personality::Native => SERVICE_PERSONALITY_NATIVE,
+            };
+            args.personality_grants[grants] = ServicePersonalityGrantWire {
+                service: service as u8,
+                personality,
+            };
+            grants += 1;
+        }
+    }
+    args.personality_grant_count = grants as u16;
     Ok(args)
 }
 
@@ -135,6 +164,7 @@ mod tests {
     #[test]
     fn the_policy_is_exactly_the_manifest_routes_and_roles_as_typed_lists() {
         let args = build_policy(1).unwrap();
+        assert!(args.personality_grant_count >= 2);
         for route in &args.routes[..usize::from(args.route_count)] {
             assert!(component_policy::route_allowed(
                 u64::from(route.subject),

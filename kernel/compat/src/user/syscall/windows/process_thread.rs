@@ -3,18 +3,16 @@
 //! Replaces `wineserver` / `ntdll/unix` thread, context, process-inspection,
 //! and exception-dispatch paths using RustOS `kernel-ps` task creation.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
     HANDLE_CURRENT_PROCESS, HANDLE_CURRENT_THREAD, PAGE_READWRITE, PAGE_SIZE, STATUS_ACCESS_DENIED,
     STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
     STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_NO_MORE_ENTRIES, STATUS_NO_SUCH_FILE,
-    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
+    STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
     STATUS_SUSPEND_COUNT_EXCEEDED, STATUS_THREAD_IS_TERMINATING, WIN32_PROCESS_HANDLE_BASE,
     WIN32_THREAD_HANDLE_BASE,
 };
@@ -1795,145 +1793,8 @@ pub(super) fn nt_get_next_thread(frame: &SyscallFrame) -> u64 {
     }
 }
 
-const ATOM_MAX_ENTRIES: usize = 4096;
-const ATOM_STRING_BASE: u16 = 0xC000;
-
-struct AtomEntry {
-    name_utf16: Vec<u16>,
-    refs: u16,
-}
-
-struct GlobalAtomTable {
-    next_id: u16,
-    by_key: BTreeMap<String, u16>,
-    by_atom: BTreeMap<u16, AtomEntry>,
-}
-
-impl GlobalAtomTable {
-    const fn new() -> Self {
-        Self {
-            next_id: ATOM_STRING_BASE,
-            by_key: BTreeMap::new(),
-            by_atom: BTreeMap::new(),
-        }
-    }
-
-    fn add_utf16(&mut self, units: &[u16]) -> Result<u16, u64> {
-        let (key, clean) = normalize_atom_units(units)?;
-        if let Some(int_atom) = parse_integer_atom(units) {
-            return Ok(int_atom);
-        }
-        if let Some(&atom) = self.by_key.get(&key) {
-            if let Some(entry) = self.by_atom.get_mut(&atom) {
-                entry.refs = entry.refs.saturating_add(1);
-            }
-            return Ok(atom);
-        }
-        if self.by_atom.len() >= ATOM_MAX_ENTRIES {
-            return Err(STATUS_NO_MEMORY);
-        }
-        let mut candidate = self.next_id;
-        loop {
-            if candidate < ATOM_STRING_BASE {
-                candidate = ATOM_STRING_BASE;
-            }
-            if !self.by_atom.contains_key(&candidate) {
-                break;
-            }
-            candidate = candidate.wrapping_add(1);
-            if candidate == self.next_id {
-                return Err(STATUS_NO_MEMORY);
-            }
-        }
-        self.next_id = candidate.wrapping_add(1).max(ATOM_STRING_BASE);
-        self.by_key.insert(key, candidate);
-        self.by_atom.insert(
-            candidate,
-            AtomEntry {
-                name_utf16: clean,
-                refs: 1,
-            },
-        );
-        Ok(candidate)
-    }
-
-    fn find_utf16(&self, units: &[u16]) -> Result<u16, u64> {
-        let (key, _) = normalize_atom_units(units)?;
-        if let Some(int_atom) = parse_integer_atom(units) {
-            return Ok(int_atom);
-        }
-        self.by_key
-            .get(&key)
-            .copied()
-            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
-    }
-
-    fn delete(&mut self, atom: u16) -> u64 {
-        if atom == 0 {
-            return STATUS_INVALID_HANDLE;
-        }
-        if atom < ATOM_STRING_BASE {
-            return STATUS_SUCCESS;
-        }
-        let Some(entry) = self.by_atom.get_mut(&atom) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        if entry.refs > 1 {
-            entry.refs -= 1;
-            return STATUS_SUCCESS;
-        }
-        let removed = self.by_atom.remove(&atom);
-        if let Some(removed) = removed {
-            let key = atom_key_from_units(&removed.name_utf16);
-            self.by_key.remove(&key);
-        }
-        STATUS_SUCCESS
-    }
-
-    fn query_basic(&self, atom: u16) -> Option<(u16, &[u16])> {
-        let entry = self.by_atom.get(&atom)?;
-        Some((entry.refs, entry.name_utf16.as_slice()))
-    }
-}
-
-fn atom_key_from_units(units: &[u16]) -> String {
-    let mut s = String::new();
-    for &u in units {
-        let ch = char::from_u32(u as u32).unwrap_or('\u{FFFD}');
-        for lc in ch.to_lowercase() {
-            s.push(lc);
-        }
-    }
-    s
-}
-
-fn normalize_atom_units(units: &[u16]) -> Result<(String, Vec<u16>), u64> {
-    let trimmed = units.split(|&u| u == 0).next().unwrap_or(&[]);
-    if trimmed.is_empty() || trimmed.len() > 255 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    Ok((atom_key_from_units(trimmed), trimmed.to_vec()))
-}
-
-fn parse_integer_atom(units: &[u16]) -> Option<u16> {
-    let trimmed = units.split(|&u| u == 0).next().unwrap_or(&[]);
-    if trimmed.len() < 2 || trimmed[0] != b'#' as u16 {
-        return None;
-    }
-    let mut val = 0_u32;
-    for &u in &trimmed[1..] {
-        if !(b'0' as u16..=b'9' as u16).contains(&u) {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add((u - b'0' as u16) as u32)?;
-    }
-    u16::try_from(val).ok().filter(|&v| v > 0 && v < ATOM_STRING_BASE)
-}
-
-static GLOBAL_ATOM_TABLE: TrackedSpinLock<GlobalAtomTable, { LockClass::CompatWaitset as u8 }> =
-    TrackedSpinLock::new(GlobalAtomTable::new());
-
-fn read_atom_name_units(name_ptr: u64, len_bytes: u64) -> Result<Vec<u16>, u64> {
+// Global UTF-16 Atom Table state lives in Ring 3 `syscalld::win32_compat`.
+fn read_atom_name_bytes(name_ptr: u64, len_bytes: u64) -> Result<Vec<u8>, u64> {
     let len = len_bytes as u32 as usize;
     if name_ptr == 0 || len == 0 || len > 512 || (len % 2) != 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -1942,21 +1803,26 @@ fn read_atom_name_units(name_ptr: u64, len_bytes: u64) -> Result<Vec<u16>, u64> 
     if usermem::copy_from_current_user_exact(name_ptr, &mut raw).is_err() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    Ok(raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect())
+    Ok(raw)
 }
 
 pub(super) fn nt_add_atom(name_ptr: u64, len_bytes: u64, atom_ptr: u64) -> u64 {
-    let units = match read_atom_name_units(name_ptr, len_bytes) {
-        Ok(u) => u,
+    let raw = match read_atom_name_bytes(name_ptr, len_bytes) {
+        Ok(b) => b,
         Err(e) => return e,
     };
-    let atom = match GLOBAL_ATOM_TABLE.lock().add_utf16(&units) {
-        Ok(a) => a,
-        Err(e) => return e,
+    let (resp, _) = match super::dispatch::call_win32_compat_bulk(
+        rustos_user_abi::syscall::WIN32_COMPAT_OP_ADD_ATOM,
+        0,
+        0,
+        0,
+        &raw,
+    ) {
+        Ok(r) if r.0.ntstatus == STATUS_SUCCESS => r,
+        Ok((hdr, _)) => return hdr.ntstatus,
+        Err(status) => return status,
     };
+    let atom = resp.value0 as u16;
     if atom_ptr != 0 && usermem::write_current_user_bytes(atom_ptr, &atom.to_le_bytes()).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1964,14 +1830,22 @@ pub(super) fn nt_add_atom(name_ptr: u64, len_bytes: u64, atom_ptr: u64) -> u64 {
 }
 
 pub(super) fn nt_find_atom(name_ptr: u64, len_bytes: u64, atom_ptr: u64) -> u64 {
-    let units = match read_atom_name_units(name_ptr, len_bytes) {
-        Ok(u) => u,
+    let raw = match read_atom_name_bytes(name_ptr, len_bytes) {
+        Ok(b) => b,
         Err(e) => return e,
     };
-    let atom = match GLOBAL_ATOM_TABLE.lock().find_utf16(&units) {
-        Ok(a) => a,
-        Err(e) => return e,
+    let (resp, _) = match super::dispatch::call_win32_compat_bulk(
+        rustos_user_abi::syscall::WIN32_COMPAT_OP_FIND_ATOM,
+        0,
+        0,
+        0,
+        &raw,
+    ) {
+        Ok(r) if r.0.ntstatus == STATUS_SUCCESS => r,
+        Ok((hdr, _)) => return hdr.ntstatus,
+        Err(status) => return status,
     };
+    let atom = resp.value0 as u16;
     if atom_ptr != 0 && usermem::write_current_user_bytes(atom_ptr, &atom.to_le_bytes()).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1979,7 +1853,16 @@ pub(super) fn nt_find_atom(name_ptr: u64, len_bytes: u64, atom_ptr: u64) -> u64 
 }
 
 pub(super) fn nt_delete_atom(atom: u64) -> u64 {
-    GLOBAL_ATOM_TABLE.lock().delete(atom as u16)
+    match super::dispatch::call_win32_compat_bulk(
+        rustos_user_abi::syscall::WIN32_COMPAT_OP_DELETE_ATOM,
+        u64::from(atom as u16),
+        0,
+        0,
+        &[],
+    ) {
+        Ok((hdr, _)) => hdr.ntstatus,
+        Err(status) => status,
+    }
 }
 
 pub(super) fn nt_query_information_atom(frame: &SyscallFrame) -> u64 {
@@ -1993,28 +1876,25 @@ pub(super) fn nt_query_information_atom(frame: &SyscallFrame) -> u64 {
     if info_class != 0 {
         return STATUS_INVALID_INFO_CLASS;
     }
-    let table = GLOBAL_ATOM_TABLE.lock();
-    let Some((refs, name_units)) = table.query_basic(atom) else {
-        return STATUS_INVALID_HANDLE;
+    let (_resp, data) = match super::dispatch::call_win32_compat_bulk(
+        rustos_user_abi::syscall::WIN32_COMPAT_OP_QUERY_ATOM,
+        u64::from(atom),
+        0,
+        0,
+        &[],
+    ) {
+        Ok(r) if r.0.ntstatus == STATUS_SUCCESS => r,
+        Ok((hdr, _)) => return hdr.ntstatus,
+        Err(status) => return status,
     };
-    let name_bytes = name_units.len() * 2;
-    let total_need = 6 + name_bytes + 2;
+    let total_need = data.len();
     if ret_len_ptr != 0 {
         let _ = write_user_u32_checked(ret_len_ptr, total_need as u32);
     }
     if length < total_need || buf_ptr == 0 {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    let mut out = vec![0_u8; total_need];
-    out[0..2].copy_from_slice(&refs.to_le_bytes());
-    out[2..4].copy_from_slice(&0_u16.to_le_bytes());
-    out[4..6].copy_from_slice(&(name_bytes as u16).to_le_bytes());
-    for (idx, &u) in name_units.iter().enumerate() {
-        let off = 6 + idx * 2;
-        out[off..off + 2].copy_from_slice(&u.to_le_bytes());
-    }
-    drop(table);
-    if usermem::write_current_user_bytes(buf_ptr, &out).is_err() {
+    if usermem::write_current_user_bytes(buf_ptr, &data).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
     STATUS_SUCCESS
@@ -2459,26 +2339,6 @@ mod tests {
         assert_eq!(u64::from_le_bytes(stacked[0x5a0..0x5a8].try_into().unwrap()), 0x10246);
         assert_eq!(u64::from_le_bytes(stacked[0x5a8..0x5b0].try_into().unwrap()), 0x7000_1000);
         assert_eq!(u64::from_le_bytes(stacked[0x5b0..0x5b8].try_into().unwrap()), 0x2b);
-    }
-
-    #[test]
-    fn global_atom_table_handles_case_insensitive_strings_refcounts_and_ints() {
-        let mut table = super::GlobalAtomTable::new();
-        let hello: alloc::vec::Vec<u16> = "HelloAtom".encode_utf16().collect();
-        let hello_lower: alloc::vec::Vec<u16> = "helloatom".encode_utf16().chain([0]).collect();
-        let a1 = table.add_utf16(&hello).unwrap();
-        let a2 = table.add_utf16(&hello_lower).unwrap();
-        assert_eq!(a1, a2);
-        assert!(a1 >= 0xC000);
-        assert_eq!(table.find_utf16(&hello_lower), Ok(a1));
-        assert_eq!(table.query_basic(a1).map(|(r, _)| r), Some(2));
-        assert_eq!(table.delete(a1), super::STATUS_SUCCESS);
-        assert_eq!(table.query_basic(a1).map(|(r, _)| r), Some(1));
-        assert_eq!(table.delete(a1), super::STATUS_SUCCESS);
-        assert!(table.query_basic(a1).is_none());
-
-        let int_atom: alloc::vec::Vec<u16> = "#1234".encode_utf16().collect();
-        assert_eq!(table.add_utf16(&int_atom), Ok(1234));
     }
 
     #[test]

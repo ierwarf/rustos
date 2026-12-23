@@ -529,6 +529,10 @@ fn handle_request(
         response.status = errno;
         return spawn_response(response);
     }
+    if request.op == LOADER_OP_EXEC_TARGET && request.target_pid != sender_pid {
+        response.status = EACCES;
+        return spawn_response(response);
+    }
     let job_handle = match loaderd::placement::job_handle(request.op, descriptors) {
         Ok(job) => job,
         Err(errno) => {
@@ -814,6 +818,18 @@ fn authorize_loader_operation(op: u16, sender_pid: u64) -> Result<(), i32> {
     if matches!(op, LOADER_OP_ACTIVATE | LOADER_OP_ACTIVATE_BATCH) {
         return Ok(());
     }
+    // Self-exec requests arrive directly from the target process (procd was
+    // retired); Ring 0 still validates the one-shot `exec_ticket` matching
+    // `(target_pid, target_tid)` on commit, and image_staging binds
+    // POLL/CANCEL to the exact `(sender_pid, sender_tid)` owner.
+    if matches!(
+        op,
+        LOADER_OP_EXEC_TARGET
+            | rustos_user_abi::syscall::LOADER_OP_POLL_WORK
+            | rustos_user_abi::syscall::LOADER_OP_CANCEL_WORK
+    ) {
+        return Ok(());
+    }
     for service_id in LOADER_CONTROL_ROLES {
         if loader_service_role_allows_operation(op, service_id)
             && rustos_svc_runtime::ipc::validate_service_owner(service_id, sender_pid) >= 0
@@ -1059,11 +1075,7 @@ impl Drop for ImmutableFileSnapshot {
 fn open_immutable_file_snapshot(path: &str, target_pid: u64, dirfd: u64) -> Result<ImmutableFileSnapshot, i32> {
     let deadline = AbsoluteDeadline::after(rustos_svc_runtime::syscall::monotonic_nanos(),
         EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS * NANOS_PER_MILLI);
-    open_immutable_file_snapshot_until(path, target_pid, dirfd, deadline)
-}
-fn open_immutable_file_snapshot_until(path: &str, target_pid: u64, dirfd: u64, parent: AbsoluteDeadline) -> Result<ImmutableFileSnapshot, i32> {
-    let cap = rustos_svc_runtime::syscall::monotonic_nanos().saturating_add(EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS * NANOS_PER_MILLI);
-    snapshot_client::open(path, target_pid, dirfd, AbsoluteDeadline::at(parent.end_ns().min(cap)))
+    snapshot_client::open(path, target_pid, dirfd, deadline)
 }
 
 fn close_fds(fds: &[i32]) {

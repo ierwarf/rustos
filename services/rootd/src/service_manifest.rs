@@ -8,7 +8,7 @@ const _: () = assert!(IPC_SERVICE_SESSION_RUNTIME == rustos_component_model::ser
 use rustos_user_abi::syscall::{
     RustosSchedulingContextPolicy, ServiceCapability, IPC_SERVICE_ROOTD, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_INPUTD,
     IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD, IPC_SERVICE_NETD, IPC_SERVICE_PAGERD,
-    IPC_SERVICE_PROCD, IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
+    IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
     IPC_SERVICE_VFSD, TASK_WEIGHT_INTERACTIVE_FLAG, USER_WORKLOAD_DOMAIN,
 };
 
@@ -17,11 +17,10 @@ pub(super) const INITD_WEIGHT_MICROS: u64 = 4_000;
 const _: () = assert!(CORE_SERVICE_WEIGHT_MICROS & TASK_WEIGHT_INTERACTIVE_FLAG != 0);
 const _: () = assert!(INITD_WEIGHT_MICROS & TASK_WEIGHT_INTERACTIVE_FLAG == 0);
 pub(super) const INITD_LEASE_ID: u64 = IPC_SERVICE_INITD;
-pub(super) const INITD_LEASE_INDEX: usize = 5;
+pub(super) const INITD_LEASE_INDEX: usize = 4;
 pub(super) const DEP_SYSCALLD: u16 = 1 << 0;
 pub(super) const DEP_VFSD: u16 = 1 << 1;
 pub(super) const DEP_LOADERD: u16 = 1 << 2;
-pub(super) const DEP_PROCD: u16 = 1 << 3;
 pub(super) const DEP_PAGERD: u16 = 1 << 4;
 const SCHEDULING_MANIFEST_EPOCH: u64 = 1;
 const SCHEDULING_PERIOD_NS: u64 = 10_000_000;
@@ -66,7 +65,7 @@ pub(super) struct BootstrapServiceSpec {
     pub(super) scheduling: RustosSchedulingContextPolicy,
 }
 
-pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
+pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 5] = [
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_LINUX_SYSCALLD,
         exec_path: exec_nul::SYSCALLD,
@@ -95,15 +94,6 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
         scheduling: scheduling_policy(IPC_SERVICE_LOADERD, 4_000_000, 1),
     },
     BootstrapServiceSpec {
-        service_id: IPC_SERVICE_PROCD,
-        exec_path: exec_nul::PROCD,
-        weight_micros: CORE_SERVICE_WEIGHT_MICROS,
-        dependency_mask: 0,
-        bootstrap_direct: true,
-        restart_direct: false,
-        scheduling: scheduling_policy(IPC_SERVICE_PROCD, 4_000_000, 1),
-    },
-    BootstrapServiceSpec {
         service_id: IPC_SERVICE_PAGERD,
         exec_path: exec_nul::PAGERD,
         weight_micros: CORE_SERVICE_WEIGHT_MICROS,
@@ -118,7 +108,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 6] = [
         service_id: INITD_LEASE_ID,
         exec_path: exec_nul::INITD,
         weight_micros: INITD_WEIGHT_MICROS,
-        dependency_mask: DEP_SYSCALLD | DEP_VFSD | DEP_LOADERD | DEP_PROCD | DEP_PAGERD,
+        dependency_mask: DEP_SYSCALLD | DEP_VFSD | DEP_LOADERD | DEP_PAGERD,
         bootstrap_direct: false,
         restart_direct: false,
         scheduling: scheduling_policy(IPC_SERVICE_INITD, 4_000_000, 1),
@@ -223,10 +213,6 @@ pub(super) const SERVICE_ROUTING_MANIFEST: &[ServiceRouteSpec] = &[
         target: IPC_SERVICE_VFSD,
     },
     ServiceRouteSpec {
-        subject: IPC_SERVICE_PROCD,
-        target: IPC_SERVICE_LOADERD,
-    },
-    ServiceRouteSpec {
         subject: IPC_SERVICE_INPUTD,
         target: IPC_SERVICE_NETD,
     },
@@ -315,7 +301,7 @@ const fn policy(
     ServicePolicy { service_id, capability, slow_ops, checkpoints: true, personalities: &[] }
 }
 
-pub(super) const SERVICE_POLICY_MANIFEST: [ServicePolicy; 13] = [
+pub(super) const SERVICE_POLICY_MANIFEST: [ServicePolicy; 12] = [
     policy(IPC_SERVICE_LINUX_SYSCALLD, ServiceCapability::LinuxSyscallPolicy, &[]),
     policy(
         IPC_SERVICE_VFSD,
@@ -338,7 +324,6 @@ pub(super) const SERVICE_POLICY_MANIFEST: [ServicePolicy; 13] = [
     },
     policy(IPC_SERVICE_STORAGED, ServiceCapability::StoragePolicy, &[]),
     policy(IPC_SERVICE_INPUTD, ServiceCapability::InputPolicy, &[]),
-    policy(IPC_SERVICE_PROCD, ServiceCapability::ProcessPolicy, &[Op::SignalForeignProcess]),
     policy(IPC_SERVICE_ROOTD, ServiceCapability::RootSupervisor, &Op::ALL),
     policy(
         IPC_SERVICE_SESSION_RUNTIME,

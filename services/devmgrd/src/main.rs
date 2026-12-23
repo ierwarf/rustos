@@ -32,19 +32,15 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_SESSIOND, COMMERCIAL_MAX_PROTOCOL_UISERVER,
     COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE, COMMERCIAL_MAX_SESSIOND_OP_FOREGROUND_FOCUS,
     COMMERCIAL_MAX_SESSIOND_OP_SESSION_GRAPH, COMMERCIAL_MAX_UISERVER_OP_DISPLAY_METADATA,
-    COMMERCIAL_MAX_UISERVER_OP_PRESENT_POLICY, COMMERCIAL_MAX_UISERVER_OP_SURFACE_POLICY,
     CommercialMaxCapabilityLeaseWire, CommercialMaxProtocolDescriptorWire,
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, DEVMGRD_DEVICE_ACCESS_EVDEV,
     DEVMGRD_DEVICE_ACCESS_NATIVE, DEVMGRD_DEVICE_ID_CONSOLE, DEVMGRD_DEVICE_ID_DISPLAY,
     DEVMGRD_DEVICE_ID_INPUT, DEVMGRD_DEVICE_RIGHT_ADMIN, DEVMGRD_DEVICE_RIGHT_IOCTL,
     DEVMGRD_DEVICE_RIGHT_MAP, DEVMGRD_DEVICE_RIGHT_READ, DEVMGRD_DEVICE_RIGHT_TRANSFER,
-    DEVMGRD_DEVICE_RIGHT_WRITE, DEVMGRD_IOCTL_LINUX_TTY_FIONREAD, DEVMGRD_IOCTL_LINUX_TTY_TCGETS,
-    DEVMGRD_IOCTL_LINUX_TTY_TCSETS, DEVMGRD_IOCTL_LINUX_TTY_TCSETSF,
-    DEVMGRD_IOCTL_LINUX_TTY_TCSETSW, DEVMGRD_IOCTL_ROUTE_DEVMGRD, DEVMGRD_IOCTL_ROUTE_DIRECT,
-    DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT, DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY, DEVMGRD_IPC_ABI_VERSION,
+    DEVMGRD_DEVICE_RIGHT_WRITE, DEVMGRD_IPC_ABI_VERSION,
     DEVMGRD_IPC_OP_IOCTL_AUTHORIZE, DEVMGRD_IPC_OP_IOCTL_ROUTE, DEVMGRD_IPC_OP_LOOKUP,
     DEVMGRD_IPC_OP_OPEN, DEVMGRD_IPC_OP_READDIR, DEVMGRD_MAX_DIR_ENTRIES, DEVMGRD_NAME_CAPACITY,
-    DEVMGRD_NODE_KIND_DEVICE, DEVMGRD_NODE_KIND_DIR, DevmgrdDeviceIoctlRequest,
+    DEVMGRD_NODE_KIND_DIR, DevmgrdDeviceIoctlRequest,
     DevmgrdDeviceIoctlResponse, DevmgrdDeviceOpenRequest, DevmgrdDeviceOpenResponse,
     DevmgrdIpcRequest, DevmgrdIpcResponse, DevmgrdNodeEntry, DevmgrdRenderPolicyRequest,
     DevmgrdRenderPolicyResponse, IPC_ABI_VERSION, IPC_MAX_INLINE_BYTES,
@@ -674,35 +670,13 @@ fn validate_device_open_request(
 }
 
 fn device_open_policy(path: &str, open_flags: u64) -> Result<DeviceOpenPolicy, i32> {
-    let writable = open_flags & libc::O_ACCMODE as u64 != libc::O_RDONLY as u64;
-    match path {
-        "/dev/console0" => Ok(DeviceOpenPolicy {
-            device_id: DEVMGRD_DEVICE_ID_CONSOLE,
-            access: DEVMGRD_DEVICE_ACCESS_NATIVE,
-            rights: native_device_rights(),
+    match rustos_user_abi::syscall::devmgrd_static_open_policy(path, open_flags)? {
+        Some((device_id, access, rights)) => Ok(DeviceOpenPolicy {
+            device_id,
+            access,
+            rights,
         }),
-        "/dev/display0" | "/dev/dri/card0" => Ok(DeviceOpenPolicy {
-            device_id: DEVMGRD_DEVICE_ID_DISPLAY,
-            access: DEVMGRD_DEVICE_ACCESS_NATIVE,
-            rights: native_device_rights(),
-        }),
-        "/dev/dri/renderD128" => Ok(DeviceOpenPolicy {
-            device_id: DEVMGRD_DEVICE_ID_DISPLAY,
-            access: DEVMGRD_DEVICE_ACCESS_NATIVE,
-            rights: render_node_rights(),
-        }),
-        "/dev/input0" if !writable => Ok(DeviceOpenPolicy {
-            device_id: DEVMGRD_DEVICE_ID_INPUT,
-            access: DEVMGRD_DEVICE_ACCESS_NATIVE,
-            rights: input_read_rights(),
-        }),
-        "/dev/input/event0" if !writable => Ok(DeviceOpenPolicy {
-            device_id: DEVMGRD_DEVICE_ID_INPUT,
-            access: DEVMGRD_DEVICE_ACCESS_EVDEV,
-            rights: input_read_rights(),
-        }),
-        "/dev/input0" | "/dev/input/event0" => Err(libc::EACCES),
-        _ => Err(libc::ENOENT),
+        None => Err(libc::ENOENT),
     }
 }
 
@@ -714,24 +688,11 @@ fn validate_open_path(request: &DevmgrdDeviceOpenRequest) -> Result<&str, i32> {
     std::str::from_utf8(&request.path[..len]).map_err(|_| libc::EINVAL)
 }
 
-fn native_device_rights() -> u64 {
-    DEVMGRD_DEVICE_RIGHT_READ
-        | DEVMGRD_DEVICE_RIGHT_WRITE
-        | DEVMGRD_DEVICE_RIGHT_IOCTL
-        | DEVMGRD_DEVICE_RIGHT_ADMIN
-        | DEVMGRD_DEVICE_RIGHT_MAP
-        | DEVMGRD_DEVICE_RIGHT_TRANSFER
-}
-
 fn render_node_rights() -> u64 {
     DEVMGRD_DEVICE_RIGHT_READ
         | DEVMGRD_DEVICE_RIGHT_WRITE
         | DEVMGRD_DEVICE_RIGHT_IOCTL
         | DEVMGRD_DEVICE_RIGHT_MAP
-}
-
-fn input_read_rights() -> u64 {
-    DEVMGRD_DEVICE_RIGHT_READ | DEVMGRD_DEVICE_RIGHT_TRANSFER
 }
 
 fn authorize_ioctl_request(
@@ -877,12 +838,6 @@ fn ioctl_policy_owner(request_number: u64) -> Option<IoctlPolicyOwner> {
         | rustos_user_abi::device::DISPLAY_IOCTL_GPU_GET_INFO => Some(IoctlPolicyOwner::Uiserver(
             COMMERCIAL_MAX_UISERVER_OP_DISPLAY_METADATA,
         )),
-        rustos_user_abi::device::DISPLAY_IOCTL_CREATE_SURFACE => Some(IoctlPolicyOwner::Uiserver(
-            COMMERCIAL_MAX_UISERVER_OP_SURFACE_POLICY,
-        )),
-        request if ioctl_is_direct_hot_path(request) => Some(
-            IoctlPolicyOwner::Uiserver(COMMERCIAL_MAX_UISERVER_OP_PRESENT_POLICY),
-        ),
         rustos_user_abi::console::CONSOLE_IOCTL_GET_STATE
         | rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSIONS => Some(
             IoctlPolicyOwner::SessionRuntime(COMMERCIAL_MAX_SESSIOND_OP_SESSION_GRAPH),
@@ -926,32 +881,7 @@ fn delegated_ioctl_lane(
 }
 
 fn ioctl_route(request_number: u64) -> u64 {
-    if ioctl_uses_runtime_tty_policy(request_number) {
-        return DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY;
-    }
-    if ioctl_is_direct_hot_path(request_number) {
-        return DEVMGRD_IOCTL_ROUTE_DIRECT;
-    }
-    match ioctl_policy_owner(request_number) {
-        Some(IoctlPolicyOwner::SessionCommit) => DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT,
-        Some(_) => DEVMGRD_IOCTL_ROUTE_DEVMGRD,
-        None => DEVMGRD_IOCTL_ROUTE_DIRECT,
-    }
-}
-
-fn ioctl_uses_runtime_tty_policy(request_number: u64) -> bool {
-    matches!(
-        request_number,
-        DEVMGRD_IOCTL_LINUX_TTY_TCGETS
-            | DEVMGRD_IOCTL_LINUX_TTY_TCSETS
-            | DEVMGRD_IOCTL_LINUX_TTY_TCSETSW
-            | DEVMGRD_IOCTL_LINUX_TTY_TCSETSF
-            | DEVMGRD_IOCTL_LINUX_TTY_FIONREAD
-    )
-}
-
-fn ioctl_is_direct_hot_path(request_number: u64) -> bool {
-    rustos_user_abi::device::display_ioctl_is_present_path(request_number)
+    rustos_user_abi::syscall::devmgrd_ioctl_route(request_number)
 }
 
 fn authorize_uiserver_ioctl(
@@ -1278,44 +1208,16 @@ fn copy_label(src: &[u8], dest: &mut [u8], len: &mut u16) {
 }
 
 fn lookup_device_node(path: &str, response: &mut DevmgrdIpcResponse) -> i32 {
-    response.kind = match path {
-        "/dev" | "/dev/input" | "/dev/dri" => DEVMGRD_NODE_KIND_DIR,
-        "/dev/console0"
-        | "/dev/display0"
-        | "/dev/input0"
-        | "/dev/input/event0"
-        | "/dev/dri/card0"
-        | "/dev/dri/renderD128"
-        | "/dev/null"
-        | "/dev/zero"
-        | "/dev/full"
-        | "/dev/urandom"
-        | "/dev/random" => DEVMGRD_NODE_KIND_DEVICE,
-        _ => return libc::ENOENT,
+    let Some(kind) = rustos_user_abi::syscall::devmgrd_static_lookup(path) else {
+        return libc::ENOENT;
     };
+    response.kind = kind;
     0
 }
 
 fn read_device_dir(path: &str, response: &mut DevmgrdIpcResponse) -> i32 {
-    let entries: &[(&str, u16)] = match path {
-        "/dev" => &[
-            ("console0", DEVMGRD_NODE_KIND_DEVICE),
-            ("display0", DEVMGRD_NODE_KIND_DEVICE),
-            ("input0", DEVMGRD_NODE_KIND_DEVICE),
-            ("null", DEVMGRD_NODE_KIND_DEVICE),
-            ("zero", DEVMGRD_NODE_KIND_DEVICE),
-            ("full", DEVMGRD_NODE_KIND_DEVICE),
-            ("urandom", DEVMGRD_NODE_KIND_DEVICE),
-            ("random", DEVMGRD_NODE_KIND_DEVICE),
-            ("input", DEVMGRD_NODE_KIND_DIR),
-            ("dri", DEVMGRD_NODE_KIND_DIR),
-        ],
-        "/dev/input" => &[("event0", DEVMGRD_NODE_KIND_DEVICE)],
-        "/dev/dri" => &[
-            ("card0", DEVMGRD_NODE_KIND_DEVICE),
-            ("renderD128", DEVMGRD_NODE_KIND_DEVICE),
-        ],
-        _ => return libc::ENOENT,
+    let Some(entries) = rustos_user_abi::syscall::devmgrd_static_readdir(path) else {
+        return libc::ENOENT;
     };
     if entries.len() > DEVMGRD_MAX_DIR_ENTRIES {
         return libc::EOVERFLOW;
@@ -1411,6 +1313,7 @@ mod tests {
     #[test]
     fn native_session_commits_keep_wire_descriptor_without_a_worker_hop() {
         use rustos_user_abi::console::*;
+        use rustos_user_abi::syscall::DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT;
         for request_number in [
             CONSOLE_IOCTL_CREATE_SESSION,
             CONSOLE_IOCTL_CLOSE_SESSION,

@@ -1,7 +1,6 @@
 // RING3-MIGRATION-REFERENCE START: loaderd/sessiond should own console-host
 // executable discovery policy. Ring0 keeps this bootstrap-local
 // console image materialization path for fixed pre-loaderd service bootstrap.
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -32,7 +31,7 @@ fn emit_console(level: debug::LogLevel, event_id: u16, object_id: u64, message: 
 
 #[derive(Clone)]
 pub struct LoadedExecutableImage {
-    pub path: &'static str,
+    pub path: alloc::string::String,
     pub bytes: Vec<u8>,
 }
 
@@ -125,7 +124,7 @@ impl<'a> ConsoleProgramSpec<'a> {
 pub enum ConsoleHostError {
     BootstrapBlocked,
     Load {
-        path: &'static str,
+        path: alloc::string::String,
         error: vfs::VfsError,
     },
     Spawn {
@@ -299,20 +298,6 @@ fn reserve_console_host_trace() -> bool {
     debug::enabled!(console, debug)
 }
 
-/// Returns a `'static` copy of an executable path, leaking each distinct path
-/// at most once. Spawns of the same service (restarts, repeated bootstrap
-/// requests) and repeated load failures must not grow the kernel heap.
-fn intern_executable_path(path: &str) -> &'static str {
-    static INTERNED: spin::Mutex<Vec<&'static str>> = spin::Mutex::new(Vec::new());
-    let mut interned = INTERNED.lock();
-    if let Some(existing) = interned.iter().copied().find(|known| *known == path) {
-        return existing;
-    }
-    let leaked: &'static str = Box::leak(path.to_string().into_boxed_str());
-    interned.push(leaked);
-    leaked
-}
-
 fn load_executable_image_path_uncached(
     primary_path: &str,
 ) -> Result<LoadedExecutableImage, ConsoleHostError> {
@@ -327,7 +312,7 @@ fn load_executable_image_path_uncached(
                 0,
             );
             Ok(LoadedExecutableImage {
-                path: intern_executable_path(primary_path),
+                path: primary_path.to_string(),
                 bytes,
             })
         }
@@ -340,7 +325,7 @@ fn load_executable_image_path_uncached(
                 primary_error,
             );
             Err(ConsoleHostError::Load {
-                path: intern_executable_path(primary_path),
+                path: primary_path.to_string(),
                 error: primary_error,
             })
         }

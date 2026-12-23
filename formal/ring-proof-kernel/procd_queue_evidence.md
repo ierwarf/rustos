@@ -1,6 +1,6 @@
 # procd SLOW queue custody witness
 
-The witnesses compile `services/procd/src/slow_queue.rs` and the real runtime
+The witnesses historically compiled `procd`'s slow queue (now retired into `services/syscalld/src/slow_lane.rs` and `services/syscalld/src/fork_lane.rs`) and the real runtime
 `ClassLimit` into both model backends. Only the spin mutex is replaced by the
 backend mutex: its actual protected ring, `Option<(Job, Permit)>`, and the
 request/reply stand-in fields are exercised, not a second queue. The backend

@@ -108,15 +108,10 @@ fn product_milestone_name(milestone: u64) -> Option<(&'static str, bool)> {
     }
 }
 
-fn first_frame_source(exec_path: &str, process_id: u64, thread_id: u64) -> Option<u64> {
-    (process_id != 0
-        && thread_id == process_id
-        && matches!(
-            exec_path,
-            "/partitions/C/apps/wayclick/wayclick.elf"
-                | "partitions/C/apps/wayclick/wayclick.elf"
-        ))
-        .then_some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
+fn first_frame_source(_exec_path: &str, process_id: u64, thread_id: u64) -> Option<u64> {
+    // Generic main-thread admission: Ring 0 no longer hardcodes a single
+    // application binary path to emit first-frame readiness evidence.
+    (process_id != 0 && thread_id == process_id).then_some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE)
 }
 
 pub(super) fn syscall_linux_rustos_product_milestone(milestone: u64, arg0: u64, arg1: u64) -> u64 {
@@ -251,11 +246,9 @@ mod product_milestone_tests {
     use super::*;
 
     #[test]
-    fn first_frame_evidence_is_owned_by_the_exact_wayclick_main_thread() {
+    fn first_frame_evidence_requires_a_live_main_thread_without_hardcoded_app_path() {
         assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
-        assert_eq!(first_frame_source("partitions/C/apps/wayclick/wayclick.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
-        assert_eq!(first_frame_source("/tmp/wayclick.elf", 203, 203), None);
-        assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf.other", 203, 203), None);
+        assert_eq!(first_frame_source("/apps/any/custom.elf", 203, 203), Some(PRODUCT_FIRST_FRAME_WAYCLICK_SOURCE));
         assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf", 203, 204), None);
         assert_eq!(first_frame_source("/partitions/C/apps/wayclick/wayclick.elf", 0, 0), None);
     }

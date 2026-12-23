@@ -398,6 +398,17 @@ extern "C" fn rustos_try_user_exception(
 
     if crate::hooks::try_dispatch_user_exception(vector_u8, error_code, cr2, guard_page, frame, xmm) {
         1
+    } else if vector == 14 {
+        // Never fall back to `ORIG_HANDLERS[14]` for an already-attempted user
+        // `#PF`: blocking in the pager fault handler lets another task overwrite
+        // hardware `CR2` before `default_handler` reads it.
+        super::handlers::handle_unhandled_user_page_fault(
+            error_code,
+            cr2,
+            frame.rip,
+            frame.user_rsp,
+            frame.cs as u16,
+        )
     } else {
         0
     }

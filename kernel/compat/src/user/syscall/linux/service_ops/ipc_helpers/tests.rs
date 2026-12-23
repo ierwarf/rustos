@@ -1,5 +1,4 @@
 use super::*;
-use rustos_user_abi::syscall::PROCD_OP_SELECT_SIGNAL;
 
 #[test]
 fn open_diagnostic_includes_exact_operation_even_without_a_valid_path() {
@@ -15,6 +14,27 @@ fn open_diagnostic_includes_exact_operation_even_without_a_valid_path() {
 }
 
 #[test]
+fn loader_work_control_request_leaves_non_control_fields_zero() {
+    use rustos_user_abi::syscall::{
+        LoaderSpawnRequest, LOADER_OP_CANCEL_WORK, LOADER_OP_POLL_WORK, LOADER_REQUEST_ABI_VERSION,
+    };
+    for op in [LOADER_OP_POLL_WORK, LOADER_OP_CANCEL_WORK] {
+        let req = loader_work_control_request(op, 123, 456, 789);
+        assert_eq!(
+            req,
+            LoaderSpawnRequest {
+                version: LOADER_REQUEST_ABI_VERSION,
+                op,
+                requester_pid: 123,
+                work_id: 456,
+                deadline_ns: 789,
+                ..LoaderSpawnRequest::default()
+            }
+        );
+    }
+}
+
+#[test]
 fn execveat_rejects_unknown_flags_before_reading_userspace_or_calling_procd() {
     // SAFETY: every SyscallFrame field is an integer, and these rejected
     // invocations must not read or publish the frame.
@@ -22,7 +42,7 @@ fn execveat_rejects_unknown_flags_before_reading_userspace_or_calling_procd() {
     let dirfd = linux_abi::AT_FDCWD as i64 as u64;
     let known = (linux_abi::AT_SYMLINK_NOFOLLOW | linux_abi::AT_EMPTY_PATH) as u64;
     for (flags, errno) in [(2, LINUX_EINVAL), (known | 2, LINUX_EINVAL), (known, LINUX_ENOSYS)] {
-        assert_eq!(procd_exec(&mut frame, PROCD_OP_EXECVEAT, dirfd, 0, 0, 0, flags), linux_errno(errno));
+        assert_eq!(loaderd_exec(&mut frame, PROCD_OP_EXECVEAT, dirfd, 0, 0, 0, flags), linux_errno(errno));
     }
 }
 
@@ -747,13 +767,13 @@ fn timely_netd_socket_decode_installs_one_exact_entry_and_returns_that_fd() {
 }
 
 #[test]
-fn procd_response_envelope_rejects_cross_op_and_oversized_payload() {
+fn fork_response_envelope_rejects_cross_op_reserved_fields_and_oversized_payload() {
     let mut response = ProcdIpcResponse {
-        op: PROCD_OP_SELECT_SIGNAL,
+        op: PROCD_OP_FORK,
         ..ProcdIpcResponse::default()
     };
     assert_eq!(
-        validate_procd_response_envelope(PROCD_OP_SELECT_SIGNAL, &response),
+        validate_procd_response_envelope(PROCD_OP_FORK, &response),
         Ok(())
     );
     assert_eq!(
@@ -763,91 +783,45 @@ fn procd_response_envelope_rejects_cross_op_and_oversized_payload() {
 
     response.payload_len = response.payload.len() as u32 + 1;
     assert_eq!(
-        validate_procd_response_envelope(PROCD_OP_SELECT_SIGNAL, &response),
+        validate_procd_response_envelope(PROCD_OP_FORK, &response),
         Err(LINUX_EINVAL)
     );
-}
 
-/// A reaped child leaves SIGCHLD pending with its event bits; procd echoes the
-/// selected events in `reserved0`. Only SELECT_SIGNAL may carry them - rejecting
-/// the reply made every later syscall of that process repeat a failing call.
-#[test]
-fn procd_select_signal_reply_may_carry_sigchld_events_but_no_other_op_may() {
-    let response = ProcdIpcResponse {
-        op: PROCD_OP_SELECT_SIGNAL,
-        reserved0: 1,
-        ..ProcdIpcResponse::default()
-    };
-    assert_eq!(
-        validate_procd_response_envelope(PROCD_OP_SELECT_SIGNAL, &response),
-        Ok(())
-    );
-    let other = ProcdIpcResponse {
-        op: PROCD_OP_EXECVE,
-        reserved0: 1,
-        ..ProcdIpcResponse::default()
-    };
-    assert_eq!(
-        validate_procd_response_envelope(PROCD_OP_EXECVE, &other),
-        Err(LINUX_EINVAL)
-    );
-    let reserved1 = ProcdIpcResponse {
-        op: PROCD_OP_SELECT_SIGNAL,
-        reserved1: 1,
-        ..ProcdIpcResponse::default()
-    };
-    assert_eq!(
-        validate_procd_response_envelope(PROCD_OP_SELECT_SIGNAL, &reserved1),
-        Err(LINUX_EINVAL)
-    );
-}
-
-/// A memoized routing answer must be discarded the moment a different devmgrd
-/// could be the one answering. The table is compiled into that service, so an
-/// entry recorded under a superseded registration is a guess about a binary
-/// that is no longer running.
-#[test]
-fn a_memoized_ioctl_route_never_outlives_the_registration_that_produced_it() {
-    use super::{IOCTL_ROUTE_MEMO_CAPACITY, memoized_ioctl_route, record_ioctl_route};
-    use rustos_user_abi::syscall::{
-        DEVMGRD_IOCTL_ROUTE_DEVMGRD, DEVMGRD_IOCTL_ROUTE_DIRECT, DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY,
-    };
-
-    let epoch = 7;
-    let request = 0x4321_u64;
-    assert_eq!(memoized_ioctl_route(request, epoch), None);
-
-    record_ioctl_route(request, epoch, DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY);
-    assert_eq!(
-        memoized_ioctl_route(request, epoch),
-        Some(DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY),
-        "a repeat of the same question is answered without asking again"
-    );
-
-    // A newer registration invalidates every entry, not just the one asked for.
-    assert_eq!(memoized_ioctl_route(request, epoch + 1), None);
-    record_ioctl_route(request, epoch + 1, DEVMGRD_IOCTL_ROUTE_DEVMGRD);
-    assert_eq!(
-        memoized_ioctl_route(request, epoch + 1),
-        Some(DEVMGRD_IOCTL_ROUTE_DEVMGRD),
-        "the new registration's answer replaces the old one"
-    );
-    assert_eq!(
-        memoized_ioctl_route(request, epoch),
-        None,
-        "and the superseded epoch can never read its own entry back"
-    );
-
-    // Past capacity the memo stops growing rather than evicting, so a caller
-    // simply pays the query it paid before.
-    for number in 0..IOCTL_ROUTE_MEMO_CAPACITY as u64 + 8 {
-        record_ioctl_route(0x9000 + number, epoch + 1, DEVMGRD_IOCTL_ROUTE_DIRECT);
+    for (r0, r1) in [(1, 0), (0, 1)] {
+        let bad = ProcdIpcResponse {
+            op: PROCD_OP_FORK,
+            reserved0: r0,
+            reserved1: r1,
+            ..ProcdIpcResponse::default()
+        };
+        assert_eq!(
+            validate_procd_response_envelope(PROCD_OP_FORK, &bad),
+            Err(LINUX_EINVAL)
+        );
     }
+}
+
+/// The static ioctl route table lives in `rustos-user-abi` so Ring 0 and
+/// `devmgrd` share one exact definition with zero IPC round trips.
+#[test]
+fn shared_devmgrd_ioctl_route_matches_tty_present_and_console_classes() {
+    use rustos_user_abi::syscall::{
+        devmgrd_ioctl_route, DEVMGRD_IOCTL_LINUX_TTY_FIONREAD, DEVMGRD_IOCTL_LINUX_TTY_TCGETS,
+        DEVMGRD_IOCTL_ROUTE_DEVMGRD, DEVMGRD_IOCTL_ROUTE_DIRECT,
+        DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT, DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY,
+    };
+
+    assert_eq!(devmgrd_ioctl_route(DEVMGRD_IOCTL_LINUX_TTY_TCGETS), DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY);
+    assert_eq!(devmgrd_ioctl_route(DEVMGRD_IOCTL_LINUX_TTY_FIONREAD), DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY);
     assert_eq!(
-        memoized_ioctl_route(request, epoch + 1),
-        Some(DEVMGRD_IOCTL_ROUTE_DEVMGRD),
-        "overflow must not evict or corrupt what is already recorded"
+        devmgrd_ioctl_route(rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS),
+        DEVMGRD_IOCTL_ROUTE_DEVMGRD
     );
+    assert_eq!(
+        devmgrd_ioctl_route(rustos_user_abi::console::CONSOLE_IOCTL_CREATE_SESSION),
+        DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT
+    );
+    assert_eq!(devmgrd_ioctl_route(0xdead_beef), DEVMGRD_IOCTL_ROUTE_DIRECT);
 }
 
 #[test]

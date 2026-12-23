@@ -429,7 +429,7 @@ fn copy_pixels(buffer: &super::BufferData) -> Option<(Arc<Vec<u32>>, usize, usiz
             height,
             ..
         } => Some((Arc::new(pixels), width, height, width)),
-        super::SnapshotPixels::Damage { .. } => None,
+        super::SnapshotPixels::Damage(_) => None,
     }
 }
 
@@ -3188,7 +3188,7 @@ fn check_retained_wire_damage(buffer_scale: usize) {
     let buf_w = 16_usize;
     let buf_h = 16_usize;
     let stride = buf_w * 4;
-    let pool_bytes = vec![0x11_u8; stride * buf_h];
+    let pool_bytes = 0xff11_1111_u32.to_ne_bytes().repeat(buf_w * buf_h);
     let file = shm_file(&pool_bytes);
     wire::send_fd(
         &peer,
@@ -3211,6 +3211,7 @@ fn check_retained_wire_damage(buffer_scale: usize) {
     state.clear_window_damage();
     let (original_ptr, physical_ptr) = {
         let surf = state.surfaces[0].shared.lock().unwrap();
+        assert!(surf.buffer_opaque, "the worker proved the entire ARGB snapshot opaque");
         (surf.original_pixels.as_ptr(), surf.pixels.as_ptr())
     };
 
@@ -3239,6 +3240,7 @@ fn check_retained_wire_damage(buffer_scale: usize) {
             },
             "logical damage covers the native pixels or the filtered footprint"
         );
+        assert!(surf.buffer_opaque, "an opaque patch preserves the proof");
         assert_eq!(surf.original_pixels.as_ptr(), original_ptr);
         assert_eq!(surf.pixels.as_ptr(), physical_ptr);
     }
@@ -3248,7 +3250,7 @@ fn check_retained_wire_damage(buffer_scale: usize) {
     wire::send(&mut peer, &wire::message(6, 1, &wire::u32s(&[10, 0, 0])));
     wire::send(&mut peer, &wire::message(6, 6, &[]));
     pump(&mut display, &mut state);
-    let green = 0xff11_aa33_u32.to_ne_bytes();
+    let green = 0x8011_6a33_u32.to_ne_bytes();
     file.write_all_at(&green, (stride + 4) as u64).unwrap();
     wire::send(&mut peer, &wire::message(6, 1, &wire::u32s(&[10, 0, 0])));
     wire::send(&mut peer, &wire::message(6, 9, &wire::u32s(&[1, 1, 1, 1])));
@@ -3263,13 +3265,32 @@ fn check_retained_wire_damage(buffer_scale: usize) {
         Rect { x: 1, y: 1, width: 10, height: 6 }
     };
     assert_eq!(surf.last_damage, union);
-    assert_eq!(surf.original_pixels[buf_w + 1], 0xff11_aa33);
-    assert_eq!(surf.original_pixels[0], 0x1111_1111);
+    assert!(!surf.buffer_opaque, "one translucent patch invalidates occlusion");
+    assert_eq!(surf.original_pixels[buf_w + 1], 0x8011_6a33);
+    assert_eq!(surf.original_pixels[0], 0xff11_1111);
     let mapped = super::viewport::map_buffer_for_output(
         &surf.original_pixels, buf_w, buf_h, surf.buffer_mapping, &surf.viewport, 2,
     ).unwrap();
     let expected = mapped.as_ref().map_or(surf.original_pixels.as_slice(), |(p, _, _)| p);
     assert_eq!(surf.pixels.as_slice(), expected, "patches must match a full remap");
+    drop(surf);
+
+    // An XRGB patch in a different corner cannot promote the untouched
+    // translucent ARGB texel. Only a complete replacement can prove that.
+    wire::send(
+        &mut peer,
+        &wire::message(9, 0, &wire::u32s(&[11, 0, buf_w as u32, buf_h as u32, stride as u32, 1])),
+    );
+    for (size, expected_alpha) in [(1, true), (16, false)] {
+        wire::send(&mut peer, &wire::message(6, 1, &wire::u32s(&[11, 0, 0])));
+        wire::send(&mut peer, &wire::message(6, 9, &wire::u32s(&[0, 0, size, size])));
+        wire::send(&mut peer, &wire::message(6, 6, &[]));
+        pump(&mut display, &mut state);
+        wait_for_snapshot(&mut state);
+        let windows = state.window_snapshots();
+        assert_eq!(windows[0].has_alpha, expected_alpha);
+        assert_eq!(windows[0].pixels.iter().any(|pixel| pixel >> 24 != 255), expected_alpha);
+    }
 }
 
 /// Bind `wl_seat` (id 3) and `wl_compositor` (id 4), create `wl_surface` 5 and

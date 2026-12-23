@@ -1356,14 +1356,11 @@ pub fn syscall_linux_vfs_mount(
     _source_ptr: u64,
     target_ptr: u64,
     _fstype_ptr: u64,
-    flags: u64,
+    _flags: u64,
 ) -> u64 {
     linux_unit_result((|| {
-        let path = copy_current_user_path(target_ptr, VFS_IPC_PATH_CAPACITY)?;
-        let mut request = new_vfs_request(VFS_IPC_OP_MOUNT);
-        request.flags = flags as u32;
-        populate_vfs_path(&mut request, &path)?;
-        call_vfs_status(&request)
+        let _path = copy_current_user_path(target_ptr, VFS_IPC_PATH_CAPACITY)?;
+        Err(LINUX_EOPNOTSUPP)
     })())
 }
 
@@ -1383,13 +1380,10 @@ fn console_wait_graph(arg: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
-pub fn syscall_linux_vfs_umount2(target_ptr: u64, flags: u64) -> u64 {
+pub fn syscall_linux_vfs_umount2(target_ptr: u64, _flags: u64) -> u64 {
     linux_unit_result((|| {
-        let path = copy_current_user_path(target_ptr, VFS_IPC_PATH_CAPACITY)?;
-        let mut request = new_vfs_request(VFS_IPC_OP_UMOUNT2);
-        request.flags = flags as u32;
-        populate_vfs_path(&mut request, &path)?;
-        call_vfs_status(&request)
+        let _path = copy_current_user_path(target_ptr, VFS_IPC_PATH_CAPACITY)?;
+        Err(LINUX_EOPNOTSUPP)
     })())
 }
 

@@ -397,6 +397,7 @@ fn writable_probe_needs_a_real_directory() {
     let leftover = root.join(format!(".rustos-launch-probe-{}", std::process::id()));
     std::fs::write(&leftover, b"stale").unwrap();
     assert!(probe_writable(root.to_str().unwrap()).is_ok());
+    assert_eq!(std::fs::read(&leftover).unwrap(), b"stale");
     assert!(probe_writable(root.join("absent").to_str().unwrap()).is_err());
     std::fs::remove_dir_all(root).unwrap();
 }

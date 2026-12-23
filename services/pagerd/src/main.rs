@@ -8,7 +8,7 @@
 //!   faulting task's own context (see `docs/ai/pager-protocol-contract.md` §0).
 //!   Private file faults use the fixed rendezvous below. A cache miss asks
 //!   VFS for the exact provider identity and original fault deadline; the
-//!   boot-time immutable-library warmer is a distinct background task.
+//!   boot-time immutable-library warmer runs on separate background threads.
 //! - **Boundary:** Every protocol envelope, sender identity, VMA admission,
 //!   dispatch request, opaque frame capability, and requested frame right is
 //!   untrusted until the matching ABI contract accepts it.
@@ -447,6 +447,7 @@ mod library_workers {
     };
 
     const SYS_GETPID: u64 = 39;
+    const SYS_EXIT: u64 = 60;
     const SYS_GETTID: u64 = 186;
     const STACK_BYTES: usize = 64 * 1024;
     /// One library chunk read from vfsd is bulk data; this bound is shorter
@@ -468,24 +469,32 @@ mod library_workers {
     #[repr(align(16))]
     // LAYOUT: the field is only addressed, never read, as the worker's stack.
     struct Stack(#[allow(dead_code)] [u8; STACK_BYTES]);
-    struct Buffers {
+    struct WarmIo {
         request: VfsIpcRequest,
         response: VfsIpcResponse,
-        manifest: [u8; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
         chunk: [u8; VFS_LIBRARY_READ_MAX_BYTES],
+    }
+    impl WarmIo {
+        // SAFETY: both wires contain only integer and byte-array fields.
+        const EMPTY: Self = unsafe { core::mem::zeroed() };
+    }
+    struct Buffers {
+        io: WarmIo,
+        manifest: [u8; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
         custody: Custody,
     }
-    // Owned exclusively by the single warm thread once it is started.
+    // The coordinator alone owns the manifest and custody across all retries.
     static mut STACK: Stack = Stack([0; STACK_BYTES]);
     static mut BUFFERS: Buffers = Buffers {
-        // SAFETY: the request and response wire structs are plain-old-data for
-        // which the all-zero bit pattern is a valid value.
-        request: unsafe { core::mem::zeroed() },
-        response: unsafe { core::mem::zeroed() },
+        io: WarmIo::EMPTY,
         manifest: [0; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
-        chunk: [0; VFS_LIBRARY_READ_MAX_BYTES],
         custody: Custody::new(),
     };
+    // A single optional helper, spawned only by the coordinator. Neither
+    // thread borrows any fault stack, wire, or control scratch.
+    static HELPER: library_warm::WarmLane = library_warm::WarmLane::new();
+    static mut HELPER_STACK: Stack = Stack([0; STACK_BYTES]);
+    static mut HELPER_IO: WarmIo = WarmIo::EMPTY;
     static STARTED: AtomicBool = AtomicBool::new(false);
     static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
@@ -671,17 +680,86 @@ mod library_workers {
         }
     }
 
+    fn exit_warm_thread() -> ! {
+        // SAFETY: SYS_EXIT terminates only the calling thread. Its static
+        // stack is never handed out again, even if exit were refused.
+        unsafe { rustos_svc_runtime::syscall::syscall1(SYS_EXIT, 0) };
+        loop {
+            // timing(terminal): do not compete with fault workers after exit refusal.
+            rustos_svc_runtime::syscall::sleep_millis(60_000);
+        }
+    }
+
+    fn background_identity() -> Option<(u64, u64)> {
+        use rustos_svc_runtime::syscall::syscall0;
+        // SAFETY: pointer-free syscalls, changing only the caller's class.
+        unsafe {
+            if syscall0(rustos_user_abi::syscall::SYS_RUSTOS_SCHED_DEMOTE_SELF) != 0 {
+                ipc::debug_line("pagerd: library warm demotion refused");
+                return None;
+            }
+            let (pid, tid) = (syscall0(SYS_GETPID), syscall0(SYS_GETTID));
+            (pid > 0 && tid > 0).then_some((pid as u64, tid as u64))
+        }
+    }
+
+    extern "C" fn helper_entry() -> ! {
+        // SAFETY: only this thread ever accesses the helper's VFS wires and chunk.
+        let io = unsafe { &mut *core::ptr::addr_of_mut!(HELPER_IO) };
+        let mut host = background_identity().map(|(pid, tid)| VfsHost {
+            endpoint: 0,
+            pid,
+            tid,
+            request: &mut io.request,
+            response: &mut io.response,
+            serial: 0,
+        });
+        HELPER.serve(host.as_mut(), &mut io.chunk, |host, endpoint| host.endpoint = endpoint);
+        exit_warm_thread()
+    }
+
+    fn spawn_helper() -> Option<library_warm::WarmHelper<'static>> {
+        #[cfg(target_arch = "x86_64")]
+        if WORKER_GATE.all_started_hint() {
+            // SAFETY: only the once-spawned coordinator calls this, once.
+            // This aligned stack is dedicated to helper_entry for its lifetime.
+            let spawned = unsafe {
+                let top = core::ptr::addr_of_mut!(HELPER_STACK).cast::<u8>().add(STACK_BYTES);
+                rustos_svc_runtime::worker::spawn(top as u64, helper_entry)
+            };
+            if spawned.is_ok() {
+                return HELPER.connect();
+            }
+        }
+        None
+    }
+
     extern "C" fn entry() -> ! {
         // SAFETY: only this thread touches BUFFERS after the guarded spawn.
         let buffers = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) };
-        // No allocation on the very first line: it proves the thread runs.
         ipc::debug_bytes(b"pagerd: library warm thread started\n");
+        let Some((pid, tid)) = background_identity() else {
+            ipc::debug_line("pagerd: library warm background thread unavailable");
+            exit_warm_thread();
+        };
+        let mut helper = spawn_helper();
+        if helper.is_none() {
+            ipc::debug_line("pagerd: library warm helper unavailable, warming serially");
+        }
         let mut last_endpoint = 0_i64;
         let mut last_host_error = 0_i32;
         let mut settled = false;
         // Custody lives in `BUFFERS` (off the worker stack) and outlives retried
         // runs: an object sealed by an earlier, interrupted run stays tracked.
         let custody = &mut buffers.custody;
+        let mut host = VfsHost {
+            endpoint: 0,
+            pid,
+            tid,
+            request: &mut buffers.io.request,
+            response: &mut buffers.io.response,
+            serial: 0,
+        };
         // Preserve the former 60-second startup budget while parking on the
         // endpoint publication rather than probing it four times a second.
         let deadline = rustos_svc_runtime::syscall::monotonic_nanos()
@@ -704,63 +782,32 @@ mod library_workers {
                 rustos_svc_runtime::syscall::sleep_millis(RETRY_MS);
                 continue;
             }
-            // SAFETY: `syscall0` of getpid takes no arguments and touches no memory.
-            let pid = unsafe { rustos_svc_runtime::syscall::syscall0(SYS_GETPID) };
-            // SAFETY: `syscall0` of gettid takes no arguments and touches no memory.
-            let tid = unsafe { rustos_svc_runtime::syscall::syscall0(SYS_GETTID) };
-            let (pid, tid) = if pid > 0 && tid > 0 {
-                (pid as u64, tid as u64)
-            } else {
-                (0, 0)
-            };
-            if endpoint > 0 && pid != 0 {
-                let mut host = VfsHost { endpoint: endpoint as u64, pid, tid, request: &mut buffers.request, response: &mut buffers.response, serial: 0, custody: Some(&mut *custody) };
-                match library_warm::warm(&mut host, &mut buffers.manifest, &mut buffers.chunk) {
-                    Ok(report) => {
-                        settled = true;
-                        if report.sealed > 0 || report.present > 0 {
-                            ipc::debug_line("pagerd: library cache warmed");
-                            if report.refused > 0 {
-                                // Rows are skipped one by one; name how many and
-                                // the first cause so a partial cache is visible.
-                                let (stage, code) = report
-                                    .first_refusal
-                                    .map_or((-1, 0), |skip| (skip.stage as i64, skip.code));
-                                let mut line = [0_u8; 112];
-                                let mut at = 0;
-                                for part in [
-                                    &b"pagerd: library cache warm partial sealed="[..],
-                                    &decimal(i64::from(report.sealed))[..],
-                                    &b" refused="[..],
-                                    &decimal(i64::from(report.refused))[..],
-                                    &b" stage="[..],
-                                    &decimal(stage)[..],
-                                    &b" code="[..],
-                                    &decimal(code)[..],
-                                ] {
-                                    let take = part.len().min(line.len() - at);
-                                    line[at..at + take].copy_from_slice(&part[..take]);
-                                    at += take;
-                                }
-                                if let Ok(text) = core::str::from_utf8(&line[..at]) {
-                                    ipc::debug_line(text);
-                                }
-                            }
-                        } else {
-                            // Name the first refused row once: stage is the
-                            // `library_warm::Stage` ordinal, code its errno.
+            host.endpoint = endpoint as u64;
+            let peer = helper.as_mut().map(|peer| (peer, host.endpoint));
+            match library_warm::warm(
+                &mut host, &mut buffers.manifest, &mut buffers.io.chunk, custody, peer,
+            ) {
+                Ok(report) => {
+                    settled = true;
+                    if report.sealed > 0 || report.present > 0 {
+                        ipc::debug_line("pagerd: library cache warmed");
+                        if report.refused > 0 {
+                            // Rows are skipped one by one; name how many and
+                            // the first cause so a partial cache is visible.
                             let (stage, code) = report
                                 .first_refusal
                                 .map_or((-1, 0), |skip| (skip.stage as i64, skip.code));
-                            let mut line = [0_u8; 96];
+                            let mut line = [0_u8; 112];
                             let mut at = 0;
                             for part in [
-                                &b"pagerd: library cache warm sealed nothing stage="[..],
+                                &b"pagerd: library cache warm partial sealed="[..],
+                                &decimal(i64::from(report.sealed))[..],
+                                &b" refused="[..],
+                                &decimal(i64::from(report.refused))[..],
+                                &b" stage="[..],
                                 &decimal(stage)[..],
                                 &b" code="[..],
                                 &decimal(code)[..],
-                                &b" refused="[..],
-                                &decimal(i64::from(report.refused))[..],
                             ] {
                                 let take = part.len().min(line.len() - at);
                                 line[at..at + take].copy_from_slice(&part[..take]);
@@ -770,20 +817,45 @@ mod library_workers {
                                 ipc::debug_line(text);
                             }
                         }
-                        break;
+                    } else {
+                        // Name the first refused row once: stage is the
+                        // `library_warm::Stage` ordinal, code its errno.
+                        let (stage, code) = report
+                            .first_refusal
+                            .map_or((-1, 0), |skip| (skip.stage as i64, skip.code));
+                        let mut line = [0_u8; 96];
+                        let mut at = 0;
+                        for part in [
+                            &b"pagerd: library cache warm sealed nothing stage="[..],
+                            &decimal(stage)[..],
+                            &b" code="[..],
+                            &decimal(code)[..],
+                            &b" refused="[..],
+                            &decimal(i64::from(report.refused))[..],
+                        ] {
+                            let take = part.len().min(line.len() - at);
+                            line[at..at + take].copy_from_slice(&part[..take]);
+                            at += take;
+                        }
+                        if let Ok(text) = core::str::from_utf8(&line[..at]) {
+                            ipc::debug_line(text);
+                        }
                     }
-                    Err(library_warm::WarmError::Manifest) => {
-                        settled = true;
-                        ipc::debug_line("pagerd: library cache manifest refused");
-                        break;
-                    }
-                    Err(library_warm::WarmError::Host(errno)) => last_host_error = errno,
+                    break;
                 }
+                Err(library_warm::WarmError::Manifest) => {
+                    settled = true;
+                    ipc::debug_line("pagerd: library cache manifest refused");
+                    break;
+                }
+                Err(library_warm::WarmError::Host(errno)) => last_host_error = errno,
             }
             // timing(backoff): the ready endpoint could not complete the warm
-            // pass, or process identity was unavailable; retry a failed attempt.
+            // pass; retry a failed attempt.
             rustos_svc_runtime::syscall::sleep_millis(RETRY_MS);
         }
+        // Every admitted job has transferred its terminal result, even on error.
+        drop(helper);
         if !settled {
             // Exhausted retries: never fail silently, name the last cause.
             let mut line = [0_u8; 96];
@@ -891,9 +963,8 @@ mod library_workers {
             }
             if custody.objects() == 0 {
                 // Nothing held to reclaim; stop sampling until service teardown.
-                // timing(terminal): this thread has no further work; it parks for
-                // the life of the process.
                 loop {
+                    // timing(park): no reclaimable objects remain; sleep until service teardown
                     rustos_svc_runtime::syscall::sleep_millis(60_000);
                 }
             }
@@ -991,7 +1062,7 @@ mod library_workers {
         let (pid, tid) = unsafe { (rustos_svc_runtime::syscall::syscall0(SYS_GETPID), rustos_svc_runtime::syscall::syscall0(SYS_GETTID)) };
         if pid <= 0 || tid <= 0 { return Err(-3); }
         let mut host = VfsHost { endpoint: 0, pid: pid as u64, tid: tid as u64,
-            request: &mut io.request, response: &mut io.response, serial: io.serial, custody: None };
+            request: &mut io.request, response: &mut io.response, serial: io.serial };
         // Prepare the wire once so retry preserves even the operation stamp.
         // Only cold LIBRARY_READ can pass through this read-only recovery path.
         host.prepare_read(path, r.object_offset, want, Some((r.deadline_ns, plan.file)))
@@ -1033,7 +1104,6 @@ mod library_workers {
         request: &'a mut VfsIpcRequest,
         response: &'a mut VfsIpcResponse,
         serial: u64,
-        custody: Option<&'a mut Custody>,
     }
 
     impl VfsHost<'_> {
@@ -1153,6 +1223,8 @@ mod library_workers {
             let end = now.checked_add(CALL_LIMIT_MS * 1_000_000).ok_or(75)?;
             self.request.arg2 = end;
             self.request.arg3 = VFS_LIBRARY_READ_DETACHED_WARM;
+            // Concurrent warm streams have independent serial counters.
+            self.request.operation_hi = self.tid;
             self.call_prepared_read().map_err(pagerd::cold_vfs_read::CallError::errno)?;
             // Unsupported backings retain the original path semantics. A
             // timeout, restart, stale mount or partial read is never replayed
@@ -1178,13 +1250,6 @@ mod library_workers {
         }
         fn retire(&mut self, object: u64) {
             let _ = pager_rendezvous::library_retire(object);
-        }
-        fn published(&mut self, rank: u16, object: u64, pages: u64) {
-            // A full table leaves the object published but unreclaimable until
-            // the lease ends; the manifest bound (128) equals the table size.
-            if let Some(custody) = self.custody.as_mut() {
-                let _ = custody.record(object, pages, rank);
-            }
         }
     }
 }

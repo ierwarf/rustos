@@ -17,16 +17,16 @@
 //! - **Evidence:** `linux-syscall-offload`, `mm-broker`, `process-lifecycle`,
 //!   `entropy-readiness`, and `service-call-authority`.
 
-use alloc::collections::btree_map::{BTreeMap, Entry};
+use alloc::collections::btree_map::BTreeMap;
 use core::mem::size_of;
 use core::ops::Deref;
 
 use rustos_user_abi::syscall::{
-    identity_is_exact_sender, LinuxRlimit, LinuxSyscallOffloadFastRequest,
+    identity_is_exact_sender, LinuxSyscallOffloadFastRequest,
     LinuxSyscallOffloadFastResponse, LinuxSyscallOffloadRequest, LinuxSyscallOffloadResponse,
-    LinuxUtsName, RustosMmBrokerArgs, RustosMmConflictBrokerResult, RustosMmFdBrokerResult,
+    RustosMmBrokerArgs, RustosMmConflictBrokerResult, RustosMmFdBrokerResult,
     RustosMmLayoutBrokerResult, RustosMmLibraryBindBrokerResult, RustosMmMapBrokerResult,
-    LINUX_DEFAULT_STACK_RLIMIT_BYTES, LINUX_RLIMIT_SIZE, MM_BROKER_ABI_VERSION,
+    MM_BROKER_ABI_VERSION,
     MM_BROKER_BIND_FLAG_DEMAND, MM_BROKER_FD_KIND_DEVICE, MM_BROKER_FD_KIND_DEVICE_BUFFER,
     MM_BROKER_FD_KIND_DISPLAY_SURFACE, MM_BROKER_FD_KIND_FILE, MM_BROKER_FD_KIND_MEMFD,
     MM_BROKER_FD_RIGHT_READ, MM_BROKER_FD_RIGHT_WRITE, MM_BROKER_FLAG_NO_STORAGE_WAIT, MM_BROKER_STATUS_NOT_RESIDENT,
@@ -37,7 +37,7 @@ use rustos_user_abi::syscall::{
     MM_BROKER_OP_UNMAP, PROC_BROKER_USER_SPACE_BASE, PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
     SYSCALL_OFFLOAD_ABI_VERSION, SYSCALL_OFFLOAD_OP_LINUX_GETEGID,
     SYSCALL_OFFLOAD_OP_LINUX_GETEUID, SYSCALL_OFFLOAD_OP_LINUX_GETGID,
-    SYSCALL_OFFLOAD_OP_LINUX_GETUID, SYSCALL_OFFLOAD_PAYLOAD_CAPACITY, SYS_RUSTOS_ENTROPY_BROKER,
+    SYSCALL_OFFLOAD_OP_LINUX_GETUID, SYSCALL_OFFLOAD_PAYLOAD_CAPACITY,
     SYS_RUSTOS_MM_BROKER,
 };
 use spin::Mutex;
@@ -57,11 +57,6 @@ pub use mremap_policy::handle_mremap;
 /// `NotAccepted` as a handler status: refused before any side effect, always
 /// safe to retry the same operation (see `SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED`).
 pub const NOT_ACCEPTED: i32 = rustos_user_abi::syscall::SYSCALL_OFFLOAD_STATUS_NOT_ACCEPTED;
-const DEFAULT_UMASK: u32 = 0o022;
-const GETRANDOM_MAX_BYTES: u32 = (SYSCALL_OFFLOAD_PAYLOAD_CAPACITY as u32) & !3;
-const GETRANDOM_FLAG_NONBLOCK: u64 = 0x0001;
-const GETRANDOM_FLAG_RANDOM: u64 = 0x0002;
-const GETRANDOM_FLAG_INSECURE: u64 = 0x0004;
 const PAGE_SIZE: u64 = 4096;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -96,8 +91,6 @@ const MADV_PAGEOUT: u64 = 21;
 const MADV_POPULATE_READ: u64 = 22;
 const MADV_POPULATE_WRITE: u64 = 23;
 const MADV_DONTNEED_LOCKED: u64 = 24;
-const MFD_CLOEXEC: u64 = 0x0001;
-const MFD_ALLOW_SEALING: u64 = 0x0002;
 /// Most VMA records one process may hold in this service. Records are not
 /// merged when adjacent, so the bound is above Linux's `max_map_count`; it
 /// exists so a hostile process cannot grow syscalld's heap without limit by
@@ -105,17 +98,11 @@ const MFD_ALLOW_SEALING: u64 = 0x0002;
 const MAX_VMA_RECORDS: usize = 262_144;
 /// One mprotect can split at most the two boundary records.
 const VMA_SPLIT_HEADROOM: usize = 2;
-const MEMFD_NAME_MAX: usize = 249;
 
 #[derive(Clone, Copy, Debug)]
 struct LinuxPolicyState {
     credentials: Credentials,
-    rlimits: [LinuxRlimit; errno::RLIMIT_COUNT],
-    umask: u32,
-    nice: i32,
     parent_pid: u64,
-    pgid: u64,
-    sid: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,8 +111,6 @@ struct Credentials {
     gid: u32,
     euid: u32,
     egid: u32,
-    suid: u32,
-    sgid: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,20 +132,6 @@ impl ProcessPolicyTable {
             map: BTreeMap::new(),
             last_id: None,
         }
-    }
-
-    fn get_mut(&mut self, pid: &u64) -> Option<&mut LinuxPolicyState> {
-        if self.last_id.is_some_and(|(cached, _)| cached == *pid) {
-            self.last_id = None;
-        }
-        self.map.get_mut(pid)
-    }
-
-    fn entry(&mut self, pid: u64) -> Entry<'_, u64, LinuxPolicyState> {
-        if self.last_id.is_some_and(|(cached, _)| cached == pid) {
-            self.last_id = None;
-        }
-        self.map.entry(pid)
     }
 
     fn insert(&mut self, pid: u64, state: LinuxPolicyState) -> Option<LinuxPolicyState> {
@@ -318,164 +289,6 @@ impl Drop for MmLease {
     }
 }
 
-pub fn handle_uname(response: &mut LinuxSyscallOffloadResponse) {
-    let mut uts = LinuxUtsName::default();
-    write_uts_field(&mut uts.sysname, b"RustOS");
-    write_uts_field(&mut uts.nodename, b"rustos");
-    write_uts_field(&mut uts.release, b"6.6.0-rustos");
-    write_uts_field(&mut uts.version, b"RustOS 0.1");
-    write_uts_field(&mut uts.machine, b"x86_64");
-    write_uts_field(&mut uts.domainname, b"localdomain");
-    copy_payload(response, &uts);
-}
-
-pub fn handle_prlimit64(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let target_pid = request.dirfd;
-    let resource = request.flags;
-    let has_new_limit = request.mask & 0x1 != 0;
-    let wants_old_limit = request.mask & 0x2 != 0;
-    // `resource` is validated before the target, as in Linux's `do_prlimit`.
-    let Ok(resource_idx) = usize::try_from(resource) else {
-        response.status = errno::EINVAL;
-        return;
-    };
-    if resource_idx >= errno::RLIMIT_COUNT {
-        response.status = errno::EINVAL;
-        return;
-    }
-    // Another process's limits are not tracked here (a process's state is
-    // created on its own first call), so naming one cannot be honoured. Linux
-    // reports a refused target as EPERM, never EACCES.
-    if target_pid != 0 && target_pid != request.pid {
-        response.status = errno::EPERM;
-        return;
-    }
-    if has_new_limit && request.path_len as usize != LINUX_RLIMIT_SIZE {
-        response.status = errno::EINVAL;
-        return;
-    }
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    let old_limit = state.rlimits[resource_idx];
-    if has_new_limit {
-        let new_limit = LinuxRlimit {
-            rlim_cur: read_u64(&request.path[..LINUX_RLIMIT_SIZE], 0),
-            rlim_max: read_u64(&request.path[..LINUX_RLIMIT_SIZE], 8),
-        };
-        // Linux setrlimit(2): soft above hard is EINVAL, and only a
-        // privileged caller may raise the hard limit.
-        if new_limit.rlim_cur > new_limit.rlim_max {
-            response.status = errno::EINVAL;
-            return;
-        }
-        if new_limit.rlim_max > old_limit.rlim_max && state.credentials.euid != 0 {
-            response.status = errno::EPERM;
-            return;
-        }
-        state.rlimits[resource_idx] = new_limit;
-    }
-    if wants_old_limit {
-        copy_payload(response, &old_limit);
-    } else {
-        response.status = 0;
-        response.payload_len = 0;
-    }
-}
-
-pub fn handle_getres_id(
-    request: &LinuxSyscallOffloadRequest,
-    is_gid: bool,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    let ids = if is_gid {
-        [
-            state.credentials.gid,
-            state.credentials.egid,
-            state.credentials.sgid,
-        ]
-    } else {
-        [
-            state.credentials.uid,
-            state.credentials.euid,
-            state.credentials.suid,
-        ]
-    };
-    copy_payload(response, &ids);
-}
-
-pub fn handle_getgroups(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let size = request.arg0 as i32;
-    if size < 0 {
-        response.status = errno::EINVAL;
-        return;
-    }
-    // Single primary-group model: zero supplementary groups.
-    let count: u32 = 0;
-    copy_payload(response, &count);
-}
-
-pub fn handle_getpriority(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let which = request.flags;
-    let who = request.dirfd;
-    if which != errno::PRIO_PROCESS {
-        response.status = errno::EINVAL;
-        return;
-    }
-    let target_pid = if who == 0 { request.pid } else { who };
-    let mut policy = policy_db().lock();
-    let _ = ensure_state_with_inheritance(&mut policy, request);
-    let Some(state) = policy.get(&target_pid) else {
-        response.status = errno::ESRCH;
-        return;
-    };
-    let kernel_prio = (20 - state.nice) as u64;
-    copy_payload(response, &kernel_prio);
-}
-
-pub fn handle_setpriority(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let which = request.flags;
-    let who = request.dirfd;
-    if which != errno::PRIO_PROCESS {
-        response.status = errno::EINVAL;
-        return;
-    }
-    let target_pid = if who == 0 { request.pid } else { who };
-    let requested = (request.arg0 as i32).clamp(-20, 19);
-    let mut policy = policy_db().lock();
-    let caller_euid = ensure_state_with_inheritance(&mut policy, request)
-        .credentials
-        .euid;
-    if target_pid != request.pid && caller_euid != 0 {
-        response.status = errno::EPERM;
-        return;
-    }
-    let Some(state) = policy.get_mut(&target_pid) else {
-        response.status = errno::ESRCH;
-        return;
-    };
-    if requested < state.nice && caller_euid != 0 {
-        response.status = errno::EACCES;
-        return;
-    }
-    state.nice = requested;
-    response.status = 0;
-    response.payload_len = 0;
-}
-
 fn lookup_or_init_creds(
     policy: &mut ProcessPolicyTable,
     pid: u64,
@@ -493,26 +306,6 @@ fn lookup_or_init_creds(
     };
     policy.last_id = Some((pid, creds));
     creds
-}
-
-pub fn handle_id(
-    request: &LinuxSyscallOffloadRequest,
-    kind: IdKind,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let mut policy = policy_db().lock();
-    let creds = lookup_or_init_creds(&mut policy, request.pid, |db| {
-        ensure_state_with_inheritance(db, request).credentials
-    });
-    let value = match kind {
-        IdKind::Uid => creds.uid,
-        IdKind::Gid => creds.gid,
-        IdKind::Euid => creds.euid,
-        IdKind::Egid => creds.egid,
-    };
-    response.status = 0;
-    response.payload_len = size_of::<u32>() as u32;
-    response.payload[..size_of::<u32>()].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Fast path for compact ID getters (`getuid`/`getgid`/`geteuid`/`getegid`).
@@ -554,15 +347,8 @@ pub fn handle_fast_id_request(
                 gid: request.gid,
                 euid: request.euid,
                 egid: request.egid,
-                suid: request.euid,
-                sgid: request.egid,
             },
-            rlimits: default_rlimits(),
-            umask: DEFAULT_UMASK,
-            nice: 0,
             parent_pid: 0,
-            pgid: request.pid,
-            sid: request.pid,
         };
         let creds = state.credentials;
         db.map.insert(request.pid, state);
@@ -579,486 +365,8 @@ pub fn handle_fast_id_request(
     fast
 }
 
-pub fn handle_setuid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let requested = request.mask;
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    if state.credentials.euid == 0 {
-        state.credentials.uid = requested;
-        state.credentials.euid = requested;
-        state.credentials.suid = requested;
-    } else if requested == state.credentials.uid || requested == state.credentials.euid {
-        // An unprivileged setuid changes only the effective identity.
-        state.credentials.euid = requested;
-    } else {
-        response.status = errno::EPERM;
-        return;
-    }
-    response.status = 0;
-    response.payload_len = 0;
-}
-
-pub fn handle_setgid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let requested = request.mask;
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    if state.credentials.euid == 0 {
-        state.credentials.gid = requested;
-        state.credentials.egid = requested;
-        state.credentials.sgid = requested;
-    } else if requested == state.credentials.gid || requested == state.credentials.egid {
-        state.credentials.egid = requested;
-    } else {
-        response.status = errno::EPERM;
-        return;
-    }
-    response.status = 0;
-    response.payload_len = 0;
-}
-
-/// `-1` ("leave unchanged") in the 32-bit id arguments of the `set*id` family.
-const ID_UNCHANGED: u64 = u32::MAX as u64;
-
-/// Decodes one optional id argument; values outside `u32` are malformed.
-fn optional_id(raw: u64) -> Result<Option<u32>, i32> {
-    if raw == ID_UNCHANGED {
-        Ok(None)
-    } else {
-        u32::try_from(raw).map(Some).map_err(|_| errno::EINVAL)
-    }
-}
-
-/// Real/effective/saved triple a `set*id` call edits, in uid or gid flavour.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct IdTriple {
-    real: u32,
-    effective: u32,
-    saved: u32,
-}
-
-/// `setresuid(2)`/`setresgid(2)`: a privileged caller (`euid == 0`, the model
-/// `setuid` already uses for `CAP_SETUID`/`CAP_SETGID`) may set any value;
-/// others may only pick a value already held as real, effective or saved.
-fn apply_setres(
-    old: IdTriple,
-    privileged: bool,
-    real: Option<u32>,
-    effective: Option<u32>,
-    saved: Option<u32>,
-) -> Result<IdTriple, i32> {
-    let held = |id: u32| id == old.real || id == old.effective || id == old.saved;
-    if !privileged && [real, effective, saved].into_iter().flatten().any(|id| !held(id)) {
-        return Err(errno::EPERM);
-    }
-    Ok(IdTriple {
-        real: real.unwrap_or(old.real),
-        effective: effective.unwrap_or(old.effective),
-        saved: saved.unwrap_or(old.saved),
-    })
-}
-
-/// `setreuid(2)`/`setregid(2)`. An unprivileged caller may set the real id
-/// only to the current real or effective id, and the effective id to the
-/// current real, effective or saved id. The saved id follows the new effective
-/// id whenever the real id is set or the effective id changes from the old
-/// real id.
-fn apply_setre(
-    old: IdTriple,
-    privileged: bool,
-    real: Option<u32>,
-    effective: Option<u32>,
-) -> Result<IdTriple, i32> {
-    if !privileged {
-        if real.is_some_and(|id| id != old.real && id != old.effective) {
-            return Err(errno::EPERM);
-        }
-        if effective.is_some_and(|id| id != old.real && id != old.effective && id != old.saved) {
-            return Err(errno::EPERM);
-        }
-    }
-    let mut new = IdTriple {
-        real: real.unwrap_or(old.real),
-        effective: effective.unwrap_or(old.effective),
-        saved: old.saved,
-    };
-    if real.is_some() || effective.is_some_and(|id| id != old.real) {
-        new.saved = new.effective;
-    }
-    Ok(new)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SetIdForm {
-    /// `setres[ug]id(real, effective, saved)`: `arg0..arg2`.
-    Res,
-    /// `setre[ug]id(real, effective)`: `arg0..arg1`.
-    Re,
-}
-
-pub fn handle_set_ids(
-    request: &LinuxSyscallOffloadRequest,
-    is_gid: bool,
-    form: SetIdForm,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let decoded = (|| {
-        let real = optional_id(request.arg0)?;
-        let effective = optional_id(request.arg1)?;
-        let saved = match form {
-            SetIdForm::Res => optional_id(request.arg2)?,
-            SetIdForm::Re if request.arg2 == 0 => None,
-            SetIdForm::Re => return Err(errno::EINVAL),
-        };
-        Ok((real, effective, saved))
-    })();
-    let (real, effective, saved) = match decoded {
-        Ok(ids) => ids,
-        Err(status) => {
-            response.status = status;
-            return;
-        }
-    };
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    let credentials = &mut state.credentials;
-    let privileged = credentials.euid == 0;
-    let old = if is_gid {
-        IdTriple { real: credentials.gid, effective: credentials.egid, saved: credentials.sgid }
-    } else {
-        IdTriple { real: credentials.uid, effective: credentials.euid, saved: credentials.suid }
-    };
-    let result = match form {
-        SetIdForm::Res => apply_setres(old, privileged, real, effective, saved),
-        SetIdForm::Re => apply_setre(old, privileged, real, effective),
-    };
-    match result {
-        Ok(new) => {
-            // The filesystem identity is derived from the effective id on
-            // every request, so it follows the change implicitly.
-            if is_gid {
-                (credentials.gid, credentials.egid, credentials.sgid) =
-                    (new.real, new.effective, new.saved);
-            } else {
-                (credentials.uid, credentials.euid, credentials.suid) =
-                    (new.real, new.effective, new.saved);
-            }
-            response.status = 0;
-            response.payload_len = 0;
-        }
-        Err(status) => response.status = status,
-    }
-}
-
-pub fn handle_memfd_create(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    if request.flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
-        response.status = errno::EINVAL;
-        return;
-    }
-    let name_len = request.path_len as usize;
-    if name_len == 0 || name_len > MEMFD_NAME_MAX || name_len > request.path.len() {
-        response.status = errno::EINVAL;
-        return;
-    }
-    if request.path[..name_len].contains(&0) {
-        response.status = errno::EINVAL;
-        return;
-    }
-    response.status = 0;
-    response.payload_len = 0;
-}
-
 fn policy_db() -> &'static Mutex<ProcessPolicyTable> {
     &PROCESS_POLICY
-}
-
-fn default_rlimits() -> [LinuxRlimit; errno::RLIMIT_COUNT] {
-    let unlimited = LinuxRlimit {
-        rlim_cur: errno::RLIM_INFINITY,
-        rlim_max: errno::RLIM_INFINITY,
-    };
-    let mut limits = [unlimited; errno::RLIMIT_COUNT];
-    limits[errno::RLIMIT_STACK as usize] = LinuxRlimit {
-        rlim_cur: LINUX_DEFAULT_STACK_RLIMIT_BYTES,
-        rlim_max: LINUX_DEFAULT_STACK_RLIMIT_BYTES,
-    };
-    limits[errno::RLIMIT_CORE as usize] = LinuxRlimit {
-        rlim_cur: 0,
-        rlim_max: errno::RLIM_INFINITY,
-    };
-    limits[errno::RLIMIT_NPROC as usize] = LinuxRlimit {
-        rlim_cur: 4096,
-        rlim_max: 4096,
-    };
-    limits[errno::RLIMIT_NOFILE as usize] = LinuxRlimit {
-        rlim_cur: 1024,
-        rlim_max: 4096,
-    };
-    limits[errno::RLIMIT_MEMLOCK as usize] = LinuxRlimit {
-        rlim_cur: LINUX_DEFAULT_STACK_RLIMIT_BYTES,
-        rlim_max: LINUX_DEFAULT_STACK_RLIMIT_BYTES,
-    };
-    limits
-}
-
-fn initial_state(request: &LinuxSyscallOffloadRequest) -> LinuxPolicyState {
-    LinuxPolicyState {
-        credentials: Credentials {
-            uid: request.uid,
-            gid: request.gid,
-            euid: request.euid,
-            egid: request.egid,
-            suid: request.euid,
-            sgid: request.egid,
-        },
-        rlimits: default_rlimits(),
-        umask: DEFAULT_UMASK,
-        nice: 0,
-        parent_pid: request.parent_pid,
-        pgid: request.pid,
-        sid: request.pid,
-    }
-}
-
-/// Look up a child's initial state, inheriting umask/pgid/sid from the parent if
-/// the parent already has a tracked state. Called with the policy lock held.
-fn ensure_state_with_inheritance<'a>(
-    db: &'a mut ProcessPolicyTable,
-    request: &LinuxSyscallOffloadRequest,
-) -> &'a mut LinuxPolicyState {
-    if !db.contains_key(&request.pid) {
-        let parent = request
-            .parent_pid
-            .checked_add(0)
-            .filter(|&pid| pid != 0)
-            .and_then(|pid| db.get(&pid).copied());
-        let mut state = initial_state(request);
-        if let Some(parent) = parent {
-            state.umask = parent.umask;
-            state.nice = parent.nice;
-            state.rlimits = parent.rlimits;
-            state.pgid = parent.pgid;
-            state.sid = parent.sid;
-        }
-        db.insert(request.pid, state);
-    }
-    db.get_mut(&request.pid)
-        .expect("syscalld policy state must be present after insert")
-}
-
-pub fn handle_getppid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    if state.parent_pid == 0 {
-        state.parent_pid = request.parent_pid;
-    }
-    let value = state.parent_pid;
-    response.status = 0;
-    response.payload_len = size_of::<u64>() as u32;
-    response.payload[..size_of::<u64>()].copy_from_slice(&value.to_le_bytes());
-}
-
-pub fn handle_getpgid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let target_pid = if request.dirfd == 0 {
-        request.pid
-    } else {
-        request.dirfd
-    };
-    let mut policy = policy_db().lock();
-    let _ = ensure_state_with_inheritance(&mut policy, request);
-    let pgid = if let Some(state) = policy.get(&target_pid) {
-        state.pgid
-    } else {
-        target_pid
-    };
-    response.status = 0;
-    response.payload_len = size_of::<u64>() as u32;
-    response.payload[..size_of::<u64>()].copy_from_slice(&pgid.to_le_bytes());
-}
-
-pub fn handle_setpgid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let target_pid = if request.dirfd == 0 {
-        request.pid
-    } else {
-        request.dirfd
-    };
-    let new_pgid = if request.arg0 == 0 {
-        target_pid
-    } else {
-        request.arg0
-    };
-    let mut policy = policy_db().lock();
-    let _ = ensure_state_with_inheritance(&mut policy, request);
-    // POSIX: a process may move only itself or one of its children. Anything
-    // else (including an unrelated tracked pid) is ESRCH, never an edit of
-    // another process's group.
-    if target_pid != request.pid
-        && !policy
-            .get(&target_pid)
-            .is_some_and(|child| child.parent_pid == request.pid)
-    {
-        response.status = errno::ESRCH;
-        return;
-    }
-    let state = policy
-        .entry(target_pid)
-        .or_insert_with(|| initial_state(request));
-    state.pgid = new_pgid;
-    response.status = 0;
-    response.payload_len = 0;
-}
-
-pub fn handle_getsid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let target_pid = if request.dirfd == 0 {
-        request.pid
-    } else {
-        request.dirfd
-    };
-    let mut policy = policy_db().lock();
-    let _ = ensure_state_with_inheritance(&mut policy, request);
-    let sid = if let Some(state) = policy.get(&target_pid) {
-        state.sid
-    } else {
-        response.status = errno::ESRCH;
-        return;
-    };
-    response.status = 0;
-    response.payload_len = size_of::<u64>() as u32;
-    response.payload[..size_of::<u64>()].copy_from_slice(&sid.to_le_bytes());
-}
-
-pub fn handle_setsid(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let pid = request.pid;
-    let mut policy = policy_db().lock();
-    let (is_group_leader, parent_pid) = {
-        let state = ensure_state_with_inheritance(&mut policy, request);
-        (state.sid == pid && state.pgid == pid, state.parent_pid)
-    };
-    if is_group_leader
-        && (parent_pid != 0
-            || policy
-                .values()
-                .any(|s| s.pgid == pid && s.sid == pid && s.parent_pid != 0))
-    {
-        response.status = errno::EPERM;
-        return;
-    }
-    let state = policy
-        .get_mut(&pid)
-        .expect("syscalld policy state must be present after ensure_state_with_inheritance");
-    state.sid = pid;
-    state.pgid = pid;
-    response.status = 0;
-    response.payload_len = size_of::<u64>() as u32;
-    response.payload[..size_of::<u64>()].copy_from_slice(&pid.to_le_bytes());
-}
-
-pub fn handle_umask(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let query = rustos_user_abi::syscall::SYSCALL_OFFLOAD_UMASK_QUERY;
-    if request.flags & !query != 0 || (request.flags == query && request.mask != 0) {
-        response.status = errno::EINVAL;
-        return;
-    }
-    let requested = request.mask & 0o777;
-    let mut policy = policy_db().lock();
-    let state = ensure_state_with_inheritance(&mut policy, request);
-    let old = state.umask;
-    if request.flags == 0 {
-        state.umask = requested;
-    }
-    response.status = 0;
-    response.payload_len = size_of::<u32>() as u32;
-    response.payload[..size_of::<u32>()].copy_from_slice(&old.to_le_bytes());
-}
-
-pub fn handle_getrandom(
-    request: &LinuxSyscallOffloadRequest,
-    response: &mut LinuxSyscallOffloadResponse,
-) {
-    let allowed = GETRANDOM_FLAG_NONBLOCK | GETRANDOM_FLAG_RANDOM | GETRANDOM_FLAG_INSECURE;
-    if request.arg0 & !allowed != 0
-        || request.arg0 & (GETRANDOM_FLAG_RANDOM | GETRANDOM_FLAG_INSECURE)
-            == GETRANDOM_FLAG_RANDOM | GETRANDOM_FLAG_INSECURE
-    {
-        response.status = errno::EINVAL;
-        return;
-    }
-    // `buflen` is a 64-bit size_t: clamp before narrowing, or a length with
-    // only high bits set would truncate to zero and report an empty success.
-    let requested_len = request.flags;
-    if requested_len == 0 {
-        response.status = 0;
-        response.payload_len = 0;
-        return;
-    }
-    let len = requested_len.min(u64::from(GETRANDOM_MAX_BYTES)) as usize;
-    // SAFETY: the entropy broker writes at most `len` bytes at the given address; `len`
-    // is clamped to GETRANDOM_MAX_BYTES, which is within the response payload
-    // capacity, and `response.payload` is a live exclusively borrowed buffer. The
-    // kernel validates the destination through its own user-copy path.
-    let result = unsafe {
-        rustos_svc_runtime::syscall::syscall2(
-            SYS_RUSTOS_ENTROPY_BROKER,
-            response.payload.as_mut_ptr() as u64,
-            len as u64,
-        )
-    };
-    if result != len as i64 {
-        response.status = if result < 0 {
-            i32::try_from(-result).unwrap_or(errno::EINVAL)
-        } else {
-            errno::EINVAL
-        };
-        response.payload_len = 0;
-        return;
-    }
-    response.status = 0;
-    response.payload_len = len as u32;
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
-}
-
-fn write_uts_field(dest: &mut [u8; 65], value: &[u8]) {
-    let len = value.len().min(dest.len().saturating_sub(1));
-    dest[..len].copy_from_slice(&value[..len]);
-    dest[len] = 0;
 }
 
 fn copy_payload<T>(response: &mut LinuxSyscallOffloadResponse, value: &T) {
@@ -2230,7 +1538,6 @@ mod tests {
     }
 
     use super::*;
-    use rustos_user_abi::syscall::LINUX_UTSNAME_SIZE;
 
     fn vma_map(vmas: Vec<MmVma>) -> VmaMap<MmVma> {
         let mut map = VmaMap::new();
@@ -2401,215 +1708,15 @@ mod tests {
         let selected = find_free_region(&fresh, new_guard, PAGE_SIZE).unwrap();
         assert!(selected < new_guard);
         assert!(mmap_range_below_ceiling(&fresh, selected, PAGE_SIZE));
-        let main_source = include_str!("main.rs");
-        let normalized: alloc::string::String = main_source.split_whitespace().collect();
-        assert!(normalized.contains(
-            "LIFECYCLE_EVENT_EXEC=>linux_policy::handle_process_exec_pid(event.pid)"
-        ));
-    }
-
-    #[test]
-    fn uname_payload_fits_inline_response() {
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_uname(&mut response);
-        assert_eq!(response.status, 0);
-        assert_eq!(response.payload_len as usize, LINUX_UTSNAME_SIZE);
-    }
-
-    #[test]
-    fn setuid_policy_matches_linux_subset() {
-        let mut response = LinuxSyscallOffloadResponse::default();
-        let request = LinuxSyscallOffloadRequest {
-            pid: 100,
-            uid: 1000,
-            euid: 1000,
-            mask: 2000,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        handle_setuid(&request, &mut response);
-        assert_eq!(response.status, errno::EPERM);
-
-        let request = LinuxSyscallOffloadRequest {
-            pid: 101,
-            uid: 0,
-            euid: 1000,
-            mask: 2000,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        handle_setuid(&request, &mut response);
-        assert_eq!(response.status, errno::EPERM);
-    }
-
-    #[test]
-    fn unprivileged_identity_changes_do_not_overwrite_real_ids() {
-        let pid = u64::MAX - 31;
-        let request = LinuxSyscallOffloadRequest {
-            pid, uid: 1000, euid: 2000, gid: 100, egid: 200,
-            mask: 2000, ..LinuxSyscallOffloadRequest::default()
-        };
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_setuid(&request, &mut response);
-        assert_eq!(response.status, 0);
-        handle_setgid(&LinuxSyscallOffloadRequest { mask: 200, ..request }, &mut response);
-        assert_eq!(response.status, 0);
-        let policy = policy_db().lock();
-        let credentials = policy.get(&pid).unwrap().credentials;
-        assert_eq!((credentials.uid, credentials.euid), (1000, 2000));
-        assert_eq!((credentials.gid, credentials.egid), (100, 200));
-    }
-
-    fn ids_request(pid: u64, uid: u32, euid: u32, args: [u64; 3]) -> LinuxSyscallOffloadRequest {
-        LinuxSyscallOffloadRequest {
+        // Behavioral test of the shared lifecycle dispatcher (replaces brittle
+        // `include_str!("main.rs")` substring anchor).
+        seed_mm_state(pid, mm_state_from_layout(layout(old_guard)));
+        crate::dispatch_lifecycle_event(&rustos_user_abi::syscall::LifecycleEventWire {
+            event: rustos_user_abi::syscall::LIFECYCLE_EVENT_EXEC,
             pid,
-            uid,
-            euid,
-            gid: uid,
-            egid: euid,
-            arg0: args[0],
-            arg1: args[1],
-            arg2: args[2],
-            ..LinuxSyscallOffloadRequest::default()
-        }
-    }
-
-    fn creds(pid: u64) -> Credentials {
-        policy_db().lock().get(&pid).unwrap().credentials
-    }
-
-    #[test]
-    fn setresuid_unprivileged_may_only_pick_held_ids() {
-        let pid = u64::MAX - 61;
-        let none = u32::MAX as u64;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        // real=1000 effective=2000 saved=3000 (suid starts as euid, so set it first).
-        handle_set_ids(&ids_request(pid, 1000, 2000, [none, none, 1000]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, 0);
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [none, none, 4242]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, errno::EPERM);
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [2000, 1000, none]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, 0);
-        let c = creds(pid);
-        assert_eq!((c.uid, c.euid, c.suid), (2000, 1000, 1000));
-        // All -1 changes nothing.
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [none, none, none]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, 0);
-        assert_eq!((creds(pid).uid, creds(pid).euid), (2000, 1000));
-    }
-
-    #[test]
-    fn setresuid_privileged_sets_any_and_drops_irrevocably() {
-        let pid = u64::MAX - 62;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 0, 0, [1000, 1001, 1002]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, 0);
-        let c = creds(pid);
-        assert_eq!((c.uid, c.euid, c.suid), (1000, 1001, 1002));
-        // Now unprivileged: cannot return to root.
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 0, 0, [0, 0, 0]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, errno::EPERM);
-        // Group ids are an independent triple and gid needs euid == 0 as well.
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 0, 0, [7, 7, 7]), true, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, errno::EPERM);
-    }
-
-    #[test]
-    fn setres_rejects_out_of_range_ids() {
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(u64::MAX - 63, 0, 0, [1 << 32, 0, 0]), false, SetIdForm::Res, &mut r);
-        assert_eq!(r.status, errno::EINVAL);
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(u64::MAX - 63, 0, 0, [1, 2, 3]), false, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, errno::EINVAL);
-    }
-
-    #[test]
-    fn setreuid_saved_id_rules_match_linux() {
-        let none = u32::MAX as u64;
-        // Privileged root swaps real and effective: saved follows the new euid.
-        let pid = u64::MAX - 64;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 0, 0, [1000, none, 0]), false, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, 0);
-        let c = creds(pid);
-        assert_eq!((c.uid, c.euid, c.suid), (1000, 0, 0));
-        // Setting only euid to the old real id leaves saved alone.
-        let pid = u64::MAX - 65;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [none, 1000, 0]), false, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, 0);
-        let c = creds(pid);
-        assert_eq!((c.uid, c.euid, c.suid), (1000, 1000, 2000));
-        // Setting euid to another id saves it.
-        let pid = u64::MAX - 66;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [none, 2000, 0]), false, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, 0);
-        assert_eq!(creds(pid).suid, 2000);
-        // Unprivileged real id must be the old real or effective id.
-        let pid = u64::MAX - 67;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [3000, none, 0]), false, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, errno::EPERM);
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 1000, 2000, [none, 3000, 0]), false, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, errno::EPERM);
-        // Group flavour uses the gid triple.
-        let pid = u64::MAX - 68;
-        let mut r = LinuxSyscallOffloadResponse::default();
-        handle_set_ids(&ids_request(pid, 0, 0, [5, 6, 0]), true, SetIdForm::Re, &mut r);
-        assert_eq!(r.status, 0);
-        let c = creds(pid);
-        assert_eq!((c.gid, c.egid, c.sgid), (5, 6, 6));
-    }
-
-    #[test]
-    fn setpgid_refuses_an_unrelated_tracked_process() {
-        let (victim, attacker, child) = (u64::MAX - 41, u64::MAX - 42, u64::MAX - 43);
-        let req = |pid, parent_pid, dirfd, arg0| LinuxSyscallOffloadRequest {
-            pid, parent_pid, dirfd, arg0, ..LinuxSyscallOffloadRequest::default()
-        };
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_getpgid(&req(victim, 1, 0, 0), &mut response);
-        handle_getpgid(&req(child, attacker, 0, 0), &mut response);
-        handle_setpgid(&req(attacker, 1, victim, 77), &mut response);
-        assert_eq!(response.status, errno::ESRCH);
-        assert_eq!(policy_db().lock()[&victim].pgid, victim);
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_setpgid(&req(attacker, 1, child, 77), &mut response);
-        assert_eq!(response.status, 0);
-        assert_eq!(policy_db().lock()[&child].pgid, 77);
-    }
-
-    #[test]
-    fn getrandom_policy_rejects_unknown_flags() {
-        let request = LinuxSyscallOffloadRequest {
-            flags: 8,
-            arg0: 0x8000,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_getrandom(&request, &mut response);
-        assert_eq!(response.status, errno::EINVAL);
-
-        let request = LinuxSyscallOffloadRequest {
-            arg0: GETRANDOM_FLAG_RANDOM | GETRANDOM_FLAG_INSECURE,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        handle_getrandom(&request, &mut response);
-        assert_eq!(response.status, errno::EINVAL);
-
-        let request = LinuxSyscallOffloadRequest {
-            arg0: GETRANDOM_FLAG_INSECURE,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        handle_getrandom(&request, &mut response);
-        assert_eq!(response.status, 0);
-        assert_eq!(response.payload_len, 0);
+            ..rustos_user_abi::syscall::LifecycleEventWire::default()
+        });
+        assert!(!MM_POLICY.lock().contains(pid));
     }
 
     #[test]
@@ -2774,122 +1881,6 @@ mod tests {
     }
 
     #[test]
-    fn prlimit_getres_and_priority_policies_enforce_bounds() {
-        let pid = u64::MAX - 29;
-        let base = LinuxSyscallOffloadRequest {
-            pid,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_prlimit64(
-            &LinuxSyscallOffloadRequest {
-                flags: errno::RLIMIT_NOFILE,
-                mask: 0x2,
-                ..base
-            },
-            &mut response,
-        );
-        assert_eq!(response.status, 0);
-        assert_eq!(read_u64(&response.payload[..LINUX_RLIMIT_SIZE], 0), 1024);
-        assert_eq!(read_u64(&response.payload[..LINUX_RLIMIT_SIZE], 8), 4096);
-
-        let mut res_resp = LinuxSyscallOffloadResponse::default();
-        handle_getres_id(&base, false, &mut res_resp);
-        assert_eq!(res_resp.status, 0);
-        assert_eq!(res_resp.payload_len as usize, 12);
-
-        let mut prio_resp = LinuxSyscallOffloadResponse::default();
-        handle_setpriority(
-            &LinuxSyscallOffloadRequest {
-                flags: errno::PRIO_PROCESS,
-                arg0: (-5_i32) as u64,
-                ..base
-            },
-            &mut prio_resp,
-        );
-        assert_eq!(prio_resp.status, errno::EACCES);
-
-        handle_setpriority(
-            &LinuxSyscallOffloadRequest {
-                flags: errno::PRIO_PROCESS,
-                arg0: 4,
-                ..base
-            },
-            &mut prio_resp,
-        );
-        assert_eq!(prio_resp.status, 0);
-        handle_getpriority(
-            &LinuxSyscallOffloadRequest {
-                flags: errno::PRIO_PROCESS,
-                ..base
-            },
-            &mut prio_resp,
-        );
-        assert_eq!(prio_resp.status, 0);
-        assert_eq!(read_u64(&prio_resp.payload[..8], 0), 16);
-
-        handle_process_exit_pid(pid);
-    }
-
-    #[test]
-    fn prlimit_refuses_a_foreign_target_with_eperm_after_validating_the_resource() {
-        let pid = u64::MAX - 33;
-        let base = LinuxSyscallOffloadRequest {
-            pid,
-            dirfd: pid + 1,
-            mask: 0x2,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        let mut response = LinuxSyscallOffloadResponse::default();
-        handle_prlimit64(
-            &LinuxSyscallOffloadRequest { flags: errno::RLIMIT_NOFILE, ..base },
-            &mut response,
-        );
-        assert_eq!(response.status, errno::EPERM);
-        handle_prlimit64(
-            &LinuxSyscallOffloadRequest { flags: 9999, ..base },
-            &mut response,
-        );
-        assert_eq!(response.status, errno::EINVAL);
-        handle_process_exit_pid(pid);
-    }
-
-    #[test]
-    fn handle_id_inherits_parent_umask_and_pgid() {
-        let parent_pid = 9901;
-        let child_pid = 9902;
-        let mut req = LinuxSyscallOffloadRequest::default();
-        req.pid = parent_pid;
-        req.mask = 0o077;
-        let mut resp = LinuxSyscallOffloadResponse::default();
-        handle_umask(&req, &mut resp);
-        assert_eq!(resp.status, 0);
-
-        let mut child_id_req = LinuxSyscallOffloadRequest::default();
-        child_id_req.pid = child_pid;
-        child_id_req.parent_pid = parent_pid;
-        child_id_req.uid = 1000;
-        handle_id(&child_id_req, IdKind::Uid, &mut resp);
-        assert_eq!(resp.status, 0);
-
-        let mut umask_req = LinuxSyscallOffloadRequest::default();
-        umask_req.pid = child_pid;
-        umask_req.parent_pid = parent_pid;
-        umask_req.mask = 0o022;
-        handle_umask(&umask_req, &mut resp);
-        assert_eq!(resp.status, 0);
-        assert_eq!(u32::from_le_bytes(resp.payload[..4].try_into().unwrap()), 0o077);
-
-        handle_process_exit_pid(child_pid);
-        handle_process_exit_pid(parent_pid);
-    }
-
-    #[test]
     fn madvise_policy_validates_arguments_and_distinguishes_advices() {
         let mut resp = LinuxSyscallOffloadResponse::default();
         let req = |arg0, arg1, flags| LinuxSyscallOffloadRequest {
@@ -3009,7 +2000,14 @@ mod tests {
         );
         seed_mm_state(parent_pid, parent_state);
 
-        handle_process_fork_pid(child_pid, parent_pid);
+        // Drive fork through the shared lifecycle dispatcher (replaces brittle
+        // `include_str!("main.rs")` substring anchor).
+        crate::dispatch_lifecycle_event(&rustos_user_abi::syscall::LifecycleEventWire {
+            event: rustos_user_abi::syscall::LIFECYCLE_EVENT_FORK,
+            pid: child_pid,
+            parent_pid,
+            ..rustos_user_abi::syscall::LifecycleEventWire::default()
+        });
 
         // Parent mutates and exits; child retains its exact fork snapshot.
         {
@@ -3042,12 +2040,6 @@ mod tests {
         assert_eq!(child_vmas[2].kind, MmVmaKind::FilePrivate);
         assert_eq!(child_vmas[3].kind, MmVmaKind::MemfdShared);
 
-        let main_source = include_str!("main.rs");
-        let normalized: alloc::string::String = main_source.split_whitespace().collect();
-        assert!(normalized.contains(
-            "LIFECYCLE_EVENT_FORK=>linux_policy::handle_process_fork_pid(event.pid,event.parent_pid)"
-        ));
-
         handle_process_exit_pid(child_pid);
     }
 
@@ -3078,7 +2070,14 @@ mod tests {
             },
         );
         seed_mm_state(parent_pid, parent_state);
-        handle_process_fork_pid(child_pid, parent_pid);
+        // Drive fork through the shared lifecycle dispatcher (replaces brittle
+        // `include_str!("main.rs")` substring anchor).
+        crate::dispatch_lifecycle_event(&rustos_user_abi::syscall::LifecycleEventWire {
+            event: rustos_user_abi::syscall::LIFECYCLE_EVENT_FORK,
+            pid: child_pid,
+            parent_pid,
+            ..rustos_user_abi::syscall::LifecycleEventWire::default()
+        });
 
         for pid in [parent_pid, child_pid] {
             let req = LinuxSyscallOffloadRequest {
@@ -3157,21 +2156,10 @@ mod tests {
         assert_eq!(resp1.status, 0);
         assert_eq!(u32::from_le_bytes(resp1.payload[..4].try_into().unwrap()), 1000);
 
-        // Mutate credentials through setuid(0): MRU cache must invalidate.
-        let setuid_req = LinuxSyscallOffloadRequest {
-            op: rustos_user_abi::syscall::SYSCALL_OFFLOAD_OP_LINUX_SETUID,
-            pid: req.pid,
-            tid: req.tid,
-            mask: 0,
-            ..LinuxSyscallOffloadRequest::default()
-        };
-        let mut full_resp = LinuxSyscallOffloadResponse::default();
-        handle_setuid(&setuid_req, &mut full_resp);
-        assert_eq!(full_resp.status, 0);
-
-        let resp2 = handle_fast_id_request(&req, req.pid, req.tid);
-        assert_eq!(resp2.status, 0);
-        assert_eq!(u32::from_le_bytes(resp2.payload[..4].try_into().unwrap()), 0);
+        // Repeated lookup hits the MRU cache for the same pid.
+        let resp_cached = handle_fast_id_request(&req, req.pid, req.tid);
+        assert_eq!(resp_cached.status, 0);
+        assert_eq!(u32::from_le_bytes(resp_cached.payload[..4].try_into().unwrap()), 1000);
 
         // Process exit must clear cached credentials too.
         handle_process_exit_pid(req.pid);

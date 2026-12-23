@@ -283,7 +283,18 @@ impl PhysPool {
         out: &mut [PhysAddr],
         should_fail: impl FnMut() -> bool,
     ) -> usize {
-        self.alloc_frames_for_kind(slot, out, FrameAllocKind::PagerRefill, should_fail)
+        self.alloc_frames_for_kind(slot, out, FrameAllocKind::PagerRefill, true, should_fail)
+    }
+
+    /// Allocates frames for the background zero-pool scrubber without
+    /// recursively draining the zero pool on a short fill.
+    pub(super) fn alloc_zero_scrub_frames(
+        &self,
+        slot: usize,
+        out: &mut [PhysAddr],
+        should_fail: impl FnMut() -> bool,
+    ) -> usize {
+        self.alloc_frames_for_kind(slot, out, FrameAllocKind::PagerRefill, false, should_fail)
     }
 
     /// Fills `out` with single frames. `user` applies the kernel-reserve
@@ -297,7 +308,7 @@ impl PhysPool {
         should_fail: impl FnMut() -> bool,
     ) -> usize {
         let kind = if user { FrameAllocKind::User } else { FrameAllocKind::Kernel };
-        self.alloc_frames_for_kind(slot, out, kind, should_fail)
+        self.alloc_frames_for_kind(slot, out, kind, true, should_fail)
     }
 
     fn alloc_frames_for_kind(
@@ -305,6 +316,7 @@ impl PhysPool {
         slot: usize,
         out: &mut [PhysAddr],
         kind: FrameAllocKind,
+        drain_zero: bool,
         mut should_fail: impl FnMut() -> bool,
     ) -> usize {
         let Some(geo) = self.geometry() else {
@@ -313,7 +325,7 @@ impl PhysPool {
         let mut filled = 0;
         let mut drains = 0;
         loop {
-            match self.alloc_pass(slot, geo, out, &mut filled, kind, &mut should_fail) {
+            match self.alloc_pass(slot, geo, out, &mut filled, kind, drain_zero, &mut should_fail) {
                 AllocPass::Done => return filled,
                 AllocPass::NeedDrain => {
                     if drains == FRAME_CACHE_DRAIN_ROUNDS {
@@ -321,6 +333,9 @@ impl PhysPool {
                     }
                     drains += 1;
                     self.drain_all();
+                    if drain_zero {
+                        super::drain_zero_pool();
+                    }
                 }
             }
         }
@@ -333,6 +348,7 @@ impl PhysPool {
         out: &mut [PhysAddr],
         filled: &mut usize,
         kind: FrameAllocKind,
+        drain_zero: bool,
         should_fail: &mut impl FnMut() -> bool,
     ) -> AllocPass {
         let user = kind.uses_user_watermark();
@@ -428,6 +444,8 @@ impl PhysPool {
         }
         let satisfied = *filled == out.len();
         let short_on_cached_elsewhere = !faulted.get() && served < serve;
+        let need_zero_drain =
+            drain_zero && !faulted.get() && !satisfied && super::zero_pool_len() > 0;
 
         // Refill, only when memory is comfortably above the reserve so the
         // caches never hoard the last frames.
@@ -450,7 +468,7 @@ impl PhysPool {
         // ORDERING: Relaxed; advisory mirror.
         self.central_free
             .store(state.free_frames, Ordering::Relaxed);
-        if short_on_cached_elsewhere {
+        if short_on_cached_elsewhere || need_zero_drain {
             AllocPass::NeedDrain
         } else {
             AllocPass::Done
@@ -577,6 +595,36 @@ impl PhysPool {
         Some(head)
     }
 
+    /// Returns a 2 MiB contiguous block directly to the central bitmap in one
+    /// lock hold, bypassing per-CPU magazines so contiguous runs stay intact.
+    pub(super) fn release_huge_block(&self, head: PhysAddr) {
+        assert!(
+            self.geometry().is_some(),
+            "zero huge pool drain before phys init"
+        );
+        assert!(
+            head.as_u64() != 0
+                && head
+                    .as_u64()
+                    .is_multiple_of(super::ANON_HUGE_PAGE_COUNT as u64 * PAGE_SIZE),
+            "misaligned 2 MiB block release"
+        );
+        self.with_central(|state| {
+            let mut batch = [PhysAddr::new(0); 32];
+            let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 4];
+            let mut done = 0;
+            while done < super::ANON_HUGE_PAGE_COUNT {
+                let count = (super::ANON_HUGE_PAGE_COUNT - done).min(batch.len());
+                for (i, dst) in batch[..count].iter_mut().enumerate() {
+                    *dst = PhysAddr::new(head.as_u64() + (done + i) as u64 * PAGE_SIZE);
+                }
+                let failed = state.free_frames_locked(&batch[..count], &mut failures);
+                assert_eq!(failed, 0, "zero huge pool drain rejected an owned frame");
+                done += count;
+            }
+        });
+    }
+
     pub(super) fn alloc_contiguous(
         &self,
         slot: usize,
@@ -592,12 +640,15 @@ impl PhysPool {
             {
                 return Some(found);
             }
-            // Cached frames fragment the central set and are free memory a
-            // contiguous run may need.
-            if round == FRAME_CACHE_DRAIN_ROUNDS || self.cached_total() == 0 {
+            // Cached and pre-zeroed frames fragment the central set and are
+            // free memory a contiguous run may need.
+            if round == FRAME_CACHE_DRAIN_ROUNDS
+                || (self.cached_total() == 0 && super::zero_pool_len() == 0)
+            {
                 return None;
             }
             self.drain_all();
+            super::drain_zero_pool();
         }
         None
     }
@@ -612,13 +663,14 @@ impl PhysPool {
                 self.with_central(|state| state.claim_fixed_range_locked(phys_start, byte_len));
             if claimed != Err(FixedRangeClaimError::AlreadyOwned)
                 || round == FRAME_CACHE_DRAIN_ROUNDS
-                || self.cached_total() == 0
+                || (self.cached_total() == 0 && super::zero_pool_len() == 0)
             {
                 return claimed;
             }
-            // A cached frame reads as used; it is free, so release it and look
-            // again before declaring the range owned.
+            // Cached or pre-zeroed frames read as used; they are free, so
+            // release them and look again before declaring the range owned.
             self.drain_all();
+            super::drain_zero_pool();
         }
         Err(FixedRangeClaimError::AlreadyOwned)
     }

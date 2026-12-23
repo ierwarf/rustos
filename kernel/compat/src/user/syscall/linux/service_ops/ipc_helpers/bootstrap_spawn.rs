@@ -118,7 +118,7 @@ fn spawn_bootstrap_exec_direct(
     let logical_admin = flags & 0x1 != 0;
     let program = crate::user::console_host::ConsoleProgramSpec::new(
         &loaded.bytes,
-        loaded.path,
+        &loaded.path,
         weight_micros,
     )
     .with_logical_admin(logical_admin)

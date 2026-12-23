@@ -11,10 +11,14 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_STORAGED,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
+    COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE,
     COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE, IPC_SERVICE_STORAGED,
     STORAGED_BULK_READ_PAYLOAD_CAPACITY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
-    STORAGED_BULK_WRITE_PAYLOAD_CAPACITY, STORAGED_WRITE_STAGE_BYTES, SYS_RUSTOS_IPC_CALL,
+    STORAGED_BULK_WRITE_PAYLOAD_CAPACITY, STORAGED_READ_STAGE_BYTES, STORAGED_READ_STAGE_SLOTS,
+    STORAGED_READ_STAGE_SLOT_BYTES, STORAGED_WRITE_STAGE_BYTES,
+    SYS_RUSTOS_IPC_CALL,
     SYS_RUSTOS_IPC_CALL_WITH_HANDLES, SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
 };
 use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError, WriteBatchError, validate_write_batch};
@@ -367,6 +371,9 @@ impl BootBlockDevice {
     }
 
     fn local_read_proof(&self) -> IoResult<u64> {
+        if self.uncertain_batch.load(Ordering::Acquire) {
+            return Err(StorageError::DeviceFault);
+        }
         let actual = query_cache_proof(self.generation)?;
         // A new token (even for the same generation) requires a new mount.
         // The old FAT geometry and extent registry were admitted with the
@@ -418,6 +425,25 @@ impl BootBlockDevice {
         // chunk call below is bounded by it, so no read outlives the caller.
         let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
         let operation_end_ns = super::operation_end::current(request.header.subject_tid);
+        // For large boot-disk reads, fill storaged's shared read-stage memfd in
+        // up to 1 MiB chunks so a 4 MiB snapshot window costs 4 IPCs instead of
+        // 68 separate 60 KiB calls. Falls back cleanly if unavailable or busy.
+        if self.disk == 0 && out.len() > STORAGED_BULK_READ_PAYLOAD_CAPACITY {
+            if let Some(result) = try_read_staged(
+                self.disk,
+                self.generation,
+                self.block_size,
+                lba,
+                out,
+                operation_end_ns,
+            ) {
+                result.map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
+                if !super::SNAPSHOT_WORKER_DEMOTED.load(Ordering::Relaxed) {
+                    self.account_bulk_progress(out.len());
+                }
+                return Ok(());
+            }
+        }
         // A large range keeps several storaged calls in flight; a small one, or
         // a pool that is unavailable or busy, reads on this thread.
         request.header.set_storaged_disk(self.disk);
@@ -836,6 +862,38 @@ fn submit_write_batch(
 }
 
 impl BlockDevice for BootBlockDevice {
+    fn independent_reader(&self) -> Option<alloc::boxed::Box<dyn BlockDevice>> {
+        // Do not reopen by disk number: a replacement can reuse that number.
+        // A private reader has no page cache and must never drain the primary
+        // device's invalidation queue or own write buffers.
+        self.mount_cache_proof?;
+        if option_env!("RUSTOS_VFS_SERIAL_MAPPED_READS").is_some() {
+            return None;
+        }
+        let mut bulk_response = alloc::vec::Vec::new();
+        bulk_response.try_reserve_exact(self.bulk_response.len()).ok()?;
+        bulk_response.resize(self.bulk_response.len(), 0);
+        Some(alloc::boxed::Box::new(Self {
+            disk: self.disk,
+            disk_count: self.disk_count,
+            generation: self.generation,
+            block_size: self.block_size,
+            block_count: self.block_count,
+            read_only: true,
+            bulk_bytes_since_yield: 0,
+            bulk_response,
+            bulk_write_request: alloc::vec::Vec::new(),
+            pages: None,
+            page_endpoint: 0,
+            page_proof: 0,
+            mount_cache_proof: self.mount_cache_proof,
+            uncertain_batch: self.uncertain_batch.clone(),
+            page_invalidation_seq: alloc::sync::Arc::new(AtomicU64::new(0)),
+            observed_invalidation_seq: 0,
+            page_invalidations: alloc::sync::Arc::new(spin::Mutex::new(PageInvalidations::new())),
+        }))
+    }
+
     fn logical_block_size(&self) -> usize {
         self.block_size
     }
@@ -1379,10 +1437,403 @@ struct WriteStage {
 }
 
 // SAFETY: `WriteStage` is exclusively accessed under `WRITE_STAGE` (`spin::Mutex`)
-// and owns its `mmap`ped sealed memfd for the lifetime of the service.
+// and owns its `mmap`ped sealed memfd until retirement.
 unsafe impl Send for WriteStage {}
 
+impl Drop for WriteStage {
+    fn drop(&mut self) {
+        // SAFETY: create owns both resources. The receiver holds a separate
+        // mapping/reference if the last IPC is still being processed.
+        unsafe {
+            let _ = rustos_svc_runtime::syscall::syscall2(
+                linux_abi::SYS_MUNMAP, self.base as u64, STORAGED_WRITE_STAGE_BYTES as u64,
+            );
+            let _ = rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, self.fd as u64);
+        }
+    }
+}
+
 static WRITE_STAGE: spin::Mutex<Option<WriteStage>> = spin::Mutex::new(None);
+
+pub(super) struct ReadStage {
+    fd: i32,
+    base: *mut u8,
+    generation: u64,
+    slot_busy: [AtomicBool; STORAGED_READ_STAGE_SLOTS],
+}
+
+// SAFETY: `fd`, `base`, and `generation` are immutable after construction;
+// concurrent lanes may access only disjoint `STORAGED_READ_STAGE_SLOT_BYTES`
+// slices exclusively claimed via `try_claim_slot`.
+unsafe impl Send for ReadStage {}
+unsafe impl Sync for ReadStage {}
+
+impl Drop for ReadStage {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: `self.base` came from `mmap(..., STORAGED_READ_STAGE_BYTES, ...)`.
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall2(
+                    linux_abi::SYS_MUNMAP,
+                    self.base as u64,
+                    STORAGED_READ_STAGE_BYTES as u64,
+                )
+            };
+        }
+        if self.fd >= 0 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, self.fd as u64)
+            };
+        }
+    }
+}
+
+pub(super) struct ReadStageSlotGuard<'a> {
+    stage: &'a ReadStage,
+    slot: usize,
+    // Old Arc holders can still claim other slots after global retirement.
+    // Never make this exact range available to them after an unknown reply.
+    abandoned: core::cell::Cell<bool>,
+}
+
+impl ReadStageSlotGuard<'_> {
+    pub(super) fn offset(&self) -> usize {
+        self.slot * STORAGED_READ_STAGE_SLOT_BYTES
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `try_claim_slot` exclusively acquired `slot_busy[slot]` and
+        // `stage.base` spans `STORAGED_READ_STAGE_SLOTS * STORAGED_READ_STAGE_SLOT_BYTES`.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.stage.base.add(self.offset()),
+                STORAGED_READ_STAGE_SLOT_BYTES,
+            )
+        }
+    }
+}
+
+impl Drop for ReadStageSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.abandoned.get() {
+            self.stage.slot_busy[self.slot].store(false, Ordering::Release);
+        }
+    }
+}
+
+// Registration performs IPC. Contenders must not spin on a preempted owner.
+static READ_STAGE: storage_fat::ParkMutex<Option<alloc::sync::Arc<ReadStage>>, storage_fat::FnPark> =
+    storage_fat::ParkMutex::new(None, super::futex_park::FAT_LOCK_PARK);
+
+impl ReadStage {
+    fn create_and_register() -> Result<alloc::sync::Arc<Self>, i32> {
+        const NAME: &[u8] = b"vfsd-read-stage\0";
+        // SAFETY: NUL-terminated static buffer; returns a fresh private memfd.
+        let fd_raw = unsafe {
+            rustos_svc_runtime::syscall::syscall2(
+                linux_abi::SYS_MEMFD_CREATE,
+                NAME.as_ptr() as u64,
+                linux_abi::MFD_CLOEXEC | linux_abi::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd_raw < 0 {
+            return Err((-fd_raw) as i32);
+        }
+        let Ok(fd) = i32::try_from(fd_raw) else {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd_raw as u64)
+            };
+            return Err(EIO);
+        };
+        let trunc = unsafe {
+            rustos_svc_runtime::syscall::syscall2(
+                linux_abi::SYS_FTRUNCATE,
+                fd as u64,
+                STORAGED_READ_STAGE_BYTES as u64,
+            )
+        };
+        if trunc < 0 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err((-trunc) as i32);
+        }
+        let seals = linux_abi::F_SEAL_SHRINK | linux_abi::F_SEAL_GROW | linux_abi::F_SEAL_SEAL;
+        let sealed = unsafe {
+            rustos_svc_runtime::syscall::syscall3(
+                linux_abi::SYS_FCNTL,
+                fd as u64,
+                linux_abi::F_ADD_SEALS,
+                seals,
+            )
+        };
+        if sealed < 0 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err((-sealed) as i32);
+        }
+        let mapped = unsafe {
+            rustos_svc_runtime::syscall::syscall6(
+                linux_abi::SYS_MMAP,
+                0,
+                STORAGED_READ_STAGE_BYTES as u64,
+                linux_abi::PROT_READ,
+                linux_abi::MAP_SHARED,
+                fd as u64,
+                0,
+            )
+        };
+        if mapped <= 0 && mapped >= -4095 || mapped == -1 {
+            let _ = unsafe {
+                rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+            };
+            return Err(if mapped == 0 || mapped == -1 { ENOMEM } else { (-mapped) as i32 });
+        }
+        let generation = match register_read_stage(fd) {
+            Ok(gen_id) => gen_id,
+            Err(errno) => {
+                let _ = unsafe {
+                    rustos_svc_runtime::syscall::syscall2(
+                        linux_abi::SYS_MUNMAP,
+                        mapped as u64,
+                        STORAGED_READ_STAGE_BYTES as u64,
+                    )
+                };
+                let _ = unsafe {
+                    rustos_svc_runtime::syscall::syscall1(linux_abi::SYS_CLOSE, fd as u64)
+                };
+                return Err(errno);
+            }
+        };
+        Ok(alloc::sync::Arc::new(Self {
+            fd,
+            base: mapped as usize as *mut u8,
+            generation,
+            slot_busy: [const { AtomicBool::new(false) }; STORAGED_READ_STAGE_SLOTS],
+        }))
+    }
+
+    pub(super) fn try_claim_slot(&self) -> Option<ReadStageSlotGuard<'_>> {
+        for (slot, busy) in self.slot_busy.iter().enumerate() {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(ReadStageSlotGuard {
+                    stage: self, slot, abandoned: core::cell::Cell::new(false),
+                });
+            }
+        }
+        None
+    }
+}
+
+fn get_or_init_read_stage() -> Option<alloc::sync::Arc<ReadStage>> {
+    let mut guard = READ_STAGE.try_lock()?;
+    if let Some(stage) = guard.as_ref() {
+        return Some(alloc::sync::Arc::clone(stage));
+    }
+    let stage = ReadStage::create_and_register().ok()?;
+    *guard = Some(alloc::sync::Arc::clone(&stage));
+    Some(stage)
+}
+
+fn retire_read_stage(stage: &alloc::sync::Arc<ReadStage>) {
+    let mut guard = READ_STAGE.lock();
+    if guard
+        .as_ref()
+        .is_some_and(|current| alloc::sync::Arc::ptr_eq(current, stage))
+    {
+        *guard = None;
+    }
+}
+
+fn register_read_stage(fd: i32) -> Result<u64, i32> {
+    let endpoint = lookup_storaged_endpoint()?;
+    let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE);
+    request.arg0 = STORAGED_READ_STAGE_BYTES as u64;
+    let mut response = CommercialMaxProtocolResponse::default();
+    let mut recv_fd_count = 0_u16;
+    let args = IpcCallWithHandlesArgs {
+        endpoint,
+        request_ptr: (&request as *const CommercialMaxProtocolRequest) as u64,
+        request_len: size_of::<CommercialMaxProtocolRequest>() as u64,
+        reply_ptr: (&mut response as *mut CommercialMaxProtocolResponse) as u64,
+        reply_capacity: size_of::<CommercialMaxProtocolResponse>() as u64,
+        send_fds_ptr: (&fd as *const i32) as u64,
+        send_fd_count: 1,
+        recv_fds_ptr: 0,
+        recv_fd_count_ptr: (&mut recv_fd_count as *mut u16) as u64,
+        recv_fd_capacity: 0,
+        ..IpcCallWithHandlesArgs::default()
+    };
+    let received = unsafe {
+        rustos_svc_runtime::syscall::syscall1(
+            SYS_RUSTOS_IPC_CALL_WITH_HANDLES,
+            (&args as *const IpcCallWithHandlesArgs) as u64,
+        )
+    };
+    if received < 0 {
+        return Err((-received) as i32);
+    }
+    if received as usize != size_of::<CommercialMaxProtocolResponse>()
+        || !response.is_valid_envelope_for(&request)
+        || recv_fd_count != 0
+        || response.status != 0
+    {
+        return Err(if response.status != 0 { response.status } else { EIO });
+    }
+    if response.value0 != STORAGED_READ_STAGE_BYTES as u64 || response.value1 == 0 {
+        return Err(EIO);
+    }
+    Ok(response.value1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn call_storaged_read_staged(
+    stage: &alloc::sync::Arc<ReadStage>,
+    slot: &ReadStageSlotGuard<'_>,
+    request: &mut CommercialMaxProtocolRequest,
+    disk: u32,
+    media_generation: u64,
+    chunk_lba: u64,
+    block_count: u64,
+    out: &mut [u8],
+    wait_end_ns: u64,
+) -> Result<(), i32> {
+    let byte_len = out.len();
+    request.header.set_storaged_disk(disk);
+    request.arg0 = media_generation;
+    request.arg1 = chunk_lba;
+    request.arg2 = block_count;
+    request.arg3 = wait_end_ns;
+    request.payload_len = 16;
+    request.payload[0..8].copy_from_slice(&stage.generation.to_le_bytes());
+    request.payload[8..16].copy_from_slice(&(slot.offset() as u64).to_le_bytes());
+    let mut response = CommercialMaxProtocolResponse::default();
+    let endpoint = lookup_storaged_endpoint()?;
+    let remaining_ns = wait_end_ns.saturating_sub(rustos_svc_runtime::syscall::monotonic_nanos());
+    if remaining_ns == 0 {
+        // Retire this generation so a late storaged write cannot land in a
+        // buffer reused by any subsequent call; existing Arc clones keep the
+        // mapping live until their own in-flight IPC returns.
+        retire_read_stage(stage);
+        return Err(ETIMEDOUT);
+    }
+    let started = rustos_svc_runtime::syscall::monotonic_nanos();
+    let received = unsafe {
+        rustos_svc_runtime::syscall::syscall6(
+            rustos_user_abi::syscall::SYS_RUSTOS_IPC_CALL_BOUNDED,
+            endpoint,
+            (request as *const CommercialMaxProtocolRequest) as u64,
+            size_of::<CommercialMaxProtocolRequest>() as u64,
+            (&mut response as *mut CommercialMaxProtocolResponse) as u64,
+            size_of::<CommercialMaxProtocolResponse>() as u64,
+            remaining_ns.div_ceil(1_000_000),
+        )
+    };
+    let call_ns = rustos_svc_runtime::syscall::monotonic_nanos().saturating_sub(started);
+    BULK_READ_CALLS.fetch_add(1, Ordering::Relaxed);
+    BULK_READ_NS.fetch_add(call_ns, Ordering::Relaxed);
+    BULK_READ_MAX_NS.fetch_max(call_ns, Ordering::Relaxed);
+    if received < 0 {
+        STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
+        slot.abandoned.set(true);
+        retire_read_stage(stage);
+        return Err((-received) as i32);
+    }
+    if received as usize != size_of::<CommercialMaxProtocolResponse>()
+        || !response.is_valid_envelope_for(request)
+    {
+        STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
+        slot.abandoned.set(true);
+        retire_read_stage(stage);
+        return Err(EIO);
+    }
+    if response.status == EAGAIN && response.value0 == 0 {
+        retire_read_stage(stage);
+        return Err(EAGAIN);
+    }
+    if response.status != 0
+        || response.value0 != media_generation
+        || response.value1 != byte_len as u64
+    {
+        if response.status == ETIMEDOUT || response.status == 0 {
+            slot.abandoned.set(true);
+            retire_read_stage(stage);
+        }
+        return Err(if response.status != 0 {
+            response.status
+        } else {
+            EIO
+        });
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    out.copy_from_slice(&slot.as_slice()[..byte_len]);
+    Ok(())
+}
+
+fn try_read_staged(
+    disk: u32,
+    media_generation: u64,
+    block_size: usize,
+    lba: u64,
+    out: &mut [u8],
+    operation_end_ns: u64,
+) -> Option<Result<(), i32>> {
+    let max_blocks = (STORAGED_READ_STAGE_SLOT_BYTES / block_size) as u64;
+    if max_blocks == 0 {
+        return None;
+    }
+    let wait_end_ns = rustos_user_abi::timeouts::caller_wait_end_ns(
+        rustos_svc_runtime::syscall::monotonic_nanos(),
+        operation_end_ns,
+        rustos_user_abi::timeouts::VFS_STORAGED_CALL_LIMIT_MS * 1_000_000,
+    );
+    for attempt in 0..2_u8 {
+        let stage = get_or_init_read_stage()?;
+        let caller_slot = stage.try_claim_slot()?;
+        let chunk_bytes = max_blocks as usize * block_size;
+        let result = if out.len() > chunk_bytes {
+            super::bulk_lanes::read_staged_parallel(
+                &stage,
+                caller_slot,
+                disk,
+                media_generation,
+                block_size,
+                max_blocks,
+                lba,
+                out,
+                wait_end_ns,
+            )
+        } else {
+            let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED);
+            let block_count = (out.len() / block_size) as u64;
+            call_storaged_read_staged(
+                &stage,
+                &caller_slot,
+                &mut request,
+                disk,
+                media_generation,
+                lba,
+                block_count,
+                out,
+                wait_end_ns,
+            )
+        };
+        match result {
+            Err(EAGAIN) if attempt == 0 => {
+                // `storaged` restarted or rejected the stage generation; retry once
+                // with a freshly registered double-buffer memfd.
+                retire_read_stage(&stage);
+                continue;
+            }
+            other => return Some(other),
+        }
+    }
+    None
+}
 
 impl WriteStage {
     fn create() -> Result<Self, i32> {
@@ -1524,7 +1975,9 @@ fn execute_staged_write_batch(
     if runs.is_empty() || runs.len() > batch::MAX_RUNS {
         return Err(StagedCallError::Unavailable);
     }
-    let mut stage_guard = WRITE_STAGE.lock();
+    // A different disk can make progress via inline writes. Never spin while
+    // the sole shared stage is borrowed by an outstanding IPC.
+    let mut stage_guard = WRITE_STAGE.try_lock().ok_or(StagedCallError::Unavailable)?;
     if stage_guard.is_none() {
         let stage = match WriteStage::create() {
             Ok(stage) => stage,
@@ -1596,10 +2049,22 @@ fn execute_staged_write_batch(
                     }
                     return Err(StagedCallError::Unavailable);
                 }
-                return Ok(response);
+                let complete = response.status == 0 && response.value0 == media_generation
+                    && response.value1 == runs.len() as u64;
+                let rejected = response.status > 0 && response.value1 < runs.len() as u64
+                    && (response.value0 == media_generation
+                        || (response.value0 == 0 && response.value1 == 0));
+                if complete || rejected {
+                    return Ok(response);
+                }
+                // A malformed response cannot prove the peer stopped reading.
+                *stage_guard = None;
+                return Err(StagedCallError::Uncertain);
             }
             Err(_) => {
-                stage.generation = 0;
+                // Re-registering the same memfd would let a later disk overwrite
+                // bytes still borrowed by the timed-out operation.
+                *stage_guard = None;
                 return Err(StagedCallError::Uncertain);
             }
         }
@@ -1807,5 +2272,32 @@ mod tests {
             bulk_read_eagain_backoff_ms(BULK_READ_EAGAIN_MAX_RETRIES, 0, 100_000_000),
             None
         );
+    }
+
+    #[test]
+    fn read_stage_slots_are_disjoint_and_exclusive() {
+        let mut backing = alloc::vec![0_u8; STORAGED_READ_STAGE_BYTES];
+        let stage = alloc::sync::Arc::new(ReadStage {
+            fd: -1,
+            base: backing.as_mut_ptr(),
+            generation: 7,
+            slot_busy: [const { AtomicBool::new(false) }; STORAGED_READ_STAGE_SLOTS],
+        });
+        let mut claimed = alloc::vec::Vec::with_capacity(STORAGED_READ_STAGE_SLOTS);
+        for index in 0..STORAGED_READ_STAGE_SLOTS {
+            let slot = stage.try_claim_slot().expect("stage slot");
+            assert_eq!(slot.offset(), index * STORAGED_READ_STAGE_SLOT_BYTES);
+            claimed.push(slot);
+        }
+        assert!(stage.try_claim_slot().is_none(), "all stage slots claimed");
+        let s0 = claimed.remove(0);
+        drop(s0);
+        let s0_reused = stage.try_claim_slot().expect("released slot reusable");
+        assert_eq!(s0_reused.offset(), 0);
+        drop(s0_reused);
+        drop(claimed);
+        // Prevent Drop from unmapping the Vec-backed test slice.
+        let mut owned = alloc::sync::Arc::try_unwrap(stage).ok().expect("unique");
+        owned.base = core::ptr::null_mut();
     }
 }

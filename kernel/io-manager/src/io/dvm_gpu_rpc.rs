@@ -47,8 +47,7 @@ use super::dvm_cursor::{outstanding_u64, ring_has_space_u64};
 use custody::{FenceEntry, FenceState, PendingState, ReplyKey, observe_cursor, publish_cursor};
 use wait::{AdaptivePoll, FenceWaiters, publish_irq, with_irq_recheck};
 
-const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
-const IVSHMEM_DEVICE_ID: u16 = 0x1110;
+use crate::io::ivshmem::visit_ivshmem_devices;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
 const DOORBELL_REGISTER: usize = 12;
 const POSITION_REGISTER: usize = 8;
@@ -493,8 +492,8 @@ pub(crate) fn try_install() -> bool {
         return true;
     }
     let mut installed = None;
-    crate::arch::pci::visit_devices(|device| {
-        if installed.is_some() || device.vendor_id() != IVSHMEM_VENDOR_ID || device.device_id() != IVSHMEM_DEVICE_ID {
+    visit_ivshmem_devices(|device| {
+        if installed.is_some() {
             return false;
         }
         let Some(resource) = device.resource(IVSHMEM_SHARED_MEMORY_BAR) else { return false };

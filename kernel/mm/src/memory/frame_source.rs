@@ -80,6 +80,36 @@ pub fn supply_frame_source(
     })
 }
 
+/// Claims exclusive source custody over an already-allocated, aligned,
+/// nonzero 4 KiB frame whose contents are already finalized (any tail beyond
+/// EOF must already be zeroed) and whose descriptor role is `ROLE_FREE`.
+///
+/// On `Ok(token)`, `frame_source` owns `frame_phys`, has charged `group`, and
+/// will release and free `frame_phys` after retirement and cold reclamation.
+/// On `Err(_)`, `frame_source` did not consume `frame_phys`, did not charge
+/// `group`, and left the descriptor unchanged; the caller retains ownership.
+pub fn supply_frame_source_owned(
+    owner: FrameSourceOwner,
+    key: FrameSourceKey,
+    rights: u64,
+    group: usize,
+    frame_phys: u64,
+) -> Result<u64, FrameSourceError> {
+    if frame_phys == 0 || !frame_phys.is_multiple_of(FRAME_BYTES) {
+        return Err(FrameSourceError::Invalid);
+    }
+    SOURCES.publish(owner, key, rights, group, |token| {
+        if !charge::try_charge(group, 1) {
+            return Err(FrameSourceError::Quota);
+        }
+        if !phys::claim_private_file_cache_frame(frame_phys, token) {
+            charge::uncharge(group, 1);
+            return Err(FrameSourceError::Invalid);
+        }
+        Ok(frame_phys)
+    })
+}
+
 /// A normal-context source borrow. Keep it until leaf publication has either
 /// acquired independent descriptor custody or completely failed.
 #[must_use]
@@ -127,3 +157,62 @@ pub fn reclaim_frame_sources(budget: usize) -> usize {
 #[cfg(test)]
 #[path = "frame_source/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+
+    fn test_owner() -> FrameSourceOwner {
+        FrameSourceOwner {
+            service_slot: 9,
+            service_generation: 3,
+        }
+    }
+
+    fn test_key() -> FrameSourceKey {
+        FrameSourceKey {
+            namespace: 5,
+            object: 7,
+            object_generation: 2,
+            content_generation: 1,
+            page_offset: 0,
+        }
+    }
+
+    #[test]
+    fn supply_owned_rejects_invalid_address_and_write_rights_without_charging() {
+        const GROUP: usize = 61;
+        let before = charge::usage(GROUP);
+        assert_eq!(
+            supply_frame_source_owned(
+                test_owner(),
+                test_key(),
+                frame_capability::FRAME_RIGHT_READ,
+                GROUP,
+                0,
+            ),
+            Err(FrameSourceError::Invalid)
+        );
+        assert_eq!(
+            supply_frame_source_owned(
+                test_owner(),
+                test_key(),
+                frame_capability::FRAME_RIGHT_READ,
+                GROUP,
+                FRAME_BYTES + 16,
+            ),
+            Err(FrameSourceError::Invalid)
+        );
+        assert_eq!(
+            supply_frame_source_owned(
+                test_owner(),
+                test_key(),
+                frame_capability::FRAME_RIGHT_READ | frame_capability::FRAME_RIGHT_WRITE,
+                GROUP,
+                FRAME_BYTES,
+            ),
+            Err(FrameSourceError::Invalid)
+        );
+        assert_eq!(charge::usage(GROUP), before);
+    }
+}

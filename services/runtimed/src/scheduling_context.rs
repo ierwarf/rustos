@@ -64,65 +64,42 @@ pub(super) fn request_scheduling_context_authority(
     exec_path: &str,
     deadline_ns: Option<u64>,
 ) -> Result<RustosSchedulingContextAuthority, i32> {
-    let endpoint = lookup_service_endpoint(IPC_SERVICE_ROOTD);
-    if endpoint <= 0 {
-        return Err(if endpoint < 0 {
-            (-endpoint) as i32
-        } else {
-            libc::ENOENT
-        });
-    }
-    let mut request = CommercialMaxProtocolRequest::default();
-    request.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
-    request.header.protocol = COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR;
-    request.header.op = COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT;
-    request.header.subject_pid = u64::from(std::process::id());
-    request.header.subject_tid = current_tid();
+    use rustos_user_abi::syscall::{
+        RustosSchedulingContextGrantBrokerArgs, ROOTD_EXEC_PATH_CAPACITY,
+        SCHEDULING_CONTEXT_POLICY_ABI_VERSION, SCHEDULING_GRANT_FLAG_FROM_INSTALLED_POLICY,
+        SYS_RUSTOS_SCHEDULING_CONTEXT_GRANT_BROKER,
+    };
+
+    let _ = bounded_timeout_ms(deadline_ns)?;
     let path = exec_path.as_bytes();
-    if path.is_empty() || path.len() > request.path.len() || path.contains(&0) {
+    if path.is_empty() || path.len() > ROOTD_EXEC_PATH_CAPACITY || path.contains(&0) {
         return Err(libc::EINVAL);
     }
-    request.path_len = path.len() as u32;
-    request.path[..path.len()].copy_from_slice(path);
-    let mut response = CommercialMaxProtocolResponse::default();
-    let timeout_ms = bounded_timeout_ms(deadline_ns)?;
-    // SAFETY: Both fixed-size records remain live for the syscall and ring0
-    // validates endpoint authority and complete user ranges before copying.
-    let call = unsafe {
-        rustos_svc_runtime::syscall::syscall6(
-            SYS_RUSTOS_IPC_CALL_BOUNDED,
-            endpoint as u64,
-            (&request as *const CommercialMaxProtocolRequest) as u64,
-            size_of::<CommercialMaxProtocolRequest>() as u64,
-            (&mut response as *mut CommercialMaxProtocolResponse) as u64,
-            size_of::<CommercialMaxProtocolResponse>() as u64,
-            timeout_ms,
+    let mut args = RustosSchedulingContextGrantBrokerArgs {
+        abi_version: SCHEDULING_CONTEXT_POLICY_ABI_VERSION,
+        flags: SCHEDULING_GRANT_FLAG_FROM_INSTALLED_POLICY,
+        requester_pid: u64::from(std::process::id()),
+        exec_path_ptr: path.as_ptr() as u64,
+        exec_path_len: path.len() as u64,
+        ..RustosSchedulingContextGrantBrokerArgs::default()
+    };
+    // SAFETY: `args` and `path` remain live for the syscall; Ring 0 validates
+    // caller ownership, live `rootd_epoch`, and writes back the sealed policy.
+    let token = unsafe {
+        rustos_svc_runtime::syscall::syscall1(
+            SYS_RUSTOS_SCHEDULING_CONTEXT_GRANT_BROKER,
+            (&mut args as *mut RustosSchedulingContextGrantBrokerArgs) as u64,
         )
     };
-    if call < 0 {
-        return Err((-call) as i32);
+    if token < 0 {
+        return Err((-token) as i32);
     }
-    check_rootd_status(call, &request, &response)?;
-    if response.descriptor_count != 0
-        || response.payload_len as usize != size_of::<RustosSchedulingContextAuthority>()
-    {
+    let authority = RustosSchedulingContextAuthority {
+        token: token as u64,
+        policy: args.policy,
+    };
+    if authority.token == 0 || !authority.policy.is_canonical() {
         return Err(libc::EPROTO);
-    }
-    // SAFETY: The envelope proves an exact fixed repr(C) payload length;
-    // unaligned decoding imposes no alignment requirement on the byte buffer.
-    let authority = unsafe {
-        core::ptr::read_unaligned(
-            response
-                .payload
-                .as_ptr()
-                .cast::<RustosSchedulingContextAuthority>(),
-        )
-    };
-    if authority.token == 0
-        || response.value0 != authority.token
-        || !authority.policy.is_canonical()
-    {
-        return Err(libc::EINVAL);
     }
     Ok(authority)
 }

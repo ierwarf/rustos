@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::state_storage::{
-    check_metadata_permission, check_owner, check_parent, check_rename_permissions, credentials,
-    map_range_error, path_metadata, shared_path_files_has_key,
+    self, check_metadata_permission, check_owner, check_parent, check_rename_permissions,
+    credentials, map_range_error, path_metadata, shared_path_files_has_key,
 };
 use super::{
     block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
@@ -27,7 +27,7 @@ use rustos_user_abi::syscall::{
     VFS_IPC_PAYLOAD_CAPACITY, VFS_LIBRARY_READ_MAX_BYTES,
 };
 use storage_core::fs::FsCreateAttrs;
-use super::storage_owner::lock_vfs_storage;
+use super::storage_owner::{lock_vfs_storage, VfsStorage};
 use super::util::{
     build_linux_stat, build_linux_statx, device_rdev_for_path, handle_kind_u16, is_at_fdcwd,
     normalize_absolute_path, path_inode, vfs_request_path, write_vfs_payload_bytes,
@@ -377,7 +377,20 @@ impl VfsState {
         let want_create_verdict = watches_active
             && (request.arg0 & linux_abi::O_CREAT) != 0
             && !self.handles.contains_key(&request.arg3);
-        match self.open_remote_checkpointed(request, path, request.arg0, want_create_verdict) {
+        let result = self.open_remote_checkpointed(request, path, request.arg0, want_create_verdict);
+        self.finish_open(request, path, response, want_create_verdict, result);
+    }
+
+    pub(super) fn finish_open(
+        &mut self,
+        request: &VfsIpcRequest,
+        path: &str,
+        response: &mut VfsIpcResponse,
+        want_create_verdict: bool,
+        result: super::state_storage::OpenResult,
+    ) {
+        let watches_active = self.inotify.total_watch_count() > 0 || self.win32_dir_watches.has_any();
+        match result {
             Ok((id, immutable_boot_len, open_inotify, created_override)) => {
                 let handle = &self.handles[&id];
                 response.remote_id = id;
@@ -585,8 +598,7 @@ impl VfsState {
                 let pending =
                     lock_vfs_storage().note_close_node(closed.path.as_str(), closed.writable);
                 if let Some(pending) = pending {
-                    let _drain = storage_owner::lock_drain_gate();
-                    lock_vfs_storage().finish_pending_close_unlink(&pending);
+                    super::state_storage::finish_pending_close_unlink_unlocked(&pending);
                 }
             }
         }
@@ -1022,7 +1034,7 @@ impl VfsState {
             VFS_SHARED_BACKING_FLAG_SYNC, VFS_SHARED_BACKING_FLAG_WRITE,
         };
         if request.arg0 == VFS_SHARED_BACKING_FLAG_SYNC && request.remote_id == 0 {
-            if let Err(errno) = lock_vfs_storage().sync_shared_backing_by_object(request.arg1) {
+            if let Err(errno) = super::state_storage::sync_shared_backing_by_object_unlocked(request.arg1) {
                 response.status = errno;
             }
             return;
@@ -1054,9 +1066,7 @@ impl VfsState {
             lock_vfs_storage().shared_backing_node(mount_id, node)
         } else {
             let want_write = request.arg0 & VFS_SHARED_BACKING_FLAG_WRITE != 0;
-            storage_owner::run_with_drain_retry(|storage, drain_held| {
-                storage.shared_backing_path_with_drain(path.as_str(), want_write, drain_held)
-            })
+            super::state_storage::shared_backing_path_unlocked(path.as_str(), want_write)
         };
         match result {
             Ok(backing) => {
@@ -1115,6 +1125,7 @@ impl VfsState {
             (handle.len, path_inode(handle.path.as_bytes()))
         };
         let mut metadata = Metadata::plain(handle.kind, len, inode);
+        metadata.image_mtime = handle.image_mtime;
         if handle.kind == RemoteKind::Device {
             metadata.rdev = device_rdev_for_path(handle.path.as_str());
         }
@@ -1583,8 +1594,19 @@ impl VfsState {
             }
             return;
         }
-        mark_path_reply_cacheable(response, cacheable && !path_has_dynamic_metadata(&path));
-        match path_metadata(&path) {
+        self.finish_path_stat(response, statx, require_dir, cacheable && !path_has_dynamic_metadata(&path), path_metadata(&path));
+    }
+
+    pub(super) fn finish_path_stat(
+        &self,
+        response: &mut VfsIpcResponse,
+        statx: bool,
+        require_dir: bool,
+        cacheable: bool,
+        result: Result<Metadata, i32>,
+    ) {
+        mark_path_reply_cacheable(response, cacheable);
+        match result {
             Ok(metadata) if require_dir && metadata.kind != RemoteKind::Directory => response.status = ENOTDIR,
             Ok(metadata) => {
                 if statx {
@@ -1686,15 +1708,23 @@ impl VfsState {
             Some(Ok(node)) => { if let Some(aux) = vfsd::proc_fs::kernel_only_delegate(node) { response.aux = aux; } },
             Some(Err(errno)) => response.status = errno,
             None => {
-                response.status = path_metadata(&path)
-                    .and_then(|m| check_metadata_permission(m, request, request.arg0 as u32, real)).err().unwrap_or(0);
-                let raw = vfs_request_path(request).unwrap_or("");
-                mark_path_reply_cacheable(
-                    response,
-                    path_reply_cacheable(raw) && !path_has_dynamic_metadata(&path),
-                );
+                self.finish_path_access(request, response, &path, path_metadata(&path));
             }
         }
+    }
+
+    pub(super) fn finish_path_access(
+        &self,
+        request: &VfsIpcRequest,
+        response: &mut VfsIpcResponse,
+        path: &str,
+        result: Result<Metadata, i32>,
+    ) {
+        let real = request.flags & 0x200 == 0;
+        response.status = result.and_then(|m| check_metadata_permission(m, request, request.arg0 as u32, real))
+            .err().unwrap_or(0);
+        let raw = vfs_request_path(request).unwrap_or("");
+        mark_path_reply_cacheable(response, path_reply_cacheable(raw) && !path_has_dynamic_metadata(path));
     }
 
     /// Serves `/proc` nodes for `newfstatat`/`statx`. Returns true when the
@@ -1766,8 +1796,14 @@ impl VfsState {
             // kernel-only subtrees were delegated above.
             kernel @ ProcNode::Kernel(..) => (kernel, 0),
             file if proc_fs::is_virtual_file(file) => {
-                match lock_vfs_storage().proc_virtual_file_bytes(file) {
-                    Ok(bytes) => (file, bytes.len() as u64),
+                let len = match super::state_storage::try_stateless_proc_virtual_file_len(file) {
+                    Some(res) => res,
+                    None => lock_vfs_storage()
+                        .proc_virtual_file_bytes(file)
+                        .map(|bytes| bytes.len() as u64),
+                };
+                match len {
+                    Ok(size) => (file, size),
                     Err(errno) => {
                         response.status = errno;
                         return true;
@@ -2395,10 +2431,10 @@ impl VfsState {
             None
         };
         let check = check_rename_permissions(&mut storage, &old_path, &new_path, request);
-        let status = match check {
-            Ok(()) => match storage.rename_paths_with_drain(&old_path, &new_path, no_replace, false)
+        let outcome = match check {
+            Ok(()) => match storage.rename_paths_with_drain_detailed(&old_path, &new_path, no_replace, false)
             {
-                Some(status) => status,
+                Some(outcome) => outcome,
                 None => {
                     drop(storage);
                     let _drain = storage_owner::lock_drain_gate();
@@ -2406,20 +2442,30 @@ impl VfsState {
                     // Dropping storage invalidated the permission check and
                     // the observed victim. Recheck under the mutation gate.
                     match check_rename_permissions(&mut storage, &old_path, &new_path, request) {
-                        Err(errno) => errno,
+                        Err(errno) => state_storage::RenameOutcome {
+                            status: errno,
+                            retarget: None,
+                        },
                         Ok(()) => {
                             if pre_old_ctx.is_some() {
                                 pre_old_ctx = Some(storage.inotify_path_context_locked(&old_path));
                             }
-                            storage.rename_paths_with_drain(&old_path, &new_path, no_replace, true)
+                            storage
+                                .rename_paths_with_drain_detailed(&old_path, &new_path, no_replace, true)
                                 .expect("drain_held=true must finish rename")
                         }
                     }
                 }
             },
-            Err(e) => e,
+            Err(e) => state_storage::RenameOutcome {
+                status: e,
+                retarget: None,
+            },
         };
-        response.status = status;
+        if let Some(retarget) = outcome.retarget.as_ref() {
+            self.retarget_renamed_handles(&mut storage, retarget);
+        }
+        response.status = outcome.status;
         let new_ctx = if response.status == 0 && pre_old_ctx.is_some() {
             Some(storage.inotify_path_context_locked(&new_path))
         } else {
@@ -2446,6 +2492,32 @@ impl VfsState {
                     cookie,
                     None,
                 );
+            }
+        }
+    }
+
+    fn retarget_renamed_handles(
+        &mut self,
+        storage: &mut VfsStorage,
+        retarget: &state_storage::OpenRenameRetarget,
+    ) {
+        // Retarget destination handles to the orphan path before source handles
+        // move onto `new_abs` so the two sets never alias.
+        for handle in self.handles.values_mut() {
+            if handle.node != 0 || handle.mount_id != retarget.old_key.0 {
+                continue;
+            }
+            let Some(key) = storage.canonical_key_for_path(handle.path.as_str()) else {
+                continue;
+            };
+            if let Some((_, orphan_abs)) = retarget.orphan_target.as_ref() {
+                if key == retarget.new_key {
+                    handle.path = orphan_abs.clone();
+                    continue;
+                }
+            }
+            if retarget.move_old && key == retarget.old_key {
+                handle.path = retarget.new_abs.clone();
             }
         }
     }
@@ -3087,9 +3159,12 @@ pub(super) fn read_cold_library(request: &VfsIpcRequest, response: &mut VfsIpcRe
         let n = if let Some(fd) = cached {
             fd.pread_at(span.offset, dest)?
         } else {
-            // The FAT device owner verifies the exact map again before the I/O,
-            // holding its own serialization across raw reads, not VFS_STORAGE.
-            rms.read_mapped_at(&map, span.offset, dest).map_err(map_range_error)?
+            // Concurrent clean reads release the FAT device lock across the
+            // storaged IPC wait via the bounded independent reader pool and
+            // revalidate map currency and cache proof before returning bytes.
+            rms.read_mapped_at_tracked(&map, span.offset, dest)
+                .map_err(map_range_error)?
+                .bytes
         };
         // Retire/remount/overlay changes win over publication even if the old
         // device can still finish reading through the owned Arc.

@@ -4,6 +4,12 @@
 //! launch services may only forward these fixed-size values unchanged.
 
 pub const SCHEDULING_CONTEXT_POLICY_ABI_VERSION: u16 = 1;
+/// `rootd` installs one `(exec_path -> policy)` entry (or the default policy
+/// when `exec_path_len == 0`) into Ring 0's immutable scheduling table.
+pub const SCHEDULING_GRANT_FLAG_INSTALL_POLICY: u32 = 1;
+/// `runtimed`/`initd` requests a one-shot kernel-sealed grant using the
+/// `rootd`-installed policy table without a per-spawn `rootd` IPC.
+pub const SCHEDULING_GRANT_FLAG_FROM_INSTALLED_POLICY: u32 = 2;
 /// Zeroed loader-request storage has no scheduling-context authority until
 /// rootd replaces the complete policy and token before publication.
 pub const SCHEDULING_CONTEXT_POLICY_ABI_UNSET: u16 = 0;
@@ -127,6 +133,31 @@ pub struct RustosSchedulingContextGrantBrokerArgs {
     pub exec_path_len: u64,
     pub policy: RustosSchedulingContextPolicy,
 }
+
+crate::user_wire!(RustosSchedulingContextPolicy {
+    abi_version: u16,
+    refill_capacity: u8,
+    criticality: u8,
+    flags: u32,
+    cpu_mask: u64,
+    budget_ns: u64,
+    period_ns: u64,
+    domain: u64,
+    policy_epoch: u64,
+    timeout_endpoint_cap: u64,
+    reserved0: u64,
+    reserved1: u64,
+});
+
+crate::user_wire!(RustosSchedulingContextGrantBrokerArgs {
+    abi_version: u16,
+    reserved0: u16,
+    flags: u32,
+    requester_pid: u64,
+    exec_path_ptr: u64,
+    exec_path_len: u64,
+    policy: RustosSchedulingContextPolicy,
+});
 
 /// Kernel-stamped accounting state for the scheduling context effective at
 /// the instant of this syscall. A passive server therefore observes its

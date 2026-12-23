@@ -28,6 +28,53 @@ use rustos_user_abi::syscall::{ServiceCapability,
     RustosDeviceOpenBrokerArgs,
 };
 
+pub(in crate::user::syscall::linux) fn open_device_handle_checked(
+    device_id_raw: u16,
+    access_raw: u16,
+    rights_raw: u64,
+    open_flags: u64,
+) -> Result<u64, i64> {
+    if rights_raw == 0 || rights_raw & !allowed_device_rights_mask() != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    let device_id = map_device_id(device_id_raw).ok_or(LINUX_EINVAL)?;
+    let access = map_device_access(access_raw).ok_or(LINUX_EINVAL)?;
+    let rights = device_handle_rights(rights_raw).ok_or(LINUX_EINVAL)?;
+    if (open_flags & linux_abi::O_ACCMODE) != linux_abi::O_RDONLY && !rights.allows_write() {
+        return Err(LINUX_EACCES);
+    }
+
+    let device_handle = crate::io::device::DeviceHandle::with_access(device_id, access);
+    let input_token = if device_id == DeviceId::Input {
+        let input_access = match access {
+            DeviceAccessKind::Native => INPUTD_ACCESS_NATIVE,
+            DeviceAccessKind::Evdev => INPUTD_ACCESS_EVDEV,
+        };
+        waitset_broker_ops::register_input_open_description(
+            device_handle.token_id(),
+            input_access,
+        )?;
+        Some(device_handle.token_id())
+    } else {
+        None
+    };
+    let handle = multitask::KernelHandle::Device(device_handle);
+    let installed = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        process_state
+            .handles_mut()
+            .install_with_open_flags_and_rights(handle, open_flags, rights)
+    });
+    match installed {
+        Some(Some(fd)) => Ok(fd),
+        other => {
+            if let Some(token) = input_token {
+                let _ = waitset_broker_ops::release_input_open_description(token);
+            }
+            Err(if other.is_none() { LINUX_EINVAL } else { LINUX_EMFILE })
+        }
+    }
+}
+
 pub(super) fn syscall_linux_rustos_device_open_broker(args_ptr: u64) -> u64 {
     linux_result((|| {
         let args: RustosDeviceOpenBrokerArgs =
@@ -35,50 +82,10 @@ pub(super) fn syscall_linux_rustos_device_open_broker(args_ptr: u64) -> u64 {
         if args.abi_version != DEVMGRD_IPC_ABI_VERSION
             || args.reserved0 != 0
             || args.reserved1 != 0
-            || args.rights == 0
-            || args.rights & !allowed_device_rights_mask() != 0
         {
             return Err(LINUX_EINVAL);
         }
-
-        let device_id = map_device_id(args.device_id).ok_or(LINUX_EINVAL)?;
-        let access = map_device_access(args.access).ok_or(LINUX_EINVAL)?;
-        let rights = device_handle_rights(args.rights).ok_or(LINUX_EINVAL)?;
-        if (args.open_flags & linux_abi::O_ACCMODE) != linux_abi::O_RDONLY
-            && !rights.allows_write()
-        {
-            return Err(LINUX_EACCES);
-        }
-
-        let device_handle = crate::io::device::DeviceHandle::with_access(device_id, access);
-        let input_token = if device_id == DeviceId::Input {
-            let input_access = match access {
-                DeviceAccessKind::Native => INPUTD_ACCESS_NATIVE,
-                DeviceAccessKind::Evdev => INPUTD_ACCESS_EVDEV,
-            };
-            waitset_broker_ops::register_input_open_description(
-                device_handle.token_id(),
-                input_access,
-            )?;
-            Some(device_handle.token_id())
-        } else {
-            None
-        };
-        let handle = multitask::KernelHandle::Device(device_handle);
-        let installed = multitask::with_current_user_process_state_mut(|_, _, process_state| {
-            process_state
-                .handles_mut()
-                .install_with_open_flags_and_rights(handle, args.open_flags, rights)
-        });
-        match installed {
-            Some(Some(fd)) => Ok(fd),
-            other => {
-                if let Some(token) = input_token {
-                    let _ = waitset_broker_ops::release_input_open_description(token);
-                }
-                Err(if other.is_none() { LINUX_EINVAL } else { LINUX_EMFILE })
-            }
-        }
+        open_device_handle_checked(args.device_id, args.access, args.rights, args.open_flags)
     })())
 }
 

@@ -14,7 +14,10 @@ mod civil_date;
 mod dirty_cache;
 mod file_pages;
 mod fs_volume;
-pub use fs_volume::FatOpenOutcome;
+pub use fs_volume::{
+    format_orphan_name, is_orphan_dir_name, is_orphan_file_name, FatOpenOutcome, ORPHAN_DIR_NAME,
+    ORPHAN_FILE_PREFIX,
+};
 mod map_registry;
 mod park_mutex;
 pub use park_mutex::{FnPark, Park, ParkGuard, ParkMutex};
@@ -191,7 +194,7 @@ const READ_WINDOW_BYTES: usize = 60 * 1024;
 /// Resident read windows (LRU). Path resolution touches the FAT, a few
 /// directory clusters per component and the file data; two windows made every
 /// `openat` of a deep path re-fetch metadata over storaged IPC.
-const READ_WINDOW_COUNT: usize = 64;
+const READ_WINDOW_COUNT: usize = 256;
 
 struct ReadWindow {
     start_lba: u64,
@@ -246,6 +249,7 @@ struct SharedDevice<D> {
     /// changes. FatDisk invalidates it even before an uncertain mutation.
     append_cursor: Option<fatfs::FileAppendCursor>,
     file_pages: file_pages::FilePages,
+    readers: read_map::ReaderPool,
     scratch: Vec<u8>,
     clean_cache_retire: Option<fn(u64, u64, u64)>,
     use_local_file_pages: bool,
@@ -807,6 +811,7 @@ impl<D: BlockDevice> FatDisk<D> {
                     tick: 0,
                     append_cursor: None,
                     file_pages: file_pages::FilePages::new(),
+                    readers: read_map::ReaderPool::default(),
                     scratch: vec![0_u8; block_size],
                     clean_cache_retire: None,
                     use_local_file_pages: true,

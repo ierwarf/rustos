@@ -2,8 +2,9 @@
 //! Windows startup memory layout and PE runtime mapping helpers.
 
 use super::LoadedPeModule;
+use loaderd::pe_pipeline::{dll_name_eq, trim_dll_suffix, SystemDllEntry};
 use crate::{
-    ENOEXEC, EOVERFLOW, ETIMEDOUT, open_immutable_file_snapshot_until, read_exact_at,
+    ENOEXEC, EOVERFLOW, ETIMEDOUT, ImmutableFileSnapshot, read_exact_at,
     syscall1,
 };
 use alloc::{format, vec};
@@ -19,7 +20,7 @@ use rustos_user_abi::syscall::{
     SYS_RUSTOS_PROC_MAP_ZEROED_BROKER,
 };
 
-const WINDOWS_DLL_REGISTRY_PATH: &str = "system/registry/compat/windows-system-dlls.txt";
+pub(super) const WINDOWS_DLL_REGISTRY_PATH: &str = "system/registry/compat/windows-system-dlls.txt";
 const WINDOWS_RUNTIME_STRING_LIMIT: usize = 64 * 1024;
 const WINDOWS_FILE_STRUCT_SIZE: usize = 0x30;
 const WINDOWS_LOCALE_UNSPECIFIED_CHAR: i8 = 127;
@@ -868,14 +869,11 @@ fn build_and_map_wine_peb_teb(
     Ok(())
 }
 
-#[derive(Clone)]
-pub(super) struct SystemDllEntry {
-    pub(super) path: String,
-    pub(super) base_name: String,
-}
-
-pub(super) fn load_system_dll_registry(deadline: AbsoluteDeadline) -> Result<Vec<SystemDllEntry>, i32> {
-    let bytes = read_file_to_vec(WINDOWS_DLL_REGISTRY_PATH, deadline)?;
+pub(super) fn load_system_dll_registry(
+    snapshot: ImmutableFileSnapshot,
+    deadline: AbsoluteDeadline,
+) -> Result<Vec<SystemDllEntry>, i32> {
+    let bytes = read_file_to_vec(snapshot, deadline)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| ENOEXEC)?;
     let mut entries = Vec::new();
     for raw_line in text.lines() {
@@ -899,8 +897,7 @@ pub(super) fn load_system_dll_registry(deadline: AbsoluteDeadline) -> Result<Vec
 const EFBIG_ERRNO: i32 = 27;
 const READ_FILE_TO_VEC_MAX_BYTES: usize = 1 << 20;
 
-fn read_file_to_vec(path: &str, deadline: AbsoluteDeadline) -> Result<Vec<u8>, i32> {
-    let snapshot = open_immutable_file_snapshot_until(path, 0, 0, deadline)?;
+fn read_file_to_vec(snapshot: ImmutableFileSnapshot, deadline: AbsoluteDeadline) -> Result<Vec<u8>, i32> {
     let len = usize::try_from(snapshot.file_bytes).map_err(|_| EOVERFLOW)?;
     if len > READ_FILE_TO_VEC_MAX_BYTES { return Err(EFBIG_ERRNO); }
     // The source is immutable and its exact length is already admitted. This
@@ -912,10 +909,6 @@ fn read_file_to_vec(path: &str, deadline: AbsoluteDeadline) -> Result<Vec<u8>, i
     read_exact_at(snapshot.fd, 0, &mut out)?;
     if rustos_svc_runtime::syscall::monotonic_nanos() >= deadline.end_ns() { return Err(ETIMEDOUT); }
     Ok(out) // RAII closes the snapshot on every exit, including allocation error.
-}
-
-pub(super) fn open_readonly(path: &str, deadline: AbsoluteDeadline) -> Result<i32, i32> {
-    open_immutable_file_snapshot_until(path, 0, 0, deadline).map(|snapshot| snapshot.into_fd())
 }
 
 fn as_bytes<T>(value: &T) -> &[u8] {
@@ -971,30 +964,6 @@ pub(super) fn canonical_system_dll_name_bytes(name: &[u8]) -> Option<&'static st
         }
     }
     None
-}
-
-pub(super) fn dll_name_eq(actual: &[u8], expected_ascii_lower: &[u8]) -> bool {
-    let actual = trim_dll_suffix(actual);
-    let expected = trim_dll_suffix(expected_ascii_lower);
-    actual.len() == expected.len()
-        && actual
-            .iter()
-            .zip(expected.iter())
-            .all(|(&lhs, &rhs)| lhs.to_ascii_lowercase() == rhs)
-}
-
-fn trim_dll_suffix(name: &[u8]) -> &[u8] {
-    let suffix = name.get(name.len().saturating_sub(4)..).unwrap_or_default();
-    if suffix.len() == 4
-        && suffix[0] == b'.'
-        && suffix[1].eq_ignore_ascii_case(&b'd')
-        && suffix[2].eq_ignore_ascii_case(&b'l')
-        && suffix[3].eq_ignore_ascii_case(&b'l')
-    {
-        &name[..name.len() - 4]
-    } else {
-        name
-    }
 }
 
 pub(super) fn file_name_from_path(path: &str) -> &str {

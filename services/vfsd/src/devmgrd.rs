@@ -26,12 +26,22 @@ pub(super) fn metadata(path: &str) -> Result<Metadata, i32> {
 }
 
 fn devmgrd_lookup(path: &str) -> Result<RemoteKind, i32> {
+    if let Some(kind) = rustos_user_abi::syscall::devmgrd_static_lookup(path) {
+        return devmgrd_kind_to_remote(kind);
+    }
     let mut request = devmgrd_request(DEVMGRD_IPC_OP_LOOKUP, path)?;
     let response = call_devmgrd(&mut request)?;
     devmgrd_kind_to_remote(response.kind)
 }
 
 pub(super) fn devmgrd_dir_entries(path: &str) -> Result<Vec<DirEntry>, i32> {
+    if let Some(static_entries) = rustos_user_abi::syscall::devmgrd_static_readdir(path) {
+        let mut entries = Vec::with_capacity(static_entries.len());
+        for &(name, kind) in static_entries {
+            entries.push(DirEntry::new(name, devmgrd_kind_to_remote(kind)?));
+        }
+        return Ok(entries);
+    }
     let mut request = devmgrd_request(DEVMGRD_IPC_OP_READDIR, path)?;
     let response = call_devmgrd(&mut request)?;
     if response.entry_count as usize > DEVMGRD_MAX_DIR_ENTRIES {

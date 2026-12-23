@@ -7,7 +7,7 @@ RUSTOS_DVM_BLOCK_LICENSE = MIT, GPL-2.0-only
 RUSTOS_DVM_BLOCK_DEPENDENCIES = linux
 
 define RUSTOS_DVM_BLOCK_BUILD_CMDS
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -std=c11 -Wall -Wextra -Werror \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -std=c11 -Wall -Wextra -Werror -pthread \
 		$(@D)/rustos-dvm-block.c -o $(@D)/rustos-dvm-block
 endef
 

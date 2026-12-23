@@ -162,6 +162,10 @@ impl<D: BlockDevice> SharedBlockDevice<D> {
 }
 
 impl<D: BlockDevice> BlockDevice for SharedBlockDevice<D> {
+    fn independent_reader(&self) -> Option<Box<dyn BlockDevice>> {
+        self.inner.lock().independent_reader()
+    }
+
     fn logical_block_size(&self) -> usize {
         self.logical_block_size
     }

@@ -70,6 +70,88 @@ fn huge_data_run_preserves_split_table_and_independent_leaf_lifetimes() {
 }
 
 #[test]
+fn huge_split_supports_partial_unmap_cow_alias_and_exact_charge_reclaim() {
+    const GROUP: usize = 41;
+    const PAGES: usize = ANON_HUGE_PAGE_COUNT;
+    let (ledger, _records, _mappings) = ledger_with_frames(1024);
+    let parent = PAGE_SIZE;
+    let table = PAGE_SIZE * 2;
+    let child = PAGE_SIZE * 3;
+    let first = PAGE_SIZE * PAGES as u64;
+    let va = 0x8000_0000;
+
+    charge::init_group(GROUP, None);
+    // Sharing one subpage with `child` charges each mapping root independently.
+    charge::set_limit(GROUP, (PAGES + 1) as u64);
+    ledger.register_root(parent);
+    ledger.register_root(child);
+    assert!(ledger.bind_charge(parent, GROUP));
+    assert!(ledger.bind_charge(child, GROUP));
+
+    assert_eq!(ledger.claim_table(parent, table), TableClaim::Claimed);
+    ledger.publish_table(parent, table);
+    assert_eq!(ledger.claim_exclusive_data_run(parent, va, first, PAGES), DataClaim::Claimed);
+    assert_eq!(charge::usage(GROUP), PAGES as u64);
+    assert!(ledger.deposit_anon_huge_table(parent, va, first, table));
+    ledger.publish_exclusive_data_run(parent, va, first, PAGES);
+    assert_eq!(census(&ledger, parent), (PAGES as u64, 0, PAGES as u64));
+
+    // Demote (detach deposited split table): table stays owned, data stays 512 live leaves.
+    assert_eq!(ledger.take_anon_huge_table(parent, va, first), Some(table));
+    assert!(ledger.table_is_owned(parent, table));
+    assert_eq!(census(&ledger, parent), (PAGES as u64, 0, PAGES as u64));
+
+    // Partial unmap: release pages 0..16 independently.
+    for index in 0..16_u64 {
+        let off = index * PAGE_SIZE;
+        assert_eq!(
+            ledger.release_data(parent, va + off, first + off),
+            Some(DataLeafRelease::FrameReusable)
+        );
+    }
+    assert_eq!(census(&ledger, parent), ((PAGES - 16) as u64, 0, (PAGES - 16) as u64));
+    assert_eq!(charge::usage(GROUP), (PAGES - 16) as u64);
+
+    // Split-on-COW: share page 16 with child (both mapping roots charged while aliased).
+    let cow_va = va + 16 * PAGE_SIZE;
+    let cow_frame = first + 16 * PAGE_SIZE;
+    let ticket = ledger
+        .prepare_shared_alias(parent, cow_va, child, cow_va, cow_frame, CowFrameKind::AnonymousFork, 0)
+        .expect("demoted subpage must be COW-shareable");
+    ledger.publish_shared_alias(ticket);
+    assert_eq!(charge::usage(GROUP), (PAGES - 16 + 1) as u64);
+    // Parent releases its alias first -> frame retained for child.
+    assert_eq!(
+        ledger.release_data(parent, cow_va, cow_frame),
+        Some(DataLeafRelease::FrameRetained)
+    );
+    assert_eq!(charge::usage(GROUP), (PAGES - 16) as u64);
+    // Child releases the last alias -> frame reusable.
+    assert_eq!(
+        ledger.release_data(child, cow_va, cow_frame),
+        Some(DataLeafRelease::FrameReusable)
+    );
+    assert_eq!(charge::usage(GROUP), (PAGES - 17) as u64);
+
+    // Remaining exclusive pages 17..512 release cleanly in one deferred prefix.
+    assert_eq!(
+        ledger.release_exclusive_data_prefix(
+            parent,
+            va + 17 * PAGE_SIZE,
+            first + 17 * PAGE_SIZE,
+            PAGES - 17,
+        ),
+        PAGES - 17
+    );
+    assert_eq!(census(&ledger, parent), (0, 0, 0));
+    assert_eq!(census(&ledger, child), (0, 0, 0));
+    assert_eq!(charge::usage(GROUP), 0);
+    assert_eq!(ledger.pop_table(parent), Some(table));
+    ledger.unregister_root(child);
+    ledger.unregister_root(parent);
+}
+
+#[test]
 fn exclusive_run_rolls_back_quota_conflicts_and_cancelled_claims_exactly() {
     const GROUP: usize = 39;
     const PAGES: usize = ANON_HUGE_PAGE_COUNT;

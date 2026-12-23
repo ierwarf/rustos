@@ -622,7 +622,7 @@ pub fn clone_linux_thread(
         | linux_abi::CLONE_SIGHAND
         | linux_abi::CLONE_THREAD;
     if flags & REQUIRED_THREAD_FLAGS != REQUIRED_THREAD_FLAGS {
-        return procd_fork(
+        return syscalld_fork(
             frame,
             flags,
             child_stack,

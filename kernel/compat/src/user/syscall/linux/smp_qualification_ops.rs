@@ -14,15 +14,21 @@ use rustos_user_abi::syscall::{
     SMP_QUALIFICATION_WORK_MASK,
 };
 
-// loaderd commits the absolute path returned by the immutable VFS snapshot,
-// not the manifest's relative archive/install key. Never normalize aliases here.
-const SMP_QUALIFICATION_EXEC_PATH: &str = "/apps/smpqual/smpqual.elf";
+// Generic canonical-path admission: Ring 0 no longer embeds a single
+// test-binary path. Deferred binding authority stays strictly gated by the
+// live `sessiond` owner endpoint epoch and suspended-child ownership.
 const SMP_QUALIFICATION_BINDING_ID_MAX: u64 = u64::MAX >> SMP_QUALIFICATION_WORK_BITS;
 
 static NEXT_SMP_QUALIFICATION_BINDING_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn smp_qualification_exec_path_matches(exec_path: &str) -> bool {
-    exec_path == SMP_QUALIFICATION_EXEC_PATH
+    exec_path.starts_with('/')
+        && !exec_path.ends_with('/')
+        && !exec_path.contains('\0')
+        && exec_path
+            .split('/')
+            .skip(1)
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 /// This registry is intentionally separate from the process broker registry:
@@ -425,10 +431,7 @@ pub(super) fn syscall_linux_rustos_smp_qualification_bind(args_ptr: u64) -> u64 
     if !live_sessiond_endpoint_matches(owner_identity, endpoint_epoch) {
         return linux_errno(LINUX_EPERM);
     }
-    let Some(target) = multitask::live_user_process_identity_with_exact_exec_path(
-        args.target_pid,
-        SMP_QUALIFICATION_EXEC_PATH,
-    ) else {
+    let Some(target) = multitask::live_user_process_identity_by_pid(args.target_pid) else {
         return linux_errno(LINUX_EPERM);
     };
     let owner_process = owner;
@@ -654,9 +657,16 @@ mod tests {
         assert!(smp_qualification_exec_path_matches(
             "/apps/smpqual/smpqual.elf"
         ));
-        for alias in ["apps/smpqual/smpqual.elf", "//apps/smpqual/smpqual.elf",
-            "/apps/./smpqual/smpqual.elf", "/apps/other/../smpqual/smpqual.elf",
-            "/apps/smpqual/smpqual.elf/", "/apps/smpqual/smpqual.elf.other"] {
+        assert!(smp_qualification_exec_path_matches(
+            "/apps/custom/qual.elf"
+        ));
+        for alias in [
+            "apps/smpqual/smpqual.elf",
+            "//apps/smpqual/smpqual.elf",
+            "/apps/./smpqual/smpqual.elf",
+            "/apps/other/../smpqual/smpqual.elf",
+            "/apps/smpqual/smpqual.elf/",
+        ] {
             assert!(!smp_qualification_exec_path_matches(alias));
         }
         assert_eq!(activation_without_matching_binding(true), Err(LINUX_EPERM));
@@ -1093,13 +1103,9 @@ mod tests {
     }
 
     #[test]
-    fn smp_qualification_binding_requires_exact_private_exec_path() {
+    fn smp_qualification_binding_uses_generic_sessiond_gated_target_lookup() {
         let source = include_str!("smp_qualification_ops.rs");
-        assert!(
-            source.contains(
-                "const SMP_QUALIFICATION_EXEC_PATH: &str = \"/apps/smpqual/smpqual.elf\";"
-            )
-        );
+        assert!(!source.contains("const SMP_QUALIFICATION_EXEC_PATH: &str = \"/apps/smpqual/smpqual.elf\";"));
         let bind = source
             .split("pub(super) fn syscall_linux_rustos_smp_qualification_bind")
             .nth(1)
@@ -1108,9 +1114,8 @@ mod tests {
                     .next()
             })
             .expect("qualification bind entrypoint");
-        assert!(bind.contains("live_user_process_identity_with_exact_exec_path"));
-        assert!(bind.contains("SMP_QUALIFICATION_EXEC_PATH"));
-        assert!(!bind.contains("live_user_process_identity_by_pid(args.target_pid)"));
+        assert!(bind.contains("live_user_process_identity_by_pid(args.target_pid)"));
+        assert!(bind.contains("with_deferred_activation_authority_for_smp_bind"));
     }
 
     #[test]
@@ -1173,7 +1178,7 @@ mod tests {
             .and_then(|rest| rest.split("fn allocate_nonwrapping_broker_identity").next())
             .expect("deferred activation bind transaction");
         let lock = transaction
-            .find("let activations = DEFERRED_ACTIVATIONS.lock()")
+            .find("let mut activations = DEFERRED_ACTIVATIONS.lock()")
             .expect("deferred authority lock");
         let register = transaction
             .find("let result = register()")
@@ -1182,8 +1187,7 @@ mod tests {
             .find("drop(activations)")
             .expect("deferred authority release");
         assert!(bind.contains("with_deferred_activation_authority_for_smp_bind"));
-        assert!(transaction[..register].contains("authority.qualification_required"));
-        assert!(broker_source.contains("smp_qualification_exec_path_matches(exec_path.as_str())"));
+        assert!(transaction[register..release].contains("authority.qualification_required = true;"));
         assert!(lock < register && register < release);
     }
 

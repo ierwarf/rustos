@@ -762,6 +762,10 @@ the read-only accelerator; TmpFs has it (next section).
   and the fixed bootstrap closure without racing storage-DVM readiness; all
   non-entry paths continue to the service-owned DVM volume and an invalid
   early-system image fails closed instead of becoming a false `ENOENT`.
+- A path read must not fall through to older backing bytes when dirty-page
+  writeback fails. Unlink (including marking an open FAT path pending) and
+  rmdir likewise return the drain error before retiring the dirty target or
+  changing the namespace. Only drain-gate contention requests a locked retry.
 - On the read-only DVM root volume, vfsd may materialize a complete bounded
   file once per mount generation and serve later `pread`/mapping windows from
   that service-owned snapshot. Per-entry and aggregate byte ceilings are
@@ -940,10 +944,8 @@ the read-only accelerator; TmpFs has it (next section).
   `--writable-storage` attach one `virtio-blk-pci` (queued, unlike the former
   emulated ATAPI frontend that executed one command at a time) on a q35 DVM
   machine with `sata=off`, so the explicit disk is the DVM's only storage
-  controller. The relay's `BLKRASET` window and read-ahead prefetch predate
-  this frontend and have not been re-measured on it; treat them as advisory
-  until a run compares `rustos-dvm-block: read-stats` against a run with them
-  disabled.
+  controller. See the read-engine and relay contracts below for concurrency
+  limits and interpretation of the read counters.
 - Completion authority binds the exact generation, request ID, operation ID,
   and slot. Successful reads report no durability. Successful FUA writes and
   FLUSH report the exact durable-through operation ID; ordinary writeback
@@ -1199,9 +1201,12 @@ the read-only accelerator; TmpFs has it (next section).
   fixed DVM slot; the last window is short at the device end). A window is
   `Ready`, `InFlight` (one DVM ticket) or `Failed`, and is requested from the
   transport at most once, so concurrent readers of one range share a single
-  fetch. At most 192 windows (12 MiB) are cached or in flight and at most 48
-  tickets are outstanding, leaving transport slots for writes and flushes; a
-  window a stream has fully consumed is evicted first. Every read still
+  fetch. Up to 2048 windows (128 MiB, allocated on demand) are cached or in flight.
+  Speculation stops at 40 outstanding tickets and demand at 54; larger spans
+  resume on the pump's capacity notification under the same deadline. This
+  leaves transport slots for writes and flushes. A demand waiter does not stop
+  all streams. Speculation may recycle consumed windows, then other speculative
+  windows, but may not displace hot demand data. Every read still
   revalidates live DVM geometry and the exact caller generation, and a cached
   window never outlives a quarantine, revoke, restart or generation change.
   Recycled windows remain initialized; they need not be zeroed again, but
@@ -1211,13 +1216,13 @@ the read-only accelerator; TmpFs has it (next section).
   for larger reads. The pins keep every copied allocation alive outside the
   engine lock. The single pump retains its worklists between passes, and stream
   refill uses the existing eight-stream bound without a temporary vector.
-  - Streams: a read that starts at most two windows past, or four windows
-    before, the previous read's last window continues that stream (the
-    backward slack absorbs parallel readers whose adjacent chunks arrive out of
-    order). From the second sequential read the stream reads ahead; its depth
-    starts at four windows and doubles per sequential read up to forty (2.5 MiB, so
-    read-ahead keeps running while vfsd hashes and writes), as in Linux
-    readahead ramp-up. Up to eight streams are tracked independently.
+  - Streams: up to eight streams track adjacent and reordered reads. A cold
+    stream tolerates six windows of backward skew, an established stream 24.
+    A forward gap beyond five missing windows reduces the stream's depth.
+    Sequential access ramps from eight windows up to a feedback cap of 48,
+    bounded by `40 / streams_with_nonzero_depth` and by available tickets.
+    The initial depth is not a reservation: eight such streams each target at
+    most five windows, rather than letting the first five consume all 40.
     Random reads create a stream but never read ahead. Read-ahead is refilled
     after the reply has been sent, so its submit syscalls overlap the
     requester's own work.
@@ -1230,8 +1235,9 @@ the read-only accelerator; TmpFs has it (next section).
     cannot lower a newer quarantine, and admission rejects every generation at
     or below that watermark. Only a confirmed newer live generation may clear
     the observed watermark, with a compare-and-exchange that preserves races.
-  - Concurrency: storaged serves its endpoint from four receive threads, each
-    with its own bulk reply slot, so several vfsd lanes are in flight at once.
+  - Concurrency: storaged admits four reads concurrently. `vfsd` reserves four
+    cold library read slots for pagerd's main fault worker and three helpers;
+    two warm slots are independent of this demand path.
   - Invalidation: every write first drops overlapping cached windows and flags
     overlapping in-flight windows stale; a stale window is collected and
     discarded, never cached, so bytes read before a write cannot repopulate the
@@ -1293,19 +1299,14 @@ the read-only accelerator; TmpFs has it (next section).
   the lock after the seals are re-checked. The write cursor is reserved first and
   restored on a short write unless another writer moved it. Write chunks are
   256 KiB.
-- The storage-DVM relay (`rustos-dvm-block.c`) executes ring requests strictly
-  one at a time, so a sequential stream is bounded by the guest block layer's
-  per-command latency unless the page cache can overlap commands (measured:
-  ~10.7 ms per 64-KiB window, ~6 MB/s, for a 306 MB Chrome snapshot; a lone
-  cold window costs ~12.8 ms). The relay therefore (1) raises the whole-disk
-  kernel readahead window to 2 MiB with `BLKRASET` and (2) before executing a
-  read, offers every read already published in the request ring to the kernel
-  with `readahead(2)`, merging adjacent requests into one range. Both are
-  advisory page-cache hints issued after the watchdog `begin` event: the `pread`
-  that follows still produces the bytes in ring order, the scan stops at the
-  first record that is not a well-formed read of the current generation, and
-  request admission, ordering, durability, FUA/flush and completion publication
-  are unchanged. Failure of either hint is reported once and ignored.
+- The storage-DVM relay (`rustos-dvm-block.c`) pipelines consecutive reads
+  using `io_uring`, coalescing adjacent ranges up to 512 KiB. It falls back to
+  a four-thread pool or synchronous reads when needed. Reads can complete out
+  of submission order; each still owns its original data slot, request ID and
+  watchdog deadline. No write or flush crosses an outstanding read. Watchdog
+  messages batch up to 32 events without merging their identities. Only the
+  fallback paths issue explicit `readahead(2)` hints: `readahead_calls=0` does
+  not mean storaged stopped reading ahead.
 - The relay's worker and supervisor keep the strict watchdog protocol: only the
   supervisor publishes cursors and completions, each request has its own
   deadline that starts at its `begin` event, and a stopped worker cannot publish
@@ -1328,9 +1329,11 @@ the read-only accelerator; TmpFs has it (next section).
   a missed deadline or an event out of order still quarantines the generation.
 - Sequential-read diagnostics (bounded, aggregate): the relay logs
   `rustos-dvm-block: read-stats` every 256 reads (`pread_us`, `pread_max_us`,
-  `readahead_*`); storaged logs `storaged: read engine` every 1024 reads
+  `readahead_*`). `pread_us` sums overlapping request latencies, not wall time.
+  Storaged logs `storaged: read engine` every 1024 reads
   (`waited` = reads that blocked on a window, `stall_us` = their total wait,
-  `demand_windows`, `ahead_windows`, `in_flight_peak`, `streams`); vfsd's
+  `demand_windows`, `ahead_windows`, `in_flight_peak`, `streams`, `ahead_used`,
+  `ahead_wasted`, `depth_cap`); vfsd's
   `snapshot transfer` line carries `total_us` (wall), per-stage busy times
   `read_us`/`write_us`/`hash_us` that overlap, `windows`, `helper_stages`,
   `*_stall_us` per stage, and `storaged_calls`, `storaged_us` (sampled 1 in 32

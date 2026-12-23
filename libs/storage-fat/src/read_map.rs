@@ -25,7 +25,7 @@ pub struct FatReadView<'a, D: BlockDevice> {
     map: &'a FileReadMap,
 }
 
-/// Owns only a checked map and the serialized device, not the FAT namespace.
+/// Owns only a checked map and the shared device, not the FAT namespace.
 /// Immutable readers can therefore perform data I/O without its owner lock.
 pub struct FatReadSource<D: BlockDevice> {
     device: Arc<DeviceCell<D>>,
@@ -77,10 +77,13 @@ pub struct MappedReadOutcome {
     pub from_local_cache: bool,
 }
 
+mod parallel;
+pub(super) use parallel::ReaderPool;
+
 fn read_mapped<D: BlockDevice>(
-    dev: &mut SharedDevice<D>, map: &FileReadMap, offset: u64, out: &mut [u8],
+    device: &DeviceCell<D>, map: &FileReadMap, offset: u64, out: &mut [u8],
 ) -> Result<usize, RangeError> {
-    read_mapped_tracked(dev, map, offset, out).map(|outcome| outcome.bytes)
+    parallel::read(device, map, offset, out).map(|outcome| outcome.bytes)
 }
 
 fn read_mapped_tracked<D: BlockDevice>(
@@ -502,8 +505,7 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 
     pub fn read_mapped_at(&self, map: &FileReadMap, offset: u64, output: &mut [u8]) -> Result<usize, RangeError> {
-        let mut dev = self.device.lock();
-        read_mapped(&mut dev, map, offset, output)
+        read_mapped(&self.device, map, offset, output)
     }
 
     pub fn read_mapped_at_tracked(
@@ -512,8 +514,7 @@ impl<D: BlockDevice> FatVolume<D> {
         offset: u64,
         output: &mut [u8],
     ) -> Result<MappedReadOutcome, RangeError> {
-        let mut dev = self.device.lock();
-        read_mapped_tracked(&mut dev, map, offset, output)
+        parallel::read(&self.device, map, offset, output)
     }
 
     pub fn current_cache_proof(&self) -> Result<Option<u64>, RangeError> {
@@ -533,8 +534,7 @@ impl<D: BlockDevice> ReadAt for FatReadView<'_, D> {
     fn identity(&self) -> FileIdentity { self.map.identity() }
     fn len(&self) -> u64 { self.map.len() }
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, RangeError> {
-        let mut dev = self.volume.device.lock();
-        read_mapped(&mut dev, self.map, offset, output)
+        read_mapped(&self.volume.device, self.map, offset, output)
     }
 }
 
@@ -543,8 +543,7 @@ impl<D: BlockDevice> ReadAt for FatReadSource<D> {
     fn identity(&self) -> FileIdentity { self.map.identity() }
     fn len(&self) -> u64 { self.map.len() }
     fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, RangeError> {
-        let mut dev = self.device.lock();
-        read_mapped(&mut dev, &self.map, offset, output)
+        read_mapped(&self.device, &self.map, offset, output)
     }
 }
 

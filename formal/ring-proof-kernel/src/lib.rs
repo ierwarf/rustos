@@ -396,8 +396,6 @@ mod retirement_ack_concurrency;
 #[cfg(test)]
 mod heartbeat_start_concurrency;
 #[cfg(test)]
-mod procd_queue_concurrency;
-#[cfg(test)]
 mod device_buffer_custody_concurrency;
 #[cfg(test)]
 mod gpu_pool_lease_concurrency;
@@ -579,8 +577,6 @@ mod compat_read_proof_live_concurrency;
 mod compat_pager_control_request_concurrency;
 #[cfg(test)]
 mod compat_region_admission_concurrency;
-#[cfg(test)]
-mod svc2_procd_executor_gate_concurrency;
 #[cfg(test)]
 mod svc_pipeline_concurrency;
 #[cfg(test)]

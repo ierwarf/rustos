@@ -121,7 +121,13 @@ impl Transactions {
 
     pub(crate) fn finish(&mut self, key: TransactionKey, outcome: Outcome) {
         if let Some(record) = self.records.iter_mut().find(|record| record.key == key) {
-            record.outcome = outcome;
+            // A late progress record cannot reopen a terminal intent or
+            // turn an admitted operation back into dispatchable queue work.
+            if matches!(record.outcome, Outcome::Queued | Outcome::Admitted)
+                && !matches!(outcome, Outcome::Queued)
+            {
+                record.outcome = outcome;
+            }
         }
     }
 }
@@ -152,7 +158,11 @@ mod tests {
         assert_eq!((outcome, fresh), (Outcome::Queued, true));
         table.finish(key, Outcome::Admitted);
         assert_eq!(table.admit(41, req, 2, false).unwrap().1, Outcome::Admitted);
+        table.finish(key, Outcome::Queued);
+        assert_eq!(table.outcome(key), Some(Outcome::Admitted));
         table.finish(key, Outcome::Finished(Ok(())));
+        table.finish(key, Outcome::Admitted);
+        table.finish(key, Outcome::Unknown);
         let mut query = req;
         query.flags = REQUEST_FLAG_QUERY;
         query.deadline_ns = 999;

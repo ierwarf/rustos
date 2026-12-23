@@ -87,8 +87,11 @@ impl<const N: usize> Lane<N> {
     }
 }
 
-static COLD: Lane<2> = Lane::new();
-static WARM: Lane<1> = Lane::new();
+// One outstanding cold read per pagerd fault worker (main + three helpers).
+// A smaller lane refuses concurrent faults even with idle FAT readers.
+static COLD: Lane<4> = Lane::new();
+// One slot per concurrent pagerd warm stream; no borrowing from COLD.
+static WARM: Lane<2> = Lane::new();
 
 pub(super) fn ensure_started() -> Result<(), i64> {
     COLD.ensure_started(cold_entry)

@@ -28,7 +28,7 @@ use rustos_user_abi::syscall::{
     RustosIpcWaitServiceEndpointArgs, RustosSchedulingContextAuthority,
     RustosSmpQualificationBindArgs, COMMERCIAL_MAX_PROTOCOL_ABI_VERSION,
     COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR, COMMERCIAL_MAX_ROOTD_OP_READINESS_SIGNAL,
-    COMMERCIAL_MAX_ROOTD_OP_SCHEDULING_CONTEXT_GRANT, IPC_SERVICE_LOADERD, IPC_SERVICE_ROOTD,
+    IPC_SERVICE_LOADERD, IPC_SERVICE_ROOTD,
     IPC_SERVICE_UISERVER, IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION, LOADER_OP_ACTIVATE,
     LOADER_OP_SPAWN_EXEC, LOADER_REQUEST_ABI_VERSION, LOADER_SPAWN_FLAG_DEFER_START,
     SMP_QUALIFICATION_BIND_ABI_VERSION, SYS_RUSTOS_IPC_CALL_BOUNDED,
@@ -46,6 +46,8 @@ use super::{
     UI_SERVER_TASK_WEIGHT_MICROS,
 };
 use super::{BrokerState, LaunchEntry, RunningProcess};
+use crate::launch_pool::{Event, LAUNCH_WORKER_RETRY_BACKOFF};
+use crate::launch_worker::{LaunchId, LaunchProgress};
 
 #[path = "exit_watch.rs"]
 mod exit_watch;
@@ -157,7 +159,7 @@ pub(super) fn launch_calls() -> crate::launch_worker::LaunchCalls {
 /// The console session is allocated on this side because it is `BrokerState`,
 /// and because a session that exists before the child does is what lets the
 /// compositor show the window while the image is still loading.
-pub(super) fn begin_tracked_launch(state: &mut BrokerState, entry: LaunchEntry) -> Result<(), i32> {
+pub(super) fn begin_tracked_launch(state: &mut BrokerState, entry: LaunchEntry) -> Result<LaunchId, i32> {
     begin_tracked_launch_inner(state, entry, None, None, None)
 }
 
@@ -168,7 +170,12 @@ pub(super) fn begin_rpc_launch(
     deadline: Instant,
     deadline_ns: u64,
 ) -> Result<(), i32> {
-    begin_tracked_launch_inner(state, entry, Some(key), Some(deadline), Some(deadline_ns))
+    if state.runtime_transactions.outcome(key) != Some(crate::runtime_transactions::Outcome::Queued)
+        || state.launches.owns_rpc(key)
+    {
+        return Err(libc::EALREADY);
+    }
+    begin_tracked_launch_inner(state, entry, Some(key), Some(deadline), Some(deadline_ns)).map(|_| ())
 }
 
 fn begin_tracked_launch_inner(
@@ -177,8 +184,8 @@ fn begin_tracked_launch_inner(
     rpc_transaction: Option<crate::runtime_transactions::TransactionKey>,
     deadline: Option<Instant>,
     deadline_ns: Option<u64>,
-) -> Result<(), i32> {
-    if state.launch_in_flight.is_some() {
+) -> Result<LaunchId, i32> {
+    if state.launches.conflicts(&entry.package_id, &entry.desktop_file_id) {
         return Err(libc::EBUSY);
     }
     if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -192,7 +199,7 @@ fn begin_tracked_launch_inner(
     // The old inline fallback could block the compositor/control loop behind
     // loader, VFS or rootd IPC for an entire bootstrap timeout. A missing
     // worker now fails the launch explicitly; recovery policy owns retry.
-    if state.launch_worker.is_none() {
+    if !state.launches.has_capacity() {
         return Err(libc::EAGAIN);
     }
     boot_line(
@@ -234,150 +241,85 @@ fn begin_tracked_launch_inner(
         release_failed_session(state, session_handle);
         return Err(libc::ETIMEDOUT);
     }
-    let submitted = state
-        .launch_worker
-        .as_ref()
-        .map(|worker| {
-            worker.submit(crate::launch_worker::LaunchJob {
-                entry,
-                qualification_contract,
-                session_handle,
-                is_ui_server,
-                deadline,
-                deadline_ns,
-                report_started: rpc_transaction.is_some(),
-            })
-        })
-        .unwrap_or(Err(libc::EPIPE));
-    if let Err(errno) = submitted {
+    let submitted = state.launches.submit(in_flight, crate::launch_worker::LaunchJob {
+        entry,
+        qualification_contract,
+        session_handle,
+        is_ui_server,
+        deadline,
+        deadline_ns,
+        report_started: rpc_transaction.is_some(),
+    });
+    if submitted.is_err() {
         release_failed_session(state, session_handle);
-        return Err(errno);
     }
-    state.launch_in_flight = Some(in_flight);
-    Ok(())
+    submitted
 }
 
-/// Apply whatever the launch worker has reported. Returns whether anything was
-/// applied, so the loop knows this pass did work.
-///
-/// # Why the record happens here and not in the worker
-/// A child that becomes runnable before runtimed owns its pid is unsupervised:
-/// it can exit into a reaper that has never heard of it. The worker therefore
-/// blocks after creating the suspended child and does not activate it until
-/// this function has answered. Running the launch off the loop changed where
-/// the blocking calls happen, not that ordering.
-// timing(backoff): retry spacing after the launch worker thread could not be created
-const LAUNCH_WORKER_RETRY_BACKOFF: Duration = Duration::from_millis(500);
-/// Worker progress records applied per loop turn. A launch emits three, so
-/// this serves several launches' records while still returning to the session
-/// endpoint and the socket every turn.
 const LAUNCH_PROGRESS_BUDGET: usize = 8;
 
-/// Workers are an optimization of the blocking boundary, not an ephemeral
-/// startup resource. A transient EAGAIN at boot must not permanently disable
-/// every desktop launch; a disconnected result channel must not strand the
-/// recorded suspended child and the sole launch-in-flight slot.
+/// Apply whatever the launch worker has reported. The broker serializes
+/// PID custody and replay publication, never the blocking loader calls.
 pub(super) fn service_launch_worker(state: &mut BrokerState) -> crate::turn::Served {
-    let mut applied = false;
-    let mut handled = 0_usize;
-    if state.launch_worker.is_none() {
-        if state
-            .launch_worker_retry_at
-            .is_none_or(|due| Instant::now() >= due)
-        {
-            state.launch_worker_retry_at = Some(Instant::now() + LAUNCH_WORKER_RETRY_BACKOFF);
-            state.launch_worker = crate::launch_worker::start(launch_calls());
-            if state.launch_worker.is_some() {
-                debug_line("runtimed: launch worker recovered");
-                applied = true;
-            }
-        }
-        if state.launch_worker.is_none() {
-            return applied.into();
-        }
-    }
-    loop {
-        if handled == LAUNCH_PROGRESS_BUDGET {
-            // Budget spent with progress possibly still queued: the loop takes
-            // another turn without parking, so other sources get their share.
-            return crate::turn::Served { did_work: true, more: true };
-        }
-        let Some(worker) = state.launch_worker.as_ref() else {
-            return applied.into();
+    for handled in 0..LAUNCH_PROGRESS_BUDGET {
+        let Some(event) = state.launches.poll() else {
+            return (handled != 0).into();
         };
-        let Some(progress) = worker.poll() else {
-            if worker.disconnected() {
-                // All queued progress records are drained before try_recv can
-                // report Disconnected. A recorded child that has no terminal
-                // outcome must be retired before its session charge is refunded
-                // and its launch slot is made available for a new attempt.
-                let recorded = state
-                    .launch_in_flight
-                    .as_ref()
-                    .and_then(|flight| flight.recorded_pid);
-                state.launch_worker = None;
-                state.launch_worker_retry_at = Some(Instant::now() + LAUNCH_WORKER_RETRY_BACKOFF);
-                debug_line("runtimed: launch worker disconnected; retiring in-flight launch");
-                if let Some(pid) = recorded {
-                    // Keep procd cleanup off the sole session receiver too.
+        match event {
+            Event::Recovered => debug_line("runtimed: launch worker recovered"),
+            Event::Disconnected(id) => {
+                debug_line("runtimed: launch worker disconnected; retiring its flight");
+                let Some(id) = id else { continue };
+                let recorded = state.launches.flight_mut(id).and_then(|f| f.recorded_pid);
+                if let Some(pid) = recorded.filter(|pid| owns_record(state, id, *pid)) {
                     record_unretired_pid(pid);
                 }
-                if state.launch_in_flight.is_some() {
-                    finish_tracked_launch(state, recorded, Err(libc::EOWNERDEAD));
-                }
-                return true.into();
+                finish_tracked_launch(state, id, recorded, Err(libc::EOWNERDEAD));
             }
-            return applied.into();
-        };
-        applied = true;
-        handled += 1;
-        match progress {
-            crate::launch_worker::LaunchProgress::Started => {
-                if let Some(key) = state
-                    .launch_in_flight
-                    .as_ref()
-                    .and_then(|flight| flight.rpc_transaction)
-                {
-                    state
-                        .runtime_transactions
-                        .finish(key, crate::runtime_transactions::Outcome::Admitted);
+            Event::Progress(id, LaunchProgress::Started) => {
+                if let Some(key) = state.launches.flight_mut(id).and_then(|f| f.rpc_transaction) {
+                    state.runtime_transactions.finish(key, crate::runtime_transactions::Outcome::Admitted);
                 }
             }
-            crate::launch_worker::LaunchProgress::Spawned { pid, record_ack } => {
-                record_spawned_launch(state, pid, record_ack);
+            Event::Progress(id, LaunchProgress::Spawned { pid, record_ack }) => {
+                record_spawned_launch(state, id, pid, record_ack);
             }
-            crate::launch_worker::LaunchProgress::Finished { pid, result } => {
-                finish_tracked_launch(state, pid, result);
+            Event::Progress(id, LaunchProgress::Finished { pid, result }) => {
+                finish_tracked_launch(state, id, pid, result);
             }
         }
     }
+    crate::turn::Served { did_work: true, more: true }
+}
+
+fn owns_record(state: &BrokerState, id: LaunchId, pid: i32) -> bool {
+    state.running.get(&pid).is_some_and(|process| process.pending_launch == Some(id))
 }
 
 fn record_spawned_launch(
     state: &mut BrokerState,
+    id: LaunchId,
     pid: i32,
     record_ack: std::sync::mpsc::SyncSender<crate::launch_worker::RecordAck>,
 ) {
-    // The old generation may have exited after the turn's reap phase but
-    // before loaderd returned a newly reused PID. Settle its terminal record
-    // before admitting the suspended successor into the PID-keyed table.
-    let Some(in_flight) = state.launch_in_flight.as_ref() else {
-        // Nothing is in flight, so this child has no owner here. Refusing it is
-        // what makes the worker retire it rather than activate an orphan.
+    let Some(in_flight) = state.launches.flight_mut(id) else {
         let _ = record_ack.try_send(crate::launch_worker::RecordAck::Duplicate);
         return;
     };
-    if state.running.contains_key(&pid) {
+    // No new launch may appropriate a live PID or an unsettled generation.
+    if in_flight.recorded_pid.is_some() || state.running.contains_key(&pid)
+        || UNRETIRED.contains(pid) || exit_watch::identity(pid).is_some()
+    {
         let _ = record_ack.try_send(crate::launch_worker::RecordAck::Duplicate);
         return;
     }
     if let Some(token) = in_flight.session_handle {
-        // Retain cancellation custody before letting the worker ask rootd
-        // for admission. An idempotent release writes a tombstone even when
-        // no charge reached rootd, so a late/missing ACK cannot leak a charge.
+        // Retain refund custody before the worker can charge. The worker
+        // installs the nonce before enrolling the exit watch or activating.
         state.charged_sessions.insert(token);
     }
     let record = RunningProcess {
+        pending_launch: Some(id),
         pid,
         package_id: in_flight.package_id.clone(),
         desktop_file_id: in_flight.desktop_file_id.clone(),
@@ -387,10 +329,8 @@ fn record_spawned_launch(
         restart: in_flight.restart,
         logical_admin: in_flight.logical_admin,
     };
+    in_flight.recorded_pid = Some(pid);
     super::session::insert_running_process(state, record);
-    if let Some(in_flight) = state.launch_in_flight.as_mut() {
-        in_flight.recorded_pid = Some(pid);
-    }
     boot_line(format!("runtimed: spawned pid={pid}").as_str());
     // A failed send means the worker already timed out and will retire the
     // child; the queued Finished(Err) then removes this exact record and
@@ -398,24 +338,29 @@ fn record_spawned_launch(
     let _ = record_ack.try_send(crate::launch_worker::RecordAck::Recorded);
 }
 
-fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Result<(), i32>) {
-    let Some(in_flight) = state.launch_in_flight.take() else {
+fn finish_tracked_launch(state: &mut BrokerState, id: LaunchId, pid: Option<i32>, result: Result<(), i32>) {
+    let Some(in_flight) = state.launches.take(id) else {
         return;
     };
-    // A launch failure is not permission to replace a child whose kill
-    // was refused. Keep the intent unknown until explicit reconciliation.
-    let result = match (pid, result) {
-        (Some(pid), Err(_)) if UNRETIRED.contains(pid) => Err(libc::EOWNERDEAD),
-        (_, result) => result,
+    let owned_pid = in_flight.recorded_pid.filter(|pid| owns_record(state, id, *pid));
+    // A failed kill or a contradictory terminal record cannot authorize a
+    // replacement. Retire only this job's still-owned child, not the supplied
+    // PID (which could identify another worker's child).
+    let valid_reply = match in_flight.recorded_pid {
+        Some(recorded) => pid == Some(recorded),
+        None => result.is_err(), // Failure may precede the record handshake.
     };
-    if let Some(key) = in_flight.rpc_transaction {
-        let outcome = match result {
-            Err(libc::EOWNERDEAD) => crate::runtime_transactions::Outcome::Unknown,
-            result => crate::runtime_transactions::Outcome::Finished(result),
-        };
-        state.runtime_transactions.finish(key, outcome);
-    }
-    super::kvm_launch_desktop::report_completion(state, in_flight.desktop_file_id.as_str(), result);
+    let result = if !valid_reply {
+        if let Some(owned) = owned_pid {
+            record_unretired_pid(owned);
+        }
+        Err(libc::EOWNERDEAD)
+    } else if result.is_err() && pid.is_some_and(|pid| UNRETIRED.contains(pid)) {
+        Err(libc::EOWNERDEAD)
+    } else {
+        result
+    };
+    let reaped = in_flight.recorded_pid.is_some() && owned_pid.is_none();
     match result {
         Ok(()) => {
             debug_line(
@@ -437,8 +382,7 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
             );
             // Reaping runs before worker progress. A short-lived child may
             // already have left a retry deadline and released its session.
-            if in_flight.recorded_pid == pid
-                && pid.is_some_and(|recorded| state.running.contains_key(&recorded))
+            if owned_pid.is_some_and(|recorded| state.running.commit_launch(recorded, id))
             {
                 state.retry_after.remove(in_flight.desktop_file_id.as_str());
                 state.launch_failure_counts.remove(in_flight.desktop_file_id.as_str());
@@ -457,16 +401,13 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
             }
         }
         Err(errno) => {
-            // Drop the record only if this loop made one. A failure before the
-            // record leaves nothing to remove, and removing a pid the loop
-            // never inserted would take somebody else's.
-            if let Some(recorded) = in_flight
-                .recorded_pid
-                .filter(|recorded| Some(*recorded) == pid)
-            {
+            if let Some(recorded) = owned_pid {
                 super::session::remove_running_process(state, recorded);
             }
-            release_failed_child_session(state, pid, in_flight.session_handle);
+            // An early exact exit already consumed the session and refund.
+            if !reaped {
+                release_failed_child_session(state, owned_pid, in_flight.session_handle);
+            }
             if in_flight.rpc_transaction.is_some() {
                 debug_line(
                     format!(
@@ -499,7 +440,8 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
                 state
                     .launch_failure_counts
                     .remove(in_flight.desktop_file_id.as_str());
-            } else {
+            } else if !in_flight.restart || !reaped {
+                // For an early exit the reaper already scheduled a restart.
                 observability_client::error!(
                     "runtimed",
                     service,
@@ -516,6 +458,16 @@ fn finish_tracked_launch(state: &mut BrokerState, pid: Option<i32>, result: Resu
             }
         }
     }
+    // Publish replay and diagnostic results only after the membership,
+    // dependency, retry and refund decisions for this job are final.
+    if let Some(key) = in_flight.rpc_transaction {
+        let outcome = match result {
+            Err(libc::EOWNERDEAD) => crate::runtime_transactions::Outcome::Unknown,
+            result => crate::runtime_transactions::Outcome::Finished(result),
+        };
+        state.runtime_transactions.finish(key, outcome);
+    }
+    super::kvm_launch_desktop::report_completion(state, id, result);
 }
 
 pub(super) fn spawn_tracked_process(
@@ -587,6 +539,10 @@ pub(super) fn spawn_tracked_process(
         )
         .as_str(),
     );
+    if state.running.contains_key(&pid) || UNRETIRED.contains(pid) || exit_watch::identity(pid).is_some() {
+        release_failed_session(state, session_handle);
+        return Err(libc::EOWNERDEAD);
+    }
     if is_ui_server {
         if let Err(err) =
             report_rootd_service_lease(IPC_SERVICE_UISERVER, entry.exec.as_str(), pid, None)
@@ -598,11 +554,6 @@ pub(super) fn spawn_tracked_process(
     }
     let desktop_file_id = entry.desktop_file_id.clone();
     let inserted_session_handle = session_handle.unwrap_or(0);
-    if state.running.contains_key(&pid) {
-        let errno = retire_launch_failure(state, pid, "duplicate-pid", libc::EEXIST);
-        release_failed_child_session(state, Some(pid), session_handle);
-        return Err(errno);
-    }
     if let Some(token) = session_handle {
         // Match the off-loop path: it owns cancellation even if the
         // canonical charge committed but its reply was lost.
@@ -616,6 +567,7 @@ pub(super) fn spawn_tracked_process(
     super::session::insert_running_process(
         state,
         RunningProcess {
+            pending_launch: None,
             pid,
             package_id: entry.package_id,
             desktop_file_id: entry.desktop_file_id,
@@ -1005,7 +957,7 @@ fn retire_failed_spawn_or_abort(pid: i32, stage: &str) {
     let watch = if matches!(stage, "smp-qualification-bind" | "loader-activate" | "endpoint-wait") {
         // These failures follow successful enrollment.
         exit_watch::identity(pid)
-    } else if !matches!(stage, "duplicate-pid" | "exit-watch-enroll") {
+    } else if stage != "exit-watch-enroll" {
         // Before activation, try to retain the same evidence. If the
         // watch registry itself refuses, the child has never been activated.
         exit_watch::enroll(pid).ok().and_then(|()| exit_watch::identity(pid))
@@ -1147,7 +1099,11 @@ pub(super) fn reap_children(state: &mut BrokerState) -> super::turn::Served {
 }
 
 fn reap_terminal_batch(state: &mut BrokerState) -> super::turn::Served {
-    let exit_watch::ExitBatch { exited, more } = exit_watch::take();
+    apply_terminal_batch(state, exit_watch::take())
+}
+
+fn apply_terminal_batch(state: &mut BrokerState, batch: exit_watch::ExitBatch) -> super::turn::Served {
+    let exit_watch::ExitBatch { exited, more } = batch;
     let mut reaped_any = false;
     for (watch, status) in exited {
         let pid = watch.pid;
@@ -1233,11 +1189,7 @@ pub(super) fn next_idle_delay(
         (!state.qualification_catalog_resolved)
             .then_some(state.qualification_catalog_retry_after)
             .flatten(),
-        state
-            .launch_worker
-            .is_none()
-            .then_some(state.launch_worker_retry_at)
-            .flatten(),
+        state.launches.retry_deadline(),
         state
             .terminate_worker
             .is_none()

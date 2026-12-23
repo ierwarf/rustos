@@ -20,6 +20,9 @@ use crate::cursor_sprites::{
 };
 use crate::simd;
 
+mod cursor_preparation;
+pub(crate) use cursor_preparation::CursorPreparation;
+
 const COLOR_CURSOR_BLUE: u32 = 0x000e_2678;
 const COLOR_CURSOR_WHITE: u32 = 0x00ec_faff;
 const CURSOR_ROTATION_FP: i32 = 1024;
@@ -498,10 +501,25 @@ type CursorRasterKey = (usize, i32, i32);
 const CURSOR_CACHE_ENTRIES: usize = 8;
 const CURSOR_RASTER_PIXELS: usize = CURSOR_TEXTURE_SIZE * CURSOR_TEXTURE_SIZE;
 
+#[derive(Default)]
 struct CursorRasterCache {
     keys: [Option<CursorRasterKey>; CURSOR_CACHE_ENTRIES],
     next: usize,
-    pixels: Vec<u32>,
+    pixels: [Vec<u32>; CURSOR_CACHE_ENTRIES],
+}
+
+impl CursorRasterCache {
+    fn get_or_paint(&mut self, key: CursorRasterKey, paint: impl FnOnce(&mut Vec<u32>)) -> &[u32] {
+        if let Some(slot) = self.keys.iter().position(|&k| k == Some(key)) {
+            return &self.pixels[slot];
+        }
+        let slot = self.next;
+        self.keys[slot] = None;
+        paint(&mut self.pixels[slot]);
+        self.keys[slot] = Some(key);
+        self.next = (slot + 1) % CURSOR_CACHE_ENTRIES;
+        &self.pixels[slot]
+    }
 }
 
 static CURSOR_RASTER_CACHE: std::sync::Mutex<Option<CursorRasterCache>> =
@@ -545,21 +563,8 @@ pub(crate) fn render_cursor_bgra_strided(
     // A concurrent scene builder must not park the presentation owner on a
     // cache lock. An exact bounded raster is safe even without a cache hit.
     if let Ok(mut cache) = CURSOR_RASTER_CACHE.try_lock() {
-        let cache = cache.get_or_insert_with(|| CursorRasterCache {
-            keys: [None; CURSOR_CACHE_ENTRIES],
-            next: 0,
-            pixels: vec![0; CURSOR_CACHE_ENTRIES * CURSOR_RASTER_PIXELS],
-        });
-        let hit = cache.keys.iter().position(|&k| k == Some(key));
-        let slot = hit.unwrap_or(cache.next);
-        let from = slot * CURSOR_RASTER_PIXELS;
-        let cached = &mut cache.pixels[from..from + CURSOR_RASTER_PIXELS];
-        if hit.is_none() {
-            cache.keys[slot] = None;
-            rasterize_cursor_bgra(cached, CURSOR_TEXTURE_SIZE, key);
-            cache.keys[slot] = Some(key);
-            cache.next = (slot + 1) % CURSOR_CACHE_ENTRIES;
-        }
+        let cache = cache.get_or_insert_with(CursorRasterCache::default);
+        let cached = cache.get_or_paint(key, |pixels| rasterize_packed_cursor(pixels, key));
         if stride_pixels == CURSOR_TEXTURE_SIZE {
             simd::copy_u32s(cached, &mut pixels[..required]);
         } else {
@@ -573,6 +578,12 @@ pub(crate) fn render_cursor_bgra_strided(
     }
     rasterize_cursor_bgra(pixels, stride_pixels, key);
     true
+}
+
+fn rasterize_packed_cursor(pixels: &mut Vec<u32>, key: CursorRasterKey) {
+    // Allocate on the first miss in each slot, not all eight at first present.
+    pixels.resize(CURSOR_RASTER_PIXELS, 0);
+    rasterize_cursor_bgra(pixels, CURSOR_TEXTURE_SIZE, key);
 }
 
 fn rasterize_cursor_bgra(

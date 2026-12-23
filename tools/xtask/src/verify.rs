@@ -109,7 +109,7 @@ const HOST_TEST_ARGS: &[&str] = &[
     "test",
     "--workspace",
     "--features",
-    "rootd/host-test,procd/host-test",
+    "rootd/host-test",
 ];
 
 const FAILURE_TAIL_LINES: usize = 120;
@@ -298,7 +298,7 @@ mod tests {
             .position(|arg| *arg == "--features")
             .unwrap()
             + 1];
-        for package in ["rootd", "procd"] {
+        for package in ["rootd"] {
             let text =
                 fs::read_to_string(root.join(format!("services/{package}/Cargo.toml"))).unwrap();
             let manifest: toml::Value = toml::from_str(&text).unwrap();

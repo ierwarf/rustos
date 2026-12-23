@@ -59,18 +59,19 @@ pub(crate) const WINDOW_BYTES: usize = BLOCK_BROKER_MAX_IO_BYTES;
 pub(crate) const COMPLETION_TIMEOUT: Duration =
     Duration::from_millis(rustos_user_abi::timeouts::STORAGED_COMPLETION_CEILING_MS);
 
-/// Cached plus in-flight windows (12 MiB). Streamed data is marked evict-first
-/// once consumed, so this bounds read-ahead, not the working set.
-const WINDOW_LIMIT: usize = 192;
+/// Upper bound, not a preallocation. Partial-window demand reads retain
+/// their working set while sequential streams turn over consumed windows.
+const WINDOW_LIMIT: usize = 128 * 1024 * 1024 / WINDOW_BYTES;
 /// Read-ahead and demand fetches together stay below the transport's 64 data
 /// slots so writes and flushes are never starved of a slot.
 const IN_FLIGHT_LIMIT: usize = 54;
 /// Speculative read-ahead stops below `IN_FLIGHT_LIMIT` so demand reads always
-/// retain dedicated headroom without competing behind queued read-ahead.
+/// retain 14 dedicated slots without competing behind queued read-ahead.
 const AHEAD_IN_FLIGHT_LIMIT: usize = 40;
 const _: () = assert!(AHEAD_IN_FLIGHT_LIMIT < IN_FLIGHT_LIMIT);
 const _: () = assert!(IN_FLIGHT_LIMIT < WINDOW_LIMIT);
 const STREAM_LIMIT: usize = 8;
+const _: () = assert!(STREAM_LIMIT <= AHEAD_IN_FLIGHT_LIMIT);
 const INITIAL_DEPTH: u64 = 8;
 const MAX_DEPTH: u64 = 48;
 /// Additive step when increasing `depth_cap` on a low-waste epoch (AIMD).
@@ -430,7 +431,9 @@ impl Inner {
     /// concurrently active sequential streams.
     fn effective_stream_depth(&self, stream: &Stream) -> u64 {
         let active = self.streams.iter().filter(|s| s.depth > 0).count().max(1) as u64;
-        let fair_share = (AHEAD_IN_FLIGHT_LIMIT as u64 / active).max(INITIAL_DEPTH);
+        // INITIAL_DEPTH is a stream's ramp-up target, not a reservation.
+        // Eight streams at that floor would compete for 64 of 40 tickets.
+        let fair_share = AHEAD_IN_FLIGHT_LIMIT as u64 / active;
         stream.depth.min(self.depth_cap).min(fair_share)
     }
 
@@ -438,12 +441,20 @@ impl Inner {
     fn bind(&mut self, geometry: Geometry) {
         if self.geometry != Some(geometry) {
             self.reset();
+            self.depth_cap = MAX_DEPTH;
+            self.epoch_used = 0;
+            self.epoch_wasted = 0;
             self.geometry = Some(geometry);
         }
     }
 
-    /// Plan one eviction without changing cache state. Demand fetches may
-    /// overcommit when every resident window is still in flight.
+    /// Plan one eviction without changing cache state. Already-consumed stream
+    /// windows carry `stamp == 0` so they are evicted before live demand or
+    /// unconsumed read-ahead windows (`stamp > 0`). Speculative read-ahead may
+    /// only evict consumed streaming windows (`stamp == 0`) or other
+    /// speculative windows (`ahead == true`), never hot demand working-set
+    /// entries. The ticket cap is smaller than the cache, so a full cache
+    /// always has a demand-eligible victim.
     fn eviction_candidate(&self, demand: bool) -> Result<Option<u64>, i32> {
         if self.windows.len() < WINDOW_LIMIT {
             return Ok(None);
@@ -451,7 +462,10 @@ impl Inner {
         let victim = self
             .windows
             .iter()
-            .filter(|(_, w)| matches!(w.state, State::Ready(_) | State::Failed(_)))
+            .filter(|(_, w)| {
+                matches!(w.state, State::Ready(_) | State::Failed(_))
+                    && (demand || w.stamp == 0 || w.ahead)
+            })
             .min_by_key(|(_, w)| w.stamp)
             .map(|(index, _)| *index);
         if victim.is_none() && !demand {
@@ -612,6 +626,7 @@ impl Engine {
         index: u64,
         demand: bool,
     ) -> Result<(), i32> {
+        debug_assert!(inner.in_flight < if demand { IN_FLIGHT_LIMIT } else { AHEAD_IN_FLIGHT_LIMIT });
         let geometry = inner.geometry.ok_or(libc::ESTALE)?;
         let (start, blocks) = geometry.window_extent(index);
         let byte_len = blocks as usize * geometry.block_size;
@@ -764,6 +779,11 @@ impl Engine {
                         inner.windows.remove(&index);
                         return Err(errno);
                     }
+                    // A staged read can span more windows than the remaining
+                    // demand headroom. Wait for the pump's capacity wakeup and
+                    // resume under the original deadline, without taking slots
+                    // reserved for writes or hiding transport errors.
+                    None if inner.in_flight >= IN_FLIGHT_LIMIT => ready = false,
                     None => {
                         self.submit(&mut inner, transport, index, true)?;
                         ready = false;
@@ -1079,7 +1099,7 @@ impl Engine {
             }
         }
         // Poll waited (reader-blocked) tickets first, then oldest-submitted
-        // speculative tickets in FIFO order to match DVM completion order.
+        // speculative tickets in submission order. DVM completions may reorder.
         scratch
             .batch
             .sort_unstable_by_key(|c| (!c.waited, c.submitted_seq));
@@ -1649,6 +1669,50 @@ mod tests {
     }
 
     #[test]
+    fn full_stream_table_shares_speculation_even_below_initial_depth() {
+        let engine = Engine::new();
+        let fake = Fake::default();
+        let mut inner = engine.lock();
+        inner.bind(geometry(STREAM_LIMIT as u64 * 64 * WINDOW_BLOCKS));
+        for n in 0..STREAM_LIMIT as u64 {
+            inner.streams.push(Stream {
+                id: n + 1,
+                contiguous_end: n * 64,
+                seen_ahead: 0,
+                last_window: n * 64,
+                ahead_end: n * 64,
+                depth: INITIAL_DEPTH,
+                run: 2,
+                stamp: n + 1,
+            });
+        }
+        for id in 1..=STREAM_LIMIT as u64 {
+            engine.read_ahead(&mut inner, &fake, id, false, TOP_UP_BATCH_LIMIT);
+        }
+        for stream in &inner.streams {
+            assert_eq!(
+                stream.ahead_end - stream.last_window,
+                (AHEAD_IN_FLIGHT_LIMIT / STREAM_LIMIT) as u64,
+            );
+        }
+    }
+
+    #[test]
+    fn demand_refills_after_capacity_wake_without_using_write_slots() {
+        let engine = Engine::new();
+        let fake = Fake::default();
+        let windows = IN_FLIGHT_LIMIT + 1;
+        let blocks = windows as u64 * WINDOW_BLOCKS;
+        let mut out = vec![0; windows * WINDOW_BYTES];
+        with_pump(&engine, &fake, || {
+            assert_eq!(engine.read(&fake, geometry(blocks), 0, blocks, &mut out), Ok(out.len()));
+        });
+        assert_eq!(engine.stats.in_flight_peak.load(Ordering::Relaxed), IN_FLIGHT_LIMIT as u64);
+        assert_eq!(fake.submitted().len(), windows);
+        expect_data(&out, 0, blocks);
+    }
+
+    #[test]
     fn random_reads_do_not_read_ahead() {
         let engine = Engine::new();
         let fake = Fake::default();
@@ -2151,5 +2215,64 @@ mod tests {
             engine.needs_top_up(),
             "top_up must retain topup_hint when more windows remain below target depth"
         );
+    }
+
+    #[test]
+    fn speculative_read_ahead_reserves_demand_slots_and_protects_demand_cache() {
+        let engine = Engine::new();
+        let limit = WINDOW_LIMIT as u64;
+        let geo = geometry((limit + 64) * WINDOW_BLOCKS);
+
+        // Fill cache exclusively with hot demand windows (ahead = false, stamp > 0).
+        for index in 0..limit {
+            engine.seed_ready(geo, index, vec![0; 1]);
+        }
+        {
+            let inner = engine.lock();
+            // Speculative read-ahead must refuse to evict hot demand entries.
+            assert_eq!(inner.eviction_candidate(false), Err(libc::EAGAIN));
+            // Demand fetch is still allowed to evict the oldest ready entry.
+            assert!(inner.eviction_candidate(true).unwrap().is_some());
+        }
+
+        // Verify a waited demand read does not globally stall sequential
+        // read-ahead; slot headroom is enforced by AHEAD_IN_FLIGHT_LIMIT.
+        let engine2 = Engine::new();
+        let fake2 = Fake::default();
+        let geo2 = geometry(128 * WINDOW_BLOCKS);
+        fake2.hold.store(true, Ordering::Relaxed);
+        {
+            let mut inner = engine2.lock();
+            inner.bind(geo2);
+            engine2.submit(&mut inner, &fake2, 50, true).unwrap();
+            assert_eq!(inner.in_flight, 1);
+            inner.streams.push(Stream {
+                id: 1,
+                contiguous_end: 0,
+                seen_ahead: 0,
+                last_window: 0,
+                ahead_end: 0,
+                depth: MAX_DEPTH,
+                run: 8,
+                stamp: 1,
+            });
+            engine2.topup_hint.store(true, Ordering::Relaxed);
+        }
+        let before = fake2.submitted().len();
+        engine2.top_up(&fake2);
+        let added = fake2.submitted().len() - before;
+        assert!(
+            added > 0 && added <= TOP_UP_BATCH_LIMIT,
+            "top_up must keep sequential read-ahead moving within batch limit (added={added})"
+        );
+        {
+            let inner = engine2.lock();
+            assert_eq!(inner.in_flight, 1 + added);
+            assert!(inner.in_flight <= AHEAD_IN_FLIGHT_LIMIT);
+        }
+        fake2.hold.store(false, Ordering::Relaxed);
+        let status = engine2.pump_once(&fake2, &mut PumpScratch::default());
+        assert!(status.progressed >= 1);
+        assert!(engine2.has_ready(50));
     }
 }

@@ -10,7 +10,7 @@
 //!
 //! The layout is a pure function of the sorted file list: directories first
 //! (depth-first, children by name), then every file as one contiguous run in
-//! path order, all timestamps zero. Verification does not trust the writer: it
+//! path order, fixed FAT epoch. Verification does not trust the writer: it
 //! mounts the result with `fatfs`, walks it, and compares each file's extents
 //! against its source.
 
@@ -388,7 +388,10 @@ fn push_short(
     out.extend_from_slice(&[0; 8]); // NT flags, creation time/date, access date
     let high = if kind == FatKind::Fat32 { (first_cluster >> 16) as u16 } else { 0 };
     out.extend_from_slice(&high.to_le_bytes());
-    out.extend_from_slice(&[0; 4]); // modification time/date
+    // A zero FAT date is invalid, not the epoch. Give even empty files a
+    // reproducible mtime that consumers can distinguish from an unset one.
+    out.extend_from_slice(&0_u16.to_le_bytes()); // midnight
+    out.extend_from_slice(&0x0021_u16.to_le_bytes()); // 1980-01-01
     out.extend_from_slice(&(first_cluster as u16).to_le_bytes());
     out.extend_from_slice(&size.to_le_bytes());
 }
@@ -783,6 +786,17 @@ mod tests {
         let kind = Geometry::parse(&boot).unwrap().kind;
         let result = populate(&image, &files).and_then(|()| verify(&path, &files));
         (temp, result, kind)
+    }
+
+    #[test]
+    fn short_entries_have_a_valid_reproducible_mtime() {
+        for kind in [FatKind::Fat16, FatKind::Fat32] {
+            for attr in [ATTR_ARCHIVE, ATTR_DIRECTORY] {
+                let mut entry = Vec::new();
+                push_short(&mut entry, b"SAMPLE     ", attr, 0, 0, kind);
+                assert_eq!(&entry[22..26], &[0, 0, 0x21, 0]);
+            }
+        }
     }
 
     #[test]

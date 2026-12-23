@@ -49,12 +49,15 @@ use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
     CommercialMaxProtocolRequest, StoragedBulkReadResponse,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED,
 };
 use vfsd::bulk_plan::{chunk_bytes, chunk_count, chunk_span, is_parallel_read, ChunkCursor};
 use vfsd::pool_start::PoolStart;
 use vfsd::snapshot_pipeline::{StageHost, StageStart, StageToken};
 
-use super::block::{call_storaged_bulk, storage_request};
+use super::block::{
+    call_storaged_bulk, call_storaged_read_staged, storage_request, ReadStage, ReadStageSlotGuard,
+};
 use super::futex_park::{futex_wait, futex_wake, PARK_BACKSTOP_NS};
 
 /// Helper threads; the caller is one more lane.
@@ -117,6 +120,8 @@ struct LaneJob {
     out_len: usize,
     /// End of the operation this read serves (`CLOCK_MONOTONIC` ns, 0 = none).
     operation_end_ns: u64,
+    /// Shared double-buffered read stage when running `DVM_BLOCK_READ_STAGED`.
+    stage: Option<alloc::sync::Arc<ReadStage>>,
 }
 
 // Loom supplies a non-const constructor for the same slot implementation.
@@ -172,6 +177,7 @@ pub(super) fn read_parallel(
         out_ptr: out.as_mut_ptr(),
         out_len: out.len(),
         operation_end_ns,
+        stage: None,
     };
     slot.with_job(&job, || {
         WORK.fetch_add(1, Ordering::Release);
@@ -183,6 +189,100 @@ pub(super) fn read_parallel(
     });
     let error = job.cursor.error();
     Some(if error == 0 { Ok(()) } else { Err(error) })
+}
+
+/// Reads `out` in `chunk_blocks` (`1 MiB`) pieces through the shared
+/// `ReadStage` (`STORAGED_READ_STAGE_SLOTS` disjoint slots): the caller holds
+/// `caller_slot` and helper lanes claim the remaining slots so a `4 MiB`
+/// snapshot window stays in flight in one wave. Degrades cleanly to fewer
+/// slots if helpers or job slots are unavailable.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_staged_parallel(
+    stage: &alloc::sync::Arc<ReadStage>,
+    caller_slot: ReadStageSlotGuard<'_>,
+    disk: u32,
+    generation: u64,
+    block_size: usize,
+    chunk_blocks: u64,
+    lba: u64,
+    out: &mut [u8],
+    wait_end_ns: u64,
+) -> Result<(), i32> {
+    let chunk_bytes = chunk_bytes(block_size, chunk_blocks).ok_or(super::EINVAL)?;
+    let cursor = ChunkCursor::new(chunk_count(out.len(), chunk_bytes)).ok_or(super::EINVAL)?;
+    let job = LaneJob {
+        cursor,
+        disk,
+        generation,
+        base_lba: lba,
+        block_size,
+        chunk_blocks,
+        chunk_bytes,
+        out_ptr: out.as_mut_ptr(),
+        out_len: out.len(),
+        operation_end_ns: wait_end_ns,
+        stage: Some(alloc::sync::Arc::clone(stage)),
+    };
+    let slot = if ensure_helpers() {
+        JOB_SLOTS_TABLE.iter().find_map(JobSlot::reserve)
+    } else {
+        None
+    };
+    if let Some(slot) = slot {
+        slot.with_job(&job, || {
+            WORK.fetch_add(1, Ordering::Release);
+            // Caller holds one slot; wake one helper per remaining stage slot
+            // (bounded by `HELPER_LANES`) so a 4 MiB window fills in one wave.
+            let extra_helpers =
+                rustos_user_abi::syscall::STORAGED_READ_STAGE_SLOTS
+                    .saturating_sub(1)
+                    .min(HELPER_LANES);
+            futex_wake(&WORK, extra_helpers);
+            let mut caller_request =
+                storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED);
+            run_staged_lane(&job, stage, &caller_slot, &mut caller_request);
+            job.cursor
+                .wait_until_finished(|word, expected| futex_wait(word, expected, PARK_NS));
+        });
+    } else {
+        let mut caller_request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED);
+        run_staged_lane(&job, stage, &caller_slot, &mut caller_request);
+    }
+    let error = job.cursor.error();
+    if error == 0 { Ok(()) } else { Err(error) }
+}
+
+fn run_staged_lane(
+    job: &LaneJob,
+    stage: &alloc::sync::Arc<ReadStage>,
+    stage_slot: &ReadStageSlotGuard<'_>,
+    request: &mut CommercialMaxProtocolRequest,
+) {
+    while let Some(index) = job.cursor.claim() {
+        let result = if job.cursor.error() == 0 {
+            let (offset, len) = chunk_span(index, job.chunk_bytes, job.out_len);
+            let chunk_lba = job.base_lba + index as u64 * job.chunk_blocks;
+            let block_count = (len / job.block_size) as u64;
+            // SAFETY: chunk indexes are claimed exactly once so lanes touch
+            // disjoint ranges of `out`, which stays borrowed until completion.
+            let chunk = unsafe { core::slice::from_raw_parts_mut(job.out_ptr.add(offset), len) };
+            call_storaged_read_staged(
+                stage,
+                stage_slot,
+                request,
+                job.disk,
+                job.generation,
+                chunk_lba,
+                block_count,
+                chunk,
+                job.operation_end_ns,
+            )
+        } else {
+            Ok(())
+        };
+        job.cursor
+            .complete_and_wake(result, |word| futex_wake(word, 1));
+    }
 }
 
 /// Claims and reads chunks of `job` until none are left.
@@ -239,9 +339,10 @@ extern "C" fn lane_entry() -> ! {
     let lane = NEXT_LANE.fetch_add(1, Ordering::AcqRel) % HELPER_LANES;
     // SAFETY: `lane` is unique to this helper (see `LaneResponse`).
     let response = unsafe { &mut *LANE_RESPONSES[lane].0.get() };
-    // Initialize the bulk-read request envelope once for this thread's fixed
-    // PID/TID instead of calling `SYS_GETTID` and zeroing 4 KiB per chunk.
-    let mut request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
+    // Initialize request envelopes once per helper thread so fixed PID/TID
+    // fields are reused instead of calling `SYS_GETTID` and zeroing 4 KiB per chunk.
+    let mut bulk_request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK);
+    let mut staged_request = storage_request(COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED);
     let mut demoted = false;
     loop {
         if !demoted && super::SNAPSHOT_WORKER_DEMOTED.load(Ordering::Acquire) {
@@ -253,8 +354,15 @@ extern "C" fn lane_entry() -> ! {
         for slot in &JOB_SLOTS_TABLE {
             if let Some(job) = slot.pin() {
                 if job.cursor.has_unclaimed() {
-                    run_lane(&job, &mut request, response);
-                    worked = true;
+                    if let Some(stage) = job.stage.as_ref() {
+                        if let Some(stage_slot) = stage.try_claim_slot() {
+                            run_staged_lane(&job, stage, &stage_slot, &mut staged_request);
+                            worked = true;
+                        }
+                    } else {
+                        run_lane(&job, &mut bulk_request, response);
+                        worked = true;
+                    }
                 }
             }
         }

@@ -98,12 +98,15 @@ struct QueuedRpcLaunch {
     peer: RuntimePeerCredentials,
     key: TransactionKey,
     deadline: Instant,
+    package_id: String,
+    desktop_file_id: String,
     runtime_deps: Vec<String>,
 }
 
 impl QueuedRpcLaunch {
-    fn dependencies_satisfied(&self, running: &std::collections::BTreeSet<String>, state: &BrokerState) -> bool {
-        super::catalog::runtime_deps_satisfied(&self.runtime_deps, running, &state.launched_once)
+    fn runnable(&self, running: &std::collections::BTreeSet<String>, state: &BrokerState) -> bool {
+        !state.launches.conflicts(&self.package_id, &self.desktop_file_id)
+            && super::catalog::runtime_deps_satisfied(&self.runtime_deps, running, &state.launched_once)
     }
 }
 
@@ -714,14 +717,15 @@ fn service_mutation(
                 let entry = resolve_rpc_launch(state, &request)?;
                 // A missing dependency waits for an event rather than making
                 // the client retry; runnable queued requests keep FIFO.
-                let must_queue = state.launch_in_flight.is_some()
+                let must_queue = !state.launches.has_capacity()
+                    || state.launches.conflicts(&entry.package_id, &entry.desktop_file_id)
                     || ((!entry.runtime_deps.is_empty() || !launch_queue.is_empty()) && {
                         let running = super::catalog::running_packages(state);
                         !super::catalog::runtime_deps_satisfied(
                             &entry.runtime_deps, &running, &state.launched_once,
                         ) || launch_queue
                             .iter()
-                            .any(|queued| queued.dependencies_satisfied(&running, state))
+                            .any(|queued| queued.runnable(&running, state))
                     });
                 if must_queue {
                     if launch_queue.len() >= MAX_QUEUED_RPC_LAUNCHES {
@@ -729,6 +733,8 @@ fn service_mutation(
                     }
                     launch_queue.push_back(QueuedRpcLaunch {
                         request, peer: client.peer, key, deadline: transaction_deadline,
+                        package_id: entry.package_id,
+                        desktop_file_id: entry.desktop_file_id,
                         runtime_deps: entry.runtime_deps,
                     });
                     return Ok(());
@@ -793,12 +799,13 @@ pub(super) fn service_queued_rpc_launches(connections: &mut RuntimeConnections, 
         }
     });
     let mut progress = before != queue.len();
+    if queue.is_empty() || !state.launches.has_capacity() { return progress; }
     let running = super::catalog::running_packages(state);
     for _ in 0..super::classes::SOCKET_REQUEST_BUDGET {
-        if state.launch_in_flight.is_some() || state.launch_worker.is_none() { break; }
+        if !state.launches.has_capacity() { break; }
         // FIFO among runnable entries; one waiting for a dependency never
         // holds back the others.
-        let Some(index) = queue.iter().position(|launch| launch.dependencies_satisfied(&running, state)) else { break };
+        let Some(index) = queue.iter().position(|launch| launch.runnable(&running, state)) else { break };
         let Some(launch) = queue.remove(index) else { break };
         let key = launch.key;
         let result = authorize_runtime_request(&launch.request, launch.peer, state).and_then(|()| {
@@ -815,6 +822,17 @@ pub(super) fn service_queued_rpc_launches(connections: &mut RuntimeConnections, 
                 &entry.runtime_deps, &running, &state.launched_once,
             ) {
                 return Err(libc::EAGAIN);
+            }
+            if state.launches.conflicts(&entry.package_id, &entry.desktop_file_id) {
+                // Resolution changed identity while queued. Keep the original
+                // transaction and FIFO position, but wait on the current owner.
+                queue.insert(index, QueuedRpcLaunch {
+                    package_id: entry.package_id,
+                    desktop_file_id: entry.desktop_file_id,
+                    runtime_deps: entry.runtime_deps,
+                    ..launch
+                });
+                return Ok(());
             }
             start_resolved_rpc_launch(
                 state, entry, key, launch.deadline, launch.request.transaction_deadline_ns,
@@ -901,11 +919,7 @@ fn ready_ack() -> RuntimeResponse {
 }
 
 pub(super) fn ensure_policy_launches(state: &mut BrokerState) -> bool {
-    // One supervisor transaction at a time. While a launch is in flight the
-    // loop still owns every decision about it - it records the pid and applies
-    // the outcome - but starting a second would mean two children racing for
-    // the same launch bookkeeping.
-    if state.launch_in_flight.is_some() || state.launch_entries.is_empty() {
+    if !state.launches.has_capacity() || state.launch_entries.is_empty() {
         return false;
     }
     let now = Instant::now();
@@ -918,12 +932,11 @@ pub(super) fn ensure_policy_launches(state: &mut BrokerState) -> bool {
             .values()
             .map(|program| program.desktop_file_id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        let running_packages = state
-            .running
-            .values()
-            .map(|program| program.package_id.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
+        let running_packages = super::catalog::running_packages(state);
         for (idx, entry) in state.launch_entries.iter().enumerate() {
+            if state.launches.conflicts(&entry.package_id, &entry.desktop_file_id) {
+                continue;
+            }
             if state
                 .permanent_launch_failures
                 .contains_key(entry.desktop_file_id.as_str())
@@ -1006,7 +1019,7 @@ pub(super) fn ensure_policy_launches(state: &mut BrokerState) -> bool {
         // compositor's parked graph wait - waits for this pass to end, and a
         // launch performed inline made that 149 ms.
         match super::spawn::begin_tracked_launch(state, entry.clone()) {
-            Ok(()) => {
+            Ok(_) => {
                 launched_any = true;
                 // The launch has not finished; the terminal bookkeeping is
                 // applied when the worker reports. `launched_once` is recorded
@@ -1293,7 +1306,7 @@ mod tests {
             std::sync::atomic::AtomicU64::new(0);
         OBSERVED_DEADLINE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut state = BrokerState {
-            launch_worker: crate::launch_worker::start(crate::launch_worker::LaunchCalls {
+            launches: crate::launch_pool::LaunchPool::new(crate::launch_worker::LaunchCalls {
                 spawn: |_, _, deadline_ns| {
                     OBSERVED_DEADLINE_NS.store(
                         deadline_ns.unwrap_or(0),
@@ -1385,11 +1398,104 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_launch_does_not_block_an_independent_rpc_or_admit_a_duplicate() {
+        use super::{Outcome, TransactionKey};
+        use std::sync::{Condvar, Mutex};
+
+        static RELEASE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+        static SPAWNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut calls = crate::spawn::launch_calls();
+        calls.spawn = |entry, _, _| {
+            SPAWNS.lock().unwrap().push(entry.package_id.clone());
+            Ok(match entry.package_id.as_str() {
+                "slow" => 101,
+                "fast" => 102,
+                "next" => 103,
+                "dependent" => 104,
+                _ => unreachable!(),
+            })
+        };
+        calls.bind_and_activate = |pid, _, _| {
+            if pid == 101 {
+                let (lock, ready) = &RELEASE;
+                let (released, _) = ready.wait_timeout_while(
+                    lock.lock().unwrap(), Duration::from_secs(10), |released| !*released,
+                ).unwrap();
+                assert!(*released, "the other lane never completed");
+            }
+            Ok(())
+        };
+        calls.retire = |_, _| panic!("no launch should fail");
+        let mut state = BrokerState {
+            launches: crate::launch_pool::LaunchPool::new(calls),
+            ..BrokerState::default()
+        };
+        state.running.insert(42, RunningProcess {
+            pending_launch: None, pid: 42, package_id: "admin".into(),
+            desktop_file_id: "admin.desktop".into(), display_name: "Admin".into(),
+            exec: "/admin".into(), session_handle: 0, restart: false, logical_admin: true,
+        });
+        let (_, mut connections) = test_connections();
+        let now = runtime_control::monotonic_nanos().unwrap();
+        let key = |id_lo| TransactionKey { peer_pid: 42, id_hi: now, id_lo };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (id, name) in [(1, "slow"), (1, "slow"), (2, "fast"), (3, "dependent"), (4, "next")] {
+            let deps = if name == "dependent" { vec!["slow".into()] } else { vec![] };
+            let program = test_program(name, deps);
+            let target = program.desktop_file_id.clone();
+            state.programs.insert(target.clone(), program);
+            let mut request = RuntimeRequest {
+                op: OP_REQUEST_LAUNCH_PATH, target_kind: crate::LAUNCH_TARGET_NEW_SESSION,
+                transaction_id_hi: now, transaction_id_lo: id,
+                transaction_deadline_ns: now + 10_000_000_000,
+                text_len: target.len() as u32, ..RuntimeRequest::default()
+            };
+            request.text[..target.len()].copy_from_slice(target.as_bytes());
+            let (mut remote, stream) = UnixStream::pair().unwrap();
+            let mut client = PendingRuntimeClient {
+                stream, request, peer: RuntimePeerCredentials { pid: 42 },
+                bytes_read: 0, deadline, permit: None,
+            };
+            super::service_mutation(&mut client, &mut state, now, &mut connections.launch_queue);
+            assert_eq!(read_ack(&mut remote).status, -libc::EINPROGRESS);
+        }
+        assert_eq!(state.launches.active().count(), 2);
+        assert_eq!(connections.launch_queue.len(), 2);
+        assert!(!state.launches.has_capacity());
+        let done = Some(Outcome::Finished(Ok(())));
+        while state.runtime_transactions.outcome(key(4)) != done || !state.running.contains_key(&101) {
+            assert!(Instant::now() < deadline, "independent launch stalled");
+            crate::spawn::service_launch_worker(&mut state);
+            super::service_queued_rpc_launches(&mut connections, &mut state);
+            std::thread::yield_now();
+        }
+        assert_eq!(state.runtime_transactions.outcome(key(1)), Some(Outcome::Admitted));
+        assert_eq!(state.runtime_transactions.outcome(key(2)), done);
+        assert_eq!(state.runtime_transactions.outcome(key(3)), Some(Outcome::Queued));
+        assert_eq!(connections.launch_queue.len(), 1);
+        assert!(!crate::catalog::running_packages(&state).contains("slow"));
+        assert!(!state.running.wire().programs.iter().any(|p| p.pid == 101));
+        *RELEASE.0.lock().unwrap() = true;
+        RELEASE.1.notify_one();
+        while state.runtime_transactions.outcome(key(3)) != done {
+            assert!(Instant::now() < deadline, "dependency did not resume");
+            crate::spawn::service_launch_worker(&mut state);
+            super::service_queued_rpc_launches(&mut connections, &mut state);
+            std::thread::yield_now();
+        }
+        assert_eq!(state.runtime_transactions.outcome(key(1)), done);
+        assert!(state.running.wire().programs.iter().any(|p| p.pid == 101));
+        let mut spawned = SPAWNS.lock().unwrap().clone();
+        spawned.sort();
+        assert_eq!(spawned, ["dependent", "fast", "next", "slow"]);
+    }
+
+    #[test]
     fn a_launch_missing_its_dependency_waits_and_resumes_when_the_dependency_appears() {
         use super::Outcome;
         let (_, mut connections) = test_connections();
         let mut state = BrokerState {
-            launch_worker: crate::launch_worker::start(crate::launch_worker::LaunchCalls {
+            launches: crate::launch_pool::LaunchPool::new(crate::launch_worker::LaunchCalls {
                 spawn: |_, _, _| Err(libc::ENOENT),
                 charge_session: |_, _, _| Ok(()),
                 report_lease: |_, _, _| Ok(()),
@@ -1453,7 +1559,7 @@ mod tests {
         use super::{Outcome, QueuedRpcLaunch};
         let (_, mut connections) = test_connections();
         let mut state = BrokerState {
-            launch_worker: crate::launch_worker::start(crate::launch_worker::LaunchCalls {
+            launches: crate::launch_pool::LaunchPool::new(crate::launch_worker::LaunchCalls {
                 spawn: |_, _, _| panic!("a stale dependency snapshot cannot authorize launch"),
                 charge_session: |_, _, _| unreachable!(),
                 report_lease: |_, _, _| unreachable!(),
@@ -1464,6 +1570,7 @@ mod tests {
             ..BrokerState::default()
         };
         state.running.insert(42, crate::RunningProcess {
+            pending_launch: None,
             pid: 42, package_id: "requester".into(), desktop_file_id: "requester.desktop".into(),
             display_name: "Requester".into(), exec: "/requester".into(),
             session_handle: 0, restart: false, logical_admin: true,
@@ -1488,11 +1595,13 @@ mod tests {
             peer: RuntimePeerCredentials { pid: 42 },
             key,
             deadline: Instant::now() + Duration::from_secs(5),
+            package_id: "app".into(),
+            desktop_file_id: "app.desktop".into(),
             runtime_deps: vec!["old".into()],
         });
         assert!(super::service_queued_rpc_launches(&mut connections, &mut state));
         assert_eq!(state.runtime_transactions.outcome(key), Some(Outcome::Finished(Err(libc::EAGAIN))));
-        assert!(state.launch_in_flight.is_none());
+        assert!(state.launches.active().next().is_none());
     }
 
     #[test]
@@ -1678,6 +1787,7 @@ mod tests {
             state.running.insert(
                 *pid,
                 RunningProcess {
+                    pending_launch: None,
                     pid: *pid,
                     package_id: format!("pkg{pid}"),
                     desktop_file_id: format!("pkg{pid}.desktop"),
@@ -2028,6 +2138,7 @@ mod tests {
         let peer = RuntimePeerCredentials { pid: 42 };
         connections.launch_queue.push_back(QueuedRpcLaunch {
             request, peer, key: first, deadline: Instant::now(), runtime_deps: Vec::new(),
+            package_id: "first".into(), desktop_file_id: "first.desktop".into(),
         });
         state.programs.insert(String::from("chrome.desktop"), test_program("chrome", Vec::new()));
         let mut request = request;
@@ -2054,7 +2165,7 @@ mod tests {
         assert_eq!(state.runtime_transactions.outcome(first), Some(Outcome::Finished(Err(libc::ETIMEDOUT))));
         assert_eq!(state.runtime_transactions.outcome(second_key), Some(Outcome::Finished(Err(libc::ETIMEDOUT))));
         assert!(connections.launch_queue.is_empty());
-        assert!(state.launch_in_flight.is_none());
+        assert!(state.launches.active().next().is_none());
     }
 
     #[test]

@@ -88,6 +88,7 @@ mod clean_cache;
 mod futex_park;
 mod fsync_lane;
 mod lane_threads;
+mod lookup_lane;
 mod devmgrd;
 mod early_system;
 mod control_profile;
@@ -269,6 +270,25 @@ fn reset_vfs_response_slot(op: u16, small: bool) -> *mut VfsIpcResponse {
     response
 }
 
+fn vfs_reply_len(request: &VfsIpcRequest, reply: &mut VfsIpcResponse) -> usize {
+    if request.wants_small_read_reply() {
+        if u64::from(reply.payload_len) > request.arg1 {
+            reply.status = EIO;
+        }
+        if reply.status != 0 { reply.payload_len = 0; }
+        rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES + reply.payload_len as usize
+    } else if request.wants_exact_control_reply() {
+        if reply.status != 0 { reply.payload_len = 0; }
+        vfs_exact_control_reply_len(request.op, reply.payload_len).unwrap_or_else(|| {
+            reply.status = EIO;
+            reply.payload_len = 0;
+            rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
+        })
+    } else {
+        size_of::<VfsIpcResponse>()
+    }
+}
+
 // Linux lseek whence constants
 // Linux open flags (x86_64)
 const O_DIRECTORY: u64 = 0o200000;
@@ -346,6 +366,11 @@ fn service_main() {
     if library_read_worker::ensure_started().is_err() {
         ipc::debug_line("vfsd: cold library worker admission deferred");
     }
+    // Workers may accept jobs only after successful demotion. Start them
+    // before the first cold lookup; admission retries a failed clone.
+    if lookup_lane::ensure_started().is_err() {
+        ipc::debug_line("vfsd: lookup worker admission deferred");
+    }
     // A System caller donates to the receive owner only
     // while its exact request is live; the snapshot worker retains bootstrap
     // class until it completes the terminal uiserver image reply.
@@ -363,12 +388,20 @@ enum Served {
 }
 
 fn receive_request(
+    state: &mut VfsState,
+    lookups: &mut lookup_lane::Owner,
     endpoint: u64,
     request: &mut MaybeUninit<VfsRecvBuffer>,
     reply_cap: &mut u64,
     sender_pid: &mut u64,
     sender_tid: &mut u64,
 ) -> i64 {
+    while lookups.active() {
+        lookups.drain(state, None);
+        if !lookups.active() { break; }
+        let received = lookup_lane::receive_notifiable(endpoint, request, reply_cap, sender_pid, sender_tid);
+        if received != -i64::from(EAGAIN) { return received; }
+    }
     // SAFETY: every output is exclusive and live for the whole blocking receive.
     unsafe {
         ipc::recv_with_sender(
@@ -383,6 +416,7 @@ fn receive_request(
 }
 
 fn serve(endpoint: u64, mut state: VfsState) {
+    let mut lookups = lookup_lane::Owner::default();
     let mut reply_failures = 0_u64;
     let mut lifecycle_drain_failures = 0_u64;
     let mut lifecycle = rustos_svc_runtime::lifecycle::DrainCursor::new();
@@ -399,6 +433,8 @@ fn serve(endpoint: u64, mut state: VfsState) {
     let mut commercial_response: CommercialMaxProtocolResponse;
     let mut linux_response: LinuxSyscallOffloadResponse;
     let mut received = receive_request(
+        &mut state,
+        &mut lookups,
         endpoint,
         &mut request,
         &mut reply_cap,
@@ -413,6 +449,8 @@ fn serve(endpoint: u64, mut state: VfsState) {
             // timing(backoff): fresh receive after an endpoint error; doubles from 1 ms to a 100 ms cap so a dead endpoint cannot become a 1 kHz poll
             rustos_svc_runtime::syscall::sleep_millis(receive_backoff.next_delay_ms());
             received = receive_request(
+                &mut state,
+                &mut lookups,
                 endpoint,
                 &mut request,
                 &mut reply_cap,
@@ -480,6 +518,11 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 // SAFETY: the complete all-integer header is initialized and
                 // lives in the 8-aligned receive buffer. The suffix is separate.
                 let request = unsafe { &*request.as_ptr().cast::<VfsIpcRequest>() };
+                let admitted = vfsd::vfs_request_flags_admitted(request.flags)
+                    && vfs_request_identity_admitted(request, sender_pid, sender_tid);
+                if admitted && lookups.active() {
+                    lookups.drain(&mut state, Some(request));
+                }
                 if !extra.is_empty() && !request.large_write_shape(extra.len()) {
                     let len = request.wants_exact_control_reply()
                         .then_some(rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES);
@@ -494,12 +537,12 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 {
                     // Compat forces this exact wire shape onto the queued
                     // transport. Do not delegate a legacy zero-end warm reply.
-                    let admitted = request.pid == sender_pid
+                    let pager_admitted = request.pid == sender_pid
                         && request.tid == sender_tid
                         && sender_tid != 0
                         && request.flags == 0
                         && ipc::validate_service_owner(IPC_SERVICE_PAGERD, sender_pid) >= 0;
-                    let result = if admitted {
+                    let result = if pager_admitted {
                         library_read_worker::enqueue(reply_cap, request)
                     } else {
                         Err(EACCES)
@@ -517,18 +560,13 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     // Bulk reads offload to a transient worker and reply with a
                     // transferred memfd handle, so they never join the fused turn.
                     Served::Settled(
-                        if !vfsd::vfs_request_flags_admitted(request.flags)
-                            || !vfs_request_identity_admitted(request, sender_pid, sender_tid)
-                        {
+                        if !admitted {
                             bulk_read_worker::reply_bulk_read_status(reply_cap, EACCES, 0, 0)
                         } else {
                             state.handle_vfs_bulk_read(reply_cap, request)
                         },
                     )
-                } else if request.op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC
-                    && vfsd::vfs_request_flags_admitted(request.flags)
-                    && vfs_request_identity_admitted(request, sender_pid, sender_tid)
-                {
+                } else if request.op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC && admitted {
                     // The device barrier of an fsync is served off this thread,
                     // so an unrelated request is not queued behind it. The
                     // lane owns the reply capability until the flush returns.
@@ -546,47 +584,21 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     }
                 } else {
                     turn = control_profile::Turn::begin(request);
-                    let small_read = request.wants_small_read_reply();
-                    let exact_control = request.wants_exact_control_reply();
-                    let response = reset_vfs_response_slot(request.op, small_read || exact_control);
-                    if !vfsd::vfs_request_flags_admitted(request.flags)
-                        || !vfs_request_identity_admitted(request, sender_pid, sender_tid)
-                    {
-                        // SAFETY: `response` is the exclusive static slot just reset by
-                        // reset_vfs_response_slot on this receive-owner thread.
-                        unsafe { (*response).status = EACCES };
+                    if admitted && lookups.submit(&state, endpoint, reply_cap, request, &mut turn) {
+                        Served::Settled(0)
                     } else {
-                        // SAFETY: `response` is the exclusive static slot just reset on this receive-owner
-                        // thread; no other reference to it exists while the handler runs.
-                        state.handle_vfs_request(
-                            request,
-                            (!extra.is_empty()).then_some(extra),
-                            unsafe { &mut *response },
-                        );
+                        let small = request.wants_small_read_reply() || request.wants_exact_control_reply();
+                        let response = reset_vfs_response_slot(request.op, small);
+                        // SAFETY: the receive owner reset the slot after draining
+                        // earlier turns. No worker can touch it.
+                        let reply = unsafe { &mut *response };
+                        if !admitted {
+                            reply.status = EACCES;
+                        } else {
+                            state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), reply);
+                        }
+                        Served::Reply(response.cast::<u8>(), vfs_reply_len(request, reply))
                     }
-                    let len = if small_read {
-                        // SAFETY: the receive owner still holds the only slot borrow.
-                        let reply = unsafe { &mut *response };
-                        if u64::from(reply.payload_len) > request.arg1 {
-                            reply.status = EIO;
-                        }
-                        if reply.status != 0 { reply.payload_len = 0; }
-                        rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES + reply.payload_len as usize
-                    } else if exact_control {
-                        // SAFETY: the receive owner still holds the only slot borrow.
-                        let reply = unsafe { &mut *response };
-                        if reply.status != 0 {
-                            reply.payload_len = 0;
-                        }
-                        vfs_exact_control_reply_len(request.op, reply.payload_len).unwrap_or_else(|| {
-                            reply.status = EIO;
-                            reply.payload_len = 0;
-                            rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
-                        })
-                    } else {
-                        size_of::<VfsIpcResponse>()
-                    };
-                    Served::Reply(response.cast::<u8>(), len)
                 }
             } else if received as usize == size_of::<CommercialMaxProtocolRequest>() {
                 // SAFETY: `received` equals size_of CommercialMaxProtocolRequest exactly; same
@@ -635,6 +647,19 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 )
             }
         };
+        // The fused receive is unbounded and cannot consume owner notifications.
+        // Keep it on the ordinary path only when no completion can be pending.
+        let served = match served {
+            Served::Reply(response, len) if lookups.active() => {
+                let start = turn.as_ref().map(|_| monotonic_nanos());
+                // SAFETY: the response is live until this call returns; the
+                // receive owner still owns this exact one-shot capability.
+                let status = unsafe { ipc::reply(reply_cap, response, len) };
+                if let Some((turn, start)) = turn.take().zip(start) { turn.finish(start, status); }
+                Served::Settled(status)
+            }
+            other => other,
+        };
         received = match served {
             Served::Settled(reply) => {
                 if reply < 0 {
@@ -647,6 +672,8 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     }
                 }
                 receive_request(
+                    &mut state,
+                    &mut lookups,
                     endpoint,
                     &mut request,
                     &mut reply_cap,
@@ -679,6 +706,8 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 }
                 if next < 0 {
                     receive_request(
+                        &mut state,
+                        &mut lookups,
                         endpoint,
                         &mut request,
                         &mut reply_cap,
@@ -1028,6 +1057,8 @@ struct RemoteHandle {
     node: u64,
     cursor: u64,
     len: u64,
+    /// Immutable mount only; restored descriptions re-resolve on exact OPEN replay.
+    image_mtime: Option<FsTimestamp>,
     refs: u64,
     status_flags: u64,
     last_mutation: u16,
@@ -1077,6 +1108,8 @@ pub(crate) struct Metadata {
     /// Volume-reported POSIX attributes (mode, owner, nlink, times) for a
     /// memory-filesystem node; `None` keeps the boot-volume defaults.
     pub(crate) fs: Option<FsMetadata>,
+    /// Do not attach POSIX node identity or permissions to a FAT path.
+    pub(crate) image_mtime: Option<FsTimestamp>,
     /// `st_dev` of the owning mount (`0` for virtual and boot-volume nodes).
     pub(crate) dev: u64,
     /// `(major, minor)` for character/block device nodes.
@@ -1084,12 +1117,20 @@ pub(crate) struct Metadata {
 }
 
 impl Metadata {
+    fn mounted(kind: RemoteKind, len: u64, inode: u64, immutable: bool, mtime: FsTimestamp) -> Self {
+        Self {
+            image_mtime: immutable.then_some(mtime),
+            ..Self::plain(kind, len, inode)
+        }
+    }
+
     pub(crate) const fn plain(kind: RemoteKind, len: u64, inode: u64) -> Self {
         Self {
             kind,
             len,
             inode,
             fs: None,
+            image_mtime: None,
             dev: 0,
             rdev: None,
         }

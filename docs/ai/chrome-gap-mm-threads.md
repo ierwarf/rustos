@@ -28,7 +28,7 @@ epoll/eventfd/pipe and Wayland protocol gaps belong to other audits.
   `error_ops::unimplemented_linux_syscall` (`error_ops.rs:39`) which returns ENOSYS.
 - A syscall that `rg 'linux_abi::SYS_<NAME>' kernel/compat` does not find is
   `not dispatched`. The full dispatched non-RustOS set is 118 numbers.
-- Policy lives in Ring3: `services/syscalld/src/linux_policy.rs`, `services/procd/src/main.rs`.
+- Policy lives in Ring3: `services/syscalld/src/linux_policy.rs`, `services/syscalld/src/fork_lane.rs`.
   Fixes below keep that split (validation in the service, mechanism in ring0).
 
 ## 1. Dispatched and adequate (no action)
@@ -55,7 +55,7 @@ SET/GET_NAME, NO_NEW_PRIVS, DUMPABLE (`prctl_ops.rs:122`), rseq -> ENOSYS
   `/proc/self/{uid_map,gid_map,setgroups}`, then `chroot`/`unshare(CLONE_FS|CLONE_NEWNET)`,
   `setresuid`, `capget/capset` and drops caps. Without any of it: "No usable sandbox!" fatal.
 - RustOS: `valid_process_fork_plan` accepts only `SIGCHLD|CHILD_SETTID|CHILD_CLEARTID` and
-  requires `ptid==0,tls==0` (`services/procd/src/main.rs:652-665`), so every NEW*/VFORK/VM/
+  requires `ptid==0,tls==0` (`services/syscalld/src/fork_lane.rs`), so every NEW*/VFORK/VM/
   PARENT_SETTID/SETTLS fork is EINVAL. `unshare`, `setns`, `chroot`, `pivot_root`, `capget`,
   `capset`, `setresuid/setresgid/setgroups` are `not dispatched`. clone3 rejects
   `CLONE_PIDFD`, `set_tid`, `CLONE_INTO_CGROUP` with ENOSYS (`process_time.rs:556-564`).

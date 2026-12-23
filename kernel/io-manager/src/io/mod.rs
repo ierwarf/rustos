@@ -6,6 +6,7 @@ pub(crate) mod dvm_display;
 pub(crate) mod dvm_gpu_rpc;
 pub(crate) mod dvm_network;
 mod doorbell_arm;
+pub(crate) mod ivshmem;
 mod ivshmem_interrupt;
 pub mod gui;
 pub mod session;

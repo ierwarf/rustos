@@ -37,8 +37,7 @@ use crate::input::ingestion_waiter::IngestionWaiter;
 use crate::network::{PacketError, PacketReceiveMode, PacketTransportStatus};
 use crate::sync::{KernelWaitGuard, KernelWaitLock};
 
-const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
-const IVSHMEM_DEVICE_ID: u16 = 0x1110;
+use crate::io::ivshmem::visit_ivshmem_devices;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
 #[path = "network_lease.rs"]
 mod network_lease;
@@ -151,10 +150,7 @@ pub(crate) fn try_install() -> bool {
     let mut installed = None;
     let mut candidates = 0_u32;
     let mut last_rejection = "none";
-    crate::arch::pci::visit_devices(|device| {
-        if device.vendor_id() != IVSHMEM_VENDOR_ID || device.device_id() != IVSHMEM_DEVICE_ID {
-            return false;
-        }
+    visit_ivshmem_devices(|device| {
         candidates = candidates.saturating_add(1);
         let Some(resource) = device.resource(IVSHMEM_SHARED_MEMORY_BAR) else {
             last_rejection = "missing-bar";

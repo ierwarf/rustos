@@ -709,7 +709,7 @@ impl RenderFile {
             Ok(call) => Ok(PendingRpc { call, started_ns, payload_bytes: payload.len() }),
             Err(error) => {
                 self.profile.lock().record_rpc(now_ns().saturating_sub(started_ns), payload.len(), 0);
-                Err(self.rpc_failed(error))
+                Err(self.submission_failed(error))
             }
         }
     }
@@ -735,7 +735,7 @@ impl RenderFile {
             Ok(None) => Ok(None),
             Err(error) => {
                 self.profile.lock().record_rpc(now_ns().saturating_sub(started_ns), payload.len(), 0);
-                Err(self.rpc_failed(error))
+                Err(self.submission_failed(error))
             }
         }
     }
@@ -764,7 +764,7 @@ impl RenderFile {
             Ok(call) => Ok(PendingRpc { call, started_ns, payload_bytes }),
             Err(gpu_rpc::GpuRpcClosureError::Rpc(error)) => {
                 self.profile.lock().record_rpc(now_ns().saturating_sub(started_ns), payload_bytes, 0);
-                Err(self.rpc_failed(error))
+                Err(self.submission_failed(error))
             }
             Err(gpu_rpc::GpuRpcClosureError::Caller(error)) => {
                 self.profile.lock().record_rpc(now_ns().saturating_sub(started_ns), payload_bytes, 0);
@@ -848,6 +848,18 @@ impl RenderFile {
             return Err(errno(i64::from(reply.status).saturating_abs()));
         }
         Ok(reply)
+    }
+
+    /// An unavailable provider before publication cannot have accepted this
+    /// operation. Only a never-bound fd can retry discovery. After publication
+    /// even the first request may have created context state: fail closed.
+    fn submission_failed(&self, error: GpuRpcError) -> DeviceSysopError {
+        if matches!(error, GpuRpcError::Unavailable)
+            && self.inner.lock().provider_generation.is_none()
+        {
+            return rpc_error(error);
+        }
+        self.rpc_failed(error)
     }
 
     fn rpc_failed(&self, error: gpu_rpc::GpuRpcError) -> DeviceSysopError {
@@ -1906,6 +1918,26 @@ mod tests {
             max_gpu_bytes: 16 * 1024 * 1024,
             max_visible_bytes: 8 * 1024 * 1024,
         }
+    }
+
+    #[test]
+    fn only_unbound_unpublished_operations_can_retry_provider_discovery() {
+        let file = RenderFile::new_with_grant(1, test_grant());
+        for _ in 0..2 {
+            assert!(matches!(file.submission_failed(GpuRpcError::Unavailable),
+                             DeviceSysopError::Errno(ENODEV)));
+            assert!(!file.inner.lock().lost);
+        }
+        file.inner.lock().provider_generation = Some(2);
+        let _ = file.submission_failed(GpuRpcError::Unavailable);
+        assert!(file.inner.lock().lost);
+
+        let first = RenderFile::new_with_grant(2, test_grant());
+        let _ = first.settle_rpc_result(wire::DVM_GPU_RPC_OP_GETPARAM, Err(GpuRpcError::Unavailable));
+        assert!(first.inner.lock().lost);
+        let timed_out = RenderFile::new_with_grant(3, test_grant());
+        let _ = timed_out.submission_failed(GpuRpcError::Timeout);
+        assert!(timed_out.inner.lock().faulted);
     }
 
     #[test]

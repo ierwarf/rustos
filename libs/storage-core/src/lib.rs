@@ -80,6 +80,11 @@ pub trait BlockDevice: Send {
     fn block_count(&self) -> u64;
     fn read_blocks(&mut self, lba: u64, out: &mut [u8]) -> IoResult<()>;
     fn write_blocks(&mut self, lba: u64, input: &[u8]) -> IoResult<()>;
+    /// Optional private read-only transport for the exact same media and LBA
+    /// range. It must not retain stale page data or grant writes. The caller
+    /// must validate its mapping and live cache proof around each transfer.
+    /// None keeps devices without independent I/O on the serialized path.
+    fn independent_reader(&self) -> Option<Box<dyn BlockDevice>> { None }
     /// An optional live proof for clean file-cache pages. `None` refuses
     /// retention without changing the device's ordinary read path.
     fn read_cache_proof(&mut self) -> IoResult<Option<u64>> { Ok(None) }
@@ -103,6 +108,10 @@ pub trait BlockDevice: Send {
 }
 
 impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
+    fn independent_reader(&self) -> Option<Box<dyn BlockDevice>> {
+        (**self).independent_reader()
+    }
+
     fn logical_block_size(&self) -> usize {
         (**self).logical_block_size()
     }
@@ -228,6 +237,11 @@ impl<D: BlockDevice> BlockSlice<D> {
 }
 
 impl<D: BlockDevice> BlockDevice for BlockSlice<D> {
+    fn independent_reader(&self) -> Option<Box<dyn BlockDevice>> {
+        let reader = self.inner.independent_reader()?;
+        Some(Box::new(BlockSlice::new(reader, self.start_lba, self.block_count).ok()?))
+    }
+
     fn logical_block_size(&self) -> usize {
         self.inner.logical_block_size()
     }

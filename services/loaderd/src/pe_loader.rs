@@ -5,15 +5,17 @@
 mod runtime;
 
 use runtime::{
-    BUILTIN_SYSTEM_DLL_ALIASES, SystemDllEntry, build_windows_runtime_blob,
-    canonical_system_dll_name_bytes, dll_name_eq, file_name_from_path,
-    load_system_dll_registry, map_data_pages_from_image, open_readonly, parse_ascii_u32,
+    BUILTIN_SYSTEM_DLL_ALIASES, build_windows_runtime_blob,
+    canonical_system_dll_name_bytes, file_name_from_path,
+    load_system_dll_registry, map_data_pages_from_image, WINDOWS_DLL_REGISTRY_PATH, parse_ascii_u32,
     pe_map_flags, read_c_string_at_rva, read_import_name_at_rva, write_u64_at_rva,
 };
 use super::{
-    ENOEXEC, ENOMEM, EOVERFLOW, SYS_CLOSE, align_up, debug_line, byte_admission_errno,
+    ENOEXEC, ENOMEM, EOVERFLOW, ETIMEDOUT, SYS_CLOSE, align_up, debug_line, byte_admission_errno,
     read_exact_at, read_u16, read_u32, read_u64, syscall1,
 };
+use crate::snapshot_client::PeSnapshots;
+use loaderd::pe_pipeline::{self, dll_name_eq, SystemDllEntry};
 use alloc::{format, vec};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -61,11 +63,16 @@ pub(super) fn map_pe_segments_fd(
     // SAFETY: the publication syscall validates the embedded record itself.
     unsafe { loaderd::windows_platform::ensure_published() }
         .map_err(|err| pe_step_err(exec_path, "publish-platform", err))?;
-    let mut main = load_pe_image_fd(fd, exec_path, pe_default_load_base()?, false)
-        .map_err(|err| pe_step_err(exec_path, "load-pe-image-main", err))?;
+    let main_base = pe_default_load_base()?;
+    let (mut main, registry) = pe_pipeline::main_and_registry(
+        &PeSnapshots,
+        WINDOWS_DLL_REGISTRY_PATH,
+        deadline,
+        || load_pe_image_fd(fd, exec_path, main_base, false),
+        |snapshot| load_system_dll_registry(snapshot, deadline),
+    )
+    .map_err(|err| pe_step_err(exec_path, "load-pe-main-and-registry", err))?;
     let mut modules = Vec::<LoadedPeModule>::new();
-    let registry = load_system_dll_registry(deadline)
-        .map_err(|err| pe_step_err(exec_path, "load-dll-registry", err))?;
     let mut next_base = align_up(
         main.load_base
             .checked_add(main.image_size)
@@ -81,6 +88,9 @@ pub(super) fn map_pe_segments_fd(
             .map_err(|err| pe_step_err(exec_path, "preload-dlls", err))?;
         resolve_import_closure(&mut main, &mut modules, &registry, &mut next_base, deadline)
             .map_err(|err| pe_step_err(exec_path, "resolve-imports", err))?;
+    }
+    if rustos_svc_runtime::syscall::monotonic_nanos() >= deadline.end_ns() {
+        return Err(ETIMEDOUT);
     }
     let runtime = build_windows_runtime_blob(
         prepare_handle,
@@ -125,13 +135,14 @@ fn try_load_wine_ntdll(
     else {
         return Ok(None);
     };
-    let fd = open_readonly(entry.path.as_str(), deadline)?;
-    let loaded = load_pe_image_fd(fd, entry.path.as_str(), *next_base, true);
-    let close_status = syscall1(SYS_CLOSE, fd as u64);
-    if close_status < 0 {
-        return Err((-close_status) as i32);
-    }
-    let module = loaded?;
+    // Do not speculate past this barrier: Wine bootstraps from ntdll alone.
+    load_system_dlls(
+        core::iter::once(entry.path.as_str()),
+        modules,
+        next_base,
+        deadline,
+    )?;
+    let module = modules.last().ok_or(ENOEXEC)?;
     let bootstrap_rva = module
         .exports
         .as_ref()
@@ -140,16 +151,7 @@ fn try_load_wine_ntdll(
             ExportTarget::Address(rva) => Some(*rva as u64),
             ExportTarget::Forwarder { .. } => None,
         });
-    *next_base = align_up(
-        module
-            .load_base
-            .checked_add(module.image_size)
-            .ok_or(EOVERFLOW)?,
-        4096,
-    )?;
-    let entry_va = bootstrap_rva.map(|rva| module.load_base + rva);
-    modules.push(module);
-    Ok(entry_va)
+    Ok(bootstrap_rva.map(|rva| module.load_base + rva))
 }
 
 fn pe_step_err(exec_path: &str, step: &str, errno: i32) -> i32 {
@@ -626,33 +628,13 @@ fn ensure_system_dll_loaded(
         .iter()
         .find(|entry| dll_name_eq(entry.base_name.as_bytes(), canonical.as_bytes()))
         .ok_or(ENOEXEC)?;
-    if modules.len() >= PE_MAX_IMPORT_MODULES {
-        return Err(ENOEXEC);
-    }
-    let fd = open_readonly(entry.path.as_str(), deadline)?;
-    let load_base = *next_base;
-    let loaded = load_pe_image_fd(fd, entry.path.as_str(), load_base, true);
-    let close_status = syscall1(SYS_CLOSE, fd as u64);
-    if close_status < 0 {
-        return Err((-close_status) as i32);
-    }
-    let module = loaded?;
-    *next_base = align_up(
-        module
-            .load_base
-            .checked_add(module.image_size)
-            .ok_or(EOVERFLOW)?,
-        4096,
+    load_system_dlls(
+        core::iter::once(entry.path.as_str()),
+        modules,
+        next_base,
+        deadline,
     )?;
-    modules.push(module);
     Ok(modules.len() - 1)
-}
-
-fn is_startup_system_dll(entry: &SystemDllEntry) -> bool {
-    dll_name_eq(entry.base_name.as_bytes(), b"apisetschema")
-        || BUILTIN_SYSTEM_DLL_ALIASES
-            .iter()
-            .any(|(_, target)| dll_name_eq(entry.base_name.as_bytes(), target.as_bytes()))
 }
 
 fn preload_system_dlls(
@@ -661,39 +643,44 @@ fn preload_system_dlls(
     next_base: &mut u64,
     deadline: AbsoluteDeadline,
 ) -> Result<(), i32> {
-    // Only the modules every Windows process needs before ntdll can start are
-    // mapped here (the alias targets plus the API-set schema). The registry
-    // also lists the application-compat DLLs; ntdll maps those from disk on
-    // demand, so a process pays only for what it imports. Mapping all of them
-    // would cost every PE process their whole footprint and silently drop the
-    // entries past the module cap.
-    for entry in registry.iter().filter(|entry| is_startup_system_dll(entry)) {
-        if modules.len() >= PE_MAX_IMPORT_MODULES {
-            return Err(ENOEXEC);
-        }
-        if modules
-            .iter()
-            .any(|module| dll_name_eq(module.base_name.as_bytes(), entry.base_name.as_bytes()))
-        {
-            continue;
-        }
-        let fd = open_readonly(entry.path.as_str(), deadline)?;
-        let loaded = load_pe_image_fd(fd, entry.path.as_str(), *next_base, true);
-        let close_status = syscall1(SYS_CLOSE, fd as u64);
+    let startup = pe_pipeline::fallback_startup_dlls(
+        registry,
+        BUILTIN_SYSTEM_DLL_ALIASES,
+        PE_MAX_IMPORT_MODULES.saturating_sub(modules.len()),
+    )?;
+    load_system_dlls(
+        startup.into_iter().map(|entry| entry.path.as_str()),
+        modules,
+        next_base,
+        deadline,
+    )
+}
+
+fn load_system_dlls<'a>(
+    paths: impl ExactSizeIterator<Item = &'a str>,
+    modules: &mut Vec<LoadedPeModule>,
+    next_base: &mut u64,
+    deadline: AbsoluteDeadline,
+) -> Result<(), i32> {
+    if paths.len() > PE_MAX_IMPORT_MODULES.saturating_sub(modules.len()) {
+        return Err(ENOEXEC);
+    }
+    pe_pipeline::preload(&PeSnapshots, paths, deadline, |path, snapshot| {
+        // The actual load base depends on every preceding admitted image.
+        // Keep close-error precedence and never transfer an fd to a worker.
+        let loaded = load_pe_image_fd(snapshot.fd, path, *next_base, true);
+        let close_status = syscall1(SYS_CLOSE, snapshot.into_fd() as u64);
         if close_status < 0 {
             return Err((-close_status) as i32);
         }
         let module = loaded?;
         *next_base = align_up(
-            module
-                .load_base
-                .checked_add(module.image_size)
-                .ok_or(EOVERFLOW)?,
+            module.load_base.checked_add(module.image_size).ok_or(EOVERFLOW)?,
             4096,
         )?;
         modules.push(module);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn resolve_export_by_index(

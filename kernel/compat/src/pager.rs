@@ -111,12 +111,48 @@ fn offered_run_pages(request: PagerFaultRequestWire) -> u32 {
     u32::try_from(pages.min(run_pages)).unwrap_or(1).max(1)
 }
 
+fn offered_run_pages_for_reply(request: PagerFaultRequestWire) -> u32 {
+    use rustos_user_abi::pager::PAGER_PAGE_BYTES;
+
+    let run_pages = u64::from(crate::pager_policy::anonymous_policy().fault_run_pages);
+    match ps_api::validate_fault_request(request) {
+        Ok(snapshot) => {
+            let Some(remaining) = snapshot.region.end.checked_sub(request.virtual_address) else {
+                return 1;
+            };
+            u32::try_from((remaining / PAGER_PAGE_BYTES).min(run_pages))
+                .unwrap_or(1)
+                .max(1)
+        }
+        // On a concurrent VMA seqlock retry (`Unstable`) or rewrite (`Stale`),
+        // never collapse the offer to 1 and falsely accuse `pagerd` of sending
+        // a malformed multi-page reply; `complete_cached_file_reply` revalidates
+        // the exact extent under the process-state lock before mapping any page.
+        Err(ps_api::PagerVmaError::Unstable | ps_api::PagerVmaError::Stale) => {
+            u32::try_from(run_pages)
+                .unwrap_or(1)
+                .clamp(1, rustos_user_abi::pager::PAGER_FAULT_RUN_PAGES_MAX)
+        }
+        Err(_) => 1,
+    }
+}
+
 pub(crate) fn dispatch_wire(reservation: ps_api::PagerFaultReservation) -> PagerFaultDispatchWire {
     PagerFaultDispatchWire {
         request: reservation.request,
         zeroed_frame_capability: reservation.zeroed_frame_capability,
         granted_frame_rights: reservation.granted_frame_rights,
         map_run_pages_offered: offered_run_pages(reservation.request),
+        reserved1: [0; 2],
+    }
+}
+
+fn reply_dispatch_wire(reservation: ps_api::PagerFaultReservation) -> PagerFaultDispatchWire {
+    PagerFaultDispatchWire {
+        request: reservation.request,
+        zeroed_frame_capability: reservation.zeroed_frame_capability,
+        granted_frame_rights: reservation.granted_frame_rights,
+        map_run_pages_offered: offered_run_pages_for_reply(reservation.request),
         reserved1: [0; 2],
     }
 }
@@ -1326,7 +1362,7 @@ pub(crate) fn adopt_rendezvous_reply(
     reply: PagerFaultReplyWire,
     pager_task_id: u64,
 ) -> Result<(), ps_api::PagerFaultSlotError> {
-    let dispatch = dispatch_wire(reservation);
+    let dispatch = reply_dispatch_wire(reservation);
     if reply.is_canonical_file_for(dispatch) {
         let claimed = ps_api::claim_pager_fault_reply_from_pager(reservation.token, pager_task_id)?;
         return complete_cached_file_reply(claimed, reply);
@@ -1353,6 +1389,12 @@ pub(crate) fn adopt_rendezvous_reply(
     }
     if !reply.is_canonical_zeroed_for(dispatch) {
         let claimed = ps_api::claim_pager_fault_reply_from_pager(reservation.token, pager_task_id)?;
+        nucleus_core::debug::record_milestone(
+            nucleus_core::debug::LogCategory::Compat,
+            "pager-file-malformed-reply",
+            reservation.request.virtual_address,
+            u64::from(reply.action) | (reply.map_run_pages << 16) | (u64::from(dispatch.map_run_pages_offered) << 32),
+        );
         if dispatch.request.object.object_type == rustos_user_abi::pager::VM_OBJECT_FILE_PRIVATE {
             note_file_fault_denied(reservation.token);
         }

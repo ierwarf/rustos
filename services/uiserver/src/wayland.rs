@@ -1650,6 +1650,8 @@ struct WaylandSurfaceState {
     width: usize,
     height: usize,
     stride_pixels: usize,
+    /// SHM: the entire owned original is proven opaque, not just the last
+    /// patch or current viewport. Virgl: the external format has no alpha.
     buffer_opaque: bool,
     virgl_dmabuf: Option<VirglSurfaceSnapshot>,
     content_version: u64,

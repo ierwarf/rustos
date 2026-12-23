@@ -54,7 +54,6 @@ const EARLY_SYSTEM_BOOTSTRAP_PATHS: &[&str] = &[
     "services/loaderd/loaderd.elf",
     "services/pagerd/pagerd.elf",
     "services/netd/netd.elf",
-    "services/procd/procd.elf",
     "services/rootd/rootd.elf",
     "services/runtimed/runtimed.elf",
     "services/storaged/storaged.elf",
@@ -155,7 +154,7 @@ const STALE_ROOT_FILES: &[&str] = &["debugcon.log"];
 const ABI_FUZZ_PACKAGE_ID: &str = "abifuzz";
 const ABI_FUZZ_DESKTOP_ID: &str = "abifuzz.desktop";
 const DEFAULT_GRUB_DEV_KEY: &str = "RustOS Dev GRUB <rustos-dev-grub@example.invalid>";
-const STAGE_STAMP_VERSION: u32 = 3;
+const STAGE_STAMP_VERSION: u32 = 4;
 const STAGE_STAMP_FILE: &str = "stage-stamp.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1091,10 +1090,7 @@ fn write_system_disk_image(config: &Config) -> Result<()> {
         image.set_len(sizes.system_bytes)?;
         let image = image.into_parts().0;
         // `fatfs` only formats the volume; the tree is laid out by `fat_image`.
-        // NullTimeProvider-equivalent: every directory entry carries the zero FAT
-        // date (reported by storage-fat as mtime=0), which keeps the image
-        // reproducible and lets fontconfig's FcCacheTimeValid accept the
-        // pre-generated /usr/share/fontconfig-cache/*.cache-12 files.
+        // `fat_image` supplies a fixed, valid FAT mtime independent of host time.
         {
             let mut formatted = fatfs::StdIoWrapper::new(CachedDiskIo::new(
                 image.try_clone()?,

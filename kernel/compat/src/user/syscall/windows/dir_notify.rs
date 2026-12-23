@@ -72,6 +72,26 @@ static WIN32_PENDING_DIR_NOTIFIES: TrackedSpinLock<
     local_watches: Vec::new(),
 });
 
+/// Lock-free counters so Linux `tmpfs`/`/dev/shm`/`/run` mutations and VFS
+/// directory notifications skip acquiring `WIN32_PENDING_DIR_NOTIFIES` when
+/// no Win32 watch or pending notification exists.
+static LOCAL_WATCH_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static PENDING_NOTIFY_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn sync_counts(state: &DirNotifyState) {
+    LOCAL_WATCH_COUNT.store(
+        state.local_watches.len(),
+        core::sync::atomic::Ordering::Release,
+    );
+    PENDING_NOTIFY_COUNT.store(
+        state.pending.len(),
+        core::sync::atomic::Ordering::Release,
+    );
+}
+
 fn local_rel_path(dir_path: &str, changed_path: &str, watch_tree: bool) -> Option<String> {
     let dir = dir_path.trim_end_matches('/');
     let rest = if dir.is_empty() {
@@ -197,6 +217,9 @@ fn deliver_poll_result_to_current_user(
 }
 
 pub(super) fn notify_vfs_dir_change(remote_id: u64) {
+    if PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handle_wakes: Vec<(u64, u64)> = Vec::new();
     let mut alert_tids: Vec<u64> = Vec::new();
     let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::new();
@@ -227,6 +250,9 @@ pub(super) fn notify_vfs_dir_change(remote_id: u64) {
 }
 
 pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
+    if LOCAL_WATCH_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handle_wakes: Vec<(u64, u64)> = Vec::new();
     let mut alert_tids: Vec<u64> = Vec::new();
     let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::new();
@@ -246,18 +272,20 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
                 matched.push((watch.pid, watch.fd));
             }
         }
-        for entry in state.pending.iter_mut() {
-            if entry.local_dir_path.is_some()
-                && !entry.ready
-                && matched.iter().any(|&(p, f)| p == entry.pid && f == entry.fd)
-            {
-                entry.ready = true;
-                handle_wakes.push((entry.pid, entry.file_handle));
-                if let Some(ev) = entry.event_obj.clone() {
-                    events_to_signal.push(ev);
-                }
-                if entry.apc_routine != 0 && entry.tid != 0 {
-                    alert_tids.push(entry.tid);
+        if !matched.is_empty() {
+            for entry in state.pending.iter_mut() {
+                if entry.local_dir_path.is_some()
+                    && !entry.ready
+                    && matched.iter().any(|&(p, f)| p == entry.pid && f == entry.fd)
+                {
+                    entry.ready = true;
+                    handle_wakes.push((entry.pid, entry.file_handle));
+                    if let Some(ev) = entry.event_obj.clone() {
+                        events_to_signal.push(ev);
+                    }
+                    if entry.apc_routine != 0 && entry.tid != 0 {
+                        alert_tids.push(entry.tid);
+                    }
                 }
             }
         }
@@ -274,6 +302,9 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
 }
 
 pub(super) fn has_pending_for_handle(pid: u64, handle: u64) -> bool {
+    if PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     WIN32_PENDING_DIR_NOTIFIES
         .lock()
         .pending
@@ -282,6 +313,9 @@ pub(super) fn has_pending_for_handle(pid: u64, handle: u64) -> bool {
 }
 
 pub(super) fn is_ready_for_handle(pid: u64, handle: u64) -> bool {
+    if PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return true;
+    }
     let state = WIN32_PENDING_DIR_NOTIFIES.lock();
     let mut found = false;
     for p in state
@@ -298,6 +332,9 @@ pub(super) fn is_ready_for_handle(pid: u64, handle: u64) -> bool {
 }
 
 pub(super) fn flush_ready_for_current_process() {
+    if PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let cur_pid = current_win32_pid();
     let ready_entries: Vec<PendingDirNotify> = {
         let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
@@ -310,6 +347,7 @@ pub(super) fn flush_ready_for_current_process() {
                 i += 1;
             }
         }
+        sync_counts(&state);
         drained
     };
     for entry in ready_entries {
@@ -345,13 +383,12 @@ pub(super) fn flush_ready_for_current_process() {
                 );
                 sync::wake_handle_waiters(entry.pid, entry.file_handle);
             } else {
-                WIN32_PENDING_DIR_NOTIFIES
-                    .lock()
-                    .pending
-                    .push(PendingDirNotify {
-                        ready: false,
-                        ..entry
-                    });
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                state.pending.push(PendingDirNotify {
+                    ready: false,
+                    ..entry
+                });
+                sync_counts(&state);
             }
             continue;
         }
@@ -377,13 +414,12 @@ pub(super) fn flush_ready_for_current_process() {
             }
             Ok(_) => {
                 // Coalesced or consumed by another waiter; re-arm silently.
-                WIN32_PENDING_DIR_NOTIFIES
-                    .lock()
-                    .pending
-                    .push(PendingDirNotify {
-                        ready: false,
-                        ..entry
-                    });
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                state.pending.push(PendingDirNotify {
+                    ready: false,
+                    ..entry
+                });
+                sync_counts(&state);
             }
             Err(_) => {
                 write_io_status(entry.io_status_ptr, STATUS_CANCELLED, 0);
@@ -396,6 +432,9 @@ pub(super) fn flush_ready_for_current_process() {
 }
 
 pub(super) fn cancel_for_handle(pid: u64, file_handle: u64, io_status_filter: u64) -> usize {
+    if PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return 0;
+    }
     let cancelled: Vec<PendingDirNotify> = {
         let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
         let mut out = Vec::new();
@@ -410,6 +449,7 @@ pub(super) fn cancel_for_handle(pid: u64, file_handle: u64, io_status_filter: u6
                 i += 1;
             }
         }
+        sync_counts(&state);
         out
     };
     let count = cancelled.len();
@@ -429,9 +469,15 @@ pub(super) fn cancel_for_handle(pid: u64, file_handle: u64, io_status_filter: u6
 }
 
 pub(super) fn forget_process(pid: u64) {
+    if LOCAL_WATCH_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0
+        && PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0
+    {
+        return;
+    }
     let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
     state.pending.retain(|entry| entry.pid != pid);
     state.local_watches.retain(|watch| watch.pid != pid);
+    sync_counts(&state);
 }
 
 pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
@@ -497,6 +543,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                         events: VecDeque::new(),
                         overflowed: false,
                     });
+                    sync_counts(&state);
                     None
                 }
             };
@@ -514,26 +561,25 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 return iosb_status;
             }
             if event_obj.is_some() || apc_routine != 0 {
-                WIN32_PENDING_DIR_NOTIFIES
-                    .lock()
-                    .pending
-                    .push(PendingDirNotify {
-                        pid: cur_pid,
-                        tid: cur_tid,
-                        fd,
-                        remote_id: 0,
-                        local_dir_path: Some(local_path),
-                        file_handle,
-                        filter,
-                        watch_tree,
-                        buffer,
-                        buffer_size,
-                        io_status_ptr,
-                        event_obj,
-                        apc_routine,
-                        apc_ctx,
-                        ready: false,
-                    });
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                state.pending.push(PendingDirNotify {
+                    pid: cur_pid,
+                    tid: cur_tid,
+                    fd,
+                    remote_id: 0,
+                    local_dir_path: Some(local_path),
+                    file_handle,
+                    filter,
+                    watch_tree,
+                    buffer,
+                    buffer_size,
+                    io_status_ptr,
+                    event_obj,
+                    apc_routine,
+                    apc_ctx,
+                    ready: false,
+                });
+                sync_counts(&state);
                 return STATUS_PENDING;
             }
             loop {
@@ -599,10 +645,9 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
     }
 
     if event_obj.is_some() || apc_routine != 0 {
-        WIN32_PENDING_DIR_NOTIFIES
-            .lock()
-            .pending
-            .push(PendingDirNotify {
+        {
+            let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+            state.pending.push(PendingDirNotify {
                 pid: cur_pid,
                 tid: cur_tid,
                 fd,
@@ -619,6 +664,8 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 apc_ctx,
                 ready: false,
             });
+            sync_counts(&state);
+        }
         // Re-poll after registration so events arriving concurrently are never missed.
         match vfs_socket::kernel_vfs_win32_dir_notify_poll(
             fd,
@@ -633,6 +680,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                     e.pid == cur_pid && e.fd == fd && e.io_status_ptr == io_status_ptr
                 }) {
                     let removed = state.pending.remove(pos);
+                    sync_counts(&state);
                     drop(state);
                     let (iosb_status, _) = deliver_poll_result_to_current_user(
                         &recheck,
@@ -650,9 +698,11 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
             }
             Ok(_) => STATUS_PENDING,
             Err(errno) => {
-                WIN32_PENDING_DIR_NOTIFIES.lock().pending.retain(|e| {
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                state.pending.retain(|e| {
                     !(e.pid == cur_pid && e.fd == fd && e.io_status_ptr == io_status_ptr)
                 });
+                sync_counts(&state);
                 linux_errno_to_ntstatus(errno)
             }
         }

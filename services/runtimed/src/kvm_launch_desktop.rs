@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use runtime_control::read_bounded_config_snapshot;
 
+use crate::launch_worker::LaunchId;
 use super::{debug_line, offload::Offload, BrokerState, LaunchEntry};
 
 pub(super) const CONTRACT_PATH: &str = "/system/registry/system/kvm-launch-desktop-v1.env";
@@ -66,7 +67,7 @@ enum Phase {
     /// The contract named this id; the launch has not been started.
     Requested(String),
     /// The tracked launch of this id is in flight.
-    Launching(String),
+    Launching(String, LaunchId),
     /// Settled: no request, launched, or refused. Never revisited.
     Done,
 }
@@ -262,7 +263,7 @@ pub(super) fn drive(state: &mut BrokerState) -> bool {
         return false;
     }
     match &state.kvm_launch_desktop.phase {
-        Phase::Done | Phase::Launching(_) => false,
+        Phase::Done | Phase::Launching(..) => false,
         Phase::Unresolved => {
             let Some(loaded) = state.kvm_launch_desktop.poll_contract() else {
                 return false;
@@ -338,7 +339,7 @@ pub(super) fn on_process_reaped(state: &mut BrokerState) {
 }
 
 fn start_launch(state: &mut BrokerState, id: String) -> bool {
-    if state.launch_in_flight.is_some() {
+    if !state.launches.has_capacity() {
         return false;
     }
     if boot_probes_pending_or_running(state, &id) {
@@ -361,6 +362,9 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         state.kvm_launch_desktop.finish_failed(&id, "unknown-desktop-id", libc::ENOENT);
         return true;
     };
+    if state.launches.conflicts(&metadata.package_id, &metadata.desktop_file_id) {
+        return false;
+    }
     if metadata.exec.starts_with("services/") {
         state.kvm_launch_desktop.finish_failed(&id, "not-a-desktop-program", libc::EPERM);
         return true;
@@ -414,8 +418,8 @@ fn start_launch(state: &mut BrokerState, id: String) -> bool {
         private_smp_qualification: None,
     };
     match super::spawn::begin_tracked_launch(state, entry) {
-        Ok(()) => {
-            state.kvm_launch_desktop.phase = Phase::Launching(id);
+        Ok(launch) => {
+            state.kvm_launch_desktop.phase = Phase::Launching(id, launch);
         }
         Err(errno) if super::spawn::is_permanent_launch_failure(errno) => {
             state.kvm_launch_desktop.finish_failed(&id, "permanent-launch-failure", errno);
@@ -440,18 +444,18 @@ fn retry_or_fail(request: &mut LaunchDesktopRequest, id: &str, errno: i32) {
     }
 }
 
-/// The tracked launch of `desktop_file_id` finished. Settles the request when
-/// it is the one in flight; every other launch is none of this module's concern.
+/// Only the exact tracked launch can settle the request, never an unrelated
+/// completion (even one for the same desktop entry).
 pub(super) fn report_completion(
     state: &mut BrokerState,
-    desktop_file_id: &str,
+    launch: LaunchId,
     result: Result<(), i32>,
 ) {
     let request = &mut state.kvm_launch_desktop;
-    let Phase::Launching(id) = &request.phase else {
+    let Phase::Launching(id, expected) = &request.phase else {
         return;
     };
-    if id != desktop_file_id {
+    if launch != *expected {
         return;
     }
     let id = id.clone();
@@ -489,8 +493,8 @@ mod tests {
     fn an_unknown_desktop_launch_is_terminal_without_retry() {
         let mut state = BrokerState::default();
         state.kvm_launch_desktop = request();
-        state.kvm_launch_desktop.phase = Phase::Launching("chrome.desktop".into());
-        report_completion(&mut state, "chrome.desktop", Err(libc::EOWNERDEAD));
+        state.kvm_launch_desktop.phase = Phase::Launching("chrome.desktop".into(), LaunchId(1));
+        report_completion(&mut state, LaunchId(1), Err(libc::EOWNERDEAD));
         assert!(matches!(state.kvm_launch_desktop.phase, Phase::Done));
         assert!(state.kvm_launch_desktop.retry_after.is_none());
         assert_eq!(state.kvm_launch_desktop.failures, 0);
@@ -604,10 +608,10 @@ mod tests {
         assert!(!drive(&mut state), "UI not ready");
         assert_eq!(state.kvm_launch_desktop.phase, Phase::Unresolved);
 
-        state.kvm_launch_desktop.phase = Phase::Launching(String::from("chrome.desktop"));
-        report_completion(&mut state, "shell.desktop", Ok(()));
-        assert_eq!(state.kvm_launch_desktop.phase, Phase::Launching(String::from("chrome.desktop")));
-        report_completion(&mut state, "chrome.desktop", Ok(()));
+        state.kvm_launch_desktop.phase = Phase::Launching(String::from("chrome.desktop"), LaunchId(1));
+        report_completion(&mut state, LaunchId(2), Ok(()));
+        assert_eq!(state.kvm_launch_desktop.phase, Phase::Launching(String::from("chrome.desktop"), LaunchId(1)));
+        report_completion(&mut state, LaunchId(1), Ok(()));
         assert_eq!(state.kvm_launch_desktop.phase, Phase::Done);
     }
 
@@ -620,7 +624,7 @@ mod tests {
         state.kvm_launch_desktop.phase = Phase::Requested(String::from("nonesuch.desktop"));
         assert!(drive(&mut state));
         assert_eq!(state.kvm_launch_desktop.phase, Phase::Done);
-        assert!(state.launch_in_flight.is_none());
+        assert!(state.launches.active().next().is_none());
     }
 
     #[test]
@@ -692,6 +696,7 @@ mod tests {
         state.running.insert(
             99,
             crate::RunningProcess {
+                pending_launch: None,
                 pid: 99,
                 package_id: String::from("ipcbench"),
                 desktop_file_id: String::from("ipcbench.desktop"),
@@ -712,6 +717,7 @@ mod tests {
         state.running.insert(
             100,
             crate::RunningProcess {
+                pending_launch: None,
                 pid: 100,
                 package_id: String::from("netprobe"),
                 desktop_file_id: String::from("netprobe.desktop"),

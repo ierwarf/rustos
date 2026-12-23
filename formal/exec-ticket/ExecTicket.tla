@@ -2,10 +2,9 @@
 EXTENDS Naturals, FiniteSets
 
 (*******************************************************************************
-Models procd's exact exec-ticket transaction with loaderd and Linux threads.
+Models the exact exec-ticket transaction between self-exec callers, loaderd, and Linux threads.
 
 Concrete owners:
-  * services/procd/src/main.rs
   * services/loaderd/src/main.rs
   * kernel/compat/src/user/syscall/linux/proc_broker_ops.rs
   * kernel/compat/src/user/syscall/linux.rs

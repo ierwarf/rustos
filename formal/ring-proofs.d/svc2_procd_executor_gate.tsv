@@ -1,7 +1,0 @@
-# procd SLOW executor pool: the retire-versus-enqueue Dekker pairing and the spawn reservation, extracted from services/procd/src/main.rs `pool`.
-source	procd_executor_gate	root	3	loom,shuttle	services/procd/src/executor_gate.rs	executor live-count gate: idle retirement versus producer spawn
-mirror	procd_executor_gate	services/procd/src/main.rs	GATE.retire_if_idle(|| SLOW_QUEUE.len())
-mirror	procd_executor_gate	services/procd/src/main.rs	let staffed = GATE.ensure(
-proof	procd-executor-no-stranded-job	loom+shuttle	procd_executor_gate	procd_executor_retire_never_strands_a_queued_job	an executor retiring on an empty queue races a producer that queues a job and calls ensure: either the executor keeps the job or the producer spawns a replacement, so every queued job is processed
-proof	procd-executor-reservation	loom+shuttle	procd_executor_gate	procd_executor_reservation_never_exceeds_need	two producers racing ensure for a need of one start exactly one executor and a refused spawn returns its reservation
-proof	procd-executor-refusal-sees-job	loom+shuttle	procd_executor_gate	procd_executor_refusal_sees_jobs_of_producers_that_saw_the_reservation	a producer that saw another producer's transient spawn reservation and returned staffed cannot have its job missed by that producer's refusal after the spawn failed

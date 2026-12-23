@@ -96,7 +96,7 @@ use rustos_user_abi::syscall::{
     COMMERCIAL_MAX_SESSIOND_OP_TTY_LINE_DISCIPLINE, INPUTD_ACCESS_EVDEV, INPUTD_ACCESS_NATIVE,
     INPUTD_IPC_ABI_VERSION, INPUTD_IPC_OP_READ, INPUTD_READ_FLAG_NONBLOCK,
     INPUTD_READ_PAYLOAD_CAPACITY, IPC_ABI_VERSION, IPC_SERVICE_DEVMGRD,
-    IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IPC_SERVICE_PROCD, IPC_SERVICE_SESSIOND,
+    IPC_SERVICE_INPUTD, IPC_SERVICE_NETD, IPC_SERVICE_SESSIOND,
     IPC_SERVICE_VFSD, IPC_WAIT_SERVICE_ENDPOINT_ABI_VERSION,
     IPC_WAIT_SERVICE_ENDPOINT_MAX_TIMEOUT_MS, LINUX_CPUSET_BYTES, LINUX_RLIMIT_SIZE,
     LINUX_SIGACTION_SIZE, LINUX_STATX_SIZE, LINUX_STAT_SIZE,
@@ -744,9 +744,6 @@ fn syscall_process_exit(status: u64, exit_group: bool) -> u64 {
             multitask::exit_current_user_task();
         } else {
             cleanup_proc_broker_exec_state_for_thread(process_id, thread_id);
-            // The process lives on, so procd must learn this thread is gone
-            // now; its per-thread signal state is otherwise kept until exit.
-            offload_ops::record_thread_exit(process_id, thread_id);
         }
     }
     if exit_group {

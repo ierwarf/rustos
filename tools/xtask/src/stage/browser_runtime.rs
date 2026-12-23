@@ -48,10 +48,8 @@ const UI_FONT_SOURCE: &str = "assets/ui/bundle/fonts";
 
 // Put writable cache dirs before `/usr/share/fontconfig-cache`. When `/data` is
 // read-only, `runtimed` points `XDG_CACHE_HOME` at `/tmp/rustos-profile-1000/cache`,
-// so `prefix="xdg"` resolves to a writable directory without probing read-only
-// `/usr/share/fontconfig-cache` or `/data/cache/fontconfig` (`errno=30` `EROFS`
-// `.TMP-*` retries when `vfs_fstat` reports `st_mtime=0` against FAT's
-// `FcStatChecksum` `dir_stat.st_mtime != 0`).
+// so `prefix="xdg"` resolves to a writable directory for cache updates.
+// The baked files are still considered when choosing the newest valid cache.
 const FONTS_CONF: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
@@ -160,15 +158,11 @@ pub(super) fn stage_browser_runtime_files(config: &Config) -> Result<Vec<String>
 ///
 /// Without them every launch scans and parses every font file and then fails
 /// to write the result (the persistent volume may be read-only and `/tmp` is
-/// per boot), so the cost repeats on each Chrome start. fontconfig keys a
-/// cache by `md5(directory path)` and accepts it when the cache's recorded
-/// mtime equals the directory's mtime, or the directory's mtime is `0`
-/// (`FcCacheTimeValid`). The image is a FAT volume written without a clock, so
-/// its directories carry the zero FAT date, which the FAT driver reports as an
-/// unset (`0`) timestamp; the caches are therefore valid whatever mtime the
-/// host staging directory has. If a guest ever reports a non-zero mtime the
-/// caches are rejected and fontconfig rebuilds in its writable `<cachedir>`,
-/// exactly the behaviour before this existed (never a wrong result).
+/// per boot), so the cost repeats on each Chrome start. On FAT two separate
+/// checks matter: `FcCacheTimeValid` compares the embedded directory checksum,
+/// then `FcDirCacheMapHelper` selects by the cache *file's* mtime. The latter
+/// must beat an initial timestamp of zero. `fat_image` writes a fixed valid
+/// modification date; vfsd preserves it on immutable opens and path lookups.
 ///
 /// The host `fc-cache` writes the cache with the image as sysroot. Cache
 /// files for older formats are symlinks to the current file; FAT has no
@@ -562,8 +556,8 @@ mod tests {
     }
 
     /// Needs the host `fc-cache`; proves the real tool's output has the shape
-    /// the pruning assumes (one regular `cache-12` per font directory) and
-    /// that the cache is accepted for a directory whose mtime is 0.
+    /// the pruning assumes (one regular `cache-12` per font directory).
+    /// The guest probe separately checks the cache file timestamps on FAT.
     #[test]
     #[ignore = "requires host fc-cache (fontconfig 2.17+)"]
     fn host_fc_cache_bakes_one_cache_per_font_directory() {

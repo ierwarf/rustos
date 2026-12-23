@@ -25,8 +25,8 @@ use rustos_user_abi::syscall::{
     PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
     VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
     VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64,
-    VFS_IPC_PATH_CAPACITY,
+    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_FCNTL, VFS_IPC_OP_INOTIFY_INIT,
+    VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64, VFS_IPC_PATH_CAPACITY,
 };
 use super::snapshot_output::ExecutableSnapshotOpen;
 use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
@@ -101,6 +101,16 @@ static DIRTY_RETIRE_SEQ: core::sync::atomic::AtomicU64 =
 static DIRTY_VERIFIED_SEQ: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// Monotonic sequence bumped on every path/file mutation in `invalidate_path_exact`
+/// so off-lock non-mapped `shared_backing` populates detect concurrent writes
+/// (including same-length, same-second overwrites) before publishing.
+static NON_MAPPED_WRITE_SEQ: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Maximum `file_bytes_cache` entry cloned into an off-lock `shared_backing`
+/// populate; larger files stream directly off-lock via `read_mapped_at_tracked`.
+const SHARED_BACKING_CACHE_CLONE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
 #[inline]
 fn dirty_drain_might_have_pages() -> bool {
     if !clean_cache::has_writable_bound() {
@@ -148,6 +158,123 @@ pub(super) struct PendingCloseUnlink {
     volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
 }
 
+struct SharedBackingPopulatePlan {
+    key: CacheKey,
+    rel_path: String,
+    volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    mapped: Option<(
+        alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>,
+        alloc::sync::Arc<storage_core::file_io::FileReadMap>,
+    )>,
+    cached_bytes: Option<Vec<u8>>,
+    meta: storage_core::fs::FsMetadata,
+    mount_generation: u64,
+    dvm_storage_epoch: u64,
+    write_seq: u64,
+}
+
+enum SharedBackingPlan {
+    Ready(storage_core::fs::FsSharedBacking),
+    Populate(SharedBackingPopulatePlan),
+}
+
+enum SharedBackingCommit {
+    Ready(
+        storage_core::fs::FsSharedBacking,
+        Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>,
+    ),
+    Retry(Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>),
+    Error(i32, Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>),
+}
+
+/// Resolves and populates a `MAP_SHARED` file backing without holding
+/// `VFS_STORAGE` or `SHARED_PATH_FILES` across memfd creation, `storaged`
+/// reads, or memfd writes. Revalidates generation, dirty state, pending unlink,
+/// and map/metadata currency under `VFS_STORAGE` before publishing.
+pub(super) fn shared_backing_path_unlocked(
+    abs_path: &str,
+    writable: bool,
+) -> Result<storage_core::fs::FsSharedBacking, i32> {
+    const MAX_ATTEMPTS: usize = 4;
+    for _attempt in 0..MAX_ATTEMPTS {
+        let plan = match storage_owner::run_with_drain_retry(|storage, drain_held| {
+            storage.plan_shared_backing_path(abs_path, writable, drain_held)
+        })? {
+            SharedBackingPlan::Ready(backing) => return Ok(backing),
+            SharedBackingPlan::Populate(plan) => plan,
+        };
+
+        let populate_res = if let Some(cached) = plan.cached_bytes.as_deref() {
+            vfsd::tmpfs::populate_shared_frames(
+                plan.meta.len,
+                shared_frames::create_memfd_frames,
+                |offset, output| {
+                    let start = usize::try_from(offset)
+                        .map_err(|_| storage_core::fs::FsError::InvalidInput)?;
+                    let end = start.saturating_add(output.len()).min(cached.len());
+                    if start >= end {
+                        return Ok(0);
+                    }
+                    let n = end - start;
+                    output[..n].copy_from_slice(&cached[start..end]);
+                    Ok(n)
+                },
+            )
+            .map_err(vfsd::map_fs_error)
+        } else {
+            vfsd::tmpfs::populate_shared_frames(
+                plan.meta.len,
+                shared_frames::create_memfd_frames,
+                |offset, output| {
+                    if let Some((rms, map)) = &plan.mapped {
+                        rms.read_mapped_at_tracked(map, offset, output)
+                            .map(|outcome| outcome.bytes)
+                            .map_err(|error| match error {
+                                storage_core::file_io::RangeError::Stale => {
+                                    storage_core::fs::FsError::Busy
+                                }
+                                storage_core::file_io::RangeError::Io(io) => {
+                                    storage_core::fs::FsError::Io(io)
+                                }
+                                _ => storage_core::fs::FsError::Io(
+                                    storage_core::StorageError::DeviceFault,
+                                ),
+                            })
+                    } else {
+                        plan.volume.read_at(&plan.rel_path, offset, output)
+                    }
+                },
+            )
+            .map_err(vfsd::map_fs_error)
+        };
+        let frames = match populate_res {
+            Ok(frames) => frames,
+            Err(EBUSY) if plan.mapped.is_some() => continue,
+            Err(errno) => return Err(errno),
+        };
+
+        let commit = {
+            let mut storage = lock_vfs_storage();
+            storage.commit_shared_backing_path(&plan, frames, writable)
+        };
+        match commit {
+            SharedBackingCommit::Ready(backing, unused) => {
+                drop(unused);
+                return Ok(backing);
+            }
+            SharedBackingCommit::Retry(unused) => {
+                drop(unused);
+                continue;
+            }
+            SharedBackingCommit::Error(errno, unused) => {
+                drop(unused);
+                return Err(errno);
+            }
+        }
+    }
+    Err(EAGAIN)
+}
+
 enum DirtyWriteMapDelta {
     None,
     Insert(alloc::sync::Arc<storage_core::file_io::FileReadMap>),
@@ -169,6 +296,41 @@ pub(super) fn drain_dirty_all_unlocked(staging: &mut Vec<u8>) -> Result<(), i32>
     let retired_before = DIRTY_RETIRE_SEQ.load(core::sync::atomic::Ordering::Acquire);
     clean_cache::drain_dirty(0, 0, false, staging, flush_dirty_batch_unlocked)?;
     record_dirty_drain_verified(retired_before);
+    Ok(())
+}
+
+/// Flushes shared-mapping dirty pages for `object_id` without holding
+/// `VFS_STORAGE` across chunked memfd writeback or `FsVolume::flush`.
+pub(super) fn sync_shared_backing_by_object_unlocked(object_id: u64) -> Result<(), i32> {
+    if !SHARED_PATH_FILES_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let targets = {
+        let storage = lock_vfs_storage();
+        let mount_gen = storage.mount_generation;
+        with_active_shared_path_files(mount_gen, |shared| {
+            let mut out = Vec::new();
+            for key in shared.matching_keys_by_object_id(object_id) {
+                if let Some(entry) = storage.mounts.by_id(key.0) {
+                    out.push((key, entry.volume.clone()));
+                }
+            }
+            (mount_gen, out)
+        })
+    };
+    let Some((mount_gen, targets)) = targets else {
+        return Ok(());
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut shared = SHARED_PATH_FILES.lock();
+    shared.sync_generation(mount_gen);
+    for (key, volume) in targets {
+        shared
+            .flush_entry(&key, &*volume)
+            .map_err(vfsd::map_fs_error)?;
+    }
     Ok(())
 }
 
@@ -258,6 +420,9 @@ fn flush_dirty_batch_unlocked(
     }
 
     let mut deltas: Vec<(u64, CacheKey, DirtyWriteMapDelta)> = Vec::with_capacity(runs.len());
+    if !runs.is_empty() {
+        NON_MAPPED_WRITE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
     let mut write_err: Option<i32> = None;
     for run in runs {
         let slice = &data[run.slice_start..run.slice_end];
@@ -591,7 +756,10 @@ impl VfsState {
                     // Only directories prove a reusable ancestor traversal.
                     if meta.kind == FsNodeKind::Directory && !caps.posix_nodes() {
                         let inode = vfsd::path::path_inode_for_policy(current.as_bytes(), caps.case_policy);
-                        storage.insert_metadata_cache(key, Ok(Metadata::plain(RemoteKind::Directory, 0, inode)));
+                        let directory = Metadata::mounted(
+                            RemoteKind::Directory, 0, inode, entry.volume.is_immutable(), meta.mtime,
+                        );
+                        storage.insert_metadata_cache(key, Ok(directory));
                     }
                 },
                 Err(storage_core::FsError::NotFound) if pending.is_empty() => {},
@@ -685,7 +853,7 @@ impl VfsState {
         path: &str,
         flags: u64,
         want_create_verdict: bool,
-    ) -> Result<(u64, Option<u64>, Option<OpenInotifyContext>, Option<bool>), i32> {
+    ) -> OpenResult {
         let id = request.arg3;
         if id == 0 {
             return Err(EINVAL);
@@ -711,7 +879,12 @@ impl VfsState {
             expected.operation_lo = operation_lo;
             return if current == expected && handle.path == path {
                 // An idempotent open replay may arrive after a lost receipt
-                // or a restarted vfsd. Fund only once per exact description.
+                // or a restarted vfsd. Rebuild immutable attributes only after
+                // matching the exact OPEN, never from unverified replay bytes.
+                if handle.mount_id == 0 && matches!(handle.kind, RemoteKind::File | RemoteKind::Directory) {
+                    let mtime = lock_vfs_storage().replay_image_mtime(&handle)?;
+                    self.handles.get_mut(&id).ok_or(ESTALE)?.image_mtime = mtime;
+                }
                 self.bill_open_description(id, request.pid)?;
                 Ok((id, None, None, Some(false)))
             } else {
@@ -897,7 +1070,10 @@ impl VfsState {
                         if writable {
                             return Err(EACCES);
                         }
-                        let bytes = lock_vfs_storage().proc_virtual_file_bytes(file)?;
+                        let bytes = match try_stateless_proc_virtual_file_bytes(file) {
+                            Some(res) => res?,
+                            None => lock_vfs_storage().proc_virtual_file_bytes(file)?,
+                        };
                         let len = bytes.len() as u64;
                         pending_proc_snapshot = Some(bytes);
                         Metadata::plain(RemoteKind::File, len, path_inode(path.as_bytes()))
@@ -916,7 +1092,7 @@ impl VfsState {
                     if create || truncate {
                         return Err(EROFS);
                     }
-                    let bytes = lock_vfs_storage().sys_virtual_file_bytes(sys_file, path)?;
+                    let bytes = sys_virtual_file_bytes_unlocked(sys_file, path)?;
                     let len = bytes.len() as u64;
                     pending_proc_snapshot = Some(bytes);
                     Metadata::plain(RemoteKind::File, len, path_inode(path.as_bytes()))
@@ -1156,7 +1332,7 @@ impl VfsState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn publish_open_handle_inner(
+    pub(super) fn publish_open_handle_inner(
         &mut self,
         request: &VfsIpcRequest,
         id: u64,
@@ -1189,6 +1365,7 @@ impl VfsState {
             node,
             cursor: 0,
             len: metadata.len,
+            image_mtime: metadata.image_mtime,
             refs: 1,
             status_flags: flags & !linux_abi::O_CLOEXEC,
             last_mutation: VFSD_OPEN_MUTATION_OPEN,
@@ -1197,11 +1374,18 @@ impl VfsState {
         };
         // Never expose a description before charging the exact client Job.
         // The storage metadata lock is not held across cross-service IPC.
-        if self.delegated && request.op == VFS_IPC_OP_OPENAT {
+        // Route OPENAT, INOTIFY_INIT, and FCNTL reopen through the delegated
+        // kernel description ledger so opens and closes avoid synchronous
+        // rootd checkpoint/release RPCs (and their journal stalls).
+        if self.delegated
+            && matches!(
+                request.op,
+                VFS_IPC_OP_OPENAT | VFS_IPC_OP_INOTIFY_INIT | VFS_IPC_OP_FCNTL
+            )
+        {
             self.commit_delegated_open(request, id, &handle)?;
         } else {
-            // Inotify and pinned-object reopen continue to use rootd, as
-            // does the legacy measurement control.
+            // The legacy measurement control continues to use rootd.
             debug_assert!(held_storage.is_none());
             self.commit_legacy_open(request, id, &handle)?;
         }
@@ -1422,67 +1606,103 @@ impl VfsState {
     }
 }
 
+/// Computes `/proc` virtual files that do not depend on `VFS_STORAGE` without
+/// acquiring the global storage gate. Returns `None` only for mount-table views.
+pub(super) fn try_stateless_proc_virtual_file_bytes(
+    node: vfsd::proc_fs::ProcNode,
+) -> Option<Result<Vec<u8>, i32>> {
+    use vfsd::proc_fs::{self, MemInfoSnapshot, ProcNode};
+    Some(match node {
+        ProcNode::MeminfoFile => {
+            let mut info = linux_abi::LinuxSysinfo::default();
+            let status = unsafe {
+                rustos_svc_runtime::syscall::syscall1(
+                    linux_abi::SYS_SYSINFO,
+                    (&mut info as *mut linux_abi::LinuxSysinfo) as u64,
+                )
+            };
+            if status != 0 {
+                return Some(Err(EIO));
+            }
+            let unit = u64::from(info.mem_unit.max(1));
+            Ok(proc_fs::format_meminfo(&MemInfoSnapshot {
+                mem_total_bytes: info.totalram.saturating_mul(unit),
+                mem_free_bytes: info.freeram.saturating_mul(unit),
+                buffers_bytes: info.bufferram.saturating_mul(unit),
+                swap_total_bytes: info.totalswap.saturating_mul(unit),
+                swap_free_bytes: info.freeswap.saturating_mul(unit),
+            }))
+        }
+        ProcNode::CpuinfoFile => match online_cpu_mask() {
+            Some(mask) => Ok(proc_fs::format_cpuinfo(mask)),
+            None => Err(EIO),
+        },
+        ProcNode::InotifySysctl(kind) => Ok(proc_fs::format_inotify_sysctl(kind)),
+        ProcNode::FilesystemsFile => Ok(proc_fs::format_filesystems().to_vec()),
+        ProcNode::CgroupFile => Ok(proc_fs::format_cgroup()),
+        ProcNode::SysKernelFile(kind) => Ok(proc_fs::format_sys_kernel(kind)),
+        ProcNode::UptimeFile => {
+            Ok(proc_fs::format_uptime(rustos_svc_runtime::syscall::monotonic_nanos()))
+        }
+        ProcNode::MountsFile | ProcNode::MountInfoFile => return None,
+        ProcNode::SelfLink
+        | ProcNode::PidDir
+        | ProcNode::ExeLink
+        | ProcNode::SysDir
+        | ProcNode::SysFsDir
+        | ProcNode::SysFsInotifyDir
+        | ProcNode::SysKernelDir
+        | ProcNode::NsDir
+        | ProcNode::NsLink(_)
+        | ProcNode::Kernel(..) => Err(EINVAL),
+    })
+}
+
+/// Fast-path length for `stat` on `/proc` virtual files without locking
+/// `VFS_STORAGE` or allocating bodies for constant nodes.
+pub(super) fn try_stateless_proc_virtual_file_len(
+    node: vfsd::proc_fs::ProcNode,
+) -> Option<Result<u64, i32>> {
+    use vfsd::proc_fs::{self, ProcNode};
+    match node {
+        ProcNode::FilesystemsFile => Some(Ok(proc_fs::format_filesystems().len() as u64)),
+        ProcNode::InotifySysctl(kind) => Some(Ok(proc_fs::format_inotify_sysctl(kind).len() as u64)),
+        ProcNode::SysKernelFile(kind) => Some(Ok(proc_fs::format_sys_kernel(kind).len() as u64)),
+        ProcNode::CgroupFile => Some(Ok(proc_fs::format_cgroup().len() as u64)),
+        ProcNode::MountsFile | ProcNode::MountInfoFile => None,
+        other => try_stateless_proc_virtual_file_bytes(other).map(|res| res.map(|b| b.len() as u64)),
+    }
+}
+
+pub(super) fn sys_virtual_file_bytes_unlocked(
+    file: vfsd::proc_fs::SysFile,
+    path: &str,
+) -> Result<Vec<u8>, i32> {
+    if file == vfsd::proc_fs::SysFile::RenderAttr {
+        return match vfsd::sys_render::lookup(path, crate::render_identity().as_ref()) {
+            Some(vfsd::sys_render::SysNode::File(bytes)) => Ok(bytes),
+            _ => Err(ENOENT),
+        };
+    }
+    let mask = online_cpu_mask().ok_or(EIO)?;
+    Ok(vfsd::proc_fs::format_cpulist(mask))
+}
+
 impl VfsStorage {
     pub(super) fn proc_virtual_file_bytes(&self, node: vfsd::proc_fs::ProcNode) -> Result<Vec<u8>, i32> {
-        use vfsd::proc_fs::{self, MemInfoSnapshot, ProcNode};
+        if let Some(res) = try_stateless_proc_virtual_file_bytes(node) {
+            return res;
+        }
+        use vfsd::proc_fs::{self, ProcNode};
         match node {
-            ProcNode::MeminfoFile => {
-                let mut info = linux_abi::LinuxSysinfo::default();
-                let status = unsafe {
-                    rustos_svc_runtime::syscall::syscall1(
-                        linux_abi::SYS_SYSINFO,
-                        (&mut info as *mut linux_abi::LinuxSysinfo) as u64,
-                    )
-                };
-                if status != 0 {
-                    return Err(EIO);
-                }
-                let unit = u64::from(info.mem_unit.max(1));
-                Ok(proc_fs::format_meminfo(&MemInfoSnapshot {
-                    mem_total_bytes: info.totalram.saturating_mul(unit),
-                    mem_free_bytes: info.freeram.saturating_mul(unit),
-                    buffers_bytes: info.bufferram.saturating_mul(unit),
-                    swap_total_bytes: info.totalswap.saturating_mul(unit),
-                    swap_free_bytes: info.freeswap.saturating_mul(unit),
-                }))
-            }
-            ProcNode::CpuinfoFile => {
-                let mask = online_cpu_mask().ok_or(EIO)?;
-                Ok(proc_fs::format_cpuinfo(mask))
-            }
-            ProcNode::InotifySysctl(kind) => Ok(proc_fs::format_inotify_sysctl(kind)),
-            ProcNode::FilesystemsFile => Ok(proc_fs::format_filesystems().to_vec()),
             ProcNode::MountsFile => Ok(proc_fs::format_mounts(&self.mounts.mount_infos())),
             ProcNode::MountInfoFile => Ok(proc_fs::format_mountinfo(&self.mounts.mount_infos())),
-            ProcNode::CgroupFile => Ok(proc_fs::format_cgroup()),
-            ProcNode::SysKernelFile(kind) => Ok(proc_fs::format_sys_kernel(kind)),
-            ProcNode::UptimeFile => {
-                Ok(proc_fs::format_uptime(rustos_svc_runtime::syscall::monotonic_nanos()))
-            }
-            ProcNode::SelfLink
-            | ProcNode::PidDir
-            | ProcNode::ExeLink
-            | ProcNode::SysDir
-            | ProcNode::SysFsDir
-            | ProcNode::SysFsInotifyDir
-            | ProcNode::SysKernelDir
-            | ProcNode::NsDir
-            | ProcNode::NsLink(_)
-            | ProcNode::Kernel(..) => Err(EINVAL),
+            _ => Err(EINVAL),
         }
     }
 
     fn sys_virtual_file_bytes(&self, file: vfsd::proc_fs::SysFile, path: &str) -> Result<Vec<u8>, i32> {
-        if file == vfsd::proc_fs::SysFile::RenderAttr {
-            return match vfsd::sys_render::lookup(path, crate::render_identity().as_ref()) {
-                Some(vfsd::sys_render::SysNode::File(bytes)) => Ok(bytes),
-                _ => Err(ENOENT),
-            };
-        }
-        // online, possible and present are all the admitted hardware CPUs: the
-        // fixed topology has no hotplug-capable-but-offline slots.
-        let mask = online_cpu_mask().ok_or(EIO)?;
-        Ok(vfsd::proc_fs::format_cpulist(mask))
+        sys_virtual_file_bytes_unlocked(file, path)
     }
 
     pub(super) fn read_proc_file_into(
@@ -1673,7 +1893,7 @@ impl VfsStorage {
         dest: &mut [u8],
         drain_held: bool,
     ) -> Result<Option<usize>, i32> {
-        if !self.try_drain_dirty_key(key, drain_held).unwrap_or(true) {
+        if !self.try_drain_dirty_key(key, drain_held)? {
             return Ok(None);
         }
         let cached = self
@@ -1733,6 +1953,7 @@ impl VfsStorage {
                     start,
                     dest,
                     sequential && clean_cacheable,
+                    clean_cacheable,
                 )
                 .map(Some);
         }
@@ -2023,6 +2244,8 @@ impl VfsStorage {
         offset: u64,
         output: &mut [u8],
         small_immutable_stream: bool,
+        clean_cacheable: bool,
+        bind_if_unsupplied: bool,
     ) -> Result<usize, storage_core::file_io::RangeError> {
         let filled = (|| -> Option<usize> {
             if remote_id == 0 || !clean_cache::is_enabled() {
@@ -2039,7 +2262,10 @@ impl VfsStorage {
             let outcome = read_map_source.read_mapped_at_tracked(map, window.offset, staged).ok()?;
             let proof_serial = outcome.proof_serial?;
             output.copy_from_slice(window.demand(staged.get(..outcome.bytes)?, output.len())?);
-            if !outcome.from_local_cache {
+            // `from_local_cache` refers to FatVolume's local page cache, not
+            // Ring 0's clean cache. If a PREAD64 reached vfsd, Ring 0 missed,
+            // so supplying here both populates Ring 0 and binds `remote_id`.
+            if !outcome.from_local_cache || clean_cacheable {
                 let id = map.identity();
                 clean_cache::supply(
                     id.volume,
@@ -2062,7 +2288,16 @@ impl VfsStorage {
         // error reading bytes beyond it. Retry exactly the requested span.
         let outcome = read_map_source.read_mapped_at_tracked(map, offset, output)?;
         if let Some(proof_serial) = outcome.proof_serial {
-            if !outcome.from_local_cache {
+            let can_supply_shape = !output[..outcome.bytes].is_empty()
+                && offset.is_multiple_of(4096)
+                && offset
+                    .checked_add(outcome.bytes as u64)
+                    .is_some_and(|end| {
+                        end <= len && (outcome.bytes.is_multiple_of(4096) || end == len)
+                    });
+            if can_supply_shape
+                && (!outcome.from_local_cache || (remote_id != 0 && clean_cacheable))
+            {
                 let id = map.identity();
                 clean_cache::supply(
                     id.volume,
@@ -2074,6 +2309,25 @@ impl VfsStorage {
                     offset,
                     &output[..outcome.bytes],
                     remote_id,
+                );
+            } else if bind_if_unsupplied
+                && clean_cacheable
+                && remote_id != 0
+                && len >= 4096
+                && clean_cache::is_enabled()
+            {
+                // Freshly mapped partial/unaligned reads cannot call OP_SUPPLY,
+                // so bind `remote_id` once here so subsequent reads reuse Ring 0.
+                let id = map.identity();
+                clean_cache::bind(
+                    remote_id,
+                    id.volume,
+                    id.object,
+                    id.generation,
+                    self.dvm_storage_epoch,
+                    proof_serial,
+                    len,
+                    false,
                 );
             }
         }
@@ -2091,6 +2345,7 @@ impl VfsStorage {
         offset: u64,
         output: &mut [u8],
         small_immutable_stream: bool,
+        clean_cacheable: bool,
     ) -> Result<usize, i32> {
         if let Some(map) = self.read_maps.get(key).cloned() {
             if map.len() == len {
@@ -2102,6 +2357,8 @@ impl VfsStorage {
                     offset,
                     output,
                     small_immutable_stream,
+                    clean_cacheable,
+                    false,
                 ) {
                     Ok(bytes) => {
                         if self.last_read_map_key.as_ref() != Some(key) {
@@ -2116,6 +2373,7 @@ impl VfsStorage {
             }
         }
         for _attempt in 0..3 {
+            let newly_mapped = !self.read_maps.contains_key(key);
             self.ensure_read_map(rel_path, key, read_map_source, len)?;
             let map = self.read_maps.get(key).cloned().ok_or(EIO)?;
             if map.len() != len {
@@ -2130,6 +2388,8 @@ impl VfsStorage {
                 offset,
                 output,
                 small_immutable_stream,
+                clean_cacheable,
+                newly_mapped,
             ) {
                 Ok(bytes) => return Ok(bytes),
                 Err(storage_core::file_io::RangeError::Stale) => continue,
@@ -2470,6 +2730,8 @@ impl OpenInotifyContext {
     }
 }
 
+pub(super) type OpenResult = Result<(u64, Option<u64>, Option<OpenInotifyContext>, Option<bool>), i32>;
+
 struct OpenMountResult {
     mount_id: u64,
     metadata: Metadata,
@@ -2542,6 +2804,7 @@ impl VfsStorage {
             // Unique across mounts: node ids are per mount.
             inode: (mount_id << 40) | (meta.node_id & ((1 << 40) - 1)),
             fs: Some(meta),
+            image_mtime: None,
             dev: mount_id,
             rdev: None,
         }
@@ -2673,6 +2936,10 @@ impl VfsStorage {
                     // to the carrier or root filesystem for an unavailable C: mount.
                     self.mounts.quarantine_data(errno);
                     debug_line(&format!("vfsd: /partitions/C volume unavailable stage=dirty-recovery errno={errno}"));
+                } else if !device_read_only {
+                    if let Some((entry, _)) = self.mounts.resolve(vfsd::drive_letters::DRIVE_C_MOUNT) {
+                        cleanup_mount_orphans(&*entry.volume);
+                    }
                 }
                 DATA_FAT_MOUNTED.store(recovery.is_ok(), core::sync::atomic::Ordering::Release);
             }
@@ -2713,6 +2980,11 @@ impl VfsStorage {
                     Err(errno) => debug_line(&format!(
                         "vfsd: disk {disk} unavailable stage=block-info errno={errno}"
                     )),
+                }
+            }
+            for (drive_mount_id, _) in self.mounts.submounts_at(vfsd::drive_letters::DRIVES_ROOT) {
+                if let Some(entry) = self.mounts.by_id(drive_mount_id) {
+                    cleanup_mount_orphans(&*entry.volume);
                 }
             }
             match self.mounts.letter_book_notice() {
@@ -2780,6 +3052,26 @@ impl VfsStorage {
             DIRTY_KEYS_COUNT.store(0, core::sync::atomic::Ordering::Release);
             self.invalidate_caches_if_remounted();
         }
+    }
+
+    /// A checkpoint carries no mount binding. Only the immutable image can
+    /// restore an open-time attribute by name. In particular, never look up a
+    /// replaced or unlinked mutable FAT file to recover an old descriptor.
+    fn replay_image_mtime(&mut self, handle: &RemoteHandle) -> Result<Option<FsTimestamp>, i32> {
+        let path = handle.path.as_str();
+        if self.is_virtual_path(path) || early_system::file_len(path)?.is_some() {
+            return Ok(None);
+        }
+        self.prepare_mount_lookup(path)?;
+        let (mount, rel) = self.mounts.resolve(path).ok_or(ESTALE)?;
+        if !mount.volume.is_immutable() {
+            return Ok(None);
+        }
+        let meta = mount.volume.metadata(rel).map_err(vfsd::map_fs_error)?;
+        if RemoteKind::from_fs(meta.kind) != handle.kind || meta.len != handle.len {
+            return Err(ESTALE);
+        }
+        Ok(Some(meta.mtime))
     }
 
     fn prepare_mount_lookup(&mut self, abs_path: &str) -> Result<(), i32> {
@@ -2878,6 +3170,7 @@ impl VfsStorage {
     }
 
     fn invalidate_path_exact(&mut self, key: &CacheKey) {
+        NON_MAPPED_WRITE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
         self.metadata_cache.remove(key);
         self.metadata_cache_lru.remove(key);
         self.dir_entries_cache.remove(key);
@@ -3029,10 +3322,12 @@ impl VfsStorage {
             });
             return Ok(Some(OpenMountResult {
                 mount_id,
-                metadata: Metadata::plain(
+                metadata: Metadata::mounted(
                     RemoteKind::Directory,
                     0,
                     path_inode(abs_path.as_bytes()),
+                    resolved.is_immutable,
+                    meta.mtime,
                 ),
                 reset_live_len: false,
                 resolved: Some(resolved),
@@ -3114,10 +3409,12 @@ impl VfsStorage {
         let created_override = (want_create_verdict && !has_fat_detail).then_some(created);
         Ok(Some(OpenMountResult {
             mount_id,
-            metadata: Metadata::plain(
+            metadata: Metadata::mounted(
                 kind,
                 live_len,
                 vfsd::path::path_inode_for_policy(abs_path.as_bytes(), caps.case_policy),
+                resolved.is_immutable,
+                fs_meta.mtime,
             ),
             reset_live_len: opts.truncate,
             resolved: Some(resolved),
@@ -3252,10 +3549,10 @@ impl VfsStorage {
             let allow_writable_bind = allow_writable_bind
                 && self.mounts.by_id(resolved.mount_id).is_some_and(|mount| mount.dirty_cache);
             if (allow_clean_bind || allow_writable_bind) && clean_cache::is_enabled() && remote_id != 0 {
-                let in_shared = with_active_shared_path_files(self.mount_generation, |shared| {
-                    shared.contains(key)
-                })
-                .unwrap_or(false);
+                // shared_backing_path_with_drain refuses immutable volumes;
+                // do not wait behind an unrelated shared-file flush here.
+                let in_shared = !resolved.is_immutable
+                    && shared_path_files_has_key(key, self.mount_generation);
                 if !in_shared {
                     if let Some(rms) = &resolved.read_map_source {
                         if allow_writable_bind && len >= 4096 {
@@ -3312,8 +3609,23 @@ impl VfsStorage {
                             }
                         } else if allow_clean_bind {
                             if let Some(map) = self.read_maps.get(key) {
-                                if map.len() == len && rms.read_map_is_current(map) {
-                                    if let Ok(Some(proof)) = rms.current_cache_proof() {
+                                if map.len() == len {
+                                    // Never wait on a worker's device lock during immutable
+                                    // root publication. The optional fast binding needs the
+                                    // same live, generation-bound local proof as the disk.
+                                    let proof = if resolved.is_immutable && self.mounts.by_id(resolved.mount_id)
+                                        .is_some_and(|mount| mount.mount_point == "/")
+                                    {
+                                        self.dvm_cache_proof.filter(|&proof| {
+                                            rms.try_read_map_is_current(map) == Some(true)
+                                                && block::query_cache_proof(self.dvm_storage_epoch) == Ok(proof)
+                                        })
+                                    } else if rms.read_map_is_current(map) {
+                                        rms.current_cache_proof().ok().flatten()
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(proof) = proof {
                                         let id = map.identity();
                                         clean_cache::bind(
                                             remote_id,
@@ -3380,12 +3692,98 @@ impl VfsStorage {
         }
         None
     }
+}
 
-    pub(super) fn finish_pending_close_unlink(&mut self, pending: &PendingCloseUnlink) {
-        let _ = self.try_drain_dirty_key(&pending.key, true);
-        let _ = pending.volume.unlink(&pending.rel_path);
-        self.invalidate_path_caches(&pending.key, pending.parent_key.as_ref());
+/// Handle path retargets produced by a cross-path rename on a path-addressed
+/// volume (FAT) where open source and/or destination handles stay live.
+#[derive(Clone, Debug)]
+pub(super) struct OpenRenameRetarget {
+    pub(super) old_key: CacheKey,
+    pub(super) new_key: CacheKey,
+    pub(super) new_abs: String,
+    pub(super) move_old: bool,
+    pub(super) orphan_target: Option<(CacheKey, String)>,
+}
+
+pub(super) struct RenameOutcome {
+    pub(super) status: i32,
+    pub(super) retarget: Option<OpenRenameRetarget>,
+}
+
+static ORPHAN_NEXT_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn cleanup_mount_orphans(volume: &dyn storage_core::fs::FsVolume) {
+    let caps = volume.capabilities();
+    if caps.read_only || caps.supports_unlink_while_open {
+        return;
     }
+    let Ok(entries) = volume.read_dir(storage_fat::ORPHAN_DIR_NAME) else {
+        return;
+    };
+    for entry in entries {
+        if entry.kind == FsNodeKind::File && storage_fat::is_orphan_file_name(&entry.name) {
+            let rel = format!("{}/{}", storage_fat::ORPHAN_DIR_NAME, entry.name);
+            let _ = volume.unlink(&rel);
+        }
+    }
+}
+
+fn ensure_orphan_dir(volume: &dyn storage_core::fs::FsVolume) -> Result<(), i32> {
+    match volume.metadata(storage_fat::ORPHAN_DIR_NAME) {
+        Ok(meta) if meta.kind == FsNodeKind::Directory => Ok(()),
+        Ok(_) => Err(EIO),
+        Err(storage_core::fs::FsError::NotFound) => match volume.mkdir(storage_fat::ORPHAN_DIR_NAME) {
+            Ok(()) | Err(storage_core::fs::FsError::AlreadyExists) => Ok(()),
+            Err(err) => Err(vfsd::map_fs_error(err)),
+        },
+        Err(err) => Err(vfsd::map_fs_error(err)),
+    }
+}
+
+fn rename_one_entry(
+    volume: &dyn storage_core::fs::FsVolume,
+    rms: Option<&alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>>,
+    src_rel: &str,
+    dst_rel: &str,
+    replace_existing: bool,
+    no_replace: bool,
+    old_known_file: bool,
+) -> Result<bool, i32> {
+    match rms {
+        Some(rms) => match rms.rename_detailed(src_rel, dst_rel, replace_existing, no_replace) {
+            Some(Ok(dir)) => Ok(dir),
+            Some(Err(err)) => Err(vfsd::map_fs_error(err)),
+            None => volume
+                .rename(src_rel, dst_rel, replace_existing, no_replace)
+                .map(|()| !old_known_file)
+                .map_err(vfsd::map_fs_error),
+        },
+        None => volume
+            .rename(src_rel, dst_rel, replace_existing, no_replace)
+            .map(|()| !old_known_file)
+            .map_err(vfsd::map_fs_error),
+    }
+}
+
+/// Finishes a deferred close-time unlink without holding `VFS_STORAGE` across
+/// Ring 0 dirty-page drains or the `FsVolume::unlink` storage IPC.
+pub(super) fn finish_pending_close_unlink_unlocked(pending: &PendingCloseUnlink) {
+    let _drain = storage_owner::lock_drain_gate();
+    let dirty_target = {
+        let storage = lock_vfs_storage();
+        clean_cache::has_writable_bound()
+            .then(|| storage.dirty_keys.get(&pending.key).copied())
+            .flatten()
+    };
+    if let Some((vol, obj)) = dirty_target {
+        let mut staging = Vec::new();
+        let _ = clean_cache::drain_dirty(vol, obj, false, &mut staging, flush_dirty_batch_unlocked);
+    }
+    let _ = pending.volume.unlink(&pending.rel_path);
+    lock_vfs_storage().invalidate_path_caches(&pending.key, pending.parent_key.as_ref());
+}
+
+impl VfsStorage {
 
     pub(super) fn live_len_for_path(&mut self, abs_path: &str, fallback: u64) -> u64 {
         if let Ok((_mid, _rel, key, _pk, _caps, _imm, _vol, _rms)) = self.resolve_mount(abs_path) {
@@ -3420,6 +3818,7 @@ impl VfsStorage {
     }
 
     fn invalidate_write_data_caches_keep_clean(&mut self, key: &CacheKey) {
+        NON_MAPPED_WRITE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
         self.metadata_cache.remove(key);
         self.metadata_cache_lru.remove(key);
         self.file_bytes_cache_lru.remove(key);
@@ -3889,8 +4288,10 @@ impl VfsStorage {
             if rel_path.is_empty() {
                 return Some(EBUSY);
             }
-            if !self.try_drain_dirty_all(false, drain_held).unwrap_or(true) {
-                return None;
+            match self.try_drain_dirty_all(false, drain_held) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(errno) => return Some(errno),
             }
             return Some(match volume.rmdir(rel_path) {
                 Ok(()) => {
@@ -3903,6 +4304,13 @@ impl VfsStorage {
                 Err(err) => vfsd::map_fs_error(err),
             });
         }
+        // Even a deferred unlink invalidates the write map and dirty target.
+        // Do not retire that identity on contention or failed writeback.
+        match self.try_drain_dirty_key(key, drain_held) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(errno) => return Some(errno),
+        }
         if !caps.supports_unlink_while_open {
             if let Some(node) = self.open_nodes.get_mut(key) {
                 if node.refs > 0 {
@@ -3912,9 +4320,6 @@ impl VfsStorage {
                     return Some(0);
                 }
             }
-        }
-        if !self.try_drain_dirty_key(key, drain_held).unwrap_or(true) {
-            return None;
         }
         Some(match volume.unlink(rel_path) {
             Ok(()) => {
@@ -3928,55 +4333,98 @@ impl VfsStorage {
         })
     }
 
-    pub(super) fn rename_paths_with_drain(
+    pub(super) fn canonical_key_for_path(&mut self, abs_path: &str) -> Option<CacheKey> {
+        self.resolve_mount_for_read(abs_path).ok().map(|r| r.key.clone())
+    }
+
+    pub(super) fn rename_paths_with_drain_detailed(
         &mut self,
         old_abs: &str,
         new_abs: &str,
         no_replace: bool,
         drain_held: bool,
-    ) -> Option<i32> {
+    ) -> Option<RenameOutcome> {
+        let err_outcome = |status: i32| Some(RenameOutcome { status, retarget: None });
         if self.is_virtual_path(old_abs) || self.is_virtual_path(new_abs) {
-            return Some(EROFS);
+            return err_outcome(EROFS);
         }
         let early_owned = |path: &str| matches!(early_system::file_len(path), Ok(Some(_)));
         if (!self.tmpfs_owns(old_abs) && early_owned(old_abs))
             || (!self.tmpfs_owns(new_abs) && early_owned(new_abs))
         {
-            return Some(EROFS);
+            return err_outcome(EROFS);
         }
         // Only mount routing and normalized keys are generation-cached.
         // Permissions, open nodes, writeback and the rename stay live.
         let old = match self.resolve_mount_for_read(old_abs) {
             Ok(r) => r,
-            Err(e) => return Some(e),
+            Err(e) => return err_outcome(e),
         };
         let new = match self.resolve_mount_for_read(new_abs) {
             Ok(r) => r,
-            Err(e) => return Some(e),
+            Err(e) => return err_outcome(e),
         };
         let (old_key, new_key) = (&old.key, &new.key);
         let (old_rel, new_rel) = (&old.rel_path, &new.rel_path);
         let (old_pk, new_pk) = (&old.parent_key, &new.parent_key);
         let (old_caps, volume) = (old.caps, &old.volume);
         if old.mount_id != new.mount_id {
-            return Some(EXDEV);
+            return err_outcome(EXDEV);
         }
         if old_caps.read_only {
-            return Some(EROFS);
+            return err_outcome(EROFS);
         }
         if self.open_nodes.get(old_key).is_some_and(|n| n.pending_unlink) {
-            return Some(ENOENT);
+            return err_outcome(ENOENT);
         }
-        if !old_caps.supports_unlink_while_open
-            && (self.open_nodes.get(old_key).is_some_and(|n| n.refs > 0)
-                || self.open_nodes.get(new_key).is_some_and(|n| n.refs > 0))
-        {
-            return Some(EBUSY);
+        // Renaming a file onto itself without RENAME_NOREPLACE is a POSIX
+        // no-op even when the file is open on a path-addressed volume.
+        if old_key == new_key && !no_replace {
+            return err_outcome(match volume.metadata(old_rel) {
+                Ok(_) => 0,
+                Err(err) => vfsd::map_fs_error(err),
+            });
         }
-        let old_known_file = matches!(
+        let old_open = self.open_nodes.get(old_key).is_some_and(|n| n.refs > 0);
+        let new_open = self.open_nodes.get(new_key).is_some_and(|n| n.refs > 0);
+        let new_pending_unlink = self.open_nodes.get(new_key).is_some_and(|n| n.pending_unlink);
+        let mut old_known_file = matches!(
             self.metadata_cache.get(old_key),
             Some(Ok(meta)) if meta.kind == RemoteKind::File
         );
+        let open_fat_rename = !old_caps.supports_unlink_while_open && (old_open || new_open);
+        let mut new_exists = false;
+        if open_fat_rename {
+            let old_meta = match volume.metadata(old_rel) {
+                Ok(meta) => meta,
+                Err(err) => return err_outcome(vfsd::map_fs_error(err)),
+            };
+            // Renaming an open directory (or replacing with a directory) stays
+            // EBUSY on path-addressed FAT volumes.
+            if old_meta.kind == storage_core::fs::FsNodeKind::Directory {
+                return err_outcome(EBUSY);
+            }
+            old_known_file = true;
+            match volume.metadata(new_rel) {
+                Ok(new_meta) => {
+                    if new_meta.kind == storage_core::fs::FsNodeKind::Directory {
+                        return err_outcome(EISDIR);
+                    }
+                    if no_replace && !new_pending_unlink {
+                        return err_outcome(EEXIST);
+                    }
+                    new_exists = true;
+                }
+                Err(storage_core::fs::FsError::NotFound) => {
+                    if new_open {
+                        // Do not overwrite a live open_nodes record whose
+                        // backing path already vanished externally.
+                        return err_outcome(EBUSY);
+                    }
+                }
+                Err(err) => return err_outcome(vfsd::map_fs_error(err)),
+            }
+        }
         // A path-addressed volume cannot rename a directory out from under
         // descriptors that name their file by path.
         if !old_caps.supports_unlink_while_open
@@ -3987,7 +4435,7 @@ impl VfsStorage {
                 .entries(&self.open_nodes)
                 .any(|(_, node)| node.refs > 0)
         {
-            return Some(EBUSY);
+            return err_outcome(EBUSY);
         }
         // FAT 8.3 aliases are distinct vfsd path keys. A path-only drain
         // could miss dirty data for the same directory entry, so keep the
@@ -3996,33 +4444,165 @@ impl VfsStorage {
             match self.try_drain_dirty_all(false, false) {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(errno) => return Some(errno),
+                Err(errno) => return err_outcome(errno),
             }
         }
         let rms = old.read_map_source.as_ref();
-        let mut renamed_is_dir = true;
-        let do_rename = |is_dir: &mut bool| match rms {
-            Some(rms) => match rms.rename_detailed(old_rel, new_rel, !no_replace, no_replace) {
-                Some(res) => match res {
-                    Ok(dir) => {
-                        *is_dir = dir;
-                        Ok(())
+        if open_fat_rename {
+            let need_orphan = new_open && new_exists;
+            let mount_point = if need_orphan {
+                match self.mounts.by_id(old.mount_id) {
+                    Some(entry) => entry.mount_point.clone(),
+                    None => return err_outcome(ENOENT),
+                }
+            } else {
+                String::new()
+            };
+            let run_open_rename = || -> Result<(bool, Option<(String, String, CacheKey, CacheKey)>), (i32, Option<(String, String, CacheKey, CacheKey)>)> {
+                if need_orphan {
+                    if let Err(errno) = ensure_orphan_dir(&**volume) {
+                        return Err((errno, None));
                     }
-                    Err(err) => Err(vfsd::map_fs_error(err)),
-                },
-                None => volume
-                    .rename(old_rel, new_rel, !no_replace, no_replace)
-                    .map(|()| {
-                        *is_dir = !old_known_file;
-                    })
-                    .map_err(vfsd::map_fs_error),
-            },
-            None => volume
-                .rename(old_rel, new_rel, !no_replace, no_replace)
-                .map(|()| {
-                    *is_dir = !old_known_file;
+                    let mut parked = None;
+                    for _ in 0..8 {
+                        let seq = ORPHAN_NEXT_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        let orphan_name = storage_fat::format_orphan_name(seq);
+                        let orphan_rel = format!("{}/{orphan_name}", storage_fat::ORPHAN_DIR_NAME);
+                        match rename_one_entry(
+                            &**volume,
+                            rms,
+                            new_rel,
+                            &orphan_rel,
+                            false,
+                            true,
+                            true,
+                        ) {
+                            Ok(_) => {
+                                let orphan_abs = if mount_point == "/" {
+                                    format!("/{orphan_rel}")
+                                } else {
+                                    format!("{mount_point}/{orphan_rel}")
+                                };
+                                let orphan_key = cache_key_for_mount(old.mount_id, old_caps.case_policy, &orphan_rel);
+                                let orphan_pk = cache_key_for_mount(
+                                    old.mount_id,
+                                    old_caps.case_policy,
+                                    storage_fat::ORPHAN_DIR_NAME,
+                                );
+                                parked = Some((orphan_rel, orphan_abs, orphan_key, orphan_pk));
+                                break;
+                            }
+                            Err(EEXIST) => continue,
+                            Err(errno) => return Err((errno, None)),
+                        }
+                    }
+                    let Some((orphan_rel, orphan_abs, orphan_key, orphan_pk)) = parked else {
+                        return Err((EBUSY, None));
+                    };
+                    match rename_one_entry(&**volume, rms, old_rel, new_rel, true, false, true) {
+                        Ok(is_dir) => Ok((is_dir, Some((orphan_rel, orphan_abs, orphan_key, orphan_pk)))),
+                        Err(errno) => {
+                            // Best-effort rollback so a failed move leaves dst intact.
+                            if rename_one_entry(&**volume, rms, &orphan_rel, new_rel, false, true, true).is_ok() {
+                                Err((errno, None))
+                            } else {
+                                // Rollback failed: keep live dst handles pointing at the orphan.
+                                Err((errno, Some((orphan_rel, orphan_abs, orphan_key, orphan_pk))))
+                            }
+                        }
+                    }
+                } else {
+                    rename_one_entry(&**volume, rms, old_rel, new_rel, !no_replace, no_replace, true)
+                        .map(|is_dir| (is_dir, None))
+                        .map_err(|errno| (errno, None))
+                }
+            };
+            // Retire clean_cache/read_maps/write_maps after the dirty drain and
+            // before mutating directory entries so Ring 0 can never serve stale pages.
+            let res = if drain_held {
+                if let Err(errno) = self.try_drain_dirty_all(false, true) {
+                    return err_outcome(errno);
+                }
+                self.invalidate_path_exact(old_key);
+                if old_key != new_key {
+                    self.invalidate_path_exact(new_key);
+                }
+                run_open_rename()
+            } else {
+                self.invalidate_path_exact(old_key);
+                if old_key != new_key {
+                    self.invalidate_path_exact(new_key);
+                }
+                run_open_rename()
+            };
+            let (status, move_old, orphan_info) = match res {
+                Ok((_, orphan_info)) => (0, old_open, orphan_info),
+                Err((errno, orphan_info)) => (errno, false, orphan_info),
+            };
+            let retarget = if status == 0 || orphan_info.is_some() {
+                let orphan_target = if let Some((orphan_rel, orphan_abs, orphan_key, orphan_pk)) = orphan_info {
+                    with_active_shared_path_files(self.mount_generation, |shared| {
+                        shared.rename(new_key, orphan_key.clone(), orphan_rel.clone());
+                    });
+                    if let Some(mut node) = self.open_nodes.remove(new_key) {
+                        if !node.pending_unlink {
+                            node.pending_unlink = true;
+                            self.pending_unlink_count = self.pending_unlink_count.saturating_add(1);
+                        }
+                        self.open_nodes.insert(orphan_key.clone(), node);
+                    }
+                    self.invalidate_path_caches(&orphan_key, None);
+                    self.invalidate_parent_metadata(&orphan_pk);
+                    Some((orphan_key, orphan_abs))
+                } else {
+                    None
+                };
+                if move_old {
+                    with_active_shared_path_files(self.mount_generation, |shared| {
+                        shared.rename(old_key, new_key.clone(), new_rel.clone());
+                    });
+                    if let Some(mut node) = self.open_nodes.remove(old_key) {
+                        if self.open_nodes.get(new_key).is_some_and(|n| n.pending_unlink) {
+                            self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                        }
+                        node.pending_unlink = false;
+                        self.open_nodes.insert(new_key.clone(), node);
+                    }
+                } else if status == 0 {
+                    with_active_shared_path_files(self.mount_generation, |shared| {
+                        shared.rename(old_key, new_key.clone(), new_rel.clone());
+                    });
+                }
+                self.invalidate_path_caches(old_key, None);
+                if old_key != new_key {
+                    self.invalidate_path_caches(new_key, None);
+                }
+                if let Some(parent) = old_pk.as_ref() {
+                    self.invalidate_parent_metadata(parent);
+                }
+                if new_pk != old_pk {
+                    if let Some(parent) = new_pk.as_ref() {
+                        self.invalidate_parent_metadata(parent);
+                    }
+                }
+                Some(OpenRenameRetarget {
+                    old_key: old_key.clone(),
+                    new_key: new_key.clone(),
+                    new_abs: new_abs.to_string(),
+                    move_old,
+                    orphan_target,
                 })
-                .map_err(vfsd::map_fs_error),
+            } else {
+                None
+            };
+            return Some(RenameOutcome { status, retarget });
+        }
+        let mut renamed_is_dir = true;
+        let do_rename = |is_dir: &mut bool| {
+            rename_one_entry(&**volume, rms, old_rel, new_rel, !no_replace, no_replace, old_known_file)
+                .map(|dir| {
+                    *is_dir = dir;
+                })
         };
         let renamed = if drain_held {
             vfsd::rename_after_dirty_drain(
@@ -4056,9 +4636,9 @@ impl VfsStorage {
                         self.invalidate_parent_metadata(parent);
                     }
                 }
-                0
+                RenameOutcome { status: 0, retarget: None }
             }
-            Err(errno) => errno,
+            Err(errno) => RenameOutcome { status: errno, retarget: None },
         })
     }
 
@@ -4387,12 +4967,12 @@ impl VfsStorage {
         )
     }
 
-    pub(super) fn shared_backing_path_with_drain(
+    fn plan_shared_backing_path(
         &mut self,
         abs_path: &str,
         writable: bool,
         drain_held: bool,
-    ) -> Result<Option<storage_core::fs::FsSharedBacking>, i32> {
+    ) -> Result<Option<SharedBackingPlan>, i32> {
         if self.is_virtual_path(abs_path) || early_system::file_len(abs_path)?.is_some() {
             return Err(ENODEV);
         }
@@ -4401,73 +4981,126 @@ impl VfsStorage {
         if is_immutable {
             return Err(ENODEV);
         }
+        if self.open_nodes.get(&key).is_some_and(|n| n.pending_unlink) {
+            return Err(ENOENT);
+        }
         if !self.try_drain_dirty_key(&key, drain_held)? {
             return Ok(None);
         }
-        if SHARED_PATH_FILES_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
-            let mut shared = SHARED_PATH_FILES.lock();
-            shared.sync_generation(self.mount_generation);
-            if shared.contains(&key) {
-                return shared.ensure_shared(key, &rel_path, &*volume,
-                    shared_frames::create_memfd_frames, writable, self.mount_generation)
-                    .map(Some)
-                    .map_err(vfsd::map_fs_error);
-            }
-            if shared.is_empty() {
-                SHARED_PATH_FILES_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
-            }
+        let meta = vfsd::tmpfs::validate_shared_path_access(&*volume, &rel_path, writable)
+            .map_err(vfsd::map_fs_error)?;
+        if let Some(existing) =
+            with_active_shared_path_files(self.mount_generation, |shared| {
+                shared.get_shared(&key, writable, self.mount_generation)
+            })
+            .flatten()
+        {
+            return Ok(Some(SharedBackingPlan::Ready(existing)));
         }
-        let mapped = if block::uses_file_pages() {
+        let write_seq = NON_MAPPED_WRITE_SEQ.load(core::sync::atomic::Ordering::Acquire);
+        let cached_bytes = if meta.len <= SHARED_BACKING_CACHE_CLONE_MAX_BYTES {
+            self.file_bytes_cache
+                .get(&key)
+                .filter(|bytes| bytes.len() as u64 == meta.len)
+                .cloned()
+        } else {
+            None
+        };
+        let mapped = if cached_bytes.is_none() && block::uses_file_pages() {
             if let Some(rms) = rms {
-                let len = volume.metadata(&rel_path).map_err(vfsd::map_fs_error)?.len;
-                match self.ensure_read_map(&rel_path, &key, &*rms, len) {
+                match self.ensure_read_map(&rel_path, &key, &*rms, meta.len) {
                     Ok(()) => Some((rms, self.read_maps.get(&key).ok_or(EIO)?.clone())),
                     // A bounded cache-plan budget is not a reason to deny
                     // the already supported mapping of a fragmented file.
                     Err(ENOMEM) => None,
                     Err(errno) => return Err(errno),
                 }
-            } else { None }
-        } else { None };
-        if let Some(map) = self.read_maps.get(&key) {
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Some(SharedBackingPlan::Populate(SharedBackingPopulatePlan {
+            key,
+            rel_path,
+            volume,
+            mapped,
+            cached_bytes,
+            meta,
+            mount_generation: self.mount_generation,
+            dvm_storage_epoch: self.dvm_storage_epoch,
+            write_seq,
+        })))
+    }
+
+    fn commit_shared_backing_path(
+        &mut self,
+        plan: &SharedBackingPopulatePlan,
+        frames: alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>,
+        writable: bool,
+    ) -> SharedBackingCommit {
+        if self.mount_generation != plan.mount_generation
+            || self.dvm_storage_epoch != plan.dvm_storage_epoch
+        {
+            return SharedBackingCommit::Retry(Some(frames));
+        }
+        if self.open_nodes.get(&plan.key).is_some_and(|n| n.pending_unlink) {
+            return SharedBackingCommit::Error(ENOENT, Some(frames));
+        }
+        if self.dirty_keys.contains_key(&plan.key) {
+            return SharedBackingCommit::Retry(Some(frames));
+        }
+        let meta_after = match vfsd::tmpfs::validate_shared_path_access(
+            &*plan.volume,
+            &plan.rel_path,
+            writable,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => return SharedBackingCommit::Error(vfsd::map_fs_error(err), Some(frames)),
+        };
+        // If a racer already published this key while we populated off-lock,
+        // keep the winner and return our unused frames to drop outside the lock.
+        if let Some(existing) =
+            with_active_shared_path_files(self.mount_generation, |shared| {
+                shared.get_shared(&plan.key, writable, self.mount_generation)
+            })
+            .flatten()
+        {
+            return SharedBackingCommit::Ready(existing, Some(frames));
+        }
+        // Revalidate currency before publishing so a concurrent write/truncate/
+        // rename never exposes stale bytes.
+        let still_current = if let Some((rms, map)) = &plan.mapped {
+            rms.read_map_is_current(map)
+        } else {
+            NON_MAPPED_WRITE_SEQ.load(core::sync::atomic::Ordering::Acquire) == plan.write_seq
+                && meta_after.kind == storage_core::fs::FsNodeKind::File
+                && meta_after.len == plan.meta.len
+                && meta_after.node_id == plan.meta.node_id
+                && meta_after.mtime == plan.meta.mtime
+                && meta_after.ctime == plan.meta.ctime
+        };
+        if !still_current {
+            return SharedBackingCommit::Retry(Some(frames));
+        }
+        if let Some(map) = self.read_maps.get(&plan.key) {
             let id = map.identity();
             clean_cache::retire_hook(id.volume, id.object, id.generation);
         }
         let mut shared = SHARED_PATH_FILES.lock();
-        let res = shared.ensure_shared_with_reader(
-            key,
-            &rel_path,
-            &*volume,
-            shared_frames::create_memfd_frames,
+        let (backing, unused) = shared.publish_shared(
+            plan.key.clone(),
+            &plan.rel_path,
+            frames,
+            plan.meta.len,
             writable,
             self.mount_generation,
-            |offset, output| {
-                if let Some((rms, map)) = &mapped {
-                    rms.read_mapped_at(map, offset, output).map_err(|error| match error {
-                        storage_core::file_io::RangeError::Io(io) => storage_core::fs::FsError::Io(io),
-                        _ => storage_core::fs::FsError::Io(storage_core::StorageError::DeviceFault),
-                    })
-                } else {
-                    volume.read_at(&rel_path, offset, output)
-                }
-            },
         );
         if !shared.is_empty() {
             SHARED_PATH_FILES_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
         }
-        res.map(Some).map_err(vfsd::map_fs_error)
-    }
-
-    pub(super) fn sync_shared_backing_by_object(&mut self, object_id: u64) -> Result<(), i32> {
-        let mounts = &self.mounts;
-        with_active_shared_path_files(self.mount_generation, |shared| {
-            shared
-                .flush_by_object_id(object_id, |key| {
-                    mounts.by_id(key.0).map(|entry| entry.volume.clone())
-                })
-                .map_err(vfsd::map_fs_error)
-        })
-        .unwrap_or(Ok(()))
+        SharedBackingCommit::Ready(backing, unused)
     }
 
     pub(super) fn truncate_node(&mut self, mount_id: u64, node: u64, new_len: u64) -> Result<u64, i32> {
@@ -4552,7 +5185,10 @@ impl VfsStorage {
         if !owned {
             if let Some(Ok(node)) = vfsd::proc_fs::lookup(path, 0) {
                 if vfsd::proc_fs::is_virtual_file(node) {
-                    let len = self.proc_virtual_file_bytes(node)?.len() as u64;
+                    let len = match try_stateless_proc_virtual_file_len(node) {
+                        Some(res) => res?,
+                        None => self.proc_virtual_file_bytes(node)?.len() as u64,
+                    };
                     return Ok(Metadata::plain(RemoteKind::File, len, path_inode(path.as_bytes())));
                 }
             }
@@ -4623,10 +5259,12 @@ impl VfsStorage {
             };
         }
         let result = match mount.volume.metadata(rel_path) {
-            Ok(meta) => Ok(Metadata::plain(
+            Ok(meta) => Ok(Metadata::mounted(
                 RemoteKind::from_fs(meta.kind),
                 shared_len.unwrap_or(meta.len),
                 vfsd::path::path_inode_for_policy(path.as_bytes(), case_policy),
+                mount.volume.is_immutable(),
+                meta.mtime,
             )),
             Err(err) => Err(vfsd::map_fs_error(err)),
         };

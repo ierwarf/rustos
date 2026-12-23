@@ -1,8 +1,7 @@
-# svc2 evidence: vfsd stage refusal, netd TX cursor, procd executor gate
+# svc2 evidence: vfsd stage refusal, netd TX cursor
 
 Registry rows: `formal/ring-proofs.d/svc_stage_slot.tsv` (new `svc-stage-unfit-done`),
-`svc_pipeline.tsv` (new `svc-pipeline-refused-helper`), `svc2_stream_cursor.tsv`,
-`svc2_procd_executor_gate.tsv`; herd7 edge `procd-executor-retire`.
+`svc_pipeline.tsv` (new `svc-pipeline-refused-helper`), `svc2_stream_cursor.tsv`.
 
 ## vfsd stage thread whose demotion fails
 `bulk_lanes::stage_entry` used `demote_current_thread_or_exit`, which ends the thread
@@ -26,8 +25,9 @@ so both spans stay inside the ring. Kani proves both for every `u32` cursor and
 every power-of-two ring up to 16 MiB. Native tests
 `corrupt_tx_cursor_*` SIGSEGV on the unclamped code.
 
-## procd executor pool
-`executor_gate.rs` holds the retire-versus-enqueue Dekker pairing (Loom/Shuttle
+## Historical: retired procd executor pool
+The following witnesses and their litmus pairs retired with the standalone
+service. They do not cover the new syscalld pool. `executor_gate.rs` held the retire-versus-enqueue Dekker pairing (Loom/Shuttle
 `procd-executor-no-stranded-job`, reservation cap, refusal) and the herd7 pair
 `procd-executor-retire`. The failure path of `ensure` returned the reservation
 without the fence the retire path has; a producer that read the transient

@@ -6,15 +6,21 @@
 //! - **Boundary:** the manifest and every vfsd reply are untrusted. A file is
 //!   published only if vfsd attests an immutable-volume identity whose length
 //!   matches the manifest row and the streamed bytes hash to the row digest.
+//! - **Concurrency:** the coordinator admits pairs in manifest order, joins
+//!   each pair before advancing, and owns custody through retry and reclaim.
 //! - **Lifecycle:** create, supply pages while hashing, then seal; any refusal
 //!   retires the unsealed object, so nothing partial is ever visible.
 //! - **Failure:** a refused row is skipped and counted; an unreadable manifest
 //!   is returned so the caller can retry when vfsd is ready.
 //! - **Forbidden:** path authority for guests, unverified publication, and
 //!   any frame or mapping decision.
+use crate::library_custody::Custody;
 use rustos_library_cache_policy::{Entry, Plan, MAX_MANIFEST_BYTES, MANIFEST_PATH};
 use rustos_user_abi::syscall::{LibraryIdentityWire, VfsFileIdentityWire, VfsIpcResponse};
 use sha2::{Digest, Sha256};
+
+mod lane;
+pub use lane::{WarmHelper, WarmLane};
 
 pub const PAGE: usize = 4096;
 const ENOMEM: i64 = -12;
@@ -68,10 +74,6 @@ pub trait WarmHost {
     fn supply(&mut self, object: u64, page: u64, bytes: &[u8]) -> Result<(), i64>;
     fn seal(&mut self, object: u64) -> Result<(), i64>;
     fn retire(&mut self, object: u64);
-    /// A sealed object the pager now holds custody of: `rank` is its position
-    /// in the manifest's selection order (lower is more popular), `pages` its
-    /// reserved size. Called once per object this run sealed.
-    fn published(&mut self, _rank: u16, _object: u64, _pages: u64) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +104,7 @@ pub enum Stage {
     IdentityChanged,
     DigestMismatch,
     Seal,
+    Custody,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -118,36 +121,107 @@ pub struct WarmReport {
     pub budget_exhausted: bool,
 }
 
+/// A successful seal moves once to the coordinator, including when its peer
+/// hit a transient read error and the entire manifest will be retried.
+struct Sealed {
+    object: u64,
+    pages: u64,
+}
+type Outcome = Result<Sealed, Refusal>;
+
+impl WarmReport {
+    fn record(
+        &mut self,
+        host: &mut impl WarmHost,
+        custody: &mut Custody,
+        rank: u16,
+        outcome: Outcome,
+    ) -> Result<(), WarmError> {
+        match outcome {
+            Ok(sealed) if custody.record(sealed.object, sealed.pages, rank) => self.sealed += 1,
+            // A duplicate handle is not a new retirement right. Keep the
+            // original custody record, including its higher manifest rank.
+            Ok(sealed) if custody.holds(sealed.object) => self.present += 1,
+            Ok(sealed) => {
+                // The registry and custody have identical bounds. Even if
+                // that changes, never leave a new handle unreclaimable.
+                host.retire(sealed.object);
+                self.refused += 1;
+                self.first_refusal.get_or_insert(Skip { stage: Stage::Custody, code: ENOMEM });
+            }
+            Err(Refusal::Budget) => {
+                self.refused += 1;
+                self.first_refusal.get_or_insert(Skip { stage: Stage::Supply, code: ENOMEM });
+                self.budget_exhausted = true;
+            }
+            Err(Refusal::Present) => self.present += 1,
+            Err(Refusal::NotReady(errno)) => return Err(WarmError::Host(errno)),
+            Err(Refusal::Skip(skip)) => {
+                self.refused += 1;
+                self.first_refusal.get_or_insert(skip);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn warm<H: WarmHost>(
     host: &mut H,
     manifest: &mut [u8],
     chunk: &mut [u8],
+    custody: &mut Custody,
+    mut helper: Option<(&mut WarmHelper<'_>, u64)>,
 ) -> Result<WarmReport, WarmError> {
     assert!(!chunk.is_empty() && chunk.len() % PAGE == 0);
     let len = read_manifest(host, manifest, chunk)?;
     let text = core::str::from_utf8(&manifest[..len]).map_err(|_| WarmError::Manifest)?;
     let plan = Plan::parse(text).map_err(|_| WarmError::Manifest)?;
     let mut report = WarmReport::default();
-    for (rank, entry) in plan.entries().enumerate() {
-        let entry = entry.map_err(|_| WarmError::Manifest)?;
-        let rank = u16::try_from(rank).unwrap_or(u16::MAX);
-        match warm_entry(host, &entry, rank, chunk) {
-            Ok(()) => report.sealed += 1,
-            Err(Refusal::Budget) => {
-                report.refused += 1;
-                report.first_refusal.get_or_insert(Skip { stage: Stage::Supply, code: ENOMEM });
-                report.budget_exhausted = true;
-                break;
-            }
-            Err(Refusal::Present) => report.present += 1,
-            Err(Refusal::NotReady(errno)) => return Err(WarmError::Host(errno)),
-            Err(Refusal::Skip(skip)) => {
-                report.refused += 1;
-                report.first_refusal.get_or_insert(skip);
-            }
-        }
+    let mut rows = plan.entries().enumerate();
+    while let Some((rank, row)) = rows.next() {
+        let entry = row.map_err(|_| WarmError::Manifest)?;
+        // Plan bounds the number of rows by its u16 entry count.
+        let rank = rank as u16;
+        let pair = helper.as_mut().and_then(|(peer, endpoint)| {
+            rows.next().map(|(_, next)| (peer, endpoint, next))
+        });
+        let (lead, tail) = if let Some((peer, endpoint, next)) = pair {
+            let next = next.map_err(|_| WarmError::Manifest)?;
+            warm_pair(host, peer.submit(*endpoint, entry), &next, chunk)
+        } else {
+            let result = inspect(host, &entry, chunk)
+                .and_then(|first| publish(host, &entry, first, chunk, || {}));
+            (result, None)
+        };
+        // Both terminal results belong to the coordinator. Never short
+        // circuit the second custody transfer on a retry of the first row.
+        let first = report.record(host, custody, rank, lead);
+        let second = tail.map_or(Ok(()), |outcome| report.record(host, custody, rank + 1, outcome));
+        first.and(second)?;
+        if report.budget_exhausted { break; }
     }
     Ok(report)
+}
+
+fn warm_pair(
+    host: &mut impl WarmHost,
+    pending: lane::Pending<'_>,
+    next: &Entry<'_>,
+    chunk: &mut [u8],
+) -> (Outcome, Option<Outcome>) {
+    // Overlap first reads, but reserve in manifest order. A terminal failure
+    // of the lead before admission discards only speculative bytes.
+    let inspected = inspect(host, next, chunk);
+    let independent = inspected.as_ref().is_ok_and(|first| pending.independent_of(first.identity));
+    let finish = || inspected.and_then(|first| publish(host, next, first, chunk, || {}));
+    if independent {
+        let second = finish();
+        (pending.join(), Some(second))
+    } else {
+        let lead = pending.join();
+        let stopped = matches!(lead, Err(Refusal::Budget | Refusal::NotReady(_)));
+        (lead, (!stopped).then(finish))
+    }
 }
 
 fn read_manifest<H: WarmHost>(
@@ -204,12 +278,11 @@ fn skip(stage: Stage, code: i64) -> Refusal {
     Refusal::Skip(Skip { stage, code })
 }
 
-fn warm_entry<H: WarmHost>(
+fn inspect<H: WarmHost>(
     host: &mut H,
     entry: &Entry<'_>,
-    rank: u16,
     chunk: &mut [u8],
-) -> Result<(), Refusal> {
+) -> Result<ReadChunk, Refusal> {
     let first = host.read(entry.path, 0, chunk).map_err(|errno| {
         if is_transient_not_ready(errno) {
             Refusal::NotReady(errno)
@@ -226,6 +299,16 @@ fn warm_entry<H: WarmHost>(
     if !first.identity.is_immutable() {
         return Err(skip(Stage::NotImmutable, 0));
     }
+    Ok(first)
+}
+
+fn publish<H: WarmHost>(
+    host: &mut H,
+    entry: &Entry<'_>,
+    first: ReadChunk,
+    chunk: &mut [u8],
+    admitted: impl FnOnce(),
+) -> Outcome {
     let identity = LibraryIdentityWire { file: first.identity, content_hash: entry.sha256 };
     if !identity.is_canonical() {
         return Err(skip(Stage::NotCanonical, 0));
@@ -236,17 +319,11 @@ fn warm_entry<H: WarmHost>(
         Err(EEXIST) => return Err(Refusal::Present),
         Err(errno) => return Err(skip(Stage::Create, errno)),
     };
-    match stream(host, object, entry, first, chunk) {
-        Ok(()) => match host.seal(object) {
-            Ok(()) => {
-                host.published(rank, object, identity.page_count());
-                Ok(())
-            }
-            Err(errno) => {
-                host.retire(object);
-                Err(skip(Stage::Seal, errno))
-            }
-        },
+    admitted();
+    let result = stream(host, object, entry, first, chunk)
+        .and_then(|()| host.seal(object).map_err(|errno| skip(Stage::Seal, errno)));
+    match result {
+        Ok(()) => Ok(Sealed { object, pages: identity.page_count() }),
         Err(refusal) => {
             host.retire(object);
             Err(refusal)
@@ -327,6 +404,8 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
+    mod parallel;
+
     #[test]
     fn library_read_reply_borrows_exact_payload_and_preserves_attestation() {
         let identity = VfsFileIdentityWire {
@@ -378,7 +457,6 @@ mod tests {
         flip_after_first: bool,
         reads: usize,
         library_read_error: Option<i32>,
-        published: Vec<(u16, u64, u64)>,
     }
 
     impl WarmHost for Fake {
@@ -432,9 +510,6 @@ mod tests {
         fn retire(&mut self, object: u64) {
             self.objects.get_mut(&object).unwrap().2 = true;
         }
-        fn published(&mut self, rank: u16, object: u64, pages: u64) {
-            self.published.push((rank, object, pages));
-        }
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -454,9 +529,13 @@ mod tests {
     }
 
     fn run(fake: &mut impl WarmHost) -> Result<WarmReport, WarmError> {
+        run_with_custody(fake, &mut Custody::new())
+    }
+
+    fn run_with_custody(fake: &mut impl WarmHost, custody: &mut Custody) -> Result<WarmReport, WarmError> {
         let mut manifest = std::vec![0_u8; MAX_MANIFEST_BYTES];
         let mut chunk = std::vec![0_u8; 8 * PAGE];
-        warm(fake, &mut manifest, &mut chunk)
+        warm(fake, &mut manifest, &mut chunk, custody, None)
     }
 
     fn host_with(rows: &[(&str, Vec<u8>)]) -> Fake {
@@ -482,11 +561,37 @@ mod tests {
         // The second file's bytes no longer match the manifest digest.
         bad[0] ^= 1;
         fake.files.insert("/lib/b.so".into(), (bad, true));
-        let report = run(&mut fake).unwrap();
+        let mut custody = Custody::new();
+        let report = run_with_custody(&mut fake, &mut custody).unwrap();
         assert_eq!((report.sealed, report.refused), (2, 1));
         // Ranks follow manifest order; the refused row (rank 1) is absent.
-        let ranks: Vec<(u16, u64)> = fake.published.iter().map(|(r, _, p)| (*r, *p)).collect();
-        assert_eq!(ranks, std::vec![(0, 3), (2, 1)]);
+        assert_eq!(custody.records(), [(0, 1, 3), (2, 3, 1)]);
+    }
+
+    #[test]
+    fn duplicate_handle_cannot_retire_or_rerank_an_existing_record() {
+        let mut custody = Custody::new();
+        assert!(custody.record(1, 2, 0));
+        let mut host = Fake::default();
+        let mut report = WarmReport::default();
+        report.record(&mut host, &mut custody, 1, Ok(Sealed { object: 1, pages: 2 })).unwrap();
+        assert_eq!(report.present, 1);
+        assert_eq!(custody.records(), [(0, 1, 2)]);
+    }
+
+    #[test]
+    fn a_full_custody_table_retires_the_new_handle_without_claiming_success() {
+        let mut custody = Custody::new();
+        let limit = rustos_user_abi::syscall::LIBRARY_OBJECT_MAX_OBJECTS;
+        for index in 0..limit {
+            assert!(custody.record(2 + index as u64, 1, index as u16));
+        }
+        let mut fake = host_with(&[("/lib/a.so", pattern(PAGE, 1))]);
+        let report = run_with_custody(&mut fake, &mut custody).unwrap();
+        assert_eq!((report.sealed, report.refused), (0, 1));
+        assert_eq!(report.first_refusal.unwrap().stage, Stage::Custody);
+        assert!(fake.objects[&1].2);
+        assert_eq!(custody.objects(), limit);
     }
 
     #[test]
@@ -599,9 +704,6 @@ mod tests {
             }
             fn retire(&mut self, object: u64) {
                 self.0.retire(object);
-            }
-            fn published(&mut self, rank: u16, object: u64, pages: u64) {
-                self.0.published(rank, object, pages);
             }
         }
         let mut wrapped = TransientMidStream(fake);

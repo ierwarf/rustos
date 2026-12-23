@@ -37,8 +37,7 @@ use rustos_user_abi::syscall::{
     INPUTD_DVM_RECORD_BYTES, INPUTD_DVM_RECORD_FLAG_RESET, InputDvmRecordWire,
 };
 
-const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
-const IVSHMEM_DEVICE_ID: u16 = 0x1110;
+use crate::io::ivshmem::visit_ivshmem_devices;
 const IVSHMEM_REGISTERS_BAR: usize = 0;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
 const IVSHMEM_DOORBELL_OFFSET: usize = 12;
@@ -1255,10 +1254,7 @@ fn find_input_ring() -> Option<MappedInputRing> {
     let mut exact_aperture_candidates = 0_u32;
     let mut last_rejection = DISCOVERY_REJECTION_NO_IVSHMEM;
     let mut exact_aperture_rejection = DISCOVERY_REJECTION_NONE;
-    crate::arch::pci::visit_devices(|device| {
-        if device.vendor_id() != IVSHMEM_VENDOR_ID || device.device_id() != IVSHMEM_DEVICE_ID {
-            return false;
-        }
+    visit_ivshmem_devices(|device| {
         ivshmem_candidates = ivshmem_candidates.saturating_add(1);
         let Some(resource) = device.resource(IVSHMEM_SHARED_MEMORY_BAR) else {
             last_rejection = DISCOVERY_REJECTION_SHARED_BAR;

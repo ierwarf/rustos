@@ -10,13 +10,12 @@
 
 use super::service_manifest::{
     BootstrapServiceSpec, PostInitServiceSpec, ServicePolicy, ServiceRouteSpec,
-    BOOTSTRAP_MANIFEST, DEP_LOADERD, DEP_PAGERD, DEP_PROCD, DEP_SYSCALLD, DEP_VFSD,
+    BOOTSTRAP_MANIFEST, DEP_LOADERD, DEP_PAGERD, DEP_SYSCALLD, DEP_VFSD,
     POST_INIT_MANIFEST, SERVICE_POLICY_MANIFEST, SERVICE_ROUTING_MANIFEST,
 };
 use rustos_component_model::Moniker;
 use rustos_user_abi::syscall::{
-    IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD, IPC_SERVICE_PAGERD, IPC_SERVICE_PROCD,
-    IPC_SERVICE_VFSD,
+    IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD, IPC_SERVICE_PAGERD, IPC_SERVICE_VFSD,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +35,7 @@ pub(super) enum ManifestError {
     InvalidManifest,
 }
 
-const ALL_DEPS: u16 = DEP_SYSCALLD | DEP_VFSD | DEP_LOADERD | DEP_PROCD | DEP_PAGERD;
+const ALL_DEPS: u16 = DEP_SYSCALLD | DEP_VFSD | DEP_LOADERD | DEP_PAGERD;
 
 fn trim_exec(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes.strip_suffix(&[0]).unwrap_or(bytes)).unwrap_or("")
@@ -76,7 +75,6 @@ fn dependency_target(bit: u16) -> Option<u64> {
         DEP_SYSCALLD => Some(IPC_SERVICE_LINUX_SYSCALLD),
         DEP_VFSD => Some(IPC_SERVICE_VFSD),
         DEP_LOADERD => Some(IPC_SERVICE_LOADERD),
-        DEP_PROCD => Some(IPC_SERVICE_PROCD),
         DEP_PAGERD => Some(IPC_SERVICE_PAGERD),
         _ => None,
     }
@@ -109,7 +107,7 @@ fn validate(
         if spec.dependency_mask & !ALL_DEPS != 0 {
             return Err(ManifestError::UnknownDependency);
         }
-        for bit in [DEP_SYSCALLD, DEP_VFSD, DEP_LOADERD, DEP_PROCD, DEP_PAGERD] {
+        for bit in [DEP_SYSCALLD, DEP_VFSD, DEP_LOADERD, DEP_PAGERD] {
             if spec.dependency_mask & bit == 0 {
                 continue;
             }
@@ -196,7 +194,6 @@ fn dependency_target_for(service: u64) -> u16 {
         IPC_SERVICE_LINUX_SYSCALLD => DEP_SYSCALLD,
         IPC_SERVICE_VFSD => DEP_VFSD,
         IPC_SERVICE_LOADERD => DEP_LOADERD,
-        IPC_SERVICE_PROCD => DEP_PROCD,
         IPC_SERVICE_PAGERD => DEP_PAGERD,
         _ => 0,
     }
@@ -413,7 +410,6 @@ mod tests {
                         | IPC_SERVICE_SESSION_RUNTIME
                 ),
                 IPC_SERVICE_VFSD => matches!(target, IPC_SERVICE_DEVMGRD | IPC_SERVICE_STORAGED),
-                IPC_SERVICE_PROCD => target == IPC_SERVICE_LOADERD,
                 // Added with the shared library cache: the pager warm worker
                 // reads its authenticated manifest's files through vfsd.
                 IPC_SERVICE_PAGERD => target == IPC_SERVICE_VFSD,
@@ -503,7 +499,6 @@ mod tests {
                 abi::ServiceCapability::StoragePolicy,
             ),
             (abi::IPC_SERVICE_INPUTD, abi::ServiceCapability::InputPolicy),
-            (abi::IPC_SERVICE_PROCD, abi::ServiceCapability::ProcessPolicy),
             (abi::IPC_SERVICE_ROOTD, abi::ServiceCapability::RootSupervisor),
             (
                 abi::IPC_SERVICE_SESSION_RUNTIME,

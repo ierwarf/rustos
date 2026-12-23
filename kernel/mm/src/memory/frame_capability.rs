@@ -102,21 +102,28 @@ pub fn replenish_pager_fault_frames(budget: usize) -> usize {
     let mut batch = [PhysAddr::new(0); REPLENISH_BATCH_CHUNK];
     while remaining_want != 0 {
         let chunk_want = remaining_want.min(REPLENISH_BATCH_CHUNK);
-        let allocated = phys::alloc_frames_batch_for_pager_refill(&mut batch[..chunk_want]);
+        let prezeroed = phys::try_pop_zeroed_frames_batch(&mut batch[..chunk_want]);
+        let allocated = if prezeroed > 0 {
+            prezeroed
+        } else {
+            phys::alloc_frames_batch_for_pager_refill(&mut batch[..chunk_want])
+        };
         if allocated == 0 {
             break;
         }
         let mut pool_full = false;
         for index in 0..allocated {
             let frame = batch[index];
-            // SAFETY: this normal-time owner holds the fresh physical frame until
-            // `publish` release-publishes its fully zeroed contents.
-            unsafe {
-                ptr::write_bytes(
-                    kernel_vm::higher_half_addr(frame.as_u64()) as *mut u8,
-                    0,
-                    FRAME_BYTES,
-                );
+            if prezeroed == 0 {
+                // SAFETY: this normal-time owner holds the fresh physical frame until
+                // `publish` release-publishes its fully zeroed contents.
+                unsafe {
+                    ptr::write_bytes(
+                        kernel_vm::higher_half_addr(frame.as_u64()) as *mut u8,
+                        0,
+                        FRAME_BYTES,
+                    );
+                }
             }
             if FAULT_FRAME_POOL.publish(frame.as_u64()).is_err() {
                 let mut failures =
@@ -260,10 +267,14 @@ mod returned_fault_frame_tests {
 
 /// Allocates and zeroes one ordinary frame, with no grant and no reserve draw.
 ///
-/// Used in normal context and as the IRQ-safe fallback when a fault consumes
-/// the last pre-zeroed reserve frame. User-class allocation retains the kernel
-/// watermark; the returned frame is owned by this caller until mapped or freed.
+/// Prefers an already-zeroed frame from the background zero pool before
+/// falling back to synchronous allocation and zeroing. User-class allocation
+/// retains the kernel watermark; the returned frame is owned by this caller
+/// until mapped or freed.
 pub fn allocate_zeroed_frame() -> Option<PhysAddr> {
+    if let Some(frame) = phys::try_pop_zeroed_frame() {
+        return Some(frame);
+    }
     let frame = phys::alloc_frame_user()?;
     // SAFETY: `alloc_frame` returns one live page below the direct-map ceiling
     // and this caller owns it exclusively until it is mapped or freed.
@@ -279,17 +290,24 @@ pub fn allocate_zeroed_frame() -> Option<PhysAddr> {
 
 /// Allocates and zeroes the returned prefix under one user-frame batch request.
 ///
-/// Best-effort fault-around uses this supply without consuming the wired
-/// demand/table reserve. A short prefix reflects pressure or fault injection;
-/// every returned frame is independently owned and must be mapped or freed.
+/// Pops any already-zeroed frames available from the background zero pool
+/// first, then allocates and zeroes only the remaining tail. Best-effort
+/// fault-around uses this supply without consuming the wired demand/table
+/// reserve. A short prefix reflects pressure or fault injection; every
+/// returned frame is independently owned and must be mapped or freed.
 pub fn allocate_zeroed_frames_batch(out: &mut [PhysAddr]) -> usize {
-    let allocated = phys::alloc_frames_batch_user(out);
-    let mut first = 0;
-    while first < allocated {
+    let prezeroed = phys::try_pop_zeroed_frames_batch(out);
+    if prezeroed == out.len() {
+        return prezeroed;
+    }
+    let allocated = phys::alloc_frames_batch_user(&mut out[prezeroed..]);
+    let mut first = prezeroed;
+    let total = prezeroed + allocated;
+    while first < total {
         let mut end = first + 1;
         // Consecutive physical frames are common in one bitmap-word batch.
         // Coalesce only their memset; no contiguity is required for admission.
-        while end < allocated && out[end].as_u64() == out[end - 1].as_u64() + FRAME_BYTES as u64 {
+        while end < total && out[end].as_u64() == out[end - 1].as_u64() + FRAME_BYTES as u64 {
             end += 1;
         }
         // SAFETY: the allocator returned exclusive direct-mapped frames for
@@ -303,7 +321,7 @@ pub fn allocate_zeroed_frames_batch(out: &mut [PhysAddr]) -> usize {
         }
         first = end;
     }
-    allocated
+    total
 }
 
 /// Allocates one frame, copies `bytes` into the prefix, and zeroes only the tail.

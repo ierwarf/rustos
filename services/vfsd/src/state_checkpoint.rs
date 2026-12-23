@@ -172,6 +172,7 @@ impl VfsState {
             node: 0,
             cursor: wire.cursor,
             len: wire.len,
+            image_mtime: None,
             refs: u64::from(wire.refs),
             status_flags: wire.status_flags,
             last_mutation: wire.last_mutation,

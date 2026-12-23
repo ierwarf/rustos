@@ -21,10 +21,27 @@ use super::pager_fault_mapping::{read_user_pt_entry_word, with_user_table_entry_
 use super::*;
 
 pub const ANON_HUGE_BYTES: u64 = 2 * 1024 * 1024;
-const HUGE_PAGES: usize = phys::ANON_HUGE_PAGE_COUNT;
+pub(super) const HUGE_PAGES: usize = phys::ANON_HUGE_PAGE_COUNT;
 const HUGE_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
 const HUGE_PAT: u64 = 1 << 12;
 const AD_BITS: u64 = PageTableFlags::ACCESSED.bits() | PageTableFlags::DIRTY.bits();
+
+/// Whether normalized leaf flags are eligible for a 2 MiB private anonymous leaf.
+#[inline]
+pub(super) fn huge_flags_eligible(flags: PageTableFlags) -> bool {
+    flags.contains(
+        PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE
+            | ROOT_OWNED_USER_LEAF,
+    ) && !flags.intersects(
+        COW_USER_LEAF
+            | USER_INACCESSIBLE_LEAF
+            | PageTableFlags::GLOBAL
+            | PageTableFlags::HUGE_PAGE,
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct HugeLeaf {
@@ -86,14 +103,7 @@ pub fn try_map_current_anon_huge_at(
     }
     validate_user_page_range(start, HUGE_PAGES).ok()?;
     let flags = normalize_user_page_flags(flags).ok()? | ROOT_OWNED_USER_LEAF;
-    if !flags.contains(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
-        || flags.intersects(
-            COW_USER_LEAF
-                | USER_INACCESSIBLE_LEAF
-                | PageTableFlags::GLOBAL
-                | PageTableFlags::HUGE_PAGE,
-        )
-    {
+    if !huge_flags_eligible(flags) {
         return None;
     }
     let root = kernel_vm::current_root_phys();
@@ -127,7 +137,11 @@ pub fn try_map_current_anon_huge_at(
         release(table);
         return None;
     }
-    let Some(head) = phys::try_alloc_anon_huge_frame() else {
+    let (head, pre_zeroed) = if let Some(zeroed) = phys::try_pop_zeroed_huge_block_nonblocking() {
+        (zeroed, true)
+    } else if let Some(raw) = phys::try_alloc_anon_huge_frame() {
+        (raw, false)
+    } else {
         phys::cancel_lazy_table_record(root_phys, table);
         release(table);
         return None;
@@ -139,9 +153,11 @@ pub fn try_map_current_anon_huge_at(
         return None;
     }
     assert!(phys::deposit_anon_huge_table(root_phys, base, head.as_u64(), table));
-    // SAFETY: this aligned run is exclusively allocated and descriptor-claimed;
-    // no user translation reaches it before the publishing CAS below.
-    unsafe { ptr::write_bytes(higher_half_ptr(head), 0, ANON_HUGE_BYTES as usize); }
+    if !pre_zeroed {
+        // SAFETY: this aligned run is exclusively allocated and descriptor-claimed;
+        // no user translation reaches it before the publishing CAS below.
+        unsafe { ptr::write_bytes(higher_half_ptr(head), 0, ANON_HUGE_BYTES as usize); }
+    }
     let desired = head.as_u64() | flags.bits() | PageTableFlags::HUGE_PAGE.bits();
     let installed = with_user_table_entry_atomic(pd, p2_index(start), |entry| {
         // ORDERING: release publishes the zeroed data and deposit identity;
@@ -194,6 +210,160 @@ fn free_huge_run(head: u64) {
         }
         assert_eq!(phys::try_free_frames_batch(&frames[..count], &mut failures), 0);
         done += count;
+    }
+}
+
+/// Rollback journal for an eager zeroed mapping that mixes 4 KiB leaves and
+/// 2 MiB anonymous PDEs.
+pub(super) struct ZeroedMapLog {
+    pub(super) pages: Vec<(VirtAddr, u64)>,
+    pub(super) huge: Vec<DirectHugeUnmap>,
+}
+
+impl ZeroedMapLog {
+    pub(super) fn with_page_capacity(page_count: usize) -> Result<Self, AddressSpaceError> {
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(page_count)
+            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        Ok(Self {
+            pages,
+            huge: Vec::new(),
+        })
+    }
+
+    pub(super) fn rollback(
+        self,
+        space: &mut ProcessAddressSpace,
+        mutation: AddressSpaceMutationGuard,
+    ) {
+        rollback_user_pages_and_huge(space, &self.pages, &self.huge, mutation);
+    }
+}
+
+pub(super) fn rollback_user_pages_and_huge(
+    space: &mut ProcessAddressSpace,
+    pages: &[(VirtAddr, u64)],
+    huge_blocks: &[DirectHugeUnmap],
+    mutation: AddressSpaceMutationGuard,
+) {
+    if huge_blocks.is_empty() {
+        rollback_user_pages(space, pages, mutation);
+        return;
+    }
+    for &(virt, frame_phys) in pages.iter().rev() {
+        let unmapped = space.unmap_user_page(virt);
+        if unmapped.map(|phys| phys.as_u64()) != Some(frame_phys) {
+            panic!("user page rollback mismatch");
+        }
+    }
+    for block in huge_blocks.iter().rev() {
+        space.clear_planned_huge_pde(block);
+    }
+    let _flushed_mutation = mutation.flush_for_reclaim();
+    for &(virt, frame_phys) in pages.iter().rev() {
+        assert_eq!(
+            phys::release_data_leaf(space.pml4_frame_phys, virt.as_u64(), frame_phys),
+            Some(phys::DataLeafRelease::FrameReusable),
+            "rolled-back exclusive leaf lost exact data descriptor"
+        );
+    }
+    let mut deferred = phys::DeferredDataRelease::new(space.pml4_frame_phys);
+    space.release_cleared_huge_descriptors(huge_blocks, &mut deferred);
+    deferred.finish();
+    free_rollback_frames_exact(pages.iter().rev().map(|&(_, frame_phys)| frame_phys));
+    free_cleared_huge_frames(huge_blocks);
+}
+
+/// Attempts to install one 2 MiB anonymous zeroed PDE during an eager
+/// `map_zeroed_user_pages_at` transaction. Any alignment, flag, budget,
+/// allocation, ledger, existing-entry, or CAS refusal fails closed to `None`
+/// with zero partial state so the caller falls back to ordinary 4 KiB pages.
+pub(super) fn try_map_owned_anon_huge_block(
+    space: &mut ProcessAddressSpace,
+    start: VirtAddr,
+    page_flags: PageTableFlags,
+) -> Option<DirectHugeUnmap> {
+    if !start.as_u64().is_multiple_of(ANON_HUGE_BYTES)
+        || !huge_flags_eligible(page_flags)
+        || validate_user_page_range(start, HUGE_PAGES).is_err()
+    {
+        return None;
+    }
+    let root = space.root_phys();
+    let root_phys = root.as_u64();
+    let base = start.as_u64();
+    if !phys::root_admits(root_phys, HUGE_PAGES as u64) {
+        return None;
+    }
+    let pdpt = ensure_next_table(root_phys, root, p4_index(start)).ok()?;
+    let pd = ensure_next_table(root_phys, pdpt, p3_index(start)).ok()?;
+    if read_user_pt_entry_word(pd, p2_index(start)) != 0 {
+        return None;
+    }
+    let table_frame = phys::alloc_frame_user()?;
+    let table = table_frame.as_u64();
+    if table == 0 || !table.is_multiple_of(PAGE_4KIB_U64) {
+        let _ = phys::try_free_frame(table_frame);
+        return None;
+    }
+    if phys::claim_lazy_table_record(root_phys, table) != phys::TableClaim::Claimed {
+        let _ = phys::try_free_frame(table_frame);
+        return None;
+    }
+    let (head, pre_zeroed) = if let Some(zeroed) = phys::try_pop_zeroed_huge_block() {
+        (zeroed, true)
+    } else if let Some(raw) = phys::try_alloc_anon_huge_frame() {
+        (raw, false)
+    } else {
+        phys::cancel_lazy_table_record(root_phys, table);
+        let _ = phys::try_free_frame(table_frame);
+        return None;
+    };
+    if phys::claim_data_leaf_run(root_phys, base, head.as_u64(), HUGE_PAGES)
+        != phys::DataClaim::Claimed
+    {
+        free_huge_run(head.as_u64());
+        phys::cancel_lazy_table_record(root_phys, table);
+        let _ = phys::try_free_frame(table_frame);
+        return None;
+    }
+    assert!(phys::deposit_anon_huge_table(root_phys, base, head.as_u64(), table));
+    if !pre_zeroed {
+        // SAFETY: exclusively allocated and descriptor-claimed 2 MiB run; no user
+        // translation reaches it before the publishing CAS below.
+        unsafe {
+            ptr::write_bytes(higher_half_ptr(head), 0, ANON_HUGE_BYTES as usize);
+        }
+    }
+    let desired = head.as_u64() | page_flags.bits() | PageTableFlags::HUGE_PAGE.bits();
+    let installed = with_user_table_entry_atomic(pd, p2_index(start), |entry| {
+        // ORDERING: Release publishes zeroed backing and deposit identity;
+        // Acquire on failure observes any competing entry.
+        entry.compare_exchange(0, desired, Ordering::AcqRel, Ordering::Acquire)
+    });
+    match installed {
+        Ok(_) => {
+            phys::publish_lazy_table_record(root_phys, table);
+            phys::publish_data_leaf_run(root_phys, base, head.as_u64(), HUGE_PAGES);
+            Some(DirectHugeUnmap {
+                base,
+                raw: desired,
+                head: head.as_u64(),
+                table,
+            })
+        }
+        Err(_) => {
+            assert_eq!(
+                phys::take_anon_huge_table(root_phys, base, head.as_u64()),
+                Some(table)
+            );
+            phys::cancel_data_leaf_run(root_phys, base, head.as_u64(), HUGE_PAGES);
+            free_huge_run(head.as_u64());
+            phys::cancel_lazy_table_record(root_phys, table);
+            let _ = phys::try_free_frame(table_frame);
+            None
+        }
     }
 }
 
@@ -313,6 +483,9 @@ impl ProcessAddressSpace {
     ) -> Result<HugeUnmapPlan, AddressSpaceError> {
         let root = self.root_phys();
         let start_addr = start.as_u64();
+        if start_addr >= end {
+            return Ok(HugeUnmapPlan::None);
+        }
         let mut cursor = align_down_huge(start_addr);
         let mut direct: Vec<DirectHugeUnmap> = Vec::new();
         let mut cached_p4 = usize::MAX;
@@ -451,6 +624,9 @@ impl ProcessAddressSpace {
     /// these blocks. Deposits make the operation allocation-free even at OOM.
     pub(super) fn demote_user_huge_pages(&self, start: VirtAddr, page_count: usize) -> Result<(), AddressSpaceError> {
         validate_user_page_range(start, page_count)?;
+        if page_count == 0 {
+            return Ok(());
+        }
         let end = start.as_u64() + page_count as u64 * PAGE_4KIB_U64;
         let root = self.root_phys();
         let mut cursor = align_down_huge(start.as_u64());
@@ -596,5 +772,64 @@ mod tests {
         assert_eq!(next_aligned_boundary(0, 39), Some(1_u64 << 39));
         assert_eq!(next_aligned_boundary(u64::MAX, 39), None);
         assert_eq!(next_aligned_boundary(u64::MAX, 30), None);
+    }
+
+    #[test]
+    fn huge_flags_eligibility_requires_owned_rw_nx_and_excludes_special_bits() {
+        let base = PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE
+            | ROOT_OWNED_USER_LEAF;
+        assert!(huge_flags_eligible(base));
+        assert!(!huge_flags_eligible(base.difference(PageTableFlags::WRITABLE)));
+        assert!(!huge_flags_eligible(base.difference(PageTableFlags::NO_EXECUTE)));
+        assert!(!huge_flags_eligible(base.difference(ROOT_OWNED_USER_LEAF)));
+        assert!(!huge_flags_eligible(base.difference(PageTableFlags::USER_ACCESSIBLE)));
+        assert!(!huge_flags_eligible(base.difference(PageTableFlags::PRESENT)));
+        assert!(!huge_flags_eligible(base | COW_USER_LEAF));
+        assert!(!huge_flags_eligible(base | USER_INACCESSIBLE_LEAF));
+        assert!(!huge_flags_eligible(base | PageTableFlags::GLOBAL));
+        assert!(!huge_flags_eligible(base | PageTableFlags::HUGE_PAGE));
+    }
+
+    #[test]
+    fn split_preserves_prot_none_retained_huge_leaf_invariants() {
+        let raw = 0x80_0000_u64
+            | (PageTableFlags::PRESENT
+                | USER_INACCESSIBLE_LEAF
+                | PageTableFlags::NO_EXECUTE
+                | PageTableFlags::HUGE_PAGE
+                | ROOT_OWNED_USER_LEAF)
+                .bits();
+        let leaf = decode_huge_leaf(raw).expect("retained PROT_NONE huge leaf decodes");
+        let mut table = PageTable::new();
+        prepare_split_table(&mut table, leaf);
+        for (index, entry) in table.iter().enumerate() {
+            assert_eq!(entry.addr().as_u64(), 0x80_0000 + index as u64 * PAGE_4KIB_U64);
+            let f = entry.flags();
+            assert!(f.contains(
+                PageTableFlags::PRESENT
+                    | USER_INACCESSIBLE_LEAF
+                    | PageTableFlags::NO_EXECUTE
+                    | ROOT_OWNED_USER_LEAF
+            ));
+            assert!(!f.intersects(
+                PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | COW_USER_LEAF
+            ));
+        }
+    }
+
+    #[test]
+    fn partial_unmap_never_qualifies_for_direct_huge_clear() {
+        let base = 0x40_0000_u64;
+        let end = base + ANON_HUGE_BYTES;
+        // Full coverage qualifies.
+        assert!(huge_span_fully_covered(base, end, base, end));
+        assert!(huge_span_fully_covered(base, end, base - PAGE_4KIB_U64, end + PAGE_4KIB_U64));
+        // Any trim at head or tail forces demotion into 4 KiB leaves.
+        assert!(!huge_span_fully_covered(base, end, base + PAGE_4KIB_U64, end));
+        assert!(!huge_span_fully_covered(base, end, base, end - PAGE_4KIB_U64));
+        assert!(!huge_span_fully_covered(base, end, base + PAGE_4KIB_U64, end - PAGE_4KIB_U64));
     }
 }

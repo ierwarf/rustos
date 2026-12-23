@@ -65,6 +65,13 @@ pub(crate) trait PageSources {
         group: usize,
         bytes: &[u8],
     ) -> Result<u64, FrameSourceError>;
+    fn supply_owned(
+        &self,
+        owner: FrameSourceOwner,
+        key: FrameSourceKey,
+        group: usize,
+        frame_phys: u64,
+    ) -> Result<u64, FrameSourceError>;
     fn pin(
         &self,
         token: u64,
@@ -154,25 +161,36 @@ struct Object {
 }
 
 impl Object {
+    /// Pre-allocates (and bills) the sparse token chunk for `page` before
+    /// publishing a frame source so token insertion can never fail and orphan
+    /// an already-transferred physical frame.
+    fn ensure_token_chunk(&mut self, page: u64) -> Result<(), LibraryError> {
+        if let Tokens::Sparse { chunks, .. } = &mut self.tokens {
+            let index = (page / CHUNK_PAGES) as usize;
+            if chunks[index].is_none() {
+                if !self.meter.set_total(self.meter.charged() + CHUNK_BYTES) {
+                    return Err(LibraryError::Budget);
+                }
+                let mut chunk = Vec::new();
+                if chunk.try_reserve_exact(CHUNK_PAGES as usize).is_err() {
+                    self.meter.set_total(self.meter.charged() - CHUNK_BYTES);
+                    return Err(LibraryError::Budget);
+                }
+                chunk.resize(CHUNK_PAGES as usize, 0);
+                chunks[index] = Some(chunk.into_boxed_slice());
+            }
+        }
+        Ok(())
+    }
+
     /// Stores `token` for `page`, allocating (and billing) the page's chunk on
     /// first use. Dense objects never allocate here.
     fn set_token(&mut self, page: u64, token: u64) -> Result<(), LibraryError> {
+        self.ensure_token_chunk(page)?;
         match &mut self.tokens {
             Tokens::Dense(tokens) => tokens[page as usize] = token,
             Tokens::Sparse { chunks, .. } => {
                 let index = (page / CHUNK_PAGES) as usize;
-                if chunks[index].is_none() {
-                    if !self.meter.set_total(self.meter.charged() + CHUNK_BYTES) {
-                        return Err(LibraryError::Budget);
-                    }
-                    let mut chunk = Vec::new();
-                    if chunk.try_reserve_exact(CHUNK_PAGES as usize).is_err() {
-                        self.meter.set_total(self.meter.charged() - CHUNK_BYTES);
-                        return Err(LibraryError::Budget);
-                    }
-                    chunk.resize(CHUNK_PAGES as usize, 0);
-                    chunks[index] = Some(chunk.into_boxed_slice());
-                }
                 chunks[index].as_mut().expect("allocated above")[(page % CHUNK_PAGES) as usize] = token;
             }
         }
@@ -385,6 +403,10 @@ impl Registry {
             return Err(LibraryError::Invalid);
         }
         let key = page_key(slot, object.generation, page);
+        self.slots[slot]
+            .as_mut()
+            .expect("validated above")
+            .ensure_token_chunk(page)?;
         let token = sources
             .supply(owner, key, group, bytes)
             .map_err(LibraryError::Source)?;
@@ -704,12 +726,27 @@ impl Registry {
     /// Creates the demand object of one attested file that allows demand
     /// mapping (`is_immutable()` or generation-guarded `DEMAND_MAP`). Evicts
     /// least recently used demand objects when the object bound is reached.
+    #[cfg(test)]
     pub(crate) fn create_demand<S: PageSources>(
         &mut self,
         sources: &S,
         owner: FrameSourceOwner,
         group: usize,
         file: &VfsFileIdentityWire,
+    ) -> Result<u64, LibraryError> {
+        self.create_demand_with_locator(sources, owner, group, file, None)
+    }
+
+    /// Creates a demand object and publishes its locator atomically under the
+    /// same registry lock so concurrent mappers never observe a `locator: None`
+    /// window and reject a valid fault with `Stale`.
+    pub(crate) fn create_demand_with_locator<S: PageSources>(
+        &mut self,
+        sources: &S,
+        owner: FrameSourceOwner,
+        group: usize,
+        file: &VfsFileIdentityWire,
+        locator: Option<&str>,
     ) -> Result<u64, LibraryError> {
         if !owner.is_valid() || !file.is_canonical() || !file.allows_demand_map() {
             return Err(LibraryError::Invalid);
@@ -749,12 +786,16 @@ impl Registry {
             .try_reserve_exact(chunk_count)
             .map_err(|_| LibraryError::Budget)?;
         chunks.resize_with(chunk_count, || None);
+        let stored_locator = locator.and_then(|path| {
+            (path.starts_with('/') && path.len() <= rustos_user_abi::syscall::VFS_IPC_PATH_CAPACITY)
+                .then(|| alloc::string::String::from(path))
+        });
         self.next_generation[slot] = next;
         self.slots[slot] = Some(Object {
             generation,
             owner,
             identity: LibraryIdentityWire { file: *file, content_hash: [0; 32] },
-            locator: None,
+            locator: stored_locator,
             tokens: Tokens::Sparse { pages, chunks },
             supplied: 0,
             resident: 0,
@@ -853,6 +894,10 @@ impl Registry {
             return Err(LibraryError::Invalid);
         }
         let key = page_key(slot, object.generation, page);
+        self.slots[slot]
+            .as_mut()
+            .expect("validated above")
+            .ensure_token_chunk(page)?;
         let token = sources
             .supply(owner, key, group, bytes)
             .map_err(LibraryError::Source)?;
@@ -860,6 +905,119 @@ impl Registry {
         object.set_token(page, token)?;
         object.supplied += 1;
         Ok(token)
+    }
+
+    /// Supplies one claimed demand page by transferring exclusive ownership of
+    /// an already-finalized 4 KiB physical frame (`frame_phys`) without copying
+    /// or allocating.
+    ///
+    /// On `Ok(token)`, `sources` owns `frame_phys`. On `Err(_)`, `frame_phys`
+    /// was NOT consumed and the caller retains exclusive ownership.
+    pub(crate) fn supply_claimed_owned<S: PageSources>(
+        &mut self,
+        sources: &S,
+        handle: u64,
+        owner: FrameSourceOwner,
+        page: u64,
+        group: usize,
+        frame_phys: u64,
+        valid_bytes: usize,
+    ) -> Result<u64, LibraryError> {
+        let (slot, object) = self.object(handle)?;
+        if object.owner != owner {
+            return Err(LibraryError::Authority);
+        }
+        if object.state != State::Demand
+            || page >= object.tokens.len()
+            || object.tokens.get(page) != CLAIMED
+        {
+            return Err(LibraryError::Invalid);
+        }
+        let expected = (object.identity.file.len - page * PAGE).min(PAGE);
+        if valid_bytes as u64 != expected {
+            return Err(LibraryError::Invalid);
+        }
+        let key = page_key(slot, object.generation, page);
+        // Ensure the sparse chunk exists before transferring frame ownership so
+        // insertion cannot fail after `supply_owned` commits.
+        self.slots[slot]
+            .as_mut()
+            .expect("validated above")
+            .ensure_token_chunk(page)?;
+        let token = sources
+            .supply_owned(owner, key, group, frame_phys)
+            .map_err(LibraryError::Source)?;
+        let object = self.slots[slot].as_mut().expect("validated above");
+        object.set_token(page, token)?;
+        object.supplied += 1;
+        Ok(token)
+    }
+
+    /// Returns a bitmask of pages in `[first_page, first_page + min(count, 8))`
+    /// that are currently missing (`token == 0`) inside a demand object.
+    pub(crate) fn missing_page_mask(&self, handle: u64, first_page: u64, count: usize) -> u8 {
+        let Ok((_, object)) = self.object(handle) else {
+            return 0;
+        };
+        if object.state != State::Demand {
+            return 0;
+        }
+        let limit = count.min(8);
+        let mut mask = 0_u8;
+        for i in 0..limit {
+            let Some(page) = first_page.checked_add(i as u64) else {
+                break;
+            };
+            if page >= object.tokens.len() {
+                break;
+            }
+            if object.tokens.get(page) == 0 {
+                mask |= 1_u8 << i;
+            }
+        }
+        mask
+    }
+
+    /// Claims and supplies a single demand page by zero-copy physical frame
+    /// ownership transfer if it is currently missing.
+    ///
+    /// On `Ok(true)`, `sources` now owns `frame_phys`. On `Ok(false)` or
+    /// `Err(_)`, `frame_phys` was NOT consumed and nothing was left claimed.
+    pub(crate) fn supply_demand_page_owned_if_missing<S: PageSources>(
+        &mut self,
+        sources: &S,
+        handle: u64,
+        owner: FrameSourceOwner,
+        page: u64,
+        group: usize,
+        frame_phys: u64,
+        valid_bytes: usize,
+    ) -> Result<bool, LibraryError> {
+        let end = page.checked_add(1).ok_or(LibraryError::Invalid)?;
+        match self.claim_gap(sources, handle, page, end, 1)? {
+            GapClaim::Done | GapClaim::Wait { .. } => Ok(false),
+            GapClaim::Run { start, pages: 1, .. } => {
+                match self.supply_claimed_owned(
+                    sources,
+                    handle,
+                    owner,
+                    start,
+                    group,
+                    frame_phys,
+                    valid_bytes,
+                ) {
+                    Ok(_) => Ok(true),
+                    Err(err) => {
+                        self.unclaim(handle, start, 1);
+                        Err(err)
+                    }
+                }
+            }
+            GapClaim::Run { start, pages, .. } => {
+                self.unclaim(handle, start, pages);
+                Err(LibraryError::Invalid)
+            }
+        }
     }
 
     /// Releases the still-claimed pages of `[start, start + pages)` after a
@@ -879,6 +1037,39 @@ impl Registry {
         }
         object.resident -= released;
         self.demand_resident -= released;
+    }
+
+    /// Claims and supplies a single demand page if it is currently missing.
+    /// Used by the Ring 0 clean-cache bridge on cold `FAULT_QUERY` misses.
+    /// Returns `Ok(true)` when this call supplied the page, `Ok(false)` when
+    /// another filler already supplied or claimed it, and `Err` on failure
+    /// (leaving nothing claimed).
+    pub(crate) fn supply_demand_page_if_missing<S: PageSources>(
+        &mut self,
+        sources: &S,
+        handle: u64,
+        owner: FrameSourceOwner,
+        page: u64,
+        group: usize,
+        bytes: &[u8],
+    ) -> Result<bool, LibraryError> {
+        let end = page.checked_add(1).ok_or(LibraryError::Invalid)?;
+        match self.claim_gap(sources, handle, page, end, 1)? {
+            GapClaim::Done | GapClaim::Wait { .. } => Ok(false),
+            GapClaim::Run { start, pages: 1, .. } => {
+                match self.supply_claimed(sources, handle, owner, start, group, bytes) {
+                    Ok(_) => Ok(true),
+                    Err(err) => {
+                        self.unclaim(handle, start, 1);
+                        Err(err)
+                    }
+                }
+            }
+            GapClaim::Run { start, pages, .. } => {
+                self.unclaim(handle, start, pages);
+                Err(LibraryError::Invalid)
+            }
+        }
     }
 }
 
@@ -1041,6 +1232,21 @@ impl PageSources for KernelSources {
             bytes,
         )
     }
+    fn supply_owned(
+        &self,
+        owner: FrameSourceOwner,
+        key: FrameSourceKey,
+        group: usize,
+        frame_phys: u64,
+    ) -> Result<u64, FrameSourceError> {
+        kernel_mm::api::frame_source::supply_frame_source_owned(
+            owner,
+            key,
+            u64::from(rustos_user_abi::pager::VM_PROT_READ | rustos_user_abi::pager::VM_PROT_EXECUTE),
+            group,
+            frame_phys,
+        )
+    }
     fn pin(
         &self,
         token: u64,
@@ -1093,6 +1299,29 @@ mod tests {
             page.resize(4096, 0);
             *self.next.borrow_mut() += 1;
             let token = *self.next.borrow();
+            self.live.borrow_mut().insert(token, (owner, key, page));
+            Ok(token)
+        }
+        fn supply_owned(
+            &self,
+            owner: FrameSourceOwner,
+            key: FrameSourceKey,
+            _group: usize,
+            frame_phys: u64,
+        ) -> Result<u64, FrameSourceError> {
+            if frame_phys == 0 || !frame_phys.is_multiple_of(4096) {
+                return Err(FrameSourceError::Invalid);
+            }
+            if let Some(limit) = *self.fail_supply_after.borrow() {
+                if self.live.borrow().len() as u64 >= limit {
+                    return Err(FrameSourceError::Quota);
+                }
+            }
+            *self.next.borrow_mut() += 1;
+            let token = *self.next.borrow();
+            let marker = frame_phys.to_le_bytes();
+            let mut page = std::vec![0_u8; 4096];
+            page[..8].copy_from_slice(&marker);
             self.live.borrow_mut().insert(token, (owner, key, page));
             Ok(token)
         }
@@ -1689,5 +1918,119 @@ mod tests {
         assert_eq!(registry.find(&file).map(|v| v.handle), Some(sealed));
         assert!(registry.view(demand).is_ok());
         assert_eq!(registry.create(o, 0, LibraryIdentityWire { file, content_hash: [0x5a; 32] }), Err(LibraryError::Exists));
+    }
+
+    #[test]
+    fn supply_demand_page_if_missing_bridges_clean_pages_and_respects_claims() {
+        let (mut registry, model) = (Registry::new(), Model::default());
+        let o = owner(1);
+        let len = 4096 + 321;
+        let handle = registry.create_demand(&model, o, 0, &demand_file(41, len)).unwrap();
+        let p0 = [0xaa_u8; 4096];
+        let p1 = [0xbb_u8; 321];
+
+        // First supply succeeds and publishes page 0.
+        assert_eq!(
+            registry.supply_demand_page_if_missing(&model, handle, o, 0, 0, &p0),
+            Ok(true)
+        );
+        // Repeating page 0 is a no-op (GapClaim::Done).
+        assert_eq!(
+            registry.supply_demand_page_if_missing(&model, handle, o, 0, 0, &p0),
+            Ok(false)
+        );
+        // A mismatched EOF tail fails cleanly and leaves page 1 unclaimed.
+        assert_eq!(
+            registry.supply_demand_page_if_missing(&model, handle, o, 1, 0, &[0xcc; 100]),
+            Err(LibraryError::Invalid)
+        );
+        assert_eq!(registry.demand_census(), (1, 1));
+        // Retrying page 1 with the exact EOF length succeeds.
+        assert_eq!(
+            registry.supply_demand_page_if_missing(&model, handle, o, 1, 0, &p1),
+            Ok(true)
+        );
+        assert_eq!(registry.demand_census(), (1, 2));
+        assert_eq!(registry.pin_range(&model, handle, 0, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn supply_demand_page_owned_transfers_missing_pages_and_preserves_unconsumed() {
+        let (mut registry, model) = (Registry::new(), Model::default());
+        let o = owner(1);
+        let len = 3 * 4096 + 512;
+        let handle = registry.create_demand(&model, o, 0, &demand_file(47, len)).unwrap();
+        assert_eq!(registry.missing_page_mask(handle, 0, 8), 0b1111);
+
+        // Page 0 transfers zero-copy.
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 0, 0, 0x20_0000, 4096),
+            Ok(true)
+        );
+        assert_eq!(registry.missing_page_mask(handle, 0, 4), 0b1110);
+
+        // Already-resident page 0 returns Ok(false) without consuming frame.
+        let live_before = model.live.borrow().len();
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 0, 0, 0x30_0000, 4096),
+            Ok(false)
+        );
+        assert_eq!(model.live.borrow().len(), live_before);
+
+        // Misaligned frame fails closed and leaves page 1 unclaimed.
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 1, 0, 0x30_0010, 4096),
+            Err(LibraryError::Source(FrameSourceError::Invalid))
+        );
+        assert_eq!(registry.missing_page_mask(handle, 0, 4), 0b1110);
+
+        // Quota refusal leaves page 1 unclaimed and consumes no source slot.
+        *model.fail_supply_after.borrow_mut() = Some(1);
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 1, 0, 0x20_1000, 4096),
+            Err(LibraryError::Source(FrameSourceError::Quota))
+        );
+        *model.fail_supply_after.borrow_mut() = None;
+        assert_eq!(registry.missing_page_mask(handle, 0, 4), 0b1110);
+
+        // Short EOF length mismatch fails cleanly; exact EOF length succeeds.
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 3, 0, 0x20_3000, 4096),
+            Err(LibraryError::Invalid)
+        );
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 3, 0, 0x20_3000, 512),
+            Ok(true)
+        );
+        assert_eq!(registry.missing_page_mask(handle, 0, 4), 0b0110);
+        assert_eq!(registry.demand_census(), (1, 2));
+    }
+
+    #[test]
+    fn budget_refusal_before_chunk_alloc_never_orphans_frame_source_token() {
+        const G: usize = 59;
+        let (mut registry, model) = (Registry::new(), Model::default());
+        let o = owner(1);
+        let file = demand_file(51, 2 * 4096);
+        let handle = registry.create_demand(&model, o, G, &file).unwrap();
+        let charged = lib_usage(G);
+        // Deny the first sparse chunk allocation before calling `supply_owned`.
+        kernel_mm::api::kmem_charge::set_limit(Class::LibraryObject, G, charged);
+        let live_before = model.live.borrow().len();
+        assert_eq!(
+            registry.supply_demand_page_owned_if_missing(&model, handle, o, 0, G, 0x40_0000, 4096),
+            Err(LibraryError::Budget)
+        );
+        assert_eq!(
+            model.live.borrow().len(),
+            live_before,
+            "budget refusal must happen before transferring frame ownership"
+        );
+        assert_eq!(registry.missing_page_mask(handle, 0, 2), 0b11);
+        kernel_mm::api::kmem_charge::set_limit(
+            Class::LibraryObject,
+            G,
+            kernel_mm::api::charge::UNLIMITED,
+        );
     }
 }

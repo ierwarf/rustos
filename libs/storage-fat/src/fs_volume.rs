@@ -697,6 +697,85 @@ impl<D: BlockDevice> FatVolume<D> {
     }
 }
 
+/// Root-level hidden directory that holds unlinked-while-open files on FAT
+/// so open handles keep their own inode across replacing renames and crash
+/// recovery stays O(number of leaked orphans) on remount.
+pub const ORPHAN_DIR_NAME: &str = ".rustos-orphans";
+/// Prefix for orphan entries created inside [`ORPHAN_DIR_NAME`].
+pub const ORPHAN_FILE_PREFIX: &str = ".rustos-orphan-";
+const ORPHAN_HEX_LEN: usize = 16;
+
+pub fn is_orphan_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(ORPHAN_DIR_NAME)
+}
+
+pub fn is_orphan_file_name(name: &str) -> bool {
+    let Some(suffix) = name.get(ORPHAN_FILE_PREFIX.len()..) else {
+        return false;
+    };
+    suffix.len() == ORPHAN_HEX_LEN
+        && name[..ORPHAN_FILE_PREFIX.len()].eq_ignore_ascii_case(ORPHAN_FILE_PREFIX)
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn format_orphan_name(seq: u64) -> String {
+    alloc::format!("{ORPHAN_FILE_PREFIX}{seq:016x}")
+}
+
+/// Remove leaked orphan files left in [`ORPHAN_DIR_NAME`] by an unclean stop.
+///
+/// Only non-directory entries matching [`is_orphan_file_name`] are removed;
+/// unrelated files and subdirectories are preserved. Read-only volumes are
+/// left untouched and report `Ok(0)`.
+impl<D: BlockDevice + Send + 'static> FatVolume<D> {
+    pub fn cleanup_orphans(&self) -> Result<usize, FsError> {
+        if self.read_only {
+            return Ok(0);
+        }
+        let fs = self.lock_fs();
+        let root = fs.root_dir();
+        let orphan_entry = match self.lookup_entry_in_dir(&root, ORPHAN_DIR_NAME) {
+            Ok(entry) => entry,
+            Err(fatfs::Error::NotFound) => return Ok(0),
+            Err(err) => return Err(map_fat_error(err)),
+        };
+        if !orphan_entry.is_dir() {
+            return Err(FsError::NotADirectory);
+        }
+        let orphan_dir = orphan_entry.to_dir();
+        drop(orphan_entry);
+        let limit = self.max_dir_entries();
+        let mut stale = Vec::new();
+        for (seen, entry_result) in orphan_dir.iter().enumerate() {
+            check_dir_walk(seen, limit).map_err(map_fat_error)?;
+            let entry = entry_result.map_err(map_fat_error)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if is_orphan_file_name(&name) {
+                stale.push(name);
+            }
+        }
+        let mut removed = 0usize;
+        for name in &stale {
+            match orphan_dir.remove(name) {
+                Ok(()) => removed += 1,
+                Err(fatfs::Error::NotFound) => {}
+                Err(err) => {
+                    self.device.lock().dir_index.remove(&orphan_dir.dir_cluster_key());
+                    return Err(map_fat_error(err));
+                }
+            }
+        }
+        if removed != 0 {
+            self.device.lock().dir_index.remove(&orphan_dir.dir_cluster_key());
+            fs.flush_disk().map_err(map_fat_error)?;
+        }
+        Ok(removed)
+    }
+}
+
 impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
     fn capabilities(&self) -> FsCapabilities {
         FsCapabilities {
@@ -731,11 +810,12 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let (dir, parent_canon) = self.open_dir_checked(&fs, normalized.as_ref())?;
         let limit = self.max_dir_entries();
         let mut entries = Vec::new();
+        let hide_orphan_dir = normalized.is_empty();
         for (seen, entry_result) in dir.iter().enumerate() {
             check_dir_walk(seen, limit).map_err(map_fat_error)?;
             let entry = entry_result.map_err(map_fat_error)?;
             let name = entry.file_name();
-            if name == "." || name == ".." {
+            if name == "." || name == ".." || (hide_orphan_dir && is_orphan_dir_name(&name)) {
                 continue;
             }
             entries
@@ -1297,6 +1377,125 @@ mod tests {
     #[test]
     fn fat_volume_implements_send_sync_fs_volume() {
         assert_send_sync::<FatVolume<MemBlockDevice>>();
+    }
+
+    #[test]
+    fn orphan_helpers_validate_names_and_case_folding() {
+        assert!(is_orphan_dir_name(ORPHAN_DIR_NAME));
+        assert!(is_orphan_dir_name(".RUSTOS-ORPHANS"));
+        assert!(!is_orphan_dir_name(".rustos-orphan"));
+        let name = format_orphan_name(0x0123_4567_89ab_cdef);
+        assert_eq!(name, ".rustos-orphan-0123456789abcdef");
+        assert!(is_orphan_file_name(&name));
+        assert!(is_orphan_file_name(".RUSTOS-ORPHAN-0123456789ABCDEF"));
+        assert!(!is_orphan_file_name(".rustos-orphan-1234"));
+        assert!(!is_orphan_file_name(".rustos-orphan-0123456789abcdeg"));
+        assert!(!is_orphan_file_name("ordinary.txt"));
+        assert!(!is_orphan_file_name(""));
+    }
+
+    #[test]
+    fn fat_orphan_rename_and_cleanup_preserve_independent_data() {
+        let mut vol = FatVolume::new(format_disk(512, 4096, 0x0f0f_2026)).unwrap();
+        let orphan_name = format_orphan_name(1);
+        let orphan_path = alloc::format!("{ORPHAN_DIR_NAME}/{orphan_name}");
+        let create = FsOpenOptions {
+            create: true,
+            write: true,
+            ..Default::default()
+        };
+        vol.open_prepare("src.tmp", create).unwrap();
+        vol.write_at("src.tmp", 0, b"new-content").unwrap();
+        vol.open_prepare("dst.dat", create).unwrap();
+        vol.write_at("dst.dat", 0, b"old-content").unwrap();
+
+        FsVolume::mkdir(&vol, ORPHAN_DIR_NAME).unwrap();
+        // Hide orphan directory from root listing immediately.
+        let root_names: Vec<_> = FsVolume::read_dir(&vol, "")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(!root_names.iter().any(|n| is_orphan_dir_name(n)));
+
+        // Replace-over-open sequence: park dst in orphan dir, move src -> dst.
+        vol.rename_detailed("dst.dat", &orphan_path, false, true).unwrap();
+        vol.rename_detailed("src.tmp", "dst.dat", true, false).unwrap();
+
+        let mut buf = [0u8; 32];
+        let n = vol.read_at("dst.dat", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"new-content");
+
+        let n = vol.read_at(&orphan_path, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"old-content");
+        // Independent write to orphan must not affect dst.dat.
+        vol.write_at(&orphan_path, 0, b"orp-updated").unwrap();
+
+        let n = vol.read_at("dst.dat", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"new-content");
+
+        // Place an unrelated file and subdir inside orphan dir; cleanup must skip them.
+        let keep_path = alloc::format!("{ORPHAN_DIR_NAME}/keep.txt");
+        let keep_dir = alloc::format!("{ORPHAN_DIR_NAME}/keepdir");
+        vol.open_prepare(&keep_path, create).unwrap();
+        vol.write_at(&keep_path, 0, b"keep").unwrap();
+        FsVolume::mkdir(&vol, &keep_dir).unwrap();
+        vol.flush().unwrap();
+
+        // Read-only mount must not mutate leaked orphans.
+        vol.set_read_only(true);
+        assert_eq!(vol.cleanup_orphans().unwrap(), 0);
+        assert!(FsVolume::metadata(&vol, &orphan_path).is_ok());
+
+        // RW cleanup removes only matching orphan files.
+        vol.set_read_only(false);
+        assert_eq!(vol.cleanup_orphans().unwrap(), 1);
+        assert_eq!(FsVolume::metadata(&vol, &orphan_path), Err(FsError::NotFound));
+        assert!(FsVolume::metadata(&vol, "dst.dat").is_ok());
+        assert!(FsVolume::metadata(&vol, &keep_path).is_ok());
+        assert!(FsVolume::metadata(&vol, &keep_dir).is_ok());
+    }
+
+    #[test]
+    fn fat_orphan_rename_from_subdir_and_rollback() {
+        let vol = FatVolume::new(format_disk(512, 4096, 0x0f0f_3037)).unwrap();
+        let create = FsOpenOptions {
+            create: true,
+            write: true,
+            ..Default::default()
+        };
+        FsVolume::mkdir(&vol, "sub").unwrap();
+        vol.open_prepare("sub/dst.dat", create).unwrap();
+        vol.write_at("sub/dst.dat", 0, b"sub-old").unwrap();
+        FsVolume::mkdir(&vol, ORPHAN_DIR_NAME).unwrap();
+
+        let orphan_path = alloc::format!("{ORPHAN_DIR_NAME}/{}", format_orphan_name(7));
+        vol.rename_detailed("sub/dst.dat", &orphan_path, false, true).unwrap();
+        // Simulated failed move of missing source: roll back orphan -> sub/dst.dat.
+        assert_eq!(
+            vol.rename_detailed("sub/missing.tmp", "sub/dst.dat", true, false),
+            Err(FsError::NotFound)
+        );
+        vol.rename_detailed(&orphan_path, "sub/dst.dat", false, true).unwrap();
+        assert_eq!(FsVolume::metadata(&vol, &orphan_path), Err(FsError::NotFound));
+        let mut buf = [0u8; 16];
+        let n = vol.read_at("sub/dst.dat", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"sub-old");
+
+        // Now complete a real cross-directory orphan replace-over-open.
+        vol.open_prepare("sub/src.tmp", create).unwrap();
+        vol.write_at("sub/src.tmp", 0, b"sub-new").unwrap();
+        let orphan_path2 = alloc::format!("{ORPHAN_DIR_NAME}/{}", format_orphan_name(8));
+        vol.rename_detailed("sub/dst.dat", &orphan_path2, false, true).unwrap();
+        vol.rename_detailed("sub/src.tmp", "sub/dst.dat", true, false).unwrap();
+
+        let n = vol.read_at("sub/dst.dat", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"sub-new");
+        let n = vol.read_at(&orphan_path2, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"sub-old");
+
+        assert_eq!(vol.cleanup_orphans().unwrap(), 1);
+        assert_eq!(FsVolume::metadata(&vol, &orphan_path2), Err(FsError::NotFound));
     }
 
     #[test]

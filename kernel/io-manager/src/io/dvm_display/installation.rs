@@ -344,10 +344,7 @@ pub(super) fn find_ivshmem_gui_pool() -> Option<MappedGuiDvmPool> {
         return None;
     }
     let mut found = None;
-    crate::arch::pci::visit_devices(|device| {
-        if device.vendor_id() != IVSHMEM_VENDOR_ID || device.device_id() != IVSHMEM_DEVICE_ID {
-            return false;
-        }
+    crate::io::ivshmem::visit_ivshmem_devices(|device| {
         let Some(resource) = device.resource(IVSHMEM_SHARED_MEMORY_BAR) else {
             return false;
         };

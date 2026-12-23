@@ -1,7 +1,15 @@
 //! Strict private snapshot-job reply validation, independent of transport.
 use rustos_user_abi::syscall::*;
+
+const EAGAIN: i32 = 11;
+
 #[derive(Debug, Eq, PartialEq)]
-pub enum SnapshotReply { Pending { id: u64, completed: u64, total: u64 }, Ready, Failed(i32) }
+pub enum SnapshotReply {
+    Busy,
+    Pending { id: u64, completed: u64, total: u64 },
+    Ready,
+    Failed(i32),
+}
 
 pub fn validate_response(r: &VfsExecutableSnapshotResponse, op: u16, id: u64, handles: u16) -> Result<SnapshotReply, i32> {
     let invalid = 22;
@@ -11,6 +19,21 @@ pub fn validate_response(r: &VfsExecutableSnapshotResponse, op: u16, id: u64, ha
     if r.version != VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION || r.op != op || r.reserved0 != 0
         || !matches!(op, VFS_EXECUTABLE_SNAPSHOT_OP_OPEN | VFS_EXECUTABLE_SNAPSHOT_OP_POLL)
     { return Err(invalid); }
+    // Only the exact empty admission reply proves that no job was accepted.
+    // In particular, a POLL reporting EAGAIN is a terminal job error.
+    if op == VFS_EXECUTABLE_SNAPSHOT_OP_OPEN && r.status == EAGAIN {
+        let empty = VfsExecutableSnapshotResponse {
+            version: VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,
+            op,
+            status: EAGAIN,
+            ..VfsExecutableSnapshotResponse::default()
+        };
+        return if handles == 0 && id == 0 && *r == empty {
+            Ok(SnapshotReply::Busy)
+        } else {
+            Err(invalid)
+        };
+    }
     if r.status != 0 && r.status != VFS_EXECUTABLE_SNAPSHOT_PENDING {
         return if handles == 0 { Ok(SnapshotReply::Failed(r.status)) } else { Err(invalid) };
     }
@@ -34,6 +57,25 @@ pub fn validate_response(r: &VfsExecutableSnapshotResponse, op: u16, id: u64, ha
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_empty_open_refusal_is_retryable() {
+        let mut r = VfsExecutableSnapshotResponse {
+            version: VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,
+            op: VFS_EXECUTABLE_SNAPSHOT_OP_OPEN,
+            status: EAGAIN,
+            ..VfsExecutableSnapshotResponse::default()
+        };
+        assert_eq!(validate_response(&r, r.op, 0, 0), Ok(SnapshotReply::Busy));
+        assert!(validate_response(&r, r.op, 0, 1).is_err());
+        r.job_id = 4;
+        assert!(validate_response(&r, r.op, 0, 0).is_err());
+        r.job_id = 0;
+        r.completed_bytes = 1;
+        assert!(validate_response(&r, r.op, 0, 0).is_err());
+        r.completed_bytes = 0;
+        r.op = VFS_EXECUTABLE_SNAPSHOT_OP_POLL;
+        assert_eq!(validate_response(&r, r.op, 4, 0), Ok(SnapshotReply::Failed(EAGAIN)));
+    }
     #[test]
     fn begin_cannot_publish_and_pending_cannot_smuggle_a_descriptor() {
         let mut r = VfsExecutableSnapshotResponse { version: VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION,

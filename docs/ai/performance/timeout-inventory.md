@@ -74,7 +74,7 @@ and kernel-side compat timers.
 | `services/pagerd/src/main.rs:578` | sleep | backoff |
 | `services/pagerd/src/main.rs:659` | sleep | backoff |
 | `services/pagerd/src/main.rs:784` | sleep | backoff |
-| `services/procd/src/main.rs:157` | sleep | backoff |
+| `services/syscalld/src/fork_lane.rs` | — | retired `procd` backoff replaced by `syscalld` fork lane |
 | `services/rootd/src/checkpoint_journal.rs:146` | const | backoff |
 | `services/rootd/src/main.rs:148` | const | expiry |
 | `services/rootd/src/main.rs:153` | const | pace |

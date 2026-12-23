@@ -5,11 +5,16 @@ pub mod affinity_policy;
 pub mod errno;
 pub mod fast_offload;
 pub mod file_map;
+pub mod fork_lane;
 pub mod linux_policy;
 pub mod mm_table;
 pub mod mmap_policy;
 pub mod slow_lane;
 pub mod vma_policy;
+pub mod win32_compat;
+pub mod win32_lane;
+pub mod win32_registry;
+pub mod win32_token;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplyRecvRecoveryAction {
@@ -33,6 +38,25 @@ pub fn classify_reply_recv_recovery(result: i64) -> ReplyRecvRecoveryAction {
         rustos_user_abi::syscall::IpcReplyRecvResultKind::Invalid => {
             ReplyRecvRecoveryAction::ProtocolViolation
         }
+    }
+}
+
+/// Applies one drained kernel lifecycle notification to `syscalld`'s
+/// Linux and Win32 per-process policy tables. Shared by `main.rs` and tests
+/// so lifecycle routing is verified behaviorally instead of via `include_str!`.
+pub fn dispatch_lifecycle_event(event: &rustos_user_abi::syscall::LifecycleEventWire) {
+    match event.event {
+        rustos_user_abi::syscall::LIFECYCLE_EVENT_EXIT => {
+            linux_policy::handle_process_exit_pid(event.pid);
+            win32_compat::handle_process_exit_pid(event.pid);
+        }
+        rustos_user_abi::syscall::LIFECYCLE_EVENT_EXEC => {
+            linux_policy::handle_process_exec_pid(event.pid);
+        }
+        rustos_user_abi::syscall::LIFECYCLE_EVENT_FORK => {
+            linux_policy::handle_process_fork_pid(event.pid, event.parent_pid);
+        }
+        _ => {}
     }
 }
 

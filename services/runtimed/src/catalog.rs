@@ -481,6 +481,7 @@ pub(super) fn running_packages(state: &BrokerState) -> std::collections::BTreeSe
     state
         .running
         .values()
+        .filter(|program| program.pending_launch.is_none())
         .map(|program| program.package_id.clone())
         .collect()
 }

@@ -3474,6 +3474,30 @@ pub(super) fn call_linux_syscall_endpoint(request: &[u8]) -> Result<Vec<u8>, i64
     note_syscalld_call_from_vfsd(request);
     let start_ticks = crate::arch::rtc::ticks();
     let reply_deadline = service_ipc_deadline_after(SERVICE_IPC_TIMEOUT_MS);
+    let inline_eligible = if request.len()
+        >= core::mem::size_of::<rustos_user_abi::syscall::Win32CompatBulkHeader>()
+        && request[..4] == rustos_user_abi::syscall::WIN32_COMPAT_BULK_MAGIC.to_le_bytes()
+    {
+        let hdr = unsafe {
+            core::ptr::read_unaligned(
+                request.as_ptr().cast::<rustos_user_abi::syscall::Win32CompatBulkHeader>(),
+            )
+        };
+        hdr.receive_thread_eligible()
+    } else {
+        true
+    };
+    if inline_eligible
+        && let Some(response) = try_service_rendezvous_call(
+            ReplyAuthority::ReceiveThread,
+            endpoint,
+            request,
+            reply_deadline,
+            SERVICE_IPC_TIMEOUT_MS,
+        )?
+    {
+        return Ok(response);
+    }
     let payload = kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request)
         .map_err(ipc_error_to_linux_errno)?;
     let QueuedReply { response, .. } = call_queued_and_wait_payload(
@@ -3818,7 +3842,6 @@ const fn service_replies_on_receive_thread(service_id: u64) -> bool {
     matches!(
         service_id,
         linux_abi::IPC_SERVICE_VFSD
-            | linux_abi::IPC_SERVICE_PROCD
             | linux_abi::IPC_SERVICE_LOADERD
     )
 }

@@ -667,7 +667,7 @@ pub const IPC_SERVICE_DEVMGRD: u64 = 4;
 pub const IPC_SERVICE_LOADERD: u64 = 6;
 pub const IPC_SERVICE_STORAGED: u64 = 7;
 pub const IPC_SERVICE_INPUTD: u64 = 8;
-pub const IPC_SERVICE_PROCD: u64 = 9;
+// Service identity 9 is permanently unassigned (procd retired).
 pub const IPC_SERVICE_ROOTD: u64 = 10;
 /// Session policy endpoint published by runtimed. The standalone launcher is retired.
 pub const IPC_SERVICE_SESSION_RUNTIME: u64 = 11;
@@ -772,9 +772,25 @@ pub const SERVICE_POLICY_ABI_VERSION: u16 = 1;
 pub const SERVICE_POLICY_OP_INSTALL: u16 = 1;
 /// Bind one live process to the service identity rootd authenticated for it.
 pub const SERVICE_POLICY_OP_BIND_PRINCIPAL: u16 = 2;
+/// Check whether the calling live principal holds a typed executable
+/// personality launch grant installed by `rootd`.
+pub const SERVICE_POLICY_OP_CHECK_PERSONALITY: u16 = 3;
+pub const SERVICE_PERSONALITY_LINUX: u8 = 1;
+pub const SERVICE_PERSONALITY_WINDOWS: u8 = 2;
+pub const SERVICE_PERSONALITY_NATIVE: u8 = 3;
+pub const SERVICE_POLICY_MAX_PERSONALITY_GRANTS: usize = 16;
 pub const SERVICE_POLICY_MAX_ROUTES: usize = 64;
 pub const SERVICE_POLICY_MAX_SERVICES: usize = 16;
 pub const SERVICE_POLICY_MAX_CAPABILITIES: usize = 14;
+
+/// One typed personality launch grant: `service` may launch `personality`
+/// executable images in the default namespace.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ServicePersonalityGrantWire {
+    pub service: u8,
+    pub personality: u8,
+}
 
 /// One directed lookup offer: `subject` may obtain `target`'s endpoint.
 #[repr(C)]
@@ -801,6 +817,8 @@ pub struct RustosServicePolicyArgs {
     pub op: u16,
     pub route_count: u16,
     pub capability_count: u16,
+    pub personality_grant_count: u16,
+    pub reserved0: [u16; 3],
     /// INSTALL: the new policy generation. BIND_PRINCIPAL: the generation the
     /// binding was authenticated under (must equal the installed one).
     pub generation: u64,
@@ -808,6 +826,7 @@ pub struct RustosServicePolicyArgs {
     pub principal_service: u64,
     pub routes: [ServiceRouteWire; SERVICE_POLICY_MAX_ROUTES],
     pub capabilities: [ServiceCapabilityListWire; SERVICE_POLICY_MAX_SERVICES],
+    pub personality_grants: [ServicePersonalityGrantWire; SERVICE_POLICY_MAX_PERSONALITY_GRANTS],
 }
 
 impl Default for RustosServicePolicyArgs {
@@ -817,11 +836,15 @@ impl Default for RustosServicePolicyArgs {
             op: 0,
             route_count: 0,
             capability_count: 0,
+            personality_grant_count: 0,
+            reserved0: [0; 3],
             generation: 0,
             principal_pid: 0,
             principal_service: 0,
             routes: [ServiceRouteWire::default(); SERVICE_POLICY_MAX_ROUTES],
             capabilities: [ServiceCapabilityListWire::default(); SERVICE_POLICY_MAX_SERVICES],
+            personality_grants: [ServicePersonalityGrantWire::default();
+                SERVICE_POLICY_MAX_PERSONALITY_GRANTS],
         }
     }
 }
@@ -1679,9 +1702,147 @@ pub const DEVMGRD_IOCTL_LINUX_TTY_TCSETS: u64 = 0x5402;
 pub const DEVMGRD_IOCTL_LINUX_TTY_TCSETSW: u64 = 0x5403;
 pub const DEVMGRD_IOCTL_LINUX_TTY_TCSETSF: u64 = 0x5404;
 pub const DEVMGRD_IOCTL_LINUX_TTY_FIONREAD: u64 = 0x541b;
+
+/// True when the ioctl targets the console runtime's TTY policy handler.
+pub const fn devmgrd_ioctl_uses_runtime_tty_policy(request_number: u64) -> bool {
+    matches!(
+        request_number,
+        DEVMGRD_IOCTL_LINUX_TTY_TCGETS
+            | DEVMGRD_IOCTL_LINUX_TTY_TCSETS
+            | DEVMGRD_IOCTL_LINUX_TTY_TCSETSW
+            | DEVMGRD_IOCTL_LINUX_TTY_TCSETSF
+            | DEVMGRD_IOCTL_LINUX_TTY_FIONREAD
+    )
+}
+
+/// Pure static ioctl route table shared between Ring 0 and `devmgrd`.
+/// Authorization (caller-sensitive) still runs on the forwarded path.
+pub const fn devmgrd_ioctl_route(request_number: u64) -> u64 {
+    if devmgrd_ioctl_uses_runtime_tty_policy(request_number) {
+        return DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY;
+    }
+    if crate::device::display_ioctl_is_present_path(request_number) {
+        return DEVMGRD_IOCTL_ROUTE_DIRECT;
+    }
+    if matches!(
+        request_number,
+        crate::console::CONSOLE_IOCTL_GET_STATE
+            | crate::console::CONSOLE_IOCTL_SNAPSHOT_SESSIONS
+            | crate::console::CONSOLE_IOCTL_SET_FOCUS
+            | crate::console::CONSOLE_IOCTL_SNAPSHOT_SESSION_OUTPUT
+            | crate::console::CONSOLE_IOCTL_SEND_INPUT_EVENT
+    ) {
+        return DEVMGRD_IOCTL_ROUTE_DEVMGRD;
+    }
+    if crate::console::console_ioctl_commits_session(request_number) {
+        return DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT;
+    }
+    DEVMGRD_IOCTL_ROUTE_DIRECT
+}
 pub const DEVMGRD_NODE_KIND_NONE: u16 = 0;
 pub const DEVMGRD_NODE_KIND_DIR: u16 = 1;
 pub const DEVMGRD_NODE_KIND_DEVICE: u16 = 2;
+
+/// Static `/dev` node lookup shared between `vfsd` and `devmgrd`.
+/// Returns `None` for unknown paths so callers fall back to `devmgrd` IPC for
+/// future dynamic/hotplug device nodes.
+pub fn devmgrd_static_lookup(path: &str) -> Option<u16> {
+    match path {
+        "/dev" | "/dev/input" | "/dev/dri" => Some(DEVMGRD_NODE_KIND_DIR),
+        "/dev/console0"
+        | "/dev/display0"
+        | "/dev/input0"
+        | "/dev/input/event0"
+        | "/dev/dri/card0"
+        | "/dev/dri/renderD128"
+        | "/dev/null"
+        | "/dev/zero"
+        | "/dev/full"
+        | "/dev/urandom"
+        | "/dev/random" => Some(DEVMGRD_NODE_KIND_DEVICE),
+        _ => None,
+    }
+}
+
+/// Static `/dev/*` open policy shared between Ring 0 (when `rootd` has
+/// installed service policy) and `devmgrd`. Returns:
+/// - `Ok(Some((device_id, access, rights)))` for an allowed static node,
+/// - `Err(13)` (`EACCES`) when a static input node is opened for write,
+/// - `Ok(None)` for unknown/dynamic paths so callers fall back to `devmgrd`.
+pub fn devmgrd_static_open_policy(
+    path: &str,
+    open_flags: u64,
+) -> Result<Option<(u16, u16, u64)>, i32> {
+    const O_ACCMODE: u64 = 3;
+    const O_RDONLY: u64 = 0;
+    const EACCES: i32 = 13;
+    let writable = open_flags & O_ACCMODE != O_RDONLY;
+    let native_rights = DEVMGRD_DEVICE_RIGHT_READ
+        | DEVMGRD_DEVICE_RIGHT_WRITE
+        | DEVMGRD_DEVICE_RIGHT_IOCTL
+        | DEVMGRD_DEVICE_RIGHT_ADMIN
+        | DEVMGRD_DEVICE_RIGHT_MAP
+        | DEVMGRD_DEVICE_RIGHT_TRANSFER;
+    let render_rights = DEVMGRD_DEVICE_RIGHT_READ
+        | DEVMGRD_DEVICE_RIGHT_WRITE
+        | DEVMGRD_DEVICE_RIGHT_IOCTL
+        | DEVMGRD_DEVICE_RIGHT_MAP;
+    let input_rights = DEVMGRD_DEVICE_RIGHT_READ | DEVMGRD_DEVICE_RIGHT_TRANSFER;
+    match path {
+        "/dev/console0" => Ok(Some((
+            DEVMGRD_DEVICE_ID_CONSOLE,
+            DEVMGRD_DEVICE_ACCESS_NATIVE,
+            native_rights,
+        ))),
+        "/dev/display0" | "/dev/dri/card0" => Ok(Some((
+            DEVMGRD_DEVICE_ID_DISPLAY,
+            DEVMGRD_DEVICE_ACCESS_NATIVE,
+            native_rights,
+        ))),
+        "/dev/dri/renderD128" => Ok(Some((
+            DEVMGRD_DEVICE_ID_DISPLAY,
+            DEVMGRD_DEVICE_ACCESS_NATIVE,
+            render_rights,
+        ))),
+        "/dev/input0" if !writable => Ok(Some((
+            DEVMGRD_DEVICE_ID_INPUT,
+            DEVMGRD_DEVICE_ACCESS_NATIVE,
+            input_rights,
+        ))),
+        "/dev/input/event0" if !writable => Ok(Some((
+            DEVMGRD_DEVICE_ID_INPUT,
+            DEVMGRD_DEVICE_ACCESS_EVDEV,
+            input_rights,
+        ))),
+        "/dev/input0" | "/dev/input/event0" => Err(EACCES),
+        _ => Ok(None),
+    }
+}
+
+/// Static `/dev` directory entries shared between `vfsd` and `devmgrd`.
+/// Returns `None` for unknown directories so callers fall back to `devmgrd` IPC.
+pub fn devmgrd_static_readdir(path: &str) -> Option<&'static [(&'static str, u16)]> {
+    match path {
+        "/dev" => Some(&[
+            ("console0", DEVMGRD_NODE_KIND_DEVICE),
+            ("display0", DEVMGRD_NODE_KIND_DEVICE),
+            ("input0", DEVMGRD_NODE_KIND_DEVICE),
+            ("null", DEVMGRD_NODE_KIND_DEVICE),
+            ("zero", DEVMGRD_NODE_KIND_DEVICE),
+            ("full", DEVMGRD_NODE_KIND_DEVICE),
+            ("urandom", DEVMGRD_NODE_KIND_DEVICE),
+            ("random", DEVMGRD_NODE_KIND_DEVICE),
+            ("input", DEVMGRD_NODE_KIND_DIR),
+            ("dri", DEVMGRD_NODE_KIND_DIR),
+        ]),
+        "/dev/input" => Some(&[("event0", DEVMGRD_NODE_KIND_DEVICE)]),
+        "/dev/dri" => Some(&[
+            ("card0", DEVMGRD_NODE_KIND_DEVICE),
+            ("renderD128", DEVMGRD_NODE_KIND_DEVICE),
+        ]),
+        _ => None,
+    }
+}
 pub const DEVMGRD_DEVICE_ID_CONSOLE: u16 = 1;
 pub const DEVMGRD_DEVICE_ID_DISPLAY: u16 = 2;
 pub const DEVMGRD_DEVICE_ID_INPUT: u16 = 3;
@@ -2151,9 +2312,12 @@ pub const fn loader_service_role_allows_operation(op: u16, service_id: u64) -> b
             service_id,
             IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSION_RUNTIME
         ),
-        LOADER_OP_EXEC_TARGET => service_id == IPC_SERVICE_PROCD,
+        // Self-exec requests arrive directly from the target process (procd is
+        // retired); loaderd checks `target_pid == sender_pid` and Ring 0
+        // validates the one-shot `exec_ticket`.
+        LOADER_OP_EXEC_TARGET => false,
         LOADER_OP_POLL_WORK | LOADER_OP_CANCEL_WORK => matches!(service_id,
-            IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSION_RUNTIME | IPC_SERVICE_PROCD),
+            IPC_SERVICE_ROOTD | IPC_SERVICE_INITD | IPC_SERVICE_SESSION_RUNTIME),
         LOADER_OP_VALIDATE_IMAGE => matches!(service_id, IPC_SERVICE_ROOTD | IPC_SERVICE_SESSION_RUNTIME),
         LOADER_OP_CONFIGURE_JOB_REALM => service_id == IPC_SERVICE_ROOTD,
         _ => false,
@@ -2179,14 +2343,9 @@ pub const PROCD_IPC_ABI_VERSION: u16 = 5;
 pub const PROCD_OP_EXECVE: u16 = 1;
 pub const PROCD_OP_EXECVEAT: u16 = 2;
 pub const PROCD_OP_FORK: u16 = 3;
-pub const PROCD_OP_WAIT4: u16 = 4;
-pub const PROCD_OP_RT_SIGACTION: u16 = 5;
-pub const PROCD_OP_RT_SIGPROCMASK: u16 = 6;
-pub const PROCD_OP_SIGALTSTACK: u16 = 7;
-pub const PROCD_OP_TGKILL: u16 = 8;
-pub const PROCD_OP_SELECT_SIGNAL: u16 = 9;
-// Procd operation 10 (thread-plan) is permanently retired: clone-thread flag
-// admission is a pure function validated by the kernel.
+// Procd operations 4..=10 (wait4, rt_sigaction, rt_sigprocmask, sigaltstack,
+// tgkill, select_signal, thread-plan) are permanently retired; Ring 0 handles
+// signals/wait4/thread admission directly and `fork` runs in `syscalld`.
 /// `ProcdIpcResponse::status` of a request procd refused before any side
 /// effect (`OperationPhase::NotAccepted`): always safe to retry the identical
 /// request. Deliberately outside the errno range (errnos are < 4096) so it can
@@ -2349,6 +2508,13 @@ pub const JOB_SESSION_OP_CHARGE: u16 = 3;
 pub const JOB_SESSION_OP_RELEASE: u16 = 4;
 /// Rootd crash-recovery reconciliation by provider PID, or all providers.
 pub const JOB_SESSION_OP_DRAIN: u16 = 5;
+/// Direct self-authenticated provider charge (exact live `IPC_SERVICE_VFSD`
+/// or `IPC_SERVICE_SESSION_RUNTIME` owner). Reuses `PROCESS_TABLE.session_tokens`
+/// and monotonic per-provider nonces, so `rootd`'s crash-drain still reclaims
+/// every charge on provider exit without a per-open/per-session `rootd` hop.
+pub const JOB_SESSION_OP_PROVIDER_CHARGE: u16 = 6;
+/// Direct self-authenticated provider release by kernel-issued charge nonce.
+pub const JOB_SESSION_OP_PROVIDER_RELEASE: u16 = 7;
 
 pub const JOB_MEMORY_QOS_ABI_VERSION: u16 = 1;
 pub const JOB_MEMORY_QOS_OP_INSPECT: u16 = 1;
@@ -2594,7 +2760,7 @@ pub const SERVICE_CHECKPOINT_MAX_RECORDS: usize = 32 * 1024;
 pub const COMMERCIAL_MAX_PROCD_OP_EXEC_TICKET: u16 = 2;
 pub const COMMERCIAL_MAX_PROCD_OP_FORK_PLAN: u16 = 3;
 pub const COMMERCIAL_MAX_PROCD_OP_THREAD_PLAN: u16 = 4;
-pub const COMMERCIAL_MAX_PROCD_OP_SIGNAL_POLICY: u16 = 5;
+// Procd commercial op 5 (signal-policy) is permanently retired.
 pub const COMMERCIAL_MAX_PROCD_OP_WAIT_NAMESPACE: u16 = 6;
 pub const COMMERCIAL_MAX_PROCD_OP_SESSION_MEMBERSHIP: u16 = 7;
 pub const COMMERCIAL_MAX_LOADERD_OP_IMAGE_PROBE: u16 = 1;
@@ -2667,6 +2833,41 @@ pub const COMMERCIAL_MAX_STORAGED_OP_READINESS_WATCH: u16 = 14;
 /// 1 transferred memfd fd) for large pipelined `DVM_BLOCK_WRITE_BULK` batches.
 pub const COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE: u16 = 15;
 pub const STORAGED_WRITE_STAGE_BYTES: usize = 2 * 1024 * 1024;
+/// vfsd-only. Register a sealed read-staging memfd (`arg0 == STORAGED_READ_STAGE_BYTES`,
+/// 1 transferred memfd fd) so large `DVM_BLOCK_READ_STAGED` reads fill shared
+/// memory directly instead of ~60 KiB inline IPC replies.
+pub const COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE: u16 = 16;
+/// vfsd-only. Read `arg2` blocks starting at `arg1` (generation `arg0`,
+/// monotonic deadline `arg3`) into the registered read-staging memfd named by
+/// payload `[stage_gen: u64 LE, stage_offset: u64 LE]`.
+pub const COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED: u16 = 17;
+/// Size of one staging slot inside the shared read-staging memfd.
+pub const STORAGED_READ_STAGE_SLOT_BYTES: usize = 1024 * 1024;
+/// Number of disjoint read-staging slots. Kept at 2 so 4 MiB snapshot windows
+/// do not burst 64 × 64 KiB demand reads into `storaged` (`IN_FLIGHT_LIMIT = 54`)
+/// and starve sequential read-ahead on the single-FIFO DVM block worker.
+pub const STORAGED_READ_STAGE_SLOTS: usize = 2;
+/// Total size of the shared read-staging memfd (`SLOTS * SLOT_BYTES`).
+pub const STORAGED_READ_STAGE_BYTES: usize =
+    STORAGED_READ_STAGE_SLOT_BYTES * STORAGED_READ_STAGE_SLOTS;
+
+/// Maps a staged-read `(offset, len)` pair to its exclusive slot index.
+/// Requests must stay inside one slot and start on a slot boundary so
+/// concurrent storaged receive threads write only disjoint regions.
+pub const fn storaged_read_stage_slot(offset: usize, len: usize) -> Option<usize> {
+    if len == 0
+        || len > STORAGED_READ_STAGE_SLOT_BYTES
+        || !offset.is_multiple_of(STORAGED_READ_STAGE_SLOT_BYTES)
+    {
+        return None;
+    }
+    let slot = offset / STORAGED_READ_STAGE_SLOT_BYTES;
+    if slot < STORAGED_READ_STAGE_SLOTS {
+        Some(slot)
+    } else {
+        None
+    }
+}
 pub const COMMERCIAL_MAX_STORAGED_BLOCK_FLAG_FUA: u64 = 1 << 0;
 /// Grouped non-FUA writeback uses the bulk envelope, `lba=0`, `block_count`
 /// as run count, and an interleaved descriptor/data payload.
@@ -2983,6 +3184,7 @@ pub const fn storaged_op_selects_disk(protocol: u16, op: u16) -> bool {
                 | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH
                 | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK
                 | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK
+                | COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED
         )
 }
 
@@ -5874,6 +6076,198 @@ pub struct Win32SyscallOffloadResponse {
     pub status: u32,
     pub result: u64,
     pub reserved0: u64,
+}
+
+pub const WIN32_COMPAT_POLICY_ABI_VERSION: u16 = 1;
+pub const WIN32_COMPAT_OP_ADD_ATOM: u16 = 1;
+pub const WIN32_COMPAT_OP_FIND_ATOM: u16 = 2;
+pub const WIN32_COMPAT_OP_DELETE_ATOM: u16 = 3;
+pub const WIN32_COMPAT_OP_QUERY_ATOM: u16 = 4;
+pub const WIN32_COMPAT_OP_QUERY_FIRMWARE_RSMB: u16 = 5;
+pub const WIN32_COMPAT_OP_LOCK_RANGE: u16 = 6;
+pub const WIN32_COMPAT_OP_UNLOCK_RANGE: u16 = 7;
+pub const WIN32_COMPAT_OP_RELEASE_FD_LOCKS: u16 = 8;
+pub const WIN32_COMPAT_OP_ENCODE_DEVICE_MAP: u16 = 9;
+pub const WIN32_COMPAT_OP_DRIVE_C_DIRS: u16 = 10;
+pub const WIN32_COMPAT_OP_REG_APPLY_PLATFORM: u16 = 11;
+pub const WIN32_COMPAT_OP_REG_OPEN_OR_CREATE_KEY: u16 = 12;
+pub const WIN32_COMPAT_OP_REG_SET_VALUE: u16 = 13;
+pub const WIN32_COMPAT_OP_REG_QUERY_VALUE: u16 = 14;
+pub const WIN32_COMPAT_OP_REG_ENUM_VALUE: u16 = 15;
+pub const WIN32_COMPAT_OP_REG_ENUM_KEY: u16 = 16;
+pub const WIN32_COMPAT_OP_REG_QUERY_KEY: u16 = 17;
+pub const WIN32_COMPAT_OP_REG_DELETE_KEY: u16 = 18;
+pub const WIN32_COMPAT_OP_REG_DELETE_VALUE: u16 = 19;
+pub const WIN32_COMPAT_OP_OBJ_DIR_QUERY: u16 = 20;
+pub const WIN32_COMPAT_OP_SYMLINK_OPEN: u16 = 21;
+pub const WIN32_COMPAT_OP_TOKEN_QUERY_INFO: u16 = 22;
+pub const WIN32_COMPAT_OP_TOKEN_ADJUST_PRIVILEGES: u16 = 23;
+pub const WIN32_COMPAT_OP_WILDCARD_MATCH: u16 = 24;
+pub const WIN32_COMPAT_OP_BULK_FETCH_RESULT: u16 = 25;
+pub const WIN32_COMPAT_PAYLOAD_CAPACITY: usize = 544;
+
+/// Magic prefix (`"W3BK"`) for variable-length bulk policy frames carried over
+/// `syscalld`'s 64 KiB `EndpointPayload` channel. Supports single-frame
+/// transfers up to [`WIN32_COMPAT_BULK_MAX_CHUNK`] and multi-chunk transfers
+/// up to [`WIN32_COMPAT_BULK_MAX_TOTAL`].
+pub const WIN32_COMPAT_BULK_MAGIC: u32 = 0x5733_424B;
+pub const WIN32_COMPAT_BULK_ABI_VERSION: u16 = 1;
+pub const WIN32_COMPAT_BULK_MAX_CHUNK: usize = 60 * 1024;
+pub const WIN32_COMPAT_BULK_MAX_TOTAL: usize = 1024 * 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win32CompatBulkHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub pid: u64,
+    pub tid: u64,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+    pub total_len: u32,
+    pub offset: u32,
+    pub chunk_len: u32,
+    pub flags: u32,
+}
+
+impl Win32CompatBulkHeader {
+    /// A rendezvous reply is pinned to the receiving task. Only these short,
+    /// single-frame operations are guaranteed to finish on that task in
+    /// syscalld. Small requests can still scan the registry, match a pattern
+    /// or fetch a full result chunk. New ops default to detachable transport.
+    pub const fn receive_thread_eligible(&self) -> bool {
+        self.offset == 0
+            && self.chunk_len == self.total_len
+            && self.chunk_len <= 4096
+            && matches!(
+                self.op,
+                WIN32_COMPAT_OP_ADD_ATOM
+                    | WIN32_COMPAT_OP_FIND_ATOM
+                    | WIN32_COMPAT_OP_DELETE_ATOM
+                    | WIN32_COMPAT_OP_QUERY_ATOM
+                    | WIN32_COMPAT_OP_QUERY_FIRMWARE_RSMB
+                    | WIN32_COMPAT_OP_ENCODE_DEVICE_MAP
+                    | WIN32_COMPAT_OP_TOKEN_QUERY_INFO
+                    | WIN32_COMPAT_OP_LOCK_RANGE
+                    | WIN32_COMPAT_OP_UNLOCK_RANGE
+                    | WIN32_COMPAT_OP_RELEASE_FD_LOCKS
+            )
+    }
+}
+
+impl Default for Win32CompatBulkHeader {
+    fn default() -> Self {
+        Self {
+            magic: WIN32_COMPAT_BULK_MAGIC,
+            version: WIN32_COMPAT_BULK_ABI_VERSION,
+            op: 0,
+            pid: 0,
+            tid: 0,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            total_len: 0,
+            offset: 0,
+            chunk_len: 0,
+            flags: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win32CompatBulkResponseHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub ntstatus: u64,
+    pub value0: u64,
+    pub value1: u64,
+    pub total_len: u32,
+    pub offset: u32,
+    pub chunk_len: u32,
+    pub flags: u32,
+}
+
+impl Default for Win32CompatBulkResponseHeader {
+    fn default() -> Self {
+        Self {
+            magic: WIN32_COMPAT_BULK_MAGIC,
+            version: WIN32_COMPAT_BULK_ABI_VERSION,
+            op: 0,
+            ntstatus: 0,
+            value0: 0,
+            value1: 0,
+            total_len: 0,
+            offset: 0,
+            chunk_len: 0,
+            flags: 0,
+        }
+    }
+}
+
+/// General Win32 compatibility policy request served by `syscalld`.
+/// Distinct fixed size from `LinuxSyscallOffload*`, `Win32SyscallOffload*`,
+/// and `CommercialMaxProtocolRequest` so `syscalld` can dispatch by size while
+/// remaining a general-purpose policy service (not Win32-only).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win32CompatPolicyRequest {
+    pub version: u16,
+    pub op: u16,
+    pub reserved0: u32,
+    pub pid: u64,
+    pub tid: u64,
+    pub arg0: u64,
+    pub payload_len: u32,
+    pub reserved1: u32,
+    pub payload: [u8; WIN32_COMPAT_PAYLOAD_CAPACITY],
+}
+
+impl Default for Win32CompatPolicyRequest {
+    fn default() -> Self {
+        Self {
+            version: WIN32_COMPAT_POLICY_ABI_VERSION,
+            op: 0,
+            reserved0: 0,
+            pid: 0,
+            tid: 0,
+            arg0: 0,
+            payload_len: 0,
+            reserved1: 0,
+            payload: [0; WIN32_COMPAT_PAYLOAD_CAPACITY],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win32CompatPolicyResponse {
+    pub version: u16,
+    pub op: u16,
+    pub reserved0: u32,
+    pub ntstatus: u64,
+    pub value0: u64,
+    pub payload_len: u32,
+    pub reserved1: u32,
+    pub payload: [u8; WIN32_COMPAT_PAYLOAD_CAPACITY],
+}
+
+impl Default for Win32CompatPolicyResponse {
+    fn default() -> Self {
+        Self {
+            version: WIN32_COMPAT_POLICY_ABI_VERSION,
+            op: 0,
+            reserved0: 0,
+            ntstatus: 0,
+            value0: 0,
+            payload_len: 0,
+            reserved1: 0,
+            payload: [0; WIN32_COMPAT_PAYLOAD_CAPACITY],
+        }
+    }
 }
 
 #[repr(C)]

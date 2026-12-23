@@ -74,8 +74,6 @@ use installation::*;
 use peer::*;
 pub(crate) use peer::scanout_region_contains;
 
-const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
-const IVSHMEM_DEVICE_ID: u16 = 0x1110;
 const IVSHMEM_REGISTERS_BAR: usize = 0;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
 const IVSHMEM_DOORBELL_OFFSET: usize = 12;

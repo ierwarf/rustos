@@ -42,8 +42,7 @@ use super::dvm_cursor::{outstanding_u64, ring_entry_start, ring_has_space_u64};
 use super::ivshmem_interrupt::{SingleVectorInstall, arm_single_ring_interrupt};
 use revoke::DvmBlockRevokeReason;
 
-const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
-const IVSHMEM_DEVICE_ID: u16 = 0x1110;
+use crate::io::ivshmem::visit_ivshmem_devices;
 const IVSHMEM_REGISTERS_BAR: usize = 0;
 const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
 const IVSHMEM_DOORBELL_OFFSET: usize = 12;
@@ -108,6 +107,17 @@ pub(crate) struct DvmBlockTicket {
     pub(crate) generation: u64,
     pub(crate) request_id: u64,
     pub(crate) data_slot: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DvmBlockBatchRequest<'a> {
+    pub(crate) disk: u32,
+    pub(crate) expected_generation: u64,
+    pub(crate) operation: DvmBlockOperation,
+    pub(crate) sector: u64,
+    pub(crate) data: &'a [u8],
+    pub(crate) data_len: u32,
+    pub(crate) fua: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -401,6 +411,163 @@ impl DvmBlockState {
         })
     }
 
+    /// Submit a batch of ABI-v2 requests atomically (all-or-nothing) with a
+    /// single live-header/signature check, one `REQUEST_CONSUMER_OFFSET`
+    /// acquire load, one `REQUEST_PRODUCER_OFFSET` release store, and one
+    /// doorbell write so the DVM sees contiguous reads together for `io_uring`
+    /// coalescing.
+    fn submit_batch(
+        &mut self,
+        requests: &[DvmBlockBatchRequest<'_>],
+        out_tickets: &mut [DvmBlockTicket],
+    ) -> Result<usize, DvmBlockError> {
+        self.submit_batch_with_fault_decision(requests, out_tickets, |operation| {
+            nucleus_core::util::fault_injection::should_fail(fault_point_for_operation(operation))
+        })
+    }
+
+    fn submit_batch_with_fault_decision(
+        &mut self,
+        requests: &[DvmBlockBatchRequest<'_>],
+        out_tickets: &mut [DvmBlockTicket],
+        mut inject_fault: impl FnMut(DvmBlockOperation) -> bool,
+    ) -> Result<usize, DvmBlockError> {
+        if out_tickets.len() != requests.len() {
+            return Err(DvmBlockError::Invalid);
+        }
+        if requests.is_empty() {
+            return Ok(0);
+        }
+        if requests.len() > QUEUE_DEPTH {
+            return Err(DvmBlockError::Busy);
+        }
+
+        let live_flags = self.check_live_flags()?;
+        let live_header = DvmBlockHeader { flags: live_flags, ..self.geometry };
+        // ORDERING: Acquire pairs with the DVM's Release store of the request
+        // consumer cursor, issued after it finished reading those ring records
+        // and data slots.
+        let consumer = load_u64(self.base, REQUEST_CONSUMER_OFFSET, Ordering::Acquire);
+        let extra = self.geometry.extra_disks as usize;
+
+        let mut next_producer = self.request_producer;
+        let mut next_request_id = self.next_request_id;
+        let mut next_operation_id = self.next_operation_id;
+        let mut prepared = [const {
+            None::<(DvmBlockRequest, usize, bool)>
+        }; QUEUE_DEPTH];
+
+        // Validate every entry and reserve capacity logically before mutating
+        // IDs, slots, ring records, cursors, or the doorbell.
+        for (idx, item) in requests.iter().enumerate() {
+            let header = live_header
+                .disk_view(&self.disks[..extra], item.disk)
+                .ok_or(DvmBlockError::Invalid)?;
+            if item.expected_generation == 0 || item.expected_generation != header.generation {
+                return Err(DvmBlockError::Revoked);
+            }
+            let inject_device_fault = inject_fault(item.operation);
+            if !ring_has_space_u64(next_producer, consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH)) {
+                return Err(DvmBlockError::Busy);
+            }
+            let slot = (next_producer % u64::from(DVM_BLOCK_QUEUE_DEPTH)) as usize;
+            if self.pending[slot].is_some() {
+                return Err(DvmBlockError::Busy);
+            }
+            let request_id = next_request_id;
+            next_request_id = next_request_id
+                .checked_add(1)
+                .ok_or(DvmBlockError::Revoked)?;
+            let operation_id = if matches!(item.operation, DvmBlockOperation::Read) {
+                0
+            } else {
+                let id = next_operation_id;
+                next_operation_id = next_operation_id
+                    .checked_add(1)
+                    .ok_or(DvmBlockError::Revoked)?;
+                id
+            };
+            let request = DvmBlockRequest {
+                generation: header.generation,
+                request_id,
+                operation_id,
+                operation: item.operation,
+                flags: if item.fua { DVM_BLOCK_REQUEST_FLAG_FUA } else { 0 },
+                data_slot: slot as u32,
+                disk: item.disk,
+                sector: item.sector,
+                data_len: item.data_len,
+            };
+            if !request.is_valid_for(header)
+                || (matches!(item.operation, DvmBlockOperation::Write)
+                    && item.data.len() != item.data_len as usize)
+                || (!matches!(item.operation, DvmBlockOperation::Write) && !item.data.is_empty())
+            {
+                return Err(DvmBlockError::Invalid);
+            }
+            if inject_device_fault && !matches!(item.operation, DvmBlockOperation::Flush) {
+                return Err(DvmBlockError::DeviceFault);
+            }
+            if !item.data.is_empty() && data_slot(self, slot).is_none() {
+                return Err(DvmBlockError::Protocol);
+            }
+            if request_record(self, next_producer).is_none() {
+                return Err(DvmBlockError::Protocol);
+            }
+            prepared[idx] = Some((request, slot, inject_device_fault));
+            next_producer += 1;
+        }
+
+        // Commit phase: every check succeeded, so publish records/data slots
+        // sequentially and advance REQUEST_PRODUCER once with Release ordering.
+        let mut publish_producer = self.request_producer;
+        for (idx, item) in requests.iter().enumerate() {
+            let (request, slot, inject_device_fault) =
+                prepared[idx].expect("prepared entry validated above");
+            if !item.data.is_empty() {
+                let destination = data_slot(self, slot).ok_or(DvmBlockError::Protocol)?;
+                // SAFETY: `destination` was bounds-checked by `data_slot` inside
+                // the aperture and `request.is_valid_for(header)` bounded
+                // `data_len` by `data_slot_bytes`. STATE is held, each slot in
+                // the batch is unique and free, and `item.data` is disjoint.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(item.data.as_ptr(), destination, item.data.len());
+                }
+            }
+            let request_destination =
+                request_record(self, publish_producer).ok_or(DvmBlockError::Protocol)?;
+            self.pending[slot] = Some(PendingRequest {
+                request,
+                completion: None,
+                cancelled: false,
+                inject_device_fault,
+            });
+            let record = request.encode();
+            write_record(request_destination, &record);
+            publish_producer += 1;
+            out_tickets[idx] = DvmBlockTicket {
+                generation: request.generation,
+                request_id: request.request_id,
+                data_slot: request.data_slot,
+            };
+        }
+
+        self.next_request_id = next_request_id;
+        self.next_operation_id = next_operation_id;
+        self.request_producer = publish_producer;
+        store_u64(
+            self.base,
+            REQUEST_PRODUCER_OFFSET,
+            self.request_producer,
+            // ORDERING: Release publishes all data-slot payloads and request
+            // records written above to the DVM's Acquire load of the request
+            // producer cursor; this STATE holder is the single producer.
+            Ordering::Release,
+        );
+        self.signal_request();
+        Ok(requests.len())
+    }
+
     fn signal_request(&self) {
         debug_assert!(!self.doorbell.is_null());
         // ORDERING: SeqCst fence orders the producer-cursor store ahead of the doorbell MMIO write that wakes the DVM.
@@ -442,6 +609,7 @@ impl DvmBlockState {
                 irq_was_pending,
             );
         }
+        let start_consumer = self.completion_consumer;
         while self.completion_consumer < producer {
             let source =
                 completion_record(self, self.completion_consumer).ok_or(DvmBlockError::Protocol)?;
@@ -483,17 +651,19 @@ impl DvmBlockState {
             };
             let cancelled = ticket::accept_completion(pending, completion);
             self.completion_consumer += 1;
+            if cancelled {
+                self.pending[completion.data_slot as usize] = None;
+            }
+        }
+        if self.completion_consumer != start_consumer {
             store_u64(
                 self.base,
                 COMPLETION_CONSUMER_OFFSET,
                 self.completion_consumer,
-                // ORDERING: Release publishes that the completion record was consumed, so the DVM may reuse the ring slot; the data
-                // slot is not freed by this cursor (it stays reserved by `pending` until finish).
+                // ORDERING: Release publishes that all consumed completion records were read, so the DVM may reuse those ring slots;
+                // each data slot remains reserved by `pending` until finish.
                 Ordering::Release,
             );
-            if cancelled {
-                self.pending[completion.data_slot as usize] = None;
-            }
         }
         Ok(())
     }
@@ -649,10 +819,7 @@ pub(crate) fn try_install() -> bool {
     let mut matching_shape_count = 0_u32;
     let mut reject_stage = "no-matching-ivshmem";
     let mut rejected_shared_bar = None;
-    crate::arch::pci::visit_devices(|device| {
-        if device.vendor_id() != IVSHMEM_VENDOR_ID || device.device_id() != IVSHMEM_DEVICE_ID {
-            return false;
-        }
+    visit_ivshmem_devices(|device| {
         candidate_count = candidate_count.saturating_add(1);
         let Some(resource) = device.resource(IVSHMEM_SHARED_MEMORY_BAR) else {
             reject_stage = "shared-bar-missing";
@@ -912,10 +1079,21 @@ fn verify_epoch_signature_with_key(header: DvmBlockHeader, key_bytes: [u8; 32]) 
 fn read_disk_record(base: *mut u8, index: usize) -> [u8; DVM_BLOCK_DISK_RECORD_BYTES] {
     let start = DVM_BLOCK_DISK_TABLE_OFFSET + index * DVM_BLOCK_DISK_RECORD_BYTES;
     let mut bytes = [0_u8; DVM_BLOCK_DISK_RECORD_BYTES];
+    // SAFETY: `index < MAX_EXTRA_DISKS` at every caller, so `start + DVM_BLOCK_DISK_RECORD_BYTES`
+    // stays inside the header page; volatile because the DVM may write the page.
+    let ptr = unsafe { base.add(start) };
+    if (ptr as usize).is_multiple_of(8) {
+        let words = ptr.cast::<u64>();
+        for (idx, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+            // SAFETY: `ptr` is 8-byte aligned and each word lies inside the 128-byte table record.
+            let word = unsafe { core::ptr::read_volatile(words.add(idx)) };
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        return bytes;
+    }
     for (offset, byte) in bytes.iter_mut().enumerate() {
-        // SAFETY: `index < MAX_EXTRA_DISKS` at every caller, so `start + offset` stays inside the header page
-        // (const-asserted in the protocol crate); volatile because the DVM may write the page.
-        *byte = unsafe { core::ptr::read_volatile(base.add(start + offset)) };
+        // SAFETY: `offset < DVM_BLOCK_DISK_RECORD_BYTES` stays inside the header page.
+        *byte = unsafe { core::ptr::read_volatile(ptr.add(offset)) };
     }
     bytes
 }
@@ -1016,6 +1194,32 @@ pub(crate) fn submit_read(
     if result.is_ok() {
         // Pending read custody is now visible. A pump awaiting an older set
         // needs to re-snapshot even if this request's completion IRQ is late.
+        wake_waiters();
+    }
+    result
+}
+
+/// Submit a batch of ABI-v2 block requests under a single `STATE` lock,
+/// single live-header check, single producer cursor publish, and single
+/// doorbell signal.
+#[allow(dead_code)] // Exposed for the upcoming api.rs + syscall + storaged batch-submit wiring.
+pub(crate) fn submit_batch(
+    requests: &[DvmBlockBatchRequest<'_>],
+    out_tickets: &mut [DvmBlockTicket],
+) -> Result<usize, DvmBlockError> {
+    if !try_install() {
+        return Err(DvmBlockError::Unavailable);
+    }
+    let result = STATE
+        .lock()
+        .as_mut()
+        .ok_or(DvmBlockError::Unavailable)?
+        .submit_batch(requests, out_tickets);
+    if result.is_ok()
+        && requests
+            .iter()
+            .any(|item| matches!(item.operation, DvmBlockOperation::Read))
+    {
         wake_waiters();
     }
     result
@@ -1251,6 +1455,15 @@ fn read_header(base: *mut u8) -> Option<DvmBlockHeader> {
 
 fn read_record(base: *mut u8) -> [u8; DVM_BLOCK_RECORD_BYTES] {
     let mut bytes = [0_u8; DVM_BLOCK_RECORD_BYTES];
+    if (base as usize).is_multiple_of(8) {
+        let words = base.cast::<u64>();
+        for (idx, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+            // SAFETY: `base` is an 8-byte aligned ring_record() pointer and each word lies inside the 64-byte record.
+            let word = unsafe { core::ptr::read_volatile(words.add(idx)) };
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        return bytes;
+    }
     for (offset, byte) in bytes.iter_mut().enumerate() {
         // SAFETY: `base` is a ring_record() pointer and `offset < DVM_BLOCK_RECORD_BYTES`, so the read stays inside the 64-byte
         // record within the aperture; volatile because the DVM writes completion records.
@@ -1260,6 +1473,18 @@ fn read_record(base: *mut u8) -> [u8; DVM_BLOCK_RECORD_BYTES] {
 }
 
 fn write_record(base: *mut u8, bytes: &[u8; DVM_BLOCK_RECORD_BYTES]) {
+    if (base as usize).is_multiple_of(8) {
+        let words = base.cast::<u64>();
+        for (idx, chunk) in bytes.chunks_exact(8).enumerate() {
+            let word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            // SAFETY: `base` is an 8-byte aligned ring_record() pointer; the record slot is free and only this STATE holder
+            // writes request records, before the Release producer publication.
+            unsafe { core::ptr::write_volatile(words.add(idx), word) };
+        }
+        return;
+    }
     for (offset, byte) in bytes.iter().copied().enumerate() {
         // SAFETY: `base` is a ring_record() pointer and `offset < DVM_BLOCK_RECORD_BYTES`; the record slot is free (ring has room)
         // and only this STATE holder writes request records, before the Release producer publication.
@@ -1335,4 +1560,202 @@ mod tests;
 #[cfg(test)]
 #[path = "dvm_block/ticket_reuse_tests.rs"]
 mod ticket_reuse_tests;
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use alloc::vec;
+    use driver_domain_protocol::{
+        DVM_BLOCK_FEATURE_FLUSH, DVM_BLOCK_FEATURE_FUA, DVM_BLOCK_FLAG_DVM_READY,
+    };
+
+    fn batch_test_state() -> (alloc::vec::Vec<u64>, alloc::vec::Vec<u32>, DvmBlockState) {
+        let mut aperture = vec![0_u64; DVM_BLOCK_APERTURE_BYTES as usize / 8];
+        let mut registers = vec![0_u32; (IVSHMEM_DOORBELL_OFFSET + core::mem::size_of::<u32>()) / 4];
+        let mut header = DvmBlockHeader::new(
+            7,
+            1024 * 1024,
+            4096,
+            4096,
+            DVM_BLOCK_FEATURE_FLUSH | DVM_BLOCK_FEATURE_FUA,
+        )
+        .with_epoch_signature([0x5a; 64]);
+        header.flags |= DVM_BLOCK_FLAG_RUSTOS_READY | DVM_BLOCK_FLAG_DVM_READY;
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                aperture.as_mut_ptr().cast::<u8>(),
+                core::mem::size_of_val(aperture.as_slice()),
+            )
+        };
+        bytes[..DVM_BLOCK_HEADER_RECORD_BYTES].copy_from_slice(&header.encode());
+        let state = DvmBlockState::new(
+            aperture.as_mut_ptr().cast::<u8>(),
+            registers.as_mut_ptr().cast::<u8>(),
+            header,
+        );
+        (aperture, registers, state)
+    }
+
+    fn read_req(sector: u64, data_len: u32) -> DvmBlockBatchRequest<'static> {
+        DvmBlockBatchRequest {
+            disk: 0,
+            expected_generation: 7,
+            operation: DvmBlockOperation::Read,
+            sector,
+            data: &[],
+            data_len,
+            fua: false,
+        }
+    }
+
+    #[test]
+    fn submit_batch_empty_and_len_mismatch_are_non_mutating() {
+        let (aperture, registers, mut state) = batch_test_state();
+        let before = aperture.clone();
+        let mut empty = [];
+        assert_eq!(state.submit_batch(&[], &mut empty), Ok(0));
+        assert_eq!(state.request_producer, 0);
+        assert_eq!(registers[IVSHMEM_DOORBELL_OFFSET / 4], 0);
+        assert_eq!(aperture, before);
+
+        let reqs = [read_req(8, 4096)];
+        assert_eq!(state.submit_batch(&reqs, &mut empty), Err(DvmBlockError::Invalid));
+        assert_eq!(state.request_producer, 0);
+        assert_eq!(state.next_request_id, 1);
+        assert_eq!(registers[IVSHMEM_DOORBELL_OFFSET / 4], 0);
+        assert_eq!(aperture, before);
+    }
+
+    #[test]
+    fn submit_batch_publishes_mixed_ops_with_one_producer_advance_and_doorbell() {
+        let (_aperture, registers, mut state) = batch_test_state();
+        let payload = [0xab_u8; 4096];
+        let reqs = [
+            read_req(0, 4096),
+            read_req(8, 4096),
+            DvmBlockBatchRequest {
+                disk: 0,
+                expected_generation: 7,
+                operation: DvmBlockOperation::Write,
+                sector: 16,
+                data: &payload,
+                data_len: 4096,
+                fua: true,
+            },
+            DvmBlockBatchRequest {
+                disk: 0,
+                expected_generation: 7,
+                operation: DvmBlockOperation::Flush,
+                sector: 0,
+                data: &[],
+                data_len: 0,
+                fua: false,
+            },
+        ];
+        let mut tickets = [DvmBlockTicket { generation: 0, request_id: 0, data_slot: 0 }; 4];
+        assert_eq!(state.submit_batch(&reqs, &mut tickets), Ok(4));
+        assert_eq!(state.request_producer, 4);
+        assert_eq!(load_u64(state.base, REQUEST_PRODUCER_OFFSET, Ordering::Acquire), 4);
+        assert_eq!(
+            registers[IVSHMEM_DOORBELL_OFFSET / 4],
+            ivshmem_doorbell_value(BLOCK_DVM_PEER_ID, BLOCK_DVM_REQUEST_VECTOR_INDEX).to_le()
+        );
+        assert_eq!(state.next_request_id, 5);
+        assert_eq!(state.next_operation_id, 3);
+
+        for idx in 0..4_u64 {
+            assert_eq!(tickets[idx as usize].generation, 7);
+            assert_eq!(tickets[idx as usize].request_id, idx + 1);
+            assert_eq!(tickets[idx as usize].data_slot, idx as u32);
+            let rec_ptr = request_record(&state, idx).expect("record pointer");
+            let decoded = DvmBlockRequest::decode(&read_record(rec_ptr)).expect("valid wire record");
+            assert_eq!(decoded.request_id, idx + 1);
+            assert_eq!(decoded.data_slot, idx as u32);
+            match idx {
+                0 => {
+                    assert_eq!(decoded.operation, DvmBlockOperation::Read);
+                    assert_eq!(decoded.operation_id, 0);
+                    assert_eq!(decoded.sector, 0);
+                }
+                1 => {
+                    assert_eq!(decoded.operation, DvmBlockOperation::Read);
+                    assert_eq!(decoded.operation_id, 0);
+                    assert_eq!(decoded.sector, 8);
+                }
+                2 => {
+                    assert_eq!(decoded.operation, DvmBlockOperation::Write);
+                    assert_eq!(decoded.operation_id, 1);
+                    assert_eq!(decoded.flags, DVM_BLOCK_REQUEST_FLAG_FUA);
+                    let slot_ptr = data_slot(&state, 2).expect("write data slot");
+                    let written = unsafe { core::slice::from_raw_parts(slot_ptr, 4096) };
+                    assert_eq!(written, &payload);
+                }
+                3 => {
+                    assert_eq!(decoded.operation, DvmBlockOperation::Flush);
+                    assert_eq!(decoded.operation_id, 2);
+                    assert_eq!(decoded.data_len, 0);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn submit_batch_is_atomic_on_error_and_respects_fault_injection() {
+        let (aperture, registers, mut state) = batch_test_state();
+        let before = aperture.clone();
+        let mut tickets = [DvmBlockTicket { generation: 0, request_id: 0, data_slot: 0 }; 2];
+
+        // Second item has a stale generation: zero side effects.
+        let mut stale = [read_req(0, 4096), read_req(8, 4096)];
+        stale[1].expected_generation = 6;
+        assert_eq!(state.submit_batch(&stale, &mut tickets), Err(DvmBlockError::Revoked));
+        assert_eq!(state.request_producer, 0);
+        assert_eq!(state.next_request_id, 1);
+        assert_eq!(registers[IVSHMEM_DOORBELL_OFFSET / 4], 0);
+        assert_eq!(aperture, before);
+
+        // Non-flush fault injection rejects the entire batch without mutation.
+        let valid = [read_req(0, 4096), read_req(8, 4096)];
+        let mut calls = 0;
+        let err = state.submit_batch_with_fault_decision(&valid, &mut tickets, |op| {
+            calls += 1;
+            matches!(op, DvmBlockOperation::Read) && calls == 2
+        });
+        assert_eq!(err, Err(DvmBlockError::DeviceFault));
+        assert_eq!(state.request_producer, 0);
+        assert_eq!(state.next_request_id, 1);
+        assert_eq!(registers[IVSHMEM_DOORBELL_OFFSET / 4], 0);
+        assert_eq!(aperture, before);
+
+        // Flush fault injection still submits so completion observes IoError.
+        let flush_batch = [
+            read_req(0, 4096),
+            DvmBlockBatchRequest {
+                disk: 0,
+                expected_generation: 7,
+                operation: DvmBlockOperation::Flush,
+                sector: 0,
+                data: &[],
+                data_len: 0,
+                fua: false,
+            },
+        ];
+        assert_eq!(
+            state.submit_batch_with_fault_decision(&flush_batch, &mut tickets, |op| {
+                matches!(op, DvmBlockOperation::Flush)
+            }),
+            Ok(2)
+        );
+        assert_eq!(state.request_producer, 2);
+        assert!(state.pending[1].as_ref().expect("pending flush").inject_device_fault);
+        assert!(!state.pending[0].as_ref().expect("pending read").inject_device_fault);
+
+        // Insufficient ring space (depth - 1 free slots after consumer at 0).
+        let big_reqs = [read_req(0, 4096); QUEUE_DEPTH];
+        let mut big_tickets = [DvmBlockTicket { generation: 0, request_id: 0, data_slot: 0 }; QUEUE_DEPTH];
+        assert_eq!(state.submit_batch(&big_reqs, &mut big_tickets), Err(DvmBlockError::Busy));
+        assert_eq!(state.request_producer, 2);
+        assert_eq!(state.next_request_id, 3);
+    }
+}
 // RING3-MIGRATION-REFERENCE END: storage-DVM block transport substrate.

@@ -35,7 +35,6 @@ use rustos_user_abi::syscall::{
     SYSCALL_OFFLOAD_OP_WIN32_SET_THREAD_AFFINITY, SYSCALL_OFFLOAD_OP_WIN32_WRITE_FILE,
     WIN32_SYSCALL_OFFLOAD_ABI_VERSION, WIN32_TOPOLOGY_OBSERVATION_FIELD_MASK,
     WIN32_TOPOLOGY_OBSERVATION_VERSION_SHIFT, Win32SyscallOffloadRequest,
-    Win32SyscallOffloadResponse,
 };
 use rustos_user_abi::windows::{
     ERROR_INSUFFICIENT_BUFFER as WIN32_ERROR_INSUFFICIENT_BUFFER,
@@ -120,23 +119,152 @@ pub(crate) fn dispatch_syscall(frame: &mut SyscallFrame) -> u64 {
             request.arg3 = snapshot.process_mask;
         }
     }
-    match super::super::linux::call_syscalld_raw(as_bytes(&request)) {
-        Ok(bytes) if bytes.len() == size_of::<Win32SyscallOffloadResponse>() => {
-            let response = read_unaligned::<Win32SyscallOffloadResponse>(bytes.as_slice());
-            if response.version != WIN32_SYSCALL_OFFLOAD_ABI_VERSION
-                || response.op != request.op
-                || response.reserved0 != 0
-            {
-                return STATUS_INVALID_SYSTEM_SERVICE;
-            }
-            if response.status == 0 {
-                apply_win32_mechanism(api, &request, response.result)
-            } else {
-                policy_status_to_ntstatus(response.status)
+    match rustos_user_abi::syscall::win32_offload_policy(request.op) {
+        rustos_user_abi::syscall::Win32OffloadPolicy::Unconditional => {
+            apply_win32_mechanism(api, &request, 0)
+        }
+        rustos_user_abi::syscall::Win32OffloadPolicy::Static => {
+            match rustos_user_abi::win32_admission::win32_static_admission(&request) {
+                Ok(()) => apply_win32_mechanism(api, &request, 0),
+                Err(status) => policy_status_to_ntstatus(status),
             }
         }
-        _ => STATUS_INVALID_SYSTEM_SERVICE,
+        rustos_user_abi::syscall::Win32OffloadPolicy::Validated => {
+            match rustos_user_abi::win32_admission::win32_validated_admission(&request) {
+                Ok(()) => apply_win32_mechanism(api, &request, 0),
+                Err(status) => policy_status_to_ntstatus(status),
+            }
+        }
+        rustos_user_abi::syscall::Win32OffloadPolicy::Unknown => STATUS_INVALID_SYSTEM_SERVICE,
     }
+}
+
+/// Variable-length bulk policy call to `syscalld` supporting single-frame
+/// payloads up to `WIN32_COMPAT_BULK_MAX_CHUNK` (60 KiB) and automatic
+/// multi-chunk upload/download up to `WIN32_COMPAT_BULK_MAX_TOTAL` (1 MiB).
+pub(super) fn call_win32_compat_bulk(
+    op: u16,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    payload: &[u8],
+) -> Result<(rustos_user_abi::syscall::Win32CompatBulkResponseHeader, alloc::vec::Vec<u8>), u64> {
+    use alloc::vec::Vec;
+    use rustos_user_abi::syscall::{
+        Win32CompatBulkHeader, Win32CompatBulkResponseHeader, WIN32_COMPAT_BULK_ABI_VERSION,
+        WIN32_COMPAT_BULK_MAGIC, WIN32_COMPAT_BULK_MAX_CHUNK, WIN32_COMPAT_BULK_MAX_TOTAL,
+        WIN32_COMPAT_OP_BULK_FETCH_RESULT,
+    };
+    const STATUS_MORE_PROCESSING_REQUIRED: u64 = 0xC000_0016;
+    let Some(current) = crate::multitask::current_user_snapshot() else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    if payload.len() > WIN32_COMPAT_BULK_MAX_TOTAL {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let send_one = |req_op: u16,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    total_len: usize,
+                    offset: usize,
+                    chunk: &[u8]|
+     -> Result<(Win32CompatBulkResponseHeader, Vec<u8>), u64> {
+        let hdr = Win32CompatBulkHeader {
+            magic: WIN32_COMPAT_BULK_MAGIC,
+            version: WIN32_COMPAT_BULK_ABI_VERSION,
+            op: req_op,
+            pid: current.process_id(),
+            tid: current.thread_id(),
+            arg0: a0,
+            arg1: a1,
+            arg2: a2,
+            total_len: total_len as u32,
+            offset: offset as u32,
+            chunk_len: chunk.len() as u32,
+            flags: 0,
+        };
+        let hdr_len = size_of::<Win32CompatBulkHeader>();
+        let frame_len = hdr_len + chunk.len();
+        let mut stack_buf = [0_u8; 256];
+        let bytes = if frame_len <= stack_buf.len() {
+            stack_buf[..hdr_len].copy_from_slice(as_bytes(&hdr));
+            stack_buf[hdr_len..frame_len].copy_from_slice(chunk);
+            super::super::linux::call_syscalld_raw(&stack_buf[..frame_len])
+        } else {
+            let mut frame = Vec::with_capacity(frame_len);
+            frame.extend_from_slice(as_bytes(&hdr));
+            frame.extend_from_slice(chunk);
+            super::super::linux::call_syscalld_raw(&frame)
+        }
+        .map_err(|_| STATUS_INVALID_SYSTEM_SERVICE)?;
+        let resp_hdr_len = size_of::<Win32CompatBulkResponseHeader>();
+        if bytes.len() < resp_hdr_len {
+            return Err(STATUS_INVALID_SYSTEM_SERVICE);
+        }
+        let resp = read_unaligned::<Win32CompatBulkResponseHeader>(&bytes[..resp_hdr_len]);
+        let chunk_len = resp.chunk_len as usize;
+        if resp.magic != WIN32_COMPAT_BULK_MAGIC
+            || resp.version != WIN32_COMPAT_BULK_ABI_VERSION
+            || bytes.len() != resp_hdr_len + chunk_len
+        {
+            return Err(STATUS_INVALID_SYSTEM_SERVICE);
+        }
+        Ok((resp, bytes[resp_hdr_len..].to_vec()))
+    };
+
+    let (first_resp, mut out) = if payload.len() <= WIN32_COMPAT_BULK_MAX_CHUNK {
+        send_one(op, arg0, arg1, arg2, payload.len(), 0, payload)?
+    } else {
+        let mut offset = 0usize;
+        let mut transfer_id = arg2;
+        loop {
+            let end = (offset + WIN32_COMPAT_BULK_MAX_CHUNK).min(payload.len());
+            let (resp, chunk) = send_one(
+                op,
+                arg0,
+                arg1,
+                transfer_id,
+                payload.len(),
+                offset,
+                &payload[offset..end],
+            )?;
+            offset = end;
+            if offset < payload.len() {
+                if resp.ntstatus != STATUS_MORE_PROCESSING_REQUIRED {
+                    return Err(resp.ntstatus);
+                }
+                transfer_id = resp.value1;
+            } else {
+                break (resp, chunk);
+            }
+        }
+    };
+
+    if first_resp.ntstatus != 0 {
+        return Err(first_resp.ntstatus);
+    }
+    let total = first_resp.total_len as usize;
+    if total > WIN32_COMPAT_BULK_MAX_TOTAL {
+        return Err(STATUS_INVALID_SYSTEM_SERVICE);
+    }
+    let transfer_id = first_resp.value1;
+    while out.len() < total {
+        let (resp, chunk) = send_one(
+            WIN32_COMPAT_OP_BULK_FETCH_RESULT,
+            transfer_id,
+            0,
+            0,
+            0,
+            out.len(),
+            &[],
+        )?;
+        if resp.ntstatus != 0 || chunk.is_empty() {
+            return Err(if resp.ntstatus != 0 { resp.ntstatus } else { STATUS_INVALID_SYSTEM_SERVICE });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok((first_resp, out))
 }
 
 pub(super) fn policy_status_to_ntstatus(status: u32) -> u64 {

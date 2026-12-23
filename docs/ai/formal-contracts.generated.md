@@ -2,7 +2,7 @@
 # Formal Contract Registry
 
 - Schema: `3`
-- Registry SHA-256: `231ed6048c24b201d073772c096fc4f5ea7cd0cd484be10b45e598e31d2678f6`
+- Registry SHA-256: `0c9ab7ca8cd7f21e3dd0aecb0073c811dd013983e93ae390f200c79a1485d497`
 - Models: `162`
 - Whole flows: `86`
 - Transitions: `1051`
@@ -15,7 +15,7 @@
 - Cyclic strongly connected components: `60`
 - Supporting model bindings: `139`
 - Explicit critical/high risk surfaces: `284`
-- Additional source mappings: `453`
+- Additional source mappings: `454`
 
 | Flow | Severity | Owners | Models | Requirements | Hazards | Sinks |
 | --- | --- | --- | --- | ---: | ---: | --- |
@@ -77,7 +77,7 @@
 | `post-init-service-authority` | `critical` | kernel-compat, loaderd, rootd | post-init-leases/PostInitLeases | 6 | 6 | denied, revoked |
 | `process-address-space-lifecycle` | `critical` | kernel-ps | exec-address-space-transaction/ExecAddressSpaceTransaction, process-address-space-lifetime/ProcessAddressSpaceLifetime | 15 | 15 | live, reclaimed, rejected |
 | `process-lifecycle-transaction` | `critical` | kernel-mm, kernel-ps, rootd | job-lifecycle/JobLifecycle, job-limits/JobLimits, job-spawn-placement/JobSpawnPlacement, memory-charge-conservation/MemoryChargeConservation, oom-termination-owner/OomTerminationOwner, process-lifecycle-transaction/ProcessLifecycleTransaction, slot-directory-growth/SlotDirectoryGrowth | 24 | 24 | dead, rejected, rolled-back |
-| `process-signal-lifecycle` | `critical` | kernel-compat, kernel-executive, kernel-ps, procd | process-signal-delivery/ProcessSignalDelivery, sigchld-notification/SigchldNotification | 15 | 15 | delivered, frame-installed, lifecycle-committed, process-terminated, rejected, reported, runtime-preserved |
+| `process-signal-lifecycle` | `critical` | kernel-compat, kernel-executive, kernel-ps, syscalld | process-signal-delivery/ProcessSignalDelivery, sigchld-notification/SigchldNotification | 15 | 15 | delivered, frame-installed, lifecycle-committed, process-terminated, rejected, reported, runtime-preserved |
 | `remote-file-map` | `critical` | kernel-compat, vfsd | remote-file-mapping/RemoteFileMapping | 9 | 9 | aborted, mapped |
 | `root-authority` | `critical` | kernel-compat, kernel-ipc-runtime, rootd | root-authority-publication/RootAuthorityPublication | 6 | 6 | denied, service-published |
 | `runtime-control-ingress` | `critical` | runtimed | runtime-control-authority/RuntimeControlAuthority | 5 | 5 | admitted, denied |

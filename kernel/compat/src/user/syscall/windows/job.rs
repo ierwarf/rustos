@@ -6,15 +6,16 @@
 //! post IOCP notifications, and terminate assigned processes on
 //! `NtTerminateJobObject` or last-handle close (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
-    HANDLE_CURRENT_PROCESS, STATUS_ACCESS_DENIED, STATUS_INFO_LENGTH_MISMATCH,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
+    STATUS_ACCESS_DENIED, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
     STATUS_OBJECT_NAME_EXISTS, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PROCESS_IN_JOB,
     STATUS_PROCESS_NOT_IN_JOB, STATUS_SUCCESS, WIN32_JOB_HANDLE_BASE,
 };
@@ -58,6 +59,13 @@ struct JobObject {
     name: Option<String>,
     handle_refs: usize,
     terminated: bool,
+    /// Shared `kernel-ps::JobId` when every assigned member belongs to the same
+    /// kernel job. `kernel-ps::JobId` enforces immutable process membership and
+    /// shares the 64-slot `CHARGE_GROUPS` table, so Win32 dynamic job assignment
+    /// keeps its own overlay metadata here while reading real kernel accounting
+    /// from `kernel-ps` when a Win32 job covers a single kernel job.
+    kernel_job: Option<multitask::JobId>,
+    kernel_job_mixed: bool,
     pids: Vec<u64>,
     total_processes: u32,
     terminated_processes: u32,
@@ -86,6 +94,8 @@ impl JobObject {
             name,
             handle_refs: 1,
             terminated: false,
+            kernel_job: None,
+            kernel_job_mixed: false,
             pids: Vec::new(),
             total_processes: 0,
             terminated_processes: 0,
@@ -111,9 +121,10 @@ impl JobObject {
 
 static WIN32_JOBS: TrackedSpinLock<Vec<JobObject>, { LockClass::CompatWaitset as u8 }> =
     TrackedSpinLock::new(Vec::new());
+static WIN32_JOB_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-static WIN32_EXIT_STATUSES: TrackedSpinLock<Vec<(u64, u32)>, { LockClass::CompatWaitset as u8 }> =
-    TrackedSpinLock::new(Vec::new());
+static WIN32_EXIT_STATUSES: TrackedSpinLock<VecDeque<(u64, u32)>, { LockClass::CompatWaitset as u8 }> =
+    TrackedSpinLock::new(VecDeque::new());
 
 fn normalize_job_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
@@ -139,9 +150,9 @@ pub(super) fn record_process_exit_status(pid: u64, status: u32) {
         return;
     }
     if cache.len() >= MAX_EXIT_STATUS_CACHE {
-        cache.remove(0);
+        cache.pop_front();
     }
-    cache.push((pid, status));
+    cache.push_back((pid, status));
 }
 
 pub(super) fn lookup_process_exit_status(pid: u64) -> Option<u32> {
@@ -201,6 +212,7 @@ pub(super) fn release_job_handle_ref(job_id: u64) {
         }
         if refs == 0 && jobs[pos].pids.is_empty() {
             jobs.remove(pos);
+            WIN32_JOB_COUNT.store(jobs.len(), Ordering::Release);
         }
         (targets, iocp_info)
     };
@@ -239,6 +251,12 @@ pub(super) fn terminate_foreign_process(target_pid: u64, exit_status: u64) -> bo
 }
 
 pub(super) fn on_process_exit(pid: u64, dropped_job_ids: &[u64]) {
+    if WIN32_JOB_COUNT.load(Ordering::Acquire) == 0 {
+        for &job_id in dropped_job_ids {
+            release_job_handle_ref(job_id);
+        }
+        return;
+    }
     let mut iocp_events: Vec<(Weak<Win32SyncObject>, u64, u32, u64)> = Vec::new();
     let exit_code = lookup_process_exit_status(pid).unwrap_or(0);
     let exit_msg = if exit_code == 0 {
@@ -263,6 +281,7 @@ pub(super) fn on_process_exit(pid: u64, dropped_job_ids: &[u64]) {
             }
             if jobs[idx].handle_refs == 0 && jobs[idx].pids.is_empty() {
                 jobs.remove(idx);
+                WIN32_JOB_COUNT.store(jobs.len(), Ordering::Release);
             } else {
                 idx += 1;
             }
@@ -327,6 +346,7 @@ pub(super) fn nt_create_job_object(frame: &SyscallFrame) -> u64 {
         } else {
             let id = NEXT_WIN32_JOB_ID.fetch_add(1, Ordering::Relaxed);
             jobs.push(JobObject::new(id, name));
+            WIN32_JOB_COUNT.store(jobs.len(), Ordering::Release);
             (id, false)
         }
     };
@@ -364,6 +384,7 @@ pub(super) fn assign_pid_to_job_id(job_id: u64, target_pid: u64) -> u64 {
     if multitask::user_target_abi_if_alive(target_pid, 0).is_none() {
         return STATUS_INVALID_HANDLE;
     }
+    let target_kernel_job = multitask::process_job(target_pid);
     let (res, iocp_info, affinity) = {
         let mut jobs = WIN32_JOBS.lock();
         if jobs
@@ -383,6 +404,16 @@ pub(super) fn assign_pid_to_job_id(job_id: u64, target_pid: u64) -> u64 {
             } else {
                 job.pids.push(target_pid);
                 job.total_processes = job.total_processes.saturating_add(1);
+                if let Some(kjob) = target_kernel_job {
+                    match (job.kernel_job_mixed, job.kernel_job) {
+                        (false, None) => job.kernel_job = Some(kjob),
+                        (false, Some(existing)) if existing != kjob => {
+                            job.kernel_job = None;
+                            job.kernel_job_mixed = true;
+                        }
+                        _ => {}
+                    }
+                }
                 (Ok(()), job.iocp.clone(), job.affinity)
             }
         } else {
@@ -594,12 +625,22 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
             if length < NEED || info_ptr == 0 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
+            let mut peak_job_memory_used = job.peak_job_memory_used;
+            if let Some(kjob) = job.kernel_job
+                && let Ok(kinfo) = multitask::job_info(kjob)
+                && kinfo.subtree_processes == job.pids.len() as u64
+            {
+                let live_bytes = kinfo.usage_memory_pages.saturating_mul(4096);
+                if live_bytes > peak_job_memory_used {
+                    peak_job_memory_used = live_bytes;
+                }
+            }
             let mut out = [0_u8; NEED];
             fill_basic_limit_bytes(&job, &mut out);
             out[112..120].copy_from_slice(&job.process_memory_limit.to_le_bytes());
             out[120..128].copy_from_slice(&job.job_memory_limit.to_le_bytes());
             out[128..136].copy_from_slice(&job.peak_process_memory_used.to_le_bytes());
-            out[136..144].copy_from_slice(&job.peak_job_memory_used.to_le_bytes());
+            out[136..144].copy_from_slice(&peak_job_memory_used.to_le_bytes());
             if usermem::write_current_user_bytes(info_ptr, &out).is_err() {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -795,6 +836,9 @@ pub(super) fn nt_set_information_job_object(frame: &SyscallFrame) -> u64 {
 }
 
 pub(super) fn assign_inherited_job_if_any(parent_pid: u64, child_pid: u64, proc_flags: u64) {
+    if WIN32_JOB_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     const PROCESS_CREATE_FLAGS_BREAKAWAY: u64 = 0x0000_0001;
     const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
     const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x1000;
@@ -816,9 +860,4 @@ pub(super) fn assign_inherited_job_if_any(parent_pid: u64, child_pid: u64, proc_
         return;
     }
     let _ = assign_pid_to_job_id(job_id, child_pid);
-}
-
-/// Ensures `HANDLE_CURRENT_PROCESS` works for process handle queries too without breaking job dispatch.
-pub(super) fn _unused_marker() -> u64 {
-    HANDLE_CURRENT_PROCESS
 }

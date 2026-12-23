@@ -356,7 +356,7 @@ mod tests {
             .split_once("pub(crate) fn record_process_exit(")
             .expect("record_process_exit")
             .1
-            .split_once("/// Publish a non-last thread's exit")
+            .split_once("\n}")
             .expect("record_process_exit boundary")
             .0;
         assert!(record.contains("proc_exit_watch::publish_process_exit(pid, exit_status)"));

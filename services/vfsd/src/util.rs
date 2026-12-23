@@ -125,6 +125,8 @@ pub(super) fn build_linux_stat(metadata: Metadata) -> [u8; LINUX_STAT_SIZE] {
         stat.st_atim = timespec(fs.atime);
         stat.st_mtim = timespec(fs.mtime);
         stat.st_ctim = timespec(fs.ctime);
+    } else if let Some(mtime) = metadata.image_mtime {
+        stat.st_mtim = timespec(mtime);
     }
     let mut bytes = [0_u8; LINUX_STAT_SIZE];
     bytes.copy_from_slice(as_bytes(&stat));
@@ -159,6 +161,8 @@ pub(super) fn build_linux_statx(metadata: Metadata) -> [u8; LINUX_STATX_SIZE] {
         statx.stx_mtime = statx_timestamp(fs.mtime);
         statx.stx_ctime = statx_timestamp(fs.ctime);
         statx.stx_btime = statx_timestamp(fs.crtime);
+    } else if let Some(mtime) = metadata.image_mtime {
+        statx.stx_mtime = statx_timestamp(mtime);
     }
     let mut bytes = [0_u8; LINUX_STATX_SIZE];
     bytes.copy_from_slice(as_bytes(&statx));

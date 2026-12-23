@@ -87,7 +87,7 @@ fn compact_rootd_provider_ops_only_add_the_five_standalone_accounting_frames() {
 
 use super::{
     CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, IPC_ABI_VERSION,
-    IPC_MAX_INLINE_BYTES, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_PROCD,
+    IPC_MAX_INLINE_BYTES, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_LOADERD,
     IPC_SERVICE_ROOTD, IPC_SERVICE_SESSIOND, LINUX_RLIMIT_SIZE, LINUX_SIGACTION_SIZE,
     LINUX_STATX_SIZE, LINUX_TIMESPEC_SIZE, LINUX_UTSNAME_SIZE, LOADER_OP_ACTIVATE,
     LOADER_OP_EXEC_TARGET, LOADER_OP_SPAWN_EXEC, LinuxRlimit, LinuxSigActionWire,
@@ -579,16 +579,12 @@ fn privileged_loader_operations_have_an_explicit_service_role_matrix() {
         ));
     }
     assert!(!loader_service_role_allows_operation(
-        LOADER_OP_SPAWN_EXEC,
-        IPC_SERVICE_PROCD,
-    ));
-    assert!(loader_service_role_allows_operation(
         LOADER_OP_EXEC_TARGET,
-        IPC_SERVICE_PROCD,
+        IPC_SERVICE_ROOTD,
     ));
     assert!(!loader_service_role_allows_operation(
         LOADER_OP_EXEC_TARGET,
-        IPC_SERVICE_ROOTD,
+        IPC_SERVICE_LOADERD,
     ));
     assert!(!loader_service_role_allows_operation(
         LOADER_OP_ACTIVATE,
@@ -1170,4 +1166,47 @@ fn every_win32_offload_op_is_classified_and_policy_ops_are_validated() {
         win32_offload_policy(SYSCALL_OFFLOAD_OP_WIN32_WAIT_OBJECT),
         Win32OffloadPolicy::Unconditional
     );
+}
+
+#[test]
+fn win32_bulk_rendezvous_only_pins_single_frame_short_work() {
+    use super::*;
+    let mut header = Win32CompatBulkHeader::default();
+    for op in [
+        WIN32_COMPAT_OP_QUERY_ATOM,
+        WIN32_COMPAT_OP_RELEASE_FD_LOCKS,
+        WIN32_COMPAT_OP_ENCODE_DEVICE_MAP,
+        WIN32_COMPAT_OP_TOKEN_QUERY_INFO,
+    ] {
+        header.op = op;
+        assert!(header.receive_thread_eligible());
+    }
+    for op in [
+        WIN32_COMPAT_OP_REG_OPEN_OR_CREATE_KEY,
+        WIN32_COMPAT_OP_REG_APPLY_PLATFORM,
+        WIN32_COMPAT_OP_REG_QUERY_VALUE,
+        WIN32_COMPAT_OP_REG_ENUM_KEY,
+        WIN32_COMPAT_OP_OBJ_DIR_QUERY,
+        WIN32_COMPAT_OP_SYMLINK_OPEN,
+        WIN32_COMPAT_OP_TOKEN_ADJUST_PRIVILEGES,
+        WIN32_COMPAT_OP_DRIVE_C_DIRS,
+        WIN32_COMPAT_OP_BULK_FETCH_RESULT,
+        WIN32_COMPAT_OP_WILDCARD_MATCH,
+        u16::MAX,
+    ] {
+        header.op = op;
+        assert!(!header.receive_thread_eligible(), "op {op}");
+    }
+    header.op = WIN32_COMPAT_OP_LOCK_RANGE;
+    header.total_len = 4096;
+    header.chunk_len = 4096;
+    assert!(header.receive_thread_eligible());
+    header.chunk_len = 1;
+    assert!(!header.receive_thread_eligible());
+    header.offset = 4095;
+    assert!(!header.receive_thread_eligible());
+    header.offset = 0;
+    header.total_len = 4097;
+    header.chunk_len = 4097;
+    assert!(!header.receive_thread_eligible());
 }

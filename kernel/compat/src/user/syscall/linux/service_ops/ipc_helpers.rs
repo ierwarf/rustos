@@ -37,8 +37,8 @@ pub(super) mod deadline;
 mod diagnostics;
 #[path = "ipc_helpers/netd_socket_reply.rs"]
 mod netd_socket_reply;
-#[path = "ipc_helpers/procd_call.rs"]
-mod procd_call;
+#[path = "ipc_helpers/fork_rpc.rs"]
+mod fork_rpc;
 pub use bootstrap_spawn::syscall_linux_loader_spawn_exec;
 use netd_socket_reply::{
     call_netd_socket_ipc_request_impl, netd_reply_uses_prepared_socket_header,
@@ -335,7 +335,7 @@ pub(super) fn resolve_exec_path(
     Ok(String::from(raw_path))
 }
 
-pub fn procd_exec(
+pub fn loaderd_exec(
     frame: &mut SyscallFrame,
     op: u16,
     dirfd: u64,
@@ -371,41 +371,171 @@ pub fn procd_exec(
         Ok(path) => path,
         Err(errno) => return linux_errno(errno),
     };
-    let control = match op {
-        PROCD_OP_EXECVE => ProcdControlOp::Execve,
-        PROCD_OP_EXECVEAT => ProcdControlOp::ExecveAt,
-        _ => return linux_errno(LINUX_EINVAL),
+    let Some((caller_pid, caller_tid)) = caller_pid.zip(multitask::current_user_thread_id()) else {
+        return linux_errno(LINUX_ESRCH);
     };
-    let mut request = new_procd_control_request(control);
-    request.dirfd = (linux_abi::AT_FDCWD as i64) as u64;
-    request.flags = flags;
-    if exec_path.len() > request.path.len() {
+    let exec_ticket = match proc_broker_ops::authorize_exec_ticket_for_current(caller_pid, caller_tid) {
+        Ok(ticket) => ticket,
+        Err(errno) => return linux_errno(errno),
+    };
+    let mut loader_req = alloc_box_zeroed::<rustos_user_abi::syscall::LoaderSpawnRequest>();
+    loader_req.version = rustos_user_abi::syscall::LOADER_REQUEST_ABI_VERSION;
+    loader_req.op = rustos_user_abi::syscall::LOADER_OP_EXEC_TARGET;
+    loader_req.flags = flags;
+    loader_req.target_pid = caller_pid;
+    loader_req.target_tid = caller_tid;
+    loader_req.requester_pid = caller_pid;
+    loader_req.exec_ticket = exec_ticket;
+    loader_req.exec_dirfd = (linux_abi::AT_FDCWD as i64) as u64;
+    if exec_path.len() > loader_req.exec_path.len() {
+        proc_broker_ops::cancel_exec_ticket_direct(exec_ticket, caller_pid, caller_tid);
         return linux_errno(LINUX_EINVAL);
     }
-    request.path_len = exec_path.len() as u32;
-    request.path[..exec_path.len()].copy_from_slice(exec_path.as_bytes());
+    loader_req.exec_path_len = exec_path.len() as u32;
+    loader_req.exec_path[..exec_path.len()].copy_from_slice(exec_path.as_bytes());
     if let Err(errno) = copy_string_vector(
         argv_ptr,
         LOADER_SPAWN_MAX_ARG_COUNT,
-        &mut request.argv_bytes,
-        &mut request.argv_bytes_len,
-        &mut request.argv_count,
+        &mut loader_req.argv_bytes,
+        &mut loader_req.argv_bytes_len,
+        &mut loader_req.argv_count,
     ) {
+        proc_broker_ops::cancel_exec_ticket_direct(exec_ticket, caller_pid, caller_tid);
         return linux_errno(errno);
     }
     if let Err(errno) = copy_string_vector(
         envp_ptr,
         LOADER_SPAWN_MAX_ENV_COUNT,
-        &mut request.env_bytes,
-        &mut request.env_bytes_len,
-        &mut request.env_count,
+        &mut loader_req.env_bytes,
+        &mut loader_req.env_bytes_len,
+        &mut loader_req.env_count,
     ) {
+        proc_broker_ops::cancel_exec_ticket_direct(exec_ticket, caller_pid, caller_tid);
         return linux_errno(errno);
     }
-    match call_procd(&request).and_then(|response| ensure_empty_procd_response(&response)) {
+    match call_loaderd_exec_target(&mut loader_req) {
         Ok(()) if apply_pending_exec_transition(frame) => frame.rax,
-        Ok(()) => linux_errno(LINUX_EINVAL),
-        Err(errno) => linux_errno(errno),
+        Ok(()) => {
+            proc_broker_ops::cancel_exec_ticket_direct(exec_ticket, caller_pid, caller_tid);
+            linux_errno(LINUX_EINVAL)
+        }
+        Err(errno) => {
+            proc_broker_ops::cancel_exec_ticket_direct(exec_ticket, caller_pid, caller_tid);
+            linux_errno(errno)
+        }
+    }
+}
+
+/// Calls `loaderd` directly for `LOADER_OP_EXEC_TARGET`, polling through
+/// `LOADER_WORK_PENDING` / `LOADER_WORK_BUSY` under a single absolute deadline
+/// and canceling staged work on failure or timeout.
+///
+/// `LOADER_OP_POLL_WORK` and `LOADER_OP_CANCEL_WORK` require a clean control
+/// envelope (only `version`, `op`, `requester_pid`, `work_id`, `deadline_ns`
+/// populated); reusing the dirty `LOADER_OP_EXEC_TARGET` request made `loaderd`
+/// reject every poll/cancel with `EINVAL` and leak its 2 staging slots until
+/// their 4-second deadline expired.
+fn loader_work_control_request(
+    op: u16,
+    requester_pid: u64,
+    work_id: u64,
+    deadline_ns: u64,
+) -> rustos_user_abi::syscall::LoaderSpawnRequest {
+    rustos_user_abi::syscall::LoaderSpawnRequest {
+        version: rustos_user_abi::syscall::LOADER_REQUEST_ABI_VERSION,
+        op,
+        requester_pid,
+        work_id,
+        deadline_ns,
+        ..rustos_user_abi::syscall::LoaderSpawnRequest::default()
+    }
+}
+
+fn call_loaderd_exec_target(
+    request: &mut rustos_user_abi::syscall::LoaderSpawnRequest,
+) -> Result<(), i64> {
+    use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
+    use rustos_user_abi::performance::EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS;
+    use rustos_user_abi::syscall::{
+        LoaderSpawnResponse, IPC_SERVICE_LOADERD, LOADER_OP_CANCEL_WORK, LOADER_OP_EXEC_TARGET,
+        LOADER_OP_POLL_WORK, LOADER_REQUEST_ABI_VERSION, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
+    };
+
+    let class = ipc_ops::ServiceIpcClass::BootControl;
+    let deadline = AbsoluteDeadline::after(
+        crate::arch::rtc::monotonic_nanos(),
+        EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS.saturating_mul(NANOS_PER_MILLI),
+    );
+    request.deadline_ns = deadline.end_ns();
+    let requester_pid = request.requester_pid;
+    let cancel_work = |work_id: u64| {
+        if work_id == 0 {
+            return;
+        }
+        let cancel_req = loader_work_control_request(
+            LOADER_OP_CANCEL_WORK,
+            requester_pid,
+            work_id,
+            deadline.end_ns(),
+        );
+        let _: Result<alloc::boxed::Box<LoaderSpawnResponse>, i64> =
+            call_fixed_service_rpc_boxed_with_authority(
+                IPC_SERVICE_LOADERD,
+                &cancel_req,
+                class,
+                250,
+                ipc_ops::ReplyAuthority::Detachable,
+            );
+    };
+    let mut work_id = 0_u64;
+    let mut wire_op = LOADER_OP_EXEC_TARGET;
+    loop {
+        let now_ns = crate::arch::rtc::monotonic_nanos();
+        let budget_ms = match deadline.child_timeout_ms(now_ns, EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS) {
+            Ok(ms) => ms,
+            Err(_) => {
+                cancel_work(work_id);
+                return Err(LINUX_ETIMEDOUT);
+            }
+        };
+        let response: alloc::boxed::Box<LoaderSpawnResponse> = if wire_op == LOADER_OP_EXEC_TARGET {
+            call_fixed_service_rpc_boxed_with_authority(
+                IPC_SERVICE_LOADERD,
+                request,
+                class,
+                budget_ms,
+                ipc_ops::ReplyAuthority::Detachable,
+            )
+        } else {
+            let poll_req =
+                loader_work_control_request(wire_op, requester_pid, work_id, deadline.end_ns());
+            call_fixed_service_rpc_boxed_with_authority(
+                IPC_SERVICE_LOADERD,
+                &poll_req,
+                class,
+                budget_ms,
+                ipc_ops::ReplyAuthority::Detachable,
+            )
+        }?;
+        if response.version != LOADER_REQUEST_ABI_VERSION || response.op != wire_op {
+            cancel_work(work_id);
+            return Err(LINUX_EINVAL);
+        }
+        if response.status == LOADER_WORK_PENDING && response.work_id != 0 {
+            work_id = response.work_id;
+            wire_op = LOADER_OP_POLL_WORK;
+            crate::arch::rtc::sleep(5);
+            continue;
+        }
+        if response.status == LOADER_WORK_BUSY && work_id == 0 {
+            crate::arch::rtc::sleep(5);
+            continue;
+        }
+        if response.status != 0 {
+            cancel_work(work_id);
+            return Err(i64::from(response.status));
+        }
+        return Ok(());
     }
 }
 
@@ -415,7 +545,7 @@ fn is_linux_at_fdcwd(dirfd: u64) -> bool {
     dirfd == AT_FDCWD_I64 || dirfd == AT_FDCWD_I32 || dirfd == linux_abi::AT_FDCWD as u64
 }
 
-pub fn procd_fork(
+pub fn syscalld_fork(
     frame: &SyscallFrame,
     clone_flags: u64,
     stack_ptr: u64,
@@ -423,7 +553,7 @@ pub fn procd_fork(
     ctid_ptr: u64,
     tls: u64,
 ) -> u64 {
-    let mut request = new_procd_control_request(ProcdControlOp::Fork);
+    let mut request = new_syscalld_fork_request();
     request.arg0 = clone_flags;
     request.arg1 = stack_ptr;
     request.arg2 = ptid_ptr;
@@ -434,7 +564,7 @@ pub fn procd_fork(
         Ok(call) => call,
         Err(errno) => return fork_refused(3, errno),
     };
-    let child_pid = match call_procd(&request) {
+    let child_pid = match call_syscalld_fork(&request) {
         Ok(response) if response.status == 0 => {
             if response.result <= 0
                 || response.action != 0
@@ -501,17 +631,17 @@ fn wait_for_vfork_completion(child_pid: u64) {
     }
 }
 
-/// A fork that procd refused (`1`: its policy reply carried the errno) or that
-/// never got an answer from procd (`2`: the call itself failed or timed out).
-/// Without this a bare `EAGAIN` from `fork` cannot be told apart from procd
-/// being unresponsive; the count is bounded so a fork storm stays cheap.
+/// A fork that `syscalld` refused (`1`: its policy reply carried the errno) or
+/// that never got an answer (`2`: the call itself failed or timed out).
+/// Without this a bare `EAGAIN` from `fork` cannot be told apart from
+/// `syscalld` being unresponsive; the count is bounded so a fork storm stays cheap.
 fn fork_refused(source: u64, errno: i64) -> u64 {
     static RECORDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     // ORDERING: Relaxed; a counter bounding telemetry volume.
     if RECORDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
         crate::debug::record_milestone(
             crate::debug::LogCategory::Compat,
-            "linux-fork-procd-refused",
+            "linux-fork-syscalld-refused",
             source,
             errno.unsigned_abs(),
         );
@@ -542,26 +672,14 @@ fn frame_to_user_registers(frame: &SyscallFrame) -> RustosUserRegisters {
     }
 }
 
-/// Operations that never seed procd's thread signal-mask state. Signal
-/// operations construct their own request with the snapshot they need.
-enum ProcdControlOp {
-    Execve,
-    ExecveAt,
-    Fork,
-}
-
-fn new_procd_control_request(op: ProcdControlOp) -> alloc::boxed::Box<ProcdIpcRequest> {
+fn new_syscalld_fork_request() -> alloc::boxed::Box<ProcdIpcRequest> {
     let stamp = CallerStamp::current_ids_only();
     let mut request = alloc_box_zeroed::<ProcdIpcRequest>();
     request.version = rustos_user_abi::syscall::PROCD_IPC_ABI_VERSION;
-    request.op = match op {
-        ProcdControlOp::Execve => PROCD_OP_EXECVE,
-        ProcdControlOp::ExecveAt => PROCD_OP_EXECVEAT,
-        ProcdControlOp::Fork => PROCD_OP_FORK,
-    };
+    request.op = PROCD_OP_FORK;
     request.pid = stamp.pid;
     request.tid = stamp.tid;
-    // Keep the parent identity used by procd's fork-inheritance gate.
+    // Keep the parent identity used by syscalld's fork admission check.
     request.parent_pid = if stamp.pid != 0 {
         multitask::parent_process_id_of(stamp.pid).unwrap_or(0)
     } else {
@@ -570,14 +688,16 @@ fn new_procd_control_request(op: ProcdControlOp) -> alloc::boxed::Box<ProcdIpcRe
     request
 }
 
-/// One procd call. A `NotAccepted` refusal (procd's SLOW queue full, or the
-/// caller's parent still mid-fork) is retried inside the call's one absolute
-/// deadline; see `procd_call`. All procd policy operations use detachable reply authority.
-pub fn call_procd(request: &ProcdIpcRequest) -> Result<alloc::boxed::Box<ProcdIpcResponse>, i64> {
+/// One `syscalld` fork call. A `NotAccepted` refusal (`syscalld`'s fork lane
+/// full) is retried inside the call's one absolute deadline; see `fork_rpc`.
+/// Always uses detachable reply authority.
+pub fn call_syscalld_fork(
+    request: &ProcdIpcRequest,
+) -> Result<alloc::boxed::Box<ProcdIpcResponse>, i64> {
     let start_ticks = crate::arch::rtc::ticks();
-    let response = procd_call::call_procd_impl(request)?;
+    let response = fork_rpc::call_fork_rpc_impl(request)?;
     diagnostics::log_slow_service_call(
-        "procd",
+        "syscalld.fork",
         request.op,
         ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks()),
         request.pid,
@@ -592,16 +712,9 @@ fn validate_procd_response_envelope(
     request_op: u16,
     response: &ProcdIpcResponse,
 ) -> Result<(), i64> {
-    // SELECT_SIGNAL carries the selected SIGCHLD event bits in `reserved0`; the
-    // signal path revalidates them against the thread's pending snapshot. Every
-    // other reply must leave the field zero. Rejecting it here left a reaped
-    // child's SIGCHLD pending forever, and each later syscall of that process
-    // re-issued a failing procd call.
-    let reserved0_admitted =
-        response.reserved0 == 0 || request_op == rustos_user_abi::syscall::PROCD_OP_SELECT_SIGNAL;
     if response.version != rustos_user_abi::syscall::PROCD_IPC_ABI_VERSION
         || response.op != request_op
-        || !reserved0_admitted
+        || response.reserved0 != 0
         || response.reserved1 != 0
         || response.payload_len as usize > response.payload.len()
     {
@@ -2486,6 +2599,19 @@ pub fn open_device_via_devmgrd(path: &str, flags: u64) -> Result<u64, i64> {
     if bytes.is_empty() || bytes.len() > VFS_IPC_PATH_CAPACITY {
         return Err(LINUX_EINVAL);
     }
+    // Fast static `/dev/*` open once `rootd` has installed service policy;
+    // unknown/dynamic paths fall back to `devmgrd` IPC below.
+    if super::super::broker_ops::service_policy_ops::is_installed() {
+        match rustos_user_abi::syscall::devmgrd_static_open_policy(path, flags) {
+            Ok(Some((device_id, access, rights))) => {
+                return super::super::broker_ops::device_broker_ops::open_device_handle_checked(
+                    device_id, access, rights, flags,
+                );
+            }
+            Err(errno) => return Err(i64::from(errno)),
+            Ok(None) => {}
+        }
+    }
     let stamp = CallerStamp::current_ids_only();
     let mut request = alloc_box_zeroed::<DevmgrdDeviceOpenRequest>();
     request.version = rustos_user_abi::syscall::DEVMGRD_IPC_ABI_VERSION;
@@ -2728,114 +2854,11 @@ pub fn ioctl_device_via_devmgrd(fd: u64, request_number: u64, arg: u64) -> Resul
     Ok(response.value)
 }
 
-/// Memo of devmgrd's ioctl routing answers.
-///
-/// # Why a routing question is worth memoizing and an authorization is not
-/// devmgrd answers `DEVMGRD_IPC_OP_IOCTL_ROUTE` with `ioctl_route(request)`, a
-/// pure total function of the request number: no fd, no pid, no credentials,
-/// no session reach the decision. It is a static classification table that
-/// happens to live in another address space. Authorization is the opposite -
-/// `DEVMGRD_IPC_OP_IOCTL_AUTHORIZE` reads the caller - and is deliberately not
-/// cached here; the forwarded path still pays it on every call.
-///
-/// # Why it mattered
-/// Uncached, every console ioctl cost a devmgrd round trip to re-derive a
-/// constant, on top of the round trip that did the work. A single keystroke
-/// drives four of them - deliver the key, then read state, sessions, and each
-/// session's output - so half of roughly ten broker round trips per keystroke
-/// were spent asking a question whose inputs never change. Measured at 8 vCPU
-/// that path carried a median 36 ms from key to pixel with 98% of it outside
-/// every phase uiserver times.
-///
-/// # Why the epoch is part of the key
-/// The table is compiled into devmgrd, so a different devmgrd may answer
-/// differently. Registration advances the service epoch, and an entry recorded
-/// under a superseded epoch is discarded rather than trusted.
-struct IoctlRouteMemo {
-    epoch: u64,
-    len: usize,
-    entries: [(u64, u64); IOCTL_ROUTE_MEMO_CAPACITY],
-}
-
-/// Distinct ioctl numbers worth remembering. The hot set is the console and
-/// display surface; past this the memo simply stops growing and those callers
-/// pay the query they paid before.
-const IOCTL_ROUTE_MEMO_CAPACITY: usize = 32;
-
-static IOCTL_ROUTE_MEMO: TrackedSpinLock<
-    IoctlRouteMemo,
-    { LockClass::DeviceIoctlRouteMemo as u8 },
-> = TrackedSpinLock::new(IoctlRouteMemo {
-    epoch: 0,
-    len: 0,
-    entries: [(0, 0); IOCTL_ROUTE_MEMO_CAPACITY],
-});
-
-fn memoized_ioctl_route(request_number: u64, epoch: u64) -> Option<u64> {
-    let memo = IOCTL_ROUTE_MEMO.lock();
-    if memo.epoch != epoch {
-        return None;
-    }
-    memo.entries[..memo.len]
-        .iter()
-        .find(|(number, _)| *number == request_number)
-        .map(|(_, route)| *route)
-}
-
-fn record_ioctl_route(request_number: u64, epoch: u64, route: u64) {
-    let mut memo = IOCTL_ROUTE_MEMO.lock();
-    if memo.epoch != epoch {
-        memo.epoch = epoch;
-        memo.len = 0;
-    }
-    if memo.entries[..memo.len]
-        .iter()
-        .any(|(number, _)| *number == request_number)
-    {
-        return;
-    }
-    if memo.len == IOCTL_ROUTE_MEMO_CAPACITY {
-        return;
-    }
-    let index = memo.len;
-    memo.entries[index] = (request_number, route);
-    memo.len = index + 1;
-}
-
-pub fn ioctl_route_via_devmgrd(fd: u64, request_number: u64) -> Result<u64, i64> {
-    // Zero means devmgrd has never published, and an unpublished service has
-    // given no answer worth remembering.
-    let epoch = ipc_ops::service_endpoint_epoch(linux_abi::IPC_SERVICE_DEVMGRD).unwrap_or(0);
-    if epoch != 0 {
-        if let Some(route) = memoized_ioctl_route(request_number, epoch) {
-            return Ok(route);
-        }
-    }
-    let response = call_devmgrd_ioctl(
-        fd,
-        rustos_user_abi::syscall::DEVMGRD_IPC_OP_IOCTL_ROUTE,
-        request_number,
-        0,
-        false,
-        false,
-        true,
-        |_| Ok(()),
-    )?;
-    match response.value {
-        rustos_user_abi::syscall::DEVMGRD_IOCTL_ROUTE_DIRECT
-        | rustos_user_abi::syscall::DEVMGRD_IOCTL_ROUTE_DEVMGRD
-        | rustos_user_abi::syscall::DEVMGRD_IOCTL_ROUTE_SESSIOND_TTY
-        | rustos_user_abi::syscall::DEVMGRD_IOCTL_ROUTE_SESSIOND_COMMIT => {
-            // Recorded only after the answer has passed every envelope and
-            // range check above, so the memo can never hold a value the
-            // uncached path would have rejected.
-            if epoch != 0 {
-                record_ioctl_route(request_number, epoch, response.value);
-            }
-            Ok(response.value)
-        }
-        _ => Err(LINUX_EINVAL),
-    }
+/// Pure static ioctl routing table shared between Ring 0 and `devmgrd`.
+/// Authorization (caller-sensitive) still runs on the forwarded path via
+/// `ioctl_device_via_devmgrd`.
+pub fn ioctl_route_via_devmgrd(_fd: u64, request_number: u64) -> Result<u64, i64> {
+    Ok(rustos_user_abi::syscall::devmgrd_ioctl_route(request_number))
 }
 
 fn copy_user_struct_to_devmgrd_payload<T: Copy + Default>(

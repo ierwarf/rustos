@@ -4,7 +4,9 @@ Optimized for AI agents, not human onboarding. English-only, dense, contract-sha
 
 `core-engineering-contract.md` is authoritative for source-writing and review
 tasks: product, ownership, lifecycle, concurrency, comment, refactoring,
-recovery, and evidence rules.
+recovery, and evidence rules. Start with [Safe maintenance](core-engineering-contract.md#safe-maintenance):
+make changes easy to understand and hard to misuse even for a new human or a
+less capable agent without prior session context.
 
 ## What lives here
 

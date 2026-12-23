@@ -34,7 +34,7 @@ pub fn syscall_linux_execve(
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> u64 {
-    procd_exec(
+    loaderd_exec(
         frame,
         PROCD_OP_EXECVE,
         linux_abi::AT_FDCWD as u64,
@@ -53,7 +53,7 @@ pub fn syscall_linux_execveat(
     envp_ptr: u64,
     flags: u64,
 ) -> u64 {
-    procd_exec(
+    loaderd_exec(
         frame,
         PROCD_OP_EXECVEAT,
         dirfd,
@@ -65,11 +65,11 @@ pub fn syscall_linux_execveat(
 }
 
 pub fn syscall_linux_fork(frame: &SyscallFrame) -> u64 {
-    procd_fork(frame, 0, 0, 0, 0, 0)
+    syscalld_fork(frame, 0, 0, 0, 0, 0)
 }
 
 pub fn syscall_linux_vfork(frame: &SyscallFrame) -> u64 {
-    procd_fork(
+    syscalld_fork(
         frame,
         linux_abi::CLONE_VM | linux_abi::CLONE_VFORK | linux_abi::SIGCHLD,
         0,

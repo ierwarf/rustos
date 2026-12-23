@@ -2256,6 +2256,7 @@ mod tests {
 
     fn console_process(pid: i32, session_handle: u64) -> RunningProcess {
         RunningProcess {
+            pending_launch: None,
             pid,
             package_id: String::from("shell"),
             desktop_file_id: String::from("shell.desktop"),
@@ -2452,6 +2453,7 @@ mod tests {
         state.running.insert(
             41,
             RunningProcess {
+                pending_launch: None,
                 pid: 41,
                 package_id: String::from("shell"),
                 desktop_file_id: String::from("shell.desktop"),

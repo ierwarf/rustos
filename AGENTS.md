@@ -99,6 +99,14 @@ the correctness of the result.
 
 ## Engineering
 
+- Lower the cost of the next change. Write for a human or a less capable
+  agent who lacks today's context. Treat readability, maintainability and
+  resistance to accidental misuse as design requirements, including on hot paths.
+  Prefer obvious control flow, named types and a single safe entry point over
+  clever shortcuts or rules callers must remember. Encode fragile invariants
+  in types, guards and focused tests; explain non-obvious reasons at the owner.
+  See `docs/ai/core-engineering-contract.md` (Safe maintenance).
+
 - Respect privilege, capability, lifetime, concurrency, IPC and memory-safety
   invariants (lock order, IRQ/preemption, user copy, publication/teardown,
   capability generation, ABI/wire format).

@@ -815,19 +815,32 @@ impl ProcessAddressSpace {
         validate_user_page_range(start, page_count)?;
 
         let page_flags = self.normalize_owned_user_page_flags(flags)? | ROOT_OWNED_USER_LEAF;
-        let mut mapped_pages = Vec::new();
-        mapped_pages
-            .try_reserve_exact(page_count)
-            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        let mut mapped = huge::ZeroedMapLog::with_page_capacity(page_count)?;
         let mutation = begin_address_space_mutation(self.root_phys());
 
         let mut frame_buffer = [PhysAddr::new(0); FRAME_BATCH_CHUNK];
         let mut frame_buffer_len = 0usize;
         let mut frame_buffer_pos = 0usize;
+        let mut frame_buffer_prezeroed = false;
         let mut leaf_table: Option<(u64, PhysAddr)> = None;
+        let huge_eligible = huge::huge_flags_eligible(page_flags);
 
-        for page_index in 0..page_count {
+        let mut page_index = 0usize;
+        while page_index < page_count {
             let virt = page_addr(start, page_index)?;
+            if huge_eligible
+                && frame_buffer_pos == frame_buffer_len
+                && virt.as_u64().is_multiple_of(ANON_HUGE_BYTES)
+                && page_count - page_index >= huge::HUGE_PAGES
+                && mapped.huge.try_reserve(1).is_ok()
+            {
+                if let Some(block) = huge::try_map_owned_anon_huge_block(self, virt, page_flags) {
+                    mapped.huge.push(block);
+                    leaf_table = None;
+                    page_index += huge::HUGE_PAGES;
+                    continue;
+                }
+            }
             let block = virt.as_u64() / ANON_HUGE_BYTES;
             let pt_phys = match leaf_table {
                 Some((previous, table)) if previous == block => table,
@@ -835,7 +848,7 @@ impl ProcessAddressSpace {
                     Ok(table) => { leaf_table = Some((block, table)); table }
                     Err(error) => {
                         free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                        rollback_user_pages(self, &mapped_pages, mutation);
+                        mapped.rollback(self, mutation);
                         return Err(if error == AddressSpaceError::HugePageConflict {
                             AddressSpaceError::AlreadyMapped
                         } else { error });
@@ -844,7 +857,7 @@ impl ProcessAddressSpace {
             };
             if pager_fault_mapping::read_user_pt_entry_word(pt_phys, p1_index(virt)) != 0 {
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                rollback_user_pages(self, &mapped_pages, mutation);
+                mapped.rollback(self, mutation);
                 return Err(AddressSpaceError::AlreadyMapped);
             }
 
@@ -853,42 +866,47 @@ impl ProcessAddressSpace {
                 // Admit the whole batch before drawing frames: a refusal then
                 // costs no allocation and unwinds like any out-of-frames case.
                 if !phys::root_admits(self.pml4_frame_phys, want as u64) {
-                    rollback_user_pages(self, &mapped_pages, mutation);
+                    mapped.rollback(self, mutation);
                     return Err(AddressSpaceError::OutOfFrames);
                 }
-                frame_buffer_len = phys::alloc_frames_batch_user(&mut frame_buffer[..want]);
+                let n = phys::try_pop_zeroed_frames_batch(&mut frame_buffer[..want]);
+                frame_buffer_prezeroed = n > 0;
+                frame_buffer_len = if n > 0 { n } else { phys::alloc_frames_batch_user(&mut frame_buffer[..want]) };
                 frame_buffer_pos = 0;
                 if frame_buffer_len == 0 {
-                    rollback_user_pages(self, &mapped_pages, mutation);
+                    mapped.rollback(self, mutation);
                     return Err(AddressSpaceError::OutOfFrames);
                 }
             }
             let frame_phys = frame_buffer[frame_buffer_pos];
             frame_buffer_pos += 1;
 
-            // SAFETY: `frame_phys` was just taken from the batch allocator, so it is an
-            // exclusively owned, direct-mapped 4 KiB frame not yet claimed or mapped;
-            // zeroing it before `map_user_page` publishes it leaks nothing to userspace.
-            unsafe {
-                ptr::write_bytes(higher_half_ptr(frame_phys), 0, PAGE_4KIB);
+            if !frame_buffer_prezeroed {
+                // SAFETY: `frame_phys` was just taken from the batch allocator, so it is an
+                // exclusively owned, direct-mapped 4 KiB frame not yet claimed or mapped;
+                // zeroing it before `map_user_page` publishes it leaks nothing to userspace.
+                unsafe {
+                    ptr::write_bytes(higher_half_ptr(frame_phys), 0, PAGE_4KIB);
+                }
             }
 
             let virtual_address = virt.as_u64();
             if let Err(error) = data_claim_result(phys::claim_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys.as_u64())) {
                 phys::free_frame(frame_phys);
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                rollback_user_pages(self, &mapped_pages, mutation);
+                mapped.rollback(self, mutation);
                 return Err(error);
             }
             if let Err(err) = map_user_leaf_in_table(pt_phys, virt, frame_phys, page_flags) {
                 phys::cancel_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys.as_u64());
                 phys::free_frame(frame_phys);
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                rollback_user_pages(self, &mapped_pages, mutation);
+                mapped.rollback(self, mutation);
                 return Err(err);
             }
             phys::publish_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys.as_u64());
-            mapped_pages.push((virt, frame_phys.as_u64()));
+            mapped.pages.push((virt, frame_phys.as_u64()));
+            page_index += 1;
         }
 
         // SAFETY: this successful transaction only installed zero-to-present

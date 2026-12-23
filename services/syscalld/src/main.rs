@@ -14,32 +14,23 @@ use rustos_user_abi::syscall::{
     CommercialMaxProtocolResponse,
     LinuxSyscallOffloadFastMemRequest, LinuxSyscallOffloadFastRequest,
     LinuxSyscallOffloadFastResponse, LinuxSyscallOffloadFileMapRequest, LinuxSyscallOffloadRequest,
-    LinuxSyscallOffloadResponse, Win32SyscallOffloadRequest, Win32SyscallOffloadResponse,
+    LinuxSyscallOffloadResponse, ProcdIpcRequest, ProcdIpcResponse, Win32SyscallOffloadRequest,
+    Win32SyscallOffloadResponse,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_MAX_DESCRIPTORS,
     COMMERCIAL_MAX_PROTOCOL_SYSCALLD, COMMERCIAL_MAX_SYSCALLD_OP_CLOCK_POLICY,
     COMMERCIAL_MAX_SYSCALLD_OP_COLD_SYSCALL_OFFLOAD, COMMERCIAL_MAX_SYSCALLD_OP_CREDS_LIMITS,
     COMMERCIAL_MAX_SYSCALLD_OP_LINUX_POLICY, COMMERCIAL_MAX_SYSCALLD_OP_MM_POLICY,
     COMMERCIAL_MAX_SYSCALLD_OP_RANDOM_POLICY, COMMERCIAL_MAX_SYSCALLD_OP_WIN32_POLICY,
-    IPC_MAX_INLINE_BYTES, IPC_SERVICE_LINUX_SYSCALLD, LIFECYCLE_EVENT_EXIT,
+    IPC_MAX_INLINE_BYTES, IPC_SERVICE_LINUX_SYSCALLD,
     SYSCALL_OFFLOAD_ABI_VERSION,
     SYSCALL_OFFLOAD_OP_LINUX_BRK,
-    SYSCALL_OFFLOAD_OP_LINUX_GETEGID, SYSCALL_OFFLOAD_OP_LINUX_GETEUID,
-    SYSCALL_OFFLOAD_OP_LINUX_GETGID, SYSCALL_OFFLOAD_OP_LINUX_GETGROUPS,
-    SYSCALL_OFFLOAD_OP_LINUX_GETPGID, SYSCALL_OFFLOAD_OP_LINUX_GETPPID,
-    SYSCALL_OFFLOAD_OP_LINUX_GETPRIORITY, SYSCALL_OFFLOAD_OP_LINUX_GETRANDOM,
-    SYSCALL_OFFLOAD_OP_LINUX_GETRESGID, SYSCALL_OFFLOAD_OP_LINUX_GETRESUID,
-    SYSCALL_OFFLOAD_OP_LINUX_GETSID, SYSCALL_OFFLOAD_OP_LINUX_GETUID,
+    SYSCALL_OFFLOAD_OP_LINUX_GETGID,
+    SYSCALL_OFFLOAD_OP_LINUX_GETUID,
     SYSCALL_OFFLOAD_OP_LINUX_MADVISE,
-    SYSCALL_OFFLOAD_OP_LINUX_MEMFD_CREATE, SYSCALL_OFFLOAD_OP_LINUX_MMAP,
+    SYSCALL_OFFLOAD_OP_LINUX_MMAP,
     SYSCALL_OFFLOAD_OP_LINUX_MPROTECT, SYSCALL_OFFLOAD_OP_LINUX_MREMAP,
-    SYSCALL_OFFLOAD_OP_LINUX_MUNMAP, SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64, SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY, SYSCALL_OFFLOAD_OP_LINUX_SCHED_SETAFFINITY,
-    SYSCALL_OFFLOAD_OP_LINUX_SETGID, SYSCALL_OFFLOAD_OP_LINUX_SETPGID,
-    SYSCALL_OFFLOAD_OP_LINUX_SETPRIORITY, SYSCALL_OFFLOAD_OP_LINUX_SETREGID,
-    SYSCALL_OFFLOAD_OP_LINUX_SETREUID, SYSCALL_OFFLOAD_OP_LINUX_SETRESGID,
-    SYSCALL_OFFLOAD_OP_LINUX_SETRESUID, SYSCALL_OFFLOAD_OP_LINUX_SETSID,
-    SYSCALL_OFFLOAD_OP_LINUX_SETUID,
-    SYSCALL_OFFLOAD_OP_LINUX_UMASK,
-    SYSCALL_OFFLOAD_OP_LINUX_UNAME, SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY,
+    SYSCALL_OFFLOAD_OP_LINUX_MUNMAP, SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY, SYSCALL_OFFLOAD_OP_LINUX_SCHED_SETAFFINITY,
+    SYSCALL_OFFLOAD_OP_WIN32_ALLOC_VIRTUAL_MEMORY,
     SYSCALL_OFFLOAD_OP_WIN32_CLOSE, SYSCALL_OFFLOAD_OP_WIN32_DELAY_EXECUTION,
     SYSCALL_OFFLOAD_OP_WIN32_EXIT_PROCESS, SYSCALL_OFFLOAD_OP_WIN32_GET_CONSOLE_MODE,
     SYSCALL_OFFLOAD_OP_WIN32_READ_FILE, SYSCALL_OFFLOAD_OP_WIN32_WRITE_FILE,
@@ -49,8 +40,8 @@ use rustos_user_abi::syscall::{
 use rustos_user_abi::windows::ERROR_INVALID_PARAMETER;
 
 use syscalld::{
-    affinity_policy, classify_reply_recv_recovery, errno, fast_offload, file_map, linux_policy,
-    ReplyRecvRecoveryAction,
+    affinity_policy, classify_reply_recv_recovery, errno, fast_offload, file_map, fork_lane,
+    linux_policy, win32_compat, win32_lane, ReplyRecvRecoveryAction,
 };
 mod win32_policy;
 
@@ -83,6 +74,8 @@ fn service_main() {
     }
     ipc::debug_line("syscalld: linux syscall endpoint registered");
     rustos_svc_runtime::admission::register(file_map::LANE.class());
+    rustos_svc_runtime::admission::register(fork_lane::LANE.class());
+    rustos_svc_runtime::admission::register(win32_lane::LANE.class());
     // Independent thread: the receive loop (the IPC fast path) is untouched.
     if let Err(errno) = rustos_svc_runtime::heartbeat::spawn_thread(rustos_user_abi::syscall::IPC_SERVICE_LINUX_SYSCALLD) {
         ipc::debug_line(&alloc::format!("syscalld: heartbeat thread unavailable errno={errno}"));
@@ -97,13 +90,16 @@ fn service_main() {
 }
 
 fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCursor) {
-    let mut request = [0_u8; IPC_MAX_INLINE_BYTES];
+    // Keep the 64 KiB receive buffer on the heap so it doesn't bloat the
+    // receive thread's stack frame / cache footprint.
+    let mut request_buf = alloc::vec![0_u8; IPC_MAX_INLINE_BYTES];
+    let request: &mut [u8; IPC_MAX_INLINE_BYTES] = request_buf.as_mut_slice().try_into().unwrap();
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
     let mut sender_tid = 0_u64;
     let mut received = recv_syscall_request(
         endpoint,
-        &mut request,
+        request,
         &mut reply_cap,
         &mut sender_pid,
         &mut sender_tid,
@@ -116,7 +112,7 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
             errno::sleep_millis(receive_backoff.next_delay_ms());
             received = recv_syscall_request(
                 endpoint,
-                &mut request,
+                request,
                 &mut reply_cap,
                 &mut sender_pid,
                 &mut sender_tid,
@@ -125,18 +121,20 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
         }
         receive_backoff.reset();
 
-        // Apply every queued exit/exec before interpreting the next request. This
-        // local broker drain is bounded and cannot wait on another service,
-        // so syscalld recovery never participates in a bootstrap IPC cycle.
-        drain_lifecycle_events(&mut lifecycle);
+        let needs_drain = request.get(..received as usize)
+            .and_then(win32_lane::parse_bulk_frame)
+            .is_none_or(|(header, _)| win32_compat::bulk_needs_lifecycle_drain(&header));
+        if needs_drain {
+            drain_lifecycle_events(&mut lifecycle);
+        }
         let response =
-            handle_request(received as usize, &request, sender_pid, sender_tid, reply_cap);
+            handle_request(received as usize, request, sender_pid, sender_tid, reply_cap);
         if matches!(response, SyscallOffloadReply::Detached) {
             // A SLOW executor owns the reply capability and replies once. This
             // thread must not reply: it goes straight back to receive.
             received = recv_syscall_request(
                 endpoint,
-                &mut request,
+                request,
                 &mut reply_cap,
                 &mut sender_pid,
                 &mut sender_tid,
@@ -148,7 +146,7 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
             reply_cap,
             response.as_ptr(),
             response.len(),
-            &mut request,
+            request,
             &mut reply_cap,
             &mut sender_pid,
             &mut sender_tid,
@@ -156,7 +154,7 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
         received = if next_received < 0 {
             recv_syscall_request(
                 endpoint,
-                &mut request,
+                request,
                 &mut reply_cap,
                 &mut sender_pid,
                 &mut sender_tid,
@@ -237,14 +235,7 @@ fn reply_recv_syscall_request(
 }
 
 fn drain_lifecycle_events(cursor: &mut rustos_svc_runtime::lifecycle::DrainCursor) {
-    let result = cursor.drain(|event| match event.event {
-        LIFECYCLE_EVENT_EXIT => linux_policy::handle_process_exit_pid(event.pid),
-        rustos_user_abi::syscall::LIFECYCLE_EVENT_EXEC =>
-            linux_policy::handle_process_exec_pid(event.pid),
-        rustos_user_abi::syscall::LIFECYCLE_EVENT_FORK =>
-            linux_policy::handle_process_fork_pid(event.pid, event.parent_pid),
-        _ => {}
-    });
+    let result = cursor.drain(syscalld::dispatch_lifecycle_event);
     if result.is_err() {
         // No stale credential or MM state survives an uncertain baseline.
         linux_policy::clear_process_policy();
@@ -259,6 +250,8 @@ enum SyscallOffloadReply {
     LinuxFast(LinuxSyscallOffloadFastResponse),
     Linux(LinuxSyscallOffloadResponse),
     Win32(Win32SyscallOffloadResponse),
+    Fork(ProcdIpcResponse),
+    Bulk(alloc::vec::Vec<u8>),
     Commercial(CommercialMaxProtocolResponse),
     /// The request was handed to a SLOW executor, which replies itself.
     Detached,
@@ -272,6 +265,8 @@ impl SyscallOffloadReply {
             }
             Self::Linux(response) => (response as *const LinuxSyscallOffloadResponse).cast::<u8>(),
             Self::Win32(response) => (response as *const Win32SyscallOffloadResponse).cast::<u8>(),
+            Self::Fork(response) => (response as *const ProcdIpcResponse).cast::<u8>(),
+            Self::Bulk(bytes) => bytes.as_ptr(),
             Self::Commercial(response) => {
                 (response as *const CommercialMaxProtocolResponse).cast::<u8>()
             }
@@ -284,6 +279,8 @@ impl SyscallOffloadReply {
             Self::LinuxFast(_) => size_of::<LinuxSyscallOffloadFastResponse>(),
             Self::Linux(_) => size_of::<LinuxSyscallOffloadResponse>(),
             Self::Win32(_) => size_of::<Win32SyscallOffloadResponse>(),
+            Self::Fork(_) => size_of::<ProcdIpcResponse>(),
+            Self::Bulk(bytes) => bytes.len(),
             Self::Commercial(_) => size_of::<CommercialMaxProtocolResponse>(),
             Self::Detached => 0,
         }
@@ -304,6 +301,15 @@ fn handle_request(
             status: errno::EINVAL,
             ..LinuxSyscallOffloadResponse::default()
         });
+    }
+    // Check the tagged "W3BK" magic before any size-based legacy dispatch:
+    // variable-length bulk frames (e.g. 64 B header + 16 B `NtUnlockFile` or
+    // 8-char `NtAddAtom` payload = 80 B) can collide with fixed-size legacy
+    // envelopes such as `LinuxSyscallOffloadFastRequest`.
+    if received >= size_of::<rustos_user_abi::syscall::Win32CompatBulkHeader>()
+        && bytes[..4] == rustos_user_abi::syscall::WIN32_COMPAT_BULK_MAGIC.to_le_bytes()
+    {
+        return dispatch_win32_bulk(&bytes[..received], sender_pid, sender_tid, reply_cap);
     }
     if received == size_of::<LinuxSyscallOffloadFastRequest>() {
         let request = read_unaligned::<LinuxSyscallOffloadFastRequest>(bytes);
@@ -332,6 +338,33 @@ fn handle_request(
         handle_linux_request(received, &request, &mut response, sender_pid, sender_tid);
         return SyscallOffloadReply::Linux(response);
     }
+    // Size-based dispatch requires every legacy request envelope to have a unique size.
+    const _: () = {
+        assert!(size_of::<ProcdIpcRequest>() != size_of::<LinuxSyscallOffloadFastRequest>());
+        assert!(size_of::<ProcdIpcRequest>() != size_of::<LinuxSyscallOffloadFileMapRequest>());
+        assert!(size_of::<ProcdIpcRequest>() != size_of::<LinuxSyscallOffloadFastMemRequest>());
+        assert!(size_of::<ProcdIpcRequest>() != size_of::<CommercialMaxProtocolRequest>());
+        assert!(size_of::<ProcdIpcRequest>() != size_of::<LinuxSyscallOffloadRequest>());
+        assert!(size_of::<ProcdIpcRequest>() != size_of::<Win32SyscallOffloadRequest>());
+    };
+    if received == size_of::<ProcdIpcRequest>() {
+        let request = read_unaligned::<ProcdIpcRequest>(bytes);
+        return match fork_lane::dispatch_fork(
+            &request,
+            sender_pid,
+            sender_tid,
+            reply_cap,
+            |slot| unsafe {
+                rustos_svc_runtime::worker::spawn(
+                    fork_lane::LANE.stack_top(slot),
+                    fork_lane::fork_executor,
+                )
+            },
+        ) {
+            fork_lane::ForkDispatch::Reply(response) => SyscallOffloadReply::Fork(response),
+            fork_lane::ForkDispatch::Detached => SyscallOffloadReply::Detached,
+        };
+    }
     if received == size_of::<Win32SyscallOffloadRequest>() {
         let request = read_unaligned::<Win32SyscallOffloadRequest>(bytes);
         let mut response = Win32SyscallOffloadResponse {
@@ -347,6 +380,19 @@ fn handle_request(
         ..LinuxSyscallOffloadResponse::default()
     };
     SyscallOffloadReply::Linux(response)
+}
+
+/// Hands a variable-length bulk compatibility request to `win32_lane::LANE`.
+fn dispatch_win32_bulk(
+    bytes: &[u8],
+    sender_pid: u64,
+    sender_tid: u64,
+    reply_cap: u64,
+) -> SyscallOffloadReply {
+    match win32_lane::dispatch(bytes, sender_pid, sender_tid, reply_cap) {
+        win32_lane::Dispatch::Detached => SyscallOffloadReply::Detached,
+        win32_lane::Dispatch::Reply(response) => SyscallOffloadReply::Bulk(response),
+    }
 }
 
 /// Hands a file-backed `mmap` to the SLOW lane. Runs on the receive thread and
@@ -470,9 +516,8 @@ fn handle_commercial_request(
             fill_syscall_descriptors(
                 &mut response,
                 &[
-                    ("uname", SYSCALL_OFFLOAD_OP_LINUX_UNAME),
-                    ("ids", SYSCALL_OFFLOAD_OP_LINUX_GETUID),
-                    ("process-group", SYSCALL_OFFLOAD_OP_LINUX_GETPGID),
+                    ("sched-getaffinity", SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY),
+                    ("sched-setaffinity", SYSCALL_OFFLOAD_OP_LINUX_SCHED_SETAFFINITY),
                 ],
             );
         }
@@ -501,30 +546,18 @@ fn handle_commercial_request(
                     ("munmap", SYSCALL_OFFLOAD_OP_LINUX_MUNMAP),
                     ("mremap", SYSCALL_OFFLOAD_OP_LINUX_MREMAP),
                     ("madvise", SYSCALL_OFFLOAD_OP_LINUX_MADVISE),
-                    ("memfd-create", SYSCALL_OFFLOAD_OP_LINUX_MEMFD_CREATE),
                 ],
             );
             response.capability = syscalld_capability("mm-policy", request.header.op);
         }
         COMMERCIAL_MAX_SYSCALLD_OP_CREDS_LIMITS => {
+            // Credentials, rlimits, priority, and umask are owned directly in
+            // Ring 0; only the compact fast-id getter remains on syscalld.
             fill_syscall_descriptors(
                 &mut response,
                 &[
                     ("getuid", SYSCALL_OFFLOAD_OP_LINUX_GETUID),
-                    ("setuid", SYSCALL_OFFLOAD_OP_LINUX_SETUID),
                     ("getgid", SYSCALL_OFFLOAD_OP_LINUX_GETGID),
-                    ("setgid", SYSCALL_OFFLOAD_OP_LINUX_SETGID),
-                    ("setresuid", SYSCALL_OFFLOAD_OP_LINUX_SETRESUID),
-                    ("setresgid", SYSCALL_OFFLOAD_OP_LINUX_SETRESGID),
-                    ("setreuid", SYSCALL_OFFLOAD_OP_LINUX_SETREUID),
-                    ("setregid", SYSCALL_OFFLOAD_OP_LINUX_SETREGID),
-                    ("getresuid", SYSCALL_OFFLOAD_OP_LINUX_GETRESUID),
-                    ("getresgid", SYSCALL_OFFLOAD_OP_LINUX_GETRESGID),
-                    ("getgroups", SYSCALL_OFFLOAD_OP_LINUX_GETGROUPS),
-                    ("getpriority", SYSCALL_OFFLOAD_OP_LINUX_GETPRIORITY),
-                    ("setpriority", SYSCALL_OFFLOAD_OP_LINUX_SETPRIORITY),
-                    ("prlimit64", SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64),
-                    ("umask", SYSCALL_OFFLOAD_OP_LINUX_UMASK),
                 ],
             );
         }
@@ -538,11 +571,8 @@ fn handle_commercial_request(
             );
         }
         COMMERCIAL_MAX_SYSCALLD_OP_RANDOM_POLICY => {
-            fill_syscall_descriptors(
-                &mut response,
-                &[("getrandom", SYSCALL_OFFLOAD_OP_LINUX_GETRANDOM)],
-            );
-            response.capability = syscalld_capability("random-policy", request.header.op);
+            // `getrandom` calls the kernel entropy broker directly from Ring 0.
+            response.status = errno::ENOSYS;
         }
         COMMERCIAL_MAX_SYSCALLD_OP_COLD_SYSCALL_OFFLOAD => {
             response.value0 = 2;
@@ -581,60 +611,12 @@ fn handle_linux_request(
     }
 
     match request.op {
-        SYSCALL_OFFLOAD_OP_LINUX_UNAME => linux_policy::handle_uname(response),
-        SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64 => linux_policy::handle_prlimit64(request, response),
         SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY => {
             affinity_policy::handle_sched_getaffinity(request, response)
         }
         SYSCALL_OFFLOAD_OP_LINUX_SCHED_SETAFFINITY => {
             affinity_policy::handle_sched_setaffinity(request, response)
         }
-        SYSCALL_OFFLOAD_OP_LINUX_GETUID => {
-            linux_policy::handle_id(request, linux_policy::IdKind::Uid, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_GETGID => {
-            linux_policy::handle_id(request, linux_policy::IdKind::Gid, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_GETEUID => {
-            linux_policy::handle_id(request, linux_policy::IdKind::Euid, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_GETEGID => {
-            linux_policy::handle_id(request, linux_policy::IdKind::Egid, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_SETUID => linux_policy::handle_setuid(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_SETGID => linux_policy::handle_setgid(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_SETRESUID => {
-            linux_policy::handle_set_ids(request, false, linux_policy::SetIdForm::Res, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_SETRESGID => {
-            linux_policy::handle_set_ids(request, true, linux_policy::SetIdForm::Res, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_SETREUID => {
-            linux_policy::handle_set_ids(request, false, linux_policy::SetIdForm::Re, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_SETREGID => {
-            linux_policy::handle_set_ids(request, true, linux_policy::SetIdForm::Re, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_GETRESUID => {
-            linux_policy::handle_getres_id(request, false, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_GETRESGID => {
-            linux_policy::handle_getres_id(request, true, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_GETGROUPS => linux_policy::handle_getgroups(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_GETPRIORITY => {
-            linux_policy::handle_getpriority(request, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_SETPRIORITY => {
-            linux_policy::handle_setpriority(request, response)
-        }
-        SYSCALL_OFFLOAD_OP_LINUX_UMASK => linux_policy::handle_umask(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_GETRANDOM => linux_policy::handle_getrandom(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_GETPPID => linux_policy::handle_getppid(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_GETPGID => linux_policy::handle_getpgid(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_SETPGID => linux_policy::handle_setpgid(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_GETSID => linux_policy::handle_getsid(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_SETSID => linux_policy::handle_setsid(request, response),
         SYSCALL_OFFLOAD_OP_LINUX_MADVISE => linux_policy::handle_madvise(request, response),
         SYSCALL_OFFLOAD_OP_LINUX_BRK => linux_policy::handle_brk(request, response),
         SYSCALL_OFFLOAD_OP_LINUX_MMAP => {
@@ -650,9 +632,8 @@ fn handle_linux_request(
             trace_refused_mem(request, response);
         }
         SYSCALL_OFFLOAD_OP_LINUX_MREMAP => linux_policy::handle_mremap(request, response),
-        SYSCALL_OFFLOAD_OP_LINUX_MEMFD_CREATE => {
-            linux_policy::handle_memfd_create(request, response)
-        }
+        // Trivial static/creds/id/umask/getrandom/prlimit/memfd ops are handled
+        // directly in Ring 0 (`kernel/compat/.../syscalld_ops.rs`).
         _ => response.status = errno::EINVAL,
     }
 }
@@ -690,7 +671,7 @@ fn handle_win32_request(
         response.status = ERROR_INVALID_PARAMETER;
         return;
     }
-    win32_policy::handle_request(request, response);
+    win32_policy::handle_win32_policy_request(request, response);
 }
 
 fn validate_request(received: usize, request: &LinuxSyscallOffloadRequest) -> Result<(), i32> {
@@ -702,39 +683,14 @@ fn validate_request(received: usize, request: &LinuxSyscallOffloadRequest) -> Re
         return Err(errno::EINVAL);
     }
     match request.op {
-        SYSCALL_OFFLOAD_OP_LINUX_UNAME
-        | SYSCALL_OFFLOAD_OP_LINUX_PRLIMIT64
-        | SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY
+        SYSCALL_OFFLOAD_OP_LINUX_SCHED_GETAFFINITY
         | SYSCALL_OFFLOAD_OP_LINUX_SCHED_SETAFFINITY
-        | SYSCALL_OFFLOAD_OP_LINUX_GETUID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETGID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETEUID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETEGID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETUID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETGID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETRESUID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETRESGID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETREUID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETREGID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETRESUID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETRESGID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETGROUPS
-        | SYSCALL_OFFLOAD_OP_LINUX_GETPRIORITY
-        | SYSCALL_OFFLOAD_OP_LINUX_SETPRIORITY
-        | SYSCALL_OFFLOAD_OP_LINUX_UMASK
-        | SYSCALL_OFFLOAD_OP_LINUX_GETRANDOM
-        | SYSCALL_OFFLOAD_OP_LINUX_GETPPID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETPGID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETPGID
-        | SYSCALL_OFFLOAD_OP_LINUX_GETSID
-        | SYSCALL_OFFLOAD_OP_LINUX_SETSID
         | SYSCALL_OFFLOAD_OP_LINUX_MADVISE
         | SYSCALL_OFFLOAD_OP_LINUX_BRK
         | SYSCALL_OFFLOAD_OP_LINUX_MMAP
         | SYSCALL_OFFLOAD_OP_LINUX_MPROTECT
         | SYSCALL_OFFLOAD_OP_LINUX_MUNMAP
-        | SYSCALL_OFFLOAD_OP_LINUX_MREMAP
-        | SYSCALL_OFFLOAD_OP_LINUX_MEMFD_CREATE => Ok(()),
+        | SYSCALL_OFFLOAD_OP_LINUX_MREMAP => Ok(()),
         _ => Err(errno::EINVAL),
     }
 }
@@ -814,7 +770,7 @@ mod tests {
     #[test]
     fn malformed_policy_requests_are_rejected() {
         let mut request = LinuxSyscallOffloadRequest {
-            op: SYSCALL_OFFLOAD_OP_LINUX_UNAME,
+            op: SYSCALL_OFFLOAD_OP_LINUX_MMAP,
             ..LinuxSyscallOffloadRequest::default()
         };
         assert_eq!(
@@ -839,7 +795,7 @@ mod tests {
             validate_request(size_of::<LinuxSyscallOffloadRequest>(), &request),
             Err(errno::EINVAL)
         );
-        request.op = SYSCALL_OFFLOAD_OP_LINUX_UNAME;
+        request.op = SYSCALL_OFFLOAD_OP_LINUX_MMAP;
 
         request.reserved0 = 1;
         assert_eq!(

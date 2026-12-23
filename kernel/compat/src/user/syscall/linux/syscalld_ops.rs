@@ -1,4 +1,10 @@
-//! Direct Linux syscall metadata and the shared raw policy-service transport.
+//! Direct Ring 0 Linux syscall metadata (`uname`, `prlimit64`, `wait4`, creds,
+//! `getrandom`, `umask`) plus the shared raw `syscalld` transport used by Win32.
+//!
+//! Note: despite the historical filename (`syscalld_ops.rs`), only
+//! [`call_syscalld_raw`] sends IPC to `syscalld`; the other functions handle
+//! trivial metadata directly in Ring 0. The filename is retained because
+//! formal contracts and mutation witnesses anchor on this path.
 //!
 //! - **Owner:** kernel-compat owns user-copy and narrow mechanism; syscalld
 //!   owns Linux policy decisions.
@@ -824,7 +830,7 @@ mod tests {
             .expect("status copyout");
         let returned = wait.find("return child_pid").expect("terminal wait return");
         assert!(shape < parent && parent < consume && consume < status && status < returned);
-        assert!(!wait.contains("call_procd("));
+        assert!(!wait.contains("call_syscalld_fork("));
         assert!(!wait.contains("service_retired_task_runtime_cleanup("));
         assert!(!wait.contains("multitask::service_deferred_work()"));
     }

@@ -374,7 +374,7 @@ pub fn prepare_linux_process_with_metadata(
     prepare_loaded_process_with_launch(loaded, launch, stack_top)
 }
 
-fn scheduling_context_admission(
+pub(crate) fn scheduling_context_admission(
     policy: rustos_user_abi::syscall::RustosSchedulingContextPolicy,
 ) -> kernel_ps::api::SchedulingContextAdmission {
     kernel_ps::api::SchedulingContextAdmission {

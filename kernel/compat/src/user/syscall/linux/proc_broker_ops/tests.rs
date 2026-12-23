@@ -114,8 +114,8 @@ fn fork_broker_can_stage_but_only_the_matching_caller_can_activate() {
         assert!(accept.find(before).unwrap() < publish);
     }
     let caller = include_str!("../service_ops/ipc_helpers.rs");
-    let fork = caller.split_once("pub fn procd_fork(").unwrap().1.split_once("fn wait_for_vfork_completion").unwrap().0;
-    assert!(fork.find("ForkCall::begin(").unwrap() < fork.find("call_procd(&request)").unwrap());
+    let fork = caller.split_once("pub fn syscalld_fork(").unwrap().1.split_once("fn wait_for_vfork_completion").unwrap().0;
+    assert!(fork.find("ForkCall::begin(").unwrap() < fork.find("call_syscalld_fork(&request)").unwrap());
     assert!(fork.find("Ok(response) if response.status == 0").unwrap() < fork.find("call.accept(").unwrap());
 }
 
@@ -458,13 +458,13 @@ fn loader_commit_revalidates_live_requester_role_before_consuming_authority() {
         .nth(1)
         .and_then(|rest| rest.split("fn exec_transition_from_prepared").next())
         .expect("exec target broker");
-    let procd_role = exec_commit
-        .find("process_owns_live_service_endpoint(args.requester_pid, IPC_SERVICE_PROCD)")
-        .expect("live procd role recheck");
+    let self_exec_guard = exec_commit
+        .find("args.requester_pid != args.target_pid")
+        .expect("self-exec requester equals target check");
     let ticket_consume = exec_commit
         .find("let mut tickets = EXEC_TICKETS.lock()")
         .expect("exec ticket consumption");
-    assert!(procd_role < ticket_consume);
+    assert!(self_exec_guard < ticket_consume);
 }
 
 #[test]

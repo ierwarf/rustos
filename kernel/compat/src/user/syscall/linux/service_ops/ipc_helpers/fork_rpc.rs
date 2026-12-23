@@ -1,14 +1,12 @@
-//! The compat side of a procd call: reply authority per operation and bounded
+//! The compat side of a `syscalld` fork call: reply authority and bounded
 //! retry of `NotAccepted` refusals inside one absolute deadline.
 //!
-//! - **Owner:** compat owns the caller side; procd owns admission and answers
-//!   `PROCD_STATUS_NOT_ACCEPTED` when it refuses before any side effect
-//!   (`OperationPhase::NotAccepted`) when its bounded admission queue is full.
-//!   Fork-inheritance waits retain the original detachable reply capability.
+//! - **Owner:** compat owns the caller side; `syscalld`'s fork lane owns
+//!   admission and answers `PROCD_STATUS_NOT_ACCEPTED` when it refuses before
+//!   any side effect (`OperationPhase::NotAccepted`) because the lane is full.
 //! - **Boundary:** a refusal is never an application-visible result. It is
 //!   retried with the same request until the call's one absolute deadline
-//!   ends; only then does the call fail closed with `EAGAIN`, the errno the
-//!   inheritance wait used before refusals existed.
+//!   ends; only then does the call fail closed with `EAGAIN`.
 //! - **Lifecycle:** one `AbsoluteDeadline` fixed at the first attempt; every
 //!   attempt's timeout and every backoff sleep derive from its remaining time.
 //! - **Concurrency:** no local state; the loop holds no lock across a call.
@@ -95,7 +93,7 @@ pub(super) fn call_until_accepted<R>(
     }
 }
 
-pub(super) fn call_procd_impl(
+pub(super) fn call_fork_rpc_impl(
     request: &ProcdIpcRequest,
 ) -> Result<alloc::boxed::Box<ProcdIpcResponse>, i64> {
     let class = ipc_ops::ServiceIpcClass::BootControl;
@@ -117,7 +115,7 @@ pub(super) fn call_procd_impl(
             attempt_request.deadline_ns = deadline.end_ns();
             let response: alloc::boxed::Box<ProcdIpcResponse> =
                 call_fixed_service_rpc_boxed_with_authority(
-                    IPC_SERVICE_PROCD,
+                    rustos_user_abi::syscall::IPC_SERVICE_LINUX_SYSCALLD,
                     &*attempt_request,
                     class,
                     budget_ms,
@@ -138,7 +136,7 @@ pub(super) fn call_procd_impl(
     );
     if let Err(errno) = &outcome {
         diagnostics::log_failed_service_call(
-            "procd", request.op,
+            "syscalld.fork", request.op,
             deadline.elapsed_ns(crate::arch::rtc::monotonic_nanos()) / NANOS_PER_MILLI,
             request.pid, request.tid, *errno, None,
         );
@@ -150,32 +148,20 @@ pub(super) fn call_procd_impl(
 mod tests {
     use super::*;
     use rustos_user_abi::syscall::{
-        PROCD_STATUS_NOT_ACCEPTED, PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL, PROCD_OP_EXECVE, PROCD_OP_EXECVEAT, PROCD_OP_FORK,
-        PROCD_OP_RT_SIGACTION, PROCD_OP_SELECT_SIGNAL, PROCD_OP_TGKILL, PROCD_OP_WAIT4,
+        PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL, PROCD_OP_EXECVE, PROCD_OP_EXECVEAT, PROCD_OP_FORK,
+        PROCD_STATUS_NOT_ACCEPTED,
     };
     use core::cell::{Cell, RefCell};
 
     const MS: u64 = NANOS_PER_MILLI;
 
     #[test]
-    fn procd_operations_are_detachable_and_never_rendezvous() {
+    fn fork_operations_are_detachable_and_never_rendezvous() {
         for op in [PROCD_OP_FORK, PROCD_OP_EXECVE, PROCD_OP_EXECVEAT] {
             let authority = procd_reply_authority(op);
             assert_eq!(authority, ipc_ops::ReplyAuthority::Detachable);
             assert!(!authority.admits_rendezvous());
         }
-        for op in [PROCD_OP_RT_SIGACTION, PROCD_OP_TGKILL, PROCD_OP_WAIT4, PROCD_OP_SELECT_SIGNAL]
-        {
-            let authority = procd_reply_authority(op);
-            assert_eq!(authority, ipc_ops::ReplyAuthority::Detachable);
-            assert!(!authority.admits_rendezvous());
-        }
-        // The default for a call site that did not choose keeps today's
-        // audited allow-list behaviour.
-        assert_eq!(
-            ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_PROCD),
-            ipc_ops::ReplyAuthority::ReceiveThread
-        );
         assert_eq!(
             ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_NETD),
             ipc_ops::ReplyAuthority::Detachable
@@ -186,7 +172,7 @@ mod tests {
     fn the_wire_status_is_not_an_errno() {
         assert!(i64::from(PROCD_STATUS_NOT_ACCEPTED) > 4095);
         let refused =
-            ProcdIpcResponse::not_accepted(PROCD_OP_RT_SIGACTION, PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL, 7);
+            ProcdIpcResponse::not_accepted(PROCD_OP_FORK, PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL, 7);
         assert_eq!(refused.not_accepted_reason(), Some(PROCD_NOT_ACCEPTED_SLOW_CLASS_FULL));
         assert_eq!(refused.result, 7);
         assert_eq!(ProcdIpcResponse::default().not_accepted_reason(), None);

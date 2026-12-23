@@ -7,7 +7,6 @@
 //! - Mirror-anchored `runqueue.rs::publish_load`/`snapshot_published_range` + odd-sentinel fallback (Loom+Shuttle)
 //! - Mirror-anchored `donation_ledger.rs::CLASS_CLAIMS`/`CLASS_PUBLICATION_SEQUENCE` (Shuttle, Dekker SeqCst)
 //! - Mirror-anchored `services/vfsd/src/state_storage.rs::DIRTY_KEYS_COUNT`/`DIRTY_RETIRE_SEQ`/`DIRTY_VERIFIED_SEQ` (Loom+Shuttle)
-//! - Mirror-anchored `services/procd/src/main.rs::PARKED_EXECUTORS`/`WORK_SEQ` (Shuttle, Dekker SeqCst) + `STACK_STATE` (Loom+Shuttle)
 
 macro_rules! w13_dual_cases {
     ($module:ident, $tool:ident, $run:path, $cell:ty, $new_cell:expr, $read_cell:expr, $write_cell:expr) => {
@@ -319,69 +318,6 @@ macro_rules! w13_dual_cases {
                     assert!(!gate.dirty_drain_might_have_pages());
                 });
             }
-
-            // --- services/procd/src/main.rs STACK_STATE ---
-            const STACK_FREE: u32 = 0;
-            const STACK_BUSY: u32 = 1;
-
-            #[test]
-            fn procd_stack_state_grants_exclusive_ownership_and_publishes_reuse() {
-                $run(|| {
-                    struct Stacks {
-                        state: [AtomicU32; 2],
-                        owner: [AtomicUsize; 2],
-                        payload: [Tracked; 2],
-                    }
-                    let stacks = Arc::new(Stacks {
-                        state: [AtomicU32::new(STACK_FREE), AtomicU32::new(STACK_FREE)],
-                        owner: [AtomicUsize::new(0), AtomicUsize::new(0)],
-                        payload: [Tracked(($new_cell)(0)), Tracked(($new_cell)(0))],
-                    });
-                    let worker = |me: usize, fail_first: bool| {
-                        let stacks = stacks.clone();
-                        thread::spawn(move || {
-                            for index in 0..2 {
-                                if stacks.state[index]
-                                    .compare_exchange(
-                                        STACK_FREE,
-                                        STACK_BUSY,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_ok()
-                                {
-                                    assert_eq!(
-                                        stacks.owner[index].swap(me, Ordering::Relaxed),
-                                        0,
-                                        "two executors owned stack {index}"
-                                    );
-                                    if fail_first && index == 0 {
-                                        // Spawn failure rollback path.
-                                        stacks.owner[index].store(0, Ordering::Relaxed);
-                                        stacks.state[index].store(STACK_FREE, Ordering::Release);
-                                        return false;
-                                    }
-                                    ($write_cell)(&stacks.payload[index].0, me);
-                                    let seen = ($read_cell)(&stacks.payload[index].0);
-                                    assert_eq!(seen, me);
-                                    stacks.owner[index].store(0, Ordering::Relaxed);
-                                    // Exit releasing stack.
-                                    stacks.state[index].store(STACK_FREE, Ordering::Release);
-                                    return true;
-                                }
-                            }
-                            false
-                        })
-                    };
-                    let a = worker(1, true);
-                    let b = worker(2, false);
-                    let _ = (a.join().unwrap(), b.join().unwrap());
-                    for i in 0..2 {
-                        assert_eq!(stacks.state[i].load(Ordering::Acquire), STACK_FREE);
-                        assert_eq!(stacks.owner[i].load(Ordering::Relaxed), 0);
-                    }
-                });
-            }
         }
     };
 }
@@ -661,75 +597,6 @@ mod shuttle_w13_sc {
             }
             assert_eq!(ex.seq.load(Ordering::Acquire), 2);
             assert_eq!(ex.class_word.load(Ordering::Acquire), 1);
-        });
-    }
-
-    // --- services/procd/src/main.rs PARKED_EXECUTORS / WORK_SEQ (Dekker SeqCst) ---
-    struct ProcdPark {
-        work_seq: AtomicU32,
-        parked_executors: AtomicU32,
-        queue_len: AtomicU32,
-        futex_lock: Mutex<()>,
-        futex_cv: Condvar,
-    }
-
-    impl ProcdPark {
-        fn new() -> Self {
-            Self {
-                work_seq: AtomicU32::new(0),
-                parked_executors: AtomicU32::new(0),
-                queue_len: AtomicU32::new(0),
-                futex_lock: Mutex::new(()),
-                futex_cv: Condvar::new(),
-            }
-        }
-
-        fn futex_wait(&self, expected: u32) {
-            let guard = self.futex_lock.lock().unwrap();
-            if self.work_seq.load(Ordering::SeqCst) == expected {
-                drop(self.futex_cv.wait(guard).unwrap());
-            }
-        }
-
-        fn futex_wake(&self) {
-            let _guard = self.futex_lock.lock().unwrap();
-            self.futex_cv.notify_one();
-        }
-    }
-
-    #[test]
-    fn w13_procd_park_wake_no_lost_wake() {
-        shuttle_run(|| {
-            let p = Arc::new(ProcdPark::new());
-            let executor = {
-                let p = p.clone();
-                thread::spawn(move || {
-                    if p.parked_executors
-                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let seq = p.work_seq.load(Ordering::SeqCst);
-                        if p.queue_len.load(Ordering::Acquire) == 0 {
-                            p.futex_wait(seq);
-                        }
-                        p.parked_executors.store(0, Ordering::SeqCst);
-                    }
-                    assert_eq!(p.queue_len.load(Ordering::Acquire), 1);
-                })
-            };
-            let producer = {
-                let p = p.clone();
-                thread::spawn(move || {
-                    p.queue_len.store(1, Ordering::Release);
-                    p.work_seq.fetch_add(1, Ordering::SeqCst);
-                    if p.parked_executors.load(Ordering::SeqCst) != 0 {
-                        p.futex_wake();
-                    }
-                })
-            };
-            producer.join().unwrap();
-            executor.join().unwrap();
-            assert_eq!(p.parked_executors.load(Ordering::Acquire), 0);
         });
     }
 }
