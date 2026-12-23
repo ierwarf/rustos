@@ -7,8 +7,11 @@ mod gpu_control_wait;
 pub(super) mod error_ops;
 mod int_args;
 mod process_termination;
-pub(crate) use process_termination::{record_linux_process_fault_termination, record_linux_process_termination};
-use process_termination::{retire_if_current_process_exiting, should_record_process_exit};
+pub(crate) use process_termination::{
+    record_linux_process_fault_termination, record_linux_process_termination,
+    terminate_process_with_status_once_and_finalize,
+};
+use process_termination::retire_if_current_process_exiting;
 #[cfg(test)]
 use process_termination::linux_fault_wait_status;
 pub(crate) mod ipc_ops;
@@ -731,19 +734,19 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
 
 fn syscall_process_exit(status: u64, exit_group: bool) -> u64 {
     let target = multitask::current_user_process_id().zip(multitask::current_user_thread_id());
-    let thread_count = multitask::current_user_process_thread_count();
+    let wait_status = int_args::linux_exit_wait_status(status);
     cleanup_linux_thread_exit();
     if let Some((process_id, thread_id)) = target {
-        if should_record_process_exit(exit_group, thread_count) {
-            let wait_status = int_args::linux_exit_wait_status(status);
+        if exit_group {
             record_linux_process_termination(process_id, wait_status);
         } else if multitask::is_user_process_exiting(process_id) {
             // Another thread already sealed process-wide exit; retire only this
-            // thread without racing procd thread-exit bookkeeping.
+            // thread without overwriting the winning status or racing exec cleanup.
             multitask::yield_now();
             multitask::exit_current_user_task();
         } else {
             cleanup_proc_broker_exec_state_for_thread(process_id, thread_id);
+            multitask::exit_current_user_task_with_status(wait_status);
         }
     }
     if exit_group {

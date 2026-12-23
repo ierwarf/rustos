@@ -42,8 +42,8 @@ use crate::config::Config;
 ///   tree hash, so any edit after `verify-all.sh` invalidates it, and the
 ///   resulting `formal verification run binding mismatch` reads exactly like a
 ///   boot failure. Ordering the stages here makes that unrepresentable.
-/// - **Testing packages the wrong way.** `rootd` and `procd` are freestanding
-///   binaries whose default `cargo test` harnesses segfault; their tests need
+/// - **Testing packages the wrong way.** `rootd` is a freestanding
+///   binary whose default `cargo test` harness segfaults; its tests need
 ///   `--features host-test`. That knowledge lived nowhere and cost a
 ///   `cargo test --workspace` false alarm.
 pub(crate) fn verify(

@@ -285,7 +285,9 @@ pub(super) fn publish_switching(
         drop(reader);
     }
     #[cfg(not(test))]
-    if notify { crate::multitask::irq::request_target_reschedule(target); }
+    if notify && !(target != cpu && super::idle_poll::target_polling_after_publish(target)) {
+        crate::multitask::irq::request_target_reschedule(target);
+    }
     #[cfg(test)]
     let _ = notify;
     Ok(())

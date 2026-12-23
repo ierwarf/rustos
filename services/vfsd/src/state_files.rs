@@ -514,7 +514,7 @@ impl VfsState {
                 return;
             }
         };
-        let combined = match (tombstone, self.prepare_close_refund(request.remote_id)) {
+        match (tombstone, self.prepare_close_refund(request.remote_id)) {
             (Some(prepared), Ok(Some(release_frame))) => {
                 match call_rootd_checkpoint_mutate_and_release(&prepared, release_frame) {
                     Ok((_, _, Some(ack), 0)) => {
@@ -541,15 +541,10 @@ impl VfsState {
                     }
                 }
             }
-            (Some(_), Ok(None)) | (None, Ok(_)) => false,
-            (_, Err(errno)) => {
-                // Checkpoint tombstone must still happen before surfacing release prep error?
-                // Wait: `refund_open_description` ran after checkpoint previously, so fall back to sequential order.
-                let _ = errno;
-                true
-            }
-        };
-        let _ = combined;
+            // Fall through to the sequential checkpoint-then-refund path so the
+            // tombstone always commits before surfacing any release error.
+            (Some(_), Ok(None)) | (None, Ok(_)) | (_, Err(_)) => {}
+        }
         match self.checkpoint_close_description(request, request.remote_id) {
             Ok(_) => {
                 self.retire_closed_handle(request.remote_id);
@@ -595,10 +590,13 @@ impl VfsState {
             if closed.node != 0 {
                 lock_vfs_storage().unpin_node(closed.mount_id, closed.node);
             } else if closed.mount_id != 0 {
-                let pending =
-                    lock_vfs_storage().note_close_node(closed.path.as_str(), closed.writable);
+                let pending = lock_vfs_storage().note_close_node(
+                    closed.mount_id,
+                    closed.path.as_str(),
+                    closed.writable,
+                );
                 if let Some(pending) = pending {
-                    super::state_storage::finish_pending_close_unlink_unlocked(&pending);
+                    super::state_storage::finish_pending_orphan_reclaim_unlocked(pending);
                 }
             }
         }
@@ -2010,15 +2008,12 @@ impl VfsState {
         } else {
             None
         };
-        let status = match storage.unlink_path_with_drain(path.as_str(), remove_dir, false) {
-            Some(status) => {
-                drop(storage);
-                status
-            }
+        let outcome = match storage.unlink_path_with_drain(path.as_str(), remove_dir, false) {
+            Some(outcome) => outcome,
             None => {
                 drop(storage);
                 let _drain = storage_owner::lock_drain_gate();
-                let mut storage = lock_vfs_storage();
+                storage = lock_vfs_storage();
                 // Dropping storage invalidated the parent/sticky check, the
                 // socket rollback identity check, and the inotify context.
                 // Recheck them under the drain gate before unlinking.
@@ -2034,7 +2029,10 @@ impl VfsState {
                         Ok(())
                     }
                 }) {
-                    Err(e) => e,
+                    Err(e) => state_storage::UnlinkOutcome {
+                        status: e,
+                        retarget: None,
+                    },
                     Ok(()) => {
                         if pre_ctx.is_some() {
                             pre_ctx = Some(storage.inotify_path_context_locked(path.as_str()));
@@ -2046,7 +2044,11 @@ impl VfsState {
                 }
             }
         };
-        response.status = status;
+        if let Some(retarget) = outcome.retarget.as_ref() {
+            self.retarget_renamed_handles(&mut storage, retarget);
+        }
+        drop(storage);
+        response.status = outcome.status;
         if response.status == 0 {
             if let Some(ctx) = pre_ctx {
                 self.emit_inotify_with_ctx(path.as_str(), ctx, linux_abi::IN_DELETE, remove_dir, 0, None);

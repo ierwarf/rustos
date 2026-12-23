@@ -77,6 +77,18 @@ const DESCRIPTOR_RELEASE: Ordering = Ordering::Release;
 // ORDERING: AcqRel is the linearization point for role locks, counts, and ABA heads.
 const DESCRIPTOR_ACQ_REL: Ordering = Ordering::AcqRel;
 
+#[inline]
+fn notify_cow_mappings_returned() {
+    // ORDERING: invoked strictly after mapping records are Release-published
+    // back onto `free_mapping_head`, all frame role locks are dropped, and any
+    // `irq_safe` region has exited. Pairs with a waiter's post-arm `SeqCst` fence.
+    if nucleus_core::util::lockdep::held_spin_lock_depth() == 0
+        && nucleus_core::util::lockdep::irq_context_depth() == 0
+    {
+        kernel_hal::api::notify_resource_returned(kernel_hal::api::RES_COW_MAPPINGS);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CowFrameKind {
     AnonymousFork,
@@ -815,6 +827,7 @@ impl FrameDescriptorLedger {
             }
             if !acquired {
                 self.release_mapping_record(mapping_id);
+                notify_cow_mappings_returned();
                 return None;
             }
             // A huge leaf must be demoted before a 4 KiB COW alias can replace
@@ -822,6 +835,7 @@ impl FrameDescriptorLedger {
             if frame.shared_backing_identity.load(Ordering::Relaxed) != 0 {
                 frame.role.store(ROLE_EXCLUSIVE_DATA_LIVE, DESCRIPTOR_RELEASE);
                 self.release_mapping_record(mapping_id);
+                notify_cow_mappings_returned();
                 return None;
             }
             frame
@@ -834,6 +848,7 @@ impl FrameDescriptorLedger {
         } else if matches!(role, r if r == live_role || r == locked_role) {
             if !self.lock_shared(frame, kind, false) {
                 self.release_mapping_record(mapping_id);
+                notify_cow_mappings_returned();
                 return None;
             }
             if frame.shared_backing_identity.load(Ordering::Relaxed) != backing_identity
@@ -841,11 +856,13 @@ impl FrameDescriptorLedger {
             {
                 frame.role.store(live_role, DESCRIPTOR_RELEASE);
                 self.release_mapping_record(mapping_id);
+                notify_cow_mappings_returned();
                 return None;
             }
             false
         } else {
             self.release_mapping_record(mapping_id);
+            notify_cow_mappings_returned();
             return None;
         };
 
@@ -865,6 +882,7 @@ impl FrameDescriptorLedger {
                 frame.role.store(live_role, DESCRIPTOR_RELEASE);
             }
             self.release_mapping_record(mapping_id);
+            notify_cow_mappings_returned();
             return None;
         };
         let new_head = self.avl_insert_locked(head, mapping_id, (new_root, new_va, mapping_id));
@@ -883,6 +901,7 @@ impl FrameDescriptorLedger {
         };
         if !self.try_charge_root(new_root, 1) {
             self.cancel_shared_alias_inner(ticket);
+            notify_cow_mappings_returned();
             return None;
         }
         Some(ticket)
@@ -1009,6 +1028,7 @@ impl FrameDescriptorLedger {
                         }
                     }
                     self.uncharge_root(new_root_record, pages);
+                    notify_cow_mappings_returned();
                     return Err(error);
                 }
             }
@@ -1295,6 +1315,7 @@ impl FrameDescriptorLedger {
                 self.cancel_shared_alias_inner(*ticket);
             }
         }
+        notify_cow_mappings_returned();
     }
 
     /// Unlinks a duplicate ticket from its locked frame's shared AVL tree
@@ -1358,6 +1379,7 @@ impl FrameDescriptorLedger {
     fn cancel_shared_alias(&self, ticket: SharedAliasTicket) {
         self.uncharge_root(self.verify_root(ticket.root_phys).expect("missing alias root"), 1);
         self.cancel_shared_alias_inner(ticket);
+        notify_cow_mappings_returned();
     }
 
     fn cancel_shared_alias_inner(&self, ticket: SharedAliasTicket) {
@@ -1473,6 +1495,7 @@ impl FrameDescriptorLedger {
                 shared_locked_role(ticket.kind)
             );
         }
+        notify_cow_mappings_returned();
         true
     }
 
@@ -1759,6 +1782,9 @@ impl FrameDescriptorLedger {
         let root = self.verify_root(claim.root_phys).expect("COW mapping root disappeared");
         let previous = root.data_leaf_count_or_map_head.fetch_sub(1, DESCRIPTOR_ACQ_REL);
         assert!(previous != 0, "data-leaf root count underflow");
+        if result == DataLeafRelease::FrameRetained {
+            notify_cow_mappings_returned();
+        }
         result
     }
 

@@ -191,6 +191,7 @@ mod tests {
         use rustos_user_abi::syscall::*;
         assert!(is_linux_rustos_ipc_syscall(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER));
         assert!(is_linux_rustos_ipc_syscall(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED));
+        assert!(consumes_deferred_fast_reply(SYS_RUSTOS_IPC_RECV_WITH_HANDLES));
         assert!(consumes_deferred_fast_reply(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED));
         assert!(is_linux_rustos_ipc_syscall(SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER));
         assert!(consumes_deferred_fast_reply(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER));

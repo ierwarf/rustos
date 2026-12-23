@@ -816,6 +816,10 @@ pub fn release_process_ref(handle: ProcessHandle) {
     if should_queue {
         table.push_reap_handle(handle);
     }
+    drop(table);
+    if should_queue {
+        crate::multitask::kick_housekeeping();
+    }
 }
 
 /// Runs f against the current task's own process state without the table.

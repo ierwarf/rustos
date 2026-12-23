@@ -420,7 +420,12 @@ pub struct PagerFaultInstallPermit {
 impl Drop for PagerFaultInstallPermit {
     fn drop(&mut self) {
         // ORDERING: Release pairs with the withdrawing writer's Acquire drain
-        // before it mutates or reclaims the prepared leaf.
-        self.slot.fault_installers.fetch_sub(1, Ordering::Release);
+        // before it mutates or reclaims the prepared leaf. When the last
+        // concurrent installer exits, wake writers waiting on `RES_VMA_STABLE`.
+        if self.slot.fault_installers.fetch_sub(1, Ordering::Release) == 1 {
+            super::super::resource_wait::notify_resource(
+                super::super::resource_wait::RES_VMA_STABLE,
+            );
+        }
     }
 }

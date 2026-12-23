@@ -29,7 +29,9 @@ const SOCKET_CUSTODY_CAPACITY: usize = 16 * 1024;
 const CLOSES_PER_TURN: usize = NETD_REF_CLOSE_MAX;
 const TURN_BYTES: usize = NETD_REF_ACK_BATCH_MAX * size_of::<NetdRefAckWire>();
 const _: () = assert!(CLOSES_PER_TURN * 2 <= NETD_REF_ACK_BATCH_MAX);
-const QUEUE_SCAN_PER_CLAIM: usize = 32;
+const MAX_TURNS_PER_SWEEP: usize = 8;
+const ACK_BACKLOG_CONTINUE_THRESHOLD: usize = 16;
+const ENFILE_BACKPRESSURE_WAIT_MS: u64 = 20;
 const NO_SLOT: u16 = u16::MAX;
 // One RPC per turn. A failed exact idempotent close/ACK
 // rotates and backs off; it cannot occupy this executor for a fresh 5 s lease.
@@ -90,6 +92,7 @@ struct Registry<const N: usize> {
     free_head: u16,
     next_unused: usize,
     len: usize,
+    closing_in_flight: usize,
     closes: RingBuffer<u16, N>,
     acks: RingBuffer<u16, N>,
 }
@@ -99,7 +102,8 @@ impl<const N: usize> Registry<N> {
         assert!(N.is_power_of_two() && N <= u16::MAX as usize);
         Self {
             slots: [Slot::EMPTY; N], buckets: [NO_SLOT; N], free_head: NO_SLOT,
-            next_unused: 0, len: 0, closes: RingBuffer::new(), acks: RingBuffer::new(),
+            next_unused: 0, len: 0, closing_in_flight: 0,
+            closes: RingBuffer::new(), acks: RingBuffer::new(),
         }
     }
 
@@ -218,6 +222,18 @@ impl<const N: usize> Registry<N> {
         self.closes.len() < 2
     }
 
+    fn pending_close_count_for_epoch(&self, epoch: u64) -> usize {
+        if epoch == 0 || (self.closes.len() == 0 && self.closing_in_flight == 0) {
+            return 0;
+        }
+        self.slots[..self.next_unused]
+            .iter()
+            .filter(|slot| {
+                slot.epoch == epoch && matches!(slot.phase, Phase::Close | Phase::Closing)
+            })
+            .count()
+    }
+
     fn queue(&mut self, phase: Phase) -> &mut RingBuffer<u16, N> {
         match phase {
             Phase::Close => &mut self.closes,
@@ -226,21 +242,33 @@ impl<const N: usize> Registry<N> {
         }
     }
 
+    fn try_pop_ready(&mut self, phase: Phase, now_ns: u64, epoch: Option<u64>) -> Option<Work> {
+        let index = self.queue(phase).pop().expect("bounded queue snapshot");
+        let slot = &mut self.slots[index as usize];
+        assert!(slot.phase == phase, "queued socket phase must match its lane");
+        if slot.retry_after_ns > now_ns || epoch.is_some_and(|epoch| epoch != slot.epoch) {
+            assert!(self.queue(phase).push(index), "rotation keeps its reserved slot");
+            return None;
+        }
+        slot.phase = if phase == Phase::Close {
+            self.closing_in_flight += 1;
+            Phase::Closing
+        } else {
+            Phase::Acking
+        };
+        Some(Work {
+            index, token: slot.token, epoch: slot.epoch,
+            operation: slot.operation, phase: slot.phase,
+        })
+    }
+
+    #[cfg(test)]
     fn claim(&mut self, phase: Phase, now_ns: u64, epoch: Option<u64>) -> Option<Work> {
-        let scanned = self.queue(phase).len().min(QUEUE_SCAN_PER_CLAIM);
+        let scanned = self.queue(phase).len();
         for _ in 0..scanned {
-            let index = self.queue(phase).pop().expect("bounded queue snapshot");
-            let slot = &mut self.slots[index as usize];
-            assert!(slot.phase == phase, "queued socket phase must match its lane");
-            if slot.retry_after_ns > now_ns || epoch.is_some_and(|epoch| epoch != slot.epoch) {
-                assert!(self.queue(phase).push(index), "rotation keeps its reserved slot");
-                continue;
+            if let Some(work) = self.try_pop_ready(phase, now_ns, epoch) {
+                return Some(work);
             }
-            slot.phase = if phase == Phase::Close { Phase::Closing } else { Phase::Acking };
-            return Some(Work {
-                index, token: slot.token, epoch: slot.epoch,
-                operation: slot.operation, phase: slot.phase,
-            });
         }
         None
     }
@@ -259,19 +287,31 @@ impl<const N: usize> Registry<N> {
         slot.phase = Phase::Ack;
         slot.failures = 0;
         slot.retry_after_ns = 0;
+        debug_assert!(self.closing_in_flight > 0);
+        self.closing_in_flight -= 1;
         assert!(self.acks.push(work.index), "CLOSE replaces itself by ACK in reserved custody");
     }
 
     fn complete(&mut self, work: Work) {
         let _ = self.owned_slot(work);
+        if work.phase == Phase::Closing {
+            debug_assert!(self.closing_in_flight > 0);
+            self.closing_in_flight -= 1;
+        }
         self.forget(work.index as usize);
     }
 
     fn retry(&mut self, work: Work, now_ns: u64) {
+        let phase = if work.phase == Phase::Closing {
+            debug_assert!(self.closing_in_flight > 0);
+            self.closing_in_flight -= 1;
+            Phase::Close
+        } else {
+            Phase::Ack
+        };
         let slot = self.owned_slot(work);
         slot.failures = slot.failures.saturating_add(1);
         slot.retry_after_ns = now_ns.saturating_add(retry_delay_ns(slot.failures));
-        let phase = if work.phase == Phase::Closing { Phase::Close } else { Phase::Ack };
         slot.phase = phase;
         assert!(self.queue(phase).push(work.index), "failed work retains capacity at the tail");
     }
@@ -366,11 +406,21 @@ impl Turn {
             (Phase::Ack, NETD_REF_ACK_BATCH_MAX - CLOSES_PER_TURN),
             (Phase::Close, CLOSES_PER_TURN),
         ] {
-            for _ in 0..limit {
-                let Some(work) = registry.claim(phase, now, epoch) else { break };
+            let mut taken = 0;
+            // Single bounded pass over the full queue so a backed-off or
+            // wrong-epoch prefix cannot starve ready entries behind it.
+            let scanned = registry.queue(phase).len();
+            for _ in 0..scanned {
+                if taken >= limit {
+                    break;
+                }
+                let Some(work) = registry.try_pop_ready(phase, now, epoch) else {
+                    continue;
+                };
                 epoch = Some(work.epoch);
                 turn.work[turn.len] = work;
                 turn.len += 1;
+                taken += 1;
             }
             if phase == Phase::Ack { turn.acks = turn.len; }
         }
@@ -425,6 +475,47 @@ impl Turn {
     }
 }
 
+fn service_turns_as_kernel_task(task: u64, max_turns: usize) -> usize {
+    // ORDERING: Acquire pairs with DrainClaim's Release; a losing caller touches no work.
+    if DRAINING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return 0;
+    }
+    let _claim = DrainClaim;
+    let mut total_completed = 0;
+    for turn_idx in 0..max_turns {
+        let now = vfs_meta::netd_monotonic_nanos();
+        let deadline_ns = vfs_meta::netd_deadline_after_ms(now, MAINTENANCE_TURN_MS);
+        let Some(turn) = Turn::claim(&mut REFERENCES.lock(), now) else { break };
+        let mut request = turn.request(task, deadline_ns);
+        let result = vfs_meta::netd_deadline_remaining_ms(deadline_ns)
+            .ok_or(LINUX_ETIMEDOUT)
+            .and_then(|timeout| ipc_helpers::call_netd_ref_maintenance(
+                &mut request, turn.work[0].epoch, timeout,
+            ));
+        let outcome = match &result {
+            Ok(response) if response.status == 0 => Ok((response.value, response.payload())),
+            Ok(_) => Err(LINUX_EIO),
+            Err(errno) => Err(*errno),
+        };
+        let now = vfs_meta::netd_monotonic_nanos();
+        let (completed, has_backlog) = {
+            let mut registry = REFERENCES.lock();
+            let completed = turn.settle(&mut registry, now, outcome);
+            let has_backlog = registry.closes.len() >= CLOSES_PER_TURN
+                || registry.acks.len() >= ACK_BACKLOG_CONTINUE_THRESHOLD;
+            (completed, has_backlog)
+        };
+        total_completed += completed;
+        if completed == 0 || !has_backlog {
+            break;
+        }
+        if turn_idx + 1 < max_turns {
+            multitask::cond_resched();
+        }
+    }
+    total_completed
+}
+
 pub(super) fn service() -> usize {
     // Provider cleanup runs only on a real kernel task. Missing/stale user
     // state cannot manufacture kernel authority or a self-IPC cleanup turn.
@@ -432,28 +523,114 @@ pub(super) fn service() -> usize {
     if kernel_ps::api::snapshot::ipc_sender_ids_for_task(task) != Some((0, task)) {
         return 0;
     }
-    // ORDERING: Acquire pairs with DrainClaim's Release; a losing caller touches no work.
-    if DRAINING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return 0;
+    service_turns_as_kernel_task(task, MAX_TURNS_PER_SWEEP)
+}
+
+/// Foreground backpressure hook for `ENFILE` on socket creation.
+///
+/// Called outside all locks. Returns `true` when at least one pending close
+/// for `epoch` drained (or the pending close set cleared) within the short
+/// bounded window, indicating that one retry of `socket()` is warranted.
+pub(crate) fn wait_for_pending_closes_on_enfile(epoch: u64) -> bool {
+    let initial = REFERENCES.lock().pending_close_count_for_epoch(epoch);
+    if initial == 0 {
+        return false;
     }
-    let _claim = DrainClaim;
-    let now = vfs_meta::netd_monotonic_nanos();
-    let deadline_ns = vfs_meta::netd_deadline_after_ms(now, MAINTENANCE_TURN_MS);
-    let Some(turn) = Turn::claim(&mut REFERENCES.lock(), now) else { return 0 };
-    let mut request = turn.request(task, deadline_ns);
-    let result = vfs_meta::netd_deadline_remaining_ms(deadline_ns)
-        .ok_or(LINUX_ETIMEDOUT)
-        .and_then(|timeout| ipc_helpers::call_netd_ref_maintenance(
-            &mut request, turn.work[0].epoch, timeout,
-        ));
-    let outcome = match &result {
-        Ok(response) if response.status == 0 => Ok((response.value, response.payload())),
-        Ok(_) => Err(LINUX_EIO),
-        Err(errno) => Err(*errno),
-    };
-    let now = vfs_meta::netd_monotonic_nanos();
-    turn.settle(&mut REFERENCES.lock(), now, outcome)
+    multitask::kick_service_cleanup();
+    if let Some(task) = multitask::current_task_id()
+        && kernel_ps::api::snapshot::ipc_sender_ids_for_task(task) == Some((0, task))
+    {
+        let _ = service_turns_as_kernel_task(task, MAX_TURNS_PER_SWEEP);
+        let remaining = REFERENCES.lock().pending_close_count_for_epoch(epoch);
+        if remaining < initial {
+            return true;
+        }
+    }
+    let deadline_ns = vfs_meta::netd_deadline_after_ms(
+        vfs_meta::netd_monotonic_nanos(),
+        ENFILE_BACKPRESSURE_WAIT_MS,
+    );
+    loop {
+        if vfs_meta::netd_monotonic_nanos() >= deadline_ns {
+            return REFERENCES.lock().pending_close_count_for_epoch(epoch) < initial;
+        }
+        multitask::cond_resched();
+        let remaining = REFERENCES.lock().pending_close_count_for_epoch(epoch);
+        if remaining < initial {
+            return true;
+        }
+        // ORDERING: pairs with `DRAINING.store(false, Release)` after clearing a
+        // turn so a foreground ENFILE waiter re-kicks cleanup once the previous
+        // drainer exits.
+        if !DRAINING.load(Ordering::Acquire) {
+            multitask::kick_service_cleanup();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hol_tests {
+    use super::*;
+
+    #[test]
+    fn ready_close_past_backed_off_prefix_is_claimed_without_hol_starvation() {
+        let mut registry = Registry::<64>::new();
+        for token in 1..=36 {
+            registry.reserve(token, 7, token).unwrap();
+            assert_eq!(registry.release(token), Ok(true));
+        }
+        for _ in 0..36 {
+            let work = registry.claim(Phase::Close, 0, None).expect("ready close");
+            registry.retry(work, 0);
+        }
+        assert_eq!(registry.closing_in_flight, 0);
+        for token in 37..=40 {
+            registry.reserve(token, 7, token).unwrap();
+            assert_eq!(registry.release(token), Ok(true));
+        }
+        assert_eq!(registry.closes.len(), 40);
+        assert_eq!(registry.pending_close_count_for_epoch(7), 40);
+        assert_eq!(registry.pending_close_count_for_epoch(8), 0);
+
+        let first = registry.claim(Phase::Close, 0, None).expect("ready close past prefix");
+        assert_eq!(first.token, 37);
+        assert_eq!(registry.closing_in_flight, 1);
+
+        let turn = Turn::claim(&mut registry, 0).expect("remaining ready closes in one pass");
+        assert_eq!((turn.len, turn.acks), (3, 0));
+        assert_eq!(
+            [turn.work[0].token, turn.work[1].token, turn.work[2].token],
+            [38, 39, 40]
+        );
+        assert_eq!(registry.closing_in_flight, 4);
+        assert!(Turn::claim(&mut registry, 0).is_none());
+
+        registry.confirmed_close(first);
+        assert_eq!(registry.closing_in_flight, 3);
+        assert_eq!(turn.settle(&mut registry, 0, Ok((3, &[0; 12]))), 3);
+        assert_eq!(registry.closing_in_flight, 0);
+        assert_eq!(registry.pending_close_count_for_epoch(7), 36);
+    }
+
+    #[test]
+    fn ready_close_past_wrong_epoch_prefix_is_claimed() {
+        let mut registry = Registry::<64>::new();
+        for token in 1..=36 {
+            registry.reserve(token, 8, token).unwrap();
+            assert_eq!(registry.release(token), Ok(true));
+        }
+        registry.reserve(37, 7, 37).unwrap();
+        assert_eq!(registry.release(37), Ok(true));
+
+        let picked = registry.claim(Phase::Close, 0, Some(7)).expect("epoch-7 close past 36 epoch-8 entries");
+        assert_eq!((picked.token, picked.epoch), (37, 7));
+        assert_eq!(registry.closing_in_flight, 1);
+        registry.complete(picked);
+        assert_eq!(registry.closing_in_flight, 0);
+        assert_eq!(registry.pending_close_count_for_epoch(7), 0);
+        assert_eq!(registry.pending_close_count_for_epoch(8), 36);
+    }
+}

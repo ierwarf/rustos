@@ -70,7 +70,7 @@ reaped process or completed exec therefore cannot leave residue that turns a
 later fork into false pressure.
 
 This rule does **not** apply to Windows `CreateProcess`. Windows process
-creation constructs a fresh image address space through loaderd/procd; it must
+creation constructs a fresh image address space through `loaderd` (standalone `procd` is retired); it must
 not clone the parent's reservations or invoke the Linux fork transaction.
 
 Anonymous fork COW shares the frame-descriptor substrate with file/section COW,
@@ -174,7 +174,7 @@ writer. Decommit withdraws publication, removes resident leaves, completes the
 normal invalidation contract, and republishes `Reserved`. Commit republishes
 `Committed` without pre-populating PTEs. This is the shape required by Windows
 `MEM_RESERVE`/`MEM_COMMIT`. Win32 MM must use this authority before it is
-enabled; it must not recreate `windows_allocations` in syscalld or procd.
+enabled; it must not recreate `windows_allocations` in `syscalld` (standalone `procd` is retired).
 The current Win32 VA placement mechanism uses 64-KiB-aligned candidates only
 inside the same admitted RustOS user aperture as PE launch. In both search
 directions it skips conflicting Win32 reservations and page-table leaves

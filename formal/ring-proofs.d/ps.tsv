@@ -60,3 +60,16 @@ proof	ps-task-id-model	exhaustive	ps_task_id	task_id_counter_issues_in_order_and
 source	ps_process_state_word	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/process_state_word.rs	ProcessStateLock word and waiter count (lost-wake pair)
 rule	ps_process_state_word	pub(super)	pub(crate)
 proof	ps-state-lock-lost-wake	shuttle	ps_process_state_word	state_lock_blocker_is_never_stranded_by_a_racing_unlock	a blocker that registered, published and failed its CAS is woken by a racing release (SeqCst store-buffering pair); the acquire/release version deadlocks under loom
+source	ps_resource_wait_table	lane_ps	0	shuttle	kernel/ps/src/multitask/resource_wait_table.rs	lock-free kernel resource waiter and epoch table (SeqCst Dekker lost-wake pair)
+rule	ps_resource_wait_table	[const { AtomicU64::new(0) }; K]	core::array::from_fn(|_| AtomicU64::new(0))
+rule	ps_resource_wait_table	[const { Slot::new() }; N]	core::array::from_fn(|_| Slot::new())
+rule	ps_resource_wait_table	pub(super) const fn new() -> Self {	pub(crate) fn new() -> Self {
+rule	ps_resource_wait_table	pub(super)	pub(crate)
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	self.epochs[bit].fetch_add(1, Ordering::Release);
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	if self.epochs[bit].load(Ordering::Acquire) != snapshot[bit] {
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	slot.mask.store(mask, Ordering::Release);
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	self.waiting_count.fetch_add(1, Ordering::Release);
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	fence(Ordering::SeqCst);\n                return true;
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	fence(Ordering::SeqCst);\n        // ORDERING: Acquire pairs with registrant's Release increment;
+mirror	ps_resource_wait_table	kernel/ps/src/multitask/resource_wait_table.rs	if self.waiting_count.load(Ordering::Acquire) == 0 {
+proof	ps-resource-waiter-dekker	shuttle	ps_resource_wait_table	resource_waiter_registered_then_recheck_never_misses_a_wake	a waiter that snapshotted epochs, registered, and re-checked epochs and readiness is woken by a concurrent notify (SeqCst fence pair pinned by mirror rows since shuttle checks SC interleavings)

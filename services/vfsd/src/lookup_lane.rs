@@ -175,12 +175,13 @@ extern "C" fn entry() -> ! {
     }
 }
 
-pub(super) fn receive_notifiable(
+pub(super) fn receive_notifiable_bounded(
     endpoint: u64,
     request: &mut MaybeUninit<VfsRecvBuffer>,
     reply_cap: &mut u64,
     sender_pid: &mut u64,
     sender_tid: &mut u64,
+    timeout_ms: u64,
 ) -> i64 {
     let args = IpcRecvWithSenderArgs {
         endpoint,
@@ -190,14 +191,12 @@ pub(super) fn receive_notifiable(
         sender_pid_ptr: sender_pid as *mut u64 as u64,
         sender_tid_ptr: sender_tid as *mut u64 as u64,
     };
-    // timing(park): notify ends the wait; the futex backstop also bounds a failed endpoint notify.
-    let backstop_ms = (futex_park::PARK_BACKSTOP_NS / 1_000_000) as u64;
     // SAFETY: the argument block and disjoint receive outputs live for the call.
     unsafe {
         rustos_svc_runtime::syscall::syscall2(
             SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
             &args as *const _ as u64,
-            backstop_ms,
+            timeout_ms,
         )
     }
 }
@@ -240,11 +239,7 @@ impl VfsState {
         let Ok(resolved) = storage.resolve_cold_library_mount(path) else {
             return false;
         };
-        if storage
-            .open_nodes
-            .get(&resolved.key)
-            .is_some_and(|node| node.pending_unlink)
-        {
+        if storage.is_pending_unlink_key(&resolved.key) {
             return false;
         }
         let mut boot_len = None;

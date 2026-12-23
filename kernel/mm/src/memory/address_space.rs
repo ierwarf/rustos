@@ -372,7 +372,68 @@ impl ProcessAddressSpace {
         )?;
         #[cfg(rustos_lifecycle_trace)]
         let demoted = kernel_hal::api::arch::clock::monotonic_nanos();
-        let mut cloned = Self::new()?;
+        let cloned = Self::new()?;
+        self.clone_user_space_cow_after_demote(
+            cloned,
+            cow_ranges,
+            eager_private_ranges,
+            #[cfg(rustos_lifecycle_trace)]
+            started,
+            #[cfg(rustos_lifecycle_trace)]
+            demoted,
+        )
+    }
+
+    /// Like [`clone_user_space_cow`], but populates a caller-preallocated,
+    /// unpublished `cloned` root (e.g., allocated via `Self::new()?` before
+    /// acquiring parent fork locks). On any error, all partial child leaves are
+    /// rolled back and `cloned` is dropped cleanly.
+    pub fn clone_user_space_cow_into(
+        &mut self,
+        cloned: Self,
+        cow_ranges: &[UserRegion],
+        eager_private_ranges: &[UserRegion],
+    ) -> Result<Self, AddressSpaceError> {
+        #[cfg(rustos_lifecycle_trace)]
+        let started = kernel_hal::api::arch::clock::monotonic_nanos();
+        self.demote_user_huge_pages(
+            VirtAddr::new(USER_SPACE_BASE),
+            ((USER_SPACE_END_EXCLUSIVE - USER_SPACE_BASE) / PAGE_4KIB_U64) as usize,
+        )?;
+        #[cfg(rustos_lifecycle_trace)]
+        let demoted = kernel_hal::api::arch::clock::monotonic_nanos();
+        self.clone_user_space_cow_after_demote(
+            cloned,
+            cow_ranges,
+            eager_private_ranges,
+            #[cfg(rustos_lifecycle_trace)]
+            started,
+            #[cfg(rustos_lifecycle_trace)]
+            demoted,
+        )
+    }
+
+    fn clone_user_space_cow_after_demote(
+        &mut self,
+        mut cloned: Self,
+        cow_ranges: &[UserRegion],
+        eager_private_ranges: &[UserRegion],
+        #[cfg(rustos_lifecycle_trace)] started: u64,
+        #[cfg(rustos_lifecycle_trace)] demoted: u64,
+    ) -> Result<Self, AddressSpaceError> {
+        assert!(
+            cloned.exec_memory_policy.is_none()
+                || cloned.exec_memory_policy == self.exec_memory_policy,
+            "preallocated COW root has conflicting exec memory policy"
+        );
+        assert!(
+            cloned.immutable.is_empty(),
+            "preallocated COW root must have no immutable mappings"
+        );
+        assert!(
+            cloned.pml4_frame_phys != 0 && cloned.pml4_frame_phys != self.pml4_frame_phys,
+            "preallocated COW root must be distinct from parent root"
+        );
         cloned.exec_memory_policy = self.exec_memory_policy;
         cloned.next_user_addr = self.next_user_addr;
         // Only page-table pages are recorded here; the leaves themselves are

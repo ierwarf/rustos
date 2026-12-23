@@ -260,7 +260,7 @@ or launch policy.
   tracked process.
 - `initd` admits `runtimed` as display-critical interactive work. Synchronous
   IPC donation therefore carries the UI bootstrap priority through
-  `loaderd`, `syscalld`, and `procd`; background service traffic must not leave
+  `loaderd` and `syscalld` (standalone `procd` is retired); background service traffic must not leave
   a valid DVM scanout stuck indefinitely on its local bootstrap frame.
 
 ## Kernel API

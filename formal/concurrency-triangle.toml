@@ -196,7 +196,7 @@ source_anchors = [
   "exit_membership::queued_for(handle)",
   "return Some((receipt, false));",
   "PendingExit::begin(handle, member)?",
-  "mark_process_exiting_for_handle(handle, pid)?",
+  "try_claim_process_termination_for_handle(handle, pid, None)",
   "pending.publish(pid, Reason::Terminated { requested_by_pid }), true)",
 ]
 invariant = "a termination request that finds one queued joins it, so concurrent terminators of one process run its once-per-process follow-up exactly once"

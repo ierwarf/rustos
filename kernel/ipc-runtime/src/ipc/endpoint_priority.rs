@@ -112,6 +112,7 @@ pub(super) struct EndpointObject {
     /// Immutable transport shape, selected by the owner before publication.
     pub(super) max_request_handles: usize,
     pub(super) max_request_bytes: usize,
+    max_waiters: usize,
     pub(super) pending_messages: VecDeque<u64>,
     pub(super) pending_system_messages: VecDeque<u64>,
     consecutive_system_deliveries: u8,
@@ -148,6 +149,7 @@ impl EndpointObject {
             owner,
             max_request_handles: super::MAX_ENDPOINT_TRANSFER_HANDLES,
             max_request_bytes: super::MAX_ENDPOINT_INLINE_MESSAGE_BYTES,
+            max_waiters: super::MAX_ENDPOINT_WAITERS,
             pending_messages,
             pending_system_messages,
             consecutive_system_deliveries: 0,
@@ -159,6 +161,32 @@ impl EndpointObject {
             notify_services: 0,
             history: WakeHistory::default(),
         }
+    }
+
+    pub(super) fn new_kernel_notify(
+        process_id: u64,
+        waiting_receivers: VecDeque<EndpointReceiverWaiter>,
+    ) -> Self {
+        Self {
+            owner: Some(EndpointOwner::KernelNotify { process_id }),
+            max_request_handles: 0,
+            max_request_bytes: 0,
+            max_waiters: super::KERNEL_NOTIFY_MAX_WAITERS,
+            pending_messages: VecDeque::new(),
+            pending_system_messages: VecDeque::new(),
+            consecutive_system_deliveries: 0,
+            waiting_receivers,
+            fast_reply: None,
+            kmem: None,
+            queue_full_hits: 0,
+            notified: false,
+            notify_services: 0,
+            history: WakeHistory::default(),
+        }
+    }
+
+    pub(super) fn is_notify_only(&self) -> bool {
+        matches!(self.owner, Some(EndpointOwner::KernelNotify { .. }))
     }
 
     /// Bytes of queue storage reserved up front (capacity, not length).
@@ -183,7 +211,7 @@ impl EndpointObject {
     // in a slot the bound must still have, so a published fast call counts.
     pub(super) fn waiter_capacity_available(&self) -> bool {
         self.waiting_receivers.len() + usize::from(self.fast_reply.is_some())
-            < super::MAX_ENDPOINT_WAITERS
+            < self.max_waiters
     }
 
     pub(super) fn register_receiver(&mut self, task_id: u64, request_capacity: usize) -> bool {

@@ -503,6 +503,28 @@ pub(super) fn update_live_lifecycle(
     .unwrap_or(false)
 }
 
+/// Atomically retires a still-suspended, un-activated task with no active
+/// cohort seal. Refuses if activation already began or cleared `suspended`.
+pub(super) fn claim_suspended_abort(slot: usize, task_id: u64) -> bool {
+    with_writer(slot, |writer| {
+        if writer.identity.and_then(|identity| identity.task_id) != Some(task_id)
+            || writer.kernel_executors != 0
+            || writer.exec_intent.is_some()
+            || !writer.lifecycle.suspended
+            || writer.lifecycle.retired
+            || cohort::busy(slot)
+        {
+            return false;
+        }
+        exec_intent::check_unowned_gate(writer, LifecycleGate::Retired, true);
+        cohort::check_unowned_gate(slot, LifecycleGate::Retired);
+        writer.lifecycle.set(LifecycleGate::Retired, true);
+        commit_writer(slot, writer);
+        true
+    })
+    .unwrap_or(false)
+}
+
 /// Updates only the published scheduling-context stamp for an exact live task.
 /// Caller retains execution custody so neither identity nor slot can recycle.
 pub(super) fn publish_pager_charge(

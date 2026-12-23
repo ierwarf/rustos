@@ -567,11 +567,16 @@ pub fn job_set_limits(id: JobId, mask: LimitMask, limits: JobLimits) -> Result<(
             return Err(JobError::Full);
         }
     }
+    let mut notify_process_capacity = false;
     if mask.contains(LimitMask::PROCESSES) {
         if id.index == 0 {
-            super::set_process_limit(limits.processes as usize);
+            let before = super::process_limit();
+            let after = super::set_process_limit(limits.processes as usize);
+            notify_process_capacity = after > before;
         } else {
+            let before = table.jobs[id.index as usize].limits.processes;
             table.jobs[id.index as usize].limits.processes = limits.processes;
+            notify_process_capacity = limits.processes > before;
         }
     }
     if mask.contains(LimitMask::THREADS) {
@@ -579,6 +584,13 @@ pub fn job_set_limits(id: JobId, mask: LimitMask, limits: JobLimits) -> Result<(
     }
     if mask.contains(LimitMask::MEMORY) {
         kernel_mm::api::charge::set_limit(id.index as usize, limits.memory_pages);
+    }
+    drop(table);
+    if notify_process_capacity {
+        super::super::resource_wait::notify_resource(
+            super::super::resource_wait::RES_PROCESS_SLOT
+                | super::super::resource_wait::RES_JOB_PROCESS,
+        );
     }
     Ok(())
 }
@@ -603,6 +615,11 @@ pub fn job_kill_begin(id: JobId) -> Result<(), JobError> {
         }
     }
     table.release_dead_jobs();
+    drop(table);
+    super::super::resource_wait::notify_resource(
+        super::super::resource_wait::RES_PROCESS_SLOT
+            | super::super::resource_wait::RES_JOB_PROCESS,
+    );
     Ok(())
 }
 

@@ -294,6 +294,28 @@ pub fn allow_notify_service(
         .ok_or(IpcError::InvalidHandle)?
 }
 
+/// Grants `service_id` notify permission on a kernel-owned `KernelNotify`
+/// endpoint bound to `process_id`. Kept separate from [`allow_notify_service`]
+/// so userspace ownership checks cannot grant rights on a kernel notify wait.
+pub fn allow_notify_service_for_kernel_notify(
+    endpoint: KernelEndpointHandle,
+    process_id: u64,
+    service_id: u64,
+) -> Result<(), IpcError> {
+    if service_id >= 64 {
+        return Err(IpcError::InvalidArgument);
+    }
+    ENDPOINTS
+        .with_mut(endpoint.raw(), |object| {
+            if object.owner != Some(EndpointOwner::KernelNotify { process_id }) {
+                return Err(IpcError::PermissionDenied);
+            }
+            object.notify_services |= 1 << service_id;
+            Ok(())
+        })
+        .ok_or(IpcError::InvalidHandle)?
+}
+
 /// The services whose owner may notify `endpoint`; zero for a dead handle.
 /// Whether `endpoint` is a live endpoint owned by exactly `process_id`. A stale
 /// or recycled handle is false (the slot generation is part of the handle).

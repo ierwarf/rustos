@@ -1,9 +1,9 @@
 [alias]
 xtask = "run -q -p xtask --"
-# `rootd` and `procd` need native `host-test` features to omit their freestanding
-# linker entrypoints. `loaderd` tests its library; its freestanding binary has
+# `rootd` needs its native `host-test` feature to omit its freestanding
+# linker entrypoint. `loaderd` tests its library; its freestanding binary has
 # test=false. Extra arguments to `cargo host-test` pass through to Cargo.
-host-test = "test -p rootd -p loaderd -p procd --features rootd/host-test,procd/host-test"
+host-test = "test -p rootd -p loaderd --features rootd/host-test"
 
 # No `[target.x86_64-unknown-linux-gnu]` block, and two flags that were tried
 # and removed rather than never considered:

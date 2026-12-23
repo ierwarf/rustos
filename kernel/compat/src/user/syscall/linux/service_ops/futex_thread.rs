@@ -490,18 +490,39 @@ fn decode_wake_op(encoded: u32) -> Result<FutexWakeOp, i64> {
     })
 }
 
-/// Waits up to about 100 ms for the scheduler to have a task slot to give,
+/// Waits up to 100 ms for the scheduler to have a task slot to give,
 /// kicking the housekeeping pass that returns exited tasks' slots.
 fn wait_for_task_slot() -> bool {
-    const RECLAIM_WAIT_MS: usize = 100;
-    for _ in 0..=RECLAIM_WAIT_MS {
-        if multitask::task_slot_available() {
-            return true;
-        }
-        multitask::kick_housekeeping();
-        crate::arch::rtc::sleep(1);
+    const RECLAIM_WAIT_NS: u64 = 100 * 1_000_000;
+    let deadline_ns = crate::arch::clock::monotonic_nanos().saturating_add(RECLAIM_WAIT_NS);
+    multitask::wait_for_resource(
+        multitask::RES_TASK_SLOT,
+        deadline_ns,
+        multitask::kick_housekeeping,
+        || multitask::task_slot_available().then_some(()),
+    )
+    .is_some()
+}
+
+fn restore_clone_tids(
+    child_tid_ptr: u64,
+    wrote_child_tid: bool,
+    saved_child_tid: Option<[u8; 4]>,
+    parent_tid_ptr: u64,
+    wrote_parent_tid: bool,
+    saved_parent_tid: Option<[u8; 4]>,
+) {
+    // Restore in reverse write order so overlapping pointers end at the original word.
+    if wrote_child_tid
+        && let Some(bytes) = saved_child_tid
+    {
+        let _ = usermem::write_current_user_bytes(child_tid_ptr, &bytes);
     }
-    false
+    if wrote_parent_tid
+        && let Some(bytes) = saved_parent_tid
+    {
+        let _ = usermem::write_current_user_bytes(parent_tid_ptr, &bytes);
+    }
 }
 
 // RING3-MIGRATION-REFERENCE START: scheduler-thread substrate exception: procd
@@ -659,6 +680,9 @@ pub fn clone_linux_thread(
     let Some(console_session) = multitask::current_console_session() else {
         return clone_stage_failed(6, LINUX_EINVAL, flags);
     };
+    let Some(current_pid) = multitask::current_user_process_id() else {
+        return clone_stage_failed(6, LINUX_EINVAL, flags);
+    };
     let child_thread_state = match multitask::with_current_user_linux_state_mut(
         |_, _, abi, _address_space, _, linux_thread_state| {
             // abi(guard): the operation exists for one personality only
@@ -737,21 +761,55 @@ pub fn clone_linux_thread(
         Err(error) => return clone_spawn_refused(error, flags),
     };
     let child_tid_bytes = (child_tid as u32).to_le_bytes();
+    let mut saved_parent_tid: Option<[u8; 4]> = None;
+    let mut wrote_parent_tid = false;
+    let mut saved_child_tid: Option<[u8; 4]> = None;
+    let mut wrote_child_tid = false;
     if flags & (linux_abi::CLONE_PARENT_SETTID | linux_abi::CLONE_CHILD_SETTID) != 0 {
         let mut result = Ok(());
         if flags & linux_abi::CLONE_PARENT_SETTID != 0 {
+            let mut original = [0_u8; 4];
+            if usermem::copy_from_current_user_exact(parent_tid_ptr, &mut original).is_ok() {
+                saved_parent_tid = Some(original);
+            }
             result = usermem::write_current_user_bytes(parent_tid_ptr, &child_tid_bytes);
+            if result.is_ok() {
+                wrote_parent_tid = true;
+            }
         }
         if result.is_ok() && flags & linux_abi::CLONE_CHILD_SETTID != 0 {
+            let mut original = [0_u8; 4];
+            if usermem::copy_from_current_user_exact(child_tid_ptr, &mut original).is_ok() {
+                saved_child_tid = Some(original);
+            }
             result = usermem::write_current_user_bytes(child_tid_ptr, &child_tid_bytes);
+            if result.is_ok() {
+                wrote_child_tid = true;
+            }
         }
         if let Err(error) = result {
-            let _ = multitask::terminate_user_task(child_tid);
+            restore_clone_tids(
+                child_tid_ptr,
+                wrote_child_tid,
+                saved_child_tid,
+                parent_tid_ptr,
+                wrote_parent_tid,
+                saved_parent_tid,
+            );
+            let _ = multitask::abort_suspended_user_thread(child_tid, current_pid);
             return clone_stage_failed(4, user_pointer_error_to_linux_errno(error), parent_tid_ptr);
         }
     }
     if !multitask::activate_suspended_user_task(child_tid) {
-        let _ = multitask::terminate_user_task(child_tid);
+        restore_clone_tids(
+            child_tid_ptr,
+            wrote_child_tid,
+            saved_child_tid,
+            parent_tid_ptr,
+            wrote_parent_tid,
+            saved_parent_tid,
+        );
+        let _ = multitask::abort_suspended_user_thread(child_tid, current_pid);
         return clone_stage_failed(12, LINUX_EAGAIN, flags);
     }
     // Publish the runnable child only after every shared-memory clone field is

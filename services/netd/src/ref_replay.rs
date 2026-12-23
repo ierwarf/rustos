@@ -586,4 +586,232 @@ mod tests {
         assert!(matches!(begin_ref_result_in(&mut log, &kernel,
             &mut NetdIpcResponse::default()), Ok(RefReplayAction::Execute)));
     }
+
+    fn insert_inet_shell(cluster: &ShardCluster, token: u64) {
+        cluster.directory.with_write(|dir| {
+            let mut state = cluster.lock_shard_quiet(0);
+            state.inet_stack().expect("shard 0 inet_stack");
+            let transport = inet_datagram::add_unbound_socket(
+                state.inet.as_mut().unwrap(),
+                linux_abi::SOCK_DGRAM,
+                0,
+            );
+            dir.insert_inet(token, 0);
+            state.inet_sockets.insert(
+                token,
+                InetSocket {
+                    domain: linux_abi::AF_INET,
+                    refs: 1,
+                    options: SocketOptions::inet_default(),
+                    transport,
+                    listening: false,
+                    local: None,
+                    peer: None,
+                    received: None,
+                    errors: None,
+                    connect_deadline: None,
+                    connect_started: None,
+                    connect_budget: None,
+                    flow_keys: Vec::new(),
+                    port_registered: false,
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn close_retire_transient_error_stays_retryable_in_ref_replay_and_refunds_once() {
+        let cluster = ShardCluster::new_for_test(2);
+        let token = 0x7101;
+        insert_inet_shell(&cluster, token);
+        let log = Mutex::new(ReplayLog::new());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook_calls = std::sync::Arc::clone(&calls);
+        let _guard = socket_lifecycle::TestRetireGuard::install(move |seen| {
+            assert_eq!(seen, token);
+            // ORDERING: single-thread unit-test mock counter observed synchronously.
+            match hook_calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(libc::EBADF),
+                1 => Err(libc::EIO),
+                _ => Ok(()),
+            }
+        });
+        let close_req = maintenance(0, &[ack(1, token)]);
+        for attempt in 0..2 {
+            let mut reply = NetdIpcResponse::default();
+            assert_eq!(
+                service_ref_batch_in(&close_req, &mut reply, &log, || 1, |tok, rem| {
+                    socket_lifecycle::close_token_in(&cluster, tok, rem)
+                }),
+                0
+            );
+            let status = i32::from_le_bytes(reply.payload[..4].try_into().unwrap());
+            assert_eq!(status, libc::EAGAIN, "attempt {attempt} must stay retryable");
+            assert!(!log.lock().unwrap().contains_key(&(0, 7, 1)));
+            assert_eq!(cluster.locate_socket(token), None);
+            assert!(cluster.pending_retires.contains(token));
+        }
+        // ORDERING: single-thread unit-test counter read after synchronous call.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Retry completes retirement once and caches status 0 for lost-reply replay.
+        for _ in 0..2 {
+            let mut reply = NetdIpcResponse::default();
+            assert_eq!(
+                service_ref_batch_in(&close_req, &mut reply, &log, || 1, |tok, rem| {
+                    socket_lifecycle::close_token_in(&cluster, tok, rem)
+                }),
+                0
+            );
+            let status = i32::from_le_bytes(reply.payload[..4].try_into().unwrap());
+            assert_eq!(status, 0);
+        }
+        // ORDERING: single-thread unit-test counter read after synchronous retries.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!cluster.pending_retires.contains(token));
+        {
+            let guard = log.lock().unwrap();
+            assert!(guard[&(0, 7, 1)].complete);
+            assert_eq!(guard[&(0, 7, 1)].status, 0);
+        }
+
+        // Exact ACK clears the completed replay record.
+        let ack_req = maintenance(1, &[ack(1, token)]);
+        let mut ack_reply = NetdIpcResponse::default();
+        assert_eq!(
+            service_ref_batch_in(&ack_req, &mut ack_reply, &log, || 1, |_, _| unreachable!()),
+            0
+        );
+        assert_eq!(i32::from_le_bytes(ack_reply.payload[..4].try_into().unwrap()), 0);
+        assert!(log.lock().unwrap().is_empty());
+
+        // A distinct CLOSE op after completed retirement returns EBADF without double-refund.
+        let stale_req = maintenance(0, &[ack(2, token)]);
+        let mut stale_reply = NetdIpcResponse::default();
+        assert_eq!(
+            service_ref_batch_in(&stale_req, &mut stale_reply, &log, || 1, |tok, rem| {
+                socket_lifecycle::close_token_in(&cluster, tok, rem)
+            }),
+            0
+        );
+        assert_eq!(i32::from_le_bytes(stale_reply.payload[..4].try_into().unwrap()), libc::EBADF);
+        // ORDERING: single-thread unit-test counter read after stale replay call.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn close_with_pending_retire_immediately_frees_inet_capacity_and_blocks_token_reuse() {
+        let cluster = ShardCluster::new_for_test(1);
+        for token in 1..=MAX_INET_SOCKETS as u64 {
+            insert_inet_shell(&cluster, token);
+        }
+        assert!(!cluster.directory.inet_capacity_available());
+        let create_req = NetdIpcRequest {
+            arg0: linux_abi::AF_INET,
+            arg1: linux_abi::SOCK_DGRAM,
+            arg2: 0,
+            deadline_ns: u64::MAX,
+            ..NetdIpcRequest::default()
+        };
+        assert_eq!(
+            socket_lifecycle::handle_socket_in(&cluster, &create_req, &mut NetdIpcResponse::default(), 0),
+            libc::ENFILE
+        );
+
+        let target = MAX_INET_SOCKETS as u64;
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook_calls = std::sync::Arc::clone(&calls);
+        let _guard = socket_lifecycle::TestRetireGuard::install(move |seen| {
+            assert_eq!(seen, target);
+            // ORDERING: single-thread unit-test mock counter observed synchronously.
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(libc::EIO)
+            } else {
+                Ok(())
+            }
+        });
+        let mut remaining = 0;
+        assert_eq!(
+            socket_lifecycle::close_token_in(&cluster, target, &mut remaining),
+            Err(libc::EIO)
+        );
+        assert_eq!(cluster.locate_socket(target), None);
+        assert!(cluster.pending_retires.contains(target));
+        assert!(cluster.directory.inet_capacity_available());
+        assert!(cluster.lock_shard_quiet(0).inet_capacity_available());
+
+        // The freed slot is immediately reusable by a new socket while `target` awaits refund retry.
+        insert_inet_shell(&cluster, target + 1);
+        assert!(!cluster.directory.inet_capacity_available());
+        assert_eq!(
+            socket_lifecycle::handle_socket_in(&cluster, &create_req, &mut NetdIpcResponse::default(), 0),
+            libc::ENFILE
+        );
+
+        // Retrying close completes `target` retirement once without touching the replacement socket.
+        assert_eq!(
+            socket_lifecycle::close_token_in(&cluster, target, &mut remaining),
+            Ok(0)
+        );
+        assert!(!cluster.pending_retires.contains(target));
+        assert_eq!(cluster.locate_socket(target + 1), Some(SocketLocation::Inet(0)));
+        // ORDERING: single-thread unit-test counter read after synchronous retries.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn netlink_close_retire_transient_error_stays_retryable_and_frees_capacity() {
+        let cluster = ShardCluster::new_for_test(1);
+        let token = 0x7201;
+        cluster.directory.with_write(|dir| {
+            let mut state = cluster.lock_shard_quiet(0);
+            dir.insert_netlink(token);
+            state.netlink_sockets.insert(
+                token,
+                NetlinkSocket {
+                    refs: 1,
+                    options: SocketOptions::default(),
+                    state: netlink::NetlinkState::new(libc::SOCK_RAW as u64, 0),
+                },
+            );
+        });
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook_calls = std::sync::Arc::clone(&calls);
+        let _guard = socket_lifecycle::TestRetireGuard::install(move |seen| {
+            assert_eq!(seen, token);
+            // ORDERING: single-thread unit-test mock counter observed synchronously.
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(libc::EIO)
+            } else {
+                Ok(())
+            }
+        });
+        let mut remaining = 0;
+        assert_eq!(
+            socket_lifecycle::close_token_in(&cluster, token, &mut remaining),
+            Err(libc::EIO)
+        );
+        assert_eq!(cluster.locate_socket(token), None);
+        assert!(cluster.pending_retires.contains(token));
+        assert!(cluster.directory.netlink_capacity_available());
+        assert_eq!(
+            socket_lifecycle::close_token_in(&cluster, token, &mut remaining),
+            Ok(0)
+        );
+        assert!(!cluster.pending_retires.contains(token));
+        assert_eq!(
+            socket_lifecycle::close_token_in(&cluster, token, &mut remaining),
+            Ok(libc::EBADF)
+        );
+        // ORDERING: single-thread unit-test counter read after synchronous retries.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // An in-flight retirement never reports EBADF to a concurrent close.
+        let in_flight = 0x7202;
+        cluster.pending_retires.mark_in_flight(in_flight);
+        assert_eq!(
+            socket_lifecycle::close_token_in(&cluster, in_flight, &mut remaining),
+            Err(libc::EAGAIN)
+        );
+    }
 }

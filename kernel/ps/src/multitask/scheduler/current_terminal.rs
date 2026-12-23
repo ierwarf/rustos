@@ -141,10 +141,18 @@ fn current_task_is_being_stopped(scope: &DispatchPreemption<'_>) -> bool {
 }
 
 pub(in crate::multitask) fn exit() {
+    exit_with_reason(TaskRetireReason::Exited);
+}
+
+pub(in crate::multitask) fn exit_with_status(wait_status: i32) {
+    exit_with_reason(TaskRetireReason::ExitedWithStatus { wait_status });
+}
+
+fn exit_with_reason(reason: TaskRetireReason) {
     let mut scope = DispatchPreemption::enter();
     scope.mask_irqs();
     let current = OriginalCurrent::borrow(&scope).expect("task exit lacks original Current custody");
-    assert!(current.stop(TaskRetireReason::Exited),
+    assert!(current.stop(reason),
         "task exit lost original terminal producer slot={} id={} cpu={}",
         current.allocation.slot(), current.allocation.id(), scope.cpu());
 }
@@ -159,6 +167,40 @@ impl TargetStop {
             let binding = identity::execution::pin_donation(slot, id)?;
             let context = stack_resources::context::read(binding.slot())?;
             if !context.user_mode { return None; }
+            Some(Self { binding, context })
+        })
+    }
+    fn capture_exact(identity: process_table::ProcessIdentity) -> Option<Self> {
+        let pid = identity.process_id();
+        super::task_directory::candidates(pid).find_map(|slot| {
+            let binding = identity::execution::pin_donation(slot, pid)?;
+            let context = stack_resources::context::read(binding.slot())?;
+            if !context.user_mode || context.process_id != Some(pid) {
+                return None;
+            }
+            let handle = context.process_handle?;
+            if process_table::live_process_identity(handle) != Some(identity) {
+                return None;
+            }
+            let lifecycle = identity::lifecycle(binding.slot());
+            if !lifecycle.suspended || lifecycle.retired {
+                return None;
+            }
+            Some(Self { binding, context })
+        })
+    }
+    fn capture_thread_exact(task_id: u64, process_id: u64) -> Option<Self> {
+        super::task_directory::candidates(task_id).find_map(|slot| {
+            let binding = identity::execution::pin_donation(slot, task_id)?;
+            let context = stack_resources::context::read(binding.slot())?;
+            if !context.user_mode || context.process_id != Some(process_id) {
+                return None;
+            }
+            context.process_handle?;
+            let lifecycle = identity::lifecycle(binding.slot());
+            if !lifecycle.suspended || lifecycle.retired {
+                return None;
+            }
             Some(Self { binding, context })
         })
     }
@@ -198,6 +240,106 @@ fn terminate_in(scope: &DispatchPreemption<'_>, id: u64) -> bool {
     // SAFETY: original target Producer owns all stop effects; SAME masked caller
     // remains alive until recipient work/consumer publication completes.
     unsafe { terminal_publication::guarded(producer, &runqueue_policy::online_affinity_mask); }
+    true
+}
+
+pub(in crate::multitask) fn abort_suspended_process(
+    identity: process_table::ProcessIdentity,
+) -> bool {
+    let mut scope = DispatchPreemption::enter();
+    scope.mask_irqs();
+    abort_suspended_process_in(&scope, identity)
+}
+
+fn abort_suspended_process_in(
+    scope: &DispatchPreemption<'_>,
+    identity: process_table::ProcessIdentity,
+) -> bool {
+    if !scope.is_masked()
+        || scope.cpu() != nucleus_core::util::lockdep::current_cpu_index()
+        || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+    {
+        return false;
+    }
+    let Some(target) = TargetStop::capture_exact(identity) else {
+        return false;
+    };
+    let (slot, id) = (target.binding.slot(), target.binding.id());
+    let (Some(handle), Some(pid)) = (target.context.process_handle, target.context.process_id)
+    else {
+        return false;
+    };
+    let Some(authorization) =
+        crate::multitask::process_placement::terminal::Turn::begin(handle, (slot, id))
+    else {
+        return false;
+    };
+    if !authorization.last_desired() || !process_table::can_abort_process_for_handle(handle, pid) {
+        return false;
+    }
+    drop(authorization);
+    let Some(producer) =
+        terminal_quarantine::begin_suspended(slot, id, TaskRetireReason::Aborted)
+    else {
+        return false;
+    };
+    drop(target);
+    // Mark aborted only after activation is atomically closed under Identity51.
+    // Still finalize the stopped producer so a withdrawn task is never stranded.
+    let marked_aborted = process_table::mark_process_aborted_for_handle(handle, pid);
+    // SAFETY: original target Producer owns all stop effects; SAME masked caller
+    // remains alive until recipient work/consumer publication completes.
+    unsafe {
+        terminal_publication::guarded(producer, &runqueue_policy::online_affinity_mask);
+    }
+    marked_aborted
+}
+
+pub(in crate::multitask) fn abort_suspended_thread(task_id: u64, process_id: u64) -> bool {
+    let mut scope = DispatchPreemption::enter();
+    scope.mask_irqs();
+    abort_suspended_thread_in(&scope, task_id, process_id)
+}
+
+fn abort_suspended_thread_in(
+    scope: &DispatchPreemption<'_>,
+    task_id: u64,
+    process_id: u64,
+) -> bool {
+    if !scope.is_masked()
+        || scope.cpu() != nucleus_core::util::lockdep::current_cpu_index()
+        || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+    {
+        return false;
+    }
+    let Some(target) = TargetStop::capture_thread_exact(task_id, process_id) else {
+        return false;
+    };
+    let (slot, id) = (target.binding.slot(), target.binding.id());
+    let Some(handle) = target.context.process_handle else {
+        return false;
+    };
+    let Some(authorization) =
+        crate::multitask::process_placement::terminal::Turn::begin(handle, (slot, id))
+    else {
+        return false;
+    };
+    // Thread-only abort must never kill the last live member of a process.
+    if authorization.last_desired() {
+        return false;
+    }
+    drop(authorization);
+    let Some(producer) =
+        terminal_quarantine::begin_suspended(slot, id, TaskRetireReason::Aborted)
+    else {
+        return false;
+    };
+    drop(target);
+    // SAFETY: original target Producer owns all stop effects; SAME masked caller
+    // remains alive until recipient work/consumer publication completes.
+    unsafe {
+        terminal_publication::guarded(producer, &runqueue_policy::online_affinity_mask);
+    }
     true
 }
 

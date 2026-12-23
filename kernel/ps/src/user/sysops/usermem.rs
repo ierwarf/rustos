@@ -597,6 +597,15 @@ pub fn validate_retained_user_write_buffers(
     retained: &multitask::RetainedCurrentUserAddressSpace,
     buffers: &[(u64, usize)],
 ) -> Result<(), paging::AddressSpaceError> {
+    if user_access::enabled()
+        && buffers.iter().copied().all(|(user_ptr, len)| {
+            len == 0
+                || user_virt_addr(user_ptr, len)
+                    .is_ok_and(|start| user_access::probe_write(start.as_u64(), len))
+        })
+    {
+        return Ok(());
+    }
     let attempt = || {
         retained
             .try_with_user_copy_address_space(|address_space| {

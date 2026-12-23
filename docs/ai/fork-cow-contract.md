@@ -61,7 +61,8 @@ then returns the data frame through the normal physical-frame lifecycle.
 
 Fork has one all-or-nothing publication boundary: the child becomes runnable.
 The Linux caller registers a non-reused `PROCD_OP_FORK.arg5` cookie with
-its TID and exact process/MM identity before the detachable IPC. `procd`
+its TID and exact process/MM identity before the detachable IPC. `syscalld`'s
+fork lane (`services/syscalld/src/fork_lane.rs`; standalone `procd` is retired)
 passes that cookie and the job's reply capability to the fork-only v6
 broker (`RustosProcForkBrokerArgs`). The broker checks the endpoint owner,
 received caller custody, all registers and arguments, and generation before claiming the one-shot

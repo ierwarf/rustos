@@ -80,7 +80,9 @@ pub(super) fn dispatch_request(
             Ok(status) => status,
             Err(errno) => {
                 cancel_uncommitted_close(request);
-                return errno;
+                // An uncommitted close failure (even EBADF from a broker or
+                // retire_final error) must not look like a confirmed absence.
+                return if errno == libc::EBADF { libc::EAGAIN } else { errno };
             }
         },
         SYSCALL_OFFLOAD_OP_LINUX_BIND => handle_bind(request),

@@ -436,6 +436,7 @@ impl VirtualTable {
         match slot.receiver_owner {
             Some(EndpointOwner::Process(process_id)) => Some(process_id),
             Some(EndpointOwner::Task(_)) | None => None,
+            Some(EndpointOwner::KernelNotify { .. }) => None,
         }
     }
 
@@ -448,6 +449,7 @@ impl VirtualTable {
         let receiver = match slot.receiver_owner {
             Some(EndpointOwner::Process(id)) => id,
             Some(EndpointOwner::Task(id)) => id | (1 << 63),
+            Some(EndpointOwner::KernelNotify { process_id }) => process_id | (1 << 62),
             None => 0,
         };
         let state_bits = match slot.state {

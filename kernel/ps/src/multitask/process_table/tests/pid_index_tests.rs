@@ -134,7 +134,8 @@ fn exit_marking_is_exactly_once_through_the_index_and_status_sticks() {
     assert_eq!(mark_process_exiting_once(94_001), Some(false));
     assert_eq!(is_process_exiting(94_001), Some(true));
     assert!(live_process_identity_by_pid(94_001).is_none(), "exiting is not live");
-    assert_eq!(note_process_exit_status(94_001, 7), Some(()));
+    assert_eq!(note_process_exit_status(94_001, 7), Some(true));
+    assert_eq!(note_process_exit_status(94_001, 9), Some(false));
     assert!(note_process_exit_status(94_999, 7).is_none());
     detach_task(handle).expect("retire");
     assert_eq!(reap_exited_processes(), 1);

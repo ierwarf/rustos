@@ -112,12 +112,16 @@ pub struct MountInfo<'a> {
 
 pub type CacheKey = (u64, String);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OpenNodeState {
     pub refs: u64,
     pub writable_refs: u64,
     pub live_len: u64,
     pub pending_unlink: bool,
+    /// Unique `storage_fat::ORPHAN_DIR_NAME/<name>` path while this open node
+    /// is parked for deferred last-close unlink on a `!supports_unlink_while_open`
+    /// volume. Paired with the node's `(mount_id, _)` cache key.
+    pub orphan_rel: Option<String>,
 }
 
 /// Shareable `BlockDevice` wrapper so GPT-partitioned disks can expose multiple

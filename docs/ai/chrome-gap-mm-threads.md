@@ -62,12 +62,12 @@ SET/GET_NAME, NO_NEW_PRIVS, DUMPABLE (`prctl_ops.rs:122`), rseq -> ENOSYS
 - Linux: new user ns grants full caps inside it, maps via uid_map, NEWPID gives child pid 1
   and a fresh pid view, NEWNET an empty net stack, NEWNS a private mount tree.
 - Sketch (needs a user decision, see section 6): model the namespace set as a per-process
-  `NamespaceSet` ids owned by `procd` (policy) + `rootd` identity; `procd` admits the flags
+  `NamespaceSet` ids owned by `syscalld` (policy) + `rootd` identity (`procd` is retired); `syscalld` admits the flags
   in `valid_process_fork_plan`, `RustosProcForkBrokerArgs` carries them, `vfsd` keeps the
   per-process root (chroot) and `/proc/self/{uid_map,gid_map,setgroups}` in
   `vfsd/src/proc_fs.rs`; add `unshare/setns/chroot/capget/capset/setres*` dispatch in
-  `dispatch_ext.rs` forwarding to `syscalld`/`procd`. pid translation (NEWPID) must be done in
-  `procd` (getpid/getppid/waitpid/kill/tgkill/clone-return are all pid-visible).
+  `dispatch_ext.rs` forwarding to `syscalld`. pid translation (NEWPID) must be done in
+  `syscalld` / Ring 0 (getpid/getppid/waitpid/kill/tgkill/clone-return are all pid-visible).
 
 ### M2. seccomp-bpf: `prctl(PR_SET_SECCOMP)`, `seccomp()`, SIGSYS delivery
 - Chrome: every sandboxed process installs a classic-BPF filter
@@ -200,22 +200,22 @@ SET/GET_NAME, NO_NEW_PRIVS, DUMPABLE (`prctl_ops.rs:122`), rseq -> ENOSYS
 | Item | Chrome use | RustOS state | Sketch |
 |---|---|---|---|
 | `mremap` | glibc realloc of mmap'd chunks, PartitionAlloc direct-map realloc; both fall back to alloc+copy | `not dispatched` | `mm_broker` op: grow in place if next VMA free, else MAYMOVE re-map frames; honour MREMAP_FIXED/DONTUNMAP -> EINVAL |
-| `kill(0)`, `kill(-pgid)`, `kill(-1)` | `base::KillProcessGroup`, zygote cleanup | ENOSYS, and `-1` is mapped to self (`futex_thread.rs:1220-1232`) | procd resolves pgid membership (`getpgid/setpgid` exist); `-1` = all permitted except init and self |
-| `waitpid(0)`, `__WALL/__WCLONE/__WNOTHREAD/WEXITED` | `WaitForExit`, zygote reaper | EINVAL for pid==0, pid<-1, unknown options (`procd/src/main.rs:670-674`); `waitid` not dispatched | add pgid waits in `multitask::wait_for_child`, accept __WALL; add `waitid` (P_PID/P_ALL/P_PGID, WNOWAIT) |
+| `kill(0)`, `kill(-pgid)`, `kill(-1)` | `base::KillProcessGroup`, zygote cleanup | ENOSYS, and `-1` is mapped to self (`futex_thread.rs:1220-1232`) | Ring 0 resolves pgid membership (`getpgid/setpgid` exist; `procd` is retired); `-1` = all permitted except init and self |
+| `waitpid(0)`, `__WALL/__WCLONE/__WNOTHREAD/WEXITED` | `WaitForExit`, zygote reaper | EINVAL for pid==0, pid<-1, unknown options (historical `procd` behavior; now Ring 0); `waitid` not dispatched | add pgid waits in `multitask::wait_for_child`, accept __WALL; add `waitid` (P_PID/P_ALL/P_PGID, WNOWAIT) |
 | `futex` PI + WAKE_OP + `futex_waitv` | PI mutexes for audio/RT threads, glibc `sem_post`/old condvars | ENOSYS (`futex_thread.rs:139-165`) | `LOCK_PI/UNLOCK_PI/TRYLOCK_PI` with owner-tid word and priority boost via scheduler hint; `WAKE_OP` is a small atomic-op wrapper over existing wake |
-| `rt_sigtimedwait`, `rt_sigsuspend`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `signalfd4` | `sigwait` in helper threads, `SIGCHLD` handling in zygote/crashpad, `base::Process` | `not dispatched` | procd already owns per-thread pending sets: expose pending/wait/queue ops; signalfd as a kernel-local fd next to `eventfd` (`kernel/ps/src/user/`) |
+| `rt_sigtimedwait`, `rt_sigsuspend`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `signalfd4` | `sigwait` in helper threads, `SIGCHLD` handling in zygote/crashpad, `base::Process` | `not dispatched` | Ring 0 already owns per-thread pending sets (`procd` is retired): expose pending/wait/queue ops; signalfd as a kernel-local fd next to `eventfd` (`kernel/ps/src/user/`) |
 | `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND`, `SA_NOCLDSTOP` | wide, mostly benign in Chrome since it loops on EINTR | ignored (`rg SA_RESTART kernel` empty) | apply in `install_rt_signal_frame` (`support.rs:332`) and syscall-restart logic |
 | `membarrier` | not required by Chrome 157 itself; glibc/jemalloc-style allocators optionally | `not dispatched` -> ENOSYS is a legal answer | QUERY returns 0 mask; keep ENOSYS until an SMP witness needs it |
 | `mlock/mlock2/munlock/mlockall`, `mincore`, `msync` | crypto key pages, `base::SharedMemory` | `not dispatched` | mlock family may return EPERM (RLIMIT_MEMLOCK=0) honestly; `msync` MS_SYNC on file-shared maps needs vfsd writeback; `mincore` from VMA+frame presence |
-| `pidfd_open/pidfd_send_signal/pidfd_getfd`, `CLONE_PIDFD` | newer `base::Process` waiters, systemd-style helpers | not dispatched / clone3 ENOSYS | after M1: a kernel-local pidfd tied to procd's process record, readable on exit (poll/epoll) |
+| `pidfd_open/pidfd_send_signal/pidfd_getfd`, `CLONE_PIDFD` | newer `base::Process` waiters, systemd-style helpers | not dispatched / clone3 ENOSYS | after M1: a kernel-local pidfd tied to Ring 0's process record, readable on exit (poll/epoll) |
 | `timerfd_*`, `timer_create`, `setitimer/getitimer`, `inotify` | libwayland-less paths, `FilePathWatcher`, X11 fallback timers | `not dispatched` | timerfd as kernel-local fd over scheduler deadlines; inotify belongs to vfsd audit |
-| `PR_SET_PDEATHSIG`, `PR_SET_VMA`, `PR_SET_TIMERSLACK`, `PR_CAPBSET_READ/DROP`, `PR_SET_CHILD_SUBREAPER`, `PR_GET_TID_ADDRESS` | PartitionAlloc names anon VMAs (ignores failure), zygote uses PDEATHSIG, sandbox reads/drops capbset | all EINVAL (`prctl_ops.rs:215-228`) | PDEATHSIG: store in `LinuxThreadState`, procd raises it in the exit path; PR_SET_VMA: name field in `vma_policy.rs`, shown in `/proc/self/maps`; capbset pairs with M1 |
+| `PR_SET_PDEATHSIG`, `PR_SET_VMA`, `PR_SET_TIMERSLACK`, `PR_CAPBSET_READ/DROP`, `PR_SET_CHILD_SUBREAPER`, `PR_GET_TID_ADDRESS` | PartitionAlloc names anon VMAs (ignores failure), zygote uses PDEATHSIG, sandbox reads/drops capbset | all EINVAL (`prctl_ops.rs:215-228`) | PDEATHSIG: store in `LinuxThreadState`, Ring 0 raises it in the exit path; PR_SET_VMA: name field in `vma_policy.rs`, shown in `/proc/self/maps`; capbset pairs with M1 |
 | `arch_prctl(ARCH_SET_GS/GET_GS)` | not used by glibc/Chrome | EINVAL (`futex_thread.rs:1210-1217`) | none needed; keep EINVAL |
 | `CLOCK_PROCESS/THREAD_CPUTIME_ID` in `clock_nanosleep`, `clock_getres` | rare | see M6 | with M6 |
 | SIGBUS on truncated file mapping, `MAP_GROWSDOWN` | rare | n/a | skip |
 | `sched_setaffinity` effect on `sched_getaffinity` count | `base::SysInfo::NumberOfProcessors` uses `sysconf` = affinity mask | present | verify mask reflects online vCPUs |
-| `execveat(AT_EMPTY_PATH)`, `execve` with `CLONE_VM` after vfork | `fexecve` by glibc `posix_spawn`, zygote re-exec via `/proc/self/exe` | recognized `AT_EMPTY_PATH` currently returns `ENOSYS` for glibc fallback (`compat::procd_exec`, `procd::execveat_flags_refusal`) | accept `AT_EMPTY_PATH` with an fd; vfork below |
-| `vfork` and `clone(CLONE_VM\|CLONE_VFORK\|SIGCHLD)` | glibc `posix_spawn`/`system`/`popen` (xdg-open, helper processes), `base::LaunchProcess` when `options.clone_flags` set | `SYS_VFORK` not dispatched; clone path EINVAL (`procd/src/main.rs:652`) | implement vfork as fork-with-wait (COW fork already exists) completing when child execs/exits - semantically a superset and documented as such; true shared-VM vfork can follow |
+| `execveat(AT_EMPTY_PATH)`, `execve` with `CLONE_VM` after vfork | `fexecve` by glibc `posix_spawn`, zygote re-exec via `/proc/self/exe` | recognized `AT_EMPTY_PATH` currently returns `ENOSYS` for glibc fallback (`procd` is retired; `execve` calls `loaderd` directly) | accept `AT_EMPTY_PATH` with an fd; vfork below |
+| `vfork` and `clone(CLONE_VM\|CLONE_VFORK\|SIGCHLD)` | glibc `posix_spawn`/`system`/`popen` (xdg-open, helper processes), `base::LaunchProcess` when `options.clone_flags` set | `SYS_VFORK` not dispatched; clone path routed to `syscalld/src/fork_lane.rs` | implement vfork as fork-with-wait (COW fork already exists) completing when child execs/exits - semantically a superset and documented as such; true shared-VM vfork can follow |
 
 ## 4. OUT-OF-SCOPE or intentionally deferred
 
@@ -244,7 +244,7 @@ SET/GET_NAME, NO_NEW_PRIVS, DUMPABLE (`prctl_ops.rs:122`), rseq -> ENOSYS
 
 Without `--no-sandbox` Chrome will not start unless M1+M2 (and M3 for SIGSYS) exist, which
 is the largest cross-subsystem change in this audit. Recommendation: implement them
-(policy in `procd`/`syscalld`, no ring0 policy); do not fake `unshare`/`seccomp` success.
+(policy in `syscalld`, no ring0 policy; `procd` is retired); do not fake `unshare`/`seccomp` success.
 The user chose `--no-sandbox` as an interim launch argument on 2026-11-21 (checked-in
 manifest template); the real sandbox (M1+M2+M3) remains open.
 

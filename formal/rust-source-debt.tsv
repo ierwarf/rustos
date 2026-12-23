@@ -283,3 +283,5 @@ services/winsrvd/src/conn.rs	0	0
 services/winsrvd/src/wire.rs	0	0
 kernel/mm/src/memory/phys/cache_custody.rs	0	0
 kernel/ps/src/multitask/scheduler/runqueue/remote_mailbox.rs	0	0
+kernel/compat/src/user/syscall/linux/process_termination.rs	0	0
+kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/fork_rpc.rs	0	0

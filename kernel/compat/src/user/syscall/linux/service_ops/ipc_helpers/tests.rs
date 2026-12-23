@@ -14,6 +14,226 @@ fn open_diagnostic_includes_exact_operation_even_without_a_valid_path() {
 }
 
 #[test]
+fn loader_exec_reply_validation_enforces_abi_progress_and_terminal_invariants() {
+    use rustos_user_abi::syscall::{
+        LoaderSpawnResponse, LOADER_OP_EXEC_TARGET, LOADER_OP_POLL_WORK,
+        LOADER_REQUEST_ABI_VERSION, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
+        PROC_BROKER_FORMAT_ELF64, PROC_BROKER_FORMAT_PE64,
+        VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
+    };
+
+    let base_pending = LoaderSpawnResponse {
+        version: LOADER_REQUEST_ABI_VERSION,
+        op: LOADER_OP_EXEC_TARGET,
+        status: LOADER_WORK_PENDING,
+        pid: -1,
+        work_id: 77,
+        completed_bytes: 4096,
+        file_bytes: 8192,
+        image_format: 0,
+        ..LoaderSpawnResponse::default()
+    };
+    assert_eq!(
+        validate_loader_exec_reply(&base_pending, LOADER_OP_EXEC_TARGET, 42, 0, 0),
+        Ok(LoaderExecReply::Pending {
+            work_id: 77,
+            completed_bytes: 4096,
+        })
+    );
+    let poll_pending = LoaderSpawnResponse {
+        op: LOADER_OP_POLL_WORK,
+        completed_bytes: 6144,
+        ..base_pending
+    };
+    assert_eq!(
+        validate_loader_exec_reply(&poll_pending, LOADER_OP_POLL_WORK, 42, 77, 4096),
+        Ok(LoaderExecReply::Pending {
+            work_id: 77,
+            completed_bytes: 6144,
+        })
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { work_id: 78, ..poll_pending },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            4096,
+        ),
+        Err(LINUX_EINVAL)
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { completed_bytes: 2048, ..poll_pending },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            4096,
+        ),
+        Err(LINUX_EINVAL)
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { pid: 42, ..base_pending },
+            LOADER_OP_EXEC_TARGET,
+            42,
+            0,
+            0,
+        ),
+        Err(LINUX_EINVAL)
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { image_format: PROC_BROKER_FORMAT_ELF64, ..base_pending },
+            LOADER_OP_EXEC_TARGET,
+            42,
+            0,
+            0,
+        ),
+        Err(LINUX_EINVAL)
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { work_id: 0, ..base_pending },
+            LOADER_OP_EXEC_TARGET,
+            42,
+            0,
+            0,
+        ),
+        Err(LINUX_EINVAL)
+    );
+
+    let busy = LoaderSpawnResponse {
+        version: LOADER_REQUEST_ABI_VERSION,
+        op: LOADER_OP_EXEC_TARGET,
+        status: LOADER_WORK_BUSY,
+        pid: -1,
+        ..LoaderSpawnResponse::default()
+    };
+    assert_eq!(
+        validate_loader_exec_reply(&busy, LOADER_OP_EXEC_TARGET, 42, 0, 0),
+        Ok(LoaderExecReply::Busy)
+    );
+    for bad_busy in [
+        LoaderSpawnResponse { work_id: 1, ..busy },
+        LoaderSpawnResponse { pid: 0, ..busy },
+        LoaderSpawnResponse { completed_bytes: 1, file_bytes: 1, ..busy },
+        LoaderSpawnResponse { file_bytes: 1, ..busy },
+        LoaderSpawnResponse { image_format: PROC_BROKER_FORMAT_ELF64, ..busy },
+    ] {
+        assert_eq!(
+            validate_loader_exec_reply(&bad_busy, LOADER_OP_EXEC_TARGET, 42, 0, 0),
+            Err(LINUX_EINVAL)
+        );
+    }
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { op: LOADER_OP_POLL_WORK, ..busy },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            0,
+        ),
+        Ok(LoaderExecReply::Error(i64::from(LOADER_WORK_BUSY)))
+    );
+
+    let ok = LoaderSpawnResponse {
+        version: LOADER_REQUEST_ABI_VERSION,
+        op: LOADER_OP_POLL_WORK,
+        status: 0,
+        pid: 42,
+        work_id: 0,
+        completed_bytes: 8192,
+        file_bytes: 8192,
+        image_format: PROC_BROKER_FORMAT_ELF64,
+        ..LoaderSpawnResponse::default()
+    };
+    assert_eq!(
+        validate_loader_exec_reply(&ok, LOADER_OP_POLL_WORK, 42, 77, 4096),
+        Ok(LoaderExecReply::Success)
+    );
+    for bad_ok in [
+        LoaderSpawnResponse { pid: 43, ..ok },
+        LoaderSpawnResponse { pid: -1, ..ok },
+        LoaderSpawnResponse { image_format: PROC_BROKER_FORMAT_PE64, ..ok },
+        LoaderSpawnResponse { image_format: 0, ..ok },
+        LoaderSpawnResponse { work_id: 77, ..ok },
+        LoaderSpawnResponse { completed_bytes: 4096, ..ok },
+        LoaderSpawnResponse { file_bytes: 0, completed_bytes: 0, ..ok },
+        LoaderSpawnResponse { file_bytes: VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES + 1, completed_bytes: VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES + 1, ..ok },
+        LoaderSpawnResponse { reserved0: 1, ..ok },
+        LoaderSpawnResponse { reserved1: 1, ..ok },
+        LoaderSpawnResponse { reserved2: 1, ..ok },
+        LoaderSpawnResponse { version: LOADER_REQUEST_ABI_VERSION + 1, ..ok },
+        LoaderSpawnResponse { op: LOADER_OP_EXEC_TARGET, ..ok },
+    ] {
+        assert_eq!(
+            validate_loader_exec_reply(&bad_ok, LOADER_OP_POLL_WORK, 42, 77, 4096),
+            Err(LINUX_EINVAL)
+        );
+    }
+
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { status: 4096, pid: -1, ..ok },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            4096,
+        ),
+        Err(LINUX_EPROTO)
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { status: -1, pid: -1, ..ok },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            4096,
+        ),
+        Err(LINUX_EPROTO)
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { status: LINUX_EIO as i32, pid: -1, ..ok },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            4096,
+        ),
+        Ok(LoaderExecReply::Error(LINUX_EIO))
+    );
+    assert_eq!(
+        validate_loader_exec_reply(
+            &LoaderSpawnResponse { status: LINUX_EIO as i32, pid: 42, ..ok },
+            LOADER_OP_POLL_WORK,
+            42,
+            77,
+            4096,
+        ),
+        Err(LINUX_EINVAL)
+    );
+}
+
+#[test]
+fn loader_cancel_timeout_clamps_to_request_end_and_skips_when_expired() {
+    use rustos_user_abi::deadline::NANOS_PER_MILLI;
+    use rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
+
+    let now = 1_000 * NANOS_PER_MILLI;
+    assert_eq!(loader_cancel_timeout_ms(now, now), None);
+    assert_eq!(loader_cancel_timeout_ms(now - 1, now), None);
+    assert_eq!(
+        loader_cancel_timeout_ms(now + 10 * NANOS_PER_MILLI, now),
+        Some(10)
+    );
+    assert_eq!(
+        loader_cancel_timeout_ms(now + 5_000 * NANOS_PER_MILLI, now),
+        Some(IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS)
+    );
+}
+
+#[test]
 fn loader_work_control_request_leaves_non_control_fields_zero() {
     use rustos_user_abi::syscall::{
         LoaderSpawnRequest, LOADER_OP_CANCEL_WORK, LOADER_OP_POLL_WORK, LOADER_REQUEST_ABI_VERSION,
@@ -378,15 +598,31 @@ fn vfs_cursor_and_checkpoint_mutations_are_control_not_readiness_work() {
 #[test]
 fn a_prepared_cursor_or_revocation_cannot_orphan_a_rejected_final_close() {
     let mut request = VfsIpcRequest { op: VFS_IPC_OP_CLOSE, ..VfsIpcRequest::default() };
-    for errno in [LINUX_EBUSY, LINUX_EPERM, LINUX_EACCES] {
+    for errno in [
+        LINUX_EBUSY,
+        LINUX_EPERM,
+        LINUX_EACCES,
+        LINUX_EIO,
+        LINUX_ENOMEM,
+        LINUX_EAGAIN,
+        LINUX_EINVAL,
+    ] {
         assert!(vfs_response_needs_reconciliation(&request, errno as i32));
         assert!(vfs_response_needs_reconciliation(&request, -(errno as i32)));
     }
-    for status in [0, LINUX_EBADF as i32, LINUX_EINVAL as i32] {
+    for status in [
+        0,
+        LINUX_EBADF as i32,
+        -(LINUX_EBADF as i32),
+        LINUX_ESTALE as i32,
+        -(LINUX_ESTALE as i32),
+    ] {
         assert!(!vfs_response_needs_reconciliation(&request, status));
     }
     request.op = VFS_IPC_OP_PREAD64;
-    assert!(!vfs_response_needs_reconciliation(&request, LINUX_EBUSY as i32));
+    for errno in [LINUX_EBUSY, LINUX_EIO, LINUX_ENOMEM] {
+        assert!(!vfs_response_needs_reconciliation(&request, errno as i32));
+    }
 }
 
 #[test]

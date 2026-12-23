@@ -259,7 +259,7 @@ cover real intrusive queue reuse or scheduler `record_on`/`service_with`.
 The service allocator exercises its real lock and free-span index on host memory;
 Loom tracks the metadata access and both backends check two live ranges for
 overlap. Real futex, growth and realloc are not included in that witness.
-Additional witnesses cover procd SLOW queue custody, heartbeat startup rollback,
+Additional witnesses cover the retired `procd` SLOW queue custody pattern (now `syscalld` fork lane), heartbeat startup rollback,
 DVM network TX publication and lease, device-buffer mapping/reclaim and pager
 grant take/cancel. Retargeted MMIO/syscall/IRQ/ACK events are model inputs, not
 runtime evidence. See the individual evidence files for bounds.

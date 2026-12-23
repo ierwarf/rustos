@@ -158,7 +158,9 @@ pub(super) fn handle_socket_in(
                 return Err(libc::ENFILE);
             }
             let stack_was_live = state.inet.is_some();
-            let token_available = !dir.contains(token) && state.token_available(token);
+            let token_available = !dir.contains(token)
+                && !cluster.pending_retires.contains(token)
+                && state.token_available(token);
             let transport = start_inet_socket_provider_at(
                 request,
                 rustos_svc_runtime::syscall::monotonic_nanos(),
@@ -226,7 +228,10 @@ pub(super) fn handle_socket_in(
         if !dir.netlink_capacity_available() {
             return Err(libc::ENFILE);
         }
-        if dir.contains(token) || !state.token_available(token) {
+        if dir.contains(token)
+            || cluster.pending_retires.contains(token)
+            || !state.token_available(token)
+        {
             return Err(libc::EAGAIN);
         }
         dir.insert_netlink(token);
@@ -273,13 +278,60 @@ pub(super) fn handle_close_in(
     close_token_in(cluster, request.socket_token, &mut response.value)
 }
 
+fn run_retire_final(token: u64) -> Result<(), i32> {
+    #[cfg(test)]
+    if let Some(result) = take_test_retire_result(token) {
+        return result;
+    }
+    provider_accounting::retire_final(token)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RETIRE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(u64) -> Result<(), i32>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_test_retire_result(token: u64) -> Option<Result<(), i32>> {
+    TEST_RETIRE_HOOK.with(|hook| hook.borrow_mut().as_mut().map(|f| f(token)))
+}
+
+#[cfg(test)]
+pub(super) struct TestRetireGuard;
+
+#[cfg(test)]
+impl TestRetireGuard {
+    pub(super) fn install(hook: impl FnMut(u64) -> Result<(), i32> + 'static) -> Self {
+        TEST_RETIRE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRetireGuard {
+    fn drop(&mut self) {
+        TEST_RETIRE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
 /// The scalar and pipelined protocols share one reference transition. No
 /// synthetic 32 KiB request/response is needed per maintenance entry.
 pub(super) fn close_token_in(
     cluster: &ShardCluster, token: u64, remaining: &mut u64,
 ) -> Result<i32, i32> {
     let Some(loc) = cluster.locate_socket(token) else {
-        return Ok(libc::EBADF);
+        // Socket removal already freed directory capacity; retry only
+        // provider retirement if a previous attempt failed transiently.
+        return match cluster.pending_retires.claim_retry(token) {
+            RetryClaim::Absent => Ok(libc::EBADF),
+            RetryClaim::InFlight => Err(libc::EAGAIN),
+            RetryClaim::Claimed => cluster.pending_retires.finish_retire(token, run_retire_final),
+        };
     };
     match loc {
         SocketLocation::Inet(shard_id) => {
@@ -450,6 +502,7 @@ pub(super) fn close_token_in(
                         state.suppress_local_work_wake();
                     }
                     dir.remove(token);
+                    cluster.pending_retires.mark_in_flight(token);
                     Ok((false, drained_flows, udp_resync_port, state.defer_notifications()))
                 })
             });
@@ -474,12 +527,22 @@ pub(super) fn close_token_in(
             if let Some(socket) = detached_udp {
                 inet_datagram::udp_stock::recycle_and_put(socket);
             }
-            Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
+            // Return Err on transient retire failure so ref_replay cancels
+            // instead of caching a permanent non-zero complete=true errno.
+            cluster.pending_retires.finish_retire(token, |token| {
+                #[cfg(test)]
+                if let Some(result) = take_test_retire_result(token) {
+                    return result;
+                }
+                provider_accounting::retire_final(token)
+            })
         }
         SocketLocation::Netlink => {
             let mut state = cluster.lock_shard(0);
             let Some(socket) = state.netlink_sockets.get_mut(&token) else {
-                return Ok(libc::EBADF);
+                // Concurrent close may have retired the shard entry while the
+                // directory still points here; let the caller retry cleanly.
+                return Err(libc::EAGAIN);
             };
             if socket.refs > 1 {
                 socket.refs -= 1;
@@ -488,8 +551,17 @@ pub(super) fn close_token_in(
             }
             retire_netlink_socket(&mut state, token);
             drop(state);
-            cluster.directory.remove(token);
-            Ok(provider_accounting::retire_final(token).err().unwrap_or(0))
+            cluster.directory.with_write(|dir| {
+                dir.remove(token);
+                cluster.pending_retires.mark_in_flight(token);
+            });
+            cluster.pending_retires.finish_retire(token, |token| {
+                #[cfg(test)]
+                if let Some(result) = take_test_retire_result(token) {
+                    return result;
+                }
+                provider_accounting::retire_final(token)
+            })
         }
     }
 }
@@ -714,6 +786,9 @@ pub(super) fn handle_accept_in(
         Ok(token) => token,
         Err(errno) => return errno,
     };
+    if cluster.pending_retires.contains(accepted_token) {
+        return libc::EAGAIN;
+    }
     let want_peer_addr = request.arg1 != 0 && request.arg2 != 0;
     let target_shard = match inet_tcp::pop_ready_tcp_accept_in_cluster(
         cluster,

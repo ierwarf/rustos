@@ -240,6 +240,24 @@ impl RetiredSlotReclaim {
                 self.slot,
                 self.user_mode,
             ),
+            Some(TaskRetireReason::ExitedWithStatus { wait_status }) => {
+                let _ = wait_status;
+                debug::debug!(
+                    sched,
+                    "reaped exited task pid={} slot={} user_mode={} wait_status={}",
+                    self.task_id,
+                    self.slot,
+                    self.user_mode,
+                    wait_status,
+                );
+            }
+            Some(TaskRetireReason::Aborted) => debug::debug!(
+                sched,
+                "reaped aborted suspended task pid={} slot={} user_mode={}",
+                self.task_id,
+                self.slot,
+                self.user_mode,
+            ),
             None => {}
         }
         if let Some(handle) = self.process_handle {

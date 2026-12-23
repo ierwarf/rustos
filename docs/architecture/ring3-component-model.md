@@ -122,7 +122,7 @@ library as replacing the existing rootd/Job/IPC authorities.
 | 4. IDL/runtime | Generated-IDL production lease snapshot/reclaim, heartbeat, update, session, checkpoint, lease-report and slow-authorization protocols | Remaining production service protocols and outer commercial IPC envelope still require IDL/runtime cutover |
 | 5. Components | New generation-bound Graph; live rootd manifest and 15-offer route validation, declarative ordered supervisor parent edges, exact live service PID collision/reporter-chain denial | Declarative activation, named kernel capability transfer and consolidated production supervisor ownership |
 | 6. Session budgets | Kernel/rootd/runtimed console integration and netd/vfsd provider billing; per-application Job ceilings, replay-safe receipts, cancellation and provider-exit settlement | Surviving-session re-adoption after rootd restart, durable receipts and end-to-end acceptance |
-| 7. Personality split | Existing syscalld/procd/loaderd/vfsd policy split preserved | Audit remaining **slow** ring0 ABI policies and cut over with measured cost; no hotpath moves |
+| 7. Personality split | Existing `syscalld` (including `fork_lane.rs`)/`loaderd`/`vfsd` policy split preserved (standalone `procd` retired; signals/`wait4` in Ring 0) | Audit remaining **slow** ring0 ABI policies and cut over with measured cost; no hotpath moves |
 | 8. Operability | New health probe, restart, event and update/rollback policy models; live bounded nested checkpoint tree, transitive exit/reclaim revocation and exact compaction | Actual persistent crash store, authenticated health reporter, image admission, restart transaction and KVM rollback |
  
 The model must never be mistaken for a security boundary. A policy decision

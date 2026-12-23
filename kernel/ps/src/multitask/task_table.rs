@@ -508,6 +508,7 @@ pub(in crate::multitask) fn release_dynamic_slot(slot: usize) {
         return;
     };
     FREE_SLOTS.push(slot as u32, &task.next_free);
+    super::resource_wait::notify_resource(super::resource_wait::RES_TASK_SLOT);
 }
 
 /// Acquires a dynamic task slot (`>= MAX_TRACKED_CPUS`), reusing a reclaimed

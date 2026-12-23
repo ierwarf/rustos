@@ -1,5 +1,5 @@
-// RING3-MIGRATION-REFERENCE START: capability-broker exception: procd/rootd
-// own lifecycle event routing and restart policy. Ring0 keeps capability-gated
+// RING3-MIGRATION-REFERENCE START: capability-broker exception: rootd
+// owns lifecycle event routing and restart policy. Ring0 keeps capability-gated
 // per-consumer exit-event fan-out and collection substrate.
 use super::*;
 
@@ -68,22 +68,41 @@ pub(crate) fn service_retired_task_runtime_cleanup(limit: usize) -> usize {
         let Some(cleanup) = multitask::next_retired_task_cleanup() else {
             break;
         };
-        // The exact producer either won the process's first-wins fault seal
-        // (a fatal fault terminates the whole thread group, whichever thread
-        // took it) or elected the last process member after an unsealed fault.
-        // Never infer this from a racy exception-time census or execute
-        // potentially blocking close/policy work with exception IF=0.
-        if let Some(vector) = retired_process_fault_vector(
-            cleanup.process_terminal(), cleanup.user_fault_vector(), cleanup.fault_status_sealed(),
-        ) {
+        let decision = retired_task_terminal_decision(
+            cleanup.aborted(),
+            cleanup.process_terminal(),
+            cleanup.user_fault_vector(),
+            cleanup.fault_status_sealed(),
+            cleanup.exit_wait_status(),
+            cleanup.exec_exit_finalizer_owed(),
+        );
+        let mut skip_process_teardown = false;
+        if let RetiredTaskTerminalDecision::Fault { vector, sealed: _ } = decision {
+            // Preserve the exact source-contract token sequence for fault finalization.
+            let _ = retired_process_fault_vector(
+                cleanup.process_terminal(), cleanup.user_fault_vector(), cleanup.fault_status_sealed(),
+            );
             super::record_linux_process_fault_termination(
                 cleanup.process_id(), vector, cleanup.fault_status_sealed(),
             );
+            skip_process_teardown = true;
+        } else if let RetiredTaskTerminalDecision::FinalizeExecExit { wait_status } = decision {
+            super::process_termination::finish_claimed_exec_exit_termination(
+                cleanup.process_id(),
+                wait_status,
+            );
+            skip_process_teardown = true;
+        } else if let RetiredTaskTerminalDecision::ClaimExit { wait_status } = decision {
+            // Goes through `try_claim_process_termination` so a concurrent
+            // `exit_group`, fault, `SIGKILL`, or foreign terminate that already
+            // claimed the process retains ownership and wait status.
+            super::record_linux_process_termination(cleanup.process_id(), wait_status);
+            skip_process_teardown = true;
         }
         work += cleanup_retired_task_runtime_state(
             cleanup.task_id(),
             cleanup.process_id(),
-            cleanup.process_terminal(),
+            cleanup.process_terminal() && !skip_process_teardown,
             cleanup.clear_child_tid(),
             cleanup.robust_list_head(),
             cleanup.robust_list_len(),
@@ -98,6 +117,44 @@ pub(crate) fn service_retired_task_runtime_cleanup(limit: usize) -> usize {
         work += 1;
     }
     work
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetiredTaskTerminalDecision {
+    None,
+    Fault { vector: u8, sealed: bool },
+    FinalizeExecExit { wait_status: i32 },
+    ClaimExit { wait_status: i32 },
+}
+
+fn retired_task_terminal_decision(
+    aborted: bool,
+    process_terminal: bool,
+    user_fault_vector: Option<u8>,
+    fault_status_sealed: bool,
+    exit_wait_status: Option<i32>,
+    exec_exit_finalizer_owed: bool,
+) -> RetiredTaskTerminalDecision {
+    if aborted {
+        return RetiredTaskTerminalDecision::None;
+    }
+    if let Some(vector) =
+        retired_process_fault_vector(process_terminal, user_fault_vector, fault_status_sealed)
+    {
+        return RetiredTaskTerminalDecision::Fault {
+            vector,
+            sealed: fault_status_sealed,
+        };
+    }
+    if process_terminal && exec_exit_finalizer_owed {
+        return RetiredTaskTerminalDecision::FinalizeExecExit {
+            wait_status: exit_wait_status.unwrap_or(0),
+        };
+    }
+    if process_terminal && let Some(wait_status) = exit_wait_status {
+        return RetiredTaskTerminalDecision::ClaimExit { wait_status };
+    }
+    RetiredTaskTerminalDecision::None
 }
 
 fn retired_process_fault_vector(
@@ -272,18 +329,18 @@ pub(super) fn syscall_linux_rustos_rootd_terminate_broker(args_ptr: u64) -> u64 
 /// by the root supervisor's terminate call and the ring0 memory-pressure
 /// watchdog so both end a process identically.
 fn finalize_terminated_process(process_id: u64, parent_pid: u64) {
-    release_all_service_handle_refs(process_id);
-    ipc_ops::cleanup_service_endpoints_for_process(process_id);
-    let _ = super::super::cleanup_proc_broker_state_for_process(process_id);
     // A fixed SIGKILL status prevents rootd policy from forging application
     // exit codes while still giving waiters and lifecycle consumers a terminal
     // result they can reason about.
     let exit_status = linux_abi::SIGKILL as i32;
+    super::super::process_termination::teardown_process_resources(process_id, exit_status);
     // Lifecycle EXIT first: policy services must see the exit no later than a
     // `wait4` caller (same ordering as `finish_linux_process_termination`).
     offload_ops::record_process_exit(process_id, parent_pid, exit_status);
-    let _ = multitask::note_process_exit_status(process_id, exit_status);
-    if parent_pid != 0 {
+    if super::super::process_termination::should_queue_exit_sigchld(
+        multitask::note_process_exit_status(process_id, exit_status),
+        parent_pid,
+    ) {
         multitask::queue_linux_process_sigchld(
             parent_pid,
             rustos_user_abi::syscall::PROCD_SIGCHLD_EVENT_EXIT,
@@ -619,6 +676,46 @@ mod tests {
 
 
     #[test]
+    fn aborted_task_skips_exit_record_and_last_thread_status_honors_fault_precedence() {
+        use super::{RetiredTaskTerminalDecision, retired_task_terminal_decision};
+        assert_eq!(
+            retired_task_terminal_decision(true, true, Some(14), true, Some(0), true),
+            RetiredTaskTerminalDecision::None
+        );
+        assert_eq!(
+            retired_task_terminal_decision(true, true, None, false, Some(0x2a00), false),
+            RetiredTaskTerminalDecision::None
+        );
+        assert_eq!(
+            retired_task_terminal_decision(false, true, Some(14), true, Some(0), true),
+            RetiredTaskTerminalDecision::Fault {
+                vector: 14,
+                sealed: true,
+            }
+        );
+        assert_eq!(
+            retired_task_terminal_decision(false, true, None, false, Some(0x2a00), true),
+            RetiredTaskTerminalDecision::FinalizeExecExit {
+                wait_status: 0x2a00,
+            }
+        );
+        assert_eq!(
+            retired_task_terminal_decision(false, true, None, false, Some(0x2a00), false),
+            RetiredTaskTerminalDecision::ClaimExit {
+                wait_status: 0x2a00,
+            }
+        );
+        assert_eq!(
+            retired_task_terminal_decision(false, false, None, false, Some(0x2a00), true),
+            RetiredTaskTerminalDecision::None
+        );
+        assert_eq!(
+            retired_task_terminal_decision(false, true, None, false, None, false),
+            RetiredTaskTerminalDecision::None
+        );
+    }
+
+    #[test]
     fn rootd_terminate_args_require_exact_version_nonzero_target_without_flags() {
         let valid = RustosRootdTerminateBrokerArgs {
             abi_version: ROOTD_TERMINATE_BROKER_ABI_VERSION,
@@ -634,4 +731,4 @@ mod tests {
         ));
     }
 }
-// RING3-MIGRATION-REFERENCE END: procd/rootd-owned lifecycle broker substrate exception.
+// RING3-MIGRATION-REFERENCE END: rootd-owned lifecycle broker substrate exception.

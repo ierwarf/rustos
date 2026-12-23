@@ -123,5 +123,123 @@ pub(in crate::multitask) fn service_deferred(scope: &DispatchPreemption<'_>) -> 
     completed
 }
 
+fn request_member_owner(slot: usize) {
+    let target = crate::multitask::cpu_local::task_execution_owner(slot)
+        .map(|role| match role {
+            crate::multitask::cpu_local::TaskExecutionOwner::Current(cpu)
+            | crate::multitask::cpu_local::TaskExecutionOwner::Transition(cpu) => cpu,
+        })
+        .or_else(|| runqueue::owner(slot).cpu);
+    #[cfg(not(test))]
+    if let Some(cpu) = target {
+        crate::multitask::irq::request_target_reschedule(cpu);
+    }
+    #[cfg(test)]
+    let _ = target;
+}
+
+/// One non-allocating step of the exact off-CPU and borrower-drained sibling
+/// quiesce barrier. Returns:
+/// - `Ok(true)` when every non-`exclude` member is logically stopped AND
+///   off-CPU with zero execution borrowers, no frozen outgoing image, and no
+///   deferred terminal producer,
+/// - `Ok(false)` when at least one creator join or non-`exclude` member is
+///   still stopping or draining,
+/// - `Err(needed)` when `members` needs more capacity outside masked context.
+pub(in crate::multitask) fn quiesce_siblings_step(
+    scope: &DispatchPreemption<'_>,
+    handle: crate::multitask::process_table::ProcessHandle,
+    exclude: Option<(usize, u64)>,
+    members: &mut alloc::vec::Vec<((usize, u64), bool)>,
+) -> Result<bool, usize> {
+    assert!(
+        scope.is_masked(),
+        "sibling quiesce requires original masked CPU scope"
+    );
+    #[cfg(not(test))]
+    assert_eq!(scope.cpu(), nucleus_core::util::lockdep::current_cpu_index());
+    assert_eq!(
+        nucleus_core::util::lockdep::held_spin_lock_depth(),
+        0,
+        "sibling quiesce entered with a raw leaf"
+    );
+    // Drain any deferred producers first. For external callers, also advance
+    // any durable `exit_membership` request without touching a self-caller.
+    if exclude.is_none() {
+        let _ = service_deferred(scope);
+    } else {
+        // SAFETY: validated same-CPU masked scope with zero raw leaves held.
+        unsafe {
+            terminal_publication::drain_guarded(&runqueue_policy::online_affinity_mask);
+        }
+    }
+    let joins_pending = match exit_membership::snapshot_members(handle, exclude, members) {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return Ok(true),
+        Err(needed) => return Err(needed),
+    };
+    if joins_pending {
+        return Ok(false);
+    }
+    let mut waiting = false;
+    for &((slot, id), row_stopped) in members.iter() {
+        if stack_resources::task_start::read(slot).map(|s| s.id) != Some(id) {
+            if stack_resources::task_start::read(slot).is_none()
+                && (crate::multitask::cpu_local::task_execution_owner(slot).is_some()
+                    || identity::execution::count(slot) != 0
+                    || outgoing_image::frozen(slot)
+                    || retirement_cleanup::deferred(slot).is_some())
+            {
+                waiting = true;
+                request_member_owner(slot);
+            }
+            continue;
+        }
+        let Some(context) = stack_resources::context::read(slot) else {
+            waiting = true;
+            request_member_owner(slot);
+            continue;
+        };
+        let retired = identity::lifecycle(slot).retired;
+        if context.process_handle != Some(handle) && !(retired && context.process_handle.is_none())
+        {
+            continue;
+        }
+        let logically_stopped = row_stopped || identity::terminal_retired_matches(slot, id);
+        if !logically_stopped {
+            waiting = true;
+            if exclude.is_some() {
+                if let Some(pin) = identity::execution::pin_donation(slot, id) {
+                    let producer =
+                        terminal_quarantine::begin(slot, Some(id), TaskRetireReason::Exited, false);
+                    drop(pin);
+                    if let Some(producer) = producer {
+                        // SAFETY: original masked same-CPU scope retained;
+                        // producer owns source lifetime across stop effects.
+                        unsafe {
+                            terminal_publication::guarded(
+                                producer,
+                                &runqueue_policy::online_affinity_mask,
+                            );
+                        }
+                    }
+                }
+            }
+            request_member_owner(slot);
+            continue;
+        }
+        let off_cpu_and_drained =
+            crate::multitask::cpu_local::task_execution_owner(slot).is_none()
+                && identity::execution::count(slot) == 0
+                && !outgoing_image::frozen(slot)
+                && retirement_cleanup::deferred(slot).is_none();
+        if !off_cpu_and_drained {
+            waiting = true;
+            request_member_owner(slot);
+        }
+    }
+    Ok(!waiting)
+}
+
 #[cfg(test)]
 mod tests;

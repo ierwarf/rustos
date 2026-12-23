@@ -1,9 +1,30 @@
+//! Linux process termination coordination and sibling off-CPU quiescing.
+//!
+//! - **Owner:** `kernel-ps` owns the once-per-process terminal election,
+//!   write-once exit status, and Class55 group-exit quiescence; `kernel-compat`
+//!   owns descriptor, endpoint, broker, and Windows-personality teardown plus
+//!   `LIFECYCLE_EVENT_EXIT` / `SIGCHLD` publication.
+//! - **Boundary:** callers pass syscall or fault wait statuses and exact
+//!   process IDs; sibling retirement state is trusted only from
+//!   `multitask::quiesce_process_siblings_off_cpu`.
+//! - **Lifecycle:** `try_claim_process_termination` (`Won` / `DeferredForExec` /
+//!   `AlreadyTerminated` / `Missing`) → off-CPU sibling quiesce → teardown →
+//!   `offload_ops::record_process_exit` → write-once `note_process_exit_status`
+//!   → `SIGCHLD` (exactly once when `note_process_exit_status == Some(true)`).
+//! - **Concurrency:** no raw spin lock is held across sibling quiesce, service
+//!   close IPC, or lifecycle event publication.
+//! - **Failure:** `ExecPending` and `TimedOut` skip shared descriptor/endpoint
+//!   teardown and emit explicit diagnostic milestones instead of proceeding
+//!   under live siblings or active exec state.
+//! - **Forbidden:** polling sibling lists with a timeout as proof of
+//!   withdrawal, overwriting a winning exit status, emitting duplicate `EXIT`
+//!   or `SIGCHLD`, or finalizing aborted pre-activation spawns.
+//! - **Evidence:** `ProcessLifecycleTransaction`, `CrossCpuTaskRetirement`,
+//!   `ProcessSignalDelivery`, `OomTerminationOwner`, and
+//!   `process_termination_tests`.
 use super::*;
 
-/// Bounded wait while retiring live sibling threads before tearing down
-/// process-wide descriptors and epoll instances.
-const SIBLING_QUIESCE_TIMEOUT_NS: u64 = 100_000_000;
-
+#[cfg(test)]
 pub(super) fn should_record_process_exit(exit_group: bool, thread_count: Option<usize>) -> bool {
     exit_group || thread_count == Some(1)
 }
@@ -40,16 +61,15 @@ pub(super) fn retire_if_current_process_exiting() {
     }
 }
 
-/// Decides whether a caller that lost `mark_user_process_exiting_once` must
+/// Decides whether a caller that lost `try_claim_process_termination` must
 /// immediately retire only itself instead of falling through to
 /// `exit_current_user_process`.
 ///
 /// A losing thread of an already-exiting process must NOT fall through to
 /// `exit_current_user_process` (whose group-exit worker could retire the
 /// winning terminator while it is still running `finish_linux_process_termination`).
-/// When `exec_in_progress` caused the election to return `false`
-/// (`process_is_exiting == false`), or for a non-member caller, we must NOT
-/// self-retire here.
+/// When `exec_in_progress` returned `DeferredForExec` (or for a non-member
+/// caller), we must NOT self-retire here.
 pub(super) fn should_retire_losing_exit_caller(
     caller_pid: Option<u64>,
     target_pid: u64,
@@ -58,100 +78,147 @@ pub(super) fn should_retire_losing_exit_caller(
     caller_pid == Some(target_pid) && process_is_exiting
 }
 
-/// Retires every sibling thread of `process_id` BEFORE closing descriptors and
-/// retiring kernel epoll instances.
-///
-/// Retiring epolls wakes tasks blocked in `epoll_wait`; if siblings were still
-/// live when `release_all_service_handle_refs` ran, woken siblings would race
-/// synchronous VFS closes for tens of milliseconds, hit `EpollError::NotFound -> EIO`
-/// or hidden `PROCESS_IDENTITY -> EFAULT`, and trap in userspace before
-/// `exit_current_user_process` ever ran.
-///
-/// `process_id` is already sealed as exiting (`object.exiting == true`), so no
-/// new thread can attach while this loop drains existing siblings.
-fn quiesce_sibling_threads_before_teardown(process_id: u64) {
-    let caller_is_member = multitask::current_user_process_id() == Some(process_id);
-    if !caller_is_member {
-        // External / kernel-cleanup caller (e.g. sealed multi-threaded fault):
-        // join or start the durable group exit so live siblings are retired
-        // before process-wide handles are torn down.
-        if !multitask::live_user_thread_ids(process_id).is_empty() {
-            let _ = multitask::terminate_user_process(process_id);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TerminationClaimAction {
+    Finalize,
+    RetireSelf,
+    Return,
+}
+
+pub(super) fn termination_claim_action(
+    claim: multitask::ProcessTerminationClaim,
+    caller_pid: Option<u64>,
+    target_pid: u64,
+    process_is_exiting: bool,
+) -> TerminationClaimAction {
+    match claim {
+        multitask::ProcessTerminationClaim::Won => TerminationClaimAction::Finalize,
+        multitask::ProcessTerminationClaim::AlreadyTerminated
+            if should_retire_losing_exit_caller(caller_pid, target_pid, process_is_exiting) =>
+        {
+            TerminationClaimAction::RetireSelf
         }
-        return;
-    }
-    if multitask::current_user_process_thread_count() == Some(1) {
-        return;
-    }
-    let self_tid = multitask::current_user_thread_id();
-    let mut deadline_ns: Option<u64> = None;
-    let mut terminated_any = false;
-    loop {
-        let siblings: Vec<u64> = multitask::live_user_thread_ids(process_id)
-            .into_iter()
-            .filter(|&tid| Some(tid) != self_tid)
-            .collect();
-        if siblings.is_empty() {
-            break;
-        }
-        for tid in siblings {
-            if multitask::terminate_user_task(tid) {
-                terminated_any = true;
-            }
-        }
-        let still_live = multitask::live_user_thread_ids(process_id)
-            .into_iter()
-            .any(|tid| Some(tid) != self_tid);
-        if !still_live {
-            break;
-        }
-        let deadline = *deadline_ns.get_or_insert_with(|| {
-            crate::arch::rtc::monotonic_nanos().saturating_add(SIBLING_QUIESCE_TIMEOUT_NS)
-        });
-        if crate::arch::rtc::monotonic_nanos() >= deadline {
-            break;
-        }
-        multitask::yield_now();
-    }
-    if terminated_any {
-        // Give remote CPUs that just received reschedule IPIs a turn to switch
-        // retired siblings off-CPU before handle and epoll teardown begins.
-        multitask::yield_now();
+        multitask::ProcessTerminationClaim::AlreadyTerminated
+        | multitask::ProcessTerminationClaim::DeferredForExec
+        | multitask::ProcessTerminationClaim::Missing => TerminationClaimAction::Return,
     }
 }
 
-pub(crate) fn record_linux_process_termination(process_id: u64, wait_status: i32) {
-    if multitask::mark_user_process_exiting_once(process_id) != Some(true) {
-        if should_retire_losing_exit_caller(
-            multitask::current_user_process_id(),
-            process_id,
-            multitask::is_user_process_exiting(process_id),
-        ) {
-            retire_exiting_sibling_thread();
-        }
-        return;
-    }
-    finish_linux_process_termination(process_id, wait_status);
+/// Returns true only when sibling quiescence proved no live sibling thread
+/// remains executing against shared process descriptors, epoll instances, or
+/// service endpoints.
+pub(super) fn should_teardown_after_sibling_quiesce(
+    outcome: multitask::SiblingQuiesceOutcome,
+) -> bool {
+    matches!(
+        outcome,
+        multitask::SiblingQuiesceOutcome::Quiesced
+            | multitask::SiblingQuiesceOutcome::NoLiveProcess
+    )
 }
 
-/// Everything after the once-per-process exiting election: sibling retirement,
-/// service-handle and endpoint teardown, wait status, parent notification,
-/// lifecycle record.
-fn finish_linux_process_termination(process_id: u64, wait_status: i32) {
-    quiesce_sibling_threads_before_teardown(process_id);
+/// Returns true when the write-once exit status publication won and the parent
+/// is nonzero, so `SIGCHLD` is emitted at most once per process.
+pub(super) fn should_queue_exit_sigchld(note_result: Option<bool>, parent_pid: u64) -> bool {
+    note_result == Some(true) && parent_pid != 0
+}
+
+/// Releases process-scoped diagnostic, handle, endpoint, broker, and Win32
+/// registries once sibling threads are off-CPU.
+pub(super) fn teardown_process_resources(process_id: u64, wait_status: i32) {
     debug_ops::record_process_termination_diagnostic(process_id, wait_status);
     release_all_service_handle_refs(process_id);
     ipc_ops::cleanup_service_endpoints_for_process(process_id);
     cleanup_proc_broker_state_for_process(process_id);
     crate::user::syscall::windows::forget_process(process_id);
+}
+
+pub(crate) fn record_linux_process_termination(process_id: u64, wait_status: i32) {
+    let claim = multitask::try_claim_process_termination(process_id, wait_status);
+    let action = termination_claim_action(
+        claim,
+        multitask::current_user_process_id(),
+        process_id,
+        claim == multitask::ProcessTerminationClaim::AlreadyTerminated
+            && multitask::is_user_process_exiting(process_id),
+    );
+    match action {
+        TerminationClaimAction::Finalize => {
+            finish_linux_process_termination(process_id, wait_status);
+        }
+        TerminationClaimAction::RetireSelf => {
+            retire_exiting_sibling_thread();
+        }
+        TerminationClaimAction::Return => {}
+    }
+}
+
+/// Claims termination of foreign `process_id` with `wait_status`, invokes
+/// `on_claimed` only for the winning claimant (before `windows::forget_process`
+/// inspects Win32 exit state), and runs the unified teardown and exit finalizer.
+/// Losing callers join the existing group exit without duplicating teardown or
+/// status publication.
+pub(crate) fn terminate_process_with_status_once_and_finalize(
+    process_id: u64,
+    wait_status: i32,
+    on_claimed: impl FnOnce(),
+) -> bool {
+    match multitask::try_claim_process_termination(process_id, wait_status) {
+        multitask::ProcessTerminationClaim::Won => {
+            on_claimed();
+            finish_linux_process_termination(process_id, wait_status);
+            true
+        }
+        multitask::ProcessTerminationClaim::AlreadyTerminated => {
+            let _ = multitask::terminate_user_process(process_id);
+            false
+        }
+        multitask::ProcessTerminationClaim::DeferredForExec
+        | multitask::ProcessTerminationClaim::Missing => false,
+    }
+}
+
+/// Finalizes an `exec` `exit_pending` exit that already won its process claim
+/// inside `kernel-ps` with no compat caller running `finish_linux_process_termination`.
+pub(crate) fn finish_claimed_exec_exit_termination(process_id: u64, wait_status: i32) {
+    finish_linux_process_termination(process_id, wait_status);
+}
+
+/// Everything after the once-per-process exiting election: off-CPU sibling
+/// quiesce, service-handle and endpoint teardown, wait status, lifecycle
+/// record, and write-once parent notification.
+fn finish_linux_process_termination(process_id: u64, wait_status: i32) {
+    let quiesce = multitask::quiesce_process_siblings_off_cpu(process_id);
+    if !should_teardown_after_sibling_quiesce(quiesce) {
+        // Never tear down shared descriptors, epoll instances, or endpoints
+        // under an active exec boundary or a sibling that failed to drain
+        // off-CPU within the 30 s deadlock ceiling; emit an explicit bounded
+        // diagnostic instead of silently continuing.
+        let milestone = match quiesce {
+            multitask::SiblingQuiesceOutcome::ExecPending => "process-teardown-skipped-exec-pending",
+            multitask::SiblingQuiesceOutcome::TimedOut => "process-teardown-skipped-quiesce-timeout",
+            multitask::SiblingQuiesceOutcome::Quiesced
+            | multitask::SiblingQuiesceOutcome::NoLiveProcess => unreachable!(),
+        };
+        crate::debug::record_milestone(
+            crate::debug::LogCategory::Process,
+            milestone,
+            process_id,
+            wait_status as u64,
+        );
+        return;
+    }
+    teardown_process_resources(process_id, wait_status);
     let parent = multitask::parent_process_id_of(process_id).unwrap_or(0);
     // Queue the lifecycle EXIT before the zombie becomes visible to `wait4`:
     // service policy (vfsd advisory locks) must observe the exit no later than
     // any waiter, or a parent that returns from `wait4` can still see the dead
     // child's locks.
     offload_ops::record_process_exit(process_id, parent, wait_status);
-    let _ = multitask::note_process_exit_status(process_id, wait_status);
-    if parent != 0 {
+    if should_queue_exit_sigchld(
+        multitask::note_process_exit_status(process_id, wait_status),
+        parent,
+    ) {
         multitask::queue_linux_process_sigchld(
             parent,
             rustos_user_abi::syscall::PROCD_SIGCHLD_EVENT_EXIT,
@@ -193,8 +260,8 @@ mod tests {
         // Sibling of an already-exiting process must self-retire rather than
         // starting a competing group-exit against the winning terminator.
         assert!(should_retire_losing_exit_caller(Some(42), 42, true));
-        // Concurrent exec_in_progress returned false without setting exiting:
-        // must NOT self-retire; fall through to group_exit::exit_current.
+        // Concurrent exec_in_progress returned DeferredForExec without setting
+        // exiting: must NOT self-retire; fall through to group_exit::exit_current.
         assert!(!should_retire_losing_exit_caller(Some(42), 42, false));
         // External / kernel-cleanup caller or different PID must never self-retire.
         assert!(!should_retire_losing_exit_caller(None, 42, true));

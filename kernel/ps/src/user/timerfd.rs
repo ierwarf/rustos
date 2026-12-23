@@ -20,7 +20,8 @@ use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use crate::user::linux as linux_abi;
 use crate::user::local_wait::{
-    self, LocalDescription, LocalReadiness, LocalRelease, LocalWaitable, LocalWake,
+    self, LocalDescription, LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWaitable,
+    LocalWake,
 };
 use crate::user::page_lease::PageLease;
 
@@ -108,6 +109,9 @@ impl TimerFdObject {
 }
 
 impl Drop for TimerFdObject {
+    /// Safety net for a handle dropped without a final descriptor release.
+    /// No wake can be published from drop glue; normal paths must call
+    /// `release_descriptor_reference_effects` or `release_descriptor_reference`.
     fn drop(&mut self) {
         if !self.description.is_closed() {
             local_wait::unregister(self.description.token());
@@ -239,6 +243,14 @@ impl TimerFdHandle {
             last: true,
             wake: Some(self.object.wake(state.generation)),
         }
+    }
+
+    pub fn release_descriptor_reference_effects(&self) -> LocalReleaseEffects {
+        LocalReleaseEffects::from_local_release(
+            self.release_descriptor_reference(),
+            self.epoll_registered(),
+            self.token_id(),
+        )
     }
 
     pub fn gettime_at(&self, now_ns: u64) -> TimerFdSpec {

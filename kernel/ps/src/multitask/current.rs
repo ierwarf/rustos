@@ -660,6 +660,28 @@ pub enum TerminateOutcome {
 /// afterwards (revoking endpoints, recording the exit, notifying the parent).
 /// Two concurrent terminators of one process, such as the root supervisor and
 /// the memory-pressure watchdog, must not both perform them.
+pub use group_exit::SiblingQuiesceOutcome;
+
+pub fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesceOutcome {
+    group_exit::quiesce_process_siblings_off_cpu(process_id)
+}
+
+pub fn abort_suspended_user_process(identity: process_table::ProcessIdentity) -> bool {
+    let aborted = super::scheduler::current_terminal::abort_suspended_process(identity);
+    if aborted {
+        complete_retirement_side_effects();
+    }
+    aborted
+}
+
+pub fn abort_suspended_user_thread(task_id: u64, process_id: u64) -> bool {
+    let aborted = super::scheduler::current_terminal::abort_suspended_thread(task_id, process_id);
+    if aborted {
+        complete_retirement_side_effects();
+    }
+    aborted
+}
+
 pub fn terminate_user_process_once(process_id: u64) -> TerminateOutcome {
     let Some(fresh) = group_exit::terminate_marked(process_id) else {
         return TerminateOutcome::Absent;
@@ -847,6 +869,21 @@ pub fn with_fork_parent_state<R>(
     with_process_pager_regions_held(process_id, None, f)
 }
 
+/// Split fork snapshot: runs `with_regions` under both `ProcessStateLock` and
+/// the odd-sequence `PAGER_VMA_WRITERS` fork hold, then releases the VMA writer
+/// hold (and notifies `RES_VMA_STABLE`) before invoking `with_state` under
+/// `ProcessStateLock` alone.
+pub fn with_fork_parent_state_split<S, R>(
+    process_id: u64,
+    with_regions: impl FnOnce(
+        &mut UserProcessState,
+        &[rustos_user_abi::pager::PagerVmRegionWire],
+    ) -> S,
+    with_state: impl FnOnce(&mut UserProcessState, S) -> R,
+) -> Result<R, super::pager_vma::PagerVmaError> {
+    with_process_pager_regions_held_split(process_id, None, with_regions, with_state)
+}
+
 /// Holds only a discard range's intersecting publications, without changing
 /// their contents. The callback must not yield, send IPC or reenter VMA locks.
 pub fn with_pager_region_range_held<R>(
@@ -883,6 +920,34 @@ fn with_process_pager_regions_held<R>(
         .ok_or(super::pager_vma::PagerVmaError::Stale)?
 }
 
+fn with_process_pager_regions_held_split<S, R>(
+    process_id: u64,
+    range: Option<(u64, u64)>,
+    with_regions: impl FnOnce(
+        &mut UserProcessState,
+        &[rustos_user_abi::pager::PagerVmRegionWire],
+    ) -> S,
+    with_state: impl FnOnce(&mut UserProcessState, S) -> R,
+) -> Result<R, super::pager_vma::PagerVmaError> {
+    let retained = process_table::retain_process_by_pid(process_id)
+        .ok_or(super::pager_vma::PagerVmaError::Stale)?;
+    let identity = retained
+        .live_identity()
+        .ok_or(super::pager_vma::PagerVmaError::Stale)?;
+    let (vma_handle, vma_identity) = retained
+        .vma_owner()
+        .ok_or(super::pager_vma::PagerVmaError::Stale)?;
+    retained
+        .with_published_vma_state_mut(identity, (vma_handle, vma_identity), |state| {
+            let snapshot =
+                super::pager_vma::with_held_regions(vma_handle, vma_identity, range, |regions| {
+                    with_regions(state, regions)
+                })?;
+            Ok(with_state(state, snapshot))
+        })
+        .ok_or(super::pager_vma::PagerVmaError::Stale)?
+}
+
 pub fn with_fork_parent_vfork_state<R>(
     process_id: u64,
     f: impl FnOnce(&mut UserProcessState, &[rustos_user_abi::pager::PagerVmRegionWire]) -> R,
@@ -890,8 +955,31 @@ pub fn with_fork_parent_vfork_state<R>(
     with_fork_parent_state(process_id, f)
 }
 
-pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<()> {
+/// Split vfork snapshot counterpart to [`with_fork_parent_state_split`].
+pub fn with_fork_parent_vfork_state_split<S, R>(
+    process_id: u64,
+    with_regions: impl FnOnce(
+        &mut UserProcessState,
+        &[rustos_user_abi::pager::PagerVmRegionWire],
+    ) -> S,
+    with_state: impl FnOnce(&mut UserProcessState, S) -> R,
+) -> Result<R, super::pager_vma::PagerVmaError> {
+    with_fork_parent_state_split(process_id, with_regions, with_state)
+}
+
+pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<bool> {
     process_table::note_process_exit_status(process_id, status)
+}
+
+pub fn try_claim_process_termination(
+    process_id: u64,
+    wait_status: i32,
+) -> process_table::ProcessTerminationClaim {
+    process_table::try_claim_process_termination(process_id, wait_status)
+}
+
+pub fn pending_exit_status_of(process_id: u64) -> Option<i32> {
+    process_table::pending_exit_status_of(process_id)
 }
 
 pub fn mark_user_process_exiting_once(process_id: u64) -> Option<bool> {
@@ -1152,6 +1240,12 @@ pub fn exit_current_user_task() -> ! {
     exit_current_task()
 }
 
+pub fn exit_current_user_task_with_status(wait_status: i32) -> ! {
+    super::scheduler::current_terminal::exit_with_status(wait_status);
+    complete_retirement_side_effects();
+    halt_current_retired_task()
+}
+
 pub fn exit_current_user_process() -> ! {
     group_exit::exit_current()
 }
@@ -1250,9 +1344,11 @@ fn complete_retirement_side_effects() {
             super::yield_now();
         } else {
             super::prioritize_housekeeping();
-            crate::arch::rtc::sleep_unless(1, || {
-                interrupts::without_interrupts(|| fence.complete())
-            });
+            crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+                1_000_000,
+                || interrupts::without_interrupts(|| fence.complete()),
+                || interrupts::without_interrupts(|| fence.complete()),
+            );
         }
     }
 }

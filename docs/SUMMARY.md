@@ -52,6 +52,7 @@
 - [Commands](ai/commands.md)
 - [Contracts](ai/contracts.md)
   - [ABI and Service Owners](ai/contracts-abi.md)
+  - [Lifecycle Contract](ai/lifecycle-contract.md)
   - [Structural Ownership](ai/structural-ownership-design.md)
   - [SMP Contract](ai/smp-contract.md)
   - [Pager Contract](ai/pager-protocol-contract.md)

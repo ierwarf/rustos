@@ -408,6 +408,10 @@ enum TaskRetireReason {
         reason_code: u8,
     },
     Exited,
+    ExitedWithStatus {
+        wait_status: i32,
+    },
+    Aborted,
 }
 
 /// The part of a Windows thread's runtime state the scheduler needs after

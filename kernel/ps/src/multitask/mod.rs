@@ -3,8 +3,15 @@ pub(in crate::multitask) mod irq_pool;
 pub(in crate::multitask) mod task_table;
 mod child_wait;
 mod child_waiter_table;
+mod resource_wait;
+mod resource_wait_table;
 mod context;
 pub use self::child_wait::{register_child_waiter, unregister_child_waiter, wake_child_waiters};
+pub use self::resource_wait::{
+    notify_resource, snapshot_resource_epochs, wait_for_resource, wait_for_resource_change,
+    ResourceEpochSnapshot, RES_COW_MAPPINGS, RES_FRAMES, RES_JOB_PROCESS, RES_PROCESS_SLOT,
+    RES_SIBLING_EXIT, RES_TASK_SLOT, RES_VMA_STABLE,
+};
 mod vfork_wait;
 mod vfork_table;
 pub use self::vfork_wait::{
@@ -87,12 +94,15 @@ pub use self::current::{
     demote_current_user_task_to_user_class, pre_admit_user_workload_domain,
     endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process, exec_user_process_by_pid,
     exec_user_process_by_pid_checked, exit_current_user_process, exit_current_user_task,
+    exit_current_user_task_with_status, abort_suspended_user_process, abort_suspended_user_thread,
+    quiesce_process_siblings_off_cpu, SiblingQuiesceOutcome,
     halt_current_retired_task, inherit_ipc_priority, inherit_pager_fault_priority,
     is_user_process_exiting, is_user_task_alive, ipc_sender_ids_for_task, linux_task_affinity, linux_thread_runnable_by_ids, linux_thread_snapshot_by_ids, set_linux_thread_comm_by_ids,
     user_target_abi_if_alive,
     live_user_process_identity_by_pid, live_user_process_identity_with_exact_exec_path,
     mark_user_process_exiting_once, next_retired_task_cleanup, retirement_work_pending,
-    note_process_exit_status, pager_vma_regions_for_process, parent_process_id_of, process_generation_by_pid,
+    note_process_exit_status, pending_exit_status_of, try_claim_process_termination,
+    pager_vma_regions_for_process, parent_process_id_of, process_generation_by_pid,
     publish_inherited_pager_vma_for_process, publish_inherited_pager_vmas_for_process,
     publish_pager_vma_for_process, publish_resident_pager_vma_for_process,
     queue_linux_process_sigchld, queue_linux_process_signal, queue_linux_signal,
@@ -110,7 +120,8 @@ pub use self::current::{
     with_current_mm, with_current_process_credentials, with_current_process_state,
     with_current_user_linux_state_mut,
     with_current_user_process_and_linux_thread_state_mut, with_current_user_process_state,
-    with_current_user_process_state_mut, with_fork_parent_state, with_fork_parent_vfork_state, with_pager_region_range_held,
+    with_current_user_process_state_mut, with_fork_parent_state, with_fork_parent_state_split,
+    with_fork_parent_vfork_state, with_fork_parent_vfork_state_split, with_pager_region_range_held,
     with_process_state_by_pid,
     with_process_state_by_pid_mut, with_process_state_for_teardown_mut, with_process_state_by_generation_mut, ExecRefusal, PagerChargeSnapshot,
 };
@@ -145,7 +156,8 @@ pub use self::pager_vma::{
 };
 pub use self::process_table::{
     cancel_spawn as cancel_process_spawn, reserve_spawn as reserve_process_spawn,
-    reserve_spawn_in as reserve_process_spawn_in, ProcessIdentity, SpawnReservation,
+    reserve_spawn_in as reserve_process_spawn_in, ProcessIdentity, ProcessTerminationClaim,
+    SpawnReservation,
 };
 pub use self::process_table::jobs::{
     job_admits_process, job_collect_members, job_create_child, job_create_application_realm,

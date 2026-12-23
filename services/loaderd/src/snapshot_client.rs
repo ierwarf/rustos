@@ -150,14 +150,13 @@ pub(super) struct Ticket {
 impl Ticket {
     fn ready_local(
         snapshot: ImmutableFileSnapshot,
-        notify_endpoint: u64,
         deadline: AbsoluteDeadline,
         path: &str,
     ) -> Self {
         let bytes = snapshot.file_bytes;
-        if notify_endpoint != 0 {
-            let _ = rustos_svc_runtime::ipc::notify_endpoint(notify_endpoint);
-        }
+        // Do not notify here: `wait_for_snapshot` polls local tickets
+        // immediately and `image_staging` advances them inline, so notifying
+        // would leave a stale latch on hybrid local-main/remote-interp execs.
         Self {
             state: TicketState::Local(Some(snapshot)),
             deadline,
@@ -179,7 +178,7 @@ impl Ticket {
         let tried_local = is_tmpfs_candidate(path, target_pid);
         if tried_local {
             match try_open_tmpfs_snapshot(path, target_pid, dirfd, deadline) {
-                Ok(snapshot) => return Ok(Some(Self::ready_local(snapshot, notify_endpoint, deadline, path))),
+                Ok(snapshot) => return Ok(Some(Self::ready_local(snapshot, deadline, path))),
                 Err(EOPNOTSUPP) => {}
                 Err(errno) => return Err(errno),
             }
@@ -199,7 +198,7 @@ impl Ticket {
             SnapshotReply::Pending { id, .. } => id,
             SnapshotReply::Failed(EOPNOTSUPP) if !tried_local => {
                 match try_open_tmpfs_snapshot(path, target_pid, dirfd, deadline) {
-                    Ok(snapshot) => return Ok(Some(Self::ready_local(snapshot, notify_endpoint, deadline, path))),
+                    Ok(snapshot) => return Ok(Some(Self::ready_local(snapshot, deadline, path))),
                     Err(errno) => return Err(errno),
                 }
             }

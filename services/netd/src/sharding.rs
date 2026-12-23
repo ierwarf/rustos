@@ -1006,11 +1006,85 @@ impl PostUnlockSignals {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingRetireState {
+    InFlight,
+    Retry,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RetryClaim {
+    Absent,
+    InFlight,
+    Claimed,
+}
+
+/// Tracks socket tokens whose live directory/shard entry has already been
+/// removed (freeing `MAX_INET_SOCKETS`/`MAX_NETLINK_SOCKETS` capacity
+/// immediately) while `provider_accounting::retire_final` is in flight or
+/// awaiting retry after a transient failure.
+#[derive(Default)]
+pub(super) struct PendingRetirements {
+    tokens: Mutex<HashMap<u64, PendingRetireState>>,
+}
+
+impl PendingRetirements {
+    pub(super) fn contains(&self, token: u64) -> bool {
+        self.tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&token)
+    }
+
+    pub(super) fn mark_in_flight(&self, token: u64) {
+        self.tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(token, PendingRetireState::InFlight);
+    }
+
+    pub(super) fn claim_retry(&self, token: u64) -> RetryClaim {
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        match tokens.get_mut(&token) {
+            None => RetryClaim::Absent,
+            Some(PendingRetireState::InFlight) => RetryClaim::InFlight,
+            Some(state @ PendingRetireState::Retry) => {
+                *state = PendingRetireState::InFlight;
+                RetryClaim::Claimed
+            }
+        }
+    }
+
+    pub(super) fn finish_retire(
+        &self,
+        token: u64,
+        retire: impl FnOnce(u64) -> Result<(), i32>,
+    ) -> Result<i32, i32> {
+        match retire(token) {
+            Ok(()) => {
+                self.tokens
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&token);
+                Ok(0)
+            }
+            Err(errno) => {
+                self.tokens
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(token, PendingRetireState::Retry);
+                Err(errno)
+            }
+        }
+    }
+}
+
 pub(super) struct ShardCluster {
     pub(super) shards: Vec<NetShard>,
     pub(super) directory: SocketDirectory,
     pub(super) ports: PortRegistry,
     pub(super) flow_routes: FlowRouteTable,
+    pub(super) pending_retires: PendingRetirements,
     pub(super) ext_tx_queue: Mutex<VecDeque<ExternalTxFrame>>,
 }
 
@@ -1027,6 +1101,7 @@ impl ShardCluster {
             directory: SocketDirectory::new(),
             ports: PortRegistry::new(),
             flow_routes: FlowRouteTable::new(),
+            pending_retires: PendingRetirements::default(),
             ext_tx_queue: Mutex::new(VecDeque::new()),
         }
     }

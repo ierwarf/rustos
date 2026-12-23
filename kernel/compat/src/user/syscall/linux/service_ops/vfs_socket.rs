@@ -42,6 +42,7 @@ mod netd_refs;
 mod ref_count;
 use ref_count::RefCount;
 pub(super) use netd_refs::{pin as pin_netd_socket_ref, release as release_netd_socket_ref};
+pub(crate) use netd_refs::wait_for_pending_closes_on_enfile;
 pub(in crate::user::syscall::linux) use netd_refs::{
     cancel_initial as cancel_initial_netd_socket_ref,
     is_live as live_netd_socket_ref,
@@ -51,24 +52,70 @@ pub(in crate::user::syscall::linux) use netd_refs::{
     reserve_initial as reserve_initial_netd_socket_ref,
 };
 
+const REMOTE_VFS_NO_SLOT: u16 = u16::MAX;
+const _: () = assert!(REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY.is_power_of_two());
+const _: () = assert!(REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RemoteVfsMeta {
+    durable_epoch: u64,
+    is_render: bool,
+    is_inotify: bool,
+}
+
+impl RemoteVfsMeta {
+    const EMPTY: Self = Self {
+        durable_epoch: 0,
+        is_render: false,
+        is_inotify: false,
+    };
+}
+
 #[derive(Clone, Copy)]
 struct RemoteVfsRefSlot {
     remote_id: u64,
-    state: u8,
+    durable_epoch: u64,
+    next: u16,
+    flags: u8,
 }
 
 impl RemoteVfsRefSlot {
     const EMPTY: Self = Self {
         remote_id: 0,
-        state: 0,
+        durable_epoch: 0,
+        next: REMOTE_VFS_NO_SLOT,
+        flags: 0,
     };
 
-    const OCCUPIED: u8 = 1;
-    const TOMBSTONE: u8 = 2;
+    const FLAG_OCCUPIED: u8 = 1 << 0;
+    const FLAG_RENDER: u8 = 1 << 1;
+    const FLAG_INOTIFY: u8 = 1 << 2;
+
+    fn flags_for(meta: RemoteVfsMeta) -> u8 {
+        let mut flags = Self::FLAG_OCCUPIED;
+        if meta.is_render {
+            flags |= Self::FLAG_RENDER;
+        }
+        if meta.is_inotify {
+            flags |= Self::FLAG_INOTIFY;
+        }
+        flags
+    }
+
+    const fn meta(self) -> RemoteVfsMeta {
+        RemoteVfsMeta {
+            durable_epoch: self.durable_epoch,
+            is_render: self.flags & Self::FLAG_RENDER != 0,
+            is_inotify: self.flags & Self::FLAG_INOTIFY != 0,
+        }
+    }
 }
 
 struct RemoteVfsRefRegistry {
     slots: [RemoteVfsRefSlot; REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY],
+    buckets: [u16; REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY],
+    free_head: u16,
+    next_unused: usize,
     len: usize,
 }
 
@@ -76,6 +123,9 @@ impl RemoteVfsRefRegistry {
     const fn new() -> Self {
         Self {
             slots: [RemoteVfsRefSlot::EMPTY; REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY],
+            buckets: [REMOTE_VFS_NO_SLOT; REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY],
+            free_head: REMOTE_VFS_NO_SLOT,
+            next_unused: 0,
             len: 0,
         }
     }
@@ -91,57 +141,52 @@ impl RemoteVfsRefRegistry {
     }
 
     fn find_index(&self, remote_id: u64) -> Option<usize> {
-        let start = Self::probe_start(remote_id);
-        for offset in 0..REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY {
-            let index = (start + offset) & (REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY - 1);
-            let slot = self.slots[index];
-            if slot.state == 0 {
-                return None;
+        let mut index = self.buckets[Self::probe_start(remote_id)];
+        while index != REMOTE_VFS_NO_SLOT {
+            let slot = self.slots[index as usize];
+            debug_assert!(slot.flags & RemoteVfsRefSlot::FLAG_OCCUPIED != 0);
+            if slot.remote_id == remote_id {
+                return Some(index as usize);
             }
-            if slot.state == RemoteVfsRefSlot::OCCUPIED && slot.remote_id == remote_id {
-                return Some(index);
-            }
+            index = slot.next;
         }
         None
     }
 
-    fn insert(&mut self, remote_id: u64) -> Result<(), i64> {
+    fn insert_with_meta(&mut self, remote_id: u64, meta: RemoteVfsMeta) -> Result<(), i64> {
+        if remote_id == 0 {
+            return Err(LINUX_EINVAL);
+        }
         if self.find_index(remote_id).is_some() {
             return Err(LINUX_EEXIST);
         }
         if self.len == REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY {
             return Err(LINUX_ENOSPC);
         }
-        let start = Self::probe_start(remote_id);
-        let mut first_tombstone = None;
-        for offset in 0..REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY {
-            let index = (start + offset) & (REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY - 1);
-            let slot = self.slots[index];
-            if slot.state == RemoteVfsRefSlot::OCCUPIED {
-                if slot.remote_id == remote_id {
-                    return Err(LINUX_EEXIST);
-                }
-                continue;
-            }
-            if slot.state == RemoteVfsRefSlot::TOMBSTONE {
-                first_tombstone.get_or_insert(index);
-                continue;
-            }
-            self.publish_slot(first_tombstone.unwrap_or(index), remote_id);
-            return Ok(());
-        }
-
-        if let Some(target) = first_tombstone {
-            self.publish_slot(target, remote_id);
-            return Ok(());
-        }
-        Err(LINUX_ENOSPC)
-    }
-
-    fn publish_slot(&mut self, index: usize, remote_id: u64) {
+        let index = if self.free_head != REMOTE_VFS_NO_SLOT {
+            let index = self.free_head as usize;
+            self.free_head = self.slots[index].next;
+            index
+        } else {
+            let index = self.next_unused;
+            assert!(
+                index < REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY,
+                "occupied + free slots account for fixed storage"
+            );
+            self.next_unused += 1;
+            index
+        };
+        let bucket = Self::probe_start(remote_id);
         REMOTE_VFS_REF_COUNTS[index].initialize_locked();
-        self.slots[index] = RemoteVfsRefSlot { remote_id, state: RemoteVfsRefSlot::OCCUPIED };
+        self.slots[index] = RemoteVfsRefSlot {
+            remote_id,
+            durable_epoch: meta.durable_epoch,
+            next: self.buckets[bucket],
+            flags: RemoteVfsRefSlot::flags_for(meta),
+        };
+        self.buckets[bucket] = index as u16;
         self.len += 1;
+        Ok(())
     }
 
     fn acquire(&self, remote_id: u64) -> Result<usize, i64> {
@@ -149,17 +194,38 @@ impl RemoteVfsRefRegistry {
         REMOTE_VFS_REF_COUNTS[index].acquire_locked().then_some(index).ok_or(LINUX_EOVERFLOW)
     }
 
-    fn release(&mut self, remote_id: u64) -> Result<bool, i64> {
+    fn release_with_meta(&mut self, remote_id: u64) -> Result<Option<RemoteVfsMeta>, i64> {
         let index = self.find_index(remote_id).ok_or(LINUX_EBADF)?;
         if !REMOTE_VFS_REF_COUNTS[index].release_locked().ok_or(LINUX_ESTALE)? {
-            return Ok(false);
+            return Ok(None);
+        }
+        // Unlink immediately from the bucket chain and return the stable slot
+        // to `free_head` so open/close churn never accumulates tombstones and
+        // live `RemoteVfsRefGuard` slot indices never move.
+        let slot = self.slots[index];
+        let meta = slot.meta();
+        let bucket = Self::probe_start(remote_id);
+        let next = slot.next;
+        if self.buckets[bucket] == index as u16 {
+            self.buckets[bucket] = next;
+        } else {
+            let mut previous = self.buckets[bucket];
+            loop {
+                assert!(previous != REMOTE_VFS_NO_SLOT, "occupied slot belongs to its bucket chain");
+                if self.slots[previous as usize].next == index as u16 {
+                    self.slots[previous as usize].next = next;
+                    break;
+                }
+                previous = self.slots[previous as usize].next;
+            }
         }
         self.slots[index] = RemoteVfsRefSlot {
-            state: RemoteVfsRefSlot::TOMBSTONE,
+            next: self.free_head,
             ..RemoteVfsRefSlot::EMPTY
         };
+        self.free_head = index as u16;
         self.len -= 1;
-        Ok(true)
+        Ok(Some(meta))
     }
 }
 
@@ -175,27 +241,93 @@ static REMOTE_VFS_DESCRIPTOR_REFS: TrackedSpinLock<
     { LockClass::RemoteVfsRegistry as u8 },
 > = TrackedSpinLock::new(RemoteVfsRefRegistry::new());
 
-fn register_remote_vfs_open_description(remote_id: u64) -> Result<(), i64> {
+fn register_remote_vfs_open_description_meta(
+    remote_id: u64,
+    durable_epoch: u64,
+    is_render: bool,
+    is_inotify: bool,
+) -> Result<(), i64> {
     if remote_id == 0 {
         return Err(LINUX_EINVAL);
     }
-    REMOTE_VFS_DESCRIPTOR_REFS.lock().insert(remote_id)
+    REMOTE_VFS_DESCRIPTOR_REFS.lock().insert_with_meta(
+        remote_id,
+        RemoteVfsMeta {
+            durable_epoch,
+            is_render,
+            is_inotify,
+        },
+    )
+}
+
+#[cfg(test)]
+fn register_remote_vfs_open_description(remote_id: u64) -> Result<(), i64> {
+    register_remote_vfs_open_description_meta(remote_id, 0, false, false)
 }
 
 fn acquire_remote_vfs_descriptor_ref(remote_id: u64) -> Result<(), i64> {
     pin_remote_vfs_descriptor_ref(remote_id).map(|_| ())
 }
 
+fn acquire_remote_vfs_descriptor_refs_batch(remote_ids: &[u64]) -> Result<(), i64> {
+    if remote_ids.is_empty() {
+        return Ok(());
+    }
+    let mut final_releases: Vec<(u64, RemoteVfsMeta)> = Vec::new();
+    let result = {
+        let mut registry = REMOTE_VFS_DESCRIPTOR_REFS.lock();
+        let mut err = None;
+        for (idx, &remote_id) in remote_ids.iter().enumerate() {
+            if let Err(errno) = registry.acquire(remote_id) {
+                for &prev_id in &remote_ids[..idx] {
+                    if let Ok(Some(meta)) = registry.release_with_meta(prev_id) {
+                        final_releases.push((prev_id, meta));
+                    }
+                }
+                err = Some(errno);
+                break;
+            }
+        }
+        err.map_or(Ok(()), Err)
+    };
+    if !final_releases.is_empty() {
+        let mut need_render_reap = false;
+        for (prev_id, meta) in final_releases {
+            let (_, reap) = finish_remote_vfs_final_release(
+                prev_id,
+                meta,
+                0,
+                false,
+                false,
+                CloseMode::Deferred,
+                None,
+                false,
+            );
+            need_render_reap |= reap;
+        }
+        if need_render_reap {
+            crate::user::sysops::render_node::reap_closed();
+        }
+    }
+    result
+}
+
 fn pin_remote_vfs_descriptor_ref(remote_id: u64) -> Result<usize, i64> {
     REMOTE_VFS_DESCRIPTOR_REFS.lock().acquire(remote_id)
 }
 
-fn release_remote_vfs_descriptor_ref(remote_id: u64) -> Result<bool, i64> {
-    let released = REMOTE_VFS_DESCRIPTOR_REFS.lock().release(remote_id)?;
-    if released {
+#[cfg(test)]
+fn release_remote_vfs_descriptor_ref_meta(remote_id: u64) -> Result<Option<RemoteVfsMeta>, i64> {
+    let released = REMOTE_VFS_DESCRIPTOR_REFS.lock().release_with_meta(remote_id)?;
+    if released.is_some() {
         crate::vfs_clean_cache::unbind_remote(remote_id);
     }
     Ok(released)
+}
+
+#[cfg(test)]
+fn release_remote_vfs_descriptor_ref(remote_id: u64) -> Result<bool, i64> {
+    release_remote_vfs_descriptor_ref_meta(remote_id).map(|meta| meta.is_some())
 }
 
 fn call_remote_vfs_open_and_check(
@@ -343,7 +475,12 @@ fn install_remote_vfs_response(
         let _ = call_vfs_remote_close_bounded(remote_id);
         return Err(LINUX_EOPNOTSUPP);
     }
-    if let Err(errno) = register_remote_vfs_open_description(remote_id) {
+    if let Err(errno) = register_remote_vfs_open_description_meta(
+        remote_id,
+        vfsd_epoch,
+        is_render,
+        kind == multitask::RemoteVfsHandleKind::Inotify,
+    ) {
         // EEXIST is a capability collision and must not close the already
         // tracked description. Other local admission failures retire the new
         // provider object so they cannot leak it.
@@ -403,9 +540,6 @@ fn install_remote_vfs_response(
         }
         failed => {
             drop(registered);
-            if is_render {
-                crate::user::sysops::render_node::reap_closed();
-            }
             Err(if failed.is_none() { LINUX_EINVAL } else { LINUX_EMFILE })
         }
     }
@@ -439,33 +573,18 @@ pub fn syscall_linux_vfs_close(fd: u64) -> u64 {
         if !release_now {
             return Ok(());
         }
-        if let multitask::KernelHandle::RemoteVfs(remote) = &closed_handle {
-            let id = remote.remote_id();
-            let is_render = crate::user::sysops::render_node::is_render_handle(remote);
-            let is_inotify = remote.kind() == multitask::RemoteVfsHandleKind::Inotify;
-            if release_remote_vfs_descriptor_ref(id)? {
-                if is_inotify {
-                    let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
-                    super::super::kernel_vfs::inotify::remove_instance(epoch, id);
-                }
-                // Path-backed files can be renamed only after vfsd retires
-                // the old description. Unlike background exit cleanup, the
-                // explicit close must acknowledge that mutation to the caller.
-                let mut request = new_vfs_request(VFS_IPC_OP_CLOSE);
-                request.remote_id = id;
-                let result = call_vfs_ipc_request(&request).and_then(|r| ensure_vfs_status(&r));
-                purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, id);
-                drop(closed_handle);
-                if is_render {
-                    crate::user::sysops::render_node::reap_closed();
-                }
-                vfs_outer_timing_finish(VFS_IPC_OP_CLOSE, id, timing);
-                return result;
-            }
-            return Ok(());
+        let timing_id = match &closed_handle {
+            multitask::KernelHandle::RemoteVfs(remote) => Some(remote.remote_id()),
+            _ => None,
+        };
+        let result = retire_descriptor_handles(
+            core::iter::once(closed_handle),
+            CloseMode::Explicit,
+        );
+        if let Some(id) = timing_id {
+            vfs_outer_timing_finish(VFS_IPC_OP_CLOSE, id, timing);
         }
-        release_closed_handles(core::iter::once(closed_handle));
-        Ok(())
+        result
     })())
 }
 
@@ -1035,7 +1154,13 @@ pub fn syscall_linux_vfs_read(fd: u64, user_ptr: u64, user_len: u64) -> u64 {
                     }
                 }
                 if remote.kind() == multitask::RemoteVfsHandleKind::Inotify {
-                    return read_inotify_vfs(fd, remote.remote_id(), user_ptr, user_len);
+                    return read_inotify_vfs(
+                        fd,
+                        remote.remote_id(),
+                        remote.durable_epoch(),
+                        user_ptr,
+                        user_len,
+                    );
                 }
                 read_remote_vfs_with_pin(fd, &remote, user_ptr, user_len, None, pin)
             }
@@ -2208,10 +2333,6 @@ pub(super) fn validate_memfd_reopen_flags(
 }
 
 
-fn call_vfs_remote_close(remote_id: u64) -> Result<(), i64> {
-    call_vfs_remote_close_bounded(remote_id)
-}
-
 pub(super) fn call_vfs_remote_close_bounded(remote_id: u64) -> Result<(), i64> {
     let mut request = new_vfs_request(VFS_IPC_OP_CLOSE);
     request.remote_id = remote_id;
@@ -2966,11 +3087,27 @@ fn service_handle_refs_from_table(handles: &multitask::HandleTable) -> Vec<Servi
         .collect()
 }
 
+#[cfg(test)]
 fn service_handle_refs_from_handles(handles: &[multitask::KernelHandle]) -> Vec<ServiceHandleRef> {
     handles
         .iter()
         .filter_map(service_handle_ref_for_handle)
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CloseMode {
+    /// Explicit `close(2)`: propagates `vfsd`'s close reply status and uses
+    /// the standard RPC timeout.
+    Explicit,
+    /// Deferred/implicit teardown (`dup2` replacement, `close_range`, exit,
+    /// rollback, or guard drop): uses the bounded interactive close rail.
+    Deferred,
+}
+
+enum RetireItem {
+    Handle(multitask::KernelHandle),
+    Ref(ServiceHandleRef),
 }
 
 pub fn acquire_cloned_service_handle_refs(
@@ -2981,34 +3118,213 @@ pub fn acquire_cloned_service_handle_refs(
     // close/reuse an fd in between and redirect the provider refs to a
     // different open description than the one installed in the child.
     let refs = service_handle_refs_from_table(child_state.handles());
-    let mut acquired = Vec::with_capacity(refs.len());
-    for handle_ref in refs {
-        if let Err(errno) = acquire_service_handle_ref(&handle_ref) {
-            release_service_handle_refs(&acquired);
+    let remote_ids: Vec<u64> = refs
+        .iter()
+        .filter_map(|handle_ref| match handle_ref {
+            ServiceHandleRef::RemoteVfs(remote_id) => Some(*remote_id),
+            _ => None,
+        })
+        .collect();
+    acquire_remote_vfs_descriptor_refs_batch(&remote_ids)?;
+    let mut acquired_non_remote = Vec::with_capacity(refs.len().saturating_sub(remote_ids.len()));
+    for handle_ref in &refs {
+        if matches!(handle_ref, ServiceHandleRef::RemoteVfs(_)) {
+            continue;
+        }
+        if let Err(errno) = acquire_service_handle_ref(handle_ref) {
+            release_service_handle_refs(&acquired_non_remote);
+            let remote_refs: Vec<ServiceHandleRef> = remote_ids
+                .iter()
+                .copied()
+                .map(ServiceHandleRef::RemoteVfs)
+                .collect();
+            release_service_handle_refs(&remote_refs);
             return Err(errno);
         }
-        acquired.push(handle_ref);
+        acquired_non_remote.push(handle_ref.clone());
     }
-    Ok(acquired)
+    Ok(refs)
+}
+
+pub(super) fn retire_descriptor_handles(
+    handles: impl IntoIterator<Item = multitask::KernelHandle>,
+    mode: CloseMode,
+) -> Result<(), i64> {
+    let worklist: Vec<RetireItem> = handles.into_iter().map(RetireItem::Handle).collect();
+    if worklist.is_empty() {
+        return Ok(());
+    }
+    retire_worklist(worklist, mode)
+}
+
+fn retire_service_handle_refs(refs: &[ServiceHandleRef], mode: CloseMode) -> Result<(), i64> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let worklist: Vec<RetireItem> = refs.iter().cloned().map(RetireItem::Ref).collect();
+    retire_worklist(worklist, mode)
+}
+
+fn retire_worklist(mut worklist: Vec<RetireItem>, mode: CloseMode) -> Result<(), i64> {
+    let mut first_result = Ok(());
+    let mut need_render_reap = false;
+    let mut closed_consoles: Vec<multitask::ConsoleHandle> = Vec::new();
+    let reap_now = matches!(mode, CloseMode::Explicit);
+    while let Some(item) = worklist.pop() {
+        match item {
+            RetireItem::Handle(handle) => {
+                if let Some(effects) = handle.release_local_descriptor_ref() {
+                    let drained = super::local_fd::settle_release_effects(effects);
+                    for passed in drained.iter() {
+                        worklist.push(RetireItem::Handle(passed.handle().clone()));
+                    }
+                    drop(drained);
+                    continue;
+                }
+                match handle {
+                    multitask::KernelHandle::InetSocket(socket) => {
+                        netd_refs::release(socket.token_id());
+                    }
+                    multitask::KernelHandle::RemoteVfs(remote) => {
+                        let id = remote.remote_id();
+                        let known_epoch = remote.durable_epoch();
+                        let is_render = crate::user::sysops::render_node::is_render_handle(&remote);
+                        let is_inotify = remote.kind() == multitask::RemoteVfsHandleKind::Inotify;
+                        let (res, reap) = retire_remote_vfs_inner(
+                            id,
+                            known_epoch,
+                            is_render,
+                            is_inotify,
+                            mode,
+                            Some(multitask::KernelHandle::RemoteVfs(remote)),
+                            reap_now,
+                        );
+                        if first_result.is_ok() && res.is_err() {
+                            first_result = res;
+                        }
+                        need_render_reap |= reap;
+                    }
+                    multitask::KernelHandle::Device(device)
+                        if device.device_id() == kernel_object::api::device::DeviceId::Input =>
+                    {
+                        if super::super::broker_ops::waitset_broker_ops::release_input_open_description(
+                            device.token_id(),
+                        ) == Ok(true)
+                        {
+                            purge_kernel_epoll_object(WAITSET_PROVIDER_INPUTD, device.token_id());
+                        }
+                    }
+                    multitask::KernelHandle::Console(console) => {
+                        // `HandleTable::close*` already decremented the console
+                        // open-description refcount; only purge epoll on final ref.
+                        closed_consoles.push(console);
+                    }
+                    _ => {}
+                }
+            }
+            RetireItem::Ref(handle_ref) => match handle_ref {
+                ServiceHandleRef::Socket(token) => {
+                    netd_refs::release(token);
+                }
+                ServiceHandleRef::RemoteVfs(remote_id) => {
+                    let (res, reap) = retire_remote_vfs_inner(
+                        remote_id, 0, false, false, mode, None, reap_now,
+                    );
+                    if first_result.is_ok() && res.is_err() {
+                        first_result = res;
+                    }
+                    need_render_reap |= reap;
+                }
+                ServiceHandleRef::Epoll(epoll) => {
+                    let drained = super::local_fd::settle_release_effects(
+                        epoll.release_descriptor_reference_effects(),
+                    );
+                    debug_assert!(drained.is_empty(), "epoll release must not drain passed handles");
+                }
+                ServiceHandleRef::Input(token) => {
+                    if super::super::broker_ops::waitset_broker_ops::release_input_open_description(
+                        token,
+                    ) == Ok(true)
+                    {
+                        purge_kernel_epoll_object(WAITSET_PROVIDER_INPUTD, token);
+                    }
+                }
+                ServiceHandleRef::Pipe(pipe) => {
+                    let drained = super::local_fd::settle_release_effects(
+                        pipe.release_descriptor_reference_effects(),
+                    );
+                    debug_assert!(drained.is_empty(), "pipe release must not drain passed handles");
+                }
+                ServiceHandleRef::EventFd(eventfd) => {
+                    let drained = super::local_fd::settle_release_effects(
+                        eventfd.release_descriptor_reference_effects(),
+                    );
+                    debug_assert!(
+                        drained.is_empty(),
+                        "eventfd release must not drain passed handles"
+                    );
+                }
+                ServiceHandleRef::SyncFile(fence) => {
+                    let drained = super::local_fd::settle_release_effects(
+                        fence.release_descriptor_reference_effects(),
+                    );
+                    debug_assert!(
+                        drained.is_empty(),
+                        "sync_file release must not drain passed handles"
+                    );
+                }
+                ServiceHandleRef::TimerFd(timerfd) => {
+                    let drained = super::local_fd::settle_release_effects(
+                        timerfd.release_descriptor_reference_effects(),
+                    );
+                    debug_assert!(
+                        drained.is_empty(),
+                        "timerfd release must not drain passed handles"
+                    );
+                }
+                ServiceHandleRef::UnixSocket(sock) => {
+                    let drained = super::local_fd::settle_release_effects(
+                        sock.release_descriptor_reference_effects(),
+                    );
+                    for passed in drained.iter() {
+                        worklist.push(RetireItem::Handle(passed.handle().clone()));
+                    }
+                    drop(drained);
+                }
+            },
+        }
+    }
+    if !closed_consoles.is_empty() {
+        purge_closed_console_handles(closed_consoles, true);
+    }
+    if need_render_reap {
+        crate::user::sysops::render_node::reap_closed();
+    }
+    first_result
 }
 
 pub fn release_closed_handles(handles: impl IntoIterator<Item = multitask::KernelHandle>) {
-    let closed: Vec<multitask::KernelHandle> = handles.into_iter().collect();
-    if closed.is_empty() {
-        return;
-    }
-    let refs = service_handle_refs_from_handles(&closed);
-    release_service_handle_refs_bounded(&refs);
-    purge_closed_console_handles(
-        closed
+    let _ = retire_descriptor_handles(handles, CloseMode::Deferred);
+}
+
+pub fn release_closed_handle_report(report: kernel_ps::user::handles::HandleReleaseReport) {
+    let kernel_ps::user::handles::HandleReleaseReport {
+        closed,
+        final_consoles,
+    } = report;
+    if !closed.is_empty() {
+        let worklist: Vec<RetireItem> = closed
             .into_iter()
-            .filter_map(|handle| match handle {
-                multitask::KernelHandle::Console(console) => Some(console),
-                _ => None,
-            })
-            .collect(),
-        true,
-    );
+            .filter(|handle| !matches!(handle, multitask::KernelHandle::Console(_)))
+            .map(RetireItem::Handle)
+            .collect();
+        if !worklist.is_empty() {
+            let _ = retire_worklist(worklist, CloseMode::Deferred);
+        }
+    }
+    for token in final_consoles {
+        purge_kernel_epoll_object(WAITSET_PROVIDER_SESSIOND, token);
+    }
 }
 
 pub fn release_all_service_handle_refs(process_id: u64) {
@@ -3019,17 +3335,28 @@ pub fn release_all_service_handle_refs(process_id: u64) {
     // visibility; the teardown accessor is the one path that still reaches the
     // handle table, so every open-description reference is released exactly
     // once here instead of leaking with the process object.
-    let closed = multitask::with_process_state_for_teardown_mut(process_id, |state| {
-        let mut closed = state.handles_mut().close_all();
-        closed.append(&mut state.take_deferred_fork_handle_drops());
-        closed
+    let (report, deferred) = multitask::with_process_state_for_teardown_mut(process_id, |state| {
+        let report = state.handles_mut().close_all_with_report();
+        let deferred = state.take_deferred_fork_handle_drops();
+        (report, deferred)
     })
-    .unwrap_or_default();
+    .unwrap_or_else(|| {
+        (
+            kernel_ps::user::handles::HandleReleaseReport {
+                closed: Vec::new(),
+                final_consoles: Vec::new(),
+            },
+            Vec::new(),
+        )
+    });
     // Derive provider releases from the exact handles removed under the
     // process-state mutation. A pre-close snapshot races dup/close/fd reuse
     // and can release the wrong service object or leak the one actually
     // removed during exit.
-    release_closed_handles(closed);
+    release_closed_handle_report(report);
+    if !deferred.is_empty() {
+        release_closed_handles(deferred);
+    }
 }
 
 pub fn purge_closed_console_handles(handles: Vec<multitask::ConsoleHandle>, _bounded: bool) {
@@ -3045,74 +3372,82 @@ pub fn purge_closed_console_handles(handles: Vec<multitask::ConsoleHandle>, _bou
     }
 }
 
-fn release_remote_vfs_handle(remote_id: u64, bounded: bool) {
-    if release_remote_vfs_descriptor_ref(remote_id) == Ok(true) {
-        if super::super::kernel_vfs::inotify::has_instances() {
-            let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
-            super::super::kernel_vfs::inotify::remove_instance(epoch, remote_id);
-        }
-        let _ = if bounded {
-            call_vfs_remote_close_bounded(remote_id)
+fn finish_remote_vfs_final_release(
+    remote_id: u64,
+    meta: RemoteVfsMeta,
+    known_epoch: u64,
+    known_render: bool,
+    known_inotify: bool,
+    mode: CloseMode,
+    handle_to_drop: Option<multitask::KernelHandle>,
+    reap_render_now: bool,
+) -> (Result<(), i64>, bool) {
+    crate::vfs_clean_cache::unbind_remote(remote_id);
+    let is_render = known_render || meta.is_render;
+    let is_inotify = known_inotify || meta.is_inotify;
+    if is_inotify || super::super::kernel_vfs::inotify::has_instances() {
+        let epoch = if meta.durable_epoch != 0 {
+            meta.durable_epoch
         } else {
-            call_vfs_remote_close(remote_id)
+            known_epoch
         };
-        purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, remote_id);
+        super::super::kernel_vfs::inotify::remove_instance(epoch, remote_id);
     }
+    let result = match mode {
+        CloseMode::Explicit => {
+            // Path-backed files can be renamed only after vfsd retires
+            // the old description. Unlike background exit cleanup, the
+            // explicit close must acknowledge that mutation to the caller.
+            let mut request = new_vfs_request(VFS_IPC_OP_CLOSE);
+            request.remote_id = remote_id;
+            call_vfs_ipc_request(&request).and_then(|r| ensure_vfs_status(&r))
+        }
+        CloseMode::Deferred => call_vfs_remote_close_bounded(remote_id),
+    };
+    purge_kernel_epoll_object(WAITSET_PROVIDER_VFSD, remote_id);
+    drop(handle_to_drop);
+    if is_render && reap_render_now {
+        crate::user::sysops::render_node::reap_closed();
+    }
+    (result, is_render && !reap_render_now)
 }
 
-fn release_service_handle_refs_inner(refs: &[ServiceHandleRef], bounded: bool) {
-    let mut worklist: Vec<ServiceHandleRef> = refs.to_vec();
-    while let Some(handle_ref) = worklist.pop() {
-        match handle_ref {
-            ServiceHandleRef::Socket(token) => {
-                netd_refs::release(token);
-            }
-            ServiceHandleRef::RemoteVfs(remote_id) => release_remote_vfs_handle(remote_id, bounded),
-            ServiceHandleRef::Epoll(epoll) => {
-                if epoll.release_descriptor_reference() {
-                    retire_kernel_epoll(epoll.token_id());
-                }
-            }
-            ServiceHandleRef::Input(token) => {
-                if super::super::broker_ops::waitset_broker_ops::release_input_open_description(
-                    token,
-                ) == Ok(true)
-                {
-                    purge_kernel_epoll_object(WAITSET_PROVIDER_INPUTD, token);
-                }
-            }
-            ServiceHandleRef::Pipe(pipe) => super::local_fd::release_pipe(&pipe, bounded),
-            ServiceHandleRef::EventFd(eventfd) => {
-                super::local_fd::release_eventfd(&eventfd, bounded)
-            }
-            ServiceHandleRef::SyncFile(fence) => super::local_fd::release_sync_file(&fence, bounded),
-            ServiceHandleRef::TimerFd(timerfd) => {
-                super::local_fd::release_timerfd(&timerfd, bounded)
-            }
-            ServiceHandleRef::UnixSocket(sock) => {
-                let (release, drained) = sock.release_descriptor_reference();
-                super::local_fd::settle_release(
-                    release,
-                    sock.epoll_registered(),
-                    sock.token_id(),
-                    bounded,
-                );
-                for passed in drained {
-                    if let Some(next_ref) = service_handle_ref_for_handle(passed.handle()) {
-                        worklist.push(next_ref);
-                    }
-                }
-            }
-        }
-    }
+fn retire_remote_vfs_inner(
+    remote_id: u64,
+    known_epoch: u64,
+    known_render: bool,
+    known_inotify: bool,
+    mode: CloseMode,
+    handle_to_drop: Option<multitask::KernelHandle>,
+    reap_render_now: bool,
+) -> (Result<(), i64>, bool) {
+    let meta = match REMOTE_VFS_DESCRIPTOR_REFS.lock().release_with_meta(remote_id) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return (Ok(()), false),
+        Err(errno) => return (Err(errno), false),
+    };
+    finish_remote_vfs_final_release(
+        remote_id,
+        meta,
+        known_epoch,
+        known_render,
+        known_inotify,
+        mode,
+        handle_to_drop,
+        reap_render_now,
+    )
+}
+
+fn release_remote_vfs_handle(remote_id: u64, _bounded: bool) {
+    let _ = retire_remote_vfs_inner(remote_id, 0, false, false, CloseMode::Deferred, None, true);
 }
 
 pub fn release_service_handle_refs(refs: &[ServiceHandleRef]) {
-    release_service_handle_refs_inner(refs, false);
+    let _ = retire_service_handle_refs(refs, CloseMode::Deferred);
 }
 
 pub fn release_service_handle_refs_bounded(refs: &[ServiceHandleRef]) {
-    release_service_handle_refs_inner(refs, true);
+    let _ = retire_service_handle_refs(refs, CloseMode::Deferred);
 }
 
 pub fn service_handle_ref_for_handle(handle: &multitask::KernelHandle) -> Option<ServiceHandleRef> {
@@ -3141,6 +3476,32 @@ pub fn service_handle_ref_for_handle(handle: &multitask::KernelHandle) -> Option
             Some(ServiceHandleRef::Input(device.token_id()))
         }
         _ => None,
+    }
+}
+
+pub(super) fn acquire_descriptor_ref_for_handle(
+    handle: &multitask::KernelHandle,
+) -> Result<(), i64> {
+    if let Some(acquired) = handle.try_acquire_local_descriptor_ref() {
+        return acquired.then_some(()).ok_or(LINUX_EBADF);
+    }
+    match handle {
+        multitask::KernelHandle::InetSocket(socket) => netd_refs::acquire(socket.token_id()),
+        multitask::KernelHandle::RemoteVfs(remote) => {
+            acquire_remote_vfs_descriptor_ref(remote.remote_id())
+        }
+        multitask::KernelHandle::Device(device)
+            if device.device_id() == kernel_object::api::device::DeviceId::Input =>
+        {
+            super::super::broker_ops::waitset_broker_ops::acquire_input_open_description(
+                device.token_id(),
+            )
+        }
+        multitask::KernelHandle::Console(console) => console
+            .try_acquire_descriptor_reference()
+            .then_some(())
+            .ok_or(LINUX_EBADF),
+        _ => Err(LINUX_EPERM),
     }
 }
 
@@ -3262,7 +3623,7 @@ pub fn syscall_linux_inotify_add_watch(fd: u64, pathname: u64, mask: u64) -> u64
             return Err(LINUX_EINVAL);
         }
         let path = copy_current_user_path(pathname, VFS_IPC_PATH_CAPACITY)?;
-        let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+        let epoch = remote.durable_epoch();
         if let Some(local) = super::super::kernel_vfs::try_inotify_add_watch(
             epoch,
             remote.remote_id(),
@@ -3289,7 +3650,7 @@ pub fn syscall_linux_inotify_rm_watch(fd: u64, wd: u64) -> u64 {
             return Err(LINUX_EINVAL);
         }
         if super::super::kernel_vfs::inotify::is_tmpfs_wd(wd_i32) {
-            let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+            let epoch = remote.durable_epoch();
             return super::super::kernel_vfs::inotify::rm_watch(epoch, remote.remote_id(), wd_i32);
         }
         call_vfs_fd_status(VFS_IPC_OP_INOTIFY_RM_WATCH, fd, remote.remote_id(), |request| {
@@ -3304,7 +3665,7 @@ pub(super) fn try_inotify_fionread(fd: u64, arg: u64) -> Option<u64> {
         return None;
     }
     Some(linux_unit_result((|| {
-        let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
+        let epoch = remote.durable_epoch();
         let local_bytes = super::super::kernel_vfs::inotify::pending_bytes(epoch, remote.remote_id());
         let mut request = new_vfs_request(VFS_IPC_OP_FCNTL);
         request.fd = fd;
@@ -3324,14 +3685,21 @@ impl Drop for WaitsetWaitersGuard {
     }
 }
 
-fn read_inotify_vfs(fd: u64, remote_id: u64, user_ptr: u64, user_len: u64) -> LinuxResult<u64> {
+fn read_inotify_vfs(
+    fd: u64,
+    remote_id: u64,
+    epoch: u64,
+    user_ptr: u64,
+    user_len: u64,
+) -> LinuxResult<u64> {
     let _pin = RemoteVfsRefGuard::acquire(fd, remote_id)?;
-    read_inotify_vfs_pinned(fd, remote_id, user_ptr, user_len)
+    read_inotify_vfs_pinned(fd, remote_id, epoch, user_ptr, user_len)
 }
 
 fn read_inotify_vfs_pinned(
     fd: u64,
     remote_id: u64,
+    epoch: u64,
     user_ptr: u64,
     user_len: u64,
 ) -> LinuxResult<u64> {
@@ -3356,7 +3724,6 @@ fn read_inotify_vfs_pinned(
         write_user_bytes_as(user_ptr, &response.payload[..count])?;
         Ok(count as u64)
     };
-    let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD).unwrap_or(0);
     let mut local_buf = [0_u8; 512];
     let local_cap = user_len.min(local_buf.len());
     loop {
@@ -3888,5 +4255,51 @@ fn read_socket_writev_payload(iov_ptr: u64, iovcnt: u64, datagram: bool) -> Resu
         if payload.len() == capacity { break; }
     }
     Ok(payload)
+}
+#[cfg(test)]
+mod remote_vfs_registry_tests {
+    use super::*;
+
+    #[test]
+    fn remote_vfs_registry_reuses_slots_without_tombstone_saturation() {
+        let base = 0x7e57_beef_0000_0000_u64;
+        {
+            let mut registry = REMOTE_VFS_DESCRIPTOR_REFS.lock();
+            let start_len = registry.len;
+            let start_next_unused = registry.next_unused;
+            for i in 1..=(REMOTE_VFS_OPEN_DESCRIPTION_CAPACITY as u64 + 1024) {
+                let id = base + i;
+                let expected = RemoteVfsMeta {
+                    durable_epoch: 100 + (i % 7),
+                    is_render: i % 3 == 0,
+                    is_inotify: i % 5 == 0,
+                };
+                assert_eq!(registry.insert_with_meta(id, expected), Ok(()));
+                assert!(registry.acquire(id).is_ok());
+                assert_eq!(registry.release_with_meta(id), Ok(None));
+                assert_eq!(registry.release_with_meta(id), Ok(Some(expected)));
+                assert_eq!(registry.find_index(id), None);
+            }
+            assert_eq!(registry.len, start_len);
+            assert!(
+                registry.next_unused <= start_next_unused + 1,
+                "free-list must reuse slots across > capacity open/close cycles"
+            );
+            assert_ne!(registry.free_head, REMOTE_VFS_NO_SLOT);
+        }
+
+        let ids = [base + 1, base + 2, base + 3];
+        for id in ids {
+            assert_eq!(register_remote_vfs_open_description_meta(id, 42, false, false), Ok(()));
+        }
+        assert_eq!(
+            acquire_remote_vfs_descriptor_refs_batch(&[ids[0], ids[1], base + 999_999, ids[2]]),
+            Err(LINUX_EBADF)
+        );
+        for id in ids {
+            assert_eq!(release_remote_vfs_descriptor_ref(id), Ok(true));
+            assert_eq!(release_remote_vfs_descriptor_ref(id), Err(LINUX_EBADF));
+        }
+    }
 }
 // RING3-MIGRATION-REFERENCE END: vfsd/netd fd-usercopy substrate exception.

@@ -44,6 +44,32 @@ use rewrite_epoch::{RangeRewrite, read_rewrite_epoch};
 pub use slot::PagerFaultInstallPermit;
 use slot::PublishedPagerVma;
 
+/// Notifies `RES_VMA_STABLE` strictly after a VMA writer lock (and any
+/// `RangeRewrite` / odd-sequence hold) has been dropped.
+pub(super) struct VmaStableNotify(bool);
+
+impl VmaStableNotify {
+    pub(super) const fn armed() -> Self {
+        Self(true)
+    }
+
+    /// Suppresses self-notification when a hold or batch aborted with
+    /// `PagerVmaError::Unstable` without committing state, so the caller waits
+    /// on the racing fault installer's `RES_VMA_STABLE` release instead of
+    /// waking itself immediately.
+    pub(super) fn disarm(&mut self) {
+        self.0 = false;
+    }
+}
+
+impl Drop for VmaStableNotify {
+    fn drop(&mut self) {
+        if self.0 {
+            super::resource_wait::notify_resource(super::resource_wait::RES_VMA_STABLE);
+        }
+    }
+}
+
 /// Hard per-process directory ceiling for pager VMAs, taken from the shared ABI.
 ///
 /// Matches Linux `vm.max_map_count` (`65536`). Each process's VMA slots grow
@@ -1312,10 +1338,17 @@ pub(super) fn publish_batch_for_policy(
         }
     }
 
+    let mut vma_notify = VmaStableNotify::armed();
     let mut writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
     let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
     let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
-    reclaim_stale_incarnation(handle, slots, &mut writer, process.slot(), identity)?;
+    if let Err(err) = reclaim_stale_incarnation(handle, slots, &mut writer, process.slot(), identity)
+    {
+        if err == PagerVmaError::Unstable {
+            vma_notify.disarm();
+        }
+        return Err(err);
+    }
 
     let next_live = writer
         .live_count
@@ -1394,6 +1427,7 @@ fn publish_with_builder(
     if ceiling == 0 {
         return Err(PagerVmaError::Pressure);
     }
+    let _vma_notify = VmaStableNotify::armed();
     let mut writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
     let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
     let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
@@ -1796,6 +1830,7 @@ where
     }
     let ceiling = ceiling.min(MAX_PAGER_VMAS_PER_PROCESS);
 
+    let _vma_notify = VmaStableNotify::armed();
     let mut writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
     let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
     let live_process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
@@ -2542,6 +2577,7 @@ where
     }
     let ceiling = ceiling.min(MAX_PAGER_VMAS_PER_PROCESS);
 
+    let _vma_notify = VmaStableNotify::armed();
     let mut writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
     let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
     let live_process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
@@ -2840,6 +2876,7 @@ pub(super) fn revoke(
     vma_generation: u64,
 ) -> Result<PagerVmRegionWire, PagerVmaError> {
     let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
+    let _vma_notify = VmaStableNotify::armed();
     let mut writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
     let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
     if writer.live_count == 0 || !writer.matches_owner(process.slot(), identity) {

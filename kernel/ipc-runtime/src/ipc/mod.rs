@@ -25,6 +25,7 @@ use region_admission::{RegionAdmission, RegionRefs};
 
 mod endpoint_priority;
 mod endpoint_receive;
+mod payload_pool;
 pub(crate) mod queued_timing;
 mod receiver_reservation;
 mod region_admission;
@@ -39,9 +40,11 @@ pub use endpoint_priority::{EndpointCallPriority, EndpointNotifyWake};
 use endpoint_priority::EndpointObject;
 pub use endpoint_receive::{
     EndpointReceive, EndpointReceivePayload, allow_notify_service,
-    notify_endpoint, notify_services, notify_service_lifecycle, is_owned_by_process, published_request_retains_custody, receive_or_wait, receive_or_wait_inline,
-    receive_or_wait_inline_payload, receive_or_wait_notifiable_inline_payload,
-    received_request_custody_conditions, received_request_retains_custody,
+    allow_notify_service_for_kernel_notify, notify_endpoint, notify_services,
+    notify_service_lifecycle, is_owned_by_process, published_request_retains_custody,
+    receive_or_wait, receive_or_wait_inline, receive_or_wait_inline_payload,
+    receive_or_wait_notifiable_inline_payload, received_request_custody_conditions,
+    received_request_retains_custody,
 };
 pub use receiver_reservation::ReceiverReservation;
 pub use shared_region_hold::KernelSharedRegionMappingHold;
@@ -73,6 +76,11 @@ const MAX_SHARED_REGION_OBJECTS: usize = 1024;
 const MAX_OWNED_ENDPOINT_OBJECTS: usize = MAX_ENDPOINT_OBJECTS - 64;
 const MAX_ENDPOINTS_PER_PROCESS: usize = 32;
 const MAX_ENDPOINTS_PER_TASK: usize = 8;
+/// Dedicated pool drawn from the 64-slot non-user headroom so transient kernel
+/// notify waits (e.g., `execve`) never trip or starve user endpoint quotas.
+const MAX_KERNEL_NOTIFY_ENDPOINTS: usize = 48;
+const MAX_KERNEL_NOTIFY_ENDPOINTS_PER_PROCESS: usize = 16;
+const KERNEL_NOTIFY_MAX_WAITERS: usize = 4;
 const MAX_SHARED_REGION_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SHARED_REGION_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SHARED_REGIONS_PER_PROCESS: usize = 64;
@@ -251,15 +259,18 @@ pub struct TransferContext {
 pub type EndpointReceived = (KernelReplyHandle, Vec<u8>, Vec<KernelTransferredHandle>);
 pub const IPC_QUEUED_INLINE_BYTES: usize = 16;
 
+pub use payload_pool::{PooledPayload, PooledPayloadWriter};
+
 /// Compact payload carrier (`size_of == 24`, identical to `Vec<u8>`) avoiding
-/// heap allocation for small (<= 16-byte) queued IPC messages while moving larger
-/// `Vec<u8>` buffers by ownership without copying or enlarging slab slots.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// heap allocation for small (<= 16-byte) queued IPC messages and global buddy
+/// / scrub overhead for pooled (17 B..64 KiB) queued payloads while moving
+/// buffers by ownership without copying or enlarging slab slots.
 pub enum EndpointPayload {
     Inline {
         len: u8,
         bytes: [u8; IPC_QUEUED_INLINE_BYTES],
     },
+    Pooled(PooledPayload),
     Heap(Vec<u8>),
 }
 
@@ -271,6 +282,28 @@ impl Default for EndpointPayload {
             len: 0,
             bytes: [0; IPC_QUEUED_INLINE_BYTES],
         }
+    }
+}
+
+impl Clone for EndpointPayload {
+    fn clone(&self) -> Self {
+        Self::try_from_slice(self.as_slice()).unwrap_or_else(|_| Self::Heap(self.as_slice().to_vec()))
+    }
+}
+
+impl PartialEq for EndpointPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for EndpointPayload {}
+
+impl core::fmt::Debug for EndpointPayload {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("EndpointPayload")
+            .field(&self.as_slice())
+            .finish()
     }
 }
 
@@ -287,6 +320,7 @@ impl EndpointPayload {
     pub fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => usize::from(*len),
+            Self::Pooled(pooled) => pooled.len(),
             Self::Heap(vec) => vec.len(),
         }
     }
@@ -300,6 +334,7 @@ impl EndpointPayload {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Pooled(pooled) => pooled.as_slice(),
             Self::Heap(vec) => vec.as_slice(),
         }
     }
@@ -328,9 +363,17 @@ impl EndpointPayload {
         }
     }
 
+    #[inline]
+    pub fn from_pooled(pooled: PooledPayload) -> Self {
+        Self::Pooled(pooled)
+    }
+
     pub fn try_from_slice(bytes: &[u8]) -> Result<Self, IpcError> {
         if let Some(inline) = Self::from_inline(bytes) {
             return Ok(inline);
+        }
+        if bytes.len() <= payload_pool::MAX_POOLED_BYTES {
+            return PooledPayload::try_from_slice(bytes).map(Self::Pooled);
         }
         copy_endpoint_bytes(bytes).map(Self::Heap)
     }
@@ -345,6 +388,7 @@ impl EndpointPayload {
                     bytes[..len].to_vec()
                 }
             }
+            Self::Pooled(pooled) => pooled.into_vec(),
             Self::Heap(vec) => vec,
         }
     }
@@ -649,9 +693,14 @@ impl SharedRegionReclaimQueue {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EndpointOwner {
+pub enum EndpointOwner {
     Task(u64),
     Process(u64),
+    /// Kernel-owned notify-only wait endpoint bound to a process lifetime:
+    /// reclaimed on process exit, isolated from user endpoint quotas, and
+    /// never matched by user ownership checks in `notify_endpoint` or
+    /// `allow_notify_service`.
+    KernelNotify { process_id: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -663,6 +712,7 @@ struct EndpointQuota {
 struct EndpointQuotaTable {
     entries: [Option<EndpointQuota>; MAX_ENDPOINT_OBJECTS],
     owned_total: usize,
+    kernel_notify_total: usize,
 }
 
 impl EndpointQuotaTable {
@@ -670,16 +720,23 @@ impl EndpointQuotaTable {
         Self {
             entries: [None; MAX_ENDPOINT_OBJECTS],
             owned_total: 0,
+            kernel_notify_total: 0,
         }
     }
 
     fn reserve(&mut self, owner: EndpointOwner) -> Result<(), IpcError> {
-        if self.owned_total >= MAX_OWNED_ENDPOINT_OBJECTS {
+        let is_kernel_notify = matches!(owner, EndpointOwner::KernelNotify { .. });
+        if is_kernel_notify {
+            if self.kernel_notify_total >= MAX_KERNEL_NOTIFY_ENDPOINTS {
+                return Err(IpcError::NoMemory);
+            }
+        } else if self.owned_total >= MAX_OWNED_ENDPOINT_OBJECTS {
             return Err(IpcError::NoMemory);
         }
         let per_owner_limit = match owner {
             EndpointOwner::Task(_) => MAX_ENDPOINTS_PER_TASK,
             EndpointOwner::Process(_) => MAX_ENDPOINTS_PER_PROCESS,
+            EndpointOwner::KernelNotify { .. } => MAX_KERNEL_NOTIFY_ENDPOINTS_PER_PROCESS,
         };
         if let Some(entry) = self
             .entries
@@ -691,14 +748,22 @@ impl EndpointQuotaTable {
                 return Err(IpcError::NoMemory);
             }
             entry.count += 1;
-            self.owned_total += 1;
+            if is_kernel_notify {
+                self.kernel_notify_total += 1;
+            } else {
+                self.owned_total += 1;
+            }
             return Ok(());
         }
         let Some(slot) = self.entries.iter_mut().find(|entry| entry.is_none()) else {
             return Err(IpcError::NoMemory);
         };
         *slot = Some(EndpointQuota { owner, count: 1 });
-        self.owned_total += 1;
+        if is_kernel_notify {
+            self.kernel_notify_total += 1;
+        } else {
+            self.owned_total += 1;
+        }
         Ok(())
     }
 
@@ -713,11 +778,17 @@ impl EndpointQuotaTable {
         let entry = slot
             .as_mut()
             .expect("matched endpoint quota slot must be populated");
-        if entry.count == 0 || self.owned_total == 0 {
+        let is_kernel_notify = matches!(owner, EndpointOwner::KernelNotify { .. });
+        let total = if is_kernel_notify {
+            &mut self.kernel_notify_total
+        } else {
+            &mut self.owned_total
+        };
+        if entry.count == 0 || *total == 0 {
             panic!("endpoint quota accounting underflow");
         }
         entry.count -= 1;
-        self.owned_total -= 1;
+        *total -= 1;
         if entry.count == 0 {
             *slot = None;
         }
@@ -727,6 +798,7 @@ impl EndpointQuotaTable {
     fn clear(&mut self) {
         self.entries = [None; MAX_ENDPOINT_OBJECTS];
         self.owned_total = 0;
+        self.kernel_notify_total = 0;
     }
 }
 
@@ -1284,6 +1356,34 @@ pub fn create_endpoint_for_process(
     owner_process_id: u64,
 ) -> Result<KernelEndpointHandle, IpcError> {
     create_endpoint_with_owner(Some(EndpointOwner::Process(owner_process_id)), None)
+}
+
+/// Creates a compact notify-only endpoint owned by the kernel on behalf of
+/// `process_id`. Skips message-queue allocations (`max_request_bytes = 0`,
+/// `max_request_handles = 0`), draws from the separate `KernelNotify` quota
+/// pool, is reclaimed automatically on process exit, and cannot be notified or
+/// configured through user ownership checks.
+pub fn create_kernel_notify_endpoint(process_id: u64) -> Result<KernelEndpointHandle, IpcError> {
+    let owner = EndpointOwner::KernelNotify { process_id };
+    ENDPOINT_QUOTAS.lock().reserve(owner)?;
+    let mut waiting_receivers = VecDeque::new();
+    if waiting_receivers
+        .try_reserve_exact(KERNEL_NOTIFY_MAX_WAITERS)
+        .is_err()
+    {
+        ENDPOINT_QUOTAS.lock().release(owner);
+        return Err(IpcError::NoMemory);
+    }
+    let endpoint = EndpointObject::new_kernel_notify(process_id, waiting_receivers);
+    match ENDPOINTS.insert(endpoint) {
+        Ok(handle) => Ok(KernelEndpointHandle::from_raw(handle)),
+        Err(endpoint) => {
+            if let Some(owner) = endpoint.owner {
+                ENDPOINT_QUOTAS.lock().release(owner);
+            }
+            Err(IpcError::NoMemory)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2292,6 +2392,7 @@ pub fn endpoint_receiver_process_for_reply(reply: KernelReplyHandle) -> Option<u
             match reply_object.receiver_owner {
                 Some(EndpointOwner::Process(process_id)) => Some(process_id),
                 Some(EndpointOwner::Task(_)) | None => None,
+                Some(EndpointOwner::KernelNotify { .. }) => None,
             }
         })
         .flatten()
@@ -2311,6 +2412,7 @@ pub fn reply_diagnostic(reply: KernelReplyHandle) -> Option<(u64, u64, u64)> {
         let receiver = match object.receiver_owner {
             Some(EndpointOwner::Process(id)) => id,
             Some(EndpointOwner::Task(id)) => id | (1 << 63),
+            Some(EndpointOwner::KernelNotify { process_id }) => process_id | (1 << 62),
             None => 0,
         };
         let mut bits = (u64::from(object.used) << 1)
@@ -3399,25 +3501,84 @@ pub fn remove_endpoint_waiters_for_task(task_id: u64) -> usize {
     removed
 }
 
+/// Atomically validates `endpoint`'s generation and exact `owner`, retires its
+/// slab slot so subsequent operations (including late notifies) fail with
+/// `InvalidHandle`, refunds quota and `kmem_charge`, and returns any parked
+/// receivers (plus, for message-capable endpoints, failed callers and reply
+/// scheduling contexts) to wake strictly after returning.
+///
+/// `kernel-ipc-runtime` carries no scheduler dependency, so callers deliver
+/// the wakes from the returned [`EndpointWakeSet`] outside all locks.
+pub fn destroy_endpoint(
+    endpoint: KernelEndpointHandle,
+    owner: EndpointOwner,
+) -> Result<EndpointWakeSet, IpcError> {
+    let Some((result, removed)) = ENDPOINTS.with_mut_remove_if(endpoint.raw(), |object| {
+        if object.owner != Some(owner) {
+            (Err(IpcError::PermissionDenied), false)
+        } else {
+            (Ok(()), true)
+        }
+    }) else {
+        return Err(IpcError::InvalidHandle);
+    };
+    result?;
+    let removed = removed.expect("with_mut_remove_if returned Ok without object");
+    ENDPOINT_QUOTAS.lock().release(owner);
+    removed.refund_kmem();
+    let mut wake_set = EndpointWakeSet::default();
+    let is_notify_only = removed.is_notify_only();
+    if !removed.waiting_receivers.is_empty() {
+        wake_set.receivers.reserve(removed.waiting_receivers.len());
+        for receiver in removed.waiting_receivers {
+            wake_set.push_receiver(receiver.task_id);
+        }
+    }
+    if !is_notify_only {
+        let endpoint_id = endpoint.raw();
+        let owned_contains = |candidate: u64| candidate == endpoint_id;
+        fail_calls_for_endpoints(&owned_contains, IpcError::PeerClosed, &mut wake_set);
+    }
+    Ok(wake_set)
+}
+
 pub fn fail_endpoints_owned_by_task(task_id: u64, err: IpcError) -> EndpointWakeSet {
     fail_endpoints_owned_by(EndpointOwner::Task(task_id), err)
 }
 
 pub fn fail_endpoints_owned_by_process(process_id: u64, err: IpcError) -> EndpointWakeSet {
-    fail_endpoints_owned_by(EndpointOwner::Process(process_id), err)
+    fail_endpoints_owned_by_predicate(
+        |owner| {
+            owner == EndpointOwner::Process(process_id)
+                || owner == EndpointOwner::KernelNotify { process_id }
+        },
+        err,
+    )
 }
 
 fn fail_endpoints_owned_by(owner: EndpointOwner, err: IpcError) -> EndpointWakeSet {
+    fail_endpoints_owned_by_predicate(|candidate| candidate == owner, err)
+}
+
+fn fail_endpoints_owned_by_predicate(
+    matches_owner: impl Fn(EndpointOwner) -> bool,
+    err: IpcError,
+) -> EndpointWakeSet {
     let mut wake_set = EndpointWakeSet::default();
     let mut owned_inline = [0_u64; MAX_ENDPOINTS_PER_PROCESS];
     let mut owned_inline_len = 0usize;
     let mut owned_overflow = Vec::new();
+    let mut any_message_capable = false;
 
     ENDPOINTS.drain_matching(
-        |endpoint| endpoint.owner == Some(owner),
+        |endpoint| endpoint.owner.is_some_and(&matches_owner),
         |endpoint_id, endpoint| {
+            let owner = endpoint.owner.expect("matched endpoint must have an owner");
             ENDPOINT_QUOTAS.lock().release(owner);
             endpoint.refund_kmem();
+            if !endpoint.is_notify_only() {
+                any_message_capable = true;
+            }
             wake_set.receivers.reserve(endpoint.waiting_receivers.len());
             for receiver in endpoint.waiting_receivers {
                 wake_set.push_receiver(receiver.task_id);
@@ -3431,7 +3592,7 @@ fn fail_endpoints_owned_by(owner: EndpointOwner, err: IpcError) -> EndpointWakeS
         },
     );
 
-    if owned_inline_len == 0 {
+    if owned_inline_len == 0 || !any_message_capable {
         return wake_set;
     }
 
@@ -3439,12 +3600,20 @@ fn fail_endpoints_owned_by(owner: EndpointOwner, err: IpcError) -> EndpointWakeS
         owned_inline[..owned_inline_len].contains(&endpoint_id)
             || owned_overflow.contains(&endpoint_id)
     };
+    fail_calls_for_endpoints(&owned_contains, err, &mut wake_set);
+    wake_set
+}
 
+fn fail_calls_for_endpoints(
+    owned_contains: &impl Fn(u64) -> bool,
+    err: IpcError,
+    wake_set: &mut EndpointWakeSet,
+) {
     wake_set.reserve_for_endpoint_teardown(
         REPLIES.occupied_count() + virtual_rendezvous::occupied_count_estimate(),
     );
 
-    virtual_rendezvous::fail_endpoints(&owned_contains, err, &mut wake_set);
+    virtual_rendezvous::fail_endpoints(owned_contains, err, wake_set);
 
     // A receiver removes fast_reply when it takes the request, but the
     // live reply still belongs to this endpoint until completion. Fail both
@@ -3490,7 +3659,6 @@ fn fail_endpoints_owned_by(owner: EndpointOwner, err: IpcError) -> EndpointWakeS
             }
         }
     });
-    wake_set
 }
 
 fn endpoint_cancel_binding_matches(

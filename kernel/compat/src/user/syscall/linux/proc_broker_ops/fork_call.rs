@@ -121,7 +121,7 @@ impl ForkCall {
             abandon(child);
             return linux_errno(LINUX_EIO);
         }
-        fork::publish_and_activate_fork_child(&pending.plan, pid)
+        fork::publish_and_activate_fork_child(&pending.plan, child)
     }
 }
 
@@ -134,9 +134,7 @@ impl Drop for ForkCall {
 }
 
 fn abandon(child: multitask::ProcessIdentity) {
-    if multitask::live_user_process_identity_by_pid(child.process_id()) == Some(child) {
-        let _ = multitask::terminate_user_task(child.process_id());
-    }
+    let _ = multitask::abort_suspended_user_process(child);
 }
 
 pub(super) fn cancel_thread(pid: u64, tid: u64) {

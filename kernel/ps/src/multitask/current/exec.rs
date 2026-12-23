@@ -104,12 +104,16 @@ pub fn exec_current_user_process(
     };
 
     census.finish(&finalized);
+    let pending_exit_status = finalized.pending_exit_status();
     let (process_id, exit_pending, closed, old_state) = finalized.into_parts();
     old_state.retire_execution_state();
     kernel_mm::api::address_space::drain_retired_address_spaces(16);
     if exit_pending {
         assert!(
-            terminate_user_process(process_id),
+            super::group_exit::terminate_with_status(
+                process_id,
+                pending_exit_status.unwrap_or(0),
+            ),
             "exec-finalized pending exit lost scheduler ownership"
         );
         super::super::request_user_return_reschedule();
@@ -321,23 +325,27 @@ pub fn exec_user_process_by_pid_checked(
     };
 
     census.finish(&finalized);
+    let pending_exit_status = finalized.pending_exit_status();
     let (finalized_pid, exit_pending, closed, old_state) = finalized.into_parts();
     old_state.retire_execution_state();
     kernel_mm::api::address_space::drain_retired_address_spaces(16);
     if exit_pending {
         assert_eq!(finalized_pid, process_id);
         assert!(
-            terminate_user_process(process_id),
+            super::group_exit::terminate_with_status(
+                process_id,
+                pending_exit_status.unwrap_or(0),
+            ),
             "target exec-finalized pending exit lost scheduler ownership"
         );
     }
     complete_retirement_side_effects();
-    // A peer target (`execve` served through procd/loaderd) was blocked in the
-    // IPC wait for procd's reply when the image was replaced. Publishing the
-    // image clears that wait, so procd's later reply wake finds no wait
+    // A peer target (`execve` served directly through `loaderd`) was blocked in
+    // the IPC wait for `loaderd`'s reply when the image was replaced. Publishing
+    // the image clears that wait, so `loaderd`'s later reply wake finds no wait
     // instance (`ipc-terminal-wake-not-waiting`) and the new image would stay
-    // Blocked until the call's 5 s boot-control deadline expired. The committer
-    // is the only party that knows the image is now runnable, so it wakes the
+    // Blocked until the call's boot-control deadline expired. The committer is
+    // the only party that knows the image is now runnable, so it wakes the
     // target exactly once after finalization. A self exec never gets here: its
     // thread is the caller and keeps running.
     if cpu_local::current_cpu_task_slot() != Some(slot) {
@@ -352,8 +360,10 @@ fn cancel_intent(intent: super::super::current_identity::exec_intent::Intent) {
     let (_, process_id, terminal) =
         intent.cancel_with(preemption, super::super::process_table::cancel_exec_owned);
     if terminal {
+        let pending_status =
+            super::super::process_table::pending_exit_status_of(process_id).unwrap_or(0);
         assert!(
-            terminate_user_process(process_id),
+            super::group_exit::terminate_with_status(process_id, pending_status),
             "exec cancellation pending exit lost scheduler ownership"
         );
         if current {

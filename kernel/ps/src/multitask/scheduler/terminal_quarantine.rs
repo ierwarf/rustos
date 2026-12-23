@@ -35,6 +35,40 @@ pub(super) fn begin(
     Some(owner)
 }
 
+/// Atomically claims and withdraws a still-suspended task for pre-activation
+/// creation abort. Returns `None` without touching lifecycle or runqueue state
+/// if activation already began, cleared `suspended`, or another stop won.
+pub(super) fn begin_suspended(
+    slot: usize,
+    id: u64,
+    reason: TaskRetireReason,
+) -> Option<Producer> {
+    assert_ne!(
+        slot,
+        super::ROOT_TASK_SLOT,
+        "scheduler root kernel task cannot be aborted"
+    );
+    let mut owner = Producer::begin(slot, Some(id), reason, false)?;
+    if !stack_resources::terminal_binding_matches(slot, Some(id)) {
+        return None;
+    }
+    if !identity::claim_suspended_abort(slot, id) {
+        return None;
+    }
+    owner.begin_effects();
+    assert_ne!(
+        runqueue::retire_unless_claim_in_flight(slot, runqueue::weight::value(slot)),
+        runqueue::RetireOutcome::ClaimInFlight,
+        "suspended aborted task had an in-flight dispatch claim"
+    );
+    runqueue::wait::set_ready_since_ticks(slot, 0);
+    runqueue::wait::set_blocked(slot, false);
+    runqueue::wait::set_blocked_since_ticks(slot, 0);
+    runqueue::wait::set_armed(slot, false);
+    runqueue::wait::set_reason(slot, 0, 0);
+    Some(owner.retain_stopped())
+}
+
 /// The exact local Current may join a competing producer even before the
 /// run owner becomes terminal. It never waits with IRQs masked for that CPU.
 pub(super) fn begin_current(slot: usize, id: u64, reason: TaskRetireReason) -> CurrentStop {

@@ -542,6 +542,7 @@ pub fn register() {
         Some(try_handle_kernel_page_fault_hook),
         Some(describe_kernel_stack_fault_hook),
     );
+    hal_api::register_resource_return_notifier(ps_api::notify_resource);
 }
 
 fn try_handle_kernel_page_fault_hook(

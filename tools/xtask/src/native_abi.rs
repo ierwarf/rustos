@@ -3,7 +3,7 @@
 //! A native binary is a packaged executable (`builder = cargo-kernel-binary`)
 //! whose crate depends directly on `rustos-user-abi` or `rustos-svc-runtime`,
 //! i.e. one that can use the native `0x5255_xxxx` syscall/IPC surface. This
-//! covers the static-PIE boot services (rootd, syscalld, vfsd, loaderd, procd,
+//! covers the static-PIE boot services (rootd, syscalld, vfsd, loaderd,
 //! pagerd, spawned by the kernel bootstrap allowlist without `loaderd`) and the
 //! dynamic Rust-std services and apps (devmgrd, initd, inputd, netd, runtimed,
 //! storaged, uiserver, ipcbench, wayclick). Binaries that do not link the ABI

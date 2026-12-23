@@ -823,17 +823,22 @@ mod tests {
             < request.find("image_work.begin(request").unwrap());
         let staging = include_str!("image_staging.rs");
         // A provider wake advances PREPARE, but cannot construct a process.
-        // A residual/legacy POLL may prepare, yet only the exact caller's
-        // terminal POLL removes the prepared value and reaches commit.
+        // An inline-ready BEGIN commits without inserting a lease; otherwise
+        // only the exact caller's terminal POLL removes the prepared value and
+        // reaches commit through the shared `commit_prepared` helper.
         let (prepare, advance) = staging.split_once("pub(super) fn advance(").unwrap();
         assert!(prepare.contains("ticket.poll()"));
         assert!(prepare.contains("pending.prepare_one(id, owner.0, stats)"));
+        assert!(prepare.contains("BeginOutcome::Inline(pending)"));
+        assert!(prepare.contains("self.commit_prepared(request.op, owner, pending, applications)"));
         assert!(!prepare.contains("application_launch::spawn("));
-        let commit = advance.split_once("// Only this exact, live POLL").unwrap();
-        assert!(commit.0.contains("self.leases.get_mut(request.work_id, owner, request.deadline_ns)"));
-        assert!(commit.0.contains("authorize_loader_operation(pending_request.op"));
-        assert!(commit.0.contains("Some(Stage::Prepared(result))"));
-        assert!(commit.1.contains("application_launch::spawn(&pending_request"));
+        let (advance_fn, commit) = advance.split_once("fn commit_prepared(").unwrap();
+        assert!(advance_fn.contains("self.leases.get_mut(request.work_id, owner, request.deadline_ns)"));
+        assert!(advance_fn.contains("self.leases.take_ready("));
+        assert!(advance_fn.contains("self.commit_prepared(request.op, owner, entry.value, applications)"));
+        assert!(commit.contains("authorize_loader_operation(pending_request.op"));
+        assert!(commit.contains("Some(Stage::Prepared(result))"));
+        assert!(commit.contains("application_launch::spawn(&pending_request"));
         let placed = main.split_once("fn handle_placed_request(").unwrap().1;
         let placed = placed.split_once("fn authorize_loader_operation(").unwrap().0;
         assert!(!placed.contains("open_immutable_file_snapshot("));

@@ -61,39 +61,29 @@ dropped record until its owner abandons it. Admission is not durable delivery.
 `rootd` (`services/rootd/rootd.elf`) is the first user process:
 
 - Must avoid Linux libc/std dynamic runtime deps.
-- Spawns `syscalld`, `vfsd`, `loaderd`, `procd`, then hands off to `services/initd/initd.elf`.
+- Spawns `syscalld`, `vfsd`, `loaderd`, `pagerd`, then hands off to `services/initd/initd.elf` (standalone `procd` is retired).
 - Kernel boot code must not grow generic POSIX compat exceptions for `initd`; early bootstrap surface stays narrow, explicit, tied to `rootd` bringing up foundational policy services.
 - Stays resident as `IPC_SERVICE_ROOTD`; serves only the versioned
   `COMMERCIAL_MAX_PROTOCOL_ROOTD_SUPERVISOR` contract and tracks
   `CoreServiceLeaseWire` via `SYS_RUSTOS_LIFECYCLE_DRAIN_BROKER`.
 - Bootstrap policy services must not perform a rootd-authorized service lookup
-  while rebasing private maintenance state. Rootd, procd, and syscalld therefore
-  own independent bounded lifecycle fan-out queues. Procd consumes exit evidence
-  only for signal policy; syscalld consumes the same evidence directly before
-  interpreting its next request and owns credential/MM-policy cleanup. Neither
-  service calls the other or rootd during the drain, so queued recovery evidence
-  cannot close a `rootd -> loaderd -> procd -> rootd` authorization cycle.
+  while rebasing private maintenance state. Rootd and syscalld (and vfsd)
+  therefore own independent bounded lifecycle fan-out queues (standalone `procd`
+  and its queue are retired). Syscalld consumes exit evidence directly before
+  interpreting its next request and owns credential/MM-policy cleanup without
+  calling rootd during the drain, so queued recovery evidence cannot close a
+  `rootd -> loaderd -> ... -> rootd` authorization cycle.
 - Each fan-out queue is fixed-capacity and allocation-free under its tracked
   spin lock. Drain output reserves caller capacity before locking, copies only
   the claimed prefix, and removes that prefix only after successful copyout;
   producer appends during copyout therefore survive the transaction.
 - Every lifecycle drain requires the exact current ABI version and zero reserved
-  fields. Rootd overflow is sticky and terminal. Procd/syscalld overflow rebases
+  fields. Rootd overflow is sticky and terminal. Syscalld overflow rebases
   only the affected private queue after its owner clears all cached per-process
   authority.
-- Procd additionally receives `LIFECYCLE_EVENT_THREAD_EXIT` (`pid`, `tid`),
-  queued by `syscall_process_exit` when a non-last thread exits while its process
-  lives on. `LifecycleEventWire` is 32 bytes (`event`, `exit_status`, `pid`,
-  `parent_pid`, `tid`); drain ABI version 2. Thread exits use a separate
-  256-entry queue (`PROCD_THREAD_EXIT_EVENTS`, never locked together with the
-  process queue) appended behind the process events in the same drain, so thread
-  churn cannot overflow the process queue and trigger procd's forget-everything
-  reset. If that queue is full the producer sets a sticky loss marker that the
-  drain reports as `LIFECYCLE_EVENT_THREAD_EXIT_LOST` after the queued exits
-  (restored if copyout fails). procd then drops thread entries with no
-  sigaltstack (the mask is re-seeded from the kernel on the next request) and
-  keeps sigaltstack entries until process exit: a bounded residue, not a loss of
-  live state. Thread exit is emitted only to procd.
+- `LifecycleEventWire` is 32 bytes (`event`, `exit_status`, `pid`,
+  `parent_pid`, `tid`); drain ABI version 2. (The historical `PROCD_THREAD_EXIT_EVENTS`
+  queue and `LIFECYCLE_EVENT_THREAD_EXIT` consumer belonged to retired `procd`.)
 - The lifecycle transaction id is a global non-wrapping `u64` allocator
   (`process_table.rs`); the trace marker records its low 32 bits. Exhaustion
   (practically unreachable) fails every later spawn/exec/exit closed instead of
@@ -106,7 +96,7 @@ dropped record until its owner abandons it. Admission is not durable delivery.
   size. A struct with padding therefore cannot be copied out; the padding must
   be an explicit zeroed field. Do not hand-cast a struct to bytes for copy-out.
 - Vfsd is a fourth consumer (`LifecycleConsumer::VfsPolicy`, selected by the
-  `VfsPolicy` capability, after the rootd/syscalld/procd capabilities). It
+  `VfsPolicy` capability, after the rootd/syscalld capabilities). It
   receives every exit plus a `LIFECYCLE_EVENT_FORK` (`pid` = child,
   `parent_pid` = forking process) that `proc_fork_broker` queues while the child
   is still suspended. Vfsd drains before it interprets each request, so the
@@ -187,7 +177,7 @@ covers the semantics (`apps/localfdprobe`).
 `EINTR` when a signal that will be delivered arrives; a relative sleep stores
 the unslept time in `rem` (an absolute sleep stores none, as Linux).
 `ppoll`, `pselect6`, `epoll_pwait` and `epoll_pwait2` install their temporary
-mask in procd's policy copy and the ring0 copy together (procd selects the
+mask in the ring0 copy (standalone `procd` is retired; ring0 selects the
 deliverable signal from its own copy). A wait that ends `EINTR` delivers the
 signal while the temporary mask is still in force and saves the original mask
 in the signal frame, so the handler's `sigreturn` restores it; every other
@@ -435,7 +425,7 @@ partially retired Job can also defer on EBUSY without charge, up to the
 | 6 | `loaderd` | `PROCESS_LOADER` | ELF/PE image policy, mapping, launch |
 | 7 | `storaged` | `STORAGE_POLICY` | Block inventory after registration |
 | 8 | `inputd` | `INPUT_POLICY` | Input ingest, read payload |
-| 9 | `procd` | `PROCESS_POLICY` | exec/fork/wait/signal |
+| 9 | (retired `procd`) | permanently unassigned | retired; fork in `syscalld`, direct `execve` to `loaderd`, signals/`wait4` in Ring 0 |
 | 10 | `rootd` | `ROOT_SUPERVISOR` | Core-service leases, restart budgets |
 | 11 | `sessiond` (reserved) | `SESSION_POLICY` | Console/TTY/session |
 | 12 | `pagerd` | `PAGER_POLICY` | VM object, fault, page-cache, COW, reclaim/writeback policy |
@@ -745,7 +735,7 @@ Non-tmpfs canonical paths return `EOPNOTSUPP`.
 For `SYS_RUSTOS_PROC_FORK_BROKER`, `PROC_FORK_FLAG_NONBLOCKING` (`1 << 0`)
 requests an inline attempt that returns `PROC_FORK_STATUS_WOULD_BLOCK`
 (`0x7ff0_0003`, outside Linux errno `1..=4095`) without side effects instead of
-sleeping for reclaim, frames, or mapping-pool growth, so `procd` can dispatch
+sleeping for reclaim, frames, or mapping-pool growth, so `syscalld`'s fork lane can dispatch
 to an executor.
 
 A compact request must carry the caller's own `pid`/`tid`

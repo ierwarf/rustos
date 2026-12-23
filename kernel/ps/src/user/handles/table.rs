@@ -156,8 +156,27 @@ impl TransferredHandleEntry {
 
 impl Drop for TransferredHandleEntry {
     fn drop(&mut self) {
-        release_entry_descriptor_reference(self.entry.as_ref());
+        release_entry_and_purge_console_if_safe(self.entry.as_ref());
     }
+}
+
+/// Outcome of closing a single descriptor slot in [`HandleTable`].
+#[derive(Debug)]
+pub struct SingleHandleRelease {
+    pub handle: KernelHandle,
+    /// `Some(token)` iff this close performed the unique `1 -> 0` final release
+    /// of a [`ConsoleHandle`] so callers can purge `WAITSET_PROVIDER_SESSIOND`
+    /// epoll interests outside all locks.
+    pub final_console_token: Option<u64>,
+}
+
+/// Outcome of closing one or more descriptor slots in [`HandleTable`].
+#[derive(Debug, Default)]
+pub struct HandleReleaseReport {
+    pub closed: Vec<KernelHandle>,
+    /// Console open-description tokens that reached their unique `1 -> 0` final
+    /// release during this operation.
+    pub final_consoles: Vec<u64>,
 }
 
 /// Result of probing for the lowest installable descriptor slot.
@@ -492,7 +511,7 @@ impl HandleTable {
                 // `into_entry` disarmed the wrapper's drop-time withdrawal, so
                 // a refused install must withdraw the acquired descriptor
                 // reference here or it would leak for the object's lifetime.
-                release_entry_descriptor_reference(Some(&entry));
+                release_entry_and_purge_console_if_safe(Some(&entry));
                 None
             }
         }
@@ -743,6 +762,13 @@ impl HandleTable {
     }
 
     pub fn close(&mut self, fd: u64) -> Option<KernelHandle> {
+        self.close_with_report(fd).map(|report| report.handle)
+    }
+
+    /// Closes `fd` and reports whether a [`ConsoleHandle`] hit its unique
+    /// `1 -> 0` final release. Does not purge `EPOLL_REGISTRY` inline so
+    /// callers can purge and publish wakes outside all locks.
+    pub fn close_with_report(&mut self, fd: u64) -> Option<SingleHandleRelease> {
         let entry = if let Some(index) = standard_index(fd) {
             self.standard.get_mut(index)?.take()?
         } else {
@@ -753,18 +779,27 @@ impl HandleTable {
         if !self.reserved.contains_key(&fd) {
             self.lowest_free_hint = self.lowest_free_hint.min(fd);
         }
-        release_entry_descriptor_reference(Some(&entry));
-        Some(entry.into_handle())
+        let final_console_token = release_entry_descriptor_reference(Some(&entry));
+        Some(SingleHandleRelease {
+            handle: entry.into_handle(),
+            final_console_token,
+        })
     }
 
     pub fn close_cloexec(&mut self) -> Vec<KernelHandle> {
+        self.close_cloexec_with_report().closed
+    }
+
+    /// Closes all `FD_CLOEXEC` entries and records every console token that hit
+    /// its unique `1 -> 0` final release.
+    pub fn close_cloexec_with_report(&mut self) -> HandleReleaseReport {
         // An exec boundary invalidates receive transactions prepared by the
         // old image. Reservation ids prevent stale commit into reused slots.
         if let Some(&min_reserved) = self.reserved.keys().next() {
             self.lowest_free_hint = self.lowest_free_hint.min(min_reserved);
         }
         self.reserved.clear();
-        let mut closed = Vec::new();
+        let mut report = HandleReleaseReport::default();
         for (fd, entry) in self
             .standard
             .iter_mut()
@@ -784,28 +819,38 @@ impl HandleTable {
                 continue;
             }
 
-            release_entry_descriptor_reference(entry.as_ref());
             if let Some(entry) = entry.take() {
                 self.occupied_count -= 1;
                 self.lowest_free_hint = self.lowest_free_hint.min(fd);
-                closed.push(entry.into_handle());
+                if let Some(token) = release_entry_descriptor_reference(Some(&entry)) {
+                    report.final_consoles.push(token);
+                }
+                report.closed.push(entry.into_handle());
             }
         }
-        closed
+        report
     }
 
     pub fn close_all(&mut self) -> Vec<KernelHandle> {
+        self.close_all_with_report().closed
+    }
+
+    /// Closes every slot and records every console token that hit its unique
+    /// `1 -> 0` final release.
+    pub fn close_all_with_report(&mut self) -> HandleReleaseReport {
         self.reserved.clear();
         self.occupied_count = 0;
         self.lowest_free_hint = 0;
-        let mut closed = Vec::new();
+        let mut report = HandleReleaseReport::default();
         for entry in self.standard.iter_mut().chain(self.entries.iter_mut()) {
             if let Some(entry) = entry.take() {
-                release_entry_descriptor_reference(Some(&entry));
-                closed.push(entry.into_handle());
+                if let Some(token) = release_entry_descriptor_reference(Some(&entry)) {
+                    report.final_consoles.push(token);
+                }
+                report.closed.push(entry.into_handle());
             }
         }
-        closed
+        report
     }
 
     /// Stable descriptor snapshot for service-side open-description lifecycle
@@ -869,7 +914,7 @@ impl HandleTable {
         }
         let installed = self.install_entry_min(entry, min_fd);
         if installed.is_none() {
-            release_entry_descriptor_reference(self.get_entry(fd));
+            release_entry_and_purge_console_if_safe(self.get_entry(fd));
         }
         installed
     }
@@ -886,6 +931,19 @@ impl HandleTable {
         new_fd: u64,
         close_on_exec: bool,
     ) -> Option<(u64, Option<KernelHandle>)> {
+        self.duplicate_exact_with_report(fd, new_fd, close_on_exec)
+            .map(|(new_fd, replaced)| (new_fd, replaced.map(|report| report.handle)))
+    }
+
+    /// Duplicates `fd` onto `new_fd`, returning any replaced handle together
+    /// with its console final-release token when this replacement performed the
+    /// unique `1 -> 0` release.
+    pub fn duplicate_exact_with_report(
+        &mut self,
+        fd: u64,
+        new_fd: u64,
+        close_on_exec: bool,
+    ) -> Option<(u64, Option<SingleHandleRelease>)> {
         if new_fd > MAX_DYNAMIC_FD {
             return None;
         }
@@ -914,12 +972,18 @@ impl HandleTable {
             if new_fd == self.lowest_free_hint {
                 self.lowest_free_hint = new_fd + 1;
             }
-            release_entry_descriptor_reference(replaced.as_ref());
-            return Some((new_fd, replaced.map(HandleEntry::into_handle)));
+            let final_console_token = release_entry_descriptor_reference(replaced.as_ref());
+            return Some((
+                new_fd,
+                replaced.map(|entry| SingleHandleRelease {
+                    handle: entry.into_handle(),
+                    final_console_token,
+                }),
+            ));
         }
         let index = dynamic_index(new_fd)?;
         if self.ensure_entry_capacity(index).is_none() {
-            release_entry_descriptor_reference(Some(&entry));
+            release_entry_and_purge_console_if_safe(Some(&entry));
             return None;
         }
         let replaced = self.entries[index].replace(entry);
@@ -929,8 +993,14 @@ impl HandleTable {
         if new_fd == self.lowest_free_hint {
             self.lowest_free_hint = new_fd + 1;
         }
-        release_entry_descriptor_reference(replaced.as_ref());
-        Some((new_fd, replaced.map(HandleEntry::into_handle)))
+        let final_console_token = release_entry_descriptor_reference(replaced.as_ref());
+        Some((
+            new_fd,
+            replaced.map(|entry| SingleHandleRelease {
+                handle: entry.into_handle(),
+                final_console_token,
+            }),
+        ))
     }
 
     pub fn clear_surface_mappings_in_range(&mut self, start: u64, len: u64) {
@@ -1019,7 +1089,7 @@ impl Drop for HandleTable {
             );
         }
         for entry in self.standard.iter().chain(self.entries.iter()).flatten() {
-            release_entry_descriptor_reference(Some(entry));
+            release_entry_and_purge_console_if_safe(Some(entry));
         }
     }
 }
@@ -1058,20 +1128,39 @@ fn acquire_entry_descriptor_reference(entry: &HandleEntry) -> bool {
     }
 }
 
-fn release_entry_descriptor_reference(entry: Option<&HandleEntry>) {
-    let Some(entry) = entry else {
-        return;
-    };
+/// Releases one descriptor-table reference tracked by `HandleTable`.
+///
+/// Returns `Some(console_token)` iff this call performed the unique `1 -> 0`
+/// final release of a [`ConsoleHandle`] so callers can purge
+/// `WAITSET_PROVIDER_SESSIOND` epoll interests outside all locks.
+fn release_entry_descriptor_reference(entry: Option<&HandleEntry>) -> Option<u64> {
+    let entry = entry?;
     match entry.handle() {
         KernelHandle::Console(console) => {
-            let _ = console.release_descriptor_reference();
+            console
+                .release_descriptor_reference()
+                .then(|| console.token_id())
         }
         KernelHandle::DisplaySurface(surface) => {
             if let Some(region) = surface.shared_region() {
                 crate::ipc::release_shared_region_descriptor(region);
             }
+            None
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// Terminal fallback for drop/error paths that have no caller to purge and
+/// wake `WAITSET_PROVIDER_SESSIOND` waiters.
+fn release_entry_and_purge_console_if_safe(entry: Option<&HandleEntry>) {
+    if let Some(token) = release_entry_descriptor_reference(entry)
+        && nucleus_core::util::lockdep::held_spin_lock_depth() == 0
+    {
+        let _ = crate::user::epoll::epoll_purge_object(
+            rustos_user_abi::syscall::WAITSET_PROVIDER_SESSIOND,
+            token,
+        );
     }
 }
 

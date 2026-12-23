@@ -1,7 +1,10 @@
 # Ring 3 IPC static audit (2026-11-29)
 
-> Historical audit: the optional standalone sessiond launcher was later retired.
-> The stable session policy endpoint still belongs to runtimed.
+> Historical audit: the optional standalone sessiond launcher and standalone
+> `procd` service (service ID 9) were later retired. The stable session policy
+> endpoint still belongs to runtimed; fork policy lives in `syscalld/src/fork_lane.rs`,
+> `execve` calls `loaderd` directly with a Ring 0 `exec_ticket`, and signals /
+> `wait4` run in Ring 0.
 
 Scope: named production services, provider/runtime clients, and their indirect
 Linux syscall/ioctl edges. A syscall into a Ring 0 broker is not a peer RPC;
@@ -17,7 +20,7 @@ For service identity and routing policy see [core ABI](../abi/core.md).
 | `initd`: startup and operator updates | Loaderd spawn, atomic activation batch, then exact-PID kernel endpoint waits; rootd grants, registers, reconciles and retires leases. Update loop queries rootd or asks loaderd to stage a release. | `services/initd/src/{main,activation,lease_reconciliation,scheduling_context,update_control,update_supervisor}.rs` |
 | `runtimed`: launch, console and control | `runtimed` owns the stable endpoint; the historical `SESSIOND` spelling is an alias. External clients use local AF_UNIX `RuntimeClient` requests. Runtime calls rootd for scheduling grants, deferred service admission and session debit/refund; loaderd for spawn, activation and opt-in image probe. UI console graph get, input, focus and output reach runtimed via compat ioctl, some through devmgrd. | `services/runtimed/src/{main,socket,spawn,launch_worker,session_accounting,scheduling_context}.rs`, `libs/runtime-control/src/lib.rs` |
 | `loaderd`: executable admission | Main snapshot, interpreter and PE imports: thread-bound `BEGIN/POLL/CANCEL` with vfsd, ultimately storaged for volume reads. ELF/PE admission and Job placement stay in loaderd; rootd personality/resource or release attestation remains an explicit policy call. Process construction/activation brokers in Ring 0 are not procd IPC. | `services/loaderd/src/{main,image_staging,snapshot_client,personality_gate,release_attestation,elf,pe_runtime}.rs`, `libs/rustos-svc-runtime/src/loader_client.rs` |
-| `procd`: exec, fork, wait and signals | Compat calls procd for process/signal policy; `exec` calls loaderd with exact target ticket. Fork/exit, lifecycle drain and final application of signal frames are Ring 0 brokers. The single receiver serves SHORT signal policy only; fork/exec are handed (with their reply capability, `Detachable` queued call) to a bounded SLOW queue (4 queued, 4 transient executors) and a full queue or a child whose parent is mid-fork is answered `NotAccepted` for compat to retry inside one absolute deadline; no receiver parks. | `services/syscalld/src/fork_lane.rs`, `services/loaderd/src/main.rs`, `kernel/compat/src/user/syscall/linux/{support,proc_broker_ops,service_ops/ipc_helpers}.rs` |
+| `procd` (retired): exec, fork, wait and signals | Historical row: standalone `procd` was later retired. `fork` now routes to `services/syscalld/src/fork_lane.rs` (`Detachable`, `FORK_EXECUTORS`=4), `execve` calls `loaderd` directly with a Ring 0 `exec_ticket`, and signals/`wait4`/thread admission run in Ring 0. | `services/syscalld/src/fork_lane.rs`, `services/loaderd/src/main.rs`, `kernel/compat/src/user/syscall/linux/{support,proc_broker_ops,service_ops/ipc_helpers}.rs` |
 | `syscalld`: syscall, memory, credential policy | Compat dispatches ordinary and fast wire variants; syscalld calls kernel brokers. A file-backed MM transaction can synchronously traverse broker → vfsd for identity, copy or backing; vfsd can wait on storaged. VFS heap/affinity exemptions already break the known reverse wait `vfsd → syscalld`; do not reintroduce it through an allocator, mmap or page fault. | `services/syscalld/src/{main,linux_policy}.rs`, `kernel/compat/src/user/syscall/linux/{syscalld_ops,memory_ops,mm_broker_ops,offload_ops}.rs` |
 | `pagerd`: faults and library warmup | Kernel uses the exact live pager for fault policy; eligible anonymous realization does not call a policy service each fault. The separate warm actor calls vfsd per read window, verifies content and registers sealed frame ownership. Do not add VFS to the fault worker. | `services/pagerd/src/{main,library_warm}.rs`, `kernel/compat/src/{pager.rs,user/syscall/linux/pager_fault_ops.rs}` |
 | `vfsd` / `storaged`: namespace, files, block transfer | VFS receive/control, bulk and image workers; DVM volume operations call storaged with typed bounded transfer, and storaged brokers DVM tickets/ranges. VFS also calls devmgrd for `/dev` lookup/readdir and rootd for open billing, durability and bounded replay. Cursor settlement and authoritative epoch/identity checks are not redundant visibility ACKs. | `services/vfsd/src/{main,block,storage_owner,devmgrd,state_files,state_checkpoint,open_billing}.rs`, `services/storaged/src/{main,read_engine}.rs`, `kernel/compat/src/user/syscall/linux/{block_broker_ops,service_ops/ipc_helpers}.rs` |
@@ -30,11 +33,11 @@ For service identity and routing policy see [core ABI](../abi/core.md).
 - Rootd activates its exact own deferred grant directly; an arbitrary PID is
   not authority. This removes the blocking reverse edge to loaderd after
   rootd has recorded the suspended child. Realm provisioning is bounded.
-- Lifecycle notification uses the actual shipping build cfg. Syscalld and
-  procd no longer issue empty lifecycle broker calls when the kernel's
-  read-only sequence is unchanged. Full batches/errors leave a retry, thread
-  exits notify procd, and producers never allocate on this path.
-- A syscall return skips procd if all pending signals are masked. SIGCHLD
+- Lifecycle notification uses the actual shipping build cfg. Syscalld
+  no longer issues empty lifecycle broker calls when the kernel's
+  read-only sequence is unchanged (standalone `procd` was later retired). Full batches/errors leave a retry, and
+  producers never allocate on this path.
+- A syscall return checks Ring 0 pending/mask state directly (standalone `procd` was later retired). SIGCHLD
   cause bits in a complete snapshot no longer prevent another signal from
   being selected, and are only returned when the chosen signal is SIGCHLD.
 - Confirmed VFS close and eligible epoll tombstones queue the exact visibility
@@ -130,7 +133,7 @@ boundary decisions. See below for what still needs work.
    Replace periodic polling with exact-owner completion without weakening
    ticket or generation checks. Instrument VFS storage-owner lock wait and
    storaged receiver occupancy.
-2. **Isolation under load.** `procd` has a separate slow executor class;
+2. **Isolation under load.** `syscalld`'s fork lane (replacing retired `procd`) has a separate executor class;
    `runtimed` wakes on accept and worker completion without self-RPC. Exercise
    these with a blocked worker, real fork/exec and otherwise unrelated guest
    interactive traffic. Preserve the reply, fork inheritance and PID custody

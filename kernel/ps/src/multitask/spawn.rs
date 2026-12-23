@@ -336,9 +336,11 @@ pub fn spawn_user_thread_suspended(bootstrap: UserTaskBootstrap) -> Result<u64, 
                     super::irq::yield_now();
                 } else {
                     super::prioritize_housekeeping();
-                    crate::arch::rtc::sleep_unless(1, || {
-                        super::scheduler::thread_creation::work::poll(receipt).is_some()
-                    });
+                    crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+                        1_000_000,
+                        || super::scheduler::thread_creation::work::poll(receipt).is_some(),
+                        || super::scheduler::thread_creation::work::poll(receipt).is_some(),
+                    );
                 }
             }
         }

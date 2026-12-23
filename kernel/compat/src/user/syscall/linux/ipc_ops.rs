@@ -296,6 +296,7 @@ pub(super) fn consumes_deferred_fast_reply(number: u64) -> bool {
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED
             | rustos_user_abi::syscall::SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED
+            | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER
             | linux_abi::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED
     )
@@ -2998,6 +2999,171 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NotifyWaitOutcome {
+    Notified,
+    TimedOut,
+    Aborted,
+}
+
+/// RAII owner for a kernel-created `EndpointOwner::KernelNotify` endpoint.
+///
+/// Destroys the endpoint on drop and wakes any waiting receivers strictly
+/// after the endpoint table lock is released.
+pub(super) struct KernelNotifyEndpointGuard {
+    endpoint: KernelEndpointHandle,
+    process_id: u64,
+}
+
+impl KernelNotifyEndpointGuard {
+    pub(super) fn new(
+        process_id: u64,
+        allowed_services: &[u64],
+    ) -> Result<Self, kernel_ipc_runtime::api::IpcError> {
+        let endpoint = kernel_ipc_runtime::api::create_kernel_notify_endpoint(process_id)?;
+        let guard = Self {
+            endpoint,
+            process_id,
+        };
+        for &service_id in allowed_services {
+            kernel_ipc_runtime::api::allow_notify_service_for_kernel_notify(
+                guard.endpoint,
+                process_id,
+                service_id,
+            )?;
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn handle(&self) -> KernelEndpointHandle {
+        self.endpoint
+    }
+
+    pub(super) fn endpoint_handle(&self) -> u64 {
+        self.endpoint.raw()
+    }
+}
+
+impl Drop for KernelNotifyEndpointGuard {
+    fn drop(&mut self) {
+        if let Ok(wake_set) = kernel_ipc_runtime::api::destroy_endpoint(
+            self.endpoint,
+            kernel_ipc_runtime::api::EndpointOwner::KernelNotify {
+                process_id: self.process_id,
+            },
+        ) {
+            for &receiver_task_id in wake_set.receivers() {
+                let _ = multitask::wake_task(receiver_task_id);
+            }
+        }
+    }
+}
+
+/// Waits on a kernel-owned notify endpoint until a provider latches a
+/// notification, `deadline_ns` is reached, or `should_abort()` returns `true`.
+///
+/// Reuses the scheduler-arm-before-waiter-publication order from
+/// `recv_with_sender_blocking_prepared_inner` so a concurrent notification is
+/// never lost, and withdraws both the sleep timer and endpoint waiter on every
+/// exit path.
+pub(super) fn wait_for_endpoint_notify_until(
+    endpoint: KernelEndpointHandle,
+    deadline_ns: u64,
+    mut should_abort: impl FnMut() -> bool,
+) -> NotifyWaitOutcome {
+    let deadline = Deadline::at_monotonic_nanos(deadline_ns);
+    if should_abort() {
+        return NotifyWaitOutcome::Aborted;
+    }
+    if deadline.reached() {
+        return NotifyWaitOutcome::TimedOut;
+    }
+    let Some(task_id) = multitask::current_task_id() else {
+        return NotifyWaitOutcome::Aborted;
+    };
+    loop {
+        if should_abort() {
+            return NotifyWaitOutcome::Aborted;
+        }
+        if deadline.reached() {
+            return NotifyWaitOutcome::TimedOut;
+        }
+        if !multitask::arm_block_current_task_on_endpoint(endpoint.raw()) {
+            if endpoint.raw() == 0 || multitask::current_task_id() != Some(task_id) {
+                return NotifyWaitOutcome::Aborted;
+            }
+            multitask::yield_now();
+            continue;
+        }
+        let received = kernel_ipc_runtime::api::endpoint::receive_or_wait_notifiable_inline_payload::<
+            { kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES },
+        >(endpoint, task_id, 0, 0, true);
+        if !matches!(
+            &received,
+            Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Waiting)
+        ) {
+            let _ = multitask::cancel_block_current_task();
+        }
+        match received {
+            Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Empty) => {
+                // `may_wait` was true, so `Empty` means the latched
+                // notification was consumed under the endpoint slot guard.
+                return NotifyWaitOutcome::Notified;
+            }
+            Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Waiting) => {
+                if should_abort() {
+                    kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+                    let _ = multitask::cancel_block_current_task();
+                    return NotifyWaitOutcome::Aborted;
+                }
+                if deadline.reached() {
+                    kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+                    let _ = multitask::cancel_block_current_task();
+                    return NotifyWaitOutcome::TimedOut;
+                }
+                if !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline) {
+                    kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+                    let _ = multitask::cancel_block_current_task();
+                    return if should_abort() {
+                        NotifyWaitOutcome::Aborted
+                    } else {
+                        NotifyWaitOutcome::TimedOut
+                    };
+                }
+                if should_abort() {
+                    crate::arch::rtc::disarm_sleep_waiter(task_id);
+                    kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+                    let _ = multitask::cancel_block_current_task();
+                    return NotifyWaitOutcome::Aborted;
+                }
+                if deadline.reached() {
+                    crate::arch::rtc::disarm_sleep_waiter(task_id);
+                    kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+                    let _ = multitask::cancel_block_current_task();
+                    return NotifyWaitOutcome::TimedOut;
+                }
+                let committed = multitask::commit_block_current_task_and_yield();
+                crate::arch::rtc::disarm_sleep_waiter(task_id);
+                kernel_ipc_runtime::api::remove_endpoint_waiter_for_task(endpoint, task_id);
+                match committed {
+                    Some(true) | Some(false) => continue,
+                    None => {
+                        let _ = multitask::cancel_block_current_task();
+                        return NotifyWaitOutcome::Aborted;
+                    }
+                }
+            }
+            Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Fast(_))
+            | Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Queued(_)) => {
+                // KernelNotify endpoints carry no messages; treat any unexpected
+                // delivery as a wake hint so the caller re-polls.
+                return NotifyWaitOutcome::Notified;
+            }
+            Err(_) => return NotifyWaitOutcome::Aborted,
+        }
+    }
+}
+
 fn recv_endpoint_once(
     endpoint: u64,
     request_ptr: u64,
@@ -3394,15 +3560,8 @@ pub(super) fn syscall_linux_rustos_ipc_reply_with_handles(args_ptr: u64) -> u64 
         }
         let response_payload = if response_len == 0 {
             kernel_ipc_runtime::api::EndpointPayload::empty()
-        } else if response_len <= kernel_ipc_runtime::api::IPC_QUEUED_INLINE_BYTES {
-            let mut inline = [0_u8; kernel_ipc_runtime::api::IPC_QUEUED_INLINE_BYTES];
-            read_user_bytes_as(args.response_ptr, &mut inline[..response_len])?;
-            kernel_ipc_runtime::api::EndpointPayload::from_inline(&inline[..response_len])
-                .expect("checked length fits queued inline buffer")
         } else {
-            kernel_ipc_runtime::api::EndpointPayload::from_vec(
-                copy_request_from_user(args.response_ptr, args.response_len)?,
-            )
+            copy_payload_from_user(args.response_ptr, args.response_len)?
         };
         let response_len_bytes = response_payload.len();
         let send_handles = if args.send_fd_count == 0 {
@@ -3427,9 +3586,7 @@ pub(super) fn syscall_linux_rustos_ipc_reply_with_handles(args_ptr: u64) -> u64 
                     send_handles.as_slice(),
                 )
             },
-            |completion| {
-                multitask::complete_ipc_reply_wake_handoff_with_custody(args.reply_cap, completion)
-            },
+            |completion| multitask::publish_ipc_reply(args.reply_cap, completion),
         ) {
             drop_transfer_descriptors(send_handles.as_slice());
             return Err(errno);
@@ -4245,10 +4402,15 @@ fn publish_queued_call(
                 if retries == 1 {
                     multitask::yield_now();
                 } else {
-                    crate::arch::rtc::sleep_unless(1, || {
+                    let should_wake = || {
                         reply_deadline_expired(deadline_at)
                             || !kernel_ipc_runtime::api::endpoint::pending_queue_full(endpoint)
-                    });
+                    };
+                    crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+                        1_000_000,
+                        should_wake,
+                        should_wake,
+                    );
                 }
                 if reply_deadline_expired(deadline_at) {
                     return Err(LINUX_ETIMEDOUT);
@@ -5035,6 +5197,14 @@ fn copy_payload_from_user(
         read_user_bytes_as(user_ptr, &mut inline[..len])?;
         kernel_ipc_runtime::api::EndpointPayload::from_inline(&inline[..len])
             .expect("checked length fits queued inline buffer")
+    } else if let Some(mut writer) =
+        kernel_ipc_runtime::api::PooledPayloadWriter::try_reserve(len)
+            .map_err(ipc_error_to_linux_errno)?
+    {
+        usermem::copy_from_current_user_uninit(user_ptr, writer.spare_capacity_mut())
+            .map_err(user_pointer_error_to_linux_errno)?;
+        // SAFETY: `copy_from_current_user_uninit` initialized every byte on `Ok`.
+        kernel_ipc_runtime::api::EndpointPayload::from_pooled(unsafe { writer.finish() })
     } else {
         kernel_ipc_runtime::api::EndpointPayload::from_vec(
             usermem::copy_from_current_user_to_vec(user_ptr, len)

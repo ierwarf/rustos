@@ -14,6 +14,8 @@
 //!   unchanged. Retrying is safe only because a refusal carries no side effect.
 //! - **Forbidden:** a fresh constant timeout per retry, a refusal mapped to an
 //!   errno, retrying any reply that is not `NotAccepted`.
+//! - **Evidence:** `ServiceMutationRecovery`, `IpcReplyDeadline`,
+//!   `ProcessLifecycleTransaction`, and `service_ops/ipc_helpers/tests.rs`.
 use super::*;
 use rustos_user_abi::deadline::{AbsoluteDeadline, DeadlineExpired, NANOS_PER_MILLI};
 use rustos_user_abi::syscall::{

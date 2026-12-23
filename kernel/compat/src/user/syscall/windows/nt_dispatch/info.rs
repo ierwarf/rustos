@@ -957,6 +957,7 @@ pub(super) fn nt_terminate_thread(thread_handle: u64, exit_status: u64) -> u64 {
             st.win32_objects_mut().thread_exit_codes.insert(tid, exit_status as u32);
         });
     };
+    let linux_wait_status = (((exit_status as u32) & 0xff) << 8) as i32;
     if thread_handle == 0 {
         if let (Some(pid), Some(tid)) = (
             multitask::current_user_process_id(),
@@ -965,7 +966,7 @@ pub(super) fn nt_terminate_thread(thread_handle: u64, exit_status: u64) -> u64 {
             record_exit_code(tid);
             sync::notify_task_exited(pid, tid, false);
         }
-        multitask::exit_current_user_task();
+        multitask::exit_current_user_task_with_status(linux_wait_status);
     }
     if let Some(tid) = process_thread::resolve_thread_id(thread_handle) {
         let cur_tid = multitask::current_user_thread_id().unwrap_or(0);
@@ -974,7 +975,7 @@ pub(super) fn nt_terminate_thread(thread_handle: u64, exit_status: u64) -> u64 {
             if let Some(pid) = multitask::current_user_process_id() {
                 sync::notify_task_exited(pid, tid, false);
             }
-            multitask::exit_current_user_task();
+            multitask::exit_current_user_task_with_status(linux_wait_status);
         }
     }
     STATUS_INVALID_HANDLE

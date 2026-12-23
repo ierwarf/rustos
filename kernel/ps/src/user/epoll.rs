@@ -25,8 +25,8 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::user::local_wait::{LocalDescription, LocalReleaseEffects, LocalWake};
 use crate::user::page_lease::PageLease;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::linux as linux_abi;
@@ -651,8 +651,28 @@ pub fn epoll_purge_object(provider: u16, object_id: u64) -> Vec<(u64, u64)> {
 
 #[derive(Debug)]
 struct EpollOpenDescription {
-    token: u64,
-    descriptor_refs: AtomicUsize,
+    description: LocalDescription,
+    /// True only for instances installed in `EPOLL_REGISTRY` by
+    /// [`EpollHandle::create`]. Synthetic/test handles from `new()` or
+    /// `from_token()` do not own a global registry slot.
+    registered: bool,
+}
+
+impl Drop for EpollOpenDescription {
+    /// Safety net for an [`EpollHandle::create`] instance whose last strong
+    /// reference vanished without a final descriptor release. Retires the
+    /// `EPOLL_REGISTRY` slot and refunds its `PageLease` when no spin lock is
+    /// held; wakes cannot be published from drop glue, so normal paths must
+    /// call [`EpollHandle::release_descriptor_reference_effects`] or
+    /// [`EpollHandle::release_descriptor_reference`] first.
+    fn drop(&mut self) {
+        if self.registered
+            && !self.description.is_closed()
+            && nucleus_core::util::lockdep::held_spin_lock_depth() == 0
+        {
+            let _ = epoll_retire(self.description.token());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -664,12 +684,7 @@ impl EpollHandle {
     pub fn new() -> Self {
         let mut bytes = [0_u8; 8];
         nucleus_core::util::random::Random::new().fill_bytes(&mut bytes);
-        Self {
-            description: Arc::new(EpollOpenDescription {
-                token: u64::from_le_bytes(bytes).max(1),
-                descriptor_refs: AtomicUsize::new(1),
-            }),
-        }
+        Self::from_token(u64::from_le_bytes(bytes).max(1))
     }
 
     /// Allocates a unique kernel-provider token and registers a new epoll
@@ -677,21 +692,36 @@ impl EpollHandle {
     pub fn create(charge_group: Option<usize>) -> Result<Self, EpollError> {
         let token = crate::user::local_wait::allocate_token().ok_or(EpollError::Capacity)?;
         epoll_create(token, charge_group)?;
-        Ok(Self::from_token(token))
+        Ok(Self {
+            description: Arc::new(EpollOpenDescription {
+                description: LocalDescription::new(token, false),
+                registered: true,
+            }),
+        })
     }
 
+    /// Wraps an unowned or test token without registering it in
+    /// `EPOLL_REGISTRY`; dropping it never retires a global registry slot.
     pub fn from_token(token: u64) -> Self {
         assert!(token != 0, "epoll open-description token must be nonzero");
         Self {
             description: Arc::new(EpollOpenDescription {
-                token,
-                descriptor_refs: AtomicUsize::new(1),
+                description: LocalDescription::new(token, false),
+                registered: false,
             }),
         }
     }
 
     pub fn token_id(&self) -> u64 {
-        self.description.token
+        self.description.description.token()
+    }
+
+    pub fn mark_epoll_registered(&self) {
+        self.description.description.mark_epoll_registered();
+    }
+
+    pub fn epoll_registered(&self) -> bool {
+        self.description.description.epoll_registered()
     }
 
     /// Pins one live fd-table reference.
@@ -699,15 +729,7 @@ impl EpollHandle {
     /// `Arc` clones are transient kernel snapshots and deliberately do not
     /// affect this count. Only a descriptor-table publication may call this.
     pub fn try_acquire_descriptor_reference(&self) -> bool {
-        // ORDERING: AcqRel linearizes descriptor publication against final
-        // release; Acquire on failure observes the zero terminal state.
-        self.description
-            .descriptor_refs
-            // ORDERING: see the retain linearization contract above.
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current != 0).then(|| current.checked_add(1)).flatten()
-            })
-            .is_ok()
+        self.description.description.try_acquire()
     }
 
     /// Drops one published fd-table reference and reports final retirement.
@@ -715,23 +737,37 @@ impl EpollHandle {
     /// A zero-to-live transition would resurrect a retired epoll instance,
     /// so underflow and resurrection are hard invariants.
     pub fn release_descriptor_reference(&self) -> bool {
-        // ORDERING: AcqRel makes the final zero transition the unique retire
-        // authority after all earlier descriptor publications.
-        let previous = self
+        self.description.description.release()
+    }
+
+    /// Drops one published fd-table reference, retiring `EPOLL_REGISTRY` on
+    /// the unique `1 -> 0` transition for [`Self::create`] instances and
+    /// returning the wake/purge effects to run outside all locks.
+    pub fn release_descriptor_reference_effects(&self) -> LocalReleaseEffects {
+        if !self.description.description.release() {
+            return LocalReleaseEffects::StillOpen;
+        }
+        let token = self.token_id();
+        let wake = self
             .description
-            .descriptor_refs
-            // ORDERING: see the final-retire linearization contract above.
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_sub(1)
-            })
-            .expect("epoll descriptor reference count underflow");
-        previous == 1
+            .registered
+            .then(|| epoll_retire(token))
+            .flatten()
+            .map(|generation| LocalWake { token, generation });
+        let epoll_purge = self
+            .description
+            .description
+            .epoll_registered()
+            .then_some((WAITSET_PROVIDER_KERNEL, token));
+        LocalReleaseEffects::Final {
+            wake,
+            epoll_purge,
+            drained: Vec::new(),
+        }
     }
 
     pub fn is_last_reference(&self) -> bool {
-        // ORDERING: Acquire observes the final AcqRel release before cleanup
-        // derives registry retirement from this snapshot.
-        self.description.descriptor_refs.load(Ordering::Acquire) == 0
+        self.description.description.is_closed()
     }
 }
 
@@ -997,6 +1033,73 @@ mod tests {
         assert_eq!(generation, 2);
         assert_eq!(entries.len(), 1);
         assert_eq!(epoll_retire(token), Some(3));
+        assert_eq!(epoll_snapshot(token, 8), Err(EpollError::NotFound));
+    }
+
+    #[test]
+    fn open_description_drop_retires_unreleased_instance_and_refunds_charge() {
+        use kernel_mm::api::charge;
+        // Charge group 63 is reserved for this test.
+        let group = 63;
+        charge::init_group(group, None);
+        charge::set_limit(group, 4);
+
+        let handle = EpollHandle::create(Some(group)).expect("create charged epoll");
+        let token = handle.token_id();
+        assert_eq!(charge::usage(group), 1);
+        assert_eq!(charge::retainers(group), 1);
+        assert!(epoll_snapshot(token, 8).is_ok());
+
+        drop(handle);
+
+        assert_eq!(epoll_snapshot(token, 8), Err(EpollError::NotFound));
+        assert_eq!(charge::usage(group), 0);
+        assert_eq!(charge::retainers(group), 0);
+    }
+
+    #[test]
+    fn open_description_release_effects_retires_once_and_refuses_acquire_after_zero() {
+        let handle = EpollHandle::create(None).expect("create epoll handle");
+        let token = handle.token_id();
+        let snapshot = handle.clone();
+        assert!(handle.try_acquire_descriptor_reference());
+
+        let first = snapshot.release_descriptor_reference_effects();
+        assert!(!first.is_final());
+        assert!(epoll_snapshot(token, 8).is_ok());
+
+        match handle.release_descriptor_reference_effects() {
+            super::LocalReleaseEffects::Final {
+                wake,
+                epoll_purge,
+                drained,
+            } => {
+                assert_eq!(
+                    wake,
+                    Some(super::LocalWake {
+                        token,
+                        generation: 2,
+                    })
+                );
+                assert_eq!(epoll_purge, None);
+                assert!(drained.is_empty());
+            }
+            super::LocalReleaseEffects::StillOpen => panic!("final release must return Final"),
+        }
+        assert!(handle.is_last_reference());
+        assert!(!snapshot.try_acquire_descriptor_reference());
+        assert_eq!(epoll_snapshot(token, 8), Err(EpollError::NotFound));
+        assert_eq!(epoll_retire(token), None);
+    }
+
+    #[test]
+    fn synthetic_from_token_drop_does_not_retire_live_registry_entry() {
+        let live = EpollHandle::create(None).expect("create live epoll");
+        let token = live.token_id();
+        let synthetic = EpollHandle::from_token(token);
+        drop(synthetic);
+        assert!(epoll_snapshot(token, 8).is_ok());
+        assert!(live.release_descriptor_reference_effects().is_final());
         assert_eq!(epoll_snapshot(token, 8), Err(EpollError::NotFound));
     }
 

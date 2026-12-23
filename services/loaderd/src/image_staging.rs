@@ -12,7 +12,11 @@ use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
 use sha2::{Digest, Sha256};
 use core::fmt::Write;
 use loaderd::launch_leases::{LaunchLeases, LeaseError};
-use loaderd::staging::{after_main, preparation_due, receiver_completion_endpoint, snapshot_stage_end, AfterMain, StageStats};
+use loaderd::staging::{
+    advance_prepare_turn, after_main, begin_disposition, preparation_due,
+    receiver_completion_endpoint, response_progress_bytes, snapshot_stage_end,
+    AfterMain, BeginDisposition, StageProgress, StageStats,
+};
 use rustos_user_abi::syscall::{LoaderSpawnRequest, LoaderSpawnResponse, EXECUTABLE_IMAGE_TRANSFER_WINDOW_BYTES,
     IPC_SERVICE_SESSION_RUNTIME, LOADER_REQUEST_ABI_VERSION, LOADER_OP_SPAWN_EXEC, LOADER_OP_POLL_WORK, LOADER_OP_CANCEL_WORK,
     LOADER_OP_VALIDATE_IMAGE, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
@@ -47,6 +51,10 @@ pub(super) struct ImageStaging {
     leases: LaunchLeases<PendingImage, SLOTS>,
     stats: StageStats,
     notify_endpoint: u64,
+}
+enum BeginOutcome {
+    Inline(PendingImage),
+    Pending { id: u64, completed: u64, total: u64 },
 }
 fn errno(error: LeaseError) -> i32 {
     match error { LeaseError::Full => LOADER_WORK_BUSY, LeaseError::Exhausted => EOVERFLOW,
@@ -94,11 +102,20 @@ impl PendingImage {
         }
     }
 
+    fn stage_progress(&self) -> StageProgress {
+        match self.stage.as_ref() {
+            Some(Stage::Main(ticket)) | Some(Stage::Interpreter { ticket, .. }) => {
+                if ticket.is_ready() { StageProgress::ReadyLocal } else { StageProgress::WaitingRemote }
+            }
+            Some(Stage::Prepared(_)) | None => StageProgress::Prepared,
+        }
+    }
+
     /// Takes one active stage and either keeps it pending, installs its
     /// successor, or publishes a terminal result in the same caller lease.
     /// The job, sealed fds and optional placement are still receiver local.
-    fn prepare_one(&mut self, id: u64, pid: u64, stats: &mut StageStats) {
-        let Some(stage) = self.stage.take() else { return };
+    fn prepare_step(&mut self, id: u64, pid: u64, stats: &mut StageStats) -> StageProgress {
+        let Some(stage) = self.stage.take() else { return StageProgress::Prepared };
         self.stage = Some(match stage {
             Stage::Main(mut ticket) => {
                 let outcome = ticket.poll();
@@ -132,10 +149,20 @@ impl PendingImage {
                     }
                 }
             }
-            ready @ Stage::Prepared(_) => { self.stage = Some(ready); return; }
+            ready @ Stage::Prepared(_) => { self.stage = Some(ready); return StageProgress::Prepared; }
         });
         self.next_probe = now_ns().saturating_add(COMPLETION_WAIT_BACKSTOP_MS * NANOS_PER_MILLI);
-        if self.receiver_endpoint != 0 && matches!(self.stage, Some(Stage::Prepared(_))) {
+        self.stage_progress()
+    }
+
+    fn prepare_one(&mut self, id: u64, pid: u64, stats: &mut StageStats) {
+        let should_notify = advance_prepare_turn(
+            self.stage_progress(),
+            true,
+            self.receiver_endpoint != 0,
+            || self.prepare_step(id, pid, stats),
+        );
+        if should_notify {
             // Publish first. The client's bounded wait covers a refused or
             // lost notify, and the client's exact POLL consumes the result.
             let _ = rustos_svc_runtime::ipc::notify_endpoint(self.request.completion_endpoint);
@@ -204,12 +231,15 @@ impl ImageStaging {
         drop(retired);
     }
     pub(super) fn begin(&mut self, request: &LoaderSpawnRequest, owner: (u64, u64), placement: Option<i32>,
-        applications: &loaderd::application_jobs::ApplicationJobs) -> HandledLoaderRequest {
+        applications: &mut loaderd::application_jobs::ApplicationJobs) -> HandledLoaderRequest {
         // Receive custody moves here; no fcntl/job duplication or additional
         // rights are required from the attenuated CREATE_PROCESS|TRANSFER loan.
-        let result = self.begin_inner(request, owner, placement.map(PlacementFd), applications);
-        match result {
-            Ok(id) => spawn_response(LoaderSpawnResponse { work_id: id, ..response(request.op, LOADER_WORK_PENDING) }),
+        match self.begin_inner(request, owner, placement.map(PlacementFd), applications) {
+            Ok(BeginOutcome::Inline(pending)) => self.commit_prepared(request.op, owner, pending, applications),
+            Ok(BeginOutcome::Pending { id, completed, total }) => spawn_response(LoaderSpawnResponse {
+                work_id: id, completed_bytes: completed, file_bytes: total,
+                ..response(request.op, LOADER_WORK_PENDING)
+            }),
             Err(status) => {
                 if status == LOADER_WORK_BUSY {
                     // NotAccepted: no side effect. Occupancy evidence, sampled.
@@ -225,7 +255,7 @@ impl ImageStaging {
         }
     }
     fn begin_inner(&mut self, request: &LoaderSpawnRequest, owner: (u64, u64), placement: Option<PlacementFd>,
-        applications: &loaderd::application_jobs::ApplicationJobs) -> Result<u64, i32> {
+        applications: &loaderd::application_jobs::ApplicationJobs) -> Result<BeginOutcome, i32> {
         let now = rustos_svc_runtime::syscall::monotonic_nanos();
         if request.work_id != 0 || request.deadline_ns <= now { return Err(ETIMEDOUT); }
         if request.deadline_ns - now > LOADER_APPLICATION_WORK_MAX_LEASE_MS * NANOS_PER_MILLI { return Err(EINVAL); }
@@ -247,12 +277,22 @@ impl ImageStaging {
         pending.request.flags &= !LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
         let ticket = snapshot_client::Ticket::begin(path, request.target_pid, request.exec_dirfd,
             pending.stage_endpoint(), AbsoluteDeadline::at(end))?;
-        if ticket.is_ready() {
-            pending.next_probe = now;
-        }
         pending.stage = Some(Stage::Main(ticket));
+        // Fast-forward already-ready local stages (Main and optional Interpreter)
+        // inline without occupying a lease slot or sending a completion notify.
+        let _ = advance_prepare_turn(pending.stage_progress(), false, false, || {
+            pending.prepare_step(0, owner.0, &mut self.stats)
+        });
+        if begin_disposition(pending.stage_progress()) == BeginDisposition::InlineReady {
+            self.stats.note_begun(self.leases.in_use());
+            return Ok(BeginOutcome::Inline(pending));
+        }
+        let (completed, total) = (pending.completed, pending.total);
         match self.leases.insert(owner, request.deadline_ns, pending) {
-            Ok(id) => { self.stats.note_begun(self.leases.in_use()); Ok(id) }
+            Ok(id) => {
+                self.stats.note_begun(self.leases.in_use());
+                Ok(BeginOutcome::Pending { id, completed, total })
+            }
             Err((error, pending)) => { drop(pending); Err(errno(error)) }
         }
     }
@@ -285,9 +325,18 @@ impl ImageStaging {
                 file_bytes: total, ..response(request.op, LOADER_WORK_PENDING) }),
             Err(error) => return spawn_response(response(request.op, errno(error))),
         };
-        let PendingImage { request: pending_request, stage, placement, completed, total, .. } = entry.value;
-        let reply_with = |status: i32, image_format: u16| spawn_response(LoaderSpawnResponse {
-            completed_bytes: completed, file_bytes: total, image_format, ..response(request.op, status) });
+        self.commit_prepared(request.op, owner, entry.value, applications)
+    }
+
+    fn commit_prepared(&mut self, reply_op: u16, owner: (u64, u64), pending: PendingImage,
+        applications: &mut loaderd::application_jobs::ApplicationJobs) -> HandledLoaderRequest {
+        let PendingImage { request: pending_request, stage, placement, completed, total, .. } = pending;
+        let reply_with = |status: i32, image_format: u16| {
+            let (completed_bytes, file_bytes) = response_progress_bytes(reply_op, status, completed, total);
+            spawn_response(LoaderSpawnResponse {
+                completed_bytes, file_bytes, image_format, ..response(reply_op, status)
+            })
+        };
         let staged = match (|| {
             authorize_loader_operation(pending_request.op, owner.0)?;
             if now_ns() >= pending_request.deadline_ns { return Err(ETIMEDOUT); }
@@ -300,14 +349,19 @@ impl ImageStaging {
             Ok(PreparedImage::Spawn(staged)) => staged,
             Err(status) => { self.stats.note_undone(); return reply_with(status, 0); }
         };
-        // Only this exact, live POLL is allowed to commit. The entry and its
-        // fds are consumed once; process/reply custody remains unchanged.
+        // Commit runs only from an authenticated inline-ready BEGIN or from the
+        // exact live POLL that took this prepared entry out of `self.leases`.
         self.stats.note_committed();
         let mut handled = application_launch::spawn(&pending_request, owner.0,
             placement.as_ref().map(|fd| fd.0 as u64), applications, Some(staged));
         if let LoaderReply::Spawn(ref mut result) = handled.reply {
-            result.op = request.op; // Echo the continuation wire envelope.
-            result.completed_bytes = completed; result.file_bytes = total;
+            result.op = reply_op; // Echo the BEGIN or continuation wire envelope.
+            let (completed_bytes, file_bytes) = response_progress_bytes(reply_op, result.status, completed, total);
+            result.completed_bytes = completed_bytes;
+            result.file_bytes = file_bytes;
+            if reply_op != LOADER_OP_POLL_WORK && result.status == LOADER_WORK_BUSY {
+                result.image_format = 0;
+            }
         }
         handled
     }

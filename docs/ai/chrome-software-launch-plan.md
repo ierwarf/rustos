@@ -22,7 +22,7 @@
 
 ## 3. `posix_spawn` / `vfork` 수명 구현
 
-- `procd`는 허용할 프로세스 생성 조합과 각 인수의 정책을 소유한다. Ring 0은 `vfork`, legacy `clone` 및 `clone3`의 glibc spawn 조합을 하나의 공유 주소공간 수명 경로에 연결한다. 일반 `fork`와 `pthread_create`의 기존 의미는 바꾸지 않는다.
+- `syscalld` (`fork_lane.rs`; standalone `procd`는 퇴역)는 허용할 프로세스 생성 조합과 각 인수의 정책을 소유한다. Ring 0은 `vfork`, legacy `clone` 및 `clone3`의 glibc spawn 조합을 하나의 공유 주소공간 수명 경로에 연결한다. 일반 `fork`와 `pthread_create`의 기존 의미는 바꾸지 않는다.
 - 새 프로세스와 주소공간 공유를 별도로 표현한다. **호출한 부모 스레드**만 실제 자식 `exec` 커밋 또는 종료까지 기다리고, 실패한 `exec`는 일찍 풀어주지 않는다. glibc가 쓰는 초기 자식 스택, 지원되는 clone3의 `CLONE_CLEAR_SIGHAND`, 실패 전달을 보존한다. 자식 종료·신호·부모 종료·준비 중 롤백 시 공유 MM 참조와 대기권을 정확히 한 번 정리한다. COW `fork`로 이름만 대체하지 않는다.
 - **통과:** 게스트 glibc `posix_spawn`으로 정상 실행, 존재하지 않는 실행 파일의 errno, spawn 파일 액션, 멀티스레드 부모, 즉시 종료/신호 경합을 검증한다. 이후 실제 Chrome에서 Crashpad 핸들러 `exec`와 초기화를 확인한다. 크래시 덤프 분석이나 `ptrace` 전체 지원은 spawn 성공과 별도다.
 

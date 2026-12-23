@@ -40,13 +40,98 @@ static REFUND_WAKE: RefundWake = RefundWake::new();
 static CHARGE_LANE: ChargeLane = ChargeLane::new();
 
 /// Exact custody for kernel-direct `NET_BROKER_OP_JOB_SESSION_CHARGE`/`RELEASE`.
-/// Maps live `socket_token -> kernel_charge_nonce` (0 while the CHARGE syscall
-/// is in flight). Any RELEASE that fails transiently is queued in `retries` for
-/// the background refund worker, so no charged Job slot can ever leak.
+/// Tracks every charged token through release and background retry so no
+/// charged Job slot can ever leak or be reused before its release settles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectEntry {
+    Charging,
+    Funded(u64),
+    Releasing(u64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectReleasePlan {
+    Release(u64),
+    AlreadyReleasing,
+    NotDirect,
+}
+
 #[derive(Default)]
 struct DirectCustody {
-    entries: HashMap<u64, u64>,
+    entries: HashMap<u64, DirectEntry>,
     retries: VecDeque<(u64, u64)>,
+}
+
+impl DirectCustody {
+    fn begin_charge(&mut self, token: u64) -> Result<(), i32> {
+        if self.entries.contains_key(&token) {
+            return Err(libc::EAGAIN);
+        }
+        if self.entries.len() >= provider_client::MAX_LOCAL_SESSIONS {
+            return Err(libc::ENOSPC);
+        }
+        self.entries.insert(token, DirectEntry::Charging);
+        Ok(())
+    }
+
+    fn finish_charge(&mut self, token: u64, result: Result<u64, i32>) -> Result<u64, i32> {
+        match result {
+            Ok(nonce) => {
+                if let Some(slot) = self.entries.get_mut(&token) {
+                    if *slot == DirectEntry::Charging {
+                        *slot = DirectEntry::Funded(nonce);
+                    }
+                }
+                Ok(nonce)
+            }
+            Err(errno) => {
+                if self.entries.get(&token) == Some(&DirectEntry::Charging) {
+                    self.entries.remove(&token);
+                }
+                Err(errno)
+            }
+        }
+    }
+
+    fn begin_release(&mut self, token: u64) -> Result<DirectReleasePlan, i32> {
+        match self.entries.get_mut(&token) {
+            Some(DirectEntry::Charging) => Err(libc::EAGAIN),
+            Some(DirectEntry::Releasing(_)) => Ok(DirectReleasePlan::AlreadyReleasing),
+            Some(slot @ DirectEntry::Funded(_)) => {
+                let DirectEntry::Funded(nonce) = *slot else {
+                    unreachable!();
+                };
+                *slot = DirectEntry::Releasing(nonce);
+                Ok(DirectReleasePlan::Release(nonce))
+            }
+            None => Ok(DirectReleasePlan::NotDirect),
+        }
+    }
+
+    fn finish_release(&mut self, token: u64, nonce: u64, success: bool) {
+        if success {
+            if self.entries.get(&token) == Some(&DirectEntry::Releasing(nonce)) {
+                self.entries.remove(&token);
+            }
+        } else if self.entries.get(&token) == Some(&DirectEntry::Releasing(nonce))
+            && !self.retries.contains(&(token, nonce))
+        {
+            self.retries.push_back((token, nonce));
+        }
+    }
+
+    fn finish_retry(&mut self, token: u64, nonce: u64, success: bool) {
+        if let Some(pos) = self.retries.iter().position(|e| *e == (token, nonce)) {
+            self.retries.remove(pos);
+            if success {
+                if self.entries.get(&token) == Some(&DirectEntry::Releasing(nonce)) {
+                    self.entries.remove(&token);
+                }
+            } else {
+                self.retries.push_back((token, nonce));
+            }
+        }
+    }
 }
 
 fn direct_book() -> &'static Mutex<DirectCustody> {
@@ -297,15 +382,10 @@ fn refund_worker() {
                 .copied();
             if let Some((token, nonce)) = direct_retry {
                 let success = direct_broker_release(nonce).is_ok();
-                let mut direct = direct_book()
+                direct_book()
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if let Some(pos) = direct.retries.iter().position(|e| *e == (token, nonce)) {
-                    direct.retries.remove(pos);
-                    if !success {
-                        direct.retries.push_back((token, nonce));
-                    }
-                }
+                    .unwrap_or_else(|error| error.into_inner())
+                    .finish_retry(token, nonce, success);
                 refund_due = None;
                 refund_attempted = true;
                 if success {
@@ -314,9 +394,10 @@ fn refund_worker() {
                     refund_due = Some(Instant::now() + refund_backoff);
                     refund_backoff = (refund_backoff * 2).min(REFUND_BACKOFF_CAP);
                 }
-            } else {
+            } else if let Some(Ok(book)) = CLIENT.get() {
                 // In-flight refunds keep their reserved slot and block token reuse.
-                let token = lock()
+                let token = book
+                    .lock()
                     .expect("netd accounting lock")
                     .refunds
                     .front()
@@ -324,7 +405,7 @@ fn refund_worker() {
                 refund_due = None;
                 if let Some(token) = token {
                     let success = release_if_funded(token).is_ok();
-                    lock().expect("netd accounting lock").settle(token, success);
+                    book.lock().expect("netd accounting lock").settle(token, success);
                     refund_attempted = true;
                     if success {
                         refund_backoff = REFUND_BACKOFF_FIRST;
@@ -333,9 +414,14 @@ fn refund_worker() {
                         refund_backoff = (refund_backoff * 2).min(REFUND_BACKOFF_CAP);
                     }
                 }
+            } else {
+                refund_due = None;
             }
         }
-        let queued = lock().expect("netd accounting lock").client.ack_pending();
+        let queued = match CLIENT.get() {
+            Some(Ok(book)) => book.lock().expect("netd accounting lock").client.ack_pending(),
+            _ => 0,
+        };
         let ack_attempted = ack.ready(Instant::now(), queued, batched);
         if ack_attempted {
             // At most one batched RPC between refunds, with its own backoff
@@ -357,29 +443,36 @@ pub(super) fn retire_final(token: u64) -> Result<(), i32> {
     if token == 0 {
         return Ok(());
     }
-    let direct_nonce = {
-        let mut direct = direct_book()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match direct.entries.get(&token).copied() {
-            Some(0) => None, // In-flight charge owns its own rollback.
-            Some(_) => direct.entries.remove(&token),
-            None => None,
-        }
-    };
-    if let Some(nonce) = direct_nonce {
-        if direct_broker_release(nonce).is_err() {
-            let mut direct = direct_book()
+    let plan = direct_book()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .begin_release(token)?;
+    match plan {
+        DirectReleasePlan::Release(nonce) => {
+            let success = direct_broker_release(nonce).is_ok();
+            direct_book()
                 .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            direct.retries.push_back((token, nonce));
-            drop(direct);
-            start_refund_worker();
-            REFUND_WAKE.signal();
+                .unwrap_or_else(|error| error.into_inner())
+                .finish_release(token, nonce, success);
+            if !success {
+                start_refund_worker();
+                REFUND_WAKE.signal();
+            }
+            return Ok(());
         }
-        return Ok(());
+        DirectReleasePlan::AlreadyReleasing => return Ok(()),
+        DirectReleasePlan::NotDirect => {}
     }
-    let queued = lock()?.retire(token);
+    // Never lazily initialize the unused legacy rootd ledger just to retire a
+    // token that cannot have an entry in it.
+    let Some(client) = CLIENT.get() else {
+        return Ok(());
+    };
+    let book = match client {
+        Ok(book) => book,
+        Err(err) => return Err(*err),
+    };
+    let queued = book.lock().map_err(|_| libc::EIO)?.retire(token);
     if queued {
         REFUND_WAKE.signal();
     }
@@ -457,43 +550,17 @@ pub(super) fn charge_before_publish(
         return Err(libc::ETIMEDOUT);
     }
     // Pre-reserve local custody before the kernel-direct charge syscall.
-    {
-        let mut direct = direct_book()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if direct.entries.contains_key(&token) {
-            return Err(libc::EAGAIN);
-        }
-        if direct.entries.len().saturating_add(direct.retries.len())
-            >= provider_client::MAX_LOCAL_SESSIONS
-        {
-            return Err(libc::ENOSPC);
-        }
-        direct.entries.insert(token, 0);
-    }
+    direct_book()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .begin_charge(token)?;
     crate::socket_trace::stamp("job_prepare");
     let result = direct_broker_charge(client_pid, token);
     crate::socket_trace::stamp("job_rpc");
-    let nonce = match result {
-        Ok(nonce) => {
-            let mut direct = direct_book()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(slot) = direct.entries.get_mut(&token) {
-                *slot = nonce;
-            }
-            nonce
-        }
-        Err(errno) => {
-            let mut direct = direct_book()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if direct.entries.get(&token) == Some(&0) {
-                direct.entries.remove(&token);
-            }
-            return Err(errno);
-        }
-    };
+    let nonce = direct_book()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .finish_charge(token, result)?;
     Ok(Receipt {
         client_pid,
         client_job: 0,
@@ -890,5 +957,38 @@ mod tests {
     fn unexpected_local_phase_never_claims_refund() {
         assert_eq!(errno(Error::WrongAck), libc::EPROTO);
         assert_eq!(errno(Error::Uncertain), libc::EAGAIN);
+    }
+
+    #[test]
+    fn direct_custody_blocks_reuse_and_retains_capacity_while_releasing() {
+        let mut custody = DirectCustody::default();
+        custody.begin_charge(11).unwrap();
+        assert_eq!(custody.begin_charge(11), Err(libc::EAGAIN));
+        assert_eq!(custody.begin_release(11), Err(libc::EAGAIN));
+        assert_eq!(custody.finish_charge(11, Ok(101)), Ok(101));
+        assert_eq!(custody.begin_charge(11), Err(libc::EAGAIN));
+        assert_eq!(custody.begin_release(11), Ok(DirectReleasePlan::Release(101)));
+        // A concurrent close sees the in-flight release and never falls through.
+        assert_eq!(custody.begin_release(11), Ok(DirectReleasePlan::AlreadyReleasing));
+        assert_eq!(custody.begin_charge(11), Err(libc::EAGAIN));
+        // A transient release failure keeps the slot occupied and queues retry once.
+        custody.finish_release(11, 101, false);
+        custody.finish_release(11, 101, false);
+        assert_eq!(custody.retries.len(), 1);
+        assert_eq!(custody.begin_charge(11), Err(libc::EAGAIN));
+        for token in 12..(11 + provider_client::MAX_LOCAL_SESSIONS as u64) {
+            custody.begin_charge(token).unwrap();
+        }
+        assert_eq!(custody.begin_charge(u64::MAX), Err(libc::ENOSPC));
+        // Retry failure retains capacity; retry success releases both retry and entry.
+        custody.finish_retry(11, 101, false);
+        assert_eq!(custody.retries.back(), Some(&(11, 101)));
+        assert_eq!(custody.begin_charge(u64::MAX), Err(libc::ENOSPC));
+        custody.finish_retry(11, 101, true);
+        assert!(custody.retries.is_empty());
+        custody.begin_charge(11).unwrap();
+        assert_eq!(custody.finish_charge(11, Err(libc::ESRCH)), Err(libc::ESRCH));
+        assert!(!custody.entries.contains_key(&11));
+        assert_eq!(custody.entries.len(), provider_client::MAX_LOCAL_SESSIONS - 1);
     }
 }

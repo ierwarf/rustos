@@ -1,28 +1,30 @@
 pub use crate::ipc::{
-    CancelledCall, CancelledCallDisposition, ChannelIdentity, EndpointCallPriority,
+    CancelledCall, CancelledCallDisposition, ChannelIdentity, EndpointCallPriority, EndpointOwner,
     EndpointPayload, EndpointPayloadTake, EndpointReceived, EndpointReceivedPayloadWithSender,
     EndpointReceivedWithSender, EndpointResponseTake, EndpointResponseWithHandles,
     EndpointWakeSet, EnqueuedCall, FastEndpointReceived, FastEndpointResponseTake,
     FastEndpointRollback, FastReplyCompletion, IPC_FAST_INLINE_BYTES, IPC_FAST_MAX_BYTES,
     IPC_QUEUED_INLINE_BYTES, IpcError, KernelEndpointHandle, KernelReplyHandle,
     KernelSharedRegionHandle, KernelSharedRegionMappingHold, KernelTransferTicket,
-    KernelTransferredHandle, PreparedReplyHandleBindError, ProcessIdentity, ReceiverReservation, ReplyCompletion,
+    KernelTransferredHandle, PooledPayload, PooledPayloadWriter, PreparedReplyHandleBindError,
+    ProcessIdentity, ReceiverReservation, ReplyCompletion,
     ReplySchedulingContextCustody, ReplySchedulingContextReturn, ServiceIdentity, TransferContext,
 };
 
 pub mod endpoint {
     pub use crate::ipc::{
-        EndpointCallPriority, EndpointPayload, EndpointPayloadTake, EndpointReceive,
-        EndpointReceivePayload, EndpointWakeSet, EnqueuedCall, FastEndpointReceived,
-        FastEndpointResponseTake, FastEndpointRollback, FastReplyCompletion, IpcError,
-        KernelEndpointHandle, KernelReplyHandle, KernelTransferredHandle,
+        EndpointCallPriority, EndpointOwner, EndpointPayload, EndpointPayloadTake,
+        EndpointReceive, EndpointReceivePayload, EndpointWakeSet, EnqueuedCall,
+        FastEndpointReceived, FastEndpointResponseTake, FastEndpointRollback, FastReplyCompletion,
+        IpcError, KernelEndpointHandle, KernelReplyHandle, KernelTransferredHandle,
         PreparedReplyHandleBindError, ReceiverReservation, ReplyCompletion,
-        ReplySchedulingContextCustody, ReplySchedulingContextReturn, receive_or_wait, receive_or_wait_inline,
-        receive_or_wait_inline_payload,
+        ReplySchedulingContextCustody, ReplySchedulingContextReturn, receive_or_wait,
+        receive_or_wait_inline, receive_or_wait_inline_payload,
     };
     pub use crate::ipc::{
-        EndpointNotifyWake, allow_notify_service, is_owned_by_process, notify_endpoint, notify_services, notify_service_lifecycle,
-        receive_or_wait_notifiable_inline_payload,
+        EndpointNotifyWake, allow_notify_service, allow_notify_service_for_kernel_notify,
+        destroy_endpoint, is_owned_by_process, notify_endpoint, notify_services,
+        notify_service_lifecycle, receive_or_wait_notifiable_inline_payload,
     };
 
     pub fn create_for_task(owner_task_id: u64) -> Result<KernelEndpointHandle, IpcError> {
@@ -31,6 +33,10 @@ pub mod endpoint {
 
     pub fn create_for_process(owner_process_id: u64) -> Result<KernelEndpointHandle, IpcError> {
         crate::ipc::create_endpoint_for_process(owner_process_id)
+    }
+
+    pub fn create_kernel_notify(process_id: u64) -> Result<KernelEndpointHandle, IpcError> {
+        crate::ipc::create_kernel_notify_endpoint(process_id)
     }
 
     pub fn create_for_process_with_limits(
@@ -429,9 +435,12 @@ pub mod region {
 pub use endpoint::{
     add_receiver_waiter_with_capacity as add_endpoint_receiver_waiter_with_capacity,
     authorize_receiver_for_process as authorize_endpoint_receiver_for_process,
+    allow_notify_service_for_kernel_notify,
     cancel_call_with_transfers as cancel_endpoint_call_with_transfers,
     cancel_calls_for_task as cancel_endpoint_calls_for_task,
     create_for_process as create_endpoint_for_process, create_for_task as create_endpoint_for_task,
+    create_kernel_notify as create_kernel_notify_endpoint,
+    destroy_endpoint,
     enqueue_call as enqueue_endpoint_call,
     enqueue_call_with_handles_priority_and_custody as enqueue_endpoint_call_with_handles_priority_and_custody,
     enqueue_call_with_handles_priority_custody_in_group as enqueue_endpoint_call_with_handles_priority_custody_in_group,

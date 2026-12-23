@@ -16,77 +16,84 @@ and kernel-side compat timers.
 | initd | 7 | 9 | 2 | 9 | 9 |
 | inputd | 4 | 2 | 4 | 3 | 7 |
 | loaderd | 0 | 0 | 1 | 0 | 1 |
-| netd | 2 | 12 | 1 | 8 | 7 |
-| pagerd | 4 | 0 | 3 | 2 | 5 |
-| procd | 1 | 0 | 0 | 0 | 1 |
+| netd | 3 | 16 | 2 | 8 | 13 |
+| pagerd | 7 | 0 | 3 | 2 | 8 |
 | rootd | 8 | 0 | 15 | 12 | 11 |
 | runtimed | 4 | 12 | 5 | 1 | 20 |
 | rustos-svc-runtime | 6 | 0 | 3 | 0 | 9 |
-| storaged | 4 | 1 | 4 | 0 | 9 |
-| syscalld | 1 | 0 | 0 | 0 | 1 |
-| uiserver | 18 | 53 | 13 | 50 | 34 |
-| vfsd | 2 | 0 | 14 | 1 | 15 |
-| **total** | 66 | 97 | 66 | 93 | 136 |
+| storaged | 5 | 2 | 4 | 0 | 11 |
+| syscalld | 2 | 0 | 1 | 0 | 3 |
+| uiserver | 19 | 56 | 13 | 49 | 39 |
+| vfsd | 3 | 0 | 19 | 1 | 21 |
+| **total** | 71 | 101 | 73 | 89 | 156 |
 
 ## Justified sites
 
 | Site | Kind | Tag |
 |---|---|---|
 | `libs/rustos-svc-runtime/src/alloc_lock.rs:76` | sleep | park |
-| `libs/rustos-svc-runtime/src/allocator.rs:305` | const | park |
-| `libs/rustos-svc-runtime/src/completion_wait.rs:205` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/allocator.rs:235` | const | park |
+| `libs/rustos-svc-runtime/src/completion_wait.rs:147` | sleep | backoff |
 | `libs/rustos-svc-runtime/src/heartbeat.rs:212` | sleep | heartbeat |
-| `libs/rustos-svc-runtime/src/ipc.rs:646` | sleep | backoff |
-| `libs/rustos-svc-runtime/src/ipc.rs:676` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/ipc.rs:699` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/ipc.rs:729` | sleep | backoff |
 | `libs/rustos-svc-runtime/src/loader_client.rs:12` | const | backoff |
-| `libs/rustos-svc-runtime/src/loader_client.rs:150` | sleep | backoff |
+| `libs/rustos-svc-runtime/src/loader_client.rs:156` | sleep | backoff |
 | `libs/rustos-svc-runtime/src/mount_ready.rs:47` | const | park |
-| `services/devmgrd/src/app_buffer.rs:31` | literal | backoff |
-| `services/devmgrd/src/main.rs:132` | sleep | heartbeat |
-| `services/devmgrd/src/main.rs:275` | sleep | backoff |
-| `services/devmgrd/src/main.rs:285` | sleep | backoff |
+| `services/devmgrd/src/app_buffer/work_queue.rs:14` | literal | backoff |
+| `services/devmgrd/src/main.rs:131` | sleep | heartbeat |
+| `services/devmgrd/src/main.rs:286` | sleep | backoff |
+| `services/devmgrd/src/main.rs:296` | sleep | backoff |
 | `services/initd/src/child_events.rs:159` | sleep | backoff |
 | `services/initd/src/main.rs:96` | literal | park |
 | `services/initd/src/main.rs:208` | sleep | heartbeat |
-| `services/initd/src/main.rs:810` | sleep | backoff |
-| `services/initd/src/main.rs:853` | sleep | backoff |
+| `services/initd/src/main.rs:828` | sleep | backoff |
+| `services/initd/src/main.rs:871` | sleep | backoff |
 | `services/initd/src/supervision_watch.rs:38` | sleep | backoff |
 | `services/initd/src/supervision_watch.rs:68` | sleep | backoff |
 | `services/initd/src/update_supervisor.rs:25` | literal | backoff |
 | `services/initd/src/update_supervisor.rs:27` | literal | hardware |
-| `services/inputd/src/main.rs:1292` | sleep | heartbeat |
-| `services/inputd/src/main.rs:1409` | sleep | backoff |
-| `services/inputd/src/main.rs:1458` | sleep | pace |
-| `services/inputd/src/main.rs:1484` | const | expiry |
+| `services/inputd/src/main.rs:1219` | sleep | heartbeat |
+| `services/inputd/src/main.rs:1330` | sleep | backoff |
+| `services/inputd/src/main.rs:1381` | sleep | pace |
+| `services/inputd/src/main.rs:1407` | const | expiry |
 | `services/inputd/src/service_loop.rs:24` | literal | backoff |
 | `services/inputd/src/service_loop.rs:26` | literal | backoff |
-| `services/inputd/src/service_loop.rs:84` | sleep | backoff |
-| `services/loaderd/src/snapshot_client.rs:136` | const | backoff |
-| `services/netd/src/main.rs:125` | literal | backoff |
-| `services/netd/src/main.rs:217` | literal | hardware |
+| `services/inputd/src/service_loop.rs:85` | sleep | backoff |
+| `services/loaderd/src/snapshot_client.rs:303` | const | backoff |
+| `services/netd/src/inet_datagram.rs:96` | literal | pace |
+| `services/netd/src/inet_stack.rs:805` | literal | hardware |
+| `services/netd/src/inet_stack.rs:1498` | literal | pace |
+| `services/netd/src/inet_stack.rs:1571` | sleep | pace |
+| `services/netd/src/main.rs:131` | literal | backoff |
+| `services/netd/src/main.rs:222` | literal | hardware |
 | `services/netd/src/provider_accounting.rs:32` | literal | backoff |
-| `services/netd/src/provider_accounting.rs:34` | literal | backoff |
-| `services/netd/src/service_loop.rs:51` | sleep | heartbeat |
-| `services/netd/src/service_loop.rs:82` | literal | pace |
-| `services/netd/src/service_loop.rs:327` | sleep | backoff |
-| `services/pagerd/src/main.rs:438` | const | pace |
-| `services/pagerd/src/main.rs:442` | const | heartbeat |
-| `services/pagerd/src/main.rs:578` | sleep | backoff |
-| `services/pagerd/src/main.rs:659` | sleep | backoff |
-| `services/pagerd/src/main.rs:784` | sleep | backoff |
-| `services/syscalld/src/fork_lane.rs` | — | retired `procd` backoff replaced by `syscalld` fork lane |
+| `services/netd/src/provider_accounting.rs:189` | literal | backoff |
+| `services/netd/src/provider_accounting.rs:191` | literal | backoff |
+| `services/netd/src/service_loop.rs:124` | sleep | heartbeat |
+| `services/netd/src/service_loop.rs:172` | literal | pace |
+| `services/netd/src/service_loop.rs:890` | sleep | backoff |
+| `services/netd/src/socket_trace.rs:23` | const | pace |
+| `services/pagerd/src/library_warm/lane.rs:84` | sleep | backoff |
+| `services/pagerd/src/main.rs:463` | const | pace |
+| `services/pagerd/src/main.rs:467` | const | heartbeat |
+| `services/pagerd/src/main.rs:563` | sleep | park |
+| `services/pagerd/src/main.rs:782` | sleep | backoff |
+| `services/pagerd/src/main.rs:855` | sleep | backoff |
+| `services/pagerd/src/main.rs:968` | sleep | park |
+| `services/pagerd/src/main.rs:981` | sleep | backoff |
 | `services/rootd/src/checkpoint_journal.rs:146` | const | backoff |
 | `services/rootd/src/main.rs:148` | const | expiry |
 | `services/rootd/src/main.rs:153` | const | pace |
 | `services/rootd/src/main.rs:192` | const | expiry |
 | `services/rootd/src/main.rs:650` | sleep | backoff |
 | `services/rootd/src/main.rs:674` | sleep | backoff |
-| `services/rootd/src/main.rs:725` | sleep | backoff |
-| `services/rootd/src/main.rs:792` | sleep | backoff |
-| `services/rootd/src/main.rs:3083` | sleep | backoff |
+| `services/rootd/src/main.rs:724` | sleep | backoff |
+| `services/rootd/src/main.rs:791` | sleep | backoff |
+| `services/rootd/src/main.rs:3139` | sleep | backoff |
 | `services/rootd/src/pressure_gate.rs:34` | const | expiry |
 | `services/rootd/src/pressure_gate.rs:41` | const | heartbeat |
-| `services/runtimed/src/dbus.rs:1630` | sleep | backoff |
+| `services/runtimed/src/dbus.rs:1635` | sleep | backoff |
 | `services/runtimed/src/heartbeat.rs:17` | literal | heartbeat |
 | `services/runtimed/src/heartbeat.rs:58` | literal | heartbeat |
 | `services/runtimed/src/heartbeat.rs:66` | sleep | heartbeat |
@@ -94,29 +101,36 @@ and kernel-side compat timers.
 | `services/runtimed/src/ingress.rs:207` | sleep | backoff |
 | `services/runtimed/src/ingress.rs:291` | sleep | backoff |
 | `services/runtimed/src/kvm_smp_qualification.rs:21` | const | expiry |
-| `services/runtimed/src/main.rs:60` | literal | park |
-| `services/runtimed/src/main.rs:62` | literal | backoff |
-| `services/runtimed/src/main.rs:64` | literal | backoff |
-| `services/runtimed/src/main.rs:76` | literal | backoff |
-| `services/runtimed/src/main.rs:78` | literal | backoff |
-| `services/runtimed/src/main.rs:80` | literal | expiry |
-| `services/runtimed/src/main.rs:591` | literal | pace |
-| `services/runtimed/src/session.rs:788` | const | expiry |
-| `services/runtimed/src/spawn.rs:266` | literal | backoff |
-| `services/runtimed/src/spawn.rs:956` | literal | backoff |
+| `services/runtimed/src/launch_pool.rs:15` | literal | backoff |
+| `services/runtimed/src/main.rs:63` | literal | park |
+| `services/runtimed/src/main.rs:65` | literal | backoff |
+| `services/runtimed/src/main.rs:67` | literal | backoff |
+| `services/runtimed/src/main.rs:79` | literal | backoff |
+| `services/runtimed/src/main.rs:81` | literal | backoff |
+| `services/runtimed/src/main.rs:83` | literal | expiry |
+| `services/runtimed/src/main.rs:671` | literal | pace |
+| `services/runtimed/src/session.rs:789` | const | expiry |
+| `services/runtimed/src/spawn.rs:1015` | literal | backoff |
 | `services/runtimed/src/volume_ready.rs:29` | const | backoff |
 | `services/runtimed/src/volume_ready.rs:31` | const | backoff |
-| `services/storaged/src/block.rs:373` | sleep | backoff |
-| `services/storaged/src/main.rs:38` | const | backoff |
-| `services/storaged/src/main.rs:40` | const | backoff |
-| `services/storaged/src/main.rs:43` | const | backoff |
-| `services/storaged/src/main.rs:45` | literal | park |
-| `services/storaged/src/main.rs:147` | sleep | heartbeat |
-| `services/storaged/src/main.rs:219` | sleep | backoff |
-| `services/storaged/src/main.rs:402` | sleep | backoff |
-| `services/storaged/src/read_engine.rs:92` | const | pace |
-| `services/syscalld/src/main.rs:116` | sleep | backoff |
-| `services/uiserver/src/app/bootstrap.rs:176` | sleep | backoff |
+| `services/storaged/src/block.rs:216` | literal | expiry |
+| `services/storaged/src/block.rs:235` | sleep | backoff |
+| `services/storaged/src/block.rs:430` | sleep | backoff |
+| `services/storaged/src/main.rs:48` | const | backoff |
+| `services/storaged/src/main.rs:50` | const | backoff |
+| `services/storaged/src/main.rs:53` | const | backoff |
+| `services/storaged/src/main.rs:55` | literal | park |
+| `services/storaged/src/main.rs:160` | sleep | heartbeat |
+| `services/storaged/src/main.rs:234` | sleep | backoff |
+| `services/storaged/src/main.rs:537` | sleep | backoff |
+| `services/storaged/src/read_engine.rs:99` | const | pace |
+| `services/syscalld/src/fork_lane.rs:27` | const | expiry |
+| `services/syscalld/src/main.rs:112` | sleep | backoff |
+| `services/syscalld/src/win32_lane.rs:253` | sleep | backoff |
+| `services/uiserver/src/app/bootstrap.rs:179` | sleep | backoff |
+| `services/uiserver/src/app/bootstrap.rs:651` | literal | backoff |
+| `services/uiserver/src/app/bootstrap.rs:654` | sleep | backoff |
+| `services/uiserver/src/app/bootstrap.rs:656` | literal | backoff |
 | `services/uiserver/src/app/launch.rs:64` | literal | backoff |
 | `services/uiserver/src/app/launch.rs:97` | sleep | backoff |
 | `services/uiserver/src/app/launch.rs:134` | literal | expiry |
@@ -125,46 +139,54 @@ and kernel-side compat timers.
 | `services/uiserver/src/app/launch.rs:238` | sleep | backoff |
 | `services/uiserver/src/app/runtime.rs:342` | sleep | backoff |
 | `services/uiserver/src/app/runtime.rs:359` | sleep | backoff |
-| `services/uiserver/src/gpu_runtime.rs:84` | literal | expiry |
-| `services/uiserver/src/gpu_runtime.rs:107` | sleep | backoff |
-| `services/uiserver/src/gpu_runtime.rs:500` | sleep | backoff |
+| `services/uiserver/src/gpu_runtime.rs:86` | literal | expiry |
+| `services/uiserver/src/gpu_runtime.rs:109` | sleep | backoff |
+| `services/uiserver/src/gpu_runtime.rs:126` | literal | pace |
+| `services/uiserver/src/gpu_runtime.rs:646` | sleep | backoff |
+| `services/uiserver/src/input_evidence.rs:13` | literal | expiry |
+| `services/uiserver/src/input_evidence.rs:34` | sleep | backoff |
 | `services/uiserver/src/input_loop.rs:24` | literal | heartbeat |
-| `services/uiserver/src/input_loop.rs:320` | literal | backoff |
-| `services/uiserver/src/input_loop.rs:380` | literal | backoff |
-| `services/uiserver/src/input_loop.rs:397` | sleep | backoff |
-| `services/uiserver/src/input_loop.rs:399` | literal | backoff |
-| `services/uiserver/src/input_loop.rs:458` | sleep | heartbeat |
-| `services/uiserver/src/main.rs:58` | literal | heartbeat |
-| `services/uiserver/src/main.rs:87` | literal | heartbeat |
-| `services/uiserver/src/main.rs:206` | sleep | heartbeat |
-| `services/uiserver/src/main.rs:1314` | sleep | heartbeat |
+| `services/uiserver/src/input_loop.rs:256` | literal | backoff |
+| `services/uiserver/src/input_loop.rs:319` | literal | backoff |
+| `services/uiserver/src/input_loop.rs:336` | sleep | backoff |
+| `services/uiserver/src/input_loop.rs:338` | literal | backoff |
+| `services/uiserver/src/input_loop.rs:414` | sleep | heartbeat |
+| `services/uiserver/src/main.rs:64` | literal | heartbeat |
+| `services/uiserver/src/main.rs:93` | literal | heartbeat |
+| `services/uiserver/src/main.rs:212` | sleep | heartbeat |
+| `services/uiserver/src/main.rs:1505` | sleep | heartbeat |
 | `services/uiserver/src/runtime_sync.rs:137` | sleep | backoff |
-| `services/uiserver/src/startup.rs:567` | sleep | backoff |
-| `services/uiserver/src/sys.rs:180` | literal | expiry |
-| `services/uiserver/src/sys.rs:222` | sleep | backoff |
-| `services/uiserver/src/sys.rs:247` | literal | backoff |
-| `services/uiserver/src/sys.rs:267` | sleep | backoff |
-| `services/uiserver/src/sys.rs:269` | literal | backoff |
-| `services/uiserver/src/sys.rs:273` | literal | backoff |
+| `services/uiserver/src/startup.rs:574` | sleep | backoff |
+| `services/uiserver/src/sys.rs:174` | literal | backoff |
+| `services/uiserver/src/sys.rs:194` | sleep | backoff |
+| `services/uiserver/src/sys.rs:196` | literal | backoff |
+| `services/uiserver/src/sys.rs:200` | literal | backoff |
 | `services/uiserver/src/wayland/keyboard.rs:27` | const | pace |
 | `services/uiserver/src/wayland/text_input.rs:405` | literal | pace |
-| `services/uiserver/src/wayland.rs:497` | sleep | backoff |
+| `services/uiserver/src/wayland.rs:152` | literal | pace |
+| `services/uiserver/src/wayland.rs:586` | sleep | backoff |
 | `services/uiserver/src/wayland_accept.rs:34` | sleep | backoff |
-| `services/vfsd/src/bulk_lanes.rs:67` | const | park |
-| `services/vfsd/src/bulk_lanes.rs:71` | const | park |
+| `services/vfsd/src/block.rs:1382` | sleep | backoff |
+| `services/vfsd/src/block.rs:1391` | const | backoff |
+| `services/vfsd/src/bulk_lanes.rs:70` | const | park |
 | `services/vfsd/src/bulk_lanes.rs:74` | const | park |
-| `services/vfsd/src/bulk_read_worker.rs:62` | const | expiry |
+| `services/vfsd/src/bulk_lanes.rs:77` | const | park |
+| `services/vfsd/src/bulk_read_worker.rs:63` | const | expiry |
 | `services/vfsd/src/futex_park.rs:27` | const | park |
 | `services/vfsd/src/futex_park.rs:49` | sleep | backoff |
 | `services/vfsd/src/locks.rs:61` | const | expiry |
 | `services/vfsd/src/locks.rs:117` | const | expiry |
-| `services/vfsd/src/main.rs:456` | sleep | backoff |
+| `services/vfsd/src/main.rs:477` | sleep | backoff |
 | `services/vfsd/src/open_billing.rs:39` | const | backoff |
+| `services/vfsd/src/orphan_reclaim.rs:34` | const | backoff |
+| `services/vfsd/src/orphan_reclaim.rs:37` | const | backoff |
 | `services/vfsd/src/snapshot_sessions.rs:122` | const | expiry |
 | `services/vfsd/src/storage_gate.rs:25` | const | park |
-| `services/vfsd/src/volume_watch.rs:37` | const | park |
-| `services/vfsd/src/volume_watch.rs:39` | const | backoff |
-| `services/vfsd/src/volume_watch.rs:41` | const | backoff |
+| `services/vfsd/src/storage_owner.rs:807` | const | pace |
+| `services/vfsd/src/volume_watch.rs:38` | const | park |
+| `services/vfsd/src/volume_watch.rs:40` | const | backoff |
+| `services/vfsd/src/volume_watch.rs:42` | const | backoff |
+| `services/vfsd/src/volume_watch_state.rs:22` | const | backoff |
 
 ## Declared orderings
 

@@ -64,6 +64,18 @@ pub type TryHandleCurrentUserPageFaultHook = fn(Option<u64>, u64, u64, u64) -> U
 pub type TryDispatchUserExceptionHook =
     fn(u8, Option<u64>, u64, bool, &mut UserExceptionFrame, &[u8; 256]) -> bool;
 
+/// Bit positions for lock-free resource-return notifications shared across
+/// `kernel-hal`, `kernel-mm`, and `kernel-ps`.
+pub const RES_PROCESS_SLOT: u64 = 1 << 0;
+pub const RES_TASK_SLOT: u64 = 1 << 1;
+pub const RES_JOB_PROCESS: u64 = 1 << 2;
+pub const RES_FRAMES: u64 = 1 << 3;
+pub const RES_COW_MAPPINGS: u64 = 1 << 4;
+pub const RES_VMA_STABLE: u64 = 1 << 5;
+pub const RES_SIBLING_EXIT: u64 = 1 << 6;
+
+pub type ResourceReturnNotifierHook = fn(u64);
+
 #[derive(Clone, Copy, Default)]
 pub struct TaskHooks {
     pub try_handle_current_user_page_fault: Option<TryHandleCurrentUserPageFaultHook>,
@@ -164,6 +176,8 @@ static POPULATE_ANON_PAGE_HOOK: HookSlot<Option<PopulateCurrentAnonymousPageHook
 static KERNEL_PAGE_FAULT_HOOK: HookSlot<Option<fn(Option<u64>, u64, u64, u64) -> bool>> =
     HookSlot::new();
 static DESCRIBE_KERNEL_STACK_FAULT_HOOK: HookSlot<Option<fn(u64, u64)>> = HookSlot::new();
+static RESOURCE_RETURN_NOTIFIER_HOOK: HookSlot<Option<ResourceReturnNotifierHook>> =
+    HookSlot::new();
 
 /// Registration is a boot-time operation; callers install each hook group once
 /// before the paths that read it can run, so per-slot publication is enough.
@@ -216,6 +230,23 @@ pub fn register_kernel_stack_fault_hooks(
 ) {
     KERNEL_PAGE_FAULT_HOOK.store(page_fault);
     DESCRIBE_KERNEL_STACK_FAULT_HOOK.store(describe_fault);
+}
+
+/// Installs the boot-time resource-return notifier. Callers invoke
+/// [`notify_resource_returned`] strictly outside locks and IRQ context.
+pub fn register_resource_return_notifier(notifier: ResourceReturnNotifierHook) {
+    RESOURCE_RETURN_NOTIFIER_HOOK.store(Some(notifier));
+}
+
+/// Signals that one or more `RES_*` resources became available. Safe no-op
+/// before boot registration or when `mask == 0`.
+pub fn notify_resource_returned(mask: u64) {
+    if mask == 0 {
+        return;
+    }
+    if let Some(notifier) = RESOURCE_RETURN_NOTIFIER_HOOK.load() {
+        notifier(mask);
+    }
 }
 
 pub fn try_handle_kernel_page_fault(error_code: Option<u64>, cr2: u64, rip: u64, rsp: u64) -> bool {
@@ -362,6 +393,7 @@ pub(crate) mod tests {
     pub(crate) static REGISTRY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static CALLBACK_OBSERVED_UNLOCKED_REGISTRY: AtomicBool = AtomicBool::new(false);
     static LAST_WAKE_TASK: AtomicU64 = AtomicU64::new(0);
+    static LAST_RESOURCE_MASK: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn task_hooks_snapshot() -> TaskHooks {
         TaskHooks {
@@ -405,6 +437,31 @@ pub(crate) mod tests {
         _rsp: u64,
     ) -> UserFaultDisposition {
         UserFaultDisposition::Resumed
+    }
+
+    fn record_resource_mask_callback(mask: u64) {
+        LAST_RESOURCE_MASK.store(mask, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn resource_return_notifier_is_optional_skips_zero_and_forwards_exact_mask() {
+        let _serial = REGISTRY_TEST.lock().unwrap();
+        let saved = RESOURCE_RETURN_NOTIFIER_HOOK.load();
+        RESOURCE_RETURN_NOTIFIER_HOOK.store(None);
+        LAST_RESOURCE_MASK.store(0, Ordering::SeqCst);
+
+        notify_resource_returned(RES_FRAMES | RES_COW_MAPPINGS);
+        assert_eq!(LAST_RESOURCE_MASK.load(Ordering::SeqCst), 0);
+
+        register_resource_return_notifier(record_resource_mask_callback);
+        notify_resource_returned(0);
+        assert_eq!(LAST_RESOURCE_MASK.load(Ordering::SeqCst), 0);
+
+        let expected = RES_FRAMES | RES_COW_MAPPINGS;
+        notify_resource_returned(expected);
+        assert_eq!(LAST_RESOURCE_MASK.load(Ordering::SeqCst), expected);
+
+        RESOURCE_RETURN_NOTIFIER_HOOK.store(saved);
     }
 
     #[test]

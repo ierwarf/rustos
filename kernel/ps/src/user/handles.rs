@@ -43,7 +43,9 @@ pub use transfer_registry::*;
 pub use display_surface::DisplaySurfaceHandle;
 pub use virtgpu_prime::VirtgpuPrimeCapability;
 pub use device_buffer::{app_buffer_pool, TEARDOWN_EPOCH_MASK, arm_teardown_waiter, disarm_teardown_waiter, notify_teardown_owner_revoked, teardown_epoch, BufferCapability, BufferError, BufferIdentity, BufferMappingHold, BufferOwner, BufferPool, BufferRights};
-pub use table::{HandleEntry, HandleTable, TransferredHandleEntry};
+pub use table::{
+    HandleEntry, HandleReleaseReport, HandleTable, SingleHandleRelease, TransferredHandleEntry,
+};
 pub use vfs::{
     FileHandleSeekError, FileHandleSeekWhence, VfsDirectoryEntry, VfsDirectoryEntryKind,
     VfsDirectoryHandle,
@@ -873,6 +875,60 @@ impl KernelHandle {
         }
     }
 
+    /// Returns `true` if this handle owns a kernel-local
+    /// [`crate::user::local_wait::LocalDescription`] reference count (`Pipe`,
+    /// `EventFd`, `TimerFd`, `SyncFile`, `UnixSocket`, or `Epoll`).
+    pub const fn is_local_descriptor_ref_kind(&self) -> bool {
+        matches!(
+            self,
+            Self::Pipe(_)
+                | Self::EventFd(_)
+                | Self::TimerFd(_)
+                | Self::SyncFile(_)
+                | Self::UnixSocket(_)
+                | Self::Epoll(_)
+        )
+    }
+
+    /// Attempts to retain one fd-table reference for a kernel-local open
+    /// description.
+    ///
+    /// Returns `None` when this handle is not a local-ref kind, `Some(true)`
+    /// when a live reference was retained, and `Some(false)` when the
+    /// description has already reached its closed zero-reference state.
+    pub fn try_acquire_local_descriptor_ref(&self) -> Option<bool> {
+        match self {
+            Self::Pipe(pipe) => Some(pipe.try_acquire_descriptor_reference()),
+            Self::EventFd(eventfd) => Some(eventfd.try_acquire_descriptor_reference()),
+            Self::TimerFd(timerfd) => Some(timerfd.try_acquire_descriptor_reference()),
+            Self::SyncFile(fence) => Some(fence.try_acquire_descriptor_reference()),
+            Self::UnixSocket(sock) => Some(sock.try_acquire_descriptor_reference()),
+            Self::Epoll(epoll) => Some(epoll.try_acquire_descriptor_reference()),
+            _ => None,
+        }
+    }
+
+    /// Releases one fd-table reference for a kernel-local open description and
+    /// returns the wake, epoll-purge, and drained-handle effects to execute
+    /// outside all locks.
+    ///
+    /// Returns `None` when this handle is not a local-ref kind. For
+    /// `UnixSocket`, unread `SCM_RIGHTS` and unaccepted sockets are returned in
+    /// `Final::drained` for iterative (non-recursive) release by the caller.
+    pub fn release_local_descriptor_ref(
+        &self,
+    ) -> Option<crate::user::local_wait::LocalReleaseEffects> {
+        match self {
+            Self::Pipe(pipe) => Some(pipe.release_descriptor_reference_effects()),
+            Self::EventFd(eventfd) => Some(eventfd.release_descriptor_reference_effects()),
+            Self::TimerFd(timerfd) => Some(timerfd.release_descriptor_reference_effects()),
+            Self::SyncFile(fence) => Some(fence.release_descriptor_reference_effects()),
+            Self::UnixSocket(sock) => Some(sock.release_descriptor_reference_effects()),
+            Self::Epoll(epoll) => Some(epoll.release_descriptor_reference_effects()),
+            _ => None,
+        }
+    }
+
     pub fn supports_descriptor_transfer(&self, rights: HandleRights) -> bool {
         matches!(
             self,
@@ -912,4 +968,83 @@ fn file_rights_from_status_flags(status_flags: u64) -> FileHandleRights {
         rights = rights.union(FileHandleRights::NONBLOCK);
     }
     rights
+}
+
+#[cfg(test)]
+mod local_ref_tests {
+    use super::*;
+    use crate::user::local_wait::LocalReleaseEffects;
+    use rustos_user_abi::syscall::WAITSET_PROVIDER_KERNEL;
+
+    #[test]
+    fn kernel_handle_local_descriptor_ref_helpers_cover_all_six_local_and_non_local_kinds() {
+        let (pipe_r, pipe_w) = PipeHandle::new_pair(None, false).unwrap();
+        pipe_r.mark_epoll_registered();
+        let eventfd = EventFdHandle::new(0, false, false).unwrap();
+        eventfd.mark_epoll_registered();
+        let timerfd =
+            TimerFdHandle::new_in_group(linux_abi::CLOCK_MONOTONIC as u32, false, None).unwrap();
+        timerfd.mark_epoll_registered();
+        let sync_file = SyncFileHandle::completed([0; 32], 1, None).unwrap();
+        sync_file.mark_epoll_registered();
+        let unix = UnixSocketHandle::new(
+            crate::user::unix_socket::UnixSocketType::Stream,
+            false,
+            crate::user::socket::SocketCredentials::new(1, 0, 0),
+            None,
+        )
+        .unwrap();
+        unix.mark_epoll_registered();
+        let epoll = EpollHandle::create(None).unwrap();
+
+        let local_handles = [
+            (KernelHandle::Pipe(pipe_r.clone()), Some((WAITSET_PROVIDER_KERNEL, pipe_r.token_id()))),
+            (KernelHandle::EventFd(eventfd.clone()), Some((WAITSET_PROVIDER_KERNEL, eventfd.token_id()))),
+            (KernelHandle::TimerFd(timerfd.clone()), Some((WAITSET_PROVIDER_KERNEL, timerfd.token_id()))),
+            (KernelHandle::SyncFile(sync_file.clone()), Some((WAITSET_PROVIDER_KERNEL, sync_file.token_id()))),
+            (KernelHandle::UnixSocket(unix.clone()), Some((WAITSET_PROVIDER_KERNEL, unix.token_id()))),
+            (KernelHandle::Epoll(epoll.clone()), None),
+        ];
+
+        for (handle, expected_purge) in local_handles {
+            assert!(handle.is_local_descriptor_ref_kind());
+            assert_eq!(handle.try_acquire_local_descriptor_ref(), Some(true));
+            assert!(matches!(
+                handle.release_local_descriptor_ref(),
+                Some(LocalReleaseEffects::StillOpen)
+            ));
+            match handle.release_local_descriptor_ref() {
+                Some(LocalReleaseEffects::Final { epoll_purge, drained, .. }) => {
+                    assert_eq!(epoll_purge, expected_purge);
+                    assert!(drained.is_empty());
+                }
+                other => panic!("expected final local release, got {other:?}"),
+            }
+            assert_eq!(handle.try_acquire_local_descriptor_ref(), Some(false));
+        }
+
+        assert!(pipe_w.release_descriptor_reference().last);
+
+        let console = ConsoleHandle::new(ConsoleStreamKind::Input);
+        let non_local_handles = [
+            KernelHandle::Job(crate::multitask::ROOT_JOB),
+            KernelHandle::Console(console.clone()),
+            KernelHandle::Device(DeviceHandle::with_access(
+                kernel_object::api::device::DeviceId::Display,
+                crate::io::device::DeviceAccessKind::Native,
+            )),
+            KernelHandle::InetSocket(InetSocketHandle::new(2, 1, 0).unwrap()),
+            KernelHandle::VfsDirectory(VfsDirectoryHandle::new("/nonlocal".into(), alloc::vec![])),
+            KernelHandle::RemoteVfs(
+                RemoteVfsHandle::new(1, RemoteVfsHandleKind::File, "/nonlocal".into(), 0, 0)
+                    .unwrap(),
+            ),
+        ];
+        for handle in non_local_handles {
+            assert!(!handle.is_local_descriptor_ref_kind());
+            assert_eq!(handle.try_acquire_local_descriptor_ref(), None);
+            assert!(handle.release_local_descriptor_ref().is_none());
+        }
+        assert!(console.release_descriptor_reference());
+    }
 }

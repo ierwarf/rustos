@@ -25,7 +25,8 @@ use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use crate::user::linux as linux_abi;
 use crate::user::page_lease::PageLease;
 use crate::user::local_wait::{
-    self, LocalDescription, LocalReadiness, LocalRelease, LocalWaitable, LocalWake,
+    self, LocalDescription, LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWaitable,
+    LocalWake,
 };
 
 /// Largest counter value: `u64::MAX` is reserved by the ABI.
@@ -66,8 +67,10 @@ impl EventFdObject {
 }
 
 impl Drop for EventFdObject {
+    /// Safety net for a handle dropped without a final descriptor release.
+    /// Normal paths must call `release_descriptor_reference_effects` or
+    /// `release_descriptor_reference` so epoll purge runs outside all locks.
     fn drop(&mut self) {
-        // Safety net for a handle dropped without a final descriptor release.
         if !self.description.is_closed() {
             local_wait::unregister(self.description.token());
         }
@@ -256,6 +259,14 @@ impl EventFdHandle {
             last: true,
             wake: None,
         }
+    }
+
+    pub fn release_descriptor_reference_effects(&self) -> LocalReleaseEffects {
+        LocalReleaseEffects::from_local_release(
+            self.release_descriptor_reference(),
+            self.epoll_registered(),
+            self.token_id(),
+        )
     }
 }
 

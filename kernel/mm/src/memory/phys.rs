@@ -1570,13 +1570,43 @@ pub fn alloc_contiguous(page_count: usize) -> Option<PhysAddr> {
     irq_safe(|| PHYS_POOL.alloc_contiguous(current_cache_slot(), page_count))
 }
 
+#[inline]
+fn notify_frames_returned_always() {
+    // ORDERING: Freed frames have already been committed back to `PHYS_POOL`
+    // under the allocator/cache lock (which released before this call) and
+    // `irq_safe` has already exited. This edge pairs with a waiter's post-arm
+    // `SeqCst` fence: either the waiter observes the returned frames before
+    // parking, or this wake fires after the waiter armed.
+    if nucleus_core::util::lockdep::held_spin_lock_depth() == 0
+        && nucleus_core::util::lockdep::irq_context_depth() == 0
+    {
+        kernel_hal::api::notify_resource_returned(kernel_hal::api::RES_FRAMES);
+    }
+}
+
+#[inline]
+fn notify_frames_returned_if_pressured() {
+    // ORDERING: Relaxed advisory reads avoid an `mfence` and remote cache-line
+    // traffic on steady-state single-frame frees well above reserve pressure.
+    // The freed frame is already visible before this check runs in program order.
+    let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    let threshold = min_free.saturating_mul(2).max(2048);
+    if PHYS_POOL.central_free_advisory() <= threshold {
+        notify_frames_returned_always();
+    }
+}
+
 pub fn try_free_frame(phys: PhysAddr) -> Result<(), FreeFrameError> {
     let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree)];
     let frames = [phys];
-    match irq_safe(|| PHYS_POOL.release_frames(current_cache_slot(), &frames, &mut failures)) {
+    let result = match irq_safe(|| PHYS_POOL.release_frames(current_cache_slot(), &frames, &mut failures)) {
         0 => Ok(()),
         _ => Err(failures[0].1),
+    };
+    if result.is_ok() {
+        notify_frames_returned_if_pressured();
     }
+    result
 }
 
 /// Fixed, small anonymous folio order. The PTEs remain 4 KiB; the physical
@@ -1717,11 +1747,15 @@ pub fn drain_zero_huge_pool() -> usize {
     if ZERO_HUGE_POOL.queued() == 0 {
         return 0;
     }
-    ZERO_HUGE_POOL.drain_with(|blocks| {
+    let blocks = ZERO_HUGE_POOL.drain_with(|blocks| {
         for &block in blocks {
             irq_safe(|| PHYS_POOL.release_huge_block(block));
         }
-    })
+    });
+    if blocks != 0 {
+        notify_frames_returned_always();
+    }
+    blocks
 }
 
 /// Drains both the 2 MiB and 4 KiB pre-zeroed pools back into `PHYS_POOL`.
@@ -1739,6 +1773,9 @@ pub fn drain_zero_pool() -> usize {
             assert_eq!(failed, 0, "zero pool drain rejected an owned frame");
         })
     };
+    if small_frames != 0 {
+        notify_frames_returned_always();
+    }
     small_frames.saturating_add(huge_blocks.saturating_mul(ANON_HUGE_PAGE_COUNT))
 }
 
@@ -1750,7 +1787,8 @@ pub fn drain_zero_pool() -> usize {
 /// watermark.
 pub fn zero_huge_pool_scrub_step(max_blocks: usize) -> usize {
     let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
-    ZERO_HUGE_POOL.scrub_step_with(
+    let mut returned_any = false;
+    let scrubbed = ZERO_HUGE_POOL.scrub_step_with(
         max_blocks,
         || PHYS_POOL.free_total(),
         min_free,
@@ -1782,9 +1820,14 @@ pub fn zero_huge_pool_scrub_step(max_blocks: usize) -> usize {
         |blocks| {
             for &block in blocks {
                 irq_safe(|| PHYS_POOL.release_huge_block(block));
+                returned_any = true;
             }
         },
-    )
+    );
+    if returned_any {
+        notify_frames_returned_always();
+    }
+    scrubbed
 }
 
 /// Advances background frame zeroing by at most `max_frames` 4 KiB pages, and
@@ -1800,6 +1843,7 @@ pub fn zero_pool_scrub_step(max_frames: usize) -> usize {
         return 0;
     }
     let min_free = PHYS_POOL.min_free.load(Ordering::Relaxed);
+    let mut returned_any = false;
     let scrubbed = ZERO_POOL.scrub_step_with(
         max_frames,
         || PHYS_POOL.free_total(),
@@ -1827,8 +1871,14 @@ pub fn zero_pool_scrub_step(max_frames: usize) -> usize {
             let failed =
                 irq_safe(|| PHYS_POOL.release_frames(current_cache_slot(), frames, &mut failures));
             assert_eq!(failed, 0, "zero pool scrub rejected an owned frame");
+            if !frames.is_empty() {
+                returned_any = true;
+            }
         },
     );
+    if returned_any {
+        notify_frames_returned_always();
+    }
     let free = PHYS_POOL.free_total();
     let huge_queued = ZERO_HUGE_POOL.queued();
     let huge_low = min_free.saturating_add(ZERO_HUGE_POOL_LOW_HEADROOM);
@@ -1883,6 +1933,9 @@ fn try_free_frames_batch_profiled(
 ) -> usize {
     let failed = irq_safe(|| PHYS_POOL.release_frames(current_cache_slot(), frames, failures));
     frame_batch_profile::record_free(frames.len(), failed, rollback);
+    if frames.len() > failed {
+        notify_frames_returned_always();
+    }
     failed
 }
 

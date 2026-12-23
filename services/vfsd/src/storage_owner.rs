@@ -183,6 +183,10 @@ pub(crate) struct VfsStorage {
     pub(crate) open_nodes: BTreeMap<CacheKey, OpenNodeState>,
     /// Exact count of entries in `open_nodes` with `pending_unlink == true`.
     pub(crate) pending_unlink_count: usize,
+    /// Bounded retry custody for deferred close-time flushes, dirty drains, and
+    /// orphan unlinks whose immediate attempt failed or contended.
+    pub(crate) pending_orphan_reclaims:
+        vfsd::orphan_reclaim::OrphanReclaimQueue<alloc::sync::Arc<dyn storage_core::fs::FsVolume>>,
     pub(crate) mount_generation: u64,
     /// Exact storaged DVM block-provider generation that backs `mounts`.
     pub(crate) dvm_storage_epoch: u64,
@@ -222,6 +226,7 @@ impl VfsStorage {
             retired_snapshot_fds: vfsd::snapshot_retire::RetiredSnapshotFds::new(),
             open_nodes: BTreeMap::new(),
             pending_unlink_count: 0,
+            pending_orphan_reclaims: vfsd::orphan_reclaim::OrphanReclaimQueue::new(),
             mount_generation: 1,
             dvm_storage_epoch: 0,
             dvm_cache_proof: None,

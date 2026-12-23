@@ -40,7 +40,8 @@ use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use crate::user::linux as linux_abi;
 use crate::user::local_wait::{
-    self, LocalDescription, LocalReadiness, LocalRelease, LocalWaitable, LocalWake,
+    self, LocalDescription, LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWaitable,
+    LocalWake,
 };
 
 /// Writes of at most this many bytes are atomic: all or nothing, never
@@ -705,6 +706,14 @@ impl PipeHandle {
             last: true,
             wake: self.end.shared.close_end(self.end.role),
         }
+    }
+
+    pub fn release_descriptor_reference_effects(&self) -> LocalReleaseEffects {
+        LocalReleaseEffects::from_local_release(
+            self.release_descriptor_reference(),
+            self.epoll_registered(),
+            self.token_id(),
+        )
     }
 }
 

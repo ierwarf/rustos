@@ -6,6 +6,8 @@ Cross-owner composition is indexed by `system-flows.md` and
 
 Deadline propagation, mutation custody and provider recovery are composed in
 [Timeout and recovery ownership](timeout-recovery.md), with links to each owner.
+Object, process, and thread state machines and ownership live in the
+[Lifecycle contract](lifecycle-contract.md).
 The rules a Ring3 service follows while it waits on another service (work
 classes, reply authority, overload refusal, outcome vocabulary, deadline
 constants) are in the [service concurrency contract](service-concurrency-contract.md).
@@ -58,9 +60,9 @@ See [Input, console and device contracts](abi/input-console-device.md#console--t
 
 See [Input, console and device contracts](abi/input-console-device.md#device-surface-devmgrd).
 
-## Process Loader Surface (`loaderd` + `procd`)
+## Process Loader Surface (`loaderd`)
 
-See [Loader and scheduling-context contracts](abi/loader-scheduling.md#process-loader-surface-loaderd--procd).
+See [Loader and scheduling-context contracts](abi/loader-scheduling.md#process-loader-surface-loaderd).
 
 ### Process Broker Session
 
@@ -90,9 +92,9 @@ See [Loader and scheduling-context contracts](abi/loader-scheduling.md#schedulin
 
 See [Network, process policy, display and scheduler contracts](abi/policy-display.md#network-surface-netd).
 
-## Process Policy Surface (`procd`)
+## Process Policy Surface (retired `procd`; Ring 0 + `syscalld`)
 
-See [Network, process policy, display and scheduler contracts](abi/policy-display.md#process-policy-surface-procd).
+See [Network, process policy, display and scheduler contracts](abi/policy-display.md#process-policy-surface-retired-procd-ring-0--syscalld).
 
 ## Syscalld Residual Surface
 

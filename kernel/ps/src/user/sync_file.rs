@@ -6,7 +6,9 @@
 
 use alloc::sync::Arc;
 
-use super::local_wait::{self, LocalDescription, LocalReadiness, LocalRelease, LocalWaitable};
+use super::local_wait::{
+    self, LocalDescription, LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWaitable,
+};
 use super::page_lease::PageLease;
 use crate::user::linux as linux_abi;
 
@@ -24,6 +26,9 @@ impl LocalWaitable for SyncFileObject {
 }
 
 impl Drop for SyncFileObject {
+    /// Safety net for a handle dropped without a final descriptor release.
+    /// Normal paths must call `release_descriptor_reference_effects` or
+    /// `release_descriptor_reference` so epoll purge runs outside all locks.
     fn drop(&mut self) {
         if !self.description.is_closed() {
             local_wait::unregister(self.description.token());
@@ -96,6 +101,14 @@ impl SyncFileHandle {
             local_wait::unregister(self.token_id());
         }
         LocalRelease { last, wake: None }
+    }
+
+    pub fn release_descriptor_reference_effects(&self) -> LocalReleaseEffects {
+        LocalReleaseEffects::from_local_release(
+            self.release_descriptor_reference(),
+            self.epoll_registered(),
+            self.token_id(),
+        )
     }
 }
 

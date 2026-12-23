@@ -2524,7 +2524,21 @@ fn syscall_linux_net6_once(
             Some(timeout_ms) => call_netd_staged_request_with_timeout(request, timeout_ms),
             None => call_netd_staged_request(request),
         };
-        let mut response = call(&mut request)?;
+        let mut response = match call(&mut request) {
+            Ok(response) => response,
+            Err(errno)
+                if op == SYSCALL_OFFLOAD_OP_LINUX_SOCKET
+                    && errno == super::local_fd::LINUX_ENFILE
+                    && ipc_ops::service_endpoint_epoch(
+                        rustos_user_abi::syscall::IPC_SERVICE_NETD,
+                    )
+                    .is_some_and(super::vfs_socket::wait_for_pending_closes_on_enfile) =>
+            {
+                request.deadline_ns = netd_deadline_after_class(deadline_class, timeout_ms);
+                call(&mut request)?
+            }
+            Err(errno) => return Err(errno),
+        };
         if response.reserved1 & NETD_IPC_RESPONSE_FLAG_RX_RING_HANDOFF != 0 {
             let token = Some(request.socket_token);
             let fast = if op == SYSCALL_OFFLOAD_OP_LINUX_RECVFROM {

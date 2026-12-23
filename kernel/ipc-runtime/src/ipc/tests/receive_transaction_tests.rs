@@ -499,3 +499,129 @@ fn an_expired_bounded_receive_clears_the_latch_with_its_empty_result() {
         assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
     });
 }
+
+#[test]
+fn kernel_notify_endpoint_blocks_user_notify_and_allows_granted_service() {
+    with_isolated_ipc_test(|| {
+        let endpoint = create_kernel_notify_endpoint(OWNER).unwrap();
+        let loaderd = 1u64 << 4;
+        assert!(!is_owned_by_process(endpoint, OWNER));
+        assert!(matches!(notify_endpoint(endpoint, OWNER, 0), Err(IpcError::PermissionDenied)));
+        assert_eq!(
+            allow_notify_service(endpoint, OWNER, 4),
+            Err(IpcError::PermissionDenied)
+        );
+        assert_eq!(
+            allow_notify_service_for_kernel_notify(endpoint, OWNER + 1, 4),
+            Err(IpcError::PermissionDenied)
+        );
+        assert_eq!(
+            allow_notify_service_for_kernel_notify(endpoint, OWNER, 64),
+            Err(IpcError::InvalidArgument)
+        );
+        assert_eq!(validate_endpoint_request_shape(endpoint, 1, 0), Err(IpcError::InvalidArgument));
+        assert!(matches!(
+            enqueue_endpoint_call(endpoint, 7, b"x"),
+            Err(IpcError::InvalidArgument)
+        ));
+        assert!(matches!(
+            reserve_fast_endpoint_call(endpoint, OWNER, 7, b"x", None),
+            Err(IpcError::InvalidArgument)
+        ));
+        allow_notify_service_for_kernel_notify(endpoint, OWNER, 4).unwrap();
+        assert_eq!(notify_services(endpoint), loaderd);
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Waiting)));
+        let wake = notify_endpoint(endpoint, OWNER + 1, loaderd).unwrap();
+        assert_eq!(wake.receivers(), &[11]);
+        assert!(matches!(
+            notify_endpoint(endpoint, OWNER, 1 << 5),
+            Err(IpcError::PermissionDenied)
+        ));
+        // Consume the latched notification before verifying compact waiter cap.
+        remove_endpoint_waiter_for_task(endpoint, 11);
+        assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));
+        // Compact waiter capacity is bounded at KERNEL_NOTIFY_MAX_WAITERS.
+        for task in 11..(11 + KERNEL_NOTIFY_MAX_WAITERS as u64) {
+            assert!(matches!(notifiable(endpoint, task, true), Ok(EndpointReceivePayload::Waiting)));
+        }
+        assert!(matches!(
+            notifiable(endpoint, 99, true),
+            Err(IpcError::NoMemory)
+        ));
+        // Message queues remain unallocated.
+        ENDPOINTS.with(endpoint.raw(), |object| {
+            assert_eq!(object.pending_messages.capacity(), 0);
+            assert_eq!(object.pending_system_messages.capacity(), 0);
+            assert_eq!(object.max_request_bytes, 0);
+            assert_eq!(object.max_request_handles, 0);
+        }).unwrap();
+    });
+}
+
+#[test]
+fn kernel_notify_quota_is_isolated_and_reclaimed_on_destroy_and_process_exit() {
+    with_isolated_ipc_test(|| {
+        // Fill the full per-process user endpoint quota first.
+        let mut user_endpoints = alloc::vec::Vec::new();
+        for _ in 0..MAX_ENDPOINTS_PER_PROCESS {
+            user_endpoints.push(create_endpoint_for_process(OWNER).unwrap());
+        }
+        assert_eq!(create_endpoint_for_process(OWNER), Err(IpcError::NoMemory));
+        // KernelNotify still allocates in its separate quota pool.
+        let mut notify_endpoints = alloc::vec::Vec::new();
+        for _ in 0..MAX_KERNEL_NOTIFY_ENDPOINTS_PER_PROCESS {
+            notify_endpoints.push(create_kernel_notify_endpoint(OWNER).unwrap());
+        }
+        assert_eq!(create_kernel_notify_endpoint(OWNER), Err(IpcError::NoMemory));
+        // Wrong owner (including Process(OWNER)) fails without destroying.
+        let target = notify_endpoints.pop().unwrap();
+        assert_eq!(
+            destroy_endpoint(target, EndpointOwner::Process(OWNER)),
+            Err(IpcError::PermissionDenied)
+        );
+        assert_eq!(
+            destroy_endpoint(target, EndpointOwner::KernelNotify { process_id: OWNER + 1 }),
+            Err(IpcError::PermissionDenied)
+        );
+        allow_notify_service_for_kernel_notify(target, OWNER, 4).unwrap();
+        assert!(matches!(notifiable(target, 77, true), Ok(EndpointReceivePayload::Waiting)));
+        let wake = destroy_endpoint(target, EndpointOwner::KernelNotify { process_id: OWNER }).unwrap();
+        assert_eq!(wake.receivers(), &[77]);
+        // Generation retired and quota refunded.
+        assert_eq!(
+            destroy_endpoint(target, EndpointOwner::KernelNotify { process_id: OWNER }),
+            Err(IpcError::InvalidHandle)
+        );
+        assert!(matches!(notify_endpoint(target, OWNER + 1, 1 << 4), Err(IpcError::InvalidHandle)));
+        let replacement = create_kernel_notify_endpoint(OWNER).unwrap();
+        assert_ne!(replacement, target);
+        // Process exit reclaims both Process and KernelNotify endpoints.
+        let exit_wake = fail_endpoints_owned_by_process(OWNER, IpcError::PeerClosed);
+        assert!(exit_wake.receivers().is_empty());
+        assert_eq!(create_endpoint_for_process(OWNER).is_ok(), true);
+        assert_eq!(create_kernel_notify_endpoint(OWNER).is_ok(), true);
+        // Clean check: user_endpoints are all dead.
+        for ep in user_endpoints {
+            assert_eq!(
+                destroy_endpoint(ep, EndpointOwner::Process(OWNER)),
+                Err(IpcError::InvalidHandle)
+            );
+        }
+    });
+}
+
+#[test]
+fn destroy_endpoint_fails_pending_calls_and_retires_process_endpoint() {
+    with_isolated_ipc_test(|| {
+        let ep = create_endpoint_for_process(OWNER).unwrap();
+        let (reply, _) = enqueue_endpoint_call(ep, 22, b"req").unwrap();
+        assert!(matches!(notifiable(ep, 33, true), Ok(EndpointReceivePayload::Waiting) | Ok(EndpointReceivePayload::Queued(_))));
+        let wake = destroy_endpoint(ep, EndpointOwner::Process(OWNER)).unwrap();
+        assert_eq!(wake.callers(), &[22]);
+        assert!(matches!(
+            take_endpoint_response_detailed(reply, 0),
+            Ok(EndpointResponseTake::Error { error: IpcError::PeerClosed, .. })
+        ));
+        assert_eq!(destroy_endpoint(ep, EndpointOwner::Process(OWNER)), Err(IpcError::InvalidHandle));
+    });
+}

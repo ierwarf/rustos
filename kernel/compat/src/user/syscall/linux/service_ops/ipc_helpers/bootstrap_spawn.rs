@@ -63,7 +63,6 @@ fn can_bootstrap_spawn_direct(exec_path: &str, logical_admin: bool) -> bool {
             | "services/pagerd/pagerd.elf"
             | "services/vfsd/vfsd.elf"
             | "services/loaderd/loaderd.elf"
-            | "services/procd/procd.elf"
     )
 }
 
@@ -78,10 +77,10 @@ mod tests {
             "services/pagerd/pagerd.elf",
             "/services/vfsd/vfsd.elf",
             "services/loaderd/loaderd.elf",
-            "services/procd/procd.elf",
         ] {
             assert!(can_bootstrap_spawn_direct(path, true), "{path}");
         }
+        assert!(!can_bootstrap_spawn_direct("services/procd/procd.elf", true));
         assert!(!can_bootstrap_spawn_direct("services/initd/initd.elf", true));
         assert!(!can_bootstrap_spawn_direct("apps/shell/shell.elf", false));
     }

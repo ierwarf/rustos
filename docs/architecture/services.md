@@ -17,7 +17,7 @@ surfaces or sockets they expose.
 | `rootd` | Userspace privilege root. Brings up foundational service brokers and hands off to `initd`. | Direct spawn from kernel finalize. |
 | `initd` | Linux-style init. Starts `runtimed`, sets per-session env, and reaps strays. | `/proc/1`. |
 | `runtimed` | Session policy and sole automatic launch owner. Bootstraps `uiserver` (synchronously with manifest env), then dispatches autostart and on-demand launches. | `/run/runtimed.sock` (`RuntimeClient`). |
-| `syscalld` | Linux MM/credential and selected signal policy via gated brokers; routine clocks use the local compat timer path. | `IPC_SERVICE_SYSCALLD`. |
+| `syscalld` | Fork/clone policy (`fork_lane.rs`, reusing legacy `PROCD_OP_FORK`), Linux MM/credential offload, and Win32 syscall policy. Signals, `wait4`, and thread admission run in Ring 0; standalone `procd` (service ID 9) is retired. | `IPC_SERVICE_SYSCALLD`. |
 | `pagerd` | Backing and fault policy, boot prewarm and immutable library sources. Ring0 installs leaves; warmed private file mappings alias cached pages at mmap time, not through a general lazy file-fault path. | `IPC_SERVICE_PAGERD`. |
 | `vfsd` | Linux VFS policy (mount table, openat resolution, FAT boot volume), plus leased, owner-bound executable snapshots streamed into a sealed memfd without a whole-file buffer. | `IPC_SERVICE_VFSD`. |
 | `loaderd` | Process spawn: ELF dynamic main+interpreter, PE32+ main + System32 imports, Windows runtime broker registration. Large images are staged asynchronously (loader ABI v4 begin/poll/cancel work, explicit launch lease) before the serial image build. | `IPC_SERVICE_LOADERD`. |
@@ -26,8 +26,13 @@ surfaces or sockets they expose.
 | `inputd` | Authenticated DVM input routing into Wayland and console clients. | Wayland seat + console focus. |
 | `storaged` | Generation-bound block policy over the authenticated Linux-DVM transport. | DVM-backed block API. |
 | `netd` | Network stack policy over DVM Ethernet transport. | netprobe socket. |
-| `procd` | Process accounting, signal delivery, kernel ↔ runtime bridges for `ps`-style listings. | Pairs with `runtimed`. |
 | `uiserver` | Display surface, compositor, Wayland server, console renderer. Profiling stays opt-in via `RUSTOS_UI_PROFILE`. | `/run/user/1000/wayland-0`, runtime client. |
+
+Standalone `procd` (service ID `9`) is retired; `services/procd/` no longer
+exists. Fork/clone policy moved to `services/syscalld/src/fork_lane.rs`,
+`execve` calls `loaderd` directly with a Ring 0 `exec_ticket`, and signals,
+`wait4`, thread admission, and termination live in Ring 0. See
+[lifecycle-contract.md](../ai/lifecycle-contract.md).
 
 ### Bootstrap-launched vs Catalog-launched
 
@@ -57,7 +62,7 @@ launch may reach activation. Failures retire the child and retain an exact,
 idempotent release obligation, including ambiguous/lost rootd acknowledgements.
 The normal receiver never waits for that admission or refund.
 
-Child reaping, deferred procd kills and rootd refunds run on the reaper worker.
+Child reaping, deferred Ring 0 kills and rootd refunds run on the reaper worker.
 Deferred sets are copied under their mutexes and provider calls run after the
 guards are released. Worker loss/creation failure uses bounded restart backoff;
 it does not fall back to blocking provider calls on the console receiver. Early
@@ -108,7 +113,8 @@ existing capability, generation, deadline and publication contracts:
 | `inputd` | Intermediate native-event vectors and per-event dequeue work before native/evdev copyout. |
 | `storaged` | Re-zeroing initialized recycled windows, repeated pump worklists, and common one/two-window pin allocations. |
 | `netd` | Copying owned loopback packets, temporary netlink token sets/lists, and rebuilding the deferred-poll deque. |
-| `procd` | Creating persistent policy entries for pure signal/alternate-stack queries. |
+
+*(Historical note: standalone `procd` was later retired.)*
 
 Checkpoint frames use the additive shared `Builder::append_to` path with exact
 prefix rollback. D-Bus consumes coalesced messages by offset and compacts the
@@ -142,7 +148,7 @@ ELF, 그리고 staged registry에 한 줄을 함께 가집니다. 아래 표는 
 | `rootd` | userspace privilege root. foundational broker를 띄우고 `initd`에 인계. | kernel finalize에서 직접 spawn. |
 | `initd` | Linux 스타일 init. `runtimed`를 띄우고 session 환경을 set, 좀비 회수. | `/proc/1`. |
 | `runtimed` | service manager + launch broker. manifest env를 적용한 채 `uiserver`를 동기 부트스트랩한 뒤, autostart와 on-demand launch를 dispatch. | `/run/runtimed.sock` (`RuntimeClient`). |
-| `syscalld` | Linux MM/credential 및 일부 signal 정책. 일반 clock 호출은 compat 내부 timer 경로. | `IPC_SERVICE_SYSCALLD`. |
+| `syscalld` | fork/clone 정책(`fork_lane.rs`, legacy `PROCD_OP_FORK` 재사용), Linux MM/credential offload 및 Win32 syscall 정책. 신호·`wait4`·스레드 승인은 Ring 0에서 실행되며 단독 `procd`(service ID 9)는 퇴역했습니다. | `IPC_SERVICE_SYSCALLD`. |
 | `pagerd` | backing·fault 정책, 부팅 시 사전 로드, 불변 라이브러리 페이지 공급. Ring0가 매핑을 설치하며, 사전 로드된 파일은 일반 지연 폴트가 아니라 mmap 시 캐시 페이지를 공유합니다. | `IPC_SERVICE_PAGERD`. |
 | `vfsd` | Linux VFS policy (mount table, openat resolution, FAT boot volume)와 whole-file buffer 없이 sealed memfd로 스트리밍하는 lease·owner 결합 executable snapshot. | `IPC_SERVICE_VFSD`. |
 | `loaderd` | process spawn: ELF dynamic main+interpreter, PE32+ main + System32 import, Windows runtime broker 등록. 큰 image는 직렬 image build 전에 비동기로 staging합니다(loader ABI v4 begin/poll/cancel work, 명시적 launch lease). | `IPC_SERVICE_LOADERD`. |
@@ -151,8 +157,13 @@ ELF, 그리고 staged registry에 한 줄을 함께 가집니다. 아래 표는 
 | `inputd` | 인증된 DVM input을 Wayland와 console client로 route. | Wayland seat + console focus. |
 | `storaged` | 인증된 Linux DVM transport 위 generation-bound block policy. | DVM 기반 block API. |
 | `netd` | DVM Ethernet transport 위 network stack policy. | netprobe socket. |
-| `procd` | process accounting, signal 전달, ps-style listing용 kernel ↔ runtime bridge. | `runtimed`와 쌍. |
 | `uiserver` | display surface, compositor, Wayland server, console renderer. profiling은 `RUSTOS_UI_PROFILE`로 필요할 때만 켭니다. | `/run/user/1000/wayland-0`, runtime client. |
+
+단독 `procd`(service ID `9`)는 퇴역했으며 `services/procd/`는 더 이상 존재하지
+않습니다. fork/clone 정책은 `services/syscalld/src/fork_lane.rs`로 이동했고,
+`execve`는 Ring 0 `exec_ticket`과 함께 `loaderd`를 직접 호출하며, 신호·`wait4`·스레드
+승인·종료는 Ring 0에서 처리합니다.
+[lifecycle-contract.md](../ai/lifecycle-contract.md)를 참조하세요.
 
 ### 부트스트랩 launch vs catalog launch
 
@@ -207,7 +218,8 @@ generation, deadline 및 공개 순서는 기존 계약을 유지합니다.
 | `inputd` | native event 중간 벡터와 native/evdev copyout 전 이벤트별 dequeue. |
 | `storaged` | 초기화된 재활용 window의 중복 zeroing, pump 작업 목록 할당, 일반적인 1~2 window pin 할당. |
 | `netd` | 소유 중인 loopback packet 복사, 임시 netlink token 집합·목록, deferred-poll deque 재생성. |
-| `procd` | 순수 signal/alternate-stack 조회 시 영구 policy entry 생성. |
+
+*(참고: 단독 `procd`는 이후 퇴역했습니다.)*
 
 공유 체크포인트 인코딩은 오류 시 원래 prefix를 복원하는 `Builder::append_to`를
 사용합니다. D-Bus는 offset으로 메시지를 처리한 뒤 미완성 suffix만 한 번 이동하고,

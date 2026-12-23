@@ -1,5 +1,6 @@
 //! Shared identity, descriptor-reference and readiness plumbing for the
-//! kernel-local anonymous fd objects (`pipe`, `eventfd`).
+//! kernel-local anonymous fd objects (`pipe`, `eventfd`, `timerfd`,
+//! `sync_file`, `unix_socket`, `epoll`).
 //!
 //! - **Owner:** `kernel-ps` owns each object; compat owns blocking, wakeups,
 //!   user copy and the epoll/poll scan that reads [`LocalWaitable`].
@@ -16,9 +17,13 @@
 //!   registry while locking an object, or signalling from user space.
 //! - **Evidence:** `userspace-wait-set`, `vfs-open-description`.
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
+use rustos_user_abi::syscall::WAITSET_PROVIDER_KERNEL;
+
+use crate::user::socket::PassedHandle;
 
 /// Provider-level readiness of one object at one generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +90,64 @@ pub struct LocalRelease {
     /// The peer-visible state change the close caused, to be signalled by the
     /// caller after every lock is released.
     pub wake: Option<LocalWake>,
+}
+
+/// Unified post-release side effects for a kernel-local open description
+/// (`pipe`, `eventfd`, `timerfd`, `sync_file`, `unix_socket`, `epoll`).
+///
+/// [`LocalDescription::release`] atomically owns the `1 -> 0` retirement
+/// transition, so [`Self::Final`] is returned at most once across concurrent
+/// or sequential releases. Callers must publish `wake`, purge `epoll_purge`,
+/// and drain `drained` iteratively outside every lock.
+#[derive(Debug)]
+pub enum LocalReleaseEffects {
+    /// At least one descriptor-table reference remains live.
+    StillOpen,
+    /// This release performed the unique `1 -> 0` transition to closed/retired.
+    Final {
+        /// Peer or waiter wake to publish after releasing all locks.
+        wake: Option<LocalWake>,
+        /// `(provider, object_id)` to purge from `EPOLL_REGISTRY` when the
+        /// closed description had an epoll interest registered.
+        epoll_purge: Option<(u16, u64)>,
+        /// Unread `SCM_RIGHTS` or unaccepted sockets drained from a closing
+        /// `AF_UNIX` endpoint. Release iteratively to avoid recursion.
+        drained: Vec<PassedHandle>,
+    },
+}
+
+impl LocalReleaseEffects {
+    pub fn from_local_release(
+        release: LocalRelease,
+        epoll_registered: bool,
+        token: u64,
+    ) -> Self {
+        Self::from_local_release_with_drained(release, epoll_registered, token, Vec::new())
+    }
+
+    pub fn from_local_release_with_drained(
+        release: LocalRelease,
+        epoll_registered: bool,
+        token: u64,
+        drained: Vec<PassedHandle>,
+    ) -> Self {
+        if !release.last {
+            debug_assert!(
+                drained.is_empty(),
+                "non-final local release must not drain passed handles"
+            );
+            return Self::StillOpen;
+        }
+        Self::Final {
+            wake: release.wake,
+            epoll_purge: epoll_registered.then_some((WAITSET_PROVIDER_KERNEL, token)),
+            drained,
+        }
+    }
+
+    pub const fn is_final(&self) -> bool {
+        matches!(self, Self::Final { .. })
+    }
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -346,5 +409,50 @@ mod tests {
         let first = allocate_token().unwrap();
         let second = allocate_token().unwrap();
         assert!(first != 0 && second != 0 && first != second);
+    }
+
+    #[test]
+    fn release_effects_reports_final_once_and_preserves_epoll_purge() {
+        let description = LocalDescription::new(42, false);
+        description.mark_epoll_registered();
+        assert!(description.try_acquire());
+
+        let first = LocalReleaseEffects::from_local_release(
+            LocalRelease {
+                last: description.release(),
+                wake: None,
+            },
+            description.epoll_registered(),
+            description.token(),
+        );
+        assert!(!first.is_final());
+        assert!(matches!(first, LocalReleaseEffects::StillOpen));
+
+        let wake = LocalWake {
+            token: 42,
+            generation: 7,
+        };
+        let second = LocalReleaseEffects::from_local_release(
+            LocalRelease {
+                last: description.release(),
+                wake: Some(wake),
+            },
+            description.epoll_registered(),
+            description.token(),
+        );
+        match second {
+            LocalReleaseEffects::Final {
+                wake: got_wake,
+                epoll_purge,
+                drained,
+            } => {
+                assert_eq!(got_wake, Some(wake));
+                assert_eq!(epoll_purge, Some((WAITSET_PROVIDER_KERNEL, 42)));
+                assert!(drained.is_empty());
+            }
+            LocalReleaseEffects::StillOpen => panic!("final release must return Final"),
+        }
+        assert!(description.is_closed());
+        assert!(!description.try_acquire());
     }
 }

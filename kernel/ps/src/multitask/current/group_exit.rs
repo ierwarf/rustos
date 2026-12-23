@@ -28,8 +28,61 @@ pub(in crate::multitask) fn request_marked(
     let pending = PendingExit::begin(handle, member)?;
     // Non-sleeping exact-handle command; no census leaf spans it. Do not mask
     // caller-enabled IPIs during the process table leaf acquisition.
-    super::super::process_table::mark_process_exiting_for_handle(handle, pid)?;
-    Some((pending.publish(pid, Reason::Terminated { requested_by_pid }), true))
+    match super::super::process_table::try_claim_process_termination_for_handle(handle, pid, None) {
+        super::super::process_table::ProcessTerminationClaim::Won => {
+            Some((pending.publish(pid, Reason::Terminated { requested_by_pid }), true))
+        }
+        super::super::process_table::ProcessTerminationClaim::AlreadyTerminated => {
+            // Another exit_group, fault, or abort already claimed the process.
+            // Still publish the group stop so callers wait for siblings while
+            // reporting `fresh = false` (`AlreadyQueued`).
+            Some((pending.publish(pid, Reason::Terminated { requested_by_pid }), false))
+        }
+        super::super::process_table::ProcessTerminationClaim::DeferredForExec
+        | super::super::process_table::ProcessTerminationClaim::Missing => None,
+    }
+}
+
+/// Requests process termination while preserving `wait_status` if no earlier
+/// claimant, fault seal, or abort owns the process status.
+fn request_marked_with_status(
+    scope: &nucleus_core::util::lockdep::DispatchPreemption<'_>,
+    pid: u64,
+    wait_status: i32,
+    requested_by_pid: Option<u64>,
+) -> Option<(Receipt, bool)> {
+    if scope.cpu() != nucleus_core::util::lockdep::current_cpu_index()
+        || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+    {
+        return None;
+    }
+    let (handle, member) = exit_membership::target_by_pid(pid)?;
+    let _ = super::super::process_table::set_pending_exit_status_if_absent(handle, pid, wait_status);
+    if let Some(receipt) = exit_membership::queued_for(handle) {
+        return Some((receipt, false));
+    }
+    let pending = PendingExit::begin(handle, member)?;
+    match super::super::process_table::try_claim_process_termination_for_handle(
+        handle,
+        pid,
+        Some(wait_status),
+    ) {
+        super::super::process_table::ProcessTerminationClaim::Won => {
+            let _ = super::super::process_table::mark_exec_exit_finalizer_owed_for_handle(
+                handle, pid,
+            );
+            Some((
+                pending.publish(pid, Reason::Terminated { requested_by_pid }),
+                true,
+            ))
+        }
+        super::super::process_table::ProcessTerminationClaim::AlreadyTerminated => Some((
+            pending.publish(pid, Reason::Terminated { requested_by_pid }),
+            false,
+        )),
+        super::super::process_table::ProcessTerminationClaim::DeferredForExec
+        | super::super::process_table::ProcessTerminationClaim::Missing => None,
+    }
 }
 
 /// Fault-time publication of the thread-group exit. The faulting thread is a
@@ -57,6 +110,150 @@ pub(in crate::multitask) fn publish_for_fault(
 
 pub(super) fn terminate(pid: u64) -> bool {
     terminate_marked(pid).is_some()
+}
+
+pub(super) fn terminate_with_status(pid: u64, wait_status: i32) -> bool {
+    let requested_by_pid = super::current_user_id();
+    let (receipt, fresh) = {
+        let preemption = nucleus_core::util::lockdep::DispatchPreemption::enter();
+        let Some(res) =
+            request_marked_with_status(&preemption, pid, wait_status, requested_by_pid)
+        else {
+            return false;
+        };
+        res
+    };
+    wait(receipt);
+    #[cfg(not(test))]
+    if fresh {
+        super::super::yield_now();
+        let mut scope = nucleus_core::util::lockdep::DispatchPreemption::enter();
+        scope.mask_irqs();
+        let _ = super::super::scheduler::group_exit::service_deferred(&scope);
+    }
+    #[cfg(test)]
+    let _ = fresh;
+    true
+}
+
+/// Outcome of [`quiesce_process_siblings_off_cpu`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiblingQuiesceOutcome {
+    /// Every non-self sibling is logically stopped, off-CPU, drained of all
+    /// execution borrowers, has no frozen outgoing image, and has no deferred
+    /// terminal producer.
+    Quiesced,
+    /// No matching process exists in the process table.
+    NoLiveProcess,
+    /// An exec transaction currently owns the process.
+    ExecPending,
+    /// The deadlock deadline expired before all siblings drained off-CPU.
+    TimedOut,
+}
+
+/// Stops all non-self members of `process_id` (using the frozen Class55
+/// membership census) and waits until every non-self member is both logically
+/// stopped and completely off-CPU and borrower-drained.
+///
+/// Must be called with no raw spin lock held (`held_spin_lock_depth() == 0`).
+/// Never lies and reports `Quiesced` on timeout.
+pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesceOutcome {
+    assert_eq!(
+        nucleus_core::util::lockdep::held_spin_lock_depth(),
+        0,
+        "quiesce_process_siblings_off_cpu called with a raw spin lock held"
+    );
+    let Some(retained) = super::super::process_table::retain_process_by_pid(process_id) else {
+        return SiblingQuiesceOutcome::NoLiveProcess;
+    };
+    let handle = retained.handle();
+    drop(retained);
+    if super::super::process_table::is_exec_in_progress_for_handle(handle) {
+        return SiblingQuiesceOutcome::ExecPending;
+    }
+    let exclude = interrupts::without_interrupts(|| {
+        let slot = cpu_local::current_cpu_task_slot()?;
+        let (tid, _, cur_handle, _) = owned_current_user_binding()?;
+        (cur_handle == handle).then_some((slot, tid))
+    });
+    match super::super::process_table::try_claim_process_termination_for_handle(
+        handle,
+        process_id,
+        None,
+    ) {
+        super::super::process_table::ProcessTerminationClaim::Won
+        | super::super::process_table::ProcessTerminationClaim::AlreadyTerminated => {}
+        super::super::process_table::ProcessTerminationClaim::DeferredForExec => {
+            return SiblingQuiesceOutcome::ExecPending;
+        }
+        super::super::process_table::ProcessTerminationClaim::Missing => {
+            return SiblingQuiesceOutcome::NoLiveProcess;
+        }
+    }
+    // External/cleanup callers stop non-stopped members through the durable
+    // `exit_membership` row so `service_deferred` retires them even if a step
+    // must yield while waiting for a remote CPU.
+    if exclude.is_none() && exit_membership::queued_for(handle).is_none() {
+        let requested_by_pid = super::current_user_id();
+        let preemption = nucleus_core::util::lockdep::DispatchPreemption::enter();
+        if let Some((target_handle, member)) = exit_membership::target_by_pid(process_id)
+            && target_handle == handle
+            && let Some(pending) = PendingExit::begin(handle, member)
+        {
+            let _ = pending.publish(process_id, Reason::Terminated { requested_by_pid });
+        }
+        drop(preemption);
+    }
+    let mut members = alloc::vec::Vec::with_capacity(16);
+    let start = crate::arch::clock::monotonic_nanos();
+    let deadline = start.saturating_add(GROUP_EXIT_DEADLOCK_NS);
+    let mut yielded = false;
+    loop {
+        let step = {
+            let mut scope = nucleus_core::util::lockdep::DispatchPreemption::enter();
+            scope.mask_irqs();
+            let result = super::super::scheduler::group_exit::quiesce_siblings_step(
+                &scope,
+                handle,
+                exclude,
+                &mut members,
+            );
+            drop(scope);
+            #[cfg(not(test))]
+            crate::multitask::irq::flush_deferred_target_reschedules();
+            result
+        };
+        match step {
+            Ok(true) => return SiblingQuiesceOutcome::Quiesced,
+            Ok(false) => {}
+            Err(needed) => {
+                members.reserve(needed.saturating_sub(members.capacity()));
+                continue;
+            }
+        }
+        let now = crate::arch::clock::monotonic_nanos();
+        if now >= deadline {
+            crate::debug::record_milestone(
+                crate::debug::LogCategory::Process,
+                "sibling-quiesce-timeout",
+                process_id,
+                members.len() as u64,
+            );
+            return SiblingQuiesceOutcome::TimedOut;
+        }
+        if !yielded {
+            yielded = true;
+            super::super::yield_now();
+            continue;
+        }
+        let step_deadline = deadline.min(now.saturating_add(1_000_000));
+        let _: Option<()> = super::super::resource_wait::wait_for_resource(
+            super::super::resource_wait::RES_SIBLING_EXIT,
+            step_deadline,
+            || {},
+            || None,
+        );
+    }
 }
 
 /// Terminates `pid` and reports whether this call was the one that started it.

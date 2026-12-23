@@ -952,7 +952,7 @@ if re.search(r'\bfn\s+request\s*\(', group_api):
     raise SystemExit('second group admission entry beside request_marked')
 ordered(body(group_api, 'request_marked'), ['held_spin_lock_depth()', 'target_by_pid(pid)',
     'queued_for(handle)', 'PendingExit::begin(handle, member)',
-    'mark_process_exiting_for_handle(handle, pid)?', 'pending.publish(pid, Reason::Terminated'],
+    'try_claim_process_termination_for_handle(handle, pid, None)', 'pending.publish(pid, Reason::Terminated'],
     'group admission marks exact original process before durable worker publication')
 # Whole Linux signal/job-control authority family, including native witnesses,
 # is no longer a Scheduler operation. Original census and cohort share the

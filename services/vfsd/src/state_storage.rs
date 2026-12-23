@@ -151,11 +151,59 @@ pub(super) fn shared_path_files_has_key(key: &CacheKey, mount_generation: u64) -
         .unwrap_or(false)
 }
 
-pub(super) struct PendingCloseUnlink {
-    key: CacheKey,
-    parent_key: Option<CacheKey>,
-    rel_path: String,
-    volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+pub(super) type PendingOrphanReclaimItem =
+    vfsd::orphan_reclaim::PendingOrphanReclaim<alloc::sync::Arc<dyn storage_core::fs::FsVolume>>;
+
+/// Lock-free mirrors of `VfsStorage::pending_orphan_reclaims` so the receive
+/// loop pays one `Acquire` load when no close/orphan cleanup is pending.
+/// Updated only while `VFS_STORAGE` is held.
+static PENDING_ORPHAN_RECLAIMS_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+static RECLAIM_DIAG_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static UNPIN_DIAG_COUNT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn sync_pending_orphan_reclaim_atomics(
+    queue: &vfsd::orphan_reclaim::OrphanReclaimQueue<
+        alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    >,
+) {
+    let len = queue.len();
+    let next_due = queue.next_due_ns().unwrap_or(u64::MAX);
+    // Publish next_due before len so a reader seeing len > 0 sees an initialized due time.
+    PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS.store(next_due, core::sync::atomic::Ordering::Release);
+    PENDING_ORPHAN_RECLAIMS_COUNT.store(len, core::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(super) fn has_pending_orphan_reclaims() -> bool {
+    PENDING_ORPHAN_RECLAIMS_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Timeout in milliseconds until the next pending orphan reclaim is due, or
+/// `None` when the queue is empty. Clamped to `[1, 5_000]` so idle retries
+/// neither busy-poll nor exceed bounded receive limits.
+pub(super) fn next_pending_orphan_reclaim_wait_ms(now_ns: u64) -> Option<u64> {
+    if PENDING_ORPHAN_RECLAIMS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let next_due = PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS.load(core::sync::atomic::Ordering::Acquire);
+    if next_due == u64::MAX {
+        return Some(1_000);
+    }
+    let remaining_ns = next_due.saturating_sub(now_ns);
+    let ms = remaining_ns.div_ceil(1_000_000);
+    Some(ms.clamp(1, 5_000))
+}
+
+#[inline]
+fn reclaim_diag_due() -> bool {
+    let n = RECLAIM_DIAG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    vfsd::orphan_reclaim::diagnostic_due(n)
 }
 
 struct SharedBackingPopulatePlan {
@@ -332,6 +380,23 @@ pub(super) fn sync_shared_backing_by_object_unlocked(object_id: u64) -> Result<(
             .map_err(vfsd::map_fs_error)?;
     }
     Ok(())
+}
+
+/// Writes any shared-mapping dirty pages and issues `FsVolume::flush` for
+/// `key` without holding [`lock_vfs_storage`].
+pub(super) fn flush_shared_entry_for_key(
+    key: &CacheKey,
+    mount_generation: u64,
+    volume: &dyn storage_core::fs::FsVolume,
+) -> Result<(), i32> {
+    if !SHARED_PATH_FILES_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut shared = SHARED_PATH_FILES.lock();
+    shared.sync_generation(mount_generation);
+    shared
+        .flush_entry(key, volume)
+        .map_err(vfsd::map_fs_error)
 }
 
 /// Writes any shared-mapping dirty pages for `key` into `volume` without
@@ -730,7 +795,7 @@ impl VfsState {
             if !caps.supports_symlinks { continue; }
             let mount_id = entry.id;
             let key = cache_key_for_mount(mount_id, caps.case_policy, rel);
-            if storage.open_nodes.get(&key).is_some_and(|n| n.pending_unlink) {
+            if storage.is_pending_unlink_key(&key) {
                 if pending.is_empty() { continue; }
                 return Err(ENOENT);
             }
@@ -1907,10 +1972,11 @@ impl VfsStorage {
 
         let clean_cacheable = is_immutable
             || (!self.dirty_keys.contains_key(key)
+                && !self.is_pending_unlink_key(key)
                 && self
                     .open_nodes
                     .get(key)
-                    .is_none_or(|node| node.writable_refs == 0 && !node.pending_unlink));
+                    .is_none_or(|node| node.writable_refs == 0));
         let cacheable_len = if clean_cacheable {
             should_materialize_file_cache(file_len, start, dest.len())
         } else {
@@ -2077,10 +2143,11 @@ impl VfsStorage {
                 && self.dvm_storage_epoch != 0
                 && len >= 4096
                 && !self.dirty_keys.contains_key(&key)
+                && !self.is_pending_unlink_key(&key)
                 && self
                     .open_nodes
                     .get(&key)
-                    .is_none_or(|node| node.writable_refs == 0 && !node.pending_unlink)
+                    .is_none_or(|node| node.writable_refs == 0)
             {
                 let in_shared = with_active_shared_path_files(self.mount_generation, |shared| {
                     shared.contains(&key)
@@ -2219,7 +2286,8 @@ impl VfsStorage {
         }
         if !resolved.is_immutable {
             if self.dirty_keys.contains_key(&resolved.key)
-                || self.open_nodes.get(&resolved.key).is_some_and(|node| node.writable_refs != 0 || node.pending_unlink)
+                || self.is_pending_unlink_key(&resolved.key)
+                || self.open_nodes.get(&resolved.key).is_some_and(|node| node.writable_refs != 0)
             {
                 return Err(EAGAIN);
             }
@@ -2884,8 +2952,16 @@ impl VfsStorage {
     }
 
     pub(super) fn unpin_node(&self, mount_id: u64, node: u64) {
-        if let Ok(volume) = self.node_volume_ref(mount_id) {
-            volume.release_node(node);
+        match self.node_volume_ref(mount_id) {
+            Ok(volume) => volume.release_node(node),
+            Err(errno) => {
+                let n = UNPIN_DIAG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                if vfsd::orphan_reclaim::diagnostic_due(n) {
+                    debug_line(&format!(
+                        "vfsd: unpin_node missing volume mount_id={mount_id} node={node} errno={errno} count={n}"
+                    ));
+                }
+            }
         }
     }
 
@@ -2938,7 +3014,9 @@ impl VfsStorage {
                     debug_line(&format!("vfsd: /partitions/C volume unavailable stage=dirty-recovery errno={errno}"));
                 } else if !device_read_only {
                     if let Some((entry, _)) = self.mounts.resolve(vfsd::drive_letters::DRIVE_C_MOUNT) {
-                        cleanup_mount_orphans(&*entry.volume);
+                        let mount_id = entry.id;
+                        let volume = entry.volume.clone();
+                        self.cleanup_mount_orphans(mount_id, volume);
                     }
                 }
                 DATA_FAT_MOUNTED.store(recovery.is_ok(), core::sync::atomic::Ordering::Release);
@@ -2982,10 +3060,18 @@ impl VfsStorage {
                     )),
                 }
             }
-            for (drive_mount_id, _) in self.mounts.submounts_at(vfsd::drive_letters::DRIVES_ROOT) {
-                if let Some(entry) = self.mounts.by_id(drive_mount_id) {
-                    cleanup_mount_orphans(&*entry.volume);
-                }
+            let drive_mounts: Vec<_> = self
+                .mounts
+                .submounts_at(vfsd::drive_letters::DRIVES_ROOT)
+                .into_iter()
+                .filter_map(|(drive_mount_id, _)| {
+                    self.mounts
+                        .by_id(drive_mount_id)
+                        .map(|entry| (entry.id, entry.volume.clone()))
+                })
+                .collect();
+            for (drive_mount_id, volume) in drive_mounts {
+                self.cleanup_mount_orphans(drive_mount_id, volume);
             }
             match self.mounts.letter_book_notice() {
                 Some((errno, _)) if errno != 0 => debug_line(&format!(
@@ -3050,6 +3136,8 @@ impl VfsStorage {
             self.dirty_targets.clear();
             self.dirty_keys.clear();
             DIRTY_KEYS_COUNT.store(0, core::sync::atomic::Ordering::Release);
+            self.pending_orphan_reclaims.retain_generation(self.mount_generation);
+            sync_pending_orphan_reclaim_atomics(&self.pending_orphan_reclaims);
             self.invalidate_caches_if_remounted();
         }
     }
@@ -3294,7 +3382,7 @@ impl VfsStorage {
                     })
                 });
         }
-        if self.open_nodes.get(key).is_some_and(|n| n.pending_unlink) {
+        if self.is_pending_unlink_key(key) {
             return Err(if opts.create { EBUSY } else { ENOENT });
         }
         if dir_only {
@@ -3530,6 +3618,7 @@ impl VfsStorage {
                 writable_refs: 0,
                 live_len: len,
                 pending_unlink: false,
+                orphan_rel: None,
             });
             entry.refs = entry.refs.saturating_add(1);
             if writable {
@@ -3647,55 +3736,376 @@ impl VfsStorage {
         }
     }
 
-    pub(super) fn note_close_node(&mut self, abs_path: &str, writable: bool) -> Option<PendingCloseUnlink> {
-        if let Ok(resolved) = self.resolve_mount_for_read(abs_path) {
-            let key = &resolved.key;
-            let mut should_unlink = false;
-            let mut last_ref_closed = false;
-            if let Some(entry) = self.open_nodes.get_mut(key) {
-                entry.refs = entry.refs.saturating_sub(1);
-                if writable {
-                    entry.writable_refs = entry.writable_refs.saturating_sub(1);
-                }
-                if entry.refs == 0 {
-                    last_ref_closed = true;
-                    should_unlink = entry.pending_unlink;
-                    if should_unlink {
-                        self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+    #[inline]
+    pub(super) fn is_pending_unlink_key(&self, key: &CacheKey) -> bool {
+        self.open_nodes.get(key).is_some_and(|n| n.pending_unlink)
+            || (!self.pending_orphan_reclaims.is_empty()
+                && self.pending_orphan_reclaims.blocks_path(key))
+    }
+
+    pub(super) fn note_close_node(
+        &mut self,
+        mount_id: u64,
+        abs_path: &str,
+        writable: bool,
+    ) -> Option<PendingOrphanReclaimItem> {
+        let (resolved_mount_id, resolved_rel, key, parent_key, case_policy, volume) =
+            match self.resolve_mount_for_read(abs_path) {
+                Ok(resolved) => (
+                    resolved.mount_id,
+                    resolved.rel_path.clone(),
+                    resolved.key.clone(),
+                    resolved.parent_key.clone(),
+                    resolved.caps.case_policy,
+                    resolved.volume.clone(),
+                ),
+                Err(errno) => {
+                    if reclaim_diag_due() {
+                        debug_line(&format!(
+                            "vfsd: note_close_node resolve failed mount_id={mount_id} path={abs_path} errno={errno}"
+                        ));
                     }
-                    self.open_nodes.remove(key);
-                }
-            }
-            if last_ref_closed {
-                with_active_shared_path_files(self.mount_generation, |shared| {
-                    if should_unlink {
-                        shared.remove(key);
+                    let Some(entry) = self.mounts.by_id(mount_id) else {
+                        return None;
+                    };
+                    let rel = if entry.mount_point == "/" {
+                        abs_path.strip_prefix('/')
+                    } else if abs_path == entry.mount_point {
+                        Some("")
                     } else {
-                        let _ = shared.flush_entry(key, &*resolved.volume);
-                    }
-                });
-            }
-            if should_unlink {
-                if !self.try_drain_dirty_key(key, false).unwrap_or(true) {
-                    return Some(PendingCloseUnlink {
-                        key: key.clone(),
-                        parent_key: resolved.parent_key.clone(),
-                        rel_path: resolved.rel_path.clone(),
-                        volume: resolved.volume.clone(),
-                    });
+                        abs_path
+                            .strip_prefix(entry.mount_point.as_str())
+                            .and_then(|rest| rest.strip_prefix('/'))
+                    };
+                    let Some(rel) = rel else {
+                        if reclaim_diag_due() {
+                            debug_line(&format!(
+                                "vfsd: note_close_node mount mismatch mount_id={mount_id} mount={} path={abs_path}",
+                                entry.mount_point
+                            ));
+                        }
+                        return None;
+                    };
+                    let case_policy = entry.volume.capabilities().case_policy;
+                    let key = cache_key_for_mount(entry.id, case_policy, rel);
+                    let parent_key =
+                        parent_rel_path(rel).map(|p| cache_key_for_mount(entry.id, case_policy, p));
+                    (
+                        entry.id,
+                        rel.to_string(),
+                        key,
+                        parent_key,
+                        case_policy,
+                        entry.volume.clone(),
+                    )
                 }
-                let _ = resolved.volume.unlink(&resolved.rel_path);
-                let key_owned = key.clone();
-                let parent_owned = resolved.parent_key.clone();
-                self.invalidate_path_caches(&key_owned, parent_owned.as_ref());
+            };
+
+        let mut should_unlink = false;
+        let mut last_ref_closed = false;
+        let mut orphan_rel: Option<String> = None;
+        if let Some(entry) = self.open_nodes.get_mut(&key) {
+            entry.refs = entry.refs.saturating_sub(1);
+            if writable {
+                entry.writable_refs = entry.writable_refs.saturating_sub(1);
+            }
+            if entry.refs == 0 {
+                last_ref_closed = true;
+                should_unlink = entry.pending_unlink;
+                orphan_rel = entry.orphan_rel.clone();
             }
         }
-        None
+        if !last_ref_closed {
+            return None;
+        }
+
+        let is_orphan_parked = orphan_rel.is_some();
+        let reclaim_rel = orphan_rel.unwrap_or(resolved_rel);
+        let reclaim_parent_key = if is_orphan_parked {
+            Some(cache_key_for_mount(
+                resolved_mount_id,
+                case_policy,
+                storage_fat::ORPHAN_DIR_NAME,
+            ))
+        } else {
+            parent_key
+        };
+
+        if !should_unlink {
+            let flush_err = with_active_shared_path_files(self.mount_generation, |shared| {
+                shared.flush_entry(&key, &*volume)
+            })
+            .and_then(Result::err);
+            if let Some(fs_err) = flush_err {
+                let errno = vfsd::map_fs_error(fs_err);
+                let now_ns = super::monotonic_nanos();
+                let item = vfsd::orphan_reclaim::PendingOrphanReclaim::drain_pending(
+                    resolved_mount_id,
+                    self.mount_generation,
+                    key.clone(),
+                    reclaim_parent_key,
+                    reclaim_rel,
+                    false,
+                    true,
+                    false,
+                    false,
+                    1,
+                    errno,
+                    now_ns.saturating_add(vfsd::orphan_reclaim::reclaim_backoff_ns(1)),
+                    volume,
+                );
+                if let Err(dropped) = self.pending_orphan_reclaims.enqueue_or_merge(item) {
+                    if reclaim_diag_due() {
+                        debug_line(&format!(
+                            "vfsd: reclaim queue full (shared flush) mount_id={resolved_mount_id} path={} errno={errno} overflow={}",
+                            dropped.rel_path,
+                            self.pending_orphan_reclaims.overflow_count()
+                        ));
+                    }
+                } else if reclaim_diag_due() {
+                    debug_line(&format!(
+                        "vfsd: close shared flush retained for retry mount_id={resolved_mount_id} errno={errno}"
+                    ));
+                }
+                sync_pending_orphan_reclaim_atomics(&self.pending_orphan_reclaims);
+            }
+            self.open_nodes.remove(&key);
+            return None;
+        }
+
+        // Remove any shared mapping before deferred unlink completes; Ring 0
+        // dirty pages are tracked separately via `dirty_keys`.
+        with_active_shared_path_files(self.mount_generation, |shared| {
+            shared.remove(&key);
+        });
+
+        match self.try_drain_dirty_key(&key, false) {
+            Ok(false) => {
+                let now_ns = super::monotonic_nanos();
+                let mut item = vfsd::orphan_reclaim::PendingOrphanReclaim::drain_pending(
+                    resolved_mount_id,
+                    self.mount_generation,
+                    key.clone(),
+                    reclaim_parent_key,
+                    reclaim_rel,
+                    is_orphan_parked,
+                    false,
+                    true,
+                    true,
+                    0,
+                    0,
+                    now_ns,
+                    volume,
+                );
+                let claimed = match self.pending_orphan_reclaims.enqueue_in_flight(item.clone()) {
+                    Ok(id) => {
+                        item.id = id;
+                        Some(item)
+                    }
+                    Err(full) => {
+                        if reclaim_diag_due() {
+                            debug_line(&format!(
+                                "vfsd: reclaim queue full (drain contended) mount_id={resolved_mount_id} path={} overflow={}",
+                                full.rel_path,
+                                self.pending_orphan_reclaims.overflow_count()
+                            ));
+                        }
+                        None
+                    }
+                };
+                self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                self.open_nodes.remove(&key);
+                sync_pending_orphan_reclaim_atomics(&self.pending_orphan_reclaims);
+                claimed
+            }
+            Err(errno) => {
+                // Dirty drain failed: NEVER unlink and NEVER invalidate caches.
+                // Move ownership into `pending_orphan_reclaims` for retry.
+                let now_ns = super::monotonic_nanos();
+                let item = vfsd::orphan_reclaim::PendingOrphanReclaim::drain_pending(
+                    resolved_mount_id,
+                    self.mount_generation,
+                    key.clone(),
+                    reclaim_parent_key,
+                    reclaim_rel.clone(),
+                    is_orphan_parked,
+                    false,
+                    true,
+                    true,
+                    1,
+                    errno,
+                    now_ns.saturating_add(vfsd::orphan_reclaim::reclaim_backoff_ns(1)),
+                    volume,
+                );
+                if let Err(full) = self.pending_orphan_reclaims.enqueue_or_merge(item) {
+                    if reclaim_diag_due() {
+                        debug_line(&format!(
+                            "vfsd: reclaim queue full (drain err) mount_id={resolved_mount_id} path={} errno={errno} overflow={}",
+                            full.rel_path,
+                            self.pending_orphan_reclaims.overflow_count()
+                        ));
+                    }
+                } else if reclaim_diag_due() {
+                    debug_line(&format!(
+                        "vfsd: close dirty drain failed; retaining unlink custody mount_id={resolved_mount_id} path={reclaim_rel} errno={errno}"
+                    ));
+                }
+                self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                self.open_nodes.remove(&key);
+                sync_pending_orphan_reclaim_atomics(&self.pending_orphan_reclaims);
+                None
+            }
+            Ok(true) => {
+                match volume.unlink(&reclaim_rel) {
+                    Ok(()) => {
+                        self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                        self.open_nodes.remove(&key);
+                        self.invalidate_path_caches(&key, reclaim_parent_key.as_ref());
+                    }
+                    Err(storage_core::fs::FsError::NotFound) => {
+                        if !is_orphan_parked && reclaim_diag_due() {
+                            debug_line(&format!(
+                                "vfsd: close unlink target vanished (non-parked) mount_id={resolved_mount_id} path={reclaim_rel}"
+                            ));
+                        }
+                        self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                        self.open_nodes.remove(&key);
+                        self.invalidate_path_caches(&key, reclaim_parent_key.as_ref());
+                    }
+                    Err(fs_err) => {
+                        let errno = vfsd::map_fs_error(fs_err);
+                        let now_ns = super::monotonic_nanos();
+                        let item = vfsd::orphan_reclaim::PendingOrphanReclaim::unlink_pending(
+                            resolved_mount_id,
+                            self.mount_generation,
+                            key.clone(),
+                            reclaim_parent_key,
+                            reclaim_rel.clone(),
+                            is_orphan_parked,
+                            1,
+                            errno,
+                            now_ns.saturating_add(vfsd::orphan_reclaim::reclaim_backoff_ns(1)),
+                            volume,
+                        );
+                        if let Err(full) = self.pending_orphan_reclaims.enqueue_or_merge(item) {
+                            if reclaim_diag_due() {
+                                debug_line(&format!(
+                                    "vfsd: reclaim queue full (unlink err) mount_id={resolved_mount_id} path={} errno={errno} overflow={}",
+                                    full.rel_path,
+                                    self.pending_orphan_reclaims.overflow_count()
+                                ));
+                            }
+                        } else if reclaim_diag_due() {
+                            debug_line(&format!(
+                                "vfsd: close unlink failed; retaining orphan custody mount_id={resolved_mount_id} path={reclaim_rel} errno={errno}"
+                            ));
+                        }
+                        self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
+                        self.open_nodes.remove(&key);
+                        sync_pending_orphan_reclaim_atomics(&self.pending_orphan_reclaims);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn park_open_target_as_orphan(
+        &self,
+        mount_id: u64,
+        case_policy: storage_core::fs::CasePolicy,
+        volume: &dyn storage_core::fs::FsVolume,
+        rms: Option<&alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>>,
+        target_rel: &str,
+    ) -> Result<vfsd::orphan_reclaim::ParkedOrphan, i32> {
+        let mount_point = self
+            .mounts
+            .by_id(mount_id)
+            .map(|entry| entry.mount_point.as_str())
+            .ok_or(ENOENT)?;
+        vfsd::orphan_reclaim::park_target_as_orphan(
+            volume,
+            rms,
+            mount_id,
+            case_policy,
+            mount_point,
+            target_rel,
+            &ORPHAN_NEXT_SEQ,
+        )
+    }
+
+    fn cleanup_mount_orphans(
+        &mut self,
+        mount_id: u64,
+        volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    ) {
+        let caps = volume.capabilities();
+        if caps.read_only || caps.supports_unlink_while_open {
+            return;
+        }
+        let entries = match volume.read_dir(storage_fat::ORPHAN_DIR_NAME) {
+            Ok(entries) => entries,
+            Err(storage_core::fs::FsError::NotFound) => return,
+            Err(fs_err) => {
+                if reclaim_diag_due() {
+                    debug_line(&format!(
+                        "vfsd: orphan dir read failed mount_id={mount_id} errno={}",
+                        vfsd::map_fs_error(fs_err)
+                    ));
+                }
+                return;
+            }
+        };
+        let orphan_pk = cache_key_for_mount(
+            mount_id,
+            caps.case_policy,
+            storage_fat::ORPHAN_DIR_NAME,
+        );
+        for entry in entries {
+            if entry.kind == FsNodeKind::File && storage_fat::is_orphan_file_name(&entry.name) {
+                let rel = format!("{}/{}", storage_fat::ORPHAN_DIR_NAME, entry.name);
+                match volume.unlink(&rel) {
+                    Ok(()) | Err(storage_core::fs::FsError::NotFound) => {}
+                    Err(fs_err) => {
+                        let errno = vfsd::map_fs_error(fs_err);
+                        let now_ns = super::monotonic_nanos();
+                        let orphan_key = cache_key_for_mount(mount_id, caps.case_policy, &rel);
+                        let item = vfsd::orphan_reclaim::PendingOrphanReclaim::unlink_pending(
+                            mount_id,
+                            self.mount_generation,
+                            orphan_key,
+                            Some(orphan_pk.clone()),
+                            rel.clone(),
+                            true,
+                            1,
+                            errno,
+                            now_ns.saturating_add(vfsd::orphan_reclaim::reclaim_backoff_ns(1)),
+                            volume.clone(),
+                        );
+                        if let Err(full) = self.pending_orphan_reclaims.enqueue_or_merge(item) {
+                            if reclaim_diag_due() {
+                                debug_line(&format!(
+                                    "vfsd: reclaim queue full (mount orphan sweep) mount_id={mount_id} path={} errno={errno} overflow={}",
+                                    full.rel_path,
+                                    self.pending_orphan_reclaims.overflow_count()
+                                ));
+                            }
+                        } else if reclaim_diag_due() {
+                            debug_line(&format!(
+                                "vfsd: mount orphan unlink failed; retaining custody mount_id={mount_id} path={rel} errno={errno}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        sync_pending_orphan_reclaim_atomics(&self.pending_orphan_reclaims);
     }
 }
 
-/// Handle path retargets produced by a cross-path rename on a path-addressed
-/// volume (FAT) where open source and/or destination handles stay live.
+/// Handle path retargets produced by a cross-path rename or open-file unlink
+/// on a path-addressed volume (FAT) where open source and/or destination
+/// handles stay live.
 #[derive(Clone, Debug)]
 pub(super) struct OpenRenameRetarget {
     pub(super) old_key: CacheKey,
@@ -3705,6 +4115,11 @@ pub(super) struct OpenRenameRetarget {
     pub(super) orphan_target: Option<(CacheKey, String)>,
 }
 
+pub(super) struct UnlinkOutcome {
+    pub(super) status: i32,
+    pub(super) retarget: Option<OpenRenameRetarget>,
+}
+
 pub(super) struct RenameOutcome {
     pub(super) status: i32,
     pub(super) retarget: Option<OpenRenameRetarget>,
@@ -3712,75 +4127,134 @@ pub(super) struct RenameOutcome {
 
 static ORPHAN_NEXT_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-fn cleanup_mount_orphans(volume: &dyn storage_core::fs::FsVolume) {
-    let caps = volume.capabilities();
-    if caps.read_only || caps.supports_unlink_while_open {
+/// Runs at most one due pending orphan reclaim strictly outside `VFS_STORAGE`.
+pub(super) fn service_pending_orphan_reclaims(now_ns: u64) {
+    if !has_pending_orphan_reclaims() {
         return;
     }
-    let Ok(entries) = volume.read_dir(storage_fat::ORPHAN_DIR_NAME) else {
-        return;
+    let claimed = {
+        let mut storage = lock_vfs_storage();
+        let item = storage.pending_orphan_reclaims.claim_due(now_ns);
+        sync_pending_orphan_reclaim_atomics(&storage.pending_orphan_reclaims);
+        item
     };
-    for entry in entries {
-        if entry.kind == FsNodeKind::File && storage_fat::is_orphan_file_name(&entry.name) {
-            let rel = format!("{}/{}", storage_fat::ORPHAN_DIR_NAME, entry.name);
-            let _ = volume.unlink(&rel);
+    if let Some(item) = claimed {
+        finish_pending_orphan_reclaim_unlocked(item);
+    }
+}
+
+/// Finishes a claimed deferred flush/drain/unlink without holding `VFS_STORAGE`
+/// across shared-file flushes, Ring 0 dirty-page drains, or `FsVolume::unlink`.
+/// Any failure settles back into `pending_orphan_reclaims` with exponential
+/// backoff; caches are never invalidated on failure.
+pub(super) fn finish_pending_orphan_reclaim_unlocked(pending: PendingOrphanReclaimItem) {
+    let outcome = vfsd::orphan_reclaim::execute_reclaim_step(
+        &pending,
+        |item| flush_shared_entry_for_key(&item.key, item.mount_generation, &*item.volume),
+        |item| {
+            let Some(_drain) = storage_owner::try_lock_drain_gate() else {
+                return vfsd::orphan_reclaim::DrainStepResult::Contended;
+            };
+            let dirty_target = {
+                let storage = lock_vfs_storage();
+                if storage.mount_generation != item.mount_generation {
+                    return vfsd::orphan_reclaim::DrainStepResult::StaleGeneration;
+                }
+                clean_cache::has_writable_bound()
+                    .then(|| storage.dirty_keys.get(&item.key).copied())
+                    .flatten()
+            };
+            if let Some((vol, obj)) = dirty_target {
+                let mut staging = Vec::new();
+                if let Err(errno) = clean_cache::drain_dirty(
+                    vol,
+                    obj,
+                    false,
+                    &mut staging,
+                    flush_dirty_batch_unlocked,
+                ) {
+                    return vfsd::orphan_reclaim::DrainStepResult::Err(errno);
+                }
+            }
+            vfsd::orphan_reclaim::DrainStepResult::Ok
+        },
+        |item| item.volume.unlink(&item.rel_path),
+    );
+
+    let now_ns = super::monotonic_nanos();
+    let mut storage = lock_vfs_storage();
+    match outcome {
+        vfsd::orphan_reclaim::ReclaimStepOutcome::StaleGeneration => {
+            let _ = storage.pending_orphan_reclaims.settle_success(pending.id);
+        }
+        vfsd::orphan_reclaim::ReclaimStepOutcome::Reclaimed { vanished_non_parked } => {
+            if vanished_non_parked && reclaim_diag_due() {
+                debug_line(&format!(
+                    "vfsd: deferred unlink target vanished (non-parked) mount_id={} path={}",
+                    pending.mount_id, pending.rel_path
+                ));
+            }
+            if storage.pending_orphan_reclaims.settle_success(pending.id).is_some()
+                && storage.mount_generation == pending.mount_generation
+                && pending.needs_unlink
+            {
+                storage.invalidate_path_caches(&pending.key, pending.parent_key.as_ref());
+            }
+            if storage.pending_orphan_reclaims.take_needs_orphan_rescan() {
+                let mount_ids: Vec<_> = storage
+                    .mounts
+                    .submounts_at(vfsd::drive_letters::DRIVES_ROOT)
+                    .into_iter()
+                    .filter_map(|(id, _)| {
+                        storage.mounts.by_id(id).map(|entry| (entry.id, entry.volume.clone()))
+                    })
+                    .collect();
+                for (mid, vol) in mount_ids {
+                    storage.cleanup_mount_orphans(mid, vol);
+                }
+            }
+        }
+        vfsd::orphan_reclaim::ReclaimStepOutcome::Contended { needs_shared_flush } => {
+            if storage.mount_generation == pending.mount_generation {
+                storage.pending_orphan_reclaims.settle_requeue_unchanged(
+                    pending.id,
+                    needs_shared_flush,
+                    now_ns.saturating_add(vfsd::orphan_reclaim::RECLAIM_BACKOFF_INITIAL_NS),
+                );
+            } else {
+                let _ = storage.pending_orphan_reclaims.settle_success(pending.id);
+            }
+        }
+        vfsd::orphan_reclaim::ReclaimStepOutcome::Retry {
+            phase,
+            needs_shared_flush,
+            needs_dirty_drain,
+            needs_unlink,
+            errno,
+        } => {
+            if storage.mount_generation == pending.mount_generation {
+                if let Some(failures) = storage.pending_orphan_reclaims.settle_retry(
+                    pending.id,
+                    phase,
+                    needs_shared_flush,
+                    needs_dirty_drain,
+                    needs_unlink,
+                    errno,
+                    now_ns,
+                ) {
+                    if reclaim_diag_due() {
+                        debug_line(&format!(
+                            "vfsd: orphan reclaim retry mount_id={} path={} phase={phase:?} errno={errno} failures={failures}",
+                            pending.mount_id, pending.rel_path
+                        ));
+                    }
+                }
+            } else {
+                let _ = storage.pending_orphan_reclaims.settle_success(pending.id);
+            }
         }
     }
-}
-
-fn ensure_orphan_dir(volume: &dyn storage_core::fs::FsVolume) -> Result<(), i32> {
-    match volume.metadata(storage_fat::ORPHAN_DIR_NAME) {
-        Ok(meta) if meta.kind == FsNodeKind::Directory => Ok(()),
-        Ok(_) => Err(EIO),
-        Err(storage_core::fs::FsError::NotFound) => match volume.mkdir(storage_fat::ORPHAN_DIR_NAME) {
-            Ok(()) | Err(storage_core::fs::FsError::AlreadyExists) => Ok(()),
-            Err(err) => Err(vfsd::map_fs_error(err)),
-        },
-        Err(err) => Err(vfsd::map_fs_error(err)),
-    }
-}
-
-fn rename_one_entry(
-    volume: &dyn storage_core::fs::FsVolume,
-    rms: Option<&alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>>,
-    src_rel: &str,
-    dst_rel: &str,
-    replace_existing: bool,
-    no_replace: bool,
-    old_known_file: bool,
-) -> Result<bool, i32> {
-    match rms {
-        Some(rms) => match rms.rename_detailed(src_rel, dst_rel, replace_existing, no_replace) {
-            Some(Ok(dir)) => Ok(dir),
-            Some(Err(err)) => Err(vfsd::map_fs_error(err)),
-            None => volume
-                .rename(src_rel, dst_rel, replace_existing, no_replace)
-                .map(|()| !old_known_file)
-                .map_err(vfsd::map_fs_error),
-        },
-        None => volume
-            .rename(src_rel, dst_rel, replace_existing, no_replace)
-            .map(|()| !old_known_file)
-            .map_err(vfsd::map_fs_error),
-    }
-}
-
-/// Finishes a deferred close-time unlink without holding `VFS_STORAGE` across
-/// Ring 0 dirty-page drains or the `FsVolume::unlink` storage IPC.
-pub(super) fn finish_pending_close_unlink_unlocked(pending: &PendingCloseUnlink) {
-    let _drain = storage_owner::lock_drain_gate();
-    let dirty_target = {
-        let storage = lock_vfs_storage();
-        clean_cache::has_writable_bound()
-            .then(|| storage.dirty_keys.get(&pending.key).copied())
-            .flatten()
-    };
-    if let Some((vol, obj)) = dirty_target {
-        let mut staging = Vec::new();
-        let _ = clean_cache::drain_dirty(vol, obj, false, &mut staging, flush_dirty_batch_unlocked);
-    }
-    let _ = pending.volume.unlink(&pending.rel_path);
-    lock_vfs_storage().invalidate_path_caches(&pending.key, pending.parent_key.as_ref());
+    sync_pending_orphan_reclaim_atomics(&storage.pending_orphan_reclaims);
 }
 
 impl VfsStorage {
@@ -4260,40 +4734,42 @@ impl VfsStorage {
         abs_path: &str,
         remove_dir: bool,
         drain_held: bool,
-    ) -> Option<i32> {
+    ) -> Option<UnlinkOutcome> {
+        let err_outcome = |status: i32| Some(UnlinkOutcome { status, retarget: None });
         if self.is_virtual_path(abs_path) {
-            return Some(EROFS);
+            return err_outcome(EROFS);
         }
         if !self.tmpfs_owns(abs_path) && matches!(early_system::file_len(abs_path), Ok(Some(_))) {
-            return Some(EROFS);
+            return err_outcome(EROFS);
         }
         let resolved = match self.resolve_mount_for_read(abs_path) {
             Ok(resolved) => resolved,
-            Err(errno) => return Some(errno),
+            Err(errno) => return err_outcome(errno),
         };
-        let (rel_path, key, parent_key, caps, volume) = (
+        let (rel_path, key, parent_key, caps, volume, rms) = (
             &resolved.rel_path,
             &resolved.key,
             &resolved.parent_key,
             resolved.caps,
             &resolved.volume,
+            resolved.read_map_source.as_ref(),
         );
         if caps.read_only {
-            return Some(EROFS);
+            return err_outcome(EROFS);
         }
-        if self.open_nodes.get(key).is_some_and(|n| n.pending_unlink) {
-            return Some(ENOENT);
+        if self.is_pending_unlink_key(key) {
+            return err_outcome(ENOENT);
         }
         if remove_dir {
             if rel_path.is_empty() {
-                return Some(EBUSY);
+                return err_outcome(EBUSY);
             }
             match self.try_drain_dirty_all(false, drain_held) {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(errno) => return Some(errno),
+                Err(errno) => return err_outcome(errno),
             }
-            return Some(match volume.rmdir(rel_path) {
+            return err_outcome(match volume.rmdir(rel_path) {
                 Ok(()) => {
                     self.invalidate_subtree_caches(key);
                     if let Some(parent) = parent_key.as_ref() {
@@ -4309,19 +4785,53 @@ impl VfsStorage {
         match self.try_drain_dirty_key(key, drain_held) {
             Ok(true) => {}
             Ok(false) => return None,
-            Err(errno) => return Some(errno),
+            Err(errno) => return err_outcome(errno),
         }
-        if !caps.supports_unlink_while_open {
-            if let Some(node) = self.open_nodes.get_mut(key) {
-                if node.refs > 0 {
+        if !caps.supports_unlink_while_open && self.open_nodes.get(key).is_some_and(|n| n.refs > 0) {
+            match volume.metadata(rel_path) {
+                Ok(meta) if meta.kind == FsNodeKind::Directory => return err_outcome(EISDIR),
+                Ok(_) => {}
+                Err(err) => return err_outcome(vfsd::map_fs_error(err)),
+            }
+            // Retire clean_cache/read_maps/write_maps after the dirty drain and
+            // before parking the directory entry under `ORPHAN_DIR_NAME`.
+            self.invalidate_path_exact(key);
+            let parked = match self.park_open_target_as_orphan(
+                resolved.mount_id,
+                caps.case_policy,
+                &**volume,
+                rms,
+                rel_path,
+            ) {
+                Ok(parked) => parked,
+                Err(errno) => return err_outcome(errno),
+            };
+            with_active_shared_path_files(self.mount_generation, |shared| {
+                shared.rename(key, parked.key.clone(), parked.rel.clone());
+            });
+            if let Some(mut node) = self.open_nodes.remove(key) {
+                if !node.pending_unlink {
                     node.pending_unlink = true;
                     self.pending_unlink_count = self.pending_unlink_count.saturating_add(1);
-                    self.invalidate_path_caches(key, parent_key.as_ref());
-                    return Some(0);
                 }
+                node.orphan_rel = Some(parked.rel.clone());
+                self.open_nodes.insert(parked.key.clone(), node);
             }
+            self.invalidate_path_caches(key, parent_key.as_ref());
+            self.invalidate_path_caches(&parked.key, None);
+            self.invalidate_parent_metadata(&parked.parent_key);
+            return Some(UnlinkOutcome {
+                status: 0,
+                retarget: Some(OpenRenameRetarget {
+                    old_key: key.clone(),
+                    new_key: key.clone(),
+                    new_abs: String::new(),
+                    move_old: false,
+                    orphan_target: Some((parked.key, parked.abs)),
+                }),
+            });
         }
-        Some(match volume.unlink(rel_path) {
+        err_outcome(match volume.unlink(rel_path) {
             Ok(()) => {
                 with_active_shared_path_files(self.mount_generation, |shared| {
                     shared.remove(key);
@@ -4374,7 +4884,7 @@ impl VfsStorage {
         if old_caps.read_only {
             return err_outcome(EROFS);
         }
-        if self.open_nodes.get(old_key).is_some_and(|n| n.pending_unlink) {
+        if self.is_pending_unlink_key(old_key) {
             return err_outcome(ENOENT);
         }
         // Renaming a file onto itself without RENAME_NOREPLACE is a POSIX
@@ -4387,7 +4897,7 @@ impl VfsStorage {
         }
         let old_open = self.open_nodes.get(old_key).is_some_and(|n| n.refs > 0);
         let new_open = self.open_nodes.get(new_key).is_some_and(|n| n.refs > 0);
-        let new_pending_unlink = self.open_nodes.get(new_key).is_some_and(|n| n.pending_unlink);
+        let new_pending_unlink = self.is_pending_unlink_key(new_key);
         let mut old_known_file = matches!(
             self.metadata_cache.get(old_key),
             Some(Ok(meta)) if meta.kind == RemoteKind::File
@@ -4458,61 +4968,34 @@ impl VfsStorage {
             } else {
                 String::new()
             };
-            let run_open_rename = || -> Result<(bool, Option<(String, String, CacheKey, CacheKey)>), (i32, Option<(String, String, CacheKey, CacheKey)>)> {
+            let run_open_rename = || -> Result<(bool, Option<vfsd::orphan_reclaim::ParkedOrphan>), (i32, Option<vfsd::orphan_reclaim::ParkedOrphan>)> {
                 if need_orphan {
-                    if let Err(errno) = ensure_orphan_dir(&**volume) {
-                        return Err((errno, None));
-                    }
-                    let mut parked = None;
-                    for _ in 0..8 {
-                        let seq = ORPHAN_NEXT_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        let orphan_name = storage_fat::format_orphan_name(seq);
-                        let orphan_rel = format!("{}/{orphan_name}", storage_fat::ORPHAN_DIR_NAME);
-                        match rename_one_entry(
-                            &**volume,
-                            rms,
-                            new_rel,
-                            &orphan_rel,
-                            false,
-                            true,
-                            true,
-                        ) {
-                            Ok(_) => {
-                                let orphan_abs = if mount_point == "/" {
-                                    format!("/{orphan_rel}")
-                                } else {
-                                    format!("{mount_point}/{orphan_rel}")
-                                };
-                                let orphan_key = cache_key_for_mount(old.mount_id, old_caps.case_policy, &orphan_rel);
-                                let orphan_pk = cache_key_for_mount(
-                                    old.mount_id,
-                                    old_caps.case_policy,
-                                    storage_fat::ORPHAN_DIR_NAME,
-                                );
-                                parked = Some((orphan_rel, orphan_abs, orphan_key, orphan_pk));
-                                break;
-                            }
-                            Err(EEXIST) => continue,
-                            Err(errno) => return Err((errno, None)),
-                        }
-                    }
-                    let Some((orphan_rel, orphan_abs, orphan_key, orphan_pk)) = parked else {
-                        return Err((EBUSY, None));
+                    let parked = match vfsd::orphan_reclaim::park_target_as_orphan(
+                        &**volume,
+                        rms,
+                        old.mount_id,
+                        old_caps.case_policy,
+                        &mount_point,
+                        new_rel,
+                        &ORPHAN_NEXT_SEQ,
+                    ) {
+                        Ok(parked) => parked,
+                        Err(errno) => return Err((errno, None)),
                     };
-                    match rename_one_entry(&**volume, rms, old_rel, new_rel, true, false, true) {
-                        Ok(is_dir) => Ok((is_dir, Some((orphan_rel, orphan_abs, orphan_key, orphan_pk)))),
+                    match vfsd::orphan_reclaim::rename_one_entry(&**volume, rms, old_rel, new_rel, true, false, true) {
+                        Ok(is_dir) => Ok((is_dir, Some(parked))),
                         Err(errno) => {
                             // Best-effort rollback so a failed move leaves dst intact.
-                            if rename_one_entry(&**volume, rms, &orphan_rel, new_rel, false, true, true).is_ok() {
+                            if vfsd::orphan_reclaim::rename_one_entry(&**volume, rms, &parked.rel, new_rel, false, true, true).is_ok() {
                                 Err((errno, None))
                             } else {
                                 // Rollback failed: keep live dst handles pointing at the orphan.
-                                Err((errno, Some((orphan_rel, orphan_abs, orphan_key, orphan_pk))))
+                                Err((errno, Some(parked)))
                             }
                         }
                     }
                 } else {
-                    rename_one_entry(&**volume, rms, old_rel, new_rel, !no_replace, no_replace, true)
+                    vfsd::orphan_reclaim::rename_one_entry(&**volume, rms, old_rel, new_rel, !no_replace, no_replace, true)
                         .map(|is_dir| (is_dir, None))
                         .map_err(|errno| (errno, None))
                 }
@@ -4540,20 +5023,21 @@ impl VfsStorage {
                 Err((errno, orphan_info)) => (errno, false, orphan_info),
             };
             let retarget = if status == 0 || orphan_info.is_some() {
-                let orphan_target = if let Some((orphan_rel, orphan_abs, orphan_key, orphan_pk)) = orphan_info {
+                let orphan_target = if let Some(parked) = orphan_info {
                     with_active_shared_path_files(self.mount_generation, |shared| {
-                        shared.rename(new_key, orphan_key.clone(), orphan_rel.clone());
+                        shared.rename(new_key, parked.key.clone(), parked.rel.clone());
                     });
                     if let Some(mut node) = self.open_nodes.remove(new_key) {
                         if !node.pending_unlink {
                             node.pending_unlink = true;
                             self.pending_unlink_count = self.pending_unlink_count.saturating_add(1);
                         }
-                        self.open_nodes.insert(orphan_key.clone(), node);
+                        node.orphan_rel = Some(parked.rel.clone());
+                        self.open_nodes.insert(parked.key.clone(), node);
                     }
-                    self.invalidate_path_caches(&orphan_key, None);
-                    self.invalidate_parent_metadata(&orphan_pk);
-                    Some((orphan_key, orphan_abs))
+                    self.invalidate_path_caches(&parked.key, None);
+                    self.invalidate_parent_metadata(&parked.parent_key);
+                    Some((parked.key, parked.abs))
                 } else {
                     None
                 };
@@ -4566,6 +5050,7 @@ impl VfsStorage {
                             self.pending_unlink_count = self.pending_unlink_count.saturating_sub(1);
                         }
                         node.pending_unlink = false;
+                        node.orphan_rel = None;
                         self.open_nodes.insert(new_key.clone(), node);
                     }
                 } else if status == 0 {
@@ -4599,7 +5084,7 @@ impl VfsStorage {
         }
         let mut renamed_is_dir = true;
         let do_rename = |is_dir: &mut bool| {
-            rename_one_entry(&**volume, rms, old_rel, new_rel, !no_replace, no_replace, old_known_file)
+            vfsd::orphan_reclaim::rename_one_entry(&**volume, rms, old_rel, new_rel, !no_replace, no_replace, old_known_file)
                 .map(|dir| {
                     *is_dir = dir;
                 })
@@ -4981,7 +5466,7 @@ impl VfsStorage {
         if is_immutable {
             return Err(ENODEV);
         }
-        if self.open_nodes.get(&key).is_some_and(|n| n.pending_unlink) {
+        if self.is_pending_unlink_key(&key) {
             return Err(ENOENT);
         }
         if !self.try_drain_dirty_key(&key, drain_held)? {
@@ -5045,7 +5530,7 @@ impl VfsStorage {
         {
             return SharedBackingCommit::Retry(Some(frames));
         }
-        if self.open_nodes.get(&plan.key).is_some_and(|n| n.pending_unlink) {
+        if self.is_pending_unlink_key(&plan.key) {
             return SharedBackingCommit::Error(ENOENT, Some(frames));
         }
         if self.dirty_keys.contains_key(&plan.key) {
@@ -5242,7 +5727,7 @@ impl VfsStorage {
         let (mount, rel_path) = self.mounts.resolve(path).ok_or(ENOENT)?;
         let case_policy = mount.volume.capabilities().case_policy;
         let key = cache_key_for_mount(mount.id, case_policy, rel_path);
-        if self.open_nodes.get(&key).is_some_and(|n| n.pending_unlink) {
+        if self.is_pending_unlink_key(&key) {
             return Err(ENOENT);
         }
         let shared_len =
@@ -5457,13 +5942,16 @@ impl VfsStorage {
             && self.mounts.data_mount_error(vfsd::drive_letters::DRIVE_C_MOUNT).is_some();
         // Avoid scanning `open_nodes` or constructing per-entry keys when no
         // open node is pending unlink (common case).
-        let has_pending_unlink = self.pending_unlink_count != 0;
+        let has_pending_unlink =
+            self.pending_unlink_count != 0 || !self.pending_orphan_reclaims.is_empty();
         if overlay.is_empty() && !hide_failed_data && !has_pending_unlink {
             return cached.unfiltered_page(cursor, payload, |entry| entry.cookie, |entries, dest| {
                 visit_directory_entries(cursor, &[], caps.case_policy,
                     entries.iter().map(|entry| (entry.cookie, entry)), dest)
             });
         }
+        let open_nodes = &self.open_nodes;
+        let pending_reclaims = &self.pending_orphan_reclaims;
         let remaining = vfsd::directory::backing_suffix(cached.entries(), cursor, |entry| entry.cookie);
         let visible = remaining.iter().filter(|entry| {
             // A configured but failed data mount must not masquerade as a
@@ -5477,7 +5965,8 @@ impl VfsStorage {
             let child_rel = if rel_path.is_empty() { entry.name.clone() }
                 else { format!("{rel_path}/{}", entry.name) };
             let child = cache_key_for_mount(mount_id, caps.case_policy, &child_rel);
-            !self.open_nodes.get(&child).is_some_and(|node| node.pending_unlink)
+            !open_nodes.get(&child).is_some_and(|node| node.pending_unlink)
+                && !pending_reclaims.blocks_path(&child)
         });
         visit_directory_entries(cursor, &overlay, caps.case_policy,
             visible.map(|entry| (entry.cookie, entry)), payload)

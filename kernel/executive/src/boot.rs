@@ -961,6 +961,12 @@ pub(crate) fn service_cleanup_once() -> usize {
     let mut work = 0;
 
     trace_service_phase("service-reap");
+    // Drain bounded deferred releases (`netd_refs`, VFS mutations, transfer
+    // drops) before retired-task reconciliation so a fresh kick or an
+    // exit storm never leaves socket/VFS release work behind up to
+    // `RETIRED_TASK_CLEANUP_BUDGET` blocking transactions; worst-case gap
+    // between consecutive deferred drains stays bounded at one batch.
+    work += compat_api::syscall::service_deferred_transfer_releases();
     // Retirement can include bounded service reconciliation. Bound the number
     // of complete lifecycle transactions per scheduler turn so a process-exit
     // storm cannot concatenate individually bounded waits into an unbounded UI
@@ -968,7 +974,6 @@ pub(crate) fn service_cleanup_once() -> usize {
     work += compat_api::syscall::service_retired_task_runtime_cleanup(
         compat_api::syscall::RETIRED_TASK_CLEANUP_BUDGET,
     );
-    work += compat_api::syscall::service_deferred_transfer_releases();
 
     work
 }

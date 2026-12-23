@@ -7,10 +7,10 @@
 //! - **Lifecycle:** capture subject → validate the loader-owned request → retain
 //!   the original PID through prepare mutation or rejection.
 //! - **Concurrency:** prepare performs no reverse service handoff, so a racing
-//!   procd exec cannot close a `procd -> loaderd -> procd` wait cycle.
+//!   exec cannot close a `loaderd -> caller -> loaderd` wait cycle.
 //! - **Failure:** missing capability or owner mismatch returns a bounded error
 //!   without publishing authority.
-//! - **Forbidden:** no wildcard PID, reverse procd call, post-lock current-task
+//! - **Forbidden:** no wildcard PID, reverse policy call, post-lock current-task
 //!   lookup, or image-format policy implementation in ring0.
 //! - **Evidence:** `loader-request-authority`,
 //!   `deferred-process-activation`, and source conformance.

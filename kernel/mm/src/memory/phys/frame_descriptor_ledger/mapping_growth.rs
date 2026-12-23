@@ -42,8 +42,16 @@ impl<T, const N: usize> GrowthDirectory<T, N> {
         struct Release<'a>(&'a AtomicBool);
         impl Drop for Release<'_> {
             fn drop(&mut self) {
-                // ORDERING: publish directory growth before yielding writer ownership.
+                // ORDERING: publish directory growth and clear `growing` before
+                // yielding writer ownership and notifying waiters whose post-arm
+                // `SeqCst` fence observes either the new records/`growing == false`
+                // or this wake.
                 self.0.store(false, Ordering::Release);
+                if nucleus_core::util::lockdep::held_spin_lock_depth() == 0
+                    && nucleus_core::util::lockdep::irq_context_depth() == 0
+                {
+                    kernel_hal::api::notify_resource_returned(kernel_hal::api::RES_COW_MAPPINGS);
+                }
             }
         }
         let _release = Release(&self.growing);

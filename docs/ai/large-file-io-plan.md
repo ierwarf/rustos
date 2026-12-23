@@ -187,7 +187,7 @@ readiness alone is not acceptance of the image. Snapshot ABI v3 now has bounded
 OPEN/POLL/CANCEL sessions, exact owner/lease checks, confirmed progress and
 orphan cleanup instead of holding a reply capability through bulk I/O. Control
 waits and global IPC limits are not widened. The outer launch path now uses loader ABI v4 owner/deadline-bound work IDs;
-rootd/initd/procd/runtimed share a short-RPC client. Primary collection is
+rootd/initd/runtimed share a short-RPC client (standalone `procd` is retired). Primary collection is
 asynchronous, then the existing serial loader consumes the same sealed image.
 No image parser or filesystem policy moved into Ring0. Bootstrap/exec retain
 5-second work budgets; catalog apps have an explicit 180-second maximum work

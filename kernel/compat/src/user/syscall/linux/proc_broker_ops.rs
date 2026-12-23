@@ -817,6 +817,7 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
         };
         let spawned = spawn_fn(prepared, args.weight_micros, scheduling_policy)
             .map_err(process_load_error_to_linux_errno)?;
+        let target_identity = multitask::live_user_process_identity_by_pid(spawned.pid);
         if state.format == PROC_BROKER_FORMAT_ELF64 {
             // Best effort: the resident private image pages become ordinary
             // VMAs so a later `fork` shares them copy-on-write.
@@ -840,7 +841,7 @@ pub(super) fn syscall_linux_rustos_proc_commit_broker(args_ptr: u64) -> u64 {
                 multitask::activate_suspended_user_task,
                 multitask::set_next_spawn_pick_hint,
                 |pid| {
-                    let _ = multitask::terminate_user_process(pid);
+                    abort_or_terminate_spawn(target_identity, pid);
                 },
             )?;
         }
@@ -878,25 +879,39 @@ fn activate_published_spawn(
     Ok(())
 }
 
+/// Aborts a still-suspended spawn target by exact identity, falling back to
+/// `terminate_user_process` only if the exact same incarnation is still live
+/// (e.g., it was concurrently activated before rollback ran).
+fn abort_or_terminate_spawn(
+    target_identity: Option<multitask::ProcessIdentity>,
+    target_pid: u64,
+) {
+    let Some(identity) = target_identity else {
+        return;
+    };
+    if !multitask::abort_suspended_user_process(identity)
+        && multitask::live_user_process_identity_by_pid(target_pid) == Some(identity)
+    {
+        let _ = multitask::terminate_user_process(target_pid);
+    }
+}
+
 /// Records the one authority that may later start a process created suspended:
 /// its creator (`requester_pid`) and the exact target incarnation. Both the
 /// loader path and the rootd bootstrap spawn register here, and both start the
 /// process through `activate_deferred`, so there is one place that checks
 /// "only the creator, only this incarnation, only once". On any failure the
-/// still-suspended target is terminated, never left parked.
+/// still-suspended target is aborted, never left parked.
 pub(in crate::user::syscall::linux) fn register_deferred_activation(
     requester_pid: u64,
     target_pid: u64,
     qualification_required: bool,
 ) -> Result<(), i64> {
-    let terminate = || {
-        let _ = multitask::terminate_user_process(target_pid);
-    };
-    let Some(owner) = multitask::live_user_process_identity_by_pid(requester_pid) else {
-        terminate();
+    let Some(target) = multitask::live_user_process_identity_by_pid(target_pid) else {
         return Err(LINUX_ESRCH);
     };
-    let Some(target) = multitask::live_user_process_identity_by_pid(target_pid) else {
+    let terminate = || abort_or_terminate_spawn(Some(target), target_pid);
+    let Some(owner) = multitask::live_user_process_identity_by_pid(requester_pid) else {
         terminate();
         return Err(LINUX_ESRCH);
     };
@@ -1045,7 +1060,7 @@ pub(in crate::user::syscall::linux) fn activate_deferred(
             super::smp_qualification_ops::abort_smp_qualification_activation(target);
         }
         if removed.is_some() {
-            let _ = multitask::terminate_user_process(target_pid);
+            abort_or_terminate_spawn(Some(target), target_pid);
         }
         return Err(failure);
     }
@@ -1491,13 +1506,13 @@ pub(super) fn cleanup_proc_broker_state_for_process(process_id: u64) -> (usize, 
     super::smp_qualification_ops::revoke_smp_qualification_for_process(process_id);
     scheduling_context_grants::revoke_for_process(process_id);
     fork_call::cancel_process(process_id, None);
-    let mut deferred_targets = [0_u64; MAX_DEFERRED_ACTIVATIONS];
+    let mut deferred_targets = [None::<multitask::ProcessIdentity>; MAX_DEFERRED_ACTIVATIONS];
     let deferred_target_count = {
         let mut activations = DEFERRED_ACTIVATIONS.lock();
         let mut count = 0usize;
         for (target_pid, authority) in activations.iter() {
             if authority.owner.process_id() == process_id && *target_pid != process_id {
-                deferred_targets[count] = *target_pid;
+                deferred_targets[count] = Some(authority.target);
                 count += 1;
             }
         }
@@ -1509,8 +1524,8 @@ pub(super) fn cleanup_proc_broker_state_for_process(process_id: u64) -> (usize, 
         drop(activations);
         count
     };
-    for target_pid in deferred_targets[..deferred_target_count].iter().copied() {
-        let _ = multitask::terminate_user_process(target_pid);
+    for target in deferred_targets[..deferred_target_count].iter().copied().flatten() {
+        abort_or_terminate_spawn(Some(target), target.process_id());
     }
     // After the activation records are gone: an enrollment that raced this
     // cleanup is refused by the authority check, or removed here.

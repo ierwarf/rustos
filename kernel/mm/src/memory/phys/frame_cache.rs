@@ -267,6 +267,12 @@ impl PhysPool {
         self.central_free.load(Ordering::Relaxed) + self.cached_total()
     }
 
+    pub(super) fn central_free_advisory(&self) -> usize {
+        // ORDERING: Relaxed; advisory mirror used to skip remote cache-count
+        // reads on steady-state single-frame frees when central RAM is ample.
+        self.central_free.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(super) fn stats(&self) -> FrameCacheStats {
         // ORDERING: Relaxed; monotonic diagnostics.

@@ -213,6 +213,10 @@ pub(in crate::multitask) fn release_root_spawn(loan: &mut RootSpawnLoan) -> bool
     slot.root_spawn = None;
     loan.live = false;
     drop(table);
+    super::super::resource_wait::notify_resource(
+        super::super::resource_wait::RES_PROCESS_SLOT
+            | super::super::resource_wait::RES_JOB_PROCESS,
+    );
     record_lifecycle_marker(
         "lifecycle-spawn-cancel",
         key.reservation.handle,
@@ -518,6 +522,10 @@ pub fn cancel_spawn(reservation: SpawnReservation) -> bool {
     }
     slot.spawn_transaction_id = None;
     drop(table);
+    super::super::resource_wait::notify_resource(
+        super::super::resource_wait::RES_PROCESS_SLOT
+            | super::super::resource_wait::RES_JOB_PROCESS,
+    );
     record_lifecycle_marker(
         "lifecycle-spawn-cancel",
         reservation.handle,

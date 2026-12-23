@@ -41,19 +41,20 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   generated more than a thousand unrelated wakeups per second on a two-vCPU
   guest. This is a bounded bridge until those heterogeneous sources share an
   event wait object, not permission to widen synchronous IPC deadlines.
-  Runtimed never enters its procd-owned `wait4(WNOHANG)` policy round trip while
-  its authoritative running-child set is empty. Child activation is gated on
-  publication into that set, so the empty set proves that no reap is possible.
-  This prevents a five-second procd control deadline from serializing every
-  catalog, launch, and UI owner behind an impossible reap during SMP startup.
-  Loaderd's process-prepare broker likewise performs no reverse procd IPC.
+  Runtimed never enters its `wait4(WNOHANG)` reap path while its authoritative
+  running-child set is empty (standalone `procd` is retired; `wait4` executes
+  in Ring 0). Child activation is gated on publication into that set, so the
+  empty set proves that no reap is possible, avoiding unnecessary reap work
+  across catalog, launch, and UI turns during SMP startup.
+  Loaderd's process-prepare broker likewise performs no reverse IPC.
   Loaderd already owns ELF/PE image admission and its exact `PROCESS_LOADER`
-  capability owns the bounded prepare handle; the retired format-echo request
-  added no policy. It could close `procd -> loaderd -> procd` when an exec raced
-  an ordinary spawn, holding both receive owners until the five-second control
-  deadline. The relative-exec KVM witness reproduced that cycle with
-  `reap_us=5,003,496`; after removal, the same app replaced PID 58 and exited
-  zero while the concurrent launch turn's largest observed reap was 85,270 us.
+  capability owns the bounded prepare handle; the retired `procd` format-echo
+  request added no policy and could close `procd -> loaderd -> procd` when an
+  exec raced an ordinary spawn, holding both receive owners until the
+  five-second control deadline. The relative-exec KVM witness reproduced that
+  cycle with `reap_us=5,003,496`; after removal, the same app replaced PID 58
+  and exited zero while the concurrent launch turn's largest observed reap was
+  85,270 us.
 
 - The v2 `uiserver: update tick` record fits in one 256-byte debugcon chunk
   even with saturated counters. It carries a consecutive window sequence,

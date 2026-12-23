@@ -223,7 +223,7 @@ Totals: keep 117, convert-to-Kani/proptest 10, convert-to-integration-test 18, m
 | exception-diagnostic-custody | keep | user exception breadcrumb and fatal frames share one serialized sink | - |
 | exception-retirement-lifecycle | convert-to-integration-test | x86 exception entry, diagnostics, resume or retire is one thread's sequence | Partial: exception unit tests and KVM fault probes |
 | exec-address-space-transaction | keep | exec reservation versus concurrent exit and the ProcessState lock | - |
-| exec-ticket | keep | procd, loaderd and Linux threads race exec tickets | - |
+| exec-ticket | keep | `loaderd` and Linux threads race Ring 0 exec tickets (standalone `procd` retired) | - |
 | frame-reader-claim | keep | undocumented header; reader claim of frames raced by writers | - |
 | futex-waiter-lifecycle | keep | waiter insertion, wake removal and requeue race | - |
 | gpu-submit-transaction | convert-to-Kani/proptest | commit-after-accept and rollback of the compiler timeline is a sequential transaction | No; proptest over accept/reject sequences in the compiler |

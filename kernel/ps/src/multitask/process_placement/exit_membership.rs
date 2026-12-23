@@ -159,6 +159,48 @@ fn live_member_of(handle: ProcessHandle) -> Option<Member> {
     })
 }
 
+/// Non-allocating snapshot of `handle`'s Class55 member rows for the off-CPU
+/// sibling quiesce barrier. Returns:
+/// - `Ok(None)` when no Class55 cell exists for `handle` (all rows removed),
+/// - `Ok(Some(true))` when `joins != 0` (a creator is still joining),
+/// - `Ok(Some(false))` with `out` populated for every member except `exclude`,
+/// - `Err(needed)` when `out` must be grown outside masked context.
+pub(in crate::multitask) fn snapshot_members(
+    handle: ProcessHandle,
+    exclude: Option<Member>,
+    out: &mut Vec<(Member, bool)>,
+) -> Result<Option<bool>, usize> {
+    let Some(cell) = cell(handle) else {
+        out.clear();
+        return Ok(None);
+    };
+    cell.with(|s| {
+        if s.handle != Some(handle) {
+            out.clear();
+            return Ok(None);
+        }
+        if s.joins != 0 {
+            out.clear();
+            return Ok(Some(true));
+        }
+        let needed = s
+            .rows
+            .iter()
+            .filter(|row| Some(row.member) != exclude)
+            .count();
+        if out.capacity() < needed {
+            return Err(needed);
+        }
+        out.clear();
+        for row in &s.rows {
+            if Some(row.member) != exclude {
+                out.push((row.member, row.stopped));
+            }
+        }
+        Ok(Some(false))
+    })
+}
+
 pub(in crate::multitask) fn claim_next() -> Option<(ExitMembership, Reason)> {
     for cell in CELLS.iter() {
         let candidate = cell.with(|s| {

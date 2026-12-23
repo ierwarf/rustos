@@ -898,7 +898,7 @@ reason = "The registry-to-scheduler critical section must complete capability an
 path = "kernel/compat/src/user/syscall/linux/proc_broker_ops/authority.rs"
 severity = "critical"
 flows = ["deferred-process-activation", "loader-request-authority"]
-reason = "Prepare ownership must retain the exact syscall subject across blocking procd policy IPC and later raw registry mutation."
+reason = "Prepare ownership must retain the exact loader syscall subject across allocation, nested service work, and later raw registry mutation without reverse policy IPC."
 
 [[risk_surfaces]]
 path = "kernel/compat/src/user/syscall/linux/ipc_ops/subject.rs"
@@ -1867,6 +1867,20 @@ models = [
 [[source_mappings]]
 path = "kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/bootstrap_spawn.rs"
 models = ["scheduling-context-budget/SchedulingContextBudget"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/fork_rpc.rs"
+severity = "high"
+flows = ["ipc-call", "process-lifecycle-transaction"]
+reason = "Fork RPC retry loops must keep detachable reply authority and retry only side-effect-free NotAccepted refusals within one absolute deadline before failing closed with EAGAIN or ETIMEDOUT."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/fork_rpc.rs"
+models = [
+    "service-mutation-recovery/ServiceMutationRecovery",
+    "ipc-reply-deadline/IpcReplyDeadline",
+    "process-lifecycle-transaction/ProcessLifecycleTransaction",
+]
 
 [[source_mappings]]
 path = "kernel/compat/src/user/syscall/linux/service_ops/poll_epoll.rs"
@@ -3888,6 +3902,21 @@ reason = "Actual born resource/Current bank/process/census/member loan/terminal 
 [[source_mappings]]
 path = "kernel/ps/src/multitask/scheduler/group_exit/tests.rs"
 models = ["process-lifecycle-transaction/ProcessLifecycleTransaction", "cross-cpu-task-retirement/CrossCpuTaskRetirement"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/process_termination.rs"
+severity = "critical"
+flows = ["process-lifecycle-transaction", "cross-cpu-task-retirement", "process-signal-lifecycle"]
+reason = "Process termination coordinates once-per-process exit election, losing-sibling self-retirement without preempting the winner, bounded sibling quiescing before handle/epoll teardown, exit-event ordering before wait4 visibility, and fault wait-status mapping."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/process_termination.rs"
+models = [
+    "process-lifecycle-transaction/ProcessLifecycleTransaction",
+    "cross-cpu-task-retirement/CrossCpuTaskRetirement",
+    "process-signal-delivery/ProcessSignalDelivery",
+    "oom-termination-owner/OomTerminationOwner",
+]
 
 [[risk_surfaces]]
 path = "kernel/ps/src/multitask/process_placement/terminal.rs"

@@ -23,9 +23,11 @@
 //! - **Evidence:** `vfs-open-description`, `userspace-wait-set`.
 use alloc::vec::Vec;
 use kernel_ps::api::{
-    EventFdError, EventFdHandle, LocalRelease, PipeCapacityError, PipeError, PipeHandle,
-    PipeReadError, PipeRole, SyncFileHandle, TimerFdError, TimerFdHandle, TimerFdSpec, UnixSocketHandle,
+    EventFdError, EventFdHandle, LocalRelease, PassedHandle, PipeCapacityError, PipeError,
+    PipeHandle, PipeReadError, PipeRole, SyncFileHandle, TimerFdError, TimerFdHandle, TimerFdSpec,
+    UnixSocketHandle,
 };
+use kernel_ps::user::local_wait::LocalReleaseEffects;
 
 use super::super::broker_ops::waitset_broker_ops::{
     ProviderObservation, register_waitset_waiters, remove_waitset_waiters, waitset_waiters_match,
@@ -35,7 +37,7 @@ use super::*;
 use crate::arch::rtc::Deadline;
 use rustos_user_abi::syscall::WAITSET_PROVIDER_KERNEL;
 
-const LINUX_ENFILE: i64 = 23;
+pub(super) const LINUX_ENFILE: i64 = 23;
 const LINUX_ESPIPE: i64 = 29;
 /// Largest single bounce buffer; matches the memfd copy chunk and the pipe
 /// capacity, so one chunk never needs more than the buffer can ever hold.
@@ -60,14 +62,19 @@ pub(in crate::user::syscall::linux) enum LocalFd {
 
 impl Drop for LocalFd {
     fn drop(&mut self) {
-        match self {
-            Self::Pipe(pipe) => release_pipe(pipe, true),
-            Self::EventFd(eventfd) => release_eventfd(eventfd, true),
-            Self::SyncFile(fence) => release_sync_file(fence, true),
-            Self::TimerFd(timerfd) => release_timerfd(timerfd, true),
-            Self::UnixSocket(sock) => {
-                release_service_handle_refs_bounded(&[ServiceHandleRef::UnixSocket(sock.clone())]);
-            }
+        let effects = match self {
+            Self::Pipe(pipe) => pipe.release_descriptor_reference_effects(),
+            Self::EventFd(eventfd) => eventfd.release_descriptor_reference_effects(),
+            Self::SyncFile(fence) => fence.release_descriptor_reference_effects(),
+            Self::TimerFd(timerfd) => timerfd.release_descriptor_reference_effects(),
+            Self::UnixSocket(sock) => sock.release_descriptor_reference_effects(),
+        };
+        let drained = settle_release_effects(effects);
+        if !drained.is_empty() {
+            let handles: Vec<multitask::KernelHandle> =
+                drained.iter().map(|passed| passed.handle().clone()).collect();
+            drop(drained);
+            release_closed_handles(handles);
         }
     }
 }
@@ -146,48 +153,41 @@ fn publish(wake: Option<kernel_ps::api::LocalWake>) {
 
 /// Settles the descriptor reference of a pipe end that left a descriptor
 /// table: wakes the peer on a final close and drops any epoll interest.
-pub(super) fn release_pipe(pipe: &PipeHandle, bounded: bool) {
-    settle_release(
-        pipe.release_descriptor_reference(),
-        pipe.epoll_registered(),
-        pipe.token_id(),
-        bounded,
-    );
+pub(super) fn release_pipe(pipe: &PipeHandle, _bounded: bool) {
+    let drained = settle_release_effects(pipe.release_descriptor_reference_effects());
+    debug_assert!(drained.is_empty(), "pipe release must not drain passed handles");
 }
 
-pub(super) fn release_eventfd(eventfd: &EventFdHandle, bounded: bool) {
-    settle_release(
-        eventfd.release_descriptor_reference(),
-        eventfd.epoll_registered(),
-        eventfd.token_id(),
-        bounded,
-    );
+pub(super) fn release_eventfd(eventfd: &EventFdHandle, _bounded: bool) {
+    let drained = settle_release_effects(eventfd.release_descriptor_reference_effects());
+    debug_assert!(drained.is_empty(), "eventfd release must not drain passed handles");
 }
 
-pub(super) fn release_sync_file(fence: &SyncFileHandle, bounded: bool) {
-    settle_release(fence.release_descriptor_reference(), fence.epoll_registered(), fence.token_id(), bounded);
+pub(super) fn release_timerfd(timerfd: &TimerFdHandle, _bounded: bool) {
+    let drained = settle_release_effects(timerfd.release_descriptor_reference_effects());
+    debug_assert!(drained.is_empty(), "timerfd release must not drain passed handles");
 }
 
-pub(super) fn release_timerfd(timerfd: &TimerFdHandle, bounded: bool) {
-    settle_release(
-        timerfd.release_descriptor_reference(),
-        timerfd.epoll_registered(),
-        timerfd.token_id(),
-        bounded,
-    );
-}
-
-pub(super) fn settle_release(
-    release: LocalRelease,
-    epoll_registered: bool,
-    token: u64,
-    _bounded: bool,
-) {
-    publish(release.wake);
-    if release.last && epoll_registered {
-        // Linux drops an object's epoll interests when its last descriptor
-        // closes; the kernel epoll registry keeps them keyed by (fd, provider, object).
-        purge_kernel_epoll_object(WAITSET_PROVIDER_KERNEL, token);
+/// Applies the wake and epoll-purge side effects produced by releasing one
+/// kernel-local open description, returning any drained `SCM_RIGHTS` or
+/// unaccepted sockets so callers retire them iteratively outside all locks.
+#[must_use]
+pub(super) fn settle_release_effects(effects: LocalReleaseEffects) -> Vec<PassedHandle> {
+    match effects {
+        LocalReleaseEffects::StillOpen => Vec::new(),
+        LocalReleaseEffects::Final {
+            wake,
+            epoll_purge,
+            drained,
+        } => {
+            publish(wake);
+            if let Some((provider, token)) = epoll_purge {
+                // Linux drops an object's epoll interests when its last descriptor
+                // closes; the kernel epoll registry keeps them keyed by (fd, provider, object).
+                purge_kernel_epoll_object(provider, token);
+            }
+            drained
+        }
     }
 }
 

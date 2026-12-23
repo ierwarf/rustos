@@ -616,20 +616,29 @@ pub(super) fn admit_inherited_regions(
     }
 
     let first_start = parents[0].start;
+    let last_epoch = core::cell::Cell::new(multitask::snapshot_resource_epochs());
     retry_unstable_inherited_region(
-        || multitask::publish_inherited_pager_vmas_for_process(
-            target_pid,
-            &templates,
-            policy.process_vma_ceiling as usize,
-        ),
         || {
-            if crate::arch::clock::monotonic_nanos() >= retry_until_ns {
+            last_epoch.set(multitask::snapshot_resource_epochs());
+            multitask::publish_inherited_pager_vmas_for_process(
+                target_pid,
+                &templates,
+                policy.process_vma_ceiling as usize,
+            )
+        },
+        || {
+            let now = crate::arch::clock::monotonic_nanos();
+            if now >= retry_until_ns {
                 return false;
             }
-            // The writer and process state have unwound. Keep the exact
-            // templates and suspended child; stale predecessor cleanup may
-            // have progressed but no new alias was published on Unstable.
-            crate::arch::rtc::sleep(1);
+            // Event-driven wait on `RES_VMA_STABLE` within the shared absolute
+            // retry budget (50 ms safety watchdog only for IRQ/locked releases).
+            let step_deadline = retry_until_ns.min(now.saturating_add(50 * 1_000_000));
+            let _ = multitask::wait_for_resource_change(
+                multitask::RES_VMA_STABLE,
+                &last_epoch.get(),
+                step_deadline,
+            );
             true
         },
     )

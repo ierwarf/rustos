@@ -91,7 +91,7 @@ rg -qU 'subject: IPC_SERVICE_INPUTD,\s*target: IPC_SERVICE_NETD,' services/rootd
 rg -q 'component_policy::route_allowed\(subject, target\)' services/rootd/src/kernel_policy.rs ||
     fail "the policy rootd installs in the kernel no longer comes from the routing manifest"
 
-# Preserve native executable compatibility while policy stays in loaderd/procd.
+# Preserve native executable compatibility while policy stays in loaderd/syscalld.
 for source in \
     services/loaderd/src/lib.rs \
     services/loaderd/src/elf.rs \

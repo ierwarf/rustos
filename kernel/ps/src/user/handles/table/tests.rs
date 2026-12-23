@@ -1048,3 +1048,41 @@ fn free_hint_and_occupied_count_stay_consistent_across_ops() {
     assert_eq!(table.lowest_free_hint, 0);
     assert_invariants(&table);
 }
+
+#[test]
+fn console_final_release_report_identifies_only_the_closing_operation() {
+    let mut table = HandleTable::new();
+    let token_of = |table: &HandleTable, fd: u64| match table.get(fd).expect("console fd") {
+        KernelHandle::Console(console) => console.token_id(),
+        other => panic!("expected console on fd {fd}, got {other:?}"),
+    };
+    let stdin_token = token_of(&table, 0);
+    let stdout_token = token_of(&table, 1);
+    let stderr_token = token_of(&table, 2);
+
+    let dup_stdin = table.duplicate_min(0, 0, false).unwrap();
+    let closed_stdin = table.close_with_report(0).unwrap();
+    assert_eq!(closed_stdin.final_console_token, None);
+
+    let (replaced_fd, replaced) = table.duplicate_exact_with_report(1, dup_stdin, false).unwrap();
+    assert_eq!(replaced_fd, dup_stdin);
+    assert_eq!(
+        replaced.unwrap().final_console_token,
+        Some(stdin_token),
+        "replacing the last stdin slot must report stdin's final release"
+    );
+
+    let _dup_stdout = table.duplicate_min(1, 0, false).unwrap();
+    table.get_entry_mut(1).unwrap().set_fd_flags(FD_CLOEXEC);
+    table.get_entry_mut(2).unwrap().set_fd_flags(FD_CLOEXEC);
+    let cloexec_report = table.close_cloexec_with_report();
+    assert_eq!(cloexec_report.closed.len(), 2);
+    assert_eq!(
+        cloexec_report.final_consoles,
+        vec![stderr_token],
+        "stdout stays live through its duplicate; only stderr closes finally"
+    );
+
+    let all_report = table.close_all_with_report();
+    assert_eq!(all_report.final_consoles, vec![stdout_token]);
+}

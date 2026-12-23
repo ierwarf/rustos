@@ -197,8 +197,8 @@ payload. `vfsd` zero-fills the omitted suffix before the unchanged operation
 and sender checks. Longer paths and other requests retain existing frames.
 `RUSTOS_VFS_LEGACY_CHECKPOINT=1` and `RUSTOS_VFS_PADDED_OPEN_CLOSE=1`
 independently select the legacy checkpoint and padded request controls.
-Before dispatch, vfsd uses the shared lifecycle `DrainCursor` (as procd and
-syscalld do): only an unchanged sequence after a short successful drain skips
+Before dispatch, vfsd uses the shared lifecycle `DrainCursor` (as syscalld
+does; standalone `procd` is retired): only an unchanged sequence after a short successful drain skips
 an empty broker call. A full batch, failure, or overflow keeps the next drain
 armed. Overflow still resets cwd and verifies lock owners; if the notification
 cannot be mapped, vfsd drains as before. `RUSTOS_VFS_POLL_LIFECYCLE=1` selects

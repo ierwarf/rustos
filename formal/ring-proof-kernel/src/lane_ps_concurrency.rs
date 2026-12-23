@@ -721,6 +721,7 @@ macro_rules! ps_deep_concurrency {
         mod $name {
             use super::$src::ps_irq_pool::SlabPool;
             use super::$src::ps_process_state_word::LockWord;
+            use super::$src::ps_resource_wait_table::ResourceWaiters;
             use super::$src::ps_vfork_table::{state_tag, VforkTable, TAG_FREE};
             use $tool::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
             use $tool::sync::{Arc, Condvar, Mutex};
@@ -826,6 +827,47 @@ macro_rules! ps_deep_concurrency {
                     }
                     blocker.join().unwrap();
                     assert!(!word.try_acquire(), "the blocker owns the word at the end");
+                });
+            }
+
+            /// Dekker wake protocol of `ResourceWaiters`: a waiter snapshots
+            /// epochs, registers (incrementing `waiting_count` and fencing
+            /// `SeqCst`), and re-checks epochs and readiness; the producer
+            /// publishes readiness, advances epochs, fences `SeqCst`, reads
+            /// `waiting_count`, and wakes matching slots. Slot 0 starts with a
+            /// stale mask from an earlier occupant so mask publication order is
+            /// exercised. Shuttle checks SC interleavings; the `SeqCst` fence
+            /// pair and Acquire/Release orderings are pinned by mirror rows in
+            /// `formal/ring-proofs.d/ps.tsv`.
+            #[test]
+            fn resource_waiter_registered_then_recheck_never_misses_a_wake() {
+                const A: u64 = 1 << 0;
+                const B: u64 = 1 << 1;
+                $run(|| {
+                    let table = Arc::new(ResourceWaiters::<2, 2>::new());
+                    assert!(table.register(B, 3));
+                    table.unregister(3);
+                    assert_eq!(table.waiting_count(), 0);
+                    let ready = Arc::new(AtomicBool::new(false));
+                    let woken = Arc::new(AtomicU64::new(0));
+                    let waiter = {
+                        let (table, ready) = (table.clone(), ready.clone());
+                        thread::spawn(move || {
+                            let snap = table.snapshot_epochs();
+                            assert!(table.register(A, 7));
+                            let saw_epoch = table.epochs_changed(A, &snap);
+                            let saw_ready = ready.load(Ordering::Acquire);
+                            (saw_ready, saw_epoch)
+                        })
+                    };
+                    ready.store(true, Ordering::Release);
+                    table.notify(A, |task| woken.store(task, Ordering::Release));
+                    let (saw_ready, saw_epoch) = waiter.join().unwrap();
+                    let saw_wake = woken.load(Ordering::Acquire) == 7;
+                    table.unregister(7);
+                    assert_eq!(table.waiting_count(), 0);
+                    assert!(!table.occupied(7));
+                    assert!(saw_ready || saw_epoch || saw_wake, "resource wake lost");
                 });
             }
 

@@ -43,6 +43,7 @@ as many subsystems as that takes.
 | Hardening/security review | relevant section of `core-engineering-contract.md`, then highest-risk owner contract | add ABI/API/system-flow ranges only for crossed boundaries |
 | Add or change an ABI/syscall/handle/protocol identifier, or kernel scope question | `../architecture/evolution-rules.md` | owning `abi/*.md` section and `libs/rustos-user-abi` constants |
 | Ring0/ring3 ownership | search the owning heading in `contracts-abi.md` | exact broker/service/API owner |
+| Object, process, or thread lifecycle / retired `procd` | [Lifecycle contract](lifecycle-contract.md) | `kernel/object/{handle,identity}.rs`, `kernel/ps/src/multitask/`, `services/syscalld/src/fork_lane.rs`, `services/loaderd/src/` |
 | Ring 3 change across a service boundary | [Ring 3 change guide](ring3-change-guide.md) | canonical wire producer, receive owner, reply/commit custody and matching behavioral witness |
 | Add service/app/driver | `workflows.md` | closest manifest/source and target files |
 | Docs update | target doc | `docs/SUMMARY.md` only when navigation changes |

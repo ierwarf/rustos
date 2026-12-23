@@ -101,9 +101,8 @@ are current limitations, not alternatives to the invariants above.
 | Service | SHORT ops | SLOW ops | Receive capacity | Admission limit | Refusal | Reply | Owner doc |
 |---|---|---|---|---|---|---|---|
 | rootd | grants, registry, attestation, leases, provider ops | loader spawn and realm calls on one reusable worker | original supervisor always owns its receiver; `IPC_CONTROL_DRAIN_BUDGET`=32 per turn; kernel endpoint ceiling 64 | one private loader job and terminal result, no queue behind it | `EBUSY` before mailbox admission; kernel receive ceiling separate | ReceiveThread (peer replies); private result slot (worker) | `abi/core.md`, `abi/loader-scheduling.md` |
-| procd | signal policy, wait, status | fork/exec | short receive loop; separate transient executors for queued slow requests | `SLOW_EXECUTORS`=4, `SLOW_QUEUE_DEPTH`=4 | typed `NotAccepted` for saturation, failure to start any executor, or pending inheritance; compat retries within the original deadline | Detachable | `abi/ipc.md` |
 | runtimed | control requests, replay queries, watches | launch/terminate workers (off-loop), console parks | ingress thread (epoll) admits whole frames; control drain 32, sockets 8, launch progress 8 per turn; one wait point = bounded session-endpoint receive + `SYS_RUSTOS_IPC_ENDPOINT_NOTIFY` | ACCEPT 16, LAUNCH queue 4, TERMINATE queue 4, QUERY 16, exec 1+1, `MAX_RUNTIME_WATCHERS`=8, 128 replay records | `EBUSY` at class limit or full table (NotAccepted, no record); watch past cap answered immediately | held socket / worker | `runtime-rpc-deadlines.md` |
-| syscalld | live Win32 offload; retained Linux receiver | retained file-map receiver only; ordinary Linux memory dispatch is direct | compatibility file-map frames use transient executors; inline on pre-planning clone `ENOSYS` | `FILE_MAP_EXECUTORS`=4 for the retained receiver; one MM policy lease per process | typed `NotAccepted` on saturation of retained file-map lane | Detachable (retained file-map lane) | `address-space-lifecycle-contract.md` |
+| syscalld | live Win32 offload; `fork_lane.rs` (`PROCD_OP_FORK`); retained Linux receiver | fork/file-map lanes | short receive loop; detached executors for slow fork/file-map requests; ordinary Linux memory/signals/wait4 execute in Ring 0 | `FORK_EXECUTORS`=4 (128 KiB stacks), `FILE_MAP_EXECUTORS`=4; one MM policy lease per process | typed `NotAccepted` on fork/file-map lane saturation; compat retries within the original deadline | Detachable (fork and retained file-map lanes) | `lifecycle-contract.md`, `address-space-lifecycle-contract.md` |
 | loaderd | POLL/CANCEL ticket handling | ELF image/interpreter staging, spawn, PE imports | receive-owned preparation driven by VFS hints or bounded backstop; legacy callers drive prepare through POLL; only the exact terminal POLL owns commit, and PE imports can still block | two image staging slots; work leases | `BUSY` (EAGAIN, no progress), `EINPROGRESS` + id | no reply retained across turns | `abi/loader-scheduling.md` |
 | uiserver | input, frame, flush | Wayland dispatch, snapshots | ready-client dispatch; buffered requests explicitly requeued | 64 requests/turn, 16 per client slice, 64 clients | yields and rearms on budget exhaustion; new connections above cap are closed | n/a | `abi/wayland.md` |
 | vfsd | namespace, metadata, cursor settle, close, ACK | bulk read (2 workers), snapshot (2 workers), storage-owner lock | single receiver | `BULK_READ_WORKERS`=2, `SNAPSHOT_WORKERS`=2 | `EAGAIN` on the receive thread when slots are saturated | Detachable (bulk) | `abi/vfs-storage.md` |
@@ -158,7 +157,7 @@ shorter limit, never a longer one.
 | `IPC_READINESS_QUERY_HARD_LIMIT_MS` | 16 ms | compat: non-consuming readiness queries |
 | `IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS` | 100 ms | compat/inputd/devmgrd: policy-only calls; loader cancel cap |
 | `IPC_STATE_MUTATION_HARD_LIMIT_MS` | 5 s | compat: close/dup/settle/ACK/epoll control, netd refs and stream send/recv, deferred replay |
-| `IPC_BOOT_CONTROL_HARD_LIMIT_MS` | 5 s | initd/rootd/procd boot and control transactions |
+| `IPC_BOOT_CONTROL_HARD_LIMIT_MS` | 5 s | initd/rootd boot and control transactions (and legacy `PROCD_OP_FORK` RPCs to `syscalld`) |
 | `EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS` | 4 s | loader wire call cap (`loader_client::rpc`) |
 | `DVM_STORAGE_BOOT_READY_HARD_LIMIT_MS` | 4 s | storaged boot readiness and first flush |
 | `IPC_BULK_DATA_HARD_LIMIT_MS` | 30 s | bulk data; `SERVICE_IPC_TIMEOUT_MS`, bounded-call ceiling |
@@ -199,7 +198,7 @@ An end instant that already exists (a wire `deadline_ns`, a parent
 `after(now_ns, 0)` as `now_ns` is the misuse `at` replaces.
 
 Current `AbsoluteDeadline` users: loader client, loaderd, runtimed spawn, vfsd,
-inputd, devmgrd; procd admission uses `OperationPhase`. netd, storaged, rootd, initd, pagerd and
+inputd, devmgrd, and `syscalld`'s fork lane (`OperationPhase::NotAccepted` for saturation; standalone `procd` is retired). netd, storaged, rootd, initd, pagerd and
 uiserver use their own `Duration`/`Instant` or wire `deadline_ns` and are
 reconciled to R5 case by case.
 

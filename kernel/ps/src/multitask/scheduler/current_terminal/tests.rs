@@ -351,3 +351,38 @@ fn actual_fault_after_exit_group_loses_status_seal_and_publishes_nothing() {
         Some(sibling)
     });
 }
+
+#[test]
+fn request_marked_reports_not_fresh_after_fault_seal_or_abort() {
+    root(true, |slot, handle| {
+        let scope = DispatchPreemption::enter_model(0);
+        assert_eq!(
+            process_table::seal_fault_termination(handle, ID, ID, 14),
+            process_table::FaultSeal::First
+        );
+        assert!(process_exit_queued(handle).is_none());
+        let (receipt, fresh) =
+            crate::multitask::current::group_exit::request_marked(&scope, ID, Some(7)).unwrap();
+        assert!(
+            !fresh,
+            "fault already claimed the process; terminate_user_process_once must report AlreadyQueued"
+        );
+        assert!(super::super::group_exit::service(&scope));
+        assert!(receipt.complete());
+        assert!(identity::lifecycle(slot).retired);
+    });
+    root(true, |slot, handle| {
+        let scope = DispatchPreemption::enter_model(0);
+        assert!(process_table::mark_process_aborted_for_handle(handle, ID));
+        assert!(process_exit_queued(handle).is_none());
+        let (receipt, fresh) =
+            crate::multitask::current::group_exit::request_marked(&scope, ID, Some(7)).unwrap();
+        assert!(
+            !fresh,
+            "abort already claimed the process; terminate_user_process_once must report AlreadyQueued"
+        );
+        assert!(super::super::group_exit::service(&scope));
+        assert!(receipt.complete());
+        assert!(identity::lifecycle(slot).retired);
+    });
+}

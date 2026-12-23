@@ -114,9 +114,9 @@ Shorten the loop before the sealed run, not instead of it.
    all of its registry rows from one command line and regenerates the contract
    document; the model's invariants, at least one spec mutant and its implementation
    mutants remain the author's work.
-3. `cargo host-test` runs `rootd`, `procd`, and the `loaderd` library via the
-   `.cargo/config.toml` alias. The first two require their package-qualified
-   `host-test` features; loaderd's freestanding binary has `test=false`.
+3. `cargo host-test` runs `rootd` and the `loaderd` library via the
+   `.cargo/config.toml` alias. `rootd` requires its package-qualified
+   `host-test` feature; loaderd's freestanding binary has `test=false`.
 4. Compare a change against a control with `tools/agent/kvm-ab.py`: it builds the
    control ref in its own worktree and alternates one boot of each arm, so host drift
    hits both and the working tree stays usable. It reports a Fisher exact p-value;

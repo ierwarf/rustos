@@ -178,6 +178,7 @@ pub(super) fn nt_create_thread_ex(frame: &SyscallFrame) -> u64 {
 
     let teb_size = 4 * PAGE_SIZE;
     let Some(teb_va) = alloc_win32_zeroed_pages(teb_size, PAGE_READWRITE as u32, rw_flags) else {
+        release_win32_thread_allocation(pid, stack_base, reserve);
         return STATUS_NO_MEMORY;
     };
 
@@ -186,6 +187,8 @@ pub(super) fn nt_create_thread_ex(frame: &SyscallFrame) -> u64 {
     })
     .unwrap_or(0);
     if let Err(err) = write_child_teb(teb_va, teb_size, peb_va, stack_base, stack_top) {
+        release_win32_thread_allocation(pid, teb_va, teb_size);
+        release_win32_thread_allocation(pid, stack_base, reserve);
         return err;
     }
 
@@ -215,6 +218,8 @@ pub(super) fn nt_create_thread_ex(frame: &SyscallFrame) -> u64 {
             ctx_buf[0x98..0xa0].copy_from_slice(&target_rsp.to_le_bytes()); // Rsp
             ctx_buf[0xf8..0x100].copy_from_slice(&rtl_start.to_le_bytes()); // Rip
             if usermem::write_current_user_bytes(ctx_va, &ctx_buf).is_err() {
+                release_win32_thread_allocation(pid, teb_va, teb_size);
+                release_win32_thread_allocation(pid, stack_base, reserve);
                 return STATUS_NO_MEMORY;
             }
             (ldr_init, ctx_va - 0x28, ctx_va, 0)
@@ -241,7 +246,11 @@ pub(super) fn nt_create_thread_ex(frame: &SyscallFrame) -> u64 {
 
     let child_tid = match multitask::spawn_user_thread_suspended(bootstrap) {
         Ok(tid) => tid,
-        Err(_) => return STATUS_NO_MEMORY,
+        Err(_) => {
+            release_win32_thread_allocation(pid, teb_va, teb_size);
+            release_win32_thread_allocation(pid, stack_base, reserve);
+            return STATUS_NO_MEMORY;
+        }
     };
 
     // Stamp ClientId + RealClientId in child TEB (+0x40..+0x50, +0x07d8..+0x07e8).
@@ -269,12 +278,19 @@ pub(super) fn nt_create_thread_ex(frame: &SyscallFrame) -> u64 {
         h
     });
     let Some(thread_handle) = thread_handle else {
-        let _ = multitask::terminate_user_task(child_tid);
+        if multitask::abort_suspended_user_thread(child_tid, pid) {
+            release_win32_thread_allocation(pid, teb_va, teb_size);
+            release_win32_thread_allocation(pid, stack_base, reserve);
+        }
         return STATUS_NO_MEMORY;
     };
 
     if write_user_u64(handle_ptr, thread_handle) != STATUS_SUCCESS {
-        let _ = multitask::terminate_user_task(child_tid);
+        remove_win32_thread_handle(thread_handle);
+        if multitask::abort_suspended_user_thread(child_tid, pid) {
+            release_win32_thread_allocation(pid, teb_va, teb_size);
+            release_win32_thread_allocation(pid, stack_base, reserve);
+        }
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -301,7 +317,11 @@ pub(super) fn nt_create_thread_ex(frame: &SyscallFrame) -> u64 {
 
     if !suspended {
         if !multitask::activate_suspended_user_task(child_tid) {
-            let _ = multitask::terminate_user_task(child_tid);
+            remove_win32_thread_handle(thread_handle);
+            if multitask::abort_suspended_user_thread(child_tid, pid) {
+                release_win32_thread_allocation(pid, teb_va, teb_size);
+                release_win32_thread_allocation(pid, stack_base, reserve);
+            }
             return STATUS_NO_MEMORY;
         }
         multitask::set_next_spawn_pick_hint(child_tid);
@@ -357,6 +377,7 @@ pub(super) fn nt_create_thread(frame: &SyscallFrame) -> u64 {
     })
     .unwrap_or(0);
     if let Err(err) = write_child_teb(teb_va, teb_size, peb_va, 0, rsp) {
+        release_win32_thread_allocation(pid, teb_va, teb_size);
         return err;
     }
 
@@ -371,6 +392,7 @@ pub(super) fn nt_create_thread(frame: &SyscallFrame) -> u64 {
         ..multitask::UserTaskRegisters::default()
     };
     let Ok(child_tid) = multitask::spawn_user_thread_suspended(bootstrap) else {
+        release_win32_thread_allocation(pid, teb_va, teb_size);
         return STATUS_NO_MEMORY;
     };
     let mut cid_bytes = [0_u8; 16];
@@ -398,7 +420,9 @@ pub(super) fn nt_create_thread(frame: &SyscallFrame) -> u64 {
         h
     });
     let Some(handle) = handle else {
-        let _ = multitask::terminate_user_task(child_tid);
+        if multitask::abort_suspended_user_thread(child_tid, pid) {
+            release_win32_thread_allocation(pid, teb_va, teb_size);
+        }
         return STATUS_NO_MEMORY;
     };
     if !create_suspended {
@@ -406,6 +430,58 @@ pub(super) fn nt_create_thread(frame: &SyscallFrame) -> u64 {
         multitask::request_deferred_reschedule();
     }
     write_user_u64(handle_ptr, handle)
+}
+
+fn remove_win32_thread_handle(handle: u64) {
+    let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.win32_objects_mut()
+            .threads
+            .retain(|t| t.handle != handle);
+    });
+}
+
+/// Rolls back a freshly allocated Win32 thread stack or TEB mapping in the
+/// current process before the unstarted thread has ever been activated.
+fn release_win32_thread_allocation(pid: u64, base: u64, size: u64) {
+    let Some(end) = base.checked_add(size) else {
+        return;
+    };
+    let Some(identity) = multitask::current_user_process_identity() else {
+        return;
+    };
+    if identity.process_id() != pid {
+        return;
+    }
+    let expected = multitask::ExpectedMm {
+        process_generation: identity.process_generation(),
+        mm_generation: identity.mm_generation(),
+    };
+    let matches_exact = multitask::with_current_user_process_state_mut(|_, _, st| {
+        st.win32_objects().vmas.allocation_end(base) == Some(end)
+    })
+    .unwrap_or(false);
+    if !matches_exact {
+        return;
+    }
+    let pages = usize::try_from(size / PAGE_SIZE).unwrap_or(0);
+    let _ = multitask::unmap_pager_vma_for_process_with_ceiling(
+        pid,
+        Some(expected),
+        base,
+        end,
+        crate::pager_policy::anonymous_policy().process_vma_ceiling as usize,
+        |state| {
+            if pages > 0 {
+                let _ = state
+                    .address_space_mut()
+                    .unmap_present_user_pages_at(VirtAddr::new(base), pages);
+            }
+            Ok(())
+        },
+        |state| {
+            let _ = state.win32_objects_mut().vmas.remove_allocation(base);
+        },
+    );
 }
 
 const STATUS_UNSUCCESSFUL: u64 = 0xc000_0001;

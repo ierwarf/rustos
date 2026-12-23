@@ -225,9 +225,10 @@ no cell/epoch state to refine.
   capability, so a late executor reply fails typed (`-EINVAL`/`-EPIPE`, which
   `rustos_svc_runtime::ipc::reply_detached` reports as `ReplyOutcome::CallerGone`,
   not an error). A call site that does not choose gets the service default
-  (`ReplyAuthority::service_default`: vfsd, procd and loaderd `ReceiveThread`,
-  every other service `Detachable`). procd fork/exec (`procd_op_is_slow`) are
-  `Detachable`; its SHORT signal-policy operations stay `ReceiveThread`.
+  (`ReplyAuthority::service_default`: vfsd and loaderd `ReceiveThread`,
+  every other service `Detachable`). `syscalld`'s fork lane (`PROCD_OP_FORK`,
+  legacy `procd_op_is_slow` wire constants) is `Detachable`. Standalone
+  `procd` is retired.
   Rendezvous calls skip the Job `IpcMessage` charge, as other fast calls do.
 - A user-created endpoint and every reply capability queued through it are
   owned by the creating **process**, not a single creating task. Any worker in

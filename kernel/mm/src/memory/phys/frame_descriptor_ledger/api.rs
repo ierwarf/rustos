@@ -159,7 +159,13 @@ pub fn claim_private_file_cache_frame(frame_phys: u64, backing_identity: u64) ->
 /// Withdraw capability and drain installers before releasing this custody.
 /// Existing mapped leaves retain the frame through their own TLB-safe release.
 pub fn release_private_file_cache_frame(frame_phys: u64, backing_identity: u64) -> Option<DataLeafRelease> {
-    super::super::irq_safe(|| FRAME_DESCRIPTORS.release_private_file_cache(frame_phys, backing_identity))
+    let released = super::super::irq_safe(|| {
+        FRAME_DESCRIPTORS.release_private_file_cache(frame_phys, backing_identity)
+    });
+    if released == Some(DataLeafRelease::FrameRetained) {
+        notify_cow_mappings_returned();
+    }
+    released
 }
 
 pub fn data_leaf_is_owned(root_phys: u64, virtual_address: u64, frame_phys: u64) -> bool {
@@ -204,7 +210,13 @@ pub fn release_data_leaf(
     virtual_address: u64,
     frame_phys: u64,
 ) -> Option<DataLeafRelease> {
-    super::super::irq_safe(|| FRAME_DESCRIPTORS.release_data(root_phys, virtual_address, frame_phys))
+    let released = super::super::irq_safe(|| {
+        FRAME_DESCRIPTORS.release_data(root_phys, virtual_address, frame_phys)
+    });
+    if released == Some(DataLeafRelease::FrameRetained) {
+        notify_cow_mappings_returned();
+    }
+    released
 }
 
 /// Coalesces descriptor releases for one already-withdrawn, TLB-safe unmap so
@@ -213,12 +225,14 @@ pub fn release_data_leaf(
 pub(crate) struct DeferredDataRelease {
     root_phys: u64,
     released: u64,
+    released_cow_mapping: bool,
 }
 
 pub(crate) struct DeferredDataReleaseBatch<'a> {
     root_phys: u64,
     valid: bool,
     released: &'a mut u64,
+    released_cow_mapping: &'a mut bool,
 }
 
 impl DeferredDataRelease {
@@ -226,6 +240,7 @@ impl DeferredDataRelease {
         Self {
             root_phys,
             released: 0,
+            released_cow_mapping: false,
         }
     }
 
@@ -234,12 +249,14 @@ impl DeferredDataRelease {
     pub(crate) fn with_irq_batch(&mut self, f: impl FnOnce(&mut DeferredDataReleaseBatch<'_>)) {
         let root_phys = self.root_phys;
         let released = &mut self.released;
+        let released_cow_mapping = &mut self.released_cow_mapping;
         super::super::irq_safe(|| {
             let valid = FRAME_DESCRIPTORS.verify_root(root_phys).is_some();
             let mut batch = DeferredDataReleaseBatch {
                 root_phys,
                 valid,
                 released,
+                released_cow_mapping,
             };
             f(&mut batch);
         });
@@ -252,6 +269,9 @@ impl DeferredDataRelease {
         if count != 0 {
             FRAME_DESCRIPTORS.settle_released_data_leaves(self.root_phys, count);
         }
+        if core::mem::take(&mut self.released_cow_mapping) {
+            notify_cow_mappings_returned();
+        }
         count
     }
 }
@@ -261,6 +281,9 @@ impl Drop for DeferredDataRelease {
         if self.released != 0 {
             let count = core::mem::take(&mut self.released);
             FRAME_DESCRIPTORS.settle_released_data_leaves(self.root_phys, count);
+        }
+        if core::mem::take(&mut self.released_cow_mapping) {
+            notify_cow_mappings_returned();
         }
     }
 }
@@ -299,6 +322,9 @@ impl DeferredDataReleaseBatch<'_> {
             frame_phys,
         )?;
         *self.released += 1;
+        if result == DataLeafRelease::FrameRetained {
+            *self.released_cow_mapping = true;
+        }
         Some(result)
     }
 }

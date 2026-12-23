@@ -96,7 +96,7 @@ states the exception in its commit and in the owning contract.
 A native binary is any packaged executable whose crate depends directly on
 `rustos-user-abi` or `rustos-svc-runtime`, i.e. one that can use the native
 `0x5255_xxxx` syscall/IPC surface: the static-PIE boot services (`rootd`,
-`syscalld`, `vfsd`, `loaderd`, `procd`, `pagerd`) and the dynamic Rust-std
+`syscalld`, `vfsd`, `loaderd`, `pagerd`; standalone `procd` is retired) and the dynamic Rust-std
 services and apps (`devmgrd`, `initd`, `inputd`, `netd`, `runtimed`,
 `storaged`, `uiserver`, `ipcbench`, `wayclick`). It carries the revision of the
 native ABI it was built against as an ELF note, stamped at build time by one

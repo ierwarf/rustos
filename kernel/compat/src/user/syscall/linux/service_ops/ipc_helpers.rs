@@ -451,14 +451,151 @@ fn loader_work_control_request(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoaderExecReply {
+    Success,
+    Pending { work_id: u64, completed_bytes: u64 },
+    Busy,
+    Error(i64),
+}
+
+fn loader_cancel_timeout_ms(request_end_ns: u64, now_ns: u64) -> Option<u64> {
+    use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
+    use rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS;
+
+    if now_ns >= request_end_ns {
+        return None;
+    }
+    let cleanup = AbsoluteDeadline::at(request_end_ns.min(
+        now_ns.saturating_add(IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS.saturating_mul(NANOS_PER_MILLI)),
+    ));
+    cleanup
+        .child_timeout_ms(now_ns, IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS)
+        .ok()
+}
+
+fn validate_loader_exec_reply(
+    response: &rustos_user_abi::syscall::LoaderSpawnResponse,
+    wire_op: u16,
+    requester_pid: u64,
+    current_work_id: u64,
+    last_completed_bytes: u64,
+) -> Result<LoaderExecReply, i64> {
+    use rustos_user_abi::syscall::{
+        LOADER_OP_EXEC_TARGET, LOADER_REQUEST_ABI_VERSION, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
+        PROC_BROKER_FORMAT_ELF64, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
+    };
+    const MAX_LINUX_ERRNO: i32 = 4095;
+
+    if !(0..=MAX_LINUX_ERRNO).contains(&response.status) {
+        return Err(LINUX_EPROTO);
+    }
+    if response.version != LOADER_REQUEST_ABI_VERSION
+        || response.op != wire_op
+        || response.reserved0 != 0
+        || response.reserved1 != 0
+        || response.reserved2 != 0
+        || response.completed_bytes > response.file_bytes
+        || response.file_bytes > VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES
+        || response.completed_bytes < last_completed_bytes
+    {
+        return Err(LINUX_EINVAL);
+    }
+    if response.status == LOADER_WORK_PENDING {
+        if response.work_id == 0
+            || (current_work_id != 0 && response.work_id != current_work_id)
+            || response.pid != -1
+            || response.image_format != 0
+        {
+            return Err(LINUX_EINVAL);
+        }
+        return Ok(LoaderExecReply::Pending {
+            work_id: response.work_id,
+            completed_bytes: response.completed_bytes,
+        });
+    }
+    if response.work_id != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    if response.status == LOADER_WORK_BUSY && wire_op == LOADER_OP_EXEC_TARGET {
+        if current_work_id != 0
+            || response.pid != -1
+            || response.completed_bytes != 0
+            || response.file_bytes != 0
+            || response.image_format != 0
+        {
+            return Err(LINUX_EINVAL);
+        }
+        return Ok(LoaderExecReply::Busy);
+    }
+    if response.status == 0 {
+        let expected_pid = i64::try_from(requester_pid).map_err(|_| LINUX_EINVAL)?;
+        if response.pid != expected_pid
+            || response.image_format != PROC_BROKER_FORMAT_ELF64
+            || response.file_bytes == 0
+            || response.completed_bytes != response.file_bytes
+        {
+            return Err(LINUX_EINVAL);
+        }
+        return Ok(LoaderExecReply::Success);
+    }
+    if response.pid > 0 {
+        return Err(LINUX_EINVAL);
+    }
+    Ok(LoaderExecReply::Error(i64::from(response.status)))
+}
+
+fn record_exec_notify_fallback(requester_pid: u64, err: kernel_ipc_runtime::api::IpcError) {
+    static RECORDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let code = match err {
+        kernel_ipc_runtime::api::IpcError::InvalidHandle => 1,
+        kernel_ipc_runtime::api::IpcError::InvalidArgument => 2,
+        kernel_ipc_runtime::api::IpcError::PermissionDenied => 3,
+        kernel_ipc_runtime::api::IpcError::PeerClosed => 4,
+        kernel_ipc_runtime::api::IpcError::BufferTooSmall => 5,
+        kernel_ipc_runtime::api::IpcError::NoMemory => 6,
+    };
+    // ORDERING: Relaxed; bounds diagnostic volume under notify-pool exhaustion.
+    if RECORDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+        crate::debug::record_milestone(
+            crate::debug::LogCategory::Compat,
+            "linux-exec-notify-fallback",
+            requester_pid,
+            code,
+        );
+    }
+}
+
+fn sleep_loader_backoff_until(
+    backoff_ms: u64,
+    deadline_end_ns: u64,
+    should_abort: impl Fn() -> bool,
+) -> Result<(), i64> {
+    let now_ns = crate::arch::rtc::monotonic_nanos();
+    if should_abort() {
+        return Err(LINUX_EINTR);
+    }
+    let Some(remaining_ns) = deadline_end_ns.checked_sub(now_ns).filter(|&ns| ns != 0) else {
+        return Err(LINUX_ETIMEDOUT);
+    };
+    let wait_ns = backoff_ms
+        .saturating_mul(rustos_user_abi::deadline::NANOS_PER_MILLI)
+        .min(remaining_ns);
+    crate::arch::rtc::sleep_nanos_unless_with_post_arm(wait_ns, &should_abort, &should_abort);
+    if should_abort() {
+        return Err(LINUX_EINTR);
+    }
+    Ok(())
+}
+
 fn call_loaderd_exec_target(
     request: &mut rustos_user_abi::syscall::LoaderSpawnRequest,
 ) -> Result<(), i64> {
     use rustos_user_abi::deadline::{AbsoluteDeadline, NANOS_PER_MILLI};
     use rustos_user_abi::performance::EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS;
     use rustos_user_abi::syscall::{
-        LoaderSpawnResponse, IPC_SERVICE_LOADERD, LOADER_OP_CANCEL_WORK, LOADER_OP_EXEC_TARGET,
-        LOADER_OP_POLL_WORK, LOADER_REQUEST_ABI_VERSION, LOADER_WORK_BUSY, LOADER_WORK_PENDING,
+        LoaderSpawnResponse, IPC_SERVICE_LOADERD, IPC_SERVICE_VFSD, LOADER_OP_CANCEL_WORK,
+        LOADER_OP_EXEC_TARGET, LOADER_OP_POLL_WORK, LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER,
     };
 
     let class = ipc_ops::ServiceIpcClass::BootControl;
@@ -468,10 +605,35 @@ fn call_loaderd_exec_target(
     );
     request.deadline_ns = deadline.end_ns();
     let requester_pid = request.requester_pid;
+    let notify_guard = match ipc_ops::KernelNotifyEndpointGuard::new(
+        requester_pid,
+        &[IPC_SERVICE_LOADERD, IPC_SERVICE_VFSD],
+    ) {
+        Ok(guard) => Some(guard),
+        Err(kernel_ipc_runtime::api::IpcError::NoMemory) => {
+            record_exec_notify_fallback(requester_pid, kernel_ipc_runtime::api::IpcError::NoMemory);
+            None
+        }
+        Err(err) => {
+            record_exec_notify_fallback(requester_pid, err);
+            return Err(LINUX_EINVAL);
+        }
+    };
+    if let Some(ref guard) = notify_guard {
+        request.flags |= LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
+        request.completion_endpoint = guard.endpoint_handle();
+    } else {
+        request.flags &= !LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER;
+        request.completion_endpoint = 0;
+    }
     let cancel_work = |work_id: u64| {
         if work_id == 0 {
             return;
         }
+        let now_ns = crate::arch::rtc::monotonic_nanos();
+        let Some(timeout_ms) = loader_cancel_timeout_ms(deadline.end_ns(), now_ns) else {
+            return;
+        };
         let cancel_req = loader_work_control_request(
             LOADER_OP_CANCEL_WORK,
             requester_pid,
@@ -483,13 +645,19 @@ fn call_loaderd_exec_target(
                 IPC_SERVICE_LOADERD,
                 &cancel_req,
                 class,
-                250,
-                ipc_ops::ReplyAuthority::Detachable,
+                timeout_ms,
+                ipc_ops::ReplyAuthority::ReceiveThread,
             );
     };
     let mut work_id = 0_u64;
     let mut wire_op = LOADER_OP_EXEC_TARGET;
+    let mut last_completed_bytes = 0_u64;
+    let mut backoff_ms = 5_u64;
     loop {
+        if super::super::process_termination::current_process_is_exiting() {
+            cancel_work(work_id);
+            return Err(LINUX_EINTR);
+        }
         let now_ns = crate::arch::rtc::monotonic_nanos();
         let budget_ms = match deadline.child_timeout_ms(now_ns, EXECUTABLE_SNAPSHOT_HARD_LIMIT_MS) {
             Ok(ms) => ms,
@@ -498,44 +666,105 @@ fn call_loaderd_exec_target(
                 return Err(LINUX_ETIMEDOUT);
             }
         };
-        let response: alloc::boxed::Box<LoaderSpawnResponse> = if wire_op == LOADER_OP_EXEC_TARGET {
-            call_fixed_service_rpc_boxed_with_authority(
-                IPC_SERVICE_LOADERD,
-                request,
-                class,
-                budget_ms,
-                ipc_ops::ReplyAuthority::Detachable,
-            )
-        } else {
-            let poll_req =
-                loader_work_control_request(wire_op, requester_pid, work_id, deadline.end_ns());
-            call_fixed_service_rpc_boxed_with_authority(
-                IPC_SERVICE_LOADERD,
-                &poll_req,
-                class,
-                budget_ms,
-                ipc_ops::ReplyAuthority::Detachable,
-            )
-        }?;
-        if response.version != LOADER_REQUEST_ABI_VERSION || response.op != wire_op {
-            cancel_work(work_id);
-            return Err(LINUX_EINVAL);
+        let response_result: Result<alloc::boxed::Box<LoaderSpawnResponse>, i64> =
+            if wire_op == LOADER_OP_EXEC_TARGET {
+                call_fixed_service_rpc_boxed_with_authority(
+                    IPC_SERVICE_LOADERD,
+                    request,
+                    class,
+                    budget_ms,
+                    ipc_ops::ReplyAuthority::ReceiveThread,
+                )
+            } else {
+                let poll_req = loader_work_control_request(
+                    wire_op,
+                    requester_pid,
+                    work_id,
+                    deadline.end_ns(),
+                );
+                call_fixed_service_rpc_boxed_with_authority(
+                    IPC_SERVICE_LOADERD,
+                    &poll_req,
+                    class,
+                    budget_ms,
+                    ipc_ops::ReplyAuthority::ReceiveThread,
+                )
+            };
+        let response = match response_result {
+            Ok(resp) => resp,
+            Err(errno) => {
+                cancel_work(work_id);
+                return Err(errno);
+            }
+        };
+        match validate_loader_exec_reply(
+            &response,
+            wire_op,
+            requester_pid,
+            work_id,
+            last_completed_bytes,
+        ) {
+            Ok(LoaderExecReply::Pending {
+                work_id: next_work_id,
+                completed_bytes,
+            }) => {
+                if work_id == 0 {
+                    backoff_ms = 5;
+                }
+                work_id = next_work_id;
+                last_completed_bytes = completed_bytes;
+                wire_op = LOADER_OP_POLL_WORK;
+                if let Some(ref guard) = notify_guard {
+                    let wait_now = crate::arch::rtc::monotonic_nanos();
+                    let wait_end_ns = deadline.end_ns().min(wait_now.saturating_add(
+                        rustos_user_abi::timeouts::COMPLETION_WAIT_BACKSTOP_MS
+                            .saturating_mul(NANOS_PER_MILLI),
+                    ));
+                    match ipc_ops::wait_for_endpoint_notify_until(
+                        guard.handle(),
+                        wait_end_ns,
+                        super::super::process_termination::current_process_is_exiting,
+                    ) {
+                        ipc_ops::NotifyWaitOutcome::Aborted => {
+                            cancel_work(work_id);
+                            return Err(LINUX_EINTR);
+                        }
+                        ipc_ops::NotifyWaitOutcome::Notified
+                        | ipc_ops::NotifyWaitOutcome::TimedOut => {}
+                    }
+                } else if let Err(errno) = sleep_loader_backoff_until(
+                    backoff_ms,
+                    deadline.end_ns(),
+                    super::super::process_termination::current_process_is_exiting,
+                ) {
+                    cancel_work(work_id);
+                    return Err(errno);
+                } else {
+                    backoff_ms = (backoff_ms * 2).min(50);
+                }
+                continue;
+            }
+            Ok(LoaderExecReply::Busy) => {
+                if let Err(errno) = sleep_loader_backoff_until(
+                    backoff_ms,
+                    deadline.end_ns(),
+                    super::super::process_termination::current_process_is_exiting,
+                ) {
+                    return Err(errno);
+                }
+                backoff_ms = (backoff_ms * 2).min(50);
+                continue;
+            }
+            Ok(LoaderExecReply::Success) => return Ok(()),
+            Ok(LoaderExecReply::Error(errno)) => {
+                cancel_work(work_id);
+                return Err(errno);
+            }
+            Err(errno) => {
+                cancel_work(work_id);
+                return Err(errno);
+            }
         }
-        if response.status == LOADER_WORK_PENDING && response.work_id != 0 {
-            work_id = response.work_id;
-            wire_op = LOADER_OP_POLL_WORK;
-            crate::arch::rtc::sleep(5);
-            continue;
-        }
-        if response.status == LOADER_WORK_BUSY && work_id == 0 {
-            crate::arch::rtc::sleep(5);
-            continue;
-        }
-        if response.status != 0 {
-            cancel_work(work_id);
-            return Err(i64::from(response.status));
-        }
-        return Ok(());
     }
 }
 
@@ -1295,11 +1524,19 @@ fn vfs_request_service_class(request: &VfsIpcRequest) -> ipc_ops::ServiceIpcClas
 
 fn vfs_response_needs_reconciliation(request: &VfsIpcRequest, status: i32) -> bool {
     // The local final fd reference is already gone. Retain the exact close
-    // when a prepared cursor blocks retirement or when the provider's grant
-    // was withdrawn. In the latter case a replacement authorized provider
-    // can settle the same charged description without losing custody.
-    request.op == VFS_IPC_OP_CLOSE
-        && matches!(i64::from(status).abs(), LINUX_EBUSY | LINUX_EPERM | LINUX_EACCES)
+    // when a prepared cursor blocks retirement, when the provider's grant was
+    // withdrawn, or on any other non-terminal error (e.g. EIO, ENOMEM, EAGAIN)
+    // so a failed close cannot silently orphan custody. Only success, EBADF,
+    // and ESTALE are terminal.
+    //
+    // Keep the explicit EBUSY/EPERM/EACCES arm independent of the fallback so
+    // the `vfs-close-busy-reconcile-omitted` mutation anchor stays killable.
+    if request.op != VFS_IPC_OP_CLOSE {
+        return false;
+    }
+    let errno = i64::from(status).abs();
+    matches!(i64::from(status).abs(), LINUX_EBUSY | LINUX_EPERM | LINUX_EACCES)
+        || !matches!(errno, 0 | LINUX_EBADF | LINUX_ESTALE | LINUX_EBUSY)
 }
 
 /// Who may complete a vfsd reply. Only `FSYNC` barriers are handed to a reply
@@ -1669,6 +1906,19 @@ fn settle_delegated_vfs_close(request: &VfsIpcRequest) -> bool {
     )
 }
 
+fn record_vfs_checkpoint_ack_drop(original: &VfsIpcRequest, errno: i64) {
+    static RECORDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    // ORDERING: Relaxed; bounds critical telemetry volume under queue saturation.
+    if RECORDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+        crate::debug::record_milestone(
+            crate::debug::LogCategory::Compat,
+            "vfs-checkpoint-ack-dropped",
+            (u64::from(original.op) << 32) | (original.remote_id & 0xffff_ffff),
+            errno.unsigned_abs(),
+        );
+    }
+}
+
 fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i64> {
     // The authenticated reply has been decoded and final CLOSE confirmed.
     // The delegated ledger can now forget this exact terminal receipt in
@@ -1677,7 +1927,13 @@ fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i
         return Ok(());
     }
     let ack = vfs_checkpoint_ack_request(original);
-    let pending = PendingVfsMutation::capture_ack(original, &ack)?;
+    let pending = match PendingVfsMutation::capture_ack(original, &ack) {
+        Ok(pending) => pending,
+        Err(errno) => {
+            record_vfs_checkpoint_ack_drop(original, errno);
+            return Err(errno);
+        }
+    };
     // The mutation is already confirmed; the ACK only releases replay
     // custody. Hand it off to the ordered maintenance queue on the common
     // path rather than making the successful caller wait on compaction.
@@ -1699,7 +1955,10 @@ fn acknowledge_vfs_checkpoint_mutation(original: &VfsIpcRequest) -> Result<(), i
         },
         Err(errno) => errno,
     };
-    enqueue_captured_vfs_mutation(pending)?;
+    if let Err(enqueue_err) = enqueue_captured_vfs_mutation(pending) {
+        record_vfs_checkpoint_ack_drop(original, enqueue_err);
+        return Err(enqueue_err);
+    }
     Err(err)
 }
 

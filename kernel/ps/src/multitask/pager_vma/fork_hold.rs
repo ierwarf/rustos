@@ -34,6 +34,9 @@ pub(in crate::multitask) fn with_held_regions<R>(
         return Err(PagerVmaError::Stale);
     }
     let process = handle.object_identity().ok_or(PagerVmaError::Stale)?;
+    // Declared before `writer` so `RES_VMA_STABLE` fires strictly after all
+    // odd-sequence holds finish and `PAGER_VMA_WRITERS` is released.
+    let mut vma_notify = VmaStableNotify::armed();
     let writer = writer_lock(handle).ok_or(PagerVmaError::Stale)?.lock();
     let slots = process_slots(handle).ok_or(PagerVmaError::Stale)?;
     let mut regions = Vec::new();
@@ -76,6 +79,9 @@ pub(in crate::multitask) fn with_held_regions<R>(
         match slots[slot_index].begin_fork_hold(regions[position]) {
             Ok(before) => held.push((slot_index, before)),
             Err(error) => {
+                if error == PagerVmaError::Unstable && held.is_empty() {
+                    vma_notify.disarm();
+                }
                 for (held_index, before) in held.iter().rev().copied() {
                     slots[held_index].finish_fork_hold(before);
                 }

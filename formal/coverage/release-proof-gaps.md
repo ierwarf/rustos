@@ -5,15 +5,17 @@ closed or remaining release-blocking gap, its model, and its source/runtime
 evidence boundary.
 
 
-Procd and syscalld now consume independent kernel fan-out queues and perform no
-cross-service discovery while draining. A replacement procd can therefore
+Historical audit note (standalone `procd` was later retired into Ring 0
+signals/`wait4`, `syscalld/src/fork_lane.rs`, and direct `loaderd` self-exec):
+Procd and syscalld consumed independent kernel fan-out queues and performed no
+cross-service discovery while draining. A replacement procd could therefore
 rebase queued signal-policy evidence before serving, while a replacement
-syscalld rebases queued credential/MM evidence before its first request. The
+syscalld still rebases queued credential/MM evidence before its first request. The
 former procd-to-syscalld process-exit request was retired, removing both the
 bootstrap dependency cycle and its unauthenticated PID-shaped cleanup surface.
 The restart topology now has a current signed-image parallel KVM witness in
 addition to its source/model evidence. The runtime terminal was reached within
-the five-second product bound without recreating the rootd/loaderd/procd cycle,
+the five-second product bound without recreating the historical `rootd/loaderd/procd` cycle,
 panic, or stalled lifecycle drain. The same run passed the three-window 55 FPS WayClick,
 uiserver-input, and DVM page-flip gates. Physical-GPU admission remains a
 separate hardware-specific evidence boundary.

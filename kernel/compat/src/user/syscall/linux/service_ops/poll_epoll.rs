@@ -1866,7 +1866,7 @@ struct EpollInterestTarget {
 }
 
 enum EpollTargetGuard {
-    Service(ServiceHandleRef),
+    Handle(multitask::KernelHandle),
     Console(multitask::ConsoleHandle),
 }
 
@@ -1921,23 +1921,17 @@ fn epoll_interest_target(fd: u64) -> Result<EpollInterestTarget, i64> {
 }
 
 fn acquire_epoll_target_guard(handle: &multitask::KernelHandle) -> Result<EpollTargetGuard, i64> {
-    if let Some(handle_ref) = service_handle_ref_for_handle(handle) {
-        acquire_service_handle_ref(&handle_ref)?;
-        return Ok(EpollTargetGuard::Service(handle_ref));
-    }
+    acquire_descriptor_ref_for_handle(handle)?;
     if let multitask::KernelHandle::Console(console) = handle {
-        if console.try_acquire_descriptor_reference() {
-            return Ok(EpollTargetGuard::Console(console.clone()));
-        }
-        return Err(LINUX_EBADF);
+        return Ok(EpollTargetGuard::Console(console.clone()));
     }
-    Err(LINUX_EPERM)
+    Ok(EpollTargetGuard::Handle(handle.clone()))
 }
 
 fn release_epoll_target_guard(guard: EpollTargetGuard) {
     match guard {
-        EpollTargetGuard::Service(handle_ref) => {
-            release_service_handle_refs_bounded(&[handle_ref]);
+        EpollTargetGuard::Handle(handle) => {
+            let _ = retire_descriptor_handles(core::iter::once(handle), CloseMode::Deferred);
         }
         EpollTargetGuard::Console(console) => {
             if console.release_descriptor_reference() {

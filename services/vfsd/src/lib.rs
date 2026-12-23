@@ -20,6 +20,7 @@ pub mod lru;
 pub mod mount_ready;
 pub mod mount_table;
 pub mod open_billing;
+pub mod orphan_reclaim;
 pub mod path;
 pub mod path_normalize;
 pub mod pool_start;

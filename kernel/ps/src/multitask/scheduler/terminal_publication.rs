@@ -141,10 +141,43 @@ unsafe fn guarded_with_cleanup_wake(
             TaskRetireReason::Exited => {
                 panic!("task-exit retirement entered Rust with a misaligned call stack")
             }
+            TaskRetireReason::ExitedWithStatus { .. } => {
+                panic!("task-exit retirement entered Rust with a misaligned call stack")
+            }
+            TaskRetireReason::Aborted => {
+                panic!("task-abort retirement entered Rust with a misaligned call stack")
+            }
         }
     }
     let process_terminal = process_turn.as_ref().is_some_and(|turn| turn.last());
-    let linux = linux_thread_state::terminal_snapshot(&owner);
+    let aborted = matches!(owner.reason(), TaskRetireReason::Aborted);
+    let fault_status_sealed = !aborted
+        && matches!(owner.reason(), TaskRetireReason::UserFault { .. })
+        && context.process_handle.is_some_and(|handle| {
+            crate::multitask::process_table::fault_termination_owner(handle, id).is_some()
+        });
+    let (exit_wait_status, exec_exit_finalizer_owed) =
+        if !process_terminal || aborted || fault_status_sealed {
+            (None, false)
+        } else {
+            let reason_status = match owner.reason() {
+                TaskRetireReason::ExitedWithStatus { wait_status } => Some(wait_status),
+                _ => None,
+            };
+            match context.process_handle {
+                Some(handle) => crate::multitask::process_table::take_terminal_exit_custody_for_handle(
+                    handle,
+                    context.process_id.unwrap_or(0),
+                    reason_status,
+                ),
+                None => (reason_status, false),
+            }
+        };
+    let linux = if aborted {
+        None
+    } else {
+        linux_thread_state::terminal_snapshot(&owner)
+    };
     let cleanup = context
         .user_mode
         .then(|| crate::multitask::RetiredTaskCleanup {
@@ -157,10 +190,10 @@ unsafe fn guarded_with_cleanup_wake(
                 TaskRetireReason::UserFault { vector, .. } => Some(vector),
                 _ => None,
             },
-            fault_status_sealed: matches!(owner.reason(), TaskRetireReason::UserFault { .. })
-                && context.process_handle.is_some_and(|handle| {
-                    crate::multitask::process_table::fault_termination_owner(handle, id).is_some()
-                }),
+            fault_status_sealed,
+            exit_wait_status,
+            exec_exit_finalizer_owed,
+            aborted,
             clear_child_tid: linux.map(|state| state.clear_child_tid).unwrap_or(0),
             robust_list_head: linux.map(|state| state.robust_list_head).unwrap_or(0),
             robust_list_len: linux.map(|state| state.robust_list_len).unwrap_or(0),

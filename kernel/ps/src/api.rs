@@ -47,14 +47,19 @@ pub use crate::multitask::{
     demote_current_user_task_to_user_class, pre_admit_user_workload_domain,
     drain_scheduler_runtime_profile, endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process,
     exec_user_process_by_pid, exec_user_process_by_pid_checked, exit_current_user_process,
-    exit_current_user_task, hardware_rsp_arrivals, inherit_ipc_priority,
+    exit_current_user_task, exit_current_user_task_with_status,
+    abort_suspended_user_process, abort_suspended_user_thread,
+    quiesce_process_siblings_off_cpu, SiblingQuiesceOutcome,
+    hardware_rsp_arrivals, inherit_ipc_priority,
     inherit_pager_fault_priority, is_guard_page_armed_for_process, is_user_process_exiting,
     is_user_task_alive, linux_task_affinity, mark_current_process_write_watch,
     update_guard_pages_for_process,
     user_target_abi_if_alive,
     linux_thread_runnable_by_ids, linux_thread_snapshot_by_ids, set_linux_thread_comm_by_ids, live_user_process_identity_by_pid,
     live_user_process_identity_with_exact_exec_path,
-    live_process_incarnation, mark_user_process_exiting_once, next_retired_task_cleanup, note_process_exit_status,
+    live_process_incarnation, mark_user_process_exiting_once, next_retired_task_cleanup,
+    note_process_exit_status, pending_exit_status_of, try_claim_process_termination,
+    ProcessTerminationClaim,
     process_generation_by_pid,
     first_user_mapping_conflict, move_pager_vma_range_for_process_with_ceiling, pager_fault_snapshot, pager_vma_regions_for_process, protect_pager_vma_for_process_with_ceiling,
     publish_inherited_pager_vma_for_process, publish_inherited_pager_vmas_for_process,
@@ -80,7 +85,8 @@ pub use crate::multitask::{
     wake_task, wake_user_task, windows_process_affinity, with_current_mm,
     with_current_process_state, with_current_user_linux_state_mut,
     with_current_user_process_and_linux_thread_state_mut, with_current_user_process_state,
-    with_fork_parent_state, with_pager_region_range_held, with_process_state_by_pid, with_process_state_by_pid_mut,
+    with_fork_parent_state, with_fork_parent_state_split, with_pager_region_range_held,
+    with_process_state_by_pid, with_process_state_by_pid_mut,
     with_process_state_for_teardown_mut,
     with_process_state_by_generation_mut,
     with_validated_fault_address_space, ExecRefusal,
@@ -110,10 +116,10 @@ pub use crate::user::handles::{
     reclaim_unbound_socket_transfers, register_ipc_transfer_entries,
     register_new_inet_socket_transfer, take_deferred_ipc_transfer_drops, take_ipc_transfer_entries,
     ConsoleHandle, ConsoleStreamKind, DisplaySurfaceHandle, FileHandleSeekError,
-    FileHandleSeekWhence, HandleEntry, HandleTable, InetSocketHandle, IpcTransferRegistryError,
-    KernelHandle, KernelVfsHandle, KernelVfsObject, RemoteVfsAttrStamp, RemoteVfsHandle,
-    RemoteVfsHandleKind,
-    TransferredHandleEntry, VfsDirectoryEntry, VfsDirectoryEntryKind, VfsDirectoryHandle,
+    FileHandleSeekWhence, HandleEntry, HandleReleaseReport, HandleTable, InetSocketHandle,
+    IpcTransferRegistryError, KernelHandle, KernelVfsHandle, KernelVfsObject, RemoteVfsAttrStamp,
+    RemoteVfsHandle, RemoteVfsHandleKind, SingleHandleRelease, TransferredHandleEntry,
+    VfsDirectoryEntry, VfsDirectoryEntryKind, VfsDirectoryHandle,
     FD_CLOEXEC, FIRST_DYNAMIC_FD, MAX_DYNAMIC_FD,
 };
 
@@ -130,7 +136,7 @@ pub use crate::user::sync_file::SyncFileHandle;
 pub use crate::user::timerfd::{TimerFdError, TimerFdHandle, TimerFdRead, TimerFdSpec};
 pub use crate::user::local_wait::{
     deadline_ns_of as local_fd_deadline_ns_of, readiness_of as local_fd_readiness_of,
-    LocalReadiness, LocalRelease, LocalWake,
+    LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWake,
 };
 pub use crate::user::memfd::{MemfdError, MemfdHandle, MemfdMappingHold, ProcSnapshotInfo};
 pub use crate::user::pipe::{
@@ -181,9 +187,14 @@ pub use crate::multitask::{
 };
 pub use crate::multitask::{register_child_waiter, unregister_child_waiter, wake_child_waiters};
 pub use crate::multitask::{
+    notify_resource, snapshot_resource_epochs, wait_for_resource, wait_for_resource_change,
+    ResourceEpochSnapshot, RES_COW_MAPPINGS, RES_FRAMES, RES_JOB_PROCESS, RES_PROCESS_SLOT,
+    RES_SIBLING_EXIT, RES_TASK_SLOT, RES_VMA_STABLE,
+};
+pub use crate::multitask::{
     begin_vfork_wait, cancel_vfork_wait, complete_vfork, live_process_count,
     spawn_user_process_vfork_suspended_with_parent_reservation, take_vfork_done,
-    with_fork_parent_vfork_state, LinuxThreadSnapshot,
+    with_fork_parent_vfork_state, with_fork_parent_vfork_state_split, LinuxThreadSnapshot,
 };
 pub use crate::multitask::{MemoryAccount, MemoryCensusEntry, memory_account, memory_census};
 pub use crate::multitask::retirement_work_pending;

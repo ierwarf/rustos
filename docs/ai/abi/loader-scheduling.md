@@ -2,17 +2,12 @@
 
 [Contract index](../contracts-abi.md).
 
-## Process Loader Surface (`loaderd` + `procd`)
+## Process Loader Surface (`loaderd`)
 
-Procd policy calls use detachable reply authority, including SHORT calls. The
-v5 procd wire carries the kernel's absolute monotonic cutoff; its relative
-budget can only shorten that cutoff. A child request observed during its
-parent's fork is retained with its original reply capability and deadline in
-a 32-entry bounded queue. The last
-fork owner resumes it after inheritance, without blocking the receiver; expired
-requests are refused without effects. Saturation is a no-effect refusal and may
-still cause the compat bounded retry. The normal no-contention SHORT path still
-executes on the receiver. Loaderd parks up to 16 authenticated BEGIN requests with the original reply
+Standalone `procd` is retired. Fork RPCs (`PROCD_OP_FORK`, legacy
+`PROCD_IPC_ABI_VERSION = 5`) use detachable reply authority and route to
+`services/syscalld/src/fork_lane.rs`, carrying the kernel's absolute monotonic
+cutoff whose relative budget can only shorten that cutoff. Loaderd parks up to 16 authenticated BEGIN requests with the original reply
 capability, transferred placement descriptor, sender and absolute deadline while
 its local two-slot image table is full. A release or the actual earliest lease
 expiry resumes admission; an expired request has no effect. Saturation and
@@ -99,7 +94,7 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   apply. Realm provisioning continues to use the cooperative supervisor and
   a bounded boot-control call.
 - `SYS_RUSTOS_PROC_PREPARE_BROKER` consumes loaderd's exact
-  `PROCESS_LOADER` identity without a reverse procd IPC. Loaderd already owns
+  `PROCESS_LOADER` identity without any reverse IPC (standalone `procd` is retired). Loaderd already owns
   ELF/PE image admission; the broker owns only the bounded prepare-handle
   mechanism. The retired procd process-prepare query was a no-op format echo
   and could deadlock as `procd -> loaderd -> procd` when exec raced spawn.
@@ -181,10 +176,10 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   corruption; desired terminal stop is not corruption. Concurrent task-affinity
   replacement shares the Identity51 cohort leaf and refuses before masks/epoch,
   returning the existing MissingTask error; there is no new wire/errno enum.
-- `SYS_RUSTOS_SPAWN_EXEC` is restricted to `rootd` spawning the fixed bootstrap allowlist (`syscalld`, `pagerd`, `vfsd`, `loaderd`, `procd`). It takes one pointer to the 40-byte `RustosBootstrapSpawnArgs` ABI v1 (exact version, zero reserved, only LOGICAL_ADMIN flag): path, console session, weight and a required caller-local Job descriptor with CREATE_PROCESS. Fd zero is valid; there is no missing-job/root fallback. The old ignored-argv/env six-register form is retired. The exact JobId/generation is reserved before image construction and revalidated at publication; only the executive can grant root Job authority. Rootd retains the supervisor descriptor and verifies returned membership before `rootd: direct job placement ok`. Fails closed for `initd`, generic apps, broad service restarts. rootd may use direct spawn only during fixed bootstrap + `loaderd` recovery; post-bootstrap restarts of other leases must call loaderd.
-- Linux `execve` → `procd` (target auth) → `loaderd` (image materialization)
-  → `vfsd` (namespace resolution and immutable executable snapshot). Kernel
-  process state carries no cwd copy. Procd forwards the raw path plus
+- `SYS_RUSTOS_SPAWN_EXEC` is restricted to `rootd` spawning the fixed bootstrap allowlist (`syscalld`, `pagerd`, `vfsd`, `loaderd`; `procd.elf` is retired and queued for removal from `bootstrap_spawn.rs` in Wave 2). It takes one pointer to the 40-byte `RustosBootstrapSpawnArgs` ABI v1 (exact version, zero reserved, only LOGICAL_ADMIN flag): path, console session, weight and a required caller-local Job descriptor with CREATE_PROCESS. Fd zero is valid; there is no missing-job/root fallback. The old ignored-argv/env six-register form is retired. The exact JobId/generation is reserved before image construction and revalidated at publication; only the executive can grant root Job authority. Rootd retains the supervisor descriptor and verifies returned membership before `rootd: direct job placement ok`. Fails closed for `initd`, generic apps, broad service restarts. rootd may use direct spawn only during fixed bootstrap + `loaderd` recovery; post-bootstrap restarts of other leases must call loaderd.
+- Linux `execve` mints a Ring 0 `exec_ticket` (`proc_broker_ops::authorize_exec_ticket_for_current`), calls `loaderd` directly (`LOADER_OP_EXEC_TARGET`, `call_loaderd_exec_target`),
+  and routes to `vfsd` (namespace resolution and immutable executable snapshot). Kernel
+  process state carries no cwd copy. Compat forwards the raw path plus
   `AT_FDCWD`; loaderd's VFS executable-snapshot ABI v3 names the target PID,
   and vfsd resolves the path against that PID's authoritative cwd before it
   admits bulk I/O. Vfsd returns the canonical absolute path and the terminally
@@ -193,8 +188,9 @@ production relaxed-atomic ordering. Normal-image restoration/smoke is pending.
   and ordinary spawn requests have no live target PID; they use the explicit
   stage-root basis and vfsd resolves their relative package path from `/`.
   A live-target exec cannot select that basis and must use `AT_FDCWD`. If loader
-  materialization fails, procd must cancel the exec ticket via
-  `SYS_RUSTOS_PROC_CANCEL_EXEC_BROKER` before replying.
+  materialization fails, compat cancels the exec ticket directly via
+  `cancel_exec_ticket_direct` (`SYS_RUSTOS_PROC_CANCEL_EXEC_BROKER`).
+  *(Wave 1/2 completion contract: `execve` opts into `LOADER_SPAWN_FLAG_COMPLETION_AT_LOADER` + `completion_endpoint` on ABI v6 instead of 5 ms polling, and `snapshot_client.rs` advances ready `TicketState::Local` stages inline.)*
 - An exec ticket binds one live, non-exiting Linux `(target_pid, target_tid)` pair. Cancel and exec-target validate that exact stored pair before consuming the ticket; a mismatched request must leave it live. The successful exec-target path publishes its register handoff before replacing the target image. Normal/signal process exit, a non-final target-thread exit, and sibling retirement caused by Linux exec remove stale ticket or handoff state.
   Exec detaches retired siblings from the process thread count immediately but
   keeps each scheduler slot quarantined with its exact runtime-cleanup stamp;
@@ -294,7 +290,7 @@ into the existing serial ELF/PE admission path. No pathname is reopened and
 no parallel PE state is introduced. Final publication in the exact caller
 POLL revalidates the original live role and absolute end instant. Runtimed
 waits only on its existing launch worker, preserving the record-before-
-activation barrier and control-loop responsiveness. Rootd/initd and procd
+activation barrier and control-loop responsiveness. Rootd/initd and direct `execve`
 keep their existing 5 s whole-work budget; ordinary catalog work has an
 explicit 180 s maximum lease and primary snapshot work at most 120 s. Each
 wire call remains capped at 4 s. Interpreter and PE DLL/registry snapshot waits

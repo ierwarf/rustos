@@ -145,7 +145,7 @@ burst on one source delays any other by at most one turn of constant work.
 
 ## Termination worker
 
-`kill` is a service call and can wait on procd for its whole class deadline, so
+`kill` is handled directly in Ring 0 (`kernel/ps` + `kernel/compat`; standalone `procd` is retired), but it still runs off the console broker loop so
 it no longer runs on the broker loop (which is also the console endpoint's only
 receiver). The terminate transaction is split like a launch:
 

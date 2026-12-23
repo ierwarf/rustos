@@ -243,11 +243,14 @@ pub(super) fn release_job_handle_ref(job_id: u64) {
 }
 
 pub(super) fn terminate_foreign_process(target_pid: u64, exit_status: u64) -> bool {
-    record_process_exit_status(target_pid, exit_status as u32);
-    let linux_code = ((exit_status as u32) & 0xff) << 8;
-    super::super::linux::record_linux_process_termination(target_pid, linux_code as i32);
-    let _ = multitask::terminate_user_process(target_pid);
-    true
+    let linux_code = (((exit_status as u32) & 0xff) << 8) as i32;
+    super::super::linux::terminate_process_with_status_once_and_finalize(
+        target_pid,
+        linux_code,
+        || {
+            record_process_exit_status(target_pid, exit_status as u32);
+        },
+    )
 }
 
 pub(super) fn on_process_exit(pid: u64, dropped_job_ids: &[u64]) {

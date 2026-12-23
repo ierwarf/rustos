@@ -3,7 +3,8 @@
 **Role:** mandatory source-writing and review contract for RustOS core code.
 This document defines product intent, ownership, lifecycle, concurrency,
 comment, refactoring, and evidence rules. It does not replace the exact ABI,
-system-flow, API-map, or commercial-quality contracts.
+[lifecycle contract](lifecycle-contract.md), system-flow, API-map, or
+commercial-quality contracts.
 
 ## Safe maintenance
 

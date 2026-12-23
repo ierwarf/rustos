@@ -1294,7 +1294,7 @@ if ! grep -Fq 'scheduler::wake_publication::reply(reply, task_id)' <<<"$reply_cu
     || ! grep -Fq 'settle_terminal_ipc_reply_scheduling_context(reply, custody)' <<<"$reply_custody_body" \
     || ! grep -Fq 'complete_ipc_reply_wake_handoff(reply, completion.caller_task_id)' <<<"$reply_custody_body" \
     || ! grep -Fq 'multitask::publish_ipc_reply(reply, completion)' <<<"$plain_reply_body" \
-    || ! grep -Fq 'multitask::complete_ipc_reply_wake_handoff_with_custody(args.reply_cap, completion)' <<<"$handle_reply_body" \
+    || ! grep -Fq 'multitask::publish_ipc_reply(args.reply_cap, completion)' <<<"$handle_reply_body" \
     || ! grep -Fq 'recv_with_sender_blocking_prepared_after_fast_reply(' <<<"$reply_recv_body" \
     || ! grep -Fq 'args.reply_cap,' <<<"$reply_recv_body" \
     || ! grep -Fq 'completion,' <<<"$reply_recv_body" \
@@ -1336,7 +1336,7 @@ if ! grep -Fq '.user_range_is_unmapped(' <<<"$ordinary_vma_publish_body" \
     || ! grep -Fq 'publish_inherited_pager_vma_for_process' <<<"$inherited_vma_publish_body" \
     || ! grep -Fq 'writable_committed_regions_cover(regions, args.ctid_ptr, byte_len)' <<<"$fork_broker_body" \
     || ! grep -Fq '.validate_user_read_buffer(VirtAddr::new(args.ctid_ptr), byte_len)?' <<<"$fork_broker_body" \
-    || ! grep -Fq 'clone_user_space_cow(&cow_ranges, &eager_private_ranges)' <<<"$fork_broker_body" \
+    || ! grep -Fq 'clone_user_space_cow_into(cloned, &cow_ranges, &eager_private_ranges)' <<<"$fork_broker_body" \
     || grep -Fq 'region.prot != 0' <<<"$pager_template_body" \
     || ! rg -Uq '(?s)fn matches_owner\(&self, process_slot: u64, identity: ProcessIdentity\) -> bool \{.*self\.owner_process_slot == process_slot.*self\.owner_process_generation == u64::from\(identity\.process_generation\(\)\).*self\.owner_mm_generation == u64::from\(identity\.mm_generation\(\)\).*if writer\.matches_owner\(process_slot, identity\).*slot\.publish\(None\)\?' kernel/ps/src/multitask/pager_vma.rs \
     || ! rg -Uq '(?s)PagerVmaError::Malformed => 1,.*PagerVmaError::Overlap => 2,.*PagerVmaError::Pressure => 3,.*PagerVmaError::Stale => 4,.*PagerVmaError::Unstable => 5,.*PagerVmaError::Denied => 6,' "$pager_admission_source" \

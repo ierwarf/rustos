@@ -1199,32 +1199,6 @@ pub(crate) fn submit_read(
     result
 }
 
-/// Submit a batch of ABI-v2 block requests under a single `STATE` lock,
-/// single live-header check, single producer cursor publish, and single
-/// doorbell signal.
-#[allow(dead_code)] // Exposed for the upcoming api.rs + syscall + storaged batch-submit wiring.
-pub(crate) fn submit_batch(
-    requests: &[DvmBlockBatchRequest<'_>],
-    out_tickets: &mut [DvmBlockTicket],
-) -> Result<usize, DvmBlockError> {
-    if !try_install() {
-        return Err(DvmBlockError::Unavailable);
-    }
-    let result = STATE
-        .lock()
-        .as_mut()
-        .ok_or(DvmBlockError::Unavailable)?
-        .submit_batch(requests, out_tickets);
-    if result.is_ok()
-        && requests
-            .iter()
-            .any(|item| matches!(item.operation, DvmBlockOperation::Read))
-    {
-        wake_waiters();
-    }
-    result
-}
-
 /// Cache admission is a read of the installed transport, not a driver probe.
 /// Keep the same shared header/signature checks and sticky revoke as I/O.
 fn generation_is_live_for_state(state: &mut DvmBlockState, expected: u64) -> bool {

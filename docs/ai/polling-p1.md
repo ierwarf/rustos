@@ -1,7 +1,10 @@
 # Polling removal, lane p1 (rootd, initd, sessiond, devmgrd, pagerd, procd, loaderd, driver-domain-host)
 
-> Historical audit: the optional standalone sessiond launcher was later retired.
-> The stable session policy endpoint still belongs to runtimed.
+> Historical audit: the optional standalone sessiond launcher and standalone
+> `procd` service (service ID 9) were later retired. The stable session policy
+> endpoint still belongs to runtimed; fork policy lives in `syscalld/src/fork_lane.rs`,
+> `execve` calls `loaderd` directly with a Ring 0 `exec_ticket`, and signals /
+> `wait4` run in Ring 0.
 
 Scope: `services/{rootd,initd,sessiond,devmgrd,pagerd,procd,loaderd}`,
 `libs/{observability-client,driver-domain-host,driver-domain-protocol,runtime-control,session-profile}`.

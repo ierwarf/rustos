@@ -42,38 +42,73 @@ fn fork_would_block() -> u64 {
 }
 
 fn reserve_spawn_after_reclaim(parent_pid: u64) -> Option<multitask::SpawnReservation> {
-    const RECLAIM_WAIT_MS: usize = 100;
+    const RECLAIM_WAIT_NS: u64 = 100 * 1_000_000;
     // A fork joins its parent's Job, and the Job's process limit is checked
     // authoritatively only when the child is published, after the address space
     // has been cloned. An exited child still counts until the housekeeping pass
     // retires it, so check it here as well and wait the same way.
-    let mut waited = 0;
-    loop {
-        if let Some(reservation) = try_reserve_spawn_immediate(parent_pid) {
-            return Some(reservation);
-        }
-        if waited == RECLAIM_WAIT_MS {
-            return None;
-        }
-        multitask::kick_housekeeping();
-        crate::arch::rtc::sleep(1);
-        waited += 1;
-    }
+    let deadline_ns = crate::arch::clock::monotonic_nanos().saturating_add(RECLAIM_WAIT_NS);
+    multitask::wait_for_resource(
+        multitask::RES_PROCESS_SLOT | multitask::RES_TASK_SLOT | multitask::RES_JOB_PROCESS,
+        deadline_ns,
+        multitask::kick_housekeeping,
+        || try_reserve_spawn_immediate(parent_pid),
+    )
 }
 
-/// Longest the COW clone waits for frames before the fork reports ENOMEM.
-const FORK_FRAME_WAIT_MS: u32 = 250;
-const FORK_FRAME_WAIT_STEP_MS: u32 = 5;
+/// Longest the COW clone waits for frames or VMA stability before giving up.
+/// Both waits are event-driven via `wait_for_resource_change`; the 50 ms safety
+/// watchdog covers only the rare case where a producer released while holding a
+/// spin lock or inside an IRQ (advancing the epoch without direct `wake_task`).
+const FORK_FRAME_WAIT_NS: u64 = 250 * 1_000_000;
+const FORK_VMA_STABLE_WAIT_NS: u64 = 250 * 1_000_000;
+const RESOURCE_WAIT_WATCHDOG_NS: u64 = 50 * 1_000_000;
+const FORK_COW_POOL_GROW_LIMIT: u32 = 64;
 
-/// One bounded backoff step after a frame-exhausted clone. `false` once the
-/// budget is spent (the caller then fails the fork with ENOMEM).
-fn wait_for_fork_frames(waited_steps: &mut u32) -> bool {
-    if *waited_steps * FORK_FRAME_WAIT_STEP_MS >= FORK_FRAME_WAIT_MS {
+/// Waits on `RES_FRAMES | RES_COW_MAPPINGS` epoch changes after a frame- or
+/// COW-mapping-pool-exhausted clone (no 5 ms fixed polling). Kicks housekeeping
+/// at most once per wait episode and returns `false` once the 250 ms absolute
+/// deadline is spent (the caller then fails with ENOMEM).
+fn wait_for_fork_frames(
+    deadline_ns: &mut Option<u64>,
+    kicked: &mut bool,
+    since: &multitask::ResourceEpochSnapshot,
+    free_at_failure: u64,
+) -> bool {
+    let now = crate::arch::clock::monotonic_nanos();
+    let deadline = *deadline_ns.get_or_insert_with(|| now.saturating_add(FORK_FRAME_WAIT_NS));
+    if now >= deadline {
         return false;
     }
-    *waited_steps += 1;
-    multitask::kick_housekeeping();
-    crate::arch::rtc::sleep(u64::from(FORK_FRAME_WAIT_STEP_MS));
+    if !core::mem::replace(kicked, true) {
+        multitask::kick_housekeeping();
+    }
+    if crate::memory::phys::free_bytes() > free_at_failure {
+        return true;
+    }
+    let step_deadline = deadline.min(now.saturating_add(RESOURCE_WAIT_WATCHDOG_NS));
+    let _ = multitask::wait_for_resource_change(
+        multitask::RES_FRAMES | multitask::RES_COW_MAPPINGS,
+        since,
+        step_deadline,
+    );
+    true
+}
+
+/// Waits on `RES_VMA_STABLE` epoch changes after `PagerVmaError::Unstable`
+/// (waking immediately when the last fault installer or writer exits; no 1 ms
+/// polling). Does not kick housekeeping.
+fn wait_for_vma_stable(
+    deadline_ns: &mut Option<u64>,
+    since: &multitask::ResourceEpochSnapshot,
+) -> bool {
+    let now = crate::arch::clock::monotonic_nanos();
+    let deadline = *deadline_ns.get_or_insert_with(|| now.saturating_add(FORK_VMA_STABLE_WAIT_NS));
+    if now >= deadline {
+        return false;
+    }
+    let step_deadline = deadline.min(now.saturating_add(RESOURCE_WAIT_WATCHDOG_NS));
+    let _ = multitask::wait_for_resource_change(multitask::RES_VMA_STABLE, since, step_deadline);
     true
 }
 
@@ -132,23 +167,28 @@ pub(super) fn syscall_linux_rustos_proc_fork_broker(args_ptr: u64) -> u64 {
     };
     let is_vfork = (args.clone_flags & (linux_abi::CLONE_VM | linux_abi::CLONE_VFORK))
         == (linux_abi::CLONE_VM | linux_abi::CLONE_VFORK);
-    let child_pid = if is_vfork {
+    let spawned_child = if is_vfork {
         spawn_vfork_child(&args, &thread_snapshot, spawn_reservation)
     } else {
         spawn_cow_fork_child(&args, &thread_snapshot, spawn_reservation)
     };
-    if child_pid == fork_would_block() {
-        // Nonblocking COW clone hit transient shortage before spawning any
-        // child or mutating parent PTEs; restore `Waiting` if still exact.
-        return if fork_call::unclaim(&args) {
-            child_pid
-        } else {
-            fork_stage_failed(25, LINUX_ETIMEDOUT, args.source_tid)
-        };
-    }
-    if (child_pid as i64) > 0 && !fork_call::stage(&args, child_pid) {
+    let child_identity = match spawned_child {
+        Ok(identity) => identity,
+        Err(ret) if ret == fork_would_block() => {
+            // Nonblocking COW clone hit transient shortage before spawning any
+            // child or mutating parent PTEs; restore `Waiting` if still exact.
+            return if fork_call::unclaim(&args) {
+                ret
+            } else {
+                fork_stage_failed(25, LINUX_ETIMEDOUT, args.source_tid)
+            };
+        }
+        Err(ret) => return ret,
+    };
+    let child_pid = child_identity.process_id();
+    if !fork_call::stage(&args, child_pid) {
         // Cancellation or caller retirement won while the broker was busy.
-        let _ = multitask::terminate_user_task(child_pid);
+        let _ = multitask::abort_suspended_user_process(child_identity);
         return fork_stage_failed(25, LINUX_ETIMEDOUT, child_pid);
     }
     child_pid
@@ -158,39 +198,40 @@ fn spawn_vfork_child(
     args: &RustosProcForkBrokerArgs,
     thread_snapshot: &multitask::LinuxThreadSnapshot,
     spawn_reservation: multitask::SpawnReservation,
-) -> u64 {
+) -> Result<multitask::ProcessIdentity, u64> {
     let clear_sighand = args.clone_flags & linux_abi::CLONE_CLEAR_SIGHAND != 0;
-    let vforked = multitask::with_fork_parent_vfork_state(args.source_pid, |parent, regions| {
-        if args.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
-            validate_vfork_tid_write_target(parent, regions, args.ctid_ptr)?;
-        }
-        if args.clone_flags & linux_abi::CLONE_PARENT_SETTID != 0 {
-            validate_vfork_tid_write_target(parent, regions, args.ptid_ptr)?;
-        }
-        let mut vfork_local = parent.fork_clone_vfork_local(clear_sighand, None);
-        if vfork_local.linux_posix().pgid == 0 {
-            vfork_local.linux_posix_mut().pgid = args.source_pid;
-        }
-        if vfork_local.linux_posix().sid == 0 {
-            vfork_local.linux_posix_mut().sid = args.source_pid;
-        }
-        parent.begin_fork_handle_pin();
-        Ok::<_, crate::memory::paging::AddressSpaceError>(vfork_local)
-    });
-    let vfork_local = match unpack_fork_parent_result(vforked, spawn_reservation) {
-        Ok(result) => result,
-        Err(ret) => return ret,
-    };
+    let vforked = multitask::with_fork_parent_vfork_state_split(
+        args.source_pid,
+        |parent, regions| {
+            if args.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
+                validate_vfork_tid_write_target(parent, regions, args.ctid_ptr)?;
+            }
+            if args.clone_flags & linux_abi::CLONE_PARENT_SETTID != 0 {
+                validate_vfork_tid_write_target(parent, regions, args.ptid_ptr)?;
+            }
+            Ok::<_, crate::memory::paging::AddressSpaceError>(())
+        },
+        |parent, validation| {
+            validation?;
+            let mut vfork_local = parent.fork_clone_vfork_local(clear_sighand, None);
+            if vfork_local.linux_posix().pgid == 0 {
+                vfork_local.linux_posix_mut().pgid = args.source_pid;
+            }
+            if vfork_local.linux_posix().sid == 0 {
+                vfork_local.linux_posix_mut().sid = args.source_pid;
+            }
+            parent.begin_fork_handle_pin();
+            Ok::<_, crate::memory::paging::AddressSpaceError>(vfork_local)
+        },
+    );
+    let vfork_local = unpack_fork_parent_result(vforked, spawn_reservation)?;
     let fork_pin = ForkHandlePinGuard::new(args.source_pid);
     let bootstrap = build_fork_bootstrap(args, thread_snapshot);
-    let inherited_service_refs = match finish_acquire_service_refs(
+    let inherited_service_refs = finish_acquire_service_refs(
         fork_pin,
         acquire_cloned_service_handle_refs_from_table(vfork_local.handles()),
         (args.source_pid, spawn_reservation),
-    ) {
-        Ok(refs) => refs,
-        Err(ret) => return ret,
-    };
+    )?;
     let child_pid = match multitask::spawn_user_process_vfork_suspended_with_parent_reservation(
         vfork_local,
         bootstrap,
@@ -201,12 +242,15 @@ fn spawn_vfork_child(
     ) {
         Ok(pid) => pid,
         Err(err) => {
-            return fail_fork_spawn(&inherited_service_refs, spawn_reservation, err, args.source_pid);
+            return Err(fail_fork_spawn(&inherited_service_refs, err, args.source_pid));
         }
+    };
+    let Some(child_identity) = multitask::live_user_process_identity_by_pid(child_pid) else {
+        return Err(fork_stage_failed(23, LINUX_EAGAIN, child_pid));
     };
     // Unlike private fork, both TID stores can change the caller's MM.
     // An expired RPC must not leave an abandoned PID in that memory.
-    child_pid
+    Ok(child_identity)
 }
 
 fn acquire_cloned_service_handle_refs_from_table(
@@ -299,124 +343,215 @@ fn spawn_cow_fork_child(
     args: &RustosProcForkBrokerArgs,
     thread_snapshot: &multitask::LinuxThreadSnapshot,
     spawn_reservation: multitask::SpawnReservation,
-) -> u64 {
+) -> Result<multitask::ProcessIdentity, u64> {
     // One mmap-lock-equivalent transaction now covers both authorities the
-    // child inherits. The process state lock stabilizes page tables while the
-    // VMA writer holds every live publication at an odd sequence; concurrent
-    // faults retry, and no mmap/unmap can be linearized inside this snapshot.
+    // child inherits. `with_regions` holds ProcessStateLock plus the odd-seq
+    // VMA writer while validating TID targets, snapshotting VMAs, and cloning
+    // COW page tables; `PAGER_VMA_WRITERS` then drops (notifying
+    // `RES_VMA_STABLE`) before `with_state` runs `parent.fork_clone` under
+    // ProcessStateLock alone.
     #[cfg(rustos_lifecycle_trace)]
     let fork_started = crate::arch::clock::monotonic_nanos();
     #[cfg(rustos_lifecycle_trace)]
     let mut clone_ns = 0;
-    let mut frame_waits = 0_u32;
-    let forked = loop {
-    let attempt = multitask::with_fork_parent_state(args.source_pid, |parent, regions| {
-        let mut eager_private_ranges = Vec::new();
-        if args.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
-            let byte_len = core::mem::size_of::<u32>();
-            if !writable_committed_regions_cover(regions, args.ctid_ptr, byte_len) {
-                return Err(crate::memory::paging::AddressSpaceError::ProtectionViolation);
-            }
-            parent
-                .address_space()
-                .validate_user_read_buffer(VirtAddr::new(args.ctid_ptr), byte_len)?;
-            let page_bytes = rustos_user_abi::pager::PAGER_PAGE_BYTES;
-            let first_page = args.ctid_ptr & !(page_bytes - 1);
-            let last_byte = args
-                .ctid_ptr
-                .checked_add(byte_len as u64 - 1)
-                .ok_or(crate::memory::paging::AddressSpaceError::AddressOverflow)?;
-            let page_count = usize::try_from((last_byte - first_page) / page_bytes + 1)
-                .map_err(|_| crate::memory::paging::AddressSpaceError::AddressOverflow)?;
-            eager_private_ranges
-                .try_reserve_exact(1)
-                .map_err(|_| crate::memory::paging::AddressSpaceError::ForkMetadataAllocation)?;
-            eager_private_ranges.push(crate::memory::paging::UserRegion {
-                start: VirtAddr::new(first_page),
-                page_count,
-            });
-        }
-
-        let mut cow_ranges = Vec::new();
-        cow_ranges
-            .try_reserve_exact(regions.len())
-            .map_err(|_| crate::memory::paging::AddressSpaceError::ForkMetadataAllocation)?;
-        for region in regions {
-            if fork_shares_region_copy_on_write(region) {
-                let bytes = region
-                    .end
-                    .checked_sub(region.start)
-                    .ok_or(crate::memory::paging::AddressSpaceError::AddressOverflow)?;
-                let page_count = usize::try_from(bytes / rustos_user_abi::pager::PAGER_PAGE_BYTES)
-                    .map_err(|_| crate::memory::paging::AddressSpaceError::AddressOverflow)?;
-                cow_ranges.push(crate::memory::paging::UserRegion {
-                    start: VirtAddr::new(region.start),
-                    page_count,
-                });
-            }
-        }
-        cow_ranges.sort_unstable_by_key(|region| region.start.as_u64());
-        #[cfg(rustos_lifecycle_trace)]
-        let clone_started = crate::arch::clock::monotonic_nanos();
-        let address_space = parent
-            .address_space_mut()
-            .clone_user_space_cow(&cow_ranges, &eager_private_ranges)?;
-        #[cfg(rustos_lifecycle_trace)]
-        {
-            clone_ns = crate::arch::clock::monotonic_nanos().saturating_sub(clone_started);
-        }
-        let mut inherited_regions = Vec::new();
-        inherited_regions
-            .try_reserve_exact(regions.len())
-            .map_err(|_| crate::memory::paging::AddressSpaceError::ForkMetadataAllocation)?;
-        inherited_regions.extend_from_slice(regions);
-        let mut child_state = parent.fork_clone(address_space, None);
-        child_state.inherit_linux_posix_group_from_parent(args.source_pid);
-        parent.begin_fork_handle_pin();
-        let pins = multitask::FileVmaPins::capture(regions.iter());
-        Ok::<_, crate::memory::paging::AddressSpaceError>((child_state, inherited_regions, pins))
-        });
-    // No fork locks or reference to the failed child are held here.
-    // Replenish alias metadata separately from physical frames; neither a
-    // kernel heap failure nor a hard charge refusal benefits from blind retry.
-    use crate::memory::paging::AddressSpaceError;
     let nonblocking = args.flags & fork_call::PROC_FORK_FLAG_NONBLOCKING != 0;
-    if nonblocking
-        && matches!(
-            &attempt,
-            Ok(Err(AddressSpaceError::CowMappingPoolExhausted | AddressSpaceError::OutOfFrames))
-                | Err(multitask::PagerVmaError::Unstable)
-        )
-    {
-        let _ = multitask::cancel_process_spawn(spawn_reservation);
-        return fork_would_block();
-    }
-    let retry = match &attempt {
-        Ok(Err(AddressSpaceError::CowMappingPoolExhausted))
-            if frame_waits * FORK_FRAME_WAIT_STEP_MS < FORK_FRAME_WAIT_MS => {
-            use crate::memory::phys::{MappingGrowth, grow_cow_mapping_pool};
-            match grow_cow_mapping_pool() {
-                MappingGrowth::Added => {
-                    debug::record_milestone(debug::LogCategory::Memory, "cow-mapping-pool-grow", args.source_pid, u64::from(frame_waits));
-                    frame_waits += 1;
-                    true
+    let mut preallocated_space: Option<crate::memory::paging::ProcessAddressSpace> = None;
+    let mut frame_deadline_ns: Option<u64> = None;
+    let mut frame_kicked = false;
+    let mut vma_deadline_ns: Option<u64> = None;
+    let mut cow_pool_grows = 0_u32;
+    let forked = loop {
+        let retry_epoch = multitask::snapshot_resource_epochs();
+        let free_before_attempt = crate::memory::phys::free_bytes();
+        if preallocated_space.is_none() {
+            match crate::memory::paging::ProcessAddressSpace::new() {
+                Ok(space) => preallocated_space = Some(space),
+                Err(err) => {
+                    use crate::memory::paging::AddressSpaceError;
+                    if nonblocking && err == AddressSpaceError::OutOfFrames {
+                        let _ = multitask::cancel_process_spawn(spawn_reservation);
+                        return Err(fork_would_block());
+                    }
+                    if err == AddressSpaceError::OutOfFrames
+                        && wait_for_fork_frames(
+                            &mut frame_deadline_ns,
+                            &mut frame_kicked,
+                            &retry_epoch,
+                            free_before_attempt,
+                        )
+                    {
+                        continue;
+                    }
+                    break Ok(Err(err));
                 }
-                MappingGrowth::Busy | MappingGrowth::Unavailable => wait_for_fork_frames(&mut frame_waits),
             }
         }
-        Ok(Err(AddressSpaceError::OutOfFrames)) | Err(multitask::PagerVmaError::Unstable) => {
-            wait_for_fork_frames(&mut frame_waits)
+        let attempt = multitask::with_fork_parent_state_split(
+            args.source_pid,
+            |parent, regions| {
+                let mut eager_private_ranges = Vec::new();
+                if args.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
+                    let byte_len = core::mem::size_of::<u32>();
+                    if !writable_committed_regions_cover(regions, args.ctid_ptr, byte_len) {
+                        return Err(crate::memory::paging::AddressSpaceError::ProtectionViolation);
+                    }
+                    parent
+                        .address_space()
+                        .validate_user_read_buffer(VirtAddr::new(args.ctid_ptr), byte_len)?;
+                    let page_bytes = rustos_user_abi::pager::PAGER_PAGE_BYTES;
+                    let first_page = args.ctid_ptr & !(page_bytes - 1);
+                    let last_byte = args
+                        .ctid_ptr
+                        .checked_add(byte_len as u64 - 1)
+                        .ok_or(crate::memory::paging::AddressSpaceError::AddressOverflow)?;
+                    let page_count = usize::try_from((last_byte - first_page) / page_bytes + 1)
+                        .map_err(|_| crate::memory::paging::AddressSpaceError::AddressOverflow)?;
+                    eager_private_ranges
+                        .try_reserve_exact(1)
+                        .map_err(|_| {
+                            crate::memory::paging::AddressSpaceError::ForkMetadataAllocation
+                        })?;
+                    eager_private_ranges.push(crate::memory::paging::UserRegion {
+                        start: VirtAddr::new(first_page),
+                        page_count,
+                    });
+                }
+
+                let mut cow_ranges: Vec<crate::memory::paging::UserRegion> = Vec::new();
+                cow_ranges
+                    .try_reserve_exact(regions.len())
+                    .map_err(|_| {
+                        crate::memory::paging::AddressSpaceError::ForkMetadataAllocation
+                    })?;
+                let mut cow_ranges_sorted = true;
+                for region in regions {
+                    if fork_shares_region_copy_on_write(region) {
+                        let bytes = region
+                            .end
+                            .checked_sub(region.start)
+                            .ok_or(crate::memory::paging::AddressSpaceError::AddressOverflow)?;
+                        let page_count =
+                            usize::try_from(bytes / rustos_user_abi::pager::PAGER_PAGE_BYTES)
+                                .map_err(|_| {
+                                    crate::memory::paging::AddressSpaceError::AddressOverflow
+                                })?;
+                        if let Some(prev) = cow_ranges.last()
+                            && prev.start.as_u64() > region.start
+                        {
+                            cow_ranges_sorted = false;
+                        }
+                        cow_ranges.push(crate::memory::paging::UserRegion {
+                            start: VirtAddr::new(region.start),
+                            page_count,
+                        });
+                    }
+                }
+                if !cow_ranges_sorted {
+                    cow_ranges.sort_unstable_by_key(|region| region.start.as_u64());
+                }
+                let cloned = preallocated_space
+                    .take()
+                    .expect("preallocated COW root");
+                #[cfg(rustos_lifecycle_trace)]
+                let clone_started = crate::arch::clock::monotonic_nanos();
+                let address_space = parent
+                    .address_space_mut()
+                    .clone_user_space_cow_into(cloned, &cow_ranges, &eager_private_ranges)?;
+                #[cfg(rustos_lifecycle_trace)]
+                {
+                    clone_ns = crate::arch::clock::monotonic_nanos().saturating_sub(clone_started);
+                }
+                let mut inherited_regions = Vec::new();
+                inherited_regions
+                    .try_reserve_exact(regions.len())
+                    .map_err(|_| {
+                        crate::memory::paging::AddressSpaceError::ForkMetadataAllocation
+                    })?;
+                inherited_regions.extend_from_slice(regions);
+                let pins = multitask::FileVmaPins::capture(regions.iter());
+                Ok::<_, crate::memory::paging::AddressSpaceError>((
+                    address_space,
+                    inherited_regions,
+                    pins,
+                ))
+            },
+            |parent, snapshot| {
+                let (address_space, inherited_regions, pins) = snapshot?;
+                let mut child_state = parent.fork_clone(address_space, None);
+                child_state.inherit_linux_posix_group_from_parent(args.source_pid);
+                parent.begin_fork_handle_pin();
+                Ok::<_, crate::memory::paging::AddressSpaceError>((
+                    child_state,
+                    inherited_regions,
+                    pins,
+                ))
+            },
+        );
+        // No fork locks or reference to the failed child are held here.
+        // Replenish alias metadata separately from physical frames; neither a
+        // kernel heap failure nor a hard charge refusal benefits from blind retry.
+        use crate::memory::paging::AddressSpaceError;
+        if nonblocking
+            && matches!(
+                &attempt,
+                Ok(Err(AddressSpaceError::CowMappingPoolExhausted | AddressSpaceError::OutOfFrames))
+                    | Err(multitask::PagerVmaError::Unstable)
+            )
+        {
+            drop(preallocated_space);
+            let _ = multitask::cancel_process_spawn(spawn_reservation);
+            return Err(fork_would_block());
         }
-        _ => false,
-    };
-    if retry { continue; }
-    break attempt;
-    };
-    let (child_state, inherited_regions, _file_pins) =
-        match unpack_fork_parent_result(forked, spawn_reservation) {
-            Ok(result) => result,
-            Err(ret) => return ret,
+        let retry = match &attempt {
+            Ok(Err(AddressSpaceError::CowMappingPoolExhausted)) => {
+                if cow_pool_grows < FORK_COW_POOL_GROW_LIMIT {
+                    use crate::memory::phys::{grow_cow_mapping_pool, MappingGrowth};
+                    match grow_cow_mapping_pool() {
+                        MappingGrowth::Added => {
+                            debug::record_milestone(
+                                debug::LogCategory::Memory,
+                                "cow-mapping-pool-grow",
+                                args.source_pid,
+                                u64::from(cow_pool_grows),
+                            );
+                            cow_pool_grows += 1;
+                            // Forward progress: do not consume the frame wait budget.
+                            true
+                        }
+                        MappingGrowth::Busy | MappingGrowth::Unavailable => {
+                            wait_for_fork_frames(
+                                &mut frame_deadline_ns,
+                                &mut frame_kicked,
+                                &retry_epoch,
+                                free_before_attempt,
+                            )
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            Ok(Err(AddressSpaceError::OutOfFrames)) => {
+                wait_for_fork_frames(
+                    &mut frame_deadline_ns,
+                    &mut frame_kicked,
+                    &retry_epoch,
+                    free_before_attempt,
+                )
+            }
+            Err(multitask::PagerVmaError::Unstable) => {
+                wait_for_vma_stable(&mut vma_deadline_ns, &retry_epoch)
+            }
+            _ => false,
         };
+        if retry {
+            continue;
+        }
+        break attempt;
+    };
+    drop(preallocated_space);
+    let (child_state, inherited_regions, _file_pins) =
+        unpack_fork_parent_result(forked, spawn_reservation)?;
     let fork_pin = ForkHandlePinGuard::new(args.source_pid);
     #[cfg(rustos_lifecycle_trace)]
     {
@@ -433,14 +568,11 @@ fn spawn_cow_fork_child(
     }
     let bootstrap = build_fork_bootstrap(args, thread_snapshot);
 
-    let inherited_service_refs = match finish_acquire_service_refs(
+    let inherited_service_refs = finish_acquire_service_refs(
         fork_pin,
         acquire_cloned_service_handle_refs(&child_state),
         (args.source_pid, spawn_reservation),
-    ) {
-        Ok(refs) => refs,
-        Err(ret) => return ret,
-    };
+    )?;
     let child_pid = match multitask::spawn_user_process_state_suspended_with_parent_reservation(
         child_state,
         bootstrap,
@@ -451,31 +583,33 @@ fn spawn_cow_fork_child(
     ) {
         Ok(pid) => pid,
         Err(err) => {
-            return fail_fork_spawn(&inherited_service_refs, spawn_reservation, err, args.source_pid);
+            return Err(fail_fork_spawn(&inherited_service_refs, err, args.source_pid));
         }
+    };
+    let Some(child_identity) = multitask::live_user_process_identity_by_pid(child_pid) else {
+        return Err(fork_stage_failed(23, LINUX_EAGAIN, child_pid));
     };
     // The child now exists but is still suspended, which is the only point at
     // which its reservation can be published: the target is addressed by pid,
     // and nothing may observe a runnable child whose address space is missing
-    // ranges its parent held.  A failure here revokes what it published and
-    // destroys the child, exactly as a `dup_mmap` failure destroys the child mm.
+    // ranges its parent held.  `publish_batch_for_policy` validates up front
+    // before mutating slots; on error (or memfd reconciliation failure below),
+    // aborting the still-suspended child reclaims it and any published VMAs.
     if let Err(errno) = crate::user::syscall::linux::mm_broker_ops::inherit_pager_vmas(
         child_pid,
         &inherited_regions,
     ) {
-        let _ = multitask::terminate_user_task(child_pid);
-        return fork_stage_failed(2, errno, 0);
+        let _ = multitask::abort_suspended_user_process(child_identity);
+        return Err(fork_stage_failed(2, errno, 0));
     }
     if let Err(errno) = inherit_shared_memfd_mappings(child_pid) {
-        let _ = multitask::terminate_user_task(child_pid);
-        return fork_stage_failed(2, errno, 0);
+        let _ = multitask::abort_suspended_user_process(child_identity);
+        return Err(fork_stage_failed(2, errno, 0));
     }
     if args.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
-        if let Err(ret) = write_fork_tid(child_pid, child_pid, args.ctid_ptr) {
-            return ret;
-        }
+        write_fork_tid(child_identity, child_pid, args.ctid_ptr)?;
     }
-    child_pid
+    Ok(child_identity)
 }
 
 fn validate_vfork_tid_write_target(
@@ -538,24 +672,51 @@ fn finish_acquire_service_refs(
 
 fn fail_fork_spawn(
     inherited_service_refs: &[ServiceHandleRef],
-    spawn_reservation: multitask::SpawnReservation,
     err: multitask::SpawnTaskError,
     source_pid: u64,
 ) -> u64 {
+    // Both `spawn_user_process_*_suspended_with_parent_reservation` entrypoints
+    // already cancel `spawn_reservation` on every error path.
     release_service_handle_refs(inherited_service_refs);
-    let _ = multitask::cancel_process_spawn(spawn_reservation);
     fork_stage_failed(23, process_spawn_error_to_linux_errno(err), source_pid)
 }
 
-fn write_fork_tid(child_pid: u64, target_pid: u64, ptr: u64) -> Result<(), u64> {
+fn read_fork_tid_bytes(target_pid: u64, ptr: u64) -> Option<[u8; 4]> {
+    let mut bytes = [0_u8; 4];
+    let res = multitask::with_process_state_by_pid(target_pid, |state| {
+        state
+            .address_space()
+            .copy_from_user(VirtAddr::new(ptr), &mut bytes)
+    })?;
+    res.ok().map(|()| bytes)
+}
+
+fn restore_fork_tid_bytes(target_pid: u64, ptr: u64, original: Option<[u8; 4]>) {
+    if let Some(bytes) = original {
+        let _ = multitask::with_process_state_by_pid_mut(target_pid, |state| {
+            let _ = state
+                .address_space()
+                .copy_into_user(VirtAddr::new(ptr), &bytes);
+        });
+    }
+}
+
+fn write_fork_tid(
+    child: multitask::ProcessIdentity,
+    target_pid: u64,
+    ptr: u64,
+) -> Result<(), u64> {
+    let child_pid = child.process_id();
     let child_tid = (child_pid as u32).to_le_bytes();
     let write_result = multitask::with_process_state_by_pid_mut(target_pid, |state| {
-        state.address_space().copy_into_user(VirtAddr::new(ptr), &child_tid)
+        state
+            .address_space()
+            .copy_into_user(VirtAddr::new(ptr), &child_tid)
     });
     match write_result {
         Some(Ok(())) => Ok(()),
         Some(Err(err)) => {
-            let _ = multitask::terminate_user_task(child_pid);
+            let _ = multitask::abort_suspended_user_process(child);
             Err(fork_stage_failed(
                 3,
                 address_space_error_to_linux_errno(err),
@@ -563,7 +724,7 @@ fn write_fork_tid(child_pid: u64, target_pid: u64, ptr: u64) -> Result<(), u64> 
             ))
         }
         None => {
-            let _ = multitask::terminate_user_task(child_pid);
+            let _ = multitask::abort_suspended_user_process(child);
             Err(fork_stage_failed(21, LINUX_EAGAIN, child_pid))
         }
     }
@@ -572,21 +733,28 @@ fn write_fork_tid(child_pid: u64, target_pid: u64, ptr: u64) -> Result<(), u64> 
 /// Only the original caller, after receipt of the matching procd success.
 pub(super) fn publish_and_activate_fork_child(
     plan: &RustosProcForkBrokerArgs,
-    child_pid: u64,
+    child: multitask::ProcessIdentity,
 ) -> u64 {
+    let child_pid = child.process_id();
     let source_pid = plan.source_pid;
     let source_tid = plan.source_tid;
     let vfork_wait = plan.clone_flags & linux_abi::CLONE_VFORK != 0;
+    let mut saved_ctid = None;
+    let mut saved_ptid = None;
     if vfork_wait {
         // The shared addresses were prevalidated under the parent hold.
-        // Copyout rechecks the live translation and kills the child on error.
+        // Snapshot original words before mutating the shared MM so any later
+        // failure restores them in reverse order (handling overlapping pointers).
         if plan.clone_flags & linux_abi::CLONE_CHILD_SETTID != 0 {
-            if let Err(ret) = write_fork_tid(child_pid, child_pid, plan.ctid_ptr) {
+            saved_ctid = read_fork_tid_bytes(source_pid, plan.ctid_ptr);
+            if let Err(ret) = write_fork_tid(child, child_pid, plan.ctid_ptr) {
                 return ret;
             }
         }
         if plan.clone_flags & linux_abi::CLONE_PARENT_SETTID != 0 {
-            if let Err(ret) = write_fork_tid(child_pid, source_pid, plan.ptid_ptr) {
+            saved_ptid = read_fork_tid_bytes(source_pid, plan.ptid_ptr);
+            if let Err(ret) = write_fork_tid(child, source_pid, plan.ptid_ptr) {
+                restore_fork_tid_bytes(source_pid, plan.ctid_ptr, saved_ctid);
                 return ret;
             }
         }
@@ -596,16 +764,20 @@ pub(super) fn publish_and_activate_fork_child(
     // the parent cannot return from fork (and chdir) before it is queued.
     offload_ops::record_process_fork(child_pid, source_pid);
     if vfork_wait && !multitask::begin_vfork_wait(child_pid, source_tid) {
+        restore_fork_tid_bytes(source_pid, plan.ptid_ptr, saved_ptid);
+        restore_fork_tid_bytes(source_pid, plan.ctid_ptr, saved_ctid);
         offload_ops::record_process_fork_abandoned(child_pid);
-        let _ = multitask::terminate_user_task(child_pid);
+        let _ = multitask::abort_suspended_user_process(child);
         return fork_stage_failed(22, LINUX_EAGAIN, child_pid);
     }
     if !multitask::activate_suspended_user_task(child_pid) {
         if vfork_wait {
             multitask::cancel_vfork_wait(child_pid, source_tid);
+            restore_fork_tid_bytes(source_pid, plan.ptid_ptr, saved_ptid);
+            restore_fork_tid_bytes(source_pid, plan.ctid_ptr, saved_ctid);
         }
         offload_ops::record_process_fork_abandoned(child_pid);
-        let _ = multitask::terminate_user_task(child_pid);
+        let _ = multitask::abort_suspended_user_process(child);
         return fork_stage_failed(22, LINUX_EAGAIN, child_pid);
     }
     // Activation already queues the first-turn hint on the actual owner

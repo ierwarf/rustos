@@ -396,11 +396,38 @@ fn receive_request(
     sender_pid: &mut u64,
     sender_tid: &mut u64,
 ) -> i64 {
-    while lookups.active() {
-        lookups.drain(state, None);
-        if !lookups.active() { break; }
-        let received = lookup_lane::receive_notifiable(endpoint, request, reply_cap, sender_pid, sender_tid);
-        if received != -i64::from(EAGAIN) { return received; }
+    loop {
+        if lookups.active() {
+            lookups.drain(state, None);
+        }
+        let reclaim_wait_ms = if state_storage::has_pending_orphan_reclaims() {
+            let now_ns = monotonic_nanos();
+            state_storage::service_pending_orphan_reclaims(now_ns);
+            state_storage::next_pending_orphan_reclaim_wait_ms(monotonic_nanos())
+        } else {
+            None
+        };
+        if !lookups.active() && reclaim_wait_ms.is_none() {
+            break;
+        }
+        let lookup_ms = (futex_park::PARK_BACKSTOP_NS / 1_000_000) as u64;
+        let timeout_ms = match (lookups.active(), reclaim_wait_ms) {
+            (true, Some(ms)) => ms.min(lookup_ms),
+            (true, None) => lookup_ms,
+            (false, Some(ms)) => ms,
+            (false, None) => unreachable!(),
+        };
+        let received = lookup_lane::receive_notifiable_bounded(
+            endpoint,
+            request,
+            reply_cap,
+            sender_pid,
+            sender_tid,
+            timeout_ms,
+        );
+        if received != -i64::from(EAGAIN) {
+            return received;
+        }
     }
     // SAFETY: every output is exclusive and live for the whole blocking receive.
     unsafe {
@@ -647,10 +674,13 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 )
             }
         };
-        // The fused receive is unbounded and cannot consume owner notifications.
-        // Keep it on the ordinary path only when no completion can be pending.
+        // The fused receive is unbounded and cannot consume owner notifications
+        // or drive due orphan-reclaim retries. Keep it on the ordinary path
+        // only when neither is pending.
         let served = match served {
-            Served::Reply(response, len) if lookups.active() => {
+            Served::Reply(response, len)
+                if lookups.active() || state_storage::has_pending_orphan_reclaims() =>
+            {
                 let start = turn.as_ref().map(|_| monotonic_nanos());
                 // SAFETY: the response is live until this call returns; the
                 // receive owner still owns this exact one-shot capability.

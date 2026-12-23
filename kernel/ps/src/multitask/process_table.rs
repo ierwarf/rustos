@@ -156,6 +156,7 @@ pub struct ExecFinalize {
     intent: Option<super::current_identity::exec_intent::Credential>,
     process_id: u64,
     exit_pending: bool,
+    pending_exit_status: Option<i32>,
     closed: alloc::vec::Vec<crate::user::handles::KernelHandle>,
     old_state: ExecOldState,
 }
@@ -168,6 +169,9 @@ impl ExecFinalize {
     }
     pub(in crate::multitask) fn exit_pending(&self) -> bool {
         self.exit_pending
+    }
+    pub(in crate::multitask) fn pending_exit_status(&self) -> Option<i32> {
+        self.pending_exit_status
     }
     pub fn into_parts(
         self,
@@ -232,7 +236,19 @@ struct ProcessObject {
     exec_commit_authorized: bool,
     exec_state_staged: bool,
     exit_pending: bool,
+    pending_exit_status: Option<i32>,
+    /// True when `exec` finished or cancelled with `exit_pending` and won the
+    /// process termination election inside `kernel-ps`, so the compat cleanup
+    /// worker owns running `finish_linux_process_termination` once.
+    exec_exit_finalizer_owed: bool,
     exiting: bool,
+    /// True when pre-activation creation rollback aborted this process before
+    /// any user instruction ran; makes the slot immediately reclaimable and
+    /// permanently invisible to `wait_for_child` and `note_process_exit_status`.
+    aborted: bool,
+    /// Write-once latch preventing a second `note_process_exit_status` call
+    /// from overwriting the winning terminal status.
+    exit_status_published: bool,
     /// First fatal user fault of the thread group: `(task_id, vector)`. Sealed
     /// in the same table critical section that first marks the process exiting.
     fault_termination: Option<(u64, u8)>,
@@ -311,7 +327,11 @@ impl ProcessObject {
             exec_commit_authorized: false,
             exec_state_staged: false,
             exit_pending: false,
+            pending_exit_status: None,
+            exec_exit_finalizer_owed: false,
             exiting: false,
+            aborted: false,
+            exit_status_published: false,
             fault_termination: None,
             queued_for_reap: false,
             exit_status: None,
@@ -356,7 +376,11 @@ impl ProcessObject {
             exec_commit_authorized: false,
             exec_state_staged: false,
             exit_pending: false,
+            pending_exit_status: None,
+            exec_exit_finalizer_owed: false,
             exiting: false,
+            aborted: false,
+            exit_status_published: false,
             fault_termination: None,
             queued_for_reap: false,
             exit_status: None,
@@ -561,12 +585,10 @@ impl ProcessTable {
     fn push_reap_handle(&mut self, handle: ProcessHandle) {
         if self.reap_len >= self.reap_queue.len() {
             self.reap_scan_pending = true;
-            super::kick_housekeeping();
             return;
         }
         self.reap_queue[self.reap_len] = Some(handle);
         self.reap_len += 1;
-        super::kick_housekeeping();
     }
 }
 
@@ -698,6 +720,10 @@ fn release_mm_borrower_ref(owner_handle: ProcessHandle) {
     if should_queue {
         table.push_reap_handle(owner_handle);
     }
+    drop(table);
+    if should_queue {
+        super::kick_housekeeping();
+    }
 }
 
 fn reclaim_slot(table: &mut ProcessTable, index: usize) -> Option<Box<ProcessObject>> {
@@ -720,8 +746,9 @@ fn reclaim_slot(table: &mut ProcessTable, index: usize) -> Option<Box<ProcessObj
         }
         // A child with a live parent cannot be reclaimed before `wait_for_child`
         // consumes it, even in the window after its last thread detaches and
-        // before the terminator publishes `exit_status`.
-        if !object.waited && !parent_gone {
+        // before the terminator publishes `exit_status`. An aborted creation
+        // never became visible to its parent and is reclaimed immediately.
+        if !object.waited && !object.aborted && !parent_gone {
             object.queued_for_reap = false;
             return None;
         }
@@ -854,9 +881,12 @@ pub fn detach_task(handle: ProcessHandle) -> Option<()> {
     if exited_pid.is_some() {
         // Its children are now orphans that nothing will wait for.
         table.reap_scan_pending = true;
-        super::kick_housekeeping();
     }
     drop(table);
+    if should_queue || exited_pid.is_some() {
+        super::kick_housekeeping();
+    }
+    super::resource_wait::notify_resource(super::resource_wait::RES_SIBLING_EXIT);
     if let Some(pid) = exited_pid {
         super::vfork_wait::complete_vfork(pid);
     }
@@ -1331,7 +1361,7 @@ pub(super) fn finalize_exec_state(
     publication: super::scheduler::exec_transaction::ExecPublication,
 ) -> ExecFinalize {
     publication.assert_matches(staged.reservation, staged.new_root);
-    let exit_pending = {
+    let (exit_pending, pending_exit_status) = {
         let mut table = PROCESS_TABLE.lock();
         let object = table
             .lookup_object_mut(staged.reservation.handle)
@@ -1348,16 +1378,19 @@ pub(super) fn finalize_exec_state(
         object.exec_commit_authorized = false;
         object.exec_state_staged = false;
         let exit_pending = core::mem::take(&mut object.exit_pending);
-        if exit_pending {
+        let pending_exit_status = if exit_pending {
             object.lifecycle_transaction_id = object
                 .pending_exit_transaction_id
                 .take()
                 .expect("exec exit-pending latch lost its transaction identity");
             object.exiting = true;
-        }
+            object.pending_exit_status
+        } else {
+            None
+        };
         let index = staged.reservation.handle.index();
         publish_slot_visibility(index, &table.slots[index]);
-        exit_pending
+        (exit_pending, pending_exit_status)
     };
     if let Some(owner_handle) = staged.detached_owner {
         release_mm_borrower_ref(owner_handle);
@@ -1377,6 +1410,7 @@ pub(super) fn finalize_exec_state(
         intent: publication.intent(),
         process_id: staged.process_id,
         exit_pending,
+        pending_exit_status,
         closed: staged.closed,
         old_state: staged.old_state,
     }
@@ -1459,10 +1493,14 @@ pub fn cancel_exec(reservation: ExecReservation) -> bool {
 pub(in crate::multitask) struct ExecCancellation {
     reservation: ExecReservation,
     terminal: bool,
+    pending_exit_status: Option<i32>,
 }
 impl ExecCancellation {
     pub(in crate::multitask) fn terminal(&self) -> bool {
         self.terminal
+    }
+    pub(in crate::multitask) fn pending_exit_status(&self) -> Option<i32> {
+        self.pending_exit_status
     }
     pub(in crate::multitask) fn matches(&self, reservation: ExecReservation) -> bool {
         self.reservation == reservation
@@ -1484,16 +1522,19 @@ pub(in crate::multitask) fn cancel_exec_owned(
     object.exec_in_progress = false;
     object.exec_commit_authorized = false;
     object.exec_state_staged = false;
-    let exit_transaction = if core::mem::take(&mut object.exit_pending) {
+    let (exit_transaction, pending_exit_status) = if core::mem::take(&mut object.exit_pending) {
         let transaction_id = object
             .pending_exit_transaction_id
             .take()
             .expect("exec cancellation lost pending exit transaction identity");
         object.lifecycle_transaction_id = transaction_id;
         object.exiting = true;
-        Some((object.mm_generation, transaction_id))
+        (
+            Some((object.mm_generation, transaction_id)),
+            object.pending_exit_status,
+        )
     } else {
-        None
+        (None, None)
     };
     let terminal = object.exiting;
     publish_slot_visibility(
@@ -1518,6 +1559,7 @@ pub(in crate::multitask) fn cancel_exec_owned(
     Some(ExecCancellation {
         reservation,
         terminal,
+        pending_exit_status,
     })
 }
 
@@ -1528,14 +1570,24 @@ pub(in crate::multitask) fn test_exec_cancellation(
     ExecCancellation {
         reservation,
         terminal: false,
+        pending_exit_status: None,
     }
 }
 
-pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<()> {
+/// Write-once publication of a process's wait status. Returns `Some(true)` on
+/// the first publication, `Some(false)` if a status was already published or
+/// the process was aborted before activation, and `None` if no matching process
+/// exists.
+pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<bool> {
     let mut table = PROCESS_TABLE.lock();
     let index = table.find_pid_slot(process_id, |_| true)?;
     let object = table.slots[index].object.as_deref_mut()?;
+    if object.aborted || object.exit_status_published {
+        return Some(false);
+    }
     object.exit_status = Some(status);
+    object.exit_status_published = true;
+    object.pending_exit_status = None;
     object.child_state_change = None;
     object.exiting = true;
     let parent = object.parent_process_id;
@@ -1547,7 +1599,286 @@ pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<()> {
     if let Some(parent) = parent {
         super::wake_child_waiters(parent);
     }
-    Some(())
+    Some(true)
+}
+
+/// Result of an atomic first-wins process termination election.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessTerminationClaim {
+    /// This call won the terminal election and marked the process exiting.
+    Won,
+    /// `exit_group`, a fault, abort, or another terminator already claimed it.
+    AlreadyTerminated,
+    /// An exec transaction currently owns the process; `exit_pending` is set
+    /// and the first supplied wait status is preserved until exec completes or
+    /// cancels.
+    DeferredForExec,
+    /// No matching process generation exists (or lifecycle IDs exhausted).
+    Missing,
+}
+
+/// Atomically claims terminal ownership for `process_id`, preserving
+/// `wait_status` if an exec transaction defers exit until completion/cancel.
+pub fn try_claim_process_termination(
+    process_id: u64,
+    wait_status: i32,
+) -> ProcessTerminationClaim {
+    try_claim_process_termination_inner(process_id, None, Some(wait_status))
+}
+
+/// Exact-handle counterpart of [`try_claim_process_termination`].
+pub(in crate::multitask) fn try_claim_process_termination_for_handle(
+    handle: ProcessHandle,
+    process_id: u64,
+    wait_status: Option<i32>,
+) -> ProcessTerminationClaim {
+    try_claim_process_termination_inner(process_id, Some(handle), wait_status)
+}
+
+fn try_claim_process_termination_inner(
+    process_id: u64,
+    expected: Option<ProcessHandle>,
+    wait_status: Option<i32>,
+) -> ProcessTerminationClaim {
+    let mut table = PROCESS_TABLE.lock();
+    let index = if let Some(handle) = expected {
+        let Some(slot) = table.slots.get(handle.index()) else {
+            return ProcessTerminationClaim::Missing;
+        };
+        if slot.generation != handle.generation()
+            || !slot
+                .object
+                .as_deref()
+                .is_some_and(|o| o.process_id == process_id)
+        {
+            return ProcessTerminationClaim::Missing;
+        }
+        handle.index()
+    } else {
+        let Some(index) = table.find_pid_slot(process_id, |_| true) else {
+            return ProcessTerminationClaim::Missing;
+        };
+        index
+    };
+    let handle = ProcessHandle::new(index, table.slots[index].generation);
+    let Some(object) = table.slots[index].object.as_deref_mut() else {
+        return ProcessTerminationClaim::Missing;
+    };
+    if object.exec_in_progress {
+        let first = !object.exit_pending;
+        if first {
+            let Some(tx) = allocate_lifecycle_transaction_id() else {
+                return ProcessTerminationClaim::Missing;
+            };
+            object.pending_exit_transaction_id = Some(tx);
+        }
+        object.exit_pending = true;
+        if object.pending_exit_status.is_none() {
+            object.pending_exit_status = wait_status;
+        }
+        let marker = if first {
+            object
+                .pending_exit_transaction_id
+                .map(|tx| (object.mm_generation, tx))
+        } else {
+            None
+        };
+        publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
+        drop(table);
+        if let Some((mm_generation, transaction_id)) = marker {
+            record_lifecycle_marker(
+                "lifecycle-exit-pending",
+                handle,
+                mm_generation,
+                transaction_id,
+            );
+        }
+        return ProcessTerminationClaim::DeferredForExec;
+    }
+    if object.exiting {
+        return ProcessTerminationClaim::AlreadyTerminated;
+    }
+    let Some(tx) = allocate_lifecycle_transaction_id() else {
+        return ProcessTerminationClaim::Missing;
+    };
+    object.lifecycle_transaction_id = tx;
+    object.exiting = true;
+    if object.pending_exit_status.is_none() {
+        object.pending_exit_status = wait_status;
+    }
+    let marker = (object.mm_generation, tx);
+    publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
+    drop(table);
+    super::vfork_wait::complete_vfork(process_id);
+    record_lifecycle_marker("lifecycle-exit-seal", handle, marker.0, marker.1);
+    ProcessTerminationClaim::Won
+}
+
+/// Returns the pending exit status stashed by a deferred exec exit or first
+/// terminal claimant, if not yet consumed or published.
+pub fn pending_exit_status_of(process_id: u64) -> Option<i32> {
+    let table = PROCESS_TABLE.lock();
+    let index = table.find_pid_slot(process_id, |_| true)?;
+    table.slots[index].object.as_deref()?.pending_exit_status
+}
+
+/// Takes the preserved pending exit status for the exact process generation.
+pub(in crate::multitask) fn take_pending_exit_status_for_handle(
+    handle: ProcessHandle,
+    process_id: u64,
+) -> Option<i32> {
+    let mut table = PROCESS_TABLE.lock();
+    let object = table.lookup_object_mut(handle)?;
+    if object.process_id != process_id || object.aborted || object.exit_status_published {
+        return None;
+    }
+    object.pending_exit_status.take()
+}
+
+/// Records that an `exec` `exit_pending` termination won the process claim
+/// inside `kernel-ps` and owes running the unified compat finalizer once.
+pub(in crate::multitask) fn mark_exec_exit_finalizer_owed_for_handle(
+    handle: ProcessHandle,
+    process_id: u64,
+) -> bool {
+    let mut table = PROCESS_TABLE.lock();
+    let Some(object) = table.lookup_object_mut(handle) else {
+        return false;
+    };
+    if object.process_id != process_id || object.aborted || object.exit_status_published {
+        return false;
+    }
+    object.exec_exit_finalizer_owed = true;
+    true
+}
+
+/// Atomically resolves terminal exit-status custody for the exact `Turn::last()`
+/// task.
+///
+/// Returns `(exit_wait_status, exec_exit_finalizer_owed)`:
+/// - `exec_exit_finalizer_owed == true`: an `exec` `exit_pending` claim won
+///   inside `kernel-ps` with no compat caller, so the cleanup worker must run
+///   the unified finalizer once using the returned status.
+/// - `object.exiting == true` (without `exec_exit_finalizer_owed`): another
+///   claimant (`exit_group`, fault seal, `SIGKILL`, or foreign terminate) owns
+///   status and finalization, so a racing `ExitedWithStatus` fallback is
+///   suppressed.
+/// - `object.exiting == false`: unclaimed last-thread `SYS_exit` or
+///   `NtTerminateThread`; the returned status is claimed once by cleanup.
+pub(in crate::multitask) fn take_terminal_exit_custody_for_handle(
+    handle: ProcessHandle,
+    process_id: u64,
+    reason_status: Option<i32>,
+) -> (Option<i32>, bool) {
+    let mut table = PROCESS_TABLE.lock();
+    let Some(object) = table.lookup_object_mut(handle) else {
+        return (reason_status, false);
+    };
+    if object.process_id != process_id || object.aborted || object.exit_status_published {
+        return (None, false);
+    }
+    if object.exec_exit_finalizer_owed {
+        object.exec_exit_finalizer_owed = false;
+        return (
+            Some(object.pending_exit_status.take().or(reason_status).unwrap_or(0)),
+            true,
+        );
+    }
+    if object.exiting {
+        return (None, false);
+    }
+    (reason_status, false)
+}
+
+/// Preserves `status` on `pending_exit_status` only if no status, fault seal,
+/// or abort has already claimed this exact process generation.
+pub(in crate::multitask) fn set_pending_exit_status_if_absent(
+    handle: ProcessHandle,
+    process_id: u64,
+    status: i32,
+) -> bool {
+    let mut table = PROCESS_TABLE.lock();
+    let Some(object) = table.lookup_object_mut(handle) else {
+        return false;
+    };
+    if object.process_id != process_id
+        || object.aborted
+        || object.exit_status_published
+        || object.fault_termination.is_some()
+        || object.pending_exit_status.is_some()
+    {
+        return false;
+    }
+    object.pending_exit_status = Some(status);
+    true
+}
+
+/// Whether an exec transaction currently holds `handle`.
+pub(in crate::multitask) fn is_exec_in_progress_for_handle(handle: ProcessHandle) -> bool {
+    let table = PROCESS_TABLE.lock();
+    table
+        .lookup_object(handle)
+        .is_some_and(|object| object.exec_in_progress)
+}
+
+/// Checks whether a newly spawned, un-activated process may be aborted.
+pub(in crate::multitask) fn can_abort_process_for_handle(
+    handle: ProcessHandle,
+    process_id: u64,
+) -> bool {
+    let table = PROCESS_TABLE.lock();
+    table.lookup_object(handle).is_some_and(|object| {
+        object.process_id == process_id
+            && !object.exec_in_progress
+            && !object.exec_state_staged
+            && !object.exiting
+            && object.exit_status.is_none()
+            && object.thread_count == 1
+    })
+}
+
+/// Marks a newly spawned, un-activated process as aborted so it is never
+/// waitable, refuses exit-status publication, and is reclaimed immediately once
+/// its single thread detaches and service cleanup acknowledges it.
+pub(in crate::multitask) fn mark_process_aborted_for_handle(
+    handle: ProcessHandle,
+    process_id: u64,
+) -> bool {
+    let mut table = PROCESS_TABLE.lock();
+    let Some(slot) = table.slots.get_mut(handle.index()) else {
+        return false;
+    };
+    if slot.generation != handle.generation() {
+        return false;
+    }
+    let Some(object) = slot.object.as_deref_mut() else {
+        return false;
+    };
+    if object.process_id != process_id
+        || object.exec_in_progress
+        || object.exec_state_staged
+        || object.exiting
+        || object.exit_status.is_some()
+        || object.thread_count != 1
+    {
+        return false;
+    }
+    let Some(transaction_id) = allocate_lifecycle_transaction_id() else {
+        return false;
+    };
+    object.lifecycle_transaction_id = transaction_id;
+    object.exiting = true;
+    object.aborted = true;
+    object.waited = true;
+    object.child_state_change = None;
+    object.exit_status = None;
+    object.pending_exit_status = None;
+    let mm_generation = object.mm_generation;
+    publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
+    drop(table);
+    super::vfork_wait::complete_vfork(process_id);
+    record_lifecycle_marker("lifecycle-spawn-abort", handle, mm_generation, transaction_id);
+    true
 }
 
 /// Record child state under the original census' physical process pin. The
@@ -1588,52 +1919,10 @@ pub(in crate::multitask) fn mark_process_exiting_for_handle(
 }
 
 fn mark_process_exiting_inner(process_id: u64, expected: Option<ProcessHandle>) -> Option<()> {
-    let mut table = PROCESS_TABLE.lock();
-    let index = if let Some(handle) = expected {
-        let slot = table.slots.get(handle.index())?;
-        if slot.generation != handle.generation()
-            || !slot
-                .object
-                .as_deref()
-                .is_some_and(|o| o.process_id == process_id)
-        {
-            return None;
-        }
-        handle.index()
-    } else {
-        table.find_pid_slot(process_id, |_| true)?
-    };
-    let handle = ProcessHandle::new(index, table.slots[index].generation);
-    let object = table.slots[index].object.as_deref_mut()?;
-    if object.exec_in_progress {
-        let first = !object.exit_pending;
-        if first {
-            object.pending_exit_transaction_id = Some(allocate_lifecycle_transaction_id()?);
-        }
-        object.exit_pending = true;
-        let marker = first.then_some((object.mm_generation, object.pending_exit_transaction_id?));
-        publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
-        drop(table);
-        if let Some((mm_generation, transaction_id)) = marker {
-            record_lifecycle_marker(
-                "lifecycle-exit-pending",
-                handle,
-                mm_generation,
-                transaction_id,
-            );
-        }
-        return None;
+    match try_claim_process_termination_inner(process_id, expected, None) {
+        ProcessTerminationClaim::Won | ProcessTerminationClaim::AlreadyTerminated => Some(()),
+        ProcessTerminationClaim::DeferredForExec | ProcessTerminationClaim::Missing => None,
     }
-    if !object.exiting {
-        object.lifecycle_transaction_id = allocate_lifecycle_transaction_id()?;
-    }
-    object.exiting = true;
-    let marker = (object.mm_generation, object.lifecycle_transaction_id);
-    publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
-    drop(table);
-    super::vfork_wait::complete_vfork(process_id);
-    record_lifecycle_marker("lifecycle-exit-seal", handle, marker.0, marker.1);
-    Some(())
 }
 
 /// Result of [`seal_fault_termination`].
@@ -1697,41 +1986,13 @@ pub(in crate::multitask) fn fault_termination_owner(
 /// transition. Resource owners use the `true` result to perform exactly-once
 /// service-side open-description teardown under concurrent exit_group calls.
 pub fn mark_process_exiting_once(process_id: u64) -> Option<bool> {
-    let mut table = PROCESS_TABLE.lock();
-    let index = table.find_pid_slot(process_id, |_| true)?;
-    let handle = ProcessHandle::new(index, table.slots[index].generation);
-    let object = table.slots[index].object.as_deref_mut()?;
-    if object.exec_in_progress {
-        let first = !object.exit_pending;
-        if first {
-            object.pending_exit_transaction_id = Some(allocate_lifecycle_transaction_id()?);
+    match try_claim_process_termination_inner(process_id, None, None) {
+        ProcessTerminationClaim::Won => Some(true),
+        ProcessTerminationClaim::AlreadyTerminated | ProcessTerminationClaim::DeferredForExec => {
+            Some(false)
         }
-        object.exit_pending = true;
-        let marker = first.then_some((object.mm_generation, object.pending_exit_transaction_id?));
-        publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
-        drop(table);
-        if let Some((mm_generation, transaction_id)) = marker {
-            record_lifecycle_marker(
-                "lifecycle-exit-pending",
-                handle,
-                mm_generation,
-                transaction_id,
-            );
-        }
-        return Some(false);
+        ProcessTerminationClaim::Missing => None,
     }
-    let first = !object.exiting;
-    if first {
-        object.lifecycle_transaction_id = allocate_lifecycle_transaction_id()?;
-    }
-    object.exiting = true;
-    let marker = first.then_some((object.mm_generation, object.lifecycle_transaction_id));
-    publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
-    drop(table);
-    if let Some((mm_generation, transaction_id)) = marker {
-        record_lifecycle_marker("lifecycle-exit-seal", handle, mm_generation, transaction_id);
-    }
-    Some(first)
 }
 
 pub fn is_process_exiting(process_id: u64) -> Option<bool> {
@@ -1777,7 +2038,7 @@ pub fn wait_for_child(
         };
         // Logical wait consumption is final even while references or threads
         // keep the physical process object alive for teardown.
-        if object.parent_process_id != Some(parent_process_id) || object.waited {
+        if object.parent_process_id != Some(parent_process_id) || object.waited || object.aborted {
             return false;
         }
         let pid = object.process_id;
@@ -1814,7 +2075,7 @@ pub fn wait_for_child(
 
     if target_pid > 0 {
         if let Some(index) = table.find_pid_slot(target_pid as u64, |object| {
-            object.parent_process_id == Some(parent_process_id) && !object.waited
+            object.parent_process_id == Some(parent_process_id) && !object.waited && !object.aborted
         }) {
             if let Some(slot) = table.slots.get_mut(index) {
                 let _ = check_slot(index, slot);
@@ -1842,6 +2103,9 @@ pub fn wait_for_child(
     }
 
     drop(table);
+    if queued_handle.is_some() {
+        super::kick_housekeeping();
+    }
     if let Some((handle, mm_generation, transaction_id)) = queued_identity {
         record_lifecycle_marker(
             "lifecycle-reap-queued",
@@ -1950,6 +2214,11 @@ pub fn reap_exited_processes() -> usize {
         }
     }
     kernel_mm::api::address_space::drain_retired_address_spaces(16);
+    if reaped > 0 {
+        super::resource_wait::notify_resource(
+            super::resource_wait::RES_PROCESS_SLOT | super::resource_wait::RES_JOB_PROCESS,
+        );
+    }
     reaped
 }
 
@@ -3224,5 +3493,192 @@ pub(crate) mod tests {
         detach_task(no_dispatcher_handle).expect("detach linux");
         assert_eq!(reap_exited_processes(), 2);
         assert_eq!(published_windows_exception_dispatcher(handle), None);
+    }
+
+    #[test]
+    fn aborted_child_reclaims_without_wait_refuses_status_and_releases_job_and_vfork_owner() {
+        use super::{
+            jobs, live_process_count, mark_process_aborted_for_handle, reserve_spawn_in, spawn,
+        };
+        let _isolation = isolate_process_table();
+
+        let job = jobs::job_create_child(jobs::ROOT_JOB).expect("child job");
+        let object_size = core::mem::size_of::<ProcessObject>() as u64;
+        jobs::job_set_kmem_process_limit(job, 2 * object_size).expect("kmem process limit");
+
+        let parent_spawn = reserve_spawn_in(Some(job)).expect("reserve parent");
+        let parent = spawn::publish_spawn(parent_spawn, 950_001, None, new_state()).expect("parent");
+        let parent_ref = retain_process(parent).expect("retain parent");
+        let vfork_local = parent_ref.with_state(|_, s| s.fork_clone_vfork_local(false, None));
+        drop(parent_ref);
+
+        let child_spawn = reserve_spawn_in(Some(job)).expect("reserve vfork child");
+        let child = spawn::publish_vfork_spawn(child_spawn, 950_002, 950_001, vfork_local)
+            .expect("publish vfork child");
+        assert_eq!(jobs::job_info(job).unwrap().usage_processes, 2);
+        assert_eq!(
+            jobs::job_kmem_info(job).unwrap().usage_process_object_bytes,
+            2 * object_size
+        );
+        assert!(super::super::vfork_wait::begin_vfork_wait(950_002, 950_001));
+        {
+            let table = super::PROCESS_TABLE.lock();
+            assert_eq!(table.lookup_object(parent).unwrap().mm_borrowers, 1);
+        }
+
+        // Wrong generation / wrong PID must fail without aborting.
+        let wrong_gen = ProcessHandle::new(child.index(), child.generation().wrapping_add(1));
+        assert!(!mark_process_aborted_for_handle(wrong_gen, 950_002));
+        assert!(!mark_process_aborted_for_handle(child, 950_999));
+
+        assert!(mark_process_aborted_for_handle(child, 950_002));
+        assert!(!mark_process_aborted_for_handle(child, 950_002));
+        assert!(super::super::vfork_wait::take_vfork_done(950_002, 950_001));
+        assert_eq!(note_process_exit_status(950_002, 0), Some(false));
+        assert!(matches!(
+            wait_for_child(950_001, 950_002, true, true),
+            WaitResult::NoMatchingChild
+        ));
+        assert!(matches!(
+            wait_for_child(950_001, -1, true, true),
+            WaitResult::NoMatchingChild
+        ));
+
+        // Parent is still alive, yet the aborted child reclaims immediately
+        // once its single thread detaches, refunding job limits and vfork borrower.
+        detach_task(child).expect("detach aborted child");
+        assert_eq!(reap_exited_processes(), 1);
+        assert_eq!(live_process_count(), 1);
+        assert_eq!(jobs::job_info(job).unwrap().usage_processes, 1);
+        assert_eq!(
+            jobs::job_kmem_info(job).unwrap().usage_process_object_bytes,
+            object_size
+        );
+        {
+            let table = super::PROCESS_TABLE.lock();
+            assert_eq!(table.lookup_object(parent).unwrap().mm_borrowers, 0);
+        }
+
+        detach_task(parent).expect("detach parent");
+        assert_eq!(reap_exited_processes(), 1);
+        assert_eq!(live_process_count(), 0);
+    }
+
+    #[test]
+    fn termination_claim_mutual_exclusion_and_status_write_once() {
+        use super::{
+            FaultSeal, ProcessTerminationClaim, mark_process_aborted_for_handle,
+            seal_fault_termination, try_claim_process_termination,
+            try_claim_process_termination_for_handle,
+        };
+        let _isolation = isolate_process_table();
+
+        // exit_group claim wins over fault seal, abort, and second claim.
+        let p1 = create_process(951_001, new_state()).expect("p1");
+        assert_eq!(
+            try_claim_process_termination(951_001, 42 << 8),
+            ProcessTerminationClaim::Won
+        );
+        assert_eq!(
+            try_claim_process_termination_for_handle(p1, 951_001, Some(9)),
+            ProcessTerminationClaim::AlreadyTerminated
+        );
+        assert_eq!(
+            seal_fault_termination(p1, 951_001, 951_001, 14),
+            FaultSeal::Lost
+        );
+        assert!(!mark_process_aborted_for_handle(p1, 951_001));
+        assert_eq!(super::pending_exit_status_of(951_001), Some(42 << 8));
+        assert_eq!(note_process_exit_status(951_001, 42 << 8), Some(true));
+        assert_eq!(note_process_exit_status(951_001, 9), Some(false));
+        detach_task(p1).expect("detach p1");
+
+        // Fault seal wins over exit_group claim and abort.
+        let p2 = create_process(951_002, new_state()).expect("p2");
+        assert_eq!(
+            seal_fault_termination(p2, 951_002, 951_002, 11),
+            FaultSeal::First
+        );
+        assert_eq!(
+            try_claim_process_termination(951_002, 0),
+            ProcessTerminationClaim::AlreadyTerminated
+        );
+        assert!(!mark_process_aborted_for_handle(p2, 951_002));
+        detach_task(p2).expect("detach p2");
+
+        // Abort wins over exit_group claim, fault seal, and note_process_exit_status.
+        let p3 = create_process(951_003, new_state()).expect("p3");
+        assert!(mark_process_aborted_for_handle(p3, 951_003));
+        assert_eq!(
+            try_claim_process_termination(951_003, 0),
+            ProcessTerminationClaim::AlreadyTerminated
+        );
+        assert_eq!(
+            seal_fault_termination(p3, 951_003, 951_003, 6),
+            FaultSeal::Lost
+        );
+        assert_eq!(note_process_exit_status(951_003, 0), Some(false));
+        detach_task(p3).expect("detach p3");
+
+        assert_eq!(reap_exited_processes(), 3);
+    }
+
+    #[test]
+    fn exec_in_progress_preserves_first_pending_exit_status_across_finalize_and_cancel() {
+        use super::{
+            ProcessTerminationClaim, cancel_exec_owned, finalize_exec_state, pending_exit_status_of,
+            stage_exec_state, take_pending_exit_status_for_handle, try_claim_process_termination,
+        };
+        let _isolation = isolate_process_table();
+
+        // Cancel path: first deferred status survives cancel_exec_owned.
+        let p1 = create_process(952_001, new_state()).expect("p1");
+        let res1 = begin_exec(p1).expect("exec1");
+        assert_eq!(
+            try_claim_process_termination(952_001, 15),
+            ProcessTerminationClaim::DeferredForExec
+        );
+        assert_eq!(
+            try_claim_process_termination(952_001, 9),
+            ProcessTerminationClaim::DeferredForExec
+        );
+        assert_eq!(pending_exit_status_of(952_001), Some(15));
+        let cancelled = cancel_exec_owned(res1).expect("cancel1");
+        assert!(cancelled.terminal());
+        assert_eq!(cancelled.pending_exit_status(), Some(15));
+        assert_eq!(pending_exit_status_of(952_001), Some(15));
+        assert_eq!(take_pending_exit_status_for_handle(p1, 952_001), Some(15));
+        assert_eq!(take_pending_exit_status_for_handle(p1, 952_001), None);
+        detach_task(p1).expect("detach p1");
+
+        // Finalize path: first deferred status survives finalize_exec_state.
+        let p2 = create_process(952_002, new_state()).expect("p2");
+        let res2 = begin_exec(p2).expect("exec2");
+        assert!(super::authorize_exec(res2));
+        let staged = stage_exec_state(
+            res2,
+            ProcessAddressSpace::empty_for_tests(),
+            crate::user::linux::LinuxProcessState::default(),
+            crate::user::linux::LinuxMemoryMapState::new(),
+            crate::user::linux::LinuxRuntimeProfile::new(),
+            "/new.elf",
+        )
+        .expect("stage2");
+        assert_eq!(
+            try_claim_process_termination(952_002, 7 << 8),
+            ProcessTerminationClaim::DeferredForExec
+        );
+        let finalized = finalize_exec_state(
+            staged,
+            crate::multitask::scheduler::exec_transaction::test_publication(res2, 0),
+        );
+        assert!(finalized.exit_pending());
+        assert_eq!(finalized.pending_exit_status(), Some(7 << 8));
+        assert_eq!(pending_exit_status_of(952_002), Some(7 << 8));
+        let (_, _, _, old_state) = finalized.into_parts();
+        drop(old_state);
+        detach_task(p2).expect("detach p2");
+
+        assert_eq!(reap_exited_processes(), 2);
     }
 }

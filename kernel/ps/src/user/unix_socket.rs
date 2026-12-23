@@ -47,7 +47,8 @@ use crate::user::handles::KernelHandle;
 use crate::user::linux as linux_abi;
 use crate::user::page_lease::PageLease;
 use crate::user::local_wait::{
-    self, LocalDescription, LocalReadiness, LocalRelease, LocalWaitable, LocalWake,
+    self, LocalDescription, LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWaitable,
+    LocalWake,
 };
 use crate::user::socket::{PassedHandle, SocketCredentials};
 
@@ -442,9 +443,40 @@ struct UnixSocketEndpoint {
 }
 
 impl Drop for UnixSocketEndpoint {
+    /// Safety net for a socket whose last strong reference vanished without a
+    /// final descriptor release. Unregisters from `local_wait`, removes any
+    /// namespace binding, and closes a connected channel side so the peer
+    /// observes EOF/`EPOLLHUP`. Skips locking if a spin lock is already held;
+    /// wakes cannot be published from drop glue, so normal paths must call
+    /// [`UnixSocketHandle::release_descriptor_reference_effects`] or
+    /// [`UnixSocketHandle::release_descriptor_reference`] first.
     fn drop(&mut self) {
-        if !self.description.is_closed() {
-            local_wait::unregister(self.description.token());
+        if self.description.is_closed()
+            || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+        {
+            return;
+        }
+        let token = self.description.token();
+        local_wait::unregister(token);
+        let (bound_key, old_role) = {
+            let mut state = self.state.lock();
+            (
+                state.bound_key.take(),
+                core::mem::replace(&mut state.role, EndpointRole::Unbound),
+            )
+        };
+        if let Some(key) = bound_key {
+            namespace_remove(&key, token);
+        }
+        if let EndpointRole::Connected { channel, side, .. } = old_role {
+            let messages = {
+                let mut ch = channel.state.lock();
+                ch.sides[side].closed = true;
+                ch.sides[side].queued_bytes = 0;
+                let _ = ch.sides[1 - side].bump_both();
+                core::mem::take(&mut ch.sides[side].recv_queue)
+            };
+            drop(messages);
         }
     }
 }
@@ -897,6 +929,19 @@ impl UnixSocketHandle {
         }
 
         (LocalRelease { last: true, wake }, drained)
+    }
+
+    /// Drops one descriptor-table reference and returns unified final-release
+    /// effects. Any unread `SCM_RIGHTS` or unaccepted sockets remain in
+    /// `LocalReleaseEffects::Final::drained` for iterative caller release.
+    pub fn release_descriptor_reference_effects(&self) -> LocalReleaseEffects {
+        let (release, drained) = self.release_descriptor_reference();
+        LocalReleaseEffects::from_local_release_with_drained(
+            release,
+            self.epoll_registered(),
+            self.token_id(),
+            drained,
+        )
     }
 
     pub fn bind(&self, addr: UnixAddress, key: UnixNamespaceKey) -> Result<(), UnixSocketError> {
@@ -2655,5 +2700,30 @@ mod tests {
         let err = a.try_send(b"after-close", Vec::new(), creds, None).unwrap_err();
         assert_eq!(err.0, UnixSocketError::ConnectionRefused);
         let _ = a.release_descriptor_reference();
+    }
+
+    #[test]
+    fn dropped_connected_and_bound_sockets_unregister_namespace_and_close_peer() {
+        let creds = test_creds(80);
+        let name = b"rustos-test-drop-safety".to_vec();
+        let key = UnixNamespaceKey::Abstract(name.clone());
+        let listener =
+            UnixSocketHandle::new(UnixSocketType::Stream, false, creds, None).unwrap();
+        let listener_token = listener.token_id();
+        listener
+            .bind(UnixAddress::Abstract(name), key.clone())
+            .unwrap();
+        drop(listener);
+        assert!(namespace_lookup(&key).is_none());
+        assert!(local_wait::readiness_of(listener_token).is_none());
+
+        let (a, b) =
+            UnixSocketHandle::new_pair(UnixSocketType::Stream, true, creds, None).unwrap();
+        let b_token = b.token_id();
+        drop(b);
+        assert!(local_wait::readiness_of(b_token).is_none());
+        assert_ne!(readiness(&a).events & linux_abi::EPOLLHUP, 0);
+        assert!(a.try_recv(16, false).unwrap().data.is_empty());
+        assert!(a.release_descriptor_reference_effects().is_final());
     }
 }
