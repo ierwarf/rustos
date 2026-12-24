@@ -104,7 +104,10 @@ pub(super) fn cancel_uncommitted_close(request: &NetdIpcRequest) {
 }
 
 fn cancel_close(replay: &Mutex<ReplayLog>, key: (u64, u64, u64)) {
-    let mut log = replay.lock().expect("ref replay cancellation lock");
+    let Ok(mut log) = replay.lock() else {
+        debug_line("netd: ref replay cancellation lock poisoned");
+        return;
+    };
     let entry = log.remove(&key).expect("reserved close replay record");
     assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
 }

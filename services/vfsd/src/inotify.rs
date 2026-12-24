@@ -646,8 +646,13 @@ impl Win32DirWatchRegistry {
             }
             let (action, rel) = watch.events.pop_front().unwrap();
             let name_bytes = rel.as_bytes();
+            let Ok(name_len) = u16::try_from(name_bytes.len()) else {
+                watch.events.clear();
+                watch.overflowed = false;
+                return Some((Vec::new(), true));
+            };
             out.extend_from_slice(&action.to_le_bytes());
-            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
             out.extend_from_slice(name_bytes);
         }
         Some((out, false))

@@ -422,14 +422,14 @@ fn refund_worker() {
                 // In-flight refunds keep their reserved slot and block token reuse.
                 let token = book
                     .lock()
-                    .expect("netd accounting lock")
+                    .unwrap_or_else(|p| p.into_inner())
                     .refunds
                     .front()
                     .copied();
                 refund_due = None;
                 if let Some(token) = token {
                     let success = release_if_funded(token).is_ok();
-                    book.lock().expect("netd accounting lock").settle(token, success);
+                    book.lock().unwrap_or_else(|p| p.into_inner()).settle(token, success);
                     refund_attempted = true;
                     if success {
                         refund_backoff = REFUND_BACKOFF_FIRST;
@@ -443,7 +443,7 @@ fn refund_worker() {
             }
         }
         let queued = match CLIENT.get() {
-            Some(Ok(book)) => book.lock().expect("netd accounting lock").client.ack_pending(),
+            Some(Ok(book)) => book.lock().unwrap_or_else(|p| p.into_inner()).client.ack_pending(),
             _ => 0,
         };
         let ack_attempted = ack.ready(Instant::now(), queued, batched);

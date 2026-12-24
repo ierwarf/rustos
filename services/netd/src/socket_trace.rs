@@ -134,6 +134,9 @@ pub(crate) fn end(status: i32) {
 fn emit(mut aggregate: Aggregate) {
     let mut lines = Vec::new();
     for ((kind, name), values) in &mut aggregate.columns {
+        if values.is_empty() {
+            continue;
+        }
         values.sort_unstable();
         let at = |q: usize| values[(values.len() * q / 100).min(values.len() - 1)];
         lines.push(format!(

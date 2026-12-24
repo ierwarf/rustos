@@ -255,6 +255,9 @@ impl DbusMessage {
             if pos + sig_len + 1 > fields_end {
                 return Err("truncated field signature body");
             }
+            if buf[pos + sig_len] != 0 {
+                return Err("unterminated field signature");
+            }
             let sig = std::str::from_utf8(&buf[pos..pos + sig_len]).map_err(|_| "bad sig")?;
             pos += sig_len + 1; // + NUL
             match (code, sig) {
@@ -281,6 +284,9 @@ impl DbusMessage {
                     if pos + len + 1 > fields_end {
                         return Err("truncated body signature text");
                     }
+                    if buf[pos + len] != 0 {
+                        return Err("unterminated body signature");
+                    }
                     msg.signature = std::str::from_utf8(&buf[pos..pos + len])
                         .map_err(|_| "bad body sig")?
                         .to_owned();
@@ -301,7 +307,14 @@ impl DbusMessage {
                         return Err("truncated g field");
                     }
                     let len = buf[pos] as usize;
-                    pos += 1 + len + 1;
+                    pos += 1;
+                    if pos + len + 1 > fields_end {
+                        return Err("truncated g field body");
+                    }
+                    if buf[pos + len] != 0 {
+                        return Err("unterminated g field");
+                    }
+                    pos += len + 1;
                 }
                 (_, "y") => {
                     if pos >= fields_end {
