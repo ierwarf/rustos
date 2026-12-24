@@ -1582,7 +1582,8 @@ impl VfsState {
             }
         };
         if self.proc_path_stat(request, &path, statx, follow, response) {
-            if require_dir && response.status == 0 && response.payload_len != 0 {
+            let min_len = if statx { 30 } else { 28 };
+            if require_dir && response.status == 0 && response.payload_len >= min_len {
                 let mode = if statx {
                     u16::from_ne_bytes(response.payload[28..30].try_into().unwrap()) as u32
                 } else {

@@ -49,7 +49,7 @@ pub(super) fn end(shard: usize) {
 pub(super) fn publish(token: u64, generation: u64, bits: Option<u32>, shard: usize) {
     let Some(arena) = ARENA.get() else { return };
     let index = wire::index(token);
-    let _writer = STRIPES[index % STRIPES.len()].lock().unwrap();
+    let _writer = STRIPES[index % STRIPES.len()].lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: index is bounded and Slot divides the page size. The anonymous
     // memfd starts zeroed, a valid representation for all atomic fields.
     let slot = unsafe { &*arena.0.add(wire::HEADER_BYTES).cast::<wire::Slot>().add(index) };

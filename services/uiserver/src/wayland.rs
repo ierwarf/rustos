@@ -269,7 +269,7 @@ impl VirglDmabufSpec {
     fn acquire_lease(&self, buffer: wl_buffer::WlBuffer) -> Arc<VirglBufferLease> {
         // Attachments are created by the Wayland owner. Reuse an existing lease
         // even when the same wl_buffer is attached to another surface.
-        let mut active = self.lease.lock().unwrap();
+        let mut active = self.lease.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(lease) = active.upgrade() {
             return lease;
         }

@@ -40,7 +40,7 @@ pub(super) fn publish(token: u64, value: Option<i32>) {
 pub(super) fn publish_bound(token: u64, value: Option<i32>, name: [u8; 8]) {
     let Some(arena) = ARENA.get() else { return };
     let index = wire::index(token);
-    let _writer = STRIPES[index % STRIPES.len()].lock().unwrap();
+    let _writer = STRIPES[index % STRIPES.len()].lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: the sealed, permanently pinned region contains exactly SLOTS
     // aligned slots. Zero-filled pages are valid for all atomic words.
     let slot = unsafe { &*arena.0.cast::<wire::Slot>().add(index) };

@@ -609,7 +609,7 @@ pub(super) fn map_range_error(error: storage_core::file_io::RangeError) -> i32 {
 /// sink that carries the acceptance evidence, so logging them turns a normal
 /// probe into evidence loss. Genuine faults still get a line.
 fn open_metadata_errno_is_routine(errno: i32) -> bool {
-    errno == ENOENT || block::is_transient_storage_not_ready(errno)
+    errno == ENOENT || errno == EEXIST || block::is_transient_storage_not_ready(errno)
 }
 
 pub(super) fn credentials(request: &VfsIpcRequest, real: bool) -> vfsd::permissions::Credentials {
@@ -1227,7 +1227,7 @@ impl VfsState {
                                 }
                                 if !open_metadata_errno_is_routine(errno) {
                                     debug_line(&format!(
-                                        "vfsd: open failed stage=metadata errno={errno} path={path}"
+                                        "vfsd: open failed stage=mount-open errno={errno} path={path}"
                                     ));
                                 }
                             })?;
@@ -1249,7 +1249,7 @@ impl VfsState {
                         }
                         if !open_metadata_errno_is_routine(errno) {
                             debug_line(&format!(
-                                "vfsd: open failed stage=metadata errno={errno} path={path}"
+                                "vfsd: open failed stage=mount-open errno={errno} path={path}"
                             ));
                         }
                     })?;

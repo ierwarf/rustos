@@ -32,12 +32,12 @@ impl<T> WorkerQueue<T> {
     }
 
     pub(crate) fn pop(&self) -> T {
-        let mut items = self.items.lock().unwrap();
+        let mut items = self.items.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(item) = items.pop_front() {
                 return item;
             }
-            items = self.available.wait(items).unwrap();
+            items = self.available.wait(items).unwrap_or_else(|p| p.into_inner());
         }
     }
 

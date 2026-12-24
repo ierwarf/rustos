@@ -196,7 +196,7 @@ pub(crate) fn record_input_loop(
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.input_loops = window.input_loops.saturating_add(1);
     window.input_loop_micros = window
         .input_loop_micros
@@ -226,7 +226,7 @@ pub(crate) fn record_wayland_motion(elapsed: Duration) {
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.wayland_motion_calls = window.wayland_motion_calls.saturating_add(1);
     window.wayland_motion_micros = window
         .wayland_motion_micros
@@ -254,7 +254,7 @@ pub(crate) fn record_input_health(
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.input_last_age_millis = window.input_last_age_millis.max(input_last_age_millis);
     record_input_counter_sample(&mut window, input_drops, input_slow, input_errors);
     window.cursor_x = cursor_x;
@@ -270,7 +270,7 @@ pub(crate) fn record_runtime_refresh(elapsed: Duration) {
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.runtime_refresh_calls = window.runtime_refresh_calls.saturating_add(1);
     window.runtime_refresh_micros = window
         .runtime_refresh_micros
@@ -281,7 +281,7 @@ pub(crate) fn record_console_refresh(elapsed: Duration, changed: bool) {
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.console_refresh_calls = window.console_refresh_calls.saturating_add(1);
     if changed {
         window.console_refresh_changed = window.console_refresh_changed.saturating_add(1);
@@ -301,7 +301,7 @@ pub(crate) fn record_present(
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     if full {
         window.full_presents = window.full_presents.saturating_add(1);
         window.full_render_micros = window
@@ -336,7 +336,7 @@ pub(crate) fn record_wayland_dispatch(sample: WaylandDispatchSample) {
     if !enabled() || (sample.slices == 0 && !sample.ready_poll_failed) {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     accumulate_wayland_dispatch(&mut window, &sample);
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn record_input_to_submit(elapsed: Duration) {
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.its_count = window.its_count.saturating_add(1);
     window.its_micros_sum = window.its_micros_sum.saturating_add(duration_micros(elapsed));
     window.its_micros_max = window.its_micros_max.max(duration_micros(elapsed));
@@ -380,7 +380,7 @@ pub(crate) fn record_snapshot(sample: SnapshotSample) {
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     let snap = &mut window.snap;
     snap.jobs = snap.jobs.saturating_add(1);
     snap.full_jobs = snap.full_jobs.saturating_add(u64::from(sample.full));
@@ -399,7 +399,7 @@ pub(crate) fn record_snapshot_map(elapsed: Duration) {
     if !enabled() {
         return;
     }
-    window().lock().unwrap().snap.map.add(elapsed);
+    window().lock().unwrap_or_else(|p| p.into_inner()).snap.map.add(elapsed);
 }
 
 /// A separate, short record so the stage split fits one debugcon chunk and the
@@ -428,7 +428,7 @@ pub(crate) fn record_backpressure_retry() {
     if !enabled() {
         return;
     }
-    let mut window = window().lock().unwrap();
+    let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
     window.throttle_spins = window.throttle_spins.saturating_add(1);
 }
 
@@ -438,7 +438,7 @@ pub(crate) fn maybe_emit() {
     }
 
     let (line, snapshot_line) = {
-        let mut window = window().lock().unwrap();
+        let mut window = window().lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let started_at = window.started_at.get_or_insert(now);
         let elapsed = now.duration_since(*started_at);

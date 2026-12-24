@@ -39,8 +39,8 @@ pub const DVM_GPU_FRAME_TARGET_US: u32 = 16_667;
 /// Kept distinct from `DVM_GPU_FRAME_TARGET_US` (16,667 us) and the UI
 /// input-to-present performance gate (50,000 us) so transient host GPU or
 /// virglrenderer contention spikes (e.g. WebGL2 execbuffers) do not kill the
-/// display compositor while genuine GPU hangs still terminate within 500 ms.
-pub const DVM_GPU_RENDER_MAX_BUDGET_US: u32 = 500_000;
+/// display compositor while genuine GPU hangs still terminate within 2 s.
+pub const DVM_GPU_RENDER_MAX_BUDGET_US: u32 = 2_000_000;
 /// The first `DVM_GPU_COLD_SUBMIT_COUNT` submissions of a context epoch
 /// (`submit_value <= count`; submit values are strictly sequential from 1)
 /// compile host shaders and fault in host GPU state, and on a loaded host

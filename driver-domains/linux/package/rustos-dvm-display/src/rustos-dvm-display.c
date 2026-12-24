@@ -3486,8 +3486,14 @@ fail:
             atomic_load_explicit(&completion_worker.completed_tail,
                                  memory_order_acquire) <
                 atomic_load_explicit(&completion_worker.head,
-                                     memory_order_acquire))
+                                     memory_order_acquire)) {
             frame_in_flight = 1;
+        } else if (display.setup_stage != NULL &&
+                   strcmp(display.setup_stage, "gpu-frame-render-budget") == 0) {
+            /* Both in_fence (GPU render) and out_fence (KMS flip) already signaled
+             * and were closed before the budget check rejected the frame. */
+            frame_in_flight = 0;
+        }
         errno = relay_errno;
     }
     relay_log("rustos-dvm-display: gpu-compositor offline frames=%llu stage=%s "

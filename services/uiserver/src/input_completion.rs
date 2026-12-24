@@ -239,7 +239,7 @@ static COLLECTOR: Mutex<Collector> = Mutex::new(Collector::new());
 
 pub(crate) fn input(now: Instant, events: u64, x: u32, y: u32) {
     if crate::acceptance_profile::input_completion_enabled() {
-        COLLECTOR.lock().unwrap().input(now, events, x, y);
+        COLLECTOR.lock().unwrap_or_else(|p| p.into_inner()).input(now, events, x, y);
     }
 }
 
@@ -260,19 +260,19 @@ pub(crate) fn submitted(
 
 pub(crate) fn completed(ticket: Option<Ticket>, receipt: DvmReceipt) {
     if let Some(ticket) = ticket {
-        COLLECTOR.lock().unwrap().complete(ticket, Instant::now(), receipt);
+        COLLECTOR.lock().unwrap_or_else(|p| p.into_inner()).complete(ticket, Instant::now(), receipt);
     }
 }
 
 pub(crate) fn provider_lost() {
     if crate::acceptance_profile::input_completion_enabled() {
-        COLLECTOR.lock().unwrap().provider_lost();
+        COLLECTOR.lock().unwrap_or_else(|p| p.into_inner()).provider_lost();
     }
 }
 
 pub(crate) fn health(drops: u64, errors: u64) {
     if crate::acceptance_profile::input_completion_enabled() && (drops != 0 || errors != 0) {
-        COLLECTOR.lock().unwrap().failed += 1;
+        COLLECTOR.lock().unwrap_or_else(|p| p.into_inner()).failed += 1;
     }
 }
 
@@ -284,7 +284,7 @@ pub(crate) fn maybe_emit(handoff_ready: bool) -> bool {
         return false;
     }
     let snapshot = {
-        let mut collector = COLLECTOR.lock().unwrap();
+        let mut collector = COLLECTOR.lock().unwrap_or_else(|p| p.into_inner());
         if !collector.ready() {
             return false;
         }

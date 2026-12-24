@@ -28,7 +28,7 @@ pub(crate) fn read_ready_input(fd: &OwnedFd, events: &mut [InputEvent]) -> Resul
         return Ok(bytes / size_of::<InputEvent>());
     }
 
-    read_linux_evdev(fd, events, &mut input_translation_state().lock().unwrap())
+    read_linux_evdev(fd, events, &mut input_translation_state().lock().unwrap_or_else(|p| p.into_inner()))
 }
 
 fn read_linux_evdev(fd: i32, events: &mut [InputEvent], state: &mut InputTranslationState) -> Result<usize, i32> {
