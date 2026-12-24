@@ -87,6 +87,7 @@ mod bulk_read_worker;
 mod clean_cache;
 mod futex_park;
 mod fsync_lane;
+mod read_lane;
 mod lane_threads;
 mod lookup_lane;
 mod devmgrd;
@@ -608,6 +609,54 @@ fn serve(endpoint: u64, mut state: VfsState) {
                                 rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES,
                             )
                         }
+                    }
+                } else if request.op == rustos_user_abi::syscall::VFS_IPC_OP_PREAD64 && admitted {
+                    // Stateless regular-file reads needing `storaged` I/O run
+                    // on `read_lane` outside `VFS_STORAGE` so they cannot stall
+                    // unrelated metadata or open requests behind them.
+                    if let Some((len, plan)) = state.plan_pread64_offload(request) {
+                        match read_lane::submit(read_lane::ReadJob {
+                            reply_cap,
+                            request: *request,
+                            len,
+                            plan,
+                        }) {
+                            Ok(()) => Served::Settled(0),
+                            Err(job) => {
+                                let small = request.wants_small_read_reply();
+                                let response = reset_vfs_response_slot(request.op, small);
+                                // SAFETY: the receive owner alone uses this slot.
+                                let reply = unsafe { &mut *response };
+                                let mut readahead_buf = alloc::vec::Vec::new();
+                                match state_storage::execute_pread_plan_once(
+                                    job.plan,
+                                    &mut reply.payload[..job.len],
+                                    &mut readahead_buf,
+                                ) {
+                                    Ok(Some(read)) => {
+                                        reply.payload_len = read as u32;
+                                        reply.value = read as u64;
+                                    }
+                                    Ok(None) => {
+                                        reply.payload[..job.len].fill(0);
+                                        reply.status = EAGAIN;
+                                    }
+                                    Err(errno) => {
+                                        reply.payload[..job.len].fill(0);
+                                        reply.status = errno;
+                                    }
+                                }
+                                Served::Reply(response.cast::<u8>(), vfs_reply_len(request, reply))
+                            }
+                        }
+                    } else {
+                        let small = request.wants_small_read_reply() || request.wants_exact_control_reply();
+                        let response = reset_vfs_response_slot(request.op, small);
+                        // SAFETY: the receive owner reset the slot after draining
+                        // earlier turns. No worker can touch it.
+                        let reply = unsafe { &mut *response };
+                        state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), reply);
+                        Served::Reply(response.cast::<u8>(), vfs_reply_len(request, reply))
                     }
                 } else {
                     turn = control_profile::Turn::begin(request);

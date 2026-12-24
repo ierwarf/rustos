@@ -434,31 +434,26 @@ fn read_source_chunk(source: &mut BulkReadSource, pos: u64, out: &mut [u8]) -> R
             mount_generation,
         } => {
             let want = out.len().min(BULK_READ_LOCKED_CHUNK_BYTES);
-            let mut storage = lock_vfs_storage();
-            storage.invalidate_caches_if_remounted();
-            if storage.mount_generation != *mount_generation {
-                return Err(EAGAIN);
-            }
-            if let Some(Ok(node)) = vfsd::proc_fs::lookup(path.as_str(), *pid) {
-                if vfsd::proc_fs::is_virtual_file(node) {
-                    return storage.read_proc_file_into(node, pos, &mut out[..want]);
+            {
+                let mut storage = lock_vfs_storage();
+                storage.invalidate_caches_if_remounted();
+                if storage.mount_generation != *mount_generation {
+                    return Err(EAGAIN);
                 }
             }
-            if let Some(file) = vfsd::proc_fs::sys_virtual_file(path.as_str()) {
-                return storage.read_sys_file_into(file, path.as_str(), pos, &mut out[..want]);
-            }
-            match storage.read_file_slice_into_with_drain(path.as_str(), *file_len, pos, &mut out[..want], false) {
-                Ok(Some(read)) => Ok(read),
-                Ok(None) => {
-                    drop(storage);
-                    let _drain = storage_owner::lock_drain_gate();
-                    let mut storage = storage_owner::lock_vfs_storage();
-                    storage
-                        .read_file_slice_into_with_drain(path.as_str(), *file_len, pos, &mut out[..want], true)
-                        .map(|opt| opt.expect("drain_held=true must finish bulk read"))
-                }
-                Err(errno) => Err(errno),
-            }
+            let mut readahead_buf = Vec::new();
+            super::state_storage::read_open_path_unlocked(
+                0,
+                path.as_str(),
+                *file_len,
+                *pid,
+                0,
+                false,
+                false,
+                pos,
+                &mut out[..want],
+                &mut readahead_buf,
+            )
         }
     }
 }

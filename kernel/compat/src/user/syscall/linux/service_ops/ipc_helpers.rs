@@ -1235,12 +1235,14 @@ mod ipc_helpers_audit_tests {
     fn only_the_fsync_barrier_is_answered_by_a_lane_worker() {
         use rustos_user_abi::syscall::{
             VFS_IPC_OP_FSYNC, VFS_IPC_OP_GETDENTS64, VFS_IPC_OP_NEWFSTATAT, VFS_IPC_OP_OPENAT,
-            VFS_IPC_OP_PWRITE64, VFS_IPC_OP_STATX,
+            VFS_IPC_OP_PREAD64, VFS_IPC_OP_PWRITE64, VFS_IPC_OP_STATX,
         };
-        // Fsync barriers are completed by a vfsd lane worker, so only the
-        // queued transport is admissible.
-        assert_eq!(vfs_reply_authority(VFS_IPC_OP_FSYNC), ipc_ops::ReplyAuthority::Detachable);
-        assert!(!vfs_reply_authority(VFS_IPC_OP_FSYNC).admits_rendezvous());
+        // Fsync barriers and stateless PREAD64 reads may be completed by a
+        // vfsd lane worker, so only the queued transport is admissible.
+        for op in [VFS_IPC_OP_FSYNC, VFS_IPC_OP_PREAD64] {
+            assert_eq!(vfs_reply_authority(op), ipc_ops::ReplyAuthority::Detachable);
+            assert!(!vfs_reply_authority(op).admits_rendezvous());
+        }
         // Everything else, including GETDENTS64/STATX/NEWFSTATAT, keeps the
         // audited receive-thread discipline and may rendezvous.
         for op in [
@@ -1566,11 +1568,16 @@ fn vfs_response_needs_reconciliation(request: &VfsIpcRequest, status: i32) -> bo
         || !matches!(errno, 0 | LINUX_EBADF | LINUX_ESTALE | LINUX_EBUSY)
 }
 
-/// Who may complete a vfsd reply. Only `FSYNC` barriers are handed to a reply
-/// lane worker and must use the queued (`Detachable`) transport. Every other
-/// operation keeps vfsd's audited receive-thread discipline and may rendezvous.
+/// Who may complete a vfsd reply. `FSYNC` barriers and stateless `PREAD64`
+/// reads may be handed to a reply lane worker and must use the queued
+/// (`Detachable`) transport. Every other operation keeps vfsd's audited
+/// receive-thread discipline and may rendezvous.
 fn vfs_reply_authority(op: u16) -> ipc_ops::ReplyAuthority {
-    if op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC {
+    if matches!(
+        op,
+        rustos_user_abi::syscall::VFS_IPC_OP_FSYNC
+            | rustos_user_abi::syscall::VFS_IPC_OP_PREAD64
+    ) {
         ipc_ops::ReplyAuthority::Detachable
     } else {
         ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_VFSD)

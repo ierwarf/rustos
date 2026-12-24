@@ -655,6 +655,44 @@ impl VfsState {
         }
     }
 
+    /// Admits a stateless `VFS_IPC_OP_PREAD64` for off-thread execution on
+    /// `read_lane`. Returns `None` for refusals, inotify-watched files, `/proc`,
+    /// `/sys`, tmpfs, dirty keys, and in-memory cache hits so the receive owner
+    /// answers those immediately inline.
+    pub(super) fn plan_pread64_offload(
+        &self,
+        request: &VfsIpcRequest,
+    ) -> Option<(usize, super::state_storage::PreadPlan)> {
+        if self.request_refusal(request).is_some() || self.inotify.total_watch_count() != 0 {
+            return None;
+        }
+        let handle = self.handles.get(&request.remote_id)?;
+        if handle.kind != RemoteKind::File
+            || handle.node != 0
+            || handle.path.starts_with("/proc/")
+        {
+            return None;
+        }
+        let start = vfsd::cursor_sync::admit_regular_file_read_offset(Some(request.arg0)).ok()?;
+        let len = request.arg1.min(VFS_IPC_PAYLOAD_CAPACITY as u64) as usize;
+        if len == 0 {
+            return None;
+        }
+        let sequential = request.arg2 == rustos_user_abi::syscall::VFS_PREAD_HINT_SEQUENTIAL;
+        let plan = super::state_storage::plan_pread_offload_target(
+            handle.mount_id,
+            handle.path.as_str(),
+            handle.len,
+            request.pid,
+            request.remote_id,
+            sequential,
+            start,
+            len,
+        )
+        .ok()??;
+        Some((len, plan))
+    }
+
     /// Validates and plans a `VFS_IPC_OP_BULK_READ` on the receive owner under
     /// one short `VFS_STORAGE` hold so the transient worker can execute the
     /// multi-hundred-KiB transfer without head-of-line blocking `serve()`.
