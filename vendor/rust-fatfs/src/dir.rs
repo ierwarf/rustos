@@ -565,9 +565,14 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             self.fs.free_cluster_chain(n)?;
         }
         // free long and short name entries
+        self.mark_slots_deleted(e.offset_range)?;
+        Ok(())
+    }
+
+    fn mark_slots_deleted(&self, offset_range: (u64, u64)) -> Result<(), Error<IO::Error>> {
         let mut stream = self.stream.clone();
-        stream.seek(SeekFrom::Start(e.offset_range.0))?;
-        let num = ((e.offset_range.1 - e.offset_range.0) / u64::from(DIR_ENTRY_SIZE)) as usize;
+        stream.seek(SeekFrom::Start(offset_range.0))?;
+        let num = ((offset_range.1 - offset_range.0) / u64::from(DIR_ENTRY_SIZE)) as usize;
         for _ in 0..num {
             let mut data = DirEntryData::deserialize(&mut stream)?;
             trace!("removing dir entry {:?}", data);
@@ -576,6 +581,143 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
             data.serialize(&mut stream)?;
         }
         Ok(())
+    }
+
+    /// Removes a regular file at a verified directory-stream offset without
+    /// rescanning the directory from offset 0.
+    ///
+    /// Returns `Ok(false)` without mutating media if `offset` does not match a
+    /// live regular file named `name`, allowing callers to fall back to
+    /// [`Dir::remove`].
+    pub fn remove_file_at(&self, offset: u64, name: &str) -> Result<bool, Error<IO::Error>> {
+        if offset % u64::from(DIR_ENTRY_SIZE) != 0 || matches!(name, "." | "..") {
+            return Ok(false);
+        }
+        let Some(e) = self.entry_at(offset)? else {
+            return Ok(false);
+        };
+        if e.offset_range.0 != offset || !e.is_file() || !e.eq_name(name) {
+            return Ok(false);
+        }
+        if let Some(n) = e.first_cluster() {
+            self.fs.free_cluster_chain(n)?;
+        }
+        self.mark_slots_deleted(e.offset_range)?;
+        Ok(true)
+    }
+
+    /// Atomically replaces an existing regular file at `dst_offset` in `dst_dir`
+    /// with the regular file at `src_offset` in `self`, keeping `dst`'s existing
+    /// LFN/SFN slots and short name intact.
+    ///
+    /// Ordering: overwrites `dst`'s SFN slot first, marks `src`'s slots deleted,
+    /// then frees `dst`'s previous cluster chain. Returns `Ok(false)` without
+    /// mutating media if either verified offset does not match.
+    pub fn replace_file_entry_in_place(
+        &self,
+        src_offset: u64,
+        src_name: &str,
+        dst_dir: &Dir<IO, TP, OCC>,
+        dst_offset: u64,
+        dst_name: &str,
+    ) -> Result<bool, Error<IO::Error>> {
+        if src_offset % u64::from(DIR_ENTRY_SIZE) != 0
+            || dst_offset % u64::from(DIR_ENTRY_SIZE) != 0
+            || matches!(src_name, "." | "..")
+            || matches!(dst_name, "." | "..")
+        {
+            return Ok(false);
+        }
+        let Some(src) = self.entry_at(src_offset)? else {
+            return Ok(false);
+        };
+        if src.offset_range.0 != src_offset || !src.is_file() || !src.eq_name(src_name) {
+            return Ok(false);
+        }
+        let Some(dst) = dst_dir.entry_at(dst_offset)? else {
+            return Ok(false);
+        };
+        if dst.offset_range.0 != dst_offset || !dst.is_file() || !dst.eq_name(dst_name) {
+            return Ok(false);
+        }
+        if src.is_same_entry(&dst) {
+            return Ok(false);
+        }
+        let old_dst_cluster = dst.first_cluster();
+        let src_cluster = src.first_cluster();
+        let new_dst_sfn = src.data.replaced_into(&dst.data);
+        {
+            let mut disk = self.fs.disk.borrow_mut();
+            disk.seek(SeekFrom::Start(dst.entry_pos))?;
+            new_dst_sfn.serialize(&mut *disk)?;
+        }
+        self.mark_slots_deleted(src.offset_range)?;
+        if let Some(old_cluster) = old_dst_cluster {
+            if Some(old_cluster) != src_cluster {
+                self.fs.free_cluster_chain(old_cluster)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Moves a regular file from a verified `src_offset` in `self` to a
+    /// pre-allocated free slot `dst_start_pos` in `dst_dir` using a caller-verified
+    /// short name, avoiding linear directory scans.
+    ///
+    /// The caller must hold the directory mutation lock and prove that `dst_name`
+    /// and `short_name` do not collide in `dst_dir` and that `dst_start_pos` has
+    /// enough contiguous free/end slots. Returns `Ok(None)` without mutating media
+    /// if `src_offset` does not match or overlaps `dst_start_pos`.
+    pub fn move_file_entry_at(
+        &self,
+        src_offset: u64,
+        src_name: &str,
+        dst_dir: &Dir<'a, IO, TP, OCC>,
+        dst_name: &str,
+        short_name: [u8; SFN_SIZE],
+        dst_start_pos: u64,
+    ) -> Result<Option<DirEntry<'a, IO, TP, OCC>>, Error<IO::Error>> {
+        if src_offset % u64::from(DIR_ENTRY_SIZE) != 0
+            || dst_start_pos % u64::from(DIR_ENTRY_SIZE) != 0
+            || matches!(src_name, "." | "..")
+            || matches!(dst_name, "." | "..")
+        {
+            return Ok(None);
+        }
+        let Some(src) = self.entry_at(src_offset)? else {
+            return Ok(None);
+        };
+        if src.offset_range.0 != src_offset || !src.is_file() || !src.eq_name(src_name) {
+            return Ok(None);
+        }
+        validate_long_name(dst_name)?;
+        let lfn_utf16 = Self::encode_lfn_utf16(dst_name);
+        #[cfg(feature = "lfn")]
+        let slot_count = LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), 0).len() as u64 + 1;
+        #[cfg(not(feature = "lfn"))]
+        let slot_count = 1u64;
+        let Some(dst_end_pos) = dst_start_pos.checked_add(slot_count * u64::from(DIR_ENTRY_SIZE)) else {
+            return Ok(None);
+        };
+        if self.dir_cluster_key() == dst_dir.dir_cluster_key()
+            && dst_start_pos < src.offset_range.1
+            && src.offset_range.0 < dst_end_pos
+        {
+            return Ok(None);
+        }
+        let raw_entry = src.data.renamed(short_name);
+        let mut stream = dst_dir.stream.clone();
+        stream.seek(io::SeekFrom::Start(dst_start_pos))?;
+        #[cfg(feature = "lfn")]
+        {
+            let lfn_chsum = lfn_checksum(raw_entry.name());
+            for lfn_entry in LfnEntriesGenerator::new(lfn_utf16.as_ucs2_units(), lfn_chsum) {
+                lfn_entry.serialize(&mut stream)?;
+            }
+        }
+        let created = Self::finish_write_entry(&dst_dir.fs, stream, dst_start_pos, raw_entry, lfn_utf16)?;
+        self.mark_slots_deleted(src.offset_range)?;
+        Ok(Some(created))
     }
 
     /// Renames or moves existing file or directory.

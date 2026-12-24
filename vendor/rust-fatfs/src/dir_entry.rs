@@ -169,6 +169,16 @@ impl DirFileEntryData {
         sfn_entry
     }
 
+    /// Replaces `dst`'s file payload/metadata with `self` while preserving
+    /// `dst`'s on-disk 8.3 short name and NT case flags (`reserved_0`) so
+    /// existing LFN checksums and 8.3 casing remain intact in place.
+    pub(crate) fn replaced_into(&self, dst: &Self) -> Self {
+        let mut sfn_entry = self.clone();
+        sfn_entry.name = dst.name;
+        sfn_entry.reserved_0 = dst.reserved_0;
+        sfn_entry
+    }
+
     pub(crate) fn name(&self) -> &[u8; SFN_SIZE] {
         &self.name
     }

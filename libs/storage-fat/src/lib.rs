@@ -1620,6 +1620,108 @@ impl<D: BlockDevice> FatVolume<D> {
         Ok(())
     }
 
+    /// Drops any cached `DirEntrySnapshot` for an existing indexed entry whose
+    /// SFN metadata was overwritten in place (same name, short name, and slot).
+    pub(crate) fn invalidate_indexed_entry_snapshot(
+        &self,
+        cluster_key: u32,
+        exact_name: &str,
+        begin_offset: u64,
+    ) {
+        let mut dev = self.device.lock();
+        let Some(index) = dev.dir_index.get_mut(&cluster_key) else {
+            return;
+        };
+        if index.scan_only {
+            dev.dir_index.remove(&cluster_key);
+            return;
+        }
+        let mut lower_stack = [0_u8; 64];
+        let mut lower_owned = None;
+        let lower = lowercase_ascii_into(exact_name, &mut lower_stack, &mut lower_owned);
+        match index.entries.get_mut(lower) {
+            Some(entry) if entry.begin_offset == begin_offset => {
+                entry.snapshot = None;
+            }
+            _ => {
+                dev.dir_index.remove(&cluster_key);
+            }
+        }
+    }
+
+    /// Plans an O(1) indexed directory insertion for `dst_name` when `dst_cluster`
+    /// has a complete ASCII-covering `CachedDirIndex` proving `dst_name` is absent.
+    pub(crate) fn plan_indexed_file_insert<'a>(
+        &self,
+        dst_dir: &InnerDir<'a, D>,
+        dst_cluster: u32,
+        dst_name: &str,
+    ) -> Result<Option<([u8; 11], Option<usize>, u64, u32)>, FatError> {
+        if !dst_name.is_ascii() {
+            return Ok(None);
+        }
+        let needed_slots = (dst_name.encode_utf16().count().div_ceil(13) as u32).saturating_add(1);
+        let dev = self.device.lock();
+        match dev.dir_index.get(&dst_cluster) {
+            Some(index)
+                if index.proves_ascii_absence(dst_name)
+                    && index.entries.len() < MAX_DIR_INDEX_ENTRIES_PER_DIR =>
+            {
+                let sfn = dst_dir.generate_short_name_with(dst_name, |cand| {
+                    index.has_sfn_collision(cand)
+                })?;
+                let free_run_idx = index
+                    .free_runs
+                    .iter()
+                    .position(|&(_, count)| count >= needed_slots);
+                let start_pos = match free_run_idx {
+                    Some(idx) => index.free_runs[idx].0,
+                    None => index.end_pos,
+                };
+                Ok(Some((sfn, free_run_idx, start_pos, needed_slots)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Commits a previously planned indexed directory insertion after media write.
+    pub(crate) fn commit_indexed_file_insert(
+        &self,
+        dst_cluster: u32,
+        free_run_idx: Option<usize>,
+        needed_slots: u32,
+        exact_name: &str,
+        short_str: &str,
+        short_name: [u8; 11],
+        start_offset: u64,
+        end_offset: u64,
+    ) {
+        let mut dev = self.device.lock();
+        if let Some(index) = dev.dir_index.get_mut(&dst_cluster) {
+            if index.scan_only {
+                dev.dir_index.remove(&dst_cluster);
+                return;
+            }
+            match free_run_idx {
+                Some(idx) if idx < index.free_runs.len() => {
+                    let (run_off, run_count) = index.free_runs[idx];
+                    if run_count == needed_slots {
+                        index.free_runs.swap_remove(idx);
+                    } else {
+                        index.free_runs[idx] = (
+                            run_off + u64::from(needed_slots) * 32,
+                            run_count - needed_slots,
+                        );
+                    }
+                }
+                _ => {
+                    index.end_pos = end_offset;
+                }
+            }
+            index.insert_entry(exact_name, short_str, short_name, start_offset, None);
+        }
+    }
+
     pub(crate) fn remove_indexed_entry(
         &self,
         cluster_key: u32,

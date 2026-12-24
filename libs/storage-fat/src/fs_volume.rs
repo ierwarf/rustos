@@ -551,6 +551,7 @@ impl<D: BlockDevice> FatVolume<D> {
         let src_exact = src_entry.file_name();
         let src_canon = append_canonical(&src_parent_canon, &src_exact);
         let src_slot = src_entry.dir_stream_start();
+        let src_end = src_entry.dir_stream_end();
         let src_sfn = src_entry.short_name_raw();
         drop(src_entry);
 
@@ -606,7 +607,8 @@ impl<D: BlockDevice> FatVolume<D> {
         };
         match dst_lookup {
             Ok(dst_entry) => {
-                let dst_canon = append_canonical(&dst_parent_canon, &dst_entry.file_name());
+                let dst_exact = dst_entry.file_name();
+                let dst_canon = append_canonical(&dst_parent_canon, &dst_exact);
                 if dst_canon == src_canon {
                     if no_replace {
                         return Err(FsError::AlreadyExists);
@@ -617,6 +619,9 @@ impl<D: BlockDevice> FatVolume<D> {
                     return Err(FsError::AlreadyExists);
                 }
                 let dst_is_dir = dst_entry.is_dir();
+                let dst_slot = dst_entry.dir_stream_start();
+                let dst_end = dst_entry.dir_stream_end();
+                let dst_sfn = dst_entry.short_name_raw();
                 drop(dst_entry);
                 if dst_is_dir && !src_is_dir {
                     return Err(FsError::IsADirectory);
@@ -624,10 +629,62 @@ impl<D: BlockDevice> FatVolume<D> {
                 if !dst_is_dir && src_is_dir {
                     return Err(FsError::NotADirectory);
                 }
-                if let Err(err) = dst_dir.remove(dst_name) {
+                if !src_is_dir && !dst_is_dir && dst_exact == dst_name {
+                    match src_dir.replace_file_entry_in_place(
+                        src_slot,
+                        src_name,
+                        &dst_dir,
+                        dst_slot,
+                        dst_name,
+                    ) {
+                        Ok(true) => {
+                            if let Err(err) = fs.flush_disk() {
+                                invalidate_mutation();
+                                return Err(map_fat_error(err));
+                            }
+                            self.remove_indexed_entry(
+                                src_cluster,
+                                &src_exact,
+                                src_slot,
+                                src_end,
+                                src_sfn,
+                            );
+                            self.invalidate_indexed_entry_snapshot(
+                                dst_cluster,
+                                &dst_exact,
+                                dst_slot,
+                            );
+                            return Ok(false);
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            invalidate_mutation();
+                            return Err(map_fat_error(err));
+                        }
+                    }
+                }
+                let removed = if !dst_is_dir {
+                    match dst_dir.remove_file_at(dst_slot, dst_name) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => dst_dir.remove(dst_name),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    dst_dir.remove(dst_name)
+                };
+                if let Err(err) = removed {
                     // The media may have changed before an I/O error.
                     invalidate_mutation();
                     return Err(map_fat_error(err));
+                }
+                if !dst_is_dir {
+                    self.remove_indexed_entry(
+                        dst_cluster,
+                        &dst_exact,
+                        dst_slot,
+                        dst_end,
+                        dst_sfn,
+                    );
                 }
             }
             Err(fatfs::Error::NotFound) => {
@@ -687,6 +744,58 @@ impl<D: BlockDevice> FatVolume<D> {
                 }
             }
             Err(err) => return Err(map_fat_error(err)),
+        }
+
+        if !src_is_dir {
+            if let Some((short_name, free_run_idx, start_pos, needed_slots)) = self
+                .plan_indexed_file_insert(&dst_dir, dst_cluster, dst_name)
+                .map_err(map_fat_error)?
+            {
+                match src_dir.move_file_entry_at(
+                    src_slot,
+                    src_name,
+                    &dst_dir,
+                    dst_name,
+                    short_name,
+                    start_pos,
+                ) {
+                    Ok(Some(entry)) => {
+                        if let Err(err) = fs.flush_disk() {
+                            invalidate_mutation();
+                            return Err(map_fat_error(err));
+                        }
+                        let new_exact = entry.file_name();
+                        let new_short_str = entry.short_file_name();
+                        let new_sfn = entry.short_name_raw();
+                        let new_start = entry.dir_stream_start();
+                        let new_end = entry.dir_stream_end();
+                        drop(entry);
+                        self.commit_indexed_file_insert(
+                            dst_cluster,
+                            free_run_idx,
+                            needed_slots,
+                            &new_exact,
+                            &new_short_str,
+                            new_sfn,
+                            new_start,
+                            new_end,
+                        );
+                        self.remove_indexed_entry(
+                            src_cluster,
+                            &src_exact,
+                            src_slot,
+                            src_end,
+                            src_sfn,
+                        );
+                        return Ok(false);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        invalidate_mutation();
+                        return Err(map_fat_error(err));
+                    }
+                }
+            }
         }
 
         let renamed = src_dir.rename(src_name, &dst_dir, dst_name);
@@ -1223,7 +1332,12 @@ impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {
         let short_name = entry.short_name_raw();
         let cluster_key = dir.dir_cluster_key();
         drop(entry);
-        if let Err(err) = dir.remove(child) {
+        let removed = match dir.remove_file_at(start_off, child) {
+            Ok(true) => Ok(()),
+            Ok(false) => dir.remove(child),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = removed {
             self.device.lock().dir_index.remove(&cluster_key);
             return Err(map_fat_error(err));
         }
@@ -2421,5 +2535,57 @@ mod tests {
         let mut oversized = Vec::from(FAT_SYMLINK_MAGIC);
         oversized.extend_from_slice(too_long.as_bytes());
         assert_eq!(parse_fat_symlink_payload(&oversized), None);
+    }
+
+    #[test]
+    fn rename_replace_in_place_updates_content_and_preserves_dir_index() {
+        let vol = FatVolume::new(format_disk(512, 8192, 0x2026_1225)).unwrap();
+        vol.mkdir("prof").unwrap();
+        vol.write_at("prof/Preferences", 0, b"old-longer-payload-0123456789").unwrap();
+        vol.write_at("prof/Preferences.tmp", 0, b"new-short").unwrap();
+
+        // Warm dir_index and populate snapshot on destination.
+        let old_meta = FsVolume::metadata(&vol, "prof/Preferences").unwrap();
+        assert_eq!(old_meta.len, 29);
+
+        let moved_dir = vol
+            .rename_detailed("prof/Preferences.tmp", "prof/Preferences", true, false)
+            .unwrap();
+        assert!(!moved_dir);
+
+        // Source is gone, destination has the new payload, and dir_index stays warm.
+        assert_eq!(FsVolume::metadata(&vol, "prof/Preferences.tmp"), Err(FsError::NotFound));
+        let new_meta = FsVolume::metadata(&vol, "prof/Preferences").unwrap();
+        assert_eq!(new_meta.len, 9);
+        let mut buf = [0u8; 16];
+        let n = vol.read_at("prof/Preferences", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"new-short");
+        assert!(!vol.device.lock().dir_index.is_empty());
+    }
+
+    #[test]
+    fn rename_case_replace_and_cross_dir_move_preserve_dir_index() {
+        let vol = FatVolume::new(format_disk(512, 8192, 0x2026_1226)).unwrap();
+        vol.mkdir("a").unwrap();
+        vol.mkdir("b").unwrap();
+        vol.write_at("a/Target.TXT", 0, b"old").unwrap();
+        vol.write_at("a/stage.tmp", 0, b"updated").unwrap();
+        let _ = FsVolume::metadata(&vol, "a/Target.TXT").unwrap();
+        let _ = FsVolume::read_dir(&vol, "b").unwrap();
+
+        // Case-only spelling change on replacement updates on-disk spelling.
+        vol.rename_detailed("a/stage.tmp", "a/target.txt", true, false).unwrap();
+        let entries = FsVolume::read_dir(&vol, "a").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "target.txt");
+
+        // Cross-directory non-replacing move keeps both indices warm.
+        vol.rename_detailed("a/target.txt", "b/final-long-filename.dat", true, false)
+            .unwrap();
+        assert_eq!(FsVolume::metadata(&vol, "a/target.txt"), Err(FsError::NotFound));
+        let mut buf = [0u8; 16];
+        let n = vol.read_at("b/final-long-filename.dat", 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"updated");
+        assert!(vol.device.lock().dir_index.len() >= 2);
     }
 }
