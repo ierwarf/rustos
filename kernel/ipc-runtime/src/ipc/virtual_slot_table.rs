@@ -279,6 +279,7 @@ impl VirtualTable {
         self.reset_retired(&mut slot, idx);
         Ok((
             FastEndpointRollback {
+                request_spill: None,
                 receiver_task_id,
                 scheduling_context,
             },

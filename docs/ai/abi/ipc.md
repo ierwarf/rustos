@@ -135,12 +135,26 @@ allocation loan and do not bind or walk user pages. This snapshot permits IPC
 identity/owner checks only, never user-memory access. Exec/exit/stale-slot
 refusals remain mandatory; diagnostic PID/TID publications are not authority.
 
-A rendezvous frame carries up to one maximum IPC message (64 KiB) each way: the
-inline 256-byte images plus an owned spill for the rest. Spill metadata is
-stored inline in the reply frame; only the byte vectors require fallible
-allocations, rather than a second infallible `Box::new` on an OOM-sensitive
-Ring0 path. A caller's declared reply
-capacity above that is clamped. An unfused `REPLY` holds its caller's wake until
+A rendezvous frame carries up to one maximum IPC message (64 KiB) each way.
+Messages above the 256-byte inline image use one shared **ownership slot**,
+not shared user memory. `RequestReady` holds the entire request payload;
+`RequestTaken` has moved it to the receiver; only then can `ResponseReady`
+hold the entire response. A large user CALL copies once into a fallibly reserved pooled payload while
+validating the full declared reply range under the same retained-MM access
+(`copy_from_retained_user_uninit_and_validate_write`). Refusal before
+publication leaves it with the sender; only exact `RequestReady` rollback
+returns it for queued retry, reusing the fixed absolute service deadline
+without renewing it (`UserCall::Queue`). A receiver that
+already took the request forbids resubmission. REPLY and fused REPLY_RECV
+move their snapshot only after checking the live reply, receiver, state and
+capacity. A non-rendezvous reply retains that snapshot for process-authorized
+queued completion. Borrowed spills are prepared outside slot locks. A larger
+declared reply capacity is still preflighted in full but capped for transport.
+
+After a blocking receive resumes, a non-enrolling take checks the addressed
+frame and the priority queue under one endpoint guard. It cannot consume an
+owner notification. A miss still arms the exact wait and rechecks under the
+endpoint guard before blocking. Capacity refusals preserve the request. An unfused `REPLY` holds its caller's wake until
 the same task's next blocking receive (or its next syscall or scheduler entry).
 
 The transport still owns its existing fixed frame, but short request/response
@@ -225,11 +239,43 @@ no cell/epoch state to refine.
   capability, so a late executor reply fails typed (`-EINVAL`/`-EPIPE`, which
   `rustos_svc_runtime::ipc::reply_detached` reports as `ReplyOutcome::CallerGone`,
   not an error). A call site that does not choose gets the service default
-  (`ReplyAuthority::service_default`: vfsd and loaderd `ReceiveThread`,
-  every other service `Detachable`). `syscalld`'s fork lane (`PROCD_OP_FORK`,
-  legacy `procd_op_is_slow` wire constants) is `Detachable`. Standalone
-  `procd` is retired.
+  (`ReplyAuthority::service_default`: `VFSD`, `LOADERD`, `STORAGED`, `INPUTD`,
+  `ROOTD`, and `UISERVER` default to `ReceiveThread`; `VFSD` explicitly overrides
+  `FSYNC` and cold `LIBRARY_READ` to `Detachable`). Services with mixed inline
+  and worker-delegated operations choose `ReplyAuthority` per call:
+  - `LINUX_SYSCALLD`: `ReceiveThread` except `fork_lane`, `file_map`, and
+    non-eligible `Win32CompatBulkHeader` ops (`PROCD_OP_FORK`, legacy
+    `procd_op_is_slow` wire constants; standalone `procd` is retired).
+  - `NETD`: `netd_reply_authority` for byte-only ops and
+    `netd_prepared_socket_reply_authority` for prepared-handle ops (non-ICMP
+    `SOCKET` and nonblocking `ACCEPT` use `ReceiveThread` when
+    `netd_release_lane_clear()`, aligned to `closes.len() < CLOSES_PER_TURN`
+    (8); ICMP `SOCKET` and blocking `ACCEPT` stay `Detachable`).
+  - `DEVMGRD`: `devmgrd_ioctl_reply_authority` uses shared
+    `devmgrd_ioctl_delegates_to_worker` (`libs/rustos-user-abi/src/syscall.rs`);
+    `authorize_render_open` / `release_render_lease` use `ReceiveThread`; `OPEN`
+    (`SYS_RUSTOS_IPC_REPLY_WITH_HANDLES`), `app_buffers`, and the 7 delegated
+    ioctls stay `Detachable`.
+  - `SESSIOND` (`runtimed`): `sessiond_reply_authority` keeps
+    `SPAWN_WIN32_CHILD`, `ACTIVATE_CHILD`, and waitable console
+    `READ`/`GRAPH_READINESS` (`arg1 != 0`) `Detachable`; other ops use
+    `ReceiveThread`.
+  - `PAGERD` blocks in `pager_rendezvous::fault_wait` and only polls its generic
+    endpoint with `try_recv`; `INITD` owns only a notification endpoint; neither
+    is in `service_replies_on_receive_thread`.
+  Rendezvous frames also carry optional `prepared_reply_handles`
+  (`FastCallFrame`, taken via `take_fast_endpoint_response_with_handles` /
+  `api::endpoint::take_fast_response_with_handles`). `bind_prepared_reply_handles_for_process`
+  binds onto a `RequestTaken` fast frame (rejecting virtual tokens cleanly and
+  retaining caller handles on failure); `take_fast_endpoint_response_inline<N>`
+  refuses (`BufferTooSmall`) without retiring when prepared handles are attached;
+  and `cancel_endpoint_call_with_transfers` / `cancel_endpoint_calls_for_task`
+  reclaim attached handles on caller cancellation/exit.
   Rendezvous calls skip the Job `IpcMessage` charge, as other fast calls do.
+- Idle server workers parked in `EndpointObject::waiting_receivers` are pushed
+  to the front (`push_front`, LIFO) so sequential calls keep hitting the
+  warmest paired worker on the same CPU; queued requests in `pending_messages`
+  and `pending_system_messages` remain strictly FIFO.
 - A user-created endpoint and every reply capability queued through it are
   owned by the creating **process**, not a single creating task. Any worker in
   that process may receive/reply; a different process must receive `EPERM`

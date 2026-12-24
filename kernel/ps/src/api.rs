@@ -44,7 +44,8 @@ pub use crate::multitask::{
     current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows,
     current_user_process_identity, current_user_process_thread_count, current_user_stack_state,
     current_user_thread_id, current_user_wait_binding, current_windows_exception_dispatcher,
-    demote_current_user_task_to_user_class, pre_admit_user_workload_domain,
+    demote_current_user_task_to_user_class, enter_netd_maint_domain,
+    pre_admit_netd_maint_domain, pre_admit_user_workload_domain,
     drain_scheduler_runtime_profile, endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process,
     exec_user_process_by_pid, exec_user_process_by_pid_checked, exit_current_user_process,
     exit_current_user_task, exit_current_user_task_with_status,
@@ -180,9 +181,10 @@ pub fn expedite_pending_device_irq_reschedule() {
 }
 
 pub use crate::multitask::{
-    housekeeping_kicked, kick_housekeeping, kick_service_cleanup, register_housekeeping_task,
+    housekeeping_kicked, kick_housekeeping, kick_netd_close, kick_service_cleanup,
+    netd_close_kicked, register_housekeeping_task, register_netd_close_task,
     register_pager_refill_task, register_service_cleanup_task, service_cleanup_kicked,
-    take_housekeeping_kick, take_pager_refill_kick,
+    take_housekeeping_kick, take_netd_close_kick, take_pager_refill_kick,
     take_service_cleanup_kick, task_slot_available,
 };
 pub use crate::multitask::{register_child_waiter, unregister_child_waiter, wake_child_waiters};

@@ -49,6 +49,7 @@ pub(in crate::multitask::scheduler) fn prepare_grant(slot: usize, cpu: usize) ->
                 if let Some((domain_slot, cause)) =
                     scheduling_runtime::published_domain_refusal_cause(stamp, cpu, now_ns)
                 {
+                    super::latch_domain_budget_refusal_domain(stamp.scheduling_domain);
                     super::latch_domain_budget_refusal(slot, domain_slot, cause);
                 }
                 return None;

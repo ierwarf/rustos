@@ -17,6 +17,7 @@ use super::kick_slot::KickSlot;
 
 static HOUSEKEEPING: KickSlot = KickSlot::new();
 static SERVICE_CLEANUP: KickSlot = KickSlot::new();
+static NETD_CLOSE: KickSlot = KickSlot::new();
 // Delivery bookkeeping only; the MM reserve's own bit remains sole demand.
 // In particular, clearing this slot never consumes a frame refill request.
 static PAGER_REFILL: KickSlot = KickSlot::new();
@@ -29,6 +30,11 @@ pub fn register_housekeeping_task() {
 /// Called by the dedicated Ring3 service-cleanup task itself, before its first pass.
 pub fn register_service_cleanup_task() {
     SERVICE_CLEANUP.register(super::current_task_id().unwrap_or(0));
+}
+
+/// Called by the dedicated deferred `netd`-reference close task itself, before its first pass.
+pub fn register_netd_close_task() {
+    NETD_CLOSE.register(super::current_task_id().unwrap_or(0));
 }
 
 /// The normal-context reserve producer owns this wake target from boot.
@@ -71,6 +77,13 @@ pub fn kick_service_cleanup() {
 pub fn kick_housekeeping() {
     kick_housekeeping_executor();
     kick_service_cleanup();
+}
+
+/// Marks deferred `netd` reference close work ready and wakes the `netd`-close task.
+pub fn kick_netd_close() {
+    if let Some(id) = NETD_CLOSE.arm_and_target() {
+        let _ = super::wake_task(id);
+    }
 }
 
 /// Ensures the registered housekeeping task is awake, brought to the active
@@ -116,6 +129,15 @@ pub fn take_service_cleanup_kick() -> bool {
     SERVICE_CLEANUP.take_kick()
 }
 
+pub fn netd_close_kicked() -> bool {
+    NETD_CLOSE.is_kicked()
+}
+
+/// Consumes the `netd`-close kick; the caller scans for work afterwards.
+pub fn take_netd_close_kick() -> bool {
+    NETD_CLOSE.take_kick()
+}
+
 #[cfg(test)]
 mod tests {
     use super::KickSlot;
@@ -157,5 +179,17 @@ mod tests {
             .0;
         assert!(exec_body.contains("HOUSEKEEPING.arm_and_target()"));
         assert!(!exec_body.contains("SERVICE_CLEANUP"));
+        assert!(!exec_body.contains("NETD_CLOSE"));
+        assert!(!kick_body.contains("kick_netd_close()"));
+        let netd_body = source
+            .split_once("pub fn kick_netd_close() {")
+            .expect("kick_netd_close")
+            .1
+            .split_once('}')
+            .expect("closing brace")
+            .0;
+        assert!(netd_body.contains("NETD_CLOSE.arm_and_target()"));
+        assert!(!netd_body.contains("SERVICE_CLEANUP"));
+        assert!(!netd_body.contains("HOUSEKEEPING"));
     }
 }

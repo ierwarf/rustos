@@ -14,10 +14,16 @@ pub(super) fn clear(slot: usize) {
 /// Adds one settled execution interval to the slot's CPU time.
 ///
 /// Only the execution owner settles an interval, so there is one writer per
-/// slot; the reader is that same task, so a plain add is exact.
+/// slot; the reader is that same task, so a plain load+store avoids a locked
+/// read-modify-write while keeping Release publication for readers.
 pub(in crate::multitask) fn charge(slot: usize, elapsed_ns: u64) {
+    if elapsed_ns == 0 {
+        return;
+    }
     if let Some(task) = task_table::try_get(slot) {
-        task.settled_cpu_ns.fetch_add(elapsed_ns, Ordering::AcqRel);
+        let prev = task.settled_cpu_ns.load(Ordering::Relaxed);
+        task.settled_cpu_ns
+            .store(prev.wrapping_add(elapsed_ns), Ordering::Release);
     }
 }
 

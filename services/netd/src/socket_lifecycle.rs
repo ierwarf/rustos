@@ -143,12 +143,12 @@ pub(super) fn handle_socket_in(
             Err(errno) => return errno,
         };
         socket_trace::stamp("token");
-        // Charge the *calling process Job* before publishing a socket
-        // identity. No NetState lock is held over the rootd IPC.
-        if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid, request.deadline_ns) {
-            return errno;
+        // Avoid building an unbound socket when the direct custody book is
+        // already full; `begin_direct_charge` rechecks authoritatively before
+        // the fused charge+publish broker call.
+        if !provider_accounting::has_direct_capacity() {
+            return libc::ENOSPC;
         }
-        socket_trace::stamp("job");
         let initial_token = (request.arg2 != libc::IPPROTO_ICMP as u64
             && option_env!("RUSTOS_NETD_SEEDED_SOCKET_PUBLICATION") != Some("0")).then_some(token);
         let (result, initial_generation) = cluster.install_unpublished_inet(initial_token, |step| {
@@ -177,7 +177,7 @@ pub(super) fn handle_socket_in(
             if stack_was_live && matches!(transport, InetTransport::Tcp(_) | InetTransport::Udp(_)) {
                 state.suppress_local_work_wake();
             }
-            dir.insert_inet(token, 0);
+            dir.insert_inet_kind(token, 0, transport.is_datagram());
             state.inet_sockets.insert(
                 token,
                 InetSocket {
@@ -200,12 +200,12 @@ pub(super) fn handle_socket_in(
             Ok(())
         });
         if let Err(errno) = result {
-            let _ = provider_accounting::retire_final(token);
             return errno;
         }
+        // Fused Job charge + reply-bound socket publication in one broker call.
         // The shard guard owns any required worker signal.
-        let status = prepare_socket_publication_impl(
-            request, response, reply_cap, token, domain, 0, true, initial_generation,
+        let status = prepare_socket_publication_charged(
+            request, response, reply_cap, token, domain, 0, initial_generation,
         );
         socket_trace::stamp("publish");
         return status;
@@ -621,18 +621,7 @@ pub(super) fn handle_bind_in(cluster: &ShardCluster, request: &NetdIpcRequest) -
     };
     match loc {
         SocketLocation::Inet(shard_id) => {
-            let is_datagram = {
-                let state = cluster.lock_shard_quiet(shard_id);
-                let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
-                    return libc::EBADF;
-                };
-                inet.transport.is_datagram()
-            };
-            if is_datagram {
-                inet_datagram::bind_request_in_cluster(cluster, request)
-            } else {
-                inet_tcp::bind_tcp_in_cluster(cluster, request)
-            }
+            inet_datagram::bind_inet_request_in_cluster(cluster, shard_id, request)
         }
         SocketLocation::Netlink => netlink::handle_bind(request),
     }
@@ -692,17 +681,20 @@ pub(super) fn handle_connect(request: &NetdIpcRequest) -> i32 {
 }
 
 pub(super) fn handle_connect_in(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
-    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+    let Some((loc, kind)) = cluster.locate_socket_with_kind(request.socket_token) else {
         return libc::EBADF;
     };
     match loc {
         SocketLocation::Inet(shard_id) => {
-            let is_datagram = {
-                let state = cluster.lock_shard_quiet(shard_id);
-                let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
-                    return libc::EBADF;
-                };
-                inet.transport.is_datagram()
+            let is_datagram = match kind {
+                Some(is_datagram) => is_datagram,
+                None => {
+                    let state = cluster.lock_shard_quiet(shard_id);
+                    let Some(inet) = state.inet_sockets.get(&request.socket_token) else {
+                        return libc::EBADF;
+                    };
+                    inet.transport.is_datagram()
+                }
             };
             if is_datagram {
                 inet_datagram::connect_in_cluster(cluster, request)
@@ -928,6 +920,80 @@ fn prepare_socket_publication_impl(
     // The compat receiver verifies this token against the one transferred by
     // the kernel, then overwrites it with the fd it installed after a timely
     // reply take.  No numeric fd crosses this broker boundary.
+    response.value = socket_token;
+    0
+}
+
+/// Fuses direct client Job charging and reply-bound socket publication via
+/// `NET_BROKER_OP_PREPARE_SOCKET_CHARGED`. On any failure the kernel rolls back
+/// the Job charge, unbound transfer, and reserved ref, so `finish_direct_charge`
+/// drops the pending `Charging` entry before `discard_unpublished_socket_token`
+/// removes the local socket shell without issuing a refund.
+#[allow(clippy::too_many_arguments)]
+fn prepare_socket_publication_charged(
+    request: &NetdIpcRequest,
+    response: &mut NetdIpcResponse,
+    reply_cap: u64,
+    socket_token: u64,
+    accepted_domain: u64,
+    accepted_type: u64,
+    initial_generation: Option<u64>,
+) -> i32 {
+    if reply_cap == 0 || socket_token == 0 || request.pid == 0 {
+        discard_unpublished_socket_token(socket_token);
+        return libc::EINVAL;
+    }
+    if let Err(errno) = request_deadline_remaining_ns_at(
+        request,
+        rustos_svc_runtime::syscall::monotonic_nanos(),
+    ) {
+        discard_unpublished_socket_token(socket_token);
+        return errno;
+    }
+    if let Err(errno) = provider_accounting::begin_direct_charge(socket_token) {
+        discard_unpublished_socket_token(socket_token);
+        return errno;
+    }
+    socket_trace::stamp("job_prepare");
+    let publication = NetBrokerPrepareSocketPublication {
+        version: NET_BROKER_SOCKET_PUBLICATION_VERSION,
+        reply_cap,
+        caller_pid: request.pid,
+        socket_token,
+        operation: request.op as u64,
+        domain: accepted_domain,
+        socket_type: socket_publication_type(request, accepted_type),
+        protocol: request.arg2,
+        ..NetBrokerPrepareSocketPublication::default()
+    };
+    let args = RustosNetBrokerArgs {
+        process_id: request.pid,
+        op: rustos_user_abi::syscall::NET_BROKER_OP_PREPARE_SOCKET_CHARGED,
+        reserved0: 0,
+        reserved1: 0,
+        arg0: (&publication as *const NetBrokerPrepareSocketPublication) as u64,
+        arg1: initial_generation.unwrap_or(0),
+        arg2: 0,
+        arg3: 0,
+        arg4: 0,
+        arg5: 0,
+    };
+    let raw = syscall1(
+        SYS_RUSTOS_NET_BROKER,
+        (&args as *const RustosNetBrokerArgs) as u64,
+    );
+    socket_trace::stamp("job_rpc");
+    let charge_result = if raw < 0 {
+        Err(last_errno())
+    } else if raw == 0 {
+        Err(libc::EPROTO)
+    } else {
+        Ok(raw as u64)
+    };
+    if let Err(errno) = provider_accounting::finish_direct_charge(socket_token, charge_result) {
+        discard_unpublished_socket_token(socket_token);
+        return errno;
+    }
     response.value = socket_token;
     0
 }

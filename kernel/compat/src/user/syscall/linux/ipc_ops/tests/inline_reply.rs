@@ -48,7 +48,17 @@ fn inline_wait_has_two_polls_and_one_transport_independent_park() {
     let entry = source.split("fn syscall_linux_rustos_ipc_call_with_timeout(").nth(1).unwrap()
         .split("fn try_fast_ipc_call(").next().unwrap();
     assert!(!entry.contains("timeout_ms == SERVICE_IPC_TIMEOUT_MS"));
-    assert!(entry.contains(".min(call_deadline)"));
+    assert!(entry.contains("UserCall::Queue { request, deadline }"));
+    assert!(!entry.contains("copy_payload_from_user("), "fallback must reuse the snapshot");
+    assert!(!entry.contains("service_reply_deadline_for_authorized_service("),
+        "fallback must not renew the service budget");
+    let preflight = source.split("fn try_fast_ipc_call(").nth(1).unwrap()
+        .split("pub(super) struct FastCallResponse").next().unwrap();
+    let deadline = preflight.find(".min(call_deadline)").unwrap();
+    let attempt = preflight.find("try_fast_ipc_call_bytes::<").unwrap();
+    let retry = preflight.find("Ok(UserCall::Queue { request, deadline })").unwrap();
+    assert!(deadline < attempt && attempt < retry);
+    assert!(preflight.contains("copy_from_retained_user_uninit_and_validate_write("));
     let receive = source.split("fn recv_with_sender_blocking_prepared_inner<const N: usize>(")
         .nth(1).unwrap().split("fn recv_endpoint_once(").next().unwrap();
     let commit = receive.find("let committed = match").unwrap();

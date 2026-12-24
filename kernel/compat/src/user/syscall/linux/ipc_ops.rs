@@ -65,7 +65,7 @@ pub(super) use subject::{
 };
 
 use kernel_ipc_runtime::api::{
-    EndpointCallPriority, KernelEndpointHandle, KernelReplyHandle, KernelTransferredHandle,
+    EndpointCallPriority, FastBytes, KernelEndpointHandle, KernelReplyHandle, KernelTransferredHandle,
 };
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock, work_budget};
 
@@ -91,7 +91,6 @@ const SLOW_IPC_THRESHOLD_MS: u64 = 10;
 // owners. Counters and milestones retain the aggregate evidence.
 const MAX_SLOW_IPC_LOGS_PER_SECOND: usize = 1;
 const SERVICE_IPC_TIMEOUT_MS: u64 = rustos_user_abi::performance::IPC_BULK_DATA_HARD_LIMIT_MS;
-const IPC_FAST_CALL_LIVE: bool = true;
 use rustos_user_abi::performance::IPC_RECEIVE_REPORT_MAX_ADDRESS_SPACE_BINDS as MAX_RECEIVE_BINDS;
 use rustos_user_abi::syscall::{ServiceCapability, ServiceCapabilitySet};
 use super::broker_ops::service_policy_ops;
@@ -1767,34 +1766,19 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
             reply_ptr,
             reply_capacity
         );
-        let mut cycle_mark = phase_mark();
         let call_deadline = service_ipc_deadline_after(timeout_ms);
-        // Bounded and ordinary calls use the same retained-MM validation and
-        // absolute-deadline wait. A shorter budget is not a transport restriction.
-        if IPC_FAST_CALL_LIVE
-            && request_len_usize <= kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES
-        {
-            note_fast_ipc(IpcFastCounter::AdmissionAttempt);
-            match try_fast_ipc_call(
-                endpoint,
-                request_ptr,
-                request_len_usize,
-                reply_ptr,
-                reply_capacity,
-                timeout_ms,
-                call_deadline,
-                &retained_mm,
-                authorized_service_id,
-            )? {
-                Some(response_len) => return Ok(response_len as u64),
-                None => note_fast_ipc(IpcFastCounter::AdmissionFallback),
-            }
-            cycle_mark = phase_mark();
-        }
         let start_ticks = crate::arch::rtc::ticks();
-        let request = copy_payload_from_user(request_ptr, request_len)?;
+        note_fast_ipc(IpcFastCounter::AdmissionAttempt);
+        let (request, reply_deadline) = match try_fast_ipc_call(
+            endpoint, request_ptr, request_len_usize, reply_ptr, declared_reply_capacity,
+            timeout_ms, call_deadline, &retained_mm, authorized_service_id,
+        )? {
+            UserCall::Completed(len) => return Ok(len as u64),
+            UserCall::Queue { request, deadline } => (request, deadline),
+        };
+        note_fast_ipc(IpcFastCounter::AdmissionFallback);
+        let mut cycle_mark = phase_mark();
         let request_len_bytes = request.len();
-        cycle_mark = charge_phase(IpcCallPhase::CopyRequest, cycle_mark);
         // The fast path validates the reply range before the request is
         // published; the queued path must too, or the service executes the request
         // and the caller then fails with EFAULT/EINVAL for a bad output buffer.
@@ -1811,14 +1795,6 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
             request_len_bytes
         );
         let copy_ticks = crate::arch::rtc::ticks();
-        // Sample the endpoint binding before enqueue. A provider restart after the
-        // call is queued cannot replace the caller's wire end with a new relative
-        // reply budget.
-        let reply_deadline = service_reply_deadline_for_authorized_service(
-            authorized_service_id,
-            request.as_slice(),
-            timeout_ms,
-        ).min(call_deadline);
         if reply_deadline_expired(reply_deadline) {
             return Err(LINUX_ETIMEDOUT);
         }
@@ -1852,86 +1828,97 @@ fn syscall_linux_rustos_ipc_call_with_timeout(
     })())
 }
 
+/// A retry carries the exact user snapshot and absolute service deadline.
+/// Never fetch user bytes again or renew a shorter service budget on rollback.
+enum UserCall {
+    Completed(usize),
+    Queue { request: kernel_ipc_runtime::api::EndpointPayload, deadline: Deadline },
+}
+
 fn try_fast_ipc_call(
     endpoint: KernelEndpointHandle,
     request_ptr: u64,
     request_len: usize,
     reply_ptr: u64,
-    reply_capacity: u64,
+    declared_capacity: usize,
     timeout_ms: u64,
     call_deadline: Deadline,
     retained_mm: &multitask::RetainedCurrentUserAddressSpace,
     authorized_service_id: Option<u64>,
-) -> Result<Option<usize>, i64> {
-    if request_len > kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES {
-        note_fast_ipc(IpcFastCounter::FallbackShape);
-        return Ok(None);
-    }
+) -> Result<UserCall, i64> {
+    use kernel_ipc_runtime::api::{EndpointPayload, PooledPayloadWriter};
+    let copy_mark = phase_mark();
     // No message exceeds `IPC_FAST_MAX_BYTES`, so a larger declared capacity can
     // never be filled: the frame needs no more than that, and the caller's range
     // is still validated at its full declared size below.
-    let declared_capacity = usize::try_from(reply_capacity).map_err(|_| LINUX_EINVAL)?;
     let reply_capacity = declared_capacity.min(kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES);
-    // Small requests stay on the stack; a larger one is staged in a buffer that
-    // lives only for this call (the frame then copies it into its own spill).
     let mut inline = [0_u8; kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES];
-    let mut staged = Vec::new();
-    let request: &mut [u8] = if request_len <= inline.len() {
-        &mut inline[..request_len]
-    } else {
-        if staged.try_reserve_exact(request_len).is_err() {
-            note_fast_ipc(IpcFastCounter::FallbackNoFrame);
-            return Ok(None);
-        }
-        staged.resize(request_len, 0);
-        staged.as_mut_slice()
-    };
-    if let Err(error) = usermem::copy_from_retained_user_and_validate_write(
-        retained_mm,
-        request_ptr,
-        request,
-        reply_ptr,
-        declared_capacity,
-    ) {
+    let mut spill = EndpointPayload::empty();
+    let rejected = |error| {
         note_fast_ipc(IpcFastCounter::CallerMmRejected);
-        return Err(user_pointer_error_to_linux_errno(error));
-    }
-    let request: &[u8] = request;
+        user_pointer_error_to_linux_errno(error)
+    };
+    let bytes = if request_len <= inline.len() {
+        let request = &mut inline[..request_len];
+        usermem::copy_from_retained_user_and_validate_write(
+            retained_mm, request_ptr, request, reply_ptr, declared_capacity,
+        ).map_err(rejected)?;
+        FastBytes::Borrowed(request)
+    } else {
+        let mut writer = PooledPayloadWriter::try_reserve(request_len)
+            .map_err(ipc_error_to_linux_errno)?
+            .ok_or(LINUX_EINVAL)?;
+        usermem::copy_from_retained_user_uninit_and_validate_write(
+            retained_mm, request_ptr, writer.spare_capacity_mut(), reply_ptr, declared_capacity,
+        ).map_err(rejected)?;
+        // SAFETY: success initialized the entire requested slice, not the class tail.
+        spill = EndpointPayload::from_pooled(unsafe { writer.finish() });
+        FastBytes::Moving(&mut spill)
+    };
+    let _ = charge_phase(IpcCallPhase::CopyRequest, copy_mark);
+    let request = bytes.as_slice();
     // A detached library read is completed by a VFS worker, not by
     // its receive thread. Never publish it as a task-owned rendezvous.
-    if authorized_service_id
+    let detached = authorized_service_id
         .and_then(|service| vfs_detached_library_deadline_ns(service, request))
-        .is_some()
-    {
-        return Ok(None);
-    }
-    let Some(response) =
-        try_fast_ipc_call_bytes::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
+        .is_some();
+    let deadline = service_reply_deadline_for_authorized_service(
+        authorized_service_id, request, timeout_ms,
+    ).min(call_deadline);
+    if !detached
+        && let Some(response) = try_fast_ipc_call_bytes::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
             endpoint,
             retained_mm.process_id(),
             retained_mm.thread_id(),
-            request,
+            bytes,
             reply_capacity,
-            service_reply_deadline_for_authorized_service(
-                authorized_service_id, request, timeout_ms,
-            ).min(call_deadline),
+            0,
+            deadline,
             None,
         )?
-    else {
-        return Ok(None);
-    };
-    if response.len != 0 {
-        usermem::write_retained_user_bytes(retained_mm, reply_ptr, response.data())
-            .map_err(user_pointer_error_to_linux_errno)?;
+    {
+        if response.len != 0 {
+            usermem::write_retained_user_bytes(retained_mm, reply_ptr, response.data())
+                .map_err(user_pointer_error_to_linux_errno)?;
+        }
+        return Ok(UserCall::Completed(response.len));
     }
-    Ok(Some(response.len))
+    let request = if request_len <= inline.len() {
+        EndpointPayload::try_from_slice(&inline[..request_len]).map_err(ipc_error_to_linux_errno)?
+    } else {
+        assert_eq!(spill.len(), request_len, "queued retry lost the request snapshot");
+        spill
+    };
+    Ok(UserCall::Queue { request, deadline })
 }
 
 pub(super) struct FastCallResponse<const N: usize> {
     len: usize,
     bytes: [u8; N],
     /// The whole response when it is larger than the inline image.
-    spill: Option<Vec<u8>>,
+    spill: Option<kernel_ipc_runtime::api::EndpointPayload>,
+    /// Broker-prepared descriptors delivered on a handle-capable rendezvous.
+    handles: Vec<KernelTransferredHandle>,
 }
 
 impl<const N: usize> FastCallResponse<N> {
@@ -1946,7 +1933,7 @@ impl<const N: usize> FastCallResponse<N> {
     /// once into an exact-length vector.
     fn into_vec(self) -> Vec<u8> {
         match self.spill {
-            Some(spill) => spill,
+            Some(spill) => spill.into_vec(),
             None => self.bytes[..self.len].to_vec(),
         }
     }
@@ -1956,8 +1943,9 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     endpoint: KernelEndpointHandle,
     caller_process_id: u64,
     task_id: u64,
-    request: &[u8],
+    mut request: FastBytes<'_>,
     reply_capacity: usize,
+    handle_capacity: usize,
     deadline_at: Deadline,
     direct_frame: Option<*mut SyscallFrame>,
 ) -> Result<Option<FastCallResponse<N>>, i64> {
@@ -1968,7 +1956,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     } else {
         N
     };
-    if request.len() > kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES || reply_capacity > capacity_limit {
+    if request.as_slice().len() > kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES || reply_capacity > capacity_limit {
         note_fast_ipc(IpcFastCounter::FallbackShape);
         return Ok(None);
     }
@@ -1986,7 +1974,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
             endpoint,
             caller_process_id,
             task_id,
-            request,
+            &mut request,
             reply_capacity,
             Some(admission.scheduling_context),
         ) {
@@ -2005,7 +1993,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     note_fast_ipc(IpcFastCounter::ReservationPublished);
 
     if !multitask::arm_block_current_task_on_reply(reply.raw()) {
-        match rollback_fast_call(endpoint, reply, task_id, receiver_task_id)? {
+        match rollback_fast_call(endpoint, reply, task_id, receiver_task_id, &mut request)? {
             // Nothing was published: the slow path re-arms with its own
             // bounded retry instead of failing the caller on a transient
             // refusal.
@@ -2024,7 +2012,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     }
     let handed_off = if !arm_reply_deadline_waiter(task_id, deadline_at) {
         let _ = multitask::cancel_block_current_task();
-        if rollback_fast_call(endpoint, reply, task_id, receiver_task_id)?
+        if rollback_fast_call(endpoint, reply, task_id, receiver_task_id, &mut request)?
             == FastRollback::RolledBack
         {
             note_fast_ipc(IpcFastCounter::FallbackDeadlineArm);
@@ -2042,19 +2030,32 @@ fn try_fast_ipc_call_bytes<const N: usize>(
         // `arm_block_current_task_on_reply` executes. Recheck while armed so we
         // never commit a sleep or spurious receiver wake for a reply that is
         // already published and whose wake was already spent.
+        let mut reply_handles = Vec::new();
         match observe_inline_reply(deadline_at, Deadline::now, || {
             let response = take_inline_reply::<N>(
                 reply,
                 task_id,
                 reply_capacity,
+                handle_capacity,
                 InlineReplyTransport::Rendezvous,
+                &mut reply_handles,
             );
             fast_mark = charge_phase(IpcCallPhase::FastTake, fast_mark);
             response
         }) {
             Ok(None) => {}
             result => {
-                return finish_armed_inline_reply(reply, task_id, true, result).map(Some);
+                // Neither `commit_fast_ipc_call_handoff_*` nor
+                // `bind_or_cancel_receiver_owned_reservation` ran yet, so
+                // `task_id`'s unbound donation reservation must be cleared on
+                // both early `Ok(Some(_))` and `Err(_)` exits; otherwise
+                // `find_reservation` refuses every later IPC call with ENOSPC.
+                let _ = multitask::cancel_ipc_priority_reservation(task_id);
+                return finish_armed_inline_reply(reply, task_id, true, result, &mut reply_handles)
+                    .map(|mut response| {
+                        response.handles = reply_handles;
+                        Some(response)
+                    });
             }
         }
         let handoff = match direct_frame {
@@ -2088,7 +2089,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
             note_fast_ipc(IpcFastCounter::HandoffRejected);
             note_fast_ipc_handoff_rejection(handoff);
             let _ = multitask::cancel_block_current_task();
-            if rollback_fast_call(endpoint, reply, task_id, receiver_task_id)?
+            if rollback_fast_call(endpoint, reply, task_id, receiver_task_id, &mut request)?
                 == FastRollback::RolledBack
             {
                 note_fast_ipc(IpcFastCounter::FallbackScheduler);
@@ -2106,7 +2107,7 @@ fn try_fast_ipc_call_bytes<const N: usize>(
     }
 
     collect_inline_reply::<N>(
-        reply, task_id, deadline_at, reply_capacity, fast_mark,
+        reply, task_id, deadline_at, reply_capacity, handle_capacity, fast_mark,
         InlineReplyTransport::Rendezvous, direct_frame,
     ).map(Some)
 }
@@ -2125,10 +2126,12 @@ pub(super) fn take_inline_reply<const N: usize>(
     reply: KernelReplyHandle,
     task_id: u64,
     reply_capacity: usize,
+    handle_capacity: usize,
     transport: InlineReplyTransport,
+    out_handles: &mut Vec<KernelTransferredHandle>,
 ) -> Result<Option<FastCallResponse<N>>, i64> {
     let response = match transport {
-        InlineReplyTransport::Rendezvous => {
+        InlineReplyTransport::Rendezvous if handle_capacity == 0 => {
             match kernel_ipc_runtime::api::endpoint::take_fast_response_inline::<N>(reply, task_id)
                 .map_err(ipc_error_to_linux_errno)?
             {
@@ -2139,9 +2142,67 @@ pub(super) fn take_inline_reply<const N: usize>(
                 }
                 kernel_ipc_runtime::api::FastEndpointResponseTake::Response {
                     response_len, response,
-                } => FastCallResponse { len: response_len, bytes: response, spill: None },
+                } => FastCallResponse {
+                    len: response_len,
+                    bytes: response,
+                    spill: None,
+                    handles: Vec::new(),
+                },
                 kernel_ipc_runtime::api::FastEndpointResponseTake::Spilled(spill) => {
-                    FastCallResponse { len: spill.len(), bytes: [0; N], spill: Some(spill) }
+                    FastCallResponse {
+                        len: spill.len(),
+                        bytes: [0; N],
+                        spill: Some(spill),
+                        handles: Vec::new(),
+                    }
+                }
+            }
+        }
+        InlineReplyTransport::Rendezvous => {
+            debug_assert!(N >= kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES);
+            match kernel_ipc_runtime::api::endpoint::take_fast_response_with_handles(
+                reply, task_id, handle_capacity,
+            )
+            .map_err(ipc_error_to_linux_errno)?
+            {
+                kernel_ipc_runtime::api::FastEndpointResponseWithHandlesTake::Pending => {
+                    return Ok(None);
+                }
+                kernel_ipc_runtime::api::FastEndpointResponseWithHandlesTake::Error {
+                    error,
+                    handles,
+                } => {
+                    if !handles.is_empty() {
+                        drop_transfer_descriptors(handles.as_slice());
+                    }
+                    note_fast_ipc(IpcFastCounter::CallerTerminalError);
+                    return Err(ipc_error_to_linux_errno(error));
+                }
+                kernel_ipc_runtime::api::FastEndpointResponseWithHandlesTake::Response {
+                    response_len,
+                    response,
+                    spill,
+                    handles,
+                } => {
+                    if response_len > reply_capacity {
+                        if !handles.is_empty() {
+                            drop_transfer_descriptors(handles.as_slice());
+                        }
+                        return Err(LINUX_EOVERFLOW);
+                    }
+                    let mut out = [0; N];
+                    if spill.is_none() {
+                        out[..response_len].copy_from_slice(&response[..response_len]);
+                    }
+                    // Stashed separately so `observe_inline_reply` discarding on
+                    // expiry cannot drop descriptors without returning them.
+                    *out_handles = handles;
+                    FastCallResponse {
+                        len: response_len,
+                        bytes: out,
+                        spill,
+                        handles: Vec::new(),
+                    }
                 }
             }
         }
@@ -2154,6 +2215,10 @@ pub(super) fn take_inline_reply<const N: usize>(
         }
     };
     if response.len > reply_capacity {
+        if !out_handles.is_empty() {
+            drop_transfer_descriptors(out_handles.as_slice());
+            out_handles.clear();
+        }
         return Err(LINUX_EOVERFLOW);
     }
     note_fast_ipc(IpcFastCounter::CallerResponse);
@@ -2164,7 +2229,12 @@ fn copy_inline_reply<const N: usize>(bytes: &[u8]) -> Result<FastCallResponse<N>
     if bytes.len() > N {
         return Err(LINUX_EOVERFLOW);
     }
-    let mut response = FastCallResponse { len: bytes.len(), bytes: [0; N], spill: None };
+    let mut response = FastCallResponse {
+        len: bytes.len(),
+        bytes: [0; N],
+        spill: None,
+        handles: Vec::new(),
+    };
     response.bytes[..bytes.len()].copy_from_slice(bytes);
     Ok(response)
 }
@@ -2194,12 +2264,17 @@ fn finish_armed_inline_reply<const N: usize>(
     task_id: u64,
     armed: bool,
     result: Result<Option<FastCallResponse<N>>, i64>,
+    reply_handles: &mut Vec<KernelTransferredHandle>,
 ) -> Result<FastCallResponse<N>, i64> {
     disarm_reply_deadline_waiter(task_id);
     if armed {
         let _ = multitask::cancel_block_current_task();
     }
     if let Err(errno) = result {
+        if !reply_handles.is_empty() {
+            drop_transfer_descriptors(reply_handles.as_slice());
+            reply_handles.clear();
+        }
         let reason = if errno == LINUX_ETIMEDOUT {
             note_fast_ipc(IpcFastCounter::CallerDeadline);
             ReplyCancelReason::DeadlineAfterArm
@@ -2223,10 +2298,12 @@ fn collect_inline_reply<const N: usize>(
     task_id: u64,
     deadline_at: Deadline,
     reply_capacity: usize,
+    handle_capacity: usize,
     mut fast_mark: u64,
     transport: InlineReplyTransport,
     direct_frame: Option<*mut SyscallFrame>,
 ) -> Result<FastCallResponse<N>, i64> {
+    debug_assert!(direct_frame.is_none() || handle_capacity == 0);
     if let Some(frame) = direct_frame {
         // SAFETY: register entry/resume owns the live syscall frame. Only this
         // scalar record survives a direct block, including a spurious resume.
@@ -2247,15 +2324,24 @@ fn collect_inline_reply<const N: usize>(
     }
     loop {
         for armed in [false, true] {
+            let mut reply_handles = Vec::new();
             let take = observe_inline_reply(deadline_at, Deadline::now, || {
-                let response = take_inline_reply::<N>(reply, task_id, reply_capacity, transport);
+                let response = take_inline_reply::<N>(
+                    reply, task_id, reply_capacity, handle_capacity, transport, &mut reply_handles,
+                );
                 fast_mark = charge_phase(IpcCallPhase::FastTake, fast_mark);
                 response
             });
             match take {
                 Ok(None) => {}
                 result => {
-                    return finish_armed_inline_reply(reply, task_id, armed, result);
+                    return finish_armed_inline_reply(
+                        reply, task_id, armed, result, &mut reply_handles,
+                    )
+                    .map(|mut response| {
+                        response.handles = reply_handles;
+                        response
+                    });
                 }
             }
             if !armed {
@@ -2419,6 +2505,7 @@ fn rollback_fast_call(
     reply: KernelReplyHandle,
     caller_task_id: u64,
     receiver_task_id: u64,
+    request: &mut FastBytes<'_>,
 ) -> Result<FastRollback, i64> {
     note_fast_ipc(IpcFastCounter::Rollback);
     let rollback = match kernel_ipc_runtime::api::endpoint::rollback_fast_call(
@@ -2443,6 +2530,9 @@ fn rollback_fast_call(
             return Err(ipc_error_to_linux_errno(error));
         }
     };
+    if let (FastBytes::Moving(payload), Some(spill)) = (request, rollback.request_spill) {
+        **payload = spill;
+    }
     if let Some(custody) = rollback.scheduling_context {
         assert!(
             multitask::settle_ipc_reply_scheduling_context(reply.raw(), custody),
@@ -2814,59 +2904,45 @@ fn recv_with_sender_blocking_prepared_inner<const N: usize>(
     let mut yielded = false;
     let take_mark = server_phase_mark();
     loop {
-        // Just woken by a handoff: the sender's request is already addressed to
-        // this task, so take it directly instead of arming, searching and
-        // cancelling. Anything else (no request, wrong size) takes the full path.
-        if yielded
-            && let Ok(Some(received)) = kernel_ipc_runtime::api::endpoint::take_fast_request_inline::<
-                N,
-            >(endpoint, task_id, request_capacity)
-        {
-            note_fast_ipc(IpcFastCounter::ReceiverTaken);
-            let write_mark = charge_server_phase(IpcServerPhase::RecvTake, take_mark);
-            let result = destination
-                .write_fast(received)
-                .map_err(|errno| (errno, yielded));
-            let _ = charge_server_phase(IpcServerPhase::RecvWrite, write_mark);
-            return result.map(|received| (received, yielded));
-        }
-        // Arm first. The endpoint then decides receive vs waiter publication
-        // under one guard; a sender after publication still withdraws this arm
-        // before commit, exactly as in the split check-arm-recheck protocol.
-        if !multitask::arm_block_current_task_on_endpoint(endpoint.raw()) {
-            if endpoint.raw() == 0 || multitask::current_task_id() != Some(task_id) {
-                return Err((LINUX_EINVAL, yielded));
-            }
-            multitask::yield_now();
-            yielded = true;
-            continue;
-        }
-        let may_wait = !destination.is_try_only()
-            && deadline_at.is_none_or(|deadline| !deadline.reached())
-            && !destination.net_wait().is_some_and(|wait| wait.arm_and_check())
-            && !destination.stream_tx_ready();
-        // Only a bounded receive can be ended early by an owner notification;
-        // an unbounded one has no caller prepared for an `EAGAIN`.
-        let received = if deadline_at.is_some() {
-            kernel_ipc_runtime::api::endpoint::receive_or_wait_notifiable_inline_payload::<N>(
-                endpoint,
-                task_id,
-                request_capacity,
-                destination.handle_capacity(),
-                may_wait,
+        use kernel_ipc_runtime::api::endpoint::{self, EndpointReceivePayload};
+        // After a handoff, check BOTH the addressed frame and the ordinary
+        // priority queue under one endpoint guard. No enrollment or latch
+        // consumption here. A miss still requires arm + atomic recheck.
+        let ready = yielded.then(|| {
+            endpoint::receive_or_wait_inline_payload::<N>(
+                endpoint, task_id, request_capacity, destination.handle_capacity(), false,
             )
+        });
+        let received = if let Some(result) = ready.filter(|r| !matches!(r, Ok(EndpointReceivePayload::Empty))) {
+            result
         } else {
-            kernel_ipc_runtime::api::endpoint::receive_or_wait_inline_payload::<N>(
-                endpoint,
-                task_id,
-                request_capacity,
-                destination.handle_capacity(),
-                may_wait,
-            )
+            if !multitask::arm_block_current_task_on_endpoint(endpoint.raw()) {
+                if endpoint.raw() == 0 || multitask::current_task_id() != Some(task_id) {
+                    return Err((LINUX_EINVAL, yielded));
+                }
+                multitask::yield_now();
+                yielded = true;
+                continue;
+            }
+            let may_wait = !destination.is_try_only()
+                && deadline_at.is_none_or(|deadline| !deadline.reached())
+                && !destination.net_wait().is_some_and(|wait| wait.arm_and_check())
+                && !destination.stream_tx_ready();
+            // Only bounded receives may return EAGAIN on owner notification.
+            let result = if deadline_at.is_some() {
+                endpoint::receive_or_wait_notifiable_inline_payload::<N>(
+                    endpoint, task_id, request_capacity, destination.handle_capacity(), may_wait,
+                )
+            } else {
+                endpoint::receive_or_wait_inline_payload::<N>(
+                    endpoint, task_id, request_capacity, destination.handle_capacity(), may_wait,
+                )
+            };
+            if !matches!(result, Ok(EndpointReceivePayload::Waiting)) {
+                let _ = multitask::cancel_block_current_task();
+            }
+            result
         };
-        if !matches!(&received, Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Waiting)) {
-            let _ = multitask::cancel_block_current_task();
-        }
         match received {
             Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Fast(received)) => {
                 note_fast_ipc(IpcFastCounter::ReceiverTaken);
@@ -3301,7 +3377,7 @@ pub(super) fn syscall_linux_rustos_ipc_reply(
         // spill, and a queued reply object below reuses the same bytes.
         let mut inline = [0_u8; kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES];
         let mut inline_len: Option<usize> = None;
-        let mut large_response: Option<Vec<u8>> = None;
+        let mut large_response = None;
         if let Ok(response_len) = usize::try_from(response_len)
             && response_len <= kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES
         {
@@ -3318,7 +3394,7 @@ pub(super) fn syscall_linux_rustos_ipc_reply(
                 )
             } else {
                 let bytes = large_response
-                    .insert(copy_request_from_user(response_ptr, response_len as u64)?);
+                    .insert(copy_payload_from_user(response_ptr, response_len as u64)?);
                 // The large response moves into the frame spill: no second
                 // allocation or copy. On rejection it stays in `large_response`
                 // for the queued path below.
@@ -3328,7 +3404,7 @@ pub(super) fn syscall_linux_rustos_ipc_reply(
                     bytes,
                 )
             };
-            match completed {
+        match completed {
                 Ok(published) => {
                     note_fast_ipc(IpcFastCounter::ReplyPublished);
                     let wake_mark = charge_server_phase(IpcServerPhase::ReplyPublish, publish_mark);
@@ -3349,7 +3425,7 @@ pub(super) fn syscall_linux_rustos_ipc_reply(
             }
         }
         if response_len != 0 && inline_len.is_none() && large_response.is_none() {
-            large_response = Some(copy_request_from_user(response_ptr, response_len)?);
+            large_response = Some(copy_payload_from_user(response_ptr, response_len)?);
         }
         let response_len_bytes = if let Some(len) = inline_len {
             len
@@ -3362,7 +3438,7 @@ pub(super) fn syscall_linux_rustos_ipc_reply(
             kernel_ipc_runtime::api::EndpointPayload::try_from_slice(&inline[..len])
                 .map_err(ipc_error_to_linux_errno)?
         } else if let Some(bytes) = large_response {
-            kernel_ipc_runtime::api::EndpointPayload::from_vec(bytes)
+            bytes
         } else {
             kernel_ipc_runtime::api::EndpointPayload::empty()
         };
@@ -3692,8 +3768,9 @@ pub(super) fn call_linux_syscall_fast_endpoint(
             endpoint,
             caller_process_id,
             caller_task_id,
-            request,
+            FastBytes::Borrowed(request),
             response_capacity,
+            0,
             service_reply_deadline_for_authorized_service(
                 Some(linux_abi::IPC_SERVICE_LINUX_SYSCALLD), request, SERVICE_IPC_TIMEOUT_MS,
             ),
@@ -3992,14 +4069,22 @@ impl ReplyAuthority {
 /// request. A rendezvous frame is pinned to that exact receiver task: a reply
 /// from any other thread of the service is `PermissionDenied`, where the queued
 /// transport accepts any thread of the receiving process. Only services
-/// audited to reply on their receive thread are admitted; a service that hands
-/// its reply capability to a worker (devmgrd's ioctl workers) keeps the queued
-/// transport until it is converted.
+/// audited to reply on their receive thread are admitted:
+/// - `LINUX_SYSCALLD`, `NETD`, `DEVMGRD`, and `SESSIOND` detach specific
+///   operations to worker pools/waiters and therefore choose `ReplyAuthority`
+///   per call.
+/// - `PAGERD` replies inline on its receive thread, but blocks in
+///   `pager_rendezvous::fault_wait` rather than on its generic endpoint.
+/// - `INITD` owns only a notification endpoint.
 const fn service_replies_on_receive_thread(service_id: u64) -> bool {
     matches!(
         service_id,
         linux_abi::IPC_SERVICE_VFSD
             | linux_abi::IPC_SERVICE_LOADERD
+            | linux_abi::IPC_SERVICE_STORAGED
+            | linux_abi::IPC_SERVICE_INPUTD
+            | linux_abi::IPC_SERVICE_ROOTD
+            | linux_abi::IPC_SERVICE_UISERVER
     )
 }
 
@@ -4050,6 +4135,35 @@ fn try_service_rendezvous_call(
     ) {
         return Ok(None);
     }
+    try_service_rendezvous_call_with_handles(
+        authority,
+        endpoint,
+        request,
+        0,
+        deadline_at,
+        timeout_ms,
+    )
+    .map(|result| result.map(|(response, _handles)| response))
+}
+
+fn try_service_rendezvous_call_with_handles(
+    authority: ReplyAuthority,
+    endpoint: KernelEndpointHandle,
+    request: &[u8],
+    handle_capacity: usize,
+    deadline_at: Deadline,
+    timeout_ms: u64,
+) -> Result<Option<(Vec<u8>, Vec<KernelTransferredHandle>)>, i64> {
+    if !authority.admits_rendezvous() {
+        return Ok(None);
+    }
+    if !service_rendezvous_shape_admits(
+        request.len(),
+        nucleus_core::util::lockdep::preemption_disabled(),
+        nucleus_core::util::lockdep::held_spin_lock_depth(),
+    ) {
+        return Ok(None);
+    }
     // Kernel tasks have no user identity; only a user task's syscall context
     // owns the scheduling-context custody the rendezvous commit requires.
     let Some((caller_process_id, caller_task_id)) = multitask::current_user_log_ids() else {
@@ -4060,12 +4174,16 @@ fn try_service_rendezvous_call(
         endpoint,
         caller_process_id,
         caller_task_id,
-        request,
+        FastBytes::Borrowed(request),
         kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES,
+        handle_capacity,
         deadline_at,
         None,
     ) {
-        Ok(Some(response)) => Ok(Some(response.into_vec())),
+        Ok(Some(mut response)) => {
+            let handles = core::mem::take(&mut response.handles);
+            Ok(Some((response.into_vec(), handles)))
+        }
         Ok(None) => {
             note_fast_ipc(IpcFastCounter::AdmissionFallback);
             Ok(None)
@@ -4132,6 +4250,26 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
     handle_capacity: usize,
     reply_deadline: Deadline,
 ) -> Result<(Vec<u8>, Vec<multitask::TransferredHandleEntry>), i64> {
+    call_service_endpoint_with_received_entries_until_with_authority(
+        service_id,
+        request,
+        handle_capacity,
+        reply_deadline,
+        ReplyAuthority::Detachable,
+    )
+}
+
+/// Descriptor-bearing service call with explicit per-call `ReplyAuthority`.
+/// Only callers whose receiver binds descriptors through
+/// `bind_prepared_reply_handles_for_process` on its receive thread may pass
+/// `ReceiveThread`; fallback keeps the exact `reply_deadline`.
+pub(super) fn call_service_endpoint_with_received_entries_until_with_authority(
+    service_id: u64,
+    request: &[u8],
+    handle_capacity: usize,
+    reply_deadline: Deadline,
+    authority: ReplyAuthority,
+) -> Result<(Vec<u8>, Vec<multitask::TransferredHandleEntry>), i64> {
     let endpoint = service_endpoint(service_id).ok_or(LINUX_ENOSYS)?;
     let start_ticks = crate::arch::rtc::ticks();
     if nucleus_core::util::lockdep::preemption_disabled()
@@ -4139,15 +4277,48 @@ pub(super) fn call_service_endpoint_with_received_entries_until(
     {
         return Err(LINUX_ENOSPC);
     }
-    let payload = kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request)
-        .map_err(ipc_error_to_linux_errno)?;
     // A queued CLOSE waiting for a turn signals producer pressure. Fall back
     // to the ordinary receiver wake, never wait for cleanup on the caller.
-    let handoff = service_id == linux_abi::IPC_SERVICE_NETD
-        && service_ops::vfs_socket::netd_release_lane_clear();
+    let handoff = service_id != linux_abi::IPC_SERVICE_NETD
+        || service_ops::vfs_socket::netd_release_lane_clear();
+    if handoff
+        && let Some((response, descriptors)) = try_service_rendezvous_call_with_handles(
+            authority,
+            endpoint,
+            request,
+            handle_capacity,
+            reply_deadline,
+            ServiceIpcClass::StateMutation.timeout_ms(),
+        )?
+    {
+        let reply_ticks = crate::arch::rtc::ticks();
+        let entries = match take_transfer_entries(descriptors.as_slice()) {
+            Ok(entries) => entries,
+            Err(errno) => {
+                drop_transfer_descriptors(descriptors.as_slice());
+                return Err(errno);
+            }
+        };
+        log_slow_ipc_call(
+            "service-handles",
+            endpoint.raw(),
+            start_ticks,
+            start_ticks,
+            start_ticks,
+            start_ticks,
+            reply_ticks,
+            crate::arch::rtc::ticks(),
+            request.len(),
+            response.len(),
+        );
+        return Ok((response, entries));
+    }
+    let payload = kernel_ipc_runtime::api::EndpointPayload::try_from_slice(request)
+        .map_err(ipc_error_to_linux_errno)?;
+    let queued_handoff = service_id == linux_abi::IPC_SERVICE_NETD && handoff;
     let QueuedReply { response, handles: descriptors, send_ticks } = call_queued_and_wait_payload(
         endpoint, payload, &[], handle_capacity, reply_deadline,
-        QueuedOrigin::ServiceTransfer { service_id, request, handoff },
+        QueuedOrigin::ServiceTransfer { service_id, request, handoff: queued_handoff },
     )?;
     let response = response.into_vec();
     let reply_ticks = crate::arch::rtc::ticks();
@@ -4257,8 +4428,9 @@ pub(super) fn try_netd_compact_call(
         endpoint,
         caller_process_id,
         caller_task_id,
-        &req_bytes,
+        FastBytes::Borrowed(&req_bytes),
         rustos_user_abi::syscall::IPC_REGISTER_BYTES,
+        0,
         deadline,
         None,
     ) {
@@ -5215,20 +5387,6 @@ fn copy_payload_from_user(
     Ok(payload)
 }
 
-fn copy_request_from_user(user_ptr: u64, user_len: u64) -> Result<Vec<u8>, i64> {
-    let len = usize::try_from(user_len).map_err(|_| LINUX_EINVAL)?;
-    if len == 0 || len > rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES {
-        return Err(LINUX_EINVAL);
-    }
-    // One reservation, filled directly from user memory: no zeroing and no
-    // staging copy. The charge keeps its historical phase name (allocation).
-    let alloc_mark = phase_mark();
-    let bytes = usermem::copy_from_current_user_to_vec(user_ptr, len)
-        .map_err(user_pointer_error_to_linux_errno);
-    let _ = charge_phase(IpcCallPhase::CopyAlloc, alloc_mark);
-    bytes
-}
-
 fn ipc_error_to_linux_errno(err: kernel_ipc_runtime::api::IpcError) -> i64 {
     match err {
         kernel_ipc_runtime::api::IpcError::InvalidHandle
@@ -5349,8 +5507,11 @@ mod fast_call_pre_handoff_tests {
         let take = body
             .find("take_inline_reply::<N>(")
             .expect("pre-handoff inline reply take");
+        let cancel_reservation = body
+            .find("multitask::cancel_ipc_priority_reservation(task_id)")
+            .expect("pre-handoff early return must cancel unbound reservation");
         let finish = body
-            .find("finish_armed_inline_reply(reply, task_id, true, result)")
+            .find("finish_armed_inline_reply(reply, task_id, true, result, &mut reply_handles)")
             .expect("armed reply completion helper");
         let park = body
             .find("park_register_call(")
@@ -5368,6 +5529,16 @@ mod fast_call_pre_handoff_tests {
         assert!(finish < park);
         assert!(park < handoff_direct);
         assert!(handoff_direct < handoff_yield);
+        let pre_handoff_exit = body
+            .split("result => {")
+            .nth(1)
+            .and_then(|rest| rest.split("let handoff =").next())
+            .expect("pre-handoff early exit branch");
+        assert!(
+            pre_handoff_exit.contains("multitask::cancel_ipc_priority_reservation(task_id);"),
+            "pre-handoff early exit must release unbound donation reservation"
+        );
+        let _ = cancel_reservation;
     }
 }
 

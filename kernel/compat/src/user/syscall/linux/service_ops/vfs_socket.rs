@@ -46,7 +46,10 @@ pub(crate) use netd_refs::wait_for_pending_closes_on_enfile;
 pub(in crate::user::syscall::linux) use netd_refs::{
     cancel_initial as cancel_initial_netd_socket_ref,
     is_live as live_netd_socket_ref,
+    on_close_ring_mapped as on_netd_close_ring_mapped,
+    on_close_ring_wake as on_netd_close_ring_wake,
     release_lane_clear as netd_release_lane_clear,
+    throttle_socket_creation_backlog as netd_throttle_socket_creation_backlog,
     note_wait_generation as note_netd_wait_generation,
     wait_generation as netd_wait_generation,
     reserve_initial as reserve_initial_netd_socket_ref,
@@ -2970,7 +2973,7 @@ fn new_netd_socket_staged_request<const INLINE: usize>(
     request
 }
 
-pub(super) fn service_deferred_netd_refs() -> usize {
+pub(in crate::user::syscall::linux) fn service_deferred_netd_refs() -> usize {
     netd_refs::service()
 }
 

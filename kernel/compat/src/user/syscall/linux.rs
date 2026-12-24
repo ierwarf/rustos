@@ -56,7 +56,9 @@ pub(super) fn debug_print(ptr: u64, len: u64) -> u64 {
 }
 
 pub(crate) use broker_ops::{service_retired_task_runtime_cleanup, terminate_process_once_and_finalize, RETIRED_TASK_CLEANUP_BUDGET};
-pub(crate) use runtime_maintenance::{drain_ipc_call_profile, service_deferred_transfer_releases};
+pub(crate) use runtime_maintenance::{
+    drain_ipc_call_profile, service_deferred_netd_refs, service_deferred_transfer_releases,
+};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -295,6 +297,19 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
         }
         linux_abi::SYS_RUSTOS_SPAWN_EXEC => syscall_linux_loader_spawn_exec(rdi),
         SYS_RUSTOS_SCHED_DEMOTE_SELF => syscall_linux_rustos_sched_demote_self(),
+        rustos_user_abi::syscall::SYS_RUSTOS_SCHED_ENTER_MAINT_DOMAIN => {
+            linux_result((|| {
+                let caller = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
+                ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
+                    .filter(|(owner, _)| *owner == caller)
+                    .ok_or(LINUX_EPERM)?;
+                if multitask::enter_netd_maint_domain() {
+                    Ok(0)
+                } else {
+                    Err(LINUX_EPERM)
+                }
+            })())
+        }
         linux_abi::SYS_RUSTOS_PROC_PREPARE_BROKER => {
             syscall_linux_rustos_proc_prepare_broker(rdi)
         }

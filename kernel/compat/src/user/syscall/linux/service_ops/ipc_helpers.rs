@@ -1428,19 +1428,46 @@ pub fn call_vfs_path_query(request: &VfsIpcRequest) -> LinuxResult<VfsServiceRes
     let stamp = super::vfs_attr_coherence::stable_stamp(
         super::vfs_attr_coherence::Scope::of_request(request),
     );
-    let key = stamp.map(|_| super::vfs_path_cache::key(request));
-    if let (Some(stamp), Some(key)) = (stamp, key.as_deref()) {
-        if let Some(raw) = super::vfs_path_cache::lookup(stamp, key) {
-            let response = decode_vfs_reply(request.op, raw)?;
-            ensure_vfs_status(&response)?;
-            return Ok(response);
+    let key = stamp.map(|_| super::vfs_path_cache::KeyRef::from_request(request));
+    if let (Some(stamp), Some(key)) = (stamp, key) {
+        let mut buf = [0_u8; super::vfs_path_cache::INLINE_REPLY_BYTES];
+        match super::vfs_path_cache::lookup_into(stamp, key, &mut buf) {
+            Some(super::vfs_path_cache::LookupHit::Errno(status)) => {
+                return match check_ipc_status(status) {
+                    Err(errno) => Err(errno),
+                    Ok(()) => Err(LINUX_EPROTO),
+                };
+            }
+            Some(super::vfs_path_cache::LookupHit::Inline { len, aux, value }) => {
+                let len_usize = usize::from(len);
+                let mut frame = Vec::with_capacity(VFS_IPC_RESPONSE_HEADER_BYTES + len_usize);
+                frame.resize(VFS_IPC_RESPONSE_HEADER_BYTES, 0);
+                frame.extend_from_slice(&buf[..len_usize]);
+                return Ok(VfsServiceResponse {
+                    status: 0,
+                    handle_kind: 0,
+                    reply_flags: rustos_user_abi::syscall::VFS_REPLY_FLAG_PATH_CACHEABLE,
+                    payload_len: u32::from(len),
+                    remote_id: 0,
+                    value,
+                    aux,
+                    payload: VfsReplyPayload(frame),
+                });
+            }
+            Some(super::vfs_path_cache::LookupHit::Heap(raw)) => {
+                let response = decode_vfs_reply(request.op, raw)?;
+                ensure_vfs_status(&response)?;
+                return Ok(response);
+            }
+            None => {}
         }
     }
     let response = call_vfs_ipc_request(request)?;
     if let (Some(stamp), Some(key)) = (stamp, key)
         && response.reply_flags & rustos_user_abi::syscall::VFS_REPLY_FLAG_PATH_CACHEABLE != 0
+        && let Some(cached) = super::vfs_path_cache::CachedReply::from_response(&response)
     {
-        super::vfs_path_cache::store(stamp, key, response.payload.raw().to_vec());
+        super::vfs_path_cache::store(stamp, key.to_vec(), cached);
     }
     ensure_vfs_status(&response)?;
     Ok(response)
@@ -1566,7 +1593,8 @@ fn call_service_bytes_with_optional_deadline(
     )
 }
 
-fn call_checked_service_rpc_boxed<Req, Resp>(
+#[allow(clippy::too_many_arguments)]
+fn call_checked_service_rpc_boxed_with_authority<Req, Resp>(
     service_name: &'static str,
     service_id: u64,
     op: u16,
@@ -1575,13 +1603,14 @@ fn call_checked_service_rpc_boxed<Req, Resp>(
     request: &Req,
     class: ipc_ops::ServiceIpcClass,
     timeout_ms: Option<u64>,
+    authority: ipc_ops::ReplyAuthority,
     log_slow: bool,
     detail: Option<&str>,
     validate: impl FnOnce(&Resp) -> LinuxResult<i32>,
 ) -> LinuxResult<alloc::boxed::Box<Resp>> {
     let start_ticks = log_slow.then(crate::arch::rtc::ticks);
-    let response: alloc::boxed::Box<Resp> = call_fixed_service_rpc_boxed_with_log(
-        service_id, request, class, timeout_ms, log_slow,
+    let response: alloc::boxed::Box<Resp> = call_fixed_service_rpc_boxed_with_authority_and_log(
+        service_id, request, class, timeout_ms, authority, log_slow,
     )?;
     if let Some(start) = start_ticks {
         diagnostics::log_slow_service_call(
@@ -1597,6 +1626,36 @@ fn call_checked_service_rpc_boxed<Req, Resp>(
     let status = validate(&response)?;
     check_ipc_status(status)?;
     Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_checked_service_rpc_boxed<Req, Resp>(
+    service_name: &'static str,
+    service_id: u64,
+    op: u16,
+    pid: u64,
+    tid: u64,
+    request: &Req,
+    class: ipc_ops::ServiceIpcClass,
+    timeout_ms: Option<u64>,
+    log_slow: bool,
+    detail: Option<&str>,
+    validate: impl FnOnce(&Resp) -> LinuxResult<i32>,
+) -> LinuxResult<alloc::boxed::Box<Resp>> {
+    call_checked_service_rpc_boxed_with_authority(
+        service_name,
+        service_id,
+        op,
+        pid,
+        tid,
+        request,
+        class,
+        timeout_ms,
+        ipc_ops::ReplyAuthority::service_default(service_id),
+        log_slow,
+        detail,
+        validate,
+    )
 }
 
 #[repr(C)]
@@ -1648,6 +1707,8 @@ impl VfsReplyPayload {
 fn reply_flags_allowed(op: u16) -> u16 {
     if super::vfs_path_cache::op_is_path_query(op) {
         rustos_user_abi::syscall::VFS_REPLY_FLAG_PATH_CACHEABLE
+    } else if op == VFS_IPC_OP_GETDENTS64 {
+        rustos_user_abi::syscall::VFS_REPLY_FLAG_DIR_EOF
     } else {
         0
     }
@@ -2275,14 +2336,10 @@ fn input_read_identity(fd: u64, access: u16) -> Option<InputReadDescription> {
     }).flatten()
 }
 
-/// The native, nonblocking read used after epoll has an exact in-kernel
-/// permit and completes on inputd's receiving task; it never detaches.
-fn inputd_read_reply_authority(nonblocking: bool, access: u16) -> ipc_ops::ReplyAuthority {
-    if nonblocking && access == INPUTD_ACCESS_NATIVE {
-        ipc_ops::ReplyAuthority::ReceiveThread
-    } else {
-        ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_INPUTD)
-    }
+/// `inputd` always answers every request inline on its receive thread with
+/// nonblocking queue operations (`services/inputd/src/service_loop.rs`).
+fn inputd_read_reply_authority(_nonblocking: bool, _access: u16) -> ipc_ops::ReplyAuthority {
+    ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_INPUTD)
 }
 
 /// Committed populated bytes are irrevocable even when IPC's final response
@@ -2390,6 +2447,30 @@ fn current_non_system_console_session() -> LinuxResult<u64> {
     Ok(session.raw())
 }
 
+/// Matches `services/runtimed/src/session.rs`: Win32 spawn/activate spawn a
+/// worker thread, and waitable console reads/graph-waits (`arg1 != 0`) may park
+/// their reply capability. Every other session operation answers inline.
+pub(super) const fn sessiond_reply_authority(
+    op: u16,
+    arg0: u64,
+    arg1: u64,
+) -> ipc_ops::ReplyAuthority {
+    match op {
+        COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD
+        | COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD => ipc_ops::ReplyAuthority::Detachable,
+        COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE
+            if matches!(
+                arg0,
+                COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READ
+                    | COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_GRAPH_READINESS
+            ) && arg1 != 0 =>
+        {
+            ipc_ops::ReplyAuthority::Detachable
+        }
+        _ => ipc_ops::ReplyAuthority::ReceiveThread,
+    }
+}
+
 fn call_sessiond_commercial(
     op: u16,
     arg0: u64,
@@ -2419,7 +2500,10 @@ fn call_sessiond_commercial(
     request.payload[..payload.len()].copy_from_slice(payload);
     request.payload_len = payload.len() as u32;
 
-    call_checked_service_rpc_boxed::<CommercialMaxProtocolRequest, CommercialMaxProtocolResponse>(
+    call_checked_service_rpc_boxed_with_authority::<
+        CommercialMaxProtocolRequest,
+        CommercialMaxProtocolResponse,
+    >(
         "sessiond",
         IPC_SERVICE_SESSIOND,
         request.header.op,
@@ -2428,6 +2512,7 @@ fn call_sessiond_commercial(
         request.as_ref(),
         class,
         timeout_ms,
+        sessiond_reply_authority(op, arg0, arg1),
         log_slow,
         None,
         |response: &CommercialMaxProtocolResponse| {
@@ -2931,12 +3016,13 @@ pub fn authorize_render_open_via_devmgrd(
         had_fault: 0,
         reserved0: 0,
     };
-    let response_bytes = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+    let response_bytes = ipc_ops::call_service_endpoint_at_epoch_with_authority(
         IPC_SERVICE_DEVMGRD,
         devmgrd_epoch,
         as_bytes(&request),
         ipc_ops::ServiceIpcClass::StateMutation,
         ipc_ops::ServiceIpcClass::StateMutation.timeout_ms(),
+        ipc_ops::ReplyAuthority::ReceiveThread,
     )?;
     let reply = decode_fixed_response::<rustos_user_abi::syscall::DevmgrdRenderPolicyResponse>(
         response_bytes.as_slice(),
@@ -2988,12 +3074,13 @@ pub(crate) fn release_render_lease_via_devmgrd(
         had_fault: u32::from(had_fault),
         reserved0: 0,
     };
-    let _ = ipc_ops::call_service_endpoint_at_epoch_with_deadline(
+    let _ = ipc_ops::call_service_endpoint_at_epoch_with_authority(
         IPC_SERVICE_DEVMGRD,
         devmgrd_epoch,
         as_bytes(&request),
         ipc_ops::ServiceIpcClass::InteractiveControl,
         rustos_user_abi::performance::IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS,
+        ipc_ops::ReplyAuthority::ReceiveThread,
     );
 }
 
@@ -3067,6 +3154,21 @@ fn validate_devmgrd_ioctl_response(
     Ok(response.status)
 }
 
+/// Matches `services/devmgrd/src/main.rs`: only `IOCTL_AUTHORIZE` requests
+/// routed to a delegated worker detach to an ioctl worker pool.
+pub(super) const fn devmgrd_ioctl_reply_authority(
+    op: u16,
+    request_number: u64,
+) -> ipc_ops::ReplyAuthority {
+    if op == rustos_user_abi::syscall::DEVMGRD_IPC_OP_IOCTL_AUTHORIZE
+        && rustos_user_abi::syscall::devmgrd_ioctl_delegates_to_worker(request_number)
+    {
+        ipc_ops::ReplyAuthority::Detachable
+    } else {
+        ipc_ops::ReplyAuthority::ReceiveThread
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::user::syscall::linux) fn call_devmgrd_ioctl(
     fd: u64,
@@ -3083,7 +3185,10 @@ pub(in crate::user::syscall::linux) fn call_devmgrd_ioctl(
         return Err(LINUX_EINVAL);
     }
     configure(&mut request)?;
-    call_checked_service_rpc_boxed::<DevmgrdDeviceIoctlRequest, DevmgrdDeviceIoctlResponse>(
+    call_checked_service_rpc_boxed_with_authority::<
+        DevmgrdDeviceIoctlRequest,
+        DevmgrdDeviceIoctlResponse,
+    >(
         "devmgrd",
         IPC_SERVICE_DEVMGRD,
         request.op,
@@ -3092,6 +3197,7 @@ pub(in crate::user::syscall::linux) fn call_devmgrd_ioctl(
         request.as_ref(),
         ipc_ops::ServiceIpcClass::InteractiveControl,
         None,
+        devmgrd_ioctl_reply_authority(op, request_number),
         log_slow,
         None,
         |response| validate_devmgrd_ioctl_response(op, allow_payload, response),

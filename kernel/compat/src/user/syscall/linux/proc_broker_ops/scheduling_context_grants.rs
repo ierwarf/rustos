@@ -116,6 +116,19 @@ fn install_policy_entry(args: &RustosSchedulingContextGrantBrokerArgs) -> Result
     {
         return Err(LINUX_EINVAL);
     }
+    if normalized.is_none()
+        && args.policy.domain == rustos_user_abi::syscall::NETD_MAINT_DOMAIN
+        && args.policy.criticality == 1
+    {
+        if !multitask::pre_admit_netd_maint_domain(
+            crate::user::process::scheduling_context_admission(args.policy),
+        ) {
+            return Err(LINUX_EINVAL);
+        }
+        // Keep `USER_WORKLOAD_SCHEDULING_POLICY` as `table.default_policy` so
+        // ordinary applications never inherit the netd maintenance domain.
+        return Ok(0);
+    }
     let mut table = INSTALLED_SCHEDULING_POLICIES.lock();
     if table.rootd != Some(rootd) || table.rootd_epoch != rootd_epoch {
         table.rootd = Some(rootd);

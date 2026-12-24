@@ -461,14 +461,13 @@ fn vfs_response_envelope_rejects_oversized_payload_before_slice_use() {
 }
 
 #[test]
-fn only_nonblocking_native_input_read_chooses_receive_thread_authority() {
-    use ipc_ops::ReplyAuthority::{Detachable, ReceiveThread};
-    assert_eq!(ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_INPUTD), Detachable);
-    assert_eq!(inputd_read_reply_authority(true, INPUTD_ACCESS_NATIVE), ReceiveThread);
-    assert_eq!(inputd_read_reply_authority(false, INPUTD_ACCESS_NATIVE), Detachable);
+fn inputd_uses_receive_thread_authority_for_all_nonblocking_reads() {
+    use ipc_ops::ReplyAuthority::ReceiveThread;
+    assert_eq!(ipc_ops::ReplyAuthority::service_default(IPC_SERVICE_INPUTD), ReceiveThread);
     for nonblocking in [false, true] {
-        assert_eq!(inputd_read_reply_authority(nonblocking, INPUTD_ACCESS_EVDEV), Detachable);
-        assert_eq!(inputd_read_reply_authority(nonblocking, u16::MAX), Detachable);
+        for access in [INPUTD_ACCESS_NATIVE, INPUTD_ACCESS_EVDEV] {
+            assert_eq!(inputd_read_reply_authority(nonblocking, access), ReceiveThread);
+        }
     }
     let source = include_str!("../ipc_helpers.rs");
     let reading = source
@@ -1249,5 +1248,104 @@ fn netd_reply_authority_classifies_inline_vs_detachable_ops() {
     assert_eq!(
         netd_reply_authority(SYSCALL_OFFLOAD_OP_LINUX_CONNECT, 0, 0, 0),
         ReplyAuthority::Detachable
+    );
+}
+
+#[test]
+fn netd_prepared_socket_sessiond_and_devmgrd_authority_match_worker_pools() {
+    use ipc_ops::ReplyAuthority::{Detachable, ReceiveThread};
+    use netd_socket_reply::netd_prepared_socket_reply_authority;
+
+    let mut req = NetdRequestHeader {
+        op: SYSCALL_OFFLOAD_OP_LINUX_SOCKET,
+        arg2: linux_abi::IPPROTO_UDP,
+        ..NetdRequestHeader::default()
+    };
+    assert_eq!(netd_prepared_socket_reply_authority(&req, 0), ReceiveThread);
+    req.arg2 = linux_abi::IPPROTO_TCP;
+    assert_eq!(netd_prepared_socket_reply_authority(&req, 0), ReceiveThread);
+    req.arg2 = linux_abi::IPPROTO_ICMP;
+    assert_eq!(netd_prepared_socket_reply_authority(&req, 0), Detachable);
+
+    req.op = SYSCALL_OFFLOAD_OP_LINUX_ACCEPT;
+    req.arg2 = 0;
+    req.arg3 = 0;
+    assert_eq!(netd_prepared_socket_reply_authority(&req, 0), Detachable);
+    assert_eq!(netd_prepared_socket_reply_authority(&req, linux_abi::O_NONBLOCK), ReceiveThread);
+    req.arg3 = linux_abi::SOCK_NONBLOCK;
+    assert_eq!(netd_prepared_socket_reply_authority(&req, 0), ReceiveThread);
+
+    assert_eq!(
+        sessiond_reply_authority(COMMERCIAL_MAX_SESSIOND_OP_SPAWN_WIN32_CHILD, 0, 0),
+        Detachable
+    );
+    assert_eq!(
+        sessiond_reply_authority(COMMERCIAL_MAX_SESSIOND_OP_ACTIVATE_CHILD, 0, 0),
+        Detachable
+    );
+    assert_eq!(
+        sessiond_reply_authority(
+            COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE,
+            COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READ,
+            10,
+        ),
+        Detachable
+    );
+    assert_eq!(
+        sessiond_reply_authority(
+            COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE,
+            COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_READ,
+            0,
+        ),
+        ReceiveThread
+    );
+    assert_eq!(
+        sessiond_reply_authority(
+            COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE,
+            COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_GRAPH_READINESS,
+            10,
+        ),
+        Detachable
+    );
+    assert_eq!(
+        sessiond_reply_authority(
+            COMMERCIAL_MAX_SESSIOND_OP_CONSOLE_ROUTE,
+            COMMERCIAL_MAX_SESSIOND_CONSOLE_ROUTE_GRAPH_READINESS,
+            0,
+        ),
+        ReceiveThread
+    );
+    assert_eq!(
+        sessiond_reply_authority(COMMERCIAL_MAX_SESSIOND_OP_TTY_LINE_DISCIPLINE, 0, 0),
+        ReceiveThread
+    );
+
+    assert_eq!(
+        devmgrd_ioctl_reply_authority(
+            rustos_user_abi::syscall::DEVMGRD_IPC_OP_IOCTL_AUTHORIZE,
+            rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS,
+        ),
+        Detachable
+    );
+    assert_eq!(
+        devmgrd_ioctl_reply_authority(
+            rustos_user_abi::syscall::DEVMGRD_IPC_OP_IOCTL_AUTHORIZE,
+            rustos_user_abi::device::DISPLAY_IOCTL_GET_INFO,
+        ),
+        Detachable
+    );
+    assert_eq!(
+        devmgrd_ioctl_reply_authority(
+            rustos_user_abi::syscall::DEVMGRD_IPC_OP_IOCTL_ROUTE,
+            rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS,
+        ),
+        ReceiveThread
+    );
+    assert_eq!(
+        devmgrd_ioctl_reply_authority(
+            rustos_user_abi::syscall::DEVMGRD_IPC_OP_IOCTL_AUTHORIZE,
+            0,
+        ),
+        ReceiveThread
     );
 }

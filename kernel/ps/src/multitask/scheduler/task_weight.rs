@@ -38,5 +38,7 @@ pub(super) fn weight_from_code(code: u16) -> u32 {
 /// Pure fairness arithmetic; callers supply independently owned interval time.
 pub(super) fn weighted_vruntime_delta(elapsed_ns: u64, weight: u32) -> u64 {
     let w = (weight & LOAD_WEIGHT_MASK).clamp(MIN_LOAD_WEIGHT, MAX_LOAD_WEIGHT) as u64;
-    elapsed_ns.saturating_mul(NICE_0_LOAD as u64).saturating_div(w)
+    // A high-weight task cannot erase a positive charge by splitting it
+    // into sub-microsecond blocking intervals.
+    elapsed_ns.saturating_mul(NICE_0_LOAD as u64).saturating_div(w).max(u64::from(elapsed_ns != 0))
 }

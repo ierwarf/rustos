@@ -187,7 +187,18 @@ impl<const SIZE_GB: usize> PML4<SIZE_GB> {
         }
 
         let table_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-        let huge_flags = table_flags | PageTableFlags::HUGE_PAGE | PageTableFlags::NO_EXECUTE;
+        // Direct-map 2 MiB leaves (and split 4 KiB leaves derived in
+        // `ensure_split_block_table`) are strictly supervisor-only
+        // (`USER_PML4_INDEX = 1`), never freed, and mutated only under
+        // `begin_global_mapping_mutation()` (which broadcasts
+        // `flush_all_including_global()`). `pml4[0]` shares `self.pdp` only as
+        // a supervisor-only early-boot/AP-trampoline alias (`GLOBAL` lives on
+        // leaf PDEs, so splitting `pdp` alone would not exclude `pml4[0]`
+        // without duplicating 2 MiB of `self.pd`).
+        let huge_flags = table_flags
+            | PageTableFlags::HUGE_PAGE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::GLOBAL;
 
         let pdp_phys = PhysAddr::new(kernel_virtual_to_physical(addr_of_mut!(self.pdp) as u64));
         self.pml4[0].set_addr(pdp_phys, table_flags);
@@ -280,7 +291,10 @@ impl<const SIZE_GB: usize> PML4<SIZE_GB> {
             )
             .ok_or("kernel segment alignment overflow")?;
             let (add, remove) = kernel_segment_flag_delta(ph.p_flags.get(ELF_ENDIAN))?;
-            let flags = (tables | PageTableFlags::NO_EXECUTE | add) & !remove;
+            // Strictly higher-half static image leaves are never aliased in
+            // PML4[0] and never freed, so marking them GLOBAL preserves kernel
+            // 4 KiB TLB entries across non-PCID CR3 switches (e.g. AMD Zen).
+            let flags = (tables | PageTableFlags::NO_EXECUTE | PageTableFlags::GLOBAL | add) & !remove;
             for physical in (align_down(start, PAGE_4KIB)..end).step_by(PAGE_4KIB as usize) {
                 let virtual_addr = base + physical - physical_base;
                 let pdp_index = ((virtual_addr >> 30) & 511) as usize;
@@ -347,8 +361,14 @@ impl<const SIZE_GB: usize> PML4<SIZE_GB> {
         }
 
         let table_flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-        let huge_flags =
-            table_flags | PageTableFlags::HUGE_PAGE | PageTableFlags::NO_EXECUTE | mmio_flags;
+        // Both `map_physical_range_internal` and `unmap_mmio_range` hold
+        // `begin_global_mapping_mutation()`, which broadcasts
+        // `flush_all_including_global()` on completion.
+        let huge_flags = table_flags
+            | PageTableFlags::HUGE_PAGE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::GLOBAL
+            | mmio_flags;
 
         let slot_start = self.find_free_mmio_slots(block_count)?;
         for block_offset in 0..block_count {

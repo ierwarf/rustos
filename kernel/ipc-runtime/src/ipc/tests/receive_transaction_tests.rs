@@ -199,8 +199,9 @@ fn receiver_registration_is_bounded_deduplicated_and_refreshes_capacity() {
                 Ok(EndpointReceive::Waiting)
             ));
         }
+        let front = MAX_ENDPOINT_WAITERS as u64;
         assert!(matches!(
-            counted_receive(endpoint, 1, 4, true),
+            counted_receive(endpoint, front, 4, true),
             Ok(EndpointReceive::Waiting)
         ));
         assert!(matches!(
@@ -208,7 +209,7 @@ fn receiver_registration_is_bounded_deduplicated_and_refreshes_capacity() {
             Err(IpcError::NoMemory)
         ));
         let (_, receiver) = reserve_fast_endpoint_call(endpoint, 70, 7000, b"four", None).unwrap();
-        assert_eq!(receiver, 1);
+        assert_eq!(receiver, front);
     });
 }
 
@@ -336,7 +337,7 @@ fn notification_names_parked_receivers_and_is_consumed_by_their_next_receive() {
             Ok(EndpointReceivePayload::Waiting)
         ));
         let wake = notify_endpoint(endpoint, OWNER, 0).unwrap();
-        assert_eq!(wake.receivers(), &[11, 12]);
+        assert_eq!(wake.receivers(), &[12, 11]);
         // The woken receiver withdraws itself like a timer wake, then re-receives.
         remove_endpoint_waiter_for_task(endpoint, 11);
         assert!(matches!(notifiable(endpoint, 11, true), Ok(EndpointReceivePayload::Empty)));

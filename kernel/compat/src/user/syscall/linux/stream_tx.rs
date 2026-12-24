@@ -16,6 +16,7 @@ use rustos_user_abi::syscall::{
     STREAM_TX_FLAG_RESET, STREAM_TX_FLAG_RETIRED, StreamRingHeader,
 };
 
+pub(super) mod close_ring;
 pub(super) mod readiness;
 pub(super) mod socket_options;
 pub(super) mod udp;
@@ -125,6 +126,7 @@ fn owned_publication() -> Result<Binding, i64> {
 }
 
 pub(super) fn retire_unpublished() {
+    close_ring::retire_unpublished();
     udp::retire_unpublished();
     udp_tx::retire_unpublished();
     for i in 0..STREAM_RING_SLOTS {

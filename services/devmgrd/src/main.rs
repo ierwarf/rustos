@@ -1387,6 +1387,27 @@ mod tests {
     }
 
     #[test]
+    fn delegated_ioctl_table_matches_shared_abi_predicate() {
+        for req in [
+            rustos_user_abi::device::DISPLAY_IOCTL_GET_INFO,
+            rustos_user_abi::device::DISPLAY_IOCTL_GPU_GET_INFO,
+            rustos_user_abi::console::CONSOLE_IOCTL_GET_STATE,
+            rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSIONS,
+            rustos_user_abi::console::CONSOLE_IOCTL_SET_FOCUS,
+            rustos_user_abi::console::CONSOLE_IOCTL_SNAPSHOT_SESSION_OUTPUT,
+            rustos_user_abi::console::CONSOLE_IOCTL_SEND_INPUT_EVENT,
+        ] {
+            assert!(rustos_user_abi::syscall::devmgrd_ioctl_delegates_to_worker(req));
+            assert!(matches!(
+                ioctl_policy_owner(req),
+                Some(IoctlPolicyOwner::SessionRuntime(_) | IoctlPolicyOwner::Uiserver(_))
+            ));
+        }
+        assert!(!rustos_user_abi::syscall::devmgrd_ioctl_delegates_to_worker(0));
+        assert!(ioctl_policy_owner(0).is_none());
+    }
+
+    #[test]
     fn render_node_and_descriptor_tables_enforce_least_privilege() {
         let render = device_open_policy("/dev/dri/renderD128", libc::O_RDWR as u64).unwrap();
         assert_eq!(render.rights, render_node_rights());

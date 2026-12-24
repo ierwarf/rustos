@@ -97,16 +97,16 @@ fn a_claimed_receiver_stays_published_and_is_skipped_by_the_next_sender() {
         super::super::add_endpoint_receiver_waiter(endpoint, 99).expect("add waiter");
         let (_first, first) =
             super::super::enqueue_endpoint_call(endpoint, 1, b"one").expect("enqueue");
-        assert_eq!(claimed(&first), Some(98));
+        assert_eq!(claimed(&first), Some(99), "LIFO picks the most recently parked receiver");
         assert_eq!(waiters(endpoint).len(), 2, "a claim never removes the entry");
         let (_second, second) =
             super::super::enqueue_endpoint_call(endpoint, 2, b"two").expect("enqueue");
-        assert_eq!(claimed(&second), Some(99), "a claimed entry is skipped");
+        assert_eq!(claimed(&second), Some(98), "a claimed entry is skipped");
         let (_third, third) =
             super::super::enqueue_endpoint_call(endpoint, 3, b"three").expect("enqueue");
         assert!(third.is_none(), "every parked receiver is already being woken");
         first.unwrap().commit();
-        assert_eq!(waiters(endpoint).iter().map(|w| w.0).collect::<alloc::vec::Vec<_>>(), [99]);
+        assert_eq!(waiters(endpoint).iter().map(|w| w.0).collect::<alloc::vec::Vec<_>>(), [98]);
         second.unwrap().commit();
         assert!(waiters(endpoint).is_empty());
     });

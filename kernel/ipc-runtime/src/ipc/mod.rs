@@ -960,8 +960,8 @@ struct ReplyObject {
 
 pub const IPC_FAST_INLINE_BYTES: usize = 256;
 
-/// Largest request or response a rendezvous frame carries. Bytes beyond the inline
-/// image ride a spill buffer the frame owns (allocated for that call only), so a
+/// Largest request or response a rendezvous frame carries. A message above the
+/// inline limit moves in full into the frame's single owned spill slot, so a
 /// large message takes the same reserve / hand off / reply transaction as a small
 /// one instead of the queued message and reply objects.
 pub const IPC_FAST_MAX_BYTES: usize = rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES;
@@ -988,17 +988,13 @@ struct FastCallFrame {
     terminal_error: Option<IpcError>,
     request: [core::mem::MaybeUninit<u8>; IPC_FAST_INLINE_BYTES],
     response: [core::mem::MaybeUninit<u8>; IPC_FAST_INLINE_BYTES],
-    /// Metadata for bytes outside the 256-byte images. The two Vec headers
-    /// live in the fixed reply frame even when the spill is absent: this costs
-    /// some slot memory but avoids a separate infallible Box allocation on the
-    /// OOM-sensitive kernel IPC path. Spill byte allocations remain fallible.
-    spill: Option<FastSpill>,
-}
-
-#[derive(Clone, Default)]
-struct FastSpill {
-    request: Vec<u8>,
-    response: Vec<u8>,
+    /// RequestReady owns the request, RequestTaken owns no spill, and only
+    /// then can ResponseReady own the response. Never two allocations here.
+    spill: Option<EndpointPayload>,
+    /// Broker-prepared descriptors bound while the receiver holds the request
+    /// (`RequestTaken`). Delivered by the handle-aware take or returned on
+    /// cancellation/error; never dropped silently.
+    prepared_reply_handles: Option<Vec<KernelTransferredHandle>>,
 }
 
 #[inline]
@@ -1035,7 +1031,7 @@ pub struct FastEndpointReceived<const N: usize = IPC_FAST_INLINE_BYTES> {
     pub request: [u8; N],
     /// The whole request when it exceeds `IPC_FAST_INLINE_BYTES`; `request` is then
     /// unused.
-    pub spill: Option<Vec<u8>>,
+    pub spill: Option<EndpointPayload>,
 }
 
 impl<const N: usize> FastEndpointReceived<N> {
@@ -1052,8 +1048,10 @@ impl<const N: usize> FastEndpointReceived<N> {
 /// before its receiver is allowed to run.  The caller must either restore the
 /// scheduling context to its admission reservation or settle it terminally;
 /// dropping it would lose temporal-accounting authority.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct FastEndpointRollback {
+    /// Returned only by the exact RequestReady -> rolled-back transition.
+    pub request_spill: Option<EndpointPayload>,
     pub receiver_task_id: u64,
     pub scheduling_context: Option<ReplySchedulingContextCustody>,
 }
@@ -1072,8 +1070,26 @@ pub enum FastEndpointResponseTake<const N: usize = IPC_FAST_INLINE_BYTES> {
         response: [u8; N],
     },
     /// A response larger than the inline image.
-    Spilled(Vec<u8>),
+    Spilled(EndpointPayload),
     Error(IpcError),
+}
+
+/// Handle-capable take result for [`take_fast_endpoint_response_with_handles`].
+/// Kept separate from [`FastEndpointResponseTake`] so compact register-IPC
+/// return images (`N = 16`) stay small.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FastEndpointResponseWithHandlesTake {
+    Pending,
+    Error {
+        error: IpcError,
+        handles: Vec<KernelTransferredHandle>,
+    },
+    Response {
+        response_len: usize,
+        response: [u8; IPC_FAST_INLINE_BYTES],
+        spill: Option<EndpointPayload>,
+        handles: Vec<KernelTransferredHandle>,
+    },
 }
 
 enum EndpointResponse {
@@ -1901,6 +1917,7 @@ pub fn reserve_fast_endpoint_call(
     )
 }
 
+#[cfg(test)]
 pub fn reserve_fast_endpoint_call_with_response_capacity(
     endpoint: KernelEndpointHandle,
     caller_process_id: u64,
@@ -1909,7 +1926,22 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
     response_capacity: usize,
     scheduling_context: Option<ReplySchedulingContextCustody>,
 ) -> Result<(KernelReplyHandle, u64), IpcError> {
-    if request.is_empty() || request.len() > IPC_FAST_MAX_BYTES
+    reserve_fast_call(endpoint, caller_process_id, caller_task_id,
+        &mut FastBytes::Borrowed(request), response_capacity, scheduling_context)
+}
+
+/// A moving spill stays with the sender until the slab has an actual slot.
+/// No user access, allocation or deallocation under Endpoint -> Reply.
+pub fn reserve_fast_call(
+    endpoint: KernelEndpointHandle,
+    caller_process_id: u64,
+    caller_task_id: u64,
+    request: &mut FastBytes<'_>,
+    response_capacity: usize,
+    scheduling_context: Option<ReplySchedulingContextCustody>,
+) -> Result<(KernelReplyHandle, u64), IpcError> {
+    let request_len = request.as_slice().len();
+    if request_len == 0 || request_len > IPC_FAST_MAX_BYTES
         || response_capacity > IPC_FAST_MAX_BYTES
     {
         return Err(IpcError::InvalidArgument);
@@ -1917,20 +1949,10 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
     if scheduling_context.is_some_and(|custody| custody.caller_task_id() != caller_task_id) {
         return Err(IpcError::InvalidArgument);
     }
-    // Allocated before any lock: a failure is the ordinary "no frame" fallback.
-    let spill = if request.len() > IPC_FAST_INLINE_BYTES {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(request.len()).map_err(|_| IpcError::NoMemory)?;
-        bytes.extend_from_slice(request);
-        Some(FastSpill { request: bytes, response: Vec::new() })
-    } else {
-        None
-    };
-    let mut spill = spill;
-
+    let mut prepared = request.prepare_borrowed_spill()?;
     ENDPOINTS
         .with_mut(endpoint.raw(), |endpoint_object| {
-            if request.len() > endpoint_object.max_request_bytes { return Err(IpcError::InvalidArgument); }
+            if request_len > endpoint_object.max_request_bytes { return Err(IpcError::InvalidArgument); }
             if endpoint_object.has_pending() {
                 return Err(IpcError::NoMemory);
             }
@@ -1942,7 +1964,7 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
                 .position(|waiter| waiter.reservation == 0)
                 .ok_or(IpcError::NoMemory)?;
             let receiver_waiter = endpoint_object.waiting_receivers[waiter_index];
-            if receiver_waiter.task_id == caller_task_id || request.len() > receiver_waiter.request_capacity {
+            if receiver_waiter.task_id == caller_task_id || request_len > receiver_waiter.request_capacity {
                 return Err(IpcError::NoMemory);
             }
 
@@ -1960,7 +1982,7 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
                 receiver_waiter.task_id,
                 receiver_waiter.request_capacity,
                 response_capacity,
-                request,
+                request.as_slice(),
                 &mut scheduling_context,
             ) {
                 virtual_id
@@ -1973,16 +1995,17 @@ pub fn reserve_fast_endpoint_call_with_response_capacity(
                         receiver_task_id: receiver_waiter.task_id,
                         receiver_request_capacity: receiver_waiter.request_capacity,
                         caller_response_capacity: response_capacity,
-                        request_len: request.len(),
+                        request_len,
                         response_len: 0,
                         state: FastCallState::RequestReady,
                         terminal_error: None,
                         request: [const { core::mem::MaybeUninit::uninit() }; IPC_FAST_INLINE_BYTES],
                         response: [const { core::mem::MaybeUninit::uninit() }; IPC_FAST_INLINE_BYTES],
-                        spill: spill.take(),
+                        spill: request.take_spill(&mut prepared),
+                        prepared_reply_handles: None,
                     };
                     if frame.spill.is_none() {
-                        write_uninit_bytes(&mut frame.request, request);
+                        write_uninit_bytes(&mut frame.request, request.as_slice());
                     }
                     ReplyObject {
                         message_id: 0,
@@ -2048,7 +2071,7 @@ pub fn rollback_fast_endpoint_call(
             } else {
                 REPLIES
                     .with_mut(reply.raw(), |reply_object| {
-                        let frame = reply_object.fast_frame.as_ref().ok_or(IpcError::InvalidHandle)?;
+                        let frame = reply_object.fast_frame.as_mut().ok_or(IpcError::InvalidHandle)?;
                         if reply_object.used || reply_object.consumed
                             || frame.endpoint_id != endpoint.raw()
                             || frame.caller_task_id != caller_task_id
@@ -2058,8 +2081,10 @@ pub fn rollback_fast_endpoint_call(
                             return Err(IpcError::PermissionDenied);
                         }
                         let capacity = frame.receiver_request_capacity;
+                        debug_assert!(frame.prepared_reply_handles.is_none());
                         reply_object.consumed = true;
                         Ok((FastEndpointRollback {
+                            request_spill: frame.spill.take(),
                             receiver_task_id,
                             scheduling_context: reply_object.scheduling_context.take(),
                         }, capacity))
@@ -2155,16 +2180,31 @@ pub fn take_fast_endpoint_request_inline<const N: usize>(
         .ok_or(IpcError::InvalidHandle)?
 }
 
-/// Where a fast reply's bytes come from. A response above the inline image is
-/// stored in the frame's spill; `Moving` hands the caller's own allocation over
-/// so the spill needs neither a second reservation nor a second copy.
-enum FastReplyBytes<'a> {
+/// Borrowed bytes need a snapshot before locking. A moving payload is an
+/// existing snapshot; only a committed spill may empty it.
+pub enum FastBytes<'a> {
     Borrowed(&'a [u8]),
-    Moving(&'a mut Vec<u8>),
+    Moving(&'a mut EndpointPayload),
 }
 
-impl FastReplyBytes<'_> {
-    fn as_slice(&self) -> &[u8] {
+impl FastBytes<'_> {
+    fn prepare_borrowed_spill(&self) -> Result<Option<EndpointPayload>, IpcError> {
+        match self {
+            Self::Borrowed(bytes) if bytes.len() > IPC_FAST_INLINE_BYTES => {
+                EndpointPayload::try_from_slice(bytes).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn take_spill(&mut self, prepared: &mut Option<EndpointPayload>) -> Option<EndpointPayload> {
+        match self {
+            Self::Moving(bytes) if bytes.len() > IPC_FAST_INLINE_BYTES => Some(core::mem::take(*bytes)),
+            _ => prepared.take(),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Moving(bytes) => bytes.as_slice(),
@@ -2177,11 +2217,11 @@ pub fn complete_fast_endpoint_reply_for_task(
     receiver_task_id: u64,
     response: &[u8],
 ) -> Result<FastReplyCompletion, IpcError> {
-    complete_fast_endpoint_reply(reply, receiver_task_id, FastReplyBytes::Borrowed(response))
+    complete_fast_endpoint_reply(reply, receiver_task_id, FastBytes::Borrowed(response))
 }
 
 /// [`complete_fast_endpoint_reply_for_task`] for a response the caller already
-/// owns in a `Vec` whose length is exactly the response length. When the
+/// owns in an `EndpointPayload` of exactly the response length. When the
 /// response is larger than the inline image and is accepted, the allocation
 /// itself becomes the frame spill and `response` is left empty; on any error
 /// (including `InvalidHandle` for a non-fast reply) `response` is returned
@@ -2190,15 +2230,15 @@ pub fn complete_fast_endpoint_reply_for_task(
 pub fn complete_fast_endpoint_reply_moving(
     reply: KernelReplyHandle,
     receiver_task_id: u64,
-    response: &mut Vec<u8>,
+    response: &mut EndpointPayload,
 ) -> Result<FastReplyCompletion, IpcError> {
-    complete_fast_endpoint_reply(reply, receiver_task_id, FastReplyBytes::Moving(response))
+    complete_fast_endpoint_reply(reply, receiver_task_id, FastBytes::Moving(response))
 }
 
 fn complete_fast_endpoint_reply(
     reply: KernelReplyHandle,
     receiver_task_id: u64,
-    mut response: FastReplyBytes<'_>,
+    mut response: FastBytes<'_>,
 ) -> Result<FastReplyCompletion, IpcError> {
     if virtual_rendezvous::is_virtual_reply_token(reply.raw()) {
         return virtual_rendezvous::complete_reply(
@@ -2211,7 +2251,9 @@ fn complete_fast_endpoint_reply(
     // Validate before preparing a potentially large buffer. This observation
     // grants no authority: cancellation, teardown or another reply may win
     // while allocation is in progress, so the commit repeats every check.
-    let capacity = if response_len > IPC_FAST_INLINE_BYTES {
+    // A moving response needs no preparation and can validate and commit in
+    // a single slot transaction. Never take it on refusal.
+    let capacity = if matches!(response, FastBytes::Borrowed(_)) && response_len > IPC_FAST_INLINE_BYTES {
         Some(
             REPLIES.with(reply.raw(), |object| {
                 if object.used || object.consumed {
@@ -2233,30 +2275,14 @@ fn complete_fast_endpoint_reply(
     let mut terminal_error = capacity
         .is_some_and(|capacity| response_len > IPC_FAST_MAX_BYTES || response_len > capacity)
         .then_some(IpcError::BufferTooSmall);
-    let mut prepared_spill = None;
-    if terminal_error.is_none() && response_len > IPC_FAST_INLINE_BYTES {
-        match &mut response {
-            FastReplyBytes::Moving(owned) => {
-                prepared_spill = Some(FastSpill {
-                    request: Vec::new(),
-                    response: core::mem::take(*owned),
-                });
-            }
-            FastReplyBytes::Borrowed(borrowed) => {
-                let mut bytes = Vec::new();
-                if bytes.try_reserve_exact(response_len).is_err() {
-                    terminal_error = Some(IpcError::NoMemory);
-                } else {
-                    bytes.extend_from_slice(borrowed);
-                    prepared_spill = Some(FastSpill {
-                        request: Vec::new(),
-                        response: bytes,
-                    });
-                }
-            }
-        }
-    }
-    let mut replaced_spill = None;
+    let mut prepared_spill = if terminal_error.is_none() {
+        response.prepare_borrowed_spill().unwrap_or_else(|error| {
+            terminal_error = Some(error);
+            None
+        })
+    } else {
+        None
+    };
     let result = REPLIES
         .with_mut(reply.raw(), |reply_object| {
             if reply_object.used || reply_object.consumed {
@@ -2279,8 +2305,9 @@ fn complete_fast_endpoint_reply(
                 frame.terminal_error = Some(error);
                 frame.state = FastCallState::ErrorReady;
             } else {
-                if let Some(spill) = prepared_spill.take() {
-                    replaced_spill = frame.spill.replace(spill);
+                if let Some(spill) = response.take_spill(&mut prepared_spill) {
+                    assert!(frame.spill.is_none(), "RequestTaken retained request spill");
+                    frame.spill = Some(spill);
                 } else {
                     write_uninit_bytes(&mut frame.response, response.as_slice());
                 }
@@ -2297,16 +2324,7 @@ fn complete_fast_endpoint_reply(
             })
         })
         .ok_or(IpcError::InvalidHandle)?;
-    // A rejected moved response goes back to its owner; the owner's own bytes
-    // are never destroyed by a refusal. A response terminated by BufferTooSmall
-    // was consumed by the reply and is dropped below.
-    if result.is_err()
-        && let (Some(spill), FastReplyBytes::Moving(owned)) = (prepared_spill.take(), &mut response)
-    {
-        **owned = spill.response;
-    }
-    // Neither replaced nor rejected storage may be destroyed under a slot lock.
-    drop(replaced_spill);
+    // Only a borrowed snapshot can need disposal after a lost publication race.
     drop(prepared_spill);
     result
 }
@@ -2339,6 +2357,11 @@ pub fn take_fast_endpoint_response_inline<const N: usize>(
                 break 'take (Err(IpcError::PermissionDenied), false);
             }
             if frame.state == FastCallState::ErrorReady {
+                // Leave a frame carrying prepared descriptors live so the
+                // caller can cancel and reclaim them for deferred disposal.
+                if frame.prepared_reply_handles.is_some() {
+                    break 'take (Err(IpcError::BufferTooSmall), false);
+                }
                 reply_object.consumed = true;
                 break 'take match frame.terminal_error {
                     Some(error) => (Ok(FastEndpointResponseTake::Error(error)), true),
@@ -2348,15 +2371,19 @@ pub fn take_fast_endpoint_response_inline<const N: usize>(
             if frame.state != FastCallState::ResponseReady {
                 break 'take (Ok(FastEndpointResponseTake::Pending), false);
             }
+            // A byte-only caller cannot own response descriptors; keep the
+            // reply live so `cancel_endpoint_call_with_transfers` returns them.
+            if frame.prepared_reply_handles.is_some() {
+                break 'take (Err(IpcError::BufferTooSmall), false);
+            }
             reply_object.consumed = true;
             if frame.response_len > IPC_FAST_INLINE_BYTES {
-                let spilled = reply_object
-                    .fast_frame
-                    .as_mut()
-                    .and_then(|frame| frame.spill.as_mut())
-                    .map(|spill| core::mem::take(&mut spill.response));
-                break 'take match spilled {
-                    Some(bytes) if N >= IPC_FAST_INLINE_BYTES => {
+                // Leave a rejected spill on the retired object for off-lock Drop.
+                if N < IPC_FAST_INLINE_BYTES {
+                    break 'take (Err(IpcError::BufferTooSmall), true);
+                }
+                break 'take match reply_object.fast_frame.as_mut().and_then(|frame| frame.spill.take()) {
+                    Some(bytes) => {
                         (Ok(FastEndpointResponseTake::Spilled(bytes)), true)
                     }
                     _ => (Err(IpcError::BufferTooSmall), true),
@@ -2371,6 +2398,106 @@ pub fn take_fast_endpoint_response_inline<const N: usize>(
                 Ok(FastEndpointResponseTake::Response {
                     response_len: frame.response_len,
                     response,
+                }),
+                true,
+            )
+        })
+        .ok_or(IpcError::InvalidHandle)?;
+    drop(retired);
+    result
+}
+
+/// Handle-capable counterpart of [`take_fast_endpoint_response_inline`].
+/// If more descriptors are bound than `handle_capacity`, the reply stays live
+/// so caller cancellation returns them for disposal.
+pub fn take_fast_endpoint_response_with_handles(
+    reply: KernelReplyHandle,
+    caller_task_id: u64,
+    handle_capacity: usize,
+) -> Result<FastEndpointResponseWithHandlesTake, IpcError> {
+    if virtual_rendezvous::is_virtual_reply_token(reply.raw()) {
+        return match virtual_rendezvous::take_response::<IPC_FAST_INLINE_BYTES>(
+            reply.raw(),
+            caller_task_id,
+        )? {
+            FastEndpointResponseTake::Pending => Ok(FastEndpointResponseWithHandlesTake::Pending),
+            FastEndpointResponseTake::Error(error) => {
+                Ok(FastEndpointResponseWithHandlesTake::Error {
+                    error,
+                    handles: Vec::new(),
+                })
+            }
+            FastEndpointResponseTake::Response { response_len, response } => {
+                Ok(FastEndpointResponseWithHandlesTake::Response {
+                    response_len,
+                    response,
+                    spill: None,
+                    handles: Vec::new(),
+                })
+            }
+            FastEndpointResponseTake::Spilled(spill) => {
+                Ok(FastEndpointResponseWithHandlesTake::Response {
+                    response_len: spill.len(),
+                    response: [0; IPC_FAST_INLINE_BYTES],
+                    spill: Some(spill),
+                    handles: Vec::new(),
+                })
+            }
+        };
+    }
+    let (result, retired) = REPLIES
+        .with_mut_take(reply.raw(), |reply_object| 'take: {
+            let Some(frame) = reply_object.fast_frame.as_mut() else {
+                break 'take (Err(IpcError::InvalidHandle), false);
+            };
+            if frame.caller_task_id != caller_task_id || reply_object.consumed {
+                break 'take (Err(IpcError::PermissionDenied), false);
+            }
+            if frame.state == FastCallState::ErrorReady {
+                let handles = frame.prepared_reply_handles.take().unwrap_or_default();
+                reply_object.consumed = true;
+                break 'take match frame.terminal_error {
+                    Some(error) => (
+                        Ok(FastEndpointResponseWithHandlesTake::Error { error, handles }),
+                        true,
+                    ),
+                    None => (Err(IpcError::InvalidHandle), false),
+                };
+            }
+            if frame.state != FastCallState::ResponseReady {
+                break 'take (Ok(FastEndpointResponseWithHandlesTake::Pending), false);
+            }
+            if frame
+                .prepared_reply_handles
+                .as_ref()
+                .is_some_and(|handles| handles.len() > handle_capacity)
+            {
+                break 'take (Err(IpcError::BufferTooSmall), false);
+            }
+            let handles = frame.prepared_reply_handles.take().unwrap_or_default();
+            reply_object.consumed = true;
+            if frame.response_len > IPC_FAST_INLINE_BYTES {
+                break 'take match frame.spill.take() {
+                    Some(bytes) => (
+                        Ok(FastEndpointResponseWithHandlesTake::Response {
+                            response_len: bytes.len(),
+                            response: [0; IPC_FAST_INLINE_BYTES],
+                            spill: Some(bytes),
+                            handles,
+                        }),
+                        true,
+                    ),
+                    None => (Err(IpcError::BufferTooSmall), true),
+                };
+            }
+            let mut response = [0; IPC_FAST_INLINE_BYTES];
+            copy_uninit_prefix(&frame.response, frame.response_len, &mut response[..frame.response_len]);
+            (
+                Ok(FastEndpointResponseWithHandlesTake::Response {
+                    response_len: frame.response_len,
+                    response,
+                    spill: None,
+                    handles,
                 }),
                 true,
             )
@@ -2516,20 +2643,39 @@ pub fn bind_prepared_reply_handles_for_process(
         return Err(PreparedReplyHandleBindError { error, handles });
     }
 
+    if virtual_rendezvous::is_virtual_reply_token(reply.raw()) {
+        return Err(PreparedReplyHandleBindError {
+            error: IpcError::InvalidHandle,
+            handles,
+        });
+    }
+
     let mut handles = Some(handles);
     let result = REPLIES
-        .with(reply.raw(), |reply_object| {
+        .with_mut(reply.raw(), |reply_object| {
             if reply_object.receiver_owner != Some(EndpointOwner::Process(receiver_process_id)) {
                 return Err(IpcError::PermissionDenied);
             }
             if reply_object.used || reply_object.consumed {
                 return Err(IpcError::InvalidArgument);
             }
-            Ok(reply_object.message_id)
+            if let Some(frame) = reply_object.fast_frame.as_mut() {
+                if frame.state != FastCallState::RequestTaken
+                    || frame.prepared_reply_handles.is_some()
+                {
+                    return Err(IpcError::InvalidArgument);
+                }
+                frame.prepared_reply_handles = handles.take();
+                return Ok(None);
+            }
+            Ok(Some(reply_object.message_id))
         })
         .ok_or(IpcError::InvalidHandle)
         .and_then(|result| result)
-        .and_then(|message_id| {
+        .and_then(|maybe_message_id| {
+            let Some(message_id) = maybe_message_id else {
+                return Ok(());
+            };
             ENDPOINT_MESSAGES
                 .with_mut(message_id, |message| {
                     REPLIES
@@ -3266,19 +3412,24 @@ pub fn cancel_endpoint_call_with_transfers(
                     was_queued = request_was_published;
                 }
             });
-            let (scheduling_context, retired) = REPLIES
+            let (cancelled, retired) = REPLIES
                 .with_mut_remove_if(reply.raw(), |reply_object| {
                     if reply_object.consumed {
                         return (Err(IpcError::InvalidHandle), false);
                     }
                     reply_object.consumed = true;
-                    (Ok(reply_object.scheduling_context.take()), true)
+                    let transfers = reply_object
+                        .fast_frame
+                        .as_mut()
+                        .and_then(|frame| frame.prepared_reply_handles.take())
+                        .unwrap_or_default();
+                    (Ok((transfers, reply_object.scheduling_context.take())), true)
                 })
                 .ok_or(IpcError::InvalidHandle)?;
             drop(retired);
-            let scheduling_context = scheduling_context?;
+            let (transfers, scheduling_context) = cancelled?;
             return Ok(CancelledCall {
-                transfers: Vec::new(),
+                transfers,
                 disposition: if was_queued {
                     CancelledCallDisposition::Queued
                 } else {
@@ -3425,6 +3576,7 @@ pub fn cancel_endpoint_calls_for_task(
                 "published task-owned fast call cancellation failed task={task_id} reply={reply_id} error={error:?}"
             ),
         };
+        release_transfers(&cancelled_call.transfers);
         if let Some(custody) = cancelled_call.scheduling_context {
             release_scheduling_context(KernelReplyHandle::from_raw(reply_id), custody);
         }

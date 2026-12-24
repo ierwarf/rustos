@@ -64,7 +64,10 @@ impl PairControl {
     /// Cold formation, owner only: `Vacant -> Preparing` under a fresh pair
     /// generation. Returns that generation, or `None` if the word was not Vacant.
     pub fn begin_prepare(&self) -> Option<u64> {
-        let pair_gen = self.generation_counter.fetch_add(1, Ordering::Relaxed);
+        // Owner only: single writer avoids a locked `xadd` on cold formation.
+        let pair_gen = self.generation_counter.load(Ordering::Relaxed);
+        self.generation_counter
+            .store(pair_gen.wrapping_add(1), Ordering::Relaxed);
         self.state
             .compare_exchange(
                 PHASE_VACANT,
@@ -179,7 +182,10 @@ impl PairControl {
     /// phase and flags look the same again. No post can write the word while it is
     /// Switching, so this store cannot overwrite a recorded request.
     pub fn end_switch(&self, slot: usize, owner_gen: u64) {
-        let pair_gen = self.generation_counter.fetch_add(1, Ordering::Relaxed);
+        // Owner only: single writer avoids a locked `xadd` on every warm switch.
+        let pair_gen = self.generation_counter.load(Ordering::Relaxed);
+        self.generation_counter
+            .store(pair_gen.wrapping_add(1), Ordering::Relaxed);
         self.publish_partner(slot, owner_gen);
         self.state.store(Self::pack(PHASE_LIVE, 0, pair_gen), Ordering::Release);
     }

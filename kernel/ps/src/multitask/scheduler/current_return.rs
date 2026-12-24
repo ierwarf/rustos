@@ -180,10 +180,13 @@ impl<'a> CurrentReturn<'a> {
                 crate::arch::clock::monotonic_nanos().saturating_sub(budget_start),
             )
         });
-        let fair = if force_min {
+        // A still-runnable voluntary yield must pay minimum granularity. A
+        // committed wait relinquishes the CPU: charging 200 us on every
+        // short IPC or timer sleep builds seconds of artificial fair debt.
+        let fair = if force_min && !runqueue::wait::blocked(self.slot) {
             elapsed.max(SCHED_MIN_GRANULARITY_NS)
         } else {
-            elapsed
+            elapsed.max(u64::from(force_min))
         };
         if fair != 0 {
             runqueue::add_vruntime(

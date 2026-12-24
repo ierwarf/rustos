@@ -450,8 +450,9 @@ fn call(
         endpoint,
         identity.process_id(),
         task_id,
-        request,
+        FastBytes::Borrowed(request),
         IPC_REGISTER_BYTES,
+        0,
         deadline,
         // The call may block through the direct schedule: its continuation is
         // this syscall frame plus a park record, see `complete_parked_register_ipc`.
@@ -467,7 +468,7 @@ fn call(
     }
     let reply = enqueue_call_and_wake(endpoint, request, deadline)?;
     let response = collect_inline_reply::<IPC_REGISTER_BYTES>(
-        reply, task_id, deadline, IPC_REGISTER_BYTES, phase_mark(),
+        reply, task_id, deadline, IPC_REGISTER_BYTES, 0, phase_mark(),
         InlineReplyTransport::Queued, Some(core::ptr::from_mut(frame)),
     )?;
     write_register_result(frame, response.data(), 0, 0, 0).map(|len| len as u64)
@@ -515,8 +516,9 @@ fn complete_parked_call(frame: &mut SyscallFrame, record: &crate::user::syscall:
         InlineReplyTransport::Rendezvous
     };
     let take_mark = phase_mark();
+    let mut reply_handles = Vec::new();
     let result = match take_inline_reply::<IPC_REGISTER_BYTES>(
-        reply, task_id, IPC_REGISTER_BYTES, transport,
+        reply, task_id, IPC_REGISTER_BYTES, 0, transport, &mut reply_handles,
     ) {
         Ok(Some(response)) => {
             let _ = charge_phase(IpcCallPhase::FastTake, take_mark);
@@ -527,6 +529,7 @@ fn complete_parked_call(frame: &mut SyscallFrame, record: &crate::user::syscall:
             task_id,
             record.deadline_at,
             IPC_REGISTER_BYTES,
+            0,
             take_mark,
             transport,
             Some(core::ptr::from_mut(frame)),

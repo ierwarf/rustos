@@ -5,7 +5,8 @@
 //! authority; this module never accepts caller-selected budget enlargement.
 
 use super::service_manifest::{
-    BOOTSTRAP_MANIFEST, POST_INIT_MANIFEST, USER_WORKLOAD_SCHEDULING_POLICY,
+    BOOTSTRAP_MANIFEST, NETD_MAINT_SCHEDULING_POLICY, POST_INIT_MANIFEST,
+    USER_WORKLOAD_SCHEDULING_POLICY,
 };
 use super::*;
 
@@ -78,6 +79,9 @@ pub(super) fn install_policy_table() {
     };
     if install_one(None, USER_WORKLOAD_SCHEDULING_POLICY) < 0 {
         super::fail_closed(b"rootd: fatal default scheduling policy install failed\n");
+    }
+    if install_one(None, NETD_MAINT_SCHEDULING_POLICY) < 0 {
+        super::fail_closed(b"rootd: fatal netd maintenance scheduling policy install failed\n");
     }
     for service in &BOOTSTRAP_MANIFEST {
         if install_one(Some(service.exec_path), service.scheduling) < 0 {

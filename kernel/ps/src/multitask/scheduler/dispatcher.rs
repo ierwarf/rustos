@@ -474,7 +474,7 @@ fn complete(outgoing: &CurrentReturn<'_>, urgency: Urgency) -> SchedulerDispatch
     runqueue::wait::set_ready_since_ticks(next, 0);
     dispatch_policy::record_completed_choice(cpu,
         !runqueue::is_idle_slot(next) && !local_dispatch::is_user_class(next),
-        matches!(urgency, Urgency::Latency));
+        matches!(urgency, Urgency::Latency), previous == next);
     sync_handoff::record_dispatch(cpu, matches!(urgency, Urgency::Sync), crate::arch::rtc::ticks());
     // The SAME successful claim retains Prepared physical/UID/placement banks.
     // `ReturnArchitecture::capture` proves the retained image and the claimed
@@ -498,8 +498,11 @@ fn complete(outgoing: &CurrentReturn<'_>, urgency: Urgency) -> SchedulerDispatch
 pub(in crate::multitask) fn dispatch(outgoing: &mut CurrentReturn<'_>, rsp: usize, voluntary: bool) -> SchedulerDispatch {
     let turn = outgoing.original_turn();
     if !turn.owns_priority_choice() { turn.begin_priority_choice(); }
-    let runtime = prologue(outgoing, rsp, voluntary);
+    let elapsed = prologue(outgoing, rsp, voluntary);
     let cpu = turn.original_current().expect("dispatcher lost original turn").0;
+    // A refused fast selection may already have settled this interval, but
+    // only this generic path can retain Current across another quantum.
+    let runtime = dispatch_policy::account_current_burst(cpu, elapsed);
     let ticks = crate::arch::rtc::ticks();
     // A torn class/custody snapshot or a lost physical claim is not proof of
     // an empty queue. Retry the whole priority chain with a fresh epoch, but

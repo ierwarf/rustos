@@ -1218,6 +1218,9 @@ mod kernel_tail_tests {
             "ipc_rt_queued_reg_16b",
             "ipc_rt_queued_256b",
             "ipc_rt_queued_32k",
+            "ipc_rt_queued_64k",
+            "ipc_rt_bytes_32k",
+            "ipc_rt_bytes_64k",
             "ipc_rt_queued_backlog",
             "ipc_rt_queued_cross_proc",
         ] {

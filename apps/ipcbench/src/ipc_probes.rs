@@ -138,7 +138,8 @@ mod tests {
         let admission = compat.split("fn try_fast_ipc_call(").nth(1).unwrap()
             .split("struct FastCallResponse").next().unwrap();
         assert!(admission.contains("declared_capacity.min(kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES)"));
-        assert!(admission.contains("return Ok(None);"));
+        assert!(admission.contains("if !detached"));
+        assert!(admission.contains("Ok(UserCall::Queue { request, deadline })"));
     }
 
     #[test]
@@ -747,8 +748,8 @@ fn run_intra_loop<const SEQ: bool>(
             *ok = false;
             break;
         };
-        let recv_at = RECV_TSC.load(Ordering::Relaxed);
         let reply_at = REPLY_TSC.load(Ordering::Acquire);
+        let recv_at = RECV_TSC.load(Ordering::Relaxed);
         record_round_trip_sample::<SEQ>(
             0,
             request.seq,
@@ -1404,7 +1405,7 @@ pub(crate) fn probe_ipc_queued_reg_16b(tsc_khz: u64) {
 }
 
 pub(crate) fn probe_ipc_queued_256b(tsc_khz: u64) {
-    probe_ipc_queued_sized(
+    probe_ipc_sized::<true>(
         tsc_khz,
         "ipc_rt_queued_256b",
         [
@@ -1418,7 +1419,7 @@ pub(crate) fn probe_ipc_queued_256b(tsc_khz: u64) {
 }
 
 pub(crate) fn probe_ipc_queued_32k(tsc_khz: u64) {
-    probe_ipc_queued_sized(
+    probe_ipc_sized::<true>(
         tsc_khz,
         "ipc_rt_queued_32k",
         [
@@ -1427,6 +1428,39 @@ pub(crate) fn probe_ipc_queued_32k(tsc_khz: u64) {
             "ipc_split_queued_32k_reply_to_return",
         ],
         32_768,
+        256,
+    );
+}
+
+pub(crate) fn probe_ipc_bytes_32k(tsc_khz: u64) {
+    probe_ipc_sized::<false>(
+        tsc_khz,
+        "ipc_rt_bytes_32k",
+        ["ipc_split_bytes_32k_call_to_recv", "ipc_split_bytes_32k_server_body",
+         "ipc_split_bytes_32k_reply_to_return"],
+        32_768,
+        256,
+    );
+}
+
+pub(crate) fn probe_ipc_bytes_64k(tsc_khz: u64) {
+    probe_ipc_sized::<false>(
+        tsc_khz,
+        "ipc_rt_bytes_64k",
+        ["ipc_split_bytes_64k_call_to_recv", "ipc_split_bytes_64k_server_body",
+         "ipc_split_bytes_64k_reply_to_return"],
+        65_536,
+        256,
+    );
+}
+
+pub(crate) fn probe_ipc_queued_64k(tsc_khz: u64) {
+    probe_ipc_sized::<true>(
+        tsc_khz,
+        "ipc_rt_queued_64k",
+        ["ipc_split_queued_64k_call_to_recv", "ipc_split_queued_64k_server_body",
+         "ipc_split_queued_64k_reply_to_return"],
+        65_536,
         256,
     );
 }
@@ -1445,7 +1479,9 @@ fn read_bench_header(buf: &[u8]) -> BenchMsg {
     }
 }
 
-fn probe_ipc_queued_sized(
+/// Identical transcript for the forced queue and ordinary byte ABI (which
+/// can rendezvous or fall back). Do not infer the route from the ABI alone.
+fn probe_ipc_sized<const QUEUED: bool>(
     tsc_khz: u64,
     name: &str,
     split_names: [&str; 3],
@@ -1464,21 +1500,30 @@ fn probe_ipc_queued_sized(
         let mut recv_fd_count = 0_u16;
         loop {
             let mut reply_cap = 0_u64;
-            let received = recv_with_handles(
-                endpoint,
-                buf.as_mut_ptr(),
-                msg_bytes,
-                &mut reply_cap,
-                &mut [],
-                &mut recv_fd_count,
-            );
-            if received != msg_bytes as i64 || reply_cap == 0 {
+            let received = if QUEUED {
+                recv_with_handles(endpoint, buf.as_mut_ptr(), msg_bytes, &mut reply_cap,
+                    &mut [], &mut recv_fd_count)
+            } else {
+                let mut pid = 0_u64;
+                let mut tid = 0_u64;
+                unsafe {
+                    syscall6(SYS_RUSTOS_IPC_RECV_WITH_SENDER, endpoint, buf.as_mut_ptr() as u64,
+                        msg_bytes as u64, (&mut reply_cap as *mut u64) as u64,
+                        (&mut pid as *mut u64) as u64, (&mut tid as *mut u64) as u64)
+                }
+            };
+            if received != msg_bytes as i64 || reply_cap == 0 || recv_fd_count != 0 {
                 return false;
             }
             RECV_TSC.store(tsc(), Ordering::Relaxed);
             let stop = read_bench_header(&buf).op == BENCH_OP_STOP;
             REPLY_TSC.store(tsc(), Ordering::Release);
-            if reply_with_handles(reply_cap, buf.as_ptr(), msg_bytes) != 0 {
+            let status = if QUEUED {
+                reply_with_handles(reply_cap, buf.as_ptr(), msg_bytes)
+            } else {
+                unsafe { syscall3(SYS_RUSTOS_IPC_REPLY, reply_cap, buf.as_ptr() as u64, msg_bytes as u64) }
+            };
+            if status != 0 {
                 return false;
             }
             if stop {
@@ -1493,7 +1538,16 @@ fn probe_ipc_queued_sized(
         *byte = ((idx.wrapping_mul(31)) ^ 0x5a) as u8;
     }
     let mut resp = vec![0xcc_u8; msg_bytes + canary_bytes];
-    let reply_capacity = msg_bytes + canary_bytes;
+    let call = |req: &[u8], resp: &mut [u8]| {
+        if QUEUED {
+            call_with_handles(endpoint, req.as_ptr(), req.len(), resp.as_mut_ptr(), resp.len(), &[])
+        } else {
+            unsafe {
+                syscall5(SYS_RUSTOS_IPC_CALL, endpoint, req.as_ptr() as u64, req.len() as u64,
+                    resp.as_mut_ptr() as u64, resp.len() as u64)
+            }
+        }
+    };
     let mut total = Vec::with_capacity(IPC_ITERS);
     let mut worst = Worst::new();
     let mut seq_ring = SeqRing::new(true);
@@ -1505,14 +1559,7 @@ fn probe_ipc_queued_sized(
     for _ in 0..WARMUP {
         seq = seq.wrapping_add(1);
         fill_sized_request(&mut req, BENCH_OP_PING, seq);
-        let status = call_with_handles(
-            endpoint,
-            req.as_ptr(),
-            msg_bytes,
-            resp.as_mut_ptr(),
-            reply_capacity,
-            &[],
-        );
+        let status = call(&req, &mut resp);
         if status != msg_bytes as i64 || resp[..msg_bytes] != req[..msg_bytes] {
             ok = false;
             break;
@@ -1523,21 +1570,14 @@ fn probe_ipc_queued_sized(
             seq = seq.wrapping_add(1);
             fill_sized_request(&mut req, BENCH_OP_PING, seq);
             let start = tsc();
-            let status = call_with_handles(
-                endpoint,
-                req.as_ptr(),
-                msg_bytes,
-                resp.as_mut_ptr(),
-                reply_capacity,
-                &[],
-            );
+            let status = call(&req, &mut resp);
             let end = tsc();
             if status != msg_bytes as i64 || resp[..msg_bytes] != req[..msg_bytes] {
                 ok = false;
                 break;
             }
-            let recv_at = RECV_TSC.load(Ordering::Relaxed);
             let reply_at = REPLY_TSC.load(Ordering::Acquire);
+            let recv_at = RECV_TSC.load(Ordering::Relaxed);
             record_round_trip_sample::<true>(
                 0,
                 seq,
@@ -1556,14 +1596,7 @@ fn probe_ipc_queued_sized(
     }
     seq = seq.wrapping_add(1);
     fill_sized_request(&mut req, BENCH_OP_STOP, seq);
-    let stop_status = call_with_handles(
-        endpoint,
-        req.as_ptr(),
-        msg_bytes,
-        resp.as_mut_ptr(),
-        reply_capacity,
-        &[],
-    );
+    let stop_status = call(&req, &mut resp);
     let stopped = stop_status == msg_bytes as i64 && resp[..msg_bytes] == req[..msg_bytes];
     let joined = server.join().is_ok_and(|valid| valid);
     if !resp[msg_bytes..].iter().all(|&byte| byte == 0xcc) {
@@ -1571,7 +1604,7 @@ fn probe_ipc_queued_sized(
         return;
     }
     if !round_trip_transcript_complete(ok, stopped, joined, total.len()) {
-        skip(name, "ipc-queued-sized-transcript-invalid");
+        skip(name, "ipc-sized-transcript-invalid");
         return;
     }
     finish_round_trip_report(

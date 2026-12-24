@@ -1467,6 +1467,26 @@ impl TxToken for BrokerTxToken<'_> {
     }
 }
 
+/// Demotes optional speculative refill workers to the user scheduling class.
+/// Returns `false` if demotion was refused so callers leave inline fallback active.
+pub(super) fn demote_stock_refill_thread(role: &str) -> bool {
+    #[cfg(not(test))]
+    {
+        // SAFETY: pointer-free syscall that changes only the calling thread's scheduling class.
+        let status = unsafe {
+            rustos_svc_runtime::syscall::syscall0(
+                rustos_user_abi::syscall::SYS_RUSTOS_SCHED_DEMOTE_SELF,
+            )
+        };
+        if status != 0 {
+            debug_line(&format!("netd: role={role} scheduling demotion failed status={status}"));
+            return false;
+        }
+    }
+    let _ = role;
+    true
+}
+
 /// Because `poll_turn` drains the full available RX batch before running
 /// `poll_egress`, disabling delayed ACK coalesces per-batch ACKs automatically
 /// while avoiding a 2 ms timer stall on the trailing segment of a peer burst.
@@ -1488,8 +1508,18 @@ pub(super) mod tcp_stock {
 
     /// One typical backlog-8 (12 MiB) warmed off the request path. Keep
     /// room for one more returned backlog burst without unmapping immediately.
-    pub(super) const TARGET: usize = 8;
-    pub(super) const MAX_STOCK: usize = TARGET + 8;
+    // Keep two `NETD_REF_CLOSE_MAX` batches (8 each) ready so async final
+    // closes do not drain the stock into inline 1.5 MiB allocations; bounded
+    // socket-creation backpressure keeps pending closes within one batch.
+    pub(super) const TARGET: usize = 16;
+    pub(super) const MAX_STOCK: usize = 24;
+    const LOW_WATER: usize = TARGET / 2;
+
+    /// Thread creation crosses procd. Start before receiving socket requests,
+    /// not while holding the directory, port, or shard locks.
+    pub(in crate) fn start_refill() {
+        let _ = stock();
+    }
     /// Coalesce window before the background worker allocates replacement
     /// sockets. Short-lived `listen(8)`/`close()` cycles return recycled
     /// sockets well inside this window, avoiding 12 MiB alloc/zero/unmap churn.
@@ -1523,6 +1553,9 @@ pub(super) mod tcp_stock {
             let _ = thread::Builder::new()
                 .name("netd-tcp-stock".into())
                 .spawn(move || {
+                    if !demote_stock_refill_thread("tcp-stock") {
+                        return;
+                    }
                     let mut deadline: Option<StdInstant> = None;
                     loop {
                         {
@@ -1634,13 +1667,15 @@ pub(super) mod tcp_stock {
         let stock = stock();
         let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = state.ready.pop();
-        // Wake on a threshold crossing, not on every spare in a backlog.
+        // Hysteresis: an isolated listen/close cycles TARGET -> TARGET-1 -> TARGET.
+        // Waking at TARGET-1 made every such call pay for a condvar wake even when
+        // no allocation was necessary.
         if taken.is_none() {
             if !state.urgent {
                 state.urgent = true;
                 stock.refill.notify_one();
             }
-        } else if state.ready.len() == TARGET - 1 {
+        } else if state.ready.len() == LOW_WATER {
             stock.refill.notify_one();
         }
         taken

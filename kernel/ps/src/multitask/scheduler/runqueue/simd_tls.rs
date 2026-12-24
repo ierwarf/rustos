@@ -12,6 +12,64 @@ use crate::arch::simd::{SimdState, restore_state, save_state};
 
 include!("simd_image.rs");
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FpuOwner {
+    slot: usize,
+    task_id: u64,
+    epoch: u64,
+}
+
+#[cfg(not(test))]
+struct CpuFpuOwner(UnsafeCell<Option<FpuOwner>>);
+#[cfg(not(test))]
+// SAFETY: element `cpu` is accessed only by `cpu` under `irq_excluded`.
+unsafe impl Sync for CpuFpuOwner {}
+#[cfg(not(test))]
+static FPU_OWNERS: [nucleus_core::util::cache_padded::CachePadded<CpuFpuOwner>;
+    nucleus_core::util::lockdep::MAX_TRACKED_CPUS] = [const {
+    nucleus_core::util::cache_padded::CachePadded::new(CpuFpuOwner(UnsafeCell::new(None)))
+}; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FPU_OWNER: core::cell::Cell<Option<FpuOwner>> = const { core::cell::Cell::new(None) };
+}
+
+#[inline]
+fn fpu_owner(cpu: usize) -> Option<FpuOwner> {
+    #[cfg(not(test))]
+    {
+        // SAFETY: own-CPU access with local IRQs excluded.
+        unsafe { *FPU_OWNERS[cpu].0.get() }
+    }
+    #[cfg(test)]
+    {
+        let _ = cpu;
+        TEST_FPU_OWNER.with(|cell| cell.get())
+    }
+}
+
+#[inline]
+fn set_fpu_owner(cpu: usize, owner: Option<FpuOwner>) {
+    #[cfg(not(test))]
+    {
+        // SAFETY: own-CPU access with local IRQs excluded.
+        unsafe { *FPU_OWNERS[cpu].0.get() = owner };
+    }
+    #[cfg(test)]
+    {
+        let _ = cpu;
+        TEST_FPU_OWNER.with(|cell| cell.set(owner));
+    }
+}
+
+#[inline]
+fn clear_fpu_owner(cpu: usize) {
+    if fpu_owner(cpu).is_some() {
+        set_fpu_owner(cpu, None);
+    }
+}
+
 impl SlotSimdState {
     /// Initializes a freshly allocated `SlotSimdState` in place without putting
     /// a multi-kilobyte `SimdState` temporary on the caller's stack.
@@ -27,6 +85,7 @@ impl SlotSimdState {
             let image = (*dst).image.get();
             core::ptr::addr_of_mut!((*image).task_id).write(None);
             core::ptr::addr_of_mut!((*image).register_ipc).write(false);
+            core::ptr::addr_of_mut!((*image).epoch).write(0);
         }
     }
 }
@@ -62,6 +121,7 @@ pub unsafe fn begin_ipc_register_simd() -> IpcRegisterSimdGuard {
             .expect("register IPC SIMD entry lacks current task");
         let task_id = live_identity(slot, false);
         task_table::get(slot).simd.with(|image| set_register_ipc(image, task_id, true));
+        clear_fpu_owner(nucleus_core::util::lockdep::current_cpu_index());
         IpcRegisterSimdGuard {
             slot,
             task_id,
@@ -111,12 +171,16 @@ fn irq_excluded<R>(f: impl FnOnce() -> R) -> R {
 }
 
 pub(crate) fn reset_before_publication() {
+    for cpu in 0..nucleus_core::util::lockdep::MAX_TRACKED_CPUS {
+        set_fpu_owner(cpu, None);
+    }
     for slot in task_table::allocated_slots() {
         let task = task_table::get(slot);
         task.tls_fs_base.store(0, Ordering::Release);
         task.simd.with(|image| {
             image.state = SimdState::new();
             image.register_ipc = false;
+            image.epoch = 0;
             image.task_id = None;
         });
     }
@@ -185,13 +249,33 @@ pub(crate) fn save_simd_state(slot: usize) {
 pub(crate) fn restore_simd_state(slot: usize) {
     irq_excluded(|| {
         let task_id = live_identity(slot, true);
+        let cpu = nucleus_core::util::lockdep::current_cpu_index();
         let task = task_table::get(slot);
-        task.simd.bound(task_id, |state| unsafe { restore_state(state) });
-        let regs = core::array::from_fn(|i| task.debug_regs[i].load(Ordering::Relaxed));
-        crate::arch::simd::sync_debug_registers_for_cpu(
-            nucleus_core::util::lockdep::current_cpu_index(),
-            &regs,
-        );
+        task.simd.with(|image| {
+            assert_eq!(image.task_id, Some(task_id), "foreign SIMD task identity");
+            if image.register_ipc {
+                clear_fpu_owner(cpu);
+                let state = &image.state;
+                unsafe { restore_state(state) };
+            } else {
+                let owner = FpuOwner {
+                    slot,
+                    task_id,
+                    epoch: image.epoch,
+                };
+                if fpu_owner(cpu) != Some(owner) {
+                    let state = &image.state;
+                    unsafe { restore_state(state) };
+                    set_fpu_owner(cpu, Some(owner));
+                }
+            }
+        });
+        if task.has_debug_regs.load(Ordering::Acquire) {
+            let regs = core::array::from_fn(|i| task.debug_regs[i].load(Ordering::Relaxed));
+            crate::arch::simd::sync_debug_registers_for_cpu(cpu, &regs);
+        } else {
+            crate::arch::simd::clear_debug_registers_if_active_for_cpu(cpu);
+        }
     });
 }
 /// Lane variants of the two accessors above for a caller that already holds
@@ -223,22 +307,33 @@ pub(crate) unsafe fn save_simd_state_lane(slot: usize, task_id: u64) {
 #[cfg(not(test))]
 pub(crate) unsafe fn restore_simd_state_lane(slot: usize, task_id: u64) {
     // SAFETY: caller contract; the bank excludes every other accessor.
+    let cpu = nucleus_core::util::lockdep::current_cpu_index();
     let task = task_table::get(slot);
     let image = unsafe { &mut *task.simd.image.get() };
     debug_assert!(
         image.task_id == Some(task_id),
         "lane SIMD image names another task"
     );
-    let _ = task_id;
     // SAFETY: the area is the slot's own image and IRQs are masked.
     if !image.register_ipc {
-        unsafe { restore_state(&image.state) };
+        let owner = FpuOwner {
+            slot,
+            task_id,
+            epoch: image.epoch,
+        };
+        if fpu_owner(cpu) != Some(owner) {
+            unsafe { restore_state(&image.state) };
+            set_fpu_owner(cpu, Some(owner));
+        }
+    } else {
+        clear_fpu_owner(cpu);
     }
-    let regs = core::array::from_fn(|i| task.debug_regs[i].load(Ordering::Relaxed));
-    crate::arch::simd::sync_debug_registers_for_cpu(
-        nucleus_core::util::lockdep::current_cpu_index(),
-        &regs,
-    );
+    if task.has_debug_regs.load(Ordering::Acquire) {
+        let regs = core::array::from_fn(|i| task.debug_regs[i].load(Ordering::Relaxed));
+        crate::arch::simd::sync_debug_registers_for_cpu(cpu, &regs);
+    } else {
+        crate::arch::simd::clear_debug_registers_if_active_for_cpu(cpu);
+    }
 }
 
 /// Exclusive SIMD FXSAVE-prefix access for a remote suspended thread off all CPUs.
@@ -256,11 +351,19 @@ pub(in crate::multitask::scheduler) fn with_stopped_simd_bytes<R>(
         if cpu_leases::exclusive_image_bank_custody(slot, cpu) != Some(false) {
             return None;
         }
-        Some(
-            task_table::get(slot)
-                .simd
-                .bound(task_id, |state| f(state.raw_bytes_mut())),
-        )
+        Some(task_table::get(slot).simd.with(|image| {
+            assert_eq!(image.task_id, Some(task_id), "foreign SIMD task identity");
+            let before = *image.state.raw_bytes_mut();
+            let out = f(image.state.raw_bytes_mut());
+            if *image.state.raw_bytes_mut() != before {
+                // `apply_win32_context` edits only the 512-byte FXSAVE prefix;
+                // set x87+SSE bits in XSTATE_BV so XRSTOR loads the edit even
+                // when the task previously held init state.
+                image.state.mark_fxsave_prefix_dirty();
+                image.epoch = image.epoch.wrapping_add(1).max(1);
+            }
+            out
+        }))
     })
 }
 

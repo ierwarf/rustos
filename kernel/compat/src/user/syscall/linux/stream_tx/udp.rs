@@ -222,13 +222,16 @@ pub(in crate::user::syscall::linux) fn map(idx: usize, fd: u64) -> LinuxResult<u
     Ok(0)
 }
 
-pub(in crate::user::syscall::linux) fn attach(
+const VALID_TX_FLAGS: u32 =
+    wire::TX_FLAG_POLICY | wire::TX_FLAG_CONNECTED | wire::TX_FLAG_SND_TIMEOUT;
+
+fn validate_attach(
+    binding: Binding,
     idx: usize,
     token: u64,
     flags: u32,
     notify_endpoint: u64,
 ) -> LinuxResult<u64> {
-    let binding = owned_publication()?;
     if idx >= wire::SLOTS || token == 0 || flags & !(wire::FLAG_POLICY | wire::FLAG_RECV_TIMEOUT) != 0
     {
         return Err(LINUX_EINVAL);
@@ -245,11 +248,61 @@ pub(in crate::user::syscall::linux) fn attach(
     if !service_ops::vfs_socket::live_netd_socket_ref(token, binding.2) {
         return Err(LINUX_ESTALE);
     }
-    let effective_endpoint = if notify_endpoint != 0 {
+    Ok(if notify_endpoint != 0 {
         notify_endpoint
     } else {
         binding.0
+    })
+}
+
+fn init_attached_slot(
+    slot: &mut Slot,
+    token: u64,
+    flags: u32,
+    effective_endpoint: u64,
+    initial_route: Option<(LocalRoute, u32)>,
+) {
+    let h = header(&slot.backing);
+    h.publish_head(0);
+    h.release_tail(0);
+    h.flags.store(flags, Ordering::Relaxed);
+    h.space_armed.store(0, Ordering::Relaxed);
+    let txh = tx_header(&slot.backing);
+    txh.publish_head(0);
+    txh.release_tail(0);
+    let (local_route, tx_flags) = match initial_route {
+        Some((route, tx_flags)) => (route, tx_flags),
+        None => (
+            LocalRoute::default(),
+            if flags & wire::FLAG_POLICY != 0 {
+                wire::TX_FLAG_POLICY
+            } else {
+                0
+            },
+        ),
     };
+    txh.flags.store(tx_flags, Ordering::Release);
+    txh.work_armed.store(0, Ordering::Relaxed);
+    txh.wait_armed.store(0, Ordering::Relaxed);
+    slot.tail = 0;
+    slot.tx_head = 0;
+    slot.tx_busy = false;
+    slot.tx_paused = false;
+    slot.rx_fill_busy = false;
+    slot.local_closing = false;
+    slot.local_route = local_route;
+    slot.token = token;
+    slot.notify_endpoint = effective_endpoint;
+}
+
+pub(in crate::user::syscall::linux) fn attach(
+    idx: usize,
+    token: u64,
+    flags: u32,
+    notify_endpoint: u64,
+) -> LinuxResult<u64> {
+    let binding = owned_publication()?;
+    let effective_endpoint = validate_attach(binding, idx, token, flags, notify_endpoint)?;
     bound(binding, |slots| {
         if find(slots, binding.2, token).is_some() {
             return Err(LINUX_EEXIST);
@@ -261,35 +314,52 @@ pub(in crate::user::syscall::linux) fn attach(
         if slot.token != 0 || slot.busy || slot.frozen || slot.tx_busy || slot.rx_fill_busy {
             return Err(LINUX_EBUSY);
         }
-        let h = header(&slot.backing);
-        h.publish_head(0);
-        h.release_tail(0);
-        h.flags.store(flags, Ordering::Relaxed);
-        h.space_armed.store(0, Ordering::Relaxed);
-        let txh = tx_header(&slot.backing);
-        txh.publish_head(0);
-        txh.release_tail(0);
-        txh.flags.store(
-            if flags & wire::FLAG_POLICY != 0 {
-                wire::TX_FLAG_POLICY
-            } else {
-                0
-            },
-            Ordering::Relaxed,
-        );
-        txh.work_armed.store(0, Ordering::Relaxed);
-        txh.wait_armed.store(0, Ordering::Relaxed);
-        slot.tail = 0;
-        slot.tx_head = 0;
-        slot.tx_busy = false;
-        slot.tx_paused = false;
-        slot.rx_fill_busy = false;
-        slot.local_closing = false;
-        slot.local_route = LocalRoute::default();
-        slot.token = token;
-        slot.notify_endpoint = effective_endpoint;
+        init_attached_slot(slot, token, flags, effective_endpoint, None);
         Ok(0)
     })
+}
+
+pub(in crate::user::syscall::linux) fn attach_and_route(
+    idx: usize,
+    token: u64,
+    rx_flags: u32,
+    notify_endpoint: u64,
+    wire_route: UdpLocalRouteWire,
+    tx_flags: u32,
+) -> LinuxResult<u64> {
+    let binding = owned_publication()?;
+    let effective_endpoint = validate_attach(binding, idx, token, rx_flags, notify_endpoint)?;
+    if tx_flags & !VALID_TX_FLAGS != 0 {
+        return Err(LINUX_EINVAL);
+    }
+    let parsed = LocalRoute::from_wire(wire_route).ok_or(LINUX_EINVAL)?;
+    for attempt in 0..=4096 {
+        let done = bound(binding, |slots| {
+            if find(slots, binding.2, token).is_some() {
+                return Err(LINUX_EEXIST);
+            }
+            let slot = slots[idx]
+                .as_mut()
+                .filter(|s| s.epoch == binding.2)
+                .ok_or(LINUX_ENOENT)?;
+            if slot.token != 0 || slot.busy || slot.frozen || slot.tx_busy {
+                return Err(LINUX_EBUSY);
+            }
+            if slot.rx_fill_busy {
+                if attempt == 4096 {
+                    return Err(LINUX_EBUSY);
+                }
+                return Ok(false);
+            }
+            init_attached_slot(slot, token, rx_flags, effective_endpoint, Some((parsed, tx_flags)));
+            Ok(true)
+        })?;
+        if done {
+            return Ok(0);
+        }
+        multitask::yield_now();
+    }
+    Err(LINUX_EBUSY)
 }
 
 pub(in crate::user::syscall::linux) fn set_local_route(
@@ -299,11 +369,7 @@ pub(in crate::user::syscall::linux) fn set_local_route(
     tx_flags: u32,
 ) -> LinuxResult<u64> {
     let binding = owned_publication()?;
-    if idx >= wire::SLOTS
-        || token == 0
-        || tx_flags & !(wire::TX_FLAG_POLICY | wire::TX_FLAG_CONNECTED | wire::TX_FLAG_SND_TIMEOUT)
-            != 0
-    {
+    if idx >= wire::SLOTS || token == 0 || tx_flags & !VALID_TX_FLAGS != 0 {
         return Err(LINUX_EINVAL);
     }
     let parsed = LocalRoute::from_wire(wire_route).ok_or(LINUX_EINVAL)?;

@@ -16,8 +16,10 @@
 //!   `netd-deferred-reply/NetdDeferredReply`, and `netd_refs::tests`.
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use super::super::super::stream_tx::close_ring;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use nucleus_core::util::ring::RingBuffer;
+use rustos_user_abi::netd_close_ring as close_ring_wire;
 use rustos_user_abi::syscall::{
     NETD_IPC_OP_REF_MAINTENANCE, NETD_REF_ACK_BATCH_MAX, NETD_REF_CLOSE_MAX, NetdRefAckWire,
 };
@@ -32,6 +34,8 @@ const _: () = assert!(CLOSES_PER_TURN * 2 <= NETD_REF_ACK_BATCH_MAX);
 const MAX_TURNS_PER_SWEEP: usize = 8;
 const ACK_BACKLOG_CONTINUE_THRESHOLD: usize = 16;
 const ENFILE_BACKPRESSURE_WAIT_MS: u64 = 20;
+const SOCKET_CREATE_BACKPRESSURE_WAIT_MS: u64 = 5;
+const SOCKET_CREATE_BACKPRESSURE_HIGH_WATER: usize = CLOSES_PER_TURN;
 const NO_SLOT: u16 = u16::MAX;
 // One RPC per turn. A failed exact idempotent close/ACK
 // rotates and backs off; it cannot occupy this executor for a fresh 5 s lease.
@@ -84,6 +88,17 @@ impl Work {
             ..NetdRefAckWire::default()
         }
     }
+
+    fn sq_entry(self) -> close_ring_wire::SqEntry {
+        close_ring_wire::SqEntry {
+            epoch: self.epoch,
+            operation: self.operation,
+            socket_token: self.token,
+            op: SYSCALL_OFFLOAD_OP_LINUX_CLOSE,
+            flags: 0,
+            reserved: 0,
+        }
+    }
 }
 
 struct Registry<const N: usize> {
@@ -93,6 +108,9 @@ struct Registry<const N: usize> {
     next_unused: usize,
     len: usize,
     closing_in_flight: usize,
+    pending_closes_total: usize,
+    last_close_epoch: u64,
+    mixed_close_epochs: bool,
     closes: RingBuffer<u16, N>,
     acks: RingBuffer<u16, N>,
 }
@@ -103,8 +121,33 @@ impl<const N: usize> Registry<N> {
         Self {
             slots: [Slot::EMPTY; N], buckets: [NO_SLOT; N], free_head: NO_SLOT,
             next_unused: 0, len: 0, closing_in_flight: 0,
+            pending_closes_total: 0, last_close_epoch: 0, mixed_close_epochs: false,
             closes: RingBuffer::new(), acks: RingBuffer::new(),
         }
+    }
+
+    fn note_close_queued(&mut self, epoch: u64) {
+        if self.pending_closes_total == 0 {
+            self.last_close_epoch = epoch;
+            self.mixed_close_epochs = false;
+        } else if self.last_close_epoch != epoch {
+            self.mixed_close_epochs = true;
+        }
+        self.pending_closes_total += 1;
+    }
+
+    fn note_close_resolved(&mut self) {
+        debug_assert!(self.pending_closes_total > 0);
+        self.pending_closes_total -= 1;
+        if self.pending_closes_total == 0 {
+            self.last_close_epoch = 0;
+            self.mixed_close_epochs = false;
+        }
+    }
+
+    fn has_pending_for_other_epoch(&self, epoch: u64) -> bool {
+        self.mixed_close_epochs
+            || (self.pending_closes_total != 0 && self.last_close_epoch != epoch)
     }
 
     fn bucket(token: u64) -> usize {
@@ -205,26 +248,40 @@ impl<const N: usize> Registry<N> {
         Ok(slot.epoch)
     }
 
+    #[cfg(test)]
     fn release(&mut self, token: u64) -> Result<bool, i64> {
+        self.release_with_epoch(token).map(|epoch| epoch.is_some())
+    }
+
+    fn release_with_epoch(&mut self, token: u64) -> Result<Option<u64>, i64> {
         let index = self.find(token).ok_or(LINUX_EBADF)?;
         let slot = &mut self.slots[index];
         if slot.phase != Phase::Live || slot.references == 0 { return Err(LINUX_EBADF); }
         slot.references -= 1;
-        if slot.references != 0 { return Ok(false); }
+        if slot.references != 0 { return Ok(None); }
+        let epoch = slot.epoch;
         slot.phase = Phase::Close;
         // Every queue member owns one distinct occupied slot; in-flight and
         // live slots count against the same N, so this cannot run out of room.
         assert!(self.closes.push(index as u16), "reserved socket final-close capacity");
-        Ok(true)
+        self.note_close_queued(epoch);
+        Ok(Some(epoch))
     }
 
     fn release_lane_clear(&self) -> bool {
-        self.closes.len() < 2
+        self.closes.len() < CLOSES_PER_TURN
     }
 
     fn pending_close_count_for_epoch(&self, epoch: u64) -> usize {
-        if epoch == 0 || (self.closes.len() == 0 && self.closing_in_flight == 0) {
+        if epoch == 0 || self.pending_closes_total == 0 {
             return 0;
+        }
+        if !self.mixed_close_epochs {
+            return if self.last_close_epoch == epoch {
+                self.pending_closes_total
+            } else {
+                0
+            };
         }
         self.slots[..self.next_unused]
             .iter()
@@ -232,6 +289,125 @@ impl<const N: usize> Registry<N> {
                 slot.epoch == epoch && matches!(slot.phase, Phase::Close | Phase::Closing)
             })
             .count()
+    }
+
+    fn try_claim_closes_for_epoch(
+        &mut self,
+        epoch: u64,
+        now_ns: u64,
+        out: &mut [Work; CLOSES_PER_TURN],
+    ) -> usize {
+        let scanned = self.closes.len();
+        let mut taken = 0;
+        for _ in 0..scanned {
+            if taken >= CLOSES_PER_TURN {
+                break;
+            }
+            if let Some(work) = self.try_pop_ready(Phase::Close, now_ns, Some(epoch)) {
+                out[taken] = work;
+                taken += 1;
+            }
+        }
+        taken
+    }
+
+    fn requeue_unpushed(&mut self, work: Work) {
+        assert!(work.phase == Phase::Closing);
+        debug_assert!(self.closing_in_flight > 0);
+        self.closing_in_flight -= 1;
+        let slot = self.owned_slot(work);
+        slot.phase = Phase::Close;
+        assert!(self.closes.push(work.index), "unpushed close retains capacity at the tail");
+    }
+
+    fn complete_from_cq(&mut self, entry: close_ring_wire::CqEntry, now_ns: u64) -> bool {
+        let Some(index) = self.find(entry.socket_token) else {
+            return false;
+        };
+        let slot = self.slots[index];
+        // CQ entries originate from Ring 3: ignore stale, duplicate, or forged
+        // keys instead of asserting on untrusted completions.
+        if slot.phase != Phase::Closing
+            || slot.epoch != entry.epoch
+            || slot.operation != entry.operation
+        {
+            return false;
+        }
+        let work = Work {
+            index: index as u16,
+            token: slot.token,
+            epoch: slot.epoch,
+            operation: slot.operation,
+            phase: Phase::Closing,
+        };
+        if entry.status == 0 || i64::from(entry.status) == LINUX_EBADF {
+            self.complete(work);
+            true
+        } else {
+            self.retry(work, now_ns);
+            false
+        }
+    }
+
+    /// Retires queued or close-ring in-flight slots belonging to dead epochs.
+    /// Caller must hold `DRAINING` so no concurrent IPC turn owns `Closing` or
+    /// `Acking` slots.
+    fn retire_stale_epochs(&mut self, live_epoch: u64) -> usize {
+        if live_epoch == 0 {
+            return 0;
+        }
+        let closes_may_be_stale = self.closes.len() != 0
+            && (self.mixed_close_epochs || self.last_close_epoch != live_epoch);
+        let closing_may_be_stale = self.closing_in_flight != 0
+            && (self.mixed_close_epochs || self.last_close_epoch != live_epoch);
+        let mut retired = 0;
+        if closes_may_be_stale {
+            let scanned = self.closes.len();
+            for _ in 0..scanned {
+                let index = self.closes.pop().expect("bounded closes scan");
+                let slot = self.slots[index as usize];
+                assert!(slot.phase == Phase::Close, "queued close phase must match its lane");
+                if slot.epoch != live_epoch {
+                    self.forget(index as usize);
+                    retired += 1;
+                } else {
+                    assert!(self.closes.push(index), "live close keeps its reserved slot");
+                }
+            }
+        }
+        let ack_scanned = self.acks.len();
+        for _ in 0..ack_scanned {
+            let index = self.acks.pop().expect("bounded acks scan");
+            let slot = self.slots[index as usize];
+            assert!(slot.phase == Phase::Ack, "queued ack phase must match its lane");
+            if slot.epoch != live_epoch {
+                self.forget(index as usize);
+                retired += 1;
+            } else {
+                assert!(self.acks.push(index), "live ack keeps its reserved slot");
+            }
+        }
+        if closing_may_be_stale {
+            for index in 0..self.next_unused {
+                let slot = self.slots[index];
+                if slot.phase == Phase::Closing && slot.epoch != live_epoch {
+                    debug_assert!(self.closing_in_flight > 0);
+                    self.closing_in_flight -= 1;
+                    self.forget(index);
+                    retired += 1;
+                }
+            }
+        }
+        if closes_may_be_stale || closing_may_be_stale {
+            self.pending_closes_total = self.closes.len() + self.closing_in_flight;
+            self.mixed_close_epochs = false;
+            self.last_close_epoch = if self.pending_closes_total == 0 {
+                0
+            } else {
+                live_epoch
+            };
+        }
+        retired
     }
 
     fn queue(&mut self, phase: Phase) -> &mut RingBuffer<u16, N> {
@@ -289,6 +465,7 @@ impl<const N: usize> Registry<N> {
         slot.retry_after_ns = 0;
         debug_assert!(self.closing_in_flight > 0);
         self.closing_in_flight -= 1;
+        self.note_close_resolved();
         assert!(self.acks.push(work.index), "CLOSE replaces itself by ACK in reserved custody");
     }
 
@@ -297,6 +474,7 @@ impl<const N: usize> Registry<N> {
         if work.phase == Phase::Closing {
             debug_assert!(self.closing_in_flight > 0);
             self.closing_in_flight -= 1;
+            self.note_close_resolved();
         }
         self.forget(work.index as usize);
     }
@@ -326,9 +504,115 @@ static REFERENCES: TrackedSpinLock<Registry<SOCKET_CUSTODY_CAPACITY>,
     { LockClass::NetdDeferredRef as u8 }> = TrackedSpinLock::new(Registry::new());
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 static DRAINING: AtomicBool = AtomicBool::new(false);
+static PENDING_CLOSES: AtomicUsize = AtomicUsize::new(0);
+static CLOSE_QUEUED: AtomicUsize = AtomicUsize::new(0);
+static DRAIN_PROGRESS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const DRAIN_WAITER_CAPACITY: usize = 64;
+const EMPTY_WAITER: u64 = u64::MAX;
+const BACKPRESSURE_SLEEP_SLICE_NS: u64 = 1_000_000;
+static DRAIN_WAITERS: [AtomicU64; DRAIN_WAITER_CAPACITY] =
+    [const { AtomicU64::new(EMPTY_WAITER) }; DRAIN_WAITER_CAPACITY];
+
+fn sync_global_metrics<const N: usize>(registry: &Registry<N>) {
+    // ORDERING: Release publishes updated close counts after `REFERENCES` state transitions.
+    PENDING_CLOSES.store(registry.pending_closes_total, Ordering::Release);
+    // ORDERING: Release pairs with lock-free `CLOSE_QUEUED` Acquire reads on socket creation.
+    CLOSE_QUEUED.store(registry.closes.len(), Ordering::Release);
+}
+
+struct DrainWaiterGuard {
+    slot: Option<usize>,
+}
+
+impl DrainWaiterGuard {
+    fn register() -> Self {
+        let Some(task_id) = multitask::current_task_id().filter(|&id| id != EMPTY_WAITER) else {
+            return Self { slot: None };
+        };
+        for (idx, slot) in DRAIN_WAITERS.iter().enumerate() {
+            // ORDERING: Release publishes the waiter task ID; Relaxed suffices on contention retry.
+            if slot
+                .compare_exchange(EMPTY_WAITER, task_id, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                // ORDERING: SeqCst pairs with `notify_drain_progress`'s SeqCst fence after
+                // advancing `DRAIN_PROGRESS_EPOCH` so wakes cannot be lost.
+                fence(Ordering::SeqCst);
+                return Self { slot: Some(idx) };
+            }
+        }
+        Self { slot: None }
+    }
+}
+
+impl Drop for DrainWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot.take() {
+            // ORDERING: Release returns the waiter slot after the task leaves its wait loop.
+            DRAIN_WAITERS[idx].store(EMPTY_WAITER, Ordering::Release);
+        }
+    }
+}
+
+struct CloseRingWaiterGuard(u64);
+
+impl CloseRingWaiterGuard {
+    fn new(epoch: u64) -> Self {
+        Self(epoch)
+    }
+
+    fn arm(&self) -> bool {
+        self.0 != 0 && close_ring::arm_waiter(self.0)
+    }
+}
+
+impl Drop for CloseRingWaiterGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            close_ring::clear_waiter(self.0);
+        }
+    }
+}
+
+/// Advances `DRAIN_PROGRESS_EPOCH` and wakes registered backpressure waiters.
+/// Must be called strictly outside `REFERENCES` and `CLOSE_RING`.
+fn notify_drain_progress() {
+    // ORDERING: Release publishes registry close completion before advancing the progress token.
+    DRAIN_PROGRESS_EPOCH.fetch_add(1, Ordering::Release);
+    if nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+        || nucleus_core::util::lockdep::irq_context_depth() != 0
+    {
+        return;
+    }
+    // ORDERING: SeqCst pairs with `DrainWaiterGuard::register`'s SeqCst fence to prevent lost wakes.
+    fence(Ordering::SeqCst);
+    let mut woke = false;
+    for slot in &DRAIN_WAITERS {
+        // ORDERING: Acquire pairs with waiter registration Release before waking the task.
+        let task_id = slot.load(Ordering::Acquire);
+        if task_id != EMPTY_WAITER {
+            woke |= multitask::wake_task(task_id);
+        }
+    }
+    if woke {
+        multitask::request_deferred_reschedule();
+    }
+}
+
+pub(in crate::user::syscall::linux) fn on_close_ring_mapped(_epoch: u64) {
+    notify_drain_progress();
+    multitask::kick_netd_close();
+}
+
+pub(in crate::user::syscall::linux) fn on_close_ring_wake(epoch: u64) {
+    let _ = try_drain_cq_nonblocking(epoch);
+    notify_drain_progress();
+    multitask::kick_netd_close();
+}
 
 pub(in crate::user::syscall::linux) fn reserve_initial(token: u64, epoch: u64) -> Result<(), i64> {
-    // Uniqueness only; the registry lock publishes the descriptor lifetime.
+    // ORDERING: Relaxed is exact for monotonic uniqueness; `REFERENCES` lock publishes lifetime.
     let operation = NEXT_OPERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
         |next| next.checked_add(1)).map_err(|_| LINUX_EOVERFLOW)?;
     REFERENCES.lock().reserve(token, epoch, operation)
@@ -352,13 +636,90 @@ pub(in crate::user::syscall::linux) fn note_wait_generation(token: u64, epoch: u
     REFERENCES.lock().note_wait_generation(token, epoch, generation);
 }
 
-/// Admission hint only: allow direct handoff while at most one unclaimed
-/// close is queued so a caller's own just-finished close does not suppress
-/// overlap. As soon as two or more closes pile up, throttle producer
-/// acceleration so cleanup is not starved behind an 8-close batch cliff.
-/// The snapshot grants neither transfer nor cleanup authority.
+/// Admission hint only: align direct rendezvous admission with the same
+/// single-batch watermark (`CLOSES_PER_TURN`) used by socket-creation
+/// backpressure so normal bursts stay on the fast lane without starving
+/// `service_cleanup`. The snapshot grants neither transfer nor cleanup authority.
 pub(in crate::user::syscall::linux) fn release_lane_clear() -> bool {
     REFERENCES.lock().release_lane_clear()
+}
+
+/// Bounded producer backpressure for new `socket()` creation only (never
+/// called from `close()`/`dup()`/`fork()`, which remain strictly non-blocking).
+///
+/// When a tight create/close loop pushes unclaimed final closes to one full
+/// `CLOSES_PER_TURN` batch, kick `service_cleanup` and yield briefly so dead
+/// provider sockets do not pile up into `tcp_stock`/`udp_stock` exhaustion or
+/// saturate the UDP RX ring slot pool.
+pub(in crate::user::syscall::linux) fn throttle_socket_creation_backlog() {
+    if nucleus_core::util::lockdep::preemption_disabled()
+        || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+    {
+        return;
+    }
+    // ORDERING: Acquire pairs with `sync_global_metrics` Release to skip locking when below water.
+    if CLOSE_QUEUED.load(Ordering::Acquire) < SOCKET_CREATE_BACKPRESSURE_HIGH_WATER {
+        return;
+    }
+    let live_epoch = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
+        .map(|(_, epoch)| epoch)
+        .unwrap_or(0);
+    if live_epoch != 0 {
+        try_pump_close_ring_nonblocking(live_epoch);
+        // ORDERING: Acquire observes queue updates published by `try_pump_close_ring_nonblocking`.
+        if CLOSE_QUEUED.load(Ordering::Acquire) < SOCKET_CREATE_BACKPRESSURE_HIGH_WATER {
+            return;
+        }
+    }
+    multitask::kick_netd_close();
+    let deadline_ns = vfs_meta::netd_deadline_after_ms(
+        vfs_meta::netd_monotonic_nanos(),
+        SOCKET_CREATE_BACKPRESSURE_WAIT_MS,
+    );
+    let _waiter = DrainWaiterGuard::register();
+    let arm = CloseRingWaiterGuard::new(live_epoch);
+    loop {
+        // ORDERING: Acquire observes queue updates published by drainer or CQ completion.
+        if CLOSE_QUEUED.load(Ordering::Acquire) < SOCKET_CREATE_BACKPRESSURE_HIGH_WATER {
+            return;
+        }
+        let now = vfs_meta::netd_monotonic_nanos();
+        if now >= deadline_ns {
+            return;
+        }
+        if live_epoch != 0 && close_ring::cq_non_empty(live_epoch) {
+            try_pump_close_ring_nonblocking(live_epoch);
+            continue;
+        }
+        // ORDERING: Acquire captures the progress epoch before checking `DRAINING` and arming sleep.
+        let progress = DRAIN_PROGRESS_EPOCH.load(Ordering::Acquire);
+        // ORDERING: pairs with `DRAINING.store(false, Release)` after clearing a
+        // turn so a sleeping socket creator re-kicks close maintenance once a drainer exits.
+        if !DRAINING.load(Ordering::Acquire) {
+            multitask::kick_netd_close();
+        }
+        if !arm.arm() && live_epoch != 0 && close_ring::cq_non_empty(live_epoch) {
+            try_pump_close_ring_nonblocking(live_epoch);
+            continue;
+        }
+        let wait_ns = deadline_ns.saturating_sub(now).min(BACKPRESSURE_SLEEP_SLICE_NS);
+        crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+            wait_ns,
+            || {
+                // ORDERING: Acquire observes progress or queue drop published before wake.
+                DRAIN_PROGRESS_EPOCH.load(Ordering::Acquire) != progress
+                    // ORDERING: Acquire pairs with `sync_global_metrics` Release.
+                    || CLOSE_QUEUED.load(Ordering::Acquire) < SOCKET_CREATE_BACKPRESSURE_HIGH_WATER
+            },
+            || {
+                // ORDERING: Acquire rechecks progress or queue drop after arming sleep.
+                DRAIN_PROGRESS_EPOCH.load(Ordering::Acquire) != progress
+                    // ORDERING: Acquire pairs with `sync_global_metrics` Release.
+                    || CLOSE_QUEUED.load(Ordering::Acquire) < SOCKET_CREATE_BACKPRESSURE_HIGH_WATER
+                    || (live_epoch != 0 && close_ring::cq_non_empty(live_epoch))
+            },
+        );
+    }
 }
 
 pub(super) fn acquire(token: u64) -> Result<(), i64> {
@@ -370,13 +731,24 @@ pub(in crate::user::syscall::linux::service_ops) fn pin(token: u64) -> Result<u6
 }
 
 pub(in crate::user::syscall::linux::service_ops) fn release(token: u64) {
-    let final_release = REFERENCES.lock().release(token);
-    match final_release {
-        Ok(true) => {
-            purge_kernel_epoll_object(WAITSET_PROVIDER_NETD, token);
-            multitask::kick_service_cleanup();
+    let final_epoch = {
+        let mut registry = REFERENCES.lock();
+        let res = registry.release_with_epoch(token);
+        if matches!(res, Ok(Some(_))) {
+            sync_global_metrics(&registry);
         }
-        Ok(false) => {}
+        res
+    };
+    match final_epoch {
+        Ok(Some(_epoch)) => {
+            purge_kernel_epoll_object(WAITSET_PROVIDER_NETD, token);
+            // Never pump `close_ring` or wake `netd-close-reap` synchronously on
+            // foreground `close()`: `notify_owned_endpoint` preempts the caller
+            // with a System-class switch (+8-9 us per close) and prevents batching.
+            // `nucleus_netd_close_task` pushes coalesced batches into `close_ring`.
+            multitask::kick_netd_close();
+        }
+        Ok(None) => {}
         Err(_) => panic!("socket reference release lost its initial publication custody"),
     }
 }
@@ -399,13 +771,25 @@ struct Turn {
 }
 
 impl Turn {
+    #[cfg(test)]
     fn claim<const N: usize>(registry: &mut Registry<N>, now: u64) -> Option<Self> {
+        Self::claim_filtered(registry, now, true)
+    }
+
+    fn claim_filtered<const N: usize>(
+        registry: &mut Registry<N>,
+        now: u64,
+        include_closes: bool,
+    ) -> Option<Self> {
         let mut turn = Self { work: [Work::EMPTY; NETD_REF_ACK_BATCH_MAX], len: 0, acks: 0 };
         let mut epoch = None;
         for (phase, limit) in [
             (Phase::Ack, NETD_REF_ACK_BATCH_MAX - CLOSES_PER_TURN),
             (Phase::Close, CLOSES_PER_TURN),
         ] {
+            if phase == Phase::Close && !include_closes {
+                continue;
+            }
             let mut taken = 0;
             // Single bounded pass over the full queue so a backed-off or
             // wrong-epoch prefix cannot starve ready entries behind it.
@@ -475,43 +859,226 @@ impl Turn {
     }
 }
 
+fn drain_cq_into_registry(epoch: u64) -> usize {
+    const CQ_FLUSH_BATCH: usize = 16;
+    let mut batch = [close_ring_wire::CqEntry::default(); CQ_FLUSH_BATCH];
+    let mut buffered = 0_usize;
+    let mut completed = 0_usize;
+    let flush = |entries: &[close_ring_wire::CqEntry]| -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let now = vfs_meta::netd_monotonic_nanos();
+        let mut done = 0_usize;
+        let mut registry = REFERENCES.lock();
+        for &entry in entries {
+            if registry.complete_from_cq(entry, now) {
+                done += 1;
+            }
+        }
+        sync_global_metrics(&registry);
+        done
+    };
+    close_ring::drain_cq(epoch, |entry| {
+        if entry.epoch != epoch {
+            return;
+        }
+        batch[buffered] = entry;
+        buffered += 1;
+        if buffered == CQ_FLUSH_BATCH {
+            completed += flush(&batch[..buffered]);
+            buffered = 0;
+        }
+    });
+    completed += flush(&batch[..buffered]);
+    completed
+}
+
+fn try_drain_cq_nonblocking(epoch: u64) -> usize {
+    if epoch == 0 || !close_ring::cq_non_empty(epoch) {
+        return 0;
+    }
+    // ORDERING: Acquire pairs with DrainClaim's Release; a losing caller leaves CQ to the owner.
+    if DRAINING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return 0;
+    }
+    let completed = {
+        let _claim = DrainClaim;
+        drain_cq_into_registry(epoch)
+    };
+    if completed > 0 {
+        notify_drain_progress();
+    }
+    completed
+}
+
+/// Caller must hold `DRAINING` exclusively to guarantee single SQ producer.
+/// Returns `(ring_active, need_kick)`.
+fn pump_close_ring_batches(epoch: u64, max_batches: usize) -> (bool, bool) {
+    if !close_ring::is_mapped_for_epoch(epoch) {
+        return (false, true);
+    }
+    let mut need_kick = false;
+    for batch_idx in 0..max_batches {
+        let now = vfs_meta::netd_monotonic_nanos();
+        let mut claimed = [Work::EMPTY; CLOSES_PER_TURN];
+        let (claimed_len, queued_left, other_epoch) = {
+            let mut registry = REFERENCES.lock();
+            let count = registry.try_claim_closes_for_epoch(epoch, now, &mut claimed);
+            sync_global_metrics(&registry);
+            (
+                count,
+                registry.closes.len(),
+                registry.has_pending_for_other_epoch(epoch),
+            )
+        };
+        if claimed_len == 0 {
+            if other_epoch {
+                need_kick = true;
+            }
+            break;
+        }
+        let mut sq = [close_ring_wire::SqEntry::default(); CLOSES_PER_TURN];
+        for (dst, work) in sq[..claimed_len].iter_mut().zip(&claimed[..claimed_len]) {
+            *dst = work.sq_entry();
+        }
+        match close_ring::push_batch(epoch, &sq[..claimed_len]) {
+            Ok(pushed) => {
+                if pushed < claimed_len {
+                    let mut registry = REFERENCES.lock();
+                    for &work in &claimed[pushed..claimed_len] {
+                        registry.requeue_unpushed(work);
+                    }
+                    sync_global_metrics(&registry);
+                    need_kick = true;
+                    break;
+                }
+                if queued_left >= SOCKET_CREATE_BACKPRESSURE_HIGH_WATER
+                    || other_epoch
+                    || (batch_idx + 1 == max_batches && queued_left > 0)
+                {
+                    need_kick = true;
+                }
+                if claimed_len < CLOSES_PER_TURN {
+                    break;
+                }
+            }
+            Err(()) => {
+                let mut registry = REFERENCES.lock();
+                for &work in &claimed[..claimed_len] {
+                    registry.requeue_unpushed(work);
+                }
+                sync_global_metrics(&registry);
+                return (false, true);
+            }
+        }
+    }
+    (true, need_kick)
+}
+
+fn try_pump_close_ring_nonblocking(epoch: u64) {
+    if epoch == 0 {
+        multitask::kick_netd_close();
+        return;
+    }
+    // ORDERING: Acquire pairs with DrainClaim's Release; a losing caller kicks `netd_close`.
+    if DRAINING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        multitask::kick_netd_close();
+        return;
+    }
+    let (completed, need_kick) = {
+        let _claim = DrainClaim;
+        let completed = if close_ring::cq_non_empty(epoch) {
+            drain_cq_into_registry(epoch)
+        } else {
+            0
+        };
+        let (ring_active, need_kick) = pump_close_ring_batches(epoch, 1);
+        (completed, !ring_active || need_kick)
+    };
+    if completed > 0 {
+        notify_drain_progress();
+    }
+    if need_kick {
+        multitask::kick_netd_close();
+    }
+}
+
 fn service_turns_as_kernel_task(task: u64, max_turns: usize) -> usize {
     // ORDERING: Acquire pairs with DrainClaim's Release; a losing caller touches no work.
     if DRAINING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return 0;
     }
-    let _claim = DrainClaim;
     let mut total_completed = 0;
-    for turn_idx in 0..max_turns {
-        let now = vfs_meta::netd_monotonic_nanos();
-        let deadline_ns = vfs_meta::netd_deadline_after_ms(now, MAINTENANCE_TURN_MS);
-        let Some(turn) = Turn::claim(&mut REFERENCES.lock(), now) else { break };
-        let mut request = turn.request(task, deadline_ns);
-        let result = vfs_meta::netd_deadline_remaining_ms(deadline_ns)
-            .ok_or(LINUX_ETIMEDOUT)
-            .and_then(|timeout| ipc_helpers::call_netd_ref_maintenance(
-                &mut request, turn.work[0].epoch, timeout,
-            ));
-        let outcome = match &result {
-            Ok(response) if response.status == 0 => Ok((response.value, response.payload())),
-            Ok(_) => Err(LINUX_EIO),
-            Err(errno) => Err(*errno),
-        };
-        let now = vfs_meta::netd_monotonic_nanos();
-        let (completed, has_backlog) = {
-            let mut registry = REFERENCES.lock();
-            let completed = turn.settle(&mut registry, now, outcome);
-            let has_backlog = registry.closes.len() >= CLOSES_PER_TURN
-                || registry.acks.len() >= ACK_BACKLOG_CONTINUE_THRESHOLD;
-            (completed, has_backlog)
-        };
-        total_completed += completed;
-        if completed == 0 || !has_backlog {
-            break;
+    let mut need_kick = false;
+    {
+        let _claim = DrainClaim;
+        let live_epoch = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
+            .map(|(_, epoch)| epoch);
+        let mut ring_active = false;
+        if let Some(epoch) = live_epoch {
+            let retired = {
+                let mut registry = REFERENCES.lock();
+                let retired = registry.retire_stale_epochs(epoch);
+                if retired > 0 {
+                    sync_global_metrics(&registry);
+                }
+                retired
+            };
+            total_completed += retired;
+            total_completed += drain_cq_into_registry(epoch);
+            let (active, kick) = pump_close_ring_batches(epoch, max_turns);
+            ring_active = active;
+            need_kick = kick && active;
         }
-        if turn_idx + 1 < max_turns {
-            multitask::cond_resched();
+        let include_closes = !ring_active;
+        if include_closes || REFERENCES.lock().acks.len() != 0 {
+            for turn_idx in 0..max_turns {
+                let now = vfs_meta::netd_monotonic_nanos();
+                let deadline_ns = vfs_meta::netd_deadline_after_ms(now, MAINTENANCE_TURN_MS);
+                let Some(turn) = ({
+                    let mut registry = REFERENCES.lock();
+                    let turn = Turn::claim_filtered(&mut registry, now, include_closes);
+                    sync_global_metrics(&registry);
+                    turn
+                }) else {
+                    break;
+                };
+                let mut request = turn.request(task, deadline_ns);
+                let result = vfs_meta::netd_deadline_remaining_ms(deadline_ns)
+                    .ok_or(LINUX_ETIMEDOUT)
+                    .and_then(|timeout| ipc_helpers::call_netd_ref_maintenance(
+                        &mut request, turn.work[0].epoch, timeout,
+                    ));
+                let outcome = match &result {
+                    Ok(response) if response.status == 0 => Ok((response.value, response.payload())),
+                    Ok(_) => Err(LINUX_EIO),
+                    Err(errno) => Err(*errno),
+                };
+                let now = vfs_meta::netd_monotonic_nanos();
+                let (completed, has_backlog) = {
+                    let mut registry = REFERENCES.lock();
+                    let completed = turn.settle(&mut registry, now, outcome);
+                    sync_global_metrics(&registry);
+                    let has_backlog = (include_closes && registry.closes.len() >= CLOSES_PER_TURN)
+                        || registry.acks.len() >= ACK_BACKLOG_CONTINUE_THRESHOLD;
+                    (completed, has_backlog)
+                };
+                total_completed += completed;
+                if completed == 0 || !has_backlog {
+                    break;
+                }
+                if turn_idx + 1 < max_turns {
+                    multitask::cond_resched();
+                }
+            }
         }
+    }
+    if total_completed > 0 {
+        notify_drain_progress();
+    }
+    if need_kick {
+        multitask::kick_netd_close();
     }
     total_completed
 }
@@ -532,39 +1099,77 @@ pub(super) fn service() -> usize {
 /// for `epoch` drained (or the pending close set cleared) within the short
 /// bounded window, indicating that one retry of `socket()` is warranted.
 pub(crate) fn wait_for_pending_closes_on_enfile(epoch: u64) -> bool {
+    // ORDERING: Acquire pairs with `sync_global_metrics` Release to skip locking when empty.
+    if epoch == 0 || PENDING_CLOSES.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let initial = REFERENCES.lock().pending_close_count_for_epoch(epoch);
     if initial == 0 {
         return false;
     }
-    multitask::kick_service_cleanup();
+    multitask::kick_netd_close();
     if let Some(task) = multitask::current_task_id()
         && kernel_ps::api::snapshot::ipc_sender_ids_for_task(task) == Some((0, task))
     {
         let _ = service_turns_as_kernel_task(task, MAX_TURNS_PER_SWEEP);
-        let remaining = REFERENCES.lock().pending_close_count_for_epoch(epoch);
-        if remaining < initial {
+        if REFERENCES.lock().pending_close_count_for_epoch(epoch) < initial {
             return true;
         }
+    } else if try_drain_cq_nonblocking(epoch) > 0
+        && REFERENCES.lock().pending_close_count_for_epoch(epoch) < initial
+    {
+        return true;
     }
     let deadline_ns = vfs_meta::netd_deadline_after_ms(
         vfs_meta::netd_monotonic_nanos(),
         ENFILE_BACKPRESSURE_WAIT_MS,
     );
+    let _waiter = DrainWaiterGuard::register();
+    let arm = CloseRingWaiterGuard::new(epoch);
     loop {
-        if vfs_meta::netd_monotonic_nanos() >= deadline_ns {
-            return REFERENCES.lock().pending_close_count_for_epoch(epoch) < initial;
-        }
-        multitask::cond_resched();
-        let remaining = REFERENCES.lock().pending_close_count_for_epoch(epoch);
-        if remaining < initial {
+        // ORDERING: Acquire observes close completions published by drainer or CQ consumer.
+        if PENDING_CLOSES.load(Ordering::Acquire) < initial
+            || REFERENCES.lock().pending_close_count_for_epoch(epoch) < initial
+        {
             return true;
         }
-        // ORDERING: pairs with `DRAINING.store(false, Release)` after clearing a
-        // turn so a foreground ENFILE waiter re-kicks cleanup once the previous
-        // drainer exits.
-        if !DRAINING.load(Ordering::Acquire) {
-            multitask::kick_service_cleanup();
+        let now = vfs_meta::netd_monotonic_nanos();
+        if now >= deadline_ns {
+            return REFERENCES.lock().pending_close_count_for_epoch(epoch) < initial;
         }
+        if close_ring::cq_non_empty(epoch) {
+            let _ = try_drain_cq_nonblocking(epoch);
+            continue;
+        }
+        // ORDERING: Acquire captures the progress epoch before checking `DRAINING` and arming sleep.
+        let progress = DRAIN_PROGRESS_EPOCH.load(Ordering::Acquire);
+        // ORDERING: pairs with `DRAINING.store(false, Release)` after clearing a
+        // turn so a foreground ENFILE waiter re-kicks close maintenance once the
+        // previous drainer exits.
+        if !DRAINING.load(Ordering::Acquire) {
+            multitask::kick_netd_close();
+        }
+        if !arm.arm() && close_ring::cq_non_empty(epoch) {
+            let _ = try_drain_cq_nonblocking(epoch);
+            continue;
+        }
+        let wait_ns = deadline_ns.saturating_sub(now).min(BACKPRESSURE_SLEEP_SLICE_NS);
+        crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+            wait_ns,
+            || {
+                // ORDERING: Acquire observes progress or pending-close drop published before wake.
+                DRAIN_PROGRESS_EPOCH.load(Ordering::Acquire) != progress
+                    // ORDERING: Acquire pairs with `sync_global_metrics` Release.
+                    || PENDING_CLOSES.load(Ordering::Acquire) < initial
+            },
+            || {
+                // ORDERING: Acquire rechecks progress or pending-close drop after arming sleep.
+                DRAIN_PROGRESS_EPOCH.load(Ordering::Acquire) != progress
+                    // ORDERING: Acquire pairs with `sync_global_metrics` Release.
+                    || PENDING_CLOSES.load(Ordering::Acquire) < initial
+                    || close_ring::cq_non_empty(epoch)
+            },
+        );
     }
 }
 

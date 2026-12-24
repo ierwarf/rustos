@@ -225,7 +225,10 @@ impl EndpointObject {
             if !self.waiter_capacity_available() {
                 return false;
             }
-            self.waiting_receivers.push_back(EndpointReceiverWaiter {
+            // Wake idle server workers LIFO so sequential calls keep hitting
+            // the warmest paired worker on the same CPU; queued requests remain
+            // strictly FIFO in `pending_messages` / `pending_system_messages`.
+            self.waiting_receivers.push_front(EndpointReceiverWaiter {
                 task_id,
                 request_capacity,
                 reservation: 0,

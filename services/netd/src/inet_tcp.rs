@@ -170,8 +170,10 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
         return errno;
     }
 
-    if let Some((inet_sock, tcp_sock, concrete_local, remote_ep, target_shard, flow_key)) = migrated {
-        return cluster.directory.with_write(|dir| {
+    if let Some((inet_sock, mut tcp_sock, concrete_local, remote_ep, target_shard, flow_key)) = migrated {
+        // Materialize outside directory, port, and shard locks.
+        materialize_tcp_socket(&mut tcp_sock, inet_sock.options);
+        let (status, need_pool) = cluster.directory.with_write(|dir| {
             cluster.flow_routes.insert(flow_key, target_shard);
             dir.set_inet_shard(token, target_shard);
             let mut state = cluster.lock_shard(target_shard);
@@ -181,7 +183,7 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
             inet_sock.transport = InetTransport::Tcp(new_handle);
             state.inet_sockets.insert(token, inet_sock);
             state.add_local_flow(flow_key);
-            let status = begin_inet_connect_on_bound(
+            let (status, need_pool) = begin_inet_connect_on_bound(
                 &mut state,
                 token,
                 concrete_local.port,
@@ -189,6 +191,7 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
                 remote_ep.port,
                 connect_timeout,
                 connect_timeout_ms,
+                true,
             );
             if !matches!(status, 0 | libc::EINPROGRESS) {
                 state.remove_local_flow(&flow_key);
@@ -198,8 +201,12 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
                 drop(state);
                 cluster.flow_routes.remove(&flow_key);
             }
-            status
+            (status, need_pool)
         });
+        if let Some(pool) = need_pool {
+            attach_stream_after_unlock(cluster, target_shard, token, pool, true);
+        }
+        return status;
     }
 
     // Same shard (single-shard mode or socket already on target_shard).
@@ -213,7 +220,6 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
             Err(errno) => return errno,
         }
     };
-    let mut flow_key_added: Option<FlowKey> = None;
     let (concrete_local_ep, local_port) = {
         let state = cluster.lock_shard_quiet(shard_id);
         let Some(inet) = state.inet_sockets.get(&token) else {
@@ -223,41 +229,115 @@ pub(super) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
         let concrete_local = IpEndpoint::new(concrete_local_addr_for_remote(inet.local, remote), port);
         (concrete_local, port)
     };
-    if local_port != 0 && cluster.shard_count() > 1 {
-        let fk = FlowKey {
-            proto: 6,
-            local: concrete_local_ep,
-            remote: Some(IpEndpoint::new(remote, port)),
-        };
-        cluster.flow_routes.insert(fk, shard_id);
-        flow_key_added = Some(fk);
-    }
-    let mut state = cluster.lock_shard(shard_id);
-    if let Some(fk) = flow_key_added {
-        state.add_local_flow(fk);
-        if let Some(s) = state.inet_sockets.get_mut(&token) {
-            s.flow_keys.push(fk);
+    let mut prepared_socket: Option<tcp::Socket<'static>> = None;
+    let attempt = |prepared: &mut Option<tcp::Socket<'static>>,
+                   allow_stock_miss: bool|
+     -> ConnectAttempt {
+        let mut flow_key_added: Option<FlowKey> = None;
+        if local_port != 0 && cluster.shard_count() > 1 {
+            let fk = FlowKey {
+                proto: 6,
+                local: concrete_local_ep,
+                remote: Some(IpEndpoint::new(remote, port)),
+            };
+            cluster.flow_routes.insert(fk, shard_id);
+            flow_key_added = Some(fk);
         }
-    }
-    let status = begin_inet_connect_in_state(
-        &mut state,
-        token,
-        remote,
-        port,
-        connect_timeout,
-        connect_timeout_ms,
-    );
-    if !matches!(status, 0 | libc::EINPROGRESS) {
+        let mut state = cluster.lock_shard(shard_id);
         if let Some(fk) = flow_key_added {
-            state.remove_local_flow(&fk);
+            state.add_local_flow(fk);
             if let Some(s) = state.inet_sockets.get_mut(&token) {
-                s.flow_keys.retain(|k| k != &fk);
+                s.flow_keys.push(fk);
             }
-            drop(state);
-            cluster.flow_routes.remove(&fk);
         }
+        let outcome = begin_inet_connect_in_state_inner(
+            &mut state,
+            token,
+            remote,
+            port,
+            connect_timeout,
+            connect_timeout_ms,
+            prepared,
+            allow_stock_miss,
+            true,
+        );
+        if !matches!(outcome, ConnectAttempt::Done(0 | libc::EINPROGRESS, _)) {
+            if let Some(fk) = flow_key_added {
+                state.remove_local_flow(&fk);
+                if let Some(s) = state.inet_sockets.get_mut(&token) {
+                    s.flow_keys.retain(|k| k != &fk);
+                }
+                drop(state);
+                cluster.flow_routes.remove(&fk);
+            }
+        }
+        outcome
+    };
+    let (status, need_pool) = match attempt(&mut prepared_socket, true) {
+        ConnectAttempt::Done(status, need_pool) => (status, need_pool),
+        ConnectAttempt::NeedSocket(options) => {
+            prepared_socket = Some(fresh_tcp_socket(options));
+            match attempt(&mut prepared_socket, false) {
+                ConnectAttempt::Done(status, need_pool) => (status, need_pool),
+                ConnectAttempt::NeedSocket(_) => unreachable!("allow_stock_miss is false"),
+            }
+        }
+    };
+    if let Some(socket) = prepared_socket {
+        inet_stack::tcp_stock::put_closed(socket);
+    }
+    if let Some(pool) = need_pool {
+        attach_stream_after_unlock(cluster, shard_id, token, pool, true);
     }
     status
+}
+
+enum ConnectAttempt {
+    Done(i32, Option<std::sync::Arc<stream_tx::SlotPool>>),
+    NeedSocket(SocketOptions),
+}
+
+fn attach_stream_after_unlock(
+    cluster: &ShardCluster,
+    shard_id: usize,
+    token: u64,
+    pool: std::sync::Arc<stream_tx::SlotPool>,
+    require_may_send: bool,
+) {
+    let Some(prepared) = pool.prepare() else {
+        return;
+    };
+    let unused = {
+        let mut state = cluster.lock_shard(shard_id);
+        let Some(inet) = state.inet_sockets.get(&token) else {
+            return;
+        };
+        let InetTransport::Tcp(tcp_handle) = inet.transport else {
+            return;
+        };
+        let options = inet.options;
+        let NetState { inet, stream_tx, terminations, .. } = &mut *state;
+        let Some(stack) = inet.as_mut() else {
+            return;
+        };
+        let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
+        if require_may_send && !socket.may_send() {
+            return;
+        }
+        let unused = stream_tx.attach_prepared(
+            token,
+            socket,
+            tcp_handle,
+            &options,
+            terminations,
+            prepared,
+        );
+        if stream_tx::enabled() {
+            state.fuse_local_streams();
+        }
+        unused
+    };
+    drop(unused);
 }
 
 fn begin_inet_connect_on_bound(
@@ -268,12 +348,13 @@ fn begin_inet_connect_on_bound(
     port: u16,
     connect_timeout: Duration,
     connect_timeout_ms: u128,
-) -> i32 {
+    defer_slot_map: bool,
+) -> (i32, Option<std::sync::Arc<stream_tx::SlotPool>>) {
     let Some(inet) = state.inet_sockets.get(&token) else {
-        return libc::EBADF;
+        return (libc::EBADF, None);
     };
     let InetTransport::Tcp(tcp_handle) = inet.transport else {
-        return libc::EOPNOTSUPP;
+        return (libc::EOPNOTSUPP, None);
     };
     let options = inet.options;
     let local_bound = inet.local;
@@ -290,7 +371,7 @@ fn begin_inet_connect_on_bound(
     let NetState { inet, terminations, .. } = state;
     let stack = match inet.as_mut() {
         Some(stack) => stack,
-        None => return libc::ENODEV,
+        None => return (libc::ENODEV, None),
     };
     {
         let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
@@ -310,7 +391,7 @@ fn begin_inet_connect_on_bound(
             connect_timeout_ms.min(u128::from(u64::MAX)) as u64,
         )));
         if let Err(error) = socket.connect(stack.iface.context(), (remote, port), local_ep) {
-            return tcp_connect_error_errno(error);
+            return (tcp_connect_error_errno(error), None);
         }
         forget_tcp_termination_in(terminations, tcp_handle);
     }
@@ -321,7 +402,7 @@ fn begin_inet_connect_on_bound(
         inet.connect_budget = Some(connect_timeout);
         inet.connect_deadline = Some(now + connect_timeout);
     }
-    inet_connect_status(state, token)
+    inet_connect_status_inner(state, token, defer_slot_map)
 }
 
 pub(super) fn begin_inet_connect_in_state(
@@ -332,41 +413,89 @@ pub(super) fn begin_inet_connect_in_state(
     connect_timeout: Duration,
     connect_timeout_ms: u128,
 ) -> i32 {
+    let mut prepared = None;
+    match begin_inet_connect_in_state_inner(
+        state,
+        token,
+        remote,
+        port,
+        connect_timeout,
+        connect_timeout_ms,
+        &mut prepared,
+        false,
+        false,
+    ) {
+        ConnectAttempt::Done(status, _) => status,
+        ConnectAttempt::NeedSocket(_) => unreachable!("allow_stock_miss is false"),
+    }
+}
+
+fn begin_inet_connect_in_state_inner(
+    state: &mut NetState,
+    token: u64,
+    remote: IpAddress,
+    port: u16,
+    connect_timeout: Duration,
+    connect_timeout_ms: u128,
+    prepared: &mut Option<tcp::Socket<'static>>,
+    allow_stock_miss: bool,
+    defer_slot_map: bool,
+) -> ConnectAttempt {
     let Some(inet) = state.inet_sockets.get(&token) else {
-        return libc::EBADF;
+        return ConnectAttempt::Done(libc::EBADF, None);
     };
     if inet.listening {
-        return libc::EISCONN;
+        return ConnectAttempt::Done(libc::EISCONN, None);
     }
     let InetTransport::Tcp(tcp_handle) = inet.transport else {
-        return libc::EOPNOTSUPP;
+        return ConnectAttempt::Done(libc::EOPNOTSUPP, None);
     };
     let domain = inet.domain;
     let options = inet.options;
     let local_bound = inet.local;
     if domain == linux_abi::AF_INET6 && options.ipv6_only && !matches!(remote, IpAddress::Ipv6(_)) {
-        return libc::ENETUNREACH;
+        return ConnectAttempt::Done(libc::ENETUNREACH, None);
     }
     if inet.connect_deadline.is_some() {
-        return match inet_connect_status(state, token) {
-            libc::EINPROGRESS => libc::EALREADY,
-            status => status,
-        };
+        let (status, need_pool) = inet_connect_status_inner(state, token, defer_slot_map);
+        return ConnectAttempt::Done(
+            match status {
+                libc::EINPROGRESS => libc::EALREADY,
+                status => status,
+            },
+            need_pool,
+        );
     }
     let stack = match state.inet_stack() {
         Ok(stack) => stack,
-        Err(errno) => return errno,
+        Err(errno) => return ConnectAttempt::Done(errno, None),
     };
-    if let Some(errno) =
-        tcp_connect_state_errno(stack.sockets.get::<tcp::Socket>(tcp_handle).state())
     {
-        return errno;
+        let sock = stack.sockets.get::<tcp::Socket>(tcp_handle);
+        if let Some(errno) = tcp_connect_state_errno(sock.state()) {
+            return ConnectAttempt::Done(errno, None);
+        }
+        // Check buffer materialization before allocating an ephemeral port so a
+        // stock miss drops locks cleanly without advancing port allocation.
+        if allow_stock_miss && sock.send_capacity() == 0 {
+            let matches_prepared = prepared.as_ref().is_some_and(|s| {
+                s.recv_capacity() == options.recv_buffer as usize
+                    && s.send_capacity() == options.send_buffer as usize
+            });
+            if !matches_prepared {
+                if let Some(stock_sock) = try_fresh_tcp_socket(options) {
+                    *prepared = Some(stock_sock);
+                } else {
+                    return ConnectAttempt::NeedSocket(options);
+                }
+            }
+        }
     }
     let local_port = match local_bound.filter(|ep| ep.port != 0) {
         Some(ep) => ep.port,
         None => match stack.next_ephemeral_port() {
             Some(p) => p,
-            None => return libc::EADDRNOTAVAIL,
+            None => return ConnectAttempt::Done(libc::EADDRNOTAVAIL, None),
         },
     };
     let local_ep = match local_bound.filter(|ep| !ep.addr.is_unspecified()) {
@@ -383,7 +512,16 @@ pub(super) fn begin_inet_connect_in_state(
     let stack = inet.as_mut().unwrap();
     {
         let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
-        materialize_tcp_socket(socket, options);
+        if socket.send_capacity() == 0
+            && prepared.as_ref().is_some_and(|s| {
+                s.recv_capacity() == options.recv_buffer as usize
+                    && s.send_capacity() == options.send_buffer as usize
+            })
+        {
+            *socket = prepared.take().unwrap();
+        } else {
+            materialize_tcp_socket(socket, options);
+        }
         socket.set_nagle_enabled(!options.nodelay);
         if options.keepalive {
             socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
@@ -399,7 +537,7 @@ pub(super) fn begin_inet_connect_in_state(
             connect_timeout_ms.min(u128::from(u64::MAX)) as u64,
         )));
         if let Err(error) = socket.connect(stack.iface.context(), (remote, port), local_ep) {
-            return tcp_connect_error_errno(error);
+            return ConnectAttempt::Done(tcp_connect_error_errno(error), None);
         }
         // A fresh active open starts a new connection; a reset recorded for
         // the previous one must not be reported against it.
@@ -415,7 +553,8 @@ pub(super) fn begin_inet_connect_in_state(
         inet.connect_deadline = Some(now + connect_timeout);
     }
     notify_inet_worker();
-    inet_connect_status(state, token)
+    let (status, need_pool) = inet_connect_status_inner(state, token, defer_slot_map);
+    ConnectAttempt::Done(status, need_pool)
 }
 
 /// Linux `connect` on a TCP socket that is not `TCP_CLOSE`: a connection still
@@ -596,18 +735,28 @@ pub(super) fn settle_established_timeout(socket: &mut tcp::Socket) {
 /// Evaluates an in-flight active open. A terminal outcome disarms the
 /// deadline so it is reported exactly once (to `connect` or to `SO_ERROR`).
 pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
+    inet_connect_status_inner(state, token, false).0
+}
+
+fn inet_connect_status_inner(
+    state: &mut NetState,
+    token: u64,
+    defer_slot_map: bool,
+) -> (i32, Option<std::sync::Arc<stream_tx::SlotPool>>) {
     const MAX_TIMEOUT_SLACK: Duration = Duration::from_millis(100);
     let Some(inet) = state.inet_sockets.get(&token) else {
-        return libc::EBADF;
+        return (libc::EBADF, None);
     };
-    let InetTransport::Tcp(tcp_handle) = inet.transport else { return libc::EOPNOTSUPP; };
+    let InetTransport::Tcp(tcp_handle) = inet.transport else {
+        return (libc::EOPNOTSUPP, None);
+    };
     let deadline = inet.connect_deadline;
     let started = inet.connect_started;
     let budget = inet.connect_budget;
     let options = inet.options;
     let stack = match state.inet_stack() {
         Ok(stack) => stack,
-        Err(errno) => return errno,
+        Err(errno) => return (errno, None),
     };
     let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
     let status = if socket.may_send() {
@@ -631,11 +780,16 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
     } else {
         libc::EINPROGRESS
     };
+    let mut need_pool = None;
     if status == 0 {
         let NetState { inet, stream_tx, terminations, .. } = state;
         let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
-        stream_tx.try_attach(token, socket, tcp_handle, &options, terminations);
-        if stream_tx::enabled() {
+        if defer_slot_map {
+            need_pool = stream_tx.try_attach_cached(token, socket, tcp_handle, &options, terminations);
+        } else {
+            stream_tx.try_attach(token, socket, tcp_handle, &options, terminations);
+        }
+        if need_pool.is_none() && stream_tx::enabled() {
             state.fuse_local_streams();
         }
     }
@@ -646,7 +800,7 @@ pub(super) fn inet_connect_status(state: &mut NetState, token: u64) -> i32 {
             inet.connect_budget = None;
         }
     }
-    status
+    (status, need_pool)
 }
 
 pub(super) fn poll_inet_connect(request: &NetdIpcRequest) -> i32 {
@@ -660,14 +814,21 @@ pub(super) fn poll_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcRequ
     let Some(loc) = cluster.locate_socket(request.socket_token) else {
         return libc::EBADF;
     };
-    let mut state = cluster.lock_shard(loc.shard_id());
-    if !state.inet_sockets.contains_key(&request.socket_token) {
-        return libc::EBADF;
+    let shard_id = loc.shard_id();
+    let (status, need_pool) = {
+        let mut state = cluster.lock_shard(shard_id);
+        if !state.inet_sockets.contains_key(&request.socket_token) {
+            return libc::EBADF;
+        }
+        if let Err(errno) = state.inet_stack() {
+            return errno;
+        }
+        inet_connect_status_inner(&mut state, request.socket_token, true)
+    };
+    if let Some(pool) = need_pool {
+        attach_stream_after_unlock(cluster, shard_id, request.socket_token, pool, true);
     }
-    if let Err(errno) = state.inet_stack() {
-        return errno;
-    }
-    inet_connect_status(&mut state, request.socket_token)
+    status
 }
 
 pub(super) fn handle_inet_send_in_state(
@@ -1040,86 +1201,98 @@ pub(super) fn sockaddr_inet_from_payload(
 }
 
 pub(super) fn bind_tcp_in_cluster(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
-    let token = request.socket_token;
-    let Some(loc) = cluster.locate_socket(token) else {
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
         return libc::EBADF;
     };
     let shard_id = loc.shard_id();
     cluster.ports.with_lock(|ports| {
         let mut state = cluster.lock_shard(shard_id);
-        let Some(inet) = state.inet_sockets.get(&token) else {
-            return libc::EBADF;
-        };
-        let InetTransport::Tcp(tcp_handle) = inet.transport else {
-            return libc::EOPNOTSUPP;
-        };
-        if inet.local.is_some() || inet.listening {
-            return libc::EINVAL;
+        let rc = bind_tcp_under_locks(ports, &mut state, request);
+        if rc == 0 {
+            state.suppress_local_work_wake();
         }
-        let domain = inet.domain;
-        let opts = inet.options;
-        let mut local = match inet_datagram::decode_inet_endpoint(
-            &request.payload[..request.payload_len as usize],
-            domain,
-            opts.ipv6_only,
-        ) {
-            Ok(ep) => ep,
-            Err(e) => return e,
-        };
-        if !inet_datagram::local_bind_address_valid(local.addr, domain, opts.ipv6_only) {
-            return libc::EADDRNOTAVAIL;
-        }
-        if local.port != 0 && local.port < 1024 {
-            return libc::EACCES;
-        }
-        let Some(stack) = state.inet.as_ref() else {
-            return libc::ENODEV;
-        };
-        if stack.sockets.get::<tcp::Socket>(tcp_handle).state() != tcp::State::Closed {
-            return libc::EINVAL;
-        }
-        if local.port == 0 {
-            let Some(port) = ports.allocate_ephemeral(
-                libc::IPPROTO_TCP,
-                domain,
-                local.addr,
-                opts.ipv6_only,
-                opts.reuse_addr,
-                opts.reuse_port,
-                token,
-            ) else {
-                return libc::EADDRNOTAVAIL;
-            };
-            local.port = port;
-        } else if ports.conflict_for(
+        rc
+    })
+}
+
+pub(super) fn bind_tcp_under_locks(
+    ports: &mut PortRegistryInner,
+    state: &mut NetState,
+    request: &NetdIpcRequest,
+) -> i32 {
+    let token = request.socket_token;
+    let Some(inet) = state.inet_sockets.get(&token) else {
+        return libc::EBADF;
+    };
+    let InetTransport::Tcp(tcp_handle) = inet.transport else {
+        return libc::EOPNOTSUPP;
+    };
+    if inet.local.is_some() || inet.listening {
+        return libc::EINVAL;
+    }
+    let domain = inet.domain;
+    let opts = inet.options;
+    let mut local = match inet_datagram::decode_inet_endpoint(
+        &request.payload[..request.payload_len as usize],
+        domain,
+        opts.ipv6_only,
+    ) {
+        Ok(ep) => ep,
+        Err(e) => return e,
+    };
+    if !inet_datagram::local_bind_address_valid(local.addr, domain, opts.ipv6_only) {
+        return libc::EADDRNOTAVAIL;
+    }
+    if local.port != 0 && local.port < 1024 {
+        return libc::EACCES;
+    }
+    let Some(stack) = state.inet.as_ref() else {
+        return libc::ENODEV;
+    };
+    if stack.sockets.get::<tcp::Socket>(tcp_handle).state() != tcp::State::Closed {
+        return libc::EINVAL;
+    }
+    if local.port == 0 {
+        let Some(port) = ports.allocate_ephemeral(
             libc::IPPROTO_TCP,
             domain,
+            local.addr,
             opts.ipv6_only,
             opts.reuse_addr,
             opts.reuse_port,
-            local,
             token,
-        ) {
-            return libc::EADDRINUSE;
-        }
-        ports.register(PortEntry {
-            owner: PortOwnerKey::Socket(token),
-            protocol: libc::IPPROTO_TCP,
-            domain,
-            ipv6_only: opts.ipv6_only,
-            reuse_addr: opts.reuse_addr,
-            reuse_port: opts.reuse_port,
-            listening: false,
-            local,
-        });
-        let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
-        sock_mut.local = Some(local);
-        sock_mut.port_registered = true;
-        // Binding a Closed TCP socket is pure port/metadata registration and
-        // creates no packets or timers for the shard worker.
-        state.suppress_local_work_wake();
-        0
-    })
+        ) else {
+            return libc::EADDRNOTAVAIL;
+        };
+        local.port = port;
+    } else if ports.conflict_for(
+        libc::IPPROTO_TCP,
+        domain,
+        opts.ipv6_only,
+        opts.reuse_addr,
+        opts.reuse_port,
+        local,
+        token,
+    ) {
+        return libc::EADDRINUSE;
+    }
+    ports.register(PortEntry {
+        owner: PortOwnerKey::Socket(token),
+        protocol: libc::IPPROTO_TCP,
+        domain,
+        ipv6_only: opts.ipv6_only,
+        reuse_addr: opts.reuse_addr,
+        reuse_port: opts.reuse_port,
+        listening: false,
+        local,
+    });
+    let sock_mut = state.inet_sockets.get_mut(&token).unwrap();
+    sock_mut.local = Some(local);
+    sock_mut.port_registered = true;
+    // Binding a Closed TCP socket is pure port/metadata registration and
+    // creates no packets or timers for the shard worker; callers suppress
+    // the local work wake on their `ShardGuard` when this returns 0.
+    0
 }
 
 pub(super) fn bind_tcp_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
@@ -1224,14 +1397,19 @@ pub(super) fn try_fresh_tcp_socket(options: SocketOptions) -> Option<tcp::Socket
     }
 }
 
-pub(super) fn fresh_tcp_socket(options: SocketOptions) -> tcp::Socket<'static> {
-    if options.recv_buffer as usize == INET_TCP_RX_BUFFER_CAPACITY
-        && options.send_buffer as usize == INET_TCP_TX_BUFFER_CAPACITY
-    {
+pub(super) fn fresh_tcp_socket_sizes(
+    rx_capacity: usize,
+    tx_capacity: usize,
+) -> tcp::Socket<'static> {
+    if rx_capacity == INET_TCP_RX_BUFFER_CAPACITY && tx_capacity == INET_TCP_TX_BUFFER_CAPACITY {
         inet_stack::tcp_stock::take()
     } else {
-        new_tcp_socket(options.recv_buffer as usize, options.send_buffer as usize)
+        new_tcp_socket(rx_capacity, tx_capacity)
     }
+}
+
+pub(super) fn fresh_tcp_socket(options: SocketOptions) -> tcp::Socket<'static> {
+    fresh_tcp_socket_sizes(options.recv_buffer as usize, options.send_buffer as usize)
 }
 
 pub(super) fn configure_accepted_or_listening_tcp(socket: &mut tcp::Socket, options: SocketOptions) {
@@ -1778,25 +1956,32 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
                     port_registered: local_ep.is_some(),
                 },
             );
-            let NetState {
-                inet,
-                stream_tx,
-                terminations,
-                ..
-            } = &mut *state;
-            if let Some(stack) = inet.as_mut() {
-                stream_tx.try_attach(
-                    accepted_token,
-                    stack.sockets.get_mut::<tcp::Socket>(accepted_handle),
-                    accepted_handle,
-                    &options,
+            let need_pool = {
+                let NetState {
+                    inet,
+                    stream_tx,
                     terminations,
-                );
-            }
-            if stream_tx::enabled() {
-                state.fuse_local_streams();
-            }
+                    ..
+                } = &mut *state;
+                let mut need_pool = None;
+                if let Some(stack) = inet.as_mut() {
+                    need_pool = stream_tx.try_attach_cached(
+                        accepted_token,
+                        stack.sockets.get_mut::<tcp::Socket>(accepted_handle),
+                        accepted_handle,
+                        &options,
+                        terminations,
+                    );
+                }
+                if need_pool.is_none() && stream_tx::enabled() {
+                    state.fuse_local_streams();
+                }
+                need_pool
+            };
             drop(state);
+            if let Some(pool) = need_pool {
+                attach_stream_after_unlock(cluster, 0, accepted_token, pool, false);
+            }
             if let Some(fk) = flow_key {
                 cluster.flow_routes.insert(fk, 0);
             }
@@ -1831,8 +2016,9 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
 
     // Step 3: Under Shard 0, drain rx_inbox & loopback_rx for matching frames,
     // then remove the socket + termination state from Shard 0.
-    let (tcp_sock, term, migrated_frames) = {
+    let (tcp_sock, term, migrated_frames, stream_pool) = {
         let mut state = cluster.lock_shard_quiet(0);
+        let stream_pool = state.stream_tx.pool();
         let mut migrated_frames = Vec::new();
         {
             let mut inbox = cluster.shards[0]
@@ -1870,10 +2056,21 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
             unreachable!("accepted handle must be tcp");
         };
         let term = state.terminations.remove(&accepted_handle);
-        (tcp_sock, term, migrated_frames)
+        (tcp_sock, term, migrated_frames, stream_pool)
+    };
+
+    // Pre-map any stream ring slot outside directory, port, and shard locks.
+    let mut prepared_stream = if stream_tx::enabled()
+        && options.recv_timeout == (0, 0)
+        && options.snd_timeout == (0, 0)
+    {
+        stream_pool.as_ref().and_then(|pool| pool.prepare())
+    } else {
+        None
     };
 
     // Step 4: Install on target_shard under Directory -> PortRegistry -> target_shard.
+    let mut unused_stream = None;
     let res = cluster.directory.with_write(|dir| {
         if !dir.inet_capacity_available() {
             return Err(libc::ENFILE);
@@ -1942,13 +2139,24 @@ pub(super) fn pop_ready_tcp_accept_in_cluster(
             let stack = inet.as_mut().unwrap();
             let sock = stack.sockets.get_mut::<tcp::Socket>(new_handle);
             settle_established_timeout(sock);
-            stream_tx.try_attach(accepted_token, sock, new_handle, &options, terminations);
+            if let Some(prepared) = prepared_stream.take() {
+                unused_stream = stream_tx.attach_prepared(
+                    accepted_token,
+                    sock,
+                    new_handle,
+                    &options,
+                    terminations,
+                    prepared,
+                );
+            }
             if stream_tx::enabled() {
                 state.fuse_local_streams();
             }
             Ok(target_shard)
         })
     });
+    drop(unused_stream);
+    drop(prepared_stream);
     if res.is_err() {
         cluster.flow_routes.remove(&flow_key);
     }

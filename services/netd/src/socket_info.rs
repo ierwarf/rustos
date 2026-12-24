@@ -362,12 +362,72 @@ pub(super) fn handle_setsockopt_in(cluster: &ShardCluster, request: &NetdIpcRequ
             rc
         });
     }
+    if request.arg1 == linux_abi::SOL_SOCKET
+        && matches!(request.arg2, linux_abi::SO_SNDBUF | linux_abi::SO_RCVBUF)
+    {
+        return handle_buf_setsockopt_in(cluster, shard_id, request);
+    }
     let mut state = cluster.lock_shard(shard_id);
     handle_setsockopt_in_state(&mut state, request)
 }
 
+enum SetOptionOutcome {
+    Done(i32),
+    NeedTcpSocket { rx: usize, tx: usize },
+}
+
+/// Allocates and drops 1.5 MiB replacement TCP buffers outside the shard lock,
+/// re-checking socket state and live options on each attempt.
+fn handle_buf_setsockopt_in(
+    cluster: &ShardCluster,
+    shard_id: usize,
+    request: &NetdIpcRequest,
+) -> i32 {
+    // timing(backoff): cap out-of-lock buffer resize retries before falling back inline to bound contention.
+    const MAX_RETRIES: usize = 4;
+    let mut prepared_tcp: Option<tcp::Socket<'static>> = None;
+    let mut replaced_tcp: Option<tcp::Socket<'static>> = None;
+    let mut retries = 0usize;
+    let status = loop {
+        let outcome = {
+            let mut state = cluster.lock_shard(shard_id);
+            let outcome = set_option_inner(
+                &mut state,
+                request,
+                &mut prepared_tcp,
+                &mut replaced_tcp,
+                retries >= MAX_RETRIES,
+            );
+            if let SetOptionOutcome::Done(status) = outcome {
+                finish_setsockopt_in_state(&mut state, request, status);
+            }
+            outcome
+        };
+        drop(replaced_tcp.take());
+        match outcome {
+            SetOptionOutcome::Done(status) => break status,
+            SetOptionOutcome::NeedTcpSocket { rx, tx } => {
+                if let Some(unused) = prepared_tcp.take() {
+                    inet_stack::tcp_stock::put_closed(unused);
+                }
+                prepared_tcp = Some(inet_tcp::fresh_tcp_socket_sizes(rx, tx));
+                retries += 1;
+            }
+        }
+    };
+    if let Some(unused) = prepared_tcp {
+        inet_stack::tcp_stock::put_closed(unused);
+    }
+    status
+}
+
 pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
     let status = set_option(state, request);
+    finish_setsockopt_in_state(state, request, status);
+    status
+}
+
+fn finish_setsockopt_in_state(state: &mut NetState, request: &NetdIpcRequest, status: i32) {
     if status == 0 {
         if let Some(stack) = state.inet.as_mut() {
             if let Some(listener) = stack.listeners.get_mut(&request.socket_token) {
@@ -383,21 +443,35 @@ pub(super) fn handle_setsockopt_in_state(state: &mut NetState, request: &NetdIpc
             }
         }
     }
-    status
 }
 
 fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
+    let mut prepared_tcp = None;
+    let mut replaced_tcp = None;
+    match set_option_inner(state, request, &mut prepared_tcp, &mut replaced_tcp, true) {
+        SetOptionOutcome::Done(status) => status,
+        SetOptionOutcome::NeedTcpSocket { .. } => unreachable!("allow_alloc is true"),
+    }
+}
+
+fn set_option_inner(
+    state: &mut NetState,
+    request: &NetdIpcRequest,
+    prepared_tcp: &mut Option<tcp::Socket<'static>>,
+    replaced_tcp: &mut Option<tcp::Socket<'static>>,
+    allow_alloc: bool,
+) -> SetOptionOutcome {
     if (request.arg1 == libc::SOL_IP as u64 && request.arg2 == libc::IP_RECVERR as u64)
         || (request.arg1 == linux_abi::IPPROTO_IPV6 && request.arg2 == linux_abi::IPV6_RECVERR)
     {
-        return inet_datagram::set_ip_option_in_state(state, request);
+        return SetOptionOutcome::Done(inet_datagram::set_ip_option_in_state(state, request));
     }
     if request.arg1 == linux_abi::SOL_SOCKET
         && matches!(request.arg2, SO_RCVTIMEO | linux_abi::SO_SNDTIMEO)
     {
         let tv = match parse_timeval(request) {
             Ok(tv) => tv,
-            Err(errno) => return errno,
+            Err(errno) => return SetOptionOutcome::Done(errno),
         };
         if state.inet_sockets.contains_key(&request.socket_token) {
             if tv != (0, 0) && state.stream_tx.contains(request.socket_token) {
@@ -410,7 +484,7 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                     _ => state.stream_tx.retire(request.socket_token),
                 };
                 if let Err(errno) = res {
-                    return errno;
+                    return SetOptionOutcome::Done(errno);
                 }
             }
             let socket = state.inet_sockets.get_mut(&request.socket_token).unwrap();
@@ -422,33 +496,33 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
             if matches!(socket.transport, InetTransport::Udp(_)) {
                 inet_datagram::sync_udp_ring_route(state, request.socket_token);
             }
-            return 0;
+            return SetOptionOutcome::Done(0);
         }
         let Some(socket) = state.netlink_sockets.get_mut(&request.socket_token) else {
-            return libc::EBADF;
+            return SetOptionOutcome::Done(libc::EBADF);
         };
         if request.arg2 == SO_RCVTIMEO {
             socket.options.recv_timeout = tv;
         } else {
             socket.options.snd_timeout = tv;
         }
-        return 0;
+        return SetOptionOutcome::Done(0);
     }
     if request.arg1 == linux_abi::SOL_SOCKET && request.arg2 == linux_abi::SO_LINGER {
         if (request.payload_len as usize) < 8 {
-            return libc::EINVAL;
+            return SetOptionOutcome::Done(libc::EINVAL);
         }
         let onoff = i32::from_ne_bytes(request.payload[0..4].try_into().unwrap_or_default()) != 0;
         let linger = i32::from_ne_bytes(request.payload[4..8].try_into().unwrap_or_default());
         if let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) {
             socket.options.linger = (onoff, linger);
-            return 0;
+            return SetOptionOutcome::Done(0);
         }
         let Some(socket) = state.netlink_sockets.get_mut(&request.socket_token) else {
-            return libc::EBADF;
+            return SetOptionOutcome::Done(libc::EBADF);
         };
         socket.options.linger = (onoff, linger);
-        return 0;
+        return SetOptionOutcome::Done(0);
     }
     if request.arg1 == linux_abi::SOL_IP as u64
         && matches!(
@@ -460,27 +534,66 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                 | IP_DROP_MEMBERSHIP
         )
     {
-        return set_ipv4_multicast_option(state, request);
+        return SetOptionOutcome::Done(set_ipv4_multicast_option(state, request));
     }
     if request.arg1 == linux_abi::IPPROTO_IPV6
         && matches!(request.arg2, IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP)
     {
-        return set_ipv6_multicast_membership(state, request);
+        return SetOptionOutcome::Done(set_ipv6_multicast_membership(state, request));
     }
     if request.arg1 == linux_abi::SOL_SOCKET
         && matches!(request.arg2, SO_ATTACH_FILTER | SO_DETACH_FILTER)
         && state.netlink_sockets.contains_key(&request.socket_token)
     {
-        return netlink::handle_socket_filter(state, request);
+        return SetOptionOutcome::Done(netlink::handle_socket_filter(state, request));
     }
     let Some(value) = request_i32_payload(request) else {
-        return libc::EINVAL;
+        return SetOptionOutcome::Done(libc::EINVAL);
     };
     if state.inet_sockets.contains_key(&request.socket_token) {
         match request.arg1 {
             linux_abi::SOL_SOCKET => {
+                let is_buf_opt = matches!(request.arg2, linux_abi::SO_SNDBUF | linux_abi::SO_RCVBUF);
+                if is_buf_opt {
+                    let clamped = value.clamp(4096, MAX_INET_TCP_BUFFER_CAPACITY as i32);
+                    let (transport, next_rx, next_tx) = {
+                        let Some(socket) = state.inet_sockets.get(&request.socket_token) else {
+                            return SetOptionOutcome::Done(libc::EBADF);
+                        };
+                        let rx = if request.arg2 == linux_abi::SO_RCVBUF {
+                            clamped as usize
+                        } else {
+                            socket.options.recv_buffer as usize
+                        };
+                        let tx = if request.arg2 == linux_abi::SO_SNDBUF {
+                            clamped as usize
+                        } else {
+                            socket.options.send_buffer as usize
+                        };
+                        (socket.transport, rx, tx)
+                    };
+                    let needs_tcp_swap = if let InetTransport::Tcp(handle) = transport {
+                        state.inet.as_ref().is_some_and(|stack| {
+                            let tcp_sock = stack.sockets.get::<tcp::Socket>(handle);
+                            tcp_sock.state() == tcp::State::Closed && tcp_sock.send_capacity() != 0
+                        })
+                    } else {
+                        false
+                    };
+                    if needs_tcp_swap
+                        && !allow_alloc
+                        && !prepared_tcp.as_ref().is_some_and(|s| {
+                            s.recv_capacity() == next_rx && s.send_capacity() == next_tx
+                        })
+                    {
+                        return SetOptionOutcome::NeedTcpSocket {
+                            rx: next_rx,
+                            tx: next_tx,
+                        };
+                    }
+                }
                 let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
-                    return libc::EBADF;
+                    return SetOptionOutcome::Done(libc::EBADF);
                 };
                 match request.arg2 {
                     linux_abi::SO_KEEPALIVE => {
@@ -489,7 +602,7 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                         let transport = socket.transport;
                         if let InetTransport::Tcp(handle) = transport {
                             let Some(stack) = state.inet.as_mut() else {
-                                return libc::ENODEV;
+                                return SetOptionOutcome::Done(libc::ENODEV);
                             };
                             stack
                                 .sockets
@@ -524,7 +637,15 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                             if let Some(stack) = state.inet.as_mut() {
                                 let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
                                 if tcp_sock.state() == tcp::State::Closed && tcp_sock.send_capacity() != 0 {
-                                    *tcp_sock = new_tcp_socket(new_rx, new_tx);
+                                    let fresh = if prepared_tcp.as_ref().is_some_and(|s| {
+                                        s.recv_capacity() == new_rx && s.send_capacity() == new_tx
+                                    }) {
+                                        prepared_tcp.take().unwrap()
+                                    } else {
+                                        inet_tcp::fresh_tcp_socket_sizes(new_rx, new_tx)
+                                    };
+                                    let old = core::mem::replace(tcp_sock, fresh);
+                                    *replaced_tcp = Some(old);
                                     // The replacement socket starts from smoltcp
                                     // defaults: restore NODELAY/KEEPALIVE/TTL.
                                     inet_tcp::configure_accepted_or_listening_tcp(
@@ -543,18 +664,18 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                             }
                         }
                     }
-                    _ => return libc::ENOPROTOOPT,
+                    _ => return SetOptionOutcome::Done(libc::ENOPROTOOPT),
                 }
                 if request.arg2 == linux_abi::SO_RCVBUF {
                     // This is the authoritative value chosen (including clamps)
                     // by the owner above, not the requested or allocated size.
                     socket_options_arena::publish(request.socket_token, Some(socket.options.recv_buffer));
                 }
-                return 0;
+                return SetOptionOutcome::Done(0);
             }
             val if val == linux_abi::SOL_IP as u64 => {
                 let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
-                    return libc::EBADF;
+                    return SetOptionOutcome::Done(libc::EBADF);
                 };
                 match request.arg2 {
                     linux_abi::IP_TOS => socket.options.ip_tos = (value & 0xff) as u8,
@@ -564,7 +685,7 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                         } else if (1..=255).contains(&value) {
                             value
                         } else {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         };
                         socket.options.ip_ttl = ttl;
                         if let InetTransport::Tcp(handle) = socket.transport {
@@ -580,25 +701,25 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                     linux_abi::IP_RECVTOS => socket.options.ip_recvtos = value != 0,
                     linux_abi::IP_MTU_DISCOVER => {
                         if !(IP_PMTUDISC_DONT..=IP_PMTUDISC_OMIT).contains(&value) {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.ip_mtu_discover = value;
                     }
-                    _ => return libc::ENOPROTOOPT,
+                    _ => return SetOptionOutcome::Done(libc::ENOPROTOOPT),
                 }
-                return 0;
+                return SetOptionOutcome::Done(0);
             }
             linux_abi::IPPROTO_IPV6 => {
                 let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
-                    return libc::EBADF;
+                    return SetOptionOutcome::Done(libc::EBADF);
                 };
                 if socket.domain != linux_abi::AF_INET6 {
-                    return libc::ENOPROTOOPT;
+                    return SetOptionOutcome::Done(libc::ENOPROTOOPT);
                 }
                 match request.arg2 {
                     linux_abi::IPV6_V6ONLY => {
                         if socket.local.is_some() {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.ipv6_only = value != 0;
                     }
@@ -608,19 +729,19 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                         } else if (0..=255).contains(&value) {
                             socket.options.ipv6_tclass = value;
                         } else {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                     }
                     linux_abi::IPV6_RECVPKTINFO => socket.options.ipv6_recvpktinfo = value != 0,
                     linux_abi::IPV6_MTU_DISCOVER => {
                         if !(IP_PMTUDISC_DONT..=IP_PMTUDISC_OMIT).contains(&value) {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.ipv6_mtu_discover = value;
                     }
                     IPV6_MULTICAST_IF => {
                         if value < 0 {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.ipv6_multicast_if = value;
                     }
@@ -630,26 +751,26 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                         } else if (0..=255).contains(&value) {
                             socket.options.ipv6_multicast_hops = value;
                         } else {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                     }
                     IPV6_MULTICAST_LOOP => socket.options.ipv6_multicast_loop = value != 0,
-                    _ => return libc::ENOPROTOOPT,
+                    _ => return SetOptionOutcome::Done(libc::ENOPROTOOPT),
                 }
-                return 0;
+                return SetOptionOutcome::Done(0);
             }
             linux_abi::SOL_TCP => {
                 let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
-                    return libc::EBADF;
+                    return SetOptionOutcome::Done(libc::EBADF);
                 };
                 let InetTransport::Tcp(tcp_handle) = socket.transport else {
-                    return libc::ENOPROTOOPT;
+                    return SetOptionOutcome::Done(libc::ENOPROTOOPT);
                 };
                 match request.arg2 {
                     val if val == libc::TCP_NODELAY as u64 => {
                         socket.options.nodelay = value != 0;
                         let Some(stack) = state.inet.as_mut() else {
-                            return libc::ENODEV;
+                            return SetOptionOutcome::Done(libc::ENODEV);
                         };
                         stack
                             .sockets
@@ -659,7 +780,7 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                     TCP_CORK => socket.options.tcp_cork = value != 0,
                     val if val == linux_abi::TCP_KEEPIDLE => {
                         if !(1..=32767).contains(&value) {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.tcp_keepidle = value;
                         if socket.options.keepalive {
@@ -675,13 +796,13 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                     }
                     val if val == linux_abi::TCP_KEEPINTVL => {
                         if !(1..=32767).contains(&value) {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.tcp_keepintvl = value;
                     }
                     val if val == linux_abi::TCP_KEEPCNT => {
                         if !(1..=127).contains(&value) {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.tcp_keepcnt = value;
                     }
@@ -689,22 +810,22 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
                     TCP_QUICKACK => socket.options.tcp_quickack = value != 0,
                     val if val == linux_abi::TCP_USER_TIMEOUT => {
                         if value < 0 {
-                            return libc::EINVAL;
+                            return SetOptionOutcome::Done(libc::EINVAL);
                         }
                         socket.options.tcp_user_timeout = value as u32;
                     }
-                    _ => return libc::ENOPROTOOPT,
+                    _ => return SetOptionOutcome::Done(libc::ENOPROTOOPT),
                 }
-                return 0;
+                return SetOptionOutcome::Done(0);
             }
-            _ => return libc::ENOPROTOOPT,
+            _ => return SetOptionOutcome::Done(libc::ENOPROTOOPT),
         }
     }
     let Some(socket) = state.netlink_sockets.get_mut(&request.socket_token) else {
-        return libc::EBADF;
+        return SetOptionOutcome::Done(libc::EBADF);
     };
     if request.arg1 != linux_abi::SOL_SOCKET {
-        return libc::ENOPROTOOPT;
+        return SetOptionOutcome::Done(libc::ENOPROTOOPT);
     }
     match request.arg2 {
         linux_abi::SO_REUSEADDR => socket.options.reuse_addr = value != 0,
@@ -720,19 +841,19 @@ fn set_option(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
         linux_abi::SO_RCVBUF => socket.options.recv_buffer = clamp_socket_buffer(value),
         SO_SNDBUFFORCE => {
             if request.euid != 0 {
-                return libc::EPERM;
+                return SetOptionOutcome::Done(libc::EPERM);
             }
             socket.options.send_buffer = clamp_socket_buffer(value);
         }
         SO_RCVBUFFORCE => {
             if request.euid != 0 {
-                return libc::EPERM;
+                return SetOptionOutcome::Done(libc::EPERM);
             }
             socket.options.recv_buffer = clamp_socket_buffer(value);
         }
-        _ => return libc::ENOPROTOOPT,
+        _ => return SetOptionOutcome::Done(libc::ENOPROTOOPT),
     }
-    0
+    SetOptionOutcome::Done(0)
 }
 
 const SO_OOBINLINE: u64 = 10;

@@ -338,7 +338,10 @@ const MAX_CONSECUTIVE_LATENCY_HANDOFFS: u8 = 8;
 /// Charging elapsed time rather than message count makes the bound independent
 /// of RPC granularity: tiny call/reply pairs do not manufacture artificial
 /// preemptions, while a busy chain still yields after about 7.8 ms at 1024 Hz.
-const MAX_SYNC_HANDOFF_CHAIN_TICKS: u8 = 8;
+// Cap synchronous IPC/pair chaining at 2 ticks (~1–2 ms) when a fair
+// competitor is already runnable on the same CPU; uncontended pairs stay warm
+// indefinitely because `direct_switch_admitted` checks `local_fair_competitor_ready`.
+const MAX_SYNC_HANDOFF_CHAIN_TICKS: u8 = 2;
 const READY_VALIDATION_INTERVAL_TURNS: u8 = 32;
 /// An atomically published startup cohort receives one bounded first-turn
 /// prefix before the reply chain that resumes its loader/supervisor. This is

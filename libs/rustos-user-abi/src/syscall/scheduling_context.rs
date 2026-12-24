@@ -20,6 +20,10 @@ pub const SCHEDULING_CONTEXT_MAX_REFILLS: u8 = 8;
 /// Best-effort scheduling domain shared by ordinary User-class tasks and
 /// permanently self-demoted service helpers.
 pub const USER_WORKLOAD_DOMAIN: u64 = 0x1_000;
+/// Manifest-authorized background maintenance domain for `netd` non-speculative
+/// housekeeping (`netd-close-reap`, `netd-session-refund`, `netd-health`), kept
+/// isolated from interactive `IPC_SERVICE_NETD` RPC/shard execution.
+pub const NETD_MAINT_DOMAIN: u64 = 0x1_001;
 pub const SCHEDULING_CONTEXT_SNAPSHOT_ABI_VERSION: u16 = 2;
 pub const SCHEDULING_CONTEXT_TIMEOUT_ACTION_NONE: u64 = 0;
 pub const SCHEDULING_CONTEXT_TIMEOUT_ACTION_MISSING_HANDLER_THROTTLE: u64 = 1;

@@ -1,11 +1,11 @@
-//! Lock-free per-CPU buffer pool for queued IPC payloads (17 B..64 KiB).
+//! Per-CPU pool for queued IPC payloads (17 B..64 KiB) and rendezvous spills.
 //!
 //! - **Owner:** `kernel-ipc-runtime` owns idle pooled slots; each popped buffer
-//!   is uniquely owned by one [`PooledPayload`] or [`EndpointPayloadBuilder`]
+//!   is uniquely owned by one [`PooledPayload`] or [`PooledPayloadWriter`]
 //!   until dropped or converted into a `Vec<u8>`.
-//! - **Boundary:** Sizes above [`IPC_QUEUED_INLINE_BYTES`] and up to
-//!   [`MAX_POOLED_BYTES`] (64 KiB) map to six power-of-two size classes. Larger
-//!   or failed pool reservations fall back to ordinary `Vec<u8>` allocation.
+//! - **Boundary:** Sizes above [`super::IPC_QUEUED_INLINE_BYTES`] and up to
+//!   [`MAX_POOLED_BYTES`] (64 KiB) map to six power-of-two size classes. A
+//!   pool miss allocates storage for the class; failure returns `NoMemory`.
 //! - **Lifecycle:** `acquire(len)` pops one slot from the current CPU's class
 //!   array (`swap(null)`) or allocates an uninitialized `Vec<u8>` outside any
 //!   pool state; `Drop` pushes the pointer back (`compare_exchange(null, ptr)`)
@@ -246,7 +246,9 @@ impl Drop for PooledPayloadWriter {
 mod tests {
     use super::*;
 
-    static POOL_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    // A concurrent IPC test can take a just-returned slot between Drop and
+    // the reuse assertion. Serialize with the payload consumers, too.
+    use super::super::tests::IPC_TEST_GUARD as POOL_TEST_LOCK;
 
     #[test]
     fn size_classes_cover_pooled_range_and_keep_payload_compact() {

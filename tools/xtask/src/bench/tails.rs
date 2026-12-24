@@ -46,6 +46,7 @@ struct SeqSummary {
     unpaired: u64,
     overflow: u64,
     cpu_switches: u64,
+    switched_tails: Option<(u64, u64)>,
 }
 struct SeqSample {
     name: String,
@@ -124,7 +125,10 @@ impl Data {
                 end: number(&f, "end_tsc")?,
             });
         } else if let Some(text) = line.strip_prefix(SEQ_SUMMARY_PREFIX) {
-            let f = fields(text, 7)?;
+            // Older captures have no CPU-change correlation. Accept only
+            // complete pairs and render missing data as unknown, never zero.
+            let extended = text.split_whitespace().any(|field| field.starts_with("switched_over1m="));
+            let f = fields(text, if extended { 9 } else { 7 })?;
             let summary = SeqSummary {
                 name: name(&f)?,
                 recorded: number(&f, "recorded")?,
@@ -132,7 +136,16 @@ impl Data {
                 unpaired: number(&f, "unpaired")?,
                 overflow: number(&f, "overflow")?,
                 cpu_switches: number(&f, "cpu_switches")?,
+                switched_tails: if extended {
+                    Some((number(&f, "switched_over1m")?, number(&f, "switched_over10m")?))
+                } else {
+                    None
+                },
             };
+            ensure!(summary.cpu_switches <= summary.recorded.saturating_sub(1), "invalid CPU change count");
+            if let Some((over1m, over10m)) = summary.switched_tails {
+                ensure!(over10m <= over1m && over1m <= summary.cpu_switches, "invalid switched tail counts");
+            }
             ensure!(
                 !self
                     .seq_summaries
@@ -350,18 +363,20 @@ impl Data {
         if !self.seq_summaries.is_empty() {
             out.push_str("\nsequential tail summary:\n");
             out.push_str(&format!(
-                "{:<40} {:>8} {:>8} {:>8} {:>8} {:>12}\n",
-                "probe", "recorded", "paired", "unpaired", "overflow", "cpu_switches"
+                "{:<40} {:>8} {:>8} {:>8} {:>8} {:>12} {:>12} {:>12}\n",
+                "probe", "recorded", "paired", "unpaired", "overflow", "cpu_switches", "changed>1M", "changed>10M"
             ));
             for summary in &self.seq_summaries {
                 out.push_str(&format!(
-                    "{:<40} {:>8} {:>8} {:>8} {:>8} {:>12}\n",
+                    "{:<40} {:>8} {:>8} {:>8} {:>8} {:>12} {:>12} {:>12}\n",
                     format!("seq-summary/{}", summary.name),
                     summary.recorded,
                     summary.paired,
                     summary.unpaired,
                     summary.overflow,
                     summary.cpu_switches,
+                    summary.switched_tails.map_or_else(|| "-".into(), |(n, _)| n.to_string()),
+                    summary.switched_tails.map_or_else(|| "-".into(), |(_, n)| n.to_string()),
                 ));
             }
         }
@@ -516,6 +531,20 @@ mod tests {
             super::super::parse_baseline_minimums(&baseline),
             vec![("ipc_rt_test".into(), 100)]
         );
+    }
+
+    #[test]
+    fn cpu_change_tails_require_both_ordered_counts_and_preserve_old_captures() {
+        let mut data = Data::default();
+        data.record(SEQ_SUMMARY).unwrap();
+        assert_eq!(data.seq_summaries[0].switched_tails, None);
+        let mut data = Data::default();
+        data.record(&format!("{SEQ_SUMMARY} switched_over1m=1 switched_over10m=0")).unwrap();
+        assert_eq!(data.seq_summaries[0].switched_tails, Some((1, 0)));
+        for invalid in ["switched_over1m=1", "switched_over10m=1",
+            "switched_over1m=0 switched_over10m=1", "switched_over1m=2 switched_over10m=1"] {
+            assert!(Data::default().record(&format!("{SEQ_SUMMARY} {invalid}")).is_err());
+        }
     }
 
     #[test]

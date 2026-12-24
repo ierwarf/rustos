@@ -411,6 +411,30 @@ pub(super) fn call_fixed_service_rpc_boxed_with_log<Req, Resp>(
     decode_fixed_response_boxed::<Resp>(bytes.as_slice())
 }
 
+/// A fixed-size service RPC with explicit per-call `ReplyAuthority` and optional
+/// timeout override capped by `class`.
+pub(super) fn call_fixed_service_rpc_boxed_with_authority_and_log<Req, Resp>(
+    service_id: u64,
+    request: &Req,
+    class: ipc_ops::ServiceIpcClass,
+    timeout_ms: Option<u64>,
+    authority: ipc_ops::ReplyAuthority,
+    log_slow: bool,
+) -> LinuxResult<alloc::boxed::Box<Resp>> {
+    let effective_timeout_ms = match timeout_ms {
+        Some(timeout_ms) => class.cap_timeout_ms(timeout_ms),
+        None => class.timeout_ms(),
+    };
+    let bytes = ipc_ops::call_service_endpoint_with_authority(
+        service_id,
+        wire_as_bytes(request),
+        effective_timeout_ms,
+        authority,
+        log_slow,
+    )?;
+    decode_fixed_response_boxed::<Resp>(bytes.as_slice())
+}
+
 /// A fixed-size service RPC under one explicit remaining timeout whose reply
 /// authority the call site chose (`Detachable` forces the queued transport so
 /// the service may answer from an executor thread). The timeout is capped by
@@ -422,14 +446,14 @@ pub(super) fn call_fixed_service_rpc_boxed_with_authority<Req, Resp>(
     timeout_ms: u64,
     authority: ipc_ops::ReplyAuthority,
 ) -> LinuxResult<alloc::boxed::Box<Resp>> {
-    let bytes = ipc_ops::call_service_endpoint_with_authority(
+    call_fixed_service_rpc_boxed_with_authority_and_log(
         service_id,
-        wire_as_bytes(request),
-        class.cap_timeout_ms(timeout_ms),
+        request,
+        class,
+        Some(timeout_ms),
         authority,
         true,
-    )?;
-    decode_fixed_response_boxed::<Resp>(bytes.as_slice())
+    )
 }
 
 #[repr(C)]

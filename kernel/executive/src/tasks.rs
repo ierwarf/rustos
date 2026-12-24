@@ -170,6 +170,28 @@ fn service_cleanup_idle_wait() {
     wait_for_cleanup_kick(ps_api::service_cleanup_kicked);
 }
 
+/// Dedicated kernel worker for deferred `netd` reference releases
+/// (`service_deferred_netd_refs`).
+///
+/// Kept strictly separate from both `nucleus_housekeeping_task` and
+/// `nucleus_service_cleanup_task` so a stalled `netd` never blocks VFS
+/// mutations, deferred IPC transfer drops, or retired-task reconciliation.
+pub(super) fn nucleus_netd_close_task(_id: u64) {
+    flow_debug(63, "netd close task entered");
+    ps_api::register_netd_close_task();
+    loop {
+        x86_64::instructions::interrupts::enable();
+        // Clear before scanning: releases published after this point re-arm it.
+        ps_api::take_netd_close_kick();
+        let work = boot::netd_close_once();
+        finish_background_turn(work, ps_api::yield_now, netd_close_idle_wait);
+    }
+}
+
+fn netd_close_idle_wait() {
+    wait_for_cleanup_kick(ps_api::netd_close_kicked);
+}
+
 fn wait_for_cleanup_kick(kicked: fn() -> bool) {
     // A pre-arm wake can observe this worker still runnable; the flag then
     // stays set and duplicate wakes coalesce. Recheck after the block/timer
@@ -209,10 +231,11 @@ mod tests {
     }
 
     #[test]
-    fn both_cleanup_workers_recheck_the_kick_after_arming_sleep() {
+    fn all_cleanup_workers_recheck_the_kick_after_arming_sleep() {
         let source = include_str!("tasks.rs").split_once("#[cfg(test)]").unwrap().0;
         assert!(source.contains("wait_for_cleanup_kick(ps_api::housekeeping_kicked);"));
         assert!(source.contains("wait_for_cleanup_kick(ps_api::service_cleanup_kicked);"));
+        assert!(source.contains("wait_for_cleanup_kick(ps_api::netd_close_kicked);"));
         assert!(source.contains("sleep_unless_with_post_arm(200, kicked, kicked);"));
     }
 

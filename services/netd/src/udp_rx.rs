@@ -18,6 +18,30 @@ pub(super) struct SlotPool {
     inner: Mutex<SlotPoolInner>,
 }
 
+/// RAII lease for a pre-acquired UDP RX ring slot (mapped outside shard locks).
+pub(super) struct PreparedSlot<'a> {
+    pool: &'a SlotPool,
+    idx: usize,
+    region: Option<std::sync::Arc<stream_tx::MappedRegion>>,
+}
+
+impl<'a> PreparedSlot<'a> {
+    fn take(mut self) -> (usize, std::sync::Arc<stream_tx::MappedRegion>) {
+        (
+            self.idx,
+            self.region.take().expect("prepared UDP RX slot present"),
+        )
+    }
+}
+
+impl Drop for PreparedSlot<'_> {
+    fn drop(&mut self) {
+        if self.region.is_some() {
+            self.pool.release(self.idx);
+        }
+    }
+}
+
 struct SlotPoolInner {
     in_use: [bool; wire::SLOTS],
     regions: [Option<std::sync::Arc<stream_tx::MappedRegion>>; wire::SLOTS],
@@ -59,6 +83,15 @@ impl SlotPool {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.regions[idx] = Some(std::sync::Arc::clone(&region));
         Some((idx, region))
+    }
+
+    pub(super) fn prepare(&self) -> Option<PreparedSlot<'_>> {
+        let (idx, region) = self.acquire()?;
+        Some(PreparedSlot {
+            pool: self,
+            idx,
+            region: Some(region),
+        })
     }
 
     pub(super) fn release(&self, idx: usize) {
@@ -255,10 +288,24 @@ impl RxRings {
     }
 
     pub(super) fn try_attach_with_flags(&mut self, token: u64, policy: bool, recv_timeout: bool) {
+        self.try_attach_prepared(token, policy, recv_timeout, None);
+    }
+
+    pub(super) fn try_attach_prepared(
+        &mut self,
+        token: u64,
+        policy: bool,
+        recv_timeout: bool,
+        prepared: Option<PreparedSlot<'_>>,
+    ) {
         if !enabled() || self.attached.contains_key(&token) {
             return;
         }
-        let vec_idx = if let Some(pool) = self.pool.clone() {
+        let vec_idx = if let Some(slot) = prepared {
+            let (global_idx, region) = slot.take();
+            let base = region.raw_ptr();
+            self.alloc_local_slot(global_idx, Some(region), base)
+        } else if let Some(pool) = self.pool.clone() {
             let Some((global_idx, region)) = pool.acquire() else {
                 return;
             };
@@ -323,6 +370,105 @@ impl RxRings {
                     pool.release(global_idx);
                 }
             }
+        }
+    }
+
+    /// Atomically attaches a prepared UDP RX ring slot and publishes its local
+    /// route via `NET_BROKER_OP_UDP_RX_ATTACH_AND_ROUTE`. Releases any pooled
+    /// slot cleanly on failure so no ring capacity leaks.
+    pub(super) fn try_attach_prepared_and_route(
+        &mut self,
+        token: u64,
+        policy: bool,
+        recv_timeout: bool,
+        prepared: Option<PreparedSlot<'_>>,
+        route: UdpLocalRouteWire,
+        tx_flags: u32,
+    ) -> bool {
+        if !enabled() || self.attached.contains_key(&token) {
+            return false;
+        }
+        let vec_idx = if let Some(slot) = prepared {
+            let (global_idx, region) = slot.take();
+            let base = region.raw_ptr();
+            self.alloc_local_slot(global_idx, Some(region), base)
+        } else if let Some(pool) = self.pool.clone() {
+            let Some((global_idx, region)) = pool.acquire() else {
+                return false;
+            };
+            let base = region.raw_ptr();
+            self.alloc_local_slot(global_idx, Some(region), base)
+        } else if let Some(idx) = self.slots.iter().position(|s| s.token == 0) {
+            idx
+        } else {
+            let idx = self.slots.len();
+            if idx == wire::SLOTS {
+                return false;
+            }
+            let Some(base) = crate::packet_provider::alloc_sealed_memfd_mapping(
+                c"netd-udp-rx",
+                wire::REGION_BYTES,
+                |fd| {
+                    stream_tx::broker(NET_BROKER_OP_UDP_RX_MAP, idx as u64, fd as u64, 0, 0)
+                        .map(|_| ())
+                },
+            ) else {
+                return false;
+            };
+            self.slots.push(Mapped {
+                base,
+                region: None,
+                global_idx: idx,
+                token: 0,
+                oversized: false,
+                policy: false,
+                recv_timeout: false,
+                local_fused: false,
+                last_route: None,
+            });
+            idx
+        };
+        let global_idx = self.slots[vec_idx].global_idx;
+        let rx_flags = (if policy { wire::FLAG_POLICY } else { 0 })
+            | (if recv_timeout { wire::FLAG_RECV_TIMEOUT } else { 0 });
+        let args = RustosNetBrokerArgs {
+            process_id: 1,
+            op: rustos_user_abi::syscall::NET_BROKER_OP_UDP_RX_ATTACH_AND_ROUTE,
+            reserved0: 0,
+            reserved1: 0,
+            arg0: global_idx as u64,
+            arg1: token,
+            arg2: rx_flags as u64,
+            arg3: self.shard_endpoint,
+            arg4: (&route as *const UdpLocalRouteWire) as u64,
+            arg5: u64::from(tx_flags),
+        };
+        let status = crate::sys::syscall1(
+            SYS_RUSTOS_NET_BROKER,
+            (&args as *const RustosNetBrokerArgs) as u64,
+        );
+        if status >= 0 {
+            self.slots[vec_idx].token = token;
+            self.slots[vec_idx].oversized = false;
+            self.slots[vec_idx].policy = policy;
+            self.slots[vec_idx].recv_timeout = recv_timeout;
+            self.slots[vec_idx].local_fused =
+                route.family != 0 && (route.flags & UDP_LOCAL_FLAG_RX_FUSED != 0);
+            self.slots[vec_idx].last_route = Some((route, tx_flags));
+            self.attached.insert(token, vec_idx);
+            true
+        } else {
+            let had_region = self.slots[vec_idx].region.take().is_some();
+            self.slots[vec_idx].token = 0;
+            self.slots[vec_idx].local_fused = false;
+            self.slots[vec_idx].last_route = None;
+            if had_region {
+                self.slots[vec_idx].base = core::ptr::null_mut();
+                if let Some(pool) = self.pool.as_ref() {
+                    pool.release(global_idx);
+                }
+            }
+            false
         }
     }
 

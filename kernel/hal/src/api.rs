@@ -58,6 +58,10 @@ pub mod arch {
     pub mod timer {
         pub use crate::arch::timer::{QUANTUM_NANOS, arm_next_edge, init_current_cpu, request_local_device_wake_edge};
     }
+
+    pub mod tls {
+        pub use crate::arch::fsgsbase::write_fs_base;
+    }
 }
 
 pub mod boot {

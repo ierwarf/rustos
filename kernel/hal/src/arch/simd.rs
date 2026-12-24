@@ -8,11 +8,12 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 use super::simd_profile::{
     ApCpuidPre, ApPreDecision, CPUID_EXT_FEATURE_AVX2, CPUID_FEATURE_XSAVE, CPUID_XGETBV1,
     CPUID_XSAVEOPT, FXSAVE_STATE_BYTES, RestoreDispatch, SIMD_STATE_BYTES, SaveDispatch,
-    SimdProfileTable, XFEATURE_SSE, XFEATURE_WIDE, XFEATURE_YMM, XsaveProfileConfig, select_xstate_mask,
+    SimdProfileTable, XFEATURE_BASE, XFEATURE_SSE, XFEATURE_WIDE, XFEATURE_YMM,
+    XsaveProfileConfig, select_xstate_mask,
 };
 #[cfg(test)]
 use super::simd_profile::{
-    CPUID_EXT_FEATURE_AVX512F, CPUID_FEATURE_AVX, XFEATURE_AVX512, XFEATURE_BASE, XFEATURE_OPMASK,
+    CPUID_EXT_FEATURE_AVX512F, CPUID_FEATURE_AVX, XFEATURE_AVX512, XFEATURE_OPMASK,
 };
 
 const CR0_MONITOR_COPROCESSOR: u64 = 1 << 1;
@@ -58,6 +59,23 @@ impl SimdState {
         (&mut self.bytes[..512])
             .try_into()
             .expect("SIMD FXSAVE prefix")
+    }
+
+    #[inline]
+    pub fn xstate_bv(&self) -> u64 {
+        u64::from_le_bytes(
+            self.bytes[512..520]
+                .try_into()
+                .expect("SIMD XSTATE_BV header"),
+        )
+    }
+
+    /// Marks the legacy x87 and SSE components present in `XSTATE_BV` after an
+    /// external writer modifies the 512-byte FXSAVE prefix directly (so
+    /// `XRSTOR` applies the edit even when the task previously held init state).
+    pub fn mark_fxsave_prefix_dirty(&mut self) {
+        let bv = self.xstate_bv() | XFEATURE_BASE;
+        self.bytes[512..520].copy_from_slice(&bv.to_le_bytes());
     }
 }
 
@@ -108,6 +126,18 @@ pub fn sync_debug_registers_for_cpu(cpu: usize, regs: &[u64; 6]) {
     }
     #[cfg(not(all(target_arch = "x86_64", rustos_boot_image)))]
     let _ = regs;
+}
+
+/// Disables hardware debug registers on `cpu` if the previously executing task
+/// armed breakpoints (`LAST_ACTIVE_DR7[cpu] != 0`), without reading the
+/// incoming task's `debug_regs` array.
+#[inline]
+pub fn clear_debug_registers_if_active_for_cpu(cpu: usize) {
+    let slot = cpu.min(LAST_ACTIVE_DR7.len() - 1);
+    if LAST_ACTIVE_DR7[slot].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    sync_debug_registers_for_cpu(cpu, &[0, 0, 0, 0, 0xffff_0ff0, 0x0400]);
 }
 
 impl Default for SimdState {
@@ -290,13 +320,59 @@ fn avx512_enabled() -> bool {
 }
 
 #[inline]
+const fn compute_xsave_mask(mask: u64, xinuse: u64, saved_bv: u64) -> u64 {
+    mask & (xinuse | saved_bv)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn xgetbv1() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "xgetbv",
+            in("ecx") 1_u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn xsave_mask_for_area(area: &SimdState, mask: u64) -> u64 {
+    if SIMD_PROFILE.xgetbv1_enabled() {
+        // Non-compacted XSAVE format: components with XINUSE[c] == 0 and
+        // XSTATE_BV[c] == 0 are already in architectural init state in both
+        // hardware and `area`, so clearing them from the requested mask leaves
+        // both unchanged.
+        compute_xsave_mask(mask, unsafe { xgetbv1() }, area.xstate_bv())
+    } else {
+        mask
+    }
+}
+
+#[inline]
 /// # Safety
 ///
 /// `area` must be writable, 64-byte aligned storage for the active SIMD mode.
 pub unsafe fn save_state(area: &mut SimdState) {
     match SIMD_PROFILE.save_dispatch() {
-        SaveDispatch::XsaveOpt(mask) => unsafe { xsaveopt(area, mask) },
-        SaveDispatch::Xsave(mask) => unsafe { xsave(area, mask) },
+        SaveDispatch::XsaveOpt(mask) => {
+            let save_mask = unsafe { xsave_mask_for_area(area, mask) };
+            if save_mask != 0 {
+                unsafe { xsaveopt(area, save_mask) };
+            }
+        }
+        SaveDispatch::Xsave(mask) => {
+            let save_mask = unsafe { xsave_mask_for_area(area, mask) };
+            if save_mask != 0 {
+                unsafe { xsave(area, save_mask) };
+            }
+        }
         SaveDispatch::Fxsave => unsafe { fxsave(area) },
     }
 }
@@ -307,7 +383,12 @@ pub unsafe fn save_state(area: &mut SimdState) {
 /// `area` must contain state saved for the active SIMD mode on this CPU.
 pub unsafe fn restore_state(area: &SimdState) {
     match SIMD_PROFILE.restore_dispatch() {
-        RestoreDispatch::Xrstor(mask) => unsafe { xrstor(area, mask) },
+        RestoreDispatch::Xrstor(mask) => {
+            let rstor_mask = unsafe { xsave_mask_for_area(area, mask) };
+            if rstor_mask != 0 {
+                unsafe { xrstor(area, rstor_mask) };
+            }
+        }
         RestoreDispatch::Fxrstor => unsafe { fxrstor(area) },
     }
 }
@@ -924,5 +1005,22 @@ mod tests {
         // old 256-byte threshold was.
         assert!(YMM_COPY_THRESHOLD_BYTES >= 4 * 2 * YMM_UPPER_HALF_BYTES);
         assert!(YMM_COPY_THRESHOLD_BYTES > XMM_COPY_THRESHOLD_BYTES);
+    }
+
+    #[test]
+    fn compute_xsave_mask_skips_components_init_in_both_hardware_and_buffer() {
+        let mask = XFEATURE_BASE | XFEATURE_YMM;
+        assert_eq!(compute_xsave_mask(mask, 0, 0), 0);
+        assert_eq!(compute_xsave_mask(mask, 1 << 9, 1 << 10), 0);
+        assert_eq!(compute_xsave_mask(mask, XFEATURE_SSE, 0), XFEATURE_SSE);
+        assert_eq!(compute_xsave_mask(mask, 0, XFEATURE_YMM), XFEATURE_YMM);
+        assert_eq!(
+            compute_xsave_mask(mask, XFEATURE_SSE, XFEATURE_YMM),
+            XFEATURE_SSE | XFEATURE_YMM
+        );
+        let mut state = SimdState::new();
+        assert_eq!(state.xstate_bv(), 0);
+        state.mark_fxsave_prefix_dirty();
+        assert_eq!(state.xstate_bv(), XFEATURE_BASE);
     }
 }

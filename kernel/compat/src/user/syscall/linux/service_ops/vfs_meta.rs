@@ -313,6 +313,52 @@ pub fn syscall_linux_vfs_ftruncate(fd: u64, len: u64) -> u64 {
     })())
 }
 
+const DIR_EOF_HINT_SLOTS: usize = 64;
+const _: () = assert!(DIR_EOF_HINT_SLOTS.is_power_of_two());
+
+#[derive(Clone, Copy)]
+struct DirEofHint {
+    remote_id: u64,
+    eof_cookie: u64,
+    stamp: multitask::RemoteVfsAttrStamp,
+}
+
+static DIR_EOF_HINTS: spin::Mutex<[Option<DirEofHint>; DIR_EOF_HINT_SLOTS]> =
+    spin::Mutex::new([None; DIR_EOF_HINT_SLOTS]);
+
+#[inline]
+fn dir_eof_slot(remote_id: u64) -> usize {
+    (remote_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+}
+
+fn lookup_dir_eof_hint(
+    remote_id: u64,
+    cursor: u64,
+    stamp: multitask::RemoteVfsAttrStamp,
+) -> bool {
+    let slot = dir_eof_slot(remote_id);
+    DIR_EOF_HINTS.lock()[slot].is_some_and(|hint| {
+        hint.remote_id == remote_id && hint.eof_cookie == cursor && hint.stamp == stamp
+    })
+}
+
+fn store_dir_eof_hint(
+    remote_id: u64,
+    eof_cookie: u64,
+    stamp: multitask::RemoteVfsAttrStamp,
+) {
+    let slot = dir_eof_slot(remote_id);
+    DIR_EOF_HINTS.lock()[slot] = Some(DirEofHint { remote_id, eof_cookie, stamp });
+}
+
+fn clear_dir_eof_hint(remote_id: u64) {
+    let slot = dir_eof_slot(remote_id);
+    let mut table = DIR_EOF_HINTS.lock();
+    if table[slot].is_some_and(|hint| hint.remote_id == remote_id) {
+        table[slot] = None;
+    }
+}
+
 fn getdents_pinned(
     fd: u64,
     remote: &multitask::RemoteVfsHandle,
@@ -322,23 +368,56 @@ fn getdents_pinned(
     let remote_id = remote.remote_id();
     let _pin = super::vfs_socket::RemoteVfsRefGuard::acquire(fd, remote_id)?;
     let _cursor = acquire_vfs_cursor_gate(remote_id)?;
+    if remote.uses_positioned_directory() {
+        let stamp = super::vfs_attr_coherence::stable_stamp(
+            super::vfs_attr_coherence::Scope::of_path(remote.path_str()),
+        );
+        let epoch = stamp
+            .map(|s| s.provider_epoch)
+            .or_else(|| ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD));
+        let cursor = remote.cursor();
+        if requested_len >= 24
+            && let Some(stamp) = stamp
+            && lookup_dir_eof_hint(remote_id, cursor, stamp)
+        {
+            return Ok(0);
+        }
+        let mut request = new_vfs_request(VFS_IPC_OP_GETDENTS64);
+        request.fd = fd;
+        request.remote_id = remote_id;
+        request.arg1 = requested_len as u64;
+        // Recovered directories are validated by vfsd as before, but
+        // continue from the live kernel cookie, never the replayed one.
+        request.flags |= rustos_user_abi::syscall::VFS_GETDENTS_FLAG_POSITIONED;
+        request.arg0 = cursor;
+        let response = call_vfs_ipc_request(&request)?;
+        if ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD) != epoch {
+            clear_dir_eof_hint(remote_id);
+            return Err(LINUX_EAGAIN);
+        }
+        if let Err(errno) = ensure_vfs_status(&response) {
+            if matches!(errno, LINUX_ESTALE | LINUX_EIO | LINUX_EBADF) {
+                clear_dir_eof_hint(remote_id);
+            }
+            return Err(errno);
+        }
+        let eof = response.reply_flags & rustos_user_abi::syscall::VFS_REPLY_FLAG_DIR_EOF != 0;
+        let written = install_positioned_dir_page(
+            remote, requested_len, response.value, response.aux, &response.payload, copy_out,
+        )?;
+        if eof {
+            if let Some(stamp) = stamp {
+                store_dir_eof_hint(remote_id, response.aux, stamp);
+            }
+        } else {
+            clear_dir_eof_hint(remote_id);
+        }
+        return Ok(written);
+    }
     let mut request = new_vfs_request(VFS_IPC_OP_GETDENTS64);
     request.fd = fd;
     request.remote_id = remote_id;
     request.arg1 = requested_len as u64;
-    if remote.uses_positioned_directory() {
-        let epoch = ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD);
-        // Recovered directories are validated by vfsd as before, but
-        // continue from the live kernel cookie, never the replayed one.
-        request.flags |= rustos_user_abi::syscall::VFS_GETDENTS_FLAG_POSITIONED;
-        request.arg0 = remote.cursor();
-        let response = call_vfs_ipc_request(&request)?;
-        if ipc_ops::service_endpoint_epoch(IPC_SERVICE_VFSD) != epoch {
-            return Err(LINUX_EAGAIN);
-        }
-        ensure_vfs_status(&response)?;
-        return install_positioned_dir_page(remote, requested_len, response.value, response.aux, &response.payload, copy_out);
-    }
     let response = match call_vfs_ipc_request(&request) {
         Ok(response) => response,
         Err(errno) => {
@@ -487,6 +566,188 @@ pub fn syscall_linux_vfs_getdents64(fd: u64, user_ptr: u64, user_len: u64) -> u6
     })())
 }
 
+const ACCESS_ALLOWED_FLAGS: u64 =
+    linux_abi::AT_EACCESS | linux_abi::AT_SYMLINK_NOFOLLOW | linux_abi::AT_EMPTY_PATH;
+
+/// Copies a short NUL-terminated UTF-8 user path into a stack buffer when
+/// direct user access is active. Returns `None` on any fault, boundary,
+/// encoding, or length miss so callers fall back to `copy_current_user_path_allow_empty`.
+fn try_copy_user_path_stack<'a>(
+    ptr: u64,
+    buf: &'a mut [u8; VFS_IPC_PATH_CAPACITY],
+) -> Option<&'a str> {
+    if ptr == 0 || !direct_user_access_enabled() {
+        return None;
+    }
+    const PAGE_SIZE: usize = 4096;
+    const CHUNK: usize = 64;
+    let mut len = 0_usize;
+    while len < buf.len() {
+        let cur = ptr.checked_add(len as u64)?;
+        let page_rem = PAGE_SIZE - ((cur as usize) & (PAGE_SIZE - 1));
+        let take = (buf.len() - len).min(CHUNK).min(page_rem);
+        let last = cur.checked_add(take as u64 - 1)?;
+        if cur < paging::USER_SPACE_BASE || last >= paging::USER_SPACE_END_EXCLUSIVE {
+            return None;
+        }
+        if !kernel_hal::api::arch::user_access::copy_from_user(&mut buf[len..len + take], cur) {
+            return None;
+        }
+        if let Some(nul) = buf[len..len + take].iter().position(|&b| b == 0) {
+            return core::str::from_utf8(&buf[..len + nul]).ok();
+        }
+        len += take;
+    }
+    None
+}
+
+/// Strictly canonical `/partitions/<drive>[/...]` path: guaranteed remote in
+/// `kernel_vfs::resolve_route_with_base`, never has a trailing slash or dot
+/// segment (`stat_path_requires_directory` is false), and never escapes its
+/// volume scope in `vfs_attr_coherence::Scope::of_path`.
+fn is_clean_partitions_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/partitions/") else {
+        return false;
+    };
+    if rest.is_empty() || path.len() >= super::super::kernel_vfs::types::PATH_MAX_BYTES {
+        return false;
+    }
+    rest.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg.len() <= super::super::kernel_vfs::types::NAME_MAX_BYTES
+            && !seg.as_bytes().contains(&0)
+    })
+}
+
+#[inline]
+fn is_bootstrap_probe_path(path: &str) -> bool {
+    path.contains("startup-programs") || path.contains("runtime-env")
+}
+
+/// Reads `(uid, gid, euid, egid)` and optionally copies the caller's exec path
+/// (matching `proc_identity::attach_caller_exec_path`) in one process-state lookup.
+fn current_vfs_creds_and_exec(
+    exec_buf: Option<&mut [u8; rustos_user_abi::syscall::VFS_IPC_REQUEST_PAYLOAD_CAPACITY]>,
+) -> Option<([u32; 4], usize)> {
+    multitask::with_current_user_process_state(|_, _, state| {
+        let sec = state.security();
+        let creds = [sec.uid(), sec.gid(), sec.euid(), sec.egid()];
+        let exec_len = exec_buf
+            .map_or(0, |buf| proc_identity::copy_exec_path(buf, state.exec_path()));
+        (creds, exec_len)
+    })
+}
+
+fn try_cached_stat_fast(
+    op: u16,
+    path: &str,
+    flags: u64,
+    mask: u64,
+    out_ptr: u64,
+) -> Option<u64> {
+    if !is_clean_partitions_path(path) || is_bootstrap_probe_path(path) {
+        return None;
+    }
+    let expected_len = if op == VFS_IPC_OP_STATX { LINUX_STATX_SIZE } else { LINUX_STAT_SIZE };
+    if let Err(errno) = validate_user_write_as(out_ptr, expected_len) {
+        return Some(linux_errno(errno));
+    }
+    let stamp = super::vfs_attr_coherence::stable_stamp(
+        super::vfs_attr_coherence::Scope::of_path(path),
+    )?;
+    let mut exec_buf = [0_u8; rustos_user_abi::syscall::VFS_IPC_REQUEST_PAYLOAD_CAPACITY];
+    let ([uid, gid, euid, egid], exec_len) = current_vfs_creds_and_exec(Some(&mut exec_buf))?;
+    let key = super::vfs_path_cache::KeyRef {
+        op,
+        flags: flags as u32,
+        dirfd: linux_abi::AT_FDCWD as u64,
+        remote_id: 0,
+        arg0: 0,
+        arg1: if op == VFS_IPC_OP_STATX { mask } else { 0 },
+        arg2: 0,
+        arg3: rustos_user_abi::syscall::VFS_METADATA_REPLY_EXACT,
+        uid,
+        gid,
+        euid,
+        egid,
+        path: path.as_bytes(),
+        payload: &exec_buf[..exec_len],
+    };
+    let mut reply_buf = [0_u8; super::vfs_path_cache::INLINE_REPLY_BYTES];
+    match super::vfs_path_cache::lookup_into(stamp, key, &mut reply_buf)? {
+        super::vfs_path_cache::LookupHit::Errno(status) => match check_ipc_status(status) {
+            Err(errno) => Some(linux_errno(errno)),
+            Ok(()) => None,
+        },
+        super::vfs_path_cache::LookupHit::Inline { len, aux, value: _ } => {
+            if aux != 0 {
+                let out = if op == VFS_IPC_OP_STATX {
+                    proc_identity::StatOut::Statx { ptr: out_ptr, mask }
+                } else {
+                    proc_identity::StatOut::Stat { ptr: out_ptr }
+                };
+                if let Some(result) = proc_identity::complete_stat(aux, flags, out) {
+                    return Some(linux_unit_result(
+                        super::vfs_socket::kernel_vfs_result(result).map(|_| ()),
+                    ));
+                }
+            }
+            if usize::from(len) != expected_len {
+                return None;
+            }
+            Some(linux_unit_result(write_user_bytes_as(out_ptr, &reply_buf[..expected_len])))
+        }
+        super::vfs_path_cache::LookupHit::Heap(_) => None,
+    }
+}
+
+fn try_cached_access_fast(path: &str, mode: u64, flags: u64) -> Option<u64> {
+    if !is_clean_partitions_path(path) {
+        return None;
+    }
+    if flags & !ACCESS_ALLOWED_FLAGS != 0 || mode & !7 != 0 {
+        return Some(linux_errno(LINUX_EINVAL));
+    }
+    let stamp = super::vfs_attr_coherence::stable_stamp(
+        super::vfs_attr_coherence::Scope::of_path(path),
+    )?;
+    let ([uid, gid, euid, egid], _) = current_vfs_creds_and_exec(None)?;
+    let key = super::vfs_path_cache::KeyRef {
+        op: VFS_IPC_OP_ACCESS,
+        flags: flags as u32,
+        dirfd: linux_abi::AT_FDCWD as u64,
+        remote_id: 0,
+        arg0: mode,
+        arg1: 0,
+        arg2: 0,
+        arg3: rustos_user_abi::syscall::VFS_METADATA_REPLY_EXACT,
+        uid,
+        gid,
+        euid,
+        egid,
+        path: path.as_bytes(),
+        payload: &[],
+    };
+    let mut reply_buf = [0_u8; super::vfs_path_cache::INLINE_REPLY_BYTES];
+    match super::vfs_path_cache::lookup_into(stamp, key, &mut reply_buf)? {
+        super::vfs_path_cache::LookupHit::Errno(status) => match check_ipc_status(status) {
+            Err(errno) => Some(linux_errno(errno)),
+            Ok(()) => None,
+        },
+        super::vfs_path_cache::LookupHit::Inline { aux, .. } => {
+            if aux != 0
+                && let Some(result) = proc_identity::complete_access(aux, mode)
+            {
+                return Some(linux_result(super::vfs_socket::kernel_vfs_result(result)));
+            }
+            Some(0)
+        }
+        super::vfs_path_cache::LookupHit::Heap(_) => None,
+    }
+}
+
 pub fn syscall_linux_vfs_statx(
     dirfd: u64,
     path_ptr: u64,
@@ -494,6 +755,10 @@ pub fn syscall_linux_vfs_statx(
     mask: u64,
     statx_ptr: u64,
 ) -> u64 {
+    let mut path_buf = [0_u8; VFS_IPC_PATH_CAPACITY];
+    if let Some(path) = try_copy_user_path_stack(path_ptr, &mut path_buf) {
+        return syscall_linux_vfs_statx_str(dirfd, path, flags, mask, statx_ptr);
+    }
     linux_result((|| {
         let path = copy_current_user_path_allow_empty(path_ptr, VFS_IPC_PATH_CAPACITY)?;
         Ok(syscall_linux_vfs_statx_str(dirfd, &path, flags, mask, statx_ptr))
@@ -507,7 +772,10 @@ pub fn syscall_linux_vfs_statx_str(
     mask: u64,
     statx_ptr: u64,
 ) -> u64 {
-    if path.contains("startup-programs") || path.contains("runtime-env") {
+    if let Some(result) = try_cached_stat_fast(VFS_IPC_OP_STATX, path, flags, mask, statx_ptr) {
+        return result;
+    }
+    if is_bootstrap_probe_path(path) {
         crate::debug::info!(
             compat,
             "bootstrap path probe: op=statx dirfd={:#x} flags={:#x} path={}",
@@ -610,11 +878,22 @@ fn require_stat_directory(required: bool, is_directory: bool) -> LinuxResult<()>
 }
 
 pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) -> u64 {
+    let mut path_buf = [0_u8; VFS_IPC_PATH_CAPACITY];
+    if let Some(path) = try_copy_user_path_stack(path_ptr, &mut path_buf) {
+        return syscall_linux_vfs_newfstatat_str(dirfd, path, stat_ptr, flags);
+    }
     let path = match copy_current_user_path_allow_empty(path_ptr, VFS_IPC_PATH_CAPACITY) {
         Ok(path) => path,
         Err(errno) => return linux_errno(errno),
     };
-    if path.contains("startup-programs") || path.contains("runtime-env") {
+    syscall_linux_vfs_newfstatat_str(dirfd, &path, stat_ptr, flags)
+}
+
+fn syscall_linux_vfs_newfstatat_str(dirfd: u64, path: &str, stat_ptr: u64, flags: u64) -> u64 {
+    if let Some(result) = try_cached_stat_fast(VFS_IPC_OP_NEWFSTATAT, path, flags, 0, stat_ptr) {
+        return result;
+    }
+    if is_bootstrap_probe_path(path) {
         crate::debug::info!(
             compat,
             "bootstrap path probe: op=newfstatat dirfd={:#x} flags={:#x} path={}",
@@ -623,7 +902,7 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
             path
         );
     }
-    if let Some(result) = super::local_fd::fstat_at_empty_path(dirfd, &path, flags, stat_ptr) {
+    if let Some(result) = super::local_fd::fstat_at_empty_path(dirfd, path, flags, stat_ptr) {
         return result;
     }
     if path.is_empty() && flags & linux_abi::AT_EMPTY_PATH == 0 {
@@ -646,7 +925,7 @@ pub fn syscall_linux_vfs_newfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, fl
     {
         return syscall_linux_vfs_fstat(dirfd, stat_ptr);
     }
-    let effective_path = if path.is_empty() { "." } else { &path };
+    let effective_path = if path.is_empty() { "." } else { path };
     linux_unit_result((|| {
         validate_user_write_as(stat_ptr, LINUX_STAT_SIZE)?;
         let directory = linux_abi::stat_path_requires_directory(effective_path);
@@ -752,10 +1031,21 @@ pub fn syscall_linux_vfs_readlinkat(
 }
 
 pub fn syscall_linux_vfs_access(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) -> u64 {
+    let mut path_buf = [0_u8; VFS_IPC_PATH_CAPACITY];
+    if let Some(path) = try_copy_user_path_stack(path_ptr, &mut path_buf) {
+        return syscall_linux_vfs_access_str(dirfd, path, mode, flags);
+    }
     linux_result((|| {
-        const ACCESS_ALLOWED_FLAGS: u64 =
-            linux_abi::AT_EACCESS | linux_abi::AT_SYMLINK_NOFOLLOW | linux_abi::AT_EMPTY_PATH;
         let path = copy_current_user_path_allow_empty(path_ptr, VFS_IPC_PATH_CAPACITY)?;
+        Ok(syscall_linux_vfs_access_str(dirfd, &path, mode, flags))
+    })())
+}
+
+fn syscall_linux_vfs_access_str(dirfd: u64, path: &str, mode: u64, flags: u64) -> u64 {
+    if let Some(result) = try_cached_access_fast(path, mode, flags) {
+        return result;
+    }
+    linux_result((|| {
         if path.is_empty() {
             if flags & linux_abi::AT_EMPTY_PATH == 0 {
                 return Err(LINUX_ENOENT);
@@ -783,7 +1073,7 @@ pub fn syscall_linux_vfs_access(dirfd: u64, path_ptr: u64, mode: u64, flags: u64
             return Err(LINUX_EINVAL);
         }
         let follow = flags & linux_abi::AT_SYMLINK_NOFOLLOW == 0;
-        let eff_path = if path.is_empty() { "." } else { &path };
+        let eff_path = if path.is_empty() { "." } else { path };
         let remote_path: alloc::string::String;
         let (remote_dirfd, remote_eff): (u64, &str) =
             match super::super::kernel_vfs::access(dirfd as i64, eff_path, (mode & 7) as u32, follow) {

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant as StdInstant};
 
 mod sharding;
 use sharding::*;
+mod close_ring;
 mod readiness;
 mod readiness_arena;
 use readiness::{NetStateGuard, SocketTable};

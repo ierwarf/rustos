@@ -51,6 +51,8 @@ pub(super) fn reset_constructed_task(slot: usize, suspended: bool) {
         // ORDERING: same unpublished-task rule as the override flag above.
         dr.store(init, Ordering::Release);
     }
+    // ORDERING: same unpublished-task rule; clear after writing DEFAULT_DEBUG_REGS.
+    task.has_debug_regs.store(false, Ordering::Release);
 }
 
 fn resolve_win32_slot(pid: u64, tid: u64) -> Option<usize> {
@@ -312,6 +314,9 @@ pub fn win32_with_stopped_context<R>(
                 for (dst, src) in task.debug_regs.iter().zip(debug_regs.iter()) {
                     dst.store(*src, Ordering::Release);
                 }
+                // ORDERING: Release publishes armed DR7 flag after all 6 register stores.
+                task.has_debug_regs
+                    .store((debug_regs[5] & 0x00ff) != 0, Ordering::Release);
                 match override_rax {
                     Some(val) => {
                         task.win32_override_rax.store(val, Ordering::Release);
@@ -359,6 +364,9 @@ pub fn set_current_debug_regs(regs: [u64; 6]) {
     for (dst, src) in task.debug_regs.iter().zip(regs.iter()) {
         dst.store(*src, Ordering::Release);
     }
+    // ORDERING: Release publishes armed DR7 flag after all 6 register stores.
+    task.has_debug_regs
+        .store((regs[5] & 0x00ff) != 0, Ordering::Release);
     let cpu = nucleus_core::util::lockdep::current_cpu_index();
     crate::arch::simd::sync_debug_registers_for_cpu(cpu, &regs);
 }

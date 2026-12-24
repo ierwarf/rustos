@@ -2,19 +2,21 @@ use super::*;
 
 use rustos_user_abi::syscall::{
     NET_BROKER_BATCH_BUFFER_BYTES, NET_BROKER_BATCH_MAX_FRAMES, NET_BROKER_BATCH_RX_OFFSET,
-    NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_JOB_SESSION_CHARGE,
-    NET_BROKER_OP_JOB_SESSION_RELEASE, NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
+    NET_BROKER_BATCH_TX_OFFSET, NET_BROKER_OP_CLOSE_RING_MAP, NET_BROKER_OP_CLOSE_RING_WAKE,
+    NET_BROKER_OP_JOB_SESSION_CHARGE, NET_BROKER_OP_JOB_SESSION_RELEASE,
+    NET_BROKER_OP_PACKET_BATCH_MAP, NET_BROKER_OP_PACKET_LEASE_GRANT,
     NET_BROKER_OP_PACKET_LEASE_RESET, NET_BROKER_OP_PACKET_LEASE_REVOKE,
     NET_BROKER_OP_PACKET_RX_BATCH, NET_BROKER_OP_PACKET_RX_MODE, NET_BROKER_OP_PACKET_STATUS,
     NET_BROKER_OP_PACKET_TX_BATCH, NET_BROKER_OP_PACKET_TX_CAPS, NET_BROKER_OP_PACKET_HOST_SESSION,
-    NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION, NET_BROKER_OP_READINESS_MAP, NET_BROKER_OP_REGISTER_RX_BUFFER,
-    NET_BROKER_OP_REGISTER_TX_BUFFER, NET_BROKER_OP_SOCKET_OPTIONS_MAP, NET_BROKER_OP_PREPARE_SOCKET_SEEDED,
-    NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH, NET_BROKER_OP_STREAM_SLOT_MAP,
-    NET_BROKER_OP_STREAM_FUSE, NET_BROKER_OP_STREAM_UNFUSE, NET_BROKER_OP_STREAM_WAKE,
-    NET_BROKER_OP_UDP_LOCAL_ROUTE, NET_BROKER_OP_UDP_RX_ATTACH, NET_BROKER_OP_UDP_RX_CONTROL,
-    NET_BROKER_OP_UDP_RX_MAP, NetBrokerPrepareSocketPublication, RustosNetBrokerArgs,
-    ServiceCapability, UdpLocalRouteWire, net_broker_socket_publication_shape_valid,
-    net_broker_socket_seed_valid,
+    NET_BROKER_OP_PREPARE_SOCKET_CHARGED, NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION,
+    NET_BROKER_OP_READINESS_MAP, NET_BROKER_OP_REGISTER_RX_BUFFER,
+    NET_BROKER_OP_REGISTER_TX_BUFFER, NET_BROKER_OP_SOCKET_OPTIONS_MAP,
+    NET_BROKER_OP_PREPARE_SOCKET_SEEDED, NET_BROKER_OP_STREAM_ATTACH, NET_BROKER_OP_STREAM_DETACH,
+    NET_BROKER_OP_STREAM_SLOT_MAP, NET_BROKER_OP_STREAM_FUSE, NET_BROKER_OP_STREAM_UNFUSE,
+    NET_BROKER_OP_STREAM_WAKE, NET_BROKER_OP_UDP_LOCAL_ROUTE, NET_BROKER_OP_UDP_RX_ATTACH,
+    NET_BROKER_OP_UDP_RX_ATTACH_AND_ROUTE, NET_BROKER_OP_UDP_RX_CONTROL, NET_BROKER_OP_UDP_RX_MAP,
+    NetBrokerPrepareSocketPublication, RustosNetBrokerArgs, ServiceCapability, UdpLocalRouteWire,
+    net_broker_socket_publication_shape_valid, net_broker_socket_seed_valid,
 };
 
 pub(super) fn syscall_linux_rustos_net_broker(args_ptr: u64) -> u64 {
@@ -32,8 +34,13 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     match args.op {
         NET_BROKER_OP_JOB_SESSION_CHARGE => broker_job_session_charge(args),
         NET_BROKER_OP_JOB_SESSION_RELEASE => broker_job_session_release(args),
-        NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION | NET_BROKER_OP_PREPARE_SOCKET_SEEDED =>
-            broker_prepare_socket_publication(args),
+        NET_BROKER_OP_PREPARE_SOCKET_PUBLICATION
+        | NET_BROKER_OP_PREPARE_SOCKET_SEEDED
+        | NET_BROKER_OP_PREPARE_SOCKET_CHARGED => broker_prepare_socket_publication(args),
+        NET_BROKER_OP_CLOSE_RING_MAP if [args.arg2, args.arg3, args.arg4, args.arg5] == [0; 4] =>
+            stream_tx::close_ring::map(args.arg0, args.arg1),
+        NET_BROKER_OP_CLOSE_RING_WAKE if [args.arg0, args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 6] =>
+            stream_tx::close_ring::wake(),
         NET_BROKER_OP_READINESS_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
             stream_tx::readiness::map(args.arg0),
         NET_BROKER_OP_SOCKET_OPTIONS_MAP if [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] == [0; 5] =>
@@ -43,6 +50,23 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
         NET_BROKER_OP_UDP_RX_ATTACH if [args.arg4, args.arg5] == [0; 2] =>
             super::stream_tx::udp::attach(args.arg0 as usize, args.arg1,
                 u32::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?, args.arg3),
+        NET_BROKER_OP_UDP_RX_ATTACH_AND_ROUTE => {
+            if args.arg4 == 0 {
+                return Err(LINUX_EINVAL);
+            }
+            let rx_flags = u32::try_from(args.arg2).map_err(|_| LINUX_EINVAL)?;
+            let tx_flags = u32::try_from(args.arg5).map_err(|_| LINUX_EINVAL)?;
+            let route = usermem::read_current_user_struct::<UdpLocalRouteWire>(args.arg4)
+                .map_err(user_pointer_error_to_linux_errno)?;
+            super::stream_tx::udp::attach_and_route(
+                args.arg0 as usize,
+                args.arg1,
+                rx_flags,
+                args.arg3,
+                route,
+                tx_flags,
+            )
+        }
         NET_BROKER_OP_UDP_RX_CONTROL if [args.arg4, args.arg5] == [0; 2] =>
             super::stream_tx::udp::control(args.arg0 as usize, args.arg1, args.arg2, args.arg3),
         NET_BROKER_OP_UDP_LOCAL_ROUTE if [args.arg4, args.arg5] == [0; 2] => {
@@ -98,6 +122,19 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
 /// on `netd` exit or restart.
 static NET_DIRECT_CHARGE_NONCE: spin::Mutex<u64> = spin::Mutex::new(0);
 
+fn charge_client_session(
+    netd_pid: u64,
+    client_pid: u64,
+) -> Result<(u64, multitask::JobId), i64> {
+    let job = multitask::process_job(client_pid).ok_or(LINUX_ESRCH)?;
+    let mut nonce_guard = NET_DIRECT_CHARGE_NONCE.lock();
+    let nonce = nonce_guard.checked_add(1).ok_or(LINUX_EOVERFLOW)?;
+    multitask::job_charge_client_session_token(netd_pid, nonce, client_pid, job)
+        .map_err(super::job_ops::job_error_errno)?;
+    *nonce_guard = nonce;
+    Ok((nonce, job))
+}
+
 fn broker_job_session_charge(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     if args.arg0 == 0 || [args.arg1, args.arg2, args.arg3, args.arg4, args.arg5] != [0; 5] {
         return Err(LINUX_EINVAL);
@@ -107,12 +144,7 @@ fn broker_job_session_charge(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
     let _ = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
         .filter(|(owner, _)| *owner == netd_pid)
         .ok_or(LINUX_EPERM)?;
-    let job = multitask::process_job(client_pid).ok_or(LINUX_ESRCH)?;
-    let mut nonce_guard = NET_DIRECT_CHARGE_NONCE.lock();
-    let nonce = nonce_guard.checked_add(1).ok_or(LINUX_EOVERFLOW)?;
-    multitask::job_charge_client_session_token(netd_pid, nonce, client_pid, job)
-        .map_err(super::job_ops::job_error_errno)?;
-    *nonce_guard = nonce;
+    let (nonce, _) = charge_client_session(netd_pid, client_pid)?;
     Ok(nonce)
 }
 
@@ -137,7 +169,9 @@ fn broker_job_session_release(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
 /// There is intentionally no target-process fd installation in this broker
 /// path: only the caller-side timely reply take publishes a descriptor.
 fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
-    let seeded = args.op == NET_BROKER_OP_PREPARE_SOCKET_SEEDED;
+    let charged = args.op == NET_BROKER_OP_PREPARE_SOCKET_CHARGED;
+    let seeded = args.op == NET_BROKER_OP_PREPARE_SOCKET_SEEDED
+        || (charged && args.arg1 != 0);
     if args.arg0 == 0
         || (!seeded && args.arg1 != 0)
         || args.arg2 != 0
@@ -159,7 +193,26 @@ fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, 
     let netd_process_id = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
     let (_, epoch) = ipc_ops::live_service_endpoint_owner_and_epoch(IPC_SERVICE_NETD)
         .filter(|(owner, _)| *owner == netd_process_id).ok_or(LINUX_EPERM)?;
-    service_ops::vfs_socket::reserve_initial_netd_socket_ref(publication.socket_token, epoch)?;
+    let charge = if charged {
+        Some(charge_client_session(netd_process_id, args.process_id)?)
+    } else {
+        None
+    };
+    let refund_charge = || {
+        if let Some((nonce, job)) = charge {
+            let _ = multitask::job_release_client_session_token(
+                netd_process_id,
+                nonce,
+                Some(job),
+            );
+        }
+    };
+    if let Err(errno) =
+        service_ops::vfs_socket::reserve_initial_netd_socket_ref(publication.socket_token, epoch)
+    {
+        refund_charge();
+        return Err(errno);
+    }
     let descriptor = match multitask::register_new_inet_socket_transfer(
             publication.socket_token,
             publication.domain,
@@ -169,6 +222,7 @@ fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, 
         Ok(descriptor) => descriptor,
         Err(error) => {
             service_ops::vfs_socket::cancel_initial_netd_socket_ref(publication.socket_token, epoch);
+            refund_charge();
             return Err(transfer_registry_error_to_linux_errno(error));
         }
     };
@@ -184,6 +238,7 @@ fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, 
         // unpublished-token discard after this broker call fails.
         multitask::reclaim_unbound_socket_transfers(&error.handles);
         service_ops::vfs_socket::cancel_initial_netd_socket_ref(publication.socket_token, epoch);
+        refund_charge();
         return Err(ipc_error_to_linux_errno(error.error));
     }
     if seeded {
@@ -194,7 +249,7 @@ fn broker_prepare_socket_publication(args: &RustosNetBrokerArgs) -> Result<u64, 
             netd_process_id, epoch, publication.socket_token, args.arg1,
         );
     }
-    Ok(0)
+    Ok(charge.map_or(0, |(nonce, _)| nonce))
 }
 
 fn transfer_registry_error_to_linux_errno(error: multitask::IpcTransferRegistryError) -> i64 {

@@ -326,6 +326,15 @@ const fn ordinary_voluntary_pick(voluntary_yield: bool, reservation_applied: boo
     voluntary_yield && !reservation_applied
 }
 
+/// The burst is a shared opportunity for admitted same-class peers, not
+/// 20 ms per peer. Only limit *retention* of the same winner; the alternate
+/// is still chosen by charged virtual runtime, never by age. Keep the minimum
+/// preemption granularity even when a large backlog becomes eligible.
+fn burst_exhausted(runtime_ns: u64, peers: u64) -> bool {
+    runtime_ns >= SCHED_MIN_GRANULARITY_NS
+        && runtime_ns.saturating_mul(peers) >= SCHED_MAX_BURST_NS
+}
+
 fn prefer(
     current: Option<(usize, u64, usize)>,
     candidate: (usize, u64, usize),
@@ -478,6 +487,8 @@ pub(super) fn choose_local_next_with(
     let mut local_reserved_user = None;
     let mut alternate_system = None;
     let mut alternate_user = None;
+    let mut system_peers = 0;
+    let mut user_peers = 0;
     let mut local_alternate_system = None;
     let mut local_alternate_user = None;
     let mut current_candidate = None;
@@ -576,6 +587,7 @@ pub(super) fn choose_local_next_with(
             LocalClass::System => {
                 best_system = prefer(best_system, candidate);
                 if slot != current_slot {
+                    system_peers += 1;
                     alternate_system = prefer(alternate_system, candidate);
                 }
                 if is_local {
@@ -588,6 +600,7 @@ pub(super) fn choose_local_next_with(
             LocalClass::User => {
                 best_user = prefer(best_user, candidate);
                 if slot != current_slot {
+                    user_peers += 1;
                     alternate_user = prefer(alternate_user, candidate);
                 }
                 if is_local {
@@ -650,16 +663,18 @@ pub(super) fn choose_local_next_with(
         if !ordinary_voluntary_pick(voluntary_yield, reservation_applied)
             && !reservation_applied
             && slot == current_slot
-            && current_runtime_ns >= SCHED_MAX_BURST_NS
+            && current_runtime_ns >= SCHED_MIN_GRANULARITY_NS
         {
             let Ok(current_class) = observed_class(current_slot) else {
                 return fallback(LocalFallbackReason::PublicationUnavailable);
             };
-            let alternate = match current_class {
-                LocalClass::System => prefer_local(alternate_system, local_alternate_system),
-                LocalClass::User => prefer_local(alternate_user, local_alternate_user),
+            let (peers, alternate) = match current_class {
+                LocalClass::System => (system_peers, prefer_local(alternate_system, local_alternate_system)),
+                LocalClass::User => (user_peers, prefer_local(alternate_user, local_alternate_user)),
             };
-            if let Some((alternate_slot, _, _)) = alternate {
+            if burst_exhausted(current_runtime_ns, peers)
+                && let Some((alternate_slot, _, _)) = alternate
+            {
                 slot = alternate_slot;
             }
         }
@@ -919,6 +934,18 @@ mod tests {
             super::older_overdue_system(oldest, (9, 19, 99, 2)),
             Some((9, 19, 99, 2)),
         );
+    }
+
+    #[test]
+    fn retention_budget_counts_admitted_peers_but_never_preempts_below_granularity() {
+        use super::{burst_exhausted, SCHED_MAX_BURST_NS as MAX, SCHED_MIN_GRANULARITY_NS as MIN};
+        assert!(!burst_exhausted(u64::MAX, 0));
+        assert!(!burst_exhausted(MAX - 1, 1));
+        assert!(burst_exhausted(MAX, 1));
+        assert!(!burst_exhausted(MAX / 2 - 1, 2));
+        assert!(burst_exhausted(MAX / 2, 2));
+        assert!(!burst_exhausted(MIN - 1, u64::MAX));
+        assert!(burst_exhausted(MIN, u64::MAX));
     }
 
     #[test]

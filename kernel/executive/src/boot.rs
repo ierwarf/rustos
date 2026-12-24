@@ -792,6 +792,14 @@ pub(crate) fn finalize_kernel_initialization() {
         "service cleanup task started"
     );
 
+    // Deferred `netd` reference releases run on their own kernel task so a
+    // slow or stalled `netd` can never stall VFS mutations, transfer drops, or
+    // retired-task reconciliation.
+    let netd_close_thread = ps_api::Thread::new(tasks::nucleus_netd_close_task, 100);
+    netd_close_thread.start();
+    flow_info(213, "kernel finalize: netd close task started");
+    boot_log!(debug::LogLevel::Info, 139, 0, "netd close task started");
+
     let pager_refill_thread = ps_api::Thread::new(tasks::nucleus_pager_fault_refill_task, 50);
     pager_refill_thread.start();
     flow_info(211, "kernel finalize: pager fault refill task started");
@@ -961,11 +969,11 @@ pub(crate) fn service_cleanup_once() -> usize {
     let mut work = 0;
 
     trace_service_phase("service-reap");
-    // Drain bounded deferred releases (`netd_refs`, VFS mutations, transfer
-    // drops) before retired-task reconciliation so a fresh kick or an
-    // exit storm never leaves socket/VFS release work behind up to
-    // `RETIRED_TASK_CLEANUP_BUDGET` blocking transactions; worst-case gap
-    // between consecutive deferred drains stays bounded at one batch.
+    // Drain bounded deferred releases (VFS mutations, transfer drops) before
+    // retired-task reconciliation so a fresh kick or an exit storm never
+    // leaves VFS release work behind up to `RETIRED_TASK_CLEANUP_BUDGET`
+    // blocking transactions; worst-case gap between consecutive deferred
+    // drains stays bounded at one batch.
     work += compat_api::syscall::service_deferred_transfer_releases();
     // Retirement can include bounded service reconciliation. Bound the number
     // of complete lifecycle transactions per scheduler turn so a process-exit
@@ -974,6 +982,20 @@ pub(crate) fn service_cleanup_once() -> usize {
     work += compat_api::syscall::service_retired_task_runtime_cleanup(
         compat_api::syscall::RETIRED_TASK_CLEANUP_BUDGET,
     );
+
+    work
+}
+
+/// Dedicated deferred `netd` reference release pass.
+///
+/// Runs on its own kernel task (`nucleus_netd_close_task`) so a slow or
+/// stalled `netd` never blocks VFS mutations, deferred IPC transfer drops, or
+/// retired-task reconciliation in `service_cleanup_once()`.
+pub(crate) fn netd_close_once() -> usize {
+    let mut work = 0;
+
+    trace_service_phase("netd-close");
+    work += compat_api::syscall::service_deferred_netd_refs();
 
     work
 }
@@ -1092,15 +1114,29 @@ mod tests {
             !housekeeping_body.contains("service_deferred_transfer_releases"),
             "housekeeping_once must not block on Ring3 deferred VFS/netd IPC replay"
         );
+        assert!(
+            !housekeeping_body.contains("service_deferred_netd_refs"),
+            "housekeeping_once must not block on deferred netd ref releases"
+        );
         let cleanup_body = production
             .split_once("pub(crate) fn service_cleanup_once() -> usize {")
             .expect("service_cleanup_once must exist")
             .1
-            .split_once("pub unsafe fn kernel_main_bootstrap(")
-            .expect("kernel_main_bootstrap follows service_cleanup_once")
+            .split_once("pub(crate) fn netd_close_once() -> usize {")
+            .expect("netd_close_once must be separated from service_cleanup_once")
             .0;
         assert!(cleanup_body.contains("service_retired_task_runtime_cleanup"));
         assert!(cleanup_body.contains("service_deferred_transfer_releases"));
+        assert!(!cleanup_body.contains("service_deferred_netd_refs"));
+        let netd_close_body = production
+            .split_once("pub(crate) fn netd_close_once() -> usize {")
+            .expect("netd_close_once must exist")
+            .1
+            .split_once("pub unsafe fn kernel_main_bootstrap(")
+            .expect("kernel_main_bootstrap follows netd_close_once")
+            .0;
+        assert!(netd_close_body.contains("service_deferred_netd_refs"));
         assert!(production.contains("tasks::nucleus_service_cleanup_task"));
+        assert!(production.contains("tasks::nucleus_netd_close_task"));
     }
 }

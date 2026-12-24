@@ -2,6 +2,7 @@ pub mod acpi;
 pub mod asmtools;
 pub mod clock;
 mod clock_protocol;
+pub mod fsgsbase;
 pub mod gdt;
 pub mod ibt;
 pub mod idt;

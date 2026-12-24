@@ -28,6 +28,28 @@ pub(super) fn netd_reply_uses_prepared_socket(request: &NetdIpcRequest) -> bool 
     netd_reply_uses_prepared_socket_header(&header)
 }
 
+/// Matches `services/netd/src/blocking.rs`: non-ICMP `SOCKET` and nonblocking
+/// `ACCEPT` run inline on netd's receive thread and may use a pinned rendezvous
+/// frame carrying their broker-prepared descriptor; ICMP `SOCKET` and blocking
+/// `ACCEPT` detach to worker pools and stay queued.
+pub(super) const fn netd_prepared_socket_reply_authority(
+    header: &NetdRequestHeader,
+    status_flags: u64,
+) -> ipc_ops::ReplyAuthority {
+    match header.op {
+        SYSCALL_OFFLOAD_OP_LINUX_SOCKET if header.arg2 != linux_abi::IPPROTO_ICMP => {
+            ipc_ops::ReplyAuthority::ReceiveThread
+        }
+        SYSCALL_OFFLOAD_OP_LINUX_ACCEPT
+            if header.arg3 & linux_abi::SOCK_NONBLOCK != 0
+                || status_flags & linux_abi::O_NONBLOCK != 0 =>
+        {
+            ipc_ops::ReplyAuthority::ReceiveThread
+        }
+        _ => ipc_ops::ReplyAuthority::Detachable,
+    }
+}
+
 pub(super) fn call_netd_socket_ipc_request_impl<const INLINE: usize>(
     request: &mut NetdStagedRequest<INLINE>,
     timeout_ms: Option<u64>,
@@ -38,6 +60,10 @@ pub(super) fn call_netd_socket_ipc_request_impl<const INLINE: usize>(
     let pid = request.pid;
     let tid = request.tid;
     let header = request.header;
+    let status_flags = request.status_flags;
+    if header.op == SYSCALL_OFFLOAD_OP_LINUX_SOCKET {
+        crate::user::syscall::linux::service_ops::vfs_socket::netd_throttle_socket_creation_backlog();
+    }
     let request_bytes = request.sync_wire_bytes()?;
     let class_timeout_ms = match timeout_ms {
         Some(timeout_ms) => deadline::netd_timeout_class(op).cap_timeout_ms(timeout_ms),
@@ -48,12 +74,15 @@ pub(super) fn call_netd_socket_ipc_request_impl<const INLINE: usize>(
         request_bytes,
         class_timeout_ms,
     );
-    let (response, entries) = ipc_ops::call_service_endpoint_with_received_entries_until(
-        IPC_SERVICE_NETD,
-        request_bytes,
-        1,
-        reply_deadline,
-    )?;
+    let authority = netd_prepared_socket_reply_authority(&header, status_flags);
+    let (response, entries) =
+        ipc_ops::call_service_endpoint_with_received_entries_until_with_authority(
+            IPC_SERVICE_NETD,
+            request_bytes,
+            1,
+            reply_deadline,
+            authority,
+        )?;
     let elapsed_ms = ticks_elapsed_ms(start_ticks, crate::arch::rtc::ticks());
     diagnostics::log_slow_service_call(
         "netd",

@@ -213,9 +213,9 @@ fn fast_call_response_capacity_failure_is_terminal_and_wakes_the_caller() {
 fn fast_call_rollback_restores_exact_front_waiter_and_custody() {
     with_isolated_ipc_test(|| {
         let endpoint = super::super::create_endpoint().expect("create endpoint");
+        super::super::add_endpoint_receiver_waiter(endpoint, 42).expect("add deeper waiter");
         super::super::add_endpoint_receiver_waiter_with_capacity(endpoint, 41, 7)
-            .expect("add first waiter");
-        super::super::add_endpoint_receiver_waiter(endpoint, 42).expect("add second waiter");
+            .expect("add front waiter");
         let custody = super::test_scheduling_custody(40);
         let (reply, receiver) =
             super::super::reserve_fast_endpoint_call(endpoint, 400, 40, b"seven12", Some(custody))
@@ -494,7 +494,7 @@ fn a_message_larger_than_the_inline_image_rides_the_same_frame_in_both_direction
                 .expect("a large response fits the caller's declared capacity");
             assert_eq!(published.terminal_error, None);
             match super::super::take_fast_endpoint_response_inline::<256>(reply, 60) {
-                Ok(super::super::FastEndpointResponseTake::Spilled(bytes)) => assert_eq!(bytes, response),
+                Ok(super::super::FastEndpointResponseTake::Spilled(bytes)) => assert_eq!(bytes.as_slice(), response),
                 other => panic!("large response did not spill: {other:?}"),
             }
         }
@@ -561,7 +561,7 @@ fn fast_rollback_releases_the_claim_on_the_same_waiter_entry() {
         add_endpoint_receiver_waiter_with_capacity(endpoint, 100, 37).unwrap();
         add_endpoint_receiver_waiter_with_capacity(endpoint, 101, 37).unwrap();
         let (reply, receiver) = reserve_fast_endpoint_call(endpoint, 1, 1, b"call", None).unwrap();
-        assert_eq!(receiver, 100);
+        assert_eq!(receiver, 101, "LIFO picks the most recently parked receiver");
         ENDPOINTS.with(endpoint.raw(), |object| {
             assert_eq!(object.waiting_receivers.len(), 2, "the claim keeps the entry");
             assert_eq!(object.waiting_receivers[0].reservation, reply.raw());
@@ -626,7 +626,7 @@ fn spilled_reply_requires_live_exact_receiver_and_returns_custody_once() {
         assert_eq!(complete_fast_endpoint_reply_for_task(reply, 31, &response),
                    Err(IpcError::InvalidArgument));
         assert_eq!(take_fast_endpoint_response(reply, 7),
-                   Ok(FastEndpointResponseTake::Spilled(response.clone())));
+                   Ok(FastEndpointResponseTake::Spilled(EndpointPayload::from_vec(response.clone()))));
         assert_eq!(complete_fast_endpoint_reply_for_task(reply, 31, &response),
                    Err(IpcError::InvalidHandle));
     });
@@ -678,12 +678,51 @@ fn concurrent_spilled_replies_publish_and_return_custody_only_once() {
         let FastEndpointResponseTake::Spilled(bytes) = take_fast_endpoint_response(reply, 7).unwrap() else {
             panic!("missing spilled response");
         };
-        assert!(bytes == [1; IPC_FAST_INLINE_BYTES + 1] || bytes == [2; IPC_FAST_INLINE_BYTES + 1]);
+        assert!(bytes.as_slice() == [1; IPC_FAST_INLINE_BYTES + 1] || bytes.as_slice() == [2; IPC_FAST_INLINE_BYTES + 1]);
     });
 }
 
 #[test]
-fn moved_large_reply_becomes_the_spill_exactly_and_empties_the_callers_vec() {
+fn moving_spill_is_taken_only_on_publication_and_returned_on_exact_rollback() {
+    use super::super::*;
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint().unwrap();
+        let mut request = EndpointPayload::try_from_slice(&[0xa5; 32_768]).unwrap();
+        let original = request.as_ptr();
+        let reserve = |payload: &mut EndpointPayload| {
+            reserve_fast_call(endpoint, 70, 7, &mut FastBytes::Moving(payload), IPC_FAST_MAX_BYTES, None)
+        };
+        assert_eq!(reserve(&mut request), Err(IpcError::NoMemory));
+        assert_eq!(request.as_ptr(), original);
+        add_endpoint_receiver_waiter_with_capacity(endpoint, 31, 32_767).unwrap();
+        assert_eq!(reserve(&mut request), Err(IpcError::NoMemory));
+        assert_eq!(request.as_ptr(), original);
+        remove_endpoint_waiter_for_task(endpoint, 31);
+        add_endpoint_receiver_waiter_with_capacity(endpoint, 31, 32_768).unwrap();
+        let (first, _) = reserve(&mut request).unwrap();
+        assert!(request.is_empty());
+        assert_eq!(rollback_fast_endpoint_call(endpoint, first, 8, 31), Err(IpcError::PermissionDenied));
+        request = rollback_fast_endpoint_call(endpoint, first, 7, 31).unwrap().request_spill.unwrap();
+        assert_eq!(request.as_ptr(), original);
+        let (second, _) = reserve(&mut request).unwrap();
+        let received = take_fast_endpoint_request_within(endpoint, 31, IPC_FAST_MAX_BYTES).unwrap().unwrap();
+        assert!(request.is_empty());
+        assert_eq!(received.bytes().as_ptr(), original);
+        assert_eq!(received.bytes(), &[0xa5; 32_768]);
+        assert!(rollback_fast_endpoint_call(endpoint, second, 7, 31).is_err());
+        let mut response = EndpointPayload::try_from_slice(&[0x59; 4097]).unwrap();
+        let reply_ptr = response.as_ptr();
+        complete_fast_endpoint_reply_moving(second, 31, &mut response).unwrap();
+        let FastEndpointResponseTake::Spilled(bytes) = take_fast_endpoint_response(second, 7).unwrap() else {
+            panic!("missing response spill");
+        };
+        assert_eq!(bytes.as_ptr(), reply_ptr);
+        assert_eq!(bytes.as_slice(), &[0x59; 4097]);
+    });
+}
+
+#[test]
+fn moved_large_reply_becomes_the_spill_exactly_and_empties_the_callers_payload() {
     use super::super::*;
     with_isolated_ipc_test(|| {
         let endpoint = create_endpoint().unwrap();
@@ -693,7 +732,7 @@ fn moved_large_reply_becomes_the_spill_exactly_and_empties_the_callers_vec() {
             endpoint, 70, 7, b"request", len, None,
         ).unwrap();
         take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
-        let mut response: std::vec::Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+        let mut response = EndpointPayload::from_vec((0..len).map(|i| (i % 253) as u8).collect());
         let expected = response.clone();
         let ptr = response.as_ptr();
         let completion = complete_fast_endpoint_reply_moving(reply, 31, &mut response).unwrap();
@@ -718,16 +757,16 @@ fn rejected_moved_reply_returns_the_callers_bytes_untouched() {
             endpoint, 70, 7, b"request", IPC_FAST_INLINE_BYTES + 1, None,
         ).unwrap();
         take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
-        let mut response = std::vec![9_u8; IPC_FAST_INLINE_BYTES + 1];
-        // Wrong receiver: rejected under the lock after the vec was staged.
+        let mut response = EndpointPayload::try_from_slice(&[9_u8; IPC_FAST_INLINE_BYTES + 1]).unwrap();
+        // Wrong receiver: rejected under the lock before moving the payload.
         assert_eq!(complete_fast_endpoint_reply_moving(reply, 32, &mut response).unwrap_err(),
                    IpcError::PermissionDenied);
-        assert_eq!(response, std::vec![9_u8; IPC_FAST_INLINE_BYTES + 1]);
+        assert_eq!(response.as_slice(), &[9_u8; IPC_FAST_INLINE_BYTES + 1]);
         // The same reply still completes afterwards.
         complete_fast_endpoint_reply_moving(reply, 31, &mut response).unwrap();
         assert!(response.is_empty());
         // A consumed reply is rejected and the new bytes stay with the caller.
-        let mut late = std::vec![5_u8; IPC_FAST_INLINE_BYTES + 1];
+        let mut late = EndpointPayload::try_from_slice(&[5_u8; IPC_FAST_INLINE_BYTES + 1]).unwrap();
         assert!(complete_fast_endpoint_reply_moving(reply, 31, &mut late).is_err());
         assert_eq!(late.len(), IPC_FAST_INLINE_BYTES + 1);
     });
@@ -743,9 +782,13 @@ fn moved_reply_longer_than_capacity_is_terminal_and_short_reply_keeps_exact_leng
             endpoint, 70, 7, b"request", IPC_FAST_INLINE_BYTES + 4, None,
         ).unwrap();
         take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
-        let mut too_big = std::vec![1_u8; IPC_FAST_INLINE_BYTES + 5];
+        let mut too_big = EndpointPayload::try_from_slice(&[1_u8; IPC_FAST_INLINE_BYTES + 5]).unwrap();
         let completion = complete_fast_endpoint_reply_moving(reply, 31, &mut too_big).unwrap();
         assert_eq!(completion.terminal_error, Some(IpcError::BufferTooSmall));
+        assert_eq!(too_big.as_slice(), &[1_u8; IPC_FAST_INLINE_BYTES + 5]);
+        assert!(matches!(take_fast_endpoint_response(reply, 7),
+            Ok(FastEndpointResponseTake::Error(IpcError::BufferTooSmall))));
+        assert!(take_fast_endpoint_response(reply, 7).is_err());
 
         add_endpoint_receiver_waiter(endpoint, 31).unwrap();
         let (reply, _) = reserve_fast_endpoint_call_with_response_capacity(
@@ -755,11 +798,12 @@ fn moved_reply_longer_than_capacity_is_terminal_and_short_reply_keeps_exact_leng
         // A reply much shorter than the caller's capacity reads back exactly.
         let mut short = std::vec![3_u8; IPC_FAST_INLINE_BYTES + 1];
         short.reserve_exact(4096);
+        let mut short = EndpointPayload::from_vec(short);
         complete_fast_endpoint_reply_moving(reply, 31, &mut short).unwrap();
         let FastEndpointResponseTake::Spilled(bytes) = take_fast_endpoint_response(reply, 7).unwrap() else {
             panic!("missing spilled response");
         };
-        assert_eq!(bytes, std::vec![3_u8; IPC_FAST_INLINE_BYTES + 1]);
+        assert_eq!(bytes.as_slice(), &[3_u8; IPC_FAST_INLINE_BYTES + 1]);
     });
 }
 
@@ -823,5 +867,108 @@ fn reply_diagnostic_reports_fast_frame_state_for_slab_and_virtual_replies() {
             FastEndpointResponseTake::Response { response_len: 4, .. }
         ));
         assert_eq!(reply_diagnostic(vreply), None);
+    });
+}
+
+#[test]
+fn fast_frame_prepared_reply_handles_deliver_reject_and_reclaim_cleanly() {
+    use super::super::*;
+    with_isolated_ipc_test(|| {
+        let handle = super::transferable_file_handle(41);
+        let foreign = super::transferable_file_handle(42);
+        let endpoint = create_endpoint_for_process(10).unwrap();
+        let req = [0x5a_u8; 32];
+
+        // 1. Happy path: bind on RequestTaken, reply, take with handle_capacity=1.
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let (reply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, &req, 64, None,
+        ).unwrap();
+        assert!(!virtual_rendezvous::is_virtual_reply_token(reply.raw()));
+        // Cannot bind before RequestTaken.
+        let rejected = bind_prepared_reply_handles_for_process(reply, 10, alloc::vec![handle])
+            .unwrap_err();
+        assert_eq!(rejected.error, IpcError::InvalidArgument);
+        let handle = rejected.handles[0];
+
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        let rejected = bind_prepared_reply_handles_for_process(reply, 11, alloc::vec![foreign])
+            .unwrap_err();
+        assert_eq!(rejected.error, IpcError::PermissionDenied);
+        let foreign = rejected.handles[0];
+
+        bind_prepared_reply_handles_for_process(reply, 10, alloc::vec![handle]).unwrap();
+        let dup = bind_prepared_reply_handles_for_process(reply, 10, alloc::vec![foreign])
+            .unwrap_err();
+        assert_eq!(dup.error, IpcError::InvalidArgument);
+        let foreign = dup.handles[0];
+
+        complete_fast_endpoint_reply_for_task(reply, 31, b"ok").unwrap();
+        // Byte-only take and insufficient handle_capacity keep the reply live.
+        assert_eq!(
+            take_fast_endpoint_response_inline::<256>(reply, 7),
+            Err(IpcError::BufferTooSmall)
+        );
+        assert_eq!(
+            take_fast_endpoint_response_with_handles(reply, 7, 0),
+            Err(IpcError::BufferTooSmall)
+        );
+        let FastEndpointResponseWithHandlesTake::Response {
+            response_len,
+            response,
+            spill,
+            handles,
+        } = take_fast_endpoint_response_with_handles(reply, 7, 1).unwrap()
+        else {
+            panic!("expected handle-bearing fast response");
+        };
+        assert_eq!((response_len, &response[..2], spill, handles), (2, &b"ok"[..], None, alloc::vec![handle]));
+
+        // 2. Virtual rendezvous token refuses handle bind without losing custody.
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let (vreply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, b"tiny", 16, None,
+        ).unwrap();
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        let vreject = bind_prepared_reply_handles_for_process(vreply, 10, alloc::vec![foreign])
+            .unwrap_err();
+        assert_eq!(vreject.error, IpcError::InvalidHandle);
+        let foreign = vreject.handles[0];
+        let _ = cancel_endpoint_call_with_transfers(vreply, 7).unwrap();
+
+        // 3. ErrorReady returns bound handles on handle-capable take; byte-only preserves for cancel.
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let (ereply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, &req, 2, None,
+        ).unwrap();
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        bind_prepared_reply_handles_for_process(ereply, 10, alloc::vec![foreign]).unwrap();
+        complete_fast_endpoint_reply_for_task(ereply, 31, b"toolong").unwrap();
+        assert_eq!(
+            take_fast_endpoint_response_inline::<256>(ereply, 7),
+            Err(IpcError::BufferTooSmall)
+        );
+        assert_eq!(
+            take_fast_endpoint_response_with_handles(ereply, 7, 1).unwrap(),
+            FastEndpointResponseWithHandlesTake::Error {
+                error: IpcError::BufferTooSmall,
+                handles: alloc::vec![foreign],
+            }
+        );
+
+        // 4. Caller task exit cancellation returns bound handles to release_transfers.
+        add_endpoint_receiver_waiter(endpoint, 31).unwrap();
+        let (creply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint, 70, 7, &req, 64, None,
+        ).unwrap();
+        take_fast_endpoint_request(endpoint, 31).unwrap().unwrap();
+        bind_prepared_reply_handles_for_process(creply, 10, alloc::vec![handle]).unwrap();
+        let mut released = alloc::vec::Vec::new();
+        let cancelled = cancel_endpoint_calls_for_task(
+            7,
+            |handles| released.extend_from_slice(handles),
+            |_, _| {},
+        );
+        assert_eq!((cancelled, released), (1, alloc::vec![handle]));
     });
 }

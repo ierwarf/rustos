@@ -8,7 +8,7 @@
 use super::{SchedulerDispatch, SchedulerPhase, frame_publication, runqueue, stack_resources};
 use crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn;
 use x86_64::instructions::segmentation::{DS, ES, FS, GS, Segment};
-use x86_64::registers::model_specific::{FsBase, KernelGsBase};
+use x86_64::registers::model_specific::KernelGsBase;
 use x86_64::structures::gdt::SegmentSelector;
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -246,9 +246,9 @@ pub(in crate::multitask::scheduler) fn lane_install(
         ArchitectureEffect::Segments(state, false) => {
             // Hardware lane switches stay in kernel mode (`return_to_user == false`)
             // with `IA32_GS_BASE` already holding this CPU's kernel base, so only
-            // changed TLS bases need WRMSR across cross-root switches.
+            // changed TLS bases need updating across cross-root switches.
             if previous.fs != state.fs {
-                FsBase::write(VirtAddr::new(state.fs));
+                crate::arch::tls::write_fs_base(cpu, state.fs);
             }
             if previous.gs != state.gs {
                 KernelGsBase::write(VirtAddr::new(state.gs));
@@ -287,7 +287,7 @@ fn hardware_effect(cpu: usize, effect: ArchitectureEffect) {
         ArchitectureEffect::AddressSpace(root) => crate::memory::paging::load_address_space_phys(PhysAddr::new(root)),
         ArchitectureEffect::PrivilegeStack(top) => crate::arch::gdt::set_privilege_stack_masked(cpu, top),
         ArchitectureEffect::SyscallStack(top, register_ipc) => crate::user::syscall::set_kernel_stack_top_masked(cpu, top, register_ipc),
-        ArchitectureEffect::FsBase(base) => FsBase::write(VirtAddr::new(base)),
+        ArchitectureEffect::FsBase(base) => crate::arch::tls::write_fs_base(cpu, base),
         ArchitectureEffect::KernelGsBase(base) => KernelGsBase::write(VirtAddr::new(base)),
         ArchitectureEffect::Segments(state, user) => install_segments(cpu, state, user),
         ArchitectureEffect::Simd(slot) => runqueue::simd_tls::restore_simd_state(slot),
@@ -393,7 +393,7 @@ fn install_segments(cpu: usize, state: ArchitectureState, user: bool) {
             GS::set_reg(selector);
         }
     }
-    FsBase::write(VirtAddr::new(state.fs));
+    crate::arch::tls::write_fs_base(cpu, state.fs);
     crate::user::syscall::prepare_for_context_return_masked(cpu, user, state.gs);
 }
 

@@ -115,6 +115,22 @@ pub fn pre_admit_user_workload_domain(
     scheduler::current_class::pre_admit_user_workload_domain(policy)
 }
 
+/// Pre-admits the manifest-authorized `NETD_MAINT_DOMAIN` (criticality 1) in
+/// the scheduler's domain bank table so `netd` maintenance threads can isolate
+/// themselves from interactive `IPC_SERVICE_NETD` RPC/shard budget.
+pub fn pre_admit_netd_maint_domain(
+    policy: crate::multitask::SchedulingContextAdmission,
+) -> bool {
+    scheduler::current_class::pre_admit_netd_maint_domain(policy)
+}
+
+/// Moves the calling `IPC_SERVICE_NETD` user thread into the pre-admitted
+/// `NETD_MAINT_DOMAIN` (criticality 1) without demoting base `System` class or
+/// enlarging its budget. Idempotent once already in `NETD_MAINT_DOMAIN`.
+pub fn enter_netd_maint_domain() -> bool {
+    scheduler::current_class::enter_netd_maint_domain()
+}
+
 /// Reports whether `task_id` currently carries the kernel's effective System
 /// class, including a live reply-scoped donation. This value is sampled before
 /// endpoint enqueue; the reply capability remains the authoritative donation

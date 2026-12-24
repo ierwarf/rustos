@@ -444,15 +444,22 @@ fn generic_service_call_tries_the_rendezvous_before_the_queued_transport() {
 #[test]
 fn queued_calls_stamp_send_before_wait_and_keep_the_original_deadline() {
     let source = include_str!("../ipc_ops.rs");
-    let call = source.split_once("fn call_service_endpoint_with_received_entries_until(").unwrap().1
+    let wrapper = source.split_once("fn call_service_endpoint_with_received_entries_until(").unwrap().1
+        .split_once("pub(super) fn call_service_endpoint_with_received_entries_until_with_authority(").unwrap().0;
+    assert!(wrapper.contains("ReplyAuthority::Detachable"));
+    let call = source.split_once("fn call_service_endpoint_with_received_entries_until_with_authority(").unwrap().1
         .split_once("pub(super) fn call_netd_endpoint_with_authority(").unwrap().0;
-    assert!(!call.contains("rendezvous_call("));
     assert!(!call.contains("deadline_after("));
+    let fast = call.find("try_service_rendezvous_call_with_handles(").unwrap();
     let waited = call.find("call_queued_and_wait_payload(").unwrap();
+    assert!(fast < waited);
+    let fast_take = call[fast..waited].find("take_transfer_entries(descriptors.as_slice())").unwrap();
+    let fast_rollback = call[fast..waited].find("drop_transfer_descriptors(descriptors.as_slice())").unwrap();
+    assert!(fast_take < fast_rollback);
     assert!(call.contains("endpoint, payload, &[], handle_capacity, reply_deadline,"));
-    let take = call.find("take_transfer_entries(descriptors.as_slice())").unwrap();
-    let rollback = call.find("drop_transfer_descriptors(descriptors.as_slice())").unwrap();
-    assert!(waited < take && take < rollback);
+    let take = call[waited..].find("take_transfer_entries(descriptors.as_slice())").unwrap();
+    let rollback = call[waited..].find("drop_transfer_descriptors(descriptors.as_slice())").unwrap();
+    assert!(take < rollback);
     let (before, after) = source.split_once("fn call_queued_and_wait_payload(").unwrap();
     let body = after.split_once("fn enqueue_wake_after_published(").unwrap().0;
     let publish = body.find("publish_queued_call(endpoint, task_id, || Ok(request), attached_handles, deadline_at)").unwrap();
@@ -475,13 +482,28 @@ fn queued_calls_stamp_send_before_wait_and_keep_the_original_deadline() {
 
 #[test]
 fn only_receive_thread_replying_services_take_the_rendezvous() {
-    assert!(service_replies_on_receive_thread(linux_abi::IPC_SERVICE_VFSD));
-    assert!(service_replies_on_receive_thread(linux_abi::IPC_SERVICE_LOADERD));
-    // syscalld and devmgrd hand reply capabilities to workers; a pinned frame
-    // would answer them PermissionDenied.
-    assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_LINUX_SYSCALLD));
-    assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_DEVMGRD));
-    assert!(!service_replies_on_receive_thread(linux_abi::IPC_SERVICE_NETD));
+    for service in [
+        linux_abi::IPC_SERVICE_VFSD,
+        linux_abi::IPC_SERVICE_LOADERD,
+        linux_abi::IPC_SERVICE_STORAGED,
+        linux_abi::IPC_SERVICE_INPUTD,
+        linux_abi::IPC_SERVICE_ROOTD,
+        linux_abi::IPC_SERVICE_UISERVER,
+    ] {
+        assert!(service_replies_on_receive_thread(service));
+    }
+    // These services detach selected ops (or park in fault_wait) and choose
+    // ReplyAuthority per call; INITD is notify-only.
+    for service in [
+        linux_abi::IPC_SERVICE_LINUX_SYSCALLD,
+        linux_abi::IPC_SERVICE_DEVMGRD,
+        linux_abi::IPC_SERVICE_NETD,
+        linux_abi::IPC_SERVICE_SESSIOND,
+        linux_abi::IPC_SERVICE_PAGERD,
+        linux_abi::IPC_SERVICE_INITD,
+    ] {
+        assert!(!service_replies_on_receive_thread(service));
+    }
 }
 
 /// A `Detachable` call must reach the queued transport untouched: the

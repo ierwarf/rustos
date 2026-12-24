@@ -88,8 +88,10 @@ pub struct FastEndpointReceived<const N: usize = 16> {
     pub spill: Option<alloc::vec::Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct FastEndpointRollback {
+    // Virtual slots are inline-only; this is always None.
+    pub request_spill: Option<alloc::vec::Vec<u8>>,
     pub receiver_task_id: u64,
     pub scheduling_context: Option<ReplySchedulingContextCustody>,
 }

@@ -533,6 +533,10 @@ pub(super) const fn smp_qualification_worker_bound_kani_contract(worker_id: u32)
 /// reply-scoped IPC priority donation remains effective until its exact reply
 /// capability is released.
 pub const SYS_RUSTOS_SCHED_DEMOTE_SELF: u64 = 0x5255_003d;
+/// Moves a thread belonging to `IPC_SERVICE_NETD` into its manifest-authorized
+/// maintenance domain (`NETD_MAINT_DOMAIN`, criticality 1), isolating close
+/// reaping, refunds, and health checks from interactive RPC/shard budget.
+pub const SYS_RUSTOS_SCHED_ENTER_MAINT_DOMAIN: u64 = 0x5255_007b;
 
 /// RustOS-private auxv entry: virtual address of the bootstrap heap region
 /// that the kernel pre-maps for static-PIE policy services so they can run
@@ -1739,6 +1743,23 @@ pub const fn devmgrd_ioctl_route(request_number: u64) -> u64 {
     }
     DEVMGRD_IOCTL_ROUTE_DIRECT
 }
+
+/// Whether `DEVMGRD_IPC_OP_IOCTL_AUTHORIZE` forwards `request_number` to a
+/// delegated worker (`uiserver` or `runtimed`). Shared between Ring 0's reply
+/// authority chooser and `devmgrd` so a delegated ioctl never pins a
+/// receive-thread rendezvous frame.
+pub const fn devmgrd_ioctl_delegates_to_worker(request_number: u64) -> bool {
+    matches!(
+        request_number,
+        crate::device::DISPLAY_IOCTL_GET_INFO
+            | crate::device::DISPLAY_IOCTL_GPU_GET_INFO
+            | crate::console::CONSOLE_IOCTL_GET_STATE
+            | crate::console::CONSOLE_IOCTL_SNAPSHOT_SESSIONS
+            | crate::console::CONSOLE_IOCTL_SET_FOCUS
+            | crate::console::CONSOLE_IOCTL_SNAPSHOT_SESSION_OUTPUT
+            | crate::console::CONSOLE_IOCTL_SEND_INPUT_EVENT
+    )
+}
 pub const DEVMGRD_NODE_KIND_NONE: u16 = 0;
 pub const DEVMGRD_NODE_KIND_DIR: u16 = 1;
 pub const DEVMGRD_NODE_KIND_DEVICE: u16 = 2;
@@ -2106,6 +2127,23 @@ pub const NET_BROKER_OP_JOB_SESSION_CHARGE: u16 = 0x8025;
 /// `arg1` is an optional expected `JobId` raw (0 means any); `arg2..=arg5`
 /// must be zero. Returns 1 if refunded, 0 if already absent.
 pub const NET_BROKER_OP_JOB_SESSION_RELEASE: u16 = 0x8026;
+/// Fused `JOB_SESSION_CHARGE` + `PREPARE_SOCKET_PUBLICATION`/`SEEDED`:
+/// `arg0` points to `NetBrokerPrepareSocketPublication`, `arg1` is the optional
+/// nonzero initial waitset generation (0 means unseeded), `arg2..=arg5` must
+/// be zero. Charges `args.process_id`'s live Job, reserves custody, binds the
+/// descriptor to the reply capability, rolls back charge on any failure, and
+/// returns the monotonic charge nonce.
+pub const NET_BROKER_OP_PREPARE_SOCKET_CHARGED: u16 = 0x8027;
+/// Fused `UDP_RX_ATTACH` + `UDP_LOCAL_ROUTE`: `arg0 = idx`, `arg1 = token`,
+/// `arg2 = rx_flags`, `arg3 = notify_endpoint`, `arg4 = &UdpLocalRouteWire`,
+/// `arg5 = tx_flags`. Attaches the slot and publishes its local route atomically.
+pub const NET_BROKER_OP_UDP_RX_ATTACH_AND_ROUTE: u16 = 0x8028;
+/// Registers `netd`'s sealed `netd_close_ring::REGION_BYTES` memfd (`arg0 = fd`,
+/// `arg1 = notify_endpoint`, `arg2..=arg5 = 0`) bound to exact `(netd_pid, epoch)`.
+pub const NET_BROKER_OP_CLOSE_RING_MAP: u16 = 0x8029;
+/// Doorbell `netd -> kernel` after publishing `CQ` completions while
+/// `kernel_waiter_armed != 0` (`arg0..=arg5 = 0`).
+pub const NET_BROKER_OP_CLOSE_RING_WAKE: u16 = 0x802a;
 pub const UDP_RX_FREEZE: u64 = 0;
 pub const UDP_RX_THAW: u64 = 1;
 pub const UDP_RX_RETIRE: u64 = 2;
@@ -4061,6 +4099,11 @@ pub struct VfsIpcResponse {
 /// path, flags, arguments and credentials (never a `/proc`, `/sys` or socket
 /// node). The kernel may then reuse it until a VFS mutation intervenes.
 pub const VFS_REPLY_FLAG_PATH_CACHEABLE: u16 = 1;
+/// Set by `vfsd` on a positioned `GETDENTS64` reply served from an unfiltered,
+/// complete directory-cache snapshot that reached EOF (`aux` is the EOF
+/// cookie). The kernel may answer a subsequent read at that exact cookie under
+/// the same coherence stamp with `0` without issuing an IPC hop.
+pub const VFS_REPLY_FLAG_DIR_EOF: u16 = 1 << 1;
 
 /// Only these metadata requests assign `arg3` to reply format negotiation.
 pub const fn vfs_metadata_allows_exact_reply(op: u16) -> bool {

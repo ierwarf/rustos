@@ -51,7 +51,7 @@ pub(super) fn note_installed(cpu: usize, slot: usize, arch: ArchitectureState) {
 
 /// Bases that can change while a task runs are re-read from their atomic
 /// mirrors; the stack top, process flag and Windows GS base are fixed per task.
-fn fresh(slot: usize, mut arch: ArchitectureState) -> ArchitectureState {
+pub(super) fn fresh(slot: usize, mut arch: ArchitectureState) -> ArchitectureState {
     arch.root = runqueue::address_space::root(slot);
     arch.fs = runqueue::simd_tls::tls_fs_base(slot);
     arch
@@ -77,8 +77,8 @@ fn ticks_to_ns(start: u64, end: u64) -> u64 {
 }
 
 /// Settle the Current task's interval once, as `CurrentReturn::account` does
-/// for a voluntary return: charge the funder, advance virtual time by at least
-/// the minimum granularity, and clear the execution baselines. The funding it
+/// for a blocking return: charge the funder, advance virtual time by the
+/// actual interval, and clear the execution baselines. The funding it
 /// held is returned when the charge left credit, for the successor to continue
 /// on (one pin shuttles along a call/reply chain instead of being dropped and
 /// re-pinned at every hop).
@@ -105,11 +105,10 @@ fn settle(cpu: usize, slot: usize, id: u64, clock: &crate::arch::rtc::ClockSampl
             }
         }
     }
-    let fair = elapsed.max(super::SCHED_MIN_GRANULARITY_NS);
     runqueue::charge_cpu_time(slot, elapsed);
     runqueue::add_vruntime(
         slot,
-        super::task_weight::weighted_vruntime_delta(fair, runqueue::weight::value(slot)),
+        super::task_weight::weighted_vruntime_delta(elapsed.max(1), runqueue::weight::value(slot)),
     );
     runqueue::set_exec_start_ticks(slot, 0);
     runqueue::set_exec_start_local_ns(slot, 0);
@@ -431,11 +430,13 @@ fn finish(
         let hop = super::execution_interval::forward(
             cpu, (from.slot, from.id), (to.slot, to.id, running.generation), label.map_or(0, |(_, reply)| reply), clock);
         runtime_profile::owner::lane_account(cpu, from.slot, hop);
-        runqueue::charge_cpu_time(from.slot, hop);
+        if hop != 0 {
+            runqueue::charge_cpu_time(from.slot, hop);
+        }
         runqueue::add_vruntime(
             from.slot,
             super::task_weight::weighted_vruntime_delta(
-                hop.max(super::SCHED_MIN_GRANULARITY_NS), runqueue::weight::value(from.slot)),
+                hop.max(1), runqueue::weight::value(from.slot)),
         );
     } else {
         super::execution_interval::open_lane(cpu, to.slot, to.id, running.generation, funding, clock);
@@ -456,7 +457,7 @@ fn finish(
 fn complete(cpu: usize, from: usize, from_id: u64, to: usize, to_id: u64, next_rsp: usize, new_root: bool, ticks: u64) {
     runqueue::wait::set_ready_since_ticks(to, 0);
     dispatch_policy::record_completed_choice(
-        cpu, !runqueue::is_idle_slot(to) && !local_dispatch::is_user_class(to), false);
+        cpu, !runqueue::is_idle_slot(to) && !local_dispatch::is_user_class(to), false, false);
     sync_handoff::record_dispatch(cpu, true, ticks);
     // Both ends of a lane switch last ran on this CPU (the receiver parked in
     // this CPU's resident cell), so no migration can be observed here and the

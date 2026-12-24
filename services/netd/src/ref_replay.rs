@@ -340,6 +340,97 @@ fn service_ref_batch_in(
     0
 }
 
+pub(super) fn reserve_ring_close(key: &NetdRefAckWire) -> Result<RefReplayAction, i32> {
+    let mut log = ref_replay_log().lock().map_err(|_| libc::EIO)?;
+    reserve_ring_close_in(&mut log, key)
+}
+
+pub(super) fn reserve_ring_close_in(
+    log: &mut ReplayLog,
+    key: &NetdRefAckWire,
+) -> Result<RefReplayAction, i32> {
+    if key.op != SYSCALL_OFFLOAD_OP_LINUX_CLOSE
+        || key.socket_token == 0
+        || key.operation_hi == 0
+        || key.operation_lo == 0
+    {
+        return Err(libc::EINVAL);
+    }
+    reserve_ref(log, 0, key, |_| {})
+}
+
+pub(super) fn settle_ring_close(key: &NetdRefAckWire, outcome: Result<(i32, u64), i32>) {
+    let Ok(mut log) = ref_replay_log().lock() else {
+        debug_line("netd: ref replay completion lock poisoned");
+        std::process::exit(134);
+    };
+    settle_ring_close_in(&mut log, key, outcome);
+}
+
+pub(super) fn settle_ring_close_in(
+    log: &mut ReplayLog,
+    key: &NetdRefAckWire,
+    outcome: Result<(i32, u64), i32>,
+) {
+    let identity = (0, key.operation_hi, key.operation_lo);
+    match outcome {
+        Ok((status, remaining)) => {
+            let Some(entry) = log.get_mut(&identity) else {
+                debug_line("netd: ref replay reservation lost");
+                std::process::exit(134);
+            };
+            entry.status = status;
+            entry.value = remaining;
+            entry.release.clear();
+            entry.complete = true;
+        }
+        Err(_) => {
+            let entry = log.remove(&identity).expect("reserved close replay record");
+            assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
+        }
+    }
+}
+
+/// Retires replay entries whose `CQ` completion sequence is strictly behind
+/// `cq_head` (wrapping `u64` order), avoiding a second ACK IPC roundtrip.
+pub(super) fn retire_ring_closes(
+    cq_head: u64,
+    pending: &mut VecDeque<(u64, u64, u64, u64)>,
+) {
+    let ready = pending
+        .front()
+        .is_some_and(|&(cq_seq, ..)| (cq_head.wrapping_sub(cq_seq) as i64) > 0);
+    if !ready {
+        return;
+    }
+    let Ok(mut log) = ref_replay_log().lock() else {
+        return;
+    };
+    retire_ring_closes_in(&mut log, cq_head, pending);
+}
+
+pub(super) fn retire_ring_closes_in(
+    log: &mut ReplayLog,
+    cq_head: u64,
+    pending: &mut VecDeque<(u64, u64, u64, u64)>,
+) {
+    while let Some(&(cq_seq, epoch, operation, socket_token)) = pending.front() {
+        if (cq_head.wrapping_sub(cq_seq) as i64) <= 0 {
+            break;
+        }
+        pending.pop_front();
+        let identity = (0, epoch, operation);
+        let matches_completed = log.get(&identity).is_some_and(|entry| {
+            entry.complete
+                && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE
+                && entry.socket_token == socket_token
+        });
+        if matches_completed {
+            log.remove(&identity);
+        }
+    }
+}
+
 pub(super) fn handle_dup(request: &NetdIpcRequest) -> i32 {
     handle_dup_in(global_cluster(), request)
 }

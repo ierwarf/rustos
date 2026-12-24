@@ -2,7 +2,8 @@ pub use crate::ipc::{
     CancelledCall, CancelledCallDisposition, ChannelIdentity, EndpointCallPriority, EndpointOwner,
     EndpointPayload, EndpointPayloadTake, EndpointReceived, EndpointReceivedPayloadWithSender,
     EndpointReceivedWithSender, EndpointResponseTake, EndpointResponseWithHandles,
-    EndpointWakeSet, EnqueuedCall, FastEndpointReceived, FastEndpointResponseTake,
+    EndpointWakeSet, EnqueuedCall, FastBytes, FastEndpointReceived, FastEndpointResponseTake,
+    FastEndpointResponseWithHandlesTake,
     FastEndpointRollback, FastReplyCompletion, IPC_FAST_INLINE_BYTES, IPC_FAST_MAX_BYTES,
     IPC_QUEUED_INLINE_BYTES, IpcError, KernelEndpointHandle, KernelReplyHandle,
     KernelSharedRegionHandle, KernelSharedRegionMappingHold, KernelTransferTicket,
@@ -15,7 +16,8 @@ pub mod endpoint {
     pub use crate::ipc::{
         EndpointCallPriority, EndpointOwner, EndpointPayload, EndpointPayloadTake,
         EndpointReceive, EndpointReceivePayload, EndpointWakeSet, EnqueuedCall,
-        FastEndpointReceived, FastEndpointResponseTake, FastEndpointRollback, FastReplyCompletion,
+        FastEndpointReceived, FastEndpointResponseTake, FastEndpointResponseWithHandlesTake,
+        FastEndpointRollback, FastReplyCompletion,
         IpcError, KernelEndpointHandle, KernelReplyHandle, KernelTransferredHandle,
         PreparedReplyHandleBindError, ReceiverReservation, ReplyCompletion,
         ReplySchedulingContextCustody, ReplySchedulingContextReturn, receive_or_wait,
@@ -162,11 +164,11 @@ pub mod endpoint {
         endpoint: KernelEndpointHandle,
         caller_process_id: u64,
         caller_task_id: u64,
-        request: &[u8],
+        request: &mut super::FastBytes<'_>,
         response_capacity: usize,
         scheduling_context: Option<ReplySchedulingContextCustody>,
     ) -> Result<(KernelReplyHandle, u64), IpcError> {
-        crate::ipc::reserve_fast_endpoint_call_with_response_capacity(
+        crate::ipc::reserve_fast_call(
             endpoint,
             caller_process_id,
             caller_task_id,
@@ -211,13 +213,13 @@ pub mod endpoint {
     }
 
     /// Like [`complete_fast_reply_for_task`] for a response the caller already
-    /// owns in a `Vec`: a response above the inline image moves into the frame
+    /// owns in a payload: a response above the inline image moves into the frame
     /// spill without a second allocation or copy, and is returned untouched in
     /// `response` on any error so another transport can still carry it.
     pub fn complete_fast_reply_moving(
         reply: KernelReplyHandle,
         receiver_task_id: u64,
-        response: &mut alloc::vec::Vec<u8>,
+        response: &mut EndpointPayload,
     ) -> Result<FastReplyCompletion, IpcError> {
         crate::ipc::complete_fast_endpoint_reply_moving(reply, receiver_task_id, response)
     }
@@ -226,6 +228,14 @@ pub mod endpoint {
         reply: KernelReplyHandle, caller_task_id: u64,
     ) -> Result<FastEndpointResponseTake<N>, IpcError> {
         crate::ipc::take_fast_endpoint_response_inline::<N>(reply, caller_task_id)
+    }
+
+    pub fn take_fast_response_with_handles(
+        reply: KernelReplyHandle,
+        caller_task_id: u64,
+        handle_capacity: usize,
+    ) -> Result<FastEndpointResponseWithHandlesTake, IpcError> {
+        crate::ipc::take_fast_endpoint_response_with_handles(reply, caller_task_id, handle_capacity)
     }
 
     pub fn reply_custody_returned(reply: KernelReplyHandle, caller_task_id: u64) -> bool {

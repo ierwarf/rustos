@@ -583,15 +583,28 @@ pub(super) struct UserDomainRebind {
     pub(super) stamp: PagerChargeStamp,
 }
 
-fn find_user_workload_domain(cpu: usize) -> Option<(usize, u32, SchedulingContextPolicy)> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DomainRebindTarget {
+    UserWorkload,
+    NetdMaint,
+}
+
+fn find_authorized_domain(
+    cpu: usize,
+    target: DomainRebindTarget,
+) -> Option<(usize, u32, SchedulingContextPolicy)> {
+    let (target_domain, target_criticality) = match target {
+        DomainRebindTarget::UserWorkload => (rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN, 0),
+        DomainRebindTarget::NetdMaint => (rustos_user_abi::syscall::NETD_MAINT_DOMAIN, 1),
+    };
     let cpu_bit = 1_u64.checked_shl(u32::try_from(cpu).ok()?)?;
     for slot in 0..MAX_SCHEDULING_DOMAINS {
         let runtime = domain_cell(slot)?.lock();
         let Some(policy) = runtime.policy else {
             continue;
         };
-        if policy.domain == rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN
-            && policy.criticality == 0
+        if policy.domain == target_domain
+            && policy.criticality == target_criticality
             && policy.cpu_mask & cpu_bit != 0
             && runtime.generation != 0
             && runtime.bank(cpu).is_some()
@@ -602,11 +615,12 @@ fn find_user_workload_domain(cpu: usize) -> Option<(usize, u32, SchedulingContex
     None
 }
 
-fn validate_user_domain_rebind(
+fn validate_authorized_domain_rebind(
     runtime: &ContextBudgetRuntime,
     identity: ObjectIdentity,
     cpu: usize,
     expected_active_intervals: u32,
+    target: DomainRebindTarget,
 ) -> Option<(usize, u32, SchedulingContextPolicy, usize, u32, SchedulingContextPolicy, BudgetState)> {
     if runtime.live_identity != Some(identity)
         || runtime.closing
@@ -617,17 +631,41 @@ fn validate_user_domain_rebind(
     let old_policy = runtime.policy?;
     let old_slot = usize::from(runtime.domain_slot?);
     let old_generation = runtime.domain_generation?;
-    if old_policy.domain == rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN
-        || old_policy.criticality == 0
-    {
-        return None;
-    }
-    let (new_slot, new_generation, new_policy) = find_user_workload_domain(cpu)?;
+    let expected_criticality = match target {
+        DomainRebindTarget::UserWorkload => {
+            if old_policy.domain == rustos_user_abi::syscall::USER_WORKLOAD_DOMAIN
+                || old_policy.criticality == 0
+            {
+                return None;
+            }
+            0
+        }
+        DomainRebindTarget::NetdMaint => {
+            if old_policy.domain != rustos_user_abi::syscall::IPC_SERVICE_NETD
+                || old_policy.criticality != 1
+            {
+                return None;
+            }
+            1
+        }
+    };
+    let (new_slot, new_generation, new_policy) = find_authorized_domain(cpu, target)?;
     if old_slot == new_slot || old_policy.cpu_mask & !new_policy.cpu_mask != 0 {
         return None;
     }
+    if target == DomainRebindTarget::NetdMaint
+        && (new_policy.domain != rustos_user_abi::syscall::NETD_MAINT_DOMAIN
+            || new_policy.criticality != 1
+            || new_policy.budget_ns > old_policy.budget_ns)
+    {
+        return None;
+    }
     let mut next_budget = runtime.budget?;
-    if !next_budget.set_policy_preserving_usage(new_policy) {
+    // Requires `BudgetState::set_policy_preserving_usage_with_criticality` in
+    // `scheduling_context.rs` so criticality-1 maintenance rebinds preserve
+    // usage without weakening the criticality-0 check for user demotion.
+    if !next_budget.set_policy_preserving_usage_with_criticality(new_policy, expected_criticality)
+    {
         return None;
     }
     Some((
@@ -641,20 +679,50 @@ fn validate_user_domain_rebind(
     ))
 }
 
-/// Transfer membership and, if present, the sole original executing pin. Never
-/// create a fresh grant or let a second interval retain an obsolete stamp.
-/// Lock order: registry57 → context48 → domain49 (one domain at a time).
+/// Transfer membership and, if present, the sole original executing pin to the
+/// best-effort `USER_WORKLOAD_DOMAIN`.
 pub(super) fn rebind_to_user_domain(
     slot: usize,
     identity: ObjectIdentity,
     cpu: usize,
     own: Option<&mut FundingPin>,
 ) -> Option<UserDomainRebind> {
+    rebind_to_authorized_domain(slot, identity, cpu, own, DomainRebindTarget::UserWorkload)
+}
+
+/// Transfer membership and, if present, the sole original executing pin from
+/// `IPC_SERVICE_NETD` (criticality 1) to `NETD_MAINT_DOMAIN` (criticality 1)
+/// without enlarging budget.
+pub(super) fn rebind_to_netd_maint_domain(
+    slot: usize,
+    identity: ObjectIdentity,
+    cpu: usize,
+    own: Option<&mut FundingPin>,
+) -> Option<UserDomainRebind> {
+    rebind_to_authorized_domain(slot, identity, cpu, own, DomainRebindTarget::NetdMaint)
+}
+
+/// Transfer membership and, if present, the sole original executing pin. Never
+/// create a fresh grant or let a second interval retain an obsolete stamp.
+/// Lock order: registry57 → context48 → domain49 (one domain at a time).
+fn rebind_to_authorized_domain(
+    slot: usize,
+    identity: ObjectIdentity,
+    cpu: usize,
+    own: Option<&mut FundingPin>,
+    target: DomainRebindTarget,
+) -> Option<UserDomainRebind> {
     let cell = cell(slot)?;
     super::domain_admission::with(|_turn| {
         let mut runtime = cell.lock();
         let (old_slot, old_generation, old_policy, new_slot, new_generation, new_policy, next_budget) =
-            validate_user_domain_rebind(&runtime, identity, cpu, u32::from(own.is_some()))?;
+            validate_authorized_domain_rebind(
+                &runtime,
+                identity,
+                cpu,
+                u32::from(own.is_some()),
+                target,
+            )?;
         let domain_index = u16::try_from(new_slot).ok()?;
         if let Some(pin) = own.as_ref() {
             if pin.context_slot != slot || pin.domain_slot != old_slot || pin.cpu != cpu

@@ -475,8 +475,16 @@ impl BudgetState {
         &mut self,
         policy: SchedulingContextPolicy,
     ) -> bool {
+        self.set_policy_preserving_usage_with_criticality(policy, 0)
+    }
+
+    pub(super) fn set_policy_preserving_usage_with_criticality(
+        &mut self,
+        policy: SchedulingContextPolicy,
+        expected_criticality: u8,
+    ) -> bool {
         if !policy.is_valid()
-            || policy.criticality != 0
+            || policy.criticality != expected_criticality
             || policy.period_ns != self.policy.period_ns
             || policy.budget_ns < self.policy.budget_ns
             || policy.refill_capacity < self.policy.refill_capacity
@@ -599,8 +607,16 @@ pub(super) enum DomainRefusalCause {
 /// The most recent refusal, plus how many happened, for the profile drain.
 /// Packed into one word so the render sees a coherent pair.
 static DOMAIN_BUDGET_REFUSAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DOMAIN_BUDGET_REFUSAL_DOMAIN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 static DOMAIN_BUDGET_REFUSALS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
+/// Records the refused policy domain ID alongside the packed refusal slot/cause.
+pub(super) fn latch_domain_budget_refusal_domain(domain: u64) {
+    // ORDERING: Relaxed; diagnostic companion drained with the refusal window.
+    DOMAIN_BUDGET_REFUSAL_DOMAIN.store(domain, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Records one refusal from inside the scheduler guard.
 pub(super) fn latch_domain_budget_refusal(
@@ -614,6 +630,11 @@ pub(super) fn latch_domain_budget_refusal(
         core::sync::atomic::Ordering::Relaxed,
     );
     DOMAIN_BUDGET_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Takes the last refused policy domain ID latched for the profile window.
+pub(in crate::multitask) fn take_domain_budget_refusal_domain() -> u64 {
+    DOMAIN_BUDGET_REFUSAL_DOMAIN.swap(0, core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Takes the window's refusal count and its last exact refusal, if any.

@@ -307,11 +307,13 @@ impl SeqRing {
         }
     }
 
-    fn cpu_switches(&self) -> usize {
+    // AUX is sampled after each call. A change between adjacent completions
+    // correlates with, but does not prove, migration inside the timed interval.
+    fn cpu_switches(&self) -> impl Iterator<Item = &SeqSample> {
         self.samples
             .windows(2)
             .filter(|pair| pair[0].run == pair[1].run && pair[0].guest_cpu != pair[1].guest_cpu)
-            .count()
+            .map(|pair| &pair[1])
     }
 
     fn select_outlier_neighborhoods(&self) -> Vec<SeqSample> {
@@ -385,11 +387,13 @@ impl SeqRing {
         }
         self.normalize_order();
         let recorded = self.samples.len();
-        let cpu_switches = self.cpu_switches();
+        let cpu_switches = self.cpu_switches().count();
+        let switched_over1m = self.cpu_switches().filter(|s| s.cycles() > 1_000_000).count();
+        let switched_over10m = self.cpu_switches().filter(|s| s.cycles() > 10_000_000).count();
         let selected = self.select_outlier_neighborhoods();
         let mut output = DEFERRED.lock().unwrap();
         output.push(format!(
-            "ipcbench: tail-seq-summary v=1 name={name} recorded={recorded} paired={} unpaired={} overflow={} cpu_switches={cpu_switches}",
+            "ipcbench: tail-seq-summary v=1 name={name} recorded={recorded} paired={} unpaired={} overflow={} cpu_switches={cpu_switches} switched_over1m={switched_over1m} switched_over10m={switched_over10m}",
             self.paired_count, self.unpaired_count, self.overflow_count,
         ));
         for (index, sample) in selected.into_iter().enumerate() {
@@ -515,7 +519,7 @@ mod tests {
         assert_eq!(ring.unpaired_count, 1);
         assert_eq!(ring.overflow_count, 2);
         // Retained samples are seq 3..=8: cpu switches once between seq 4 (cpu 0) and seq 5 (cpu 2).
-        assert_eq!(ring.cpu_switches(), 1);
+        assert_eq!(ring.cpu_switches().map(|s| s.seq).collect::<Vec<_>>(), [5]);
         let kept: Vec<_> = ring
             .samples
             .iter()
@@ -559,7 +563,7 @@ mod tests {
         merged.merge_from(a);
         merged.merge_from(b);
         // Different runs across the merge boundary must not be counted as a CPU switch.
-        assert_eq!(merged.cpu_switches(), 0);
+        assert_eq!(merged.cpu_switches().count(), 0);
         assert_eq!(merged.paired_count, 6);
         let selected = merged.select_outlier_neighborhoods();
         // Peak is seq=3 (run=0); its neighborhood must not spill into seq=(1<<48)|1 (run=1).

@@ -138,6 +138,29 @@ fn direct_book() -> &'static Mutex<DirectCustody> {
     DIRECT.get_or_init(|| Mutex::new(DirectCustody::default()))
 }
 
+pub(super) fn has_direct_capacity() -> bool {
+    direct_book()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entries
+        .len()
+        < provider_client::MAX_LOCAL_SESSIONS
+}
+
+pub(super) fn begin_direct_charge(token: u64) -> Result<(), i32> {
+    direct_book()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .begin_charge(token)
+}
+
+pub(super) fn finish_direct_charge(token: u64, result: Result<u64, i32>) -> Result<u64, i32> {
+    direct_book()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .finish_charge(token, result)
+}
+
 fn direct_broker_charge(client_pid: u64, socket_token: u64) -> Result<u64, i32> {
     let args = RustosNetBrokerArgs {
         process_id: client_pid,
@@ -365,6 +388,7 @@ impl AckSchedule {
 }
 
 fn refund_worker() {
+    crate::close_ring::enter_maint_domain("session-refund");
     let batched = batch_acks();
     let mut ack = AckSchedule::new();
     let mut refund_due = None;

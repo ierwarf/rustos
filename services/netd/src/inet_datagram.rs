@@ -79,8 +79,11 @@ pub(super) mod udp_stock {
     use super::*;
     use std::sync::{Condvar, Mutex, OnceLock};
 
-    pub(super) const TARGET: usize = 8;
-    pub(super) const MAX_STOCK: usize = 16;
+    // Keep two `NETD_REF_CLOSE_MAX` batches (8 each) ready so async final
+    // closes do not drain the stock into inline 336 KiB allocations; bounded
+    // socket-creation backpressure keeps pending closes within one batch.
+    pub(super) const TARGET: usize = 16;
+    pub(super) const MAX_STOCK: usize = 24;
     const LOW_WATER: usize = TARGET / 2;
 
     /// Thread creation crosses procd. Start before receiving bind requests,
@@ -121,6 +124,9 @@ pub(super) mod udp_stock {
             let _ = thread::Builder::new()
                 .name("netd-udp-stock".into())
                 .spawn(move || {
+                    if !inet_stack::demote_stock_refill_thread("udp-stock") {
+                        return;
+                    }
                     let mut deadline: Option<StdInstant> = None;
                     loop {
                         {
@@ -221,25 +227,28 @@ pub(super) mod udp_stock {
         }
     }
 
+    /// Non-allocating take of a fresh default-sized closed UDP socket from
+    /// the stock. Signals the background refill worker on threshold crossing.
+    pub(super) fn try_take() -> Option<udp::Socket<'static>> {
+        let stock = stock();
+        let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = state.ready.pop();
+        // Hysteresis: an isolated bind/close cycles TARGET -> TARGET-1
+        // -> TARGET. Waking at TARGET-1 made every such bind pay for
+        // a condvar wake even if no allocation was necessary.
+        if taken.is_none() && !state.urgent {
+            state.urgent = true;
+            stock.refill.notify_one();
+        } else if state.ready.len() == LOW_WATER {
+            stock.refill.notify_one();
+        }
+        taken
+    }
+
     /// Takes a fresh default-sized closed UDP socket from the stock, falling
     /// back to an inline build if the stock is empty.
     pub(super) fn take() -> udp::Socket<'static> {
-        let stock = stock();
-        let taken = {
-            let mut state = stock.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let taken = state.ready.pop();
-            // Hysteresis: an isolated bind/close cycles TARGET -> TARGET-1
-            // -> TARGET. Waking at TARGET-1 made every such bind pay for
-            // a condvar wake even if no allocation was necessary.
-            if taken.is_none() && !state.urgent {
-                state.urgent = true;
-                stock.refill.notify_one();
-            } else if state.ready.len() == LOW_WATER {
-                stock.refill.notify_one();
-            }
-            taken
-        };
-        taken.unwrap_or_else(new_default_udp_socket)
+        try_take().unwrap_or_else(new_default_udp_socket)
     }
 }
 
@@ -605,23 +614,65 @@ pub(super) fn inet_bind_endpoints_conflict(
     true
 }
 
+enum BindRequest<'a> {
+    Endpoint(IpEndpoint),
+    RawDatagram(&'a [u8]),
+    InetRequest(&'a NetdIpcRequest),
+}
+
+enum BindUdpError {
+    Errno(i32),
+    NeedSocket(usize),
+}
+
 pub(super) fn bind_in_cluster(
     cluster: &ShardCluster,
     token: u64,
     local: IpEndpoint,
 ) -> Result<(), i32> {
-    bind_in_cluster_inner(cluster, token, Ok(local))
-}
-
-fn bind_in_cluster_inner(
-    cluster: &ShardCluster,
-    token: u64,
-    requested: Result<IpEndpoint, &[u8]>,
-) -> Result<(), i32> {
     let Some(loc) = cluster.locate_socket(token) else {
         return Err(libc::EBADF);
     };
-    let shard_id = loc.shard_id();
+    let prepared_udp = udp_rx::enabled().then(|| cluster.udp_pool.prepare()).flatten();
+    let prepared_udp_sock = udp_stock::try_take();
+    bind_cluster_loop(
+        cluster,
+        loc.shard_id(),
+        token,
+        BindRequest::Endpoint(local),
+        prepared_udp,
+        prepared_udp_sock,
+    )
+}
+
+/// Single-lookup bind dispatch for `AF_INET`/`AF_INET6`: TCP and ICMP complete
+/// under one `ports` + shard lock acquisition without touching UDP pools; UDP
+/// prepares its ring slot and socket buffer outside locks on demand.
+pub(super) fn bind_inet_request_in_cluster(
+    cluster: &ShardCluster,
+    shard_id: usize,
+    request: &NetdIpcRequest,
+) -> i32 {
+    bind_cluster_loop(
+        cluster,
+        shard_id,
+        request.socket_token,
+        BindRequest::InetRequest(request),
+        None,
+        None,
+    )
+    .err()
+    .unwrap_or(0)
+}
+
+fn bind_cluster_loop<'a>(
+    cluster: &'a ShardCluster,
+    shard_id: usize,
+    token: u64,
+    requested: BindRequest<'_>,
+    mut prepared_udp: Option<udp_rx::PreparedSlot<'a>>,
+    mut prepared_udp_sock: Option<udp::Socket<'static>>,
+) -> Result<(), i32> {
     enum Outcome {
         Done {
             attach_udp: Option<(usize, u16)>,
@@ -635,48 +686,117 @@ fn bind_in_cluster_inner(
             local: IpEndpoint,
         },
     }
-    let outcome: Outcome = {
+    enum BindAttempt {
+        Ok(Outcome),
+        Err(i32),
+        NeedUdp { need_sock: Option<usize>, need_rx: bool },
+    }
+
+    let attempt = |prepared_udp: &mut Option<udp_rx::PreparedSlot<'a>>,
+                   prepared_udp_sock: &mut Option<udp::Socket<'static>>,
+                   allow_udp_prepare: bool|
+     -> BindAttempt {
         let mut ports = cluster.ports.lock();
         let mut state = cluster.lock_shard(shard_id);
-        let socket = state.inet_sockets.get(&token).ok_or(libc::EBADF)?;
+        let Some(socket) = state.inet_sockets.get(&token) else {
+            return BindAttempt::Err(libc::EBADF);
+        };
         if !socket.transport.is_datagram() {
-            return Err(libc::EOPNOTSUPP);
+            return match requested {
+                BindRequest::InetRequest(request) => {
+                    let rc = inet_tcp::bind_tcp_under_locks(&mut ports, &mut state, request);
+                    if rc == 0 {
+                        state.suppress_local_work_wake();
+                        BindAttempt::Ok(Outcome::Done {
+                            attach_udp: None,
+                            flow_route: None,
+                        })
+                    } else {
+                        BindAttempt::Err(rc)
+                    }
+                }
+                BindRequest::Endpoint(_) | BindRequest::RawDatagram(_) => {
+                    BindAttempt::Err(libc::EOPNOTSUPP)
+                }
+            };
         }
         if socket.local.is_some() {
-            return Err(libc::EINVAL);
+            return BindAttempt::Err(libc::EINVAL);
         }
         let domain = socket.domain;
         let opts = socket.options;
         let transport = socket.transport;
         let mut local = match requested {
-            Ok(ep) => ep,
-            Err(payload) => {
-                let ep = decode_inet_endpoint(payload, domain, opts.ipv6_only)?;
+            BindRequest::Endpoint(ep) => ep,
+            BindRequest::RawDatagram(payload) => {
+                let ep = match decode_inet_endpoint(payload, domain, opts.ipv6_only) {
+                    Ok(ep) => ep,
+                    Err(e) => return BindAttempt::Err(e),
+                };
                 if matches!(transport, InetTransport::Udp(_)) {
-                    admit_unprivileged_udp_bind(ep.port)?;
+                    if let Err(e) = admit_unprivileged_udp_bind(ep.port) {
+                        return BindAttempt::Err(e);
+                    }
+                }
+                ep
+            }
+            BindRequest::InetRequest(request) => {
+                let payload = &request.payload[..request.payload_len as usize];
+                let ep = match decode_inet_endpoint(payload, domain, opts.ipv6_only) {
+                    Ok(ep) => ep,
+                    Err(e) => return BindAttempt::Err(e),
+                };
+                if matches!(transport, InetTransport::Udp(_)) {
+                    if let Err(e) = admit_unprivileged_udp_bind(ep.port) {
+                        return BindAttempt::Err(e);
+                    }
                 }
                 ep
             }
         };
         if !local_bind_address_valid(local.addr, domain, opts.ipv6_only) {
-            return Err(libc::EADDRNOTAVAIL);
+            return BindAttempt::Err(libc::EADDRNOTAVAIL);
         }
-        if state.inet.is_none() {
-            return Err(libc::ENODEV);
+        let Some(stack_ref) = state.inet.as_ref() else {
+            return BindAttempt::Err(libc::ENODEV);
+        };
+        if allow_udp_prepare {
+            if let InetTransport::Udp(h) = transport {
+                let need_sock = if stack_ref.sockets.get::<udp::Socket>(h).packet_send_capacity() == 0 {
+                    let recv_bytes = if opts.udp_recv_buffer_set {
+                        opts.recv_buffer as usize
+                    } else {
+                        UDP_DEFAULT_RX_BYTES
+                    };
+                    prepared_udp_sock
+                        .as_ref()
+                        .is_none_or(|s| s.payload_recv_capacity() != recv_bytes)
+                        .then_some(recv_bytes)
+                } else {
+                    None
+                };
+                let need_rx = udp_rx::enabled()
+                    && !state.udp_rx.contains(token)
+                    && prepared_udp.is_none();
+                if need_sock.is_some() || need_rx {
+                    return BindAttempt::NeedUdp { need_sock, need_rx };
+                }
+            }
         }
         let protocol = transport.protocol();
         if local.port == 0 {
-            local.port = ports
-                .allocate_ephemeral(
-                    protocol,
-                    domain,
-                    local.addr,
-                    opts.ipv6_only,
-                    opts.reuse_addr,
-                    opts.reuse_port,
-                    token,
-                )
-                .ok_or(libc::EADDRINUSE)?;
+            let Some(port) = ports.allocate_ephemeral(
+                protocol,
+                domain,
+                local.addr,
+                opts.ipv6_only,
+                opts.reuse_addr,
+                opts.reuse_port,
+                token,
+            ) else {
+                return BindAttempt::Err(libc::EADDRINUSE);
+            };
+            local.port = port;
         } else if ports.conflict_for(
             protocol,
             domain,
@@ -686,10 +806,12 @@ fn bind_in_cluster_inner(
             local,
             token,
         ) {
-            return Err(libc::EADDRINUSE);
+            return BindAttempt::Err(libc::EADDRINUSE);
         }
         {
-            let stack = state.inet.as_mut().ok_or(libc::ENODEV)?;
+            let Some(stack) = state.inet.as_mut() else {
+                return BindAttempt::Err(libc::ENODEV);
+            };
             match transport {
                 InetTransport::Udp(h) => {
                     let address = if local.addr.is_unspecified() {
@@ -697,20 +819,34 @@ fn bind_in_cluster_inner(
                     } else {
                         Some(local.addr)
                     };
-                    bind_udp_socket(
+                    match bind_udp_socket_prepared(
                         stack.sockets.get_mut::<udp::Socket>(h),
                         smoltcp::wire::IpListenEndpoint { addr: address, port: local.port },
                         opts,
-                    )?;
+                        prepared_udp_sock,
+                        !allow_udp_prepare,
+                    ) {
+                        Ok(()) => {}
+                        Err(BindUdpError::Errno(e)) => return BindAttempt::Err(e),
+                        Err(BindUdpError::NeedSocket(recv_bytes)) => {
+                            return BindAttempt::NeedUdp {
+                                need_sock: Some(recv_bytes),
+                                need_rx: false,
+                            };
+                        }
+                    }
                 }
                 InetTransport::Icmp(h) => {
-                    stack
+                    if stack
                         .sockets
                         .get_mut::<icmp::Socket>(h)
                         .bind(icmp::Endpoint::Ident(local.port))
-                        .map_err(|_| libc::EINVAL)?;
+                        .is_err()
+                    {
+                        return BindAttempt::Err(libc::EINVAL);
+                    }
                 }
-                InetTransport::Tcp(_) => return Err(libc::EOPNOTSUPP),
+                InetTransport::Tcp(_) => return BindAttempt::Err(libc::EOPNOTSUPP),
             }
         }
         ports.register(PortEntry {
@@ -750,15 +886,17 @@ fn bind_in_cluster_inner(
                     remote: None,
                 };
                 inet_sock.flow_keys.push(flow_key);
-                Outcome::Migrate {
+                BindAttempt::Ok(Outcome::Migrate {
                     inet_sock,
                     udp_sock,
                     target_shard,
                     flow_key,
                     local,
-                }
+                })
             } else {
-                let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
+                let Some(socket) = state.inet_sockets.get_mut(&token) else {
+                    return BindAttempt::Err(libc::EBADF);
+                };
                 socket.local = Some(local);
                 socket.port_registered = true;
                 // Freshly bound UDP sockets have no queued packets or timers.
@@ -781,22 +919,54 @@ fn bind_in_cluster_inner(
                 // unrelated binds proceed, while keeping this shard lock held
                 // to avoid a second lock_shard acquisition.
                 drop(ports);
-                attach_and_sync_udp_after_bind(&mut state, token, local.port);
-                Outcome::Done {
+                attach_and_sync_udp_after_bind(&mut state, token, local.port, prepared_udp.take());
+                BindAttempt::Ok(Outcome::Done {
                     attach_udp: None,
                     flow_route,
-                }
+                })
             }
         } else {
-            let socket = state.inet_sockets.get_mut(&token).ok_or(libc::EBADF)?;
+            let Some(socket) = state.inet_sockets.get_mut(&token) else {
+                return BindAttempt::Err(libc::EBADF);
+            };
             socket.local = Some(local);
             socket.port_registered = true;
-            Outcome::Done {
+            BindAttempt::Ok(Outcome::Done {
                 attach_udp: None,
                 flow_route: None,
+            })
+        }
+    };
+
+    let outcome = match attempt(&mut prepared_udp, &mut prepared_udp_sock, true) {
+        BindAttempt::Ok(outcome) => Ok(outcome),
+        BindAttempt::Err(e) => Err(e),
+        BindAttempt::NeedUdp { need_sock, need_rx } => {
+            if need_rx && prepared_udp.is_none() {
+                prepared_udp = cluster.udp_pool.prepare();
+            }
+            if let Some(recv_bytes) = need_sock {
+                if let Some(mismatch) = prepared_udp_sock.take() {
+                    udp_stock::recycle_and_put(mismatch);
+                }
+                prepared_udp_sock = Some(if recv_bytes == UDP_DEFAULT_RX_BYTES {
+                    udp_stock::take()
+                } else {
+                    udp::Socket::new(udp_rx_buffer(recv_bytes), udp_tx_buffer())
+                });
+            }
+            match attempt(&mut prepared_udp, &mut prepared_udp_sock, false) {
+                BindAttempt::Ok(outcome) => Ok(outcome),
+                BindAttempt::Err(e) => Err(e),
+                BindAttempt::NeedUdp { .. } => unreachable!("allow_udp_prepare is false"),
             }
         }
     };
+    // Always return any unused/failed spare strictly outside ports & shard locks.
+    if let Some(unused) = prepared_udp_sock {
+        udp_stock::recycle_and_put(unused);
+    }
+    let outcome = outcome?;
 
     match outcome {
         Outcome::Done {
@@ -809,7 +979,7 @@ fn bind_in_cluster_inner(
             if let Some((owner_shard, port)) = attach_udp {
                 let mut state = cluster.lock_shard(owner_shard);
                 state.suppress_local_work_wake();
-                attach_and_sync_udp_after_bind(&mut state, token, port);
+                attach_and_sync_udp_after_bind(&mut state, token, port, prepared_udp.take());
             }
         }
         Outcome::Migrate {
@@ -834,13 +1004,18 @@ fn bind_in_cluster_inner(
             // and `ports.lock` so socket lookups/binds on other shards are not stalled.
             let mut target = cluster.lock_shard(target_shard);
             target.suppress_local_work_wake();
-            attach_and_sync_udp_after_bind(&mut target, token, local.port);
+            attach_and_sync_udp_after_bind(&mut target, token, local.port, prepared_udp.take());
         }
     }
     Ok(())
 }
 
-fn attach_and_sync_udp_after_bind(state: &mut NetState, token: u64, port: u16) {
+fn attach_and_sync_udp_after_bind(
+    state: &mut NetState,
+    token: u64,
+    port: u16,
+    prepared: Option<udp_rx::PreparedSlot<'_>>,
+) {
     if !udp_rx::enabled() {
         return;
     }
@@ -852,12 +1027,59 @@ fn attach_and_sync_udp_after_bind(state: &mut NetState, token: u64, port: u16) {
     {
         return;
     }
-    let has_errors = socket.errors.is_some();
-    let recv_timeout = socket.options.recv_timeout != (0, 0);
-    state
-        .udp_rx
-        .try_attach_with_flags(token, has_errors, recv_timeout);
-    sync_udp_port_routes(state, port);
+    let mut stack_buf = [0_u64; 8];
+    let mut overflow = Vec::new();
+    let mut count = 0_usize;
+    for (&tok, s) in state.inet_sockets.iter() {
+        if matches!(s.transport, InetTransport::Udp(_))
+            && s.local.is_some_and(|ep| ep.port == port)
+        {
+            if count < stack_buf.len() {
+                stack_buf[count] = tok;
+            } else {
+                overflow.push(tok);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let unique_port = count == 1;
+    if !state.udp_rx.contains(token) {
+        if let Some((policy, recv_timeout, route, tx_flags)) =
+            build_udp_route_params(state, token, unique_port)
+        {
+            let _ = state.udp_rx.try_attach_prepared_and_route(
+                token,
+                policy,
+                recv_timeout,
+                prepared,
+                route,
+                tx_flags,
+            );
+        }
+        if unique_port {
+            return;
+        }
+        for &tok in &stack_buf[..count.min(stack_buf.len())] {
+            if tok != token {
+                sync_udp_ring_route_with_uniqueness(state, tok, false);
+            }
+        }
+        for tok in overflow {
+            if tok != token {
+                sync_udp_ring_route_with_uniqueness(state, tok, false);
+            }
+        }
+    } else {
+        for &tok in &stack_buf[..count.min(stack_buf.len())] {
+            sync_udp_ring_route_with_uniqueness(state, tok, unique_port);
+        }
+        for tok in overflow {
+            sync_udp_ring_route_with_uniqueness(state, tok, unique_port);
+        }
+    }
 }
 
 /// A bound UDP socket can be observed by packet ingress and ring consumers
@@ -869,23 +1091,51 @@ fn bind_udp_socket(
     endpoint: smoltcp::wire::IpListenEndpoint,
     options: SocketOptions,
 ) -> Result<(), i32> {
+    let mut prepared = None;
+    let result = bind_udp_socket_prepared(socket, endpoint, options, &mut prepared, true);
+    if let Some(unused) = prepared {
+        udp_stock::recycle_and_put(unused);
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(BindUdpError::Errno(e)) => Err(e),
+        Err(BindUdpError::NeedSocket(_)) => unreachable!("allow_alloc is true"),
+    }
+}
+
+fn bind_udp_socket_prepared(
+    socket: &mut udp::Socket<'static>,
+    endpoint: smoltcp::wire::IpListenEndpoint,
+    options: SocketOptions,
+    prepared: &mut Option<udp::Socket<'static>>,
+    allow_alloc: bool,
+) -> Result<(), BindUdpError> {
     if socket.packet_send_capacity() != 0 {
-        return socket.bind(endpoint).map_err(|_| libc::EINVAL);
+        return socket.bind(endpoint).map_err(|_| BindUdpError::Errno(libc::EINVAL));
     }
     let recv_bytes = if options.udp_recv_buffer_set {
         options.recv_buffer as usize
     } else {
         UDP_DEFAULT_RX_BYTES
     };
-    let mut backed = if recv_bytes == UDP_DEFAULT_RX_BYTES {
-        udp_stock::take()
+    let mut backed = if prepared
+        .as_ref()
+        .is_some_and(|s| s.payload_recv_capacity() == recv_bytes)
+    {
+        prepared.take().unwrap()
+    } else if allow_alloc {
+        if recv_bytes == UDP_DEFAULT_RX_BYTES {
+            udp_stock::take()
+        } else {
+            udp::Socket::new(udp_rx_buffer(recv_bytes), udp_tx_buffer())
+        }
     } else {
-        udp::Socket::new(udp_rx_buffer(recv_bytes), udp_tx_buffer())
+        return Err(BindUdpError::NeedSocket(recv_bytes));
     };
     backed.set_hop_limit(socket.hop_limit());
     if backed.bind(endpoint).is_err() {
-        udp_stock::recycle_and_put(backed);
-        return Err(libc::EINVAL);
+        *prepared = Some(backed);
+        return Err(BindUdpError::Errno(libc::EINVAL));
     }
     *socket = backed;
     Ok(())
@@ -911,10 +1161,18 @@ pub(super) fn autobind_in_cluster(cluster: &ShardCluster, token: u64) -> Result<
 }
 
 pub(super) fn bind_request_in_cluster(cluster: &ShardCluster, request: &NetdIpcRequest) -> i32 {
-    bind_in_cluster_inner(
+    let Some(loc) = cluster.locate_socket(request.socket_token) else {
+        return libc::EBADF;
+    };
+    let prepared_udp = udp_rx::enabled().then(|| cluster.udp_pool.prepare()).flatten();
+    let prepared_udp_sock = udp_stock::try_take();
+    bind_cluster_loop(
         cluster,
+        loc.shard_id(),
         request.socket_token,
-        Err(&request.payload[..request.payload_len as usize]),
+        BindRequest::RawDatagram(&request.payload[..request.payload_len as usize]),
+        prepared_udp,
+        prepared_udp_sock,
     )
     .err()
     .unwrap_or(0)
@@ -1693,25 +1951,22 @@ pub(super) fn sync_udp_ring_route(state: &mut NetState, token: u64) {
     sync_udp_ring_route_with_uniqueness(state, token, unique_port);
 }
 
-fn sync_udp_ring_route_with_uniqueness(state: &mut NetState, token: u64, unique_port: bool) {
+fn build_udp_route_params(
+    state: &NetState,
+    token: u64,
+    unique_port: bool,
+) -> Option<(bool, bool, rustos_user_abi::syscall::UdpLocalRouteWire, u32)> {
     use rustos_user_abi::syscall::{
         UDP_LOCAL_FLAG_HAS_PEER, UDP_LOCAL_FLAG_IPV6_ONLY, UDP_LOCAL_FLAG_LOOPBACK,
         UDP_LOCAL_FLAG_RX_FUSED, UDP_LOCAL_FLAG_WILDCARD, UdpLocalRouteWire,
     };
     use rustos_user_abi::udp_rx_ring as wire;
 
-    if !state.udp_rx.contains(token) {
-        return;
-    }
-    let Some(socket) = state.inet_sockets.get(&token) else {
-        return;
-    };
+    let socket = state.inet_sockets.get(&token)?;
     let InetTransport::Udp(handle) = socket.transport else {
-        return;
+        return None;
     };
-    let Some(local) = socket.local else {
-        return;
-    };
+    let local = socket.local?;
     let is_loopback = match local.addr {
         IpAddress::Ipv4(v4) => v4.is_loopback(),
         IpAddress::Ipv6(v6) => v6.is_loopback(),
@@ -1768,6 +2023,18 @@ fn sync_udp_ring_route_with_uniqueness(state: &mut NetState, token: u64, unique_
     if snd_timeout {
         tx_flags |= wire::TX_FLAG_SND_TIMEOUT;
     }
+    Some((policy, recv_timeout, route, tx_flags))
+}
+
+fn sync_udp_ring_route_with_uniqueness(state: &mut NetState, token: u64, unique_port: bool) {
+    if !state.udp_rx.contains(token) {
+        return;
+    }
+    let Some((policy, recv_timeout, route, tx_flags)) =
+        build_udp_route_params(state, token, unique_port)
+    else {
+        return;
+    };
     state
         .udp_rx
         .sync_local_route(token, policy, recv_timeout, route, tx_flags);

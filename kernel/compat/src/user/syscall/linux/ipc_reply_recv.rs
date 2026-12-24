@@ -116,10 +116,10 @@ fn reply_receive<const WITH_HANDLES: bool>(args_ptr: u64) -> LinuxResult<u64> {
     let receiver_task_id = retained_mm.thread_id();
     // Inline bytes were already snapshotted during preflight; a larger response is
     // copied once and serves both a fast frame's spill and a queued reply object.
-    let mut large_response: Vec<u8> = Vec::new();
+    let mut large_response = kernel_ipc_runtime::api::EndpointPayload::empty();
     let copy_mark = crate::user::syscall::linux::ipc_server_profile::now();
     if !inline {
-        large_response = copy_request_from_user(args.response_ptr, args.response_len)?;
+        large_response = copy_payload_from_user(args.response_ptr, args.response_len)?;
     }
     let _ = crate::user::syscall::linux::ipc_server_profile::charge(
         crate::user::syscall::linux::ipc_server_profile::IpcServerPhase::ReplyCopy,
@@ -184,7 +184,7 @@ fn reply_receive<const WITH_HANDLES: bool>(args_ptr: u64) -> LinuxResult<u64> {
         kernel_ipc_runtime::api::EndpointPayload::try_from_slice(&inline_response[..response_len])
             .map_err(ipc_error_to_linux_errno)?
     } else {
-        kernel_ipc_runtime::api::EndpointPayload::from_vec(large_response)
+        large_response
     };
     // The fast branch above publishes in-kernel without a user copy and cannot
     // be slow; only this path pays for the slow-call timing reads.

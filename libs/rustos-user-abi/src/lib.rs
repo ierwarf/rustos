@@ -21,6 +21,7 @@ pub mod performance;
 pub mod platform;
 pub mod registry_seed;
 pub mod procfs;
+pub mod netd_close_ring;
 pub mod netd_readiness;
 pub mod netd_socket_options;
 pub mod stream_fuse;

@@ -258,6 +258,39 @@ pub fn copy_from_retained_user_and_validate_writes(
     dest: &mut [u8],
     write_buffers: &[(u64, usize)],
 ) -> Result<(), paging::AddressSpaceError> {
+    copy_and_validate_outputs(retained, read_ptr, ReadTarget::Initialized(dest), write_buffers)
+}
+
+/// Preflight the entire reply range and snapshot a request into uninitialized
+/// kernel storage under the same retained MM as the inline operation. Only
+/// `Ok` certifies initialization of every byte, including after a direct fault.
+pub fn copy_from_retained_user_uninit_and_validate_write(
+    retained: &multitask::RetainedCurrentUserAddressSpace,
+    read_ptr: u64,
+    dest: &mut [core::mem::MaybeUninit<u8>],
+    write_ptr: u64,
+    write_len: usize,
+) -> Result<(), paging::AddressSpaceError> {
+    copy_and_validate_outputs(retained, read_ptr, ReadTarget::Spare(dest), &[(write_ptr, write_len)])
+}
+
+// Keep both destination types intact even on a partial direct copy. In
+// particular, never form an initialized slice over a pooled writer's spare bytes.
+enum ReadTarget<'a> {
+    Initialized(&'a mut [u8]),
+    Spare(&'a mut [core::mem::MaybeUninit<u8>]),
+}
+
+fn copy_and_validate_outputs(
+    retained: &multitask::RetainedCurrentUserAddressSpace,
+    read_ptr: u64,
+    mut dest: ReadTarget<'_>,
+    write_buffers: &[(u64, usize)],
+) -> Result<(), paging::AddressSpaceError> {
+    let dest_len = match &dest {
+        ReadTarget::Initialized(bytes) => bytes.len(),
+        ReadTarget::Spare(bytes) => bytes.len(),
+    };
     // Direct path: probe every output page, then read the input in place. A
     // probe writes nothing, so any fault leaves the validated path a clean start.
     if user_access::enabled() {
@@ -267,13 +300,15 @@ pub fn copy_from_retained_user_and_validate_writes(
                     .is_ok_and(|start| user_access::probe_write(start.as_u64(), write_len))
         });
         if outputs_writable
-            && let Ok(start) = user_virt_addr(read_ptr, dest.len())
-            && user_access::copy_from_user(dest, start.as_u64())
+            && let Ok(start) = user_virt_addr(read_ptr, dest_len)
+            && match &mut dest {
+                ReadTarget::Initialized(bytes) => user_access::copy_from_user(*bytes, start.as_u64()),
+                ReadTarget::Spare(bytes) => user_access::copy_from_user(*bytes, start.as_u64()),
+            }
         {
             return Ok(());
         }
     }
-    let dest_len = dest.len();
     let mut attempt = || {
         retained
             .try_with_user_copy_address_space(|address_space| {
@@ -285,10 +320,12 @@ pub fn copy_from_retained_user_and_validate_writes(
                             address_space.validate_user_write_memo(write_start, write_len, &mut memo)?;
                     }
                 }
-                let read_start = user_virt_addr(read_ptr, dest.len())?;
-                address_space
-                    .validate_user_read_memo(read_start, dest.len(), &mut memo)?
-                    .copy_into(dest)
+                let read_start = user_virt_addr(read_ptr, dest_len)?;
+                let input = address_space.validate_user_read_memo(read_start, dest_len, &mut memo)?;
+                match &mut dest {
+                    ReadTarget::Initialized(bytes) => input.copy_into(bytes),
+                    ReadTarget::Spare(bytes) => input.copy_into_uninit(bytes),
+                }
             })
             .ok_or(paging::AddressSpaceError::NotMapped)?
     };

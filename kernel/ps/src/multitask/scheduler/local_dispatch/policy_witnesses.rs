@@ -97,17 +97,48 @@ pub(in crate::multitask::scheduler) fn bounded_system_burst_reserves_a_ready_use
     let _serial = scheduler::execution_test_serial_guard();
     dispatch_policy::store_dispatch_streaks(0, super::super::MAX_CONSECUTIVE_SYSTEM_DISPATCHES - 1, 0);
     assert!(!user_reservation_due(0));
-    dispatch_policy::record_completed_choice(0, true, false);
+    dispatch_policy::record_completed_choice(0, true, false, false);
     assert!(user_reservation_due(0));
-    dispatch_policy::record_completed_choice(0, true, true);
+    dispatch_policy::record_completed_choice(0, true, true, false);
     assert_eq!(dispatch_policy::system_dispatch_streak(0), super::super::MAX_CONSECUTIVE_SYSTEM_DISPATCHES);
     assert_eq!(dispatch_policy::latency_handoff_streak(0), 1);
-    dispatch_policy::record_completed_choice(0, false, false);
+    dispatch_policy::record_completed_choice(0, false, false, false);
     assert!(!user_reservation_due(0));
     assert_eq!(dispatch_policy::latency_handoff_streak(0), 0);
-    dispatch_policy::record_completed_choice(0, true, false);
+    dispatch_policy::record_completed_choice(0, true, false, false);
     assert_eq!(dispatch_policy::system_dispatch_streak(0), 1);
     dispatch_policy::store_dispatch_streaks(0, 0, 0);
+}
+
+#[test]
+fn retained_timer_turns_cannot_restart_the_fair_burst() {
+    let mut observations = None;
+    family(|root, peer, other| {
+        scheduler::execution_interval::test_open_captured(root, 2);
+        let entry = crate::multitask::cpu_local::irq_entry::DispatchEntry::from_scope(irq_entry_tests::scope());
+        let mut outgoing = scheduler::current_return::CurrentReturn::capture(entry.turn()).unwrap();
+        outgoing.account(crate::arch::rtc::ticks(), false);
+        outgoing.publish_frame(runqueue::saved_rsp(root), true);
+        assert_eq!(outgoing.publish_queue(true), runqueue::ReturnPublication::Local);
+        let floor = runqueue::vruntime(root).saturating_add(1_000_000_000);
+        runqueue::raise_vruntime_floor(peer, floor);
+        runqueue::raise_vruntime_floor(other, floor + 1_000_000);
+        let pick = |elapsed| choose_local_next(0, root, false,
+            dispatch_policy::account_current_burst(0, elapsed), crate::arch::clock::monotonic_nanos(),
+            runqueue::local_runnable_sequence(0), donation_ledger::class_publication_sequence(),
+            false, false).unwrap().0;
+        dispatch_policy::record_completed_choice(0, false, false, false);
+        let before = pick(super::super::SCHED_MAX_BURST_NS / 2 - 1);
+        dispatch_policy::record_completed_choice(0, false, false, true);
+        let due = pick(1);
+        dispatch_policy::record_completed_choice(0, false, false, false);
+        let reset = dispatch_policy::account_current_burst(0, 0);
+        observations = Some((root, peer, before, due, reset));
+    });
+    let (root, peer, before, due, reset) = observations.unwrap();
+    assert_eq!(before, root);
+    assert_eq!(due, peer);
+    assert_eq!(reset, 0);
 }
 
 #[test]
@@ -121,7 +152,7 @@ fn actual_priority_chain_reserves_user_before_overdue_system_and_keeps_system_pr
         entry.turn().begin_priority_choice();
         dispatch_policy::store_dispatch_streaks(0, super::super::MAX_CONSECUTIVE_SYSTEM_DISPATCHES - 1, 0);
         let before_due = dispatcher::test_policy_choice(entry.turn(), ticks());
-        dispatch_policy::record_completed_choice(0, true, false);
+        dispatch_policy::record_completed_choice(0, true, false, false);
         let reserved = dispatcher::test_policy_choice(entry.turn(), ticks());
         modeled_wait(user, true);
         let no_user = dispatcher::test_policy_choice(entry.turn(), ticks());
@@ -273,7 +304,7 @@ pub(in crate::multitask::scheduler) fn dispatch_fairness_and_handoff_state_is_cp
     dispatch_policy::store_dispatch_streaks(0, 0, 0);
     dispatch_policy::store_dispatch_streaks(1, super::super::MAX_CONSECUTIVE_SYSTEM_DISPATCHES, 3);
     dispatch_policy::lock(1).next_pick_hint = Some(dispatch_policy::LatencyPickHint { slot: 7, task_id: 7 });
-    dispatch_policy::record_completed_choice(0, false, false);
+    dispatch_policy::record_completed_choice(0, false, false, false);
     dispatch_policy::lock(0).next_pick_hint = None;
     assert_eq!(dispatch_policy::system_dispatch_streak(0), 0);
     assert_eq!(dispatch_policy::system_dispatch_streak(1), super::super::MAX_CONSECUTIVE_SYSTEM_DISPATCHES);

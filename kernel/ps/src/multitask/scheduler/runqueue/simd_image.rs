@@ -2,6 +2,7 @@
 struct SimdImage {
     task_id: Option<u64>,
     register_ipc: bool,
+    epoch: u64,
     state: SimdState,
 }
 pub(in crate::multitask) struct SlotSimdState {
@@ -31,6 +32,7 @@ impl SlotSimdState {
             image: UnsafeCell::new(SimdImage {
                 task_id: None,
                 register_ipc: false,
+                epoch: 0,
                 state: SimdState::new(),
             }),
         }
@@ -70,6 +72,7 @@ impl SlotSimdState {
             );
             image.state = SimdState::new();
             image.register_ipc = false;
+            image.epoch = image.epoch.wrapping_add(1).max(1);
             image.task_id = Some(task_id);
         });
     }
@@ -88,6 +91,7 @@ impl SlotSimdState {
             );
             image.state = SimdState::new();
             image.register_ipc = false;
+            image.epoch = image.epoch.wrapping_add(1).max(1);
             if terminal {
                 image.task_id = None;
             }

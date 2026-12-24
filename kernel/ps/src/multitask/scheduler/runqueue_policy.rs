@@ -84,11 +84,17 @@ pub(in crate::multitask) fn online_affinity_mask(slot: usize) -> u64 {
 }
 
 /// Placement for a synchronous wake (`WF_SYNC`): the waker blocks next, so
-/// the wakee runs here when this CPU is eligible and has nothing queued.
-/// Otherwise the ordinary affinity placement applies.
+/// the wakee runs here when this CPU is eligible and has no competing work.
+/// A published idle fallback is not a competitor. Sending a warm caller to a
+/// halted CPU for that slot alone costs a remote wake and moves the next RPC.
+/// Mailbox work still counts even before it becomes visible in the fair queue.
+fn sync_wake_has_competition(cpu: usize) -> bool {
+    runqueue::mailbox_pending(cpu) || local_dispatch::local_fair_competitor_ready(cpu)
+}
+
 pub(super) fn sync_wake_target_cpu(slot: usize, eligible: u64) -> usize {
     let current = nucleus_core::util::lockdep::current_cpu_index();
-    if sync_wake_may_stay_local(current, eligible, runqueue::local_dispatch_work_pending(current)) {
+    if sync_wake_may_stay_local(current, eligible, sync_wake_has_competition(current)) {
         return current;
     }
     affinity_target_cpu(slot, eligible)
@@ -293,6 +299,28 @@ mod tests {
         assert_eq!(first_idle_after(0b1111_0111, 2, idle), Some(6));
         assert_eq!(first_idle_after(0b0100, 2, |cpu| cpu == 2), None);
         assert_eq!(first_idle_after(u64::MAX, 0, |_| false), None);
+    }
+
+    #[test]
+    fn synchronous_wake_ignores_only_idle_custody_not_a_peer_or_mailbox() {
+        use super::runqueue;
+        let _cpu = crate::multitask::cpu_local::test_publication_lock();
+        let _queue = runqueue::test_serial_guard();
+        runqueue::reset_before_publication();
+        let (idle, peer, cpu) = (45, 46, 2);
+        runqueue::admit_blocked(idle);
+        runqueue::set_idle_slot(idle, true);
+        runqueue::publish_local(idle, cpu, 144);
+        assert!(runqueue::local_dispatch_work_pending(cpu));
+        assert!(!super::sync_wake_has_competition(cpu));
+        runqueue::admit_blocked(peer);
+        let _ = runqueue::publish_remote_wake(peer, cpu, 144);
+        assert!(runqueue::mailbox_pending(cpu));
+        assert!(super::sync_wake_has_competition(cpu));
+        let _ = runqueue::drain_remote_wakes(cpu);
+        assert!(!runqueue::mailbox_pending(cpu));
+        assert!(super::sync_wake_has_competition(cpu));
+        runqueue::reset_before_publication();
     }
 
     #[test]

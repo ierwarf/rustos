@@ -147,6 +147,7 @@ mod tests {
                     "reschedule_ipi_interrupt_handler",
                     "restore_kernel_saved_context",
                     "schedule_saved_user_context",
+                    "coop_switch_resume",
                     "software_schedule_trap",
                     "fast_ipc_call_schedule_trap",
                     "fast_ipc_reply_schedule_trap",

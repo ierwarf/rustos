@@ -54,6 +54,36 @@ pub(super) struct SlotPool {
     inner: Mutex<SlotPoolInner>,
 }
 
+/// RAII lease for a pre-acquired TCP stream ring slot (mapped outside shard locks).
+pub(super) struct PreparedSlot<'a> {
+    pool: &'a SlotPool,
+    idx: usize,
+    region: Option<std::sync::Arc<MappedRegion>>,
+}
+
+impl<'a> PreparedSlot<'a> {
+    fn take(mut self) -> (usize, std::sync::Arc<MappedRegion>) {
+        (
+            self.idx,
+            self.region.take().expect("prepared stream ring slot present"),
+        )
+    }
+}
+
+impl Drop for PreparedSlot<'_> {
+    fn drop(&mut self) {
+        if self.region.is_some() {
+            self.pool.release(self.idx);
+        }
+    }
+}
+
+pub(super) enum AcquireCached {
+    Hit(usize, std::sync::Arc<MappedRegion>),
+    NeedsMap,
+    Full,
+}
+
 struct SlotPoolInner {
     in_use: [bool; STREAM_RING_SLOTS],
     regions: [Option<std::sync::Arc<MappedRegion>>; STREAM_RING_SLOTS],
@@ -95,6 +125,33 @@ impl SlotPool {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.regions[slot_idx] = Some(std::sync::Arc::clone(&region));
         Some((slot_idx, region))
+    }
+
+    pub(super) fn try_acquire_cached(&self) -> AcquireCached {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(idx) = guard
+            .in_use
+            .iter()
+            .zip(guard.regions.iter())
+            .position(|(used, region)| !*used && region.is_some())
+        {
+            guard.in_use[idx] = true;
+            let region = guard.regions[idx].clone().expect("region checked Some");
+            AcquireCached::Hit(idx, region)
+        } else if guard.in_use.iter().any(|used| !*used) {
+            AcquireCached::NeedsMap
+        } else {
+            AcquireCached::Full
+        }
+    }
+
+    pub(super) fn prepare(&self) -> Option<PreparedSlot<'_>> {
+        let (idx, region) = self.acquire()?;
+        Some(PreparedSlot {
+            pool: self,
+            idx,
+            region: Some(region),
+        })
     }
 
     pub(super) fn release(&self, slot_idx: usize) {
@@ -310,6 +367,10 @@ impl StreamTx {
         s
     }
 
+    pub(super) fn pool(&self) -> Option<std::sync::Arc<SlotPool>> {
+        self.pool.clone()
+    }
+
     pub(super) fn set_shard_endpoint(&mut self, endpoint: u64) {
         self.shard_endpoint = endpoint;
     }
@@ -415,26 +476,23 @@ impl StreamTx {
             || self.retry_tx.contains_key(&token)
     }
 
-    pub(super) fn try_attach(
+    fn can_attach(&self, token: u64, socket: &tcp::Socket, options: &SocketOptions) -> bool {
+        enabled()
+            && !self.attached.contains_key(&token)
+            && !self.has_pending_buffers(token)
+            && options.recv_timeout == (0, 0)
+            && options.snd_timeout == (0, 0)
+            && (socket.may_send() || socket.can_recv() || inet_tcp::tcp_receive_closed(socket))
+    }
+
+    fn finish_attach(
         &mut self,
         token: u64,
+        vec_idx: usize,
         socket: &mut tcp::Socket,
         handle: SocketHandle,
-        options: &SocketOptions,
         terminations: &mut HashMap<SocketHandle, TcpTermination>,
     ) {
-        if !enabled()
-            || self.attached.contains_key(&token)
-            || self.has_pending_buffers(token)
-            || options.recv_timeout != (0, 0)
-            || options.snd_timeout != (0, 0)
-            || (!socket.may_send() && !socket.can_recv() && !inet_tcp::tcp_receive_closed(socket))
-        {
-            return;
-        }
-        let Some(vec_idx) = self.ensure_free_slot() else {
-            return;
-        };
         let global_idx = self.slots[vec_idx].global_idx;
         if broker(
             NET_BROKER_OP_STREAM_ATTACH,
@@ -452,6 +510,76 @@ impl StreamTx {
         self.slots[vec_idx].rx_tail_seen = 0;
         self.attached.insert(token, vec_idx);
         let _ = Self::drain_slot_rx(&mut self.slots[vec_idx], token, socket, handle, terminations);
+    }
+
+    /// Non-allocating attach attempt: grabs an already-mapped pool slot under
+    /// the shard lock. Returns `Some(pool)` when only unmapped free slots exist
+    /// so the caller can drop shard locks, call `pool.prepare()`, and finish
+    /// via `attach_prepared`.
+    pub(super) fn try_attach_cached(
+        &mut self,
+        token: u64,
+        socket: &mut tcp::Socket,
+        handle: SocketHandle,
+        options: &SocketOptions,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
+    ) -> Option<std::sync::Arc<SlotPool>> {
+        if !self.can_attach(token, socket, options) {
+            return None;
+        }
+        if let Some(pool) = self.pool.clone() {
+            return match pool.try_acquire_cached() {
+                AcquireCached::Hit(global_idx, region) => {
+                    let base = region.raw_ptr();
+                    let vec_idx = self.alloc_local_slot(global_idx, Some(region), base);
+                    self.finish_attach(token, vec_idx, socket, handle, terminations);
+                    None
+                }
+                AcquireCached::NeedsMap => Some(pool),
+                AcquireCached::Full => None,
+            };
+        }
+        self.try_attach(token, socket, handle, options, terminations);
+        None
+    }
+
+    /// Completes attach with a slot mapped outside shard locks. Returns the
+    /// unused lease if socket state/options no longer qualify so the caller
+    /// can drop it after releasing shard locks.
+    pub(super) fn attach_prepared<'a>(
+        &mut self,
+        token: u64,
+        socket: &mut tcp::Socket,
+        handle: SocketHandle,
+        options: &SocketOptions,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
+        prepared: PreparedSlot<'a>,
+    ) -> Option<PreparedSlot<'a>> {
+        if !self.can_attach(token, socket, options) {
+            return Some(prepared);
+        }
+        let (global_idx, region) = prepared.take();
+        let base = region.raw_ptr();
+        let vec_idx = self.alloc_local_slot(global_idx, Some(region), base);
+        self.finish_attach(token, vec_idx, socket, handle, terminations);
+        None
+    }
+
+    pub(super) fn try_attach(
+        &mut self,
+        token: u64,
+        socket: &mut tcp::Socket,
+        handle: SocketHandle,
+        options: &SocketOptions,
+        terminations: &mut HashMap<SocketHandle, TcpTermination>,
+    ) {
+        if !self.can_attach(token, socket, options) {
+            return;
+        }
+        let Some(vec_idx) = self.ensure_free_slot() else {
+            return;
+        };
+        self.finish_attach(token, vec_idx, socket, handle, terminations);
     }
 
     pub(super) fn after_send(

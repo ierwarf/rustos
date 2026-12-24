@@ -304,6 +304,9 @@ pub(crate) fn install_interrupt_dispatch_callbacks() {
         direct_ipc_call_dispatch,
         direct_ipc_reply_dispatch,
     );
+    crate::lowlevel::interrupts::register_coop_switch_resume_rip(
+        crate::lowlevel::interrupts::coop_switch_resume_addr(),
+    );
 }
 
 extern "C" fn direct_ipc_call_dispatch(
@@ -905,20 +908,28 @@ extern "C" fn software_schedule_interrupt_dispatch(
         software_frame.rax == crate::lowlevel::interrupts::FAST_IPC_CALL_GENERIC_TAG;
     let fast_reply_fallback_generic =
         software_frame.rax == crate::lowlevel::interrupts::FAST_IPC_REPLY_GENERIC_TAG;
-    let fast_ipc_call = (software_frame.rax
+    let fast_ipc_call = if software_frame.rax
         == crate::lowlevel::interrupts::FAST_IPC_CALL_SCHEDULE_TAG
-        || fast_call_fallback_generic)
-        .then_some((software_frame.rdi, software_frame.rsi, software_frame.rdx));
-    let fast_ipc_reply = (software_frame.rax
+        || fast_call_fallback_generic
+    {
+        Some((software_frame.rdi, software_frame.rsi, software_frame.rdx))
+    } else {
+        None
+    };
+    let fast_ipc_reply = if software_frame.rax
         == crate::lowlevel::interrupts::FAST_IPC_REPLY_SCHEDULE_TAG
-        || fast_reply_fallback_generic)
-        .then_some((
+        || fast_reply_fallback_generic
+    {
+        Some((
             software_frame.rdi,
             software_frame.rsi,
             software_frame.rdx,
             software_frame.rcx,
             software_frame.r8,
-        ));
+        ))
+    } else {
+        None
+    };
     let logical_index = current_cpu_index();
     let current_rsp = context_ptr as usize;
     // A call between two resident tasks on this CPU switches here, without a

@@ -7,7 +7,7 @@
 //! the ownership boundary required before local runqueue locks can replace the
 //! legacy catalog lock.
 
-use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicU8, AtomicU64};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
@@ -40,6 +40,7 @@ struct CpuDispatchHot {
     latency_handoff_streak: AtomicU8,
     hints_present: AtomicU8,
     ready_validation_turn: AtomicU8,
+    retained_runtime_ns: AtomicU64,
 }
 
 impl CpuDispatchHot {
@@ -49,6 +50,7 @@ impl CpuDispatchHot {
             latency_handoff_streak: AtomicU8::new(0),
             hints_present: AtomicU8::new(0),
             ready_validation_turn: AtomicU8::new(0),
+            retained_runtime_ns: AtomicU64::new(0),
         }
     }
 }
@@ -126,10 +128,27 @@ pub(super) fn discharge_claimed_first_turn(turn: &crate::multitask::cpu_local::d
     }
 }
 
+/// A timer redispatch of Current starts a new funding interval, not a new
+/// fairness burst. Add the settled interval once, outside selection retries.
+/// This is CPU-private policy, not a second runtime or funding charge.
+pub(super) fn account_current_burst(cpu: usize, elapsed_ns: u64) -> u64 {
+    let retained = &CPU_DISPATCH_HOT[cpu].retained_runtime_ns;
+    // ORDERING: only the masked owner CPU reads and writes this scalar.
+    let burst = retained.load(Ordering::Relaxed).saturating_add(elapsed_ns);
+    retained.store(burst, Ordering::Relaxed);
+    burst
+}
+
 /// Records the completed choice, after the actual physical/funding claim.
 /// These per-CPU policy counters are not frame, UID or execution authority.
 /// Native policy witnesses drive this same transition with explicit class input.
-pub(super) fn record_completed_choice(cpu: usize, system_class: bool, latency_handoff: bool) {
+pub(super) fn record_completed_choice(
+    cpu: usize, system_class: bool, latency_handoff: bool, retained_current: bool,
+) {
+    if !retained_current {
+        // ORDERING: same single-writer CPU as `account_current_burst`.
+        CPU_DISPATCH_HOT[cpu].retained_runtime_ns.store(0, Ordering::Relaxed);
+    }
     let system = if system_class {
         system_dispatch_streak(cpu).saturating_add(1).min(super::MAX_CONSECUTIVE_SYSTEM_DISPATCHES)
     } else { 0 };

@@ -16,7 +16,7 @@ use kernel_object::api::handle::{FileHandleRights, HandleOwner, HandleRights, Ha
 use kernel_object::api::identity::{ObjectKind, ObjectOwner};
 use spin::Mutex;
 
-static IPC_TEST_GUARD: Mutex<()> = Mutex::new(());
+pub(super) static IPC_TEST_GUARD: Mutex<()> = Mutex::new(());
 
 fn with_isolated_ipc_test(f: impl FnOnce()) {
     let _guard = IPC_TEST_GUARD.lock();
@@ -1176,7 +1176,7 @@ fn endpoint_owner_exit_wakes_receivers() {
 
         let wake_set = super::fail_endpoints_owned_by_task(10, IpcError::PeerClosed);
         assert!(wake_set.callers().is_empty());
-        assert_eq!(wake_set.receivers(), &[31, 32]);
+        assert_eq!(wake_set.receivers(), &[32, 31]);
     });
 }
 

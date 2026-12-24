@@ -1166,7 +1166,7 @@ impl VfsState {
         } else {
             handle.cursor
         };
-        let (written, end) = match Self::render_getdents_payload(
+        let (written, end, eof) = match Self::render_getdents_payload(
             handle,
             request.pid,
             start,
@@ -1186,6 +1186,9 @@ impl VfsState {
             response.aux = end;
             response.payload_len = written as u32;
             response.value = written as u64;
+            if eof {
+                response.reply_flags |= rustos_user_abi::syscall::VFS_REPLY_FLAG_DIR_EOF;
+            }
             return;
         }
         let bytes = &response.payload[..written];

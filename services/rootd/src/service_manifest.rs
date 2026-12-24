@@ -9,7 +9,7 @@ use rustos_user_abi::syscall::{
     RustosSchedulingContextPolicy, ServiceCapability, IPC_SERVICE_ROOTD, IPC_SERVICE_DEVMGRD, IPC_SERVICE_INITD, IPC_SERVICE_INPUTD,
     IPC_SERVICE_LINUX_SYSCALLD, IPC_SERVICE_LOADERD, IPC_SERVICE_NETD, IPC_SERVICE_PAGERD,
     IPC_SERVICE_SESSION_RUNTIME, IPC_SERVICE_STORAGED, IPC_SERVICE_UISERVER,
-    IPC_SERVICE_VFSD, TASK_WEIGHT_INTERACTIVE_FLAG, USER_WORKLOAD_DOMAIN,
+    IPC_SERVICE_VFSD, NETD_MAINT_DOMAIN, TASK_WEIGHT_INTERACTIVE_FLAG, USER_WORKLOAD_DOMAIN,
 };
 
 pub(super) const CORE_SERVICE_WEIGHT_MICROS: u64 = TASK_WEIGHT_INTERACTIVE_FLAG | 4_000;
@@ -53,6 +53,13 @@ const fn scheduling_policy(
 /// period after it began, which is exactly when it would exhaust.
 pub(super) const USER_WORKLOAD_SCHEDULING_POLICY: RustosSchedulingContextPolicy =
     scheduling_policy(USER_WORKLOAD_DOMAIN, SCHEDULING_PERIOD_NS, 0);
+
+/// Background maintenance domain for `netd` (`netd-close-reap`,
+/// `netd-session-refund`, `netd-health`). Separate 4 ms / 10 ms criticality-1
+/// domain so maintenance cannot exhaust interactive `IPC_SERVICE_NETD` RPC
+/// budget on domain `IPC_SERVICE_NETD`.
+pub(super) const NETD_MAINT_SCHEDULING_POLICY: RustosSchedulingContextPolicy =
+    scheduling_policy(NETD_MAINT_DOMAIN, 4_000_000, 1);
 
 #[derive(Clone, Copy)]
 pub(super) struct BootstrapServiceSpec {

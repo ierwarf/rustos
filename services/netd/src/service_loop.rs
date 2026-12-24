@@ -97,6 +97,7 @@ pub(super) fn run() {
         readiness_arena::init();
         socket_options_arena::init();
         init_udp_tx_region();
+        close_ring::init();
         // Failed deferred-pool admission is explicitly refused (EAGAIN),
         // unlike a missing shard owner. Preserve that pool's existing policy.
         start_blocking_workers();
@@ -107,6 +108,7 @@ pub(super) fn run() {
     }
 
     debug_line("netd: network policy endpoint registered");
+    crate::inet_stack::tcp_stock::start_refill();
     crate::inet_datagram::udp_stock::start_refill();
     start_extra_request_workers(endpoint, request_worker_count(cluster.shard_count()));
     serve_request_loop(endpoint, true);
@@ -116,6 +118,7 @@ pub(super) fn run() {
 /// cannot be allowed to wait for a NetState, poll-waiter or deferred-reply lock.
 fn stage_service_health_worker() -> io::Result<StagedWorker> {
     StagedWorker::spawn("netd-health".into(), || {}, || {
+        crate::close_ring::enter_maint_domain("health");
         let mut health = rustos_svc_runtime::heartbeat::Heartbeat::new(IPC_SERVICE_NETD);
         loop {
             let now = rustos_svc_runtime::syscall::monotonic_nanos();

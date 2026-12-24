@@ -50,7 +50,7 @@ use super::runqueue::{
 };
 use super::stack_resources::{self, StackPin};
 use super::{
-    SCHED_MIN_GRANULARITY_NS, dispatch_policy, donation_ledger, donation_publication,
+    dispatch_policy, donation_ledger, donation_publication,
     execution_interval, frame_publication, ipc_lane, ipc_publication, local_dispatch, resident,
     runtime_profile, sync_handoff, task_directory, task_weight,
 };
@@ -230,16 +230,20 @@ pub(in crate::multitask) fn dissolve_if_live(scope: &DispatchPreemption<'_>) {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn record_pair_accounting_and_publish(
     cpu: usize,
-    from: &PairedMember,
+    from: &mut PairedMember,
     to: &mut PairedMember,
     to_running: RunOwnerSnapshot,
     reply_label: u64,
     next_rsp: usize,
-    prev_arch: ArchitectureState,
+    warm: bool,
     clock: &crate::arch::rtc::ClockSample,
 ) {
+    let prev_arch = ipc_lane::fresh(from.slot, from.arch);
+    from.arch = prev_arch;
+    to.arch = ipc_lane::fresh(to.slot, to.arch);
     to.owner_generation = to_running.generation;
     let hop = execution_interval::forward(
         cpu,
@@ -249,25 +253,33 @@ fn record_pair_accounting_and_publish(
         clock,
     );
     runtime_profile::owner::lane_account(cpu, from.slot, hop);
-    runqueue::charge_cpu_time(from.slot, hop);
+    if hop != 0 {
+        runqueue::charge_cpu_time(from.slot, hop);
+    }
     runqueue::add_vruntime(
         from.slot,
         task_weight::weighted_vruntime_delta(
-            hop.max(SCHED_MIN_GRANULARITY_NS),
+            hop.max(1),
             runqueue::weight::value(from.slot),
         ),
     );
-    runqueue::wait::set_ready_since_ticks(to.slot, 0);
+    if !warm {
+        runqueue::wait::set_ready_since_ticks(to.slot, 0);
+    }
     dispatch_policy::record_completed_choice(
         cpu,
         !runqueue::is_idle_slot(to.slot) && !local_dispatch::is_user_class(to.slot),
-        false,
+        false, false,
     );
     sync_handoff::record_dispatch(cpu, true, clock.ticks);
     runtime_profile::owner::lane_dispatch(cpu, to.slot, prev_arch.root != to.arch.root);
-    affinity_payload::record_last_cpu(to.slot, cpu as u8);
+    if !warm {
+        affinity_payload::record_last_cpu(to.slot, cpu as u8);
+    }
     cpu_local::set_scheduler_current_task_scratch_for_cpu(cpu, to.slot);
-    runqueue::set_cpu_running_idle(cpu, runqueue::is_idle_slot(to.slot));
+    if !warm {
+        runqueue::set_cpu_running_idle(cpu, runqueue::is_idle_slot(to.slot));
+    }
     super::return_architecture::lane_install(cpu, prev_arch, to.arch, to.slot, to.id);
     ipc_lane::note_installed(cpu, to.slot, to.arch);
     cpu_local::pair_publish(cpu, from.slot, to.slot);
@@ -292,8 +304,6 @@ pub(in crate::multitask::scheduler) fn try_call(
 ) -> Option<usize> {
     let cpu = scope.cpu();
     if !ipc_publication::direct_switch_admitted(cpu)
-        || dispatch_policy::atomic_activation_pending(cpu)
-        || sync_handoff::pending(cpu)
         || donation_ledger::class_publication_sequence() & 1 != 0
     {
         dissolve_if_live(scope);
@@ -392,19 +402,6 @@ fn try_warm_call(
         if !execution_interval::can_forward(cpu, c, c_id, c_id) {
             return None;
         }
-        let donated = match donation_publication::bind_lane_current_paired(
-            scope,
-            reply,
-            (c, c_id),
-            part.slot,
-            part.id,
-        ) {
-            Some(true) => true,
-            _ => false,
-        };
-        if !donated {
-            return None;
-        }
         Some((
             act,
             part,
@@ -413,6 +410,27 @@ fn try_warm_call(
             img.partner_placement.take()?,
         ))
     })?;
+
+    // Bind donation outside `with_pair_image` (matching `try_cold_call`) so the
+    // ledger leaf never nests inside the test pair-image leaf.
+    let donated = matches!(
+        donation_publication::bind_lane_current_paired(
+            scope,
+            reply,
+            (c, c_id),
+            partner_member.slot,
+            partner_member.id,
+        ),
+        Some(true)
+    );
+    if !donated {
+        with_pair_image(cpu, |img| {
+            img.partner_pin = Some(partner_pin);
+            img.partner_permit = Some(partner_permit);
+            img.partner_placement = Some(partner_placement);
+        });
+        return None;
+    }
 
     // Admit the switch only while no break is recorded. From here posts are refused
     // until `end_switch` publishes the new partner, so no post can name the old one.
@@ -454,15 +472,14 @@ fn try_warm_call(
     active_member.saved_rsp = rsp;
     active_member.wait_reason = (REPLY, reply);
 
-    let prev_arch = active_member.arch;
     record_pair_accounting_and_publish(
         cpu,
-        &active_member,
+        &mut active_member,
         &mut partner_member,
         s_running,
         reply,
         next_rsp,
-        prev_arch,
+        true,
         clock,
     );
 
@@ -605,16 +622,15 @@ fn try_cold_call(
     let next_rsp = loans.saved_rsp;
     record_pair_accounting_and_publish(
         cpu,
-        &caller_member,
+        &mut caller_member,
         &mut server_member,
         s_running,
         reply,
         next_rsp,
-        c_arch,
+        false,
         clock,
     );
 
-    let _ = &mut caller_member;
     with_pair_image(cpu, |img| {
         img.install(pair_gen, [caller_member, server_member], c_pin, c_permit, c_placement);
     });
@@ -642,8 +658,6 @@ pub(in crate::multitask::scheduler) fn try_reply(
     }
     if break_requested(cpu)
         || !ipc_publication::direct_switch_admitted(cpu)
-        || dispatch_policy::atomic_activation_pending(cpu)
-        || sync_handoff::pending(cpu)
         || donation_ledger::class_publication_sequence() & 1 != 0
     {
         dissolve_if_live(scope);
@@ -763,15 +777,14 @@ pub(in crate::multitask::scheduler) fn try_reply(
     server_member.saved_rsp = rsp;
     server_member.wait_reason = (RECEIVE, endpoint);
 
-    let prev_arch = server_member.arch;
     record_pair_accounting_and_publish(
         cpu,
-        &server_member,
+        &mut server_member,
         &mut caller_member,
         c_running,
         0,
         next_rsp,
-        prev_arch,
+        true,
         clock,
     );
 

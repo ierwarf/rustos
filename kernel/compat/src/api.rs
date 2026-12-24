@@ -47,6 +47,10 @@ pub mod syscall {
         crate::user::syscall::linux::service_deferred_transfer_releases()
     }
 
+    pub fn service_deferred_netd_refs() -> usize {
+        crate::user::syscall::linux::service_deferred_netd_refs()
+    }
+
     /// Emits the bounded per-second IPC call-path cycle attribution. This is
     /// diagnostics only; nothing consumes it to make a decision.
     pub fn drain_syscall_profile() -> usize {

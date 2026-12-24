@@ -65,7 +65,18 @@ Reserved -> Initialized -> Published -> Closing -> Retired -> Reclaimed
   run via bounded multi-turn drain (`CLOSES_PER_TURN = 8`, up to
   `MAX_TURNS_PER_SWEEP = 8`, full-queue ready scan avoiding backed-off HOL
   starvation), with bounded foreground `wait_for_pending_closes_on_enfile`
-  backpressure on `ENFILE`. In `netd`, `PendingRetirements` separates socket
+  backpressure on `ENFILE` and bounded `throttle_socket_creation_backlog` on
+  `SOCKET` creation only (high water `CLOSES_PER_TURN = 8`, max wait `5 ms` via
+  `sleep_nanos_unless_with_post_arm` over `DRAIN_PROGRESS_EPOCH`/`CLOSE_QUEUED`
+  instead of `yield_now()` polling; skipped if preemption is disabled or a
+  spinlock is held; `close`/`dup`/`fork` remain strictly non-blocking).
+  `netd_refs::service()` runs on its own `nucleus_netd_close_task` (separate
+  from VFS/retired-task cleanup) and pushes coalesced close batches into the
+  20 KiB sealed-memfd SPSC `netd_close_ring` drained by `netd-close-reap` in
+  `NETD_MAINT_DOMAIN` (`0x1_001`), retiring completions in one round trip via
+  `CQ` (`NETD_IPC_OP_REF_MAINTENANCE` remains the fallback). Foreground
+  `release()` only enqueues and calls `kick_netd_close()` (never pumps the ring
+  or wakes `netd-close-reap` inline). In `netd`, `PendingRetirements` separates socket
   removal (`MAX_INET_SOCKETS` returned immediately) from `retire_final`
   completion so transient refund errors remain retryable instead of caching a
   permanent non-zero `complete = true` replay status.

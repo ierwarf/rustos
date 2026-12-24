@@ -143,6 +143,9 @@ static SHOOTDOWN_ELIGIBLE: [AtomicBool; MAX_SUPPORTED_CPUS] =
 /// one every pre-admission CR3 write used and is never bound.
 #[cfg(rustos_boot_image)]
 const ASID_SLOTS: usize = 6;
+/// CR4.PGE (Page Global Enable).
+#[cfg(rustos_boot_image)]
+const CR4_PGE_BIT: u64 = 1 << 7;
 /// CR4.PCIDE.
 #[cfg(rustos_boot_image)]
 const CR4_PCIDE_BIT: u64 = 1 << 17;
@@ -688,20 +691,32 @@ fn activate_tagged(logical_index: usize, root_raw: u64) {
     write_cr3_raw(cr3_image(root_raw, slot as u64 + 1, keep));
 }
 
+/// Whether the hardware supports `INVPCID` (valid for type 2 even without PCID).
+#[cfg(rustos_boot_image)]
+fn invpcid_supported() -> bool {
+    // SAFETY: CPUID is unprivileged and side-effect free.
+    #[allow(unused_unsafe)]
+    let leaf7 = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+    leaf7.ebx & (1 << 10) != 0
+}
+
+/// Whether the hardware supports global page table entries (`CR4.PGE`).
+#[cfg(rustos_boot_image)]
+fn pge_supported() -> bool {
+    // SAFETY: CPUID is unprivileged and side-effect free.
+    #[allow(unused_unsafe)]
+    let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
+    leaf1.edx & (1 << 13) != 0
+}
+
 /// Whether the hardware can run tagged address spaces under this design.
 #[cfg(rustos_boot_image)]
 fn pcid_supported() -> bool {
     // SAFETY: CPUID is unprivileged and side-effect free.
     #[allow(unused_unsafe)]
-    let (leaf1, leaf7) = unsafe {
-        (
-            core::arch::x86_64::__cpuid(1),
-            core::arch::x86_64::__cpuid_count(7, 0),
-        )
-    };
+    let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
     let pcid = leaf1.ecx & (1 << 17) != 0;
-    let invpcid = leaf7.ebx & (1 << 10) != 0;
-    pcid && invpcid
+    pcid && invpcid_supported()
 }
 
 #[cfg(rustos_boot_image)]
@@ -731,8 +746,9 @@ fn invpcid(kind: Invpcid) {
         Invpcid::AllContexts => (2, 0),
     };
     let descriptor: [u64; 2] = [pcid, 0];
-    // SAFETY: CR4.PCIDE is set and CPUID reported INVPCID before this CPU was
-    // admitted; the descriptor is a valid 128-bit operand for types 1 and 2.
+    // SAFETY: either CR4.PCIDE is set (with INVPCID), or `kind` is
+    // `AllContexts` (type 2) which is valid whenever CPUID reports INVPCID;
+    // the descriptor is a valid 128-bit operand for types 1 and 2.
     unsafe {
         core::arch::asm!(
             "invpcid {ty}, [{desc}]",
@@ -743,6 +759,31 @@ fn invpcid(kind: Invpcid) {
     }
 }
 
+/// Discard every translation on this CPU, including global entries when `CR4.PGE` is set.
+#[cfg(rustos_boot_image)]
+fn flush_all_including_global() {
+    let cr4 = read_cr4();
+    if cr4 & CR4_PGE_BIT != 0 {
+        if invpcid_supported() {
+            invpcid(Invpcid::AllContexts);
+        } else {
+            // SAFETY: toggling CR4.PGE off then back on with IRQs disabled
+            // invalidates all global and non-global TLB entries.
+            unsafe {
+                core::arch::asm!(
+                    "mov cr4, {off}",
+                    "mov cr4, {on}",
+                    off = in(reg) cr4 & !CR4_PGE_BIT,
+                    on = in(reg) cr4,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
+    } else {
+        tlb::flush_all();
+    }
+}
+
 /// Discard this CPU's translations that a request covers, then record how far
 /// the space is applied. Runs on the target (IPI or polling) and on the sender.
 #[cfg(rustos_boot_image)]
@@ -750,7 +791,11 @@ fn invalidate_local(logical_index: usize, root: u64, space_generation: u64) {
     debug_assert!(!interrupts::are_enabled());
     // ORDERING: Acquire pairs with the Release that published tagged mode after its CR3 load.
     if !CPU_PCID[logical_index].load(Ordering::Acquire) {
-        tlb::flush_all();
+        if root == GLOBAL_SCOPE {
+            flush_all_including_global();
+        } else {
+            tlb::flush_all();
+        }
         return;
     }
     if root == GLOBAL_SCOPE {
@@ -811,6 +856,12 @@ pub fn admit_current_cpu_online() {
         } else {
             write_cr3_raw(root);
         }
+        // Enable global kernel mappings only after cache/MTRR initialization
+        // (which checks CR4.PGE == 0) and after the admission flush above.
+        if pge_supported() {
+            enable_global_pages();
+        }
+        super::fsgsbase::enable_for_cpu(logical_index);
         // ORDERING: Release publishes eligibility only after the admission
         // reload discarded every translation acquired while parked.
         assert!(
@@ -820,6 +871,24 @@ pub fn admit_current_cpu_online() {
             "TLB invariant: CPU admitted to shootdowns twice"
         );
         release(hold, restore_interrupts);
+    }
+}
+
+#[cfg(rustos_boot_image)]
+fn enable_global_pages() {
+    let cr4 = read_cr4();
+    if cr4 & CR4_PGE_BIT != 0 {
+        return;
+    }
+    // SAFETY: CPUID.01H:EDX[13] reported PGE, IRQs are disabled, and only
+    // supervisor-only kernel image, direct-map, MMIO-window, and
+    // globally-shot-down kernel stack leaves carry `PageTableFlags::GLOBAL`.
+    unsafe {
+        core::arch::asm!(
+            "mov cr4, {value}",
+            value = in(reg) cr4 | CR4_PGE_BIT,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -1081,7 +1150,7 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
     // mutex and copying the full topology on every address-space mutation.
     let cpu_count = super::smp::cpu_count();
     if cpu_count == 0 {
-        tlb::flush_all();
+        flush_all_including_global();
         return;
     }
     // ORDERING: only this sender writes its counter.

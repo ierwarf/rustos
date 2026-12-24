@@ -2755,7 +2755,7 @@ impl VfsState {
         cursor: u64,
         user_len: usize,
         payload: &mut [u8],
-    ) -> Result<(usize, u64), i32> {
+    ) -> Result<(usize, u64, bool), i32> {
         if user_len < 24 {
             return Err(EINVAL);
         }
@@ -5872,14 +5872,15 @@ impl VfsStorage {
         virtual_entries: Option<Vec<DirEntry>>,
         cursor: u64,
         payload: &mut [u8],
-    ) -> Result<(usize, u64), i32> {
+    ) -> Result<(usize, u64, bool), i32> {
         use storage_core::fs::CasePolicy;
         self.ensure_tmpfs_mounts();
         if let Some(entries) = virtual_entries {
-            return visit_directory_entries(
+            let (written, end) = visit_directory_entries(
                 cursor, &self.directory_overlay(Some(&handle.path)), CasePolicy::Exact,
                 entries.iter().enumerate().map(|(i, entry)| (i as u64 + 1, entry)), payload,
-            );
+            )?;
+            return Ok((written, end, false));
         }
         if handle.node != 0 {
             let mount = self.mounts.by_id(handle.mount_id).ok_or(ESTALE)?;
@@ -5894,10 +5895,11 @@ impl VfsStorage {
             };
             let entries: Vec<_> = mount.volume.read_dir_node(handle.node)
                 .map_err(vfsd::map_fs_error)?.into_iter().map(DirEntry::from_fs).collect();
-            return visit_directory_entries(
+            let (written, end) = visit_directory_entries(
                 cursor, &self.directory_overlay(path.as_deref()), mount.volume.capabilities().case_policy,
                 entries.iter().map(|entry| (entry.cookie, entry)), payload,
-            );
+            )?;
+            return Ok((written, end, false));
         }
         let resolved = self.resolve_mount_for_read(&handle.path)?;
         let (mount_id, caps, key) = (resolved.mount_id, resolved.caps, &resolved.key);
@@ -5915,15 +5917,16 @@ impl VfsStorage {
             })
         {
             self.dir_entries_cache_lru.touch(key);
-            return Ok((0, cursor));
+            return Ok((0, cursor, false));
         }
         let overlay = self.directory_overlay(Some(&handle.path));
         if caps.posix_nodes() {
             let entries: Vec<_> = volume.read_dir(rel_path).map_err(vfsd::map_fs_error)?
                 .into_iter().map(DirEntry::from_fs).collect();
-            return visit_directory_entries(
+            let (written, end) = visit_directory_entries(
                 cursor, &overlay, caps.case_policy, entries.iter().map(|entry| (entry.cookie, entry)), payload,
-            );
+            )?;
+            return Ok((written, end, false));
         }
         let cached = if let Some(entries) = self.dir_entries_cache.get_mut(key) {
             self.dir_entries_cache_lru.touch(key);
@@ -5945,10 +5948,14 @@ impl VfsStorage {
         let has_pending_unlink =
             self.pending_unlink_count != 0 || !self.pending_orphan_reclaims.is_empty();
         if overlay.is_empty() && !hide_failed_data && !has_pending_unlink {
-            return cached.unfiltered_page(cursor, payload, |entry| entry.cookie, |entries, dest| {
+            let (written, end) = cached.unfiltered_page(cursor, payload, |entry| entry.cookie, |entries, dest| {
                 visit_directory_entries(cursor, &[], caps.case_policy,
                     entries.iter().map(|entry| (entry.cookie, entry)), dest)
+            })?;
+            let eof = cached.entries().last().is_none_or(|last| {
+                vfsd::directory::backing_cookie(last.cookie).is_some_and(|last_end| end >= last_end)
             });
+            return Ok((written, end, eof));
         }
         let open_nodes = &self.open_nodes;
         let pending_reclaims = &self.pending_orphan_reclaims;
@@ -5968,8 +5975,9 @@ impl VfsStorage {
             !open_nodes.get(&child).is_some_and(|node| node.pending_unlink)
                 && !pending_reclaims.blocks_path(&child)
         });
-        visit_directory_entries(cursor, &overlay, caps.case_policy,
-            visible.map(|entry| (entry.cookie, entry)), payload)
+        let (written, end) = visit_directory_entries(cursor, &overlay, caps.case_policy,
+            visible.map(|entry| (entry.cookie, entry)), payload)?;
+        Ok((written, end, false))
     }
 
     fn directory_overlay(&self, path: Option<&str>) -> Vec<(u64, DirEntry)> {

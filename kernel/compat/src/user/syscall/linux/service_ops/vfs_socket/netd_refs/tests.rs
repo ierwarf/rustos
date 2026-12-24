@@ -209,18 +209,123 @@ fn published_wait_generations_follow_live_custody_not_historical_tokens() {
 }
 
 #[test]
-fn release_lane_clear_allows_one_close_and_throttles_when_backlog_grows() {
+fn release_lane_clear_allows_less_than_one_batch_and_throttles_at_high_water() {
     let mut registry = Registry::<16>::new();
     assert!(registry.release_lane_clear());
-    registry.reserve(1, 7, 1).unwrap();
-    registry.release(1).unwrap();
-    assert!(registry.release_lane_clear());
-    registry.reserve(2, 7, 2).unwrap();
-    registry.release(2).unwrap();
-    assert!(!registry.release_lane_clear());
+    for token in 1..CLOSES_PER_TURN as u64 {
+        registry.reserve(token, 7, token).unwrap();
+        registry.release(token).unwrap();
+        assert!(registry.release_lane_clear(), "token={token} below batch watermark");
+    }
+    let last = CLOSES_PER_TURN as u64;
+    registry.reserve(last, 7, last).unwrap();
+    registry.release(last).unwrap();
+    assert!(!registry.release_lane_clear(), "full close batch disables rendezvous");
     let claimed = registry.claim(Phase::Close, 0, None).unwrap();
     assert_eq!(claimed.token, 1);
     assert!(registry.release_lane_clear());
     registry.confirmed_close(claimed);
     assert!(registry.release_lane_clear());
+}
+
+#[test]
+fn close_ring_cq_retires_in_one_round_trip_and_ignores_mismatched_entries() {
+    let mut registry = Registry::<8>::new();
+    registry.reserve(10, 7, 100).unwrap();
+    registry.reserve(11, 7, 101).unwrap();
+    registry.reserve(12, 7, 102).unwrap();
+    assert_eq!(registry.release_with_epoch(10), Ok(Some(7)));
+    assert_eq!(registry.release_with_epoch(11), Ok(Some(7)));
+    assert_eq!(registry.release_with_epoch(12), Ok(Some(7)));
+    assert_eq!(registry.pending_close_count_for_epoch(7), 3);
+
+    let mut claimed = [Work::EMPTY; CLOSES_PER_TURN];
+    let n = registry.try_claim_closes_for_epoch(7, 0, &mut claimed);
+    assert_eq!(n, 3);
+    assert_eq!(registry.closing_in_flight, 3);
+    assert_eq!(registry.pending_close_count_for_epoch(7), 3);
+
+    // Wrong epoch, wrong operation, and unqueued token are ignored safely.
+    assert!(!registry.complete_from_cq(
+        close_ring_wire::CqEntry { epoch: 8, operation: 100, socket_token: 10, status: 0, reserved: 0 },
+        0,
+    ));
+    assert!(!registry.complete_from_cq(
+        close_ring_wire::CqEntry { epoch: 7, operation: 999, socket_token: 10, status: 0, reserved: 0 },
+        0,
+    ));
+    assert!(!registry.complete_from_cq(
+        close_ring_wire::CqEntry { epoch: 7, operation: 1, socket_token: 99, status: 0, reserved: 0 },
+        0,
+    ));
+    assert_eq!(registry.len, 3);
+
+    // Status 0 and EBADF retire directly without pushing onto the Ack lane.
+    assert!(registry.complete_from_cq(
+        close_ring_wire::CqEntry { epoch: 7, operation: 100, socket_token: 10, status: 0, reserved: 0 },
+        0,
+    ));
+    assert!(registry.complete_from_cq(
+        close_ring_wire::CqEntry {
+            epoch: 7,
+            operation: 101,
+            socket_token: 11,
+            status: LINUX_EBADF as i32,
+            reserved: 0,
+        },
+        0,
+    ));
+    assert_eq!(registry.acks.len(), 0);
+    assert_eq!(registry.len, 1);
+    assert_eq!(registry.pending_close_count_for_epoch(7), 1);
+
+    // Transient error retries with backoff while keeping custody.
+    assert!(!registry.complete_from_cq(
+        close_ring_wire::CqEntry { epoch: 7, operation: 102, socket_token: 12, status: -11, reserved: 0 },
+        0,
+    ));
+    assert_eq!(registry.closing_in_flight, 0);
+    assert_eq!(registry.closes.len(), 1);
+    assert_eq!(registry.pending_close_count_for_epoch(7), 1);
+    assert_eq!(registry.try_claim_closes_for_epoch(7, 0, &mut claimed), 0);
+    assert_eq!(registry.try_claim_closes_for_epoch(7, retry_delay_ns(1), &mut claimed), 1);
+    assert_eq!(claimed[0].token, 12);
+    registry.requeue_unpushed(claimed[0]);
+    assert_eq!(registry.closing_in_flight, 0);
+    assert_eq!(registry.closes.len(), 1);
+    assert_eq!(registry.slots[claimed[0].index as usize].phase, Phase::Close);
+}
+
+#[test]
+fn retire_stale_epochs_drops_old_lanes_and_tracks_exact_pending_counts() {
+    let mut registry = Registry::<16>::new();
+    registry.reserve(1, 7, 1).unwrap();
+    registry.reserve(2, 7, 2).unwrap();
+    registry.reserve(3, 7, 3).unwrap();
+    registry.reserve(4, 8, 4).unwrap();
+    registry.release(1).unwrap();
+    registry.release(2).unwrap();
+    registry.release(3).unwrap();
+    registry.release(4).unwrap();
+    assert!(registry.mixed_close_epochs);
+    assert_eq!(registry.pending_close_count_for_epoch(7), 3);
+    assert_eq!(registry.pending_close_count_for_epoch(8), 1);
+
+    // Move slot 1 into Closing and slot 2 into Ack for epoch 7.
+    let w1 = registry.claim(Phase::Close, 0, Some(7)).unwrap();
+    let w2 = registry.claim(Phase::Close, 0, Some(7)).unwrap();
+    registry.confirmed_close(w2);
+    assert_eq!((w1.token, w2.token), (1, 2));
+    assert_eq!(registry.pending_close_count_for_epoch(7), 2);
+    assert_eq!(registry.pending_close_count_for_epoch(8), 1);
+
+    assert_eq!(registry.retire_stale_epochs(8), 3);
+    assert!(!registry.mixed_close_epochs);
+    assert_eq!(registry.last_close_epoch, 8);
+    assert_eq!(registry.pending_closes_total, 1);
+    assert_eq!(registry.closing_in_flight, 0);
+    assert_eq!(registry.acks.len(), 0);
+    assert_eq!(registry.pending_close_count_for_epoch(7), 0);
+    assert_eq!(registry.pending_close_count_for_epoch(8), 1);
+    assert_eq!(registry.len, 1);
 }

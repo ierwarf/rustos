@@ -132,6 +132,7 @@ unsafe extern "C" {
     fn software_schedule_interrupt_handler();
     fn reschedule_ipi_interrupt_handler();
     fn software_schedule_trap();
+    fn coop_switch_resume();
     fn ipc_wait_direct_schedule(resume: *const DirectResume) -> !;
     fn fast_ipc_call_schedule_trap(endpoint: u64, reply: u64, receiver_task_id: u64) -> u64;
     fn fast_ipc_reply_schedule_trap(
@@ -169,6 +170,24 @@ pub fn register_fast_ipc_resume_rip(rip: u64) {
     // ORDERING: Release publishes the entry before any context naming it can
     // exist; the tail reads it only to compare against a context's RIP.
     FAST_IPC_RESUME_RIP.store(rip, Ordering::Release);
+}
+
+/// Resume entry for cooperative kernel-originated schedule switches (zero
+/// until registered). A saved context whose RIP equals this address holds only
+/// the six callee-saved GPRs beneath `SavedContext::rsp` (plus `rax` at
+/// `[rsp + 0x00]`) and no initialized XMM state: every kernel-frame return path
+/// jumps straight to this entry instead of reloading XMM or executing `iretq`.
+#[unsafe(no_mangle)]
+pub static COOP_SWITCH_RESUME_RIP: AtomicU64 = AtomicU64::new(0);
+
+pub fn register_coop_switch_resume_rip(rip: u64) {
+    // ORDERING: Release publishes the entry before any cooperative context
+    // naming it can exist; return paths read it only to compare against RIP.
+    COOP_SWITCH_RESUME_RIP.store(rip, Ordering::Release);
+}
+
+pub fn coop_switch_resume_addr() -> u64 {
+    higher_half_addr(coop_switch_resume as *const () as usize as u64)
 }
 
 /// Where a task that blocks through the direct fast-IPC schedule resumes: the

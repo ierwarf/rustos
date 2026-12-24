@@ -112,6 +112,7 @@ pub(in crate::multitask) struct Task {
     pub(super) win32_override_rax_valid: AtomicBool,
     pub(super) win32_override_rax: AtomicU64,
     pub(super) debug_regs: [AtomicU64; 6],
+    pub(super) has_debug_regs: AtomicBool,
 }
 
 // SAFETY: Every field in `Task` is atomic, lock-protected, or (`rq_prev/next/cpu`)
@@ -215,6 +216,7 @@ impl Task {
                 AtomicU64::new(0xffff_0ff0),
                 AtomicU64::new(0x0400),
             ]);
+            addr_of_mut!((*raw).has_debug_regs).write(AtomicBool::new(false));
             Some(Box::from_raw(raw))
         }
     }

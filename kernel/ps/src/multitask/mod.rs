@@ -20,9 +20,11 @@ pub use self::vfork_wait::{
 mod housekeeping_kick;
 mod kick_slot;
 pub use self::housekeeping_kick::{
-    housekeeping_kicked, kick_housekeeping, kick_housekeeping_executor, kick_service_cleanup, prioritize_housekeeping,
-    register_housekeeping_task, register_pager_refill_task, register_service_cleanup_task, service_cleanup_kicked,
-    take_housekeeping_kick, take_pager_refill_kick, take_service_cleanup_kick, task_slot_available,
+    housekeeping_kicked, kick_housekeeping, kick_housekeeping_executor, kick_netd_close,
+    kick_service_cleanup, netd_close_kicked, prioritize_housekeeping, register_housekeeping_task,
+    register_netd_close_task, register_pager_refill_task, register_service_cleanup_task,
+    service_cleanup_kicked, take_housekeeping_kick, take_netd_close_kick, take_pager_refill_kick,
+    take_service_cleanup_kick, task_slot_available,
 };
 mod cpu_local;
 mod current;
@@ -91,7 +93,8 @@ pub use self::current::{
     current_user_id, current_user_ipc_entry, current_user_ipc_identity, current_user_job_charge_group, live_user_thread_ids, current_user_job_policy_allows, current_user_log_ids, current_user_process_id, current_user_process_identity,
     current_user_process_thread_count, current_user_snapshot, current_user_stack_state,
     current_user_thread_id, current_user_wait_binding, current_windows_exception_dispatcher,
-    demote_current_user_task_to_user_class, pre_admit_user_workload_domain,
+    demote_current_user_task_to_user_class, enter_netd_maint_domain,
+    pre_admit_netd_maint_domain, pre_admit_user_workload_domain,
     endpoint_receive_wait, receiver_wait_snapshot, ReceiveWait, exec_current_user_process, exec_user_process_by_pid,
     exec_user_process_by_pid_checked, exit_current_user_process, exit_current_user_task,
     exit_current_user_task_with_status, abort_suspended_user_process, abort_suspended_user_thread,

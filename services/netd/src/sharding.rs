@@ -55,8 +55,14 @@ impl SocketLocation {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DirectoryEntry {
+    loc: SocketLocation,
+    is_datagram: Option<bool>,
+}
+
 pub(super) struct SocketDirectory {
-    entries: RwLock<HashMap<u64, SocketLocation>>,
+    entries: RwLock<HashMap<u64, DirectoryEntry>>,
     inet_count: AtomicUsize,
     netlink_count: AtomicUsize,
 }
@@ -77,7 +83,12 @@ impl SocketDirectory {
 
     pub(super) fn lookup(&self, token: u64) -> Option<SocketLocation> {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-        entries.get(&token).copied()
+        entries.get(&token).map(|entry| entry.loc)
+    }
+
+    pub(super) fn lookup_with_kind(&self, token: u64) -> Option<(SocketLocation, Option<bool>)> {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        entries.get(&token).map(|entry| (entry.loc, entry.is_datagram))
     }
 
     /// Capture placements into caller-owned scratch under one directory read.
@@ -90,7 +101,7 @@ impl SocketDirectory {
     ) {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         for (index, token) in tokens.into_iter().enumerate() {
-            visit(index, entries.get(&token).copied());
+            visit(index, entries.get(&token).map(|entry| entry.loc));
         }
     }
 
@@ -120,7 +131,13 @@ impl SocketDirectory {
         if entries.contains_key(&token) {
             return Err(libc::EAGAIN);
         }
-        entries.insert(token, SocketLocation::Inet(shard_id));
+        entries.insert(
+            token,
+            DirectoryEntry {
+                loc: SocketLocation::Inet(shard_id),
+                is_datagram: None,
+            },
+        );
         // ORDERING: serialized under `entries` write lock.
         self.inet_count.fetch_add(1, Ordering::Release);
         Ok(())
@@ -128,7 +145,7 @@ impl SocketDirectory {
 
     pub(super) fn remove(&self, token: u64) -> Option<SocketLocation> {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        let removed = entries.remove(&token)?;
+        let removed = entries.remove(&token)?.loc;
         match removed {
             // ORDERING: serialized under `entries` write lock.
             SocketLocation::Inet(_) => {
@@ -158,7 +175,7 @@ impl SocketDirectory {
 }
 
 pub(super) struct DirectoryWrite<'a> {
-    entries: &'a mut HashMap<u64, SocketLocation>,
+    entries: &'a mut HashMap<u64, DirectoryEntry>,
     inet_count: &'a AtomicUsize,
     netlink_count: &'a AtomicUsize,
 }
@@ -177,29 +194,66 @@ impl DirectoryWrite<'_> {
     }
 
     pub(super) fn insert_inet(&mut self, token: u64, shard_id: usize) {
-        if self.entries.insert(token, SocketLocation::Inet(shard_id)).is_none() {
+        if self
+            .entries
+            .insert(
+                token,
+                DirectoryEntry {
+                    loc: SocketLocation::Inet(shard_id),
+                    is_datagram: None,
+                },
+            )
+            .is_none()
+        {
+            // ORDERING: serialized under `entries` write lock.
+            self.inet_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(super) fn insert_inet_kind(&mut self, token: u64, shard_id: usize, is_datagram: bool) {
+        if self
+            .entries
+            .insert(
+                token,
+                DirectoryEntry {
+                    loc: SocketLocation::Inet(shard_id),
+                    is_datagram: Some(is_datagram),
+                },
+            )
+            .is_none()
+        {
             // ORDERING: serialized under `entries` write lock.
             self.inet_count.fetch_add(1, Ordering::Release);
         }
     }
 
     pub(super) fn insert_netlink(&mut self, token: u64) {
-        if self.entries.insert(token, SocketLocation::Netlink).is_none() {
+        if self
+            .entries
+            .insert(
+                token,
+                DirectoryEntry {
+                    loc: SocketLocation::Netlink,
+                    is_datagram: None,
+                },
+            )
+            .is_none()
+        {
             // ORDERING: serialized under `entries` write lock.
             self.netlink_count.fetch_add(1, Ordering::Release);
         }
     }
 
     pub(super) fn set_inet_shard(&mut self, token: u64, shard_id: usize) {
-        if let Some(loc) = self.entries.get_mut(&token) {
-            if matches!(loc, SocketLocation::Inet(_)) {
-                *loc = SocketLocation::Inet(shard_id);
+        if let Some(entry) = self.entries.get_mut(&token) {
+            if matches!(entry.loc, SocketLocation::Inet(_)) {
+                entry.loc = SocketLocation::Inet(shard_id);
             }
         }
     }
 
     pub(super) fn remove(&mut self, token: u64) -> Option<SocketLocation> {
-        let removed = self.entries.remove(&token)?;
+        let removed = self.entries.remove(&token)?.loc;
         match removed {
             // ORDERING: serialized under `entries` write lock.
             SocketLocation::Inet(_) => {
@@ -1086,6 +1140,7 @@ pub(super) struct ShardCluster {
     pub(super) flow_routes: FlowRouteTable,
     pub(super) pending_retires: PendingRetirements,
     pub(super) ext_tx_queue: Mutex<VecDeque<ExternalTxFrame>>,
+    pub(super) udp_pool: Arc<udp_rx::SlotPool>,
 }
 
 impl ShardCluster {
@@ -1103,6 +1158,7 @@ impl ShardCluster {
             flow_routes: FlowRouteTable::new(),
             pending_retires: PendingRetirements::default(),
             ext_tx_queue: Mutex::new(VecDeque::new()),
+            udp_pool,
         }
     }
 
@@ -1194,6 +1250,23 @@ impl ShardCluster {
             }
             if shard0.netlink_sockets.contains_key(&token) {
                 return Some(SocketLocation::Netlink);
+            }
+        }
+        None
+    }
+
+    pub(super) fn locate_socket_with_kind(&self, token: u64) -> Option<(SocketLocation, Option<bool>)> {
+        if let Some(found) = self.directory.lookup_with_kind(token) {
+            return Some(found);
+        }
+        #[cfg(test)]
+        {
+            let shard0 = self.lock_shard_quiet(0);
+            if let Some(sock) = shard0.inet_sockets.get(&token) {
+                return Some((SocketLocation::Inet(0), Some(sock.transport.is_datagram())));
+            }
+            if shard0.netlink_sockets.contains_key(&token) {
+                return Some((SocketLocation::Netlink, None));
             }
         }
         None

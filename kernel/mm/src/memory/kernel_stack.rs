@@ -296,9 +296,12 @@ impl KernelStack {
         let usable_base = usable_top - usable_len as u64;
         let precommit_pages = KERNEL_STACK_PRECOMMIT_BYTES / KERNEL_STACK_PAGE_SIZE;
         let precommit_base = usable_top - KERNEL_STACK_PRECOMMIT_BYTES as u64;
+        // Strictly higher-half stack leaves are reclaimed exclusively under
+        // `begin_global_mapping_mutation().flush_for_reclaim()`.
         let leaf_flags = (PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_EXECUTE)
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::GLOBAL)
             .bits();
 
         let mut mapped_pages = 0usize;
@@ -633,9 +636,12 @@ pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultO
             return KernelStackFaultOutcome::GuardOrInvalid(diag);
         };
 
+        // Strictly higher-half stack leaves are reclaimed exclusively under
+        // `begin_global_mapping_mutation().flush_for_reclaim()`.
         let leaf_flags = (PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_EXECUTE)
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::GLOBAL)
             .bits();
         match demand_commit_pte(pte, frame.as_u64(), leaf_flags) {
             Ok(()) => {

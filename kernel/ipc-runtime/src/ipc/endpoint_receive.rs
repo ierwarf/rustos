@@ -383,7 +383,7 @@ pub(super) fn take_fast_request_inline<const N: usize>(
             }
             let mut request = [0; N];
             let spill = if spilled {
-                frame.spill.as_mut().map(|spill| core::mem::take(&mut spill.request))
+                Some(frame.spill.take().ok_or(IpcError::InvalidHandle)?)
             } else {
                 super::copy_uninit_prefix(
                     &frame.request,

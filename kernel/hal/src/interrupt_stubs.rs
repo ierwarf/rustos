@@ -91,24 +91,53 @@ global_asm!(
         iretq
     .endm
 
-    // The software-schedule trap without the `int` microcode: build the same
-    // five-word frame the CPU pushes (RSP aligned down first, the pre-alignment
-    // RSP recorded), clear IF as the interrupt gate does, and enter the handler.
-    // The handler's `iretq` resumes at the resume label. Clobbers only r10/r11, which
-    // no trap argument occupies.
-    .macro SOFTWARE_TRAP resume
+    // Cooperative kernel-originated switch frame: save the six SysV
+    // callee-saved GPRs, record the post-push RSP in `r11`, reserve one
+    // 16-byte-aligned SavedContext (`r12`), and initialize only the 7-qword
+    // ring0 frame suffix with `rip = coop_switch_resume`. No XMM state is
+    // saved because every kernel-frame return path shortcuts back to
+    // `coop_switch_resume` without reloading XMM or executing `iretq`.
+    // Preserves `rdi, rsi, rdx, rcx, r8` for the call/reply wrappers.
+    .macro COOP_SWITCH_FRAME_SETUP
+        push rbp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
         mov r11, rsp
+        sub rsp, 0x1b0
         and rsp, -16
-        mov r10d, ss
-        push r10
-        push r11
+        mov r12, rsp
+        mov qword ptr [r12 + 0x178], 1
+        mov qword ptr [r12 + 0x180], 0
+        lea r10, [rip + coop_switch_resume]
+        mov [r12 + 0x188], r10
+        mov rax, cs
+        mov [r12 + 0x190], rax
         pushfq
-        mov r10d, cs
-        push r10
-        lea r10, [rip + \resume]
-        push r10
+        pop rax
+        btr rax, 9
+        or rax, 2
+        mov [r12 + 0x198], rax
+        mov [r12 + 0x1a0], r11
+        mov rax, ss
+        mov [r12 + 0x1a8], rax
+        mov qword ptr [r12 + 0x00], 0
         cli
-        jmp software_schedule_interrupt_handler
+        cld
+    .endm
+
+    // Shortcut for resuming a cooperative kernel frame without reloading
+    // uninitialized XMM slots or executing `iretq`.
+    .macro COOP_SWITCH_RESUME_SHORTCUT fallback
+        mov rcx, qword ptr [rip + COOP_SWITCH_RESUME_RIP]
+        cmp qword ptr [rsp + 0x188], rcx
+        jne 9876f
+        mov rax, [rsp + 0x00]
+        mov rsp, [rsp + 0x1a0]
+        jmp rcx
+    9876:
     .endm
 
     .macro COMMIT_CONTEXT_SWITCH
@@ -169,6 +198,7 @@ global_asm!(
         mov [rsp + 0x198], rcx
         RESTORE_CONTEXT_AND_IRET 0x178
 3:
+        COOP_SWITCH_RESUME_SHORTCUT 30f
         RESTORE_CONTEXT_AND_IRET 0x188
 
     .size timer_interrupt_handler, . - timer_interrupt_handler
@@ -221,6 +251,7 @@ global_asm!(
         mov [rsp + 0x198], rcx
         RESTORE_CONTEXT_AND_IRET 0x178
 6:
+        COOP_SWITCH_RESUME_SHORTCUT 60f
         RESTORE_CONTEXT_AND_IRET 0x188
 
     .size rtc_scheduler_interrupt_handler, . - rtc_scheduler_interrupt_handler
@@ -272,6 +303,7 @@ global_asm!(
         mov [rsp + 0x198], rcx
         RESTORE_CONTEXT_AND_IRET 0x178
 9:
+        COOP_SWITCH_RESUME_SHORTCUT 90f
         RESTORE_CONTEXT_AND_IRET 0x188
 
     .size software_schedule_interrupt_handler, . - software_schedule_interrupt_handler
@@ -323,6 +355,7 @@ global_asm!(
         mov [rsp + 0x198], rcx
         RESTORE_CONTEXT_AND_IRET 0x178
 12:
+        COOP_SWITCH_RESUME_SHORTCUT 120f
         RESTORE_CONTEXT_AND_IRET 0x188
 
     .size reschedule_ipi_interrupt_handler, . - reschedule_ipi_interrupt_handler
@@ -332,6 +365,7 @@ global_asm!(
     restore_kernel_saved_context:
         endbr64
         mov rsp, rdi
+        COOP_SWITCH_RESUME_SHORTCUT 15f
         RESTORE_CONTEXT_AND_IRET 0x188
     .size restore_kernel_saved_context, . - restore_kernel_saved_context
 
@@ -373,33 +407,105 @@ global_asm!(
         mov [rsp + 0x198], rcx
         RESTORE_CONTEXT_AND_IRET 0x178
 13:
+        COOP_SWITCH_RESUME_SHORTCUT 130f
         RESTORE_CONTEXT_AND_IRET 0x188
     .size schedule_saved_user_context, . - schedule_saved_user_context
+
+    .global coop_switch_resume
+    .type coop_switch_resume, @function
+    coop_switch_resume:
+        endbr64
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+        pop rbp
+        ret
+    .size coop_switch_resume, . - coop_switch_resume
 
     .global software_schedule_trap
     .type software_schedule_trap, @function
     software_schedule_trap:
         endbr64
-        SOFTWARE_TRAP 1f
-    1:  ret
+        COOP_SWITCH_FRAME_SETUP
+        xor eax, eax
+        mov ecx, 8
+        mov rdi, r12
+        rep stosq
+        mov rdi, r12
+        call software_schedule_interrupt_dispatch
+        jmp fast_ipc_dispatch_tail
     .size software_schedule_trap, . - software_schedule_trap
 
     .global fast_ipc_call_schedule_trap
     .type fast_ipc_call_schedule_trap, @function
     fast_ipc_call_schedule_trap:
         endbr64
+        COOP_SWITCH_FRAME_SETUP
+        mov r13, rdi
+        mov r14, rsi
+        mov r15, rdx
+        mov rcx, r12
+        call direct_ipc_call_dispatch
+        cmp rdx, 1
+        jne 31f
+        jmp fast_ipc_dispatch_tail
+31:
+        mov r10, rdx
+        cld
+        xor eax, eax
+        mov ecx, 0x2f
+        mov rdi, r12
+        rep stosq
         movabs rax, {fast_ipc_call_schedule_tag}
-        SOFTWARE_TRAP 1f
-    1:  ret
+        movabs rcx, {fast_ipc_call_generic_tag}
+        cmp r10, 2
+        cmove rax, rcx
+        mov [r12 + 0x00], rax
+        mov [r12 + 0x18], r15
+        mov [r12 + 0x20], r14
+        mov [r12 + 0x28], r13
+        mov rdi, r12
+        call software_schedule_interrupt_dispatch
+        jmp fast_ipc_dispatch_tail
     .size fast_ipc_call_schedule_trap, . - fast_ipc_call_schedule_trap
 
     .global fast_ipc_reply_schedule_trap
     .type fast_ipc_reply_schedule_trap, @function
     fast_ipc_reply_schedule_trap:
         endbr64
+        COOP_SWITCH_FRAME_SETUP
+        mov r14, rdi
+        mov rbx, rsi
+        mov rbp, rdx
+        mov r13, rcx
+        mov r15, r8
+        mov r9, r12
+        call direct_ipc_reply_dispatch
+        cmp rdx, 1
+        jne 32f
+        jmp fast_ipc_dispatch_tail
+32:
+        mov r10, rdx
+        cld
+        xor eax, eax
+        mov ecx, 0x2f
+        mov rdi, r12
+        rep stosq
         movabs rax, {fast_ipc_reply_schedule_tag}
-        SOFTWARE_TRAP 1f
-    1:  ret
+        movabs rcx, {fast_ipc_reply_generic_tag}
+        cmp r10, 2
+        cmove rax, rcx
+        mov [r12 + 0x00], rax
+        mov [r12 + 0x10], r13
+        mov [r12 + 0x18], rbp
+        mov [r12 + 0x20], rbx
+        mov [r12 + 0x28], r14
+        mov [r12 + 0x38], r15
+        mov rdi, r12
+        call software_schedule_interrupt_dispatch
+        jmp fast_ipc_dispatch_tail
     .size fast_ipc_reply_schedule_trap, . - fast_ipc_reply_schedule_trap
 
     // Shared tail of the direct fast-IPC schedule: `rax` names the incoming
@@ -436,6 +542,7 @@ global_asm!(
         mov [rsp + 0x198], rcx
         RESTORE_CONTEXT_AND_IRET 0x178
 22:
+        COOP_SWITCH_RESUME_SHORTCUT 220f
         RESTORE_CONTEXT_AND_IRET 0x188
     .size fast_ipc_dispatch_tail, . - fast_ipc_dispatch_tail
 
@@ -638,7 +745,10 @@ global_asm!(
 mod tests {
     #[test]
     fn scheduler_commit_call_aligns_and_restores_incoming_rsp() {
-        let source = include_str!("interrupt_stubs.rs");
+        let source = include_str!("interrupt_stubs.rs")
+            .split_once("#[cfg(test)]")
+            .expect("interrupt_stubs test module")
+            .0;
         let contract = r#".macro COMMIT_CONTEXT_SWITCH
         // A kernel-frame pointer may be only 8-byte aligned. Preserve the
         // exact incoming frame in callee-saved r12 while establishing the
@@ -661,7 +771,10 @@ mod tests {
 
     #[test]
     fn direct_fast_ipc_schedule_uses_typed_dispatch_and_skips_full_zero_on_hit() {
-        let source = include_str!("interrupt_stubs.rs");
+        let source = include_str!("interrupt_stubs.rs")
+            .split_once("#[cfg(test)]")
+            .expect("interrupt_stubs test module")
+            .0;
         for (leaf, disp) in [
             ("fast_ipc_call_direct_schedule", "call direct_ipc_call_dispatch"),
             ("fast_ipc_reply_direct_schedule", "call direct_ipc_reply_dispatch"),
@@ -701,7 +814,10 @@ mod tests {
 
     #[test]
     fn queued_ipc_wait_uses_neutral_dispatch_and_never_returns_to_abandoned_frames() {
-        let source = include_str!("interrupt_stubs.rs");
+        let source = include_str!("interrupt_stubs.rs")
+            .split_once("#[cfg(test)]")
+            .expect("interrupt_stubs test module")
+            .0;
         let body = source.split("ipc_wait_direct_schedule:").nth(1).unwrap()
             .split(".size ipc_wait_direct_schedule").next().unwrap();
         let zero = body.find("rep stosq").expect("initialize every SavedContext word");
@@ -718,7 +834,10 @@ mod tests {
 
     #[test]
     fn saved_syscall_user_context_reuses_the_entry_frame() {
-        let source = include_str!("interrupt_stubs.rs");
+        let source = include_str!("interrupt_stubs.rs")
+            .split_once("#[cfg(test)]")
+            .expect("interrupt_stubs test module")
+            .0;
         let entry = source
             .split("schedule_saved_user_context:")
             .nth(1)
@@ -732,5 +851,60 @@ mod tests {
             !entry.contains("SAVE_CONTEXT"),
             "saved syscall context must not duplicate its GPR/XMM image"
         );
+    }
+
+    #[test]
+    fn cooperative_schedule_stubs_avoid_xmm_save_and_all_kernel_returns_shortcut() {
+        let source = include_str!("interrupt_stubs.rs")
+            .split_once("#[cfg(test)]")
+            .expect("interrupt_stubs test module")
+            .0;
+        assert!(!source.contains(".macro SOFTWARE_TRAP"));
+        for (leaf, disp) in [
+            ("software_schedule_trap", "call software_schedule_interrupt_dispatch"),
+            ("fast_ipc_call_schedule_trap", "call direct_ipc_call_dispatch"),
+            ("fast_ipc_reply_schedule_trap", "call direct_ipc_reply_dispatch"),
+        ] {
+            let body = source
+                .split(alloc::format!("{leaf}:").as_str())
+                .nth(1)
+                .and_then(|rest| rest.split(alloc::format!(".size {leaf}").as_str()).next())
+                .expect("cooperative schedule leaf");
+            assert!(body.contains("COOP_SWITCH_FRAME_SETUP"));
+            assert!(body.contains(disp));
+            assert!(body.contains("jmp fast_ipc_dispatch_tail"));
+            assert!(!body.contains("SAVE_CONTEXT"));
+            assert!(!body.contains("iretq"));
+        }
+        let resume = source
+            .split("coop_switch_resume:")
+            .nth(1)
+            .and_then(|rest| rest.split(".size coop_switch_resume").next())
+            .expect("coop_switch_resume");
+        assert!(resume.trim_start().starts_with("endbr64"));
+        assert!(resume.contains("pop r15"));
+        assert!(resume.contains("pop rbp\n        ret"));
+        for path in [
+            "timer_interrupt_handler",
+            "rtc_scheduler_interrupt_handler",
+            "software_schedule_interrupt_handler",
+            "reschedule_ipi_interrupt_handler",
+            "restore_kernel_saved_context",
+            "schedule_saved_user_context",
+            "fast_ipc_dispatch_tail",
+        ] {
+            let body = source
+                .split(alloc::format!("{path}:").as_str())
+                .nth(1)
+                .and_then(|rest| rest.split(alloc::format!(".size {path}").as_str()).next())
+                .expect("kernel return path");
+            let shortcut = body
+                .find("COOP_SWITCH_RESUME_SHORTCUT")
+                .unwrap_or_else(|| panic!("{path} missing COOP_SWITCH_RESUME_SHORTCUT"));
+            let iret = body
+                .find("RESTORE_CONTEXT_AND_IRET 0x188")
+                .unwrap_or_else(|| panic!("{path} missing kernel IRET"));
+            assert!(shortcut < iret, "{path} must check cooperative resume before IRET");
+        }
     }
 }
