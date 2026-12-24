@@ -78,7 +78,10 @@ const GPU_PROVIDER_HEALTH_INTERVAL: Duration = Duration::from_millis(100);
 // vblank-paced pipeline (66.7 Hz submit vs. ~60 Hz flip) saturate its queue
 // and trip a 50 ms limit a few seconds after activation. A dead DVM is
 // reported by the kernel as ENODEV; this only catches a silent stall.
+
+// timing(expiry): bound silent DVM completion stalls without tripping on transient virglrenderer contention.
 const GPU_COMPLETION_TIMEOUT: Duration = Duration::from_millis(2000);
+
 // timing(expiry): after the completion deadline elapsed, re-query a stalled DVM
 // at the kernel's own re-doorbell interval (1 s) instead of spinning on an
 // already-expired deadline. A healthy completion is woken by the GPU control

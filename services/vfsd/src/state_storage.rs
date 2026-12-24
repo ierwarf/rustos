@@ -329,6 +329,18 @@ enum DirtyWriteMapDelta {
     Remove,
 }
 
+/// Drains all Ring 0 dirty pages while the caller already holds `DRAIN_GATE`
+/// and does not hold [`lock_vfs_storage`].
+pub(super) fn drain_dirty_all_with_gate_held(staging: &mut Vec<u8>) -> Result<(), i32> {
+    if !dirty_drain_might_have_pages() {
+        return Ok(());
+    }
+    let retired_before = DIRTY_RETIRE_SEQ.load(core::sync::atomic::Ordering::Acquire);
+    clean_cache::drain_dirty(0, 0, false, staging, flush_dirty_batch_unlocked)?;
+    record_dirty_drain_verified(retired_before);
+    Ok(())
+}
+
 /// Drains all Ring 0 dirty pages without holding [`lock_vfs_storage`] across
 /// broker syscalls (`OP_DRAIN_DIRTY` / `OP_ACK_DIRTY`) or storage writeback.
 /// Serialized by `DRAIN_GATE` so two drains can never reorder writes to the
@@ -338,13 +350,7 @@ pub(super) fn drain_dirty_all_unlocked(staging: &mut Vec<u8>) -> Result<(), i32>
         return Ok(());
     }
     let _drain = storage_owner::lock_drain_gate();
-    if !dirty_drain_might_have_pages() {
-        return Ok(());
-    }
-    let retired_before = DIRTY_RETIRE_SEQ.load(core::sync::atomic::Ordering::Acquire);
-    clean_cache::drain_dirty(0, 0, false, staging, flush_dirty_batch_unlocked)?;
-    record_dirty_drain_verified(retired_before);
-    Ok(())
+    drain_dirty_all_with_gate_held(staging)
 }
 
 /// Flushes shared-mapping dirty pages for `object_id` without holding
@@ -4764,6 +4770,11 @@ impl VfsStorage {
             if rel_path.is_empty() {
                 return err_outcome(EBUSY);
             }
+            // Drop `VFS_STORAGE` before draining all dirty pages so unrelated
+            // lookups and cold faults do not stall behind writeback.
+            if !drain_held && dirty_drain_might_have_pages() {
+                return None;
+            }
             match self.try_drain_dirty_all(false, drain_held) {
                 Ok(true) => {}
                 Ok(false) => return None,
@@ -4950,12 +4961,10 @@ impl VfsStorage {
         // FAT 8.3 aliases are distinct vfsd path keys. A path-only drain
         // could miss dirty data for the same directory entry, so keep the
         // global writeback barrier until rename can fence physical identities.
+        // Drop `VFS_STORAGE` before draining all dirty pages so unrelated
+        // lookups and cold faults do not stall behind writeback.
         if !drain_held && dirty_drain_might_have_pages() {
-            match self.try_drain_dirty_all(false, false) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(errno) => return err_outcome(errno),
-            }
+            return None;
         }
         let rms = old.read_map_source.as_ref();
         if open_fat_rename {

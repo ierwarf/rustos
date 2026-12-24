@@ -16,16 +16,16 @@ and kernel-side compat timers.
 | initd | 7 | 9 | 2 | 9 | 9 |
 | inputd | 4 | 2 | 4 | 3 | 7 |
 | loaderd | 0 | 0 | 1 | 0 | 1 |
-| netd | 3 | 16 | 2 | 8 | 13 |
+| netd | 6 | 17 | 5 | 8 | 20 |
 | pagerd | 7 | 0 | 3 | 2 | 8 |
 | rootd | 8 | 0 | 15 | 12 | 11 |
 | runtimed | 4 | 12 | 5 | 1 | 20 |
 | rustos-svc-runtime | 6 | 0 | 3 | 0 | 9 |
 | storaged | 5 | 2 | 4 | 0 | 11 |
 | syscalld | 2 | 0 | 1 | 0 | 3 |
-| uiserver | 19 | 56 | 13 | 49 | 39 |
+| uiserver | 19 | 56 | 13 | 48 | 40 |
 | vfsd | 3 | 0 | 19 | 1 | 21 |
-| **total** | 71 | 101 | 73 | 89 | 156 |
+| **total** | 74 | 102 | 76 | 88 | 164 |
 
 ## Justified sites
 
@@ -61,18 +61,25 @@ and kernel-side compat timers.
 | `services/inputd/src/service_loop.rs:26` | literal | backoff |
 | `services/inputd/src/service_loop.rs:85` | sleep | backoff |
 | `services/loaderd/src/snapshot_client.rs:303` | const | backoff |
-| `services/netd/src/inet_datagram.rs:96` | literal | pace |
+| `services/netd/src/close_ring.rs:35` | const | park |
+| `services/netd/src/close_ring.rs:39` | literal | backoff |
+| `services/netd/src/close_ring.rs:41` | const | backoff |
+| `services/netd/src/close_ring.rs:257` | sleep | backoff |
+| `services/netd/src/close_ring.rs:260` | sleep | backoff |
+| `services/netd/src/close_ring.rs:288` | sleep | backoff |
+| `services/netd/src/inet_datagram.rs:99` | literal | pace |
 | `services/netd/src/inet_stack.rs:805` | literal | hardware |
-| `services/netd/src/inet_stack.rs:1498` | literal | pace |
-| `services/netd/src/inet_stack.rs:1571` | sleep | pace |
-| `services/netd/src/main.rs:131` | literal | backoff |
-| `services/netd/src/main.rs:222` | literal | hardware |
+| `services/netd/src/inet_stack.rs:1528` | literal | pace |
+| `services/netd/src/inet_stack.rs:1604` | sleep | pace |
+| `services/netd/src/main.rs:132` | literal | backoff |
+| `services/netd/src/main.rs:223` | literal | hardware |
 | `services/netd/src/provider_accounting.rs:32` | literal | backoff |
-| `services/netd/src/provider_accounting.rs:189` | literal | backoff |
-| `services/netd/src/provider_accounting.rs:191` | literal | backoff |
-| `services/netd/src/service_loop.rs:124` | sleep | heartbeat |
-| `services/netd/src/service_loop.rs:172` | literal | pace |
-| `services/netd/src/service_loop.rs:890` | sleep | backoff |
+| `services/netd/src/provider_accounting.rs:212` | literal | backoff |
+| `services/netd/src/provider_accounting.rs:214` | literal | backoff |
+| `services/netd/src/service_loop.rs:127` | sleep | heartbeat |
+| `services/netd/src/service_loop.rs:175` | literal | pace |
+| `services/netd/src/service_loop.rs:893` | sleep | backoff |
+| `services/netd/src/socket_info.rs:387` | const | backoff |
 | `services/netd/src/socket_trace.rs:23` | const | pace |
 | `services/pagerd/src/library_warm/lane.rs:84` | sleep | backoff |
 | `services/pagerd/src/main.rs:463` | const | pace |
@@ -93,7 +100,7 @@ and kernel-side compat timers.
 | `services/rootd/src/main.rs:3139` | sleep | backoff |
 | `services/rootd/src/pressure_gate.rs:34` | const | expiry |
 | `services/rootd/src/pressure_gate.rs:41` | const | heartbeat |
-| `services/runtimed/src/dbus.rs:1635` | sleep | backoff |
+| `services/runtimed/src/dbus.rs:1648` | sleep | backoff |
 | `services/runtimed/src/heartbeat.rs:17` | literal | heartbeat |
 | `services/runtimed/src/heartbeat.rs:58` | literal | heartbeat |
 | `services/runtimed/src/heartbeat.rs:66` | sleep | heartbeat |
@@ -139,10 +146,11 @@ and kernel-side compat timers.
 | `services/uiserver/src/app/launch.rs:238` | sleep | backoff |
 | `services/uiserver/src/app/runtime.rs:342` | sleep | backoff |
 | `services/uiserver/src/app/runtime.rs:359` | sleep | backoff |
-| `services/uiserver/src/gpu_runtime.rs:86` | literal | expiry |
-| `services/uiserver/src/gpu_runtime.rs:109` | sleep | backoff |
-| `services/uiserver/src/gpu_runtime.rs:126` | literal | pace |
-| `services/uiserver/src/gpu_runtime.rs:646` | sleep | backoff |
+| `services/uiserver/src/gpu_runtime.rs:83` | literal | expiry |
+| `services/uiserver/src/gpu_runtime.rs:89` | literal | expiry |
+| `services/uiserver/src/gpu_runtime.rs:112` | sleep | backoff |
+| `services/uiserver/src/gpu_runtime.rs:129` | literal | pace |
+| `services/uiserver/src/gpu_runtime.rs:649` | sleep | backoff |
 | `services/uiserver/src/input_evidence.rs:13` | literal | expiry |
 | `services/uiserver/src/input_evidence.rs:34` | sleep | backoff |
 | `services/uiserver/src/input_loop.rs:24` | literal | heartbeat |

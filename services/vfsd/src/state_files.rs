@@ -2017,6 +2017,15 @@ impl VfsState {
             None => {
                 drop(storage);
                 let _drain = storage_owner::lock_drain_gate();
+                if remove_dir {
+                    let mut staging = Vec::new();
+                    if let Err(errno) =
+                        super::state_storage::drain_dirty_all_with_gate_held(&mut staging)
+                    {
+                        response.status = errno;
+                        return;
+                    }
+                }
                 storage = lock_vfs_storage();
                 // Dropping storage invalidated the parent/sticky check, the
                 // socket rollback identity check, and the inotify context.
@@ -2444,6 +2453,13 @@ impl VfsState {
                 None => {
                     drop(storage);
                     let _drain = storage_owner::lock_drain_gate();
+                    let mut staging = Vec::new();
+                    if let Err(errno) =
+                        super::state_storage::drain_dirty_all_with_gate_held(&mut staging)
+                    {
+                        response.status = errno;
+                        return;
+                    }
                     storage = lock_vfs_storage();
                     // Dropping storage invalidated the permission check and
                     // the observed victim. Recheck under the mutation gate.
