@@ -58,6 +58,7 @@ const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
 const ENOBUFS: i64 = 105;
 const ENOMEM: i64 = 12;
+const EBUSY: i64 = 16;
 const EEXIST: i64 = 17;
 const ENODEV: i64 = 19;
 const EINVAL: i64 = 22;
@@ -294,6 +295,15 @@ const EXEC_UPLOAD_DEPTH: usize = 4;
 /// response with the provider staging the next. Uses the same bounded credit
 /// footprint as the transmit path; no new operation or wire capability.
 const EXEC_READBACK_DEPTH: usize = 4;
+/// Maximum asynchronous `EXECBUFFER` fences kept in flight per open render
+/// file, keeping per-context scoreboard usage well below the 256-entry cap.
+const MAX_IN_FLIGHT_EXECS: usize = 8;
+
+struct PendingExec {
+    ticket: u64,
+    generation: u64,
+    handles: Vec<u32>,
+}
 
 struct ExecShadowChunk {
     shadow: Shadow,
@@ -331,6 +341,7 @@ struct Inner {
     submit_window_count: u32,
     next_map_offset: u64,
     objects: BTreeMap<u32, BufferObject>,
+    pending_execs: VecDeque<PendingExec>,
 }
 
 impl Inner {
@@ -440,6 +451,7 @@ impl RenderFile {
                 submit_window_count: 0,
                 next_map_offset: PAGE,
                 objects: BTreeMap::new(),
+                pending_execs: VecDeque::new(),
             }),
             profile: spin::Mutex::new(profile::Profile::default()),
         }
@@ -670,11 +682,125 @@ fn ioctl_get_cap(arg: u64) -> Result<u64, DeviceSysopError> {
 
 impl RenderFile {
     fn lose(&self, faulted: bool) {
-        let mut inner = self.inner.lock();
-        inner.lost = true;
-        if faulted {
-            inner.faulted = true;
+        let pending = {
+            let mut inner = self.inner.lock();
+            inner.lost = true;
+            if faulted {
+                inner.faulted = true;
+            }
+            core::mem::take(&mut inner.pending_execs)
+        };
+        for exec in pending {
+            gpu_rpc::fence_release(exec.ticket);
         }
+    }
+
+    /// Waits for one issued `EXECBUFFER` fence, records blocking fence time,
+    /// and marks the context lost (releasing any remaining pending fences) on
+    /// GPU fault, timeout, or provider loss.
+    fn wait_exec_fence(
+        &self,
+        expected_generation: u64,
+        ticket: u64,
+    ) -> Result<u64, DeviceSysopError> {
+        let fence_started_ns = now_ns();
+        let status = gpu_rpc::fence_wait_for_generation(
+            expected_generation,
+            ticket,
+            FENCE_TIMEOUT_NANOS,
+        );
+        if status.is_err() {
+            gpu_rpc::fence_release(ticket);
+        }
+        match status {
+            Ok(0) => {
+                let fence_timestamp_ns = now_ns();
+                self.profile.lock().record_fence(fence_timestamp_ns.saturating_sub(fence_started_ns));
+                Ok(fence_timestamp_ns)
+            }
+            Ok(failed) => {
+                self.lose(true);
+                Err(errno(i64::from(failed).saturating_abs()))
+            }
+            Err(error) => {
+                self.lose(!matches!(error, gpu_rpc::GpuRpcError::Unavailable));
+                Err(rpc_error(error))
+            }
+        }
+    }
+
+    /// Non-blockingly retires any already-signaled `EXECBUFFER` fences from
+    /// the front of the per-file FIFO queue.
+    fn reap_completed_execs(&self) -> Result<(), DeviceSysopError> {
+        loop {
+            let front = {
+                let inner = self.inner.lock();
+                inner.pending_execs.front().map(|exec| (exec.generation, exec.ticket))
+            };
+            let Some((generation, ticket)) = front else {
+                return Ok(());
+            };
+            match gpu_rpc::fence_poll_for_generation(generation, ticket) {
+                Ok(None) => return Ok(()),
+                Ok(Some(0)) => {
+                    let _ = self.inner.lock().pending_execs.pop_front();
+                }
+                Ok(Some(failed)) => {
+                    let _ = self.inner.lock().pending_execs.pop_front();
+                    self.lose(true);
+                    return Err(errno(i64::from(failed).saturating_abs()));
+                }
+                Err(error) => {
+                    let _ = self.inner.lock().pending_execs.pop_front();
+                    gpu_rpc::fence_release(ticket);
+                    self.lose(!matches!(error, gpu_rpc::GpuRpcError::Unavailable));
+                    return Err(rpc_error(error));
+                }
+            }
+        }
+    }
+
+    fn drain_pending_exec_count(&self, count: usize) -> Result<(), DeviceSysopError> {
+        for _ in 0..count {
+            let next = self.inner.lock().pending_execs.pop_front();
+            let Some(exec) = next else { break };
+            self.wait_exec_fence(exec.generation, exec.ticket)?;
+        }
+        Ok(())
+    }
+
+    fn drain_pending_execs_for_handles(&self, handles: &[u32]) -> Result<bool, DeviceSysopError> {
+        self.reap_completed_execs()?;
+        if handles.is_empty() {
+            return Ok(false);
+        }
+        let drain_count = {
+            let inner = self.inner.lock();
+            inner
+                .pending_execs
+                .iter()
+                .rposition(|exec| exec.handles.iter().any(|h| handles.contains(h)))
+                .map(|idx| idx + 1)
+                .unwrap_or(0)
+        };
+        if drain_count == 0 {
+            return Ok(false);
+        }
+        self.drain_pending_exec_count(drain_count)?;
+        Ok(true)
+    }
+
+    fn drain_pending_execs_for_handle(&self, handle: u32) -> Result<bool, DeviceSysopError> {
+        self.drain_pending_execs_for_handles(&[handle])
+    }
+
+    fn drain_all_pending_execs(&self) -> Result<(), DeviceSysopError> {
+        self.reap_completed_execs()?;
+        let count = self.inner.lock().pending_execs.len();
+        if count != 0 {
+            self.drain_pending_exec_count(count)?;
+        }
+        Ok(())
     }
 
     /// One channel call under the enclosing ioctl's operation ownership.
@@ -1053,6 +1179,18 @@ impl RenderFile {
     /// goes first so no later ioctl can name it; user mappings keep the shadow
     /// memory alive through their own mapping holds.
     fn destroy_object(&self, handle: u32) -> Result<(), DeviceSysopError> {
+        let (exists, lost_before) = {
+            let inner = self.inner.lock();
+            (inner.objects.contains_key(&handle), inner.lost)
+        };
+        if !exists {
+            return Err(errno(EINVAL));
+        }
+        if !lost_before {
+            // If draining observes a GPU fault, `lose()` marks `inner.lost = true`
+            // so the local object cleanup below still frees accounting cleanly.
+            let _ = self.drain_pending_execs_for_handle(handle);
+        }
         let (object, lost) = {
             let mut inner = self.inner.lock();
             let object = inner.objects.remove(&handle).ok_or(errno(EINVAL))?;
@@ -1086,6 +1224,7 @@ impl RenderFile {
             object.shared_prime = true;
             object.clone()
         };
+        self.drain_pending_execs_for_handle(req.handle)?;
         let mut args = [0; 12];
         args[0] = u64::from(req.handle);
         args[1] = u64::from(req.flags);
@@ -1254,6 +1393,8 @@ impl RenderFile {
             backing.add_seals((linux_abi::F_SEAL_SHRINK | linux_abi::F_SEAL_GROW | linux_abi::F_SEAL_SEAL) as u32)
                 .map_err(|err| errno(backing_errno(err)))?;
             let shadow = Shadow { backing, len };
+            // Ensure any in-flight GPU writes to `handle` complete before initial download.
+            self.drain_pending_execs_for_handle(handle)?;
             // A failed download must not publish a successful zero-filled MAP.
             self.sync_shadow(handle, &shadow)?;
             self.profile.lock().record_shadow_sync(len);
@@ -1545,8 +1686,24 @@ impl RenderFile {
 
     fn wait(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let wait = read_current_struct::<VirtgpuWait>(arg)?;
-        if wait.flags & !VIRTGPU_WAIT_NOWAIT != 0 || !self.inner.lock().objects.contains_key(&wait.handle) {
+        if wait.flags & !VIRTGPU_WAIT_NOWAIT != 0 {
             return Err(errno(EINVAL));
+        }
+        let shared_prime = {
+            let inner = self.inner.lock();
+            let object = inner.objects.get(&wait.handle).ok_or(errno(EINVAL))?;
+            object.shared_prime || object.bind.is_none()
+        };
+        if wait.flags & VIRTGPU_WAIT_NOWAIT != 0 {
+            self.reap_completed_execs()?;
+            if self.inner.lock().pending_execs.iter().any(|exec| exec.handles.contains(&wait.handle)) {
+                return Err(errno(EBUSY));
+            }
+        } else {
+            let drained = self.drain_pending_execs_for_handle(wait.handle)?;
+            if drained && !shared_prime {
+                return Ok(0);
+            }
         }
         let mut args = [0; 12];
         args[0] = u64::from(wait.handle);
@@ -1567,6 +1724,7 @@ impl RenderFile {
         let object = self.inner.lock().objects.get(&transfer.bo_handle).cloned().ok_or(errno(EINVAL))?;
         let bytes = transfer_extent(&object, &transfer)?;
         let shadow = self.ensure_shadow(process_id, transfer.bo_handle)?;
+        self.drain_pending_execs_for_handle(transfer.bo_handle)?;
         let base = u64::from(transfer.offset);
         let chunk = u64::from(wire::DVM_GPU_RPC_TRANSPORT_SLOT_BYTES);
         let mut args = [0u64; 12];
@@ -1696,6 +1854,12 @@ impl RenderFile {
         args[2] = u64::from((exec.flags & !VIRTGPU_EXECBUF_FENCE_FD_IN) | VIRTGPU_EXECBUF_FENCE_FD_OUT);
         args[3] = u64::from(exec.ring_idx);
 
+        // Reap finished fences and enforce per-context depth before claiming
+        // any upload transport slots, so fence waits never hold RPC credits.
+        self.reap_completed_execs()?;
+        if self.inner.lock().pending_execs.len() >= MAX_IN_FLIGHT_EXECS {
+            self.drain_pending_exec_count(1)?;
+        }
         let mut staged = Vec::new();
         let mut in_flight = VecDeque::new();
         let stage_started_ns = now_ns();
@@ -1703,6 +1867,14 @@ impl RenderFile {
         if !mapped.is_empty() {
             let listed_meta: Vec<exec_sync::Listed> = mapped.iter().map(|(_, _, meta)| *meta).collect();
             let plan = exec_sync::plan(&payload[..exec.size as usize], &listed_meta, &known);
+            // Any mapped BO whose DVM staging pages are about to be overwritten
+            // must finish prior in-flight GPU reads first.
+            let upload_handles: Vec<u32> = mapped
+                .iter()
+                .zip(plan.iter())
+                .filter_map(|((handle, _, _), sync)| (!sync.upload.is_empty()).then_some(*handle))
+                .collect();
+            self.drain_pending_execs_for_handles(&upload_handles)?;
             let mut uploaded = 0;
             let mut whole = 0;
             for ((handle, shadow, meta), sync) in mapped.iter().zip(plan.iter()) {
@@ -1776,27 +1948,34 @@ impl RenderFile {
             return Err(errno(EIO));
         }
         let expected_generation = self.inner.lock().provider_generation.unwrap_or(0);
-        let status = gpu_rpc::fence_wait_for_generation(
-            expected_generation,
-            reply.ticket,
-            FENCE_TIMEOUT_NANOS,
-        );
-        if status.is_err() {
-            gpu_rpc::fence_release(reply.ticket);
-        }
-        match status {
-            Ok(0) => {}
-            Ok(failed) => {
-                self.lose(true);
-                return Err(errno(i64::from(failed).saturating_abs()));
+        // Asynchronous submission is safe whenever the caller did not ask for
+        // an already-signaled out-fence fd and no shadow readback is staged.
+        // Dependent ioctls (WAIT, TRANSFER, overlapping shadow upload,
+        // PRIME_EXPORT, GEM_CLOSE) drain matching fences before touching DVM state.
+        let must_sync = (exec.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0) || !staged.is_empty();
+        if !must_sync {
+            let queued = {
+                let mut inner = self.inner.lock();
+                if inner.pending_execs.try_reserve(1).is_ok() {
+                    inner.pending_execs.push_back(PendingExec {
+                        ticket: reply.ticket,
+                        generation: expected_generation,
+                        handles: listed,
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if queued {
+                self.profile.lock().record_exec_phase(profile::ExecPhase::Publish, 0);
+                return Ok(0);
             }
-            Err(error) => {
-                self.lose(!matches!(error, gpu_rpc::GpuRpcError::Unavailable));
-                return Err(rpc_error(error));
-            }
         }
-        let fence_timestamp_ns = now_ns();
-        self.profile.lock().record_fence(fence_timestamp_ns.saturating_sub(fence_started_ns));
+        let fence_timestamp_ns = self.wait_exec_fence(expected_generation, reply.ticket)?;
+        // Per-context EXECBUFFERs complete in FIFO order; retire any older
+        // pending entries now that a newer fence on this context has signaled.
+        self.drain_all_pending_execs()?;
         // Publish actual provider changes, not the original upload. An
         // independent CPU write after staging belongs to the next submission.
         let publish_result = self.readback_exec_shadows(&staged);

@@ -471,6 +471,13 @@ pub mod gpu_rpc {
         crate::io::dvm_gpu_rpc::pause();
     }
 
+    pub fn fence_poll_for_generation(
+        expected_generation: u64,
+        ticket: u64,
+    ) -> Result<Option<i32>, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::fence_poll_for_generation(expected_generation, ticket)
+    }
+
     pub fn fence_wait_for_generation(
         expected_generation: u64,
         ticket: u64,

@@ -1411,6 +1411,16 @@ impl Inner {
     }
 }
 
+/// Poll whether `ticket`'s fence has already signaled without blocking.
+/// Returns `Ok(None)` while still pending; atomically retires the scoreboard
+/// entry before returning `Ok(Some(status))`.
+pub(crate) fn fence_poll_for_generation(
+    expected_generation: u64,
+    ticket: u64,
+) -> Result<Option<i32>, GpuRpcError> {
+    fence_status_take(expected_generation, ticket)
+}
+
 /// Wait until the fence signals, `timeout_nanos` passes, or the provider
 /// leaves `expected_generation` (crash/restart). Retires the signaled entry
 /// atomically before returning `Ok`.
