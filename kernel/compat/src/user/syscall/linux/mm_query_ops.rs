@@ -342,7 +342,8 @@ pub(super) fn syscall_linux_mincore(start: u64, len: u64, vec_ptr: u64) -> u64 {
                 }
             }
             if valid > 0 {
-                write_user_bytes(vec_ptr + done as u64, &buf[..valid])?;
+                let dst = vec_ptr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+                write_user_bytes(dst, &buf[..valid])?;
             }
             if hole {
                 return Err(LINUX_ENOMEM);

@@ -944,7 +944,10 @@ pub fn syscall_linux_clone3(frame: &SyscallFrame) -> u64 {
         while offset < requested_size {
             let mut tail = [0_u8; 64];
             let len = (requested_size - offset).min(tail.len());
-            if let Err(errno) = read_user_bytes(frame.rdi + offset as u64, &mut tail[..len]) {
+            let Some(tail_ptr) = frame.rdi.checked_add(offset as u64) else {
+                return linux_errno(LINUX_EFAULT);
+            };
+            if let Err(errno) = read_user_bytes(tail_ptr, &mut tail[..len]) {
                 return linux_errno(errno);
             }
             if tail[..len].iter().any(|&byte| byte != 0) {

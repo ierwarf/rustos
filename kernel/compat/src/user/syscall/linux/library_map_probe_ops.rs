@@ -74,7 +74,11 @@ fn frames(args: &RustosLibraryMapProbeArgs) -> LinuxResult<()> {
         return Err(LINUX_EPERM);
     }
     for (index, frame) in out.iter().take(args.count as usize).enumerate() {
-        write_user_struct(args.out_ptr + index as u64 * 16, frame)?;
+        let dst = (index as u64)
+            .checked_mul(16)
+            .and_then(|off| args.out_ptr.checked_add(off))
+            .ok_or(LINUX_EFAULT)?;
+        write_user_struct(dst, frame)?;
     }
     Ok(())
 }

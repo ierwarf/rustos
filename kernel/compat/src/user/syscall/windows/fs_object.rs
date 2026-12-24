@@ -12,11 +12,12 @@ use rustos_user_abi::windows::{
     PAGE_SIZE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_HANDLE, STATUS_NOT_A_REPARSE_POINT,
     STATUS_ACCESS_DENIED, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_NO_MORE_FILES,
-    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, WIN32_EVENT_HANDLE_BASE,
-    WIN32_FD_HANDLE_BASE, WIN32_JOB_HANDLE_BASE, WIN32_KEY_HANDLE_BASE, WIN32_MUTANT_HANDLE_BASE,
-    WIN32_OBJ_DIR_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE, WIN32_SECTION_HANDLE_BASE,
-    WIN32_IOCP_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE, WIN32_SYMLINK_HANDLE_BASE,
-    WIN32_THREAD_HANDLE_BASE, WIN32_TIMER_HANDLE_BASE,
+    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, WIN32_AFD_HANDLE_BASE,
+    WIN32_EVENT_HANDLE_BASE, WIN32_FD_HANDLE_BASE, WIN32_JOB_HANDLE_BASE, WIN32_KEY_HANDLE_BASE,
+    WIN32_MUTANT_HANDLE_BASE, WIN32_OBJ_DIR_HANDLE_BASE, WIN32_PROCESS_HANDLE_BASE,
+    WIN32_SECTION_HANDLE_BASE, WIN32_IOCP_HANDLE_BASE, WIN32_SEMAPHORE_HANDLE_BASE,
+    WIN32_SYMLINK_HANDLE_BASE, WIN32_THREAD_HANDLE_BASE, WIN32_TIMER_HANDLE_BASE,
+    WIN32_TOKEN_HANDLE_BASE,
 };
 
 use super::super::SyscallFrame;
@@ -519,9 +520,11 @@ pub(super) fn nt_query_object(frame: &SyscallFrame) -> u64 {
                 "Key"
             } else if (WIN32_OBJ_DIR_HANDLE_BASE..WIN32_SYMLINK_HANDLE_BASE).contains(&handle) {
                 "Directory"
-            } else if (WIN32_SYMLINK_HANDLE_BASE..).contains(&handle) {
+            } else if (WIN32_SYMLINK_HANDLE_BASE..WIN32_AFD_HANDLE_BASE).contains(&handle) {
                 "SymbolicLink"
-            } else if (WIN32_SECTION_HANDLE_BASE..WIN32_EVENT_HANDLE_BASE).contains(&handle) {
+            } else if (WIN32_TOKEN_HANDLE_BASE..WIN32_EVENT_HANDLE_BASE).contains(&handle) {
+                "Token"
+            } else if (WIN32_SECTION_HANDLE_BASE..WIN32_TOKEN_HANDLE_BASE).contains(&handle) {
                 "Section"
             } else {
                 "File"
@@ -538,7 +541,9 @@ pub(super) fn nt_query_object(frame: &SyscallFrame) -> u64 {
             if length < needed || info_ptr == 0 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let str_va = info_ptr + header as u64;
+            let Some(str_va) = info_ptr.checked_add(header as u64) else {
+                return STATUS_INVALID_PARAMETER;
+            };
             let mut buf = vec![0_u8; needed];
             buf[0..2].copy_from_slice(&(u16_bytes.len() as u16).to_le_bytes());
             buf[2..4].copy_from_slice(&((u16_bytes.len() + 2) as u16).to_le_bytes());

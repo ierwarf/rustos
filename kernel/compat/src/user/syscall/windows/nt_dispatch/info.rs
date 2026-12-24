@@ -286,7 +286,10 @@ pub(super) fn nt_query_firmware_table_information(buf_ptr: u64, buf_len: u64, re
     if buf_len < needed {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if usermem::write_current_user_bytes(buf_ptr + HEADER_SIZE, payload).is_err() {
+    let Some(payload_ptr) = buf_ptr.checked_add(HEADER_SIZE) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if usermem::write_current_user_bytes(payload_ptr, payload).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
     STATUS_SUCCESS
@@ -396,8 +399,8 @@ pub(super) fn process_vm_counters(length: u64) -> Option<Vec<u8>> {
     let (virtual_size, committed) = multitask::with_current_user_process_state_mut(|_, _, st| {
         st.win32_objects().vmas.iter().fold((0_u64, 0_u64), |(total, committed), view| {
             (
-                total + view.size,
-                committed + if view.state == MEM_COMMIT as u32 { view.size } else { 0 },
+                total.saturating_add(view.size),
+                committed.saturating_add(if view.state == MEM_COMMIT as u32 { view.size } else { 0 }),
             )
         })
     })?;
@@ -688,7 +691,10 @@ pub(super) fn nt_set_information_process(
         } else {
             return STATUS_INFO_LENGTH_MISMATCH;
         };
-        let Ok(reserve_size) = read_user_u64(info_ptr + info_off) else {
+        let Some(reserve_ptr) = info_ptr.checked_add(info_off) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Ok(reserve_size) = read_user_u64(reserve_ptr) else {
             return STATUS_INVALID_PARAMETER;
         };
         if reserve_size == 0 {
@@ -700,7 +706,10 @@ pub(super) fn nt_set_information_process(
         let Ok(stack_base) = alloc_win32_private_range(aligned, PAGE_READWRITE, false, false) else {
             return STATUS_NO_MEMORY;
         };
-        if write_user_u64(info_ptr + info_off + 16, stack_base) != STATUS_SUCCESS {
+        let Some(stack_base_ptr) = reserve_ptr.checked_add(16) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if write_user_u64(stack_base_ptr, stack_base) != STATUS_SUCCESS {
             return STATUS_INVALID_PARAMETER;
         }
         return STATUS_SUCCESS;
@@ -912,15 +921,27 @@ pub(super) fn zero_tls_cell(index: u32) -> u64 {
     }
     for teb in tebs.into_iter().filter(|teb| *teb != 0) {
         let slot = if index < 64 {
-            teb + TEB_TLS_SLOTS + u64::from(index) * 8
+            let Some(addr) = teb
+                .checked_add(TEB_TLS_SLOTS)
+                .and_then(|base| base.checked_add(u64::from(index) * 8))
+            else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            addr
         } else {
-            let Ok(expansion) = read_user_u64(teb + TEB_TLS_EXPANSION_SLOTS) else {
+            let Some(exp_ptr) = teb.checked_add(TEB_TLS_EXPANSION_SLOTS) else {
+                continue;
+            };
+            let Ok(expansion) = read_user_u64(exp_ptr) else {
                 continue;
             };
             if expansion == 0 {
                 continue;
             }
-            expansion + u64::from(index - 64) * 8
+            let Some(addr) = expansion.checked_add(u64::from(index - 64) * 8) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            addr
         };
         if usermem::write_current_user_bytes(slot, &0_u64.to_le_bytes()).is_err() {
             return STATUS_INVALID_PARAMETER;

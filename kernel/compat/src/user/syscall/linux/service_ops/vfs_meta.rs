@@ -2220,7 +2220,10 @@ fn read_udp_sockaddr(addr_ptr: u64, addr_len: u64, buf: &mut [u8; 28]) -> Option
         return Some(Ok(16));
     }
     if family == linux_abi::AF_INET6 && raw_len >= 28 {
-        if let Err(errno) = read_user_bytes_as(addr_ptr + 16, &mut buf[16..28]) {
+        let Some(tail_ptr) = addr_ptr.checked_add(16) else {
+            return Some(Err(LINUX_EFAULT));
+        };
+        if let Err(errno) = read_user_bytes_as(tail_ptr, &mut buf[16..28]) {
             return Some(Err(errno));
         }
         return Some(Ok(28));

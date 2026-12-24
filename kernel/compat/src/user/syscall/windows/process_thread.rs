@@ -637,7 +637,11 @@ pub(super) fn nt_read_or_write_virtual_memory(frame: &SyscallFrame, is_write: bo
         return STATUS_INVALID_PARAMETER;
     }
     if num_bytes > 0 {
-        let mut tmp = vec![0_u8; num_bytes];
+        let mut tmp = Vec::new();
+        if tmp.try_reserve_exact(num_bytes).is_err() {
+            return STATUS_NO_MEMORY;
+        }
+        tmp.resize(num_bytes, 0);
         if is_write {
             if usermem::copy_from_current_user_exact(buf_ptr, &mut tmp).is_err()
                 || usermem::write_current_user_bytes(base_addr, &tmp).is_err()
@@ -2273,7 +2277,9 @@ pub(super) fn nt_create_user_process(frame: &SyscallFrame) -> u64 {
     }
     if create_info_ptr != 0 {
         // PS_CREATE_INFO.State = PsCreateSuccess (0) at offset 8.
-        let _ = write_user_u32_checked(create_info_ptr + 8, 0);
+        if let Some(state_ptr) = create_info_ptr.checked_add(8) {
+            let _ = write_user_u32_checked(state_ptr, 0);
+        }
     }
 
     if !create_suspended {
