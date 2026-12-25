@@ -190,7 +190,9 @@ fn serve(endpoint: u64, worker_slot: usize) {
             let mut sender_tid = 0;
             let received = {
                 #[cfg(not(test))]
-                let buf = library_workers::control_scratch(worker_slot);
+                let mut scratch_guard = library_workers::borrow_control_scratch(worker_slot);
+                #[cfg(not(test))]
+                let buf = scratch_guard.as_bytes_mut();
                 #[cfg(test)]
                 let mut local = [0_u8; IPC_MAX_INLINE_BYTES];
                 #[cfg(test)]
@@ -484,17 +486,21 @@ mod library_workers {
         custody: Custody,
     }
     // The coordinator alone owns the manifest and custody across all retries.
-    static mut STACK: Stack = Stack([0; STACK_BYTES]);
-    static mut BUFFERS: Buffers = Buffers {
-        io: WarmIo::EMPTY,
-        manifest: [0; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
-        custody: Custody::new(),
-    };
+    static STACK: rustos_svc_runtime::static_storage::ThreadStacks<1, STACK_BYTES> =
+        rustos_svc_runtime::static_storage::ThreadStacks::new();
+    static BUFFERS: rustos_svc_runtime::static_storage::SingleOwnerCell<Buffers> =
+        rustos_svc_runtime::static_storage::SingleOwnerCell::new(Buffers {
+            io: WarmIo::EMPTY,
+            manifest: [0; rustos_library_cache_policy::MAX_MANIFEST_BYTES],
+            custody: Custody::new(),
+        });
     // A single optional helper, spawned only by the coordinator. Neither
     // thread borrows any fault stack, wire, or control scratch.
     static HELPER: library_warm::WarmLane = library_warm::WarmLane::new();
-    static mut HELPER_STACK: Stack = Stack([0; STACK_BYTES]);
-    static mut HELPER_IO: WarmIo = WarmIo::EMPTY;
+    static HELPER_STACK: rustos_svc_runtime::static_storage::ThreadStacks<1, STACK_BYTES> =
+        rustos_svc_runtime::static_storage::ThreadStacks::new();
+    static HELPER_IO: rustos_svc_runtime::static_storage::SingleOwnerCell<WarmIo> =
+        rustos_svc_runtime::static_storage::SingleOwnerCell::new(WarmIo::EMPTY);
     static STARTED: AtomicBool = AtomicBool::new(false);
     static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
@@ -503,49 +509,56 @@ mod library_workers {
     pub(super) const EXTRA_FAULT_WORKERS: usize = pagerd::worker_gate::EXTRA_FAULT_WORKERS;
     pub(super) const FAULT_WORKER_SLOTS: usize = EXTRA_FAULT_WORKERS + 1;
     const FAULT_STACK_BYTES: usize = 32 * 1024;
-    #[repr(align(16))]
-    // LAYOUT: only the address of each worker stack is consumed by thread creation.
-    struct FaultStack(#[allow(dead_code)] [u8; FAULT_STACK_BYTES]);
-    static mut FAULT_STACKS: [FaultStack; EXTRA_FAULT_WORKERS] = [
-        FaultStack([0; FAULT_STACK_BYTES]),
-        FaultStack([0; FAULT_STACK_BYTES]),
-        FaultStack([0; FAULT_STACK_BYTES]),
-    ];
+    static FAULT_STACKS: rustos_svc_runtime::static_storage::ThreadStacks<
+        EXTRA_FAULT_WORKERS,
+        FAULT_STACK_BYTES,
+    > = rustos_svc_runtime::static_storage::ThreadStacks::new();
     static WORKER_GATE: pagerd::worker_gate::WorkerPoolGate =
         pagerd::worker_gate::WorkerPoolGate::new();
     static PAGER_LOCK: pagerd::worker_gate::PagerStateLock =
         pagerd::worker_gate::PagerStateLock::new();
-    static mut SHARED_PAGER: super::PagerState = super::PagerState::new(0);
+    static SHARED_PAGER: rustos_svc_runtime::static_storage::LockedCell<super::PagerState> =
+        rustos_svc_runtime::static_storage::LockedCell::new(super::PagerState::new(0));
 
     pub(super) fn init_shared(endpoint: u64, epoch: u64) {
-        // SAFETY: called once from main before any worker thread is spawned.
-        // Initialize SHARED_PAGER before publishing CONTROL_ENDPOINT with
-        // Release so workers acquiring the endpoint observe initialized state.
-        unsafe {
-            *core::ptr::addr_of_mut!(SHARED_PAGER) = super::PagerState::new(epoch);
-        }
+        PAGER_LOCK.with_lock(|| {
+            // SAFETY: serialized by `PAGER_LOCK`.
+            unsafe {
+                SHARED_PAGER.with_mut(|state| *state = super::PagerState::new(epoch));
+            }
+        });
         WORKER_GATE.publish_endpoint(endpoint);
     }
 
     pub(super) fn with_pager_state<R>(f: impl FnOnce(&mut super::PagerState) -> R) -> R {
         PAGER_LOCK.with_lock(|| {
-            // SAFETY: serialized by PAGER_LOCK; initialized by init_shared before workers start.
-            let state = unsafe { &mut *core::ptr::addr_of_mut!(SHARED_PAGER) };
-            f(state)
+            // SAFETY: serialized by `PAGER_LOCK`.
+            unsafe { SHARED_PAGER.with_mut(f) }
         })
     }
 
-    pub(super) fn control_scratch(slot: usize) -> &'static mut [u8] {
-        // SAFETY: each fault-serving thread exclusively owns `FAULT_IO[slot]`,
-        // and `response` is `IPC_MAX_INLINE_BYTES` of plain-old-data bytes,
-        // unused while draining the control endpoint.
-        unsafe {
-            let io = &mut (*core::ptr::addr_of_mut!(FAULT_IO))[slot];
-            core::slice::from_raw_parts_mut(
-                (&mut io.response as *mut VfsIpcResponse).cast::<u8>(),
-                size_of::<VfsIpcResponse>(),
-            )
+    pub(super) struct ControlScratchGuard(
+        rustos_svc_runtime::static_storage::OwnerGuard<'static, FaultIo>,
+    );
+
+    impl ControlScratchGuard {
+        pub(super) fn as_bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `OwnerGuard` exclusively owns `FAULT_IO[slot]`, and
+            // `response` is plain-old-data bytes unused during control drain.
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    (&mut self.0.response as *mut VfsIpcResponse).cast::<u8>(),
+                    size_of::<VfsIpcResponse>(),
+                )
+            }
         }
+    }
+
+    pub(super) fn borrow_control_scratch(slot: usize) -> ControlScratchGuard {
+        let guard = FAULT_IO[slot]
+            .try_borrow()
+            .expect("pagerd: re-entrant borrow of FAULT_IO slot");
+        ControlScratchGuard(guard)
     }
 
     extern "C" fn fault_worker_1() -> ! { fault_worker_entry(1) }
@@ -571,12 +584,11 @@ mod library_workers {
                 if !WORKER_GATE.try_claim_slot(idx) {
                     continue;
                 }
-                // SAFETY: dedicated static stack claimed once by the CAS above.
-                let top = unsafe {
-                    ((*core::ptr::addr_of_mut!(FAULT_STACKS))[idx].0.as_mut_ptr())
-                        .add(FAULT_STACK_BYTES)
-                } as u64;
-                let spawned = unsafe { rustos_svc_runtime::worker::spawn(top, ENTRIES[idx]) };
+                // SAFETY: `ThreadStacks::try_spawn_once` guarantees exclusive
+                // lifetime ownership of `idx` (releasing only on spawn error).
+                let spawned = FAULT_STACKS.try_spawn_once(idx, |top| unsafe {
+                    rustos_svc_runtime::worker::spawn(top, ENTRIES[idx])
+                });
                 if spawned.is_err() {
                     WORKER_GATE.release_slot(idx);
                     break;
@@ -609,12 +621,11 @@ mod library_workers {
             if STARTED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 return;
             }
-            // SAFETY: only the compare_exchange winner reaches this point, so the
-            // static stack is not aliased; the address stays in bounds.
-            let top = unsafe { (core::ptr::addr_of_mut!(STACK) as *mut u8).add(STACK_BYTES) } as u64;
-            // SAFETY: `top` is the end of a private stack that lives for the
-            // program and `entry` never returns into this frame.
-            let spawned = unsafe { rustos_svc_runtime::worker::spawn(top, entry) };
+            // SAFETY: `ThreadStacks::try_spawn_once` guarantees slot 0 is
+            // permanently owned by the spawned coordinator thread.
+            let spawned = STACK.try_spawn_once(0, |top| unsafe {
+                rustos_svc_runtime::worker::spawn(top, entry)
+            });
             if spawned.is_ok() {
                 ipc::debug_line("pagerd: library warm thread spawned");
             }
@@ -700,8 +711,10 @@ mod library_workers {
     }
 
     extern "C" fn helper_entry() -> ! {
-        // SAFETY: only this thread ever accesses the helper's VFS wires and chunk.
-        let io = unsafe { &mut *core::ptr::addr_of_mut!(HELPER_IO) };
+        let Some(io) = HELPER_IO.claim_once() else {
+            ipc::debug_line("pagerd: library warm helper IO already claimed");
+            exit_warm_thread();
+        };
         let mut host = background_identity().map(|(pid, tid)| VfsHost {
             endpoint: 0,
             pid,
@@ -717,12 +730,11 @@ mod library_workers {
     fn spawn_helper() -> Option<library_warm::WarmHelper<'static>> {
         #[cfg(target_arch = "x86_64")]
         if WORKER_GATE.all_started_hint() {
-            // SAFETY: only the once-spawned coordinator calls this, once.
-            // This aligned stack is dedicated to helper_entry for its lifetime.
-            let spawned = unsafe {
-                let top = core::ptr::addr_of_mut!(HELPER_STACK).cast::<u8>().add(STACK_BYTES);
-                rustos_svc_runtime::worker::spawn(top as u64, helper_entry)
-            };
+            // SAFETY: `ThreadStacks::try_spawn_once` exclusively owns slot 0
+            // for `helper_entry`, which never returns.
+            let spawned = HELPER_STACK.try_spawn_once(0, |top| unsafe {
+                rustos_svc_runtime::worker::spawn(top, helper_entry)
+            });
             if spawned.is_ok() {
                 return HELPER.connect();
             }
@@ -731,8 +743,10 @@ mod library_workers {
     }
 
     extern "C" fn entry() -> ! {
-        // SAFETY: only this thread touches BUFFERS after the guarded spawn.
-        let buffers = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) };
+        let Some(buffers) = BUFFERS.claim_once() else {
+            ipc::debug_line("pagerd: library warm buffers already claimed");
+            exit_warm_thread();
+        };
         ipc::debug_bytes(b"pagerd: library warm thread started\n");
         let Some((pid, tid)) = background_identity() else {
             ipc::debug_line("pagerd: library warm background thread unavailable");
@@ -1004,7 +1018,9 @@ mod library_workers {
         serial: u64,
     }
     // SAFETY: all fields are integer-only wires, arrays or integers.
-    static mut FAULT_IO: [FaultIo; FAULT_WORKER_SLOTS] = unsafe { core::mem::zeroed() };
+    static FAULT_IO: [rustos_svc_runtime::static_storage::OwnerSlot<FaultIo>; FAULT_WORKER_SLOTS] =
+        [const { unsafe { rustos_svc_runtime::static_storage::OwnerSlot::new_zeroed() } };
+            FAULT_WORKER_SLOTS];
 
     pub(super) fn resolve_file(dispatch: PagerFaultDispatchWire, worker_slot: usize) -> rustos_user_abi::pager::PagerFaultReplyWire {
         use rustos_user_abi::pager::*;
@@ -1052,8 +1068,10 @@ mod library_workers {
         let path = core::str::from_utf8(plan.path.get(..plan.path_len as usize).ok_or(-22_i64)?).map_err(|_| -22_i64)?;
         let want = (plan.file.len.checked_sub(r.object_offset).ok_or(-22_i64)?).min(u64::from(run) * 4096) as usize;
         if want == 0 || !plan.file.allows_demand_map() { return Err(-22); }
-        // SAFETY: `worker_slot` exclusively owns `FAULT_IO[worker_slot]`.
-        let io = unsafe { &mut (*core::ptr::addr_of_mut!(FAULT_IO))[worker_slot] };
+        let Some(mut io_guard) = FAULT_IO[worker_slot].try_borrow() else {
+            return Err(-16);
+        };
+        let io = &mut *io_guard;
         // SAFETY: getpid/gettid have no pointer arguments.
         let (pid, tid) = unsafe { (rustos_svc_runtime::syscall::syscall0(SYS_GETPID), rustos_svc_runtime::syscall::syscall0(SYS_GETTID)) };
         if pid <= 0 || tid <= 0 { return Err(-3); }

@@ -24,6 +24,7 @@ pub mod lifecycle;
 pub mod checkpoint_idl;
 pub mod heartbeat;
 mod heartbeat_start;
+pub mod static_storage;
 pub mod worker;
 pub mod syscall;
 

@@ -366,11 +366,11 @@ pub(super) fn submit_loader_work(endpoint: u64, job: LoaderJob) -> Result<(), i6
         if endpoint == 0 { return Err(22); }
         // ORDERING: Release publishes the owner endpoint to the new worker.
         LOADER_WORKER_ENDPOINT.store(endpoint, Ordering::Release);
-        // SAFETY: only this single startup uses the private aligned stack.
-        let stack_top = unsafe { core::ptr::addr_of_mut!(LOADER_WORKER_STACK.0)
-            .cast::<u8>().add(LOADER_WORKER_STACK_BYTES) as u64 };
-        // SAFETY: the worker exclusively owns this stack and never returns.
-        if let Err(errno) = unsafe { rustos_svc_runtime::worker::spawn(stack_top, loader_worker_entry) } {
+        // SAFETY: `ThreadStacks::try_spawn_once` exclusively owns slot 0 for the
+        // worker lifetime (releasing only if spawn fails) and entry never returns.
+        if let Err(errno) = LOADER_WORKER_STACK.try_spawn_once(0, |stack_top| unsafe {
+            rustos_svc_runtime::worker::spawn(stack_top, loader_worker_entry)
+        }) {
             LOADER_WORKER_ENDPOINT.store(0, Ordering::Release);
             return Err(errno);
         }

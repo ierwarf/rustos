@@ -5,24 +5,20 @@
 //! - **Boundary:** admission (`plan_pread64_offload`) validates the handle and
 //!   resolves an immutable `PreadPlan` on the receive owner; workers never touch
 //!   `VfsState` or hold `VFS_STORAGE` across I/O.
-//! - **Authority:** `vfs_reply_authority(VFS_IPC_OP_PREAD64)` requires the
-//!   queued (`Detachable`) transport so workers may answer with `reply_detached`.
-//! - **Fallback:** saturation or failed thread start returns the job to the
-//!   receive owner, which executes the same unlocked plan inline.
+//! - **Runtime:** worker pool, saturation fallback, and detached reply handling
+//!   live in [`DetachedLane`]; [`execute_job_into`] is shared with the inline
+//!   fallback in `main.rs`.
 
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU32, Ordering};
 
-use rustos_svc_runtime::ipc;
 use rustos_user_abi::syscall::{
     VfsIpcRequest, VfsIpcResponse, VFS_IPC_ABI_VERSION, VFS_IPC_OP_PREAD64,
 };
-use vfsd::reply_lane::ReplyLane;
 
-use super::lane_threads::LaneThreads;
+use super::detached_lane::DetachedLane;
 use super::state_storage::{execute_pread_plan_once, PreadPlan};
-use super::{futex_park, snapshot_worker, EAGAIN};
+use super::EAGAIN;
 
 const WORKERS: usize = 4;
 const SLOTS: usize = 8;
@@ -34,38 +30,44 @@ pub(super) struct ReadJob {
     pub(super) plan: PreadPlan,
 }
 
-static THREADS: LaneThreads<WORKERS> = LaneThreads::new();
-static QUEUE: ReplyLane<ReadJob, VfsIpcResponse, SLOTS> = ReplyLane::new();
-static SATURATED: AtomicU32 = AtomicU32::new(0);
+static LANE: DetachedLane<ReadJob, VfsIpcResponse, WORKERS, SLOTS> = DetachedLane::new(
+    "vfsd: read lane saturated; serving PREAD64 inline",
+    "vfsd: read reply refused",
+);
 
 pub(super) fn submit(job: ReadJob) -> Result<(), ReadJob> {
-    if THREADS.ensure_started(entry).is_err() {
-        return Err(job);
-    }
-    match QUEUE.submit(job) {
-        Ok(word) => {
-            futex_park::futex_wake(word, 1);
-            Ok(())
+    LANE.submit(entry, job)
+}
+
+/// Executes one admitted `PreadPlan` into an already-zeroed/header-initialized
+/// `response` and returns the encoded wire reply length. Shared by the worker
+/// pool and the receive owner's inline fallback.
+pub(super) fn execute_job_into(
+    plan: PreadPlan,
+    len: usize,
+    request: &VfsIpcRequest,
+    response: &mut VfsIpcResponse,
+    readahead_buf: &mut Vec<u8>,
+) -> usize {
+    match execute_pread_plan_once(plan, &mut response.payload[..len], readahead_buf) {
+        Ok(Some(read)) => {
+            response.payload_len = read as u32;
+            response.value = read as u64;
         }
-        Err(refused) => {
-            // ORDERING: Relaxed telemetry only.
-            if SATURATED.fetch_add(1, Ordering::Relaxed) == 0 {
-                ipc::debug_line("vfsd: read lane saturated; serving PREAD64 inline");
-            }
-            Err(refused)
+        Ok(None) => {
+            response.payload[..len].fill(0);
+            response.status = EAGAIN;
+        }
+        Err(errno) => {
+            response.payload[..len].fill(0);
+            response.status = errno;
         }
     }
+    super::vfs_reply_len(request, response)
 }
 
 extern "C" fn entry() -> ! {
-    snapshot_worker::demote_current_thread_or_exit("read-worker");
-    let mut readahead_buf = Vec::new();
-    loop {
-        let Some(mut claim) = QUEUE.claim_or_wait(|word, seen| {
-            futex_park::futex_wait(word, seen, futex_park::PARK_BACKSTOP_NS)
-        }) else {
-            continue;
-        };
+    LANE.run_worker("read-worker", Vec::new(), |claim, readahead_buf, reply| {
         let (reply_cap, request, len, plan) = (
             claim.job.reply_cap,
             claim.job.request,
@@ -86,35 +88,12 @@ extern "C" fn entry() -> ! {
         };
         response.version = VFS_IPC_ABI_VERSION;
         response.op = VFS_IPC_OP_PREAD64;
-        let result = match execute_pread_plan_once(plan, &mut response.payload[..len], &mut readahead_buf) {
-            Ok(Some(read)) => Ok(read),
-            Ok(None) => Err(EAGAIN),
-            Err(errno) => Err(errno),
+        let reply_len = execute_job_into(plan, len, &request, response, readahead_buf);
+        // SAFETY: `response` is initialized for `reply_len` bytes inside this
+        // claim's exclusive scratch buffer and lives for the whole `reply` call.
+        let wire = unsafe {
+            core::slice::from_raw_parts((response as *const VfsIpcResponse).cast::<u8>(), reply_len)
         };
-        match result {
-            Ok(read) => {
-                response.payload_len = read as u32;
-                response.value = read as u64;
-            }
-            Err(errno) => {
-                response.payload[..len].fill(0);
-                response.status = errno;
-            }
-        }
-        let reply_len = super::vfs_reply_len(&request, response);
-        // SAFETY: `VFS_IPC_OP_PREAD64` uses queued (`Detachable`) authority,
-        // exclusively transferred to this worker. Never retry a terminal reply.
-        match unsafe {
-            ipc::reply_detached(
-                reply_cap,
-                (response as *const VfsIpcResponse).cast(),
-                reply_len,
-            )
-        } {
-            ipc::ReplyOutcome::Delivered | ipc::ReplyOutcome::CallerGone => {}
-            ipc::ReplyOutcome::Refused(errno) => {
-                ipc::debug_line(&alloc::format!("vfsd: read reply refused errno={}", -errno));
-            }
-        }
-    }
+        reply(reply_cap, wire);
+    })
 }

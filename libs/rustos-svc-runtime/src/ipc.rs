@@ -410,6 +410,25 @@ pub unsafe fn reply_detached(reply_cap: u64, response: *const u8, response_len: 
     classify_reply_result(unsafe { reply(reply_cap, response, response_len) })
 }
 
+/// Completes a detached one-shot reply capability and logs only unexpected
+/// refusals (a departed caller is normal under cancellation or timeout).
+///
+/// # Safety
+/// Same contract as [`reply_detached`].
+pub unsafe fn reply_detached_logged(
+    reply_cap: u64,
+    response: *const u8,
+    response_len: usize,
+    refused_message: &str,
+) -> ReplyOutcome {
+    // SAFETY: caller upholds `reply_detached` contract.
+    let outcome = unsafe { reply_detached(reply_cap, response, response_len) };
+    if matches!(outcome, ReplyOutcome::Refused(_)) {
+        debug_line(refused_message);
+    }
+    outcome
+}
+
 /// Complete `reply_cap` and enter the next authenticated receive without an
 /// intermediate return to ring3.
 ///

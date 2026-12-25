@@ -241,39 +241,14 @@ pub(super) fn ensure_pressure_thread(now_ns: u64) {
         return;
     }
     NEXT_ATTEMPT_NS.store(now_ns.saturating_add(250_000_000), Ordering::Relaxed);
-    // SAFETY: private 16-aligned static stack used by exactly one thread (the
-    // `thread_started` flag is set only after a successful clone and this
-    // function is only called from the single supervisor context).
-    let stack_top = unsafe {
-        core::ptr::addr_of_mut!(PRESSURE_THREAD_STACK.0)
-            .cast::<u8>()
-            .add(PRESSURE_THREAD_STACK_BYTES) as u64
-    };
-    let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-    let result: i64;
-    // SAFETY: same clone/stack contract as `spawn_loader_worker_thread`: the
-    // child calls a `-> !` entry on the exclusive stack, only the parent
-    // continues; rcx/r11 are declared clobbered.
-    unsafe {
-        asm!(
-            "syscall",
-            "test rax, rax",
-            "jnz 2f",
-            "call {entry}",
-            "ud2",
-            "2:",
-            entry = sym pressure_thread_entry,
-            inlateout("rax") SYS_CLONE as i64 => result,
-            in("rdi") flags,
-            in("rsi") stack_top,
-            in("rdx") 0_u64,
-            in("r10") 0_u64,
-            in("r8") 0_u64,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    if result > 0 {
+    // SAFETY: `ThreadStacks::try_spawn_once` permanently pins slot 0 on success
+    // (releasing only if spawn fails) and `pressure_thread_entry` never returns.
+    if PRESSURE_THREAD_STACK
+        .try_spawn_once(0, |stack_top| unsafe {
+            rustos_svc_runtime::worker::spawn(stack_top, pressure_thread_entry)
+        })
+        .is_ok()
+    {
         PRESSURE_GATE.mark_thread_started(now_ns);
         debug_line(b"rootd: memory pressure thread started\n");
     }

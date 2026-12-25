@@ -46,10 +46,8 @@ static BOARD: spin::Mutex<Board> = spin::Mutex::new(Board::new());
 static LAUNCHER: WatchLauncher = WatchLauncher::new();
 
 #[cfg(not(test))]
-#[repr(C, align(16))]
-struct WatchStack([u8; WATCH_STACK_BYTES]);
-#[cfg(not(test))]
-static mut WATCH_STACK: WatchStack = WatchStack([0; WATCH_STACK_BYTES]);
+static WATCH_STACK: rustos_svc_runtime::static_storage::ThreadStacks<1, WATCH_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 
 /// Register a consumer's latch endpoint and sample the verdict in one step.
 pub(crate) fn enrol(owner: vfsd::mount_ready::WatchOwner, pid: u64, endpoint: u64) -> Result<Published, i32> {
@@ -116,14 +114,9 @@ fn create_watch_endpoint() -> Result<u64, i64> {
 
 #[cfg(not(test))]
 fn spawn_watcher() -> Result<(), i64> {
-    // SAFETY: computes the one-past-the-end address of the watcher's exclusive
-    // static stack without dereferencing it; `STARTED` admits one starter.
-    let stack_top = unsafe {
-        core::ptr::addr_of_mut!(WATCH_STACK)
-            .cast::<u8>()
-            .add(WATCH_STACK_BYTES) as u64
-    };
-    super::snapshot_worker::spawn_thread_on_stack(stack_top, watch_entry)
+    WATCH_STACK.try_spawn_once(0, |stack_top| {
+        super::snapshot_worker::spawn_thread_on_stack(stack_top, watch_entry)
+    })
 }
 
 #[cfg(test)]

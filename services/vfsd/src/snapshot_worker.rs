@@ -57,9 +57,6 @@ struct SnapshotJobSlot(UnsafeCell<MaybeUninit<SnapshotJob>>);
 // the initialized job, and returns IDLE after completion. Slots are never shared between admissions.
 unsafe impl Sync for SnapshotJobSlot {}
 
-#[repr(C, align(16))]
-struct SnapshotWorkerStack([u8; SNAPSHOT_WORKER_STACK_BYTES]);
-
 /// Bounded snapshot concurrency.
 ///
 /// Two, not more, and the bound is a consequence rather than a preference.
@@ -80,8 +77,8 @@ static SNAPSHOT_WORK_SIGNAL: SnapshotWorkerSignal = SnapshotWorkerSignal::new();
 static SNAPSHOT_JOB: [SnapshotJobSlot; SNAPSHOT_WORKERS] =
     [const { SnapshotJobSlot(UnsafeCell::new(MaybeUninit::uninit())) }; SNAPSHOT_WORKERS];
 #[cfg(not(test))]
-static mut SNAPSHOT_WORKER_STACKS: [SnapshotWorkerStack; SNAPSHOT_WORKERS] =
-    [const { SnapshotWorkerStack([0; SNAPSHOT_WORKER_STACK_BYTES]) }; SNAPSHOT_WORKERS];
+static SNAPSHOT_WORKER_STACKS: rustos_svc_runtime::static_storage::ThreadStacks<SNAPSHOT_WORKERS, SNAPSHOT_WORKER_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 
 /// Demotes the calling thread to the user scheduling class. `false` leaves the
 /// thread in its service class; the caller decides what that means for its role.
@@ -371,15 +368,9 @@ pub(super) fn ensure_snapshot_worker() -> Result<(), i64> {
 
 #[cfg(not(test))]
 fn spawn_snapshot_worker(index: usize) -> Result<(), i64> {
-    // SAFETY: this computes one exclusive static stack's one-past-the-end
-    // address without dereferencing it. `ensure_snapshot_worker` runs the loop
-    // once, so each index is handed out to exactly one worker.
-    let stack_top = unsafe {
-        core::ptr::addr_of_mut!(SNAPSHOT_WORKER_STACKS[index])
-            .cast::<u8>()
-            .add(SNAPSHOT_WORKER_STACK_BYTES) as u64
-    };
-    spawn_thread_on_stack(stack_top, snapshot_worker_entry)
+    SNAPSHOT_WORKER_STACKS.try_spawn_once(index, |stack_top| {
+        spawn_thread_on_stack(stack_top, snapshot_worker_entry)
+    })
 }
 
 /// Starts a thread of this process on a caller-owned static stack.

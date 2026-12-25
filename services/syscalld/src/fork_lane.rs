@@ -265,16 +265,14 @@ pub extern "C" fn fork_executor() -> ! {
         let response = execute_fork(&job.request, job.reply_cap);
         // SAFETY: `response` lives until the reply returns and this executor
         // owns the detached one-shot reply capability.
-        let outcome = unsafe {
-            ipc::reply_detached(
+        let _ = unsafe {
+            ipc::reply_detached_logged(
                 job.reply_cap,
                 (&response as *const ProcdIpcResponse).cast::<u8>(),
                 size_of::<ProcdIpcResponse>(),
+                "syscalld: detached fork reply refused",
             )
         };
-        if matches!(outcome, ipc::ReplyOutcome::Refused(_)) {
-            ipc::debug_line("syscalld: detached fork reply refused");
-        }
         drop(permit);
     }
     LANE.exit_thread(slot)

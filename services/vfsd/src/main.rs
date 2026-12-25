@@ -86,6 +86,7 @@ mod bulk_lanes;
 mod bulk_read_worker;
 mod clean_cache;
 mod futex_park;
+mod detached_lane;
 mod fsync_lane;
 mod read_lane;
 mod lane_threads;
@@ -184,18 +185,19 @@ const fn fixed_vfs_request_size_valid(len: usize) -> bool {
 #[allow(dead_code)]
 struct VfsRecvBuffer([u8; VFS_RECV_BYTES]);
 
-static mut VFS_RESPONSE_SLOT: VfsIpcResponse = VfsIpcResponse {
-    version: 0,
-    op: 0,
-    status: 0,
-    handle_kind: 0,
-    reply_flags: 0,
-    payload_len: 0,
-    remote_id: 0,
-    value: 0,
-    aux: 0,
-    payload: [0; VFS_IPC_PAYLOAD_CAPACITY],
-};
+static VFS_RESPONSE_SLOT: rustos_svc_runtime::static_storage::OwnerSlot<VfsIpcResponse> =
+    rustos_svc_runtime::static_storage::OwnerSlot::new(VfsIpcResponse {
+        version: 0,
+        op: 0,
+        status: 0,
+        handle_kind: 0,
+        reply_flags: 0,
+        payload_len: 0,
+        remote_id: 0,
+        value: 0,
+        aux: 0,
+        payload: [0; VFS_IPC_PAYLOAD_CAPACITY],
+    });
 
 use rustos_user_abi::syscall::VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES;
 // Size the sealed-image cache to at least the ABI's maximum admitted
@@ -251,23 +253,25 @@ fn vfs_request_identity_admitted(request: &VfsIpcRequest, sender_pid: u64, sende
         && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_LINUX_SYSCALLD, sender_pid) >= 0
 }
 
-fn reset_vfs_response_slot(op: u16, small: bool) -> *mut VfsIpcResponse {
-    let response = core::ptr::addr_of_mut!(VFS_RESPONSE_SLOT);
-    let ptr = response.cast::<u8>();
-    // SAFETY: `VFS_RESPONSE_SLOT` is touched only here, from `serve`, which runs on
-    // the single receive-owner thread; the previous reply completed before the next
-    // request was received, so no other reference to the slot is live. The write
-    // stays inside the slot (size_of::<VfsIpcResponse>()).
+fn reset_vfs_response_slot(
+    op: u16,
+    small: bool,
+) -> rustos_svc_runtime::static_storage::OwnerGuard<'static, VfsIpcResponse> {
+    let mut response = VFS_RESPONSE_SLOT
+        .try_borrow()
+        .expect("vfsd: re-entrant borrow of VFS_RESPONSE_SLOT");
+    // SAFETY: `OwnerGuard` grants exclusive mutable access to this
+    // integer-only response buffer; `len` stays within `size_of::<VfsIpcResponse>()`.
     unsafe {
         let len = if small {
             rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
         } else {
             size_of::<VfsIpcResponse>()
         };
-        core::ptr::write_bytes(ptr, 0, len);
-        (*response).version = VFS_IPC_ABI_VERSION;
-        (*response).op = op;
+        core::ptr::write_bytes((&mut *response as *mut VfsIpcResponse).cast::<u8>(), 0, len);
     }
+    response.version = VFS_IPC_ABI_VERSION;
+    response.op = op;
     response
 }
 
@@ -508,6 +512,7 @@ fn serve(endpoint: u64, mut state: VfsState) {
         };
         state.drain_lifecycle_events(&mut lifecycle, &mut lifecycle_drain_failures);
         let mut turn = None;
+        let mut _response_guard = None;
         let served = {
             // SAFETY: all bytes within frame_len were initialized by receive or
             // normalization above. The slice ends before the next buffer reuse.
@@ -554,10 +559,11 @@ fn serve(endpoint: u64, mut state: VfsState) {
                 if !extra.is_empty() && !request.large_write_shape(extra.len()) {
                     let len = request.wants_exact_control_reply()
                         .then_some(rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES);
-                    let response = reset_vfs_response_slot(request.op, len.is_some());
-                    // SAFETY: only this receive owner uses the response slot.
-                    unsafe { (*response).status = EINVAL };
-                    Served::Reply(response.cast::<u8>(), len.unwrap_or(size_of::<VfsIpcResponse>()))
+                    let mut response = reset_vfs_response_slot(request.op, len.is_some());
+                    response.status = EINVAL;
+                    let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
+                    _response_guard = Some(response);
+                    Served::Reply(ptr, len.unwrap_or(size_of::<VfsIpcResponse>()))
                 } else if received as usize == size_of::<VfsIpcRequest>()
                     && rustos_user_abi::syscall::VfsLibraryReadRoute::from_request(request)
                         .and_then(rustos_user_abi::syscall::VfsLibraryReadRoute::detached_deadline_ns)
@@ -578,10 +584,11 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     match result {
                         Ok(()) => Served::Settled(0),
                         Err(errno) => {
-                            let response = reset_vfs_response_slot(request.op, false);
-                            // SAFETY: the receive owner alone uses the static slot.
-                            unsafe { (*response).status = errno };
-                            Served::Reply(response.cast::<u8>(), size_of::<VfsIpcResponse>())
+                            let mut response = reset_vfs_response_slot(request.op, false);
+                            response.status = errno;
+                            let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
+                            _response_guard = Some(response);
+                            Served::Reply(ptr, size_of::<VfsIpcResponse>())
                         }
                     }
                 } else if request.op == VFS_IPC_OP_BULK_READ {
@@ -601,11 +608,12 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     match state.handle_vfs_fsync(reply_cap, request) {
                         state_requests::FsyncOutcome::Deferred => Served::Settled(0),
                         state_requests::FsyncOutcome::Reply(status) => {
-                            let response = reset_vfs_response_slot(request.op, true);
-                            // SAFETY: only this receive owner uses the response slot.
-                            unsafe { (*response).status = status };
+                            let mut response = reset_vfs_response_slot(request.op, true);
+                            response.status = status;
+                            let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
+                            _response_guard = Some(response);
                             Served::Reply(
-                                response.cast::<u8>(),
+                                ptr,
                                 rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES,
                             )
                         }
@@ -624,39 +632,28 @@ fn serve(endpoint: u64, mut state: VfsState) {
                             Ok(()) => Served::Settled(0),
                             Err(job) => {
                                 let small = request.wants_small_read_reply();
-                                let response = reset_vfs_response_slot(request.op, small);
-                                // SAFETY: the receive owner alone uses this slot.
-                                let reply = unsafe { &mut *response };
+                                let mut response = reset_vfs_response_slot(request.op, small);
                                 let mut readahead_buf = alloc::vec::Vec::new();
-                                match state_storage::execute_pread_plan_once(
+                                let reply_len = read_lane::execute_job_into(
                                     job.plan,
-                                    &mut reply.payload[..job.len],
+                                    job.len,
+                                    request,
+                                    &mut response,
                                     &mut readahead_buf,
-                                ) {
-                                    Ok(Some(read)) => {
-                                        reply.payload_len = read as u32;
-                                        reply.value = read as u64;
-                                    }
-                                    Ok(None) => {
-                                        reply.payload[..job.len].fill(0);
-                                        reply.status = EAGAIN;
-                                    }
-                                    Err(errno) => {
-                                        reply.payload[..job.len].fill(0);
-                                        reply.status = errno;
-                                    }
-                                }
-                                Served::Reply(response.cast::<u8>(), vfs_reply_len(request, reply))
+                                );
+                                let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
+                                _response_guard = Some(response);
+                                Served::Reply(ptr, reply_len)
                             }
                         }
                     } else {
                         let small = request.wants_small_read_reply() || request.wants_exact_control_reply();
-                        let response = reset_vfs_response_slot(request.op, small);
-                        // SAFETY: the receive owner reset the slot after draining
-                        // earlier turns. No worker can touch it.
-                        let reply = unsafe { &mut *response };
-                        state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), reply);
-                        Served::Reply(response.cast::<u8>(), vfs_reply_len(request, reply))
+                        let mut response = reset_vfs_response_slot(request.op, small);
+                        state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), &mut response);
+                        let reply_len = vfs_reply_len(request, &mut response);
+                        let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
+                        _response_guard = Some(response);
+                        Served::Reply(ptr, reply_len)
                     }
                 } else {
                     turn = control_profile::Turn::begin(request);
@@ -664,16 +661,16 @@ fn serve(endpoint: u64, mut state: VfsState) {
                         Served::Settled(0)
                     } else {
                         let small = request.wants_small_read_reply() || request.wants_exact_control_reply();
-                        let response = reset_vfs_response_slot(request.op, small);
-                        // SAFETY: the receive owner reset the slot after draining
-                        // earlier turns. No worker can touch it.
-                        let reply = unsafe { &mut *response };
+                        let mut response = reset_vfs_response_slot(request.op, small);
                         if !admitted {
-                            reply.status = EACCES;
+                            response.status = EACCES;
                         } else {
-                            state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), reply);
+                            state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), &mut response);
                         }
-                        Served::Reply(response.cast::<u8>(), vfs_reply_len(request, reply))
+                        let reply_len = vfs_reply_len(request, &mut response);
+                        let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
+                        _response_guard = Some(response);
+                        Served::Reply(ptr, reply_len)
                     }
                 }
             } else if received as usize == size_of::<CommercialMaxProtocolRequest>() {

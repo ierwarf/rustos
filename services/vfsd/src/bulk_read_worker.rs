@@ -95,8 +95,8 @@ static BULK_READ_SLOT_STATE: [BulkReadSlotState; BULK_READ_WORKERS] =
 static BULK_READ_JOBS: [BulkReadJobSlot; BULK_READ_WORKERS] =
     [const { BulkReadJobSlot(UnsafeCell::new(MaybeUninit::uninit())) }; BULK_READ_WORKERS];
 #[cfg(not(test))]
-static mut BULK_READ_STACKS: [BulkReadStack; BULK_READ_WORKERS] =
-    [const { BulkReadStack([0; BULK_READ_STACK_BYTES]) }; BULK_READ_WORKERS];
+static BULK_READ_STACKS: rustos_svc_runtime::static_storage::ThreadStacks<BULK_READ_WORKERS, BULK_READ_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 
 /// Detached source plan produced on the receive owner and consumed by one
 /// transient worker thread.
@@ -233,13 +233,9 @@ pub(super) fn enqueue_bulk_read(job: BulkReadJob) -> i64 {
     unsafe {
         (*BULK_READ_JOBS[index].0.get()).write(job);
     }
-    // SAFETY: computes one-past-the-end of the claimed exclusive static stack
-    // without dereferencing it.
-    let stack_top = unsafe {
-        core::ptr::addr_of_mut!(BULK_READ_STACKS[index])
-            .cast::<u8>()
-            .add(BULK_READ_STACK_BYTES) as u64
-    };
+    // SAFETY: `BULK_READ_SLOT_STATE[index]` exclusively owns this stack slot
+    // until `exit_releasing_stack` marks it free during `SYS_EXIT`.
+    let stack_top = unsafe { BULK_READ_STACKS.stack_top_unchecked(index) };
     if super::snapshot_worker::spawn_thread_on_stack(stack_top, bulk_read_worker_entry).is_err() {
         // SAFETY: clone failed, so no worker was created and this thread still
         // exclusively owns the initialized job in `BULK_READ_JOBS[index]`.
@@ -639,13 +635,7 @@ fn run_bulk_read_job(mut job: BulkReadJob) {
 
 #[cfg(not(test))]
 fn current_bulk_read_index() -> usize {
-    let sp: usize;
-    // SAFETY: reads the current stack pointer register without memory access.
-    unsafe {
-        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
-    }
-    let base = core::ptr::addr_of!(BULK_READ_STACKS) as usize;
-    (sp - base - 1) / BULK_READ_STACK_BYTES
+    BULK_READ_STACKS.current_slot()
 }
 
 /// Releases the static stack slot and terminates this worker in one asm block

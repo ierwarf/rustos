@@ -84,22 +84,19 @@ const STAGE_THREADS: usize = 4;
 /// Highest waiter count a wake needs to reach (caller plus both stages).
 const MAX_WAITERS: usize = 4;
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; THREAD_STACK_BYTES]);
-
 struct LaneResponse(UnsafeCell<[u64; RESPONSE_WORDS]>);
 
 // SAFETY: each helper owns exactly one response slot, chosen once at entry from
 // `NEXT_LANE`; no two threads share a slot.
 unsafe impl Sync for LaneResponse {}
 
-static mut LANE_STACKS: [ThreadStack; HELPER_LANES] =
-    [const { ThreadStack([0; THREAD_STACK_BYTES]) }; HELPER_LANES];
+static LANE_STACKS: rustos_svc_runtime::static_storage::ThreadStacks<HELPER_LANES, THREAD_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 static LANE_RESPONSES: [LaneResponse; HELPER_LANES] =
     [const { LaneResponse(UnsafeCell::new([0; RESPONSE_WORDS])) }; HELPER_LANES];
 static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
-static mut STAGE_STACKS: [ThreadStack; STAGE_THREADS] =
-    [const { ThreadStack([0; THREAD_STACK_BYTES]) }; STAGE_THREADS];
+static STAGE_STACKS: rustos_svc_runtime::static_storage::ThreadStacks<STAGE_THREADS, THREAD_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 
 /// The lane pool: lazily started, never stopped. Its threads are process-
 /// lifetime by design: their stacks are static memory, they park on a futex
@@ -321,14 +318,9 @@ fn read_chunk(
 
 fn ensure_helpers() -> bool {
     LANE_POOL.ensure(HELPER_LANES, |index| {
-        // SAFETY: computes one static stack's one-past-the-end address without
-        // dereferencing it; `PoolStart::ensure` spawns each index once.
-        let stack_top = unsafe {
-            core::ptr::addr_of_mut!(LANE_STACKS[index])
-                .cast::<u8>()
-                .add(THREAD_STACK_BYTES) as u64
-        };
-        super::snapshot_worker::spawn_thread_on_stack(stack_top, lane_entry)
+        LANE_STACKS.try_spawn_once(index, |stack_top| {
+            super::snapshot_worker::spawn_thread_on_stack(stack_top, lane_entry)
+        })
     },
     |word, expected| futex_wait(word, expected, PARK_NS),
     |word| futex_wake(word, usize::MAX >> 33),
@@ -450,12 +442,9 @@ unsafe impl StageHost for StageThreads {
             >(task)));
         }
         publish_ready(&STAGE_SLOTS[index].state);
-        // SAFETY: one static stack's one-past-the-end address, claimed above.
-        let stack_top = unsafe {
-            core::ptr::addr_of_mut!(STAGE_STACKS[index])
-                .cast::<u8>()
-                .add(THREAD_STACK_BYTES) as u64
-        };
+        // SAFETY: `STAGE_STACK_STATE[index]` exclusively gates this slot until
+        // the stage thread clears it in `exit_releasing_stack`.
+        let stack_top = unsafe { STAGE_STACKS.stack_top_unchecked(index) };
         if super::snapshot_worker::spawn_thread_on_stack(stack_top, stage_entry).is_err() {
             // SAFETY: no thread was started, so the slot is still ours alone.
             unsafe { *STAGE_SLOTS[index].task.get() = None };
@@ -495,13 +484,14 @@ unsafe impl StageHost for StageThreads {
 }
 
 /// Index of the stage stack the calling thread runs on.
+#[cfg(all(target_arch = "x86_64", not(test)))]
 fn current_stage_index() -> usize {
-    let sp: usize;
-    // SAFETY: reads the stack pointer only.
-    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
-    let base = core::ptr::addr_of!(STAGE_STACKS) as usize;
-    // `sp` lies in `(base + index * SIZE, base + (index + 1) * SIZE]`.
-    (sp - base - 1) / THREAD_STACK_BYTES
+    STAGE_STACKS.current_slot()
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(test))))]
+fn current_stage_index() -> usize {
+    0
 }
 
 /// Marks the stack free and ends the calling thread without touching the stack

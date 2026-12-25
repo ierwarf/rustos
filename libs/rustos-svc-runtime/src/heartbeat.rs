@@ -120,40 +120,17 @@ static THREAD_START: crate::heartbeat_start::HeartbeatStart = crate::heartbeat_s
 /// the process. One thread per process.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 pub fn spawn_thread(service: u64) -> Result<(), i64> {
-    static mut STACK: ThreadStack = ThreadStack::new();
-    use core::arch::asm;
-    const SYS_CLONE: u64 = 56;
-    const CLONE_VM: u64 = 0x0000_0100;
-    const CLONE_FS: u64 = 0x0000_0200;
-    const CLONE_FILES: u64 = 0x0000_0400;
-    const CLONE_SIGHAND: u64 = 0x0000_0800;
-    const CLONE_THREAD: u64 = 0x0001_0000;
+    static STACK: crate::static_storage::ThreadStacks<1, THREAD_STACK_BYTES> =
+        crate::static_storage::ThreadStacks::new();
     THREAD_START.start(service, || {
-        let stack_top = unsafe {
-            (core::ptr::addr_of_mut!(STACK) as *mut u8).add(THREAD_STACK_BYTES)
-        } as u64;
-        let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-        let result: i64;
-        unsafe {
-            asm!(
-                "syscall",
-                "test rax, rax",
-                "jnz 2f",
-                "call {entry}",
-                "ud2",
-                "2:",
-                entry = sym heartbeat_thread_entry,
-                inlateout("rax") SYS_CLONE as i64 => result,
-                in("rdi") flags,
-                in("rsi") stack_top,
-                in("rdx") 0_u64,
-                in("r10") 0_u64,
-                in("r8") 0_u64,
-                lateout("rcx") _,
-                lateout("r11") _,
-            );
+        // SAFETY: `ThreadStacks::try_spawn_once` guarantees exclusive lifetime
+        // ownership of slot 0 for the child, and `heartbeat_thread_entry` never returns.
+        match STACK.try_spawn_once(0, |stack_top| unsafe {
+            crate::worker::spawn(stack_top, heartbeat_thread_entry)
+        }) {
+            Ok(()) => 1,
+            Err(errno) => -errno,
         }
-        result
     })
 }
 

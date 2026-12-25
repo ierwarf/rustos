@@ -191,11 +191,9 @@ static PRESSURE_STATE: RootdIpcCell<PressureState> = RootdIpcCell(UnsafeCell::ne
     governor: memory_governor::MemoryGovernor::new(),
     probe: None,
 }));
-#[repr(align(16))]
-struct PressureThreadStack([u8; PRESSURE_THREAD_STACK_BYTES]);
 #[cfg(not(test))]
-static mut PRESSURE_THREAD_STACK: PressureThreadStack =
-    PressureThreadStack([0; PRESSURE_THREAD_STACK_BYTES]);
+static PRESSURE_THREAD_STACK: rustos_svc_runtime::static_storage::ThreadStacks<1, PRESSURE_THREAD_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 struct RootdIpcCell<T>(UnsafeCell<T>);
 
 unsafe impl<T> Sync for RootdIpcCell<T> {}
@@ -229,22 +227,16 @@ enum LoaderJob {
     ConfigureRealm { endpoint: u64, descriptor: i32 },
 }
 
-#[repr(align(16))]
-struct LoaderWorkerStack([u8; LOADER_WORKER_STACK_BYTES]);
-
 #[cfg(not(test))]
-static mut LOADER_WORKER_STACK: LoaderWorkerStack =
-    LoaderWorkerStack([0; LOADER_WORKER_STACK_BYTES]);
+static LOADER_WORKER_STACK: rustos_svc_runtime::static_storage::ThreadStacks<1, LOADER_WORKER_STACK_BYTES> =
+    rustos_svc_runtime::static_storage::ThreadStacks::new();
 
 #[cfg(not(test))]
 const ROOTD_HEAP_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(not(test))]
-#[repr(align(4096))]
-struct RootdHeap([u8; ROOTD_HEAP_BYTES]);
-
-#[cfg(not(test))]
-static mut ROOTD_HEAP: RootdHeap = RootdHeap([0; ROOTD_HEAP_BYTES]);
+static ROOTD_HEAP: rustos_svc_runtime::static_storage::StaticHeap<ROOTD_HEAP_BYTES> =
+    rustos_svc_runtime::static_storage::StaticHeap::new();
 
 #[derive(Clone, Copy)]
 struct Lease {
@@ -317,13 +309,15 @@ core::arch::global_asm!(
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn __rustos_rootd_start() -> ! {
-    // SAFETY: runs once at process entry, before any allocation. `ROOTD_HEAP` is a
-    // private 4096-aligned static of exactly ROOTD_HEAP_BYTES that nothing else
-    // uses, and `addr_of_mut!` takes its address without creating a reference.
+    let (heap_base, heap_len) = ROOTD_HEAP
+        .claim_once()
+        .expect("rootd: bootstrap heap already claimed");
+    // SAFETY: runs once at process entry, before any allocation. `StaticHeap`
+    // guarantees this 4096-aligned region is handed out exactly once.
     unsafe {
         rustos_svc_runtime::allocator::init(rustos_svc_runtime::BootstrapHeap {
-            base: core::ptr::addr_of_mut!(ROOTD_HEAP.0).cast::<u8>() as usize,
-            len: ROOTD_HEAP_BYTES,
+            base: heap_base as usize,
+            len: heap_len,
         });
     }
     // A second copy of this binary is started into a limited job at boot to

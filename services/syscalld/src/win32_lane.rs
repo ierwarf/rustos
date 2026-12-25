@@ -120,16 +120,15 @@ pub fn dispatch(bytes: &[u8], sender_pid: u64, sender_tid: u64, reply_cap: u64) 
 }
 
 fn spawn_worker(slot: usize) -> Result<(), i64> {
-    #[repr(align(16))]
-    struct Stack([u8; WIN32_COMPAT_STACK_BYTES]);
-    static mut STACKS: [Stack; WIN32_COMPAT_EXECUTORS] =
-        [const { Stack([0; WIN32_COMPAT_STACK_BYTES]) }; WIN32_COMPAT_EXECUTORS];
-    // SAFETY: dispatch reserves a distinct process-lifetime stack for each
-    // successful spawn, and retries a slot only if no thread was created.
-    unsafe {
-        let base = core::ptr::addr_of_mut!(STACKS[slot].0).cast::<u8>();
-        rustos_svc_runtime::worker::spawn(base.add(WIN32_COMPAT_STACK_BYTES) as u64, worker_entry)
-    }
+    static STACKS: rustos_svc_runtime::static_storage::ThreadStacks<
+        WIN32_COMPAT_EXECUTORS,
+        WIN32_COMPAT_STACK_BYTES,
+    > = rustos_svc_runtime::static_storage::ThreadStacks::new();
+    // SAFETY: `ThreadStacks::try_spawn_once` permanently pins `slot` on success
+    // and releases it only if no thread was created.
+    STACKS.try_spawn_once(slot, |stack_top| unsafe {
+        rustos_svc_runtime::worker::spawn(stack_top, worker_entry)
+    })
 }
 
 fn wake_one(word: &AtomicU32) -> i64 {
@@ -142,7 +141,14 @@ extern "C" fn worker_entry() -> ! {
         LANE.wait_for_job().execute_with(|cap, response| {
             // SAFETY: the worker owns the one-shot capability and keeps the
             // immutable response live for the whole call, including refusal.
-            unsafe { ipc::reply_detached(cap, response.as_ptr(), response.len()) }
+            unsafe {
+                ipc::reply_detached_logged(
+                    cap,
+                    response.as_ptr(),
+                    response.len(),
+                    "syscalld: detached win32-bulk reply refused",
+                )
+            }
         });
     }
 }
@@ -269,9 +275,6 @@ impl Win32BulkJob {
         let outcome = reply(self.reply_cap, &response);
         if outcome != ipc::ReplyOutcome::Delivered {
             win32_compat::discard_undelivered_response(self.header.pid, &response);
-            if matches!(outcome, ipc::ReplyOutcome::Refused(_)) {
-                ipc::debug_line("syscalld: detached win32-bulk reply refused");
-            }
         }
         // The job owns its permit through terminal reply and transfer cleanup.
     }
