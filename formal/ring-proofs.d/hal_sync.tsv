@@ -6,6 +6,7 @@ source	hal_local_wait	lane_hal_sync	0	kani,loom,shuttle	kernel/ps/src/user/local
 rule	hal_local_wait	use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};	// The registry-only lock is not part of this witness.
 rule	hal_local_wait	crate::user::linux::EPOLLIN	1
 rule	hal_local_wait	crate::user::linux::EPOLLOUT	4
+rule	hal_local_wait	use crate::user::socket::PassedHandle;	#[derive(Clone, Copy, Debug, Eq, PartialEq)] pub struct PassedHandle;
 rule	hal_local_wait	static NEXT_TOKEN: AtomicU64	#[cfg(any())] static NEXT_TOKEN: AtomicU64
 rule	hal_local_wait	pub fn allocate_token() -> Option<u64> {	#[cfg(any())] pub fn allocate_token() -> Option<u64> {
 rule	hal_local_wait	const REGISTRY_CAPACITY: usize = 8192;	#[cfg(any())] mod registry { use super::*; const REGISTRY_CAPACITY: usize = 8192;

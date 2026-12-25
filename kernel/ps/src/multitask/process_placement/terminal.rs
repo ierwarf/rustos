@@ -74,10 +74,11 @@ impl Turn {
                 .rows
                 .iter()
                 .all(|row| row.member == member || row.stopped);
-            let (mut members, mut stopped) = state
-                .spare_terminal
-                .take()
-                .expect("terminal snapshot buffer must be reserved at join");
+            let Some((mut members, mut stopped)) = state.spare_terminal.take() else {
+                panic!(
+                    "process_placement::terminal: terminal snapshot buffer missing at join (handle={handle:?})"
+                );
+            };
             members.clear();
             stopped.clear();
             assert!(
@@ -118,8 +119,14 @@ impl Turn {
             })
     }
     pub(in crate::multitask) fn credential(&self) -> Credential {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::terminal: missing row during credential (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
         assert!(
-            cell(self.handle).unwrap().with(|s| self.exact(s)),
+            row.with(|s| self.exact(s)),
             "terminal credential lost live turn"
         );
         Credential {
@@ -134,8 +141,14 @@ impl Turn {
     /// Pre-withdraw exit authorization only: a complete desired-stop census
     /// can seal process authority, but never replaces committed final election.
     pub(in crate::multitask) fn last_desired(&self) -> bool {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::terminal: missing row during last_desired (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
         assert!(
-            cell(self.handle).unwrap().with(|s| self.exact(s)),
+            row.with(|s| self.exact(s)),
             "terminal desired census lost membership turn"
         );
         self.members
@@ -150,21 +163,33 @@ impl Turn {
             current_identity::terminal_retired_matches(self.member.0, self.member.1),
             "terminal election preceded exact lifecycle stop"
         );
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::terminal: missing row during mark_stopped (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
+            let is_exact = self.exact(state);
+            let Some(terminal) = state.terminal.as_mut() else {
+                panic!(
+                    "process_placement::terminal: missing terminal record during mark_stopped (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
             assert!(
-                self.exact(state)
-                    && !self.effects
-                    && state.terminal.unwrap().phase == Phase::Reserved,
+                is_exact && !self.effects && terminal.phase == Phase::Reserved,
                 "terminal election lost exact turn"
             );
-            let index = state
-                .rows
-                .iter()
-                .position(|row| row.member == self.member)
-                .expect("terminal election lost member");
+            let Some(index) = state.rows.iter().position(|row| row.member == self.member) else {
+                panic!(
+                    "process_placement::terminal: terminal election lost member {:?} (handle={:?})",
+                    self.member, self.handle
+                );
+            };
             assert!(!state.rows[index].stopped, "terminal member stopped twice");
             state.rows[index].stopped = true;
-            state.terminal.as_mut().unwrap().phase = Phase::Stopped;
+            terminal.phase = Phase::Stopped;
         });
         self.effects = true;
     }
@@ -173,9 +198,23 @@ impl Turn {
     /// this borrow prevents consuming the original terminal turn.
     pub(in crate::multitask) fn final_donation_members(&self) -> &[Member] {
         assert!(self.live && self.effects && self.last, "process donation withdrawal lacks stopped final census");
-        cell(self.handle).unwrap().with(|state| {
-            assert!(self.exact(state) && state.terminal.unwrap().phase == Phase::Stopped,
-                "process donation withdrawal lost original terminal epoch");
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::terminal: missing row during final_donation_members (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
+            let Some(terminal) = state.terminal else {
+                panic!(
+                    "process_placement::terminal: missing terminal record during final_donation_members (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
+            assert!(
+                self.exact(state) && terminal.phase == Phase::Stopped,
+                "process donation withdrawal lost original terminal epoch"
+            );
         });
         &self.members
     }
@@ -186,9 +225,21 @@ impl Turn {
         );
         let mut members = core::mem::take(&mut self.members);
         let mut stopped = core::mem::take(&mut self.stopped);
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::terminal: missing row during finish (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
+            let Some(terminal) = state.terminal else {
+                panic!(
+                    "process_placement::terminal: missing terminal record during finish (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
             assert!(
-                self.exact(state) && state.terminal.unwrap().phase == Phase::Stopped,
+                self.exact(state) && terminal.phase == Phase::Stopped,
                 "terminal membership ACK lost exact turn"
             );
             state.terminal = None;
@@ -208,13 +259,25 @@ impl Drop for Turn {
         }
         let mut members = core::mem::take(&mut self.members);
         let mut stopped = core::mem::take(&mut self.stopped);
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::terminal: missing row during drop (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
             assert!(
                 self.exact(state),
                 "terminal membership rollback lost exact epoch"
             );
             if self.effects {
-                state.terminal.as_mut().unwrap().phase = Phase::Poisoned;
+                let Some(terminal) = state.terminal.as_mut() else {
+                    panic!(
+                        "process_placement::terminal: missing terminal record during rollback (handle={:?}, nonce={})",
+                        self.handle, self.nonce
+                    );
+                };
+                terminal.phase = Phase::Poisoned;
                 // Wait: poisoned state never permits another Turn, so return spare anyway
                 // rather than dropping/deallocating under Class55 or masked IRQs.
                 members.clear();

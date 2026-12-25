@@ -392,7 +392,9 @@ mod winsrvd_wire {
                 assert!(total == REQUEST_MAX_SIZE + size && total <= len);
                 // A completed frame decodes without a panic and its data is
                 // exactly the declared size.
-                let request = decode_request(&buf[..total]);
+                let Some(request) = decode_request(&buf[..total]) else {
+                    panic!("complete frame must decode");
+                };
                 assert!(request.id == id);
                 assert!(request.data.len() == size);
                 assert!(request.fixed.len() == REQUEST_MAX_SIZE);

@@ -2,10 +2,10 @@ source	dvm_input_mapping	root	0	loom,shuttle	kernel/io-manager/src/input/dvm_rin
 rule	dvm_input_mapping	crate::transport_lifecycle	super::transport_lifecycle
 rule	dvm_input_mapping	pub(super)	pub
 proof	dvm-input-mapping-pinned	loom+shuttle	dvm_input_mapping	dvm_input_mapping_claim_pins_aperture_through_drain	A live mapping claim blocks drain completion and stale or absent mappings are refused
-mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	mapping::claim_mapping(
-mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	mapping::finish_retirement(&INPUT_LIFECYCLE, settle_retired_mapping);
-mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	mapping::unpublish_mapping(&SHARED_ADDR, &INSTALLED, |mapped| {
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring/lifecycle.rs	mapping::claim_mapping(
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring/lifecycle.rs	mapping::finish_retirement(&INPUT_LIFECYCLE, settle_retired_mapping);
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring/lifecycle.rs	mapping::unpublish_mapping(&SHARED_ADDR, &INSTALLED, |mapped| {
 proof	dvm-input-unmap-reinstall	loom+shuttle	dvm_input_mapping	dvm_input_revoke_waits_for_copy_before_reinstalling	admitted old payload copy finishes before unpublish and the replacement mapping acquires its own epoch and data
 proof	dvm-input-unmap-before-admit	loom+shuttle	dvm_input_mapping	dvm_input_installer_cannot_overtake_retirement_publication	acquiring transport absence cannot overtake retiring the address and the old modeled payload
 proof	dvm-input-drain-custody	loom+shuttle	dvm_input_mapping	dvm_input_drain_owner_serializes_payload_custody	Single drain ownership serializes tracked payload between successive turns
-mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring.rs	mapping::release_drain(&DRAIN_IN_PROGRESS);
+mirror	dvm_input_mapping	kernel/io-manager/src/input/dvm_ring/lifecycle.rs	mapping::release_drain(&DRAIN_IN_PROGRESS);

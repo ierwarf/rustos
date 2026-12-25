@@ -50,10 +50,13 @@ struct GpuPoolLayout {
 /// RustOS guest-physical address of the pool window: the virtio-pmem region
 /// that already holds the pixel aperture and the app-buffer aperture continues
 /// with the pool, so it can never overlap either.
-fn gpu_pool_gpa_for(rustos_ram_mib: u64) -> u64 {
-    driver_domain_protocol::dvm_app_buffer_phys_addr(dvm_pmem_base_for(rustos_ram_mib))
-        .expect("RAM size is range-checked")
-        + DVM_APP_BUFFER_REGION_BYTES
+fn gpu_pool_gpa_for(rustos_ram_mib: u64) -> Result<u64> {
+    let app_buffer_addr =
+        driver_domain_protocol::dvm_app_buffer_phys_addr(dvm_pmem_base_for(rustos_ram_mib)?)
+            .context("RAM size is outside the supported GPU pool window range")?;
+    app_buffer_addr
+        .checked_add(DVM_APP_BUFFER_REGION_BYTES)
+        .context("GPU pool GPA overflow")
 }
 
 fn gpu_pool_probe_contract(pool_bytes: u64) -> Vec<u8> {
@@ -420,11 +423,12 @@ fn validate_gpu_pool_attestation(
     if header.len() < descriptor_end {
         bail!("RSDVMGR1 header is only {} bytes", header.len());
     }
-    let flags = u32::from_le_bytes(
-        header[DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET..DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET + 4]
-            .try_into()
-            .expect("four bytes"),
-    );
+    let flags = u32::from_le_bytes([
+        header[DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET],
+        header[DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET + 1],
+        header[DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET + 2],
+        header[DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET + 3],
+    ]);
     for (bit, name) in [
         (DVM_GPU_RPC_FLAG_RUSTOS_READY, "RUSTOS_READY"),
         (DVM_GPU_RPC_FLAG_DVM_READY, "DVM_READY"),
@@ -472,7 +476,7 @@ fn gpu_pool_probe_evidence(
 ) -> Result<GpuPoolProbeEvidence> {
     let pool = layout.gpu_pool.as_ref().context("GPU pool probe has no pool backing")?;
     let evidence = validate_gpu_pool_probe_log(rustos_log, pool.bytes)?;
-    read_gpu_pool_attestation(layout, gpu_pool_gpa_for(rustos_guest_memory_mib(options)?), pool.bytes)?;
+    read_gpu_pool_attestation(layout, gpu_pool_gpa_for(rustos_guest_memory_mib(options)?)?, pool.bytes)?;
     Ok(evidence)
 }
 
@@ -727,8 +731,8 @@ mod gpu_pool_probe_tests {
         }
         // The window continues the pmem region after both existing apertures.
         for ram in [2048, 4096] {
-            let gpa = gpu_pool_gpa_for(ram);
-            let base = dvm_pmem_base_for(ram);
+            let gpa = gpu_pool_gpa_for(ram).unwrap();
+            let base = dvm_pmem_base_for(ram).unwrap();
             assert_eq!(gpa, base + DVM_DISPLAY_REGION_BYTES + DVM_APP_BUFFER_REGION_BYTES);
             assert_eq!(gpa % (1 << 30), 0);
             assert!(gpa >= 4 << 30);
@@ -793,7 +797,7 @@ mod gpu_pool_probe_tests {
             DVM_GPU_RPC_FLAG_DVM_READY, DVM_GPU_RPC_FLAG_POOL_READY, DVM_GPU_RPC_FLAG_POOL_SIM,
             DVM_GPU_RPC_FLAG_RUSTOS_READY,
         };
-        let gpa = gpu_pool_gpa_for(2048);
+        let gpa = gpu_pool_gpa_for(2048).unwrap();
         let descriptor = DvmGpuPoolDescriptor { gpa, bytes: POOL, dvm_gpa: 0x4000_0000, node: 1 };
         let all = DVM_GPU_RPC_FLAG_RUSTOS_READY
             | DVM_GPU_RPC_FLAG_DVM_READY

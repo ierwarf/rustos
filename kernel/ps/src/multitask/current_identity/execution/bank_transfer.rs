@@ -59,14 +59,18 @@ impl<C: PermitCodec> Banks<C> {
         if from == to && incoming.is_none() {
             return;
         }
-        let incoming = incoming.expect("CPU return lacks captured execution admission");
+        let Some(incoming) = incoming else {
+            panic!("current_identity::execution::bank_transfer: CPU return lacks captured execution admission");
+        };
         assert_eq!(
             C::slot(&incoming),
             to,
             "CPU return spends foreign execution permit"
         );
         if from != to {
-            let outgoing = self.take(&self.current).unwrap();
+            let Some(outgoing) = self.take(&self.current) else {
+                panic!("current_identity::execution::bank_transfer: current slot vanished during transfer ({from} -> {to})");
+            };
             assert!(self.put(&self.outgoing, outgoing).is_none());
         }
         drop(self.put(&self.current, incoming));

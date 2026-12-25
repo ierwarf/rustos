@@ -109,8 +109,9 @@ impl ConsoleHandle {
                 break token;
             }
             drop(descriptions);
-            let chunk = console_registry::build_chunk()
-                .expect("console open-description registry could not grow");
+            let Some(chunk) = console_registry::build_chunk() else {
+                panic!("user::handles: console open-description registry could not grow");
+            };
             assert!(
                 CONSOLE_OPEN_DESCRIPTIONS.lock().grow(chunk),
                 "console open-description registry exhausted its ceiling"
@@ -686,34 +687,72 @@ impl InetSocketHandle {
 impl KernelHandle {
     pub(crate) fn token(&self) -> HandleToken {
         match self {
-            Self::Job(job) => job.handle_token()
-                .expect("job descriptor requires a nonzero generation"),
+            Self::Job(job) => {
+                let Some(token) = job.handle_token() else {
+                    panic!(
+                        "user::handles: job descriptor {:?} requires a nonzero generation",
+                        job
+                    );
+                };
+                token
+            }
             Self::Console(console) => {
-                HandleToken::from_nonreusable_open_description(HandleOwner::Ps, console.token_id())
-                    .expect("console open-description token is nonzero and nonreusable")
+                let id = console.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Ps, id)
+                else {
+                    panic!(
+                        "user::handles: console open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
             }
             Self::Device(device) => HandleToken::new(HandleOwner::Io, device.token_id()),
             Self::Epoll(epoll) => HandleToken::new(HandleOwner::Compat, epoll.token_id()),
-            Self::EventFd(eventfd) => HandleToken::from_nonreusable_open_description(
-                HandleOwner::Ps,
-                eventfd.token_id(),
-            )
-            .expect("eventfd open-description token is nonzero and nonreusable"),
-            Self::SyncFile(fence) => HandleToken::from_nonreusable_open_description(
-                HandleOwner::Ps,
-                fence.token_id(),
-            )
-            .expect("sync_file open-description token is nonzero and nonreusable"),
-            Self::TimerFd(timerfd) => HandleToken::from_nonreusable_open_description(
-                HandleOwner::Ps,
-                timerfd.token_id(),
-            )
-            .expect("timerfd open-description token is nonzero and nonreusable"),
-            Self::Pipe(pipe) => HandleToken::from_nonreusable_open_description(
-                HandleOwner::Ps,
-                pipe.token_id(),
-            )
-            .expect("pipe open-description token is nonzero and nonreusable"),
+            Self::EventFd(eventfd) => {
+                let id = eventfd.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Ps, id)
+                else {
+                    panic!(
+                        "user::handles: eventfd open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
+            }
+            Self::SyncFile(fence) => {
+                let id = fence.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Ps, id)
+                else {
+                    panic!(
+                        "user::handles: sync_file open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
+            }
+            Self::TimerFd(timerfd) => {
+                let id = timerfd.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Ps, id)
+                else {
+                    panic!(
+                        "user::handles: timerfd open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
+            }
+            Self::Pipe(pipe) => {
+                let id = pipe.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Ps, id)
+                else {
+                    panic!(
+                        "user::handles: pipe open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
+            }
             Self::InetSocket(socket) => HandleToken::from_nonreusable_open_description(
                 HandleOwner::Compat,
                 socket.token_id(),
@@ -721,18 +760,31 @@ impl KernelHandle {
             .unwrap_or_else(|| HandleToken::new(HandleOwner::Compat, socket.token_id())),
             Self::Memfd(memfd) => HandleToken::new(HandleOwner::Compat, memfd.token_id()),
             Self::RemoteVfs(remote) => {
-                HandleToken::from_nonreusable_open_description(HandleOwner::Io, remote.token_id())
-                    .expect("remote VFS open-description token is nonzero and nonreusable")
+                let id = remote.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Io, id)
+                else {
+                    panic!(
+                        "user::handles: remote VFS open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
             }
             Self::KernelVfs(kv) => {
                 HandleToken::from_nonreusable_open_description(HandleOwner::Compat, kv.token_id())
                     .unwrap_or_else(|| HandleToken::new(HandleOwner::Compat, kv.token_id()))
             }
-            Self::UnixSocket(socket) => HandleToken::from_nonreusable_open_description(
-                HandleOwner::Ps,
-                socket.token_id(),
-            )
-            .expect("unix socket open-description token is nonzero and nonreusable"),
+            Self::UnixSocket(socket) => {
+                let id = socket.token_id();
+                let Some(token) =
+                    HandleToken::from_nonreusable_open_description(HandleOwner::Ps, id)
+                else {
+                    panic!(
+                        "user::handles: unix socket open-description token {id} must be nonzero and nonreusable"
+                    );
+                };
+                token
+            }
             Self::VfsDirectory(directory) => {
                 HandleToken::new(HandleOwner::Io, directory.token_id())
             }

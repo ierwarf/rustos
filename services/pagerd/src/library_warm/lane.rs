@@ -117,19 +117,27 @@ impl WarmLane {
             // only worker. It cannot be overwritten until the result is taken.
             let job = unsafe { (*self.job.get()).assume_init_read() };
             bind_endpoint(host, job.endpoint);
-            let entry = Entry {
-                path: core::str::from_utf8(&job.path[..job.len]).expect("copied manifest path"),
-                bytes: job.bytes,
-                sha256: job.sha256,
+            let result = match core::str::from_utf8(&job.path[..job.len]) {
+                Ok(path) => {
+                    let entry = Entry {
+                        path,
+                        bytes: job.bytes,
+                        sha256: job.sha256,
+                    };
+                    inspect(host, &entry, chunk).and_then(|first| {
+                        publish(host, &entry, first, chunk, || {
+                            // SAFETY: the worker owns this cell until BUILDING and
+                            // leaves it unchanged through collection of DONE.
+                            unsafe { (*self.building.get()).write(first.identity) };
+                            self.set(BUILDING);
+                        })
+                    })
+                }
+                Err(_) => Err(super::Refusal::Skip(super::Skip {
+                    stage: super::Stage::NotCanonical,
+                    code: 0,
+                })),
             };
-            let result = inspect(host, &entry, chunk).and_then(|first| {
-                publish(host, &entry, first, chunk, || {
-                    // SAFETY: the worker owns this cell until BUILDING and
-                    // leaves it unchanged through collection of DONE.
-                    unsafe { (*self.building.get()).write(first.identity) };
-                    self.set(BUILDING);
-                })
-            });
             // SAFETY: the worker exclusively owns the outcome until DONE.
             unsafe { (*self.outcome.get()).write(result) };
             self.set(DONE);

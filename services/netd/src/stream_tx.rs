@@ -58,21 +58,24 @@ pub(super) struct SlotPool {
 pub(super) struct PreparedSlot<'a> {
     pool: &'a SlotPool,
     idx: usize,
-    region: Option<std::sync::Arc<MappedRegion>>,
+    region: core::mem::ManuallyDrop<std::sync::Arc<MappedRegion>>,
+    taken: bool,
 }
 
 impl<'a> PreparedSlot<'a> {
     fn take(mut self) -> (usize, std::sync::Arc<MappedRegion>) {
-        (
-            self.idx,
-            self.region.take().expect("prepared stream ring slot present"),
-        )
+        self.taken = true;
+        // SAFETY: `self.taken` prevents `Drop` from taking or releasing `region` again.
+        let region = unsafe { core::mem::ManuallyDrop::take(&mut self.region) };
+        (self.idx, region)
     }
 }
 
 impl Drop for PreparedSlot<'_> {
     fn drop(&mut self) {
-        if self.region.is_some() {
+        if !self.taken {
+            // SAFETY: `Drop` runs once and `self.taken` is false so `region` is live.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.region) };
             self.pool.release(self.idx);
         }
     }
@@ -129,14 +132,18 @@ impl SlotPool {
 
     pub(super) fn try_acquire_cached(&self) -> AcquireCached {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(idx) = guard
+        if let Some((idx, region)) = guard
             .in_use
             .iter()
             .zip(guard.regions.iter())
-            .position(|(used, region)| !*used && region.is_some())
+            .enumerate()
+            .find_map(|(idx, (used, region))| {
+                (!*used)
+                    .then(|| region.as_ref().map(|r| (idx, std::sync::Arc::clone(r))))
+                    .flatten()
+            })
         {
             guard.in_use[idx] = true;
-            let region = guard.regions[idx].clone().expect("region checked Some");
             AcquireCached::Hit(idx, region)
         } else if guard.in_use.iter().any(|used| !*used) {
             AcquireCached::NeedsMap
@@ -150,7 +157,8 @@ impl SlotPool {
         Some(PreparedSlot {
             pool: self,
             idx,
-            region: Some(region),
+            region: core::mem::ManuallyDrop::new(region),
+            taken: false,
         })
     }
 

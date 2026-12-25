@@ -787,7 +787,10 @@ pub(super) fn nt_alert_multiple_thread_by_thread_id(tids_ptr: u64, count: u32) -
     }
     let mut tids = Vec::with_capacity(count as usize);
     for chunk in raw.chunks_exact(8) {
-        let tid = u64::from_le_bytes(chunk.try_into().unwrap());
+        let Some(tid_bytes) = chunk.first_chunk::<8>() else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let tid = u64::from_le_bytes(*tid_bytes);
         if tid == 0 || !multitask::is_user_task_alive(tid) {
             return 0xC000_000B; // STATUS_INVALID_CID
         }

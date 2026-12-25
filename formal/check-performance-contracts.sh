@@ -46,24 +46,25 @@ mapfile -t raw_timeout_owners < <(
         kernel/compat/src/user/syscall/linux -g '*.rs' | sort
 )
 if [[ "${#raw_timeout_owners[@]}" -ne 1 \
-    || "${raw_timeout_owners[0]}" != "kernel/compat/src/user/syscall/linux/ipc_ops.rs" ]]; then
+    || "${raw_timeout_owners[0]}" != "kernel/compat/src/user/syscall/linux/ipc_ops/service_calls.rs" ]]; then
     printf 'raw service timeout escaped typed IPC owner:\n%s\n' \
         "${raw_timeout_owners[*]:-none}" >&2
     exit 1
 fi
 
 ipc_ops=kernel/compat/src/user/syscall/linux/ipc_ops.rs
+ipc_service_calls=kernel/compat/src/user/syscall/linux/ipc_ops/service_calls.rs
 ipc_reply_diagnostics=kernel/compat/src/user/syscall/linux/ipc_reply_diagnostics.rs
-rg -Fq 'SYS_RUSTOS_IPC_CALL_BOUNDED' "$ipc_ops" || {
+rg -Fq 'SYS_RUSTOS_IPC_CALL_BOUNDED' "$ipc_ops" "$ipc_service_calls" || {
     echo "explicit bounded userspace IPC syscall is missing" >&2
     exit 1
 }
-rg -Fq 'call_bounded(' services/inputd/src/main.rs || {
+rg -Fq 'call_bounded(' services/inputd/src/main.rs services/inputd/src/main/*.rs || {
     echo "inputd-to-netd lifecycle call is not deadline-bounded" >&2
     exit 1
 }
 rg -Fq 'CALL_DEADLINE_MS' services/inputd/src/dvm_session_sync.rs \
-    && rg -Fq 'timeout_ms,' services/inputd/src/main.rs || {
+    && rg -Fq 'timeout_ms,' services/inputd/src/main.rs services/inputd/src/main/*.rs || {
     echo "inputd-to-netd lifecycle call bypasses its owned deadline" >&2
     exit 1
 }
@@ -80,9 +81,9 @@ rg -Fq 'const SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS: usize = 3;' "$ipc_ops" || {
 service_ownership=kernel/compat/src/user/syscall/linux/ipc_ops/service_ownership.rs
 service_publication=kernel/compat/src/user/syscall/linux/ipc_ops/service_publication.rs
 service_lookup_body=$(sed -n \
-    '/^pub(super) fn service_endpoint_raw(/,/^pub(super) fn stable_service_endpoint_snapshot(/p' \
+    '/^pub(in crate::user::syscall::linux) fn service_endpoint_raw(/,/^pub(in crate::user::syscall::linux) fn stable_service_endpoint_snapshot(/p' \
     "$service_ownership")
-stable_read_body=$(sed -n '/^    pub(super) fn read_stable(/,/^    }/p' "$service_publication")
+stable_read_body=$(sed -n '/^    pub(in crate::user::syscall::linux) fn read_stable(/,/^    }/p' "$service_publication")
 if grep -Fq 'SERVICE_ENDPOINT_REGISTRY_MUTATION.lock()' <<<"$service_lookup_body$stable_read_body"; then
     echo "stable service endpoint lookup reacquired the global mutation lock" >&2
     exit 1
@@ -94,6 +95,7 @@ grep -Fq 'service_publication_words(index).read_stable(SERVICE_ENDPOINT_STABLE_R
 }
 
 rootd=services/rootd/src/main.rs
+rootd_restart=services/rootd/src/main/restart.rs
 rootd_drain=services/rootd/src/control_drain.rs
 rg -Fq 'const ROOTD_REQUEST_DRAIN_BUDGET: usize = IPC_CONTROL_DRAIN_BUDGET;' "$rootd_drain" || {
     echo "rootd boot control burst drain bound drifted" >&2
@@ -104,15 +106,15 @@ if [[ "$(rg -Fc 'control_drain::drain_rootd_control_requests' "$rootd")" -ne 2 ]
     exit 1
 fi
 rg -Fq 'bootstrap_idle_boundary(' "$rootd" \
-    && rg -Fq 'if served == 0 {' "$rootd" || {
+    && rg -Fq 'if served == 0 {' "$rootd_restart" || {
     echo "rootd lost its tested progress-aware bootstrap idle boundary" >&2
     exit 1
 }
-if rg -Fq 'ROOTD_SUPERVISOR_IDLE_POLL_MS' "$rootd" "$performance"; then
+if rg -Fq 'ROOTD_SUPERVISOR_IDLE_POLL_MS' "$rootd" "$rootd_restart" "$performance"; then
     echo "rootd bootstrap supervisor regressed to a fixed idle poll slice" >&2
     exit 1
 fi
-rg -Fq 'fn bootstrap_idle_ms(' "$rootd" || {
+rg -Fq 'fn bootstrap_idle_ms(' "$rootd_restart" || {
     echo "rootd bootstrap idle wait lost its owned-deadline computation" >&2
     exit 1
 }
@@ -158,15 +160,16 @@ typed_ipc=kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers.rs
 typed_ipc_diagnostics=kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers_diagnostics.rs
 rg -Fq 'static FAILED_SERVICE_CALL_LOG_RATE_STATE' "$typed_ipc_diagnostics" \
     && rg -Fq 'static SLOW_SERVICE_CALL_LOG_RATE_STATE' "$typed_ipc_diagnostics" \
-    && rg -Fq 'diagnostics::log_failed_service_call(' "$typed_ipc" || {
+    && rg -Fq 'diagnostics::log_failed_service_call(' "$typed_ipc" kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/*.rs || {
         echo "terminal typed-service failures lost their independent bounded diagnostic lane" >&2
         exit 1
     }
 
 ui_hot_paths=(
     services/uiserver/src/render.rs
-    services/uiserver/src/render/chrome.rs
+    services/uiserver/src/render/*.rs
     services/uiserver/src/gpu_runtime.rs
+    services/uiserver/src/gpu_runtime/*.rs
     services/uiserver/src/gpu_scene.rs
 )
 if rg -n \
@@ -205,24 +208,26 @@ if rg -n 'SERVICE_ENDPOINT_(READY|REGISTER)_ATTEMPTS|fn register_service_endpoin
 fi
 
 ipc_helpers=kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers.rs
-rg -Fq 'const HOUSEKEEPING_VFS_MAINTENANCE_ATTEMPTS: usize = 1;' "$ipc_helpers" || {
+ipc_vfs_deferred=kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/vfs_deferred.rs
+ipc_vfs_ipc=kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/vfs_ipc.rs
+rg -Fq 'const HOUSEKEEPING_VFS_MAINTENANCE_ATTEMPTS: usize = 1;' "$ipc_helpers" "$ipc_vfs_deferred" || {
     echo "housekeeping VFS maintenance attempt bound drifted" >&2
     exit 1
 }
-if rg -Fq 'then_some(30_000)' "$ipc_helpers"; then
+if rg -Fq 'then_some(30_000)' "$ipc_helpers" "$ipc_vfs_deferred" "$ipc_vfs_ipc"; then
     echo "VFS replay-safe call reintroduced an unclassified 30 s literal; use the request class limit" >&2
     exit 1
 fi
-rg -Fq 'IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS' "$ipc_helpers" || {
+rg -Fq 'IPC_INTERACTIVE_CONTROL_HARD_LIMIT_MS' "$ipc_helpers" "$ipc_vfs_deferred" || {
     echo "housekeeping VFS maintenance lost its bounded control deadline" >&2
     exit 1
 }
-if [[ "$(rg -c 'drain_pending_vfs_mutations\(\)' "$ipc_helpers")" != 2 ]]; then
+if [[ "$(cat "$ipc_helpers" "$ipc_vfs_deferred" "$ipc_vfs_ipc" | rg -c 'drain_pending_vfs_mutations\(\)')" != 2 ]]; then
     echo "VFS deferred recovery escaped its sole housekeeping entrypoint" >&2
     exit 1
 fi
 vfs_socket=kernel/compat/src/user/syscall/linux/service_ops/vfs_socket.rs
-if [[ "$(rg -Fc 'netd_refs::service()' "$vfs_socket")" != 1 ]]; then
+if [[ "$(cat "$vfs_socket" kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/*.rs | rg -Fc 'netd_refs::service()')" != 1 ]]; then
     echo "netd deferred recovery escaped its sole housekeeping entrypoint" >&2
     exit 1
 fi
@@ -281,11 +286,11 @@ rg -Fq 'background_probe_rank' services/runtimed/src/catalog.rs || {
     echo "background network probe can block the interactive launch path" >&2
     exit 1
 }
-rg -Fq 'launch_failure_counts' services/runtimed/src/socket.rs || {
+rg -Fq 'launch_failure_counts' services/runtimed/src/socket/policy_launch.rs || {
     echo "runtimed launch failures can retry without a consecutive-failure circuit breaker" >&2
     exit 1
 }
-rg -Fq 'MAX_LAUNCH_RETRY_BACKOFF' services/runtimed/src/socket.rs || {
+rg -Fq 'MAX_LAUNCH_RETRY_BACKOFF' services/runtimed/src/socket/policy_launch.rs || {
     echo "runtimed launch retry backoff is not explicitly capped" >&2
     exit 1
 }
@@ -297,23 +302,23 @@ rg -Fq 'reserved: 0' services/uiserver/src/sys.rs || {
     echo "GPU ABI v5 commit regained a user pixel pointer" >&2
     exit 1
 }
-rg -Fq 'copy_atlas_damage_to_slot(' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq 'copy_atlas_damage_to_slot(' services/uiserver/src/gpu_runtime/damage.rs || {
     echo "uiserver no longer stages bounded damage into the exact DVM slot" >&2
     exit 1
 }
-rg -Fq 'accumulated[index].overlaps(merged)' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq 'accumulated[index].overlaps(merged)' services/uiserver/src/gpu_runtime/damage.rs || {
     echo "uiserver damage history can again amplify disjoint damage into a bounding copy" >&2
     exit 1
 }
-rg -Fq 'reconstruction_damage_within_budget(' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq 'reconstruction_damage_within_budget(' services/uiserver/src/gpu_runtime/damage.rs || {
     echo "uiserver can again amplify a small update through an arbitrarily stale atlas slot" >&2
     exit 1
 }
-rg -Fq 'update_console_gpu_textures(' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq 'update_console_gpu_textures(' services/uiserver/src/gpu_runtime.rs services/uiserver/src/gpu_runtime/*.rs || {
     echo "console output can again force a complete GPU atlas rebuild" >&2
     exit 1
 }
-rg -Fq 'update_gpu_layer_destinations(' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq 'update_gpu_layer_destinations(' services/uiserver/src/gpu_runtime/submit.rs || {
     echo "window movement can again force a complete GPU atlas rebuild" >&2
     exit 1
 }
@@ -374,7 +379,7 @@ rg -Fq 'exec == RUNTIMED_EXEC_PATH' services/initd/src/boot_order.rs || {
     exit 1
 }
 rg -Fq 'const GPU_INITIALIZATION_RETAINS_BOOT_CLASS: bool = true;' \
-    services/uiserver/src/gpu_runtime.rs || {
+    services/uiserver/src/gpu_runtime.rs services/uiserver/src/gpu_runtime/*.rs || {
     echo "mandatory GPU initialization can be demoted before its boot result" >&2
     exit 1
 }
@@ -452,7 +457,7 @@ rg -Uq 'let reply = unsafe \{[\s\S]{0,1400}if ui_bootstrap_snapshot_reply_comple
     echo "vfsd can demote before its terminal UI snapshot reply completes" >&2
     exit 1
 }
-rg -Fq '_mm_stream_si128' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq '_mm_stream_si128' services/uiserver/src/gpu_runtime/damage.rs || {
     echo "large DVM atlas reconstruction lost its non-temporal streaming store path" >&2
     exit 1
 }
@@ -460,7 +465,7 @@ rg -Fq 'copy_xrgb_opaque_row(' services/uiserver/src/gpu_scene.rs || {
     echo "GPU topology rebuild regained scalar per-pixel XRGB conversion" >&2
     exit 1
 }
-rg -Fq '_mm_sfence' services/uiserver/src/gpu_runtime.rs || {
+rg -Fq '_mm_sfence' services/uiserver/src/gpu_runtime/damage.rs || {
     echo "DVM atlas streaming stores are published without an ordering fence" >&2
     exit 1
 }
@@ -470,15 +475,15 @@ rg -Fq 'gpu_atlas_slot_mapping' kernel/io-manager/src/io/dvm_display.rs || {
 }
 rg -Fq 'map_shared_write_back(phys_start, len)' kernel/io-manager/src/io/dvm_display.rs &&
 rg -Fq '.map_existing_user_pages_at(VirtAddr::new(start), &frames, page_flags)' \
-    kernel/compat/src/user/syscall/linux/mm_broker_ops.rs &&
-! rg -Fq 'map_existing_user_pages_at_write_combine' kernel/compat/src/user/syscall/linux/mm_broker_ops.rs || {
+    kernel/compat/src/user/syscall/linux/mm_broker_ops.rs kernel/compat/src/user/syscall/linux/mm_broker_ops/*.rs &&
+! rg -Fq 'map_existing_user_pages_at_write_combine' kernel/compat/src/user/syscall/linux/mm_broker_ops.rs kernel/compat/src/user/syscall/linux/mm_broker_ops/*.rs || {
     echo "DVM atlas user and kernel mappings must both be coherent WB" >&2
     exit 1
 }
-rg -Fq 'if !direct {' services/uiserver/src/gpu_runtime.rs &&
-rg -Fq 'self.mapped_atlas_slot == Some(slot_index)' services/uiserver/src/gpu_runtime.rs &&
+rg -Fq 'if !direct {' services/uiserver/src/gpu_runtime.rs services/uiserver/src/gpu_runtime/*.rs &&
+rg -Fq 'self.mapped_atlas_slot == Some(slot_index)' services/uiserver/src/gpu_runtime.rs services/uiserver/src/gpu_runtime/*.rs &&
 rg -Fq '!is_pending(slot_index) && self.slots[slot_index].content_epoch == predecessor' \
-    services/uiserver/src/gpu_runtime.rs || {
+    services/uiserver/src/gpu_runtime.rs services/uiserver/src/gpu_runtime/*.rs || {
     echo "DVM atlas must author directly only in the cold or exact retired slot" >&2
     exit 1
 }
@@ -486,7 +491,7 @@ protect_leaf_flags="$(sed -n '/^fn protect_4k_leaf_flags(/,/^}/p' kernel/mm/src/
 grep -Fq 'PageTableFlags::HUGE_PAGE' <<<"$protect_leaf_flags" &&
 grep -Fq 'PageTableFlags::ACCESSED | PageTableFlags::DIRTY' <<<"$protect_leaf_flags" &&
 rg -Fq 'frame | protect_4k_leaf_flags(flags, requested).bits()' \
-    kernel/mm/src/memory/address_space/pager_fault_mapping.rs || {
+    kernel/mm/src/memory/address_space/pager_fault_mapping.rs kernel/mm/src/memory/address_space/pager_fault_mapping/*.rs || {
     echo "mprotect must preserve 4-KiB PAT and hardware A/D in the live PTE update" >&2
     exit 1
 }
@@ -550,7 +555,7 @@ rg -Fq 'pub struct ReplyFailureDiagnostics' libs/rustos-svc-runtime/src/ipc.rs |
 }
 for service_group in \
     'services/netd/src/main.rs services/netd/src/service_loop.rs' \
-    'services/inputd/src/main.rs services/inputd/src/service_loop.rs' \
+    'services/inputd/src/main.rs services/inputd/src/main/dvm_ingress.rs services/inputd/src/service_loop.rs' \
     'services/devmgrd/src/main.rs'; do
     read -r -a service_sources <<<"$service_group"
     service="${service_sources[0]}"
@@ -590,22 +595,23 @@ if rg -Fq 'linux_clock_nanosleep_admission_cached' \
     exit 1
 fi
 storaged_engine=services/storaged/src/read_engine.rs
+storaged_engine_impl=services/storaged/src/read_engine/engine.rs
 rg -Fq 'const _: () = assert!(IN_FLIGHT_LIMIT < WINDOW_LIMIT);' \
     "$storaged_engine" || {
     echo "storaged read-ahead pipeline lost its cache headroom bound" >&2
     exit 1
 }
-rg -Fq 'if stream.depth == 0 {' "$storaged_engine" || {
+rg -Fq 'if stream.depth == 0 {' "$storaged_engine_impl" || {
     echo "storaged random reads can amplify into the read-ahead pipeline" >&2
     exit 1
 }
 rg -Fq 'Some(State::InFlight { .. }) => ready = false,' \
-    "$storaged_engine" || {
+    "$storaged_engine_impl" || {
     echo "storaged concurrent readers no longer share one in-flight window fetch" >&2
     exit 1
 }
 rg -Fq 'State::InFlight { stale, .. } => *stale = true,' \
-    "$storaged_engine" || {
+    "$storaged_engine_impl" || {
     echo "storaged write invalidation no longer discards in-flight windows" >&2
     exit 1
 }
@@ -656,7 +662,7 @@ rg -Fq 'write_current_user_slice(args.out_records_ptr, &records[..count])' \
     echo "input ingestion regressed to per-record user-copy validation" >&2
     exit 1
 }
-inputd_main=services/inputd/src/main.rs
+inputd_main=services/inputd/src/main/queue.rs
 inputd_handoff=services/inputd/src/queue_handoff.rs
 for witness in \
     'queue_handoff::QueueHandoff<InputQueue>' \
@@ -681,7 +687,7 @@ for witness in \
     }
 done
 rg -Uq 'difference_damage_into\(\s*[&]*\*atlas,' \
-    services/uiserver/src/gpu_runtime.rs || {
+    services/uiserver/src/gpu_runtime.rs services/uiserver/src/gpu_runtime/*.rs || {
     echo "uiserver topology rebuild lost retained-atlas differential damage" >&2
     exit 1
 }
@@ -716,7 +722,7 @@ rg -Fq 'reply_failure_diagnostic_due(reply_failures)' services/vfsd/src/main.rs 
     exit 1
 }
 rg -Fq 'reply_failure_diagnostics_are_first_then_exponentially_rate_limited' \
-    services/vfsd/src/lib.rs || {
+    services/vfsd/src/lib.rs services/vfsd/src/policy_helpers.rs || {
     echo "vfsd reply diagnostic rate bound lost its executable witness" >&2
     exit 1
 }
@@ -741,7 +747,7 @@ rg -Fq 'static SYNC_HANDOFFS: [SyncHandoffLock; MAX_TRACKED_CPUS]' \
 # retention; a stale source string in Scheduler is no longer evidence.
 python3 formal/check-dispatch-source-contracts.py
 if [ "$(rg -c '(complete_ipc_reply_wake_handoff_with_custody|publish_ipc_reply|recv_with_sender_blocking_prepared_after_fast_reply)\(' \
-    kernel/compat/src/user/syscall/linux/{ipc_ops.rs,ipc_reply_recv.rs} | \
+    kernel/compat/src/user/syscall/linux/{ipc_ops/reply_and_handles.rs,ipc_reply_recv.rs} | \
     awk -F: '{ total += $2 } END { print total + 0 }')" -ne 3 ]; then
     echo "one terminal IPC reply ABI bypasses the combined scheduling-context return/donation/wake handoff" >&2
     exit 1
@@ -752,12 +758,12 @@ fi
 # FIFO urgency; full FIFO may refuse a hint, never undo successful receiver wake.
 # Sender wait remains a later wait_for_reply transaction.
 rg -Fq 'commit_ipc_call_handoff(' \
-    kernel/compat/src/user/syscall/linux/ipc_ops.rs || {
+    kernel/compat/src/user/syscall/linux/ipc_ops.rs kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs || {
     echo "IPC call enqueue bypasses exact receiver handoff custody" >&2
     exit 1
 }
 rg -Uq 'commit_ipc_call_handoff\([[:space:]]*endpoint\.raw\(\),[[:space:]]*reply\.raw\(\),[[:space:]]*task_id,[[:space:]]*receiver_task_id,' \
-    kernel/compat/src/user/syscall/linux/ipc_ops.rs || {
+    kernel/compat/src/user/syscall/linux/ipc_ops.rs kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs || {
     echo "IPC call enqueue no longer commits handoff for the exact receiver task" >&2
     exit 1
 }
@@ -779,7 +785,7 @@ if rg -Fq 'fn commit_ipc_call_handoff(' kernel/ps/src/multitask/scheduler.rs; th
     exit 1
 fi
 rg -Fq 'set_next_process_pick_hint(receiver_process_id)' \
-    kernel/compat/src/user/syscall/linux/ipc_ops.rs || {
+    kernel/compat/src/user/syscall/linux/ipc_ops.rs kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs || {
     echo "process-owned IPC call enqueue bypasses runnable receiver custody" >&2
     exit 1
 }
@@ -982,6 +988,9 @@ for witness in \
     'if reply_object.message_id != message_id || reply_object.consumed {' \
     'fn pending_detailed_response_takes_one_reply_lock()' ; do
     rg -Fq "$witness" kernel/ipc-runtime/src/ipc/mod.rs \
+        kernel/ipc-runtime/src/ipc/endpoint_reply.rs \
+        kernel/ipc-runtime/src/ipc/endpoint_receive.rs \
+        kernel/ipc-runtime/src/ipc/fast_call.rs \
         kernel/ipc-runtime/src/ipc/reply_publication.rs \
         kernel/ipc-runtime/src/ipc/reply_mirror.rs \
         kernel/ipc-runtime/src/ipc/tests/reply_publication_tests.rs || {
@@ -1037,6 +1046,8 @@ for witness in \
     'fn a_live_process_exit_query_never_enters_the_table_and_exiting_still_reaches_authority()' ; do
     rg -Fq "$witness" libs/rustos-user-abi/src/performance.rs \
         kernel/ps/src/multitask/process_table.rs \
+        kernel/ps/src/multitask/process_table/lifecycle.rs \
+        kernel/ps/src/multitask/process_table/termination.rs \
         kernel/ps/src/multitask/process_table/identity.rs \
         kernel/ps/src/multitask/process_table/tests/identity_tests.rs || {
         echo "live process exit query performance witness missing: $witness" >&2

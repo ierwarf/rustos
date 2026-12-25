@@ -323,7 +323,9 @@ pub(crate) fn parse(text: &str) -> Result<UiConfig, ConfigError> {
                 parse_layout_key(&mut layout, key, value, line_no)?;
             }
             Some(Section::Font(role)) => {
-                let font = partial.get_mut(&role).expect("section inserted its font");
+                let font = partial
+                    .get_mut(&role)
+                    .ok_or_else(|| error(line_no, format!("font {role:?} section not initialized")))?;
                 parse_font_key(font, key, value, line_no)?;
             }
         }

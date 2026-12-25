@@ -146,14 +146,19 @@ impl TransportLifecycle {
     }
 
     pub(crate) fn request_drain(&self) -> u64 {
-        let sequence = self
+        let prev = match self
             .revoke_seq
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(1)
-            })
-            .unwrap_or_else(|_| panic!("transport lifecycle revoke sequence exhausted"))
-            .checked_add(1)
-            .expect("transport lifecycle revoke sequence wrapped");
+            }) {
+            Ok(prev) => prev,
+            Err(current) => {
+                panic!("transport lifecycle revoke sequence exhausted (current={current})");
+            }
+        };
+        let Some(sequence) = prev.checked_add(1) else {
+            panic!("transport lifecycle revoke sequence wrapped (prev={prev})");
+        };
         loop {
             // ORDERING: SeqCst: the first read of the revoke/reset store-buffering
             // pair; the revoker's flag store must precede it in the total order

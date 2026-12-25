@@ -104,9 +104,14 @@ impl TmpDirChildren {
         // An exchange or a replacement keeps the slot of the destination name.
         if let Some((slot, cookie)) = self.names.get_mut(name) {
             *slot = ino;
-            let record = self.cookies.get_mut(cookie).expect("name and cookie indexes agree");
-            record.1 = ino;
-            record.2 = kind;
+            let cookie = *cookie;
+            if let Some(record) = self.cookies.get_mut(&cookie) {
+                record.1 = ino;
+                record.2 = kind;
+            } else {
+                debug_assert!(false, "name and cookie indexes agree");
+                self.cookies.insert(cookie, (Arc::from(name), ino, kind));
+            }
             return;
         }
         let cookie = self.next_cookie;
@@ -1082,11 +1087,11 @@ impl TmpFs {
     }
 
     pub fn read_at(&self, ino: u64, offset: u64, dest: &mut [u8]) -> Result<usize, i64> {
-        let memfd = {
+        let handle = {
             let st = self.state.lock();
             let node = st.inodes.get(&ino).ok_or(LINUX_ENOENT)?;
             match &node.payload {
-                TmpNodePayload::Regular(FileStorage::Memfd { handle, .. }) => Some(handle.clone()),
+                TmpNodePayload::Regular(FileStorage::Memfd { handle, .. }) => handle.clone(),
                 TmpNodePayload::Regular(FileStorage::Chunks { len, chunks }) => {
                     let off = usize::try_from(offset).unwrap_or(usize::MAX);
                     let total = usize::try_from(*len).unwrap_or(usize::MAX);
@@ -1113,7 +1118,6 @@ impl TmpFs {
                 _ => return Err(LINUX_EINVAL),
             }
         };
-        let handle = memfd.expect("memfd checked above");
         let off = usize::try_from(offset).unwrap_or(usize::MAX);
         Ok(handle.read_at(off, dest))
     }
@@ -1121,7 +1125,7 @@ impl TmpFs {
     pub fn write_at(&self, ino: u64, offset: u64, src: &[u8]) -> Result<usize, i64> {
         super::types::validate_rw_range(offset, src.len())?;
         let end = offset + (src.len() as u64);
-        let memfd = {
+        let handle = {
             let mut st = self.state.lock();
             let cur_used = st.used_bytes;
             let mut next_used = None;
@@ -1186,11 +1190,10 @@ impl TmpFs {
                 st.used_bytes = u;
             }
             match res {
-                Some(h) => Some(h),
+                Some(h) => h,
                 None => return Ok(src.len()),
             }
         };
-        let handle = memfd.expect("memfd checked above");
         let off = usize::try_from(offset).map_err(|_| LINUX_EINVAL)?;
         let written = handle.write_at(off, src).map_err(map_memfd_err)?;
         let now = VfsTimestamp::now();
@@ -1207,7 +1210,7 @@ impl TmpFs {
         if new_len > i64::MAX as u64 {
             return Err(LINUX_EINVAL);
         }
-        let memfd = {
+        let (handle, needed) = {
             let mut st = self.state.lock();
             let cur_used = st.used_bytes;
             let mut next_used = None;
@@ -1265,11 +1268,10 @@ impl TmpFs {
                 st.used_bytes = u;
             }
             match res {
-                Some(pair) => Some(pair),
+                Some(pair) => pair,
                 None => return Ok(()),
             }
         };
-        let (handle, needed) = memfd.expect("memfd checked above");
         let target = usize::try_from(new_len).map_err(|_| LINUX_EINVAL)?;
         handle.truncate(target).map_err(map_memfd_err)?;
         let now = VfsTimestamp::now();

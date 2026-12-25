@@ -106,7 +106,11 @@ mod tests {
         assert!(source.contains("lease.application_realm != Some(realm)"));
         assert!(source.contains("response.op != LOADER_OP_CONFIGURE_JOB_REALM"));
         assert!(source.contains("jobs::close(borrowed)"));
-        let main = include_str!("main.rs");
+        let main = concat!(
+            include_str!("main/bootstrap.rs"),
+            include_str!("main/restart.rs"),
+            include_str!("main/ipc_server.rs"),
+        );
         let startup = main.split_once("fn spawn_initd_via_loaderd(").unwrap().1;
         assert!(startup.find("loader_realm::configure_ready(").unwrap()
             < startup.find("spawn_exec_via_loaderd_cooperative(").unwrap());

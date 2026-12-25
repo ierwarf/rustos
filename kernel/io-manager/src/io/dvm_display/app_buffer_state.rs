@@ -293,7 +293,7 @@ impl<Cap> MailboxState<Cap> {
         // status is read only for a completed response.
         fence(Ordering::Acquire);
         let status = read_status();
-        let pending = self.pending.take().expect("pending mailbox transaction");
+        let pending = self.pending.take().ok_or(AppBufferTransportError::Stale)?;
         Ok(Some((pending, status)))
     }
 }

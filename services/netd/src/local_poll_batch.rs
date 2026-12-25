@@ -43,7 +43,9 @@ impl<T> LocalPollQueue<T> {
 pub(crate) fn service_batch<T>(pending: &mut VecDeque<T>, mut service: impl FnMut(T) -> Option<T>) {
     let batch_len = pending.len();
     for _ in 0..batch_len {
-        let waiter = pending.pop_front().unwrap();
+        let Some(waiter) = pending.pop_front() else {
+            break;
+        };
         if let Some(waiter) = service(waiter) {
             pending.push_back(waiter);
         }

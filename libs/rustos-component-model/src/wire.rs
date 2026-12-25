@@ -35,22 +35,25 @@ impl Header {
         if bytes.len() < HEADER_SIZE {
             return Err(WireError::Truncated);
         }
-        if u32::from_le_bytes(bytes[0..4].try_into().expect("fixed range")) != MAGIC {
+        if u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != MAGIC {
             return Err(WireError::InvalidMagic);
         }
-        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("fixed range"));
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
         if version != CURRENT_VERSION {
             return Err(WireError::UnsupportedVersion);
         }
-        let opcode = u16::from_le_bytes(bytes[6..8].try_into().expect("fixed range"));
-        let body_len = u32::from_le_bytes(bytes[8..12].try_into().expect("fixed range"));
+        let opcode = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let body_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         if body_len as usize > MAX_BODY_BYTES {
             return Err(WireError::InvalidLength);
         }
         if bytes[12..16] != [0, 0, 0, 0] {
             return Err(WireError::InvalidReserved);
         }
-        let request_id = u64::from_le_bytes(bytes[16..24].try_into().expect("fixed range"));
+        let request_id = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19],
+            bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
         let total = HEADER_SIZE
             .checked_add(body_len as usize)
             .ok_or(WireError::InvalidLength)?;

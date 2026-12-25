@@ -273,9 +273,12 @@ pub fn complete_ipc_reply_wake_handoff_with_custody(
     reply: u64,
     completion: kernel_ipc_runtime::api::ReplyCompletion,
 ) -> bool {
-    let custody = completion
-        .scheduling_context
-        .expect("synchronous IPC reply completed without scheduling-context custody");
+    let Some(custody) = completion.scheduling_context else {
+        panic!(
+            "multitask::current::ipc: synchronous IPC reply completed without scheduling-context custody (reply={reply}, caller={})",
+            completion.caller_task_id
+        );
+    };
     assert_eq!(
         custody.caller_task_id(),
         completion.caller_task_id,
@@ -309,21 +312,29 @@ fn publish_fast_reply_in(
     reply: u64,
     completion: kernel_ipc_runtime::api::ReplyCompletion,
 ) -> bool {
-    let custody = completion
-        .scheduling_context
-        .expect("fast synchronous IPC reply completed without scheduling-context custody");
+    let Some(custody) = completion.scheduling_context else {
+        panic!(
+            "multitask::current::ipc: fast synchronous IPC reply completed without scheduling-context custody (reply={reply}, caller={})",
+            completion.caller_task_id
+        );
+    };
     assert_eq!(
         custody.caller_task_id(),
         completion.caller_task_id,
         "fast reply returned scheduling-context custody to a different caller"
     );
-    let outcome = scheduler::ipc_publication::reply(
+    let Some(outcome) = scheduler::ipc_publication::reply(
         scope,
         reply,
         completion.caller_task_id,
         custody.context_owner_task_id(),
         custody.identity(),
-    ).expect("fast reply returned stale scheduling-context custody");
+    ) else {
+        panic!(
+            "multitask::current::ipc: fast reply returned stale scheduling-context custody (reply={reply}, caller={})",
+            completion.caller_task_id
+        );
+    };
     // No generic fresh-lookup fallback after ORIGINAL typed-wait refusal.
     let woken = outcome == scheduler::FastIpcReplyHandoffOutcome::LocalFallback;
     if !woken {
@@ -361,9 +372,12 @@ pub fn publish_ipc_reply(
     reply: u64,
     completion: kernel_ipc_runtime::api::ReplyCompletion,
 ) -> bool {
-    let custody = completion
-        .scheduling_context
-        .expect("synchronous IPC reply completed without scheduling-context custody");
+    let Some(custody) = completion.scheduling_context else {
+        panic!(
+            "multitask::current::ipc: synchronous IPC reply completed without scheduling-context custody (reply={reply}, caller={})",
+            completion.caller_task_id
+        );
+    };
     assert_eq!(
         custody.caller_task_id(),
         completion.caller_task_id,

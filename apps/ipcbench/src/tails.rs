@@ -91,7 +91,10 @@ impl Summary {
     }
 
     pub(crate) fn defer(self, name: &str, iters: usize) {
-        DEFERRED.lock().unwrap().push(format!(
+        DEFERRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!(
             "ipcbench: tail v=1 name={name} iters={iters} p999={} p9999={} over80k={} over1m={} over10m={} top1pct_ppm={}",
             self.p999, self.p9999, self.over80k, self.over1m, self.over10m, self.top1pct_ppm,
         ));
@@ -143,7 +146,9 @@ impl Worst {
     }
 
     pub(crate) fn defer(self, name: &str) {
-        let mut output = DEFERRED.lock().unwrap();
+        let mut output = DEFERRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (index, sample) in self.samples.into_iter().flatten().enumerate() {
             let [to_recv, body, to_return] = sample.parts.unwrap_or([0; 3]);
             output.push(format!(
@@ -156,7 +161,11 @@ impl Worst {
 
 pub(crate) fn flush() {
     // Never print while a measured probe or the deferred-output mutex is held.
-    let lines = std::mem::take(&mut *DEFERRED.lock().unwrap());
+    let lines = std::mem::take(
+        &mut *DEFERRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
     for line in lines {
         crate::debug_line(&line);
     }
@@ -391,7 +400,9 @@ impl SeqRing {
         let switched_over1m = self.cpu_switches().filter(|s| s.cycles() > 1_000_000).count();
         let switched_over10m = self.cpu_switches().filter(|s| s.cycles() > 10_000_000).count();
         let selected = self.select_outlier_neighborhoods();
-        let mut output = DEFERRED.lock().unwrap();
+        let mut output = DEFERRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         output.push(format!(
             "ipcbench: tail-seq-summary v=1 name={name} recorded={recorded} paired={} unpaired={} overflow={} cpu_switches={cpu_switches} switched_over1m={switched_over1m} switched_over10m={switched_over10m}",
             self.paired_count, self.unpaired_count, self.overflow_count,

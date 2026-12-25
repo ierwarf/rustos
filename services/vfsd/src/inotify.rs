@@ -341,7 +341,9 @@ impl InotifyRegistry {
             if written + need > out.len() {
                 break;
             }
-            let ev = instance.queue.pop_front().unwrap();
+            let Some(ev) = instance.queue.pop_front() else {
+                break;
+            };
             let encoded = ev.encode_into(&mut out[written..]).ok_or(EINVAL)?;
             instance.queued_bytes = instance.queued_bytes.saturating_sub(encoded);
             written += encoded;
@@ -644,7 +646,9 @@ impl Win32DirWatchRegistry {
                 }
                 break;
             }
-            let (action, rel) = watch.events.pop_front().unwrap();
+            let Some((action, rel)) = watch.events.pop_front() else {
+                break;
+            };
             let name_bytes = rel.as_bytes();
             let Ok(name_len) = u16::try_from(name_bytes.len()) else {
                 watch.events.clear();

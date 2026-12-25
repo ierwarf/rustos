@@ -422,7 +422,12 @@ impl TxStaging {
                 if accepted != 0 {
                     let mut offset = 0;
                     for _ in 0..accepted {
-                        offset = net_broker_tx_batch_record(&self.records, offset).unwrap().1;
+                        let Some((_, next_offset)) = net_broker_tx_batch_record(&self.records, offset) else {
+                            self.clear();
+                            self.blocked = true;
+                            return;
+                        };
+                        offset = next_offset;
                     }
                     self.records.copy_within(offset.., 0);
                     self.records.truncate(self.records.len() - offset);

@@ -361,17 +361,17 @@ impl RunQueueInner {
             }
         }
         self.tail = slot_u32;
-        self.runnable_count = self
-            .runnable_count
-            .checked_add(1)
-            .expect("scheduler rq runnable count overflow");
+        let Some(count) = self.runnable_count.checked_add(1) else {
+            panic!("scheduler::runqueue: runnable count overflow (slot={slot})");
+        };
+        self.runnable_count = count;
         self.runnable_weight = self
             .runnable_weight
             .saturating_add(u64::from(weight.max(1)));
-        self.queue_sequence = self
-            .queue_sequence
-            .checked_add(1)
-            .expect("scheduler rq sequence exhausted");
+        let Some(seq) = self.queue_sequence.checked_add(1) else {
+            panic!("scheduler::runqueue: queue sequence exhausted (slot={slot})");
+        };
+        self.queue_sequence = seq;
         let (is_sys, missing) = classify_queued_slot(slot);
         if is_sys {
             slot_bitmap_set(&RQ_SLOT_IS_SYSTEM, slot);
@@ -409,17 +409,17 @@ impl RunQueueInner {
             *task.rq_next.get() = NO_SLOT;
             *task.rq_cpu.get() = NO_SLOT;
         }
-        self.runnable_count = self
-            .runnable_count
-            .checked_sub(1)
-            .expect("scheduler rq runnable count underflow");
+        let Some(count) = self.runnable_count.checked_sub(1) else {
+            panic!("scheduler::runqueue: runnable count underflow (slot={slot})");
+        };
+        self.runnable_count = count;
         self.runnable_weight = self
             .runnable_weight
             .saturating_sub(u64::from(weight.max(1)));
-        self.queue_sequence = self
-            .queue_sequence
-            .checked_add(1)
-            .expect("scheduler rq sequence exhausted");
+        let Some(seq) = self.queue_sequence.checked_add(1) else {
+            panic!("scheduler::runqueue: queue sequence exhausted (slot={slot})");
+        };
+        self.queue_sequence = seq;
         let was_sys = slot_bitmap_clear(&RQ_SLOT_IS_SYSTEM, slot);
         let was_missing = slot_bitmap_clear(&RQ_SLOT_MISSING_WEIGHT, slot);
         if was_missing {
@@ -476,8 +476,9 @@ impl PerCpuRunQueue {
         // ORDERING: AcqRel marks publication odd before updating dense published_slots.
         let sequence = self.published_sequence.fetch_add(1, Ordering::AcqRel);
         assert_eq!(sequence & 1, 0, "scheduler rq publication overlapped a writer");
-        let committed_sequence = sequence.checked_add(2)
-            .expect("scheduler rq publication sequence exhausted");
+        let Some(committed_sequence) = sequence.checked_add(2) else {
+            panic!("scheduler::runqueue: publication sequence exhausted (sequence={sequence})");
+        };
         let current_epoch = weight::base_class_epoch();
         let need_summary_resync = self.overdue_resync_needed.swap(false, Ordering::AcqRel)
             || inner.synced_class_epoch != current_epoch
@@ -762,9 +763,10 @@ pub(super) fn reset_before_publication() {
 #[inline]
 pub(super) fn vruntime(slot: usize) -> u64 {
     // ORDERING: Acquire pairs with initializing/updating Release stores.
-    task_table::try_get(slot)
-        .expect("scheduler vruntime slot exceeds capacity")
-        .vruntime_ns
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: vruntime slot {slot} exceeds capacity");
+    };
+    task.vruntime_ns
         .load(Ordering::Acquire)
 }
 
@@ -794,9 +796,10 @@ pub(super) fn initialize_exec_start_ticks(slot: usize, value: u64) {
 #[inline]
 pub(super) fn exec_start_ticks(slot: usize) -> u64 {
     // ORDERING: Acquire pairs with Release stores.
-    task_table::try_get(slot)
-        .expect("scheduler execution baseline slot exceeds capacity")
-        .exec_start_ticks
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: execution baseline slot {slot} exceeds capacity");
+    };
+    task.exec_start_ticks
         .load(Ordering::Acquire)
 }
 
@@ -805,9 +808,10 @@ pub(super) fn exec_start_ticks(slot: usize) -> u64 {
 #[inline]
 pub(super) fn set_exec_start_ticks(slot: usize, value: u64) {
     // ORDERING: Release pairs with Acquire readers.
-    task_table::try_get(slot)
-        .expect("scheduler execution baseline slot exceeds capacity")
-        .exec_start_ticks
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: execution baseline slot {slot} exceeds capacity");
+    };
+    task.exec_start_ticks
         .store(value, Ordering::Release);
 }
 
@@ -824,18 +828,20 @@ pub(super) fn initialize_saved_rsp(slot: usize, value: usize) {
 #[inline]
 pub(super) fn saved_rsp(slot: usize) -> usize {
     // ORDERING: Acquire pairs with Release stores.
-    task_table::try_get(slot)
-        .expect("scheduler saved context slot exceeds capacity")
-        .rq_saved_rsp
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: saved context slot {slot} exceeds capacity");
+    };
+    task.rq_saved_rsp
         .load(Ordering::Acquire)
 }
 
 #[inline]
 pub(super) fn set_saved_rsp(slot: usize, value: usize) {
     // ORDERING: Release pairs with Acquire readers.
-    task_table::try_get(slot)
-        .expect("scheduler saved context slot exceeds capacity")
-        .rq_saved_rsp
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: saved context slot {slot} exceeds capacity");
+    };
+    task.rq_saved_rsp
         .store(value, Ordering::Release);
 }
 
@@ -857,7 +863,9 @@ pub(super) fn initialize_kernel_stack_bounds(slot: usize, base: u64, top: u64) {
 
 #[inline]
 pub(super) fn kernel_stack_bounds(slot: usize) -> (u64, u64) {
-    let task = task_table::try_get(slot).expect("scheduler stack bounds slot exceeds capacity");
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: stack bounds slot {slot} exceeds capacity");
+    };
     // ORDERING: Acquire pairs with initializing Release stores.
     let base = task.rq_stack_base.load(Ordering::Acquire);
     // ORDERING: Acquire pairs with initializing Release stores.
@@ -905,7 +913,9 @@ pub(super) fn replace_alternate_kernel_stack_bounds(slot: usize, base: u64, top:
 /// writer has no valid range, which causes frame validation to reject it.
 #[inline]
 pub(super) fn alternate_kernel_stack_bounds(slot: usize) -> (u64, u64) {
-    let task = task_table::try_get(slot).expect("scheduler alternate stack version slot exceeds capacity");
+    let Some(task) = task_table::try_get(slot) else {
+        panic!("scheduler::runqueue: alternate stack version slot {slot} exceeds capacity");
+    };
     // ORDERING: Acquire pairs with Release commit below.
     let version = task.rq_alt_version.load(Ordering::Acquire);
     if version & 1 != 0 {
@@ -1398,7 +1408,9 @@ fn retire_slot(slot: usize, weight: u32, wait_for_claim: bool) -> RetireOutcome 
             _ => {}
         }
         if owner.state == RunOwnerState::Local {
-            let cpu = owner.cpu.expect("local scheduler owner omitted CPU");
+            let Some(cpu) = owner.cpu else {
+                panic!("scheduler::runqueue: local scheduler owner omitted CPU (slot={slot})");
+            };
             let mut rq = RUN_QUEUES[cpu].inner.lock();
             // The owner CAS precedes the membership removal. Claim, block and
             // rehome all need this rq lock, so only lock-free run-intent or

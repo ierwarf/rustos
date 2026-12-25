@@ -515,14 +515,14 @@ mod library_workers {
         pagerd::worker_gate::WorkerPoolGate::new();
     static PAGER_LOCK: pagerd::worker_gate::PagerStateLock =
         pagerd::worker_gate::PagerStateLock::new();
-    static mut SHARED_PAGER: Option<super::PagerState> = None;
+    static mut SHARED_PAGER: super::PagerState = super::PagerState::new(0);
 
     pub(super) fn init_shared(endpoint: u64, epoch: u64) {
         // SAFETY: called once from main before any worker thread is spawned.
         // Initialize SHARED_PAGER before publishing CONTROL_ENDPOINT with
         // Release so workers acquiring the endpoint observe initialized state.
         unsafe {
-            *core::ptr::addr_of_mut!(SHARED_PAGER) = Some(super::PagerState::new(epoch));
+            *core::ptr::addr_of_mut!(SHARED_PAGER) = super::PagerState::new(epoch);
         }
         WORKER_GATE.publish_endpoint(endpoint);
     }
@@ -530,11 +530,7 @@ mod library_workers {
     pub(super) fn with_pager_state<R>(f: impl FnOnce(&mut super::PagerState) -> R) -> R {
         PAGER_LOCK.with_lock(|| {
             // SAFETY: serialized by PAGER_LOCK; initialized by init_shared before workers start.
-            let state = unsafe {
-                (*core::ptr::addr_of_mut!(SHARED_PAGER))
-                    .as_mut()
-                    .expect("pager state initialized")
-            };
+            let state = unsafe { &mut *core::ptr::addr_of_mut!(SHARED_PAGER) };
             f(state)
         })
     }

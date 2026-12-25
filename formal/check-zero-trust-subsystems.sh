@@ -57,7 +57,7 @@ registered_host_control_sources="$(
 )"
 implemented_host_control_sources="$(
     rg -l 'AF_VSOCK|VMADDR_CID|sockaddr_vm|read_qmp_message|qmp_capabilities' \
-        libs tools --glob '*.rs' | sort -u
+        libs tools --glob '*.rs' --glob '!**/tests.rs' | sort -u
 )"
 if ! diff -u <(printf '%s\n' "$implemented_host_control_sources") \
     <(printf '%s\n' "$registered_host_control_sources"); then
@@ -81,20 +81,33 @@ while IFS=$'\t' read -r boundary class owner source model shape authority lifecy
         exit 1
     fi
     [[ -f "$source" ]] || { echo "missing subsystem ingress source: $source" >&2; exit 1; }
+    search_sources=("$source")
+    base_name="$(basename "$source")"
+    if [[ "$base_name" == "lib.rs" || "$base_name" == "mod.rs" ]]; then
+        sub_dir="$(dirname "$source")"
+    else
+        sub_dir="${source%.rs}"
+    fi
+    if [[ -d "$sub_dir" ]]; then
+        while IFS= read -r sub_file; do
+            [[ "$sub_file" == "$source" ]] && continue
+            search_sources+=("$sub_file")
+        done < <(find "$sub_dir" -type f -name '*.rs' ! -name 'tests.rs' ! -name '*_tests.rs' | sort)
+    fi
     awk -F '\t' -v wanted="$model" '$1 == wanted {found++} END {exit found == 1 ? 0 : 1}' \
         "$models" "$validators" || {
         echo "subsystem ingress has unregistered model: $boundary ($model)" >&2
         exit 1
     }
-    rg -q "$shape" "$source" || {
+    rg -q "$shape" "${search_sources[@]}" || {
         echo "subsystem ingress omits shape evidence: $boundary" >&2
         exit 1
     }
-    rg -q "$authority" "$source" || {
+    rg -q "$authority" "${search_sources[@]}" || {
         echo "subsystem ingress omits authority evidence: $boundary" >&2
         exit 1
     }
-    rg -q "$lifecycle" "$source" || {
+    rg -q "$lifecycle" "${search_sources[@]}" || {
         echo "subsystem ingress omits lifecycle evidence: $boundary" >&2
         exit 1
     }

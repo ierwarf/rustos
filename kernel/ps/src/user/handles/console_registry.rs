@@ -120,9 +120,11 @@ impl ConsoleRegistry {
         description: &Arc<ConsoleOpenDescription>,
         stream: ConsoleStreamKind,
     ) {
-        let slot = self
-            .slot_mut(token)
-            .expect("reserved console token vanished before install");
+        let Some(slot) = self.slot_mut(token) else {
+            panic!(
+                "user::handles::console_registry: reserved console token {token} vanished before install"
+            );
+        };
         assert!(
             matches!(slot.state, SlotState::Reserved),
             "console token installed twice"
@@ -161,24 +163,28 @@ impl ConsoleRegistry {
         let Some(entry) = self.live_mut(token) else {
             return false;
         };
-        entry.descriptor_refs = entry
-            .descriptor_refs
-            .checked_add(1)
-            .expect("console descriptor reference count exhausted");
+        let Some(next) = entry.descriptor_refs.checked_add(1) else {
+            return false;
+        };
+        entry.descriptor_refs = next;
         true
     }
 
     /// Drops one descriptor reference; true when it was the last, which also
     /// frees the slot.
     pub(super) fn release(&mut self, token: u64) -> bool {
-        let entry = self
-            .live_mut(token)
-            .expect("live console description missing from registry");
+        let Some(entry) = self.live_mut(token) else {
+            panic!(
+                "user::handles::console_registry: live console description missing for token {token}"
+            );
+        };
         entry.descriptor_refs -= 1;
         if entry.descriptor_refs != 0 {
             return false;
         }
-        let (index, _) = decode(token).expect("live token decodes");
+        let Some((index, _)) = decode(token) else {
+            panic!("user::handles::console_registry: live console token {token} failed to decode");
+        };
         self.free_slot(index);
         true
     }

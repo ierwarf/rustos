@@ -256,9 +256,9 @@ fn service_endpoint_wait_budget_encloses_grant_race_retries() {
     // Source-level guard against a control-flow regression: the wait syscall
     // must check the absolute deadline *before* a successful endpoint lookup
     // can repeatedly fail its process-grant publication with EAGAIN.
-    let source = include_str!("../ipc_ops.rs");
+    let source = include_str!("service_endpoints.rs");
     let wait = source
-        .split_once("pub(super) fn syscall_linux_rustos_ipc_wait_service_endpoint(")
+        .split_once("pub(in crate::user::syscall::linux) fn syscall_linux_rustos_ipc_wait_service_endpoint(")
         .expect("service endpoint waiter")
         .1
         .split_once("\nfn service_endpoint_for_expected_process(")
@@ -429,11 +429,11 @@ fn service_rendezvous_is_refused_for_empty_oversized_and_locked_callers() {
 /// transport under one deadline computed before either.
 #[test]
 fn generic_service_call_tries_the_rendezvous_before_the_queued_transport() {
-    let source = include_str!("../ipc_ops.rs");
+    let source = include_str!("service_calls.rs");
     let body = source
         .split(concat!("fn call_service_endpoint_with_timeout", "("))
         .nth(1)
-        .and_then(|rest| rest.split("pub(super) fn call_service_endpoint_with_received_entries(").next())
+        .and_then(|rest| rest.split("pub(in crate::user::syscall::linux) fn call_service_endpoint_with_received_entries(").next())
         .expect("generic call body");
     let deadline = body.find("service_reply_deadline_for_service").expect("deadline");
     let fast = body.find("try_service_rendezvous_call(").expect("rendezvous attempt");
@@ -443,12 +443,12 @@ fn generic_service_call_tries_the_rendezvous_before_the_queued_transport() {
 
 #[test]
 fn queued_calls_stamp_send_before_wait_and_keep_the_original_deadline() {
-    let source = include_str!("../ipc_ops.rs");
+    let source = concat!(include_str!("service_calls.rs"), include_str!("queued_call.rs"));
     let wrapper = source.split_once("fn call_service_endpoint_with_received_entries_until(").unwrap().1
-        .split_once("pub(super) fn call_service_endpoint_with_received_entries_until_with_authority(").unwrap().0;
+        .split_once("pub(in crate::user::syscall::linux) fn call_service_endpoint_with_received_entries_until_with_authority(").unwrap().0;
     assert!(wrapper.contains("ReplyAuthority::Detachable"));
     let call = source.split_once("fn call_service_endpoint_with_received_entries_until_with_authority(").unwrap().1
-        .split_once("pub(super) fn call_netd_endpoint_with_authority(").unwrap().0;
+        .split_once("pub(in crate::user::syscall::linux) fn call_netd_endpoint_with_authority(").unwrap().0;
     assert!(!call.contains("deadline_after("));
     let fast = call.find("try_service_rendezvous_call_with_handles(").unwrap();
     let waited = call.find("call_queued_and_wait_payload(").unwrap();
@@ -521,11 +521,11 @@ fn detachable_calls_never_attempt_the_rendezvous_and_receive_thread_calls_still_
     // The authority gate precedes every other admission check, and a
     // ReceiveThread call still reaches the shape/identity checks that gate the
     // rendezvous.
-    let source = include_str!("../ipc_ops.rs");
+    let source = include_str!("service_calls.rs");
     let body = source
         .split(concat!("fn try_service_rendezvous_call", "("))
         .nth(1)
-        .and_then(|rest| rest.split("pub(super) fn call_service_endpoint_with_received_entries(").next())
+        .and_then(|rest| rest.split("pub(in crate::user::syscall::linux) fn call_service_endpoint_with_received_entries(").next())
         .expect("rendezvous body");
     let gate = body.find("authority.admits_rendezvous()").expect("authority gate");
     let shape = body.find("service_rendezvous_shape_admits(").expect("shape gate");

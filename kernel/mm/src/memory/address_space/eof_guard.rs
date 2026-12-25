@@ -177,12 +177,13 @@ impl ProcessAddressSpace {
         let mut failure = None;
         for index in 0..page_count {
             let virt = page_addr(start, index)?;
-            let (desired, desired_flags) = match frames.get(index) {
-                Some(&frame) => (frame, real_flags),
-                None => (
-                    guard_frame.expect("guard frame exists when a page is past the frames"),
-                    guard_flags,
-                ),
+            let (desired, desired_flags) = if let Some(&frame) = frames.get(index) {
+                (frame, real_flags)
+            } else if let Some(frame) = guard_frame {
+                (frame, guard_flags)
+            } else {
+                failure = Some(AddressSpaceError::OutOfFrames);
+                break;
             };
             match self.translate_user_with_flags(virt) {
                 Some((current, current_flags)) => {

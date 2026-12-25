@@ -666,7 +666,9 @@ pub(super) fn signal_pending(slot: usize) -> bool {
 fn encode_process(handle: Option<ProcessHandle>) -> (u64, u32) {
     match handle {
         Some(handle) => {
-            let index = u64::try_from(handle.index()).expect("process index exceeds u64");
+            let Ok(index) = u64::try_from(handle.index()) else {
+                panic!("current_identity: process index {} exceeds u64", handle.index());
+            };
             ((index << 32) | u64::from(handle.generation()), FLAG_PROCESS)
         }
         None => (0, 0),
@@ -677,8 +679,12 @@ fn decode_process(word: u64, flags: u32) -> Option<ProcessHandle> {
     if flags & FLAG_PROCESS == 0 {
         return None;
     }
-    let index = usize::try_from(word >> 32).expect("published process index exceeds usize");
-    let generation = u32::try_from(word & u64::from(u32::MAX)).expect("generation exceeds u32");
+    let Ok(index) = usize::try_from(word >> 32) else {
+        panic!("current_identity: published process index {:#x} exceeds usize", word >> 32);
+    };
+    let Ok(generation) = u32::try_from(word & u64::from(u32::MAX)) else {
+        panic!("current_identity: published generation exceeds u32");
+    };
     Some(ProcessHandle::new(index, generation))
 }
 

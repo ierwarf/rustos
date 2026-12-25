@@ -17,25 +17,25 @@ use core::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};
 
 /// The four registry words of one service slot.
 #[derive(Clone, Copy)]
-pub(super) struct PublicationWords<'a> {
-    pub(super) endpoint: &'a AtomicU64,
-    pub(super) owner: &'a AtomicU64,
-    pub(super) caps: &'a AtomicU64,
-    pub(super) epoch: &'a AtomicU64,
+pub(in crate::user::syscall::linux) struct PublicationWords<'a> {
+    pub(in crate::user::syscall::linux) endpoint: &'a AtomicU64,
+    pub(in crate::user::syscall::linux) owner: &'a AtomicU64,
+    pub(in crate::user::syscall::linux) caps: &'a AtomicU64,
+    pub(in crate::user::syscall::linux) epoch: &'a AtomicU64,
 }
 
 /// One stable `(endpoint, owner, epoch)` tuple observed by a lock-free reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RawPublication {
-    pub(super) endpoint: u64,
-    pub(super) owner: u64,
-    pub(super) epoch: u64,
+pub(in crate::user::syscall::linux) struct RawPublication {
+    pub(in crate::user::syscall::linux) endpoint: u64,
+    pub(in crate::user::syscall::linux) owner: u64,
+    pub(in crate::user::syscall::linux) epoch: u64,
 }
 
 impl<'a> PublicationWords<'a> {
     /// Reads one tuple that no publication or revocation overlapped, or
     /// `None` when the slot is empty or `attempts` reads were all disturbed.
-    pub(super) fn read_stable(&self, attempts: usize) -> Option<RawPublication> {
+    pub(in crate::user::syscall::linux) fn read_stable(&self, attempts: usize) -> Option<RawPublication> {
         for _ in 0..attempts {
             let epoch_before = self.epoch.load(Ordering::Acquire);
             let endpoint_before = self.endpoint.load(Ordering::Acquire);
@@ -61,7 +61,7 @@ impl<'a> PublicationWords<'a> {
     /// [`PublicationSeq`] read section: the caller must `read_validate` the
     /// sequence it sampled before trusting the tuple.
     #[inline]
-    pub(super) fn load_raw(&self) -> RawPublication {
+    pub(in crate::user::syscall::linux) fn load_raw(&self) -> RawPublication {
         // ORDERING: Acquire data loads synchronize with the Release stores of
         // the writer that produced them, so the final sequence re-read cannot
         // still name the pre-mutation generation.
@@ -73,7 +73,7 @@ impl<'a> PublicationWords<'a> {
 
     /// Advances the epoch; `None` on exhaustion (zero is never a valid epoch).
     /// Returns `(previous, next)`. Registry lock held by the caller.
-    pub(super) fn advance_epoch(&self) -> Option<(u64, u64)> {
+    pub(in crate::user::syscall::linux) fn advance_epoch(&self) -> Option<(u64, u64)> {
         let current = self.epoch.load(Ordering::Relaxed);
         let next = current.checked_add(1).filter(|next| *next != 0)?;
         // ORDERING: Release pairs with the Acquire epoch loads of the lock-free
@@ -85,7 +85,7 @@ impl<'a> PublicationWords<'a> {
 
     /// Publishes `(caps, owner, endpoint)`; the endpoint store is the commit
     /// point. `before_commit` runs after the owner store and before the commit.
-    pub(super) fn commit(&self, caps: u64, owner: u64, endpoint: u64, before_commit: impl FnOnce()) {
+    pub(in crate::user::syscall::linux) fn commit(&self, caps: u64, owner: u64, endpoint: u64, before_commit: impl FnOnce()) {
         // ORDERING: caps then owner Release stores precede the endpoint commit.
         self.caps.store(caps, Ordering::Release);
         self.owner.store(owner, Ordering::Release);
@@ -96,7 +96,7 @@ impl<'a> PublicationWords<'a> {
 
     /// Revokes the slot: the endpoint (reader-visible commit point) first,
     /// then owner and caps. The caller advances the epoch afterwards.
-    pub(super) fn clear(&self) {
+    pub(in crate::user::syscall::linux) fn clear(&self) {
         self.endpoint.store(0, Ordering::Release);
         self.owner.store(0, Ordering::Release);
         self.caps.store(0, Ordering::Release);
@@ -104,18 +104,18 @@ impl<'a> PublicationWords<'a> {
 }
 
 /// Seqlock word: even = idle, odd = a publication mutation is in progress.
-pub(super) struct PublicationSeq(AtomicU64);
+pub(in crate::user::syscall::linux) struct PublicationSeq(AtomicU64);
 
-pub(super) struct PublicationSeqWriteGuard<'a>(&'a PublicationSeq);
+pub(in crate::user::syscall::linux) struct PublicationSeqWriteGuard<'a>(&'a PublicationSeq);
 
 impl PublicationSeq {
-    pub(super) const fn new() -> Self {
+    pub(in crate::user::syscall::linux) const fn new() -> Self {
         Self(AtomicU64::new(0))
     }
 
     /// Marks a mutation in progress. The registry lock must be held.
     #[inline]
-    pub(super) fn begin(&self) -> PublicationSeqWriteGuard<'_> {
+    pub(in crate::user::syscall::linux) fn begin(&self) -> PublicationSeqWriteGuard<'_> {
         let prev = self.0.load(Ordering::Relaxed);
         self.0.store(prev + 1, Ordering::Release);
         fence(Ordering::Release);
@@ -124,14 +124,14 @@ impl PublicationSeq {
 
     /// First sample for a lock-free reader; `None` while a mutation is open.
     #[inline]
-    pub(super) fn read_begin(&self) -> Option<u64> {
+    pub(in crate::user::syscall::linux) fn read_begin(&self) -> Option<u64> {
         let seq = self.0.load(Ordering::Acquire);
         (seq & 1 == 0).then_some(seq)
     }
 
     /// Whether no mutation began or ran since `read_begin` returned `seq`.
     #[inline]
-    pub(super) fn read_validate(&self, seq: u64) -> bool {
+    pub(in crate::user::syscall::linux) fn read_validate(&self, seq: u64) -> bool {
         compiler_fence(Ordering::AcqRel);
         self.0.load(Ordering::Acquire) == seq
     }

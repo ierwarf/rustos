@@ -37,7 +37,7 @@ mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_PE
 mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_TRANSFER_HANDLES: usize = 16;
 mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_WAITERS: usize = 64;
 mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	const MAX_ENDPOINT_INLINE_MESSAGE_BYTES: usize = rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES;
-mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/mod.rs	enum EndpointOwner {\n    Task(u64),\n    Process(u64),\n}
+mirror	endpoint_priority	kernel/ipc-runtime/src/ipc/types.rs	pub enum EndpointOwner {\n    Task(u64),\n    Process(u64),\n    KernelNotify { process_id: u64 },\n}
 proof	gate-owner	kani	storage_gate	gate_steps_keep_one_owner_and_wake_only_when_contended	try_lock succeeds exactly when free; unlock asks for a wake exactly after a waiter marked the word contended
 proof	gate-deadline	kani	storage_gate	gate_never_parks_past_its_limit_and_reports_a_stuck_holder	a stuck holder is reported Overheld; every park timeout is positive and within the limit
 proof	slot-lowest-free	kani	slot_pool	slot_claim_is_lowest_free_and_release_restores	claim returns the lowest free slot and sets exactly its bit; release restores the bitmap

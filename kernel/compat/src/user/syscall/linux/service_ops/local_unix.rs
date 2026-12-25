@@ -911,12 +911,24 @@ fn parse_send_control(
     let mut creds = caller_creds;
     let mut offset = 0_usize;
     while offset + CMSG_HDR_LEN <= buf.len() {
-        let cmsg_len = usize::try_from(u64::from_ne_bytes(
-            buf[offset..offset + 8].try_into().unwrap(),
-        ))
-        .map_err(|_| LINUX_EINVAL)?;
-        let cmsg_level = u32::from_ne_bytes(buf[offset + 8..offset + 12].try_into().unwrap());
-        let cmsg_type = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap());
+        let hdr_end = offset.checked_add(CMSG_HDR_LEN).ok_or(LINUX_EINVAL)?;
+        let header = buf.get(offset..hdr_end).ok_or(LINUX_EINVAL)?;
+        let cmsg_len_bytes: [u8; 8] = header
+            .get(0..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(LINUX_EINVAL)?;
+        let cmsg_level_bytes: [u8; 4] = header
+            .get(8..12)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(LINUX_EINVAL)?;
+        let cmsg_type_bytes: [u8; 4] = header
+            .get(12..16)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(LINUX_EINVAL)?;
+        let cmsg_len = usize::try_from(u64::from_ne_bytes(cmsg_len_bytes))
+            .map_err(|_| LINUX_EINVAL)?;
+        let cmsg_level = u32::from_ne_bytes(cmsg_level_bytes);
+        let cmsg_type = u32::from_ne_bytes(cmsg_type_bytes);
         let Some(end) = offset.checked_add(cmsg_len) else {
             return Err(LINUX_EINVAL);
         };
@@ -931,7 +943,8 @@ fn parse_send_control(
                         return Err(LINUX_EINVAL);
                     }
                     for chunk in data.chunks_exact(4) {
-                        raw_fds.push(i32::from_ne_bytes(chunk.try_into().unwrap()));
+                        let fd_bytes: [u8; 4] = chunk.try_into().map_err(|_| LINUX_EINVAL)?;
+                        raw_fds.push(i32::from_ne_bytes(fd_bytes));
                         if raw_fds.len() > UNIX_MAX_SCM_RIGHTS {
                             return Err(LINUX_EINVAL);
                         }
@@ -941,9 +954,21 @@ fn parse_send_control(
                     if data.len() != size_of::<linux_abi::LinuxUCred>() {
                         return Err(LINUX_EINVAL);
                     }
-                    let pid = i32::from_ne_bytes(data[0..4].try_into().unwrap());
-                    let uid = u32::from_ne_bytes(data[4..8].try_into().unwrap());
-                    let gid = u32::from_ne_bytes(data[8..12].try_into().unwrap());
+                    let pid_bytes: [u8; 4] = data
+                        .get(0..4)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(LINUX_EINVAL)?;
+                    let uid_bytes: [u8; 4] = data
+                        .get(4..8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(LINUX_EINVAL)?;
+                    let gid_bytes: [u8; 4] = data
+                        .get(8..12)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or(LINUX_EINVAL)?;
+                    let pid = i32::from_ne_bytes(pid_bytes);
+                    let uid = u32::from_ne_bytes(uid_bytes);
+                    let gid = u32::from_ne_bytes(gid_bytes);
                     if caller_creds.uid() != 0
                         && (pid != caller_creds.pid()
                             || uid != caller_creds.uid()

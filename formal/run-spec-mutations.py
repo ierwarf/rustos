@@ -25,6 +25,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tla_ast
+
 
 KINDS = {
     "property-perturbation",
@@ -95,7 +98,7 @@ def read_corpus(root: Path) -> tuple[list[dict[str, Any]], list[str], str]:
     schema = document["schema"]
     required_models = document["required_models"]
     mutations = document["mutation"]
-    if schema != "rustos-tla-mutation-corpus-v1":
+    if schema != "rustos-tla-mutation-corpus-v2":
         raise SystemExit(f"{path}: unsupported schema {schema!r}")
     if not isinstance(required_models, list) or not all(
         isinstance(model, str) for model in required_models
@@ -121,9 +124,11 @@ def validate_corpus(root: Path) -> tuple[list[dict[str, Any]], str]:
         "severity",
         "model",
         "flow",
-        "find",
-        "replace",
+        "operator",
+        "node_kind",
+        "match_tokens",
         "occurrence",
+        "replace",
         "invariant",
         "min_counterexample_states",
     }
@@ -149,21 +154,29 @@ def validate_corpus(root: Path) -> tuple[list[dict[str, Any]], str]:
         if not isinstance(flow, str) or model not in flows.get(flow, set()):
             raise SystemExit(f"{identity}: flow does not bind the selected model")
         mutation_models.add(model)
-        for field in ("find", "replace", "invariant"):
-            if not isinstance(mutation[field], str) or not mutation[field]:
-                raise SystemExit(f"{identity}: {field} must be nonempty")
-        occurrence = mutation["occurrence"]
-        if not isinstance(occurrence, int) or not 1 <= occurrence <= 8:
-            raise SystemExit(f"{identity}: occurrence must be 1..=8")
+        for field in ("operator", "node_kind", "match_tokens", "occurrence", "replace", "invariant"):
+            if not isinstance(mutation[field], str) or (field != "replace" and not mutation[field]):
+                raise SystemExit(f"{identity}: {field} must be a non-empty string")
+        if mutation["node_kind"] not in tla_ast.NODE_KINDS:
+            raise SystemExit(f"{identity}: unknown AST node_kind {mutation['node_kind']!r}")
         minimum = mutation["min_counterexample_states"]
         if not isinstance(minimum, int) or not 1 <= minimum <= 64:
             raise SystemExit(f"{identity}: min_counterexample_states must be 1..=64")
         source = root / "formal" / f"{model}.tla"
         text = source.read_text(encoding="utf-8")
-        if text.count(mutation["find"]) != occurrence:
-            raise SystemExit(
-                f"{identity}: expected exactly {occurrence} mutation anchor occurrence(s)"
+        try:
+            resolved = tla_ast.resolve_selector(
+                text,
+                mutation["operator"],
+                mutation["node_kind"],
+                mutation["match_tokens"],
+                mutation["occurrence"],
             )
+        except tla_ast.TlaAstError as error:
+            raise SystemExit(f"{identity}: AST selector failed: {error}") from error
+        if resolved["matched_text"] == mutation["replace"]:
+            raise SystemExit(f"{identity}: replacement must change the matched AST node")
+        mutation["context_sha256"] = resolved["context_sha256"]
         config = root / "formal" / f"{model}.cfg"
         if not re.search(
             rf"^\s*(?:(?:INVARIANT|INVARIANTS)\s+)?{re.escape(mutation['invariant'])}\s*$",
@@ -196,17 +209,13 @@ def run(command: list[str], *, env: dict[str, str], output: Path) -> subprocess.
 
 
 def replace_once(text: str, mutation: dict[str, Any]) -> str:
-    find = str(mutation["find"])
-    occurrence = int(mutation["occurrence"])
-    if text.count(find) != occurrence:
-        raise ValueError("mutation anchor changed after corpus validation")
-    offset = 0
-    for _ in range(occurrence):
-        index = text.find(find, offset)
-        if index < 0:
-            raise ValueError("mutation anchor disappeared")
-        offset = index + len(find)
-    return text[:index] + str(mutation["replace"]) + text[index + len(find) :]
+    selector = {
+        "operator": str(mutation["operator"]),
+        "kind": str(mutation["node_kind"]),
+        "match_tokens": str(mutation["match_tokens"]),
+        "occurrence": str(mutation["occurrence"]),
+    }
+    return tla_ast.replace_selector(text, selector, str(mutation["replace"]))
 
 
 def has_exact_passed_baseline(root: Path, model: str) -> bool:
@@ -371,6 +380,7 @@ def mutation_cache_key(
         digest.update(path.read_bytes())
     digest.update((root / "formal/tla2tools.lock").read_bytes())
     digest.update(Path(__file__).read_bytes())
+    digest.update(Path(__file__).with_name("tla_ast.py").read_bytes())
     for key in sorted(mutation):
         digest.update(key.encode())
         digest.update(b"\0")

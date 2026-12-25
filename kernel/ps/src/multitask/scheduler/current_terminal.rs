@@ -151,7 +151,9 @@ pub(in crate::multitask) fn exit_with_status(wait_status: i32) {
 fn exit_with_reason(reason: TaskRetireReason) {
     let mut scope = DispatchPreemption::enter();
     scope.mask_irqs();
-    let current = OriginalCurrent::borrow(&scope).expect("task exit lacks original Current custody");
+    let Some(current) = OriginalCurrent::borrow(&scope) else {
+        panic!("scheduler::current_terminal: task exit lacks original Current custody");
+    };
     assert!(current.stop(reason),
         "task exit lost original terminal producer slot={} id={} cpu={}",
         current.allocation.slot(), current.allocation.id(), scope.cpu());

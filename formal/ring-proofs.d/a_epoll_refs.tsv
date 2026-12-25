@@ -2,6 +2,6 @@
 # `hal_local_wait` (hal-local-description-close) already proves on Loom and Shuttle: a
 # CAS-loop retain that refuses zero, and a release whose zero transition is the unique
 # retire authority. These rows keep the epoll copy textually identical to the proven one.
-mirror	hal_local_wait	kernel/ps/src/user/epoll.rs	.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {\n                (current != 0).then(|| current.checked_add(1)).flatten()\n            })
-mirror	hal_local_wait	kernel/ps/src/user/epoll.rs	.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {\n                current.checked_sub(1)\n            })\n            .expect("epoll descriptor reference count underflow");\n        previous == 1
-mirror	hal_local_wait	kernel/ps/src/user/epoll.rs	self.description.descriptor_refs.load(Ordering::Acquire) == 0
+mirror	hal_local_wait	kernel/ps/src/user/local_wait.rs	.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {\n                (current != 0).then(|| current.checked_add(1)).flatten()\n            })
+mirror	hal_local_wait	kernel/ps/src/user/local_wait.rs	.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {\n                current.checked_sub(1)\n            })\n        else {\n            panic!(\n                "user::local_wait: descriptor reference underflow (token={})",\n                self.token\n            );\n        };\n        previous == 1
+mirror	hal_local_wait	kernel/ps/src/user/local_wait.rs	self.refs.load(Ordering::Acquire) == 0

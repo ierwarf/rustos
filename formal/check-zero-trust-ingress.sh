@@ -21,7 +21,7 @@ declared_sources="$(
 )"
 published_sources="$(
     rg -l 'register_service_endpoint|register_linux_syscall_endpoint|SYS_RUSTOS_IPC_REGISTER_SERVICE_ENDPOINT' \
-        services --glob '*.rs' | sort -u
+        services --glob '*.rs' | sed -E 's|^([^/]+/[^/]+/src/main)/.*\.rs$|\1.rs|' | sort -u
 )"
 if ! diff -u <(printf '%s\n' "$published_sources") <(printf '%s\n' "$declared_sources"); then
     echo "published service ingress does not match zero-trust registry" >&2
@@ -46,11 +46,18 @@ while IFS=$'\t' read -r boundary owner source identity delegation object respons
         exit 1
     fi
     [[ -f "$source" ]] || { echo "missing ingress source: $source" >&2; exit 1; }
-    rg -q 'recv_with_(handles_and_)?sender|RECV_WITH_(HANDLES_AND_)?SENDER' "$source" || {
+    search_sources=("$source")
+    sub_dir="${source%.rs}"
+    if [[ -d "$sub_dir" ]]; then
+        while IFS= read -r sub_file; do
+            search_sources+=("$sub_file")
+        done < <(find "$sub_dir" -type f -name '*.rs' ! -name 'tests.rs' ! -name '*_tests.rs' | sort)
+    fi
+    rg -q 'recv_with_(handles_and_)?sender|RECV_WITH_(HANDLES_AND_)?SENDER' "${search_sources[@]}" || {
         echo "service ingress omits kernel-stamped sender: $boundary ($source)" >&2
         exit 1
     }
-    rg -q "$identity" "$source" || {
+    rg -q "$identity" "${search_sources[@]}" || {
         echo "service ingress omits identity admission evidence: $boundary" >&2
         exit 1
     }
@@ -61,11 +68,16 @@ while IFS=$'\t' read -r boundary owner source identity delegation object respons
         if [[ "$delegation" == *::* ]]; then
             delegation_source="${delegation%%::*}"
             delegation="${delegation#*::}"
+            [[ -f "$delegation_source" ]] && rg -q -- "$delegation" "$delegation_source" || {
+                echo "delegated ingress omits live service-owner proof: $boundary ($delegation_source)" >&2
+                exit 1
+            }
+        else
+            rg -q -- "$delegation" "${search_sources[@]}" || {
+                echo "delegated ingress omits live service-owner proof: $boundary ($source)" >&2
+                exit 1
+            }
         fi
-        [[ -f "$delegation_source" ]] && rg -q -- "$delegation" "$delegation_source" || {
-            echo "delegated ingress omits live service-owner proof: $boundary ($delegation_source)" >&2
-            exit 1
-        }
     fi
     [[ "$object" != "-" && "$response" != "-" ]] || {
         echo "service ingress omits object or response authority: $boundary" >&2

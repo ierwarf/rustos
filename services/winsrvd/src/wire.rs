@@ -38,14 +38,33 @@ pub struct Hello {
     pub tid: u32,
 }
 
+#[inline]
+pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let b = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[inline]
+pub(crate) fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    read_u32_le(bytes, offset).map(|v| v as i32)
+}
+
+#[inline]
+pub(crate) fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let b = bytes.get(offset..end)?;
+    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
 /// `{magic, protocol version, tid, reserved}`; `None` when it is not ours.
 pub fn parse_hello(raw: &[u8; HELLO_LEN]) -> Option<Hello> {
-    let word = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
-    (word(0) == HELLO_MAGIC
-        && word(4) == generated::SERVER_PROTOCOL_VERSION
-        && word(8) != 0
-        && word(12) == 0)
-        .then(|| Hello { tid: word(8) })
+    let word = |at: usize| read_u32_le(raw, at);
+    (word(0) == Some(HELLO_MAGIC)
+        && word(4) == Some(generated::SERVER_PROTOCOL_VERSION)
+        && word(8).is_some_and(|tid| tid != 0)
+        && word(12) == Some(0))
+        .then_some(Hello { tid: word(8)? })
 }
 
 pub fn hello_reply(status: u32) -> [u8; HELLO_REPLY_LEN] {
@@ -65,10 +84,16 @@ pub struct Request<'a> {
 
 impl Request<'_> {
     pub fn u32_at(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(self.fixed[offset..offset + 4].try_into().unwrap())
+        read_u32_le(self.fixed, offset).unwrap_or_else(|| {
+            debug_assert!(false, "request fixed u32 offset out of bounds");
+            0
+        })
     }
     pub fn u64_at(&self, offset: usize) -> u64 {
-        u64::from_le_bytes(self.fixed[offset..offset + 8].try_into().unwrap())
+        read_u64_le(self.fixed, offset).unwrap_or_else(|| {
+            debug_assert!(false, "request fixed u64 offset out of bounds");
+            0
+        })
     }
 }
 
@@ -114,8 +139,10 @@ pub fn frame_request(buf: &[u8]) -> Frame {
     if buf.len() < REQUEST_MAX_SIZE {
         return Frame::Incomplete;
     }
-    let id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    let request_size = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let (Some(id), Some(request_size)) = (read_u32_le(buf, 0), read_u32_le(buf, 4)) else {
+        return Frame::Invalid;
+    };
+    let request_size = request_size as usize;
     if id as usize >= REQUEST_COUNT || request_size > MAX_REQUEST_DATA {
         return Frame::Invalid;
     }
@@ -123,14 +150,14 @@ pub fn frame_request(buf: &[u8]) -> Frame {
     if buf.len() < total { Frame::Incomplete } else { Frame::Complete(total) }
 }
 
-pub fn decode_request(frame: &[u8]) -> Request<'_> {
-    let fixed: &[u8; REQUEST_MAX_SIZE] = frame[..REQUEST_MAX_SIZE].try_into().unwrap();
-    Request {
-        id: u32::from_le_bytes(frame[0..4].try_into().unwrap()),
-        reply_size: u32::from_le_bytes(frame[8..12].try_into().unwrap()),
+pub fn decode_request(frame: &[u8]) -> Option<Request<'_>> {
+    let fixed: &[u8; REQUEST_MAX_SIZE] = frame.get(..REQUEST_MAX_SIZE)?.try_into().ok()?;
+    Some(Request {
+        id: read_u32_le(fixed, 0)?,
+        reply_size: read_u32_le(fixed, 8)?,
         fixed,
-        data: &frame[REQUEST_MAX_SIZE..],
-    }
+        data: frame.get(REQUEST_MAX_SIZE..)?,
+    })
 }
 
 #[cfg(test)]

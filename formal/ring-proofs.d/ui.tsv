@@ -1,7 +1,7 @@
 # UI wake, exact Wayland rearm and input provider revision
 source	ui_wake	lane_ui	3	loom,shuttle	services/uiserver/src/ui_wake.rs	Uiserver aggregate wake and one-consumer Wayland edge
 source	ui_input_level	lane_ui	0	loom,shuttle	kernel/compat/src/user/syscall/linux/ipc_ops/input_readiness.rs	Input readiness bound to the endpoint's exact incarnation
-rule	ui_input_level	pub(super)	pub
+rule	ui_input_level	pub(in crate::user::syscall::linux)	pub
 mirror	ui_wake	services/uiserver/src/ui_wait.rs	self.generation.signal(|| self.thread.unpark());
 mirror	ui_wake	services/uiserver/src/wayland.rs	let dispatch_permit = self.readiness.as_ref().and_then(|ready| ready.edge.claim());
 mirror	ui_wake	services/uiserver/src/wayland.rs	permit.acknowledge(|| ready.rearm_sender.try_send(()))

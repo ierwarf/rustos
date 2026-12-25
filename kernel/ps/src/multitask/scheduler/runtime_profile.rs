@@ -920,7 +920,9 @@ pub(super) fn observe_original_current(
     turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'static>,
 ) {
     assert!(!turn.owns_priority_choice(), "diagnostic must precede selection");
-    let (cpu, slot) = turn.original_current().expect("diagnostic lacks original Current bank");
+    let Some((cpu, slot)) = turn.original_current() else {
+        panic!("scheduler::runtime_profile: diagnostic lacks original Current bank");
+    };
     let owner = super::runqueue::owner(slot);
     use super::super::run_authority::{self, Mismatch};
     let mismatch = if !current_identity::execution::banks::owns_current(cpu, slot) {

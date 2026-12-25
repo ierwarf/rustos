@@ -40,7 +40,7 @@ const LIBRARY_DEMAND_MIN_MAP_BYTES: u64 = PAGE_SIZE;
 const FILE_MAP_REPREPARE_LIMIT: usize = 2;
 
 struct MmOpGuard {
-    retained: Option<multitask::RetainedCurrentUserProcessState>,
+    retained: core::mem::ManuallyDrop<multitask::RetainedCurrentUserProcessState>,
     target: MmTarget,
 }
 
@@ -72,7 +72,10 @@ impl MmOpGuard {
                         process_generation,
                         mm_generation,
                     };
-                    let callback = f.take().expect("mm callback already consumed");
+                    let Some(callback) = f.take() else {
+                        state.finish_mm_op();
+                        return Err(LINUX_EIO);
+                    };
                     match callback(target, state) {
                         Ok(value) => Ok(Some((target, value))),
                         Err(errno) => {
@@ -85,7 +88,7 @@ impl MmOpGuard {
             if let Some((target, value)) = attempt {
                 return Ok((
                     Self {
-                        retained: Some(retained),
+                        retained: core::mem::ManuallyDrop::new(retained),
                         target,
                     },
                     value,
@@ -105,21 +108,18 @@ impl MmOpGuard {
     }
 
     fn with_state<R>(&self, f: impl FnOnce(&multitask::UserProcessState) -> R) -> R {
-        self.retained
-            .as_ref()
-            .expect("mm guard consumed")
-            .with_process_state(f)
+        self.retained.with_process_state(f)
     }
 
     fn with_state_mut<R>(&self, f: impl FnOnce(&mut multitask::UserProcessState) -> R) -> R {
-        self.retained
-            .as_ref()
-            .expect("mm guard consumed")
-            .with_process_state_mut(f)
+        self.retained.with_process_state_mut(f)
     }
 
-    fn finish_with(mut self, f: impl FnOnce(&mut multitask::UserProcessState)) {
-        let retained = self.retained.take().expect("mm guard consumed");
+    fn finish_with(self, f: impl FnOnce(&mut multitask::UserProcessState)) {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop` so `Drop` will not run,
+        // and `this.retained` is taken exactly once here.
+        let retained = unsafe { core::mem::ManuallyDrop::take(&mut this.retained) };
         let _ = retained.try_with_process_state_mut(|state| {
             f(state);
             state.finish_mm_op();
@@ -129,11 +129,12 @@ impl MmOpGuard {
 
 impl Drop for MmOpGuard {
     fn drop(&mut self) {
-        if let Some(retained) = self.retained.take() {
-            let _ = retained.try_with_process_state_mut(|state| {
-                state.finish_mm_op();
-            });
-        }
+        // SAFETY: `drop` runs at most once, and `finish_with` suppresses `Drop`
+        // via `ManuallyDrop::new(self)` before taking `self.retained`.
+        let retained = unsafe { core::mem::ManuallyDrop::take(&mut self.retained) };
+        let _ = retained.try_with_process_state_mut(|state| {
+            state.finish_mm_op();
+        });
     }
 }
 

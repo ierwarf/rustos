@@ -22,7 +22,9 @@ impl CpuLeases {
     }
 
     fn park(cell: &AtomicUsize, pin: StackPin) -> Option<StackPin> {
-        let encoded = pin.slot.checked_add(1).expect("CPU resource slot overflow");
+        let Some(encoded) = pin.slot.checked_add(1) else {
+            panic!("scheduler::stack_resources::cpu_leases: CPU resource slot overflow (slot={})", pin.slot);
+        };
         // The atomic bank takes precisely this reference. The only decoding
         // paths below move it back into a unique RAII pin or release it once.
         core::mem::forget(pin);
@@ -73,13 +75,17 @@ impl CpuLeases {
         if from == to && incoming.is_none() {
             return;
         }
-        let incoming = incoming.expect("CPU incoming allocation lacks validated claim custody");
+        let Some(incoming) = incoming else {
+            panic!("scheduler::stack_resources::cpu_leases: CPU incoming allocation lacks validated claim custody");
+        };
         assert_eq!(
             incoming.slot, to,
             "CPU incoming allocation differs from selected frame"
         );
         if from != to {
-            let outgoing = Self::take(&self.current).expect("CPU outgoing allocation vanished");
+            let Some(outgoing) = Self::take(&self.current) else {
+                panic!("scheduler::stack_resources::cpu_leases: CPU outgoing allocation vanished ({from} -> {to})");
+            };
             assert!(Self::park(&self.outgoing, outgoing).is_none());
         }
         // An incoming reference already exists before either prior reference
@@ -166,11 +172,14 @@ pub(in crate::multitask::scheduler) fn pin_initial(slot: usize, task_id: u64) ->
         {
             return false;
         }
-        cell.pins
+        if cell.pins
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 count.checked_add(1)
             })
-            .expect("CPU allocation pin overflow");
+            .is_err()
+        {
+            panic!("scheduler::stack_resources::cpu_leases: CPU allocation pin overflow");
+        }
         true
     });
     acquired.then(|| StackPin { slot })
@@ -198,8 +207,9 @@ pub(in crate::multitask) fn initialize(image: &super::super::bootstrap::InitialC
         execution.is_some(),
         "initial CPU lacks exact lifecycle admission"
     );
-    let pin =
-        pin_initial(slot, task_id).expect("initial CPU allocation lacks exact resource binding");
+    let Some(pin) = pin_initial(slot, task_id) else {
+        panic!("scheduler::stack_resources::cpu_leases: initial CPU allocation lacks exact resource binding (slot={slot}, id={task_id})");
+    };
     CPU_LEASES[cpu].initialize(pin);
     if let Some(execution) = execution {
         crate::multitask::current_identity::execution::banks::initialize(cpu, execution);
@@ -306,7 +316,10 @@ pub(in crate::multitask::scheduler) fn swap_paired(
         0,
         "paired CPU allocation swap overlapped an uncommitted switch"
     );
-    CpuLeases::park(&bank.current, incoming).expect("paired CPU allocation swap vanished")
+    let Some(previous) = CpuLeases::park(&bank.current, incoming) else {
+        panic!("scheduler::stack_resources::cpu_leases: paired CPU allocation swap vanished");
+    };
+    previous
 }
 
 #[cfg(test)]

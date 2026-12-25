@@ -34,8 +34,13 @@ mod dispatch;
 pub use dispatch::DispatchPreemption;
 
 fn effective_depth(raw: usize, cpu: usize) -> usize {
-    raw.checked_add(dispatch::depth_on(cpu))
-        .expect("effective CPU preemption depth overflow")
+    match raw.checked_add(dispatch::depth_on(cpu)) {
+        Some(effective) => effective,
+        None => panic!(
+            "effective CPU preemption depth overflow (cpu={cpu}, raw={raw}, dispatch={})",
+            dispatch::depth_on(cpu)
+        ),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

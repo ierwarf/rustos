@@ -285,9 +285,12 @@ pub fn stage_discovered_topology() {
         }
         nucleus_core::util::lockdep::finalize_cpu_identities(topology.cpu_count());
         CPU_LIFECYCLE.publish_discovered(topology);
-        let bsp = CPU_LIFECYCLE
-            .snapshot(0)
-            .expect("SMP invariant: admitted topology omitted logical BSP");
+        let Some(bsp) = CPU_LIFECYCLE.snapshot(0) else {
+            panic!(
+                "SMP invariant: admitted topology omitted logical BSP (cpu_count={})",
+                topology.cpu_count()
+            );
+        };
         assert_eq!(
             bsp.apic_id,
             nucleus_core::util::lockdep::hardware_apic_id(),
@@ -377,13 +380,13 @@ pub fn ap_bootstrap_stack_bounds(logical_index: u8, expected_generation: u64) ->
         CpuLifecycleState::OnlineParked,
         "SMP invariant: AP idle stack consumed outside OnlineParked"
     );
-    let stack = AP_BOOTSTRAP_STACKS[usize::from(logical_index)].0.get();
-    let top = stack as u64 + AP_BOOTSTRAP_STACK_SIZE as u64;
-    (
-        top.checked_sub(AP_BOOTSTRAP_STACK_SIZE as u64)
-            .expect("SMP invariant: AP bootstrap stack range underflow"),
-        top,
-    )
+    let base = AP_BOOTSTRAP_STACKS[usize::from(logical_index)].0.get() as u64;
+    let Some(top) = base.checked_add(AP_BOOTSTRAP_STACK_SIZE as u64) else {
+        panic!(
+            "SMP invariant: AP bootstrap stack range overflow (logical_index={logical_index}, base={base:#x}, size={AP_BOOTSTRAP_STACK_SIZE:#x})"
+        );
+    };
+    (base, top)
 }
 
 #[cfg(test)]

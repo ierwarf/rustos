@@ -94,9 +94,13 @@ impl ExecMembership {
                 && intent.matches(self.target.0, self.reservation),
             "exec census lacks exact live intent"
         );
-        cell(self.handle)
-            .expect("exec census lost process ledger")
-            .with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exec_membership: exec census lost process ledger (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
                 assert!(
                     state.handle == Some(self.handle)
                         && state.nonce == self.nonce
@@ -120,9 +124,13 @@ impl ExecMembership {
             self.live && self.key == key && key.admits_image(self.target.0, self.target.1),
             "exec image lacks exact census credential"
         );
-        cell(self.handle)
-            .expect("exec image lost census ledger")
-            .with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exec_membership: exec image lost census ledger (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
                 assert!(
                     state.handle == Some(self.handle)
                         && state.nonce == self.nonce
@@ -159,9 +167,13 @@ impl ExecMembership {
         self.live = false;
     }
     fn release(&self, poison: bool) {
-        cell(self.handle)
-            .expect("exec census release lost ledger")
-            .with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exec_membership: exec census release lost ledger (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|state| {
                 assert!(
                     state.handle == Some(self.handle)
                         && state.nonce == self.nonce

@@ -73,7 +73,10 @@ pub(super) fn observed_class(slot: usize) -> Result<LocalClass, LocalFallbackRea
     })
 }
 fn class(slot: usize) -> LocalClass {
-    observed_class(slot).expect("qualified live candidate lost class publication")
+    let Ok(class) = observed_class(slot) else {
+        panic!("scheduler::local_dispatch: qualified live candidate slot {slot} lost class publication");
+    };
+    class
 }
 
 pub(super) fn is_user_class(slot: usize) -> bool {

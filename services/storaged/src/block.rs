@@ -412,7 +412,11 @@ pub(super) fn run_read_pump() -> ! {
             continue;
         }
         debug_assert!(tickets.len() <= BLOCK_BROKER_WAIT_TICKET_SET_MAX);
-        let woke = wait_for_ticket_set(&tickets, expiry.unwrap());
+        let Some(expiry) = expiry else {
+            force_full_sweep = true;
+            continue;
+        };
+        let woke = wait_for_ticket_set(&tickets, expiry);
         // The set includes the unpolled tail. A newer live read makes an
         // older snapshot runnable independently of its completion.
         if status.truncated && woke == Err(libc::ETIMEDOUT) {

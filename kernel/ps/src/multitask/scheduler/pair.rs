@@ -214,8 +214,10 @@ pub(in crate::multitask) fn dissolve_if_live(scope: &DispatchPreemption<'_>) {
             let expected = runqueue::owner(partner.slot);
             if expected.state == RunOwnerState::Paired && expected.cpu == Some(cpu) {
                 let blocked = runqueue::wait::dissolve_paired_to_blocked(partner.slot, kind, key, || {
-                    runqueue::pair_break_blocked(partner.slot, expected)
-                        .expect("paired partner owner raced dissolve_paired_to_blocked")
+                    let Ok(owner) = runqueue::pair_break_blocked(partner.slot, expected) else {
+                        panic!("scheduler::pair: paired partner owner raced dissolve_paired_to_blocked (slot={})", partner.slot);
+                    };
+                    owner
                 });
                 frame_publication::bind_local_owner_generation(partner.slot, blocked.generation);
             }
@@ -286,9 +288,10 @@ fn record_pair_accounting_and_publish(
     nucleus_core::util::lockdep::record_scheduler_dispatch(
         cpu, from.id, to.id, from.slot, to.slot, next_rsp, false, false,
     );
-    nucleus_core::util::lockdep::set_current_task_owner(
-        to.id.checked_add(1).expect("task lock owner exhausted"),
-    );
+    let Some(owner_token) = to.id.checked_add(1) else {
+        panic!("scheduler::pair: task lock owner exhausted (to_id={})", to.id);
+    };
+    nucleus_core::util::lockdep::set_current_task_owner(owner_token);
 }
 
 /// Attempts a paired call switch (`C -> S`), either via an existing live pair
@@ -457,8 +460,9 @@ fn try_warm_call(
     };
 
     let s_owner = runqueue::owner(partner_member.slot);
-    let s_running = runqueue::pair_resume(partner_member.slot, s_owner, cpu)
-        .expect("warm paired partner vanished during resume");
+    let Ok(s_running) = runqueue::pair_resume(partner_member.slot, s_owner, cpu) else {
+        panic!("scheduler::pair: warm paired partner vanished during resume (slot={}, cpu={cpu})", partner_member.slot);
+    };
 
     let mut s_placement = partner_placement;
     s_placement.rebind_paired(s_running);
@@ -582,16 +586,17 @@ fn try_cold_call(
     })
     .and_then(|(claimed, grant)| claimed.map(|claimed| (claimed, grant)));
     let Some((claimed, mut s_placement)) = claimed else {
-        let _ = runqueue::pair_resume(c, c_paired, cpu)
-            .expect("paired caller vanished during cold claim rollback");
+        if runqueue::pair_resume(c, c_paired, cpu).is_err() {
+            panic!("scheduler::pair: paired caller vanished during cold claim rollback (slot={c}, cpu={cpu})");
+        }
         ctrl.abort_prepare();
         return None;
     };
 
     let s_running = claimed.running();
-    let loans = claimed
-        .take_resident()
-        .expect("cold paired claim won owner CAS after parked_cpu match without resident loans");
+    let Some(loans) = claimed.take_resident() else {
+        panic!("scheduler::pair: cold paired claim won owner CAS after parked_cpu match without resident loans");
+    };
     s_placement.bind_claimed(s_running);
 
     ctrl.publish_partner(c, c_paired.generation);
@@ -764,8 +769,9 @@ pub(in crate::multitask::scheduler) fn try_reply(
     };
 
     let c_owner = runqueue::owner(caller_member.slot);
-    let c_running = runqueue::pair_resume(caller_member.slot, c_owner, cpu)
-        .expect("warm paired caller vanished during resume");
+    let Ok(c_running) = runqueue::pair_resume(caller_member.slot, c_owner, cpu) else {
+        panic!("scheduler::pair: warm paired caller vanished during resume (slot={}, cpu={cpu})", caller_member.slot);
+    };
     c_placement.rebind_paired(c_running);
 
     let out_pin = stack_resources::cpu_leases::swap_paired(cpu, s, c_pin);

@@ -124,7 +124,10 @@ impl DirectSwitch {
     pub(super) fn new(selection: FrameSelection) -> Self { Self { selection: Some(selection) } }
     /// Hand the loan to selection; claim failure materializes it there.
     pub(super) fn take(mut self) -> FrameSelection {
-        self.selection.take().expect("direct switch consumed twice")
+        let Some(selection) = self.selection.take() else {
+            panic!("scheduler::dispatch_claim: direct switch consumed twice");
+        };
+        selection
     }
 }
 impl Drop for DirectSwitch {
@@ -304,7 +307,10 @@ impl FundedFrame<'_> {
         self.frame.turn.retain_claimed_return(super::return_architecture::ClaimedReturn {
             id: self.frame.id,
             token: self.frame.token,
-            running_generation: self.frame.token.owner_generation.checked_add(1).expect("claim generation exhausted"),
+            running_generation: match self.frame.token.owner_generation.checked_add(1) {
+                Some(generation) => generation,
+                None => panic!("scheduler::dispatch_claim: claim generation exhausted (slot={slot})"),
+            },
             return_to_user: self.frame.return_to_user,
             previous: self.previous,
         });
@@ -316,16 +322,17 @@ impl FundedFrame<'_> {
 /// Progress uses the same real frame/funding/placement transaction as selected
 /// work, never a discarded validation boolean or an unbudgeted-current escape.
 pub(super) fn claim_fallback(turn: &CpuDispatchTurn<'static>, idle_slot: usize, class_sequence: u64) -> usize {
-    let (cpu, original) = turn
-        .original_current()
-        .expect("fallback lost original CPU bank");
+    let Some((cpu, original)) = turn.original_current() else {
+        panic!("scheduler::dispatch_claim: fallback lost original CPU bank");
+    };
     if let Some(token) = frame_publication::current_local_frame_token(original, cpu) {
         if let FrameCapture::Ready(frame) = DispatchFrame::capture_selected(
             turn,
             original,
-            current_identity::read_dispatch(original)
-                .and_then(|p| p.task_id)
-                .expect("current fallback lost identity"),
+            match current_identity::read_dispatch(original).and_then(|p| p.task_id) {
+                Some(id) => id,
+                None => panic!("scheduler::dispatch_claim: current fallback lost identity (slot={original})"),
+            },
             token.owner_generation,
             token.saved_rsp,
             FrameCustody::Current,
@@ -344,23 +351,25 @@ pub(super) fn claim_fallback(turn: &CpuDispatchTurn<'static>, idle_slot: usize, 
         runqueue::is_idle_slot(idle_slot),
         "fallback target is not fixed CPU idle"
     );
-    let token = frame_publication::local_frame_token(idle_slot, cpu)
-        .expect("idle fallback lost exact published frame");
+    let Some(token) = frame_publication::local_frame_token(idle_slot, cpu) else {
+        panic!("scheduler::dispatch_claim: idle fallback lost exact published frame (cpu={cpu}, idle={idle_slot})");
+    };
     let FrameCapture::Ready(frame) = DispatchFrame::capture(
         turn,
         idle_slot,
-        current_identity::read_dispatch(idle_slot)
-            .and_then(|p| p.task_id)
-            .expect("idle fallback lost identity"),
+        match current_identity::read_dispatch(idle_slot).and_then(|p| p.task_id) {
+            Some(id) => id,
+            None => panic!("scheduler::dispatch_claim: idle fallback lost identity (idle={idle_slot})"),
+        },
         token.owner_generation,
         token.saved_rsp,
         FrameCustody::Local,
     ) else {
         panic!("idle fallback frame is unavailable or corrupted");
     };
-    let funded = frame
-        .prepare()
-        .expect("fixed idle fallback funding is unavailable");
+    let Some(funded) = frame.prepare() else {
+        panic!("scheduler::dispatch_claim: fixed idle fallback funding is unavailable (cpu={cpu}, idle={idle_slot})");
+    };
     assert!(
         funded.funding.funding.is_none(),
         "fixed idle acquired budget authority"

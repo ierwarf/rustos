@@ -206,12 +206,13 @@ impl UserVmaMap {
                 break;
             };
             if let Some(update) = update.as_mut() {
-                let vma = self.map.get_mut(&key).expect("located key must exist");
-                if vma.start >= start && vma.end <= end {
-                    let vma_end = vma.end;
-                    update(vma);
-                    cursor = vma_end;
-                    continue;
+                if let Some(vma) = self.map.get_mut(&key) {
+                    if vma.start >= start && vma.end <= end {
+                        let vma_end = vma.end;
+                        update(vma);
+                        cursor = vma_end;
+                        continue;
+                    }
                 }
             }
             let Some(vma) = self.map.remove(&key) else {

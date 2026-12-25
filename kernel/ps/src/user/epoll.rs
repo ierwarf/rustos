@@ -274,10 +274,12 @@ impl EpollRegistry {
     fn remove_object_interest(&mut self, token: u64, key: EpollInterestKey) {
         let object = Self::object_key(key);
         let remove_bucket = {
-            let members = self
-                .object_interests
-                .get_mut(&object)
-                .expect("epoll reverse index lacks a live object");
+            let Some(members) = self.object_interests.get_mut(&object) else {
+                panic!(
+                    "user::epoll: reverse index lacks live object {:?} (epoll_token={token})",
+                    object
+                );
+            };
             assert!(
                 members.remove(&(token, key)),
                 "epoll reverse index lacks a live interest"
@@ -427,7 +429,12 @@ impl EpollRegistry {
     pub fn notify_local_object(&mut self, object_id: u64) {
         if let Some(members) = self.object_interests.get(&(WAITSET_PROVIDER_KERNEL, object_id)) {
             for &(token, key) in members {
-                self.epolls.get_mut(&token).expect("live epoll").notified.notify(key);
+                let Some(epoll) = self.epolls.get_mut(&token) else {
+                    panic!(
+                        "user::epoll: reverse index for object {object_id} references missing epoll token {token}"
+                    );
+                };
+                epoll.notified.notify(key);
             }
         }
     }
@@ -550,10 +557,11 @@ impl EpollRegistry {
         );
         let mut wakes: Vec<(u64, u64)> = Vec::new();
         for (epoll_token, key) in members {
-            let epoll = self
-                .epolls
-                .get_mut(&epoll_token)
-                .expect("epoll reverse index references a retired epoll");
+            let Some(epoll) = self.epolls.get_mut(&epoll_token) else {
+                panic!(
+                    "user::epoll: reverse index references retired epoll token {epoll_token}"
+                );
+            };
             assert!(
                 epoll.interests.remove(&key).is_some(),
                 "epoll reverse index references a missing interest"

@@ -279,13 +279,24 @@ impl ProcessAddressSpace {
 
     /// Keep mapping-accounting custody until this execution root is reclaimed.
     pub fn set_mapping_meter(&mut self, meter: crate::memory::kmem_charge::SharedMeter) {
-        self.execution.as_mut().expect("live MM owner").set_mapping_meter(meter);
+        let Some(owner) = self.execution.as_mut() else {
+            panic!(
+                "ProcessAddressSpace::set_mapping_meter called without live MM owner (root={:#x})",
+                self.pml4_frame_phys
+            );
+        };
+        owner.set_mapping_meter(meter);
     }
 
     /// Bind both immutable backing custody and resident ledger atomically for
     /// an unpublished, quiescent root. A refused bind retains no reservation.
     pub fn bind_job_charge(&mut self, group: usize) -> bool {
-        let owner = self.execution.as_mut().expect("live MM owner");
+        let Some(owner) = self.execution.as_mut() else {
+            panic!(
+                "ProcessAddressSpace::bind_job_charge called without live MM owner (root={:#x}, group={group})",
+                self.pml4_frame_phys
+            );
+        };
         if !owner.bind_backings(group) { return false; }
         if !phys::bind_root_charge(self.pml4_frame_phys, group) {
             owner.unbind_backings();
@@ -296,7 +307,13 @@ impl ProcessAddressSpace {
 
     #[cfg(all(debug_assertions, not(rustos_boot_image)))]
     pub fn bind_job_charge_for_tests(&mut self, group: usize) -> bool {
-        self.execution.as_mut().expect("test MM owner").bind_backings(group)
+        let Some(owner) = self.execution.as_mut() else {
+            panic!(
+                "ProcessAddressSpace::bind_job_charge_for_tests called without test MM owner (root={:#x}, group={group})",
+                self.pml4_frame_phys
+            );
+        };
+        owner.bind_backings(group)
     }
 
     /// Retains the complete owned root/PTE/frame ledger, not mutable mappings.
@@ -305,22 +322,23 @@ impl ProcessAddressSpace {
     }
     pub fn into_retirement_owner(mut self) -> RetirementOwner {
         self.immutable.clear();
-        RetirementOwner {
-            owner: self
-                .execution
-                .take()
-                .expect("MM retirement owner transferred twice"),
-        }
+        let Some(owner) = self.execution.take() else {
+            panic!(
+                "MM retirement owner transferred twice (root={:#x})",
+                self.pml4_frame_phys
+            );
+        };
+        RetirementOwner { owner }
     }
 
     /// Irreversible: captured execution refs survive, new activation refs refuse.
     /// Refuses without closing while claim/architecture/RSP activation custody
     /// is outstanding. The cold caller must cancel/retry before image effects.
     pub fn seal_execution(&self) -> bool {
-        self.execution
-            .as_ref()
-            .expect("MM lacks root owner")
-            .try_seal_activation()
+        let Some(owner) = self.execution.as_ref() else {
+            panic!("MM lacks root owner (root={:#x})", self.pml4_frame_phys);
+        };
+        owner.try_seal_activation()
     }
 
     #[cfg(not(rustos_boot_image))]
@@ -1097,9 +1115,8 @@ impl ProcessAddressSpace {
         let mut removed = 0usize;
         let mut failure = None;
         for (page_index, frame_phys) in frames.iter().copied().enumerate() {
-            let virtual_address = page_addr(start, page_index)
-                .expect("validated unmap range changed while removing leaves")
-                .as_u64();
+            // `plan_user_page_unmap` validated `[start, start + page_count * 4096)`.
+            let virtual_address = start.as_u64() + (page_index as u64) * PAGE_4KIB_U64;
             match self.unmap_user_page(VirtAddr::new(virtual_address)) {
                 Some(unmapped) => {
                     debug_assert_eq!(unmapped.as_u64(), frame_phys);
@@ -1114,9 +1131,8 @@ impl ProcessAddressSpace {
         let _flushed_mutation = mutation.flush_for_reclaim();
 
         for (page_index, frame_phys) in frames[..removed].iter().copied().enumerate() {
-            let virtual_address = page_addr(start, page_index)
-                .expect("validated unmap range changed while releasing descriptors")
-                .as_u64();
+            // Same validated span as the withdrawal loop above.
+            let virtual_address = start.as_u64() + (page_index as u64) * PAGE_4KIB_U64;
             match phys::release_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys) {
                 Some(phys::DataLeafRelease::FrameReusable) => {
                     reusable_frames.push(frame_phys);
@@ -1487,13 +1503,25 @@ impl<'a> RegionCursor<'a> {
 /// downgraded (`leaves` is exactly that prefix).
 fn restore_parent_flags(space: &mut ProcessAddressSpace, leaves: &ForkJournal<ClonedLeaf>, done: usize) {
     for leaf in (0..done).rev().map(|index| leaves.get(index)) {
-        pager_fault_mapping::with_prepared_user_leaf_atomic(
-            space.root_phys(), leaf.virtual_address, |entry| {
+        if let Err(err) = pager_fault_mapping::with_prepared_user_leaf_atomic(
+            space.root_phys(),
+            leaf.virtual_address,
+            |entry| {
                 pager_fault_mapping::update_fork_leaf_mode(
-                    entry, leaf.child_frame_phys, leaf.parent_flags, true,
+                    entry,
+                    leaf.child_frame_phys,
+                    leaf.parent_flags,
+                    true,
                 )
             },
-        ).expect("fork COW rollback lost an exact parent leaf");
+        ) {
+            panic!(
+                "fork COW rollback lost exact parent leaf root={:#x} va={:#x} frame={:#x}: {err:?}",
+                space.root_phys().as_u64(),
+                leaf.virtual_address.as_u64(),
+                leaf.child_frame_phys
+            );
+        }
     }
 }
 
@@ -1798,8 +1826,10 @@ fn kmem_limit_smoke() {
     const GROUP: usize = charge::CHARGE_GROUPS - 1;
     const TABLE_BYTES: u64 = 4096;
     kmem_charge::init_group(GROUP, None);
-    let mut space =
-        ProcessAddressSpace::new().expect("kmem smoke address space allocation must succeed");
+    let mut space = match ProcessAddressSpace::new() {
+        Ok(space) => space,
+        Err(err) => panic!("kmem smoke address space allocation failed: {err:?}"),
+    };
     assert!(phys::bind_root_charge(space.root_phys().as_u64(), GROUP));
     assert_eq!(kmem_charge::usage(kmem_charge::Class::PageTable, GROUP), TABLE_BYTES);
     kmem_charge::set_limit(kmem_charge::Class::PageTable, GROUP, 2 * TABLE_BYTES);
@@ -1812,9 +1842,9 @@ fn kmem_limit_smoke() {
     );
     assert!(held <= 2 * TABLE_BYTES, "page-table usage {held} exceeds its limit");
     kmem_charge::set_limit(kmem_charge::Class::PageTable, GROUP, charge::UNLIMITED);
-    space
-        .alloc_user_bytes(4096, flags)
-        .expect("mapping succeeds once the page-table budget is lifted");
+    if let Err(err) = space.alloc_user_bytes(4096, flags) {
+        panic!("mapping failed after page-table budget was lifted: {err:?}");
+    }
     // `println!` is compiled out of release images, so the proof is a milestone
     // (refused at `held` bytes, then mapped within the lifted budget).
     nucleus_core::debug::record_milestone(
@@ -1828,19 +1858,24 @@ fn kmem_limit_smoke() {
 pub fn smoke_test() {
     use crate::debug;
 
-    let mut space =
-        ProcessAddressSpace::new().expect("process address space allocation must succeed");
-    let region = space
+    let mut space = match ProcessAddressSpace::new() {
+        Ok(space) => space,
+        Err(err) => panic!("process address space allocation failed: {err:?}"),
+    };
+    let region = match space
         .alloc_user_bytes(8192, PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
-        .expect("process user region allocation must succeed");
+    {
+        Ok(region) => region,
+        Err(err) => panic!("process user region allocation failed: {err:?}"),
+    };
     let sample = b"proc-paging-ok";
-    space
-        .copy_into_user(region.start, sample)
-        .expect("process user copy must succeed");
+    if let Err(err) = space.copy_into_user(region.start, sample) {
+        panic!("process user copy failed: {err:?}");
+    }
 
-    let phys = space
-        .translate_user(region.start)
-        .expect("process user translation must succeed");
+    let Some(phys) = space.translate_user(region.start) else {
+        panic!("process user translation failed for {:#x}", region.start.as_u64());
+    };
     let mut probe = [0_u8; 14];
     // SAFETY: boot smoke test: `phys` is the frame just translated for the mapped
     // user page, direct-mapped and valid for `probe.len()` (14 <= 4096) bytes; the
@@ -1859,14 +1894,14 @@ pub fn smoke_test() {
 
     // Relocation moves the frame, its flags and its descriptor claim, copying
     // nothing; the old range must stop translating and the bytes stay put.
-    let before_flags = space
-        .translate_user_with_flags(region.start)
-        .expect("relocation source leaf")
-        .1;
+    let Some((_, before_flags)) = space.translate_user_with_flags(region.start) else {
+        panic!("relocation source leaf missing at {:#x}", region.start.as_u64());
+    };
     let relocated = VirtAddr::new(region.start.as_u64() + 0x1000_0000);
-    let moved = space
-        .move_present_user_leaves_at(region.start, relocated, region.page_count)
-        .expect("process leaf relocation must succeed");
+    let moved = match space.move_present_user_leaves_at(region.start, relocated, region.page_count) {
+        Ok(moved) => moved,
+        Err(err) => panic!("process leaf relocation failed: {err:?}"),
+    };
     assert_eq!(moved, region.page_count, "relocation moved every resident leaf");
     assert!(
         space.translate_user(region.start).is_none(),

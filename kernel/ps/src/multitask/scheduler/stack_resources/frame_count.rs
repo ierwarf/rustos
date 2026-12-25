@@ -15,9 +15,12 @@ pub fn register(readers: &AtomicU32) -> bool {
 /// before a claim's Acquire read of zero can activate the frame.
 pub fn unregister(readers: &AtomicU32) {
     // ORDERING: Release publishes the reader's observed bytes before the count drops.
-    readers
+    if readers
         .fetch_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_sub(1))
-        .expect("frame reader released twice");
+        .is_err()
+    {
+        panic!("scheduler::stack_resources::frame_count: frame reader released twice");
+    }
 }
 
 /// Whether exactly `allowed` readers are registered (a consuming claim may keep

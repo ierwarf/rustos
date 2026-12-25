@@ -584,7 +584,7 @@ impl ContractRegistry {
             }
             let terminal = steps
                 .last()
-                .expect("validated product scenario group is nonempty");
+                .context("validated product scenario group is nonempty")?;
             let mut reaches_terminal = BTreeSet::from([terminal.step.as_str()]);
             loop {
                 let before = reaches_terminal.len();

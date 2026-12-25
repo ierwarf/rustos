@@ -80,7 +80,9 @@ impl Grant {
             return None;
         }
         let reuse = stack_resources::reuse::begin_retired(slot, id)?;
-        let captured = stack_resources::context::read(slot).expect("retired grant lost context");
+        let Some(captured) = stack_resources::context::read(slot) else {
+            panic!("scheduler::reaper: retired grant lost context (slot={slot}, id={id})");
+        };
         assert_eq!(
             captured.scheduling_context.identity(),
             context.scheduling_context.identity(),

@@ -44,9 +44,10 @@ pub(in crate::multitask::scheduler) fn admit_initial(
         !wait::armed(slot) && wait::reason(slot) == (wait::REASON_NONE, 0),
         "initial image acquired a typed wait intent"
     );
-    let running = transition(slot, owner, OwnerEvent::AdmitInitial, Some(cpu))
-        .expect("initial image Running publication raced")
-        .settled();
+    let Ok(transitioned) = transition(slot, owner, OwnerEvent::AdmitInitial, Some(cpu)) else {
+        panic!("scheduler::runqueue::admission: initial image Running publication raced (slot={slot}, cpu={cpu})");
+    };
+    let running = transitioned.settled();
     frame_publication::bind_local_owner_generation(slot, running.generation);
 }
 

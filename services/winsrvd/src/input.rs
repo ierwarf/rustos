@@ -570,7 +570,9 @@ impl Ctx {
             }
         };
         let count = crate::req_paint::count_paint_windows(self, key);
-        let thread = self.threads.get_mut(&key).expect("thread");
+        let Some(thread) = self.threads.get_mut(&key) else {
+            return Err(wire::STATUS_INVALID_HANDLE);
+        };
         thread.queue = Some(crate::queue::Queue {
             shm: queue_shm,
             paint_count: count,
@@ -625,7 +627,7 @@ impl Ctx {
             return;
         }
         let async_ks = self.desktops[desktop].state.keystate;
-        let input = self.input_mut(id).expect("input");
+        let Some(input) = self.input_mut(id) else { return };
         for (dst, src) in input.keystate.iter_mut().zip(async_ks.iter()) {
             *dst = *src & 0x81;
         }
@@ -885,7 +887,9 @@ impl Ctx {
         let Some(input_id) = self.input_id(key) else { return Ok(()) };
         let bit = msg.queue_bit();
         let internal = msg.is_internal();
-        let input = self.input_mut(input_id).expect("input");
+        let Some(input) = self.input_mut(input_id) else {
+            return Ok(());
+        };
         if msg.msg == WM_MOUSEMOVE {
             // Merge identical consecutive moves into the newest position.
             if let Some(last) = input.msgs.back_mut() {
@@ -932,7 +936,9 @@ impl Ctx {
             time: win_ticks(),
             data: Vec::new(),
         };
-        let queue = self.queue_mut(key).expect("queue");
+        let Some(queue) = self.queue_mut(key) else {
+            return false;
+        };
         if queue.posted.len() >= crate::queue::MAX_POSTED {
             return false;
         }
@@ -992,7 +998,9 @@ impl Ctx {
         let Some((_, _, key)) = find_hw_target(self, desktop, foreground, &msg) else { return Ok(()) };
         let Some(input_id) = self.input_id(key) else { return Ok(()) };
         let bit = msg.queue_bit();
-        let input = self.input_mut(input_id).expect("input");
+        let Some(input) = self.input_mut(input_id) else {
+            return Ok(());
+        };
         if input.msgs.len() >= MAX_HW_MSGS {
             return Err(wire::STATUS_NO_MEMORY);
         }
@@ -1014,11 +1022,13 @@ impl Ctx {
     /// own key state (`GetKeyState` shows the state as of the message).
     pub fn accept_hardware(&mut self, key: ThreadKey, hw_id: u32) -> bool {
         let Some(id) = self.input_id(key) else { return false };
-        let desktop = self.inputs[id].as_ref().expect("input").desktop;
+        let Some(desktop) = self.inputs.get(id).and_then(Option::as_ref).map(|i| i.desktop) else {
+            return false;
+        };
         let desktop_serial = self.desktops[desktop].state.keystate_serial;
-        let input = self.input_mut(id).expect("input");
+        let Some(input) = self.input_mut(id) else { return false };
         let Some(position) = input.msgs.iter().position(|m| m.id == hw_id) else { return false };
-        let msg = input.msgs.remove(position).expect("index");
+        let Some(msg) = input.msgs.remove(position) else { return false };
         apply_message_to_keystate(&mut input.keystate, msg.msg, msg.wparam, false);
         if msg.kind != HwKind::Custom {
             input.keystate_lock = false;

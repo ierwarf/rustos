@@ -106,9 +106,10 @@ def main() -> int:
     kills = {ident: set() for ident in validators}
     for path in mutation_paths:
         for fields in rows(path):
-            if len(fields) < 10:
+            if len(fields) < 13:
                 continue
-            ident_row, _sev, source, _f, _r, _occ, package, _feat, _target, test = fields[:10]
+            ident_row, _sev, source = fields[:3]
+            package, _feat, _target, test = fields[-5:-1]
             for ident, validator in validators.items():
                 if (
                     source in validator["sources"]

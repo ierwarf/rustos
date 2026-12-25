@@ -77,7 +77,12 @@ impl ProcessAddressSpace {
     pub fn add_immutable_metadata_for_tests(&mut self) {
         assert_eq!(self.pml4_frame_phys, 0);
         let backing = ImmutableBacking::new(1, 1, Arc::new(()));
-        self.execution.as_mut().expect("test MM owner").retain_backing(backing.clone()).unwrap();
+        let Some(owner) = self.execution.as_mut() else {
+            panic!("add_immutable_metadata_for_tests: missing test MM owner");
+        };
+        if let Err(error) = owner.retain_backing(backing.clone()) {
+            panic!("add_immutable_metadata_for_tests: retain_backing failed: {error:?}");
+        }
         self.immutable.push(ImmutableMapping {
             start: USER_SPACE_BASE,
             end: USER_SPACE_BASE + PAGE_4KIB_U64,
@@ -103,7 +108,11 @@ impl ProcessAddressSpace {
         if backing.identity == 0 || backing.pages == 0 {
             return Err(AddressSpaceError::InvalidFrameOwnership);
         }
-        if self.execution.as_ref().expect("live MM owner").backings_bound() {
+        let owner = self
+            .execution
+            .as_mut()
+            .ok_or(AddressSpaceError::InvalidFrameOwnership)?;
+        if owner.backings_bound() {
             return Err(AddressSpaceError::InvalidFrameOwnership);
         }
         validate_user_page_range(start, frames.len())?;
@@ -112,15 +121,15 @@ impl ProcessAddressSpace {
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
         // Retain BEFORE any external PTE can exist, including failed-map paths.
         // Execution pins and ordinary Drop both retain this until cold reclaim.
-        let added = self.execution
-            .as_mut()
-            .expect("live MM owner")
-            .retain_backing(backing.clone())?;
+        let added = owner.retain_backing(backing.clone())?;
         let region = match self.map_existing_user_pages_at(start, frames, flags) {
             Ok(region) => region,
             Err(error) => {
                 if added {
-                    self.execution.as_mut().expect("live MM owner").cancel_backing(backing);
+                    let Some(owner) = self.execution.as_mut() else {
+                        panic!("immutable mapping rollback lost live MM owner");
+                    };
+                    owner.cancel_backing(backing);
                 }
                 return Err(error);
             }
@@ -198,7 +207,11 @@ impl ProcessAddressSpace {
         &self,
         child: &mut Self,
     ) -> Result<(), AddressSpaceError> {
-        if child.execution.as_ref().expect("unpublished fork MM owner").backings_bound()
+        if child
+            .execution
+            .as_ref()
+            .ok_or(AddressSpaceError::InvalidFrameOwnership)?
+            .backings_bound()
             || !child.immutable.is_empty()
         {
             return Err(AddressSpaceError::InvalidFrameOwnership);
@@ -214,11 +227,15 @@ impl ProcessAddressSpace {
             // Retain backing before the first child PTE. On any failure the
             // unpublished child drops as a unit; its root still owns every
             // partial alias and lease until page-table retirement completes.
-            child.execution.as_mut().expect("unpublished fork MM owner")
-                .retain_backing(mapping.backing.clone()).map_err(|error| match error {
-                AddressSpaceError::OutOfFrames => AddressSpaceError::ForkMetadataAllocation,
-                other => other,
-            })?;
+            child
+                .execution
+                .as_mut()
+                .ok_or(AddressSpaceError::InvalidFrameOwnership)?
+                .retain_backing(mapping.backing.clone())
+                .map_err(|error| match error {
+                    AddressSpaceError::OutOfFrames => AddressSpaceError::ForkMetadataAllocation,
+                    other => other,
+                })?;
             for addr in (mapping.start..mapping.end).step_by(PAGE_4KIB) {
                 let virt = VirtAddr::new(addr);
                 let block = addr / ANON_HUGE_BYTES;
@@ -344,11 +361,21 @@ impl ProcessAddressSpace {
         for &(virt, frame, flags) in &staged.frames {
             // Serialized full-span preflight proved these tables and leaves;
             // no allocation or fallible authority lookup remains at commit.
-            pager_fault_mapping::with_prepared_user_leaf_mut(self.root_phys(), virt, |entry| {
-                entry.set_addr(frame, flags | ROOT_OWNED_USER_LEAF);
-                Ok(())
-            })
-            .expect("immutable replacement lost preflighted leaf");
+            if let Err(error) = pager_fault_mapping::with_prepared_user_leaf_mut(
+                self.root_phys(),
+                virt,
+                |entry| {
+                    entry.set_addr(frame, flags | ROOT_OWNED_USER_LEAF);
+                    Ok(())
+                },
+            ) {
+                panic!(
+                    "immutable replacement lost preflighted leaf root={:#x} va={:#x} frame={:#x} error={error:?}",
+                    self.pml4_frame_phys,
+                    virt.as_u64(),
+                    frame.as_u64()
+                );
+            }
             phys::publish_data_leaf(self.pml4_frame_phys, virt.as_u64(), frame.as_u64());
         }
         staged.frames.clear(); // custody now belongs to the exact root ledger
@@ -411,26 +438,38 @@ impl Drop for StagedCopies {
 /// not just host-side range planners. The source is never mutated after share.
 pub(super) fn smoke_test() {
     let start = VirtAddr::new(USER_SPACE_BASE);
-    let mut source = ProcessAddressSpace::new().expect("immutable source root");
-    source
-        .map_zeroed_user_pages_at(start, 3, PageTableFlags::NO_EXECUTE)
-        .expect("source pages");
-    source
-        .initialize_user_bytes(start, b"immutable")
-        .expect("source bytes");
+    let mut source = match ProcessAddressSpace::new() {
+        Ok(space) => space,
+        Err(error) => panic!("immutable smoke: source root failed: {error:?}"),
+    };
+    if let Err(error) = source.map_zeroed_user_pages_at(start, 3, PageTableFlags::NO_EXECUTE) {
+        panic!("immutable smoke: source pages failed: {error:?}");
+    }
+    if let Err(error) = source.initialize_user_bytes(start, b"immutable") {
+        panic!("immutable smoke: source bytes failed: {error:?}");
+    }
     let frames = (0..3)
         .map(|i| {
-            source
-                .translate_user(page_addr(start, i).unwrap())
-                .unwrap()
-                .as_u64()
+            let addr = match page_addr(start, i) {
+                Ok(addr) => addr,
+                Err(error) => panic!("immutable smoke: source page addr {i} failed: {error:?}"),
+            };
+            let Some(phys) = source.translate_user(addr) else {
+                panic!("immutable smoke: source page {i} unmapped");
+            };
+            phys.as_u64()
         })
         .collect::<Vec<_>>();
     let backing = ImmutableBacking::new(1, 3, Arc::new(source));
-    let mut parent = ProcessAddressSpace::new().expect("immutable parent root");
-    parent
-        .map_immutable_user_pages_at(start, &frames, PageTableFlags::NO_EXECUTE, backing.clone())
-        .expect("immutable mapping");
+    let mut parent = match ProcessAddressSpace::new() {
+        Ok(space) => space,
+        Err(error) => panic!("immutable smoke: parent root failed: {error:?}"),
+    };
+    if let Err(error) =
+        parent.map_immutable_user_pages_at(start, &frames, PageTableFlags::NO_EXECUTE, backing.clone())
+    {
+        panic!("immutable smoke: immutable mapping failed: {error:?}");
+    }
     assert!(parent.initialize_user_bytes(start, b"bad").is_err());
     // A budget smaller than the complete copy set must refuse without
     // changing any old PTE, byte, descriptor or charge.
@@ -449,77 +488,102 @@ pub(super) fn smoke_test() {
     );
     assert_eq!(crate::memory::charge::usage(GROUP), 3);
     for (index, frame) in frames.iter().enumerate() {
-        let (actual, flags) = parent
-            .translate_user_with_flags(page_addr(start, index).unwrap())
-            .unwrap();
+        let addr = match page_addr(start, index) {
+            Ok(addr) => addr,
+            Err(error) => panic!("immutable smoke: check page addr {index} failed: {error:?}"),
+        };
+        let Some((actual, flags)) = parent.translate_user_with_flags(addr) else {
+            panic!("immutable smoke: parent page {index} unmapped");
+        };
         assert_eq!(actual.as_u64(), *frame);
         assert!(!flags.contains(PageTableFlags::WRITABLE));
     }
     crate::memory::charge::set_limit(GROUP, crate::memory::charge::UNLIMITED);
-    let middle = page_addr(start, 1).unwrap();
-    parent.protect_user_pages_at(middle, 1, USER_INACCESSIBLE_LEAF | PageTableFlags::NO_EXECUTE)
-        .expect("hide immutable page");
+    let middle = match page_addr(start, 1) {
+        Ok(addr) => addr,
+        Err(error) => panic!("immutable smoke: middle page addr failed: {error:?}"),
+    };
+    if let Err(error) =
+        parent.protect_user_pages_at(middle, 1, USER_INACCESSIBLE_LEAF | PageTableFlags::NO_EXECUTE)
+    {
+        panic!("immutable smoke: hide immutable page failed: {error:?}");
+    }
     let mut hidden_bytes = [0u8; 1];
     assert!(parent.copy_from_user(middle, &mut hidden_bytes).is_err());
-    let mut child = parent
-        .clone_user_space_cow(&[], &[])
-        .expect("immutable fork");
-    assert_eq!(child.translate_user(start).unwrap().as_u64(), frames[0]);
+    let mut child = match parent.clone_user_space_cow(&[], &[]) {
+        Ok(space) => space,
+        Err(error) => panic!("immutable smoke: immutable fork failed: {error:?}"),
+    };
+    let Some(child_start_phys) = child.translate_user(start) else {
+        panic!("immutable smoke: child start page unmapped");
+    };
+    assert_eq!(child_start_phys.as_u64(), frames[0]);
     assert_eq!(child.immutable.len(), 1, "different PTE protections do not duplicate backing custody records");
     assert!(child.copy_from_user(middle, &mut hidden_bytes).is_err());
-    child.protect_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE)
-        .expect("restore child access");
-    child.copy_from_user(middle, &mut hidden_bytes).expect("restored child read");
+    if let Err(error) = child.protect_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE) {
+        panic!("immutable smoke: restore child access failed: {error:?}");
+    }
+    if let Err(error) = child.copy_from_user(middle, &mut hidden_bytes) {
+        panic!("immutable smoke: restored child read failed: {error:?}");
+    }
     assert!(parent.copy_from_user(middle, &mut hidden_bytes).is_err());
-    parent.protect_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE)
-        .expect("restore parent access");
-    parent.copy_from_user(middle, &mut hidden_bytes).expect("restored parent read");
-    let last = page_addr(start, 2).unwrap();
-    parent.protect_user_pages_at(last, 1, USER_INACCESSIBLE_LEAF | PageTableFlags::NO_EXECUTE)
-        .expect("hide before unmap");
-    parent
-        .protect_user_pages_at(
-            start,
-            1,
-            PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
-        )
-        .expect("private write upgrade");
-    assert_ne!(parent.translate_user(start).unwrap().as_u64(), frames[0]);
+    if let Err(error) = parent.protect_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE) {
+        panic!("immutable smoke: restore parent access failed: {error:?}");
+    }
+    if let Err(error) = parent.copy_from_user(middle, &mut hidden_bytes) {
+        panic!("immutable smoke: restored parent read failed: {error:?}");
+    }
+    let last = match page_addr(start, 2) {
+        Ok(addr) => addr,
+        Err(error) => panic!("immutable smoke: last page addr failed: {error:?}"),
+    };
+    if let Err(error) =
+        parent.protect_user_pages_at(last, 1, USER_INACCESSIBLE_LEAF | PageTableFlags::NO_EXECUTE)
+    {
+        panic!("immutable smoke: hide before unmap failed: {error:?}");
+    }
+    if let Err(error) =
+        parent.protect_user_pages_at(start, 1, PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
+    {
+        panic!("immutable smoke: private write upgrade failed: {error:?}");
+    }
+    let Some(parent_start_phys) = parent.translate_user(start) else {
+        panic!("immutable smoke: parent start page unmapped after upgrade");
+    };
+    assert_ne!(parent_start_phys.as_u64(), frames[0]);
     assert_eq!(crate::memory::charge::usage(GROUP), 4, "copy plus retained whole backing");
-    parent
-        .copy_into_user(start, b"private!!")
-        .expect("private write");
+    if let Err(error) = parent.copy_into_user(start, b"private!!") {
+        panic!("immutable smoke: private write failed: {error:?}");
+    }
     let mut bytes = [0u8; 9];
-    child
-        .copy_from_user(start, &mut bytes)
-        .expect("fork source read");
+    if let Err(error) = child.copy_from_user(start, &mut bytes) {
+        panic!("immutable smoke: fork source read failed: {error:?}");
+    }
     assert_eq!(&bytes, b"immutable");
-    parent
-        .unmap_present_user_pages_with_external_at(middle, 1, &[])
-        .expect("private partial unmap");
-    parent
-        .map_zeroed_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE)
-        .expect("reused hole");
-    parent
-        .unmap_present_user_pages_with_external_at(start, 3, &[])
-        .expect("mixed owned/external unmap");
+    if let Err(error) = parent.unmap_present_user_pages_with_external_at(middle, 1, &[]) {
+        panic!("immutable smoke: private partial unmap failed: {error:?}");
+    }
+    if let Err(error) = parent.map_zeroed_user_pages_at(middle, 1, PageTableFlags::NO_EXECUTE) {
+        panic!("immutable smoke: reused hole failed: {error:?}");
+    }
+    if let Err(error) = parent.unmap_present_user_pages_with_external_at(start, 3, &[]) {
+        panic!("immutable smoke: mixed owned/external unmap failed: {error:?}");
+    }
     assert_eq!(crate::memory::charge::usage(GROUP), 3, "unmap cannot refund retained backing");
     drop(parent);
     drop(backing);
-    child
-        .copy_from_user(start, &mut bytes)
-        .expect("child retains backing");
+    if let Err(error) = child.copy_from_user(start, &mut bytes) {
+        panic!("immutable smoke: child retains backing failed: {error:?}");
+    }
     assert_eq!(&bytes, b"immutable");
-    child
-        .protect_user_pages_at(
-            start,
-            3,
-            PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
-        )
-        .expect("child write upgrade");
-    child
-        .copy_into_user(start, b"childcopy")
-        .expect("child private write");
+    if let Err(error) =
+        child.protect_user_pages_at(start, 3, PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
+    {
+        panic!("immutable smoke: child write upgrade failed: {error:?}");
+    }
+    if let Err(error) = child.copy_into_user(start, b"childcopy") {
+        panic!("immutable smoke: child private write failed: {error:?}");
+    }
     smoke_private_copy_batches();
     nucleus_core::debug::record_milestone(
         nucleus_core::debug::LogCategory::Memory,
@@ -533,25 +597,65 @@ pub(super) fn smoke_test() {
 fn smoke_private_copy_batches() {
     const PAGES: usize = FRAME_BATCH_CHUNK + 1;
     let start = VirtAddr::new(USER_SPACE_BASE);
-    let last = page_addr(start, PAGES - 1).expect("valid final page");
-    let mut src = ProcessAddressSpace::new().expect("batch source root");
-    src.map_zeroed_user_pages_at(start, PAGES, PageTableFlags::NO_EXECUTE)
-        .expect("batch source pages");
-    src.initialize_user_bytes(last, b"last").expect("batch source bytes");
-    let frames = (0..PAGES).map(|i| {
-        src.translate_user(page_addr(start, i).unwrap()).unwrap().as_u64()
-    }).collect::<Vec<_>>();
-    let mut dst = ProcessAddressSpace::new().expect("batch destination root");
-    dst.map_immutable_user_pages_at(start, &frames, PageTableFlags::NO_EXECUTE,
-        ImmutableBacking::new(2, PAGES as u64, Arc::new(src)))
-        .expect("batch immutable mapping");
-    dst.protect_user_pages_at(start, PAGES, PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
-        .expect("batch private write upgrade");
+    let last = match page_addr(start, PAGES - 1) {
+        Ok(addr) => addr,
+        Err(error) => panic!("immutable smoke: invalid final page: {error:?}"),
+    };
+    let mut src = match ProcessAddressSpace::new() {
+        Ok(space) => space,
+        Err(error) => panic!("immutable smoke: batch source root failed: {error:?}"),
+    };
+    if let Err(error) = src.map_zeroed_user_pages_at(start, PAGES, PageTableFlags::NO_EXECUTE) {
+        panic!("immutable smoke: batch source pages failed: {error:?}");
+    }
+    if let Err(error) = src.initialize_user_bytes(last, b"last") {
+        panic!("immutable smoke: batch source bytes failed: {error:?}");
+    }
+    let frames = (0..PAGES)
+        .map(|i| {
+            let addr = match page_addr(start, i) {
+                Ok(addr) => addr,
+                Err(error) => {
+                    panic!("immutable smoke: batch source page addr {i} failed: {error:?}")
+                }
+            };
+            let Some(phys) = src.translate_user(addr) else {
+                panic!("immutable smoke: batch source page {i} unmapped");
+            };
+            phys.as_u64()
+        })
+        .collect::<Vec<_>>();
+    let mut dst = match ProcessAddressSpace::new() {
+        Ok(space) => space,
+        Err(error) => panic!("immutable smoke: batch destination root failed: {error:?}"),
+    };
+    if let Err(error) = dst.map_immutable_user_pages_at(
+        start,
+        &frames,
+        PageTableFlags::NO_EXECUTE,
+        ImmutableBacking::new(2, PAGES as u64, Arc::new(src)),
+    ) {
+        panic!("immutable smoke: batch immutable mapping failed: {error:?}");
+    }
+    if let Err(error) =
+        dst.protect_user_pages_at(start, PAGES, PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE)
+    {
+        panic!("immutable smoke: batch private write upgrade failed: {error:?}");
+    }
     for (i, source) in frames.iter().enumerate() {
-        assert_ne!(dst.translate_user(page_addr(start, i).unwrap()).unwrap().as_u64(), *source);
+        let addr = match page_addr(start, i) {
+            Ok(addr) => addr,
+            Err(error) => panic!("immutable smoke: batch dst page addr {i} failed: {error:?}"),
+        };
+        let Some(phys) = dst.translate_user(addr) else {
+            panic!("immutable smoke: batch dst page {i} unmapped");
+        };
+        assert_ne!(phys.as_u64(), *source);
     }
     let mut observed = [0; 4];
-    dst.copy_from_user(last, &mut observed).expect("batch copy bytes");
+    if let Err(error) = dst.copy_from_user(last, &mut observed) {
+        panic!("immutable smoke: batch copy bytes failed: {error:?}");
+    }
     assert_eq!(&observed, b"last");
 }
 

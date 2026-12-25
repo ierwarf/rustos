@@ -33,17 +33,16 @@ pub fn parse_objattr(data: &[u8]) -> Option<ObjAttr> {
     if data.len() < oa::SIZE {
         return None;
     }
-    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-    let sd_len = word(oa::sd_len) as usize;
-    let name_len = word(oa::name_len) as usize;
+    let sd_len = wire::read_u32_le(data, oa::sd_len)? as usize;
+    let name_len = wire::read_u32_le(data, oa::name_len)? as usize;
     let name_at = oa::SIZE.checked_add(sd_len)?;
     let end = name_at.checked_add(name_len)?;
     if name_len % 2 != 0 || end > data.len() {
         return None;
     }
     Some(ObjAttr {
-        rootdir: word(oa::rootdir),
-        attributes: word(oa::attributes),
+        rootdir: wire::read_u32_le(data, oa::rootdir)?,
+        attributes: wire::read_u32_le(data, oa::attributes)?,
         name: units(&data[name_at..end]),
     })
 }
@@ -320,14 +319,23 @@ const MONITOR_FLAG_INACTIVE: u32 = 0x04;
 /// the desktop window.
 pub fn virtual_screen(monitors: &[u8]) -> [i32; 4] {
     use g::shm::monitor_info as mi;
-    let int = |entry: &[u8], at: usize| i32::from_le_bytes(entry[at..at + 4].try_into().unwrap());
     let mut union: Option<[i32; 4]> = None;
     for entry in monitors.chunks_exact(mi::SIZE) {
-        let flags = u32::from_le_bytes(entry[mi::flags..mi::flags + 4].try_into().unwrap());
+        let Some(flags) = wire::read_u32_le(entry, mi::flags) else {
+            continue;
+        };
         if flags & MONITOR_FLAG_INACTIVE != 0 {
             continue;
         }
-        let rect = [0, 4, 8, 12].map(|at| int(entry, mi::virt + at));
+        let (Some(l), Some(t), Some(r), Some(b)) = (
+            wire::read_i32_le(entry, mi::virt),
+            wire::read_i32_le(entry, mi::virt + 4),
+            wire::read_i32_le(entry, mi::virt + 8),
+            wire::read_i32_le(entry, mi::virt + 12),
+        ) else {
+            continue;
+        };
+        let rect = [l, t, r, b];
         union = Some(match union {
             None => rect,
             Some(u) => [u[0].min(rect[0]), u[1].min(rect[1]), u[2].max(rect[2]), u[3].max(rect[3])],

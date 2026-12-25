@@ -455,7 +455,15 @@ impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for Wayla
                 );
                 return;
             };
-            let surface_data = toplevel.data::<SurfaceData>().unwrap().clone();
+            let Some(surface_data) = toplevel.data::<SurfaceData>().cloned() else {
+                post_protocol_error(
+                    resource,
+                    "zxdg_decoration_manager_v1.get_toplevel_decoration: target toplevel has no \
+                     compositor state"
+                        .to_string(),
+                );
+                return;
+            };
             let decoration = data_init.init(
                 id,
                 DecorationData {

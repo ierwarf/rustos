@@ -206,8 +206,11 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
         Err(mm_api::phys::FixedRangeClaimError::OutsideUsableMemory) => {}
         Err(error) => panic!("AP trampoline low-memory range is unavailable: {error:?}"),
     }
-    mm_api::frame_capability::preallocate_pager_fault_frames()
-        .expect("kernel-mm could not wire the bounded pager fault-frame reserve");
+    if let Err(error) = mm_api::frame_capability::preallocate_pager_fault_frames() {
+        panic!(
+            "kernel-mm could not wire the bounded pager fault-frame reserve: {error:?}"
+        );
+    }
     boot_log!(
         debug::LogLevel::Info,
         104,
@@ -338,8 +341,9 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
     );
     announce_ready("Clocksource", b"Monotonic clocksource initialized.\r\n");
 
-    let local_apic_phys = hal_api::cpu::local_apic_physical_base()
-        .expect("CPUID/MSR did not expose a supported xAPIC physical page");
+    let Some(local_apic_phys) = hal_api::cpu::local_apic_physical_base() else {
+        panic!("CPUID/MSR did not expose a supported xAPIC physical page");
+    };
     if let Some(topology) = hal_api::cpu::topology() {
         assert_eq!(
             topology.local_apic_address(),
@@ -347,8 +351,13 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
             "ACPI MADT and IA32_APIC_BASE disagree on the local APIC page"
         );
     }
-    let local_apic_virt = mm_api::paging::map_permanent_boot_mmio_uncached(local_apic_phys, 4096)
-        .expect("kernel-mm could not admit the local APIC MMIO page");
+    let local_apic_virt =
+        match mm_api::paging::map_permanent_boot_mmio_uncached(local_apic_phys, 4096) {
+            Some(virt) => virt,
+            None => panic!(
+                "kernel-mm could not admit the local APIC MMIO page (phys={local_apic_phys:#x})"
+            ),
+        };
     assert!(
         hal_api::cpu::configure_local_apic_mmio(local_apic_phys, local_apic_virt),
         "kernel-hal rejected the admitted local APIC MMIO mapping"
@@ -474,8 +483,9 @@ fn initialize_application_processors() {
         cpu_count as u64,
         0,
     );
-    let bsp =
-        hal_api::cpu::lifecycle_snapshot(0).expect("admitted CPU topology omitted the logical BSP");
+    let Some(bsp) = hal_api::cpu::lifecycle_snapshot(0) else {
+        panic!("admitted CPU topology omitted the logical BSP (cpu_count={cpu_count})");
+    };
     assert_eq!(
         bsp.state,
         CpuLifecycleState::Starting,
@@ -519,10 +529,12 @@ fn initialize_application_processors() {
     // multiprocessor monotonic source stays on the validated MMIO counter.
     let mut worst_tsc_warp_nanos: Option<u64> = Some(0);
     for logical_index in 1..cpu_count {
-        let logical_index =
-            u8::try_from(logical_index).expect("logical CPU index exceeds u8 capacity");
-        let discovered = hal_api::cpu::lifecycle_snapshot(logical_index)
-            .expect("admitted AP lacks a lifecycle slot");
+        let Ok(logical_index) = u8::try_from(logical_index) else {
+            panic!("logical CPU index exceeds u8 capacity (logical_index={logical_index})");
+        };
+        let Some(discovered) = hal_api::cpu::lifecycle_snapshot(logical_index) else {
+            panic!("admitted AP lacks a lifecycle slot (logical_cpu={logical_index})");
+        };
         assert_eq!(
             discovered.state,
             CpuLifecycleState::Discovered,
@@ -558,9 +570,13 @@ fn initialize_application_processors() {
 
         let started_at = hal_api::arch::clock::monotonic_nanos();
         loop {
-            let state = hal_api::cpu::lifecycle_snapshot(logical_index)
-                .expect("starting AP lost its lifecycle slot")
-                .state;
+            let Some(ap_snapshot) = hal_api::cpu::lifecycle_snapshot(logical_index) else {
+                panic!(
+                    "starting AP lost its lifecycle slot (logical_cpu={logical_index}, apic_id={:#x})",
+                    discovered.apic_id
+                );
+            };
+            let state = ap_snapshot.state;
             if state == CpuLifecycleState::OnlineParked {
                 debug::record_milestone(
                     debug::LogCategory::Boot,
@@ -659,10 +675,12 @@ extern "C" fn rustos_ap_entry(
         nucleus_core::ap_trampoline::MAILBOX_MAGIC,
         "AP observed a stale or torn startup mailbox"
     );
-    let logical_index =
-        u8::try_from(logical_index).expect("AP mailbox logical index exceeds u8 capacity");
-    let expected_apic_id =
-        u32::try_from(expected_apic_id).expect("AP mailbox APIC ID exceeds u32 capacity");
+    let Ok(logical_index) = u8::try_from(logical_index) else {
+        panic!("AP mailbox logical index exceeds u8 capacity (logical_index={logical_index})");
+    };
+    let Ok(expected_apic_id) = u32::try_from(expected_apic_id) else {
+        panic!("AP mailbox APIC ID exceeds u32 capacity (expected_apic_id={expected_apic_id})");
+    };
     assert_eq!(
         nucleus_core::util::lockdep::hardware_apic_id(),
         expected_apic_id,
@@ -675,8 +693,11 @@ extern "C" fn rustos_ap_entry(
     );
     nucleus_core::util::lockdep::bind_current_cpu_identity(logical_index, expected_apic_id);
     hal_api::boot::init_clocksource_ap(logical_index);
-    let snapshot = hal_api::cpu::lifecycle_snapshot(logical_index)
-        .expect("AP startup has no published lifecycle slot");
+    let Some(snapshot) = hal_api::cpu::lifecycle_snapshot(logical_index) else {
+        panic!(
+            "AP startup has no published lifecycle slot (logical_cpu={logical_index}, apic_id={expected_apic_id:#x})"
+        );
+    };
     assert_eq!(
         snapshot.generation, generation,
         "AP startup used a stale CPU generation"
@@ -716,8 +737,11 @@ extern "C" fn rustos_ap_entry(
     );
 
     loop {
-        let snapshot = hal_api::cpu::lifecycle_snapshot(logical_index)
-            .expect("AP scheduler admission lost its lifecycle slot");
+        let Some(snapshot) = hal_api::cpu::lifecycle_snapshot(logical_index) else {
+            panic!(
+                "AP scheduler admission lost its lifecycle slot (logical_cpu={logical_index}, generation={generation})"
+            );
+        };
         assert_eq!(
             snapshot.generation, generation,
             "AP scheduler admission observed a stale CPU generation"

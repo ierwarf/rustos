@@ -71,7 +71,7 @@ impl ErrorState {
             pending: None,
         }
     }
-    pub(super) fn has_error(&self) -> bool {
+    pub(crate) fn has_error(&self) -> bool {
         self.pending.is_some() || !self.queue.is_empty()
     }
 
@@ -139,7 +139,7 @@ fn capture(frame: &[u8]) -> Option<WireError> {
     })
 }
 
-pub(super) fn set_option_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
+pub(crate) fn set_option_in_state(state: &mut NetState, request: &NetdIpcRequest) -> i32 {
     let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
         return libc::EBADF;
     };
@@ -173,7 +173,7 @@ pub(super) fn set_option_in_state(state: &mut NetState, request: &NetdIpcRequest
     0
 }
 
-pub(super) fn get_option_in_state(
+pub(crate) fn get_option_in_state(
     state: &NetState,
     request: &NetdIpcRequest,
     response: &mut NetdIpcResponse,
@@ -270,7 +270,7 @@ fn parse_error(
     })
 }
 
-pub(super) fn stage_all(stack: &mut InetStack, sockets: &mut SocketTable<InetSocket>) {
+pub(crate) fn stage_all(stack: &mut InetStack, sockets: &mut SocketTable<InetSocket>) {
     for _ in 0..INGRESS_SLOTS {
         let Some(wire) = stack.device.errors_mut().packets.pop_front() else {
             return;
@@ -290,7 +290,7 @@ pub(super) fn stage_all(stack: &mut InetStack, sockets: &mut SocketTable<InetSoc
     }
 }
 
-pub(super) fn take_pending(socket: &mut InetSocket) -> i32 {
+pub(crate) fn take_pending(socket: &mut InetSocket) -> i32 {
     socket
         .errors
         .as_mut()
@@ -312,7 +312,7 @@ fn control(error: &DatagramError) -> [u8; CONTROL_BYTES] {
     control
 }
 
-pub(super) fn receive(
+pub(crate) fn receive(
     socket: &mut InetSocket,
     response: &mut NetdIpcResponse,
     limit: usize,

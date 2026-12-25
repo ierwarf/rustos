@@ -92,8 +92,12 @@ pub(in crate::user::syscall::linux) fn syscall_linux_rustos_proc_activate_batch_
             let mut activations = DEFERRED_ACTIVATIONS.lock();
             let grant = deferred_activation::take_exact::<LOADER_ACTIVATE_BATCH_MAX_TARGETS, _, MAX_DEFERRED_ACTIVATIONS>(
                 &mut activations, targets, |pid, authority| {
-                    let index = targets.iter().position(|target| *target == pid).unwrap();
-                    let exact_target = exact_targets[index].expect("validated target identity disappeared");
+                    let Some(index) = targets.iter().position(|target| *target == pid) else {
+                        return false;
+                    };
+                    let Some(exact_target) = exact_targets[index] else {
+                        return false;
+                    };
                     deferred_authority_matches_exact_batch_request(
                         &authority.owner, &authority.target, authority.qualification_required,
                         &owner, &exact_target,

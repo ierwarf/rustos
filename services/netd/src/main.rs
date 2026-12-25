@@ -579,10 +579,10 @@ impl ShardState {
     }
 
     fn inet_stack(&mut self) -> Result<&mut InetStack, i32> {
-        if self.inet.is_none() {
-            self.inet = Some(InetStack::new_for_shard(self.shard_id)?);
+        match self.inet {
+            Some(ref mut stack) => Ok(stack),
+            None => Ok(self.inet.insert(InetStack::new_for_shard(self.shard_id)?)),
         }
-        Ok(self.inet.as_mut().unwrap())
     }
 
     fn add_local_flow(&mut self, key: FlowKey) {

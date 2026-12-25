@@ -102,8 +102,12 @@ impl IoctlAdmission {
 impl Drop for IoctlPermit {
     fn drop(&mut self) {
         let mut callers = self.admission.callers.lock().unwrap_or_else(|e| e.into_inner());
-        let count = callers.get_mut(&self.pid).expect("live ioctl permit");
-        *count -= 1;
+        let Some(count) = callers.get_mut(&self.pid) else {
+            debug_assert!(false, "live ioctl permit missing from admission map");
+            return;
+        };
+        debug_assert!(*count > 0, "live ioctl permit count underflow");
+        *count = count.saturating_sub(1);
         if *count == 0 {
             callers.remove(&self.pid);
         }

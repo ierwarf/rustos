@@ -522,8 +522,9 @@ impl DvmBlockState {
         // sequentially and advance REQUEST_PRODUCER once with Release ordering.
         let mut publish_producer = self.request_producer;
         for (idx, item) in requests.iter().enumerate() {
-            let (request, slot, inject_device_fault) =
-                prepared[idx].expect("prepared entry validated above");
+            let Some((request, slot, inject_device_fault)) = prepared[idx] else {
+                panic!("dvm_block: prepared entry {idx} missing after validation");
+            };
             if !item.data.is_empty() {
                 let destination = data_slot(self, slot).ok_or(DvmBlockError::Protocol)?;
                 // SAFETY: `destination` was bounds-checked by `data_slot` inside

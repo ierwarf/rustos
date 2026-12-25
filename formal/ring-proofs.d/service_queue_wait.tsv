@@ -10,6 +10,6 @@ proof	devmgrd-app-buffer-close-race	loom+shuttle	devmgrd_app_buffer_wait	devmgrd
 source	inputd_queue_handoff	lane_r3	3	loom,shuttle	services/inputd/src/queue_handoff.rs	Input policy queue ingress versus reader handoff
 rule	inputd_queue_handoff	use std::sync::{Condvar, Mutex, MutexGuard};	use super::tool::sync::{Condvar, Mutex, MutexGuard};
 rule	inputd_queue_handoff	pub(super)	pub
-mirror	inputd_queue_handoff	services/inputd/src/main.rs	InputQueueGuard::new(queue.reader().unwrap_or_else(|| {
-mirror	inputd_queue_handoff	services/inputd/src/main.rs	InputQueueGuard::new(queue.ingress().unwrap_or_else(|| {
+mirror	inputd_queue_handoff	services/inputd/src/main/queue.rs	InputQueueGuard::new(queue.reader().unwrap_or_else(|| {
+mirror	inputd_queue_handoff	services/inputd/src/main/queue.rs	InputQueueGuard::new(queue.ingress().unwrap_or_else(|| {
 proof	inputd-ingress-first	loom+shuttle	inputd_queue_handoff	inputd_ingress_intent_unparks_readers_only_after_ingress	readers cannot barge before announced ingress and both parked readers observe its queue write

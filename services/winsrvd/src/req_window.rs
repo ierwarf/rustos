@@ -83,9 +83,12 @@ fn set_rect(reply: &mut Reply, at: usize, rect: Rect) {
 pub fn make_window(ctx: &mut Ctx, new: NewWindow) -> Result<UserHandle, u32> {
     use g::shm::window_shm as w;
     let (class_shm, fnid, ansi, win_extra, wndproc) = {
-        let class = ctx.classes[new.class].as_ref().expect("live class");
-        let wndproc =
-            u64::from_le_bytes(class.info[g::shm::class_info::wndproc..][..8].try_into().unwrap());
+        let Some(class) = ctx.classes.get(new.class).and_then(Option::as_ref) else {
+            return Err(win32_error(ERROR_CANNOT_FIND_WND_CLASS));
+        };
+        let Some(wndproc) = wire::read_u64_le(&class.info, g::shm::class_info::wndproc) else {
+            return Err(wire::STATUS_INVALID_PARAMETER);
+        };
         (class.shm, class.fnid, class.ansi, class.win_extra as usize, wndproc)
     };
     let payload = w::extra + win_extra;
@@ -468,10 +471,18 @@ pub fn set_window_info(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> 
     };
     let old_ansi = ctx.session.read_u64(shm, w::ansi) as u32;
     match offset {
-        GWL_STYLE => ctx.windows.get_mut(&handle).expect("window").style = new as u32,
-        GWL_EXSTYLE => ctx.windows.get_mut(&handle).expect("window").ex_style = new as u32,
+        GWL_STYLE => {
+            let Some(window) = ctx.windows.get_mut(&handle) else { return invalid_window() };
+            window.style = new as u32;
+        }
+        GWL_EXSTYLE => {
+            let Some(window) = ctx.windows.get_mut(&handle) else { return invalid_window() };
+            window.ex_style = new as u32;
+        }
         _ => {
-            let (at, width) = at.expect("shared field");
+            let Some((at, width)) = at else {
+                return Reply::status(win32_error(ERROR_INVALID_INDEX));
+            };
             let is_wndproc = offset == GWLP_WNDPROC;
             let ansi = request.u32_at(f::req::new_ansi);
             ctx.session.write_object(shm, |p| {
@@ -533,17 +544,30 @@ pub fn set_window_pos(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     let window_rect = rect_at(request, f::req::window);
     let client_rect = rect_at(request, f::req::client);
     // Extra data: visible rect, surface rect, valid rect (in that order).
-    let rect_from = |start: usize| -> Rect {
-        [0, 1, 2, 3].map(|i| {
-            i32::from_le_bytes(request.data[start + i * 4..start + i * 4 + 4].try_into().unwrap())
-        })
+    let rect_from = |start: usize| -> Option<Rect> {
+        Some([
+            wire::read_i32_le(request.data, start)?,
+            wire::read_i32_le(request.data, start + 4)?,
+            wire::read_i32_le(request.data, start + 8)?,
+            wire::read_i32_le(request.data, start + 12)?,
+        ])
     };
-    let visible = if request.data.len() >= 16 { rect_from(0) } else { window_rect };
-    let surface_rect = if request.data.len() >= 32 { rect_from(16) } else { visible };
-    let valid_rect = (request.data.len() >= 48).then(|| rect_from(32));
+    let visible = if request.data.len() >= 16 {
+        rect_from(0).unwrap_or(window_rect)
+    } else {
+        window_rect
+    };
+    let surface_rect = if request.data.len() >= 32 {
+        rect_from(16).unwrap_or(visible)
+    } else {
+        visible
+    };
+    let valid_rect = if request.data.len() >= 48 { rect_from(32) } else { None };
 
     let old_rect = {
-        let window = ctx.windows.get_mut(&handle).expect("window");
+        let Some(window) = ctx.windows.get_mut(&handle) else {
+            return invalid_window();
+        };
         let old = window.window_rect;
         window.window_rect = window_rect;
         window.client_rect = client_rect;
@@ -563,7 +587,9 @@ pub fn set_window_pos(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
         restack(ctx, handle, request.u32_at(f::req::previous));
     }
     crate::req_paint::on_window_pos_changed(ctx, handle, was_visible, old_rect, flags, valid_rect);
-    let window = ctx.windows.get(&handle).expect("window");
+    let Some(window) = ctx.windows.get(&handle) else {
+        return invalid_window();
+    };
     let (style, ex_style) = (window.style, window.ex_style);
     let surface_win = crate::req_paint::surface_owner(ctx, handle);
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
@@ -642,8 +668,17 @@ pub fn set_parent(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     if let Some(old) = ctx.windows.get_mut(&old_parent) {
         old.children.retain(|&h| h != handle);
     }
-    ctx.windows.get_mut(&parent).expect("parent").children.insert(0, handle);
-    ctx.windows.get_mut(&handle).expect("window").parent = parent;
+    let Some(parent_win) = ctx.windows.get_mut(&parent) else {
+        return invalid_window();
+    };
+    parent_win.children.insert(0, handle);
+    let Some(window) = ctx.windows.get_mut(&handle) else {
+        if let Some(parent_win) = ctx.windows.get_mut(&parent) {
+            parent_win.children.retain(|&h| h != handle);
+        }
+        return invalid_window();
+    };
+    window.parent = parent;
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u32(f::rep::old_parent, old_parent);
     reply.set_u32(f::rep::full_parent, parent);

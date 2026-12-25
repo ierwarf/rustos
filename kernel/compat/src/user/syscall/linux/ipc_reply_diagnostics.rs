@@ -157,7 +157,7 @@ fn take_reply_abandonment(reply: u64) -> bool {
     })
 }
 
-pub(super) fn record_ipc_reply_rejection(reply: u64, receiver_process_id: u64, err: IpcError) {
+pub(in crate::user::syscall::linux) fn record_ipc_reply_rejection(reply: u64, receiver_process_id: u64, err: IpcError) {
     let reason = match err {
         IpcError::InvalidHandle if take_reply_abandonment(reply) => {
             REPLY_REJECTION_REASON_ABANDONED

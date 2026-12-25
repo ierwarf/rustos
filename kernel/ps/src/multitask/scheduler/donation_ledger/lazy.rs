@@ -107,7 +107,9 @@ pub(in super::super) fn release(donor_slot: usize, donor_id: u64, reply: u64) ->
 /// no-replacement case of `restore_context_owner_after_release` (a lazy bind requires
 /// the receiver to carry no other context, and any other writer settles us first).
 fn clear_token(receiver_slot: usize, owner_slot: usize, reply: u64) {
-    let encoded = u32::try_from(owner_slot).expect("context owner slot exceeds u32");
+    let Ok(encoded) = u32::try_from(owner_slot) else {
+        panic!("scheduler::donation_ledger::lazy: context owner slot {owner_slot} exceeds u32");
+    };
     let Some(receiver) = task_table::try_get(receiver_slot) else {
         return;
     };

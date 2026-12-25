@@ -165,7 +165,10 @@ impl<T, const C: usize, const D: usize> Index<usize> for AtomicDir<T, C, D> {
     /// For writers that hold a slot index: its chunk was published before the
     /// slot became allocatable, so absence is a broken ordering, not a state.
     fn index(&self, index: usize) -> &T {
-        self.get(index).expect("slot chunk is published before its slot is used")
+        let Some(entry) = self.get(index) else {
+            panic!("multitask::slot_dir: slot chunk {index} must be published before use");
+        };
+        entry
     }
 }
 
@@ -234,13 +237,19 @@ impl<T, const C: usize> ChunkTable<T, C> {
 impl<T, const C: usize> Index<usize> for ChunkTable<T, C> {
     type Output = T;
     fn index(&self, index: usize) -> &T {
-        self.get(index).expect("slot index beyond the grown table")
+        let Some(entry) = self.get(index) else {
+            panic!("multitask::slot_dir: slot index {index} beyond grown table");
+        };
+        entry
     }
 }
 
 impl<T, const C: usize> IndexMut<usize> for ChunkTable<T, C> {
     fn index_mut(&mut self, index: usize) -> &mut T {
-        self.get_mut(index).expect("slot index beyond the grown table")
+        let Some(entry) = self.get_mut(index) else {
+            panic!("multitask::slot_dir: slot index {index} beyond grown table");
+        };
+        entry
     }
 }
 

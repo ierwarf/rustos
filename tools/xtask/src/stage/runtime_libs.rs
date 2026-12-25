@@ -596,12 +596,15 @@ fn resolve_closures(
                     );
                     let virt = PathBuf::from("/usr/lib/x86_64-linux-gnu").join(&name);
                     let dst = image_path(image, &virt)?;
-                    fs::create_dir_all(dst.parent().unwrap())?;
+                    let parent = dst
+                        .parent()
+                        .with_context(|| format!("staged library has no parent: {}", dst.display()))?;
+                    fs::create_dir_all(parent)?;
                     ensure!(!dst.exists(), "refusing to overwrite {}", dst.display());
                     fs::copy(canonical, &dst)?;
                     found = Some(virt);
                 }
-                let found = found.unwrap();
+                let found = found.with_context(|| format!("missing resolved runtime library {name}"))?;
                 loaded.insert(name, found.clone());
                 queue.push_back((found, child_inherited.clone()));
             }

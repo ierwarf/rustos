@@ -8,8 +8,18 @@ const NO_SHARD: u8 = u8::MAX;
 const END_OF_BUCKET: u16 = u16::MAX;
 const _: () = assert!(NETD_POLL_BATCH_MAX < END_OF_BUCKET as usize && sharding::MAX_SHARDS < NO_SHARD as usize);
 
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let b = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let b = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 fn query_token(query: &[u8]) -> u64 {
-    u64::from_le_bytes(query[..8].try_into().unwrap())
+    read_u64_le(query, 0).unwrap_or(0)
 }
 
 /// `NETD_IPC_OP_POLL_BATCH`: evaluate every requested socket grouped by owning
@@ -37,7 +47,9 @@ pub(super) fn handle_poll_batch_in(
     let payload = &request.payload[..len];
     for bytes in payload.chunks_exact(QUERY_BYTES) {
         let socket_token = query_token(bytes);
-        let reserved0 = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let Some(reserved0) = read_u32_le(bytes, 12) else {
+            return libc::EINVAL;
+        };
         if socket_token == 0 || reserved0 != 0 {
             return libc::EINVAL;
         }
@@ -100,7 +112,7 @@ fn evaluate_poll_batch_sharded(cluster: &ShardCluster, queries: &[u8], results: 
         for index in bucket_indices(head, &next) {
             let query = &queries[index * QUERY_BYTES..(index + 1) * QUERY_BYTES];
             let token = query_token(query);
-            let events = u32::from_le_bytes(query[8..12].try_into().unwrap());
+            let events = read_u32_le(query, 8).unwrap_or(0);
             let (revents, status) = match query_revents(&mut state, token, events, &mut effects) {
                 Ok(revents) => (revents, 0),
                 Err(errno) => (0, errno),
@@ -166,8 +178,8 @@ pub(super) fn evaluate_poll_batch(state: &mut NetStateGuard<'_>, queries: &[u8],
     const RESULT: usize = size_of::<NetdPollResultWire>();
     let mut effects = PollEffects::default();
     for (query, result) in queries.chunks_exact(QUERY).zip(results.chunks_exact_mut(RESULT)) {
-        let token = u64::from_le_bytes(query[..8].try_into().unwrap());
-        let events = u32::from_le_bytes(query[8..12].try_into().unwrap());
+        let token = query_token(query);
+        let events = read_u32_le(query, 8).unwrap_or(0);
         let (revents, status) = match query_revents(state, token, events, &mut effects) {
             Ok(revents) => (revents, 0),
             Err(errno) => (0, errno),
@@ -180,7 +192,7 @@ pub(super) fn evaluate_poll_batch(state: &mut NetStateGuard<'_>, queries: &[u8],
     // interval, and a false level stays false until netd releases the lock.
     effects.settle(state);
     for (query, result) in queries.chunks_exact(QUERY).zip(results.chunks_exact_mut(RESULT)) {
-        let token = u64::from_le_bytes(query[..8].try_into().unwrap());
+        let token = query_token(query);
         let generation = if result[12..] == [0; 4] { state.observed_readiness_generation(token) } else { 0 };
         result[..8].copy_from_slice(&generation.to_le_bytes());
     }

@@ -146,27 +146,22 @@ impl Custody {
         if shortfall == 0 || out.is_empty() || self.count == 0 {
             return (0, 0);
         }
-        let mut active = [0_usize; LIBRARY_OBJECT_MAX_OBJECTS];
+        let mut active = [Held { object: 0, pages: 0, rank: 0 }; LIBRARY_OBJECT_MAX_OBJECTS];
         let mut n = 0;
-        for (index, slot) in self.held.iter().enumerate() {
-            if slot.is_some() {
-                active[n] = index;
-                n += 1;
-            }
+        for held in self.held.iter().flatten() {
+            active[n] = *held;
+            n += 1;
         }
-        active[..n].sort_unstable_by(|&ia, &ib| {
-            let a = self.held[ia].expect("active index");
-            let b = self.held[ib].expect("active index");
+        active[..n].sort_unstable_by(|a, b| {
             (b.rank, b.pages, core::cmp::Reverse(b.object))
                 .cmp(&(a.rank, a.pages, core::cmp::Reverse(a.object)))
         });
         let mut chosen = 0;
         let mut covered = 0_u64;
-        for &index in &active[..n] {
+        for &held in &active[..n] {
             if covered >= shortfall || chosen >= out.len() {
                 break;
             }
-            let held = self.held[index].expect("active index");
             out[chosen] = held.object;
             chosen += 1;
             covered = covered.saturating_add(u64::from(held.pages));

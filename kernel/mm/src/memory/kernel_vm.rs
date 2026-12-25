@@ -231,10 +231,12 @@ impl<const SIZE_GB: usize> PML4<SIZE_GB> {
                 self.pd[pdp_index][pd_index].set_addr(phys, huge_flags);
             }
         }
-        self.map_randomized_kernel_image(boot_info_ptr)
-            .expect("randomized kernel image mapping must succeed");
-        self.protect_loaded_kernel_image(boot_info_ptr, false)
-            .expect("kernel image executable protections must be derivable");
+        if let Err(err) = self.map_randomized_kernel_image(boot_info_ptr) {
+            panic!("randomized kernel image mapping failed: {err}");
+        }
+        if let Err(err) = self.protect_loaded_kernel_image(boot_info_ptr, false) {
+            panic!("kernel image executable protections failed: {err}");
+        }
     }
 
     fn map_randomized_kernel_image(
@@ -885,8 +887,9 @@ pub fn init(boot_info_ptr: *const BootInfo) {
             // Install both aliases before changing GOT/vtable pointers. The
             // still-low continuation may call a rebased high function pointer.
             pml4.load();
-            rebase_loaded_kernel_image_to_higher_half(boot_info_ptr)
-                .expect("kernel higher-half rebase must succeed");
+            if let Err(err) = rebase_loaded_kernel_image_to_higher_half(boot_info_ptr) {
+                panic!("kernel higher-half rebase failed: {err}");
+            }
             crate::debug::boot_trace::println_fmt(format_args!(
                 "kernel: paging higher-half rebase done"
             ));
@@ -1154,10 +1157,12 @@ pub fn seal_kernel_image_aliases(boot_info_ptr: *const BootInfo) {
         "kernel aliases may only be sealed from the randomized image"
     );
     interrupts::without_interrupts(|| {
-        KERNEL_PML4
+        if let Err(err) = KERNEL_PML4
             .lock()
             .protect_loaded_kernel_image(boot_info_ptr, true)
-            .expect("fixed kernel image aliases must be sealed NX");
+        {
+            panic!("fixed kernel image aliases could not be sealed NX: {err}");
+        }
         tlb::flush_all();
     });
     #[cfg(rustos_lifecycle_trace)]

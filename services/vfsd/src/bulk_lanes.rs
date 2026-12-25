@@ -546,7 +546,10 @@ extern "C" fn stage_entry() -> ! {
         |fit| {
             // SAFETY: the READY -> RUNNING CAS made this thread the slot's sole
             // runner, and Acquire orders the starter's task store before it.
-            let task = unsafe { (*slot.task.get()).expect("READY slot has a task") };
+            let Some(task) = (unsafe { *slot.task.get() }) else {
+                debug_assert!(false, "READY slot has a task");
+                return;
+            };
             let start = if fit { StageStart::Run } else { StageStart::Refused };
             // SAFETY: valid until `join` observes DONE (the `StageHost` contract).
             unsafe { (*task.0)(start) };

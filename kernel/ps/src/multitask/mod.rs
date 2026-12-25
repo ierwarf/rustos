@@ -354,15 +354,23 @@ impl RetainedCurrentUserProcessState {
     }
 
     pub fn with_process_state<R>(&self, f: impl FnOnce(&UserProcessState) -> R) -> R {
-        self.process
-            .with_visible_state(|_, state| f(state))
-            .expect("retained current process crossed an exec staging boundary")
+        let Some(result) = self.process.with_visible_state(|_, state| f(state)) else {
+            panic!(
+                "multitask: retained current process {:?} crossed an exec staging boundary",
+                self.process.handle()
+            );
+        };
+        result
     }
 
     pub fn with_process_state_mut<R>(&self, f: impl FnOnce(&mut UserProcessState) -> R) -> R {
-        self.process
-            .with_visible_state_mut(|_, state| f(state))
-            .expect("retained current process crossed an exec staging boundary")
+        let Some(result) = self.process.with_visible_state_mut(|_, state| f(state)) else {
+            panic!(
+                "multitask: retained current process {:?} crossed an exec staging boundary",
+                self.process.handle()
+            );
+        };
+        result
     }
 
     pub fn try_with_process_state_mut<R>(
@@ -410,9 +418,16 @@ impl RetainedCurrentUserAddressSpace {
     }
 
     pub fn with_process_state<R>(&self, f: impl FnOnce(&UserProcessState) -> R) -> R {
-        self.process
+        let Some(result) = self
+            .process
             .with_exact_visible_state(self.identity, |_, state| f(state))
-            .expect("retained current process crossed its exact MM generation")
+        else {
+            panic!(
+                "multitask: retained current process {:?} crossed its exact MM generation",
+                self.identity
+            );
+        };
+        result
     }
 
     pub fn try_with_process_state<R>(&self, f: impl FnOnce(&UserProcessState) -> R) -> Option<R> {
@@ -586,11 +601,18 @@ pub struct Thread {
 
 impl Thread {
     pub fn new(entry: fn(u64), weight_micros: u64) -> Self {
+        let Some(id) = allocate_task_id() else {
+            panic!("multitask: kernel task identity exhausted");
+        };
+        let Ok(weight_code) = checked_thread_weight_code(weight_micros) else {
+            panic!(
+                "multitask: kernel thread weight {weight_micros} violates scheduler limits"
+            );
+        };
         Self {
             entry: kernel_fn_in_higher_half(entry),
-            id: allocate_task_id().expect("kernel task identity exhausted"),
-            weight_code: checked_thread_weight_code(weight_micros)
-                .expect("kernel thread weight must satisfy scheduler limits"),
+            id,
+            weight_code,
             slot: Cell::new(None),
         }
     }

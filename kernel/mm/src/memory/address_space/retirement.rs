@@ -124,8 +124,11 @@ pub(super) fn reclaim_root(root: u64) {
         tagged_tables,
         "process address space: explicit lazy-table ledger disagrees with PTE tags root={root_phys:#x}",
     );
-    let descriptor_count =
-        phys::data_leaf_count(root_phys).expect("retired root lost its data-leaf descriptor");
+    let Some(descriptor_count) = phys::data_leaf_count(root_phys) else {
+        panic!(
+            "process address space: retired root lost its data-leaf descriptor root={root_phys:#x}"
+        );
+    };
     assert_eq!(
         descriptor_count, tagged_leaves,
         "process address space: data-leaf descriptor count disagrees with PTE tags root={root_phys:#x}",

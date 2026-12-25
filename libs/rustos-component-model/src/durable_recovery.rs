@@ -85,7 +85,10 @@ pub fn decode(b:&[u8])->Result<Record,Error>{
     let kind=Kind::from_raw(u16::from_le_bytes([b[6],b[7]]))
         .ok_or(Error::Version)?;
     let u64at=|at:usize|{
-        u64::from_le_bytes(b[at..at+8].try_into().expect("checked record size"))
+        u64::from_le_bytes([
+            b[at], b[at+1], b[at+2], b[at+3],
+            b[at+4], b[at+5], b[at+6], b[at+7],
+        ])
     };
     let mut digest=[0u8;32];digest.copy_from_slice(&b[40..72]);
     let r=Record{kind,sequence:u64at(8),transaction:u64at(16),

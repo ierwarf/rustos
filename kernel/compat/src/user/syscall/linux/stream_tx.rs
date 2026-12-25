@@ -1021,7 +1021,9 @@ pub(super) fn try_recv(
             let Some(idx) = reg.find(token) else {
                 return Ok(Action::Fallback);
             };
-            let slot = reg.slots[idx].as_mut().unwrap();
+            let Some(slot) = reg.slots.get_mut(idx).and_then(Option::as_mut) else {
+                return Ok(Action::Fallback);
+            };
             if slot.rx_paused {
                 return Ok(Action::Fallback);
             }
@@ -1172,7 +1174,9 @@ pub(super) fn try_send(
             let Some(idx) = reg.find(token) else {
                 return Ok(Action::Fallback);
             };
-            let slot = reg.slots[idx].as_mut().unwrap();
+            let Some(slot) = reg.slots.get_mut(idx).and_then(Option::as_mut) else {
+                return Ok(Action::Fallback);
+            };
             if slot.tx_paused {
                 return Ok(Action::Fallback);
             }
@@ -1199,7 +1203,9 @@ pub(super) fn try_send(
             {
                 return Ok(Action::Direct { idx, direct });
             }
-            let slot = reg.slots[idx].as_mut().unwrap();
+            let Some(slot) = reg.slots.get_mut(idx).and_then(Option::as_mut) else {
+                return Ok(Action::Fallback);
+            };
             let free = STREAM_RING_TX_BYTES - used;
             if free > 0 {
                 let put = free.min(len);

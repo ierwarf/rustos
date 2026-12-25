@@ -13,9 +13,12 @@ pub fn acquire(count: &AtomicU32) -> bool {
 /// `1`: the last release, which alone may request the reap.
 pub fn release(count: &AtomicU32) -> u32 {
     // ORDERING: AcqRel release pairs with zero-ref teardown checks.
-    count
+    let Ok(previous) = count
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_sub(1))
-        .expect("execution permit released twice")
+    else {
+        panic!("current_identity::execution::units: execution permit released twice");
+    };
+    previous
 }
 
 /// Encodes a unit parked in a bank cell (`0` is empty).

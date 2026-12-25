@@ -198,8 +198,12 @@ impl Intent {
     ) -> (usize, u64, bool) {
         let preemption = Some(preemption);
         self.prepare_cancel();
-        let cancelled = cancel(self.key.reservation)
-            .expect("cold exec intent lost exact process cancellation ownership");
+        let Some(cancelled) = cancel(self.key.reservation) else {
+            panic!(
+                "current_identity::exec_intent: cold exec intent lost exact process cancellation ownership (slot={}, tx={:?})",
+                self.key.slot, self.key.reservation
+            );
+        };
         let outcome = (self.key.slot, self.key.task_id, cancelled.terminal());
         self.cancel(cancelled);
         drop(preemption);
@@ -211,11 +215,16 @@ impl Intent {
     pub(in crate::multitask) fn prepare_cancel(&self) {
         assert!(
             with_writer(self.key.slot, |writer| {
-                if !exact(writer, self.key) || writer.exec_intent.is_none_or(|r| r.phase != SEALED)
-                {
+                if !exact(writer, self.key) {
                     return false;
                 }
-                writer.exec_intent.as_mut().unwrap().phase = CANCELLING;
+                let Some(intent) = writer.exec_intent.as_mut() else {
+                    return false;
+                };
+                if intent.phase != SEALED {
+                    return false;
+                }
+                intent.phase = CANCELLING;
                 writer.lifecycle.exec_quiesced = true;
                 publish(self.key.slot, writer);
                 true
@@ -292,12 +301,16 @@ impl Image<'_> {
         );
         assert!(
             with_writer(self.intent.key.slot, |writer| {
-                if !exact(writer, self.intent.key)
-                    || writer.exec_intent.is_none_or(|r| r.phase != IMAGE)
-                {
+                if !exact(writer, self.intent.key) {
                     return false;
                 }
-                writer.exec_intent.as_mut().unwrap().phase = PUBLISHED;
+                let Some(intent) = writer.exec_intent.as_mut() else {
+                    return false;
+                };
+                if intent.phase != IMAGE {
+                    return false;
+                }
+                intent.phase = PUBLISHED;
                 publish(self.intent.key.slot, writer);
                 true
             })
@@ -315,13 +328,18 @@ impl Image<'_> {
         } else {
             assert!(
                 with_writer(self.intent.key.slot, |writer| {
-                    if !exact(writer, self.intent.key)
-                        || writer.exec_intent.is_none_or(|r| r.phase != IMAGE)
-                    {
+                    if !exact(writer, self.intent.key) {
                         return false;
                     }
-                    writer.exec_intent.as_mut().unwrap().phase = SEALED;
-                    writer.lifecycle.exec_quiesced = !writer.exec_intent.unwrap().current;
+                    let Some(intent) = writer.exec_intent.as_mut() else {
+                        return false;
+                    };
+                    if intent.phase != IMAGE {
+                        return false;
+                    }
+                    intent.phase = SEALED;
+                    let is_current = intent.current;
+                    writer.lifecycle.exec_quiesced = !is_current;
                     publish(self.intent.key.slot, writer);
                     true
                 })
@@ -334,8 +352,10 @@ impl Image<'_> {
 }
 fn poison(key: Credential) {
     with_writer(key.slot, |writer| {
-        if exact(writer, key) {
-            writer.exec_intent.as_mut().unwrap().phase = POISONED;
+        if exact(writer, key)
+            && let Some(intent) = writer.exec_intent.as_mut()
+        {
+            intent.phase = POISONED;
             writer.lifecycle.exec_quiesced = true;
             publish(key.slot, writer);
         }

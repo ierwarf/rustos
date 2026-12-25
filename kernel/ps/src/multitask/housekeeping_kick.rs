@@ -39,7 +39,10 @@ pub fn register_netd_close_task() {
 
 /// The normal-context reserve producer owns this wake target from boot.
 pub fn register_pager_refill_task() {
-    PAGER_REFILL.register(super::current_task_id().expect("refill worker must own a task"));
+    let Some(task_id) = super::current_task_id() else {
+        panic!("multitask::housekeeping_kick: refill worker must own a task");
+    };
+    PAGER_REFILL.register(task_id);
 }
 
 pub fn take_pager_refill_kick() {

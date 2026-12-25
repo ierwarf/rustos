@@ -143,7 +143,12 @@ impl<'scope, 'irq> CurrentInterval<'scope, 'irq> {
         assert!(self.scope.is_masked());
         assert_eq!(self.scope.cpu(), nucleus_core::util::lockdep::current_cpu_index());
         with_interval(self.scope.cpu(), |cell| {
-            let original = cell.active.as_ref().expect("borrowed Current interval vanished");
+            let Some(original) = cell.active.as_ref() else {
+                panic!(
+                    "scheduler::execution_interval: borrowed Current interval vanished (cpu={})",
+                    self.scope.cpu()
+                );
+            };
             assert!(cell.current_borrowed);
             assert_eq!((original.slot, original.task_id, original.running_generation),
                 (self.slot, self.id, self.generation));
@@ -205,8 +210,12 @@ pub(super) fn open_claimed(
     turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'static>,
     funding: Option<FundingPin>,
 ) {
-    let (cpu, _) = turn.original_current().expect("interval lost original CPU turn");
-    let receipt = turn.claimed_return().expect("interval lacks successful original claim");
+    let Some((cpu, _)) = turn.original_current() else {
+        panic!("scheduler::execution_interval: interval lost original CPU turn");
+    };
+    let Some(receipt) = turn.claimed_return() else {
+        panic!("scheduler::execution_interval: interval lacks successful original claim (cpu={cpu})");
+    };
     let slot = receipt.slot();
     assert!(super::stack_resources::cpu_leases::owns_prepared(cpu, slot),
         "claimed interval lost original allocation bank");
@@ -265,15 +274,22 @@ pub(super) fn with_own_funding_for_rebind<T>(
     };
     #[cfg(rustos_boot_image)]
     if _span != 0 {
-        let (owner_id, outcome, _) = funding.charge_in_place(now_ns, _span)
-            .expect("Current lost funding before demotion");
+        let Some((owner_id, outcome, _)) = funding.charge_in_place(now_ns, _span) else {
+            panic!(
+                "scheduler::execution_interval: Current lost funding before demotion (cpu={cpu}, slot={slot}, id={task_id})"
+            );
+        };
         if outcome.exhausted && outcome.charged_ns != 0 {
             super::scheduling_context::latch_budget_exhaustion(owner_id, outcome.charged_ns);
         }
     }
     let result = rebind(Some(&mut funding));
     with_interval(cpu, |cell| {
-        let interval = cell.active.as_mut().expect("demoting Current lost interval");
+        let Some(interval) = cell.active.as_mut() else {
+            panic!(
+                "scheduler::execution_interval: demoting Current lost interval (cpu={cpu}, slot={slot}, id={task_id})"
+            );
+        };
         assert_eq!((interval.slot, interval.task_id), (slot, task_id));
         assert!(interval.funding.is_none());
         interval.funding = Some(funding);
@@ -392,7 +408,9 @@ pub(in crate::multitask) fn finish_return(
     turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'_>,
     to: usize,
 ) {
-    let (cpu, from) = turn.original_current().expect("return lost original CPU turn");
+    let Some((cpu, from)) = turn.original_current() else {
+        panic!("scheduler::execution_interval: return lost original CPU turn");
+    };
     if let Some(receipt) = turn.claimed_return() {
         assert_eq!(receipt.slot(), to, "return replaced original claim destination");
         assert!(super::stack_resources::cpu_leases::owns_prepared(cpu, to),
@@ -435,11 +453,16 @@ pub(super) fn begin_bootstrap(image: &super::bootstrap::InitialCpu<'_>, start_ti
     let owner = runqueue::owner(slot);
     assert_eq!(owner.state, runqueue::RunOwnerState::Running,
         "bootstrap interval opened outside initial Running custody");
-    let cpu = owner.cpu.expect("bootstrap interval lacks CPU custody");
+    let Some(cpu) = owner.cpu else {
+        panic!("scheduler::execution_interval: bootstrap interval lacks CPU custody (slot={slot})");
+    };
     assert_eq!(cpu, image.cpu(), "initial interval moved to another CPU");
     assert_eq!(current_identity::read_dispatch(slot).and_then(|identity| identity.task_id),
         Some(task_id), "initial interval lost original image UID");
-    assert!(capture_funding(slot, cpu).expect("bootstrap funding is incomplete").is_none(),
+    let Some(initial_funding) = capture_funding(slot, cpu) else {
+        panic!("scheduler::execution_interval: bootstrap funding is incomplete (cpu={cpu}, slot={slot})");
+    };
+    assert!(initial_funding.is_none(),
         "bootstrap interval acquired budget authority");
     install(cpu, ExecutionInterval {
         slot, task_id, running_generation: owner.generation,

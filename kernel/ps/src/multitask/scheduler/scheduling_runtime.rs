@@ -117,14 +117,19 @@ pub(super) fn release(slot: usize, identity: ObjectIdentity) {
         );
         release_domain_member(
             usize::from(
-                runtime
-                    .domain_slot
-                    .expect("context member lost domain slot"),
+                match runtime.domain_slot {
+                    Some(slot) => slot,
+                    None => panic!("scheduler::scheduling_runtime: context member lost domain slot"),
+                },
             ),
-            runtime
-                .domain_generation
-                .expect("context member lost domain generation"),
-            runtime.policy.expect("context member lost domain policy"),
+            match runtime.domain_generation {
+                Some(generation) => generation,
+                None => panic!("scheduler::scheduling_runtime: context member lost domain generation"),
+            },
+            match runtime.policy {
+                Some(policy) => policy,
+                None => panic!("scheduler::scheduling_runtime: context member lost domain policy"),
+            },
         );
         *runtime = ContextBudgetRuntime::empty();
     }
@@ -370,15 +375,18 @@ pub(super) fn retain_domain_member(
     Some(())
 }
 pub(super) fn release_domain_member(slot: usize, generation: u32, policy: SchedulingContextPolicy) {
-    let mut domain = domain_cell(slot).expect("domain member lost slot").lock();
+    let Some(cell_ref) = domain_cell(slot) else {
+        panic!("scheduler::scheduling_runtime: domain member lost slot {slot}");
+    };
+    let mut domain = cell_ref.lock();
     assert!(
         domain.generation == generation && domain.policy == Some(policy),
         "domain member lost exact generation/policy"
     );
-    domain.members = domain
-        .members
-        .checked_sub(1)
-        .expect("domain membership underflow");
+    let Some(members) = domain.members.checked_sub(1) else {
+        panic!("scheduler::scheduling_runtime: domain membership underflow (slot={slot})");
+    };
+    domain.members = members;
 }
 
 /// Copied descriptor from the sole production policy/generation/budget cell.
@@ -520,9 +528,14 @@ impl FundingPin {
     }
 
     pub(super) fn charge(self, now_ns: u64, elapsed_ns: u64) -> (u64, ChargeOutcome) {
-        let (context, domain) =
+        let Some((context, domain)) =
             charge_published_stamp_pair(self.stamp, self.cpu, now_ns, elapsed_ns, self.reply)
-                .expect("pinned execution funding lost exact runtime authority");
+        else {
+            panic!(
+                "scheduler::scheduling_runtime: pinned execution funding lost exact runtime authority (cpu={}, reply={})",
+                self.cpu, self.reply
+            );
+        };
         (
             self.owner_task_id,
             ChargeOutcome {
@@ -537,13 +550,17 @@ impl FundingPin {
 impl Drop for FundingPin {
     fn drop(&mut self) {
         let ready_to_reap = {
-            let mut context = cell(self.context_slot)
-                .expect("funding context vanished")
-                .lock();
-            let mut domain = domain_cell(self.domain_slot)
-                .expect("funding domain vanished")
-                .lock();
-            let identity = context.live_identity.expect("pinned context was released");
+            let Some(ctx_cell) = cell(self.context_slot) else {
+                panic!("scheduler::scheduling_runtime: funding context vanished (slot={})", self.context_slot);
+            };
+            let mut context = ctx_cell.lock();
+            let Some(dom_cell) = domain_cell(self.domain_slot) else {
+                panic!("scheduler::scheduling_runtime: funding domain vanished (slot={})", self.domain_slot);
+            };
+            let mut domain = dom_cell.lock();
+            let Some(identity) = context.live_identity else {
+                panic!("scheduler::scheduling_runtime: pinned context was released (slot={})", self.context_slot);
+            };
             assert_eq!(identity.slot(), self.stamp.context_slot);
             assert_eq!(identity.generation(), self.stamp.context_generation);
             assert_eq!(u64::from(domain.generation), self.stamp.domain_generation);
@@ -744,9 +761,15 @@ fn rebind_to_authorized_domain(
             new_domain.members = members;
         }
         if own.is_some() {
-            let mut old = domain_cell(old_slot).expect("lost pinned domain").lock();
+            let Some(dom_cell) = domain_cell(old_slot) else {
+                panic!("scheduler::scheduling_runtime: lost pinned domain (slot={old_slot})");
+            };
+            let mut old = dom_cell.lock();
             assert_eq!(old.generation, old_generation);
-            old.active_intervals = old.active_intervals.checked_sub(1).expect("lost domain pin");
+            let Some(active) = old.active_intervals.checked_sub(1) else {
+                panic!("scheduler::scheduling_runtime: lost domain pin (slot={old_slot})");
+            };
+            old.active_intervals = active;
         }
         release_domain_member(old_slot, old_generation, old_policy);
         runtime.policy = Some(new_policy);
@@ -816,14 +839,12 @@ pub(super) fn pin_published_funding(
     if !context.budget.as_ref()?.available() || !domain.bank(cpu)?.available() {
         return None;
     }
-    let context_refs = context
-        .active_intervals
-        .checked_add(1)
-        .expect("context funding pin overflow");
-    let domain_refs = domain
-        .active_intervals
-        .checked_add(1)
-        .expect("domain funding pin overflow");
+    let Some(context_refs) = context.active_intervals.checked_add(1) else {
+        panic!("scheduler::scheduling_runtime: context funding pin overflow");
+    };
+    let Some(domain_refs) = domain.active_intervals.checked_add(1) else {
+        panic!("scheduler::scheduling_runtime: domain funding pin overflow");
+    };
     context.active_intervals = context_refs;
     domain.active_intervals = domain_refs;
     Some(FundingPin {
@@ -1055,12 +1076,12 @@ fn charge_published_stamp_pair_continuing(
     {
         return None;
     }
-    let context_outcome = context_budget
-        .charge(now_ns, elapsed_ns)
-        .expect("preflighted published context charge refused");
-    let domain_outcome = domain_budget
-        .charge(now_ns, elapsed_ns)
-        .expect("preflighted published domain charge refused");
+    let Some(context_outcome) = context_budget.charge(now_ns, elapsed_ns) else {
+        panic!("scheduler::scheduling_runtime: preflighted published context charge refused");
+    };
+    let Some(domain_outcome) = domain_budget.charge(now_ns, elapsed_ns) else {
+        panic!("scheduler::scheduling_runtime: preflighted published domain charge refused");
+    };
     if (context_outcome.exhausted || domain_outcome.exhausted) && context_outcome.charged_ns != 0 {
         context_budget.record_timeout_fault(reply);
     }

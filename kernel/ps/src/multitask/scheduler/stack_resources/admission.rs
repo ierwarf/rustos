@@ -266,7 +266,10 @@ impl Ticket {
             if !self.live || !matches(resources, self, from) {
                 return false;
             }
-            resources.reservation.as_mut().unwrap().phase = to;
+            let Some(reservation) = resources.reservation.as_mut() else {
+                return false;
+            };
+            reservation.phase = to;
             true
         })
     }
@@ -323,12 +326,15 @@ impl Ticket {
             );
             // ORDERING: the exact producer/resource leaf serializes increments;
             // acquire/release retains backing before reservation removal admits readers.
-            cell
+            if cell
                 .pins
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                     count.checked_add(1)
                 })
-                .expect("publication bank pin overflow");
+                .is_err()
+            {
+                panic!("scheduler::stack_resources::admission: publication bank pin overflow");
+            }
         });
         StackPin { slot: self.slot }
     }
@@ -341,7 +347,7 @@ impl Ticket {
         );
         // Identity51 -> Resources53 joins the exact UID to the one release.
         // Actual claims and cold binding acquisition share these owners.
-        crate::multitask::current_identity::with_exact_publication(self.slot, self.task_id, || {
+        if crate::multitask::current_identity::with_exact_publication(self.slot, self.task_id, || {
             resource(self.slot).with(|resources| {
                 assert!(
                     matches(resources, &self, Phase::Committing),
@@ -362,7 +368,13 @@ impl Ticket {
                 resources.reservation = None;
             });
         })
-        .expect("thread reservation released before exact identity publication");
+        .is_none()
+        {
+            panic!(
+                "scheduler::stack_resources::admission: thread reservation released before exact identity publication (slot={}, id={})",
+                self.slot, self.task_id
+            );
+        }
         self.live = false;
         Publication {
             slot: self.slot,

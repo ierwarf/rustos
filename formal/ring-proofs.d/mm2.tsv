@@ -6,10 +6,10 @@ rule	mm2_free_word_index	fn all_free_starts_in_word(af_w: u64, af_next: u64, ord
 rule	mm2_free_word_index	const ALL_FREE_THRESHOLDS: [usize; 5]	pub(crate) const ALL_FREE_THRESHOLDS: [usize; 5]
 rule	mm2_free_word_index	const MAX_LEVELS: usize = 4;	pub(crate) const MAX_LEVELS: usize = 4;
 rule	mm2_free_word_index	pub(super) 	pub(crate) 
-mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	struct BitmapView {\n    ptr: *const AtomicU64,\n    words: usize,\n}
-mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	fn from_raw(ptr: *mut u64, words: usize) -> Self {\n        Self {\n            ptr: ptr.cast_const().cast::<AtomicU64>(),\n            words,\n        }\n    }
-mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	self.word(index).load(Ordering::Relaxed)
-mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	self.word(index).store(value, Ordering::Relaxed);
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys/bitmap.rs	pub(super) struct BitmapView {\n    ptr: *const AtomicU64,\n    pub(super) words: usize,\n}
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys/bitmap.rs	fn from_raw(ptr: *mut u64, words: usize) -> Self {\n        Self {\n            ptr: ptr.cast_const().cast::<AtomicU64>(),\n            words,\n        }\n    }
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys/bitmap.rs	self.word(index).load(Ordering::Relaxed)
+mirror	mm2_free_word_index	kernel/mm/src/memory/phys/bitmap.rs	self.word(index).store(value, Ordering::Relaxed);
 mirror	mm2_free_word_index	kernel/mm/src/memory/phys.rs	const PAGE_SIZE: u64 = 4096;\nconst BITS_PER_WORD: usize = 64;
 mirror	mm2_free_word_index	kernel/mm/src/memory/kernel_vm.rs	pub const DIRECT_MAP_PHYS_LIMIT: u64 = 512 * 1024 * 1024 * 1024;
 source	mm2_frame_source	lane_mm2	0	kani,loom,shuttle	kernel/mm/src/memory/frame_source/table.rs	frame-source slot table: packed generation/reference word, pins, retirement and the cold ready stack

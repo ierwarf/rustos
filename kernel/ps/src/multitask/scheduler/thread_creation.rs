@@ -27,7 +27,10 @@ pub(in crate::multitask) struct Reservation {
 }
 impl Reservation {
     fn ticket(&self) -> &Ticket {
-        self.ticket.as_ref().expect("thread producer lost ticket")
+        let Some(ticket) = self.ticket.as_ref() else {
+            panic!("scheduler::thread_creation: thread producer lost ticket");
+        };
+        ticket
     }
     #[cfg(test)]
     pub(in crate::multitask) fn process_handle(&self) -> ProcessHandle {
@@ -136,10 +139,17 @@ fn cancel_owned(
     assert!(reservation.ticket().begin_cancel());
     // No leaf crosses process detachment or allocation destruction; the actual
     // Ticket and original MM remain occupied until both effects return.
-    process_table::detach_task(reservation.handle)
-        .expect("thread producer lost process attachment");
+    if process_table::detach_task(reservation.handle).is_none() {
+        panic!(
+            "scheduler::thread_creation: thread producer lost process attachment (handle={:?})",
+            reservation.handle
+        );
+    }
     drop(reservation.ticket().take_stack());
-    reservation.ticket.take().unwrap().finish_cancel();
+    let Some(ticket) = reservation.ticket.take() else {
+        panic!("scheduler::thread_creation: thread producer lost ticket during cancel");
+    };
+    ticket.finish_cancel();
     reservation.live = false;
 }
 
@@ -312,8 +322,10 @@ fn publish(
         kernel_stack_top: kernel_top,
         alternate_stack_base: 0,
         alternate_stack_top: 0,
-        stack_canary_intact: stack_resources::owned_canary_intact(slot)
-            .expect("thread producer lost stack guard"),
+        stack_canary_intact: match stack_resources::owned_canary_intact(slot) {
+            Some(intact) => intact,
+            None => panic!("scheduler::thread_creation: thread producer lost stack guard (slot={slot})"),
+        },
         scheduler_storage_base: 0,
         scheduler_storage_end: 0,
     };
@@ -339,7 +351,10 @@ fn publish(
             context_slot: context.scheduling_context.identity().slot(),
             context_generation: context.scheduling_context.identity().generation(),
             scheduling_domain: policy.domain,
-            domain_generation: u64::from(context.scheduling_context.domain_generation().unwrap()),
+            domain_generation: match context.scheduling_context.domain_generation() {
+                Some(generation) => u64::from(generation),
+                None => panic!("scheduler::thread_creation: scheduling context missing domain generation (slot={slot})"),
+            },
             policy_epoch: policy.policy_epoch,
             period_ns: policy.period_ns,
         });
@@ -374,7 +389,10 @@ fn publish(
     // physical Ticket admits any reader; no stale Dormant epoch escapes ACK.
     frame_publication::bind_local_owner_generation(slot, runqueue::owner(slot).generation);
     before_ack(&r, &publication);
-    r.ticket.take().unwrap().finish_commit();
+    let Some(ticket) = r.ticket.take() else {
+        panic!("scheduler::thread_creation: thread producer lost ticket during commit (slot={slot})");
+    };
+    ticket.finish_commit();
     r.live = false;
     publication.parent.complete();
     Some((slot, r.weight))

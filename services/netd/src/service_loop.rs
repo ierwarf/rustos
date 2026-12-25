@@ -265,7 +265,9 @@ pub(super) fn run_readiness_turn_in(
                             break;
                         }
                     }
-                    let frame = queue.pop_front().unwrap();
+                    let Some(frame) = queue.pop_front() else {
+                        break;
+                    };
                     dvm.tx.stage(frame_len, |buf: &mut [u8]| {
                         buf.copy_from_slice(&frame.bytes);
                         ((), true)

@@ -222,10 +222,12 @@ impl DeferredTransferDropQueue {
     }
 
     fn push(&mut self, entry: TransferredHandleEntry) {
-        let slot = self
-            .entries
-            .get_mut(self.len)
-            .expect("deferred transfer-drop admission invariant violated");
+        let Some(slot) = self.entries.get_mut(self.len) else {
+            panic!(
+                "transfer_registry: deferred transfer-drop admission overflow (len={}, cap={})",
+                self.len, MAX_PENDING_IPC_TRANSFER_OBJECTS
+            );
+        };
         *slot = Some(entry);
         self.len += 1;
     }
@@ -233,11 +235,13 @@ impl DeferredTransferDropQueue {
     fn take_prefix(&mut self, limit: usize, output: &mut Vec<TransferredHandleEntry>) {
         let count = limit.min(self.len);
         for index in 0..count {
-            output.push(
-                self.entries[index]
-                    .take()
-                    .expect("deferred transfer-drop queue contains a hole"),
-            );
+            let Some(entry) = self.entries[index].take() else {
+                panic!(
+                    "transfer_registry: deferred transfer-drop queue hole at index {index} (len={})",
+                    self.len
+                );
+            };
+            output.push(entry);
         }
         for index in count..self.len {
             self.entries[index - count] = self.entries[index].take();
@@ -424,16 +428,24 @@ pub fn bind_ipc_transfer_tickets(
         }
     }
     for descriptor in descriptors {
-        let slot = objects
-            .slot_mut(descriptor.transfer_id())
-            .expect("validated transfer registry entry disappeared before binding");
+        let Some(slot) = objects.slot_mut(descriptor.transfer_id()) else {
+            panic!(
+                "transfer_registry: validated entry {} disappeared before binding",
+                descriptor.transfer_id()
+            );
+        };
         slot.batch_generation = batch_generation;
         slot.context = Some(context);
         slot.state = IpcTransferState::Exported;
-        tickets.push(
+        let Some(ticket) =
             KernelTransferTicket::new(slot.transfer_id, slot.nonce, batch_generation)
-                .expect("validated transfer batch produced an invalid ticket"),
-        );
+        else {
+            panic!(
+                "transfer_registry: validated batch produced invalid ticket (id={}, batch_gen={batch_generation})",
+                slot.transfer_id
+            );
+        };
+        tickets.push(ticket);
     }
     Ok(tickets)
 }
@@ -444,9 +456,12 @@ pub fn commit_ipc_transfer_enqueue(
     let mut objects = IPC_TRANSFER_OBJECTS.lock();
     validate_ticket_batch(&objects, tickets, IpcTransferState::Exported)?;
     for ticket in tickets {
-        let slot = objects
-            .slot_mut(ticket.transfer_id())
-            .expect("validated transfer ticket disappeared before enqueue commit");
+        let Some(slot) = objects.slot_mut(ticket.transfer_id()) else {
+            panic!(
+                "transfer_registry: validated ticket {} disappeared before enqueue commit",
+                ticket.transfer_id()
+            );
+        };
         slot.state = IpcTransferState::Enqueued;
     }
     Ok(())
@@ -487,12 +502,18 @@ pub fn bind_ipc_transfer_receiver_by_tickets(
         return Err(IpcTransferRegistryError::BindingMismatch);
     }
     for ticket in tickets {
-        let slot = objects
-            .slot_mut(ticket.transfer_id())
-            .expect("validated transfer ticket disappeared during receiver bind");
-        let mut bound = slot
-            .context
-            .expect("validated transfer ticket lost its binding context");
+        let Some(slot) = objects.slot_mut(ticket.transfer_id()) else {
+            panic!(
+                "transfer_registry: validated ticket {} disappeared during receiver bind",
+                ticket.transfer_id()
+            );
+        };
+        let Some(mut bound) = slot.context else {
+            panic!(
+                "transfer_registry: validated ticket {} lost its binding context",
+                ticket.transfer_id()
+            );
+        };
         bound.intended_receiver = Some(receiver);
         bound.receiver_open_description = receiver_open_description;
         slot.context = Some(bound);
@@ -529,11 +550,13 @@ pub fn claim_ipc_transfer_entries_by_tickets(
         return Err(IpcTransferRegistryError::BindingMismatch);
     }
     for ticket in tickets {
-        entries.push(
-            objects
-                .remove(ticket.transfer_id())
-                .expect("validated transfer ticket disappeared while claiming"),
-        );
+        let Some(entry) = objects.remove(ticket.transfer_id()) else {
+            panic!(
+                "transfer_registry: validated ticket {} disappeared while claiming",
+                ticket.transfer_id()
+            );
+        };
+        entries.push(entry);
     }
     Ok(entries)
 }
@@ -618,9 +641,12 @@ pub fn take_ipc_transfer_entries(
     }
 
     for descriptor in descriptors {
-        let entry = objects
-            .remove(descriptor.transfer_id())
-            .expect("validated IPC transfer descriptor disappeared while taking");
+        let Some(entry) = objects.remove(descriptor.transfer_id()) else {
+            panic!(
+                "transfer_registry: validated IPC transfer descriptor {} disappeared while taking",
+                descriptor.transfer_id()
+            );
+        };
         entries.push(entry);
     }
     Ok(entries)

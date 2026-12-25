@@ -456,9 +456,11 @@ impl TerminalState {
         // single overlapping grid copy rather than moving the grid per row.
         for row in count.saturating_sub(MAX_SCROLLBACK_LINES)..count {
             let mut line = if self.scrollback.len() >= MAX_SCROLLBACK_LINES {
-                self.scrollback
-                    .pop_front()
-                    .expect("full scrollback has a first row")
+                if let Some(reused) = self.scrollback.pop_front() {
+                    reused
+                } else {
+                    Vec::with_capacity(row_width)
+                }
             } else {
                 Vec::with_capacity(row_width)
             };

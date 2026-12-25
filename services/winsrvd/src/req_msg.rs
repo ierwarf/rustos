@@ -40,7 +40,9 @@ pub fn get_msg_queue(ctx: &mut Ctx, caller: Caller) -> Reply {
     if let Err(status) = ctx.ensure_queue(key(caller)) {
         return Reply::status(status);
     }
-    let shm = ctx.queue(key(caller)).expect("queue").shm;
+    let Some(shm) = ctx.queue(key(caller)).map(|q| q.shm) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u64(f::rep::locator, shm.1);
     reply.set_u64(f::rep::locator + 8, shm.0);
@@ -68,7 +70,9 @@ pub fn set_queue_mask(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> R
         return Reply::status(wire::STATUS_INVALID_HANDLE);
     }
     ctx.set_queue_masks(key(caller), request.u32_at(f::req::wake_mask), request.u32_at(f::req::changed_mask));
-    let queue = ctx.queue(key(caller)).expect("queue");
+    let Some(queue) = ctx.queue(key(caller)) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u32(f::rep::wake_bits, queue.wake_bits);
     reply.set_u32(f::rep::changed_bits, queue.changed_bits);
@@ -117,7 +121,9 @@ pub fn send_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Rep
     };
     match kind {
         MSG_POSTED => {
-            let queue = ctx.queue_mut(target).expect("queue");
+            let Some(queue) = ctx.queue_mut(target) else {
+                return invalid_thread();
+            };
             if queue.posted.len() >= MAX_POSTED {
                 return Reply::status(win32_error(crate::server::ERROR_NOT_ENOUGH_MEMORY));
             }
@@ -126,7 +132,10 @@ pub fn send_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Rep
         }
         MSG_ASCII | MSG_UNICODE | MSG_OTHER_PROCESS | MSG_NOTIFY => {
             let wants_result = kind != MSG_NOTIFY;
-            if ctx.queue(target).expect("queue").sent.len() >= MAX_SENT {
+            let Some(sent_len) = ctx.queue(target).map(|q| q.sent.len()) else {
+                return invalid_thread();
+            };
+            if sent_len >= MAX_SENT {
                 return Reply::status(win32_error(crate::server::ERROR_NOT_ENOUGH_MEMORY));
             }
             let send_id = wants_result.then(|| {
@@ -138,7 +147,18 @@ pub fn send_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Rep
             if let (Some(id), Some(sender)) = (send_id, ctx.queue_mut(key(caller))) {
                 sender.pending_send = Some(id);
             }
-            ctx.queue_mut(target).expect("queue").sent.push_back(Sent { msg, send_id });
+            let Some(queue) = ctx.queue_mut(target) else {
+                if let Some(id) = send_id {
+                    ctx.sends.remove(&id);
+                }
+                if let Some(sender) = ctx.queue_mut(key(caller)) {
+                    if sender.pending_send == send_id {
+                        sender.pending_send = None;
+                    }
+                }
+                return invalid_thread();
+            };
+            queue.sent.push_back(Sent { msg, send_id });
             ctx.set_queue_bits(target, QS_SENDMESSAGE);
         }
         // Callback and hook messages need the sender's callback table; they are
@@ -224,11 +244,15 @@ fn next_hardware_message(
             continue;
         }
         let Some((win, code, target)) = find_hw_target(ctx, desktop, Some(input_id), &hw) else {
-            ctx.input_mut(input_id).expect("input").msgs.remove(index);
-            if ctx.input(input_id).expect("input").msgs.is_empty() {
+            let (empty, has_internal) = {
+                let input = ctx.input_mut(input_id)?;
+                input.msgs.remove(index);
+                (input.msgs.is_empty(), input.msgs.iter().any(HwMsg::is_internal))
+            };
+            if empty {
                 ctx.clear_queue_bits(me, QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON | QS_RAWINPUT);
             }
-            if !ctx.input(input_id).expect("input").msgs.iter().any(HwMsg::is_internal) {
+            if !has_internal {
                 ctx.set_internal_bits(me, QS_HARDWARE, false);
             }
             continue;
@@ -236,10 +260,12 @@ fn next_hardware_message(
         if target != me {
             if let Some(other_id) = ctx.input_id(target) {
                 if other_id != input_id {
-                    ctx.input_mut(input_id).expect("input").msgs.remove(index);
+                    ctx.input_mut(input_id)?.msgs.remove(index);
                     let bit = hw.queue_bit();
                     let is_int = hw.is_internal();
-                    let other = ctx.input_mut(other_id).expect("other input");
+                    let Some(other) = ctx.input_mut(other_id) else {
+                        continue;
+                    };
                     if other.msgs.len() < MAX_HW_MSGS {
                         other.msgs.push_back(hw);
                         ctx.set_queue_bits(target, bit);
@@ -285,11 +311,17 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
     };
 
     // Messages sent to this thread come first.
-    if let Some(sent) = ctx.queue_mut(me).expect("queue").sent.pop_front() {
-        let send_id = sent.send_id;
-        let queue = ctx.queue_mut(me).expect("queue");
-        queue.recv_send = send_id;
-        let none_left = queue.sent.is_empty();
+    let sent = {
+        let Some(queue) = ctx.queue_mut(me) else {
+            return Reply::status(wire::STATUS_INVALID_HANDLE);
+        };
+        queue.sent.pop_front().map(|sent| {
+            queue.recv_send = sent.send_id;
+            let none_left = queue.sent.is_empty();
+            (sent, none_left)
+        })
+    };
+    if let Some((sent, none_left)) = sent {
         if none_left {
             ctx.clear_queue_bits(me, QS_SENDMESSAGE);
         }
@@ -322,7 +354,9 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
     if filter & (QS_POSTMESSAGE | QS_HOTKEY) != 0 {
         let only_hotkey = filter & QS_POSTMESSAGE == 0;
         let position = {
-            let queue = ctx.queue(me).expect("queue");
+            let Some(queue) = ctx.queue(me) else {
+                return Reply::status(wire::STATUS_INVALID_HANDLE);
+            };
             queue.posted.iter().position(|msg| {
                 (!only_hotkey || msg.msg == crate::input::WM_HOTKEY)
                     && window_matches(ctx, msg.win, get_win)
@@ -330,10 +364,24 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
             })
         };
         if let Some(position) = position {
-            let queue = ctx.queue_mut(me).expect("queue");
-            let msg = if remove { queue.posted.remove(position).expect("index") } else { queue.posted[position].clone() };
-            let empty = queue.posted.is_empty();
-            let has_hotkey = queue.posted.iter().any(|m| m.msg == crate::input::WM_HOTKEY);
+            let (msg, empty, has_hotkey) = {
+                let Some(queue) = ctx.queue_mut(me) else {
+                    return Reply::status(wire::STATUS_INVALID_HANDLE);
+                };
+                let msg = if remove {
+                    let Some(msg) = queue.posted.remove(position) else {
+                        return Reply::status(STATUS_PENDING);
+                    };
+                    msg
+                } else {
+                    queue.posted[position].clone()
+                };
+                (
+                    msg,
+                    queue.posted.is_empty(),
+                    queue.posted.iter().any(|m| m.msg == crate::input::WM_HOTKEY),
+                )
+            };
             if remove && empty {
                 ctx.clear_queue_bits(me, QS_POSTMESSAGE | QS_ALLPOSTMESSAGE | QS_HOTKEY);
             } else if remove && !has_hotkey {
@@ -342,12 +390,17 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
             return deliver(request, &msg, MSG_POSTED);
         }
         if !only_hotkey {
-            let quit = ctx.queue(me).expect("queue").quit;
+            let Some(quit) = ctx.queue(me).map(|q| q.quit) else {
+                return Reply::status(wire::STATUS_INVALID_HANDLE);
+            };
             if let Some(code) = quit {
                 if in_range(WM_QUIT, first, last) {
                     if remove {
-                        ctx.queue_mut(me).expect("queue").quit = None;
-                        if ctx.queue(me).expect("queue").posted.is_empty() {
+                        let Some(queue) = ctx.queue_mut(me) else {
+                            return Reply::status(wire::STATUS_INVALID_HANDLE);
+                        };
+                        queue.quit = None;
+                        if queue.posted.is_empty() {
                             ctx.clear_queue_bits(me, QS_POSTMESSAGE | QS_ALLPOSTMESSAGE);
                         }
                     }
@@ -381,13 +434,17 @@ pub fn get_message(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Repl
 
     if filter & QS_TIMER != 0 {
         let now = now_ms();
-        let queue = ctx.queue(me).expect("queue");
+        let Some(queue) = ctx.queue(me) else {
+            return Reply::status(wire::STATUS_INVALID_HANDLE);
+        };
         let found = queue
             .timers
             .iter()
             .position(|t| t.due_ms <= now && window_matches(ctx, t.win, get_win) && in_range(t.msg, first, last));
         if let Some(index) = found {
-            let queue = ctx.queue_mut(me).expect("queue");
+            let Some(queue) = ctx.queue_mut(me) else {
+                return Reply::status(wire::STATUS_INVALID_HANDLE);
+            };
             let timer = &mut queue.timers[index];
             let msg = Msg {
                 win: timer.win,
@@ -453,7 +510,10 @@ pub fn get_message_reply(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -
     if !done && !cancel {
         return Reply::status(STATUS_PENDING);
     }
-    ctx.queue_mut(me).expect("queue").pending_send = None;
+    let Some(queue) = ctx.queue_mut(me) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
+    queue.pending_send = None;
     ctx.clear_queue_bits(me, QS_SMRESULT);
     let Some(send) = ctx.sends.remove(&id) else { return Reply::status(wire::STATUS_INVALID_PARAMETER) };
     let Some(result) = send.result else {

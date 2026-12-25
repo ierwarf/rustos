@@ -18,6 +18,7 @@
 use super::*;
 use super::super::super::stream_tx::close_ring;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use nucleus_core::util::ring::RingBuffer;
 use rustos_user_abi::netd_close_ring as close_ring_wire;
 use rustos_user_abi::syscall::{
@@ -233,7 +234,9 @@ impl<const N: usize> Registry<N> {
     }
 
     fn cancel_unpublished(&mut self, token: u64, epoch: u64) {
-        let index = self.find(token).expect("unpublished socket retains its reserved slot");
+        let Some(index) = self.find(token) else {
+            panic!("unpublished socket retains its reserved slot");
+        };
         let slot = self.slots[index];
         assert!(slot.epoch == epoch && slot.phase == Phase::Live && slot.references == 1,
             "only the initial unbound socket reference can be cancelled");
@@ -364,7 +367,9 @@ impl<const N: usize> Registry<N> {
         if closes_may_be_stale {
             let scanned = self.closes.len();
             for _ in 0..scanned {
-                let index = self.closes.pop().expect("bounded closes scan");
+                let Some(index) = self.closes.pop() else {
+                    break;
+                };
                 let slot = self.slots[index as usize];
                 assert!(slot.phase == Phase::Close, "queued close phase must match its lane");
                 if slot.epoch != live_epoch {
@@ -377,7 +382,9 @@ impl<const N: usize> Registry<N> {
         }
         let ack_scanned = self.acks.len();
         for _ in 0..ack_scanned {
-            let index = self.acks.pop().expect("bounded acks scan");
+            let Some(index) = self.acks.pop() else {
+                break;
+            };
             let slot = self.slots[index as usize];
             assert!(slot.phase == Phase::Ack, "queued ack phase must match its lane");
             if slot.epoch != live_epoch {
@@ -419,7 +426,7 @@ impl<const N: usize> Registry<N> {
     }
 
     fn try_pop_ready(&mut self, phase: Phase, now_ns: u64, epoch: Option<u64>) -> Option<Work> {
-        let index = self.queue(phase).pop().expect("bounded queue snapshot");
+        let index = self.queue(phase).pop()?;
         let slot = &mut self.slots[index as usize];
         assert!(slot.phase == phase, "queued socket phase must match its lane");
         if slot.retry_after_ns > now_ns || epoch.is_some_and(|epoch| epoch != slot.epoch) {
@@ -842,7 +849,11 @@ impl Turn {
                     continue;
                 }
                 Ok((count, bytes)) if count == self.len as u64 && bytes.len() == self.len * 4 => {
-                    i32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap()) as i64
+                    let Some(raw) = bytes.get(i * 4..i * 4 + 4).and_then(|s| s.try_into().ok()) else {
+                        registry.retry(work, now);
+                        continue;
+                    };
+                    i32::from_le_bytes(raw) as i64
                 }
                 _ => { registry.retry(work, now); continue; }
             };

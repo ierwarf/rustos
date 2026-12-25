@@ -426,7 +426,9 @@ fn rehome_queued_inner(
             RunOwnerState::Blocked => return publish_remote_wake(slot, target_cpu, weight),
             RunOwnerState::Running => return RemoteWakeOutcome::AlreadyOwned { cpu: owner.cpu },
             RunOwnerState::Local => {
-                let source_cpu = owner.cpu.expect("local scheduler owner omitted CPU");
+                let Some(source_cpu) = owner.cpu else {
+                    panic!("scheduler::runqueue::ipc_handoff: local scheduler owner omitted CPU");
+                };
                 if source_cpu == target_cpu {
                     return RemoteWakeOutcome::AlreadyOwned {
                         cpu: Some(source_cpu),

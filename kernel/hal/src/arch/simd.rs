@@ -43,6 +43,8 @@ pub struct SimdState {
     bytes: [u8; SIMD_STATE_BYTES],
 }
 
+const _: () = assert!(SIMD_STATE_BYTES >= 520);
+
 impl SimdState {
     pub const fn new() -> Self {
         let mut bytes = [0u8; SIMD_STATE_BYTES];
@@ -55,19 +57,23 @@ impl SimdState {
     }
 
     pub fn raw_bytes_mut(&mut self) -> &mut [u8; 512] {
-        // SAFETY: `SIMD_STATE_BYTES` (4096) >= 512, so prefix `[0..512]` is exact FXSAVE layout.
-        (&mut self.bytes[..512])
-            .try_into()
-            .expect("SIMD FXSAVE prefix")
+        // SAFETY: the compile-time assertion above guarantees `SIMD_STATE_BYTES >= 520`,
+        // `[u8; 512]` has alignment 1, and `&mut self` grants exclusive access for the returned lifetime.
+        unsafe { &mut *self.bytes.as_mut_ptr().cast::<[u8; 512]>() }
     }
 
     #[inline]
     pub fn xstate_bv(&self) -> u64 {
-        u64::from_le_bytes(
-            self.bytes[512..520]
-                .try_into()
-                .expect("SIMD XSTATE_BV header"),
-        )
+        u64::from_le_bytes([
+            self.bytes[512],
+            self.bytes[513],
+            self.bytes[514],
+            self.bytes[515],
+            self.bytes[516],
+            self.bytes[517],
+            self.bytes[518],
+            self.bytes[519],
+        ])
     }
 
     /// Marks the legacy x87 and SSE components present in `XSTATE_BV` after an

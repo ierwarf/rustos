@@ -10,7 +10,7 @@ mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	outstanding_u64(produc
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	outstanding_wrapping_u32(producer, state.rx_consumer, state.header.slot_count)
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	ring_has_space_wrapping_u32(producer, consumer, slots)
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	let start = ring_entry_start(
-mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring.rs	input_cursor_mismatch(
+mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring/lifecycle.rs	input_cursor_mismatch(
 mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring.rs	let count = drain_count(available, MAX_RECORDS_PER_BROKER_TURN, capacity);
 mirror	dvm_cursor	kernel/io-manager/src/input/dvm_ring.rs	DvmInputRingHeader::records_offset(),
 proof	dvm-cursor-outstanding	kani	dvm_cursor	outstanding_u64_is_exact_for_any_cursor_pair	for ANY producer/consumer/depth outstanding_u64 is Some exactly when consumer <= producer and the distance <= depth, and consumer + distance == producer

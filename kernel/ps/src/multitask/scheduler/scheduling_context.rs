@@ -675,8 +675,9 @@ impl SchedulingContext {
     }
 
     pub(super) fn bind(slot: usize, task_id: u64) -> Self {
-        let identity = Self::derived_identity(slot, task_id)
-            .expect("live task requires nonzero scheduling-context identity");
+        let Some(identity) = Self::derived_identity(slot, task_id) else {
+            panic!("scheduler::scheduling_context: live task requires nonzero scheduling-context identity (slot={slot}, id={task_id})");
+        };
         Self {
             identity,
             bound_task: task_id,

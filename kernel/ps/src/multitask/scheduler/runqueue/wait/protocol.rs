@@ -185,7 +185,9 @@ pub(super) fn try_cancel_arm(owner: &RunOwnerWord, epoch: &WaitEpochLeaf) -> boo
 /// can refuse the CAS, so leave the live epoch untouched on refusal.
 pub(super) fn wake(owner: &RunOwnerWord, epoch: &WaitEpochLeaf) {
     with_epoch(epoch, |state| {
-        let next = state.serial.checked_add(1).expect("scheduler wait wake epoch exhausted");
+        let Some(next) = state.serial.checked_add(1) else {
+            panic!("scheduler::runqueue::wait::protocol: wait wake epoch exhausted (serial={})", state.serial);
+        };
         if owner.wake_wait_locked() {
             state.serial = next;
         }
@@ -214,7 +216,9 @@ pub(super) fn clear_wake(
     blocked_since: &AtomicU64,
 ) -> bool {
     with_epoch(epoch, |state| {
-        let next = state.serial.checked_add(1).expect("scheduler wait wake epoch exhausted");
+        let Some(next) = state.serial.checked_add(1) else {
+            panic!("scheduler::runqueue::wait::protocol: wait wake epoch exhausted (serial={})", state.serial);
+        };
         if !clear_wake_locked(owner, reason_id, blocked_since) {
             return false;
         }
@@ -232,7 +236,9 @@ pub(super) fn try_clear_wake_if_custody(
     blocked_since: &AtomicU64,
 ) -> WakeWaitCustody {
     with_epoch(epoch, |state| {
-        let next = state.serial.checked_add(1).expect("scheduler wait wake epoch exhausted");
+        let Some(next) = state.serial.checked_add(1) else {
+            panic!("scheduler::runqueue::wait::protocol: wait wake epoch exhausted (serial={})", state.serial);
+        };
         let custody = owner.wake_wait_if_run_custody();
         if custody == WakeWaitCustody::Cleared {
             // ORDERING: all scalar payload withdrawal remains inside this SAME leaf.

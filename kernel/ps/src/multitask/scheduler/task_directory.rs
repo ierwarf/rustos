@@ -58,7 +58,9 @@ pub(super) fn hint(task_id: u64) -> Option<usize> {
 /// Records `slot` as the accelerator for `task_id`.
 #[inline]
 pub(super) fn record(task_id: u64, slot: usize) {
-    let slot = u32::try_from(slot).expect("scheduler slot exceeds u32 task hint capacity");
+    let Ok(slot) = u32::try_from(slot) else {
+        panic!("scheduler::task_directory: slot {slot} exceeds u32 task hint capacity");
+    };
     let ways = set(task_id);
     let way = ways
         .iter()

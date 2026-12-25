@@ -148,7 +148,9 @@ impl DirtyCache {
         {
             let lo = range.start.saturating_sub(base) as usize;
             let hi = (range.end - base).min(self.blocks_per_window as u64) as usize;
-            let window = self.windows.get_mut(&base).expect("dirty window");
+            let Some(window) = self.windows.get_mut(&base) else {
+                break;
+            };
             window.valid &= !slot_mask(lo, hi);
             if window.valid == 0 {
                 self.windows.remove(&base);
@@ -174,7 +176,9 @@ impl DirtyCache {
         {
             let lo = start_lba.saturating_sub(base) as usize;
             let hi = (end_lba - base).min(self.blocks_per_window as u64) as usize;
-            let window = self.windows.get_mut(&base).expect("dirty window");
+            let Some(window) = self.windows.get_mut(&base) else {
+                break;
+            };
             for slot in lo..hi {
                 let bit = 1_u8 << slot;
                 if window.valid & bit != 0 && window.slot_gen[slot] <= max_gen {
@@ -195,7 +199,9 @@ impl DirtyCache {
     /// in the middle of a window or the next run failed ambiguously.
     pub(super) fn discard_prefix(&mut self, mut blocks: usize) {
         while blocks != 0 {
-            let mut first = self.windows.first_entry().expect("submitted dirty prefix");
+            let Some(mut first) = self.windows.first_entry() else {
+                break;
+            };
             let valid = &mut first.get_mut().valid;
             let count = valid.count_ones() as usize;
             if count <= blocks {

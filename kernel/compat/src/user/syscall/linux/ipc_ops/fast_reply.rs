@@ -4,18 +4,18 @@ use kernel_ipc_runtime::api::{KernelEndpointHandle, ReplyCompletion};
 
 use crate::multitask;
 
-pub(super) struct DeferredFastReply {
+pub(in crate::user::syscall::linux) struct DeferredFastReply {
     pending: Option<(u64, ReplyCompletion)>,
 }
 
 impl DeferredFastReply {
-    pub(super) const fn new(reply: u64, completion: ReplyCompletion) -> Self {
+    pub(in crate::user::syscall::linux) const fn new(reply: u64, completion: ReplyCompletion) -> Self {
         Self {
             pending: Some((reply, completion)),
         }
     }
 
-    pub(super) fn settle_without_blocking(&mut self) {
+    pub(in crate::user::syscall::linux) fn settle_without_blocking(&mut self) {
         let Some((reply, completion)) = self.pending.take() else {
             return;
         };
@@ -24,11 +24,10 @@ impl DeferredFastReply {
         }
     }
 
-    pub(super) fn commit_block_and_yield(&mut self) -> Option<bool> {
-        let (reply, completion) = self
-            .pending
-            .take()
-            .expect("deferred fast reply consumed more than once");
+    pub(in crate::user::syscall::linux) fn commit_block_and_yield(&mut self) -> Option<bool> {
+        let Some((reply, completion)) = self.pending.take() else {
+            return None;
+        };
         let committed =
             multitask::commit_block_current_task_with_fast_reply_and_yield(reply, completion);
         if committed != Some(true)
@@ -46,15 +45,14 @@ impl DeferredFastReply {
     ///
     /// # Safety
     /// See `multitask::commit_block_current_task_with_fast_reply_direct`.
-    pub(super) unsafe fn commit_block_and_yield_direct(
+    pub(in crate::user::syscall::linux) unsafe fn commit_block_and_yield_direct(
         &mut self,
         resume_rip: u64,
         frame: u64,
     ) -> Option<bool> {
-        let (reply, completion) = self
-            .pending
-            .take()
-            .expect("deferred fast reply consumed more than once");
+        let Some((reply, completion)) = self.pending.take() else {
+            return None;
+        };
         // SAFETY: the caller contract above.
         let committed = unsafe {
             multitask::commit_block_current_task_with_fast_reply_direct(

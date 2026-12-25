@@ -129,9 +129,9 @@ fn withdraw(owner: &mut Producer) -> bool {
         super::ROOT_TASK_SLOT,
         "scheduler root kernel task cannot be quarantined"
     );
-    let id = owner
-        .task_id()
-        .expect("terminal quarantine lacks exact UID");
+    let Some(id) = owner.task_id() else {
+        panic!("scheduler::terminal_quarantine: terminal quarantine lacks exact UID (slot={slot})");
+    };
     assert_eq!(
         stack_resources::task_start::read(slot).map(|s| s.id),
         Some(id),
@@ -141,8 +141,9 @@ fn withdraw(owner: &mut Producer) -> bool {
         stack_resources::terminal_binding_matches(slot, Some(id)),
         "terminal quarantine lost original resource custody"
     );
-    let context =
-        stack_resources::context::read(slot).expect("terminal quarantine lost retained context");
+    let Some(context) = stack_resources::context::read(slot) else {
+        panic!("scheduler::terminal_quarantine: terminal quarantine lost retained context (slot={slot}, id={id})");
+    };
     if runqueue::retire_unless_claim_in_flight(slot, runqueue::weight::value(slot))
         == runqueue::RetireOutcome::ClaimInFlight
     {

@@ -402,9 +402,15 @@ impl VfsState {
         }
         let mut ready = 0_u64;
         for offset in (0..len).step_by(POLLFD_SIZE) {
-            let fd = i32::from_le_bytes(request.payload[offset..offset + 4].try_into().unwrap());
-            let events =
-                i16::from_le_bytes(request.payload[offset + 4..offset + 6].try_into().unwrap());
+            let (Ok(fd_bytes), Ok(events_bytes)) = (
+                request.payload[offset..offset + 4].try_into(),
+                request.payload[offset + 4..offset + 6].try_into(),
+            ) else {
+                response.status = EINVAL;
+                return;
+            };
+            let fd = i32::from_le_bytes(fd_bytes);
+            let events = i16::from_le_bytes(events_bytes);
             let revents = if fd < 0 {
                 0
             } else {
@@ -439,11 +445,17 @@ impl VfsState {
         }
         let mut ready = 0_u64;
         for offset in (0..len).step_by(ENTRY_SIZE) {
-            let fd = i32::from_le_bytes(request.payload[offset..offset + 4].try_into().unwrap());
-            let events =
-                i16::from_le_bytes(request.payload[offset + 4..offset + 6].try_into().unwrap());
-            let remote_id =
-                u64::from_le_bytes(request.payload[offset + 8..offset + 16].try_into().unwrap());
+            let (Ok(fd_bytes), Ok(events_bytes), Ok(id_bytes)) = (
+                request.payload[offset..offset + 4].try_into(),
+                request.payload[offset + 4..offset + 6].try_into(),
+                request.payload[offset + 8..offset + 16].try_into(),
+            ) else {
+                response.status = EINVAL;
+                return;
+            };
+            let fd = i32::from_le_bytes(fd_bytes);
+            let events = i16::from_le_bytes(events_bytes);
+            let remote_id = u64::from_le_bytes(id_bytes);
             let revents = if fd < 0 {
                 0
             } else if let Some(handle) = self.handles.get(&remote_id) {
@@ -476,10 +488,16 @@ impl VfsState {
     }
 
     pub(super) fn advance_readiness_generation(&mut self, object_ids: &[u64]) {
-        self.readiness_generation = self
-            .readiness_generation
-            .checked_add(1)
-            .expect("vfsd readiness generation exhausted");
+        let Some(next_generation) = self.readiness_generation.checked_add(1) else {
+            #[cfg(not(test))]
+            {
+                ipc::debug_line("vfsd: readiness generation exhausted");
+                rustos_svc_runtime::syscall::exit_group(134);
+            }
+            #[cfg(test)]
+            panic!("vfsd readiness generation exhausted");
+        };
+        self.readiness_generation = next_generation;
         #[cfg(not(test))]
         for object_id in object_ids.iter().copied() {
             let args = WaitSetSignalBrokerArgs {

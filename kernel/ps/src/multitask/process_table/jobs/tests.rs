@@ -495,7 +495,7 @@ fn roots_are_bound_to_their_job_at_publication_and_at_exec_commit() {
     let bind = publish.find("bind_process_root_charge(object.state.get_mut().address_space_mut(), job_index)").unwrap();
     let object = publish.find("slot.object = Some(object);").unwrap();
     assert!(bind < object);
-    let table = include_str!("../../process_table.rs");
+    let table = include_str!("../exec.rs");
     let exec = table.split_once("pub fn stage_exec_state_checked(").unwrap().1;
     assert!(exec.find("bind_process_root_charge(&mut address_space, job_index)").unwrap()
         < exec.find("seal_execution()").unwrap());

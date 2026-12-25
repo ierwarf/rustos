@@ -132,8 +132,12 @@ impl CpuRspCommit<'_> {
         if self.physical_banks() {
             // SAFETY: unique same-CPU Committing consumer; the original Open
             // producer sealed this geometry before Current/Transition Release.
-            unsafe { &*self.cell.rsp_handoff.get() }.as_ref()
-                .expect("RSP commit lacks original geometry seal").assert_arrived(cpu, rsp);
+            let Some(seal) = unsafe { &*self.cell.rsp_handoff.get() }.as_ref() else {
+                panic!(
+                    "cpu_local::dispatch_turn: RSP commit (cpu={cpu}, rsp={rsp:#x}) lacks original geometry seal"
+                );
+            };
+            seal.assert_arrived(cpu, rsp);
         }
     }
     #[cfg(test)]
@@ -299,17 +303,18 @@ impl<'a> CpuDispatchTurn<'a> {
     }
 
     pub(super) fn mask_irqs(&mut self) {
-        self.preemption
-            .as_mut()
-            .expect("CPU turn lost preemption custody")
-            .mask_irqs();
+        let Some(preemption) = self.preemption.as_mut() else {
+            panic!("cpu_local::dispatch_turn: CPU turn lost preemption custody");
+        };
+        preemption.mask_irqs();
     }
 
     /// Borrow the already owned exact preemption scope; never enter it twice.
     pub(in crate::multitask) fn preemption(&self) -> &DispatchPreemption<'static> {
-        self.preemption
-            .as_ref()
-            .expect("CPU turn lost preemption owner")
+        let Some(preemption) = self.preemption.as_ref() else {
+            panic!("cpu_local::dispatch_turn: CPU turn lost preemption owner");
+        };
+        preemption
     }
     fn seal(&self) {
         #[cfg(not(test))]
@@ -458,10 +463,10 @@ pub(super) struct CpuReturnCompletion<'a> {
 }
 impl CpuReturnCompletion<'_> {
     pub(super) fn after_directory_unlock(mut self) {
-        self.turn
-            .take()
-            .expect("CPU completion consumed twice")
-            .finish(self.changed);
+        let Some(turn) = self.turn.take() else {
+            panic!("cpu_local::dispatch_turn: CPU completion consumed twice");
+        };
+        turn.finish(self.changed);
     }
 }
 impl Drop for CpuDispatchTurn<'_> {
@@ -509,9 +514,9 @@ pub(super) fn begin(
         !TRANSITION_ACTIVE[cpu].load(Ordering::Acquire),
         "CPU turn opened before prior RSP handoff committed"
     );
-    let mut turn = TURNS[cpu]
-        .begin(cpu, from)
-        .expect("overlapping or poisoned CPU dispatch turn");
+    let Some(mut turn) = TURNS[cpu].begin(cpu, from) else {
+        panic!("cpu_local::dispatch_turn: overlapping or poisoned CPU dispatch turn (cpu={cpu}, from={from})");
+    };
     turn.preemption = Some(preemption);
     turn
 }

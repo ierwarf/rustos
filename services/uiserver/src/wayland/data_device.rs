@@ -268,13 +268,10 @@ impl WaylandState {
             }
         }
         if let Some(hit) = &hit {
-            if drag.focus.is_none() {
-                drag.focus = Some(DragFocus {
-                    surface: hit.surface.clone(),
-                    devices: Vec::new(),
-                });
-            }
-            let focus = drag.focus.as_mut().unwrap();
+            let focus = drag.focus.get_or_insert_with(|| DragFocus {
+                surface: hit.surface.clone(),
+                devices: Vec::new(),
+            });
             focus.devices.retain(|entry| entry.device.is_alive());
             let devices: Vec<_> = self
                 .data_devices

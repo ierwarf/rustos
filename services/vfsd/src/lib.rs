@@ -90,30 +90,11 @@ pub fn executable_snapshot_resolution_base<'a>(
     Ok(cwd.unwrap_or("/"))
 }
 
-/// Cursor after a sequential write. Linux does not seek an open description
-/// for a zero-byte write, even if O_APPEND would choose a different start.
-pub fn cursor_after_write(previous: u64, start: u64, requested: usize, written: usize) -> Option<u64> {
-    if requested == 0 || written == 0 { return Some(previous); }
-    start.checked_add(u64::try_from(written).ok()?)
-}
-
-#[cfg(test)]
-mod write_cursor_tests {
-    use super::cursor_after_write;
-
-    #[test]
-    fn zero_byte_append_preserves_the_existing_cursor() {
-        assert_eq!(cursor_after_write(7, 4096, 0, 0), Some(7));
-        assert_eq!(cursor_after_write(7, u64::MAX, 0, 0), Some(7));
-        assert_eq!(cursor_after_write(7, 4096, 3, 0), Some(7));
-    }
-
-    #[test]
-    fn ordinary_writes_advance_and_detect_overflow() {
-        assert_eq!(cursor_after_write(7, 4096, 3, 3), Some(4099));
-        assert_eq!(cursor_after_write(7, u64::MAX, 1, 1), None);
-    }
-}
+mod policy_helpers;
+mod proxy_admission;
+use policy_helpers::disk_count_is_valid;
+pub use policy_helpers::*;
+pub use proxy_admission::*;
 
 const EINTR: i32 = 4;
 const EIO: i32 = 5;
@@ -123,77 +104,7 @@ const ENODEV: i32 = 19;
 const ENOSYS: i32 = 38;
 const ETIMEDOUT: i32 = 110;
 
-/// Do not start a dirty batch if any page has no known live backing target.
-pub fn dirty_drain_targets_known(
-    pages: &[rustos_user_abi::syscall::RustosVfsCleanDirtyEntry],
-    has_target: impl FnMut(&rustos_user_abi::syscall::RustosVfsCleanDirtyEntry) -> bool,
-) -> bool {
-    pages.iter().all(has_target)
-}
 
-/// A short write cannot settle the requested dirty bytes.
-pub fn dirty_drain_exact_write(written: usize, requested: usize) -> Result<(), i32> {
-    if written == requested { Ok(()) } else { Err(EIO) }
-}
-
-/// Do not change path-addressed media until the dirty snapshot was
-/// written and acknowledged. Do not retry a possibly partial mutation here.
-#[inline]
-pub fn rename_after_dirty_drain(
-    drain: impl FnOnce() -> Result<(), i32>,
-    rename: impl FnOnce() -> Result<(), i32>,
-) -> Result<(), i32> {
-    drain()?;
-    rename()
-}
-
-#[cfg(test)]
-mod dirty_drain_tests {
-    use super::*;
-    use rustos_user_abi::syscall::RustosVfsCleanDirtyEntry;
-
-    #[test]
-    fn rename_waits_for_dirty_drain_and_stops_on_uncertain_writeback() {
-        use core::cell::Cell;
-        let stage = Cell::new(0);
-        let failed = rename_after_dirty_drain(
-            || { stage.set(1); Err(EIO) },
-            || { stage.set(2); Ok(()) },
-        );
-        assert_eq!(failed, Err(EIO));
-        assert_eq!(stage.get(), 1);
-
-        let failed = rename_after_dirty_drain(
-            || { stage.set(3); Ok(()) },
-            || { assert_eq!(stage.get(), 3); stage.set(4); Err(EAGAIN) },
-        );
-        assert_eq!(failed, Err(EAGAIN));
-        assert_eq!(stage.get(), 4);
-    }
-
-    #[test]
-    fn dirty_drain_refuses_orphaned_pages_and_short_writes() {
-        let a = RustosVfsCleanDirtyEntry { volume: 1, object: 1, ..Default::default() };
-        let b = RustosVfsCleanDirtyEntry { object: 2, ..a };
-        assert!(dirty_drain_targets_known(&[a], |p| p.object == 1));
-        assert!(!dirty_drain_targets_known(&[a, b], |p| p.object == 1));
-        assert!(dirty_drain_exact_write(4096, 4096).is_ok());
-        assert_eq!(dirty_drain_exact_write(4095, 4096), Err(EIO));
-    }
-}
-
-/// Whether a snapshot planned against `plan_generation` may still be sealed.
-///
-/// The bulk read runs with storage released, so a remount can land between the
-/// plan and the commit. Sealing a stale image would admit bytes from the
-/// previous volume into the current generation's cache, where no invalidation
-/// would ever reach them: every cache drop is keyed on the generation change
-/// that already happened. The caller re-plans instead, which is a transient
-/// condition rather than a failed open.
-///
-/// This lives here rather than beside the commit because `services/vfsd`'s
-/// binary target sets `test = false`, so a `#[test]` in `state_storage.rs`
-/// would never execute and would read as coverage while providing none.
 pub fn snapshot_plan_is_current(plan_generation: u64, mount_generation: u64) -> bool {
     plan_generation == mount_generation
 }
@@ -204,64 +115,6 @@ pub fn reply_failure_diagnostic_due(total: u64) -> bool {
 }
 
 /// Admits post-bootstrap demotion only after the exact terminal UI snapshot
-/// reply succeeds.
-pub fn ui_bootstrap_snapshot_reply_completed(
-    request_path: &[u8],
-    declared_len: usize,
-    expected_path: &[u8],
-    reply: i64,
-) -> bool {
-    reply >= 0
-        && request_path
-            .get(..declared_len)
-            .is_some_and(|path| path == expected_path)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecutableSnapshotBacking {
-    EarlySystem,
-    DvmVolume,
-}
-
-impl ExecutableSnapshotBacking {
-    pub const fn marker_name(self) -> &'static str {
-        match self {
-            Self::EarlySystem => "bootstrap",
-            Self::DvmVolume => "dvm-volume",
-        }
-    }
-}
-
-pub fn executable_snapshot_marker(
-    path: &str,
-    file_len: usize,
-    backing: ExecutableSnapshotBacking,
-    mount_generation: u64,
-) -> alloc::string::String {
-    format!(
-        "vfsd: executable snapshot sealed path={path} bytes={file_len} backing={} mount_generation={mount_generation}",
-        backing.marker_name()
-    )
-}
-
-pub fn validate_dvm_block_range(
-    block_size: usize,
-    block_count: u64,
-    lba: u64,
-    len: usize,
-) -> IoResult<()> {
-    if block_size == 0 || len == 0 || !len.is_multiple_of(block_size) {
-        return Err(StorageError::InvalidInput);
-    }
-    let requested = u64::try_from(len / block_size).map_err(|_| StorageError::InvalidInput)?;
-    let end = lba
-        .checked_add(requested)
-        .ok_or(StorageError::InvalidInput)?;
-    if end > block_count {
-        return Err(StorageError::InvalidInput);
-    }
-    Ok(())
-}
 
 pub fn admit_dvm_block_geometry(
     info: DvmBlockInfoWire,
@@ -353,49 +206,7 @@ pub fn storage_error_from_linux_status(status: i64) -> StorageError {
     }
 }
 
-/// Most disks one transport can describe (the storaged disk selector's range).
-pub const MAX_DISKS: u32 = rustos_user_abi::syscall::COMMERCIAL_MAX_STORAGED_DISK_MASK as u32 + 1;
 
-const fn disk_count_is_valid(count: u32) -> bool {
-    count >= 1 && count <= MAX_DISKS
-}
-
-pub fn admit_dvm_block_geometry_with_allowed_flags(
-    info: DvmBlockInfoWire,
-    response_generation: u64,
-    response_capacity_sectors: u64,
-    maximum_block_size: usize,
-    allowed_flags_mask: u32,
-) -> Result<(usize, u64), i32> {
-    let block_size = usize::try_from(info.logical_block_size).map_err(|_| EINVAL)?;
-    if info.generation != response_generation
-        || info.capacity_sectors != response_capacity_sectors
-        || info.generation == 0
-        || !matches!(block_size, 512 | 1024 | 2048 | 4096)
-        || block_size > maximum_block_size
-        || info.physical_block_size < info.logical_block_size
-        || !info
-            .physical_block_size
-            .is_multiple_of(info.logical_block_size)
-        || info.flags & !allowed_flags_mask != 0
-        || !disk_count_is_valid(info.disk_count)
-    {
-        return Err(EIO);
-    }
-    let sectors_per_block = (block_size / 512) as u64;
-    if !info.capacity_sectors.is_multiple_of(sectors_per_block) {
-        return Err(EIO);
-    }
-    let block_count = info.capacity_sectors / sectors_per_block;
-    if block_count == 0 || block_count.checked_mul(block_size as u64).is_none() {
-        return Err(EINVAL);
-    }
-    Ok((block_size, block_count))
-}
-
-/// Converts a service-directory lookup result into the VFS storage-backend
-/// status. An unpublished storaged endpoint is a retryable lifecycle state,
-/// never proof that the requested filesystem path is absent.
 pub const fn storage_service_lookup_errno(endpoint: i64) -> i32 {
     if endpoint == 0 || endpoint == -(ENOENT as i64) {
         EAGAIN
@@ -407,64 +218,9 @@ pub const fn storage_service_lookup_errno(endpoint: i64) -> i32 {
 }
 
 /// Preserves retryable block-backend failures across the FAT adapter rather
-/// than collapsing a readiness race into a permanent device fault.
-pub const fn storage_io_error_to_linux_errno(error: StorageError) -> i32 {
-    match error {
-        StorageError::WouldBlock => EAGAIN,
-        StorageError::NotPresent => ENODEV,
-        StorageError::InvalidInput => EINVAL,
-        _ => EIO,
-    }
-}
 
 pub fn checked_next_generation(current: u64) -> Option<u64> {
     current.checked_add(1).filter(|next| *next != 0)
-}
-
-pub fn bounded_early_system_chunk(remaining: usize) -> usize {
-    remaining.min(EARLY_SYSTEM_BROKER_MAX_IO_BYTES)
-}
-
-pub fn cooperative_bulk_yield_state(total_bytes: usize, byte_budget: usize) -> (usize, bool) {
-    if byte_budget == 0 || total_bytes < byte_budget {
-        (total_bytes, false)
-    } else {
-        (total_bytes % byte_budget, true)
-    }
-}
-
-pub fn cacheable_metadata_errno(errno: i32) -> bool {
-    matches!(errno, ENOENT | ENOTDIR)
-}
-
-/// Immutable DVM file bytes may be retained only within these service-owned
-/// bounds. The values are policy, rather than a transport capability: a cache
-/// miss must remain a bounded range read through the current storage epoch.
-pub const FILE_BYTES_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-pub const FILE_BYTES_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-/// Entry bounds for the path-keyed metadata caches. Keys are client-chosen, so
-/// an unbounded map is a heap-exhaustion lever; a full cache is dropped whole
-/// (answers are re-derived from the volume).
-pub const METADATA_CACHE_MAX_ENTRIES: usize = 4096;
-pub const DIR_ENTRIES_CACHE_MAX_ENTRIES: usize = 256;
-
-/// Returns the exact file size only when the current request demonstrates a
-/// complete-file reuse pattern. Header probes, partial sequential reads, and
-/// nonzero-offset reads must remain bounded range reads: a `pread` is never
-/// authority to transfer bytes the caller did not request across the DVM
-/// storage boundary.
-pub fn should_materialize_file_cache(
-    file_len: u64,
-    start: u64,
-    request_len: usize,
-) -> Option<usize> {
-    let file_len = usize::try_from(file_len).ok()?;
-    (file_len > 0
-        && file_len <= FILE_BYTES_CACHE_MAX_ENTRY_BYTES
-        && file_len <= FILE_BYTES_CACHE_BUDGET_BYTES
-        && start == 0
-        && request_len >= file_len)
-        .then_some(file_len)
 }
 
 pub const VFSD_CHECKPOINT_HANDLE_TAG: u64 = 0x4844_4c45_0000_0001;
@@ -481,54 +237,6 @@ pub const VFSD_OPEN_MUTATION_LSEEK: u16 = 3;
 pub const VFSD_OPEN_MUTATION_GETDENTS: u16 = 4;
 pub const VFSD_OPEN_MUTATION_FCNTL: u16 = 5;
 pub const VFSD_OPEN_MUTATION_STABLE: u16 = 6;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SeekPositionError {
-    InvalidWhence,
-    Negative,
-    Overflow,
-    /// `SEEK_DATA`/`SEEK_HOLE` at or past EOF: `ENXIO`.
-    NoSuchPosition,
-}
-
-pub fn checked_seek_position(
-    cursor: u64,
-    len: u64,
-    offset: i64,
-    whence: u64,
-) -> Result<u64, SeekPositionError> {
-    // lseek(2) `SEEK_DATA`/`SEEK_HOLE`: vfsd tracks no per-file hole map, and
-    // the man page allows the minimal implementation (every file is one data
-    // run with the implicit hole at EOF), so tools such as `cp --sparse` see a
-    // dense file instead of `EINVAL`. `offset` is absolute; at or past EOF it
-    // is `ENXIO`.
-    if matches!(whence, 3 | 4) {
-        if offset < 0 {
-            return Err(SeekPositionError::Negative);
-        }
-        let offset = offset as u64;
-        if offset >= len {
-            return Err(SeekPositionError::NoSuchPosition);
-        }
-        return Ok(if whence == 3 { offset } else { len });
-    }
-    let base = match whence {
-        0 => 0_i128,
-        1 => i128::from(cursor),
-        2 => i128::from(len),
-        _ => return Err(SeekPositionError::InvalidWhence),
-    };
-    let next = base
-        .checked_add(i128::from(offset))
-        .ok_or(SeekPositionError::Overflow)?;
-    if next < 0 {
-        return Err(SeekPositionError::Negative);
-    }
-    if next > i128::from(i64::MAX) {
-        return Err(SeekPositionError::Overflow);
-    }
-    Ok(next as u64)
-}
 
 /// Service-private durable state for one ordinary VFS open description. The
 /// wire is exactly one rootd checkpoint value; path bytes are child records.
@@ -797,10 +505,10 @@ impl WaitSetRegistry {
     fn remove_object_interest(&mut self, token: u64, key: WaitSetInterestKey) {
         let object = Self::object_key(key);
         let remove_bucket = {
-            let members = self
-                .object_interests
-                .get_mut(&object)
-                .expect("waitset reverse index lacks a live object");
+            let Some(members) = self.object_interests.get_mut(&object) else {
+                debug_assert!(false, "waitset reverse index lacks a live object");
+                return;
+            };
             assert!(
                 members.remove(&WaitSetObjectInterest {
                     epoll_token: token,
@@ -909,12 +617,13 @@ impl WaitSetRegistry {
             "waitset purge exceeded global interest capacity"
         );
         for member in members {
-            let epoll = self
-                .epolls
-                .get_mut(&member.epoll_token)
-                .expect("waitset reverse index references a retired epoll");
-            assert!(
-                epoll.interests.remove(&member.key).is_some(),
+            let Some(epoll) = self.epolls.get_mut(&member.epoll_token) else {
+                debug_assert!(false, "waitset reverse index references a retired epoll");
+                continue;
+            };
+            let removed = epoll.interests.remove(&member.key).is_some();
+            debug_assert!(
+                removed,
                 "waitset reverse index references a missing interest"
             );
             epoll.report.remove(&member.key);
@@ -944,14 +653,14 @@ impl WaitSetRegistry {
         // per affected epoll without another allocation or global scan.
         let mut matches = Vec::with_capacity(members.len());
         for member in members {
-            let epoll = self
-                .epolls
-                .get(&member.epoll_token)
-                .expect("waitset reverse index references a retired epoll");
-            let interest = epoll
-                .interests
-                .get(&member.key)
-                .expect("waitset reverse index references a missing interest");
+            let Some(epoll) = self.epolls.get(&member.epoll_token) else {
+                debug_assert!(false, "waitset reverse index references a retired epoll");
+                continue;
+            };
+            let Some(interest) = epoll.interests.get(&member.key) else {
+                debug_assert!(false, "waitset reverse index references a missing interest");
+                continue;
+            };
             matches.push((member.epoll_token, *interest));
         }
         matches
@@ -1687,380 +1396,5 @@ mod tests {
                 ),
             )
             .unwrap();
-    }
-}
-
-/// Library-cache identity of an early-system image file.
-///
-/// The image is authenticated before vfsd runs and never changes during a
-/// boot, so its epoch and mount generation are constants; the object is the
-/// first 8 bytes of SHA-256 over the exact image-relative path (never zero),
-/// which keeps two paths from aliasing. Content is still bound separately: the
-/// pager hashes every byte against its authenticated manifest before sealing.
-pub fn early_system_identity(
-    path: &str,
-    len: u64,
-) -> rustos_user_abi::syscall::VfsFileIdentityWire {
-    use sha2::{Digest, Sha256};
-    let relative = path.strip_prefix('/').unwrap_or(path);
-    let digest = Sha256::digest(relative.as_bytes());
-    let mut prefix = [0_u8; 8];
-    prefix.copy_from_slice(&digest[..8]);
-    rustos_user_abi::syscall::VfsFileIdentityWire {
-        volume: rustos_user_abi::syscall::VFS_EARLY_SYSTEM_VOLUME_ID,
-        object: u64::from_le_bytes(prefix).max(1),
-        generation: 1,
-        storage_epoch: 1,
-        mount_generation: 1,
-        len,
-        flags: rustos_user_abi::syscall::VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    }
-}
-
-#[cfg(test)]
-mod early_system_identity_tests {
-    use super::early_system_identity;
-
-    #[test]
-    fn identity_is_canonical_immutable_and_path_exact() {
-        let libc = early_system_identity("/lib/x86_64-linux-gnu/libc.so.6", 2_125_328);
-        assert!(libc.is_canonical() && libc.is_immutable());
-        assert_eq!(libc, early_system_identity("lib/x86_64-linux-gnu/libc.so.6", 2_125_328));
-        let other = early_system_identity("/lib/x86_64-linux-gnu/libm.so.6", 2_125_328);
-        assert_ne!(libc.object, other.object, "two paths never alias");
-        assert_ne!(libc, early_system_identity("/lib/x86_64-linux-gnu/libc.so.6", 2_125_329));
-        assert_eq!(libc.volume, rustos_user_abi::syscall::VFS_EARLY_SYSTEM_VOLUME_ID);
-    }
-}
-
-/// Shape check for a request the mapping broker sends on behalf of the client
-/// that owns the description: the operation is one of the ops the broker
-/// needs (`FILE_IDENTITY` attestation, the `PREAD64` of the eager file-mapping
-/// copy, and `SHARED_BACKING` for writable TmpFs shared mappings), the thread is the IPC sender's, and the named pid is some
-/// other (client) process. The sender's service identity is checked by the
-/// caller.
-pub fn client_proxy_shape(
-    op: u16,
-    request_pid: u64,
-    request_tid: u64,
-    sender_pid: u64,
-    sender_tid: u64,
-) -> bool {
-    matches!(
-        op,
-        rustos_user_abi::syscall::VFS_IPC_OP_FILE_IDENTITY
-            | rustos_user_abi::syscall::VFS_IPC_OP_PREAD64
-            | rustos_user_abi::syscall::VFS_IPC_OP_SHARED_BACKING
-            | rustos_user_abi::syscall::VFS_IPC_OP_BULK_READ
-    ) && request_tid == sender_tid
-        && request_pid != 0
-        && request_pid != sender_pid
-}
-
-/// Validates and clamps the byte count for a `VFS_IPC_OP_BULK_READ` request.
-///
-/// Rejects zero-length or over-maximum requests with `EINVAL` and overflowing
-/// offsets with `EOVERFLOW`. Returns `Ok(0)` when `offset >= file_len` (EOF),
-/// otherwise the exact readable byte count clamped to `file_len - offset`.
-pub fn validate_bulk_read_request_bounds(
-    offset: u64,
-    requested: u64,
-    file_len: u64,
-    max_bytes: usize,
-) -> Result<usize, i32> {
-    if requested == 0 || max_bytes == 0 {
-        return Err(EINVAL);
-    }
-    let requested = usize::try_from(requested).map_err(|_| EINVAL)?;
-    if requested > max_bytes {
-        return Err(EINVAL);
-    }
-    if offset > i64::MAX as u64 {
-        return Err(EINVAL);
-    }
-    let available = file_len.saturating_sub(offset);
-    let count = requested.min(usize::try_from(available).unwrap_or(usize::MAX));
-    if offset.checked_add(count as u64).is_none() {
-        return Err(75); // EOVERFLOW
-    }
-    Ok(count)
-}
-
-// BEGIN lock-release-proxy
-/// Shape of the one request that acts for a process other than its IPC sender
-/// in the lock namespace: loaderd's `exec` broker telling vfsd that the
-/// exec'ing process (`request.pid`) just closed a `CLOEXEC` descriptor, which
-/// drops that process's POSIX locks on the file (`RELEASE_FILE`, POSIX owner,
-/// no range). It must run on the sender's own thread and name a different,
-/// non-zero pid. The sender's service identity (the live loaderd owner) is
-/// checked by the caller; no other lock command, owner or sender may name a
-/// pid, so a client can neither take nor release locks for another process.
-pub fn lock_release_proxy_shape(
-    request: &rustos_user_abi::syscall::VfsIpcRequest,
-    sender_pid: u64,
-    sender_tid: u64,
-) -> bool {
-    use rustos_user_abi::syscall::{
-        VfsFileLockWire, VFS_FILE_LOCK_CMD_RELEASE_FILE, VFS_FILE_LOCK_OWNER_POSIX,
-        VFS_IPC_OP_FILE_LOCK,
-    };
-    if request.op != VFS_IPC_OP_FILE_LOCK
-        || request.tid != sender_tid
-        || request.pid == 0
-        || request.pid == sender_pid
-    {
-        return false;
-    }
-    let payload = &request.payload[..(request.payload_len as usize).min(request.payload.len())];
-    VfsFileLockWire::from_bytes(payload).is_some_and(|wire| {
-        wire.is_well_formed()
-            && wire.cmd == VFS_FILE_LOCK_CMD_RELEASE_FILE
-            && wire.owner == VFS_FILE_LOCK_OWNER_POSIX
-    })
-}
-
-#[cfg(test)]
-mod lock_release_proxy_tests {
-    use super::lock_release_proxy_shape as shape;
-    use rustos_user_abi::syscall::*;
-
-    fn request(cmd: u16, owner: u16, pid: u64, tid: u64) -> VfsIpcRequest {
-        let wire = VfsFileLockWire {
-            version: VFS_FILE_LOCK_WIRE_VERSION,
-            cmd,
-            owner,
-            lock_type: VFS_FILE_LOCK_TYPE_UNLCK,
-            ..VfsFileLockWire::default()
-        };
-        let mut r = VfsIpcRequest { op: VFS_IPC_OP_FILE_LOCK, pid, tid, ..VfsIpcRequest::default() };
-        let bytes = wire.to_bytes();
-        r.payload[..bytes.len()].copy_from_slice(&bytes);
-        r.payload_len = bytes.len() as u32;
-        r
-    }
-
-    #[test]
-    fn only_a_posix_release_on_the_senders_thread_may_name_another_pid() {
-        let release = request(VFS_FILE_LOCK_CMD_RELEASE_FILE, VFS_FILE_LOCK_OWNER_POSIX, 80, 7);
-        assert!(shape(&release, 5, 7));
-        assert!(!shape(&release, 5, 8), "thread must be the sender's");
-        assert!(!shape(&release, 80, 7), "equal pid is the ordinary path");
-        assert!(!shape(&request(VFS_FILE_LOCK_CMD_RELEASE_FILE, VFS_FILE_LOCK_OWNER_POSIX, 0, 7), 5, 7));
-        for cmd in [VFS_FILE_LOCK_CMD_GETLK, VFS_FILE_LOCK_CMD_SETLK, VFS_FILE_LOCK_CMD_SETLKW, VFS_FILE_LOCK_CMD_CANCEL_WAIT] {
-            assert!(!shape(&request(cmd, VFS_FILE_LOCK_OWNER_POSIX, 80, 7), 5, 7), "cmd {cmd}");
-        }
-        for owner in [VFS_FILE_LOCK_OWNER_OFD, VFS_FILE_LOCK_OWNER_FLOCK] {
-            assert!(!shape(&request(VFS_FILE_LOCK_CMD_RELEASE_FILE, owner, 80, 7), 5, 7), "owner {owner}");
-        }
-        let mut other_op = release;
-        other_op.op = VFS_IPC_OP_READ;
-        assert!(!shape(&other_op, 5, 7));
-        let mut garbled = release;
-        garbled.payload_len = 3;
-        assert!(!shape(&garbled, 5, 7));
-        garbled.payload_len = 0;
-        assert!(!shape(&garbled, 5, 7));
-    }
-}
-// END lock-release-proxy
-
-/// Admission of `VFS_IPC_OP_SHARED_BACKING` against one open description:
-/// only regular-file descriptions, only known flags, a writable backing only
-/// for a description that may write, and only pinned (inode-addressed) TmpFs
-/// descriptions; a path-addressed one has no shared frames to name.
-pub fn shared_backing_admission(
-    is_file: bool,
-    flags: u64,
-    description_writable: bool,
-    inode_pinned: bool,
-) -> Result<(), i32> {
-    use rustos_user_abi::syscall::VFS_SHARED_BACKING_FLAG_WRITE;
-    const EACCES: i32 = 13;
-    const ENODEV: i32 = 19;
-    if !is_file || flags & !VFS_SHARED_BACKING_FLAG_WRITE != 0 {
-        return Err(EINVAL);
-    }
-    if flags & VFS_SHARED_BACKING_FLAG_WRITE != 0 && !description_writable {
-        return Err(EACCES);
-    }
-    if !inode_pinned {
-        return Err(ENODEV);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod shared_backing_admission_tests {
-    use super::shared_backing_admission as admit;
-
-    #[test]
-    fn writable_backing_needs_a_writable_pinned_regular_file() {
-        assert_eq!(admit(true, 1, true, true), Ok(()));
-        assert_eq!(admit(true, 0, false, true), Ok(()));
-        assert_eq!(admit(true, 1, false, true), Err(13));
-        assert_eq!(admit(true, 1, true, false), Err(19), "FAT/path-addressed: no shared frames");
-        assert_eq!(admit(false, 0, true, true), Err(22));
-        assert_eq!(admit(true, 2, true, true), Err(22), "unknown flag");
-    }
-}
-
-/// Compare a delegated socket rollback against the inode created by bind.
-pub fn socket_rollback_matches(expected: (u64, u64), actual: (u64, u64), is_socket: bool) -> bool {
-    expected.0 != 0 && expected.1 != 0 && is_socket && expected == actual
-}
-
-/// Reject the retired delegation bit rather than interpreting the request
-/// as an ordinary VFS operation with a different credential or path contract.
-pub fn vfs_request_flags_admitted(flags: u32) -> bool {
-    flags & rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE == 0
-}
-
-#[cfg(test)]
-mod unix_socket_namespace_tests {
-    #[test]
-    fn retired_delegation_marker_is_denied_even_with_normal_operation_flags() {
-        use rustos_user_abi::syscall::VFS_REQUEST_FLAG_NETD_SOCKET_NODE as RETIRED;
-        for flags in [0, 0x100, 0x200] {
-            assert!(super::vfs_request_flags_admitted(flags));
-            assert!(!super::vfs_request_flags_admitted(flags | RETIRED));
-        }
-    }
-
-    #[test]
-    fn socket_rollback_requires_exact_nonzero_socket_identity() {
-        assert!(super::socket_rollback_matches((3, 9), (3, 9), true));
-        assert!(!super::socket_rollback_matches((3, 9), (3, 10), true));
-        assert!(!super::socket_rollback_matches((3, 9), (4, 9), true));
-        assert!(!super::socket_rollback_matches((3, 9), (3, 9), false));
-        assert!(!super::socket_rollback_matches((0, 0), (0, 0), true));
-    }
-}
-
-#[cfg(test)]
-mod file_identity_proxy_tests {
-    use super::client_proxy_shape as file_identity_proxy_shape;
-    use rustos_user_abi::syscall::{VFS_IPC_OP_FILE_IDENTITY, VFS_IPC_OP_PREAD64, VFS_IPC_OP_READ};
-
-    #[test]
-    fn only_identity_and_pread_may_name_another_pid_and_never_another_thread() {
-        assert!(file_identity_proxy_shape(VFS_IPC_OP_FILE_IDENTITY, 80, 7, 5, 7));
-        assert!(file_identity_proxy_shape(VFS_IPC_OP_PREAD64, 80, 7, 5, 7));
-        assert!(file_identity_proxy_shape(
-            rustos_user_abi::syscall::VFS_IPC_OP_SHARED_BACKING, 80, 7, 5, 7));
-        assert!(file_identity_proxy_shape(
-            rustos_user_abi::syscall::VFS_IPC_OP_BULK_READ, 80, 7, 5, 7));
-        assert!(!file_identity_proxy_shape(
-            rustos_user_abi::syscall::VFS_IPC_OP_BULK_READ, 80, 8, 5, 7), "thread must match");
-        assert!(!file_identity_proxy_shape(
-            rustos_user_abi::syscall::VFS_IPC_OP_BULK_READ, 5, 7, 5, 7), "equal pid is the ordinary path");
-        assert!(!file_identity_proxy_shape(
-            rustos_user_abi::syscall::VFS_IPC_OP_SHARED_BACKING, 80, 8, 5, 7), "thread must match");
-        assert!(!file_identity_proxy_shape(
-            rustos_user_abi::syscall::VFS_IPC_OP_SHARED_BACKING, 5, 7, 5, 7), "equal pid is the ordinary path");
-        assert!(!file_identity_proxy_shape(VFS_IPC_OP_READ, 80, 7, 5, 7));
-        assert!(!file_identity_proxy_shape(VFS_IPC_OP_FILE_IDENTITY, 80, 8, 5, 7));
-        assert!(!file_identity_proxy_shape(VFS_IPC_OP_FILE_IDENTITY, 0, 7, 5, 7));
-        assert!(!file_identity_proxy_shape(VFS_IPC_OP_FILE_IDENTITY, 5, 7, 5, 7), "equal pid is the ordinary path");
-    }
-
-    #[test]
-    fn waitset_check_methods_match_mutations_without_cloning() {
-        let mut reg = super::WaitSetRegistry::default();
-        assert_eq!(reg.check_create(0), Err(super::WaitSetRegistryError::Exists));
-        assert_eq!(reg.check_retire(1), Err(super::WaitSetRegistryError::NotFound));
-        assert_eq!(reg.check_create(1), Ok(()));
-        reg.create(1).unwrap();
-        assert_eq!(reg.check_create(1), Err(super::WaitSetRegistryError::Exists));
-        assert_eq!(reg.check_retire(1), Ok(()));
-
-        let key = super::WaitSetInterestKey {
-            target_fd: 3,
-            provider: 1,
-            object_id: 9,
-        };
-        let interest = super::WaitSetInterestRecord {
-            key,
-            provider_epoch: 1,
-            events: 1,
-            data: 42,
-        };
-        assert_eq!(reg.check_add(1, interest), Ok(()));
-        assert_eq!(
-            reg.check_modify(1, interest),
-            Err(super::WaitSetRegistryError::NotFound)
-        );
-        assert_eq!(
-            reg.check_delete(1, key),
-            Err(super::WaitSetRegistryError::NotFound)
-        );
-        reg.add(1, interest).unwrap();
-        assert_eq!(
-            reg.check_add(1, interest),
-            Err(super::WaitSetRegistryError::Exists)
-        );
-        assert_eq!(reg.check_modify(1, interest), Ok(()));
-        assert_eq!(reg.check_delete(1, key), Ok(()));
-        reg.delete(1, key).unwrap();
-        reg.retire(1).unwrap();
-    }
-
-    #[test]
-    fn bulk_read_bounds_and_wire_roundtrip() {
-        use rustos_user_abi::syscall::{
-            VfsBulkReadResponse, VFS_BULK_READ_MAX_BYTES, VFS_IPC_ABI_VERSION,
-            VFS_IPC_OP_BULK_READ,
-        };
-        assert_eq!(
-            super::validate_bulk_read_request_bounds(0, 0, 1024, VFS_BULK_READ_MAX_BYTES),
-            Err(super::EINVAL)
-        );
-        assert_eq!(
-            super::validate_bulk_read_request_bounds(
-                0,
-                (VFS_BULK_READ_MAX_BYTES as u64) + 1,
-                u64::MAX / 2,
-                VFS_BULK_READ_MAX_BYTES,
-            ),
-            Err(super::EINVAL)
-        );
-        assert_eq!(
-            super::validate_bulk_read_request_bounds(
-                u64::MAX,
-                4096,
-                u64::MAX,
-                VFS_BULK_READ_MAX_BYTES,
-            ),
-            Err(super::EINVAL)
-        );
-        assert_eq!(
-            super::validate_bulk_read_request_bounds(4096, 4096, 4096, VFS_BULK_READ_MAX_BYTES),
-            Ok(0)
-        );
-        assert_eq!(
-            super::validate_bulk_read_request_bounds(3072, 4096, 4096, VFS_BULK_READ_MAX_BYTES),
-            Ok(1024)
-        );
-        assert_eq!(
-            super::validate_bulk_read_request_bounds(
-                0,
-                1024 * 1024,
-                64 * 1024 * 1024,
-                VFS_BULK_READ_MAX_BYTES,
-            ),
-            Ok(1024 * 1024)
-        );
-
-        let resp = VfsBulkReadResponse {
-            version: VFS_IPC_ABI_VERSION,
-            op: VFS_IPC_OP_BULK_READ,
-            status: 0,
-            bytes_read: 1024 * 1024,
-            file_len: 64 * 1024 * 1024,
-            reserved0: 0,
-        };
-        let bytes = resp.to_bytes();
-        assert_eq!(bytes.len(), VfsBulkReadResponse::WIRE_BYTES);
-        assert_eq!(VfsBulkReadResponse::from_bytes(&bytes), Some(resp));
-        assert_eq!(VfsBulkReadResponse::from_bytes(&bytes[..31]), None);
     }
 }

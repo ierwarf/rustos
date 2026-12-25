@@ -77,6 +77,10 @@ const USER_DEBUG_ESCAPED_PAYLOAD_BYTES: usize = 480;
 #[cfg(rustos_debug_print_enabled)]
 const MILESTONE_DEBUGCON_LINE_CAPACITY: usize = 1024;
 #[cfg(rustos_debug_print_enabled)]
+const _: () = assert!(deferred::DEFERRED_LINE_BYTES <= DEBUGCON_BATCH_BYTES);
+#[cfg(rustos_debug_print_enabled)]
+const _: () = assert!(MILESTONE_DEBUGCON_LINE_CAPACITY <= DEBUGCON_BATCH_BYTES);
+#[cfg(rustos_debug_print_enabled)]
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 #[cfg(rustos_debug_print_enabled)]
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -861,7 +865,9 @@ impl DebugconConsumer {
                 if batch.try_append(bytes).is_err() {
                     print_bytes_unlocked(batch.bytes());
                     batch.len = 0;
-                    batch.try_append(bytes).expect("a complete record fits an empty batch");
+                    if batch.try_append(bytes).is_err() {
+                        print_bytes_unlocked(bytes);
+                    }
                 }
             });
             print_bytes_unlocked(batch.bytes());
@@ -896,15 +902,22 @@ fn render_milestone_debugcon_line(
         QUALIFICATION_DEBUG_BYTES_DISCARDED.load(Ordering::Relaxed),
     );
     let mut line = FixedDebugconLine::new();
-    milestone_frame::render_milestone_debugcon_line(
+    let output_seq = LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    if milestone_frame::render_milestone_debugcon_line(
         &mut line,
-        LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        output_seq,
         record,
         user_context,
         dropped,
         discarded_bytes,
     )
-    .expect("milestone debugcon line exceeds fixed evidence buffer");
+    .is_err()
+    {
+        panic!(
+            "milestone debugcon line exceeds fixed evidence buffer (capacity={MILESTONE_DEBUGCON_LINE_CAPACITY}, output_seq={output_seq}, name={})",
+            record.name
+        );
+    }
     line
 }
 

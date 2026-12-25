@@ -108,9 +108,9 @@ unsafe extern "C" {
 fn image() -> &'static [u8] {
     let start = core::ptr::addr_of!(rustos_ap_trampoline_start) as usize;
     let end = core::ptr::addr_of!(rustos_ap_trampoline_end) as usize;
-    let len = end
-        .checked_sub(start)
-        .expect("AP trampoline linker symbols are reversed");
+    let Some(len) = end.checked_sub(start) else {
+        panic!("AP trampoline linker symbols are reversed (start={start:#x}, end={end:#x})");
+    };
     assert!(
         (1..=PAGE_SIZE).contains(&len),
         "AP trampoline image exceeds its executable page"

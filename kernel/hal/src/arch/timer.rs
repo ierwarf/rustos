@@ -89,9 +89,9 @@ pub fn init_current_cpu() -> bool {
     let Some(tsc_hz) = super::clock::invariant_tsc_frequency_hz() else {
         return false;
     };
-    if cycles_for_nanos(QUANTUM_NANOS, tsc_hz).is_none() {
+    let Some(quantum) = cycles_for_nanos(QUANTUM_NANOS, tsc_hz) else {
         return false;
-    }
+    };
 
     // Intel SDM's TSC-deadline programming contract requires the xAPIC LVT
     // write to become visible before the IA32_TSC_DEADLINE WRMSR.  Keeping the
@@ -108,7 +108,6 @@ pub fn init_current_cpu() -> bool {
     unsafe { _mm_mfence() };
     // SAFETY: `_rdtsc` is available after invariant-TSC and deadline admission.
     let now = unsafe { _rdtsc() };
-    let quantum = cycles_for_nanos(QUANTUM_NANOS, tsc_hz).expect("checked above");
     let end = now
         .checked_add(quantum)
         .unwrap_or_else(|| panic!("local timer invariant: initial TSC deadline overflow"));
@@ -132,8 +131,9 @@ pub fn arm_next_edge() {
         logical_index < MAX_SUPPORTED_CPUS,
         "local timer invariant: invalid CPU entered clockevent"
     );
-    let tsc_hz = super::clock::invariant_tsc_frequency_hz()
-        .expect("local timer invariant: invariant TSC disappeared");
+    let Some(tsc_hz) = super::clock::invariant_tsc_frequency_hz() else {
+        panic!("local timer invariant: invariant TSC disappeared (cpu={logical_index})");
+    };
     // SAFETY: this handler runs only after the admitted TSC-deadline vector.
     let now = unsafe { _rdtsc() };
     // ORDERING: Acquire observes the initial or prior edge's quantum end.
@@ -143,8 +143,11 @@ pub fn arm_next_edge() {
         "local timer invariant: interrupt arrived before initial deadline"
     );
     if now >= end {
-        let quantum = cycles_for_nanos(QUANTUM_NANOS, tsc_hz)
-            .expect("local timer invariant: invalid TSC frequency");
+        let Some(quantum) = cycles_for_nanos(QUANTUM_NANOS, tsc_hz) else {
+            panic!(
+                "local timer invariant: invalid TSC frequency (cpu={logical_index}, tsc_hz={tsc_hz})"
+            );
+        };
         let next = now
             .checked_add(quantum)
             .unwrap_or_else(|| panic!("local timer invariant: TSC deadline exhausted"));
@@ -189,9 +192,10 @@ pub(crate) fn note_registry_deadline(due_nanos: u64) {
         x86_64::instructions::interrupts::without_interrupts(rearm_bsp_for_registry);
         return;
     }
-    let bsp_apic_id = super::smp::snapshot(0)
-        .expect("local timer invariant: the BSP lost its lifecycle descriptor")
-        .apic_id;
+    let Some(bsp) = super::smp::snapshot(0) else {
+        panic!("local timer invariant: the BSP lost its lifecycle descriptor (due_nanos={due_nanos})");
+    };
+    let bsp_apic_id = bsp.apic_id;
     super::msi::send_timer_kick_ipi(bsp_apic_id).unwrap_or_else(|error| {
         panic!("local timer invariant: kick IPI to the BSP failed: {error:?}")
     });

@@ -104,8 +104,10 @@ pub(super) fn publish_reserved(
         kernel_stack_top: kernel_top,
         alternate_stack_base: 0,
         alternate_stack_top: 0,
-        stack_canary_intact: stack_resources::owned_canary_intact(slot)
-            .expect("kernel producer lost guard"),
+        stack_canary_intact: match stack_resources::owned_canary_intact(slot) {
+            Some(intact) => intact,
+            None => panic!("scheduler::kernel_creation: kernel producer lost guard (slot={slot})"),
+        },
         scheduler_storage_base: 0,
         scheduler_storage_end: 0,
     };
@@ -268,8 +270,9 @@ impl super::super::Thread {
             let ss = SS::get_reg().0 as u64;
             let flags = super::super::initial_task_rflags().bits();
             let rip = super::super::kernel_task_entry_trampoline_addr();
-            let slot = allocate(self.entry, self.id, self.weight_code, cs, ss, flags, rip)
-                .expect("No free task slot");
+            let Some(slot) = allocate(self.entry, self.id, self.weight_code, cs, ss, flags, rip) else {
+                panic!("scheduler::kernel_creation: no free task slot (id={})", self.id);
+            };
             self.slot.set(Some(slot));
         });
     }

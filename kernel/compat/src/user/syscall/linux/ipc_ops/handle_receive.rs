@@ -10,14 +10,14 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct HandleOutputs {
-    pub(super) fds_ptr: u64,
-    pub(super) count_ptr: u64,
-    pub(super) capacity: usize,
+pub(in crate::user::syscall::linux) struct HandleOutputs {
+    pub(in crate::user::syscall::linux) fds_ptr: u64,
+    pub(in crate::user::syscall::linux) count_ptr: u64,
+    pub(in crate::user::syscall::linux) capacity: usize,
 }
 
 impl HandleOutputs {
-    pub(super) fn validate_shape(&self) -> LinuxResult<usize> {
+    pub(in crate::user::syscall::linux) fn validate_shape(&self) -> LinuxResult<usize> {
         if self.capacity > rustos_user_abi::syscall::IPC_MAX_TRANSFER_HANDLES || self.count_ptr == 0 {
             return Err(LINUX_EINVAL);
         }
@@ -27,7 +27,7 @@ impl HandleOutputs {
         self.capacity.checked_mul(size_of::<i32>()).ok_or(LINUX_EINVAL)
     }
 
-    pub(super) fn validate(&self, retained: &multitask::RetainedCurrentUserAddressSpace) -> Result<(), i64> {
+    pub(in crate::user::syscall::linux) fn validate(&self, retained: &multitask::RetainedCurrentUserAddressSpace) -> Result<(), i64> {
         let bytes = self.validate_shape()?;
         if bytes == 0 {
             usermem::validate_retained_user_write_buffers(retained, &[(self.count_ptr, size_of::<u16>())])
@@ -39,19 +39,19 @@ impl HandleOutputs {
     }
 }
 
-pub(super) struct ReceiveOutputs<'a> {
-    pub(super) retained_mm: &'a multitask::RetainedCurrentUserAddressSpace,
-    pub(super) request_ptr: u64,
-    pub(super) reply_cap_ptr: u64,
-    pub(super) sender_pid_ptr: u64,
-    pub(super) sender_tid_ptr: u64,
-    pub(super) include_sender: bool,
-    pub(super) include_handles: bool,
-    pub(super) handles: HandleOutputs,
+pub(in crate::user::syscall::linux) struct ReceiveOutputs<'a> {
+    pub(in crate::user::syscall::linux) retained_mm: &'a multitask::RetainedCurrentUserAddressSpace,
+    pub(in crate::user::syscall::linux) request_ptr: u64,
+    pub(in crate::user::syscall::linux) reply_cap_ptr: u64,
+    pub(in crate::user::syscall::linux) sender_pid_ptr: u64,
+    pub(in crate::user::syscall::linux) sender_tid_ptr: u64,
+    pub(in crate::user::syscall::linux) include_sender: bool,
+    pub(in crate::user::syscall::linux) include_handles: bool,
+    pub(in crate::user::syscall::linux) handles: HandleOutputs,
 }
 
 impl<'a> ReceiveOutputs<'a> {
-    pub(super) const fn new(
+    pub(in crate::user::syscall::linux) const fn new(
         retained_mm: &'a multitask::RetainedCurrentUserAddressSpace,
         request_ptr: u64,
         reply_cap_ptr: u64,
@@ -78,14 +78,14 @@ impl<'a> ReceiveOutputs<'a> {
         }
     }
 
-    pub(super) fn write_fast<const N: usize>(
+    pub(in crate::user::syscall::linux) fn write_fast<const N: usize>(
         &self,
         received: kernel_ipc_runtime::api::FastEndpointReceived<N>,
     ) -> Result<usize, i64> {
         self.write(received.reply, received.bytes(), received.caller_process_id, received.caller_task_id, &[])
     }
 
-    pub(super) fn write_queued(
+    pub(in crate::user::syscall::linux) fn write_queued(
         &self,
         reply: KernelReplyHandle,
         request: &[u8],
@@ -146,11 +146,11 @@ impl<'a> ReceiveOutputs<'a> {
     }
 }
 
-pub(super) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender(args_ptr: u64) -> u64 {
+pub(in crate::user::syscall::linux) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender(args_ptr: u64) -> u64 {
     linux_result(receive(args_ptr, None).map(|len| len as u64))
 }
 
-pub(super) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender_bounded(args_ptr: u64, timeout_ms: u64) -> u64 {
+pub(in crate::user::syscall::linux) fn syscall_linux_rustos_ipc_recv_with_handles_and_sender_bounded(args_ptr: u64, timeout_ms: u64) -> u64 {
     if !bounded_ipc_call_timeout_is_valid(timeout_ms) { return linux_result(Err(LINUX_EINVAL)); }
     linux_result(receive(args_ptr, Some(service_ipc_deadline_after(timeout_ms))).map(|len| len as u64))
 }
@@ -205,7 +205,7 @@ mod tests {
         assert!(output.contains("received.caller_process_id, received.caller_task_id"));
         assert!(output.contains("ipc_sender_ids_for_task(caller)"));
         let ordinary = include_str!("registers.rs").split("#[cfg(test)]").next().unwrap();
-        let queued = ordinary.split_once("pub(super) fn write_queued(").unwrap().1;
+        let queued = ordinary.split_once("pub(in crate::user::syscall::linux) fn write_queued(").unwrap().1;
         assert!(queued.contains("ipc_sender_ids_for_task(caller)"),
             "ordinary, bounded and register receives must attest kernel senders too");
         assert!(!queued.contains("user_log_ids_for_task(caller)"));
@@ -216,10 +216,11 @@ mod tests {
         let admit = output.split_once("fn receive(args_ptr:").unwrap().1;
         assert!(admit.find("handles.validate(&retained)?").unwrap()
             < admit.find("recv_with_sender_blocking_prepared_inner").unwrap());
-        let common = include_str!("../ipc_ops.rs");
-        let install = common.split_once("fn install_received_handles_with_copyout(").unwrap().1;
+        let transfer = include_str!("transfer_handles.rs");
+        let install = transfer.split_once("fn install_received_handles_with_copyout(").unwrap().1;
         assert!(install.find("copyout(&fds, count)").unwrap()
             < install.find(".commit_reserved_transfers(").unwrap());
+        let common = include_str!("receive_ops.rs");
         let receive = common.split_once("fn recv_with_sender_blocking_prepared_inner<const N: usize>(").unwrap().1;
         assert!(receive.contains("destination.handle_capacity()"));
         assert!(receive.contains(".write_queued_handles(reply, &request, &handles, caller_task_id)"));

@@ -185,10 +185,26 @@ impl AllocationTracker {
     /// `block` is a fresh, exclusively owned allocation of exactly
     /// `next_table_layout()`, valid until it is handed back by a later call.
     pub(super) unsafe fn install_grown(&mut self, block: *mut u8) -> Option<(*mut u8, Layout)> {
-        let old_layout = self.grown_base.ne(&0).then(|| {
-            Layout::from_size_align(size_of::<ActiveAllocEntry>() << self.grown_bits, 4096)
-                .expect("grown tracker table layout")
-        });
+        let old_layout = if self.grown_base != 0 {
+            let Some(bytes) = (self.grown_bits < usize::BITS)
+                .then(|| size_of::<ActiveAllocEntry>().checked_mul(1usize << self.grown_bits))
+                .flatten()
+            else {
+                panic!(
+                    "heap tracker: grown table size overflow bits={}",
+                    self.grown_bits
+                );
+            };
+            match Layout::from_size_align(bytes, 4096) {
+                Ok(layout) => Some(layout),
+                Err(error) => panic!(
+                    "heap tracker: invalid grown table layout bytes={bytes} bits={}: {error:?}",
+                    self.grown_bits
+                ),
+            }
+        } else {
+            None
+        };
         let bits = self.index_bits() + 1;
         let entries = block as *mut ActiveAllocEntry;
         // SAFETY: the block holds `1 << bits` entries; an all-zero entry is

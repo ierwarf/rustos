@@ -102,7 +102,7 @@ id = "ipc-terminal-owner"
 severity = "critical"
 flow = "ipc-call"
 model = "ipc-reply-deadline/IpcReplyDeadline"
-source = "kernel/ipc-runtime/src/ipc/mod.rs"
+source = "kernel/ipc-runtime/src/ipc/endpoint_lifecycle.rs"
 source_symbol = "cancel_endpoint_calls_for_task"
 source_anchors = ["cancel_endpoint_calls_for_task"]
 invariant = "reply, timeout, and revoke leave at most one terminal owner for each call"
@@ -243,7 +243,7 @@ id = "pager-fault-table-install"
 severity = "critical"
 flow = "memory-map"
 model = "page-table-map-transaction/PageTableMapTransaction"
-source = "kernel/mm/src/memory/address_space/pager_fault_mapping.rs"
+source = "kernel/mm/src/memory/address_space/pager_fault_mapping/directory.rs"
 source_symbol = "publish_user_table_entry"
 source_anchors = [
   "match entry.compare_exchange(0, desired, Ordering::AcqRel, Ordering::Acquire) {",
@@ -685,7 +685,7 @@ source_anchors = [
   "ACTIVE_ROOT[logical_index].store(root_raw, Ordering::SeqCst)",
   "core::sync::atomic::fence(Ordering::SeqCst);\n    // ORDERING: SeqCst; read after the root publication above.",
   "let generation = SPACE_GEN[stripe(root_raw)].load(Ordering::SeqCst)",
-  "SPACE_GEN[stripe(root)]\n                .fetch_add(1, Ordering::SeqCst)",
+  "let previous = SPACE_GEN[stripe(root)].fetch_add(1, Ordering::SeqCst);",
   "let active_root = ACTIVE_ROOT[target].load(Ordering::SeqCst);",
 ]
 invariant = "a mutation either sees the activating CPU as running the space or the activation reads the mutation's generation and flushes its tagged translations"
@@ -765,7 +765,7 @@ id = "waitset-arm"
 severity = "critical"
 flow = "waitset"
 model = "userspace-wait-set/UserspaceWaitSet"
-source = "kernel/compat/src/user/syscall/linux/service_ops/poll_epoll.rs"
+source = "kernel/compat/src/user/syscall/linux/service_ops/poll_epoll/epoll_wait.rs"
 source_symbol = "syscall_linux_epoll_wait"
 source_anchors = ["syscall_linux_epoll_wait"]
 invariant = "a readiness generation crossing the check-register-recheck window cannot strand an armed waiter"
@@ -828,7 +828,7 @@ herd_mutant = "formal/litmus/rc11/compat_pager_control_request.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/compat/src/user/syscall/linux/ipc_ops/pager_control_request.rs", text = ["self.0.store(true, Ordering::Release);", "fence(Ordering::SeqCst);\n    }\n\n    /// Consumes the edge.", "fence(Ordering::SeqCst);\n        self.0.swap(false, Ordering::AcqRel)"] },
-  { source = "kernel/compat/src/user/syscall/linux/ipc_ops.rs", text = ["PAGER_CONTROL_REQUEST_PENDING.publish();", "PAGER_CONTROL_REQUEST_PENDING.take()"] },
+  { source = "kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs", text = ["PAGER_CONTROL_REQUEST_PENDING.publish();", "PAGER_CONTROL_REQUEST_PENDING.take()"] },
   { source = "kernel/compat/src/user/syscall/linux/pager_fault_ops.rs", text = ["if !ps_api::register_pager_fault_waiter(pager_task_id, endpoint) {", "if ipc_ops::take_pending_pager_control_request() {"] },
 ]
 
@@ -860,7 +860,7 @@ herd_mutant = "formal/litmus/rc11/cow_mapping_growth_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/mapping_growth.rs", text = ["self.chunks[slot].store(ptr, Ordering::Release);", "tail_next.store(u64::from(head_id(observed)), Ordering::Relaxed);", "head.compare_exchange_weak(observed, advance_head(observed, first), Ordering::AcqRel, Ordering::Acquire)"] },
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["self.growth.publish(slot, nodes.as_ptr().cast_mut());", "let mut head = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/mapping_pool.rs", text = ["self.growth.publish(slot, nodes.as_ptr().cast_mut());", "let mut head = self.free_mapping_head.load(DESCRIPTOR_ACQUIRE);"] },
 ]
 
 [[atomic_edge]]
@@ -1026,7 +1026,8 @@ herd_mutant = "formal/litmus/x86_64/dvm_input_ring_arm.mutant.litmus"
 herd_cat = "x86tso-mixed.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/input/wake_generation.rs", text = ["match word.compare_exchange_weak(", "raise_max(word, value);", "fence(Ordering::SeqCst);"] },
-  { source = "kernel/io-manager/src/input/dvm_ring.rs", text = ["super::wake_generation::publish_armed_generation(word, next);", "let producer = load_shared_u64(mapped, DVM_INPUT_RING_PRODUCER_OFFSET);"] },
+  { source = "kernel/io-manager/src/input/dvm_ring.rs", text = ["super::wake_generation::publish_armed_generation(word, next);"] },
+  { source = "kernel/io-manager/src/input/dvm_ring/shared_control.rs", text = ["let producer = load_shared_u64(mapped, DVM_INPUT_RING_PRODUCER_OFFSET);"] },
   { source = "kernel/compat/src/user/syscall/linux/input_broker_ops.rs", text = ["policy_ready && kernel_io_manager::api::input::transport::arm_consumer_wake();", ") || kernel_io_manager::api::input::transport::has_pending_records()"] },
   { source = "libs/driver-domain-host/src/lib.rs", text = ["store_shared_u64(self.mapped, DVM_INPUT_RING_PRODUCER_OFFSET, next);", "// ORDERING: SeqCst fence between the cursor store and generation load.\n        std::sync::atomic::fence(Ordering::SeqCst);", "load_shared_u64(self.mapped, DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET);"] },
 ]
@@ -1063,7 +1064,7 @@ herd_mutant = "formal/litmus/rc11/fdl_anon_huge_table_deposit.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.shared_backing_identity.compare_exchange(0, table_phys, DESCRIPTOR_RELEASE, DESCRIPTOR_ACQUIRE,)", "let table = frame.shared_backing_identity.load(DESCRIPTOR_ACQUIRE);"] },
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["table.role.load(DESCRIPTOR_ACQUIRE) == ROLE_LAZY_TABLE", "table.owner_or_table_head.load(Ordering::Relaxed) == root_phys"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["table.role.load(DESCRIPTOR_ACQUIRE) == ROLE_LAZY_TABLE", "table.owner_or_table_head.load(Ordering::Relaxed) == root_phys"] },
 ]
 
 [[atomic_edge]]
@@ -1084,7 +1085,8 @@ herd_mutant = "formal/litmus/rc11/frame_cache_handback.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/mm/src/memory/phys/cache_custody.rs", text = ["commit_central_free(frame);\n    clear_claim(frame);", "if already_claimed() {", "if !is_used() {", "old, old | mask, Ordering::AcqRel, Ordering::Relaxed,", "let committed = commit();", "cached.fetch_and(!mask, Ordering::Release);"] },
-  { source = "kernel/mm/src/memory/phys.rs", text = ["self.set_free(frame);\n                self.account_word_release(frame, 1);", "self.store_used_word(word, used, used & !mask);\n            self.account_word_release(first, frames.len());", ".fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release);", ".fetch_or(bit, Ordering::AcqRel)", "self.word(index).store(value, Ordering::Relaxed);"] },
+  { source = "kernel/mm/src/memory/phys/allocator_state.rs", text = ["self.set_free(frame);\n                self.account_word_release(frame, 1);", "self.store_used_word(word, used, used & !mask);\n            self.account_word_release(first, frames.len());"] },
+  { source = "kernel/mm/src/memory/phys/bitmap.rs", text = [".fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release);", ".fetch_or(bit, Ordering::AcqRel)", "self.word(index).store(value, Ordering::Relaxed);"] },
 ]
 
 [[atomic_edge]]
@@ -1104,7 +1106,7 @@ herd_test = "formal/litmus/rc11/frame_descriptor_table_publish.litmus"
 herd_mutant = "formal/litmus/rc11/frame_descriptor_table_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["table.next_or_virtual_address.store(head_phys, Ordering::Relaxed);", "root.owner_or_table_head.compare_exchange_weak(packed, pack_table_head(next_count, table_pfn), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "let packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);", "let next = table.next_or_virtual_address.load(Ordering::Relaxed);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["table.next_or_virtual_address.store(head_phys, Ordering::Relaxed);", "root.owner_or_table_head.compare_exchange_weak(packed, pack_table_head(next_count, table_pfn), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "let packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);", "let next = table.next_or_virtual_address.load(Ordering::Relaxed);"] },
 ]
 
 [[atomic_edge]]
@@ -1114,7 +1116,7 @@ herd_test = "formal/litmus/rc11/frame_descriptor_table_unlink.litmus"
 herd_mutant = "formal/litmus/rc11/frame_descriptor_table_unlink.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger.rs", text = ["prev.next_or_virtual_address.store(after, DESCRIPTOR_RELEASE);", "root.owner_or_table_head.compare_exchange_weak(count_packed, pack_table_head(count - 1, cur_head), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "table.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["prev.next_or_virtual_address.store(after, DESCRIPTOR_RELEASE);", "root.owner_or_table_head.compare_exchange_weak(count_packed, pack_table_head(count - 1, cur_head), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "table.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);"] },
 ]
 
 [[atomic_edge]]
@@ -1235,7 +1237,7 @@ herd_mutant = "formal/litmus/rc11/netd_tx_gso_generation.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "services/netd/src/packet_provider.rs", text = ["TX_GSO_ENABLED.load(std::sync::atomic::Ordering::Acquire)", "PACKET_BATCH_GENERATION.load(std::sync::atomic::Ordering::Acquire)", "TX_GSO_ENABLED.store(false, std::sync::atomic::Ordering::Release);\n    PACKET_BATCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);"] },
-  { source = "services/netd/src/inet_stack.rs", text = ["self.tx.flush(packet_batch_generation(), |r, f| submit_staged_frames(r, f, mapped));\n        self.sync_tx_gso_cap(true);"] },
+  { source = "services/netd/src/inet_stack/device.rs", text = ["self.tx.flush(packet_batch_generation(), |r, f| submit_staged_frames(r, f, mapped));\n        self.sync_tx_gso_cap(true);"] },
 ]
 
 [[atomic_edge]]

@@ -796,7 +796,9 @@ fn apply_elf_dynamic_relocations(
     }
 
     for chunk in rela_bytes.chunks_exact(core::mem::size_of::<Rela64>()) {
-        let relocation = read_rela64(chunk);
+        let relocation = read_rela64(chunk).ok_or(ProcessLoadError::InvalidElf(
+            "ELF RELA entry is truncated",
+        ))?;
         let relocation_type = relocation.info as u32;
         if relocation_type == ELF_RELOC_X86_64_IRELATIVE {
             return Err(ProcessLoadError::InvalidElf(
@@ -1001,13 +1003,15 @@ fn elf_file_slice_from_virtual_address<'a>(
     ))
 }
 
-fn read_rela64(bytes: &[u8]) -> Rela64 {
-    debug_assert_eq!(bytes.len(), core::mem::size_of::<Rela64>());
-    Rela64 {
-        offset: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-        info: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-        addend: i64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-    }
+fn read_rela64(bytes: &[u8]) -> Option<Rela64> {
+    let offset = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+    let info = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+    let addend = i64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
+    Some(Rela64 {
+        offset,
+        info,
+        addend,
+    })
 }
 
 fn add_signed_u64(base: u64, delta: i64) -> Option<u64> {

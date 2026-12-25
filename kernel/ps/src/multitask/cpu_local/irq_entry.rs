@@ -76,23 +76,28 @@ impl DispatchEntry {
         entry
     }
     pub(in crate::multitask) fn turn(&self) -> &dispatch_turn::CpuDispatchTurn<'static> {
-        self.turn.as_ref().expect("IRQ entry already consumed its original turn")
+        let Some(turn) = self.turn.as_ref() else {
+            panic!("cpu_local::irq_entry: IRQ entry already consumed its original turn");
+        };
+        turn
     }
     pub(in crate::multitask) fn preemption(&self)
         -> &nucleus_core::util::lockdep::DispatchPreemption<'static> {
         self.turn().preemption()
     }
     pub(in crate::multitask) fn kernel_continuation(&self, cs: u64) -> bool {
-        let outgoing = scheduler::current_return::CurrentReturn::capture(self.turn())
-            .expect("IRQ probe lacks original Current frame/binding");
+        let Some(outgoing) = scheduler::current_return::CurrentReturn::capture(self.turn()) else {
+            panic!("cpu_local::irq_entry: IRQ probe (cs={cs:#x}) lacks original Current frame/binding");
+        };
         outgoing.kernel_continuation(cs)
     }
     /// Save before an IPC producer can change Current's wait/funding intent.
     /// Repeated dispatch/fallback borrows the already saved original bank.
     pub(in crate::multitask) fn save_simd(&self) {
         if !self.simd_saved.get() {
-            let outgoing = scheduler::current_return::CurrentReturn::capture(self.turn())
-                .expect("IRQ SIMD lacks original physical Current");
+            let Some(outgoing) = scheduler::current_return::CurrentReturn::capture(self.turn()) else {
+                panic!("cpu_local::irq_entry: IRQ SIMD save lacks original physical Current");
+            };
             outgoing.save_simd();
             self.simd_saved.set(true);
         }
@@ -109,8 +114,9 @@ impl DispatchEntry {
         switch: Option<scheduler::dispatch_claim::DirectSwitch>,
     ) -> (SchedulerDispatch, bool) {
         self.save_simd();
-        let mut outgoing = scheduler::current_return::CurrentReturn::capture_dispatch(self.turn())
-            .expect("IRQ dispatch lacks original post-producer Current image");
+        let Some(mut outgoing) = scheduler::current_return::CurrentReturn::capture_dispatch(self.turn()) else {
+            panic!("cpu_local::irq_entry: IRQ dispatch lacks original post-producer Current image");
+        };
         if let Some(switch) = switch {
             if let Some(result) = scheduler::dispatcher::fast_switch(&mut outgoing, rsp, switch) {
                 return (result, true);
@@ -156,7 +162,9 @@ impl DispatchEntry {
         assert!(turn.architecture_ready(), "IRQ selection publication precedes installed architecture");
         assert!(scheduler::execution_interval::original_claim_is_active(turn),
             "IRQ selection lost its original executing interval");
-        let receipt = turn.claimed_return().expect("IRQ return lacks claimed receipt");
+        let Some(receipt) = turn.claimed_return() else {
+            panic!("cpu_local::irq_entry: IRQ return lacks claimed receipt");
+        };
         let user = receipt.returns_to_user();
         let slot = receipt.slot();
         self.selected = Some((slot, scheduler::dispatcher::selected_is_idle(slot)));
@@ -165,9 +173,13 @@ impl DispatchEntry {
 }
 impl Drop for DispatchEntry {
     fn drop(&mut self) {
-        let turn = self.turn.take().expect("IRQ entry released its turn twice");
+        let Some(turn) = self.turn.take() else {
+            panic!("cpu_local::irq_entry: IRQ entry released its turn twice");
+        };
         let to = self.selected.unwrap_or_else(|| {
-            let (cpu, slot) = turn.original_current().expect("control return lost physical Current");
+            let Some((cpu, slot)) = turn.original_current() else {
+                panic!("cpu_local::irq_entry: control return lost physical Current");
+            };
             (slot, current_cpu_task_is_idle(cpu))
         });
         let completion = turn.publish_return(to.0, to.1);

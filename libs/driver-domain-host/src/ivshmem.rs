@@ -455,10 +455,9 @@ fn reap_disconnected_peers(peers: &mut [Option<Peer>], peer_count: &PeerCount) -
     // RustOS transport epoch remains the authoritative offline/rebind signal.
     for (index, is_disconnected) in disconnected.into_iter().enumerate() {
         if is_disconnected {
-            peers[index]
-                .as_mut()
-                .expect("observed ivshmem peer slot remains populated")
-                .stream = None;
+            if let Some(peer) = peers[index].as_mut() {
+                peer.stream = None;
+            }
         }
     }
     peer_count.publish(
@@ -597,17 +596,19 @@ impl IvshmemInputProducer {
         // producer joined the exact broker instance used by RustOS.
         drop(shared_memory);
         let (rustos_id, rustos_event) = recv_i64_with_fd(stream.as_raw_fd())?;
-        if rustos_id != 0 || rustos_event.is_none() {
-            bail!("input ivshmem broker did not bind the fixed RustOS eventfd");
-        }
+        let rustos_event = (rustos_id == 0)
+            .then_some(rustos_event)
+            .flatten()
+            .context("input ivshmem broker did not bind the fixed RustOS eventfd")?;
         let (own_id, own_event) = recv_i64_with_fd(stream.as_raw_fd())?;
-        if own_id != 1 || own_event.is_none() {
-            bail!("input ivshmem broker did not complete the fixed peer handshake");
-        }
+        let receive_event = (own_id == 1)
+            .then_some(own_event)
+            .flatten()
+            .context("input ivshmem broker did not complete the fixed peer handshake")?;
         let producer = Self {
             stream,
-            rustos_event: rustos_event.expect("checked eventfd"),
-            receive_event: own_event.expect("checked eventfd"),
+            rustos_event,
+            receive_event,
         };
         // The broker retains eventfds across connections. A stale edge from a
         // previous producer is not proof that the current QEMU knows peer 1.

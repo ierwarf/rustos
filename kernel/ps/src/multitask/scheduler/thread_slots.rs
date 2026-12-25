@@ -73,8 +73,12 @@ impl CommitGrant {
             self.matches_ticket(ticket),
             "membership lost exact publication ticket"
         );
-        self.join.register(ticket.slot(), ticket.task_id())
-            .expect("thread publication lost captured process membership");
+        if self.join.register(ticket.slot(), ticket.task_id()).is_none() {
+            panic!(
+                "scheduler::thread_slots: thread publication lost captured process membership (slot={}, id={})",
+                ticket.slot(), ticket.task_id()
+            );
+        }
     }
 
     pub(super) fn matches_ticket(&self, ticket: &stack_resources::admission::Ticket) -> bool {

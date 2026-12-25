@@ -115,7 +115,9 @@ impl<V: VmaEntry> VmaMap<V> {
                 break;
             };
             if let Some(update) = update.as_mut() {
-                let vma = self.map.get_mut(&key).expect("overlapping record");
+                let Some(vma) = self.map.get_mut(&key) else {
+                    break;
+                };
                 if vma.start() >= start && vma.end() <= end {
                     // Most mprotect records are wholly inside the range.
                     // Keep their tree nodes and update metadata in place;
@@ -126,8 +128,9 @@ impl<V: VmaEntry> VmaMap<V> {
                     if new_key != key {
                         // Preserve the generic callback contract as well as
                         // the common metadata-only protection update.
-                        let vma = self.map.remove(&key).expect("updated record");
-                        self.map.insert(new_key, vma);
+                        if let Some(vma) = self.map.remove(&key) {
+                            self.map.insert(new_key, vma);
+                        }
                     }
                     cursor = vma_end;
                     continue;

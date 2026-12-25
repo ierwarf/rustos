@@ -71,8 +71,8 @@ impl DvmDecoder {
         }
         let bytes = &record.bytes;
         let kind = bytes[5];
-        let epoch = u32::from_be_bytes(bytes[8..12].try_into().expect("frame epoch"));
-        let sequence = u32::from_be_bytes(bytes[12..16].try_into().expect("frame sequence"));
+        let epoch = read_be_u32(bytes, 8);
+        let sequence = read_be_u32(bytes, 12);
         match kind {
             KIND_SESSION_START
                 if epoch != 0 && sequence == 0 && bytes[16..28].iter().all(|&byte| byte == 0) =>
@@ -96,7 +96,7 @@ impl DvmDecoder {
                 // payload is dropped but still consumes its sequence number, or
                 // every later valid frame would be rejected as out of order.
                 self.sequence = sequence;
-                let code = u16::from_be_bytes(bytes[16..18].try_into().expect("key code"));
+                let code = read_be_u16(bytes, 16);
                 if code == 0 || code > LINUX_EVDEV_KEY_MAX {
                     return DvmOutcome::default();
                 }
@@ -124,14 +124,10 @@ impl DvmDecoder {
                 DvmOutcome::Event(DvmEvent::PointerPacket(InputPointerPacketWire {
                     buttons: bytes[24],
                     reserved0: [0; 3],
-                    dx: i16::from_be_bytes(bytes[16..18].try_into().expect("pointer dx")),
-                    dy: i16::from_be_bytes(bytes[18..20].try_into().expect("pointer dy")),
-                    wheel_vertical: i16::from_be_bytes(
-                        bytes[20..22].try_into().expect("pointer wheel"),
-                    ),
-                    wheel_horizontal: i16::from_be_bytes(
-                        bytes[22..24].try_into().expect("pointer horizontal wheel"),
-                    ),
+                    dx: read_be_i16(bytes, 16),
+                    dy: read_be_i16(bytes, 18),
+                    wheel_vertical: read_be_i16(bytes, 20),
+                    wheel_horizontal: read_be_i16(bytes, 22),
                 }))
             }
             KIND_POINTER_POSITION
@@ -144,8 +140,8 @@ impl DvmDecoder {
                 if bytes[24] & !POINTER_BUTTON_MASK != 0 {
                     return DvmOutcome::default();
                 }
-                let x = u16::from_be_bytes(bytes[16..18].try_into().expect("pointer x"));
-                let y = u16::from_be_bytes(bytes[18..20].try_into().expect("pointer y"));
+                let x = read_be_u16(bytes, 16);
+                let y = read_be_u16(bytes, 18);
                 if x > POINTER_POSITION_MAX_X || y > POINTER_POSITION_MAX_Y {
                     return DvmOutcome::default();
                 }
@@ -154,12 +150,8 @@ impl DvmDecoder {
                     reserved0: [0; 3],
                     x: i32::from(x),
                     y: i32::from(y),
-                    wheel_vertical: i16::from_be_bytes(
-                        bytes[20..22].try_into().expect("pointer wheel"),
-                    ),
-                    wheel_horizontal: i16::from_be_bytes(
-                        bytes[22..24].try_into().expect("pointer horizontal wheel"),
-                    ),
+                    wheel_vertical: read_be_i16(bytes, 20),
+                    wheel_horizontal: read_be_i16(bytes, 22),
                 }))
             }
             KIND_SESSION_END
@@ -192,13 +184,29 @@ impl DvmDecoder {
     }
 }
 
+fn read_be_u16(bytes: &[u8; INPUTD_DVM_RECORD_BYTES], offset: usize) -> u16 {
+    u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_be_i16(bytes: &[u8; INPUTD_DVM_RECORD_BYTES], offset: usize) -> i16 {
+    i16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_be_u32(bytes: &[u8; INPUTD_DVM_RECORD_BYTES], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
 fn frame_is_well_formed(bytes: &[u8; INPUTD_DVM_RECORD_BYTES]) -> bool {
     bytes[..4] == MAGIC
         && bytes[4] == VERSION
         && bytes[6] == 0
         && bytes[7] == 0
-        && u32::from_be_bytes(bytes[28..32].try_into().expect("frame checksum"))
-            == crc32(&bytes[..28])
+        && read_be_u32(bytes, 28) == crc32(&bytes[..28])
 }
 
 const CRC32_TABLE: [u32; 256] = {

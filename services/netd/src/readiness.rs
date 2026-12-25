@@ -353,7 +353,8 @@ impl NetState {
 }
 
 pub(super) struct NetStateGuard<'a> {
-    state: Option<MutexGuard<'a, NetState>>,
+    state: core::mem::ManuallyDrop<MutexGuard<'a, NetState>>,
+    taken: bool,
     cluster: Option<&'a ShardCluster>,
     shard_id: usize,
     /// Set by a mutable borrow. A caller that may have changed socket or stack
@@ -367,7 +368,8 @@ pub(super) struct NetStateGuard<'a> {
 impl<'a> NetStateGuard<'a> {
     pub(super) fn new(state: MutexGuard<'a, NetState>) -> Self {
         Self {
-            state: Some(state),
+            state: core::mem::ManuallyDrop::new(state),
+            taken: false,
             cluster: None,
             shard_id: 0,
             mutated: false,
@@ -382,7 +384,8 @@ impl<'a> NetStateGuard<'a> {
         publishes_local_work: bool,
     ) -> Self {
         Self {
-            state: Some(state),
+            state: core::mem::ManuallyDrop::new(state),
+            taken: false,
             cluster: Some(cluster),
             shard_id,
             mutated: false,
@@ -403,17 +406,19 @@ impl<'a> NetStateGuard<'a> {
 impl Deref for NetStateGuard<'_> {
     type Target = NetState;
     fn deref(&self) -> &NetState {
-        self.state.as_deref().expect("live network guard")
+        debug_assert!(!self.taken, "live network guard");
+        &self.state
     }
 }
 
 impl DerefMut for NetStateGuard<'_> {
     fn deref_mut(&mut self) -> &mut NetState {
+        debug_assert!(!self.taken, "live network guard");
         if !self.mutated {
             readiness_arena::begin(self.shard_id);
             self.mutated = true;
         }
-        self.state.as_deref_mut().expect("live network guard")
+        &mut self.state
     }
 }
 
@@ -421,7 +426,9 @@ impl NetStateGuard<'_> {
     /// Capture stable readiness and release the shard, without issuing any
     /// external notifications in this part of a nested lock scope.
     fn take_post_unlock(&mut self) -> Option<PostUnlockWork> {
-        self.state.as_ref()?;
+        if self.taken {
+            return None;
+        }
         // Read before the drop bookkeeping below borrows the state mutably.
         let local_work = self.mutated && self.publishes_local_work;
         // A quiet guard can inspect without invalidating stable snapshots.
@@ -433,26 +440,27 @@ impl NetStateGuard<'_> {
             self.mutated = true;
         }
         if self.mutated {
-            self.state.as_deref_mut().unwrap().record_readiness_changes();
+            self.state.record_readiness_changes();
         }
-        let state = self.state.as_deref_mut().unwrap();
+        let state: &mut NetState = &mut self.state;
         let publications = std::mem::take(&mut state.readiness_publications);
         let retired_ports = std::mem::take(&mut state.retired_ports);
         let retired_flows = std::mem::take(&mut state.retired_flows);
         let routed_tx = std::mem::take(&mut state.routed_tx);
         let arp_broadcast = std::mem::take(&mut state.arp_broadcast);
         let routed_errors = std::mem::take(&mut state.routed_errors);
-        let (cross_shard_tx, ext_tx_staged) = self
-            .state
-            .as_deref_mut()
-            .and_then(|s| s.inet.as_mut())
+        let (cross_shard_tx, ext_tx_staged) = state
+            .inet
+            .as_mut()
             .map(|stack| stack.take_post_unlock_frames())
             .unwrap_or_default();
         let shard_id = self.shard_id;
         if self.mutated {
             readiness_arena::end(shard_id);
         }
-        drop(self.state.take());
+        self.taken = true;
+        // SAFETY: `self.taken` prevents `Drop` or any later call from accessing `self.state`.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.state) };
         Some(PostUnlockWork {
             retired_ports,
             retired_flows,
@@ -470,10 +478,15 @@ impl NetStateGuard<'_> {
     /// Keep routing/retirement work in the original ordering. The caller
     /// must finish notifications after releasing its outer directory lock.
     pub(super) fn defer_notifications(mut self) -> PostUnlockSignals {
-        let cluster = self.cluster.expect("deferred signals need their owning cluster");
-        self.take_post_unlock()
-            .expect("deferred signals require a live shard guard")
-            .finish_transport(cluster)
+        let Some(cluster) = self.cluster else {
+            debug_assert!(false, "deferred signals need their owning cluster");
+            return PostUnlockSignals::empty(self.shard_id);
+        };
+        let Some(work) = self.take_post_unlock() else {
+            debug_assert!(false, "deferred signals require a live shard guard");
+            return PostUnlockSignals::empty(self.shard_id);
+        };
+        work.finish_transport(cluster)
     }
 }
 

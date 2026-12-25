@@ -93,15 +93,18 @@ pub(super) fn root(
 ) {
     image.assert_effects();
     assert_eq!((image.cpu(), image.slot(), image.id()), (0, 0, 0));
-    let ticket = root_slots::reserve(image.slot(), image.id())
-        .expect("initial root producer allocation failed");
+    let Some(ticket) = root_slots::reserve(image.slot(), image.id()) else {
+        panic!("scheduler::bootstrap::initial_tasks: initial root producer allocation failed (slot={}, id={})", image.slot(), image.id());
+    };
     let (kernel_base, kernel_top) = stack_resources::stack_bounds(image.slot());
     let rsp = execution_image::reserved_kernel_entry(&ticket, cs, ss, flags, rip, 0);
     let view = PublishedFrameView {
         kernel_stack_base: kernel_base,
         kernel_stack_top: kernel_top,
-        stack_canary_intact: stack_resources::owned_canary_intact(image.slot())
-            .expect("initial root lost original guard"),
+        stack_canary_intact: match stack_resources::owned_canary_intact(image.slot()) {
+            Some(intact) => intact,
+            None => panic!("scheduler::bootstrap::initial_tasks: initial root lost original guard (slot={})", image.slot()),
+        },
         user_mode_task: false,
         kernel_process_task: false,
         alternate_stack_base: 0,
@@ -131,8 +134,9 @@ pub(super) fn idle(image: &InitialCpu<'_>, entry: fn(u64)) {
         top > base
             && top - base > (TASK_STACK_GUARD_BYTES + super::super::SAVED_CONTEXT_BYTES) as u64
     );
-    let ticket = stack_resources::admission::reserve(image.slot(), image.id())
-        .expect("initial AP producer is not vacant");
+    let Some(ticket) = stack_resources::admission::reserve(image.slot(), image.id()) else {
+        panic!("scheduler::bootstrap::initial_tasks: initial AP producer is not vacant (slot={}, id={})", image.slot(), image.id());
+    };
     // SAFETY: the original image proves this exact HAL CPU remains parked and
     // uniquely owns its static stack. Its active RSP is at the opposite end;
     // no saved AP frame is constructed or read on the BSP.
@@ -170,24 +174,32 @@ pub(super) fn idle(image: &InitialCpu<'_>, entry: fn(u64)) {
 pub(super) fn validate_root_frame(
     turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'static>,
 ) {
-    let (cpu, slot) = turn.original_current().expect("boot lost original Current");
+    let Some((cpu, slot)) = turn.original_current() else {
+        panic!("scheduler::bootstrap::initial_tasks: boot lost original Current");
+    };
     assert_eq!((cpu, slot), (0, 0));
-    let token = frame_publication::observed_frame_token(slot, cpu, true)
-        .expect("initial root lost saved frame publication");
-    let id = crate::multitask::current_identity::read_dispatch(slot)
+    let Some(token) = frame_publication::observed_frame_token(slot, cpu, true) else {
+        panic!("scheduler::bootstrap::initial_tasks: initial root lost saved frame publication");
+    };
+    let Some(id) = crate::multitask::current_identity::read_dispatch(slot)
         .and_then(|p| p.task_id)
-        .expect("initial root lost UID");
-    let pin = frame_publication::pin_for_identity(token, id)
-        .expect("initial root lost physical frame custody");
+    else {
+        panic!("scheduler::bootstrap::initial_tasks: initial root lost UID");
+    };
+    let Some(pin) = frame_publication::pin_for_identity(token, id) else {
+        panic!("scheduler::bootstrap::initial_tasks: initial root lost physical frame custody (id={id})");
+    };
     // SAFETY: original masked turn retains physical Current and initial image.
-    let _reader = unsafe { stack_resources::frame_readers::acquire(&pin, cpu) }
-        .expect("initial root frame is already consumed");
-    super::super::context_validation::validate_published_saved_context(
+    let Some(_reader) = (unsafe { stack_resources::frame_readers::acquire(&pin, cpu) }) else {
+        panic!("scheduler::bootstrap::initial_tasks: initial root frame is already consumed");
+    };
+    if let Err(err) = super::super::context_validation::validate_published_saved_context(
         slot,
         token.saved_rsp,
         token.view,
-    )
-    .expect("initial root frame is invalid");
+    ) {
+        panic!("scheduler::bootstrap::initial_tasks: initial root frame is invalid: {err:?}");
+    }
 }
 
 #[cfg(test)]

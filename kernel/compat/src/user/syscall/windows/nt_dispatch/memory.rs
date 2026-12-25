@@ -1328,9 +1328,13 @@ pub(super) fn nt_query_virtual_memory(frame: &SyscallFrame) -> u64 {
                     .address_space()
                     .copy_from_user(VirtAddr::new(rt.teb_address), &mut stack_buf)
                     .is_ok()
+                    && let (Some(base_bytes), Some(limit_bytes)) = (
+                        stack_buf.get(8..16).and_then(|s| s.try_into().ok()),
+                        stack_buf.get(16..24).and_then(|s| s.try_into().ok()),
+                    )
                 {
-                    let stack_base = u64::from_le_bytes(stack_buf[8..16].try_into().unwrap());
-                    let stack_limit = u64::from_le_bytes(stack_buf[16..24].try_into().unwrap());
+                    let stack_base = u64::from_le_bytes(base_bytes);
+                    let stack_limit = u64::from_le_bytes(limit_bytes);
                     let dealloc_stack = if process_state
                         .address_space()
                         .copy_from_user(VirtAddr::new(rt.teb_address + 0x1478), &mut dealloc_buf)

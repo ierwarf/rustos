@@ -517,7 +517,9 @@ pub(super) fn commit_context_switch_at_rsp(logical_index: usize, observed_rsp: O
         return;
     };
     #[cfg(not(test))]
-    let rsp = observed_rsp.expect("hardware RSP commit requires actual machine observation");
+    let Some(rsp) = observed_rsp else {
+        panic!("multitask::cpu_local: hardware RSP commit requires actual machine observation");
+    };
     #[cfg(test)]
     let rsp = observed_rsp.unwrap_or_else(|| commit.modeled_rsp());
     // Check original geometry and BOTH pin-bank roles before either ACK. No

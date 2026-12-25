@@ -59,10 +59,14 @@ pub fn create_class(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Rep
         return Reply::status(wire::STATUS_INVALID_PARAMETER);
     }
     let (info, name_bytes) = request.data.split_at(ci::SIZE);
-    let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
-    let quad = |at: usize| u64::from_le_bytes(info[at..at + 8].try_into().unwrap());
-    let style = word(ci::style);
-    let instance = quad(ci::instance);
+    let (Some(style), Some(instance), Some(cls_extra), Some(win_extra)) = (
+        wire::read_u32_le(info, ci::style),
+        wire::read_u64_le(info, ci::instance),
+        wire::read_u32_le(info, ci::cls_extra),
+        wire::read_u32_le(info, ci::win_extra),
+    ) else {
+        return Reply::status(wire::STATUS_INVALID_PARAMETER);
+    };
     let fnid = request.u32_at(f::req::fnid);
     let name = units(name_bytes);
     let Some((atom, name)) = resolve_atom(ctx, request.u32_at(f::req::atom) as u16, &name) else {
@@ -76,7 +80,6 @@ pub fn create_class(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Rep
     }) {
         return Reply::status(win32_error(ERROR_CLASS_ALREADY_EXISTS));
     }
-    let cls_extra = word(ci::cls_extra);
     let payload = g::shm::class_shm::extra + cls_extra as usize;
     let Some(shm) = ctx.session.create_object(payload) else {
         return Reply::status(win32_error(ERROR_NOT_ENOUGH_MEMORY));
@@ -88,7 +91,7 @@ pub fn create_class(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Rep
         instance,
         style,
         cls_extra,
-        win_extra: word(ci::win_extra),
+        win_extra,
         fnid,
         ansi: request.u32_at(f::req::ansi),
         client_ptr: request.u64_at(f::req::client_ptr),
@@ -120,16 +123,22 @@ pub fn destroy_class(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
     let Some(index) = ctx.find_class(caller.pid, atom, instance) else {
         return Reply::status(win32_error(ERROR_CLASS_DOES_NOT_EXIST));
     };
-    let class = ctx.classes[index].as_ref().expect("found class");
+    let Some(class) = ctx.classes.get(index).and_then(Option::as_ref) else {
+        return Reply::status(win32_error(ERROR_CLASS_DOES_NOT_EXIST));
+    };
     if class.windows != 0 {
         return Reply::status(win32_error(ERROR_CLASS_HAS_WINDOWS));
     }
-    let word = |at: usize| u32::from_le_bytes(class.info[at..at + 4].try_into().unwrap());
-    let quad = |at: usize| u64::from_le_bytes(class.info[at..at + 8].try_into().unwrap());
+    let (Some(background), Some(menu_name)) = (
+        wire::read_u32_le(&class.info, g::shm::class_info::background),
+        wire::read_u64_le(&class.info, g::shm::class_info::menu_name),
+    ) else {
+        return Reply::status(wire::STATUS_INVALID_PARAMETER);
+    };
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u64(f::rep::client_ptr, class.client_ptr);
-    reply.set_u32(f::rep::background, word(g::shm::class_info::background));
-    reply.set_u64(f::rep::menu_name, quad(g::shm::class_info::menu_name));
+    reply.set_u32(f::rep::background, background);
+    reply.set_u64(f::rep::menu_name, menu_name);
     ctx.free_class(index);
     reply
 }
@@ -209,11 +218,11 @@ fn read_class_field(ctx: &Ctx, class: &Class, offset: i32, size: u32) -> Result<
     if offset == GCW_ATOM {
         return Ok(u64::from(class.atom));
     }
-    let bytes = &class.info[at..at + width];
-    Ok(match width {
-        4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
-        _ => u64::from_le_bytes(bytes.try_into().unwrap()),
-    })
+    match width {
+        4 => wire::read_u32_le(&class.info, at).map(u64::from),
+        _ => wire::read_u64_le(&class.info, at),
+    }
+    .ok_or(win32_error(ERROR_INVALID_INDEX))
 }
 
 pub fn get_class_info(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
@@ -269,7 +278,9 @@ pub fn set_class_info(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> R
         let Some((at, width)) = class_field(offset) else {
             return Reply::status(win32_error(ERROR_INVALID_INDEX));
         };
-        let class = ctx.classes[class_idx].as_mut().expect("class");
+        let Some(class) = ctx.classes.get_mut(class_idx).and_then(Option::as_mut) else {
+            return Reply::status(win32_error(ERROR_CLASS_DOES_NOT_EXIST));
+        };
         if width == 4 {
             class.info[at..at + 4].copy_from_slice(&(new_info as u32).to_le_bytes());
         } else {

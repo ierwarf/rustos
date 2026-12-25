@@ -162,7 +162,9 @@ fn alloc_vslot() -> Option<usize> {
 
 #[cfg(rustos_boot_image)]
 fn free_vslot(vslot: usize) {
-    let meta = meta_for(vslot).expect("freed stack vslot lacks metadata");
+    let Some(meta) = meta_for(vslot) else {
+        panic!("kernel stack: freed vslot {vslot} lacks metadata");
+    };
     let mut guard = STACK_VM_ALLOCATOR.lock();
     guard.free(vslot, |head| meta.next_free.store(head, Ordering::Relaxed));
 }
@@ -452,7 +454,9 @@ impl KernelStack {
 impl Drop for KernelStack {
     fn drop(&mut self) {
         let vslot = self.vslot as usize;
-        let meta = meta_for(vslot).expect("dropped stack lacks metadata");
+        let Some(meta) = meta_for(vslot) else {
+            panic!("kernel stack: dropped vslot {vslot} lacks metadata");
+        };
         meta.begin_reclaim();
 
         let pt_phys = PhysAddr::new(self.pt_phys);
@@ -600,7 +604,9 @@ pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultO
             return KernelStackFaultOutcome::GuardOrInvalid(diag);
         }
 
-        let meta = meta_for(vslot).expect("active stack metadata disappeared");
+        let Some(meta) = meta_for(vslot) else {
+            return KernelStackFaultOutcome::GuardOrInvalid(diag);
+        };
         // ORDERING: Acquire observes `pt_phys` published at creation.
         let pt_raw = meta.pt_phys.load(Ordering::Acquire);
         if pt_raw == 0 {

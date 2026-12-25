@@ -560,8 +560,10 @@ fn publish(
         kernel_stack_top: kernel_top,
         alternate_stack_base: 0,
         alternate_stack_top: 0,
-        stack_canary_intact: stack_resources::owned_canary_intact(slot)
-            .expect("root producer lost guard"),
+        stack_canary_intact: match stack_resources::owned_canary_intact(slot) {
+            Some(intact) => intact,
+            None => panic!("scheduler::root_creation: root producer lost guard (slot={slot})"),
+        },
         scheduler_storage_base: 0,
         scheduler_storage_end: 0,
     };

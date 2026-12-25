@@ -208,10 +208,9 @@ impl PagerState {
             ));
         }
 
-        let proc_regions = self
-            .processes
-            .get_mut(&process_handle)
-            .expect("process map checked above");
+        let Some(proc_regions) = self.processes.get_mut(&process_handle) else {
+            return Ok(0);
+        };
         for region in matched {
             let removed = proc_regions.remove(&region.start);
             debug_assert!(removed.is_some());

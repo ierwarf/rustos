@@ -543,10 +543,8 @@ impl Graph {
         };
         self.next_ticket += 1;
         for id in chain {
-            let c = self
-                .component_mut(id)
-                .expect("validated immutable ancestry");
-            c.used = c.used.checked_add(cost).expect("prevalidated sums");
+            let c = self.component_mut(id)?;
+            c.used = c.used.checked_add(cost).map_err(|_| GraphError::ChargeOverflow)?;
         }
         self.outstanding.push(OutstandingCharge { ticket, cost });
         Ok(ticket)
@@ -579,10 +577,8 @@ impl Graph {
             return Err(GraphError::InvalidParent);
         }
         for id in chain {
-            let c = self
-                .component_mut(id)
-                .expect("validated unchanged ancestry");
-            c.used = c.used.checked_sub(cost).expect("prevalidated accounting");
+            let c = self.component_mut(id)?;
+            c.used = c.used.checked_sub(cost).map_err(|_| GraphError::ChargeOverflow)?;
         }
         self.outstanding.swap_remove(pos);
         Ok(())

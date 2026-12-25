@@ -325,8 +325,12 @@ pub fn apic_id_for_index(index: usize) -> u32 {
             );
             apic_id
         }
-        encoded => u32::try_from(encoded - 1)
-            .expect("lockdep invariant: admitted APIC identity exceeds u32 capacity"),
+        encoded => match u32::try_from(encoded - 1) {
+            Ok(apic_id) => apic_id,
+            Err(_) => panic!(
+                "lockdep invariant: admitted APIC identity exceeds u32 capacity (index={index}, encoded={encoded:#x})"
+            ),
+        },
     }
 }
 

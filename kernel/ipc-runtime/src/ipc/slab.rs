@@ -140,25 +140,20 @@ impl<T, const N: usize, const CLASS: u8> GenerationalSlab<T, N, CLASS> {
         let hint = self.cpu_hint();
         // ORDERING: Relaxed; the cursor is a CPU-private placement hint only.
         let start = hint.load(Ordering::Relaxed) % N;
-        let mut value = Some(value);
         for offset in 0..N {
             let index = (start + offset) % N;
-            let inserted = self.with_slot(index, |slot| {
-                if slot.value.is_some() || slot.generation == 0 {
-                    return None;
-                }
-                let handle = slot.handle(index);
-                slot.value = value.take();
-                self.set_occupied(index);
-                Some(handle)
-            });
-            let Some(handle) = inserted else {
+            let mut slot = self.slots[index].0.lock();
+            if slot.value.is_some() || slot.generation == 0 {
                 continue;
-            };
+            }
+            let handle = slot.handle(index);
+            slot.value = Some(value);
+            self.set_occupied(index);
+            drop(slot);
             hint.store((index + 1) % N, Ordering::Relaxed);
             return Ok(handle);
         }
-        Err(value.expect("slab insertion value disappeared without a free slot"))
+        Err(value)
     }
 
     /// Allocates from an advisory locality hint without updating the shared
@@ -169,23 +164,18 @@ impl<T, const N: usize, const CLASS: u8> GenerationalSlab<T, N, CLASS> {
     pub fn insert_with_hint(&self, value: T, hint: u64) -> Result<u64, T> {
         assert!(N != 0 && N < INDEX_MASK as usize);
         let start = (hint % N as u64) as usize;
-        let mut value = Some(value);
         for offset in 0..N {
             let index = (start + offset) % N;
-            let inserted = self.with_slot(index, |slot| {
-                if slot.value.is_some() || slot.generation == 0 {
-                    return None;
-                }
-                let handle = slot.handle(index);
-                slot.value = value.take();
-                self.set_occupied(index);
-                Some(handle)
-            });
-            if let Some(handle) = inserted {
-                return Ok(handle);
+            let mut slot = self.slots[index].0.lock();
+            if slot.value.is_some() || slot.generation == 0 {
+                continue;
             }
+            let handle = slot.handle(index);
+            slot.value = Some(value);
+            self.set_occupied(index);
+            return Ok(handle);
         }
-        Err(value.expect("hinted slab insertion lost its unpublished value"))
+        Err(value)
     }
 
     /// [`insert_with_hint`](Self::insert_with_hint) that builds the value inside
@@ -357,14 +347,11 @@ impl<T, const N: usize, const CLASS: u8> GenerationalSlab<T, N, CLASS> {
     ) {
         self.for_each_occupied_index_from(0, |index| {
             let matched = self.with_slot(index, |slot| {
-                if slot.value.as_ref().is_none_or(|value| !predicate(value)) {
+                if !slot.value.as_ref().is_some_and(&mut predicate) {
                     return None;
                 }
                 let handle = slot.handle(index);
-                let value = slot
-                    .value
-                    .take()
-                    .expect("matching slab slot lost its value");
+                let value = slot.value.take()?;
                 slot.retire_generation();
                 self.clear_occupied(index);
                 Some((handle, value))

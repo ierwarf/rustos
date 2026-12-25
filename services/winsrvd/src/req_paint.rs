@@ -340,7 +340,9 @@ pub fn on_window_pos_changed(
         return;
     }
 
-    let bounds = window_local_bounds(ctx.windows.get(&handle).expect("window"));
+    let Some(bounds) = ctx.windows.get(&handle).map(window_local_bounds) else {
+        return;
+    };
     let size_changed = (old_rect[2] - old_rect[0], old_rect[3] - old_rect[1])
         != (new_rect[2] - new_rect[0], new_rect[3] - new_rect[1]);
 
@@ -497,7 +499,10 @@ pub fn get_update_region(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
 
     if req_flags & UPDATE_NOREGION != 0 {
         if req_flags & UPDATE_DELAYED_ERASE != 0 {
-            ctx.windows.get_mut(&target).expect("target").paint.flags |= PAINT_DELAYED_ERASE;
+            let Some(win) = ctx.windows.get_mut(&target) else {
+                return invalid_window();
+            };
+            win.paint.flags |= PAINT_DELAYED_ERASE;
         }
         let mut reply = Reply::status(wire::STATUS_SUCCESS);
         reply.set_u32(f::rep::child, target);
@@ -694,7 +699,9 @@ pub fn set_window_region(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
         };
         Some(rgn)
     };
-    let w = ctx.windows.get_mut(&handle).expect("window");
+    let Some(w) = ctx.windows.get_mut(&handle) else {
+        return invalid_window();
+    };
     w.paint.shape = shape;
     let bounds = window_local_bounds(w);
     if redraw && is_visible(ctx, handle) {

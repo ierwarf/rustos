@@ -187,8 +187,9 @@ pub(super) unsafe fn transfer_terminal_sigchld(
         if !context.user_mode || context.user_abi != Some(UserAbi::Linux) || context.process_id != Some(pid) {
             continue;
         }
-        let bit = crate::user::sysops::linux::linux_signal_bit(rustos_user_abi::linux::SIGCHLD)
-            .expect("SIGCHLD must have a pending-signal bit");
+        let Some(bit) = crate::user::sysops::linux::linux_signal_bit(rustos_user_abi::linux::SIGCHLD) else {
+            panic!("scheduler::linux_thread_state: SIGCHLD must have a pending-signal bit");
+        };
         let wake = {
             let mut cell = task_table::get(slot).linux_thread_state.lock();
             if cell.owner_tid != Some(binding.id()) { continue; }

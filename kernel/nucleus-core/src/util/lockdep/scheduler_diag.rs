@@ -154,9 +154,11 @@ pub fn record_scheduler_dispatch(
         "scheduler diagnostic CPU exceeds capacity"
     );
     let current = DISPATCH_SEQUENCES[logical_index].load(Ordering::Relaxed);
-    let next = current
-        .checked_add(1)
-        .expect("scheduler diagnostic sequence exhausted");
+    let Some(next) = current.checked_add(1) else {
+        panic!(
+            "scheduler diagnostic sequence exhausted (cpu={logical_index}, current={current:#x})"
+        );
+    };
     let slot = &DISPATCH_WITNESSES[journal_index(logical_index, next)];
     slot.from_task.store(from_task, Ordering::Relaxed);
     slot.to_task.store(to_task, Ordering::Relaxed);
@@ -200,9 +202,11 @@ pub fn record_scheduler_observation(logical_index: usize, observation: Scheduler
         "scheduler observation CPU exceeds capacity"
     );
     let current = OBSERVATION_SEQUENCES[logical_index].load(Ordering::Relaxed);
-    let next = current
-        .checked_add(1)
-        .expect("scheduler observation sequence exhausted");
+    let Some(next) = current.checked_add(1) else {
+        panic!(
+            "scheduler observation sequence exhausted (cpu={logical_index}, current={current:#x})"
+        );
+    };
     let slot = &OBSERVATION_WITNESSES[journal_index(logical_index, next)];
     slot.kind.store(observation.kind as u8, Ordering::Relaxed);
     slot.subject_task

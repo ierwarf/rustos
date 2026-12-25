@@ -88,8 +88,12 @@ fn spawn_in(scope: &DispatchPreemption<'_>, id: u64) -> bool {
     if !target.ready() || runqueue::owner(target.binding.slot()).state != runqueue::RunOwnerState::Local {
         return false;
     }
-    let inserted = dispatch_policy::lock(target.cpu).spawn_pick_hints.enqueue(target.record())
-        .expect("scheduler spawn handoff queue overflow");
+    let Ok(inserted) = dispatch_policy::lock(target.cpu).spawn_pick_hints.enqueue(target.record()) else {
+        panic!(
+            "scheduler::ordering_publication: spawn handoff queue overflow (target_cpu={})",
+            target.cpu
+        );
+    };
     if inserted && target.cpu == scope.cpu() { floor(current.as_ref(), &target); }
     inserted
 }

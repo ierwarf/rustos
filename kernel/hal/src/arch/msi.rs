@@ -413,8 +413,15 @@ pub fn start_application_processor(
         return Err(StartupIpiError::InvalidVector);
     }
 
-    let (destination, init_assert, init_deassert, startup_command) =
-        startup_icr_words(apic_id, startup_vector).expect("validated xAPIC startup tuple");
+    let Some((destination, init_assert, init_deassert, startup_command)) =
+        startup_icr_words(apic_id, startup_vector)
+    else {
+        return Err(if apic_id > u32::from(u8::MAX) {
+            StartupIpiError::UnsupportedDestination
+        } else {
+            StartupIpiError::InvalidVector
+        });
+    };
     crate::debug::record_milestone(
         crate::debug::LogCategory::Boot,
         "smp-init-assert-begin",

@@ -1028,6 +1028,14 @@ pub(super) struct PostUnlockSignals {
 }
 
 impl PostUnlockSignals {
+    pub(super) fn empty(shard_id: usize) -> Self {
+        Self {
+            publications: readiness::Publications::new(),
+            local_work: false,
+            shard_id,
+        }
+    }
+
     /// Select exactly one generation for reply-bound initial publication.
     /// Do not suppress anything if the buffer contains a duplicate identity
     /// or if the install failed: these are ordinary multi-event signals.

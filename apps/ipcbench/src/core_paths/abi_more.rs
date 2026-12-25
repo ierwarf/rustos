@@ -21,12 +21,12 @@ impl Directory {
         let mut template = b"/tmp/ipcbench-extra-XXXXXX\0".to_vec();
         fixture(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null())?;
         let dir = CString::from_vec_with_nul(template).map_err(|_| Failure::Fixture)?;
-        let child = |suffix: &[u8]| {
+        let child = |suffix: &[u8]| -> Attempt<CString> {
             let mut bytes = dir.to_bytes().to_vec();
             bytes.extend_from_slice(suffix);
-            CString::new(bytes).expect("mkdtemp path has no embedded NUL")
+            CString::new(bytes).map_err(|_| Failure::Fixture)
         };
-        let (a, b) = (child(b"/a"), child(b"/b"));
+        let (a, b) = (child(b"/a")?, child(b"/b")?);
         Ok(Self { dir, a, b })
     }
 

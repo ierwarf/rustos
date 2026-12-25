@@ -347,7 +347,9 @@ pub(super) fn close_token_in(
                         return Err(libc::EAGAIN);
                     };
                     if socket.refs > 1 {
-                        let socket = state.inet_sockets.get_mut(&token).unwrap();
+                        let Some(socket) = state.inet_sockets.get_mut(&token) else {
+                            return Err(libc::EAGAIN);
+                        };
                         socket.refs -= 1;
                         *remaining = socket.refs as u64;
                         state.suppress_local_work_wake();
@@ -408,7 +410,9 @@ pub(super) fn close_token_in(
                         stream_tx.retire(token)?;
                         VecDeque::new()
                     };
-                    let mut socket = inet_sockets.remove(&token).expect("close owns the live shard entry");
+                    let Some(mut socket) = inet_sockets.remove(&token) else {
+                        return Err(libc::EAGAIN);
+                    };
                     let mut owned_last_flows = smallvec::SmallVec::<[FlowKey; 4]>::new();
                     for fk in socket.flow_keys.drain(..) {
                         let removed_last = match local_flows.get_mut(&fk) {
@@ -436,14 +440,17 @@ pub(super) fn close_token_in(
                     // transition and strands clients waiting on the previous generation.
                     if let Some(stack) = inet.as_mut() {
                         if socket.listening {
-                            let mut listener = stack.listeners.remove(&token).expect("live listener queue");
-                            let slots = listener.handles.len();
-                            for handle in listener.handles.drain(..) {
-                                if let Some(socket) = stack.remove_listener_handle(handle, terminations) {
-                                    recycled.push(socket);
+                            if let Some(mut listener) = stack.listeners.remove(&token) {
+                                let slots = listener.handles.len();
+                                for handle in listener.handles.drain(..) {
+                                    if let Some(socket) = stack.remove_listener_handle(handle, terminations) {
+                                        recycled.push(socket);
+                                    }
                                 }
+                                no_tcp_work = slots == recycled.len();
+                            } else {
+                                debug_line("netd: close missing listener queue");
                             }
-                            no_tcp_work = slots == recycled.len();
                             if socket.port_registered {
                                 ports.remove(PortOwnerKey::Socket(token));
                             }

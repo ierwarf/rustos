@@ -82,9 +82,10 @@ static RESCHEDULE_OBSERVATIONS: [RescheduleObservation; CPU_CAPACITY] =
     [const { RescheduleObservation::new() }; CPU_CAPACITY];
 
 fn observation(cpu: usize) -> &'static RescheduleObservation {
-    RESCHEDULE_OBSERVATIONS
-        .get(cpu)
-        .expect("reschedule observation CPU index out of range")
+    let Some(slot) = RESCHEDULE_OBSERVATIONS.get(cpu) else {
+        panic!("multitask::reschedule_observation: CPU index {cpu} out of range");
+    };
+    slot
 }
 
 pub(super) fn publish_request(cpu: usize, generation: u64) -> RequestPublication {

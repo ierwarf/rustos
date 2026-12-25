@@ -9,7 +9,7 @@ path = "kernel/ps/src/multitask/scheduler/ipc_publication.rs"
 tokens = ["fn publish_with(", "frame_publication::read_for_identity(token, binding.id(), cpu)", "Publication::begin(scope, target)", "sync_handoff::publish_original(", "typed.publish_and_clear(", "claim_blocked_handoff_duty(slot, expected, target, local)", "bind_local_owner_generation(slot, original.generation)", "duty.publish_mailbox(runqueue::weight::value(slot))", "last_effect()", "drop(publication)", "drop(reader)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/return_architecture.rs"
-tokens = ["struct CurrentArchitecture<'a>", "current: &'a super::CurrentWait", "scope: &'a", "!super::ipc_publication::scoped(scope)", "current.original_pin()", "return_view(pin.slot())", "!view.user_mode_task", "retained_architecture(", "pin.slot(), pin.id(), view", "Some(Self { current, scope, state })", "fn install(self)", "self.current.cpu()", "self.scope.is_masked()", "load_address_space_phys(PhysAddr::new(self.state.root))", "set_privilege_stack_masked(cpu, self.state.stack_top)", "set_kernel_stack_top_masked(cpu, self.state.stack_top, self.state.register_ipc)", "install_segments(cpu, self.state, true)", "fn install_segments(", "DS::set_reg(selector)", "FsBase::write(VirtAddr::new(state.fs))", "prepare_for_context_return_masked(cpu, user, state.gs)"]
+tokens = ["struct CurrentArchitecture<'a>", "current: &'a super::CurrentWait", "scope: &'a", "!super::ipc_publication::scoped(scope)", "current.original_pin()", "return_view(pin.slot())", "!view.user_mode_task", "retained_architecture(", "pin.slot(), pin.id(), view", "Some(Self { current, scope, state })", "fn install(self)", "self.current.cpu()", "self.scope.is_masked()", "load_address_space_phys(PhysAddr::new(self.state.root))", "set_privilege_stack_masked(cpu, self.state.stack_top)", "set_kernel_stack_top_masked(cpu, self.state.stack_top, self.state.register_ipc)", "install_segments(cpu, self.state, true)", "fn install_segments(", "DS::set_reg(selector)", "crate::arch::tls::write_fs_base(cpu, state.fs)", "prepare_for_context_return_masked(cpu, user, state.gs)"]
 [[forbidden_patterns]]
 scope = "kernel/ps/src/multitask/irq.rs"
 regex = 'scheduler_(mut|ref)\('
@@ -45,10 +45,10 @@ reason = "Original Current wait and physical IPC loans, not the directory or sca
 # Exec AND original terminal census share the actual physical reclaim fence.
 [[required_sequences]]
 path = "kernel/ps/src/multitask/process_placement/terminal.rs"
-tokens = ["fn begin(", "state.rows.iter().any(|row| row.reclaiming.is_some())", "state.terminal_nonce.checked_add(1)?", "state.terminal = Some(Record", "fn final_donation_members(", "self.live && self.effects && self.last", "self.exact(state) && state.terminal.unwrap().phase == Phase::Stopped", "&self.members", "fn finish(", "state.terminal = None", "state.prune_terminal_detached()"]
+tokens = ["fn begin(", "state.rows.iter().any(|row| row.reclaiming.is_some())", "state.terminal_nonce.checked_add(1)?", "state.terminal = Some(Record", "fn final_donation_members(", "self.live && self.effects && self.last", "self.exact(state) && terminal.phase == Phase::Stopped", "&self.members", "fn finish(", "state.terminal = None", "state.prune_terminal_detached()"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
-tokens = ["let terminal_pid =", "if terminal_pid.is_some()", "let census = process_turn", "census.final_donation_members()", "donation_ledger::release_task(member_id)", "owner.publish(cleanup, effects)", "turn.finish(publication)"]
+tokens = ["let terminal_pid =", "if terminal_pid.is_some()", "let Some(census) = process_turn.as_ref() else", "census.final_donation_members()", "donation_ledger::release_task(member_id)", "owner.publish(cleanup, effects)", "turn.finish(publication)"]
 [[forbidden_patterns]]
 scope = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
 regex = 'for member in 0\.\.(MAX_TASK_SLOTS|crate::multitask::task_table::)|c\.process_id == Some\(pid\)'
@@ -139,7 +139,7 @@ tokens = ["fn rehome_queued_frame(", "frame: &super::super::dispatcher::maintena
 # component refinements, not a joint architecture/guard deletion certificate.
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/dispatch_claim.rs"
-tokens = ["struct FrameSelection", "reader: stack_resources::frame_readers::PinnedFrameReader", "unsafe fn capture(", "rustos_scheduler_frame_gate::selected_local_frame_identity(", "generation, token.owner_generation, rsp, token.saved_rsp,", "id != expected_id", "frame_publication::read_for_identity(token, id, cpu)", "validate_held_frame(slot, rsp, token.view, &reader)", "DispatchFrame::token_current(token, cpu, custody)", "validation.map_err(Invalid)?", "unsafe fn from_held(", "DispatchFrame::token_current(now, cpu, custody)", "fn validate_held_frame(", "reader.owned_canary_intact()", "view.stack_canary_intact &= intact", "validate_published_saved_context(slot, rsp, view)", "struct DirectSwitch", "impl Drop for DirectSwitch", "materialize_direct_handoff_with_generation(", "struct DispatchFrame<'a>", "turn: &'a CpuDispatchTurn<'static>", "reader: stack_resources::frame_readers::PinnedFrameReader", "fn capture_selected(", "turn.original_current()", "slot != original", "FrameSelection::capture(", "fn from_selection(", "cpu != selection.cpu", "Self::token_current(selection.token, cpu, selection.custody)", "FrameSelection { cpu, id, token, custody, return_to_user, reader } = selection", "class_sequence, reader", "fn is_current(", "self.turn.original_current()", "Self::token_current(self.token, self.cpu, self.custody)", "p.task_id == Some(self.id)", "fn prepare(", "prepare_grant(self.token.slot, self.cpu)", "funding.task_id != self.id || !self.is_current()", "fn with_admission", "with_class_claim(self.class_sequence", "pin.with_dispatch_admission(self.cpu", "fn claim(", "claim_validated_dispatch(&self.frame", "cpu_leases::prepare(cpu, self.frame.reader.into_pin())", "retain_claimed_return", "id: self.frame.id", "token: self.frame.token", "running_generation: self.frame.token.owner_generation.checked_add(1)", "execution_interval::open_claimed(self.frame.turn, self.funding.funding)"]
+tokens = ["struct FrameSelection", "reader: stack_resources::frame_readers::PinnedFrameReader", "unsafe fn capture(", "rustos_scheduler_frame_gate::selected_local_frame_identity(", "generation, token.owner_generation, rsp, token.saved_rsp,", "id != expected_id", "frame_publication::read_for_identity(token, id, cpu)", "validate_held_frame(slot, rsp, token.view, &reader)", "DispatchFrame::token_current(token, cpu, custody)", "validation.map_err(Invalid)?", "unsafe fn from_held(", "DispatchFrame::token_current(now, cpu, custody)", "fn validate_held_frame(", "reader.owned_canary_intact()", "view.stack_canary_intact &= intact", "validate_published_saved_context(slot, rsp, view)", "struct DirectSwitch", "impl Drop for DirectSwitch", "materialize_direct_handoff_with_generation(", "struct DispatchFrame<'a>", "turn: &'a CpuDispatchTurn<'static>", "reader: stack_resources::frame_readers::PinnedFrameReader", "fn capture_selected(", "turn.original_current()", "slot != original", "FrameSelection::capture(", "fn from_selection(", "cpu != selection.cpu", "Self::token_current(selection.token, cpu, selection.custody)", "FrameSelection { cpu, id, token, custody, return_to_user, reader } = selection", "class_sequence, reader", "fn is_current(", "self.turn.original_current()", "Self::token_current(self.token, self.cpu, self.custody)", "p.task_id == Some(self.id)", "fn prepare(", "prepare_grant(self.token.slot, self.cpu)", "funding.task_id != self.id || !self.is_current()", "fn with_admission", "with_class_claim(self.class_sequence", "pin.with_dispatch_admission(self.cpu", "fn claim(", "claim_validated_dispatch(&self.frame", "cpu_leases::prepare(cpu, self.frame.reader.into_pin())", "retain_claimed_return", "id: self.frame.id", "token: self.frame.token", "running_generation: match self.frame.token.owner_generation.checked_add(1)", "execution_interval::open_claimed(self.frame.turn, self.funding.funding)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/claim.rs"
 tokens = ["fn claim_validated_dispatch(", "Some(frame.generation()), Some(frame), funding", "fn admitted_claim", "frame.with_admission(funding, claim)", "fn claim_dispatch_inner(", "with_claim_activation_for_reader(slot, cpu,", "frame.map(|frame| frame.original_reader())", "if frame.is_some_and(|frame| !frame.is_current())", "transition(slot, owner, OwnerEvent::Claim, Some(cpu)).map(Transition::settled)", "with_claim_activation_for_reader(slot, cpu,", "frame.map(|frame| frame.original_reader())", "if frame.is_some_and(|frame| !frame.is_current())", "transition(slot, owner, OwnerEvent::Claim, Some(cpu)).map(Transition::settled)"]
@@ -163,7 +163,7 @@ path = "kernel/ps/src/multitask/scheduler/current_return.rs"
 tokens = ["struct CurrentReturn<'a>", "turn: &'a CpuDispatchTurn<'static>", "fn capture(", "turn.original_current()?", "frame_publication::return_view(slot)?", "current_return_binding(cpu, slot, view)?", "RunOwnerState::Running && owner.cpu == Some(cpu)", "!owner.state.is_terminal()", "fn check(", "self.turn.original_current()", "self.turn.outgoing_image()", "image.id == self.id", "image.matches_view(self.view)", "fn account(", "if let Some(elapsed) = self.accounted", "execution_interval::consume(self.cpu, self.slot, self.id)", "fn validate(", "if self.frame_published", "self.return_rsp == Some(rsp)", "self.live_view()", "fn live_view(", "canary_intact()", "fn publish_frame(", "if self.frame_published", "self.publication.is_none()", "set_saved_rsp(self.slot, rsp)", "let v = self.live_view()", "frame_publication::publish(", "self.return_rsp = Some(rsp)", "self.frame_published = true", "fn publish_queue(", "if let Some(publication) = self.publication", "self.accounted.is_some() && self.frame_published", "runqueue::publish_return(", "self.publication = Some(publication)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/cpu_local/irq_entry.rs"
-tokens = ["fn dispatch(", "self.save_simd()", "let mut outgoing", "CurrentReturn::capture_dispatch(self.turn())", "dispatcher::fast(&mut outgoing", "return (result, true)", "dispatcher::dispatch(&mut outgoing"]
+tokens = ["fn dispatch(", "self.save_simd()", "let Some(mut outgoing)", "CurrentReturn::capture_dispatch(self.turn())", "dispatcher::fast(&mut outgoing", "return (result, true)", "dispatcher::dispatch(&mut outgoing"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/dispatcher.rs"
 tokens = ["fn prologue(", "outgoing.slot()", "outgoing.account(", "outgoing.publish_frame(rsp, false)", "outgoing.publish_queue(local)", "fn claim(", "FrameCapture::Ready(frame) => frame.prepare().is_some_and(|funded| funded.claim())", "pub(in crate::multitask) fn fast(", "if !turn.owns_priority_choice()", "prologue(outgoing, rsp, true)", "let class_sequence = donation_ledger::class_publication_sequence()", "if claim(outgoing, candidate, class_sequence)", "else { None }"]
@@ -271,7 +271,7 @@ tokens = ["fn claim(", "self.admit_image(generations)", "fn entry(", "self.admit
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/bootstrap.rs"
-tokens = ["fn begin()", "DispatchPreemption::enter()", "preemption.mask_irqs()", "assert_initial_image_absent()", "IMAGE", ".claim(&generations[..count])", "fn reset_root(", "image.begin_effects()", "initial_tasks::initialize_owners(&image)", "initial_tasks::root(&image", "fn initialize_ap(", "image.begin_effects()", "initial_tasks::idle(&image", "fn prepare_and_publish", "let hardware = self.key.hardware()", "with_bootstrap_turn", "initial_tasks::validate_root_frame(turn)", "InitialArchitecture::capture(&hardware, turn)", ".install()", "let ready = self", ".key", ".seal()", "publish_scheduler_initialized(&ready)", "CpuLifecycleState::SchedulerReady", "fn enter_secondary()", "IMAGE", ".entry(index, snapshot.generation)", "entry.assert_entering()", "with_bootstrap_turn", "init_current_cpu()", "entry.complete()"]
+tokens = ["fn begin()", "DispatchPreemption::enter()", "preemption.mask_irqs()", "assert_initial_image_absent()", "IMAGE", ".claim(&generations[..count])", "fn reset_root(", "image.begin_effects()", "initial_tasks::initialize_owners(&image)", "initial_tasks::root(&image", "fn initialize_ap(", "image.begin_effects()", "initial_tasks::idle(&image", "fn prepare_and_publish", "let hardware = self.key.hardware()", "with_bootstrap_turn", "initial_tasks::validate_root_frame(turn)", "InitialArchitecture::capture(&hardware, turn)", ".install()", "let Some(ready) = self.key.seal() else", "publish_scheduler_initialized(&ready)", "CpuLifecycleState::SchedulerReady", "fn enter_secondary()", "IMAGE", ".entry(index, snapshot.generation)", "entry.assert_entering()", "with_bootstrap_turn", "init_current_cpu()", "entry.complete()"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/bootstrap/initial_tasks.rs"
@@ -432,7 +432,7 @@ tokens = [
     "|| domain.generation != generation",
     "|| domain.policy != Some(policy)",
     "domain.members = domain.members.checked_add(1)?;",
-    '"domain membership underflow"',
+    '"scheduler::scheduling_runtime: domain membership underflow',
 ]
 
 [[required_sequences]]
@@ -893,12 +893,12 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/ps/src/multitask/process_table.rs"
+path = "kernel/ps/src/multitask/process_table/exec.rs"
 tokens = [
     "state.replace_for_exec(",
     "object.mm_generation = reservation.next_mm_generation;",
     "object.exec_state_staged = true;",
-    "pub(super) fn finalize_exec_state(",
+    "pub(in crate::multitask) fn finalize_exec_state(",
     "publication.assert_matches(staged.reservation, staged.new_root)",
     "object.lifecycle_transaction_id == staged.reservation.transaction_id",
     "object.exec_in_progress = false;",
@@ -970,11 +970,10 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/io-manager/src/input/dvm_ring.rs"
+path = "kernel/io-manager/src/input/dvm_ring/lifecycle.rs"
 tokens = [
     "fn claim_installed_mapping()",
-    "mapping::claim_mapping(",
-    "&INSTALLED, &GENERATION, &SHARED_ADDR, &INPUT_LIFECYCLE,",
+    "mapping::claim_mapping(&INSTALLED, &GENERATION, &SHARED_ADDR, &INPUT_LIFECYCLE)?",
 ]
 
 [[required_sequences]]
@@ -987,7 +986,7 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/io-manager/src/input/dvm_ring.rs"
+path = "kernel/io-manager/src/input/dvm_ring/lifecycle.rs"
 tokens = [
     "impl Drop for TransportMappingClaim<'_>",
     "drop(self.lifecycle.take());",
@@ -1005,7 +1004,7 @@ regex = '\bmultitask::(?:task_has_system_scheduling_class|reserve_ipc_priority)\
 reason = "the IPC call path admits through reserve_ipc_call_donation, in one scheduler acquisition"
 
 [[required_sequences]]
-path = "kernel/compat/src/user/syscall/linux/ipc_ops.rs"
+path = "kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs"
 tokens = [
 # The reservation result selects the queue priority; it no longer aborts the
 # call. A full donation table is a scheduling condition, and failing the IPC
@@ -1171,16 +1170,15 @@ tokens = [
 [[required_sequences]]
 path = "kernel/compat/src/user/syscall/linux/proc_broker_ops.rs"
 tokens = [
-    "let qualification_required =",
     "let qualification_required = false;",
     "register_deferred_activation(",
     "qualification_required,",
-    "let authority = DeferredActivationAuthority { owner, target, qualification_required };",
+    "let authority = DeferredActivationAuthority {",
     "pub(super) fn syscall_linux_rustos_proc_activate_broker",
     "activate_suspended_user_tasks_with_commit(",
     "let mut activations = DEFERRED_ACTIVATIONS.lock();",
     "deferred_spawn_authority_matches(&activations, target_pid, owner, target)",
-    "activations.get(&target_pid).unwrap().qualification_required",
+    ".map(|authority| authority.qualification_required)",
     "prepare_smp_qualification_activation(",
     "owner, target, required,",
     "deferred_activation::take_exact::<1, _, MAX_DEFERRED_ACTIVATIONS>(",
@@ -1193,9 +1191,9 @@ tokens = [
 path = "kernel/compat/src/user/syscall/linux/proc_broker_ops.rs"
 tokens = [
     "pub(super) fn with_deferred_activation_authority_for_smp_bind",
-    "let activations = DEFERRED_ACTIVATIONS.lock();",
-    "authority.qualification_required",
+    "let mut activations = DEFERRED_ACTIVATIONS.lock();",
     "let result = register();",
+    "authority.qualification_required",
     "drop(activations);",
 ]
 
@@ -1405,7 +1403,7 @@ path = "kernel/ps/src/multitask/scheduler/dispatch_claim.rs"
 tokens = [
     "fn claim_fallback(",
     ".original_current()",
-    ".expect(\"fallback lost original CPU bank\")",
+    "panic!(\"scheduler::dispatch_claim: fallback lost original CPU bank\")",
     "frame_publication::current_local_frame_token(original, cpu)",
     "FrameCustody::Current",
     "frame.prepare().is_some_and(FundedFrame::claim)",
@@ -1414,8 +1412,7 @@ tokens = [
     "runqueue::is_idle_slot(idle_slot)",
     "frame_publication::local_frame_token(idle_slot, cpu)",
     "FrameCustody::Local",
-    "let funded = frame",
-    ".prepare()",
+    "let Some(funded) = frame.prepare() else",
     "fixed idle fallback funding is unavailable",
     "funded.funding.funding.is_none()",
     "funded.claim()",
@@ -1870,8 +1867,6 @@ tokens = [
     "struct ResourceCell",
     "fn pin(",
     "if resources.closing",
-    "self.pins",
-    ".fetch_update(",
     "fn unpin(",
     "self.pins.fetch_sub(1, Ordering::Release)",
     "pub(super) struct StackPin",
@@ -2419,11 +2414,11 @@ tokens = ["fn with_claim<R>(", "with_writer(slot, |writer|", "cohort::admission_
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/cohort_word.rs"
-tokens = ["fn phase(epoch: u64, phase: u64)", "epoch << 2 | phase", "fn begin(", "compare_exchange(old, phase(epoch, PENDING)", "fn publish(", "compare_exchange(phase(epoch, PENDING), phase(epoch, COMPLETE)", "fn release(", "compare_exchange(current, phase(epoch, 0)"]
+tokens = ["fn phase(epoch: u64, phase: u64)", "epoch << 2 | phase", "fn begin(", "compare_exchange(old, phase(epoch, PENDING)", "fn publish(", "batch.compare_exchange(", "fn release(", "let Ok(_) = batch.compare_exchange("]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current_identity/cohort.rs"
-tokens = ["fn complete(mut self)", "self.publish_admission();", "self.unseal();", "fn publish_admission(", "cohort_word::publish(batch_word(self.root), self.epoch);", "fn finish_published(", "cohort_word::phase(self.epoch, cohort_word::COMPLETE)", "self.unseal();", "fn unseal(", "task_table::get(pin.slot()).cohort_member", "self.cookie", "drop(pin)"]
+tokens = ["fn complete(mut self)", "self.publish_admission();", "self.unseal();", "fn publish_admission(", "cohort_word::publish(batch_word(self.root), self.epoch);", "fn finish_published(", "cohort_word::phase(self.epoch, cohort_word::COMPLETE)", "self.unseal();", "fn unseal(", "cohort_word::unseal(&task_table::get(slot).cohort_member, self.cookie)", "drop(pin)"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/activation.rs"
@@ -2431,7 +2426,7 @@ tokens = ["members.len() > CAP", "distinct_nonzero_ids(members.iter()", "Cohort:
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/activation/publication.rs"
-tokens = ["OriginalCurrent::borrow(turn)", "let original = current.member().0", "frame_publication::pin_for_identity(token, id)", "stack_resources::frame_readers::acquire(pin.as_ref().unwrap(), turn.cpu())", "let Some(authority) = commit_authority() else { return false; };", "held_spin_lock_depth()", "current.check();", "owner.cohort.begin_effects();", "owner.cohort.unsuspend(slot, id)", "runqueue::publish_local_wake(slot, target, weight)", "handoff_queue::FirstTurnHandoff { slot, task_id: id }", "Publication::begin(turn, target)", "super::enqueue_priority(&mut policy, record)", ".spawn_pick_hints", ".enqueue(record)", "donate_floor(slot, &current, turn.cpu(), system)", "owner.cohort.complete();", "drop(readers);", "drop(pins);", "current.check();"]
+tokens = ["OriginalCurrent::borrow(turn)", "let original = current.member().0", "frame_publication::pin_for_identity(token, id)", "stack_resources::frame_readers::acquire(pin_ref, turn.cpu())", "let Some(authority) = commit_authority() else { return false; };", "held_spin_lock_depth()", "current.check();", "owner.cohort.begin_effects();", "owner.cohort.unsuspend(slot, id)", "runqueue::publish_local_wake(slot, target, weight)", "handoff_queue::FirstTurnHandoff { slot, task_id: id }", "Publication::begin(turn, target)", "super::enqueue_priority(&mut policy, record)", ".spawn_pick_hints", ".enqueue(record)", "donate_floor(slot, &current, turn.cpu(), system)", "owner.cohort.complete();", "drop(readers);", "drop(pins);", "current.check();"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/process_placement.rs"
@@ -2450,7 +2445,7 @@ path = "kernel/ps/src/multitask/scheduler/process_affinity.rs"
 tokens = ["process_placement::Change::begin", "change.live_members()", "cohort::Cohort::begin", "fn finish_with(", "self.change.begin_effects()", "self.cohort.begin_effects()", "affinity_payload::set_affinity_owned", "rehome(slot, id, self.requested, &self.cohort)", "self.change.publish(self.requested, &mut self.cohort)", "self.cohort.finish_published()", "self.change.finish()"]
 
 [[required_sequences]]
-path = "kernel/ps/src/multitask/pager_vma.rs"
+path = "kernel/ps/src/multitask/pager_vma/rewrite.rs"
 tokens = ["pub fn unmap_for_process(", "unmap_for_process_inner(", "false,", "pub fn unmap_for_process_with(", "unmap_for_process_inner(process_id, expected, start, end, true, mutate, release)", "fn unmap_for_process_inner(", "with_published_vma_state_mut(identity, (vma_handle, vma_identity)", "rewrite_attenuated_range(", "if mutate_without_publication", "mutate(state)?", "release(state)"]
 
 [[required_sequences]]
@@ -2752,7 +2747,7 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/ps/src/multitask/process_table.rs"
+path = "kernel/ps/src/multitask/process_table/lifecycle.rs"
 tokens = [
     "fn reclaim_slot(",
     "object.ref_count != 0 || object.thread_count != 0",
@@ -2923,7 +2918,7 @@ tokens = [
     "super::context::install_with_reservation(", "phase: Phase::Committing",
     "fn publish_start(", "start.id, self.task_id", "super::task_start::publish_with_reservation(",
     "fn transition(", "!self.live || !matches(resources, self, from)",
-    "resources.reservation.as_mut().unwrap().phase = to",
+    "reservation.phase = to",
     "fn finish_commit(", "super::super::runqueue::owner(self.slot).state",
     "super::super::runqueue::RunOwnerState::Blocked",
     "current_identity::with_exact_publication(self.slot, self.task_id",
@@ -2936,7 +2931,7 @@ tokens = [
 ]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/thread_creation.rs"
-tokens = ["fn reserve_with(", "stack_resources::admission::reserve_dynamic(id)", "root_slots::prepare_storage(&ticket)", "process_table::attach_task(handle)", "fn cancel_owned(", "reservation.ticket().begin_cancel()", "process_table::detach_task(reservation.handle)", "drop(reservation.ticket().take_stack())", "reservation.ticket.take().unwrap().finish_cancel()", "fn publish(", "r.ticket().begin_commit()", "r.ticket().install_context(context)", "r.ticket().publish_start(", "runqueue::admit_blocked(slot)", "r.ticket.take().unwrap().finish_commit()"]
+tokens = ["fn reserve_with(", "stack_resources::admission::reserve_dynamic(id)", "root_slots::prepare_storage(&ticket)", "process_table::attach_task(handle)", "fn cancel_owned(", "reservation.ticket().begin_cancel()", "process_table::detach_task(reservation.handle)", "drop(reservation.ticket().take_stack())", "ticket.finish_cancel()", "fn publish(", "r.ticket().begin_commit()", "r.ticket().install_context(context)", "r.ticket().publish_start(", "runqueue::admit_blocked(slot)", "ticket.finish_commit()"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/scheduling_runtime.rs"
 tokens = [
@@ -2969,11 +2964,15 @@ tokens = [
     "fn drain_retired_address_spaces(", "interrupts::are_enabled()", "super::retirement::reclaim_root(node.root)",
 ]
 [[required_sequences]]
-path = "kernel/ps/src/multitask/process_table.rs"
+path = "kernel/ps/src/multitask/process_table/exec.rs"
 tokens = [
     "fn stage_exec_state_checked(", ".pin_execution()", "exec_commit_may_transfer(object, reservation)",
     "state.address_space().seal_execution()", "state.replace_for_exec(",
     "object.mm_execution = new_mm.pin_for_publication()", "object.mm_generation = reservation.next_mm_generation",
+]
+[[required_sequences]]
+path = "kernel/ps/src/multitask/process_table/lifecycle.rs"
+tokens = [
     "fn reap_exited_processes()", "drop(reclaimed)", "drain_retired_address_spaces(16)",
 ]
 [[required_sequences]]
@@ -2981,7 +2980,7 @@ path = "kernel/ps/src/multitask/scheduler/exec_transaction.rs"
 tokens = [
     "fn bind_staged_mm(", "staged.pin_execution_mm(self.reservation, self.root)", "pin.matches_exec(self.reservation, self.root)",
     "fn publication(", "runqueue::address_space::root(self.slot)", "Cr3::read()", "self.published.replace(true)",
-    "exec publication lacks staged MM execution custody", "stack_resources::context::replace_exec_mm(",
+    "stack_resources::context::replace_exec_mm(", "exec publication lacks staged MM activation",
 ]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/stack_resources/context.rs"
@@ -2993,7 +2992,7 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/ps/src/user/process_state.rs"
+path = "kernel/ps/src/user/process_state/lifecycle.rs"
 tokens = [
     "fn retire_execution_state(self)", "let UserMmState {", "shared_memfd_mappings", "shared_region_mappings", "} = *self.mm", "let UserProcessLocal {", "} = *self.local",
     "address_space.into_retirement_owner().retire((", "shared_memfd_mappings", "shared_region_mappings",
@@ -3073,7 +3072,7 @@ tokens = [
     "self.image.assert_current(cpu)", "original_initial_is_active(self.turn)",
     "load_address_space_phys(PhysAddr::new(self.state.root))",
     "set_privilege_stack_masked(cpu, self.state.stack_top)", "set_kernel_stack_top_masked(cpu, self.state.stack_top, self.state.register_ipc)",
-    "install_segments(cpu, self.state, false)", "fn install_segments(", "FsBase::write(",
+    "install_segments(cpu, self.state, false)", "fn install_segments(", "crate::arch::tls::write_fs_base(",
 ]
 
 # MM admission/close is independent of physical refs and raw directory custody.
@@ -3102,7 +3101,7 @@ tokens = [
 ]
 
 [[required_sequences]]
-path = "kernel/ps/src/multitask/process_table.rs"
+path = "kernel/ps/src/multitask/process_table/exec.rs"
 tokens = [
     "fn stage_exec_state_checked",
     "exec_commit_may_transfer(object, reservation)",
@@ -3165,10 +3164,11 @@ tokens = [
 path = "kernel/ps/src/multitask/scheduler/exec_transaction.rs"
 tokens = [
     "fn bind_staged_mm", "pin.matches_exec(self.reservation, self.root)",
-    "let activation = pin", ".try_activate()", "pending_activation.borrow_mut() = Some(activation)",
+    "*self.pending_activation.borrow_mut() = Some(activation)",
     "fn issue_publication", "stack_resources::context::replace_exec_mm(",
     "if self.current && park_current", "pending_activation", "bind_exec(self.slot, self.task_id, activation)",
     "nucleus_core::util::lockdep::current_cpu_index()", "retain_mm_activation(cpu, credential)",
+    "let initial_activation = initial_mm.as_ref().map(|pin|", ".try_activate()",
 ]
 
 [[per_cpu_statics]]
@@ -3198,7 +3198,7 @@ tokens = ["fn cancel_with(", "let preemption = Some(preemption)", "self.prepare_
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/exec_transaction.rs"
-tokens = ["fn with_census_image(", "intent.mode_matches(current)", "census.assert_matches(intent)", "with_image_inner(", "intent.complete(finalized)", "fn with_image_inner", "intent.image(reservation)", "callback.take().expect", "drop(lease)", "intent_image.finish(published)", "with_owned_exec(", "completion.take().expect", "without_interrupts(body)"]
+tokens = ["fn with_census_image(", "intent.mode_matches(current)", "census.assert_matches(intent)", "with_image_inner(", "intent.complete(finalized)", "fn with_image_inner", "intent.image(reservation)", "let Some(cb) = callback.take() else", "drop(lease)", "intent_image.finish(published)", "with_owned_exec(", "let Some(complete) = completion.take() else", "without_interrupts(body)"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/process_placement/exec_membership.rs"
@@ -3269,7 +3269,7 @@ regex = 'scheduler_(?:mut|ref)|quiesce_captured_exec|quiesce_current_exec_siblin
 reason = "Actual exec retries borrow original independent masked CPU custody and frozen physical census, never production Scheduler or directory entry."
 [[required_sequences]]
 path = "kernel/ps/src/multitask/current/exec.rs"
-tokens = ["fn cancel_intent(", "DispatchPreemption::enter()", "current_cpu_task_slot()", "intent.cancel_with", "if terminal", "terminate_user_process(process_id)", "request_user_return_reschedule()"]
+tokens = ["fn cancel_intent(", "DispatchPreemption::enter()", "current_cpu_task_slot()", "intent.cancel_with", "if terminal", "super::group_exit::terminate_with_status(", "request_user_return_reschedule()"]
 
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/runqueue/affinity_payload.rs"
@@ -3373,7 +3373,7 @@ path = "kernel/ps/src/multitask/scheduler/terminal_publication.rs"
 tokens = ["fn guarded(", "terminal_quarantine::retain_for_finalization(owner)", "if !quiescent(slot)", "terminal::Turn::begin(handle, (slot, id))", "owner.bind_process_turn(turn.credential());", "let process_terminal = process_turn.as_ref()", "owner.begin_effects();", "runqueue::retire(", "identity::LifecycleGate::Retired, true", "turn.mark_stopped();", "transfer_terminal_sigchld(&owner", "donation_ledger::release_task(id)", "effects.defer_process_detach(handle)", "context::detach_process(slot, id, handle)", "let publication = owner.publish(cleanup, effects);", "turn.finish(publication);"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/retirement_cleanup/producer.rs"
-tokens = ["fn bind_process_turn(", "turn.matches_member(self.slot, self.key.task_id)", "row.producer.as_mut().unwrap().turn = Some(turn);", "fn publish(", "self.turn.is_none_or(|turn| turn.admits_publication())", "let mut row = cell(self.slot).state.lock();", "row.kernel = KernelState::Pending(effects);", "Publication { turn: self.turn }"]
+tokens = ["fn bind_process_turn(", "turn.matches_member(self.slot, self.key.task_id)", "producer.turn = Some(turn);", "fn publish(", "self.turn.is_none_or(|turn| turn.admits_publication())", "let mut row = cell(self.slot).state.lock();", "row.kernel = KernelState::Pending(effects);", "Publication { turn: self.turn }"]
 
 # Independent thread commit captures concrete producer/MM admission before effects.
 [[required_sequences]]
@@ -3604,7 +3604,7 @@ path = "kernel/ps/src/multitask/scheduler/wake_publication.rs"
 tokens = ["fn reply(", "DispatchPreemption::enter()", "preemption.mask_irqs()", "reply_with(", "flush_deferred_target_reschedules()", "fn reply_with(", "!preemption.is_masked()", "preemption.cpu() != nucleus_core::util::lockdep::current_cpu_index()", "release_reply(reply, ipc_donation::DonationNamespace::IpcReply)", "Binding::resolve(task_id)", "retained_wake_matching_sync(", "REASON_ENDPOINT_REPLY, reply", "publish_reply_binding(preemption, binding)", "drop(binding)", "fn publish_reply_binding(", "cpu_leases::owns_current", "ReplyWakeHandoff::from_owner(", "binding.slot()", "binding.id()", "runqueue::owner(binding.slot())", "Publication::begin(scope, token.target_cpu())", "sync_handoff::enqueue_reply_wake(token)", "fn retained_wake(", "Result<Binding, bool>", "Ok(binding)"]
 [[required_sequences]]
 path = "kernel/ps/src/multitask/scheduler/current_class.rs"
-tokens = ["fn demote()", "DispatchPreemption::enter()", "scope.mask_irqs()", "demote_with(&scope)", "fn demote_with(", "!scope.is_masked()", "scope.cpu() != nucleus_core::util::lockdep::current_cpu_index()", "current_cpu_task_slot()", "cpu_leases::owns_current(scope.cpu(), slot)", "task_start::read(slot)", "pin_current(scope.cpu(), slot, start.id)", "context::read(pin.slot())", "!context.user_mode", "runqueue::weight::value(pin.slot())", "runqueue::weight::replace(pin.slot(), (weight & LOAD_WEIGHT_MASK).min(NICE_0_LOAD))"]
+tokens = ["fn demote()", "DispatchPreemption::enter()", "scope.mask_irqs()", "demote_with(&scope)", "fn pin_current_user_context(", "!scope.is_masked()", "scope.cpu() != nucleus_core::util::lockdep::current_cpu_index()", "current_cpu_task_slot()", "cpu_leases::owns_current(scope.cpu(), slot)", "task_start::read(slot)", "pin_current(scope.cpu(), slot, start.id)", "context::read(pin.slot())", "!context.user_mode", "runqueue::weight::value(pin.slot())", "runqueue::weight::replace(pin.slot(), (weight & LOAD_WEIGHT_MASK).min(NICE_0_LOAD))"]
 [[forbidden_patterns]]
 scope = "kernel/ps/src/multitask/current/ipc.rs"
 regex = 'scheduler_(?:mut|ref)\(\)\.(?:complete_ipc_reply_wake_handoff|demote_current_user_task_to_user_class)\('

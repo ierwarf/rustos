@@ -115,7 +115,7 @@ impl FilePages {
         }
         for (i, chunk) in out.chunks_mut(PAGE_BYTES).enumerate() {
             let key = Key { file, page: base_page + i as u64 };
-            let slot = self.slots[key.slot()].unwrap();
+            let Some(slot) = self.slots[key.slot()] else { return false; };
             chunk.copy_from_slice(&self.page_slice(slot.pool_idx)[..chunk.len()]);
         }
         true

@@ -109,8 +109,7 @@ impl Lookup {
     }
 
     pub fn path(&self) -> &str {
-        core::str::from_utf8(&self.request.path[..self.request.path_len as usize])
-            .expect("admitted UTF-8 path")
+        core::str::from_utf8(&self.request.path[..self.request.path_len as usize]).unwrap_or("")
     }
 
     pub fn current(&self, mounts: &MountTable, stamp: MountStamp) -> bool {
@@ -147,7 +146,7 @@ impl Lookup {
 
     fn prepare(&self, boot_len: impl FnOnce(&str) -> Result<Option<u64>, i32>) -> Option<Prepared> {
         let path = self.path();
-        let rel = &path[1..];
+        let rel = path.strip_prefix('/')?;
         // Longest-prefix resolution selected `/`: no ancestor is a memory
         // mount. Still prove every component is a directory and not a link.
         for (slash, _) in rel.match_indices('/') {

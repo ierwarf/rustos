@@ -564,8 +564,9 @@ impl<const INLINE: usize> NetdStagedRequest<INLINE> {
         let mut buf = alloc::vec::Vec::new();
         buf.try_reserve_exact(total).map_err(|_| LINUX_ENOMEM)?;
         buf.resize(total, 0);
-        self.overflow = Some(buf);
-        Ok(&mut self.overflow.as_mut().unwrap()[NETD_IPC_REQUEST_HEADER_SIZE..])
+        let buf = self.overflow.insert(buf);
+        buf.get_mut(NETD_IPC_REQUEST_HEADER_SIZE..)
+            .ok_or(LINUX_EINVAL)
     }
 
     pub(super) fn write_payload(&mut self, bytes: &[u8]) -> LinuxResult<()> {
@@ -609,8 +610,12 @@ impl<const INLINE: usize> NetdStagedRequest<INLINE> {
             .checked_add(payload_len)
             .ok_or(LINUX_EINVAL)?;
         if self.overflow.is_some() {
-            let header_bytes = *wire_as_bytes(&self.header).first_chunk::<NETD_IPC_REQUEST_HEADER_SIZE>().unwrap();
-            let buf = self.overflow.as_mut().unwrap();
+            let header_bytes = *wire_as_bytes(&self.header)
+                .first_chunk::<NETD_IPC_REQUEST_HEADER_SIZE>()
+                .ok_or(LINUX_EINVAL)?;
+            let Some(buf) = self.overflow.as_mut() else {
+                return Err(LINUX_EINVAL);
+            };
             if total > buf.len() {
                 return Err(LINUX_EINVAL);
             }

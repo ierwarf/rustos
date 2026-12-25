@@ -220,7 +220,7 @@ impl Data {
             let result = results
                 .iter()
                 .find(|result| result.name == tail.name)
-                .unwrap();
+                .with_context(|| format!("missing benchmark result for tail summary {}", tail.name))?;
             let samples: Vec<_> = self
                 .samples
                 .iter()

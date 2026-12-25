@@ -691,7 +691,10 @@ impl WaylandCompositor {
         // Only acknowledge the specific edge this turn used. A publication
         // after a snapshot/callback-only turn's claim remains pending.
         if let Some(permit) = dispatch_permit {
-            let ready = self.readiness.as_ref().expect("claimed Wayland readiness");
+            let Some(ready) = self.readiness.as_ref() else {
+                diag_line("uiserver: Wayland readiness missing after claim");
+                std::process::exit(134);
+            };
             if permit.acknowledge(|| ready.rearm_sender.try_send(())).is_err() {
                 diag_line("uiserver: Wayland readiness rearm failed");
                 std::process::exit(134);
@@ -1262,28 +1265,30 @@ impl WaylandState {
                 self.pointer_button_down = true;
             }
             self.mark_dirty();
-        } else if is_left && self.moving_surface.take().is_some() {
-            self.pointer_button_down = false;
-            self.pointer_grab_serial = None;
-            let hit = self.hit_test_pointer(self.pointer_x, self.pointer_y);
-            self.update_pointer_focus(hit);
-            return true;
-        } else if is_left && self.resizing_surface.is_some() {
-            let grab = self.resizing_surface.take().expect("checked");
-            self.pointer_button_down = false;
-            self.pointer_grab_serial = None;
-            self.end_surface_resize(grab.surface_id);
-            let hit = self.hit_test_pointer(self.pointer_x, self.pointer_y);
-            self.update_pointer_focus(hit);
-            return true;
-        } else if is_left && self.drag.is_some() {
-            self.pointer_button_down = false;
-            self.pointer_grab_serial = None;
-            self.drop_drag();
-            let hit = self.hit_test_pointer(self.pointer_x, self.pointer_y);
-            self.update_pointer_focus(hit);
-            return true;
         } else if is_left {
+            if self.moving_surface.take().is_some() {
+                self.pointer_button_down = false;
+                self.pointer_grab_serial = None;
+                let hit = self.hit_test_pointer(self.pointer_x, self.pointer_y);
+                self.update_pointer_focus(hit);
+                return true;
+            }
+            if let Some(grab) = self.resizing_surface.take() {
+                self.pointer_button_down = false;
+                self.pointer_grab_serial = None;
+                self.end_surface_resize(grab.surface_id);
+                let hit = self.hit_test_pointer(self.pointer_x, self.pointer_y);
+                self.update_pointer_focus(hit);
+                return true;
+            }
+            if self.drag.is_some() {
+                self.pointer_button_down = false;
+                self.pointer_grab_serial = None;
+                self.drop_drag();
+                let hit = self.hit_test_pointer(self.pointer_x, self.pointer_y);
+                self.update_pointer_focus(hit);
+                return true;
+            }
             if !self.pointer_button_down {
                 return false;
             }

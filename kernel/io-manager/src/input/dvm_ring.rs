@@ -18,100 +18,55 @@
 // launch-created aperture, arms one MSI-X wake vector, and drains bounded
 // records only for inputd's capability-gated broker. inputd retains all input
 // policy, translation, modifier state, and client-read ownership.
+mod discovery;
+mod lifecycle;
 mod mapping;
+mod shared_control;
 
-use core::mem::{align_of, size_of};
-use core::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
-};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use driver_domain_protocol::{
-    DVM_HOST_SESSION_OBSERVATION_OFFSET, DVM_INPUT_RING_HEADER_BYTES, DvmHostSessionObservation,
-    DVM_INPUT_RING_APERTURE_BYTES, DVM_INPUT_RING_CONSUMER_OFFSET,
-    DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET, DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY,
-    DVM_INPUT_RING_FLAG_RUSTOS_READY, DVM_INPUT_RING_FLAGS_OFFSET, DVM_INPUT_RING_PRODUCER_OFFSET,
-    DVM_INPUT_RING_RECORD_BYTES, DVM_INPUT_RING_SLOT_COUNT, DvmInputRingHeader,
+    DVM_HOST_SESSION_OBSERVATION_OFFSET, DVM_INPUT_RING_APERTURE_BYTES,
+    DVM_INPUT_RING_CONSUMER_OFFSET, DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET,
+    DVM_INPUT_RING_PRODUCER_OFFSET,
+    DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY, DVM_INPUT_RING_FLAG_RUSTOS_READY,
+    DVM_INPUT_RING_RECORD_BYTES, DVM_INPUT_RING_SLOT_COUNT, DvmHostSessionObservation,
+    DvmInputRingHeader,
 };
-use crate::io::dvm_cursor::{drain_count, input_cursor_mismatch, outstanding_u64, ring_entry_start};
 use rustos_user_abi::syscall::{
     INPUTD_DVM_RECORD_BYTES, INPUTD_DVM_RECORD_FLAG_RESET, InputDvmRecordWire,
 };
 
-use crate::io::ivshmem::visit_ivshmem_devices;
-const IVSHMEM_REGISTERS_BAR: usize = 0;
-const IVSHMEM_SHARED_MEMORY_BAR: usize = 2;
-const IVSHMEM_DOORBELL_OFFSET: usize = 12;
-const INPUT_RING_MSIX_VECTOR_COUNT: u16 = 1;
-const MSIX_ENTRY_BYTES: usize = 16;
-const MSIX_ENTRY_ADDRESS_LOW_OFFSET: usize = 0;
-const MSIX_ENTRY_ADDRESS_HIGH_OFFSET: usize = 4;
-const MSIX_ENTRY_DATA_OFFSET: usize = 8;
-const MSIX_ENTRY_VECTOR_CONTROL_OFFSET: usize = 12;
-const MSIX_ENTRY_VECTOR_MASKED: u32 = 1;
+use crate::io::dvm_cursor::{drain_count, outstanding_u64, ring_entry_start};
+
+use discovery::{
+    INSTALL_REJECTED, INSTALL_REJECTION_APERTURE_CHANGED, INSTALL_REJECTION_ATTACH_BUDGET,
+    INSTALL_REJECTION_NO_DEVICE, IVSHMEM_DOORBELL_OFFSET, arm_input_ring_interrupt,
+    consume_attach_attempt, find_input_ring, no_ivshmem_device_discovered, reject_install,
+    release_mapping, report_install_rejection_once,
+};
+pub(crate) use lifecycle::withdraw_policy_consumer;
+use lifecycle::{
+    DrainGuard, claim_installed_mapping, cursor_generation_mismatch, finish_pending_lifecycle,
+    record_outstanding_high_water, report_cursor_generation_mismatch, report_mapping_claim_failure,
+    revoke,
+};
+use mapping::try_claim_drain;
+use shared_control::{
+    HeaderRejection, copy_record_volatile, load_shared_flags, load_shared_u64, read_header,
+    shared_control_publish_order, shared_control_words_are_aligned, store_shared_u64,
+    update_shared_flags, update_shared_flags_unconditional,
+};
+
 const MAX_RECORDS_PER_BROKER_TURN: u64 = 256;
-const MAX_ATTACH_ATTEMPTS_PER_BOOT: u8 = 8;
-
-/// Every shared control word is addressed through `Atomic*::from_ptr`; the
-/// encoded ring layout remains bytes-on-the-wire rather than a Rust struct.
-const fn input_ring_atomic_control_layout_is_valid() -> bool {
-    DVM_HOST_SESSION_OBSERVATION_OFFSET % align_of::<AtomicU64>() == 0
-        && DVM_HOST_SESSION_OBSERVATION_OFFSET >= DvmInputRingHeader::encoded_len()
-        && DVM_HOST_SESSION_OBSERVATION_OFFSET + size_of::<AtomicU64>() <= DVM_INPUT_RING_HEADER_BYTES as usize
-        && DVM_INPUT_RING_FLAGS_OFFSET % align_of::<AtomicU32>() == 0
-        && DVM_INPUT_RING_PRODUCER_OFFSET % align_of::<AtomicU64>() == 0
-        && DVM_INPUT_RING_CONSUMER_OFFSET % align_of::<AtomicU64>() == 0
-        && DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET % align_of::<AtomicU64>() == 0
-        && DVM_INPUT_RING_FLAGS_OFFSET + size_of::<AtomicU32>() <= DVM_INPUT_RING_PRODUCER_OFFSET
-        && DVM_INPUT_RING_PRODUCER_OFFSET + size_of::<AtomicU64>() <= DVM_INPUT_RING_CONSUMER_OFFSET
-        && DVM_INPUT_RING_CONSUMER_OFFSET + size_of::<AtomicU64>()
-            <= DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET
-        && DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET + size_of::<AtomicU64>()
-            <= DvmInputRingHeader::encoded_len()
-        && size_of::<AtomicU32>() == size_of::<u32>()
-        && size_of::<AtomicU64>() == size_of::<u64>()
-}
-
-const _: () = assert!(input_ring_atomic_control_layout_is_valid());
-
-const fn shared_control_load_order() -> Ordering {
-    // ORDERING: the one load order for shared control words (flags, producer, consumer, wake generation).
-    // Acquire pairs with L0's Release publication, so record bytes written before a producer commit are visible.
-    Ordering::Acquire
-}
-
-const fn shared_control_publish_order() -> Ordering {
-    // ORDERING: the one store order for shared control words. Release makes this side's earlier record reads
-    // and cursor retirement complete before L0's Acquire load of the word can let it reuse a slot.
-    Ordering::Release
-}
-
-const fn shared_control_update_order() -> Ordering {
-    // ORDERING: read-modify-write order for the flags word and wake generation: acquire L0's latest state and release ours.
-    Ordering::AcqRel
-}
-
-const fn shared_control_update_failure_order() -> Ordering {
-    // ORDERING: failure order of those CAS loops; only reloads the current word for the retry, nothing was stored.
-    Ordering::Acquire
-}
+/// Report only when the backlog high-water grows by a full broker turn, which
+/// bounds output to at most one line per turn-sized step of the ring.
+const OUTSTANDING_REPORT_STEP: u64 = MAX_RECORDS_PER_BROKER_TURN;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Serialize first attachment and recovery attachment. A concurrent init and
 /// inputd broker turn must never reserve two permanent MSI vectors.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
-// MSI vectors are deliberately permanent once allocated. If a discovered ring
-// fails exact MSI-X arming, retrying the same malformed topology would only
-// leak vectors; hold it fail-closed until the next boot instead.
-static INSTALL_REJECTED: AtomicBool = AtomicBool::new(false);
-static INSTALL_REJECTION: AtomicU8 = AtomicU8::new(INSTALL_REJECTION_NONE);
-static INSTALL_REJECTION_REPORTED: AtomicBool = AtomicBool::new(false);
-static DISCOVERY_REJECTION: AtomicU8 = AtomicU8::new(DISCOVERY_REJECTION_NONE);
-static DISCOVERY_IVSHMEM_CANDIDATES: AtomicUsize = AtomicUsize::new(0);
-static DISCOVERY_EXACT_APERTURES: AtomicUsize = AtomicUsize::new(0);
-static DISCOVERY_EXACT_APERTURE_START: AtomicU64 = AtomicU64::new(0);
-/// Both first attach and post-revoke recovery are bounded per boot. A missing
-/// or malformed provider must not turn every input poll into a PCI/MMIO probe.
-static ATTACH_ATTEMPTS: AtomicU8 = AtomicU8::new(0);
 /// A successful revoke may reattach only to the same launch-created PCI
 /// aperture. Its fixed leaf vector remains registered and is reused; a new
 /// exact-looking ivshmem function is not allowed to inherit that authority.
@@ -121,11 +76,8 @@ static REVERSE_DOORBELL: AtomicUsize = AtomicUsize::new(0);
 static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
 /// Admission-readiness epoch: the durable predicate behind inputd's wait for
 /// the DVM aperture to be admitted. Every event that can change the answer of
-/// `mark_policy_consumer_ready` (install commit, sticky rejection, lifecycle
-/// quiescence after revoke or withdraw, a doorbell while no aperture is
-/// installed) increments it AFTER publishing its state and BEFORE the waiter
-/// sweep, so a waiter that snapshots it before inspecting state and rechecks it
-/// after registering cannot sleep through the change.
+/// `mark_policy_consumer_ready` increments it AFTER publishing its state and
+/// BEFORE the waiter sweep.
 static ADMISSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SHARED_ADDR: AtomicUsize = AtomicUsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -145,156 +97,23 @@ static REVOKE_PENDING: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_FINISH_LOCK: AtomicBool = AtomicBool::new(false);
 static BROKER_CALLS: AtomicU64 = AtomicU64::new(0);
 static RECORDS_COPIED: AtomicU64 = AtomicU64::new(0);
-// Bounded drain observability. The host relay fails closed when the ring stays
-// full past its credit window, and total record counts cannot distinguish a
-// stalled consumer from one that is merely behind. These record how deep the
-// backlog actually got and how often a turn lost the single-flight claim, so
-// the failure is attributable without re-running with ad-hoc probes.
 static OUTSTANDING_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 static OUTSTANDING_HIGH_WATER_REPORTED: AtomicU64 = AtomicU64::new(0);
 static DRAIN_CLAIM_LOST: AtomicU64 = AtomicU64::new(0);
 static MAPPING_CLAIM_FAILURES: AtomicU64 = AtomicU64::new(0);
 static READINESS_POLLS: AtomicU64 = AtomicU64::new(0);
-/// Report only when the backlog high-water grows by a full broker turn, which
-/// bounds output to at most one line per turn-sized step of the ring.
-const OUTSTANDING_REPORT_STEP: u64 = MAX_RECORDS_PER_BROKER_TURN;
 static REVOKE_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Turns skipped because the aperture prefix was not published yet. Counted so
-/// a persistent unpublished region is visible instead of looking like an idle
-/// ring.
+/// Turns skipped because the aperture prefix was not published yet.
 static UNPUBLISHED_HEADER_TURNS: AtomicU64 = AtomicU64::new(0);
-
-const INSTALL_REJECTION_NONE: u8 = 0;
-const INSTALL_REJECTION_ATTACH_BUDGET: u8 = 1;
-const INSTALL_REJECTION_APERTURE_CHANGED: u8 = 2;
-const INSTALL_REJECTION_MSIX_CAPABILITY: u8 = 3;
-const INSTALL_REJECTION_MSIX_VECTOR_COUNT: u8 = 4;
-const INSTALL_REJECTION_MSIX_TABLE_RESOURCE: u8 = 5;
-const INSTALL_REJECTION_MSIX_TABLE_LENGTH: u8 = 6;
-const INSTALL_REJECTION_MSIX_TABLE_OFFSET: u8 = 7;
-const INSTALL_REJECTION_MSIX_TABLE_BOUNDS: u8 = 8;
-const INSTALL_REJECTION_VECTOR_ALLOCATION: u8 = 9;
-const INSTALL_REJECTION_HANDLER_REGISTRATION: u8 = 10;
-const INSTALL_REJECTION_MESSAGE: u8 = 11;
-const INSTALL_REJECTION_TABLE_MAPPING: u8 = 12;
-const INSTALL_REJECTION_DEVICE_CLAIM: u8 = 13;
-const INSTALL_REJECTION_NO_DEVICE: u8 = 14;
-
-const DISCOVERY_REJECTION_NONE: u8 = 0;
-const DISCOVERY_REJECTION_NO_IVSHMEM: u8 = 1;
-const DISCOVERY_REJECTION_SHARED_BAR: u8 = 2;
-const DISCOVERY_REJECTION_REGISTER_BAR: u8 = 3;
-const DISCOVERY_REJECTION_APERTURE_GEOMETRY: u8 = 4;
-const DISCOVERY_REJECTION_REGISTER_GEOMETRY: u8 = 5;
-const DISCOVERY_REJECTION_LENGTH: u8 = 6;
-const DISCOVERY_REJECTION_MAPPING: u8 = 7;
-const DISCOVERY_REJECTION_HEADER: u8 = 8;
-const DISCOVERY_REJECTION_REGION: u8 = 9;
-
-struct DrainGuard;
-
-impl Drop for DrainGuard {
-    fn drop(&mut self) {
-        // ORDERING: Release publishes every cursor/reset mutation before a
-        // later broker caller may become the sole drain owner.
-        mapping::release_drain(&DRAIN_IN_PROGRESS);
-        finish_pending_lifecycle();
-    }
-}
-
-struct LifecycleFinishGuard;
-
-impl LifecycleFinishGuard {
-    fn acquire() -> Self {
-        // ORDERING: AcqRel serializes lifecycle drain/withdraw/revoke finish
-        // transitions across callers without waiting on in-flight claims.
-        while LIFECYCLE_FINISH_LOCK
-            .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        Self
-    }
-}
-
-impl Drop for LifecycleFinishGuard {
-    fn drop(&mut self) {
-        // ORDERING: Release publishes all lifecycle/cursor/mapping cleanup to
-        // the next finisher.
-        LIFECYCLE_FINISH_LOCK.store(false, Ordering::Release);
-    }
-}
-
-use mapping::try_claim_drain;
-
-struct MappedInputRing {
-    device: crate::arch::pci::PciDevice,
-    resource_start: u64,
-    mapped: *mut u8,
-    header: DvmInputRingHeader,
-}
-
-/// The shared aperture address is usable only while this exact lifecycle
-/// generation holds an admitted claim. The drain owner may inspect and unmap
-/// the pointer after `finish_drain`, but ordinary broker/readiness paths must
-/// never load or dereference `SHARED_ADDR` without this guard.
-struct TransportMappingClaim<'a> {
-    lifecycle: Option<crate::transport_lifecycle::TransportClaim<'a>>,
-    generation: u64,
-    mapped: *mut u8,
-}
-
-impl TransportMappingClaim<'_> {
-    fn mapped(&self) -> *mut u8 {
-        self.mapped
-    }
-
-    fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    fn validate_current(&self) -> bool {
-        self.lifecycle
-            .as_ref()
-            .is_some_and(crate::transport_lifecycle::TransportClaim::validate_current)
-    }
-
-    fn epoch(&self) -> u64 {
-        self.lifecycle
-            .as_ref()
-            .map_or(0, crate::transport_lifecycle::TransportClaim::epoch)
-    }
-}
-
-impl Drop for TransportMappingClaim<'_> {
-    fn drop(&mut self) {
-        // Release the aperture claim before asking the transport-specific
-        // drain owner to observe zero claims and unmap the retired generation.
-        drop(self.lifecycle.take());
-        finish_pending_lifecycle();
-    }
-}
-
-fn claim_installed_mapping() -> Option<TransportMappingClaim<'static>> {
-    // The claim pins the published mapping until the wrapper's Drop runs.
-    let (lifecycle, generation, mapped) = mapping::claim_mapping(
-        &INSTALLED, &GENERATION, &SHARED_ADDR, &INPUT_LIFECYCLE,
-    )?;
-    let mapped = mapped as *mut u8;
-    Some(TransportMappingClaim {
-        lifecycle: Some(lifecycle),
-        generation,
-        mapped,
-    })
-}
 
 /// Independent L0 lifecycle observation. This path does not consume input,
 /// trust the DVM-writable network BAR, or grant/retire packet authority.
 pub(crate) fn host_session_observation() -> Option<DvmHostSessionObservation> {
     let mapping = claim_installed_mapping()?;
     let word = load_shared_u64(mapping.mapped(), DVM_HOST_SESSION_OBSERVATION_OFFSET);
-    if !mapping.validate_current() { return None; }
+    if !mapping.validate_current() {
+        return None;
+    }
     DvmHostSessionObservation::decode(word)
 }
 
@@ -341,7 +160,7 @@ fn try_install() -> bool {
         report_install_rejection_once();
         return false;
     }
-    // ORDERING: AcqRel CAS admits exactly one installer; Acquire sees the previous installer's Release unlock below,
+    // ORDERING: AcqRel admits exactly one installer; Acquire sees the previous installer's Release unlock below,
     // failure Acquire only makes this caller report not-installed.
     if INSTALLING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -396,17 +215,14 @@ fn try_install_serialized() -> bool {
         release_mapping(ring.mapped);
         return false;
     };
-    let (previous_flags, _) = update_shared_flags(ring.mapped, |flags| {
-        Some(
-            (flags & !DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY) | DVM_INPUT_RING_FLAG_RUSTOS_READY,
-        )
-    })
-    .expect("fixed input-ring flag update is unconditional");
     // ORDERING: AcqRel reads the L0-published READY state and releases this
     // RustOS-ready/policy-clear transition to the producer before activation.
     // Install requires the next policy owner to re-publish, so it clears the
     // policy bit. On a re-install that bit was set and an L0 producer is live,
     // and the relay reads the cleared window as a terminal revocation.
+    let (previous_flags, _) = update_shared_flags_unconditional(ring.mapped, |flags| {
+        (flags & !DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY) | DVM_INPUT_RING_FLAG_RUSTOS_READY
+    });
     if previous_flags & DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY != 0 {
         crate::debug::record_milestone(
             crate::debug::LogCategory::Input,
@@ -425,12 +241,9 @@ fn try_install_serialized() -> bool {
     if !activation.commit() {
         // The transport-ready bit was published above; no consumer will ever
         // drain this mapping, so withdraw it before the aperture is released.
-        let _ = update_shared_flags(ring.mapped, |flags| {
-            Some(
-                flags
-                    & !(DVM_INPUT_RING_FLAG_RUSTOS_READY
-                        | DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY),
-            )
+        let _ = update_shared_flags_unconditional(ring.mapped, |flags| {
+            flags
+                & !(DVM_INPUT_RING_FLAG_RUSTOS_READY | DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY)
         });
         // ORDERING: failed activation rolls the words back with Release; INSTALLED was never published, so no reader acts on them.
         SHARED_ADDR.store(0, Ordering::Release);
@@ -518,6 +331,8 @@ pub(crate) fn mark_policy_consumer_ready() -> bool {
         CONSUMER.store(header.producer, Ordering::Release);
         RESET_PENDING_GENERATION.store(header.generation, Ordering::Release);
     }
+    // ORDERING: AcqRel publishes the exact policy-consumer admission after
+    // the retired cursor is visible to the L0 producer.
     if update_shared_flags(mapped, |current| {
         (current & DVM_INPUT_RING_FLAG_RUSTOS_READY != 0)
             .then_some(current | DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY)
@@ -528,8 +343,6 @@ pub(crate) fn mark_policy_consumer_ready() -> bool {
         return false;
     }
     signal_input_producer();
-    // ORDERING: AcqRel publishes the exact policy-consumer admission after
-    // the retired cursor is visible to the L0 producer.
     crate::debug::record_milestone(
         crate::debug::LogCategory::Input,
         "dvm-input-policy-ready",
@@ -537,54 +350,6 @@ pub(crate) fn mark_policy_consumer_ready() -> bool {
         header.producer,
     );
     true
-}
-
-/// Withdraw inputd's policy-consumer lease without reallocating the pinned
-/// transport or MSI-X vector.
-///
-/// Process-exit cleanup invokes this after revoking inputd's service endpoint.
-/// Clearing the shared ready bit first stops new L0 admission; advancing the
-/// consumer cursor then retires records that no longer have a live semantic
-/// owner. A replacement inputd receives a generation-stamped reset barrier
-/// before it may publish policy readiness again.
-pub(crate) fn withdraw_policy_consumer() {
-    // ORDERING: Acquire pairs with the Release store of INSTALLED.
-    if !INSTALLED.load(Ordering::Acquire) {
-        publish_admission_change();
-        return;
-    }
-    let Some(mapping) = claim_installed_mapping() else {
-        publish_admission_change();
-        return;
-    };
-    let mapped = mapping.mapped();
-    let (flags, _) = update_shared_flags(mapped, |current| {
-        Some(current & !DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY)
-    })
-    .expect("fixed input-ring policy withdrawal is unconditional");
-    // ORDERING: AcqRel withdraws policy readiness before the lifecycle drain
-    // publishes its reset barrier and wakes the former policy consumer.
-    signal_input_producer();
-    let generation = mapping.generation();
-    crate::debug::record_milestone(
-        crate::debug::LogCategory::Input,
-        "dvm-input-policy-withdrawn",
-        generation,
-        u64::from(flags),
-    );
-    INPUT_LIFECYCLE.request_drain();
-    // ORDERING: the Release pending bit publishes the retired generation and
-    // shared-ready withdrawal before any quiescent finisher resets cursors.
-    WITHDRAW_PENDING.store(true, Ordering::Release);
-    RESET_PENDING_GENERATION.store(generation.max(1), Ordering::Release);
-    publish_admission_change();
-    drop(mapping);
-    wait_for_lifecycle_quiescence("policy-consumer-withdraw");
-    crate::debug::warn!(
-        input,
-        "dvm-input-ring: policy consumer withdrawn generation={}",
-        generation
-    );
 }
 
 fn admitted_policy_ready_flags(flags: u32) -> Option<u32> {
@@ -655,12 +420,6 @@ pub(crate) fn service_pending(dest: &mut [InputDvmRecordWire]) -> usize {
     };
     // ORDERING: Acquire of the software cursor, written with Release only by the sole drain owner (this turn) or the lifecycle finisher.
     let mut consumer = CONSUMER.load(Ordering::Acquire);
-    // Four independent conditions used to answer with one reason code, and the
-    // run said only "cursor-or-generation-invalid". That is the same dead end
-    // `report_invalid_header` was written to end for the header checks: a
-    // single name over several checks costs a full acceptance run per candidate
-    // and can still name none of them. Publish which one fired, with the values
-    // that made it fire, before deciding whether it is transient or terminal.
     let mismatch = cursor_generation_mismatch(&header, generation, consumer);
     if mismatch != 0 {
         report_cursor_generation_mismatch(mismatch, &header, generation, consumer);
@@ -671,9 +430,8 @@ pub(crate) fn service_pending(dest: &mut [InputDvmRecordWire]) -> usize {
     // ORDERING: the Acquire producer-cursor load in `read_header` pairs with
     // L0's Release cursor publication. No record bytes may be observed before
     // the validated cursor becomes visible.
-    // `cursor_generation_mismatch` returned 0, so the producer is not behind the
-    // consumer and at most one full ring is outstanding.
-    let Some(available) = outstanding_u64(header.producer, consumer, u64::from(DVM_INPUT_RING_SLOT_COUNT))
+    let Some(available) =
+        outstanding_u64(header.producer, consumer, u64::from(DVM_INPUT_RING_SLOT_COUNT))
     else {
         revoke("cursor-or-generation-invalid");
         RECORDS_COPIED.fetch_add(reset_written as u64, Ordering::Relaxed);
@@ -734,16 +492,7 @@ pub(crate) fn service_pending(dest: &mut [InputDvmRecordWire]) -> usize {
     if header.producer > consumer {
         // The turn is bounded to `MAX_RECORDS_PER_BROKER_TURN` and left records
         // behind. Re-arm on the backlog rather than on the producer's next
-        // interrupt: this function clears `IRQ_PENDING` on entry, so without
-        // this a consumer that fills one turn goes back to sleep holding a full
-        // ring, and drain throughput becomes one turn per interrupt regardless
-        // of how far behind it is.
-        //
-        // That is what the L0 relay was reporting: "fixed input-ring credit
-        // timeout outstanding=1279 limit=1279" after 1692 forwarded events -
-        // the outstanding count pinned exactly at the ring size, which is a
-        // consumer that stopped rather than one that is merely slow.
-        //
+        // interrupt.
         // ORDERING: Release publishes the advanced consumer cursor above before
         // a woken reader observes the pending flag.
         IRQ_PENDING.store(true, Ordering::Release);
@@ -753,11 +502,6 @@ pub(crate) fn service_pending(dest: &mut [InputDvmRecordWire]) -> usize {
 }
 
 /// Publish the consumer side of the inputd check-arm-recheck contract.
-///
-/// The waiter must already be registered before this generation is written.
-/// L0 samples it only after committing a producer cursor and rings at most
-/// once per generation. This gives batching under load without relying on a
-/// stale empty/nonempty snapshot or an interrupt for every record.
 pub(crate) fn arm_consumer_wake() -> bool {
     // ORDERING: Acquire pairs with the Release store of INSTALLED.
     if !INSTALLED.load(Ordering::Acquire) {
@@ -781,22 +525,16 @@ pub(crate) fn arm_consumer_wake() -> bool {
     // SAFETY: same mapping and alignment contract as `store_shared_u64`.
     let word = unsafe {
         AtomicU64::from_ptr(
-            mapped.add(DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET).cast::<u64>(),
+            mapped
+                .add(DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET)
+                .cast::<u64>(),
         )
     };
-    // The shared word is only ever raised (max), so a slower armer holding a
-    // smaller claimed value cannot move L0's view of the generation backwards.
-    // The publish orders the registered waiter before L0's generation read and
-    // fences the generation store before the caller's ring recheck.
     super::wake_generation::publish_armed_generation(word, next);
     true
 }
 
-/// Read-only poll recheck for the arm/recheck/commit protocol. An MSI-X edge
-/// can arrive after inputd's STATS request drained the previous batch but
-/// before the caller registers as an input waiter. Readiness must therefore
-/// include the raw producer/consumer state, not only the decoded ingress
-/// queue; otherwise that edge is lost and a finite poll can sleep forever.
+/// Read-only poll recheck for the arm/recheck/commit protocol.
 pub(crate) fn has_pending_records() -> bool {
     READINESS_POLLS.fetch_add(1, Ordering::Relaxed);
     // ORDERING: Acquire loads of the reset barrier and interrupt-pending flag pair with their Release stores
@@ -814,11 +552,8 @@ pub(crate) fn has_pending_records() -> bool {
     }
     let Some(mapping) = claim_installed_mapping() else {
         // An installed transport whose lifecycle claim cannot be taken is
-        // mid activation or drain. Reporting "nothing pending" here lets the
-        // sole consumer sleep through that transition even though records may
-        // already be committed, and no later edge is owed to it. Force a
-        // broker turn instead, exactly as the malformed-header case below
-        // does, so the authoritative path observes the exact lifecycle state.
+        // mid activation or drain. Force a broker turn so the authoritative
+        // path observes the exact lifecycle state.
         report_mapping_claim_failure();
         return true;
     };
@@ -838,63 +573,20 @@ pub(crate) fn has_pending_records() -> bool {
         || header.producer != consumer
 }
 
-/// Publishes a new backlog high-water mark at a bounded cadence.
-fn record_outstanding_high_water(available: u64) {
-    let previous = OUTSTANDING_HIGH_WATER.fetch_max(available, Ordering::Relaxed);
-    if available <= previous {
-        return;
-    }
-    let reported = OUTSTANDING_HIGH_WATER_REPORTED.load(Ordering::Relaxed);
-    if available < reported.saturating_add(OUTSTANDING_REPORT_STEP) {
-        return;
-    }
-    OUTSTANDING_HIGH_WATER_REPORTED.store(available, Ordering::Relaxed);
-    crate::debug::warn!(
-        input,
-        "dvm-input-ring: backlog high-water outstanding={} turns={} polls={} claim_lost={} mapping_claim_failed={} copied={}",
-        available,
-        BROKER_CALLS.load(Ordering::Relaxed),
-        READINESS_POLLS.load(Ordering::Relaxed),
-        DRAIN_CLAIM_LOST.load(Ordering::Relaxed),
-        MAPPING_CLAIM_FAILURES.load(Ordering::Relaxed),
-        RECORDS_COPIED.load(Ordering::Relaxed)
-    );
-}
-
-/// Publishes the exact lifecycle state that refused a readiness claim.
-///
-/// A claim failure on an installed transport is the one state in which the
-/// sole consumer can neither drain nor be owed a later edge, so it must be
-/// attributable without re-running with ad-hoc probes. Output is bounded to
-/// the first failure and then to exponentially spaced counts.
-fn report_mapping_claim_failure() {
-    let failures = MAPPING_CLAIM_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-    if failures != 1 && !failures.is_power_of_two() {
-        return;
-    }
-    crate::debug::warn!(
-        input,
-        "dvm-input-ring: readiness claim refused failures={} generation={} lifecycle_epoch={} in_flight={} installed={} polls={} turns={} copied={}",
-        failures,
-        // ORDERING: diagnostic-only snapshot; Acquire matches the Release stores of GENERATION and INSTALLED, and no decision depends on it.
-        GENERATION.load(Ordering::Acquire),
-        INPUT_LIFECYCLE.epoch(),
-        INPUT_LIFECYCLE.in_flight(),
-        INSTALLED.load(Ordering::Acquire),
-        READINESS_POLLS.load(Ordering::Relaxed),
-        BROKER_CALLS.load(Ordering::Relaxed),
-        RECORDS_COPIED.load(Ordering::Relaxed)
-    );
-}
-
 fn signal_input_producer() {
     let doorbell = REVERSE_DOORBELL.load(Ordering::Acquire);
-    if doorbell == 0 { return; }
+    if doorbell == 0 {
+        return;
+    }
     // Publish shared state before notifying the fixed peer 1, vector 0.
     fence(Ordering::SeqCst);
     // SAFETY: permanent uncached BAR0 mapping covers the doorbell register.
-    unsafe { ((doorbell as *mut u8).add(IVSHMEM_DOORBELL_OFFSET).cast::<u32>())
-        .write_volatile((1_u32 << 16).to_le()) };
+    unsafe {
+        ((doorbell as *mut u8)
+            .add(IVSHMEM_DOORBELL_OFFSET)
+            .cast::<u32>())
+        .write_volatile((1_u32 << 16).to_le())
+    };
 }
 
 fn input_ring_interrupt(_vector: u8) {
@@ -911,226 +603,6 @@ fn input_ring_interrupt(_vector: u8) {
         // A doorbell while no aperture is installed is the driver domain
         // announcing a (re)published aperture: the admission edge.
         publish_admission_change();
-    }
-}
-
-/// Numeric identity of each revoke reason, in the order they appear above.
-///
-/// The reason reached only `debug::warn!`, which the product configuration does
-/// not route to the debug transport, so a transport revocation mid-relay left
-/// no record at all. The L0 relay bailed with "RustOS revoked input-ring
-/// transport or policy-consumer readiness" and nothing on this side said which
-/// check fired.
-fn revoke_reason_code(reason: &str) -> u64 {
-    match reason {
-        "policy-ready-header-invalid" => 1,
-        "policy-ready-lifecycle-invalid" => 2,
-        "policy-ready-transport-not-ready" => 3,
-        "header-invalid" => 4,
-        "cursor-or-generation-invalid" => 5,
-        "record-offset-invalid" => 6,
-        "consumer-wake-generation-wrapped" => 7,
-        _ => 0,
-    }
-}
-
-
-/// Which of the four cursor/generation admission checks reject this snapshot.
-///
-/// Returns a bitmap rather than a bool so a caller can tell a lifecycle change
-/// apart from a stale cursor read. They are not the same kind of event: a
-/// generation change means the mapping this drain claimed is no longer the
-/// installed one, while a consumer mismatch means the shared snapshot and this
-/// CPU's cursor were read at different instants.
-fn cursor_generation_mismatch(header: &DvmInputRingHeader, generation: u64, consumer: u64) -> u64 {
-    input_cursor_mismatch(
-        header.generation,
-        header.consumer,
-        header.producer,
-        generation,
-        consumer,
-        u64::from(DVM_INPUT_RING_SLOT_COUNT),
-    )
-}
-
-/// Publishes the exact check and the exact cursors behind one revocation.
-///
-/// arg0=(mismatch bitmap, claimed generation), arg1=(header consumer delta from
-/// this CPU's cursor, outstanding record count). The deltas are published rather
-/// than the raw 64-bit cursors because the question these answer is "by how far
-/// did the two observations disagree" - a disagreement of one record is a read
-/// straddling a concurrent advance, and a large or negative one is not.
-fn report_cursor_generation_mismatch(
-    mismatch: u64,
-    header: &DvmInputRingHeader,
-    generation: u64,
-    consumer: u64,
-) {
-    let consumer_delta = header.consumer.wrapping_sub(consumer);
-    let outstanding = header.producer.wrapping_sub(consumer);
-    crate::debug::record_milestone(
-        crate::debug::LogCategory::Input,
-        "dvm-input-cursor-mismatch",
-        (mismatch << 32) | (generation & 0xffff_ffff),
-        ((consumer_delta & 0xffff_ffff) << 32) | (outstanding & 0xffff_ffff),
-    );
-}
-
-fn revoke(reason: &str) {
-    crate::debug::record_milestone(
-        crate::debug::LogCategory::Input,
-        "dvm-input-transport-revoked",
-        // ORDERING: Acquire pairs with the Release store of GENERATION at install; used only to label the revoke milestone.
-        GENERATION.load(Ordering::Acquire),
-        revoke_reason_code(reason),
-    );
-    let _finish_guard = LifecycleFinishGuard::acquire();
-    INPUT_LIFECYCLE.request_drain();
-    // ORDERING: drain closes admission before Release publishes revoke work;
-    // the generation and waiter wake follow that publication.
-    REVOKE_PENDING.store(true, Ordering::Release);
-    let generation = GENERATION.load(Ordering::Acquire).max(1);
-    RESET_PENDING_GENERATION.store(generation, Ordering::Release);
-    publish_admission_change();
-    crate::debug::warn!(
-        input,
-        "dvm-input-ring: transport drain requested reason={}",
-        reason
-    );
-    finish_pending_lifecycle_locked();
-}
-
-fn finish_pending_lifecycle() {
-    // ORDERING: Acquire observes the drain request and its generation before
-    // taking the lifecycle finish lock.
-    if !WITHDRAW_PENDING.load(Ordering::Acquire) && !REVOKE_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let _finish_guard = LifecycleFinishGuard::acquire();
-    finish_pending_lifecycle_locked();
-}
-
-fn finish_pending_lifecycle_locked() {
-    if !WITHDRAW_PENDING.load(Ordering::Acquire) && !REVOKE_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    if REVOKE_PENDING.load(Ordering::Acquire) {
-        INPUT_LIFECYCLE.request_drain();
-    }
-    mapping::finish_retirement(&INPUT_LIFECYCLE, settle_retired_mapping);
-}
-
-fn settle_retired_mapping(retired_generation: u64) {
-    if !REVOKE_PENDING.load(Ordering::Acquire) && WITHDRAW_PENDING.load(Ordering::Acquire) {
-        // ORDERING: Acquire observes the mapping and cursor state published by
-        // the final claim before retirement.
-        let mapped = SHARED_ADDR.load(Ordering::Acquire) as *mut u8;
-        let valid = if mapped.is_null() {
-            false
-        } else if let Ok(header) = read_header(mapped) {
-            // ORDERING: Acquire of the software cursor, whose Release writers are excluded after the zero-claim finish_drain.
-            let consumer = CONSUMER.load(Ordering::Acquire);
-            if header.generation == retired_generation
-                && header.consumer == consumer
-                && header.producer >= consumer
-                && header.producer.saturating_sub(consumer) <= u64::from(DVM_INPUT_RING_SLOT_COUNT)
-            {
-                // ORDERING: Release publishes withdrawal's retired cursor
-                // before reactivating the retired generation for replacement inputd.
-                store_shared_u64(
-                    mapped,
-                    DVM_INPUT_RING_CONSUMER_OFFSET,
-                    header.producer,
-                    shared_control_publish_order(),
-                );
-                // ORDERING: Release publishes the withdrawal cursor and clears the interrupt hint; the shared consumer word above was already published with Release.
-                CONSUMER.store(header.producer, Ordering::Release);
-                IRQ_PENDING.store(false, Ordering::Release);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if valid && INPUT_LIFECYCLE.activate(retired_generation) {
-            // ORDERING: Release clears WITHDRAW_PENDING only after the lifecycle
-            // is reactivated so wait_for_lifecycle_quiescence never returns with
-            // INPUT_LIFECYCLE still Revoked.
-            WITHDRAW_PENDING.store(false, Ordering::Release);
-            // The retired generation is admissible again: a replacement
-            // inputd parked on admission must re-run its claim.
-            publish_admission_change();
-            return;
-        }
-        // ORDERING: Release hands malformed withdrawal or failed reactivation to
-        // the stronger revoke branch before this finisher relinquishes ownership.
-        REVOKE_PENDING.store(true, Ordering::Release);
-    }
-    WITHDRAW_PENDING.store(false, Ordering::Release);
-    if !REVOKE_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    mapping::unpublish_mapping(&SHARED_ADDR, &INSTALLED, |mapped| {
-        retire_aperture(mapped as *mut u8, retired_generation);
-    });
-    REVOKE_PENDING.store(false, Ordering::Release);
-    publish_admission_change();
-    crate::debug::warn!(input, "dvm-input-ring: transport revoked after quiescence");
-}
-
-fn retire_aperture(mapped: *mut u8, retired_generation: u64) {
-    if !mapped.is_null() {
-        let _ = update_shared_flags(mapped, |flags| {
-            Some(
-                flags
-                    & !(DVM_INPUT_RING_FLAG_RUSTOS_READY
-                        | DVM_INPUT_RING_FLAG_POLICY_CONSUMER_READY),
-            )
-        });
-        // ORDERING: AcqRel withdraws both RustOS-owned ready bits before this
-        // mapping can be released and L0 observes a terminal revocation.
-        // The flags are published; ring the fixed peer so an L0 relay parked on
-        // its reverse eventfd (credit wait) sees the revocation now instead of
-        // at its credit deadline. The permanent BAR0 doorbell mapping is
-        // independent of the released aperture mapping.
-        signal_input_producer();
-    }
-    release_mapping(mapped);
-    IRQ_PENDING.store(false, Ordering::Release);
-    // ORDERING: Release resets the wake generation after the mapping was released, before the reset barrier below is published.
-    CONSUMER_WAKE_GENERATION.store(0, Ordering::Release);
-    // The kernel does not decode or own input/network policy. Publish a
-    // generation-stamped barrier so inputd can revoke its state and notify
-    // netd before accepting records from any replacement generation.
-    // ORDERING: Release publishes the exact retired epoch to policy consumers
-    // before their waiter wake can observe transport absence.
-    RESET_PENDING_GENERATION.store(retired_generation.max(1), Ordering::Release);
-    REVOKE_COUNT.fetch_add(1, Ordering::Relaxed);
-}
-
-fn wait_for_lifecycle_quiescence(reason: &str) {
-    const QUIESCE_TIMEOUT_NS: u64 = 2_000_000_000;
-    let started = crate::arch::clock::monotonic_nanos();
-    loop {
-        finish_pending_lifecycle();
-        // ORDERING: Acquire observes both pending-bit clear operations after
-        // the lifecycle's zero-claim finish transition.
-        if INPUT_LIFECYCLE.in_flight() == 0
-            && !WITHDRAW_PENDING.load(Ordering::Acquire)
-            && !REVOKE_PENDING.load(Ordering::Acquire)
-        {
-            return;
-        }
-        if crate::arch::clock::monotonic_nanos().saturating_sub(started) >= QUIESCE_TIMEOUT_NS {
-            panic!(
-                "DVM input lifecycle failed to quiesce reason={} generation={} in_flight={}",
-                reason,
-                INPUT_LIFECYCLE.epoch(),
-                INPUT_LIFECYCLE.in_flight()
-            );
-        }
-        core::hint::spin_loop();
     }
 }
 
@@ -1151,563 +623,18 @@ pub(crate) fn debug_snapshot() -> InputTransportDebugSnapshot {
     }
 }
 
-fn no_ivshmem_device_discovered() -> bool {
-    // ORDERING: Acquire pairs with the Release stores of the discovery diagnostics in find_input_ring, written by the same installer under INSTALLING.
-    DISCOVERY_IVSHMEM_CANDIDATES.load(Ordering::Acquire) == 0
-        && DISCOVERY_REJECTION.load(Ordering::Acquire) == DISCOVERY_REJECTION_NO_IVSHMEM
-}
-
-fn reject_install(reason: u8) {
-    // ORDERING: Release stores publish the rejection reason before the sticky rejected flag; readers Acquire the flag, then the reason.
-    INSTALL_REJECTION.store(reason, Ordering::Release);
-    INSTALL_REJECTED.store(true, Ordering::Release);
-    // A parked admission waiter must observe the sticky refusal and fail closed.
-    publish_admission_change();
-    crate::debug::warn!(
-        input,
-        "dvm-input-ring: transport rejected reason={}",
-        install_rejection_name(reason)
-    );
-}
-
-fn report_install_rejection_once() {
-    // ORDERING: AcqRel swap reports the sticky rejection once; the Acquire loads below pair with the Release stores in reject_install and find_input_ring.
-    if INSTALL_REJECTION_REPORTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    crate::debug::println_serialized(format_args!(
-        "DVM input ring rejected: reason={} discovery={} ivshmem_candidates={} exact_apertures={} aperture_start={:#x}",
-        // ORDERING: these Acquire loads pair with Release stores of the rejection and discovery diagnostics; they are report-only.
-        install_rejection_name(INSTALL_REJECTION.load(Ordering::Acquire)),
-        discovery_rejection_name(DISCOVERY_REJECTION.load(Ordering::Acquire)),
-        DISCOVERY_IVSHMEM_CANDIDATES.load(Ordering::Acquire),
-        DISCOVERY_EXACT_APERTURES.load(Ordering::Acquire),
-        // ORDERING: Acquire pairs with the Release store of the exact-aperture start in find_input_ring; report-only.
-        DISCOVERY_EXACT_APERTURE_START.load(Ordering::Acquire),
-    ));
-    crate::debug::warn!(
-        input,
-        "dvm-input-ring: persistent rejection reported to runtime"
-    );
-}
-
-fn discovery_rejection_name(reason: u8) -> &'static str {
-    match reason {
-        DISCOVERY_REJECTION_NO_IVSHMEM => "no-ivshmem-device",
-        DISCOVERY_REJECTION_SHARED_BAR => "missing-shared-memory-bar",
-        DISCOVERY_REJECTION_REGISTER_BAR => "missing-register-bar",
-        DISCOVERY_REJECTION_APERTURE_GEOMETRY => "aperture-geometry-mismatch",
-        DISCOVERY_REJECTION_REGISTER_GEOMETRY => "register-bar-geometry-mismatch",
-        DISCOVERY_REJECTION_LENGTH => "aperture-length-overflow",
-        DISCOVERY_REJECTION_MAPPING => "aperture-map-failed",
-        DISCOVERY_REJECTION_HEADER => "header-invalid",
-        DISCOVERY_REJECTION_REGION => "header-region-mismatch",
-        _ => "unknown-discovery-rejection",
-    }
-}
-
-fn install_rejection_name(reason: u8) -> &'static str {
-    match reason {
-        INSTALL_REJECTION_ATTACH_BUDGET => "attach-retry-budget-exhausted",
-        INSTALL_REJECTION_APERTURE_CHANGED => "recovery-aperture-changed",
-        INSTALL_REJECTION_MSIX_CAPABILITY => "msix-capability-missing",
-        INSTALL_REJECTION_MSIX_VECTOR_COUNT => "msix-vector-count-mismatch",
-        INSTALL_REJECTION_MSIX_TABLE_RESOURCE => "msix-table-resource-invalid",
-        INSTALL_REJECTION_MSIX_TABLE_LENGTH => "msix-table-length-overflow",
-        INSTALL_REJECTION_MSIX_TABLE_OFFSET => "msix-table-offset-overflow",
-        INSTALL_REJECTION_MSIX_TABLE_BOUNDS => "msix-table-out-of-bounds",
-        INSTALL_REJECTION_VECTOR_ALLOCATION => "msi-vector-allocation-failed",
-        INSTALL_REJECTION_HANDLER_REGISTRATION => "msi-handler-registration-failed",
-        INSTALL_REJECTION_MESSAGE => "msi-message-unavailable",
-        INSTALL_REJECTION_TABLE_MAPPING => "msix-table-map-failed",
-        INSTALL_REJECTION_DEVICE_CLAIM => "device-already-claimed",
-        INSTALL_REJECTION_NO_DEVICE => "no-ivshmem-device",
-        _ => "unknown-install-rejection",
-    }
-}
-
-fn consume_attach_attempt() -> bool {
-    // ORDERING: AcqRel bounded attach-attempt budget; the counter publishes no data, atomicity of the budget decrement is what matters.
-    ATTACH_ATTEMPTS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |attempts| {
-            if attempts >= MAX_ATTACH_ATTEMPTS_PER_BOOT {
-                return None;
-            }
-            Some(attempts + 1)
-        })
-        .is_ok()
-}
-
-fn release_mapping(mapped: *mut u8) {
-    if !mapped.is_null() {
-        crate::driver::mmio::unmap(mapped.cast());
-    }
-}
-
-const fn fixed_input_shared_bar_shape(is_io: bool, prefetchable: bool, size: u64) -> bool {
-    !is_io && prefetchable && size == DVM_INPUT_RING_APERTURE_BYTES
-}
-
-fn find_input_ring() -> Option<MappedInputRing> {
-    let mut found = None;
-    let mut ivshmem_candidates = 0_u32;
-    let mut exact_aperture_candidates = 0_u32;
-    let mut last_rejection = DISCOVERY_REJECTION_NO_IVSHMEM;
-    let mut exact_aperture_rejection = DISCOVERY_REJECTION_NONE;
-    visit_ivshmem_devices(|device| {
-        ivshmem_candidates = ivshmem_candidates.saturating_add(1);
-        let Some(resource) = device.resource(IVSHMEM_SHARED_MEMORY_BAR) else {
-            last_rejection = DISCOVERY_REJECTION_SHARED_BAR;
-            return false;
-        };
-        let Some(registers) = device.resource(IVSHMEM_REGISTERS_BAR) else {
-            last_rejection = DISCOVERY_REJECTION_REGISTER_BAR;
-            return false;
-        };
-        if !fixed_input_shared_bar_shape(resource.is_io, resource.prefetchable, resource.size) {
-            last_rejection = DISCOVERY_REJECTION_APERTURE_GEOMETRY;
-            return false;
-        }
-        exact_aperture_candidates = exact_aperture_candidates.saturating_add(1);
-        // ORDERING: Release store of the aperture start for the diagnostic report and later recovery identity check.
-        DISCOVERY_EXACT_APERTURE_START.store(resource.start, Ordering::Release);
-        if registers.is_io || registers.size < (IVSHMEM_DOORBELL_OFFSET + size_of::<u32>()) as u64 {
-            last_rejection = DISCOVERY_REJECTION_REGISTER_GEOMETRY;
-            exact_aperture_rejection = last_rejection;
-            return false;
-        }
-        let Ok(resource_len) = usize::try_from(resource.size) else {
-            last_rejection = DISCOVERY_REJECTION_LENGTH;
-            exact_aperture_rejection = last_rejection;
-            return false;
-        };
-        // The L0 producer maps the launch-owned file as ordinary shared RAM.
-        // Match it with WB here: this ring uses acquire/release atomics, not a
-        // write-mostly framebuffer contract.
-        let mapped =
-            crate::driver::mmio::map_shared_write_back(resource.start, resource_len).cast::<u8>();
-        if mapped.is_null() {
-            last_rejection = DISCOVERY_REJECTION_MAPPING;
-            exact_aperture_rejection = last_rejection;
-            return false;
-        }
-        if !shared_control_words_are_aligned(mapped) {
-            release_mapping(mapped);
-            last_rejection = DISCOVERY_REJECTION_MAPPING;
-            exact_aperture_rejection = last_rejection;
-            return false;
-        }
-        let Ok(header) = read_header(mapped) else {
-            release_mapping(mapped);
-            last_rejection = DISCOVERY_REJECTION_HEADER;
-            exact_aperture_rejection = last_rejection;
-            return false;
-        };
-        if header.region_bytes != resource.size {
-            release_mapping(mapped);
-            last_rejection = DISCOVERY_REJECTION_REGION;
-            exact_aperture_rejection = last_rejection;
-            return false;
-        }
-        found = Some(MappedInputRing {
-            device,
-            resource_start: resource.start,
-            mapped,
-            header,
-        });
-        true
-    });
-    if found.is_none() {
-        let rejection = if exact_aperture_candidates == 0 {
-            last_rejection
-        } else {
-            exact_aperture_rejection
-        };
-        // ORDERING: Release stores of the discovery diagnostics, read with Acquire by report_install_rejection_once; report-only.
-        DISCOVERY_REJECTION.store(rejection, Ordering::Release);
-        DISCOVERY_IVSHMEM_CANDIDATES.store(ivshmem_candidates as usize, Ordering::Release);
-        DISCOVERY_EXACT_APERTURES.store(exact_aperture_candidates as usize, Ordering::Release);
-        crate::debug::warn!(
-            input,
-            "DVM input ring unavailable: ivshmem_candidates={} exact_apertures={} reason={}",
-            ivshmem_candidates,
-            exact_aperture_candidates,
-            discovery_rejection_name(rejection),
-        );
-    }
-    found
-}
-
-/// Why a header read did not yield a usable header.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HeaderRejection {
-    /// The aperture has not published its immutable prefix yet. Skip the turn.
-    Unpublished,
-    /// The header is present and wrong. Revoke.
-    Invalid,
-}
-
-fn read_header(mapped: *const u8) -> Result<DvmInputRingHeader, HeaderRejection> {
-    let mut bytes = [0_u8; DvmInputRingHeader::encoded_len()];
-    copy_immutable_header_bytes(mapped, &mut bytes);
-    if header_is_unpublished(&bytes) {
-        return Err(HeaderRejection::Unpublished);
-    }
-    // The mutable control words have independent atomic owners. Copying them
-    // bytewise would be a non-atomic race with a valid cursor/ready update.
-    write_control_words_to_header_bytes(mapped, &mut bytes);
-    // Geometry is immutable for the boot, but the two cursors are independent
-    // concurrent writers. Atomic consumer-before-producer loads preserve the
-    // monotonic cursor invariant without a torn byte snapshot.
-    let Some(header) = DvmInputRingHeader::decode(&bytes) else {
-        report_invalid_header(mapped, &bytes);
-        return Err(HeaderRejection::Invalid);
-    };
-    // Read the consumer first. `is_valid` requires `producer >= consumer`, and
-    // the pair cannot be sampled atomically: L0 advances the producer while a
-    // lifecycle retire on another CPU advances the consumer. Sampling the
-    // producer first admits the window where the consumer moves past the
-    // already-read producer, which `is_valid` cannot distinguish from a corrupt
-    // header - and the caller answers a corrupt header by revoking the whole
-    // transport. At 8 vCPU that fired mid-relay after about 140 events, clearing
-    // both ready bits, and the L0 relay failed the FPS proof with
-    // "RustOS revoked input-ring transport or policy-consumer readiness".
-    //
-    // In this order the invariant holds by construction rather than by luck.
-    // Both cursors advance monotonically, so a producer read strictly after a
-    // consumer read is at least the producer value that bounded that consumer,
-    // which is at least the consumer itself. The outstanding bound survives the
-    // same way: L0 admits at most a full ring beyond whatever consumer it last
-    // observed, and that observation cannot be newer than this one.
-    if header.is_valid() {
-        Ok(header)
-    } else {
-        report_invalid_header(mapped, &bytes);
-        Err(HeaderRejection::Invalid)
-    }
-}
-
-/// Publishes which admission check rejected a header before the caller answers
-/// by revoking the transport.
-///
-/// The revoke reason said only `header-invalid`, which covers a magic, version,
-/// geometry, padding, flag, and generation check across a snapshot read
-/// byte-by-byte while other CPUs write some of those fields. Two candidate
-/// explanations were each worth a full 90-second acceptance run and neither was
-/// it. The failing field is cheap to publish and ends the guessing.
-/// Whether the header is unpublished rather than corrupt.
-///
-/// The magic is written once by L0 when it creates the aperture and never
-/// changes, so an all-zero magic is not a damaged header - it is a region whose
-/// publication this read got in front of. The field-level rejection record
-/// distinguished the two: `arg1=0x5f` failed magic, version, header size, slot
-/// count, record size, and region size together while the padding-must-be-zero
-/// check passed and a re-read of flags and generation returned 0x7 and 1. Only
-/// an all-zero prefix produces that combination.
-///
-/// Revoking on it is the transient-as-terminal defect again, and an expensive
-/// one: revocation clears both ready bits and retires every undelivered record,
-/// which is what the L0 relay reports as
-/// "RustOS revoked input-ring transport or policy-consumer readiness".
-fn header_is_unpublished(bytes: &[u8]) -> bool {
-    bytes.len() >= 8 && bytes[0..8].iter().all(|byte| *byte == 0)
-}
-
-fn report_invalid_header(mapped: *const u8, bytes: &[u8]) {
-    let flags = load_shared_flags(mapped);
-    let generation = read_immutable_u64(mapped, 56);
-    let region_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or_default());
-    let mut checks = 0_u64;
-    let mut set = |ok: bool, bit: u32| {
-        if !ok {
-            checks |= 1 << bit;
-        }
-    };
-    set(
-        bytes[0..8] == driver_domain_protocol::DVM_INPUT_RING_MAGIC,
-        0,
-    );
-    set(
-        u32::from_le_bytes(bytes[8..12].try_into().unwrap_or_default())
-            == driver_domain_protocol::DVM_INPUT_RING_VERSION,
-        1,
-    );
-    set(
-        u32::from_le_bytes(bytes[12..16].try_into().unwrap_or_default())
-            == driver_domain_protocol::DVM_INPUT_RING_HEADER_BYTES,
-        2,
-    );
-    set(
-        u32::from_le_bytes(bytes[24..28].try_into().unwrap_or_default())
-            == DVM_INPUT_RING_SLOT_COUNT,
-        3,
-    );
-    set(
-        u32::from_le_bytes(bytes[28..32].try_into().unwrap_or_default())
-            == DVM_INPUT_RING_RECORD_BYTES as u32,
-        4,
-    );
-    set(bytes[36..56].iter().all(|byte| *byte == 0), 5);
-    set(
-        region_bytes >= driver_domain_protocol::DVM_INPUT_RING_MIN_REGION_BYTES
-            && region_bytes <= DVM_INPUT_RING_APERTURE_BYTES,
-        6,
-    );
-    set(
-        flags & !driver_domain_protocol::DVM_INPUT_RING_KNOWN_FLAGS == 0,
-        7,
-    );
-    set(
-        flags & driver_domain_protocol::DVM_INPUT_RING_FLAG_READY != 0,
-        8,
-    );
-    set(generation != 0, 9);
-    crate::debug::record_milestone(
-        crate::debug::LogCategory::Input,
-        "dvm-input-header-rejected",
-        (u64::from(flags) << 32) | (generation & 0xffff_ffff),
-        checks,
-    );
-}
-
-fn arm_input_ring_interrupt(device: crate::arch::pci::PciDevice) -> Result<(), u8> {
-    let registers = device.resource(IVSHMEM_REGISTERS_BAR).ok_or(INSTALL_REJECTION_DEVICE_CLAIM)?;
-    let register_len = usize::try_from(registers.size).map_err(|_| INSTALL_REJECTION_DEVICE_CLAIM)?;
-    // Claim the function before the first configuration write; this transport
-    // owns its ivshmem function outright for the rest of the boot.
-    let attach = crate::arch::pci::attach(device, crate::arch::pci::PciAttachMode::Exclusive)
-        .ok_or(INSTALL_REJECTION_DEVICE_CLAIM)?;
-    let capability = device
-        .msix_capability()
-        .ok_or(INSTALL_REJECTION_MSIX_CAPABILITY)?;
-    if capability.table_entries() != INPUT_RING_MSIX_VECTOR_COUNT {
-        return Err(INSTALL_REJECTION_MSIX_VECTOR_COUNT);
-    }
-    let table_resource = capability
-        .table_resource(device)
-        .ok_or(INSTALL_REJECTION_MSIX_TABLE_RESOURCE)?;
-    let table_len =
-        usize::try_from(table_resource.size).map_err(|_| INSTALL_REJECTION_MSIX_TABLE_LENGTH)?;
-    let table_offset = usize::try_from(capability.table_offset())
-        .map_err(|_| INSTALL_REJECTION_MSIX_TABLE_OFFSET)?;
-    if table_offset
-        .checked_add(MSIX_ENTRY_BYTES)
-        .is_none_or(|end| end > table_len)
-    {
-        return Err(INSTALL_REJECTION_MSIX_TABLE_BOUNDS);
-    }
-    capability.set_function_masked(&attach, true);
-    capability.set_enabled(&attach, false);
-    let mut vector_lease =
-        crate::arch::msi::MsiVectorLease::allocate().ok_or(INSTALL_REJECTION_VECTOR_ALLOCATION)?;
-    if !vector_lease.register_handler(input_ring_interrupt) {
-        return Err(INSTALL_REJECTION_HANDLER_REGISTRATION);
-    }
-    let message = vector_lease.message().ok_or(INSTALL_REJECTION_MESSAGE)?;
-    let table = crate::driver::mmio::map_uncached(table_resource.start, table_len).cast::<u8>();
-    if table.is_null() {
-        return Err(INSTALL_REJECTION_TABLE_MAPPING);
-    }
-    // SAFETY: `table` maps `table_len` bytes of uncached MSI-X table and table_offset + MSIX_ENTRY_BYTES <= table_len was
-    // checked above; the entry offsets are 4-byte aligned, volatile MMIO, and the mapping outlives the block.
-    unsafe {
-        program_msix_entry(table.add(table_offset), message);
-        // ORDERING: SeqCst fence completes programming the entry before it is unmasked.
-        fence(Ordering::SeqCst);
-        table
-            .add(table_offset + MSIX_ENTRY_VECTOR_CONTROL_OFFSET)
-            .cast::<u32>()
-            .write_volatile(0);
-    }
-    // ORDERING: SeqCst fence completes the unmask before MSI-X is enabled in PCI config space.
-    fence(Ordering::SeqCst);
-    let doorbell = crate::driver::mmio::map_uncached(registers.start, register_len).cast::<u8>();
-    if doorbell.is_null() {
-        crate::driver::mmio::unmap(table.cast());
-        return Err(INSTALL_REJECTION_TABLE_MAPPING);
-    }
-    // Permanent mapping accompanies the permanent device and vector leases.
-    REVERSE_DOORBELL.store(doorbell as usize, Ordering::Release);
-    capability.set_enabled(&attach, true);
-    capability.set_function_masked(&attach, false);
-    crate::driver::mmio::unmap(table.cast());
-    vector_lease.commit().retain_permanent();
-    attach.retain_permanent();
-    Ok(())
-}
-
-unsafe fn program_msix_entry(entry: *mut u8, message: crate::arch::msi::MsiMessage) {
-    // SAFETY: `entry` is a 16-byte, 4-byte aligned MSI-X table entry in uncached MMIO (see the call site's bounds check).
-    unsafe {
-        entry
-            .add(MSIX_ENTRY_VECTOR_CONTROL_OFFSET)
-            .cast::<u32>()
-            .write_volatile(MSIX_ENTRY_VECTOR_MASKED.to_le());
-        entry
-            .add(MSIX_ENTRY_ADDRESS_LOW_OFFSET)
-            .cast::<u32>()
-            .write_volatile((message.address as u32).to_le());
-        entry
-            .add(MSIX_ENTRY_ADDRESS_HIGH_OFFSET)
-            .cast::<u32>()
-            .write_volatile(((message.address >> 32) as u32).to_le());
-        entry
-            .add(MSIX_ENTRY_DATA_OFFSET)
-            .cast::<u32>()
-            .write_volatile(message.data.to_le());
-    }
-}
-
-fn shared_control_words_are_aligned(base: *const u8) -> bool {
-    let base = base as usize;
-    base != 0
-        && base
-            .checked_add(DVM_INPUT_RING_FLAGS_OFFSET)
-            .is_some_and(|address| address % align_of::<AtomicU32>() == 0)
-        && base
-            .checked_add(DVM_INPUT_RING_PRODUCER_OFFSET)
-            .is_some_and(|address| address % align_of::<AtomicU64>() == 0)
-        && base
-            .checked_add(DVM_INPUT_RING_CONSUMER_OFFSET)
-            .is_some_and(|address| address % align_of::<AtomicU64>() == 0)
-        && base
-            .checked_add(DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET)
-            .is_some_and(|address| address % align_of::<AtomicU64>() == 0)
-}
-
-fn load_shared_flags(base: *const u8) -> u32 {
-    load_shared_u32(base, DVM_INPUT_RING_FLAGS_OFFSET)
-}
-
-fn load_shared_u32(base: *const u8, offset: usize) -> u32 {
-    debug_assert!(shared_control_words_are_aligned(base));
-    // SAFETY: install admits a page-aligned WB mapping and the checked fixed
-    // offset is aligned for `AtomicU32`. This temporary reference names only
-    // the atomic control word; all concurrent accesses use these atomic helpers.
-    let word = unsafe { AtomicU32::from_ptr(base.cast_mut().add(offset).cast::<u32>()) };
-    u32::from_le(word.load(shared_control_load_order()))
-}
-
-fn load_shared_u64(base: *const u8, offset: usize) -> u64 {
-    debug_assert!(shared_control_words_are_aligned(base));
-    // SAFETY: install admits a page-aligned WB mapping and the checked fixed
-    // offset is aligned for `AtomicU64`. This temporary reference names only
-    // the atomic control word; all concurrent accesses use these atomic helpers.
-    let word = unsafe { AtomicU64::from_ptr(base.cast_mut().add(offset).cast::<u64>()) };
-    u64::from_le(word.load(shared_control_load_order()))
-}
-
-fn store_shared_u64(base: *mut u8, offset: usize, value: u64, ordering: Ordering) {
-    debug_assert!(shared_control_words_are_aligned(base));
-    // SAFETY: install admits a page-aligned WB mapping and the checked fixed
-    // offset is aligned for `AtomicU64`. This temporary reference names only
-    // the atomic control word; all concurrent accesses use these atomic helpers.
-    let word = unsafe { AtomicU64::from_ptr(base.add(offset).cast::<u64>()) };
-    word.store(value.to_le(), ordering);
-}
-
-fn update_shared_flags(
-    base: *mut u8,
-    mut update: impl FnMut(u32) -> Option<u32>,
-) -> Option<(u32, u32)> {
-    debug_assert!(shared_control_words_are_aligned(base));
-    // SAFETY: install admits a page-aligned WB mapping and the checked fixed
-    // offset is aligned for `AtomicU32`. This temporary reference names only
-    // the atomic control word; all concurrent accesses use these atomic helpers.
-    let word = unsafe { AtomicU32::from_ptr(base.add(DVM_INPUT_RING_FLAGS_OFFSET).cast::<u32>()) };
-    let mut observed = word.load(shared_control_load_order());
-    loop {
-        let previous = u32::from_le(observed);
-        let next = update(previous)?;
-        match word.compare_exchange_weak(
-            observed,
-            next.to_le(),
-            shared_control_update_order(),
-            shared_control_update_failure_order(),
-        ) {
-            Ok(_) => return Some((previous, next)),
-            Err(current) => observed = current,
-        }
-    }
-}
-
-fn copy_immutable_header_bytes(mapped: *const u8, bytes: &mut [u8]) {
-    for range in [
-        0..DVM_INPUT_RING_FLAGS_OFFSET,
-        DVM_INPUT_RING_FLAGS_OFFSET + size_of::<u32>()..DVM_INPUT_RING_PRODUCER_OFFSET,
-        DVM_INPUT_RING_PRODUCER_OFFSET + size_of::<u64>()..DVM_INPUT_RING_CONSUMER_OFFSET,
-        DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET + size_of::<u64>()..bytes.len(),
-    ] {
-        for index in range {
-            // SAFETY: `read_header` is called only for an admitted fixed-size
-            // mapping, and these ranges exclude every concurrently mutable word.
-            bytes[index] = unsafe { mapped.add(index).read_volatile() };
-        }
-    }
-}
-
-fn write_control_words_to_header_bytes(mapped: *const u8, bytes: &mut [u8]) {
-    let flags = load_shared_flags(mapped);
-    // ORDERING: consumer first, then producer, makes the monotonic ring bound
-    // valid for this non-atomic composite snapshot.
-    let consumer = load_shared_u64(mapped, DVM_INPUT_RING_CONSUMER_OFFSET);
-    let producer = load_shared_u64(mapped, DVM_INPUT_RING_PRODUCER_OFFSET);
-    let wake_generation = load_shared_u64(mapped, DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET);
-    bytes[DVM_INPUT_RING_FLAGS_OFFSET..DVM_INPUT_RING_FLAGS_OFFSET + size_of::<u32>()]
-        .copy_from_slice(&flags.to_le_bytes());
-    bytes[DVM_INPUT_RING_PRODUCER_OFFSET..DVM_INPUT_RING_PRODUCER_OFFSET + size_of::<u64>()]
-        .copy_from_slice(&producer.to_le_bytes());
-    bytes[DVM_INPUT_RING_CONSUMER_OFFSET..DVM_INPUT_RING_CONSUMER_OFFSET + size_of::<u64>()]
-        .copy_from_slice(&consumer.to_le_bytes());
-    bytes[DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET
-        ..DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET + size_of::<u64>()]
-        .copy_from_slice(&wake_generation.to_le_bytes());
-}
-
-/// Copy one committed ring record out of shared memory exactly once.
-///
-/// Uses naturally aligned 8-byte volatile loads when the slot is 8-aligned
-/// (the fixed layout guarantees it for a page-aligned aperture) and falls back
-/// to byte loads otherwise. The copy is then the only view of the record; inputd
-/// validates it, so a concurrent L0 rewrite cannot be observed twice.
-///
-/// # Safety
-/// `base.add(offset)..+DVM_INPUT_RING_RECORD_BYTES` must lie inside a live
-/// mapping that stays valid for the call.
-unsafe fn copy_record_volatile(base: *const u8, offset: usize) -> [u8; DVM_INPUT_RING_RECORD_BYTES] {
-    let mut record = [0_u8; DVM_INPUT_RING_RECORD_BYTES];
-    let start = base as usize + offset;
-    if start % align_of::<u64>() == 0 && DVM_INPUT_RING_RECORD_BYTES % size_of::<u64>() == 0 {
-        for (index, chunk) in record.chunks_exact_mut(size_of::<u64>()).enumerate() {
-            // SAFETY: caller contract bounds the record; `start` is 8-aligned and each chunk advances by 8.
-            let word = unsafe {
-                base.add(offset + index * size_of::<u64>())
-                    .cast::<u64>()
-                    .read_volatile()
-            };
-            chunk.copy_from_slice(&word.to_ne_bytes());
-        }
-    } else {
-        for (index, byte) in record.iter_mut().enumerate() {
-            // SAFETY: caller contract bounds the record.
-            *byte = unsafe { base.add(offset + index).read_volatile() };
-        }
-    }
-    record
-}
-
-fn read_immutable_u64(base: *const u8, offset: usize) -> u64 {
-    let mut bytes = [0_u8; size_of::<u64>()];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        // SAFETY: generation is immutable after L0 initializes the admitted
-        // aperture; callers use this only for header diagnostics.
-        *byte = unsafe { base.add(offset + index).read_volatile() };
-    }
-    u64::from_le_bytes(bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::discovery::{
+        DISCOVERY_IVSHMEM_CANDIDATES, DISCOVERY_REJECTION, DISCOVERY_REJECTION_HEADER,
+        DISCOVERY_REJECTION_NO_IVSHMEM, INSTALL_REJECTION, INSTALL_REJECTION_NONE,
+        fixed_input_shared_bar_shape, install_rejection_name,
+    };
+    use super::shared_control::{
+        input_ring_atomic_control_layout_is_valid, shared_control_load_order,
+        shared_control_publish_order, shared_control_update_failure_order,
+        shared_control_update_order,
+    };
     use super::*;
 
     /// `service_pending` addresses records through `ring_entry_start` (the Kani-proved
@@ -1811,10 +738,26 @@ mod tests {
         // request/reactivation, rejection and the not-installed doorbell are
         // the producer edges; a bare wake sweep without the epoch would be a
         // lost wake for a waiter that snapshotted before the change.
-        let production = include_str!("dvm_ring.rs");
-        let production = production.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(!production.contains("super::wait_queue::wake_input_waiters();\n    crate::debug::warn!(input, \"dvm-input-ring: transport revoked"));
-        assert!(production.matches("publish_admission_change();").count() >= 8);
+        let parts = [
+            include_str!("dvm_ring.rs")
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap(),
+            include_str!("dvm_ring/lifecycle.rs"),
+            include_str!("dvm_ring/discovery.rs"),
+        ];
+        assert!(parts.iter().all(|part| {
+            !part.contains(
+                "super::wait_queue::wake_input_waiters();\n    crate::debug::warn!(input, \"dvm-input-ring: transport revoked",
+            )
+        }));
+        assert!(
+            parts
+                .iter()
+                .map(|part| part.matches("publish_admission_change();").count())
+                .sum::<usize>()
+                >= 8
+        );
     }
 
     #[test]
@@ -1885,17 +828,22 @@ mod tests {
             (7, 3, 11)
         );
 
-        let production = include_str!("dvm_ring.rs")
+        let control = include_str!("dvm_ring/shared_control.rs");
+        let hub = include_str!("dvm_ring.rs")
             .split_once("#[cfg(test)]")
             .expect("input-ring tests remain below production")
             .0;
-        assert!(production.contains("AtomicU32::from_ptr"));
-        assert!(production.contains("AtomicU64::from_ptr"));
-        assert!(production.contains("fn write_control_words_to_header_bytes"));
-        assert!(!production.contains(".write_volatile(consumer.to_le())"));
-        assert!(!production.contains(
-            "DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET)\n            .cast::<u64>()"
-        ));
+        let lifecycle = include_str!("dvm_ring/lifecycle.rs");
+        let discovery = include_str!("dvm_ring/discovery.rs");
+        assert!(control.contains("AtomicU32::from_ptr"));
+        assert!(control.contains("AtomicU64::from_ptr"));
+        assert!(control.contains("fn write_control_words_to_header_bytes"));
+        for part in [control, hub, lifecycle, discovery] {
+            assert!(!part.contains(".write_volatile(consumer.to_le())"));
+            assert!(!part.contains(
+                "DVM_INPUT_RING_CONSUMER_WAKE_GENERATION_OFFSET)\n            .cast::<u64>()"
+            ));
+        }
     }
 
     #[test]
@@ -1927,15 +875,23 @@ mod tests {
             DVM_INPUT_RING_APERTURE_BYTES
         ));
 
-        let production = include_str!("dvm_ring.rs")
+        let discovery = include_str!("dvm_ring/discovery.rs");
+        let hub = include_str!("dvm_ring.rs")
             .split_once("#[cfg(test)]")
             .expect("input-ring tests must remain below production")
             .0;
+        let lifecycle = include_str!("dvm_ring/lifecycle.rs");
+        let control = include_str!("dvm_ring/shared_control.rs");
         assert_eq!(
-            production.matches("mmio::map_shared_write_back(").count(),
+            [discovery, hub, lifecycle, control]
+                .iter()
+                .map(|part| part.matches("mmio::map_shared_write_back(").count())
+                .sum::<usize>(),
             1
         );
-        assert!(!production.contains("mmio::map_write_combining(resource.start, resource_len)"));
+        for part in [discovery, hub, lifecycle, control] {
+            assert!(!part.contains("mmio::map_write_combining(resource.start, resource_len)"));
+        }
     }
 
     #[test]
@@ -2026,8 +982,8 @@ mod tests {
         INPUT_LIFECYCLE.request_drain();
         WITHDRAW_PENDING.store(true, Ordering::Release);
         let mut doorbell_registers = [0_u32; 8];
-        let saved_doorbell = REVERSE_DOORBELL
-            .swap(doorbell_registers.as_mut_ptr() as usize, Ordering::AcqRel);
+        let saved_doorbell =
+            REVERSE_DOORBELL.swap(doorbell_registers.as_mut_ptr() as usize, Ordering::AcqRel);
         finish_pending_lifecycle();
         REVERSE_DOORBELL.store(saved_doorbell, Ordering::Release);
         assert_eq!(

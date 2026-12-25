@@ -202,7 +202,13 @@ impl RootJoin {
             publication.matches(self.key.member, self.key.generation),
             "root Join lacks actual ticket publication receipt"
         );
-        cell(self.handle).expect("root process row lost").with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::root_membership: root process row lost during finish (handle={:?})",
+                self.handle
+            );
+        };
+        row.with(|s| {
             assert!(
                 self.exact(s)
                     && self.key.registered
@@ -233,7 +239,13 @@ impl Drop for RootJoin {
         // A newly visible process cannot be made ownerless by dropping its
         // unregistered producer. No Class54 leaf crosses ledger reset/poison.
         let visible_birth = self.spawn_key.is_some() && retained.is_some();
-        cell(self.handle).expect("root process row lost").with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::root_membership: root process row lost during drop (handle={:?})",
+                self.handle
+            );
+        };
+        row.with(|s| {
             assert!(self.exact(s), "root Join rollback lost constructor");
             if self.key.registered || visible_birth {
                 assert!(s.root_process.is_none());

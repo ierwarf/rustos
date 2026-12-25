@@ -65,7 +65,10 @@ pub(in crate::multitask) struct Receipt {
 }
 
 fn enqueue(work: Work) -> Result<Receipt, Work> {
-    let slot = work.reservation.as_ref().unwrap().ticket().slot();
+    let Some(reservation) = work.reservation.as_ref() else {
+        panic!("scheduler::thread_creation::work: missing reservation during enqueue");
+    };
+    let slot = reservation.ticket().slot();
     let receipt = enqueue_into(slot, &mut task_table::get(slot).creation_work.lock(), work)?;
     // A user creator can only yield and poll; the housekeeping Executor is what
     // materializes the row. Wake it now (after the row leaf is released)
@@ -74,7 +77,9 @@ fn enqueue(work: Work) -> Result<Receipt, Work> {
     Ok(receipt)
 }
 fn enqueue_into(slot: usize, row: &mut Row, work: Work) -> Result<Receipt, Work> {
-    let r = work.reservation.as_ref().unwrap();
+    let Some(r) = work.reservation.as_ref() else {
+        panic!("scheduler::thread_creation::work: missing reservation during enqueue_into (slot={slot})");
+    };
     let id = r.ticket().task_id();
     if !matches!(row.phase, Phase::Vacant | Phase::Complete) || row.work.is_some() {
         return Err(work);
@@ -125,7 +130,10 @@ pub(in crate::multitask) fn submit(
         Err(mut work) => {
             // The reserved slot's previous producer row has not drained, so the
             // slot is not yet usable for a new thread.
-            cancel_owned(work.reservation.take().unwrap(), &preemption);
+            let Some(reservation) = work.reservation.take() else {
+                panic!("scheduler::thread_creation::work: missing reservation during cancel (slot={slot})");
+            };
+            cancel_owned(reservation, &preemption);
             Err(SpawnTaskError::NoFreeTaskSlot)
         }
     }
@@ -195,8 +203,9 @@ fn claim_next(executor: &Executor) -> Option<Claim<'_>> {
             id: row.id,
             nonce: row.nonce,
         };
-        let work = row.work.take()
-            .expect("pending producer lost actual capsule");
+        let Some(work) = row.work.take() else {
+            panic!("scheduler::thread_creation::work: pending producer lost actual capsule");
+        };
         row.phase = Phase::Executing;
         return Some(Claim {
             executor,
@@ -220,9 +229,13 @@ fn with_current_mm<R>(r: &Reservation, state_root: u64, f: impl FnOnce() -> R) -
 impl Claim<'_> {
     fn complete(mut self) {
         self.executor.assert_current();
-        let work = self.work.as_mut().unwrap();
+        let Some(work) = self.work.as_mut() else {
+            panic!("scheduler::thread_creation::work: missing work capsule during complete");
+        };
         let creator_id = work.reservation.as_ref().map_or(0, |r| r.parent.1);
-        let r = work.reservation.as_ref().unwrap();
+        let Some(r) = work.reservation.as_ref() else {
+            panic!("scheduler::thread_creation::work: missing reservation during complete");
+        };
         let materialized = if let Some(thread) = work.bootstrap.windows_thread_state {
             process_table::with_process_state_mut(r.handle, |_, state| {
                 let root = state.address_space().root_phys().as_u64();
@@ -241,7 +254,9 @@ impl Claim<'_> {
             true
         };
         self.executor.assert_current();
-        let r = work.reservation.take().unwrap();
+        let Some(r) = work.reservation.take() else {
+            panic!("scheduler::thread_creation::work: missing reservation during completion take");
+        };
         let outcome = if materialized {
             commit(r,
                 work.bootstrap.clone(),

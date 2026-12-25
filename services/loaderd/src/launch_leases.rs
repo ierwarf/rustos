@@ -37,19 +37,23 @@ impl<T, const N: usize> LaunchLeases<T, N> {
         Ok(id)
     }
     fn index(&self, id: u64, owner: (u64, u64), end_ns: u64) -> Result<usize, LeaseError> {
-        let index = self.slots.iter().position(|e| e.as_ref().is_some_and(|e| e.id == id)).ok_or(LeaseError::Unknown)?;
-        let e = self.slots[index].as_ref().unwrap();
+        let (index, e) = self
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| slot.as_ref().filter(|e| e.id == id).map(|e| (i, e)))
+            .ok_or(LeaseError::Unknown)?;
         if e.owner != owner { return Err(LeaseError::Owner); }
         if e.end_ns != end_ns { return Err(LeaseError::Lease); }
         Ok(index)
     }
     pub fn get_mut(&mut self, id: u64, owner: (u64, u64), end_ns: u64) -> Result<&mut T, LeaseError> {
         let i = self.index(id, owner, end_ns)?;
-        Ok(&mut self.slots[i].as_mut().unwrap().value)
+        self.slots[i].as_mut().map(|e| &mut e.value).ok_or(LeaseError::Unknown)
     }
     pub fn take(&mut self, id: u64, owner: (u64, u64), end_ns: u64) -> Result<Entry<T>, LeaseError> {
         let i = self.index(id, owner, end_ns)?;
-        Ok(self.slots[i].take().unwrap())
+        self.slots[i].take().ok_or(LeaseError::Unknown)
     }
     /// Claims a prepared result only for the exact original sender and lease.
     /// An early POLL observes pending without taking custody or renewing it.
@@ -61,7 +65,10 @@ impl<T, const N: usize> LaunchLeases<T, N> {
         ready: impl FnOnce(&T) -> bool,
     ) -> Result<Option<Entry<T>>, LeaseError> {
         let i = self.index(id, owner, end_ns)?;
-        if ready(&self.slots[i].as_ref().unwrap().value) {
+        let Some(entry) = self.slots[i].as_ref() else {
+            return Err(LeaseError::Unknown);
+        };
+        if ready(&entry.value) {
             Ok(self.slots[i].take())
         } else {
             Ok(None)

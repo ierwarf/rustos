@@ -40,7 +40,10 @@ impl PinnedFrameReader {
             // writers/claims cannot mutate it while this registration is retained.
             let guard = unsafe { core::slice::from_raw_parts(pointer.as_ptr(), super::super::TASK_STACK_GUARD_BYTES) };
             Some(guard.chunks_exact(core::mem::size_of::<u64>()).all(|word| {
-                u64::from_ne_bytes(word.try_into().expect("exact canary word")) == super::super::STACK_CANARY_WORD
+                let Ok(bytes) = <[u8; 8]>::try_from(word) else {
+                    panic!("scheduler::stack_resources::frame_readers: invalid canary word width {}", word.len());
+                };
+                u64::from_ne_bytes(bytes) == super::super::STACK_CANARY_WORD
             }))
         }
     }

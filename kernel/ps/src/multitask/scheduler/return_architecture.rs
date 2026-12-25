@@ -148,7 +148,9 @@ impl<'a> ReturnArchitecture<'a> {
     }
 
     pub(in crate::multitask) fn install(self, fast_ipc: bool) {
-        let (cpu, _) = self.turn.original_current().expect("claimed architecture lost its CPU");
+        let Some((cpu, _)) = self.turn.original_current() else {
+            panic!("scheduler::return_architecture: claimed architecture lost its CPU");
+        };
         self.install_with(fast_ipc, |effect| hardware_effect(cpu, effect));
     }
 
@@ -323,7 +325,9 @@ impl<'a> InitialArchitecture<'a> {
         Some(Self { image, turn, state })
     }
     pub(super) fn install(self) {
-        let (cpu, _) = self.turn.original_current().expect("initial hardware lost Current");
+        let Some((cpu, _)) = self.turn.original_current() else {
+            panic!("scheduler::return_architecture: initial hardware lost Current");
+        };
         self.image.assert_current(cpu);
         assert!(super::execution_interval::original_initial_is_active(self.turn));
         let mut marker = phase_start();

@@ -12,27 +12,38 @@ source	lfc_fdl	lane_lf	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger.
 source	lfc_fdl_api	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/api.rs	narrow public ledger API (child of the ledger, retargeted to the ProofTable)
 source	lfc_fdl_encoding	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/encoding.rs	packed role, shared-count, free-list and table-head encodings (child of the ledger)
 source	lfc_fdl_anon_run	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs	contiguous anonymous run claim and deposited split-table association (child of the ledger)
+source	lfc_fdl_data_leaves	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/data_leaves.rs	data leaf claim/release transitions (child of the ledger)
+source	lfc_fdl_mapping_pool	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/mapping_pool.rs	COW mapping record pool (child of the ledger)
+source	lfc_fdl_shared_alias	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/shared_alias.rs	shared alias lock/publish/release (child of the ledger)
+source	lfc_fdl_tables	lfc_child	0	loom	kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs	lazy-table list publication and removal (child of the ledger)
 rule	lfc_fdl	use super::PAGE_SIZE;	const PAGE_SIZE: u64 = 4096;
 rule	lfc_fdl	use crate::memory::{charge, kmem_charge};	use super::lf_charge as charge; use super::lf_kmem_charge as kmem_charge;
 rule	lfc_fdl	mod api;	#[path = "lfc_fdl_api.rs"] mod api;
 rule	lfc_fdl	mod anon_run;	#[path = "lfc_fdl_anon_run.rs"] mod anon_run;
 rule	lfc_fdl	mod encoding;	#[path = "lfc_fdl_encoding.rs"] mod encoding;
+rule	lfc_fdl	mod data_leaves;	#[path = "lfc_fdl_data_leaves.rs"] mod data_leaves;
+rule	lfc_fdl	mod mapping_pool;	#[path = "lfc_fdl_mapping_pool.rs"] mod mapping_pool;
+rule	lfc_fdl	mod shared_alias;	#[path = "lfc_fdl_shared_alias.rs"] mod shared_alias;
+rule	lfc_fdl	mod tables;	#[path = "lfc_fdl_tables.rs"] mod tables;
 rule	lfc_fdl	mod mapping_growth;	#[path = "cow_mapping_growth.rs"] mod mapping_growth;
 rule	lfc_fdl	    const fn empty() -> Self {	    pub fn empty() -> Self {
 rule	lfc_fdl	pub static FRAME_DESCRIPTORS: FrameDescriptorLedger = FrameDescriptorLedger::empty();	pub static FRAME_DESCRIPTORS: crate::ProofTable<FrameDescriptorLedger> = crate::ProofTable::new();
+rule	lfc_fdl	nucleus_core::util::lockdep::held_spin_lock_depth() == 0	false
+rule	lfc_fdl	nucleus_core::util::lockdep::irq_context_depth() == 0	false
+rule	lfc_fdl	kernel_hal::api::notify_resource_returned(kernel_hal::api::RES_COW_MAPPINGS);	let _ = ();
 rule	lfc_fdl_api	FRAME_DESCRIPTORS.	FRAME_DESCRIPTORS.table().
 rule	lfc_fdl_anon_run	use crate::memory::phys::ANON_HUGE_PAGE_COUNT;	const ANON_HUGE_PAGE_COUNT: usize = 2;
 mirror	lfc_fdl	kernel/mm/src/memory/phys.rs	const PAGE_SIZE: u64 = 4096;
 mirror	lfc_fdl_anon_run	kernel/mm/src/memory/phys.rs	pub(crate) const ANON_HUGE_PAGE_COUNT: usize = 512;
-proof	lfc-fdl-last-release	loom	lfc_fdl	last_mapping_release_returns_the_frame_exactly_once	two mappings of one shared frame released concurrently: exactly one release returns the frame, no mapping survives it, both roots settle to zero leaves
-proof	lfc-fdl-owner-alias-race	loom	lfc_fdl	alias_publication_racing_the_owner_release_never_loses_the_alias	an alias attached while the exclusive owner releases is either refused (release returns the frame) or published (the frame is kept for the alias), never lost
-proof	lfc-fdl-sibling-alias-race	loom	lfc_fdl	sibling_alias_racing_owner_release_keeps_the_frame_live	an alias from a live sibling is always admitted, and the owner's release while two mappers remain never returns the frame
-proof	lfc-fdl-table-publish	loom	lfc_fdl	concurrent_lazy_table_publications_are_all_listed	two lazy-table publications onto one root both land in the packed count and head: none is lost
-proof	lfc-fdl-claim-race	loom	lfc_fdl_api	racing_claims_of_one_frame_elect_one_owner	two roots racing to claim one frame as a data leaf: the descriptor CAS elects exactly one owner and the loser changes nothing
-proof	lfc-fdl-pool-aba	loom	lfc_fdl_encoding	racing_mapping_claims_never_reuse_a_live_record	the generation tag in the packed free-list head stops a stale pop from handing out a record another thread still holds
+proof	lfc-fdl-last-release	loom	lfc_fdl_data_leaves	last_mapping_release_returns_the_frame_exactly_once	two mappings of one shared frame released concurrently: exactly one release returns the frame, no mapping survives it, both roots settle to zero leaves
+proof	lfc-fdl-owner-alias-race	loom	lfc_fdl_shared_alias	alias_publication_racing_the_owner_release_never_loses_the_alias	an alias attached while the exclusive owner releases is either refused (release returns the frame) or published (the frame is kept for the alias), never lost
+proof	lfc-fdl-sibling-alias-race	loom	lfc_fdl_shared_alias	sibling_alias_racing_owner_release_keeps_the_frame_live	an alias from a live sibling is always admitted, and the owner's release while two mappers remain never returns the frame
+proof	lfc-fdl-table-publish	loom	lfc_fdl_tables	concurrent_lazy_table_publications_are_all_listed	two lazy-table publications onto one root both land in the packed count and head: none is lost
+proof	lfc-fdl-claim-race	loom	lfc_fdl_encoding	racing_claims_of_one_frame_elect_one_owner	two roots racing to claim one frame as a data leaf: the descriptor CAS elects exactly one owner and the loser changes nothing
+proof	lfc-fdl-pool-aba	loom	lfc_fdl_mapping_pool	racing_mapping_claims_never_reuse_a_live_record	the generation tag in the packed free-list head stops a stale pop from handing out a record another thread still holds
 proof	lfc-fdl-run-claim	loom	lfc_fdl_anon_run	a_huge_run_claim_racing_a_leaf_claim_is_all_or_nothing	a run claim racing a leaf claim of its second frame wins exactly once and a losing run leaves no frame claimed
-proof	lfc-fdl-remove-table-head	loom	lfc_fdl	remove_table_head_racing_publish_preserves_all_remaining_tables	unlinking the list head while another table publishes onto the root preserves the exact count and membership of every surviving and newly published table
+proof	lfc-fdl-remove-table-head	loom	lfc_fdl_api	remove_table_head_racing_publish_preserves_all_remaining_tables	unlinking the list head while another table publishes onto the root preserves the exact count and membership of every surviving and newly published table
 proof	lfc-fdl-remove-table-interior	loom	lfc_fdl	remove_table_interior_racing_publish_preserves_all_remaining_tables	unlinking an interior list node while another table publishes onto the root bypasses only the removed node and preserves the exact count and membership of all remaining tables
 proof	lfc-fdl-deferred-bulk-release	loom	lfc_fdl	deferred_bulk_release_racing_sibling_release_settles_exact_counts	deferred release of an exclusive and shared leaf racing a sibling alias release returns the shared frame exactly once and settles both roots to zero leaves
-rule	lfc_fdl	    fn claim_mapping(&self, root_phys: u64, va: u64) -> Option<u32> {	    pub fn claim_mapping(&self, root_phys: u64, va: u64) -> Option<u32> {
-rule	lfc_fdl	    fn release_mapping_record(&self, id: u32) {	    pub fn release_mapping_record(&self, id: u32) {
+rule	lfc_fdl_mapping_pool	    pub(super) fn claim_mapping(&self, root_phys: u64, va: u64) -> Option<u32> {	    pub fn claim_mapping(&self, root_phys: u64, va: u64) -> Option<u32> {
+rule	lfc_fdl_mapping_pool	    pub(super) fn release_mapping_record(&self, id: u32) {	    pub fn release_mapping_record(&self, id: u32) {

@@ -38,14 +38,16 @@ impl SnapshotWorkerAdmission {
     }
 
     pub fn publish_ready(&self) {
-        self.0
+        let transitioned = self
+            .0
             .compare_exchange(
                 SNAPSHOT_ADMISSION_WRITING,
                 SNAPSHOT_ADMISSION_READY,
                 Ordering::Release,
                 Ordering::Acquire,
             )
-            .expect("snapshot admission published without reservation");
+            .is_ok();
+        debug_assert!(transitioned, "snapshot admission published without reservation");
     }
 
     pub fn try_claim(&self) -> bool {
@@ -60,14 +62,16 @@ impl SnapshotWorkerAdmission {
     }
 
     pub fn release(&self) {
-        self.0
+        let transitioned = self
+            .0
             .compare_exchange(
                 SNAPSHOT_ADMISSION_BUSY,
                 SNAPSHOT_ADMISSION_IDLE,
                 Ordering::Release,
                 Ordering::Acquire,
             )
-            .expect("snapshot admission released without worker ownership");
+            .is_ok();
+        debug_assert!(transitioned, "snapshot admission released without worker ownership");
     }
 }
 

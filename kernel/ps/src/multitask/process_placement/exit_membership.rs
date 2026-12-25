@@ -208,11 +208,12 @@ pub(in crate::multitask) fn claim_next() -> Option<(ExitMembership, Reason)> {
             if !r.claim_ready(s) {
                 return None;
             }
-            let handle = s.handle.expect("queued exit lost process generation");
-            let work = s
-                .exit_work
-                .as_ref()
-                .expect("queued exit lost durable process custody");
+            let Some(handle) = s.handle else {
+                panic!("process_placement::exit_membership: queued exit lost process generation (nonce={})", r.nonce);
+            };
+            let Some(work) = s.exit_work.as_ref() else {
+                panic!("process_placement::exit_membership: queued exit lost durable process custody (handle={handle:?}, nonce={})", r.nonce);
+            };
             assert!(
                 s.exit_nonce == r.nonce && work.nonce == r.nonce && work.process.handle() == handle,
                 "queued exit lost exact row owner"
@@ -239,18 +240,19 @@ pub(in crate::multitask) fn claim_next() -> Option<(ExitMembership, Reason)> {
             {
                 return None;
             }
-            let Work {
+            let Some(Work {
                 process,
                 process_id,
                 reason,
                 captured,
                 ..
-            } = s.exit_work.take().unwrap();
+            }) = s.exit_work.take() else {
+                panic!("process_placement::exit_membership: queued exit work vanished (handle={handle:?}, nonce={nonce})");
+            };
             let Captured { members, effects } = captured.unwrap_or_else(|| {
-                let mut members = s
-                    .spare_exit
-                    .take()
-                    .expect("exit snapshot buffer must be reserved at join");
+                let Some(mut members) = s.spare_exit.take() else {
+                    panic!("process_placement::exit_membership: exit snapshot buffer missing (handle={handle:?}, nonce={nonce})");
+                };
                 members.clear();
                 assert!(
                     members.capacity() >= s.rows.len(),
@@ -262,7 +264,10 @@ pub(in crate::multitask) fn claim_next() -> Option<(ExitMembership, Reason)> {
                 assert!(!members.is_empty(), "queued exit lost complete stopped membership");
                 Captured { members, effects: false }
             });
-            s.exit.as_mut().unwrap().phase = if effects { Phase::Effects } else { Phase::Reserved };
+            let Some(exit) = s.exit.as_mut() else {
+                panic!("process_placement::exit_membership: exit record vanished on claim (handle={handle:?}, nonce={nonce})");
+            };
+            exit.phase = if effects { Phase::Effects } else { Phase::Reserved };
             Some((
                 ExitMembership {
                     handle,
@@ -322,15 +327,23 @@ impl PendingExit {
             nucleus_core::util::lockdep::preemption_disabled(),
             "exit admission may not yield before durable publication"
         );
-        let process = self
-            .process
-            .take()
-            .expect("exit publication lost process pin");
+        let Some(process) = self.process.take() else {
+            panic!(
+                "process_placement::exit_membership: exit publication lost process pin (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
         let receipt = Receipt {
             handle: self.handle,
             nonce: self.nonce,
         };
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during publish (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
             assert!(
                 self.exact(s) && s.exit_work.is_none(),
                 "exit publication lost exact waiting seal"
@@ -342,22 +355,36 @@ impl PendingExit {
                 reason,
                 captured: None,
             });
-            s.exit.as_mut().unwrap().queued = true;
+            let Some(exit) = s.exit.as_mut() else {
+                panic!(
+                    "process_placement::exit_membership: missing exit record during publish (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
+            exit.queued = true;
         });
         self.live = false;
         receipt
     }
     #[cfg(test)]
     pub(in crate::multitask) fn try_capture(mut self) -> Result<ExitMembership, Self> {
-        let captured = cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during try_capture (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        let captured = row.with(|s| {
             assert!(self.exact(s), "pending exit lost exact creation seal");
             if s.joins != 0 || s.terminal.is_some() {
                 return None;
             }
-            let mut members = s
-                .spare_exit
-                .take()
-                .expect("exit snapshot buffer must be reserved at join");
+            let Some(mut members) = s.spare_exit.take() else {
+                panic!(
+                    "process_placement::exit_membership: exit snapshot buffer missing during try_capture (handle={:?})",
+                    self.handle
+                );
+            };
             members.clear();
             assert!(
                 members.capacity() >= s.rows.len(),
@@ -366,13 +393,24 @@ impl PendingExit {
             for row in &s.rows {
                 members.push(row.member);
             }
-            s.exit.as_mut().unwrap().phase = Phase::Reserved;
+            let Some(exit) = s.exit.as_mut() else {
+                panic!(
+                    "process_placement::exit_membership: missing exit record during try_capture (handle={:?})",
+                    self.handle
+                );
+            };
+            exit.phase = Phase::Reserved;
             Some(members)
         });
         let Some(members) = captured else {
             return Err(self);
         };
-        let process = self.process.take().expect("pending exit lost process pin");
+        let Some(process) = self.process.take() else {
+            panic!(
+                "process_placement::exit_membership: pending exit lost process pin (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
         self.live = false;
         Ok(ExitMembership {
             handle: self.handle,
@@ -390,7 +428,13 @@ impl Drop for PendingExit {
         if !self.live {
             return;
         }
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during PendingExit::drop (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
             assert!(self.exact(s), "pending exit rollback lost exact seal");
             s.exit = None;
             s.prune_exit_detached();
@@ -468,7 +512,13 @@ impl ExitMembership {
     }
 
     pub(in crate::multitask) fn member_stopped(&self, member: Member) -> bool {
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during member_stopped (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
             assert!(
                 self.exact(s),
                 "group exit stopped observation lost exact census"
@@ -485,33 +535,69 @@ impl ExitMembership {
     /// Explicit non-yielding handback, not Drop recovery. The row retains the
     /// SAME pin, nonce, captured UIDs and effect phase until the next worker.
     pub(in crate::multitask) fn suspend(mut self) {
-        let (process_id, reason) = self.queued_reason.expect("unqueued exit cannot suspend");
+        let Some((process_id, reason)) = self.queued_reason else {
+            panic!(
+                "process_placement::exit_membership: unqueued exit cannot suspend (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        let Some(process) = self._process.take() else {
+            panic!(
+                "process_placement::exit_membership: exit suspension lost original process pin (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
         let work = Work {
             nonce: self.nonce,
             process_id,
-            process: self._process.take().expect("exit suspension lost original process pin"),
+            process,
             reason,
             captured: Some(Captured {
                 members: core::mem::take(&mut self.members),
                 effects: self.effects,
             }),
         };
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during suspend (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
             assert!(self.exact(s) && s.exit_work.is_none(), "exit suspension lost original census");
-            assert!(matches!(s.exit.unwrap().phase, Phase::Reserved | Phase::Effects));
+            let Some(exit) = s.exit.as_mut() else {
+                panic!(
+                    "process_placement::exit_membership: missing exit record during suspend (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
+            assert!(matches!(exit.phase, Phase::Reserved | Phase::Effects));
             assert!(s.exit_work.replace(work).is_none(), "exit handback duplicated original pin");
-            s.exit.as_mut().unwrap().phase = Phase::Suspended;
+            exit.phase = Phase::Suspended;
         });
         self.live = false;
     }
 
     pub(in crate::multitask) fn begin_effects(&mut self) {
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during begin_effects (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
+            let is_exact = self.exact(s);
+            let Some(exit) = s.exit.as_mut() else {
+                panic!(
+                    "process_placement::exit_membership: missing exit record during begin_effects (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
             assert!(
-                self.exact(s) && !self.effects && s.exit.unwrap().phase == Phase::Reserved,
+                is_exact && !self.effects && exit.phase == Phase::Reserved,
                 "group exit lost exact effect admission"
             );
-            s.exit.as_mut().unwrap().phase = Phase::Effects;
+            exit.phase = Phase::Effects;
         });
         self.effects = true;
     }
@@ -525,12 +611,24 @@ impl ExitMembership {
             "group exit ACK lacks exact desired terminal bindings"
         );
         let mut members = core::mem::take(&mut self.members);
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during finish (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
+            let Some(exit) = s.exit else {
+                panic!(
+                    "process_placement::exit_membership: missing exit record during finish (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
             assert!(
-                self.exact(s) && s.exit.unwrap().phase == Phase::Effects,
+                self.exact(s) && exit.phase == Phase::Effects,
                 "group exit ACK lost exact census"
             );
-            if s.exit.unwrap().queued {
+            if exit.queued {
                 assert!(s.exit_work.is_none(), "exit ACK still has unclaimed work");
                 s.exit_done_nonce = self.nonce;
             }
@@ -548,25 +646,42 @@ impl Drop for ExitMembership {
         if !self.live {
             return;
         }
-        let retained = self.queued_reason.map(|(process_id, reason)| Work {
-            nonce: self.nonce,
-            process_id,
-            process: self
-                ._process
-                .take()
-                .expect("queued exit abandonment lost process pin"),
-            reason,
-            captured: Some(Captured {
-                members: core::mem::take(&mut self.members),
-                effects: self.effects,
-            }),
+        let retained = self.queued_reason.map(|(process_id, reason)| {
+            let Some(process) = self._process.take() else {
+                panic!(
+                    "process_placement::exit_membership: queued exit abandonment lost process pin (handle={:?}, nonce={})",
+                    self.handle, self.nonce
+                );
+            };
+            Work {
+                nonce: self.nonce,
+                process_id,
+                process,
+                reason,
+                captured: Some(Captured {
+                    members: core::mem::take(&mut self.members),
+                    effects: self.effects,
+                }),
+            }
         });
         let mut spare = (retained.is_none() && !self.effects)
             .then(|| core::mem::take(&mut self.members));
-        cell(self.handle).unwrap().with(|s| {
+        let Some(row) = cell(self.handle) else {
+            panic!(
+                "process_placement::exit_membership: missing row during ExitMembership::drop (handle={:?}, nonce={})",
+                self.handle, self.nonce
+            );
+        };
+        row.with(|s| {
             assert!(self.exact(s), "group exit rollback lost exact census");
             if self.effects || retained.is_some() {
-                s.exit.as_mut().unwrap().phase = Phase::Poisoned;
+                let Some(exit) = s.exit.as_mut() else {
+                    panic!(
+                        "process_placement::exit_membership: missing exit record during rollback (handle={:?}, nonce={})",
+                        self.handle, self.nonce
+                    );
+                };
+                exit.phase = Phase::Poisoned;
                 if let Some(work) = retained {
                     assert!(
                         s.exit_work.is_none(),

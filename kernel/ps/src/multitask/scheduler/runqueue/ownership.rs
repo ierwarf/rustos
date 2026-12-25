@@ -222,11 +222,16 @@ impl RunOwnerSnapshot {
     /// The word `row` produces from this one: generation + 1 (I3), the row's
     /// state, CPU and wait rule, and the run intent the new state implies.
     fn successor(self, row: &Row, cpu: Option<usize>) -> Self {
-        let generation = self
+        let Some(generation) = self
             .generation
             .checked_add(1)
             .filter(|generation| *generation <= OWNER_GENERATION_MAX)
-            .expect("scheduler owner generation exhausted");
+        else {
+            panic!(
+                "scheduler::runqueue::ownership: owner generation exhausted (current={})",
+                self.generation
+            );
+        };
         let cpu = match row.cpu {
             CpuRule::None => None,
             CpuRule::Keep => self.cpu,
@@ -507,8 +512,10 @@ pub(in crate::multitask::scheduler) struct Transition {
 impl Transition {
     /// The duty of a row that has one. Panics for a duty-free row.
     pub(in crate::multitask::scheduler) fn into_duty(self) -> EnqueueDuty {
-        self.duty
-            .expect("scheduler owner transition carries no enqueue duty")
+        let Some(duty) = self.duty else {
+            panic!("scheduler::runqueue::ownership: owner transition carries no enqueue duty");
+        };
+        duty
     }
 
     /// The new word of a duty-free row. Panics if the row owes a duty: such a

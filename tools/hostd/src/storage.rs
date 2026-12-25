@@ -172,24 +172,26 @@ pub fn load_storage_epoch_signing_key(path: &Path) -> Result<SigningKey> {
     Ok(key)
 }
 
-pub fn storage_epoch_verifying_key_sha256(key: &SigningKey) -> String {
-    let digest = Sha256::digest(key.verifying_key().as_bytes());
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0xf) as usize] as char);
     }
     encoded
+}
+
+pub fn storage_epoch_verifying_key_sha256(key: &SigningKey) -> String {
+    let digest = Sha256::digest(key.verifying_key().as_bytes());
+    encode_hex_lower(&digest)
 }
 
 pub fn storage_epoch_identity_sha256(header: &DvmBlockHeader) -> String {
     let mut digest = Sha256::new();
     digest.update(header.epoch_signing_bytes());
     digest.update(header.epoch_signature);
-    let mut encoded = String::with_capacity(64);
-    for byte in digest.finalize() {
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    encoded
+    encode_hex_lower(&digest.finalize())
 }
 
 pub fn revoke_storage_aperture(path: &Path, expected_generation: u64) -> Result<()> {
@@ -618,7 +620,7 @@ fn initialize_aperture(file: &File, header: DvmBlockHeader) -> Result<()> {
     let mut offset = 0_u64;
     while offset < DVM_BLOCK_APERTURE_BYTES {
         let bytes = usize::try_from((DVM_BLOCK_APERTURE_BYTES - offset).min(zeros.len() as u64))
-            .expect("bounded aperture chunk fits usize");
+            .context("bounded aperture chunk fits usize")?;
         file.write_all_at(&zeros[..bytes], offset)?;
         offset += bytes as u64;
     }
@@ -665,7 +667,7 @@ fn read_optional_u64(path: &Path) -> Result<Option<u64>> {
 
 fn validate_opened_device_number(device: libc::dev_t, admitted: &str) -> Result<()> {
     validate_device_number(admitted)?;
-    let (major, minor) = admitted.split_once(':').expect("validated device number");
+    let (major, minor) = admitted.split_once(':').context("validated device number")?;
     let major: u32 = major
         .parse()
         .context("block device major number overflow")?;

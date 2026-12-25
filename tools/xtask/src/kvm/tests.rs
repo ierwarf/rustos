@@ -1093,7 +1093,7 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
         let path = std::path::Path::new("/dev/shm/rustos-kvm-test-pixels");
 
         let mut producer = Command::new("cloud-hypervisor");
-        append_dvm_display_pixels(&mut producer, path, false, 2048);
+        append_dvm_display_pixels(&mut producer, path, false, 2048).unwrap();
         let producer_args = producer
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1105,13 +1105,13 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
                 &format!(
                     "file={},size=536870912,readonly=off,addr={}",
                     path.display(),
-                    super::dvm_pmem_base_for(2048)
+                    super::dvm_pmem_base_for(2048).unwrap()
                 ),
             ]
         );
 
         let mut consumer = Command::new("cloud-hypervisor");
-        append_dvm_display_pixels(&mut consumer, path, true, 2048);
+        append_dvm_display_pixels(&mut consumer, path, true, 2048).unwrap();
         let consumer_args = consumer
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1123,7 +1123,7 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
                 &format!(
                     "file={},size=536870912,readonly=on,addr={}",
                     path.display(),
-                    super::dvm_pmem_base_for(2048)
+                    super::dvm_pmem_base_for(2048).unwrap()
                 ),
             ]
         );
@@ -1132,15 +1132,15 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
     #[test]
     fn app_buffer_aperture_is_separate_writable_and_preallocated_once() {
         // 2 GiB keeps RAM below Cloud Hypervisor's 3 GiB PCI gap, so windows start at 4 GiB.
-        assert_eq!(super::dvm_pmem_base_for(2048), 0x1_0000_0000);
+        assert_eq!(super::dvm_pmem_base_for(2048).unwrap(), 0x1_0000_0000);
         assert_eq!(
-            super::dvm_pmem_base_for(2048) + super::DVM_DISPLAY_REGION_BYTES,
+            super::dvm_pmem_base_for(2048).unwrap() + super::DVM_DISPLAY_REGION_BYTES,
             0x1_2000_0000
         );
         let path = Path::new("/dev/shm/rustos-kvm-app-buffers");
         for prealloc in [true, false] {
             let mut command = Command::new("cloud-hypervisor");
-            super::append_dvm_app_buffer_aperture(&mut command, path, prealloc, 2048);
+            super::append_dvm_app_buffer_aperture(&mut command, path, prealloc, 2048).unwrap();
             let args = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
             assert_eq!(
                 args,
@@ -1156,13 +1156,13 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
     fn pmem_windows_follow_the_end_of_guest_ram() {
         const GIB: u64 = 1 << 30;
         // Below 3072 MiB Cloud Hypervisor keeps all RAM under 3 GiB.
-        assert_eq!(super::dvm_pmem_base_for(2688), 4 * GIB);
+        assert_eq!(super::dvm_pmem_base_for(2688).unwrap(), 4 * GIB);
         // At/above 3072 MiB Cloud Hypervisor spills past its 3 GiB PCI gap above 4 GiB.
-        assert_eq!(super::dvm_pmem_base_for(3072), 4 * GIB);
-        assert_eq!(super::dvm_pmem_base_for(4096), 5 * GIB);
-        assert_eq!(super::dvm_pmem_base_for(6144), 7 * GIB);
+        assert_eq!(super::dvm_pmem_base_for(3072).unwrap(), 4 * GIB);
+        assert_eq!(super::dvm_pmem_base_for(4096).unwrap(), 5 * GIB);
+        assert_eq!(super::dvm_pmem_base_for(6144).unwrap(), 7 * GIB);
         let mut command = Command::new("cloud-hypervisor");
-        super::append_dvm_display_pixels(&mut command, Path::new("/dev/shm/x"), false, 6144);
+        super::append_dvm_display_pixels(&mut command, Path::new("/dev/shm/x"), false, 6144).unwrap();
         let args = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert!(args.iter().any(|arg| arg.contains(&format!("addr={}", 7 * GIB))));
     }

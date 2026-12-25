@@ -101,8 +101,9 @@ unsafe fn checked_syscall_mode(
             clobber_abi("C"), options(nostack),
         );
     }
-    let controls_ok = u16::from_le_bytes(after.0[0..2].try_into().unwrap()) == controls[1] as u16
-        && u32::from_le_bytes(after.0[24..28].try_into().unwrap()) == controls[0];
+    let observed_cw = u16::from_le_bytes([after.0[0], after.0[1]]);
+    let observed_mxcsr = u32::from_le_bytes([after.0[24], after.0[25], after.0[26], after.0[27]]);
+    let controls_ok = observed_cw == controls[1] as u16 && observed_mxcsr == controls[0];
     let data_ok = if register {
         after.0[4] == 0 // empty x87 tag word, but physical data must ALSO be zero
             && (0..8).all(|i| after.0[32 + 16*i..42 + 16*i].iter().all(|&b| b == 0))
@@ -119,8 +120,8 @@ unsafe fn checked_syscall_mode(
     if !controls_ok || !data_ok || !avx512_ok {
         eprintln!(
             "ipc SIMD witness op={operation:#x} register={register} controls_ok={controls_ok} data_ok={data_ok} avx512_ok={avx512_ok} cw={:#x} mxcsr={:#x} tag={:#x} x87_nonzero={} xmm_nonzero={} ymm_nonzero={}",
-            u16::from_le_bytes(after.0[0..2].try_into().unwrap()),
-            u32::from_le_bytes(after.0[24..28].try_into().unwrap()),
+            observed_cw,
+            observed_mxcsr,
             after.0[4],
             (0..8)
                 .filter(|&i| after.0[32 + 16 * i..42 + 16 * i].iter().any(|&b| b != 0))

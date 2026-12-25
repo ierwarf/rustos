@@ -352,9 +352,11 @@ pub fn start(entry: fn(u64)) -> ! {
     let saved_rsp = interrupts::without_interrupts(|| {
         let mut image = super::scheduler::bootstrap::Bootstrap::begin();
         NEXT_TASK_ID.store(1, core::sync::atomic::Ordering::Relaxed);
+        let Some(weight_code) = super::scheduler::weight_code_from_micros(MAIN_THREAD_WEIGHT_MICROS) else {
+            panic!("multitask::spawn: main thread weight {MAIN_THREAD_WEIGHT_MICROS} violates weight code");
+        };
         image.reset_root(
-            super::scheduler::weight_code_from_micros(MAIN_THREAD_WEIGHT_MICROS)
-                .expect("main thread weight satisfies the weight code"),
+            weight_code,
             entry,
             crate::arch::gdt::kernel_code_selector().0 as u64,
             crate::arch::gdt::kernel_data_selector().0 as u64,
@@ -362,7 +364,9 @@ pub fn start(entry: fn(u64)) -> ! {
             kernel_task_entry_trampoline_addr(),
         );
         for index in 1..cpu::discovered_count() {
-            let id = allocate_task_id().expect("secondary idle task identity exhausted");
+            let Some(id) = allocate_task_id() else {
+                panic!("multitask::spawn: secondary idle task identity exhausted (cpu={index})");
+            };
             image.initialize_ap(index as u8, secondary_idle_entry, id);
         }
         image.prepare_and_publish()

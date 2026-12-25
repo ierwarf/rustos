@@ -264,10 +264,12 @@ impl AddressSpaceMutationGuard {
     /// Child tables and backing contents must be initialized before publishing
     /// the entry that makes them present.
     pub unsafe fn finish_without_flush(mut self) {
-        let hold = self
-            .hold
-            .take()
-            .expect("TLB invariant: additive mutation guard completed twice");
+        let Some(hold) = self.hold.take() else {
+            panic!(
+                "TLB invariant: additive mutation guard completed twice (scope={:?})",
+                self.scope
+            );
+        };
         let restore_interrupts = self.restore_interrupts;
         // The consumed guard no longer owes a flush. Move its one protocol
         // hold to `release`; the dirty-state destructor must not run as well.
@@ -286,10 +288,12 @@ impl AddressSpaceMutationGuard {
         );
         #[cfg(rustos_boot_image)]
         finish_shootdown(self.scope, self.restore_interrupts);
-        let hold = self
-            .hold
-            .take()
-            .expect("TLB invariant: flushed mutation guard lost its protocol lock");
+        let Some(hold) = self.hold.take() else {
+            panic!(
+                "TLB invariant: flushed mutation guard lost its protocol lock (scope={:?})",
+                self.scope
+            );
+        };
         let flushed = FlushedAddressSpaceMutationGuard {
             hold: Some(hold),
             restore_interrupts: self.restore_interrupts,
@@ -304,10 +308,9 @@ impl AddressSpaceMutationGuard {
 
 impl Drop for FlushedAddressSpaceMutationGuard {
     fn drop(&mut self) {
-        let hold = self
-            .hold
-            .take()
-            .expect("TLB invariant: flushed mutation guard completed twice");
+        let Some(hold) = self.hold.take() else {
+            panic!("TLB invariant: flushed mutation guard completed twice");
+        };
         release(hold, self.restore_interrupts);
     }
 }
@@ -395,10 +398,12 @@ impl Drop for AddressSpaceMutationGuard {
         finish_shootdown(self.scope, self.restore_interrupts);
         #[cfg(not(rustos_boot_image))]
         let _ = (self.scope, self.restore_interrupts);
-        let hold = self
-            .hold
-            .take()
-            .expect("TLB invariant: mutation guard lost its protocol lock");
+        let Some(hold) = self.hold.take() else {
+            panic!(
+                "TLB invariant: mutation guard lost its protocol lock (scope={:?})",
+                self.scope
+            );
+        };
         release(hold, self.restore_interrupts);
     }
 }
@@ -1134,10 +1139,14 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
         MutationScope::AddressSpace(root) => {
             // ORDERING: SeqCst pairs with the activation's published root and
             // generation read; see `activate_address_space`.
-            SPACE_GEN[stripe(root)]
-                .fetch_add(1, Ordering::SeqCst)
-                .checked_add(1)
-                .expect("TLB invariant: address-space generation wrapped")
+            let previous = SPACE_GEN[stripe(root)].fetch_add(1, Ordering::SeqCst);
+            let Some(next) = previous.checked_add(1) else {
+                panic!(
+                    "TLB invariant: address-space generation wrapped (root={root:#x}, stripe={})",
+                    stripe(root)
+                );
+            };
+            next
         }
         MutationScope::Global => 0,
     };
@@ -1154,10 +1163,11 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
         return;
     }
     // ORDERING: only this sender writes its counter.
-    let generation = SENDER_GEN[current]
-        .load(Ordering::Relaxed)
-        .checked_add(1)
-        .expect("TLB invariant: shootdown generation wrapped");
+    let current_gen = SENDER_GEN[current].load(Ordering::Relaxed);
+    let Some(generation) = current_gen.checked_add(1) else {
+        panic!("TLB invariant: shootdown generation wrapped (sender={current})");
+    };
+    // ORDERING: only this sender writes its counter.
     SENDER_GEN[current].store(generation, Ordering::Relaxed);
 
     let mut targets = [false; MAX_SUPPORTED_CPUS];
@@ -1171,9 +1181,12 @@ fn finish_shootdown(scope: MutationScope, caller_had_interrupts: bool) {
         {
             continue;
         }
-        target_apic_ids[target] = super::smp::snapshot(target as u8)
-            .expect("TLB invariant: admitted target lost its lifecycle descriptor")
-            .apic_id;
+        let Some(target_cpu) = super::smp::snapshot(target as u8) else {
+            panic!(
+                "TLB invariant: admitted target lost its lifecycle descriptor (sender={current}, target={target}, generation={generation})"
+            );
+        };
+        target_apic_ids[target] = target_cpu.apic_id;
         assert_ne!(
             active_root, 0,
             "TLB invariant: eligible target has no active root"

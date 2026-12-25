@@ -51,7 +51,7 @@ mod tests {
     #[test]
     fn boot_direct_service_retains_job_and_checks_published_membership() {
         // Source wiring witness; acceptance needs the signed boot milestone.
-        let main = include_str!("main.rs");
+        let main = concat!(include_str!("main/bootstrap.rs"), include_str!("main/restart.rs"));
         let tracked = main.split_once("fn spawn_tracked_with_attempts(").unwrap().1;
         assert!(tracked.find("job_lease::ensure(lease)?").unwrap()
             < tracked.find("spawn_exec(lease.exec_path, lease.weight_micros, job_handle, lease.service_id)").unwrap());
@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn loader_service_lease_retains_job_authority_and_checks_published_membership() {
         // Source wiring witness, not a boot or production user-copy test.
-        let main = include_str!("main.rs");
+        let main = concat!(include_str!("main/bootstrap.rs"), include_str!("main/restart.rs"));
         let initial = main.split_once("fn spawn_initd_via_loaderd(").unwrap().1;
         assert!(initial.find("job_lease::ensure(&mut leases[INITD_LEASE_INDEX])").unwrap()
             < initial.find("spawn_exec_via_loaderd_cooperative(").unwrap());
@@ -86,9 +86,9 @@ mod tests {
 
     #[test]
     fn bootstrap_retries_finish_retirement_before_reusing_placement_authority() {
-        let main = include_str!("main.rs");
+        let main = concat!(include_str!("main/bootstrap.rs"), include_str!("main/restart.rs"));
         for function in ["fn spawn_tracked_with_attempts(", "fn spawn_initd_via_loaderd("] {
-            let body = main.split_once(function).unwrap().1.split_once("\nfn ").unwrap().0;
+            let body = main.split_once(function).unwrap().1.split_once("\npub(super) fn ").unwrap().0;
             let gate = body.find("if retirement_pending {").unwrap();
             let retire = body[gate..].find("job_lease::retire(").unwrap() + gate;
             let retry = body[retire..].find("continue;").unwrap() + retire;

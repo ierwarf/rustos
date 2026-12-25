@@ -420,7 +420,9 @@ fn finish(
     // returned and no self-take races this one; exec's intent excludes the CAS
     // above before it evicts (see docs/ai/smp/scheduler.md 7.9). Taking it is the
     // claim's duty.
-    let loans = claimed.take_resident().expect("lane claim won the owner CAS without its cell");
+    let Some(loans) = claimed.take_resident() else {
+        panic!("scheduler::ipc_lane: lane claim won owner CAS without its resident cell");
+    };
     grant.bind_claimed(running);
 
     // Infallible from here: bank moves, publication, registers.
@@ -468,5 +470,8 @@ fn complete(cpu: usize, from: usize, from_id: u64, to: usize, to_id: u64, next_r
     runqueue::set_cpu_running_idle(cpu, runqueue::is_idle_slot(to));
     nucleus_core::util::lockdep::record_scheduler_dispatch(
         cpu, from_id, to_id, from, to, next_rsp, false, false);
-    nucleus_core::util::lockdep::set_current_task_owner(to_id.checked_add(1).expect("task lock owner exhausted"));
+    let Some(owner_token) = to_id.checked_add(1) else {
+        panic!("scheduler::ipc_lane: task lock owner exhausted (to_id={to_id})");
+    };
+    nucleus_core::util::lockdep::set_current_task_owner(owner_token);
 }

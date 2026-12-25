@@ -424,21 +424,31 @@ pub(super) fn encode_dir_snapshot(names: &[DirName]) -> Vec<u8> {
         .map(|entry| dirent64_record_len(entry.name.len()))
         .sum();
     let mut out = alloc::vec![0_u8; total];
-    let mut at = 0;
+    let mut at: usize = 0;
     for entry in names {
         let len = dirent64_record_len(entry.name.len());
-        let next = (at + len) as i64;
-        encode_dirent64(&mut out[at..], entry.ino, next, entry.d_type, &entry.name)
-            .expect("record fits the sized buffer");
-        at += len;
+        let Some(next_at) = at.checked_add(len) else {
+            break;
+        };
+        let Ok(next) = i64::try_from(next_at) else {
+            break;
+        };
+        let Some(written) = out
+            .get_mut(at..)
+            .and_then(|dst| encode_dirent64(dst, entry.ino, next, entry.d_type, &entry.name))
+        else {
+            break;
+        };
+        at += written;
     }
+    out.truncate(at);
     out
 }
 
 /// Number of bytes of whole `linux_dirent64` records at the start of `bytes`
 /// that fit in `limit`.
 pub(super) fn whole_dirent_prefix(bytes: &[u8], limit: usize) -> usize {
-    let mut at = 0;
+    let mut at: usize = 0;
     while at + 18 <= bytes.len() {
         let reclen = u16::from_ne_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
         if reclen == 0 || at + reclen > bytes.len() || at + reclen > limit {

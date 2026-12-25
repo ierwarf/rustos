@@ -246,18 +246,17 @@ impl DonationLedger {
 
     fn remove(&mut self, index: usize) -> LedgerEntry {
         assert!(index < self.len, "scheduler donation index exceeds ledger");
-        let entry = self.entries[index]
-            .expect("scheduler donation ledger prefix contains an empty entry");
+        let Some(entry) = self.entries[index] else {
+            panic!("scheduler::donation_ledger: prefix contains empty entry at index {index}");
+        };
         if entry.donation.reply == 0 {
             let entries = &self.entries;
             self.reservation_index
                 .remove(hash_u64(entry.donation.donor_task_id), index, |i| {
-                    hash_u64(
-                        entries[i]
-                            .expect("indexed reservation missing")
-                            .donation
-                            .donor_task_id,
-                    )
+                    hash_u64(match entries[i] {
+                        Some(entry) => entry.donation.donor_task_id,
+                        None => panic!("scheduler::donation_ledger: indexed reservation missing at slot {i}"),
+                    })
                 });
         } else {
             let entries = &self.entries;
@@ -265,19 +264,22 @@ impl DonationLedger {
                 hash_reply(entry.donation.reply, entry.donation.namespace),
                 index,
                 |i| {
-                    let d = entries[i].expect("indexed reply missing").donation;
+                    let Some(entry) = entries[i] else {
+                        panic!("scheduler::donation_ledger: indexed reply missing at slot {i}");
+                    };
+                    let d = entry.donation;
                     hash_reply(d.reply, d.namespace)
                 },
             );
         }
         self.len -= 1;
-        let removed = self.entries[index]
-            .take()
-            .expect("scheduler donation ledger prefix contains an empty entry");
+        let Some(removed) = self.entries[index].take() else {
+            panic!("scheduler::donation_ledger: prefix contains empty entry at index {index}");
+        };
         if index != self.len {
-            let moved = self.entries[self.len]
-                .take()
-                .expect("scheduler donation ledger tail missing");
+            let Some(moved) = self.entries[self.len].take() else {
+                panic!("scheduler::donation_ledger: tail entry missing at index {}", self.len);
+            };
             self.entries[index] = Some(moved);
             if moved.donation.reply == 0 {
                 self.reservation_index.repoint(
@@ -303,34 +305,34 @@ impl DonationLedger {
         namespace: Option<DonationNamespace>,
     ) -> &mut LedgerEntry {
         debug_assert!(reply != 0);
-        let donor_id = self.entries[index]
-            .expect("scheduler donation reservation disappeared")
-            .donation
+        let Some(res_entry) = self.entries[index] else {
+            panic!("scheduler::donation_ledger: reservation disappeared at index {index}");
+        };
+        let donor_id = res_entry.donation
             .donor_task_id;
         {
             let entries = &self.entries;
             self.reservation_index
                 .remove(hash_u64(donor_id), index, |i| {
-                    hash_u64(
-                        entries[i]
-                            .expect("indexed reservation missing")
-                            .donation
-                            .donor_task_id,
-                    )
+                    hash_u64(match entries[i] {
+                        Some(entry) => entry.donation.donor_task_id,
+                        None => panic!("scheduler::donation_ledger: indexed reservation missing at slot {i}"),
+                    })
                 });
         }
-        let entry = self.entries[index]
-            .as_mut()
-            .expect("scheduler donation reservation disappeared");
+        let Some(entry) = self.entries[index].as_mut() else {
+            panic!("scheduler::donation_ledger: reservation disappeared at index {index}");
+        };
         entry.donation.reply = reply;
         if let Some(ns) = namespace {
             entry.donation.namespace = ns;
         }
         let final_ns = entry.donation.namespace;
         self.reply_index.insert(hash_reply(reply, final_ns), index);
-        self.entries[index]
-            .as_mut()
-            .expect("scheduler donation reservation disappeared")
+        let Some(entry) = self.entries[index].as_mut() else {
+            panic!("scheduler::donation_ledger: reservation disappeared at index {index}");
+        };
+        entry
     }
 
     fn find_reservation(&self, donor_task_id: u64) -> Option<usize> {
@@ -457,7 +459,9 @@ pub(super) fn reset() {
 
 fn source_live(ledger: &DonationLedger, source: FundingSource) -> bool {
     ledger.find_reply(source.reply, source.namespace).is_some_and(|index| {
-        let entry = ledger.entries[index].expect("original funding source vanished");
+        let Some(entry) = ledger.entries[index] else {
+            panic!("scheduler::donation_ledger: original funding source vanished at index {index}");
+        };
         entry.donation.custody_active
             && entry.donation.donor_task_id == source.donor_id
             && entry.donation.context_owner_task_id == source.root_id
@@ -567,7 +571,9 @@ pub(super) fn retains_awaiting_reply(
     if reply == 0 { return false; }
     let ledger = locked();
     let Some(index) = ledger.find_reply(reply, DonationNamespace::IpcReply) else { return false; };
-    let entry = ledger.entries[index].as_ref().unwrap();
+    let Some(entry) = ledger.entries[index].as_ref() else {
+        return false;
+    };
     entry.donation.donor_task_id == donor.id()
         && entry.receiver_slot.is_none() && !entry.donation.custody_active
         && matches!(entry.donation.target, IpcDonationTarget::AwaitingReceiver)
@@ -585,7 +591,9 @@ pub(super) fn reply_already_dispatched(
     if reply == 0 { return false; }
     let ledger = locked();
     let Some(index) = ledger.find_reply(reply, DonationNamespace::IpcReply) else { return false; };
-    let entry = ledger.entries[index].as_ref().unwrap();
+    let Some(entry) = ledger.entries[index].as_ref() else {
+        return false;
+    };
     entry.donation.donor_task_id == donor.id()
         && entry.donation.custody_active && entry.receiver_slot.is_some()
         && matches!(entry.donation.target, IpcDonationTarget::BoundWorker(_))
@@ -676,7 +684,9 @@ pub(super) fn bind_received_owned(loans: &super::donation_publication::ReceiveLo
             != Ok(Some(*basis))
     { return false; }
     if let Some(index) = ledger.find_reply(reply, namespace) {
-        let previous = ledger.entries[index].expect("received reply lost its original reservation");
+        let Some(previous) = ledger.entries[index] else {
+            panic!("scheduler::donation_ledger: received reply lost original reservation at index {index}");
+        };
         if previous.donation.custody_active
             && (previous.receiver_slot != Some(loans.receiver.slot())
                 || previous.donation.target != IpcDonationTarget::BoundWorker(loans.receiver.id()))
@@ -729,9 +739,9 @@ fn bind_reserved_locked(
         // already admitted instead of looking only for the now-consumed
         // `reply == 0` reservation; rebinding it to the sender's stale waiter
         // would transfer custody to the wrong worker.
-        let entry = ledger.entries[index]
-            .as_mut()
-            .expect("scheduler donation reply disappeared during bind");
+        let Some(entry) = ledger.entries[index].as_mut() else {
+            panic!("scheduler::donation_ledger: reply disappeared during bind at index {index}");
+        };
         if entry.donation.donor_task_id != donor_task_id {
             return false;
         }
@@ -770,10 +780,12 @@ fn upsert_locked(
         return false;
     }
     if let Some(index) = ledger.find_reply(reply, namespace) {
-        let previous = ledger.entries[index].expect("scheduler donation reply disappeared");
-        let entry = ledger.entries[index]
-            .as_mut()
-            .expect("scheduler donation reply disappeared");
+        let Some(previous) = ledger.entries[index] else {
+            panic!("scheduler::donation_ledger: reply disappeared at index {index}");
+        };
+        let Some(entry) = ledger.entries[index].as_mut() else {
+            panic!("scheduler::donation_ledger: reply disappeared at index {index}");
+        };
         entry.receiver_slot = Some(receiver_slot);
         entry.funding = funding;
         entry.donation.donor_task_id = donor_task_id;
@@ -838,18 +850,19 @@ pub(super) fn release_reply(reply: u64, namespace: DonationNamespace) -> bool {
     if revoke_chain {
         let mut index = 0;
         while index < ledger.len {
-            let entry = ledger.entries[index]
-                .expect("scheduler donation ledger prefix contains an empty entry");
+            let Some(entry) = ledger.entries[index] else {
+                panic!("scheduler::donation_ledger: prefix contains empty entry at index {index}");
+            };
             if entry.donation.context_owner_slot == context_owner_slot
                 && entry.donation.custody_active
             {
                 let receiver_slot = entry.receiver_slot;
                 let owner_slot = entry.donation.context_owner_slot;
                 let priority_donated = entry.donation.priority_donated;
-                ledger.entries[index]
-                    .as_mut()
-                    .expect("scheduler donation descendant disappeared")
-                    .donation
+                let Some(desc) = ledger.entries[index].as_mut() else {
+                    panic!("scheduler::donation_ledger: descendant disappeared at index {index}");
+                };
+                desc.donation
                     .custody_active = false;
                 if let Some(receiver_slot) = receiver_slot {
                     restore_context_owner_after_release(
@@ -876,8 +889,9 @@ pub(super) fn release_task(task_id: u64) {
     let mut ledger = locked();
     let mut index = 0;
     while index < ledger.len {
-        let entry = ledger.entries[index]
-            .expect("scheduler donation ledger prefix contains an empty entry");
+        let Some(entry) = ledger.entries[index] else {
+            panic!("scheduler::donation_ledger: prefix contains empty entry at index {index}");
+        };
         if entry.donation.donor_task_id == task_id
             || entry.donation.context_owner_task_id == task_id
             || matches!(entry.donation.target, IpcDonationTarget::BoundWorker(target) if target == task_id)
@@ -1068,7 +1082,9 @@ fn publish_charge_token(
         reply != 0,
         "borrowed scheduling context requires a live reply"
     );
-    let encoded = u32::try_from(context_owner_slot).expect("context owner slot exceeds u32");
+    let Ok(encoded) = u32::try_from(context_owner_slot) else {
+        panic!("scheduler::donation_ledger: context owner slot {context_owner_slot} exceeds u32");
+    };
     let task = task_table::get(receiver_slot);
     task.borrowed_ctx_owner.store(encoded, Ordering::Relaxed);
     task.borrowed_ctx_namespace.store(namespace_tag(namespace), Ordering::Relaxed);
@@ -1083,7 +1099,9 @@ fn restore_context_owner_after_release(
     reply: u64,
     namespace: DonationNamespace,
 ) {
-    let encoded = u32::try_from(context_owner_slot).expect("context owner slot exceeds u32");
+    let Ok(encoded) = u32::try_from(context_owner_slot) else {
+        panic!("scheduler::donation_ledger: context owner slot {context_owner_slot} exceeds u32");
+    };
     let replacement = ledger.entries[..ledger.len]
         .iter()
         .rev()

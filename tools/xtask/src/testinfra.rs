@@ -287,16 +287,19 @@ fn exercise_target(target: FuzzTarget, bytes: &[u8]) {
 fn exercise_image_admission(bytes: &[u8]) {
     let mut regions = Vec::new();
     for chunk in bytes.chunks_exact(17).take(128) {
+        let (Ok(start), Ok(len)) = (chunk[1..9].try_into(), chunk[9..17].try_into()) else {
+            break;
+        };
         regions.push(ImageRegion {
             flags: chunk[0],
-            start: u64::from_le_bytes(chunk[1..9].try_into().unwrap()),
-            len: u64::from_le_bytes(chunk[9..17].try_into().unwrap()),
+            start: u64::from_le_bytes(start),
+            len: u64::from_le_bytes(len),
         });
     }
     let entry_point = bytes
         .get(..8)
-        .map(|value| u64::from_le_bytes(value.try_into().unwrap()))
-        .unwrap_or(0);
+        .and_then(|value| value.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
     let _ = admit_image(
         entry_point,
         &regions,
@@ -342,12 +345,12 @@ fn exercise_image_admission(bytes: &[u8]) {
     let mut image = bytes.iter().copied().take(64 * 1024).collect::<Vec<_>>();
     let reloc_rva = bytes
         .get(..4)
-        .map(|raw| u32::from_le_bytes(raw.try_into().unwrap()))
-        .unwrap_or(0);
+        .and_then(|raw| raw.try_into().ok())
+        .map_or(0, u32::from_le_bytes);
     let reloc_size = bytes
         .get(4..8)
-        .map(|raw| u32::from_le_bytes(raw.try_into().unwrap()))
-        .unwrap_or(0);
+        .and_then(|raw| raw.try_into().ok())
+        .map_or(0, u32::from_le_bytes);
     let _ = apply_pe64_base_relocations(&mut image, 0x400000, 0x500000, reloc_rva, reloc_size, 0);
     let _ = validate_pe64_import_table(&image, reloc_rva, reloc_size, 65_536);
 }

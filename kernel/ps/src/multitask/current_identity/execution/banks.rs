@@ -60,7 +60,10 @@ pub(in crate::multitask) fn swap_paired(
         0,
         "paired CPU execution swap overlapped an uncommitted switch"
     );
-    bank.put(&bank.current, incoming).expect("paired CPU execution swap vanished")
+    let Some(previous) = bank.put(&bank.current, incoming) else {
+        panic!("current_identity::execution::banks: paired CPU execution swap vanished");
+    };
+    previous
 }
 
 pub(in crate::multitask) fn owns_execution(cpu: usize, slot: usize) -> bool {

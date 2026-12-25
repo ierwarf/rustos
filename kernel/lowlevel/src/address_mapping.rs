@@ -157,11 +157,15 @@ impl KernelImageMapping {
     }
 
     pub fn kernel_image_addr(&self, physical: u64) -> u64 {
-        let (base, size) = self
-            .snapshot()
-            .expect("kernel image mapping is not published");
-        try_kernel_image_addr_with(physical, base, size)
-            .expect("address is outside published kernel image range")
+        let Some((base, size)) = self.snapshot() else {
+            panic!("kernel image mapping is not published (physical={physical:#x})");
+        };
+        let Some(mapped) = try_kernel_image_addr_with(physical, base, size) else {
+            panic!(
+                "address is outside published kernel image range (physical={physical:#x}, base={base:#x}, size={size:#x})"
+            );
+        };
+        mapped
     }
 
     pub fn lower_half_addr(&self, addr: u64) -> u64 {

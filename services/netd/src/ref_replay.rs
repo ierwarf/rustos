@@ -108,8 +108,14 @@ fn cancel_close(replay: &Mutex<ReplayLog>, key: (u64, u64, u64)) {
         debug_line("netd: ref replay cancellation lock poisoned");
         return;
     };
-    let entry = log.remove(&key).expect("reserved close replay record");
-    assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
+    let Some(entry) = log.remove(&key) else {
+        debug_line("netd: ref replay close reservation lost");
+        std::process::exit(134);
+    };
+    if entry.complete || entry.op != SYSCALL_OFFLOAD_OP_LINUX_CLOSE {
+        debug_line("netd: ref replay close reservation corrupt");
+        std::process::exit(134);
+    }
 }
 
 pub(super) fn complete_ref_result(request: &NetdIpcRequest, response: &NetdIpcResponse, status: i32) {
@@ -145,7 +151,10 @@ pub(super) fn acknowledge_ref_result(request: &NetdIpcRequest) -> i32 {
             SYSCALL_OFFLOAD_OP_LINUX_DUP | SYSCALL_OFFLOAD_OP_LINUX_CLOSE
         )
     });
-    if request.operation_hi == 0 && request.operation_lo == 0 || acked_op.is_none() {
+    let Some(op) = acked_op else {
+        return libc::EINVAL;
+    };
+    if request.operation_hi == 0 && request.operation_lo == 0 {
         return libc::EINVAL;
     }
     let Ok(mut log) = ref_replay_log().lock() else {
@@ -155,7 +164,7 @@ pub(super) fn acknowledge_ref_result(request: &NetdIpcRequest) -> i32 {
         operation_hi: request.operation_hi,
         operation_lo: request.operation_lo,
         socket_token: request.socket_token,
-        op: acked_op.unwrap(),
+        op,
         ..NetdRefAckWire::default()
     })
 }
@@ -322,8 +331,14 @@ fn service_ref_batch_in(
                     entry.complete = true;
                 }
                 ClosePlan::Cancel(_) => {
-                    let entry = log.remove(&identity).expect("reserved close replay record");
-                    assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
+                    let Some(entry) = log.remove(&identity) else {
+                        debug_line("netd: ref replay close reservation lost");
+                        std::process::exit(134);
+                    };
+                    if entry.complete || entry.op != SYSCALL_OFFLOAD_OP_LINUX_CLOSE {
+                        debug_line("netd: ref replay close reservation corrupt");
+                        std::process::exit(134);
+                    }
                 }
                 ClosePlan::Done(_) | ClosePlan::Execute => {}
             }
@@ -388,8 +403,14 @@ pub(super) fn settle_ring_close_in(
             entry.complete = true;
         }
         Err(_) => {
-            let entry = log.remove(&identity).expect("reserved close replay record");
-            assert!(!entry.complete && entry.op == SYSCALL_OFFLOAD_OP_LINUX_CLOSE);
+            let Some(entry) = log.remove(&identity) else {
+                debug_line("netd: ref replay close reservation lost");
+                std::process::exit(134);
+            };
+            if entry.complete || entry.op != SYSCALL_OFFLOAD_OP_LINUX_CLOSE {
+                debug_line("netd: ref replay close reservation corrupt");
+                std::process::exit(134);
+            }
         }
     }
 }

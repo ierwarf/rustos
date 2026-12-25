@@ -185,12 +185,15 @@ fn dvm_guest_memory_mib(options: &SmokeOptions) -> Result<u64> {
 /// 32-bit PCI MMIO, so RAM above 3 GiB moves above 4 GiB and the device-memory
 /// region follows the end of RAM (`driver_domain_protocol::dvm_pmem_base`, the
 /// same rule the RustOS kernel applies to its own RAM top).
-fn dvm_pmem_base_for(ram_mib: u64) -> u64 {
+fn dvm_pmem_base_for(ram_mib: u64) -> Result<u64> {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-    let ram = ram_mib * MIB;
+    let ram = ram_mib
+        .checked_mul(MIB)
+        .context("RAM size overflow while computing virtio-pmem base")?;
     let ram_top = if ram > 3 * GIB { 4 * GIB + (ram - 3 * GIB) } else { ram };
-    driver_domain_protocol::dvm_pmem_base(ram_top).expect("RAM size is range-checked")
+    driver_domain_protocol::dvm_pmem_base(ram_top)
+        .context("RAM size is outside the supported virtio-pmem base range")
 }
 
 fn spawn_rustos_guest(
@@ -264,20 +267,20 @@ fn spawn_rustos_guest(
                 .context("GUI-DVM control exists without a pixel backend")?,
             false,
             rustos_ram_mib,
-        );
+        )?;
         append_dvm_app_buffer_aperture(
             &mut rustos_command,
             layout.gui_dvm_app_buffers.as_deref().context("GUI-DVM app-buffer backend missing")?,
             true,
             rustos_ram_mib,
-        );
+        )?;
     }
     if let Some(pool) = layout.gpu_pool.as_ref() {
         // The pool continues the virtio-pmem region behind the pixel and
         // app-buffer apertures; Ring0 verifies the exact range.
         rustos_command
             .arg("--pmem")
-            .arg(gpu_pool_rustos_pmem_arg(pool, gpu_pool_gpa_for(rustos_ram_mib))?);
+            .arg(gpu_pool_rustos_pmem_arg(pool, gpu_pool_gpa_for(rustos_ram_mib)?)?);
     }
     append_dvm_network_ivshmem(&mut rustos_command, layout, 0);
     append_dvm_gpu_rpc_ivshmem(&mut rustos_command, layout, 0);
@@ -453,7 +456,7 @@ fn spawn_dvm_guest(
     }
     if let Some(pool) = layout.gpu_pool.as_ref() {
         dvm_append.push_str(&gpu_pool_dvm_cmdline(
-            gpu_pool_gpa_for(rustos_guest_memory_mib(options)?),
+            gpu_pool_gpa_for(rustos_guest_memory_mib(options)?)?,
             pool.bytes,
         ));
     }
@@ -551,13 +554,13 @@ fn spawn_dvm_guest(
                 .context("GUI-DVM control exists without a pixel backend")?,
             true,
             layout.dvm_ram_mib,
-        );
+        )?;
         append_dvm_app_buffer_aperture(
             &mut dvm_command,
             layout.gui_dvm_app_buffers.as_deref().context("GUI-DVM app-buffer backend missing")?,
             false,
             layout.dvm_ram_mib,
-        );
+        )?;
     }
     append_dvm_network_ivshmem(&mut dvm_command, layout, 1);
     append_dvm_gpu_rpc_ivshmem(&mut dvm_command, layout, 1);
@@ -667,14 +670,20 @@ fn append_dvm_virtual_storage(command: &mut Command, disk: &Path) {
         .arg(dvm_storage_device_arg(disk, true));
 }
 
-fn append_dvm_display_pixels(command: &mut Command, path: &Path, read_only: bool, guest_mib: u64) {
+fn append_dvm_display_pixels(
+    command: &mut Command,
+    path: &Path,
+    read_only: bool,
+    guest_mib: u64,
+) -> Result<()> {
     command.arg("--pmem").arg(format!(
         "file={},size={},readonly={},addr={}",
         path.display(),
         DVM_DISPLAY_REGION_BYTES,
         if read_only { "on" } else { "off" },
-        dvm_pmem_base_for(guest_mib)
+        dvm_pmem_base_for(guest_mib)?
     ));
+    Ok(())
 }
 
 /// Disk 0 first, then the extra disks in disk order. Cloud Hypervisor creates
@@ -687,14 +696,20 @@ fn append_dvm_writable_virtual_storage(command: &mut Command, disk: &Path, extra
     }
 }
 
-fn append_dvm_app_buffer_aperture(command: &mut Command, path: &Path, _prealloc: bool, guest_mib: u64) {
+fn append_dvm_app_buffer_aperture(
+    command: &mut Command,
+    path: &Path,
+    _prealloc: bool,
+    guest_mib: u64,
+) -> Result<()> {
+    let phys_addr = driver_domain_protocol::dvm_app_buffer_phys_addr(dvm_pmem_base_for(guest_mib)?)
+        .context("RAM size is outside the supported app-buffer window range")?;
     command.arg("--pmem").arg(format!(
-        "file={},size={},readonly=off,addr={}",
+        "file={},size={},readonly=off,addr={phys_addr}",
         path.display(),
         DVM_APP_BUFFER_REGION_BYTES,
-        driver_domain_protocol::dvm_app_buffer_phys_addr(dvm_pmem_base_for(guest_mib))
-            .expect("RAM size is range-checked")
     ));
+    Ok(())
 }
 
 fn append_physical_usb(command: &mut Command, bdf: &str) {

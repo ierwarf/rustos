@@ -1,13 +1,13 @@
 # Service-endpoint registry lock-free readers (kernel compat ipc_ops): slot epoch/endpoint double-read and the publication seqlock.
 source	compat_service_publication	root	0	loom,shuttle	kernel/compat/src/user/syscall/linux/ipc_ops/service_publication.rs	service registry slot words (endpoint/owner/caps/epoch), stable double-read reader, publication seqlock
-rule	compat_service_publication	pub(super)	pub(crate)
+rule	compat_service_publication	pub(in crate::user::syscall::linux)	pub(crate)
 rule	compat_service_publication	use core::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};	use core::sync::atomic::{fence, AtomicU64, Ordering};
 rule	compat_service_publication	compiler_fence(Ordering::AcqRel);	// compiler_fence: a compiler-only barrier has no memory-model effect (loom has none)
 mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops/service_ownership.rs	service_publication_words(index).read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)
 mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	let mut check_b = Some(check_b);\n    let owner_pair = if let Some(seq1) = SERVICE_PUBLICATION_SEQ.read_begin() {\n        let a = service_publication_words(idx_a).load_raw();\n        let b = service_publication_words(idx_b).load_raw();
 mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	if SERVICE_PUBLICATION_SEQ.read_validate(seq1) {
 mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	let pub_seq_guard = SERVICE_PUBLICATION_SEQ.begin();\n    let retired_epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);\n    service_publication_words(index).clear();
-mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	withdraw_pager_policy_owner(owner);\n    advance_service_endpoint_epoch(index).expect("service endpoint epoch exhausted");\n    drop(pub_seq_guard);
+mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	withdraw_pager_policy_owner(owner);\n    let epoch_result = advance_service_endpoint_epoch(index);
 mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	let epoch = advance_service_endpoint_epoch(index)?;
 mirror	compat_service_publication	kernel/compat/src/user/syscall/linux/ipc_ops.rs	service_publication_words(index).commit(
 proof	compat-service-slot-stable-read	loom+shuttle	compat_service_publication	service_slot_stable_read_never_pairs_fields_of_two_publications	a lock-free read racing revoke then republish (same endpoint handle, new owner) returns only a fully published tuple or nothing

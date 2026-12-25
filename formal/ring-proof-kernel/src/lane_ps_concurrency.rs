@@ -61,7 +61,8 @@ fn pager_bridge_source_edges_are_live() {
         "complete_clockevent(logical_index);", "return context_ptr;", "if logical_index == 0 {",
         "super::housekeeping_kick::kick_pager_refill_if_requested();", "if retain_periodic_continuation("]);
     let bridge = include_str!("../../../kernel/ps/src/multitask/housekeeping_kick.rs");
-    ordered(bridge, &["pub fn register_pager_refill_task()", "PAGER_REFILL.register(super::current_task_id()",
+    ordered(bridge, &["pub fn register_pager_refill_task()", "let Some(task_id) = super::current_task_id() else {",
+        "PAGER_REFILL.register(task_id);",
         "fn kick_pager_refill_if_requested()", "pager_fault_frame_refill_requested()",
         "PAGER_REFILL.arm_and_target()", "super::wake_task(id);"]);
     let worker = include_str!("../../../kernel/executive/src/tasks.rs");

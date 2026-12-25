@@ -177,10 +177,11 @@ pub fn transact_vfs_description(
     }
     let r = &args.record;
     if let Some(index) = table.vfs_descriptions.find(r.key_hi) {
-        let row = table.vfs_descriptions.slots[index]
-            .row
-            .as_ref()
-            .expect("indexed row");
+        let Some(row) = table.vfs_descriptions.slots[index].row.as_ref() else {
+            panic!(
+                "process_table::jobs::vfs_description: indexed row missing at slot {index}"
+            );
+        };
         let current = &row.wire.record;
         if (r.operation_hi, r.operation_lo) == (current.operation_hi, current.operation_lo) {
             return if (r == current
@@ -217,10 +218,11 @@ pub fn transact_vfs_description(
             adjust_session_chain(&mut table, job, false);
             table.release_dead_jobs();
         } else {
-            let row = table.vfs_descriptions.slots[index]
-                .row
-                .as_mut()
-                .expect("indexed row");
+            let Some(row) = table.vfs_descriptions.slots[index].row.as_mut() else {
+                panic!(
+                    "process_table::jobs::vfs_description: indexed row missing at slot {index}"
+                );
+            };
             row.wire.record = *r;
             row.wire.op = args.op;
         }

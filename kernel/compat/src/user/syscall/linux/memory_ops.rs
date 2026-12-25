@@ -37,9 +37,21 @@ pub(super) fn syscall_linux_sigaltstack(stack_ptr: u64, old_stack_ptr: u64) -> u
             }
             let mut buf = [0_u8; SIGALTSTACK_WIRE_SIZE];
             read_user_bytes(stack_ptr, &mut buf)?;
-            let ss_sp = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-            let ss_flags = i32::from_le_bytes(buf[8..12].try_into().unwrap()) as u32;
-            let ss_size = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+            let ss_sp_bytes: [u8; 8] = buf
+                .get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let ss_flags_bytes: [u8; 4] = buf
+                .get(8..12)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let ss_size_bytes: [u8; 8] = buf
+                .get(16..24)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let ss_sp = u64::from_le_bytes(ss_sp_bytes);
+            let ss_flags = i32::from_le_bytes(ss_flags_bytes) as u32;
+            let ss_size = u64::from_le_bytes(ss_size_bytes);
             let mode = ss_flags & !linux_abi::SS_AUTODISARM;
             if !matches!(mode, 0 | linux_abi::SS_ONSTACK | linux_abi::SS_DISABLE)
                 || (mode == linux_abi::SS_DISABLE && ss_flags & linux_abi::SS_AUTODISARM != 0)

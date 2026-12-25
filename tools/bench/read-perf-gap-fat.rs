@@ -46,11 +46,13 @@ impl Seek for Volume {
         Ok(self.pos)
     }
 }
-fn word(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+fn word(b: &[u8], at: usize) -> Result<u64, Box<dyn std::error::Error>> {
+    let slice = b.get(at..at + 8).ok_or("truncated GPT field")?;
+    let bytes: [u8; 8] = slice.try_into()?;
+    Ok(u64::from_le_bytes(bytes))
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let disk = env::args_os().nth(1).expect("scratch disk");
+    let disk = env::args_os().nth(1).ok_or("missing scratch disk argument")?;
     let mode = env::args().nth(2);
     let clear = mode.as_deref() == Some("clear");
     let member = match mode.as_deref() {
@@ -72,15 +74,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if &header[0..8] != b"EFI PART" || count < 2 || size < 128 {
         return Err("invalid scratch GPT".into());
     }
-    let entry = word(&header, 72)
+    let entry = word(&header, 72)?
         .checked_mul(512)
         .and_then(|x| x.checked_add(u64::from(size)))
         .ok_or("bad GPT entry address")?;
     f.seek(SeekFrom::Start(entry))?;
     let mut part = [0; 128];
     f.read_exact(&mut part)?;
-    let base = word(&part, 32).checked_mul(512).ok_or("bad data start")?;
-    let end = word(&part, 40)
+    let base = word(&part, 32)?.checked_mul(512).ok_or("bad data start")?;
+    let end = word(&part, 40)?
         .checked_add(1)
         .and_then(|x| x.checked_mul(512))
         .ok_or("bad data end")?;

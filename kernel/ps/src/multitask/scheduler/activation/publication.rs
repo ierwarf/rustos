@@ -42,8 +42,9 @@ fn commit_with_notify<G>(
     commit_authority: impl FnOnce() -> Option<G>,
     mut notify: impl FnMut(usize),
 ) -> bool {
-    let current = super::super::current_terminal::OriginalCurrent::borrow(turn)
-        .expect("activation lacks original Current banks/interval");
+    let Some(current) = super::super::current_terminal::OriginalCurrent::borrow(turn) else {
+        panic!("scheduler::activation::publication: activation lacks original Current banks/interval");
+    };
     let original = current.member().0;
     caller(turn, original);
     let members = &owner.members[..owner.len];
@@ -61,8 +62,11 @@ fn commit_with_notify<G>(
             slot != original && !crate::multitask::task_slot_is_running(slot),
             "scheduler activation invariant: suspended task {id} is already running"
         );
-        let context = stack_resources::context::read(slot)
-            .expect("scheduler activation invariant: suspended task lost its context");
+        let Some(context) = stack_resources::context::read(slot) else {
+            panic!(
+                "scheduler::activation::publication: suspended task slot {slot} lost its context"
+            );
+        };
         assert!(
             context.user_mode
                 && context.scheduling_context.is_bound_to(id)
@@ -80,11 +84,16 @@ fn commit_with_notify<G>(
     }
     let mut readers = [const { None }; CAP];
     for (i, (&(slot, id), pin)) in members.iter().zip(pins.iter()).enumerate() {
-        let token = tokens[i].unwrap();
+        let Some(token) = tokens[i] else {
+            panic!("scheduler::activation::publication: missing frame token at member index {i} (slot={slot}, id={id})");
+        };
+        let Some(pin_ref) = pin.as_ref() else {
+            panic!("scheduler::activation::publication: missing frame pin at member index {i} (slot={slot}, id={id})");
+        };
         // SAFETY: borrowed own-CPU IRQ/preemption scope, exact original binding
         // and physical bank exclude byte reuse; readers additionally exclude claims.
         let Some(reader) =
-            (unsafe { stack_resources::frame_readers::acquire(pin.as_ref().unwrap(), turn.cpu()) })
+            (unsafe { stack_resources::frame_readers::acquire(pin_ref, turn.cpu()) })
         else {
             return false;
         };
@@ -212,10 +221,14 @@ fn commit_with_notify<G>(
             false
         };
         if !prioritized {
-            let inserted = dispatch_policy::lock(target)
+            let Ok(inserted) = dispatch_policy::lock(target)
                 .spawn_pick_hints
                 .enqueue(record)
-                .expect("scheduler spawn handoff queue overflow");
+            else {
+                panic!(
+                    "scheduler::activation::publication: spawn handoff queue overflow (target_cpu={target})"
+                );
+            };
             if inserted && target == turn.cpu() {
                 donate_floor(slot, &current, turn.cpu(), system);
             }

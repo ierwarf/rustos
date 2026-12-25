@@ -463,9 +463,10 @@ static SYNC_HANDOFFS: [SyncHandoffLock; MAX_TRACKED_CPUS] =
     [const { SyncHandoffLock::new(SyncHandoffState::new()) }; MAX_TRACKED_CPUS];
 
 fn state_for_cpu(cpu: usize) -> &'static SyncHandoffLock {
-    SYNC_HANDOFFS
-        .get(cpu)
-        .expect("scheduler synchronous handoff CPU exceeds capacity")
+    let Some(slot) = SYNC_HANDOFFS.get(cpu) else {
+        panic!("scheduler::sync_handoff: CPU {cpu} exceeds capacity");
+    };
+    slot
 }
 
 /// Lock-free "this CPU's synchronous FIFO may hold a record".

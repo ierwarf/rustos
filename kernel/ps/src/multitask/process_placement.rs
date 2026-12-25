@@ -445,7 +445,10 @@ impl Change {
         self.publish_metadata(None, cohort);
     }
     fn publish_metadata(&self, mask: Option<u64>, cohort: &mut current_identity::cohort::Cohort) {
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!("process_placement::publish_metadata: missing row for handle {:?}", self.handle);
+        };
+        row.with(|state| {
             assert!(
                 self.live
                     && self.effects
@@ -469,7 +472,10 @@ impl Change {
         });
     }
     pub(super) fn finish(mut self) {
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!("process_placement::Change::finish: missing row for handle {:?}", self.handle);
+        };
+        row.with(|state| {
             assert!(
                 state.handle == Some(self.handle) && state.nonce == self.nonce && state.phase == 2
             );
@@ -484,7 +490,10 @@ impl Drop for Change {
         if !self.live {
             return;
         }
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!("process_placement::Change::drop: missing row for handle {:?}", self.handle);
+        };
+        row.with(|state| {
             assert!(state.handle == Some(self.handle) && state.nonce == self.nonce);
             state.phase = if self.effects { 3 } else { 0 };
             state.release_empty();
@@ -550,7 +559,10 @@ impl Join {
 }
 impl Drop for Join {
     fn drop(&mut self) {
-        cell(self.handle).unwrap().with(|state| {
+        let Some(row) = cell(self.handle) else {
+            panic!("process_placement::Join::drop: missing row for handle {:?}", self.handle);
+        };
+        row.with(|state| {
             assert!(state.handle == Some(self.handle) && state.joins != 0);
             state.joins -= 1;
             state.release_empty();

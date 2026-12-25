@@ -295,7 +295,9 @@ impl LeaseTable {
     /// afterwards. False when the slot no longer holds that ticket (reclaimed
     /// or recycled).
     pub(crate) fn retire(&self, index: usize, ticket: u64) -> bool {
-        let (_, slot, _) = self.slot_ref(index).expect("live lease chunk");
+        let Some((_, slot, _)) = self.slot_ref(index) else {
+            return false;
+        };
         slot.ticket
             // ORDERING: SeqCst on both outcomes: the retirement store must be ordered
             // before drain_and_free's SeqCst load of appliers, pairing with begin_apply's
@@ -314,7 +316,10 @@ impl LeaseTable {
     /// lets the applier's CPU make progress (a scheduler yield in normal
     /// syscall context, a spin hint elsewhere).
     pub(crate) fn drain_and_free(&self, index: usize, mut wait: impl FnMut()) {
-        let (chunk, slot, offset) = self.slot_ref(index).expect("live lease chunk");
+        let Some((chunk, slot, offset)) = self.slot_ref(index) else {
+            debug_assert!(false, "drain_and_free called on unallocated lease chunk");
+            return;
+        };
         // ORDERING: SeqCst load of appliers after retire's SeqCst CAS: it cannot miss an
         // applier whose fetch_add preceded that applier's ticket re-read (Dekker).
         while slot.appliers.load(Ordering::SeqCst) != 0 {
@@ -436,7 +441,10 @@ impl LeaseTable {
 
     /// Ends the effect `begin_apply` admitted on slot `index`.
     pub(crate) fn end_apply(&self, index: usize) {
-        let (_, slot, _) = self.slot_ref(index).expect("live lease chunk");
+        let Some((_, slot, _)) = self.slot_ref(index) else {
+            debug_assert!(false, "end_apply called on unallocated lease chunk");
+            return;
+        };
         // ORDERING: SeqCst decrement pairs with drain_and_free's SeqCst load; it also
         // releases the effect's memory writes to the closer that frees the slot.
         slot.appliers.fetch_sub(1, Ordering::SeqCst);

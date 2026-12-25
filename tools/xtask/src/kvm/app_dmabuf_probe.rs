@@ -238,9 +238,14 @@ fn validate_app_backing_probe_log(rustos: &str, dvm: &str, mode: AppBackingMode)
     let mut ranges = Vec::new();
     let mut last_ack = 0;
     let mut lines = exports.lines();
-    while let Some(line) = lines.find(|line| line.contains(exported) &&
-        app_dmabuf_packed_range(line).is_some_and(|(_, len)| len == 8192)) {
-        let (offset, len) = app_dmabuf_packed_range(line).unwrap();
+    while let Some((line, (offset, len))) = lines.find_map(|line| {
+        if !line.contains(exported) {
+            return None;
+        }
+        app_dmabuf_packed_range(line)
+            .filter(|&(_, len)| len == 8192)
+            .map(|range| (line, range))
+    }) {
         let seq = app_dmabuf_field(line, "arg0=").filter(|&seq| seq > last_ack)
             .context("backing export publication missing a new sequence")?;
         if offset.checked_add(len).is_none_or(|end| end > DVM_APP_BUFFER_REGION_BYTES) {

@@ -83,7 +83,9 @@ impl<F> IntervalCell<F> {
         now_ticks: u64, now_local_ns: Option<u64>, ticks_to_ns: impl FnOnce(u64, u64) -> u64,
         relabel: impl FnOnce(F) -> F) -> u64 {
         assert!(!self.current_borrowed, "interval forwarded during original Current effects");
-        let interval = self.active.as_mut().expect("forwarded interval vanished");
+        let Some(interval) = self.active.as_mut() else {
+            panic!("scheduler::execution_interval::transition: forwarded interval vanished (from={from:?})");
+        };
         assert_eq!((interval.slot, interval.task_id), from, "lane forwarded a foreign interval");
         let hop = interval.elapsed_ns(now_ticks, now_local_ns, ticks_to_ns);
         interval.slot = to.0;
@@ -106,7 +108,9 @@ impl<F> IntervalCell<F> {
         assert_eq!(interval.slot, slot, "foreign slot consumed a CPU interval");
         assert_eq!(interval.task_id, task_id, "reused identity consumed a CPU interval");
         assert_ne!(interval.running_generation, 0, "execution interval lacked a running generation");
-        let interval = self.active.take().expect("checked interval vanished");
+        let Some(interval) = self.active.take() else {
+            panic!("scheduler::execution_interval::transition: checked interval vanished (slot={slot}, id={task_id})");
+        };
         self.settled = Some((slot, task_id));
         ConsumedInterval::Active(interval)
     }

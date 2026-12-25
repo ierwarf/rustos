@@ -93,7 +93,12 @@ fn serve(endpoint: u64, mut lifecycle: rustos_svc_runtime::lifecycle::DrainCurso
     // Keep the 64 KiB receive buffer on the heap so it doesn't bloat the
     // receive thread's stack frame / cache footprint.
     let mut request_buf = alloc::vec![0_u8; IPC_MAX_INLINE_BYTES];
-    let request: &mut [u8; IPC_MAX_INLINE_BYTES] = request_buf.as_mut_slice().try_into().unwrap();
+    let Ok(request): Result<&mut [u8; IPC_MAX_INLINE_BYTES], _> =
+        request_buf.as_mut_slice().try_into()
+    else {
+        ipc::debug_line("syscalld: request buffer sizing failed");
+        return;
+    };
     let mut reply_cap = 0_u64;
     let mut sender_pid = 0_u64;
     let mut sender_tid = 0_u64;

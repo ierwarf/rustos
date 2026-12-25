@@ -158,11 +158,17 @@ impl SidecarGuard {
     }
 
     fn push(&self, child: Child) {
-        self.children.lock().unwrap().push(child);
+        self.children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(child);
     }
 
     fn stop_all(&self) {
-        let mut children = self.children.lock().unwrap();
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for mut child in children.drain(..) {
             stop_guest(&mut child);
         }
@@ -171,7 +177,10 @@ impl SidecarGuard {
     /// Returns `Some(status)` if any sidecar exited on its own (for example
     /// the interactive viewer window being closed by the user).
     fn exited_sidecar_status(&self) -> Result<Option<std::process::ExitStatus>> {
-        let mut children = self.children.lock().unwrap();
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for child in children.iter_mut() {
             if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));

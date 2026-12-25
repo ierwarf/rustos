@@ -40,9 +40,12 @@ use table::{FRAME_BYTES, Pin, Table, handle};
 static SOURCES: Table<MAX_FRAME_SOURCES> = Table::new();
 
 fn release_source(frame: u64, token: u64, group: usize) {
-    match phys::release_private_file_cache_frame(frame, token)
-        .expect("source descriptor custody lost")
-    {
+    let Some(release) = phys::release_private_file_cache_frame(frame, token) else {
+        panic!(
+            "frame_source: source descriptor custody lost frame={frame:#x} token={token:#x} group={group}"
+        );
+    };
+    match release {
         phys::DataLeafRelease::FrameReusable => phys::free_frame(PhysAddr::new(frame)),
         phys::DataLeafRelease::FrameRetained => {}
     }

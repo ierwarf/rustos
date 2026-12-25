@@ -2,6 +2,8 @@
 source	a_pager_slot	lane_a_pager_slot	0	kani,loom,shuttle	kernel/ps/src/multitask/pager_vma/slot.rs	pager VMA slot sequence publication, installer permit and fork hold
 rule	a_pager_slot	pub(super)	pub
 rule	a_pager_slot	for _ in 0..1_000_000 {	for _ in 0..2 {
+rule	a_pager_slot	super::super::resource_wait::notify_resource(	let _ = (
+rule	a_pager_slot	super::super::resource_wait::RES_VMA_STABLE,	(),
 mirror	a_pager_slot	kernel/ps/src/multitask/pager_vma.rs	const MAX_PUBLICATION_SEQUENCE: u64 = u64::MAX - 3;
 mirror	a_pager_slot	kernel/ps/src/multitask/pager_vma/fork_hold.rs	slots[slot_index].begin_fork_hold(regions[position])
 mirror	a_pager_slot	kernel/ps/src/multitask/pager_vma/fork_hold.rs	slots[slot_index].finish_fork_hold(before);

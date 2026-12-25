@@ -59,24 +59,33 @@ fn call_before_arm_observing(
     let mut donor = Some(donation_publication::participant(sender.id())
         .ok_or(Failure::DonationUnavailable)?);
     if donation_ledger::reply_already_dispatched(sender.original_pin(), reply) {
-        last_effect.take().unwrap()();
+        if let Some(effect) = last_effect.take() {
+            effect();
+        }
         return Ok(IpcCallHandoffOutcome { inherited: false, woke: false, hinted: false });
     }
     let receiver = donation_publication::participant(receiver_id)
         .and_then(wake_publication::Binding::from_original);
     if receiver.is_none() && donation_ledger::reply_already_dispatched(sender.original_pin(), reply) {
-        last_effect.take().unwrap()();
+        if let Some(effect) = last_effect.take() {
+            effect();
+        }
         return Ok(IpcCallHandoffOutcome { inherited: false, woke: false, hinted: false });
     }
     let receiver = receiver.ok_or(Failure::ReceiverMismatch)?;
     if runqueue::wait::TypedWake::receive_was_withdrawn(&receiver)
-        && donation_ledger::retains_awaiting_reply(donor.as_ref().unwrap(), reply) {
+        && donor
+            .as_ref()
+            .is_some_and(|d| donation_ledger::retains_awaiting_reply(d, reply))
+    {
         // An earlier timer/ordinary wake already withdrew this exact receive
         // phase, but runtime has not yet removed its endpoint waiter. Keep the
         // original published message/custody queued. Only an actual later recv
         // may bind its worker: no generic wake, funding transfer, FIFO or frame
         // claim is authorized by this negative observation.
-        last_effect.take().unwrap()();
+        if let Some(effect) = last_effect.take() {
+            effect();
+        }
         return Ok(IpcCallHandoffOutcome { inherited: false, woke: false, hinted: false });
     }
     before_receive();
@@ -87,8 +96,11 @@ fn call_before_arm_observing(
     // sender block is allowed; terminal work cannot drain our own donor loans.
     let result = unsafe { wake_publication::receive_call(receiver, endpoint,
         eligible_cpus, |binding| {
+            let Some(taken_donor) = donor.take() else {
+                panic!("scheduler::ipc_publication: donor consumed twice during bind_original (reply={reply})");
+            };
             loans = donation_publication::bind_original(scope, reply,
-                donor.take().unwrap(), binding.original_pin(), false);
+                taken_donor, binding.original_pin(), false);
             loans.is_some()
         }, |binding| {
             let owner = runqueue::owner(binding.slot());
@@ -104,7 +116,9 @@ fn call_before_arm_observing(
             }
             // All original sender/donor/root/receiver and typed loans survive
             // this last effect, including successful wake with a full FIFO.
-            last_effect.take().unwrap()();
+            if let Some(effect) = last_effect.take() {
+                effect();
+            }
             // Full FIFO may refuse urgency, never undo a successful typed wake.
             true
         }) };
@@ -254,7 +268,9 @@ pub(super) fn publish_switching(
     drop(publication);
     // Only a fused claim still owes its HandoffFifo duty here.
     if let Some(duty) = fused_duty {
-        let out = switch.expect("a fused handoff claim has no switch to carry it");
+        let Some(out) = switch else {
+            panic!("scheduler::ipc_publication: fused handoff claim has no switch to carry it");
+        };
         // SAFETY: this reader was acquired for this receiver on this masked
         // CPU, never released, and validated just above at the same RSP.
         let adopted = match frame_publication::direct_handoff_frame_token(slot, cpu) {

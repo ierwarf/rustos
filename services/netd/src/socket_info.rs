@@ -487,7 +487,9 @@ fn set_option_inner(
                     return SetOptionOutcome::Done(errno);
                 }
             }
-            let socket = state.inet_sockets.get_mut(&request.socket_token).unwrap();
+            let Some(socket) = state.inet_sockets.get_mut(&request.socket_token) else {
+                return SetOptionOutcome::Done(libc::EBADF);
+            };
             if request.arg2 == SO_RCVTIMEO {
                 socket.options.recv_timeout = tv;
             } else {
@@ -637,12 +639,17 @@ fn set_option_inner(
                             if let Some(stack) = state.inet.as_mut() {
                                 let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
                                 if tcp_sock.state() == tcp::State::Closed && tcp_sock.send_capacity() != 0 {
-                                    let fresh = if prepared_tcp.as_ref().is_some_and(|s| {
-                                        s.recv_capacity() == new_rx && s.send_capacity() == new_tx
-                                    }) {
-                                        prepared_tcp.take().unwrap()
-                                    } else {
-                                        inet_tcp::fresh_tcp_socket_sizes(new_rx, new_tx)
+                                    let fresh = match prepared_tcp.take() {
+                                        Some(s)
+                                            if s.recv_capacity() == new_rx
+                                                && s.send_capacity() == new_tx =>
+                                        {
+                                            s
+                                        }
+                                        other => {
+                                            *prepared_tcp = other;
+                                            inet_tcp::fresh_tcp_socket_sizes(new_rx, new_tx)
+                                        }
                                     };
                                     let old = core::mem::replace(tcp_sock, fresh);
                                     *replaced_tcp = Some(old);
@@ -1117,7 +1124,8 @@ pub(super) fn handle_shutdown_in(cluster: &ShardCluster, request: &NetdIpcReques
         // SHUT_RD alone must not send a FIN.
         if how != linux_abi::SHUT_RD {
             // The FIN leaves on the owner's next turn (state was mutated).
-            let socket = inet.as_mut().unwrap().sockets.get_mut::<tcp::Socket>(tcp_handle);
+            let Some(stack) = inet.as_mut() else { return libc::ENOBUFS; };
+            let socket = stack.sockets.get_mut::<tcp::Socket>(tcp_handle);
             let deferred = match stream_tx.shutdown_write(request.socket_token, socket) {
                 Ok(deferred) => deferred,
                 Err(errno) => return errno,

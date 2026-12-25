@@ -2,6 +2,7 @@
 //! do not claim hardware CR3/TLB or complete image/dispatch refinement.
 use super::tests::{isolate_process_table, new_state};
 use super::*;
+use crate::memory::paging::ProcessAddressSpace;
 use crate::multitask::scheduler::exec_transaction::test_publication;
 
 fn staged(handle: ProcessHandle) -> (ExecReservation, StagedExec) {

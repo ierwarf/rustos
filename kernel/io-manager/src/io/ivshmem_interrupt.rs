@@ -21,14 +21,14 @@ pub(super) struct SingleVectorInstall {
 
 impl SingleVectorInstall {
     pub(super) fn retain_permanent(mut self) -> u8 {
-        self.attach
-            .take()
-            .expect("DVM ring interrupt transaction lost its device claim")
-            .retain_permanent();
-        self.vector
-            .take()
-            .expect("DVM ring interrupt transaction lost vector ownership")
-            .retain_permanent()
+        let Some(attach) = self.attach.take() else {
+            panic!("DVM ring interrupt transaction lost its device claim");
+        };
+        let Some(vector) = self.vector.take() else {
+            panic!("DVM ring interrupt transaction lost vector ownership");
+        };
+        attach.retain_permanent();
+        vector.retain_permanent()
     }
 }
 

@@ -22,21 +22,24 @@ pub(super) struct SlotPool {
 pub(super) struct PreparedSlot<'a> {
     pool: &'a SlotPool,
     idx: usize,
-    region: Option<std::sync::Arc<stream_tx::MappedRegion>>,
+    region: core::mem::ManuallyDrop<std::sync::Arc<stream_tx::MappedRegion>>,
+    taken: bool,
 }
 
 impl<'a> PreparedSlot<'a> {
     fn take(mut self) -> (usize, std::sync::Arc<stream_tx::MappedRegion>) {
-        (
-            self.idx,
-            self.region.take().expect("prepared UDP RX slot present"),
-        )
+        self.taken = true;
+        // SAFETY: `self.taken` prevents `Drop` from taking or releasing `region` again.
+        let region = unsafe { core::mem::ManuallyDrop::take(&mut self.region) };
+        (self.idx, region)
     }
 }
 
 impl Drop for PreparedSlot<'_> {
     fn drop(&mut self) {
-        if self.region.is_some() {
+        if !self.taken {
+            // SAFETY: `Drop` runs once and `self.taken` is false so `region` is live.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.region) };
             self.pool.release(self.idx);
         }
     }
@@ -90,7 +93,8 @@ impl SlotPool {
         Some(PreparedSlot {
             pool: self,
             idx,
-            region: Some(region),
+            region: core::mem::ManuallyDrop::new(region),
+            taken: false,
         })
     }
 

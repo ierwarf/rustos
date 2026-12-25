@@ -51,10 +51,12 @@ impl RequestWord {
     pub(super) fn publish(&self) -> RequestPublication {
         let mut current = self.load();
         loop {
-            let sequence = request_sequence(current)
+            let Some(sequence) = request_sequence(current)
                 .checked_add(1)
                 .filter(|sequence| *sequence <= MAX_REQUEST_SEQUENCE)
-                .expect("reschedule request sequence exhausted");
+            else {
+                panic!("multitask::request_word: reschedule request sequence exhausted (current={current:#x})");
+            };
             let next = (sequence << 1) | PENDING_BIT;
             // ORDERING: AcqRel orders this request after every earlier word
             // change and publishes it to the claimant.

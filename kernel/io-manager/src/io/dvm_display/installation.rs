@@ -191,18 +191,18 @@ pub(super) struct GuiInterruptInstall {
 
 impl GuiInterruptInstall {
     fn retain_permanent(mut self) {
-        self.attach
-            .take()
-            .expect("GUI DVM interrupt transaction lost its device claim")
-            .retain_permanent();
-        self.control
-            .take()
-            .expect("GUI DVM interrupt transaction lost control vector")
-            .retain_permanent();
-        self.offline
-            .take()
-            .expect("GUI DVM interrupt transaction lost offline vector")
-            .retain_permanent();
+        let Some(attach) = self.attach.take() else {
+            panic!("GUI DVM interrupt transaction lost its device claim");
+        };
+        let Some(control) = self.control.take() else {
+            panic!("GUI DVM interrupt transaction lost control vector");
+        };
+        let Some(offline) = self.offline.take() else {
+            panic!("GUI DVM interrupt transaction lost offline vector");
+        };
+        attach.retain_permanent();
+        control.retain_permanent();
+        offline.retain_permanent();
     }
 }
 

@@ -564,29 +564,43 @@ impl ProcessRef {
     #[cfg(test)]
     pub fn with_state<R>(&self, f: impl FnOnce(u64, &UserProcessState) -> R) -> R {
         let site = core::panic::Location::caller();
-        let state = self
-            .state()
-            .expect("process reference lost its state object");
+        let Some(state) = self.state() else {
+            panic!(
+                "process_table::identity: retained process {:?} (pid={}) lost its state object",
+                self.handle, self.process_id
+            );
+        };
         // SAFETY: this ProcessRef retains the state-lock allocation through its
         // counted reference or exact object pin; the lock guards the payload.
         let mut bundle = unsafe { state.as_ref() }.lock_at(site);
-        bundle
-            .with_state_for_pid(self.process_id, |state| f(self.process_id, state))
-            .expect("process state missing for retained pid")
+        let Some(result) = bundle.with_state_for_pid(self.process_id, |state| f(self.process_id, state)) else {
+            panic!(
+                "process_table::identity: process state missing for retained pid={} (handle={:?})",
+                self.process_id, self.handle
+            );
+        };
+        result
     }
 
     #[track_caller]
     pub fn with_state_mut<R>(&self, f: impl FnOnce(u64, &mut UserProcessState) -> R) -> R {
         let site = core::panic::Location::caller();
-        let state = self
-            .state()
-            .expect("process reference lost its state object");
+        let Some(state) = self.state() else {
+            panic!(
+                "process_table::identity: retained process {:?} (pid={}) lost its state object",
+                self.handle, self.process_id
+            );
+        };
         // SAFETY: this ProcessRef retains the state-lock allocation through its
         // counted reference or exact object pin; the lock guards mutable access.
         let mut bundle = unsafe { state.as_ref() }.lock_at(site);
-        bundle
-            .with_state_for_pid(self.process_id, |state| f(self.process_id, state))
-            .expect("process state missing for retained pid")
+        let Some(result) = bundle.with_state_for_pid(self.process_id, |state| f(self.process_id, state)) else {
+            panic!(
+                "process_table::identity: process state missing for retained pid={} (handle={:?})",
+                self.process_id, self.handle
+            );
+        };
+        result
     }
 
     #[track_caller]

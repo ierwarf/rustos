@@ -22,7 +22,7 @@ static IPC_FAST_COUNTERS: [AtomicU64; IPC_FAST_COUNTER_COUNT] =
 #[derive(Clone, Copy)]
 // DIAGNOSTIC: Rejection-only slots are compiled out with the IPC profile.
 #[cfg_attr(not(rustos_ipc_phase_profile), allow(dead_code))]
-pub(super) enum IpcFastCounter {
+pub(in crate::user::syscall::linux) enum IpcFastCounter {
     AdmissionAttempt = 0,
     AdmissionFallback = 1,
     ReservationPublished = 2,
@@ -49,7 +49,7 @@ pub(super) enum IpcFastCounter {
 }
 
 #[inline]
-pub(super) fn note_fast_ipc(counter: IpcFastCounter) {
+pub(in crate::user::syscall::linux) fn note_fast_ipc(counter: IpcFastCounter) {
     #[cfg(rustos_ipc_phase_profile)]
     IPC_FAST_COUNTERS[counter as usize].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(rustos_ipc_phase_profile))]
@@ -57,7 +57,7 @@ pub(super) fn note_fast_ipc(counter: IpcFastCounter) {
 }
 
 #[inline]
-pub(super) fn note_fast_ipc_handoff_rejection(outcome: multitask::FastIpcCallHandoffOutcome) {
+pub(in crate::user::syscall::linux) fn note_fast_ipc_handoff_rejection(outcome: multitask::FastIpcCallHandoffOutcome) {
     #[cfg(not(rustos_ipc_phase_profile))]
     {
         let _ = outcome;

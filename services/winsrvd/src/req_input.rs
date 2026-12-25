@@ -165,7 +165,10 @@ pub fn set_focus_window(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) ->
     if let Err(status) = check_input_window(ctx, id, handle) {
         return Reply::status(status);
     }
-    let previous = std::mem::replace(&mut ctx.input_mut(id).expect("input").focus, handle);
+    let Some(input) = ctx.input_mut(id) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
+    let previous = std::mem::replace(&mut input.focus, handle);
     ctx.sync_input_shm(id);
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u32(f::rep::previous, previous);
@@ -181,7 +184,10 @@ pub fn set_active_window(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -
     if let Err(status) = check_input_window(ctx, id, handle) {
         return Reply::status(status);
     }
-    let previous = std::mem::replace(&mut ctx.input_mut(id).expect("input").active, handle);
+    let Some(input) = ctx.input_mut(id) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
+    let previous = std::mem::replace(&mut input.active, handle);
     if handle != 0 {
         let mut at = handle;
         for _ in 0..crate::geometry::MAX_DEPTH {
@@ -209,7 +215,9 @@ pub fn set_capture_window(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) 
     if let Err(status) = check_input_window(ctx, id, handle) {
         return Reply::status(status);
     }
-    let input = ctx.input_mut(id).expect("input");
+    let Some(input) = ctx.input_mut(id) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
     let previous = std::mem::replace(&mut input.capture, handle);
     if handle == 0 {
         input.menu_owner = 0;
@@ -240,7 +248,9 @@ pub fn set_caret_window(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) ->
     if let Err(status) = check_input_window(ctx, id, handle) {
         return Reply::status(status);
     }
-    let input = ctx.input_mut(id).expect("input");
+    let Some(input) = ctx.input_mut(id) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
     let prev = std::mem::replace(&mut input.caret, handle);
     let old_rect = std::mem::replace(&mut input.caret_rect, [0, 0, width, height]);
     let old_hide = std::mem::replace(&mut input.caret_hide, 1);
@@ -267,7 +277,9 @@ pub fn set_caret_info(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> R
     let hide = request.u32_at(f::req::hide) as i32;
     let state = request.u32_at(f::req::state);
 
-    let input = ctx.input_mut(id).expect("input");
+    let Some(input) = ctx.input_mut(id) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
     if handle != 0 && input.caret != handle {
         return Reply::status(win32_error(ERROR_ACCESS_DENIED));
     }
@@ -325,9 +337,13 @@ pub fn set_cursor(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Reply
     let y = request.u32_at(f::req::y) as i32;
     let clip = rect_at(request, f::req::clip);
 
-    let desktop = ctx.input(id).expect("input").desktop;
+    let Some(desktop) = ctx.input(id).map(|i| i.desktop) else {
+        return Reply::status(wire::STATUS_INVALID_HANDLE);
+    };
     let (prev_handle, prev_count) = {
-        let input = ctx.input_mut(id).expect("input");
+        let Some(input) = ctx.input_mut(id) else {
+            return Reply::status(wire::STATUS_INVALID_HANDLE);
+        };
         let prev_handle = input.cursor;
         let prev_count = input.cursor_count;
         if flags & SET_CURSOR_HANDLE != 0 {
@@ -412,7 +428,10 @@ pub fn get_key_state(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
             return Reply::status(wire::STATUS_INVALID_HANDLE);
         };
         ctx.sync_input_keystate(id);
-        ctx.input(id).expect("input").keystate[idx]
+        let Some(input) = ctx.input(id) else {
+            return Reply::status(wire::STATUS_INVALID_HANDLE);
+        };
+        input.keystate[idx]
     };
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     reply.set_u32(f::rep::state, u32::from(state));
@@ -436,7 +455,9 @@ pub fn set_key_state(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Re
         let Some(id) = ctx.input_id(key(caller)) else {
             return Reply::status(wire::STATUS_INVALID_HANDLE);
         };
-        let input = ctx.input_mut(id).expect("input");
+        let Some(input) = ctx.input_mut(id) else {
+            return Reply::status(wire::STATUS_INVALID_HANDLE);
+        };
         input.keystate.copy_from_slice(request.data);
         input.keystate_lock = true;
         ctx.sync_input_shm(id);
@@ -605,8 +626,13 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
     let Some(id_to) = ctx.input_id(to) else {
         return Reply::status(win32_error(ERROR_INVALID_THREAD_ID));
     };
-    let desktop = ctx.input(id_to).expect("input").desktop;
-    if ctx.input(id_from).expect("input").desktop != desktop {
+    let Some(desktop) = ctx.input(id_to).map(|i| i.desktop) else {
+        return Reply::status(win32_error(ERROR_INVALID_THREAD_ID));
+    };
+    let Some(from_desktop) = ctx.input(id_from).map(|i| i.desktop) else {
+        return Reply::status(win32_error(ERROR_INVALID_THREAD_ID));
+    };
+    if from_desktop != desktop {
         return Reply::status(win32_error(ERROR_ACCESS_DENIED));
     }
 
@@ -618,8 +644,11 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
         if id_from != id_to {
             // Move pending hardware messages for `from` into `id_to`, then leave `id_from`.
             let moved: Vec<_> = {
-                let old_msgs = std::mem::take(&mut ctx.input_mut(id_from).expect("old input").msgs);
-                let single = ctx.input(id_from).expect("old input").threads.len() == 1;
+                let Some((old_msgs, single)) = ctx.input_mut(id_from).map(|input| {
+                    (std::mem::take(&mut input.msgs), input.threads.len() == 1)
+                }) else {
+                    return Reply::status(win32_error(ERROR_INVALID_THREAD_ID));
+                };
                 let mut kept = std::collections::VecDeque::new();
                 let mut moved = Vec::new();
                 for m in old_msgs {
@@ -633,7 +662,9 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
                         kept.push_back(m);
                     }
                 }
-                ctx.input_mut(id_from).expect("old input").msgs = kept;
+                if let Some(old_input) = ctx.input_mut(id_from) {
+                    old_input.msgs = kept;
+                }
                 moved
             };
             let was_fg = ctx.desktops[desktop].state.foreground == Some(id_from);
@@ -642,7 +673,9 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
                 ctx.desktops[desktop].state.foreground = Some(id_to);
             }
             {
-                let dst = ctx.input_mut(id_to).expect("dst input");
+                let Some(dst) = ctx.input_mut(id_to) else {
+                    return Reply::status(win32_error(ERROR_INVALID_THREAD_ID));
+                };
                 if !dst.threads.contains(&from) {
                     dst.threads.push(from);
                 }
@@ -652,7 +685,10 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
                     }
                 }
             }
-            ctx.threads.get_mut(&from).expect("thread").input = Some(id_to);
+            let Some(thread) = ctx.threads.get_mut(&from) else {
+                return Reply::status(win32_error(ERROR_INVALID_THREAD_ID));
+            };
+            thread.input = Some(id_to);
             if ctx.input(id_from).is_some() {
                 ctx.sync_input_shm(id_from);
             }
@@ -660,9 +696,11 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
             // Refresh wake bits on `from` for any hardware messages now visible on `id_to`.
             let mut bits = 0;
             let mut has_internal = false;
-            for m in &ctx.input(id_to).expect("dst").msgs {
-                bits |= m.queue_bit();
-                has_internal |= m.is_internal();
+            if let Some(dst) = ctx.input(id_to) {
+                for m in &dst.msgs {
+                    bits |= m.queue_bit();
+                    has_internal |= m.is_internal();
+                }
             }
             if bits != 0 {
                 ctx.set_queue_bits(from, bits);
@@ -684,35 +722,43 @@ pub fn attach_thread_input(ctx: &mut Ctx, _caller: Caller, request: &Request<'_>
             (a == from && ctx.input_id(b) == Some(id_to))
                 || (b == from && ctx.input_id(a) == Some(id_to))
         });
-        if !still_linked && id_from == id_to && ctx.input(id_to).expect("input").threads.len() > 1 {
+        let dst_thread_count = ctx.input(id_to).map_or(0, |i| i.threads.len());
+        if !still_linked && id_from == id_to && dst_thread_count > 1 {
             let Ok(new_id) = ctx.alloc_input(desktop, from) else {
                 return Reply::status(win32_error(ERROR_NOT_ENOUGH_MEMORY));
             };
-            {
-                let dst = ctx.input_mut(id_to).expect("dst");
+            if let Some(dst) = ctx.input_mut(id_to) {
                 dst.threads.retain(|&t| t != from);
             }
             // Transfer focus/active/capture if those windows belong to `from`.
             let owned = |ctx: &Ctx, h: UserHandle| {
                 h != 0 && ctx.windows.get(&h).is_some_and(|w| (w.process, w.thread) == from)
             };
-            let (move_focus, move_active, move_capture) = {
-                let dst = ctx.input(id_to).expect("dst");
-                (owned(ctx, dst.focus), owned(ctx, dst.active), owned(ctx, dst.capture))
+            let (move_focus, move_active, move_capture) = match ctx.input(id_to) {
+                Some(dst) => (owned(ctx, dst.focus), owned(ctx, dst.active), owned(ctx, dst.capture)),
+                None => (false, false, false),
             };
             if move_focus {
-                let h = std::mem::take(&mut ctx.input_mut(id_to).expect("dst").focus);
-                ctx.input_mut(new_id).expect("new").focus = h;
+                let h = ctx.input_mut(id_to).map_or(0, |dst| std::mem::take(&mut dst.focus));
+                if let Some(new_input) = ctx.input_mut(new_id) {
+                    new_input.focus = h;
+                }
             }
             if move_active {
-                let h = std::mem::take(&mut ctx.input_mut(id_to).expect("dst").active);
-                ctx.input_mut(new_id).expect("new").active = h;
+                let h = ctx.input_mut(id_to).map_or(0, |dst| std::mem::take(&mut dst.active));
+                if let Some(new_input) = ctx.input_mut(new_id) {
+                    new_input.active = h;
+                }
             }
             if move_capture {
-                let h = std::mem::take(&mut ctx.input_mut(id_to).expect("dst").capture);
-                ctx.input_mut(new_id).expect("new").capture = h;
+                let h = ctx.input_mut(id_to).map_or(0, |dst| std::mem::take(&mut dst.capture));
+                if let Some(new_input) = ctx.input_mut(new_id) {
+                    new_input.capture = h;
+                }
             }
-            ctx.threads.get_mut(&from).expect("thread").input = Some(new_id);
+            if let Some(thread) = ctx.threads.get_mut(&from) {
+                thread.input = Some(new_id);
+            }
             ctx.clear_queue_bits(from, QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON | QS_RAWINPUT);
             ctx.sync_input_shm(id_to);
             ctx.sync_input_shm(new_id);
@@ -888,14 +934,20 @@ pub fn update_rawinput_devices(ctx: &mut Ctx, caller: Caller, request: &Request<
     if request.data.len() % d::SIZE != 0 {
         return Reply::status(wire::STATUS_INVALID_PARAMETER);
     }
-    let devices: Vec<(u32, u32, u32)> = request
+    let Some(devices) = request
         .data
         .chunks_exact(d::SIZE)
         .map(|c| {
-            let word = |at: usize| u32::from_le_bytes(c[at..at + 4].try_into().expect("4 bytes"));
-            (word(d::usage), word(d::flags), word(d::target))
+            Some((
+                wire::read_u32_le(c, d::usage)?,
+                wire::read_u32_le(c, d::flags)?,
+                wire::read_u32_le(c, d::target)?,
+            ))
         })
-        .collect();
+        .collect::<Option<Vec<(u32, u32, u32)>>>()
+    else {
+        return Reply::status(wire::STATUS_INVALID_PARAMETER);
+    };
     ctx.processes.entry(caller.pid).or_default().rawinput_devices = devices;
     Reply::status(wire::STATUS_SUCCESS)
 }

@@ -79,7 +79,10 @@ FIELDS = (
     "id",
     "severity",
     "source",
-    "find",
+    "scope",
+    "kind",
+    "match_tokens",
+    "sub_match",
     "replace",
     "occurrence",
     "package",
@@ -87,6 +90,14 @@ FIELDS = (
     "target",
     "test",
     "max_ms",
+)
+
+RUNNER_REPO_ROOT = Path(__file__).resolve().parent.parent
+MUTATION_AST_DIR = RUNNER_REPO_ROOT / "tools" / "mutation-ast"
+MUTATION_AST_BIN = MUTATION_AST_DIR / "target" / "release" / "mutation-ast"
+_ASM_LABEL_RE = re.compile(r"^([A-Za-z_.$][A-Za-z0-9_.$]*)\s*:")
+_ASM_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\$[+-]?[A-Za-z0-9_.$]+|%[A-Za-z0-9]+|[A-Za-z_.$][A-Za-z0-9_.$]*|0[xX][0-9A-Fa-f]+|[0-9]+|[^\s]'
 )
 
 
@@ -157,74 +168,274 @@ def parse_occurrence(identity: str, raw_value: str) -> tuple[int, int | None]:
     return selected, expected_total
 
 
-def anchor_offsets(text: str, find: str) -> list[int]:
-    offsets: list[int] = []
-    start = 0
-    while True:
-        offset = text.find(find, start)
-        if offset < 0:
-            return offsets
-        offsets.append(offset)
-        start = offset + len(find)
+def mutation_ast_binary() -> Path:
+    """Return the built `tools/mutation-ast` release binary, building offline if stale."""
+    sources = [MUTATION_AST_DIR / "Cargo.toml", *MUTATION_AST_DIR.glob("src/*.rs")]
+    newest_src = max((p.stat().st_mtime_ns for p in sources if p.is_file()), default=0)
+    if not MUTATION_AST_BIN.is_file() or MUTATION_AST_BIN.stat().st_mtime_ns < newest_src:
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--offline",
+                "--manifest-path",
+                str(MUTATION_AST_DIR / "Cargo.toml"),
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    return MUTATION_AST_BIN
 
 
-def resolve_anchor(
+def run_mutation_ast(
+    root: Path, subcommand: str, payload: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Invoke `mutation-ast <subcommand>` with JSON batch input on stdin."""
+    if not payload:
+        return []
+    binary = mutation_ast_binary()
+    result = subprocess.run(
+        [str(binary), subcommand, "--root", str(root)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise SystemExit(
+            f"mutation-ast {subcommand} failed (exit {result.returncode}): {result.stderr or result.stdout}"
+        )
+    return json.loads(result.stdout)
+
+
+def _asm_strip_comments_and_tokenize(source_text: str) -> list[tuple[str, int, int, int]]:
+    """Return (token, start_byte, end_byte, line_1idx) for assembly text."""
+    raw = source_text.encode("utf-8")
+    n = len(raw)
+    out: list[tuple[str, int, int, int]] = []
+    line = 1
+    i = 0
+    while i < n:
+        b = raw[i]
+        if b in (ord(" "), ord("\t"), ord("\r")):
+            i += 1
+            continue
+        if b == ord("\n"):
+            line += 1
+            i += 1
+            continue
+        if b == ord("#") or (b == ord("/") and i + 1 < n and raw[i + 1] == ord("/")):
+            nl = raw.find(b"\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if b == ord("/") and i + 1 < n and raw[i + 1] == ord("*"):
+            end = raw.find(b"*/", i + 2)
+            if end < 0:
+                break
+            line += raw.count(b"\n", i, end + 2)
+            i = end + 2
+            continue
+        if b == ord('"'):
+            j = i + 1
+            while j < n:
+                if raw[j] == ord("\\"):
+                    j += 2
+                    continue
+                if raw[j] == ord('"'):
+                    j += 1
+                    break
+                if raw[j] == ord("\n"):
+                    line += 1
+                j += 1
+            out.append((raw[i:j].decode("utf-8", errors="replace"), i, j, line))
+            i = j
+            continue
+        # Match one assembly token at byte offset i.
+        m = _ASM_TOKEN_RE.match(source_text[len(raw[:i].decode("utf-8", errors="replace")):])
+        if m is None:
+            i += 1
+            continue
+        tok = m.group(0)
+        tok_bytes = len(tok.encode("utf-8"))
+        out.append((tok, i, i + tok_bytes, line))
+        i += tok_bytes
+    return out
+
+
+def _asm_label_spans(source_text: str) -> dict[str, list[tuple[str, int, int, int]]]:
+    """Group tokenized assembly instructions under their enclosing label."""
+    tokens = _asm_strip_comments_and_tokenize(source_text)
+    labels: dict[str, list[tuple[str, int, int, int]]] = {}
+    current = "<file>"
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i][0]
+        if i + 1 < len(tokens) and tokens[i + 1][0] == ":" and _ASM_LABEL_RE.match(tok + ":"):
+            current = f"label:{tok}"
+            labels.setdefault(current, [])
+            i += 2
+            continue
+        labels.setdefault(current, []).append(tokens[i])
+        i += 1
+    return labels
+
+
+def resolve_asm_anchor(
     identity: str,
     source: Path,
     source_text: str,
-    find: str,
+    scope: str,
+    kind: str,
+    match_tokens: str,
     selected: int,
     expected_total: int | None,
 ) -> dict[str, int | str]:
-    """Resolve one immutable source location and reject anchor drift."""
-    offsets = anchor_offsets(source_text, find)
-    actual_total = len(offsets)
+    """Resolve one label-scoped, comment/whitespace-insensitive assembly selector."""
+    if kind != "asm_instr":
+        raise AnchorResolutionError(
+            f"{identity}: unsupported assembly selector kind {kind!r} in {source}; expected 'asm_instr'"
+        )
+    labels = _asm_label_spans(source_text)
+    scope_tokens = labels.get(scope)
+    if scope_tokens is None:
+        raise AnchorResolutionError(f"{identity}: assembly scope {scope!r} not found in {source}")
+    needle_tokens = [tok for tok, _, _, _ in _asm_strip_comments_and_tokenize(match_tokens)]
+    if not needle_tokens:
+        raise AnchorResolutionError(f"{identity}: empty assembly match_tokens")
+    scope_texts = [tok for tok, _, _, _ in scope_tokens]
+    hits: list[int] = []
+    limit = len(scope_texts) - len(needle_tokens)
+    for idx in range(limit + 1):
+        if scope_texts[idx : idx + len(needle_tokens)] == needle_tokens:
+            hits.append(idx)
+    actual_total = len(hits)
     if expected_total is None:
         if actual_total != 1:
-            if selected <= actual_total:
-                required = f"{selected}/{actual_total}"
-                raise AnchorResolutionError(
-                    f"{identity}: ambiguous mutation anchor in {source}: "
-                    f"legacy occurrence={selected} found total={actual_total}; "
-                    f"use occurrence={required}"
-                )
             raise AnchorResolutionError(
-                f"{identity}: stale mutation anchor in {source}: "
-                f"legacy occurrence={selected} exceeds found total={actual_total}"
+                f"{identity}: stale or ambiguous assembly selector in {source} ({scope}): "
+                f"found total={actual_total}, selected={selected}"
             )
         if selected != 1:
             raise AnchorResolutionError(
-                f"{identity}: stale mutation anchor in {source}: "
-                f"legacy occurrence={selected} exceeds found total=1"
+                f"{identity}: stale assembly selector in {source} ({scope}): "
+                f"selected={selected} exceeds total=1"
             )
     elif actual_total != expected_total:
         raise AnchorResolutionError(
-            f"{identity}: stale or ambiguous mutation anchor in {source}: "
-            f"expected total={expected_total}, found={actual_total}, "
-            f"selected={selected}"
+            f"{identity}: stale or drifted assembly selector in {source} ({scope}): "
+            f"expected total={expected_total}, found={actual_total}"
         )
-    offset = offsets[selected - 1]
-    line = source_text.count("\n", 0, offset) + 1
-    # Record a small selected-context seal as evidence and recheck the full
-    # source snapshot before rewriting the isolated checkout.
-    context_start = max(0, offset - 96)
-    context_end = min(len(source_text), offset + len(find) + 96)
+    start_idx = hits[selected - 1]
+    start_byte = scope_tokens[start_idx][1]
+    end_byte = scope_tokens[start_idx + len(needle_tokens) - 1][2]
+    line = scope_tokens[start_idx][3]
+    raw = source_text.encode("utf-8")
     return {
-        "anchor_offset": offset,
+        "anchor_start_byte": start_byte,
+        "anchor_end_byte": end_byte,
+        "anchor_offset": start_byte,
         "anchor_line": line,
         "anchor_total": actual_total,
+        "matched_text": raw[start_byte:end_byte].decode("utf-8"),
         "anchor_context_sha256": hashlib.sha256(
-            source_text[context_start:context_end].encode("utf-8")
+            " ".join(scope_texts).encode("utf-8")
         ).hexdigest(),
-        "source_sha256": hashlib.sha256(source_text.encode("utf-8")).hexdigest(),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
     }
+
+
+def resolve_anchors_batch(
+    root: Path,
+    mutations: list[dict[str, str | int]],
+    anchor_issues: list[str] | None = None,
+) -> list[dict[str, str | int]]:
+    """Resolve all Rust AST selectors in one `mutation-ast` batch plus asm selectors."""
+    rust_payload: list[dict[str, object]] = []
+    rust_by_id: dict[str, dict[str, str | int]] = {}
+    resolved: list[dict[str, str | int]] = []
+    path = root / "formal/implementation-mutations.tsv"
+
+    for mutation in mutations:
+        identity = str(mutation["id"])
+        source_rel = str(mutation["source"])
+        source = source_path(root, identity, source_rel)
+        if source_rel.endswith(".rs"):
+            sub_match = str(mutation["sub_match"])
+            entry: dict[str, object] = {
+                "id": identity,
+                "source": source_rel,
+                "scope": str(mutation["scope"]),
+                "kind": str(mutation["kind"]),
+                "match_tokens": str(mutation["match_tokens"]),
+                "occurrence": str(mutation["anchor_spec"]),
+            }
+            if sub_match != "-":
+                entry["sub_match"] = sub_match
+            rust_payload.append(entry)
+            rust_by_id[identity] = mutation
+        else:
+            try:
+                source_text = source.read_text(encoding="utf-8")
+                mutation.update(
+                    resolve_asm_anchor(
+                        identity,
+                        source,
+                        source_text,
+                        str(mutation["scope"]),
+                        str(mutation["kind"]),
+                        str(mutation["match_tokens"]),
+                        int(mutation["occurrence"]),
+                        mutation.get("_expected_total"),  # type: ignore[arg-type]
+                    )
+                )
+                resolved.append(mutation)
+            except AnchorResolutionError as error:
+                if anchor_issues is None:
+                    raise SystemExit(str(error)) from error
+                anchor_issues.append(f"{path}: {error}")
+
+    if rust_payload:
+        results = run_mutation_ast(root, "resolve-batch", rust_payload)
+        for item in results:
+            identity = str(item["id"])
+            mutation = rust_by_id[identity]
+            if not item.get("ok"):
+                message = (
+                    f"{path}: {identity}: AST selector failed in {mutation['source']} "
+                    f"(scope={mutation['scope']!r}, kind={mutation['kind']!r}): {item.get('error')}"
+                )
+                if anchor_issues is None:
+                    raise SystemExit(message)
+                anchor_issues.append(message)
+                continue
+            mutation.update(
+                {
+                    "anchor_start_byte": int(item["start_byte"]),
+                    "anchor_end_byte": int(item["end_byte"]),
+                    "anchor_offset": int(item["start_byte"]),
+                    "anchor_line": int(item["line"]),
+                    "anchor_total": int(item["total_in_scope"]),
+                    "matched_text": str(item["matched_text"]),
+                    "anchor_context_sha256": str(item["context_sha256"]),
+                    "source_sha256": str(item["source_sha256"]),
+                }
+            )
+            resolved.append(mutation)
+    order = {str(m["id"]): idx for idx, m in enumerate(mutations)}
+    resolved.sort(key=lambda m: order[str(m["id"])])
+    for m in resolved:
+        m.pop("_expected_total", None)
+    return resolved
 
 
 def read_registry(
     root: Path, anchor_issues: list[str] | None = None
 ) -> list[dict[str, str | int]]:
     path = root / "formal/implementation-mutations.tsv"
-    mutations: list[dict[str, str | int]] = []
+    staged: list[dict[str, str | int]] = []
     identities: set[str] = set()
     semantic_rows: dict[tuple[str, ...], tuple[str, int]] = {}
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -232,19 +443,20 @@ def read_registry(
             continue
         fields = raw.split("\t")
         if len(fields) != len(FIELDS):
-            raise SystemExit(f"{path}:{number}: expected {len(FIELDS)} fields")
+            raise SystemExit(f"{path}:{number}: expected {len(FIELDS)} fields, got {len(fields)}")
         mutation: dict[str, str | int] = dict(zip(FIELDS, fields, strict=True))
         identity = str(mutation["id"])
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", identity) or identity in identities:
             raise SystemExit(f"{path}:{number}: invalid or duplicate id {identity!r}")
         identities.add(identity)
-        # IDs, severity labels, and time budgets must not let one source
-        # mutation/witness pair inflate the adequacy count more than once.
         semantic = tuple(
             str(mutation[field])
             for field in (
                 "source",
-                "find",
+                "scope",
+                "kind",
+                "match_tokens",
+                "sub_match",
                 "replace",
                 "occurrence",
                 "package",
@@ -275,16 +487,17 @@ def read_registry(
         selected, expected_total = parse_occurrence(identity, raw_occurrence)
         mutation["occurrence"] = selected
         mutation["anchor_spec"] = raw_occurrence
+        mutation["_expected_total"] = expected_total  # type: ignore[assignment]
         try:
             mutation["max_ms"] = int(str(mutation["max_ms"]))
         except ValueError as error:
             raise SystemExit(f"{identity}: invalid max_ms") from error
         if not 1_000 <= int(mutation["max_ms"]) <= 300_000:
             raise SystemExit(f"{identity}: max_ms is outside 1000..=300000")
-        if not str(mutation["find"]):
-            raise SystemExit(f"{identity}: mutation anchor must not be empty")
-        if mutation["find"] == mutation["replace"]:
-            raise SystemExit(f"{identity}: mutation replacement must change the anchor")
+        if not str(mutation["scope"]) or not str(mutation["kind"]) or not str(mutation["match_tokens"]):
+            raise SystemExit(f"{identity}: AST selector scope, kind, and match_tokens must not be empty")
+        if str(mutation["match_tokens"]) == str(mutation["replace"]):
+            raise SystemExit(f"{identity}: mutation replacement must change the selector")
         source = source_path(root, identity, str(mutation["source"]))
         package = package_name_for_source(root, identity, source)
         if package != mutation["package"]:
@@ -292,24 +505,8 @@ def read_registry(
                 f"{identity}: source package is {package!r}, not registered package "
                 f"{mutation['package']!r}"
             )
-        source_text = source.read_text(encoding="utf-8")
-        try:
-            mutation.update(
-                resolve_anchor(
-                    identity,
-                    source,
-                    source_text,
-                    str(mutation["find"]),
-                    selected,
-                    expected_total,
-                )
-            )
-        except AnchorResolutionError as error:
-            if anchor_issues is None:
-                raise SystemExit(str(error)) from error
-            anchor_issues.append(f"{path}:{number}: {error}")
-            continue
-        mutations.append(mutation)
+        staged.append(mutation)
+    mutations = resolve_anchors_batch(root, staged, anchor_issues)
     if anchor_issues:
         raise SystemExit(
             "implementation mutation registry preflight failed:\n"
@@ -487,15 +684,21 @@ def mutation_was_killed(returncode: int, output: str, witness: str) -> bool:
 
 
 def replace_resolved_anchor(text: str, mutation: dict[str, str | int]) -> str:
+    raw = text.encode("utf-8")
     expected_sha256 = str(mutation["source_sha256"])
-    actual_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    actual_sha256 = hashlib.sha256(raw).hexdigest()
     if actual_sha256 != expected_sha256:
         raise ValueError("source changed after mutation preflight; refusing to retarget")
-    offset = int(mutation["anchor_offset"])
-    find = str(mutation["find"])
-    if text[offset : offset + len(find)] != find:
-        raise ValueError("resolved mutation anchor disappeared")
-    return text[:offset] + str(mutation["replace"]) + text[offset + len(find) :]
+    start_byte = int(mutation.get("anchor_start_byte", mutation["anchor_offset"]))
+    expected = str(mutation.get("matched_text", mutation.get("match_tokens", "")))
+    end_byte = int(
+        mutation.get("anchor_end_byte", start_byte + len(expected.encode("utf-8")))
+    )
+    if raw[start_byte:end_byte].decode("utf-8") != expected:
+        raise ValueError("resolved AST mutation span disappeared")
+    return (
+        raw[:start_byte] + str(mutation["replace"]).encode("utf-8") + raw[end_byte:]
+    ).decode("utf-8")
 
 
 def mirror_live_tree(root: Path, destination: Path) -> None:
@@ -615,7 +818,9 @@ def witness_context_index(package_root_raw: str) -> dict[str, tuple[tuple[str, b
 # decisions. Approximation: kill semantics introduced OUTSIDE these functions
 # must be added here (or bump the cache tag); cache-disabled runs re-audit.
 KILL_SEMANTICS = (
-    "parse_occurrence", "anchor_offsets", "resolve_anchor", "cargo_test_base_command",
+    "parse_occurrence", "mutation_ast_binary", "run_mutation_ast",
+    "_asm_strip_comments_and_tokenize", "_asm_label_spans", "resolve_asm_anchor",
+    "resolve_anchors_batch", "cargo_test_base_command",
     "resolve_listed_witness", "run_exact_witness", "exact_witness_executed",
     "exact_witness_failed", "mutation_was_killed", "replace_resolved_anchor",
     "witness_context_index",
@@ -715,11 +920,11 @@ def mutation_cache_key(
     digest.update(
         b"rustos-implementation-mutation-cache-v4\0"
         if whole_lock
-        else b"rustos-implementation-mutation-cache-v5\0"
+        else b"rustos-implementation-mutation-cache-v6\0"
     )
     semantic_fields = (
-        "id", "source", "find", "replace", "anchor_spec", "package",
-        "features", "target", "test", "max_ms",
+        "id", "source", "scope", "kind", "match_tokens", "sub_match",
+        "replace", "anchor_spec", "package", "features", "target", "test", "max_ms",
     )
     for field in semantic_fields:
         digest.update(field.encode())
@@ -805,35 +1010,13 @@ def reusable_mutation_outcomes(
         previous[str(entry.get("id"))] = {
             key: value for key, value in entry.items() if key != "cache_reused"
         }
-    same_registry = previous_summary.get("registry_sha256") == registry_sha256
     reused: list[dict[str, str | int]] = []
     pending: list[dict[str, str | int]] = []
     for mutation in mutations:
         cache_key = mutation_cache_key(root, mutation)
         old = previous.get(str(mutation["id"]))
         exact = old is not None and old.get("cache_key") == cache_key
-        if old is not None and not exact and old.get("cache_key"):
-            # One-time migration from the whole-lockfile key: the evidence is
-            # valid iff it matches the v4 key of the CURRENT tree, which is
-            # exactly the condition under which v4 would have reused it.
-            exact = old.get("cache_key") == mutation_cache_key(
-                root, mutation, whole_lock=True
-            )
-        # Migration path for evidence written before witness-scoped cache keys
-        # existed. Exact registry, source, anchor, and witness semantics must
-        # still match. A present but mismatched key must NEVER use this fallback.
-        legacy = (
-            old is not None
-            and "cache_key" not in old
-            and same_registry
-            and old.get("source_sha256") == mutation.get("source_sha256")
-            and old.get("anchor_context_sha256")
-            == mutation.get("anchor_context_sha256")
-            and old.get("test") == mutation.get("test")
-            and old.get("find") == mutation.get("find")
-            and old.get("replace") == mutation.get("replace")
-        )
-        if exact or legacy:
+        if exact:
             reused.append({
                 **mutation,
                 "status": "killed",
@@ -1547,7 +1730,7 @@ def main() -> int:
         "cache": {
             "reused": len(reused),
             "executed": len(pending),
-            "approximation": "anchor-and-exact-witness-body-literal-includes-dependency-closure-kill-semantics-v5",
+            "approximation": "ast-selector-and-exact-witness-body-literal-includes-dependency-closure-kill-semantics-v6",
         },
     }
     summary_path.write_text(

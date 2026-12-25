@@ -517,7 +517,7 @@ fn flock_lock(fd: u64, operation: u64) -> Result<(), i64> {
         parsed = Some(flock_operation(operation)?);
         Ok(())
     })?;
-    let (lock_type, blocking) = parsed.expect("validated before pin");
+    let (lock_type, blocking) = parsed.ok_or(LINUX_EINVAL)?;
     let wire = VfsFileLockWire {
         version: VFS_FILE_LOCK_WIRE_VERSION,
         cmd: if blocking { VFS_FILE_LOCK_CMD_SETLKW } else { VFS_FILE_LOCK_CMD_SETLK },

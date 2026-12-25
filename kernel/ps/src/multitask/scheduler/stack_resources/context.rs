@@ -276,18 +276,22 @@ pub(super) fn install_with_reservation(
     reservation: Option<super::admission::Reservation>,
 ) {
     let process_pin = context.process_handle.map(|handle| {
-        crate::multitask::process_table::pin_process_object(
-            handle,
-            context.process_id.expect("process context missing PID"),
-        )
-        .expect("task context missing exact process allocation custody")
+        let Some(pid) = context.process_id else {
+            panic!("scheduler::stack_resources::context: process context missing PID (slot={slot}, handle={handle:?})");
+        };
+        let Some(pin) = crate::multitask::process_table::pin_process_object(handle, pid) else {
+            panic!("scheduler::stack_resources::context: task context missing exact process allocation custody (slot={slot}, pid={pid})");
+        };
+        pin
     });
     let mm_pin = context.process_handle.map(|handle| {
-        crate::multitask::process_table::pin_process_mm(
-            handle,
-            context.process_id.expect("MM context missing PID"),
-        )
-        .expect("task context missing exact MM execution custody")
+        let Some(pid) = context.process_id else {
+            panic!("scheduler::stack_resources::context: MM context missing PID (slot={slot}, handle={handle:?})");
+        };
+        let Some(pin) = crate::multitask::process_table::pin_process_mm(handle, pid) else {
+            panic!("scheduler::stack_resources::context: task context missing exact MM execution custody (slot={slot}, pid={pid})");
+        };
+        pin
     });
     let cell = resource(slot);
     cell.with(|resources| {

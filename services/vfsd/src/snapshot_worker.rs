@@ -164,17 +164,25 @@ pub(super) fn enqueue_executable_snapshot(
         control,
         request,
     });
-    let published = SNAPSHOT_JOB_ADMISSION
-        .iter()
-        .enumerate()
-        .any(|(index, admission)| {
-            snapshot_handoff::publish(admission, || {
+    let mut published = false;
+    for (index, admission) in SNAPSHOT_JOB_ADMISSION.iter().enumerate() {
+        let Some(taken) = job.take() else {
+            break;
+        };
+        let mut slot_job = Some(taken);
+        if snapshot_handoff::publish(admission, || {
+            if let Some(entry) = slot_job.take() {
                 // SAFETY: reservation grants exclusive access to this slot.
                 unsafe {
-                    (*SNAPSHOT_JOB[index].0.get()).write(job.take().unwrap());
+                    (*SNAPSHOT_JOB[index].0.get()).write(entry);
                 }
-            })
-        });
+            }
+        }) {
+            published = true;
+            break;
+        }
+        job = slot_job;
+    }
     if !published {
         let rejected = { SESSIONS.lock().finish(id, Err(EAGAIN), now) };
         drop(rejected);

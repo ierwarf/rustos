@@ -287,7 +287,11 @@ impl RenderFile {
     fn gem_create(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut raw = [0u8; GEM_CREATE_BYTES];
         read_user_bytes(arg, &mut raw)?;
-        let requested = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let requested_bytes: [u8; 8] = raw
+            .get(0..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(errno(EINVAL))?;
+        let requested = u64::from_le_bytes(requested_bytes);
         let bytes = round_up_page(requested)
             .filter(|bytes| *bytes != 0 && *bytes <= wire::DVM_GPU_POOL_MAX_BO_BYTES)
             .ok_or(errno(EINVAL))?;
@@ -301,7 +305,14 @@ impl RenderFile {
                 self.lose(false);
                 return Err(errno(EIO));
             }
-            let handle = u32::from_le_bytes(out[0..4].try_into().unwrap());
+            let handle_bytes: [u8; 4] = out
+                .get(0..4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| {
+                    self.lose(false);
+                    errno(EIO)
+                })?;
+            let handle = u32::from_le_bytes(handle_bytes);
             if handle == 0 || u64::from(handle) << MAP_OFFSET_SHIFT > i64::MAX as u64 {
                 self.lose(false);
                 return Err(errno(EIO));
@@ -332,7 +343,11 @@ impl RenderFile {
     fn gem_mmap(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut raw = [0u8; GEM_HANDLE_BYTES];
         read_user_bytes(arg, &mut raw)?;
-        let handle = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let handle_bytes: [u8; 4] = raw
+            .get(0..4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(errno(EINVAL))?;
+        let handle = u32::from_le_bytes(handle_bytes);
         let (bytes, shared) = {
             let inner = self.inner.lock();
             let object = inner.objects.get(&handle).ok_or(errno(EINVAL))?;
@@ -426,7 +441,11 @@ impl RenderFile {
     fn gem_close(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut raw = [0u8; GEM_HANDLE_BYTES];
         read_user_bytes(arg, &mut raw)?;
-        let handle = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let handle_bytes: [u8; 4] = raw
+            .get(0..4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(errno(EINVAL))?;
+        let handle = u32::from_le_bytes(handle_bytes);
         let known = self.inner.lock().objects.contains_key(&handle);
         if !known {
             nucleus_core::debug::record_milestone(

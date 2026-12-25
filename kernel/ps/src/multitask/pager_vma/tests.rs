@@ -1,9 +1,13 @@
 use super::*;
 use crate::memory::paging::ProcessAddressSpace;
 use crate::user::process_state::UserProcessState;
+use kernel_mm::api::address_space::ExecMemoryPolicy;
 use rustos_user_abi::pager::{
-    PagerEndpointCapabilityWire, PagerObjectIdentityWire, VM_OBJECT_ANONYMOUS, VM_PROT_READ,
-    VM_PROT_WRITE,
+    apply_region_edit, PagerEndpointCapabilityWire, PagerObjectIdentityWire, PagerRangeEdit,
+    PAGER_MAX_REGION_GROWTH_PER_PROTECT, PAGER_MAX_REGION_GROWTH_PER_UNMAP, PAGER_PAGE_BYTES,
+    VM_ACCESS_EXECUTE, VM_ACCESS_READ, VM_ACCESS_WRITE, VM_COMMIT_COMMITTED, VM_COMMIT_RESERVED,
+    VM_OBJECT_ANONYMOUS, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE, VM_SHARING_PRIVATE,
+    VM_SHARING_SHARED,
 };
 use std::sync::Mutex;
 

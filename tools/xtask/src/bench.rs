@@ -919,8 +919,16 @@ fn validate_ipc_max(run: &ParsedRun, probe: &str, limit: u64) -> Result<()> {
         "IPC maximum gate requires an isolated IPC round-trip probe and a nonzero limit");
     anyhow::ensure!(isolated_primary_result_holds(run, probe),
         "IPC maximum gate requires exactly one primary result and hardware anchor, without a skip");
-    let primary = run.results.iter().find(|result| result.name == probe).unwrap();
-    let anchor = run.results.iter().find(|result| result.name == HARDWARE_ANCHOR).unwrap();
+    let primary = run
+        .results
+        .iter()
+        .find(|result| result.name == probe)
+        .context("missing isolated primary IPC result")?;
+    let anchor = run
+        .results
+        .iter()
+        .find(|result| result.name == HARDWARE_ANCHOR)
+        .context("missing isolated hardware anchor result")?;
     anyhow::ensure!(primary.iters == 20_000 && anchor.iters == 50_000,
         "IPC maximum gate requires all 20000 IPC and 50000 anchor samples");
     anyhow::ensure!(primary.max <= limit,

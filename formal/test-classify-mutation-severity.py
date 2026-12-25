@@ -18,7 +18,7 @@ sys.modules[SPEC.name] = classify
 SPEC.loader.exec_module(classify)
 
 
-def row(ident: str, severity: str, source: str, tail: str = "x\ty\t1\tpkg\t-\tlib\tt\t1000") -> bytes:
+def row(ident: str, severity: str, source: str, tail: str = "fn f\texpr\tx\t-\ty\t1\tpkg\t-\tlib\tt\t1000") -> bytes:
     return f"{ident}\t{severity}\t{source}\t{tail}".encode()
 
 
@@ -49,7 +49,7 @@ def main() -> int:
                 row("a-one", "critical", "kernel/ps/src/a.rs"),
                 row("b-two", "critical", "libs/rustos-image-admission/src/lib.rs") + b"\r",
                 b"",
-                row("c-three", "high", "tools/xtask/src/kvm/a.rs", "f \u00e9 \\x\t\t1\tpkg\t-\tlib\tt\t1000"),
+                row("c-three", "high", "tools/xtask/src/kvm/a.rs", "fn f\texpr\tf \u00e9 \\x\t-\t\t1\tpkg\t-\tlib\tt\t1000"),
                 row("d-four", "high", "kernel/ps/src/b.rs"),
             ]
         )

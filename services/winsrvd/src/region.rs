@@ -285,10 +285,14 @@ impl Region {
         let rects: Vec<Rect> = data
             .chunks_exact(16)
             .map(|c| {
-                let word = |i: usize| i32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap());
-                [word(0), word(1), word(2), word(3)]
+                Some([
+                    crate::wire::read_i32_le(c, 0)?,
+                    crate::wire::read_i32_le(c, 4)?,
+                    crate::wire::read_i32_le(c, 8)?,
+                    crate::wire::read_i32_le(c, 12)?,
+                ])
             })
-            .collect();
+            .collect::<Option<Vec<Rect>>>()?;
         Some(Region::from_rects(&rects))
     }
 }

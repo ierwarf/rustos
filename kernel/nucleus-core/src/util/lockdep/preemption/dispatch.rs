@@ -60,11 +60,15 @@ impl DispatchPreemption<'static> {
             let restore_irq = x86_64::instructions::interrupts::are_enabled();
             x86_64::instructions::interrupts::disable();
             let cpu = super::super::current_cpu_index();
-            let owner = CELLS
-                .get(cpu)
-                .expect("dispatch preemption CPU exceeds capacity")
-                .acquire(cpu, restore_irq)
-                .expect("overlapping CPU dispatch preemption owner");
+            let Some(cell) = CELLS.get(cpu) else {
+                panic!(
+                    "dispatch preemption CPU exceeds capacity (cpu={cpu}, max={})",
+                    CELLS.len()
+                );
+            };
+            let Some(owner) = cell.acquire(cpu, restore_irq) else {
+                panic!("overlapping CPU dispatch preemption owner (cpu={cpu})");
+            };
             // Scheduling IRQs observe the independent unit and defer; TLB and
             // device IPIs still run while a genuine cold directory is busy.
             if restore_irq {
@@ -78,21 +82,31 @@ impl DispatchPreemption<'static> {
     /// Host-only modeled CPU custody; no privileged IRQ or APIC instructions.
     #[cfg(not(rustos_boot_image))]
     pub fn enter_model(cpu: usize) -> Self {
-        CELLS
-            .get(cpu)
-            .expect("modeled dispatch CPU exceeds capacity")
-            .acquire(cpu, false)
-            .expect("overlapping modeled dispatch preemption owner")
+        let Some(cell) = CELLS.get(cpu) else {
+            panic!(
+                "modeled dispatch CPU exceeds capacity (cpu={cpu}, max={})",
+                CELLS.len()
+            );
+        };
+        let Some(owner) = cell.acquire(cpu, false) else {
+            panic!("overlapping modeled dispatch preemption owner (cpu={cpu})");
+        };
+        owner
     }
     /// Host-only original CPU owner with caller IF modeled explicitly. This
     /// lends the same actual cell; IRQ-enabled admission is NOT protected work.
     #[cfg(not(rustos_boot_image))]
     pub fn enter_model_with_enabled_irqs(cpu: usize) -> Self {
-        CELLS
-            .get(cpu)
-            .expect("modeled dispatch CPU exceeds capacity")
-            .acquire(cpu, true)
-            .expect("overlapping modeled dispatch preemption owner")
+        let Some(cell) = CELLS.get(cpu) else {
+            panic!(
+                "modeled dispatch CPU exceeds capacity (cpu={cpu}, max={})",
+                CELLS.len()
+            );
+        };
+        let Some(owner) = cell.acquire(cpu, true) else {
+            panic!("overlapping modeled dispatch preemption owner (cpu={cpu})");
+        };
+        owner
     }
     #[cfg(not(rustos_boot_image))]
     pub fn model_depth_on(cpu: usize) -> usize {

@@ -49,6 +49,8 @@ impl WakeCost {
     }
 
     fn distribution(&self) -> Option<[u64; 3]> {
+        // ORDERING: Acquire pairs with the Release publish in `record` so every
+        // elapsed-nanosecond row before `WAKE_COST_SAMPLES` is visible.
         if self.published.load(Ordering::Acquire) != WAKE_COST_SAMPLES {
             return None;
         }
@@ -119,10 +121,11 @@ impl Publications {
     }
 
     pub(crate) fn publish(&self, sequence: u64, batch: ReadBatch, kind: u16) {
-        let value = self
-            .0
-            .get()
-            .expect("handoff reader begins once before publishing");
+        let Some(value) = self.0.get() else {
+            crate::sys::debug_line("uiserver: input-handoff FAIL publish-before-begin");
+            debug_assert!(false, "handoff reader begins once before publishing");
+            return;
+        };
         if let Some(slot) = value.slots.get((sequence - value.first) as usize) {
             let value = Publication {
                 batch,
@@ -201,7 +204,12 @@ impl Collector {
             self.rows.replace(Some(Box::new([row; SAMPLES])));
         }
         if i >= WARMUP {
-            self.rows.borrow_mut().as_mut().unwrap()[i - WARMUP] = row;
+            let mut rows = self.rows.borrow_mut();
+            let Some(rows) = rows.as_mut() else {
+                self.failed.set(true);
+                return;
+            };
+            rows[i - WARMUP] = row;
         }
     }
 
@@ -224,7 +232,11 @@ impl Collector {
             return;
         }
         let rows = self.rows.borrow();
-        for (id, row) in rows.as_ref().unwrap().iter().enumerate() {
+        let Some(rows) = rows.as_ref() else {
+            crate::sys::debug_line("uiserver: input-handoff FAIL missing-rows");
+            return;
+        };
+        for (id, row) in rows.iter().enumerate() {
             if !log.line(&format!(
                 "uiserver: input-handoff sample id={id} kind={} select_ns={} read_ns={} prepare_ns={} handoff_ns={} total_ns={}",
                 row.kind, row.select_ns, row.read_ns, row.prepare_ns, row.handoff_ns, row.total_ns,

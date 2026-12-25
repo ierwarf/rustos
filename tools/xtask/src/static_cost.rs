@@ -203,13 +203,10 @@ impl Contract {
 }
 
 fn classify(site: &syntax::Site, selectors: &BTreeMap<&str, &str>) -> String {
-    let specific = site.receiver.as_ref().map(|receiver| {
-        format!(
-            "{receiver}.{}",
-            site.selector
-                .strip_prefix("method:")
-                .expect("method receiver")
-        )
+    let specific = site.receiver.as_deref().and_then(|receiver| {
+        site.selector
+            .strip_prefix("method:")
+            .map(|method| format!("{receiver}.{method}"))
     });
     let specific = specific.as_ref().map(|s| format!("method:{s}"));
     if let Some(effect) = specific

@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn probe_is_opt_in_and_reuses_the_existing_census_without_a_boot_thread() {
-        let main = include_str!("main.rs");
+        let main = include_str!("main/memory_pressure.rs");
         let census = main.split_once("fn supervise_memory_pressure(").unwrap().1;
         assert!(census.contains("if option_env!(\"RUSTOS_ROOTD_APP_LIMIT_PROBE\") == Some(\"1\")"));
         assert!(census.contains("application_limit_probe.poll(&census, protected, protected_overflow)"));

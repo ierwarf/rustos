@@ -200,12 +200,17 @@ impl LocalDescription {
     /// hard ownership bug, never wrapped.
     pub fn release(&self) -> bool {
         // ORDERING: AcqRel makes the zero transition the unique close authority.
-        let previous = self
+        let Ok(previous) = self
             .refs
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_sub(1)
             })
-            .expect("local fd descriptor reference underflow");
+        else {
+            panic!(
+                "user::local_wait: descriptor reference underflow (token={})",
+                self.token
+            );
+        };
         previous == 1
     }
 

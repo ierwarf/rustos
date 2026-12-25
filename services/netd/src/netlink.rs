@@ -575,8 +575,7 @@ impl NetlinkState {
     pub(super) fn new(sock_type: u64, protocol: u64) -> Self {
         Self {
             sock_type,
-            family: NetlinkFamily::from_protocol(protocol)
-                .expect("netlink protocol is validated at socket admission"),
+            family: NetlinkFamily::from_protocol(protocol).unwrap_or(NetlinkFamily::Route),
             portid: 0,
             filter_attached: false,
             groups: 0,
@@ -1143,20 +1142,15 @@ fn take_datagram(
     refresh_for_member(state, token);
     let socket = state.netlink_sockets.get_mut(&token).ok_or(libc::EBADF)?;
     let netlink = &mut socket.state;
-    if netlink.rx.is_empty() {
+    let Some(front) = netlink.rx.front() else {
         if core::mem::take(&mut netlink.overrun) {
             return Err(libc::ENOBUFS);
         }
         return Err(libc::EAGAIN);
-    }
-    let total;
-    let copied;
-    {
-        let front = netlink.rx.front().expect("checked non-empty");
-        total = front.len();
-        copied = total.min(dest.len());
-        dest[..copied].copy_from_slice(&front[..copied]);
-    }
+    };
+    let total = front.len();
+    let copied = total.min(dest.len());
+    dest[..copied].copy_from_slice(&front[..copied]);
     if !peek {
         netlink.rx.pop_front();
         netlink.rx_bytes = netlink.rx_bytes.saturating_sub(total);

@@ -420,7 +420,9 @@ impl<T: Copy> SlabQueue<T> {
                         .flatten()
                         .find(|item| pred(item))
                     {
-                        update.take().expect("first match owns update")(item);
+                        if let Some(callback) = update.take() {
+                            callback(item);
+                        }
                         return true;
                     }
                     false

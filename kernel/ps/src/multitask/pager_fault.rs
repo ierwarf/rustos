@@ -371,7 +371,7 @@ impl PagerFaultTable {
         }) else {
             return Err(PagerFaultSlotError::Pressure);
         };
-        let slot_part = u64::try_from(index + 1).expect("pager fault slot index fits in u64");
+        let slot_part = u64::try_from(index + 1).map_err(|_| PagerFaultSlotError::Pressure)?;
         let token = (generation << SLOT_BITS) | slot_part;
         request.fault_token = token;
         if !request.is_canonical() {

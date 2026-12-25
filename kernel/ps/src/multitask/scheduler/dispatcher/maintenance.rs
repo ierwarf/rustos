@@ -111,9 +111,12 @@ fn transfer(turn: &CpuDispatchTurn<'static>, slot: usize, source: usize, target:
     match moved {
         runqueue::RemoteWakeOutcome::Published { cpu, notify } => {
             assert_eq!(cpu, target);
-            if cpu == turn.original_current().unwrap().0 { let _ = runqueue::drain_remote_wakes(cpu); }
+            let Some((current_cpu, _)) = turn.original_current() else {
+                panic!("scheduler::dispatcher::maintenance: lost original Current (target={target})");
+            };
+            if cpu == current_cpu { let _ = runqueue::drain_remote_wakes(cpu); }
             #[cfg(not(test))]
-            if notify && cpu != turn.original_current().unwrap().0 { crate::multitask::irq::request_target_reschedule(cpu); }
+            if notify && cpu != current_cpu { crate::multitask::irq::request_target_reschedule(cpu); }
             #[cfg(test)]
             let _ = notify;
             true

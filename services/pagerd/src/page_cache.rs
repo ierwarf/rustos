@@ -205,9 +205,10 @@ impl PageCache {
             return Err(CacheError::Malformed);
         }
         let (slot_idx, _) = self.find_slot(key).ok_or(CacheError::Stale)?;
-        if self.entries[slot_idx].expect("occupied slot").state
-            != (CacheState::Loading { load_token })
-        {
+        let Some(entry) = self.entries[slot_idx].as_ref() else {
+            return Err(CacheError::Stale);
+        };
+        if entry.state != (CacheState::Loading { load_token }) {
             return Err(CacheError::Stale);
         }
         let generation = self.allocate_generation()?;
@@ -215,8 +216,10 @@ impl PageCache {
             frame_capability,
             cache_generation: generation,
         };
-        self.entries[slot_idx].as_mut().expect("occupied slot").state =
-            CacheState::Clean { page, mappings: 0 };
+        let Some(entry) = self.entries[slot_idx].as_mut() else {
+            return Err(CacheError::Stale);
+        };
+        entry.state = CacheState::Clean { page, mappings: 0 };
         Ok(page)
     }
 
@@ -393,7 +396,10 @@ impl PageCache {
         tlb_generation: u64,
     ) -> Result<CachePage, CacheError> {
         let (slot_idx, bucket_pos) = self.find_slot(key).ok_or(CacheError::Stale)?;
-        match self.entries[slot_idx].expect("matched cache slot").state {
+        let Some(entry) = self.entries[slot_idx] else {
+            return Err(CacheError::Stale);
+        };
+        match entry.state {
             CacheState::Reclaiming {
                 page,
                 tlb_generation: expected,
@@ -430,10 +436,13 @@ impl PageCache {
                         // `find_slot` matches on the slot's key, so clearing first
                         // would leave a stale bucket that a later `remove_bucket`
                         // trips over and that never frees its probe position.
-                        let (_, bucket_pos) =
-                            self.find_slot(entry.key).expect("indexed loading slot");
+                        let bucket_pos = self.find_slot(entry.key).map(|(_, pos)| pos);
                         self.entries[slot_idx] = None;
-                        self.remove_bucket(bucket_pos);
+                        if let Some(bucket_pos) = bucket_pos {
+                            self.remove_bucket(bucket_pos);
+                        } else {
+                            self.rebuild_buckets();
+                        }
                         revoked += 1;
                         continue;
                     }
@@ -510,7 +519,10 @@ impl PageCache {
         tlb_generation: u64,
     ) -> Result<CachePage, CacheError> {
         let (slot_idx, bucket_pos) = self.find_slot(key).ok_or(CacheError::Stale)?;
-        match self.entries[slot_idx].expect("matched cache slot").state {
+        let Some(entry) = self.entries[slot_idx] else {
+            return Err(CacheError::Stale);
+        };
+        match entry.state {
             CacheState::Revoked {
                 page,
                 mappings: 0,
@@ -546,7 +558,9 @@ impl PageCache {
             return Err(CacheError::Malformed);
         }
         let (slot_idx, bucket_pos) = self.find_slot(key).ok_or(CacheError::Stale)?;
-        let entry = self.entries[slot_idx].expect("matched cache slot");
+        let Some(entry) = self.entries[slot_idx] else {
+            return Err(CacheError::Stale);
+        };
         match entry.state {
             CacheState::Revoked {
                 page,
@@ -628,6 +642,15 @@ impl PageCache {
         self.buckets[pos] = (slot_idx + 1) as u8;
     }
 
+    fn rebuild_buckets(&mut self) {
+        self.buckets.fill(0);
+        for slot_idx in 0..PAGER_MAX_CACHE_ENTRIES {
+            if let Some(entry) = self.entries[slot_idx] {
+                self.insert_bucket(entry.key, slot_idx);
+            }
+        }
+    }
+
     fn remove_bucket(&mut self, mut hole: usize) {
         let mut cur = (hole + 1) & PAGER_CACHE_HASH_MASK;
         loop {
@@ -637,8 +660,12 @@ impl PageCache {
                 break;
             }
             let slot_idx = usize::from(raw - 1);
-            let home = hash_key(self.entries[slot_idx].expect("occupied bucket").key)
-                & PAGER_CACHE_HASH_MASK;
+            let Some(entry) = self.entries[slot_idx] else {
+                debug_assert!(false, "occupied bucket must reference live slot");
+                self.rebuild_buckets();
+                return;
+            };
+            let home = hash_key(entry.key) & PAGER_CACHE_HASH_MASK;
             let dist_cur = cur.wrapping_sub(home) & PAGER_CACHE_HASH_MASK;
             let dist_hole = hole.wrapping_sub(home) & PAGER_CACHE_HASH_MASK;
             if dist_cur > dist_hole {

@@ -64,9 +64,9 @@ unsafe fn guarded_with_cleanup_wake(
     mut owner: Producer, eligible_cpus: &dyn Fn(usize) -> u64, wake_cleanup: impl FnOnce(),
 ) {
     let slot = owner.slot();
-    let id = owner
-        .task_id()
-        .expect("terminal producer lacks original UID");
+    let Some(id) = owner.task_id() else {
+        panic!("scheduler::terminal_publication: terminal producer lacks original UID (slot={slot})");
+    };
     assert_ne!(
         slot, ROOT_TASK_SLOT,
         "scheduler root kernel task cannot be retired"
@@ -103,12 +103,13 @@ unsafe fn guarded_with_cleanup_wake(
         defer(owner);
         return;
     }
-    let context =
-        stack_resources::context::read(slot).expect("terminal producer lost retained context");
+    let Some(context) = stack_resources::context::read(slot) else {
+        panic!("scheduler::terminal_publication: terminal producer lost retained context (slot={slot}, id={id})");
+    };
     let mut process_turn = if context.user_mode {
-        let handle = context
-            .process_handle
-            .expect("user terminal election lacks process handle");
+        let Some(handle) = context.process_handle else {
+            panic!("scheduler::terminal_publication: user terminal election lacks process handle (slot={slot}, id={id})");
+        };
         let Some(turn) =
             crate::multitask::process_placement::terminal::Turn::begin(handle, (slot, id))
         else {
@@ -182,9 +183,10 @@ unsafe fn guarded_with_cleanup_wake(
         .user_mode
         .then(|| crate::multitask::RetiredTaskCleanup {
             task_id: id,
-            process_id: context
-                .process_id
-                .expect("live user task retirement requires a process identity"),
+            process_id: match context.process_id {
+                Some(pid) => pid,
+                None => panic!("scheduler::terminal_publication: live user task retirement requires process identity (slot={slot}, id={id})"),
+            },
             process_terminal,
             user_fault_vector: match owner.reason() {
                 TaskRetireReason::UserFault { vector, .. } => Some(vector),
@@ -221,9 +223,9 @@ unsafe fn guarded_with_cleanup_wake(
     runqueue::wait::set_reason(slot, 0, 0);
     let terminal_pid = context.process_id.filter(|_| process_terminal);
     if terminal_pid.is_some() {
-        let census = process_turn
-            .as_ref()
-            .expect("process terminal lost original census");
+        let Some(census) = process_turn.as_ref() else {
+            panic!("scheduler::terminal_publication: process terminal lost original census (slot={slot}, id={id})");
+        };
         for &(_, member_id) in census.final_donation_members() {
             donation_ledger::release_task(member_id);
         }
@@ -233,10 +235,12 @@ unsafe fn guarded_with_cleanup_wake(
         if let Some(handle) = context.process_handle {
             // Capture original detach payload BEFORE losing descriptor metadata.
             effects.defer_process_detach(handle);
-            stack_resources::context::detach_process(slot, id, handle)
-                .expect("exec sibling lost exact context binding");
-            let mut metadata =
-                identity::read(slot).expect("terminal detach lost original identity");
+            if stack_resources::context::detach_process(slot, id, handle).is_none() {
+                panic!("scheduler::terminal_publication: exec sibling lost exact context binding (slot={slot}, id={id})");
+            }
+            let Some(mut metadata) = identity::read(slot) else {
+                panic!("scheduler::terminal_publication: terminal detach lost original identity (slot={slot}, id={id})");
+            };
             assert_eq!(metadata.task_id, Some(id));
             metadata.process_handle = None;
             identity::publish_metadata(slot, Some(metadata));
@@ -273,9 +277,9 @@ pub(super) unsafe fn drain_guarded(eligible_cpus: &dyn Fn(usize) -> u64) {
         // must agree with it: only a withdrawn stop has retired the lifecycle;
         // an executor wait and a park behind another CPU's in-flight dispatch
         // claim are untouched. The claimant restarts the withdrawal from the top.
-        let origin = owner
-            .origin()
-            .expect("claimed deferred retirement lacks its origin");
+        let Some(origin) = owner.origin() else {
+            panic!("scheduler::terminal_publication: claimed deferred retirement lacks its origin (slot={slot})");
+        };
         assert_eq!(
             identity::lifecycle(slot).retired,
             origin.withdrawn(),

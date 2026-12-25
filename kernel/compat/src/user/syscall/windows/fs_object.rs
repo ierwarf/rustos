@@ -326,7 +326,18 @@ pub(super) fn nt_query_directory_file(frame: &SyscallFrame) -> u64 {
         })
         .unwrap_or((String::from("/"), None, 0, false));
 
-    let (entries, pattern) = if restart_scan || cached_entries.is_none() {
+    let (entries, pattern) = if let Some((e, p)) = cached_entries.filter(|_| !restart_scan) {
+        if exhausted {
+            write_io_status(io_status_ptr, STATUS_NO_MORE_FILES, 0);
+            return STATUS_NO_MORE_FILES;
+        }
+        let pat = if file_name_ptr != 0 {
+            read_optional_unicode_pattern(file_name_ptr)
+        } else {
+            p
+        };
+        (e, pat)
+    } else {
         let mut all_entries = Vec::new();
         let mut raw_buf = [0_u8; 4096];
         loop {
@@ -338,17 +349,6 @@ pub(super) fn nt_query_directory_file(frame: &SyscallFrame) -> u64 {
         }
         cursor = 0;
         (all_entries, read_optional_unicode_pattern(file_name_ptr))
-    } else if exhausted {
-        write_io_status(io_status_ptr, STATUS_NO_MORE_FILES, 0);
-        return STATUS_NO_MORE_FILES;
-    } else {
-        let (e, p) = cached_entries.unwrap();
-        let pat = if file_name_ptr != 0 {
-            read_optional_unicode_pattern(file_name_ptr)
-        } else {
-            p
-        };
-        (e, pat)
     };
 
     let header_size: usize = match info_class {

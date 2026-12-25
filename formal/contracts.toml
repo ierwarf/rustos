@@ -4168,3 +4168,235 @@ reason = "Reference mutation outcomes remain retained until exact acknowledgemen
 [[source_mappings]]
 path = "services/netd/src/ref_replay.rs"
 models = ["service-mutation-recovery/ServiceMutationRecovery", "netd-deferred-reply/NetdDeferredReply"]
+
+# Submodules extracted from god-file decompositions (inheriting parent flows).
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/ipc_ops/receive_ops.rs"
+severity = "critical"
+flows = ["ipc-call", "endpoint-lifecycle", "root-authority", "service-call-authority", "commercial-envelope", "input-delivery-lifecycle", "scheduler-dispatch"]
+reason = "Extracted submodule of ipc_ops.rs owning blocking receive and deadline waiter withdrawal."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/ipc_ops/receive_ops.rs"
+models = ["commercial-service-envelope/CommercialServiceEnvelope", "endpoint-publication/EndpointPublication", "frame-source-lifecycle/FrameSourceLifecycle", "input-ingestion-worker/InputIngestionWorker", "ipc-fast-handoff/IpcFastHandoff", "ipc-reply-deadline/IpcReplyDeadline", "ipc-reply-recv-transaction/IpcReplyRecvTransaction", "netd-deferred-reply/NetdDeferredReply", "root-authority-publication/RootAuthorityPublication", "scheduling-context-budget/SchedulingContextBudget", "service-call-authority/ServiceCallAuthority", "synchronous-ipc-handoff-concurrency/SynchronousIpcHandoffConcurrency", "synchronous-ipc-handoff/SynchronousIpcHandoff"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/kernel_vfs/namespace_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "remote-file-map"]
+reason = "Extracted submodule of kernel_vfs owning local namespace operations."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/kernel_vfs/namespace_ops.rs"
+models = ["remote-file-mapping/RemoteFileMapping", "vfs-delegated-description/VfsDelegatedDescription", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/mm_broker_ops/mapping_ops.rs"
+severity = "critical"
+flows = ["memory-map"]
+reason = "Extracted submodule of mm_broker_ops.rs owning mmap/mprotect/mremap broker operations."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/mm_broker_ops/mapping_ops.rs"
+models = ["page-table-lifecycle/PageTableLifecycle"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/mm_broker_ops/range_ops.rs"
+severity = "critical"
+flows = ["memory-map"]
+reason = "Extracted submodule of mm_broker_ops.rs owning range unmap/advise broker operations."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/mm_broker_ops/range_ops.rs"
+models = ["page-table-lifecycle/PageTableLifecycle"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/ioctl_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "remote-file-map"]
+reason = "Extracted submodule of vfs_meta.rs owning ioctl dispatch and console graph wait rail."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/ioctl_ops.rs"
+models = ["ipc-handle-transfer/IpcHandleTransfer", "ipc-transfer-authority/IpcTransferAuthority", "netd-deferred-reply/NetdDeferredReply", "remote-file-mapping/RemoteFileMapping", "userspace-wait-set/UserspaceWaitSet"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/path_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "remote-file-map"]
+reason = "Extracted submodule of vfs_meta.rs owning path metadata and mutation syscalls."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/path_ops.rs"
+models = ["ipc-handle-transfer/IpcHandleTransfer", "ipc-transfer-authority/IpcTransferAuthority", "netd-deferred-reply/NetdDeferredReply", "remote-file-mapping/RemoteFileMapping", "userspace-wait-set/UserspaceWaitSet"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/stat_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "remote-file-map"]
+reason = "Extracted submodule of vfs_meta.rs owning stat/statx/getdents syscalls."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/stat_ops.rs"
+models = ["ipc-handle-transfer/IpcHandleTransfer", "ipc-transfer-authority/IpcTransferAuthority", "netd-deferred-reply/NetdDeferredReply", "remote-file-mapping/RemoteFileMapping", "userspace-wait-set/UserspaceWaitSet"]
+
+[[risk_surfaces]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/descriptor_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description"]
+reason = "Extracted submodule of vfs_socket.rs owning descriptor open/close/dup/fcntl operations."
+
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/descriptor_ops.rs"
+models = ["netd-deferred-reply/NetdDeferredReply", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "kernel/io-manager/src/input/dvm_ring/discovery.rs"
+severity = "critical"
+flows = ["dvm-input-ingress", "input-delivery-lifecycle"]
+reason = "Extracted submodule of dvm_ring.rs owning shared input aperture discovery and teardown."
+
+[[source_mappings]]
+path = "kernel/io-manager/src/input/dvm_ring/discovery.rs"
+models = ["dvm-input-ring/DvmInputRing", "dvm-transport-lifecycle/DvmTransportLifecycle", "input-ingestion-worker/InputIngestionWorker"]
+
+[[risk_surfaces]]
+path = "kernel/io-manager/src/input/dvm_ring/lifecycle.rs"
+severity = "critical"
+flows = ["dvm-input-ingress", "input-delivery-lifecycle"]
+reason = "Extracted submodule of dvm_ring.rs owning mapping claims, drain, withdrawal, and revocation."
+
+[[source_mappings]]
+path = "kernel/io-manager/src/input/dvm_ring/lifecycle.rs"
+models = ["dvm-input-ring/DvmInputRing", "dvm-transport-lifecycle/DvmTransportLifecycle", "input-ingestion-worker/InputIngestionWorker"]
+
+[[risk_surfaces]]
+path = "kernel/io-manager/src/input/dvm_ring/shared_control.rs"
+severity = "critical"
+flows = ["dvm-input-ingress", "input-delivery-lifecycle"]
+reason = "Extracted submodule of dvm_ring.rs owning atomic shared control words and header snapshots."
+
+[[source_mappings]]
+path = "kernel/io-manager/src/input/dvm_ring/shared_control.rs"
+models = ["dvm-input-ring/DvmInputRing", "dvm-transport-lifecycle/DvmTransportLifecycle", "input-ingestion-worker/InputIngestionWorker"]
+
+[[risk_surfaces]]
+path = "kernel/mm/src/memory/phys/zero_pool_ops.rs"
+severity = "critical"
+flows = ["physical-frame-lifecycle", "process-lifecycle-transaction"]
+reason = "Extracted submodule of phys.rs owning zero-frame pool operations."
+
+[[source_mappings]]
+path = "kernel/mm/src/memory/phys/zero_pool_ops.rs"
+models = ["page-table-lifecycle/PageTableLifecycle", "physical-frame-lifecycle/PhysicalFrameLifecycle", "process-lifecycle-transaction/ProcessLifecycleTransaction"]
+
+[[risk_surfaces]]
+path = "libs/driver-domain-host/src/vfio_ops.rs"
+severity = "critical"
+flows = ["dvm-input-ingress"]
+reason = "Extracted submodule of driver-domain-host owning host VFIO operations."
+
+[[source_mappings]]
+path = "libs/driver-domain-host/src/vfio_ops.rs"
+models = ["dvm-control-endpoint/DvmControlEndpoint", "dvm-input-ring/DvmInputRing"]
+
+[[risk_surfaces]]
+path = "libs/rustos-user-abi/src/syscall/offload_ops.rs"
+severity = "critical"
+flows = ["ipc-call"]
+reason = "Extracted submodule of rustos-user-abi syscall.rs owning offload wire definitions."
+
+[[source_mappings]]
+path = "libs/rustos-user-abi/src/syscall/offload_ops.rs"
+models = ["ipc-handle-transfer/IpcHandleTransfer", "ipc-reply-deadline/IpcReplyDeadline", "ipc-reply-recv-transaction/IpcReplyRecvTransaction", "netd-deferred-reply/NetdDeferredReply", "pager-fault-slot-lifecycle/PagerFaultSlotLifecycle", "sigchld-notification/SigchldNotification", "smp-ring3-qualification/SmpRing3Qualification"]
+
+[[risk_surfaces]]
+path = "libs/rustos-user-abi/src/syscall/vfs_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "waitset"]
+reason = "Extracted submodule of rustos-user-abi syscall.rs owning waitset and VFS wire validation."
+
+[[source_mappings]]
+path = "libs/rustos-user-abi/src/syscall/vfs_ops.rs"
+models = ["ipc-handle-transfer/IpcHandleTransfer", "ipc-reply-recv-transaction/IpcReplyRecvTransaction", "netd-deferred-reply/NetdDeferredReply", "pager-fault-slot-lifecycle/PagerFaultSlotLifecycle", "sigchld-notification/SigchldNotification", "smp-ring3-qualification/SmpRing3Qualification", "userspace-wait-set/UserspaceWaitSet"]
+
+[[risk_surfaces]]
+path = "services/syscalld/src/linux_policy/mm_ops.rs"
+severity = "critical"
+flows = ["memory-map", "service-heap-lifecycle", "cpu-affinity-observation", "task-affinity-lifecycle"]
+reason = "Extracted submodule of syscalld linux_policy.rs owning memory policy handlers."
+
+[[source_mappings]]
+path = "services/syscalld/src/linux_policy/mm_ops.rs"
+models = ["cpu-affinity-observation/CpuAffinityObservation", "page-table-lifecycle/PageTableLifecycle", "service-heap-lifecycle/ServiceHeapLifecycle", "task-affinity-lifecycle/TaskAffinityLifecycle"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/mount_table/mount_ops.rs"
+severity = "critical"
+flows = ["dvm-volume-io", "vfs-open-description"]
+reason = "Extracted submodule of vfsd mount_table.rs owning volume mount and unmount transitions."
+
+[[source_mappings]]
+path = "services/vfsd/src/mount_table/mount_ops.rs"
+models = ["dvm-volume-io/DvmVolumeIo", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/state_files/attr_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description"]
+reason = "Extracted submodule of vfsd state_files.rs owning attribute and permission operations."
+
+[[source_mappings]]
+path = "services/vfsd/src/state_files/attr_ops.rs"
+models = ["vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/state_files/inotify_ops.rs"
+severity = "high"
+flows = ["vfs-open-description"]
+reason = "Extracted submodule of vfsd state_files.rs owning inotify watch operations."
+
+[[source_mappings]]
+path = "services/vfsd/src/state_files/inotify_ops.rs"
+models = ["vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/state_files/read_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "remote-file-map"]
+reason = "Extracted submodule of vfsd state_files.rs owning read and pread planning operations."
+
+[[source_mappings]]
+path = "services/vfsd/src/state_files/read_ops.rs"
+models = ["remote-file-mapping/RemoteFileMapping", "vfs-delegated-description/VfsDelegatedDescription", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/state_files/write_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description"]
+reason = "Extracted submodule of vfsd state_files.rs owning write, rename, and truncate operations."
+
+[[source_mappings]]
+path = "services/vfsd/src/state_files/write_ops.rs"
+models = ["vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/state_storage/namespace_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "dvm-volume-io"]
+reason = "Extracted submodule of vfsd state_storage.rs owning mkdir, unlink, and rename storage operations."
+
+[[source_mappings]]
+path = "services/vfsd/src/state_storage/namespace_ops.rs"
+models = ["dvm-volume-io/DvmVolumeIo", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]
+
+[[risk_surfaces]]
+path = "services/vfsd/src/state_storage/posix_ops.rs"
+severity = "critical"
+flows = ["vfs-open-description", "dvm-volume-io"]
+reason = "Extracted submodule of vfsd state_storage.rs owning POSIX metadata and shared-backing storage operations."
+
+[[source_mappings]]
+path = "services/vfsd/src/state_storage/posix_ops.rs"
+models = ["dvm-volume-io/DvmVolumeIo", "vfs-open-description-recovery/VfsOpenDescriptionRecovery"]

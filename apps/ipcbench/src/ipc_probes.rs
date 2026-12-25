@@ -128,13 +128,21 @@ mod tests {
         // This is an intentional shape rejection, not a statistical assertion
         // that a server happened to be unparked. Fail if the kernel limit or
         // admission condition changes under the benchmark.
-        let runtime = include_str!("../../../kernel/ipc-runtime/src/ipc/mod.rs");
+        let runtime = concat!(
+            include_str!("../../../kernel/ipc-runtime/src/ipc/mod.rs"),
+            "\n",
+            include_str!("../../../kernel/ipc-runtime/src/ipc/types.rs"),
+        );
         assert!(runtime.contains("pub const IPC_FAST_INLINE_BYTES: usize = 256;"));
         assert!(runtime.contains(
             "pub const IPC_FAST_MAX_BYTES: usize = rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES;"
         ));
         assert_eq!(rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES, FAST_REPLY_LIMIT);
-        let compat = include_str!("../../../kernel/compat/src/user/syscall/linux/ipc_ops.rs");
+        let compat = concat!(
+            include_str!("../../../kernel/compat/src/user/syscall/linux/ipc_ops.rs"),
+            "\n",
+            include_str!("../../../kernel/compat/src/user/syscall/linux/ipc_ops/fast_call.rs"),
+        );
         let admission = compat.split("fn try_fast_ipc_call(").nth(1).unwrap()
             .split("struct FastCallResponse").next().unwrap();
         assert!(admission.contains("declared_capacity.min(kernel_ipc_runtime::api::IPC_FAST_MAX_BYTES)"));
@@ -520,7 +528,10 @@ fn register_transport_preflight() -> bool {
     let mut ok = true;
     for len in 1..=16 {
         let data = [len as u8; 16];
-        let words = ipc_register_pack(&data[..len]).unwrap();
+        let Some(words) = ipc_register_pack(&data[..len]) else {
+            ok = false;
+            break;
+        };
         let result = unsafe { ipc_register_syscall(SYS_RUSTOS_IPC_REGISTER_CALL,
             endpoint, len as u64, words, 0) };
         ok &= result.status == len as i64 && result.words == words
@@ -1473,10 +1484,15 @@ fn fill_sized_request(buf: &mut [u8], op: u64, seq: u64) {
 }
 
 fn read_bench_header(buf: &[u8]) -> BenchMsg {
-    BenchMsg {
-        op: u64::from_le_bytes(buf[..8].try_into().unwrap()),
-        seq: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-    }
+    let op = buf
+        .get(..8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
+    let seq = buf
+        .get(8..16)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
+    BenchMsg { op, seq }
 }
 
 /// Identical transcript for the forced queue and ordinary byte ABI (which

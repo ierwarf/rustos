@@ -31,13 +31,16 @@ pub struct DeviceHandle {
 impl DeviceHandle {
     pub fn with_access(device_id: DeviceId, access_kind: DeviceAccessKind) -> Self {
         static NEXT_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-        let token = NEXT_TOKEN
-            .fetch_update(
-                core::sync::atomic::Ordering::Relaxed,
-                core::sync::atomic::Ordering::Relaxed,
-                |next| next.checked_add(1),
-            )
-            .expect("device open-description token exhausted");
+        let token = match NEXT_TOKEN.fetch_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |next| next.checked_add(1),
+        ) {
+            Ok(token) => token,
+            Err(current) => panic!(
+                "device open-description token exhausted at {current:#x} for {device_id:?}"
+            ),
+        };
         Self {
             device_id,
             access_kind,

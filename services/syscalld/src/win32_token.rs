@@ -257,8 +257,11 @@ pub fn adjust_privileges(arg0: u64, disable_all: bool, payload: &[u8]) -> (u64, 
         }
     } else {
         for chunk in payload.chunks_exact(12) {
-            let luid = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-            let attrs = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let luid = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+                chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let attrs = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
             match PRIVILEGE_LUIDS.iter().position(|&known| u64::from(known) == luid) {
                 Some(index) if privileges.removed & (1 << index) == 0 => {
                     apply(&mut privileges, index, attrs);

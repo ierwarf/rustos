@@ -109,9 +109,13 @@ pub(super) fn latency_handoff_streak(cpu: usize) -> u8 {
 /// This only withdraws ordering metadata, not frame, funding or wait custody.
 /// The FIFO arm already consumed its own front, so repeated discharge is inert.
 pub(super) fn discharge_claimed_first_turn(turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'static>) {
-    let (cpu, _) = turn.original_current().expect("first-turn completion lost CPU owner");
+    let Some((cpu, _)) = turn.original_current() else {
+        panic!("scheduler::dispatch_policy: first-turn completion lost CPU owner");
+    };
     assert!(turn.owns_priority_choice(), "first-turn completion lacks priority choice");
-    let receipt = turn.claimed_return().expect("first-turn completion lacks original claim");
+    let Some(receipt) = turn.claimed_return() else {
+        panic!("scheduler::dispatch_policy: first-turn completion lacks original claim (cpu={cpu})");
+    };
     // Nothing queued means nothing to discharge: both queues' advertisements
     // are republished by the leaf release that last changed them.
     if !spawn_hints_present(cpu) && !atomic_activation_pending(cpu) { return; }
@@ -119,8 +123,10 @@ pub(super) fn discharge_claimed_first_turn(turn: &crate::multitask::cpu_local::d
     let mut policy = lock(cpu);
     policy.spawn_pick_hints.remove_exact(record);
     if policy.atomic_activation_pick_hints.remove_exact(record) {
-        policy.atomic_activation_handoff_remaining = policy.atomic_activation_handoff_remaining
-            .checked_sub(1).expect("completed prefix count underflow");
+        let Some(remaining) = policy.atomic_activation_handoff_remaining.checked_sub(1) else {
+            panic!("scheduler::dispatch_policy: completed prefix count underflow (cpu={cpu})");
+        };
+        policy.atomic_activation_handoff_remaining = remaining;
         if policy.atomic_activation_pick_hints.is_empty() {
             assert_eq!(policy.atomic_activation_handoff_remaining, 0);
             clear_atomic_activation_pending(cpu);
@@ -275,8 +281,10 @@ pub(super) fn remove_reclaimed_slot(slot: usize) {
         policy.latency_pick_hint_len = retained;
         policy.spawn_pick_hints.remove(slot);
         if policy.atomic_activation_pick_hints.remove(slot) {
-            policy.atomic_activation_handoff_remaining = policy.atomic_activation_handoff_remaining.checked_sub(1)
-                .expect("terminal prefix withdrawal lost original count");
+            let Some(remaining) = policy.atomic_activation_handoff_remaining.checked_sub(1) else {
+                panic!("scheduler::dispatch_policy: terminal prefix withdrawal lost original count (slot={slot})");
+            };
+            policy.atomic_activation_handoff_remaining = remaining;
             if policy.atomic_activation_pick_hints.is_empty() {
                 assert_eq!(policy.atomic_activation_handoff_remaining, 0);
                 clear_atomic_activation_pending(cpu);

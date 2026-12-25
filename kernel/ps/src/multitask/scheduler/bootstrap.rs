@@ -143,8 +143,9 @@ impl InitialCpu<'_> {
         self.image.cpus[self.cpu]
             .owner
             .store(owner.generation, Ordering::Relaxed);
-        self.begin_publication(owner.generation)
-            .expect("initial bank producer spent twice");
+        let Some(()) = self.begin_publication(owner.generation) else {
+            panic!("scheduler::bootstrap: initial bank producer spent twice (cpu={}, gen={})", self.cpu, owner.generation);
+        };
         crate::multitask::cpu_local::publish_cpu_current_task(self);
         runqueue::set_cpu_running_idle(self.cpu, runqueue::is_idle_slot(self.slot));
         self.complete_publication();
@@ -170,9 +171,9 @@ impl InitialCpu<'_> {
     }
     fn complete_publication(&self) {
         self.check(PUBLISHING);
-        self.image
-            .complete_publication(self.cpu)
-            .expect("initial publication lost producer ACK");
+        let Ok(_) = self.image.complete_publication(self.cpu) else {
+            panic!("scheduler::bootstrap: initial publication lost producer ACK (cpu={})", self.cpu);
+        };
         self.live.set(false);
     }
 }
@@ -227,7 +228,9 @@ impl Entry<'_> {
                 && self.image.cpus[self.cpu].phase.load(Ordering::Acquire) == ENTERING,
             "AP entry lost exact producer"
         );
-        let snapshot = cpu::lifecycle_snapshot(self.cpu as u8).expect("AP entry lacks lifecycle");
+        let Some(snapshot) = cpu::lifecycle_snapshot(self.cpu as u8) else {
+            panic!("scheduler::bootstrap: AP entry lacks lifecycle (cpu={})", self.cpu);
+        };
         assert!(
             snapshot.generation == self.generation
                 && snapshot.state == CpuLifecycleState::SchedulerReady,
@@ -257,9 +260,9 @@ impl Entry<'_> {
     fn complete(mut self) {
         self.assert_entering();
         cpu::transition_lifecycle(self.cpu as u8, self.generation, CpuLifecycleState::Online);
-        self.image
-            .complete_entry(self.cpu)
-            .expect("AP completion lost producer");
+        let Ok(_) = self.image.complete_entry(self.cpu) else {
+            panic!("scheduler::bootstrap: AP completion lost producer (cpu={})", self.cpu);
+        };
         self.live = false;
     }
 }
@@ -271,7 +274,9 @@ impl Drop for Entry<'_> {
     }
 }
 fn assert_parked(index: usize, generation: u64) {
-    let snapshot = cpu::lifecycle_snapshot(index as u8).expect("bootstrap lacks CPU lifecycle");
+    let Some(snapshot) = cpu::lifecycle_snapshot(index as u8) else {
+        panic!("scheduler::bootstrap: bootstrap lacks CPU lifecycle (cpu={index})");
+    };
     assert!(
         snapshot.generation == generation && snapshot.state == CpuLifecycleState::OnlineParked,
         "bootstrap lost parked CPU generation"
@@ -324,7 +329,9 @@ impl Bootstrap {
         );
         let mut generations = [0; CAP];
         for (index, generation) in generations[..count].iter_mut().enumerate() {
-            let snapshot = cpu::lifecycle_snapshot(index as u8).expect("bootstrap absent CPU");
+            let Some(snapshot) = cpu::lifecycle_snapshot(index as u8) else {
+                panic!("scheduler::bootstrap: bootstrap absent CPU {index}");
+            };
             assert_eq!(snapshot.state, CpuLifecycleState::OnlineParked);
             *generation = snapshot.generation;
         }
@@ -333,9 +340,9 @@ impl Bootstrap {
                 && super::dispatch_policy::initialize_activation_limits(),
             "scheduler slot tables could not be provisioned"
         );
-        let key = IMAGE
-            .claim(&generations[..count])
-            .expect("bootstrap image already claimed or poisoned");
+        let Some(key) = IMAGE.claim(&generations[..count]) else {
+            panic!("scheduler::bootstrap: bootstrap image already claimed or poisoned (count={count})");
+        };
         Self {
             key,
             preemption: Some(preemption),
@@ -351,21 +358,24 @@ impl Bootstrap {
         flags: u64,
         rip: u64,
     ) {
-        let image = self.key.cpu(0, 0).expect("BSP producer unavailable");
+        let Some(image) = self.key.cpu(0, 0) else {
+            panic!("scheduler::bootstrap: BSP producer unavailable");
+        };
         image.begin_effects();
         initial_tasks::initialize_owners(&image);
         initial_tasks::root(&image, weight_code, entry, cs, ss, flags, rip);
     }
     pub(in crate::multitask) fn initialize_ap(&mut self, index: u8, entry: fn(u64), id: u64) {
-        let image = self
-            .key
-            .cpu(index as usize, id)
-            .expect("AP producer unavailable");
+        let Some(image) = self.key.cpu(index as usize, id) else {
+            panic!("scheduler::bootstrap: AP producer unavailable (cpu={index}, id={id})");
+        };
         image.begin_effects();
         initial_tasks::idle(&image, entry);
     }
     pub(in crate::multitask) fn prepare_and_publish(mut self) -> usize {
-        let preemption = self.preemption.take().expect("bootstrap lost CPU custody");
+        let Some(preemption) = self.preemption.take() else {
+            panic!("scheduler::bootstrap: bootstrap lost CPU custody");
+        };
         let hardware = self.key.hardware();
         let rsp = crate::multitask::cpu_local::with_bootstrap_turn(
             preemption,
@@ -373,9 +383,10 @@ impl Bootstrap {
             false,
             |turn| {
                 initial_tasks::validate_root_frame(turn);
-                super::return_architecture::InitialArchitecture::capture(&hardware, turn)
-                    .expect("BSP architecture lost original image/Current")
-                    .install();
+                let Some(arch) = super::return_architecture::InitialArchitecture::capture(&hardware, turn) else {
+                    panic!("scheduler::bootstrap: BSP architecture lost original image/Current");
+                };
+                arch.install();
                 super::runqueue::saved_rsp(hardware.slot())
             },
         );
@@ -386,10 +397,9 @@ impl Bootstrap {
                 self.key.cell.cpus[index].generation.load(Ordering::Relaxed),
             );
         }
-        let ready = self
-            .key
-            .seal()
-            .expect("scheduler image has incomplete CPU publication");
+        let Some(ready) = self.key.seal() else {
+            panic!("scheduler::bootstrap: scheduler image has incomplete CPU publication");
+        };
         crate::multitask::cpu_local::publish_scheduler_initialized(&ready);
         for index in 0..count {
             let generation = ready.image.cpus[index].generation.load(Ordering::Relaxed);
@@ -422,21 +432,29 @@ pub(in crate::multitask) fn enter_secondary() {
     preemption.mask_irqs();
     let index = preemption.cpu();
     assert!(index > 0 && index < CAP, "AP entry executed on invalid CPU");
-    let snapshot = cpu::lifecycle_snapshot(index as u8).expect("AP entry absent CPU");
+    let Some(snapshot) = cpu::lifecycle_snapshot(index as u8) else {
+        panic!("scheduler::bootstrap: AP entry absent CPU {index}");
+    };
     assert_eq!(snapshot.state, CpuLifecycleState::SchedulerReady);
-    let entry = IMAGE
-        .entry(index, snapshot.generation)
-        .expect("AP entry stale, duplicate or poisoned");
+    let Some(entry) = IMAGE.entry(index, snapshot.generation) else {
+        panic!("scheduler::bootstrap: AP entry stale, duplicate or poisoned (cpu={index}, gen={})", snapshot.generation);
+    };
     entry.assert_entering();
     let hardware = entry.hardware();
     crate::multitask::cpu_local::with_bootstrap_turn(preemption, &hardware, true, |turn| {
-        super::return_architecture::InitialArchitecture::capture(&hardware, turn)
-            .expect("AP architecture lost original image/Current")
-            .install();
-        let id = crate::multitask::current_identity::read_dispatch(entry.slot())
-            .and_then(|p| p.task_id).expect("AP entry lost original UID");
-        nucleus_core::util::lockdep::set_current_task_owner(
-            id.checked_add(1).expect("AP lock owner token exhausted"));
+        let Some(arch) = super::return_architecture::InitialArchitecture::capture(&hardware, turn) else {
+            panic!("scheduler::bootstrap: AP architecture lost original image/Current (cpu={index})");
+        };
+        arch.install();
+        let Some(id) = crate::multitask::current_identity::read_dispatch(entry.slot())
+            .and_then(|p| p.task_id)
+        else {
+            panic!("scheduler::bootstrap: AP entry lost original UID (cpu={index}, slot={})", entry.slot());
+        };
+        let Some(owner_token) = id.checked_add(1) else {
+            panic!("scheduler::bootstrap: AP lock owner token exhausted (id={id})");
+        };
+        nucleus_core::util::lockdep::set_current_task_owner(owner_token);
     });
     crate::arch::tlb::enable_paravirtual_flush(crate::memory::paging::kernel_virtual_to_physical_addr);
         crate::arch::tlb::admit_current_cpu_online();

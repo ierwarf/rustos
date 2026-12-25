@@ -41,11 +41,13 @@ pub mod ipc {
     pub const MAX_ENDPOINT_TRANSFER_HANDLES: usize = 16;
     pub const MAX_ENDPOINT_WAITERS: usize = 64;
     pub const MAX_ENDPOINT_INLINE_MESSAGE_BYTES: usize = rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES;
+    pub const KERNEL_NOTIFY_MAX_WAITERS: usize = 4;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum EndpointOwner {
         Task(u64),
         Process(u64),
+        KernelNotify { process_id: u64 },
     }
 
     include!(concat!(env!("OUT_DIR"), "/mods_kani_ipc.rs"));

@@ -8,6 +8,8 @@
 //! - **Forbidden:** no visible PID/process authority before complete publication.
 
 use super::*;
+use super::super::process_table::ProcessObject;
+use kernel_object::api::{ObjectIdentity, ObjectKind, ObjectOwner};
 
 /// Pre-publication authority for one process birth.
 ///
@@ -237,7 +239,13 @@ pub(in crate::multitask) fn publish_root_spawn(
     let key = loan.key;
     let (_, pin) = publish_inner(key.reservation, key.member.1, parent, state, Some(key))?;
     loan.live = false;
-    Ok(pin.expect("root process publication lost pre-visibility pin"))
+    let Some(pin) = pin else {
+        panic!(
+            "process_table::spawn: root process {} publication lost pre-visibility pin",
+            key.member.1
+        );
+    };
+    Ok(pin)
 }
 
 pub(in crate::multitask) fn publish_vfork_root_spawn(
@@ -263,7 +271,13 @@ pub(in crate::multitask) fn publish_vfork_root_spawn(
         Some(key),
     )?;
     loan.live = false;
-    Ok(pin.expect("root vfork publication lost pre-visibility pin"))
+    let Some(pin) = pin else {
+        panic!(
+            "process_table::spawn: root vfork {} publication lost pre-visibility pin",
+            key.member.1
+        );
+    };
+    Ok(pin)
 }
 
 /// Record a bounded refusal diagnostic while preserving its typed cause.
@@ -337,13 +351,16 @@ fn publish_inner(
 
     // Heap construction and failed-state destruction stay outside the table
     // leaf. The table guard drops before this earlier-declared object on refusal.
-    let mut object = Box::new(ProcessObject::new(
+    let Some(object) = ProcessObject::try_new(
         process_id,
         parent_process_id,
         state,
         reservation.transaction_id,
         resolved_job,
-    ));
+    ) else {
+        return publish_refused(8, 1, 0, super::super::SpawnTaskError::NoFreeTaskSlot);
+    };
+    let mut object = Box::new(object);
     let mut table = PROCESS_TABLE.lock();
     // Re-resolve under lock so a concurrent job kill refuses birth.
     object.job = match table.resolve_new_member_job(reservation.job, parent_process_id) {
@@ -386,7 +403,13 @@ fn publish_inner(
     // no capture-after-publication gap and no Class55 leaf spans this Class54.
     let pin = root.map(|_| {
         pin_owner::bind(index, reservation.handle.generation());
-        pin_owner::pin(reservation.handle).expect("new root process pin admission failed")
+        let Some(pin) = pin_owner::pin(reservation.handle) else {
+            panic!(
+                "process_table::spawn: new root process {} pin admission failed (handle={:?})",
+                process_id, reservation.handle
+            );
+        };
+        pin
     });
     // Index the pid only after the object is stored; still under the table
     // lock, so no lookup can observe the object without its index entry.
@@ -491,7 +514,13 @@ fn publish_vfork_inner(
     table.mark_occupied(index, true);
     let pin = root.map(|_| {
         pin_owner::bind(index, reservation.handle.generation());
-        pin_owner::pin(reservation.handle).expect("new root vfork pin admission failed")
+        let Some(pin) = pin_owner::pin(reservation.handle) else {
+            panic!(
+                "process_table::spawn: new root vfork {} pin admission failed (handle={:?})",
+                process_id, reservation.handle
+            );
+        };
+        pin
     });
     table.pid_index_link(index, process_id);
     publish_slot_visibility(index, &table.slots[index]);

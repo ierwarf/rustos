@@ -449,9 +449,9 @@ fn spawn_cow_fork_child(
                 if !cow_ranges_sorted {
                     cow_ranges.sort_unstable_by_key(|region| region.start.as_u64());
                 }
-                let cloned = preallocated_space
-                    .take()
-                    .expect("preallocated COW root");
+                let Some(cloned) = preallocated_space.take() else {
+                    return Err(crate::memory::paging::AddressSpaceError::ForkMetadataAllocation);
+                };
                 #[cfg(rustos_lifecycle_trace)]
                 let clone_started = crate::arch::clock::monotonic_nanos();
                 let address_space = parent

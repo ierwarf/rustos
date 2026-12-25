@@ -128,9 +128,9 @@ fn parse_components(log: &str) -> Result<Transcript> {
             // Reuse the strict result parser only AFTER observing a real closed
             // component. These in-memory delimiters do not invent a suite end
             // or make partial data eligible for the shipping acceptance path.
+            let tsc_khz = tsc.context("missing TSC frequency before component end")?;
             let run = parse_log(&format!(
-                "{BEGIN_MARKER}\n{TSC_PREFIX}{}\n{body}{END_MARKER}\n",
-                tsc.unwrap()
+                "{BEGIN_MARKER}\n{TSC_PREFIX}{tsc_khz}\n{body}{END_MARKER}\n"
             ))?;
             validate_window(name, &run)?;
             windows.push(Window {
@@ -285,12 +285,17 @@ pub(crate) fn bench_components(config: &Config, vcpus: u8, timeout: u64) -> Resu
     );
     if let Ok(transcript) = &parsed {
         for window in &transcript.windows {
-            let primary = window
+            let Some(primary) = window
                 .run
                 .results
                 .iter()
                 .find(|r| r.name == window.name)
-                .unwrap();
+            else {
+                return Err(anyhow::anyhow!(
+                    "missing primary component result {}",
+                    window.name
+                ));
+            };
             println!(
                 "{:<40} {:>8} {:>10} {:>10} {:>10} {:>12}",
                 primary.name, primary.iters, primary.min, primary.p50, primary.p99, primary.max

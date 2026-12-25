@@ -5,7 +5,7 @@ mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	GPU_LIFECYCLE.r
 mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	if !GPU_LIFECYCLE.activate(u64::from(next_epoch)) {
 mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	if TRANSPORT_REVOKED.load(Ordering::SeqCst) {\n            GPU_LIFECYCLE.request_drain();
 mirror	sb_transport	kernel/io-manager/src/io/dvm_display/peer.rs	GPU_EPOCH_RESET_PENDING.store(true, Ordering::
-mirror	sb_transport	kernel/io-manager/src/input/dvm_ring.rs	const fn shared_control_update_order() -> Ordering {
+mirror	sb_transport	kernel/io-manager/src/input/dvm_ring/shared_control.rs	const fn shared_control_update_order() -> Ordering {
 mirror	sb_transport	kernel/io-manager/src/input/dvm_ring.rs	super::wake_generation::publish_armed_generation(word, next);
 mirror	sb_transport	kernel/io-manager/src/input/wake_generation.rs	fence(Ordering::SeqCst);
 mirror	sb_transport	libs/driver-domain-host/src/lib.rs	std::sync::atomic::fence(Ordering::SeqCst);

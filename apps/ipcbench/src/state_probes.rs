@@ -53,7 +53,9 @@ fn reap(pid: libc::pid_t) -> bool {
 
 fn exec_transition() -> bool {
     let path = crate::benchmark_executable();
-    let arg = CString::new("--lifecycle-child").unwrap();
+    let Ok(arg) = CString::new("--lifecycle-child") else {
+        return false;
+    };
     let argv = [path.as_ptr(), arg.as_ptr(), ptr::null()];
     let envp = [ptr::null()];
     let pid = unsafe { libc::fork() };
@@ -176,7 +178,11 @@ pub fn run(khz: u64) {
         "ipcbench: state-transitions begin v=1 count={}",
         crate::core_contract::STATE_TRANSITIONS.len()
     ));
-    let Some(mut pristine) = crate::PRISTINE_NULL.lock().unwrap().take() else {
+    let Some(mut pristine) = crate::PRISTINE_NULL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    else {
         skip("state_pristine_null", "missing-preflight-baseline");
         return;
     };

@@ -96,9 +96,15 @@ impl FrameDescriptorLedger {
         first_frame: u64,
         page_count: usize,
     ) {
-        let root = self.verify_root(root_phys).expect("missing data-leaf run root");
-        let frames = self.exclusive_run_records(root_phys, va, first_frame, page_count)
-            .expect("invalid data-leaf publication run");
+        let Some(root) = self.verify_root(root_phys) else {
+            panic!("missing data-leaf run root root={root_phys:#x}");
+        };
+        let Some(frames) = self.exclusive_run_records(root_phys, va, first_frame, page_count)
+        else {
+            panic!(
+                "invalid data-leaf publication run root={root_phys:#x} va={va:#x} first_frame={first_frame:#x} page_count={page_count}"
+            );
+        };
         root.data_leaf_count_or_map_head.fetch_add(page_count as u64, DESCRIPTOR_ACQ_REL);
         for (index, frame) in frames.iter().enumerate() {
             assert_eq!(frame.owner_or_table_head.load(Ordering::Relaxed), root_phys);
@@ -161,9 +167,17 @@ impl FrameDescriptorLedger {
         first_frame: u64,
         page_count: usize,
     ) {
-        let root = self.verify_root(root_phys).expect("missing cancelled data-leaf run root");
-        self.exclusive_run_records(root_phys, va, first_frame, page_count)
-            .expect("invalid cancelled data-leaf run");
+        let Some(root) = self.verify_root(root_phys) else {
+            panic!("missing cancelled data-leaf run root root={root_phys:#x}");
+        };
+        if self
+            .exclusive_run_records(root_phys, va, first_frame, page_count)
+            .is_none()
+        {
+            panic!(
+                "invalid cancelled data-leaf run root={root_phys:#x} va={va:#x} first_frame={first_frame:#x} page_count={page_count}"
+            );
+        }
         for index in 0..page_count {
             let offset = index as u64 * PAGE_SIZE;
             self.cancel_exclusive_data(root_phys, va + offset, first_frame + offset, false);

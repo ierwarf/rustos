@@ -222,20 +222,31 @@ fn linux_output() -> bool {
 fn benchmark_executable() -> CString {
     if linux_output() {
         use std::os::unix::ffi::OsStrExt;
-        CString::new(
-            std::env::current_exe()
-                .expect("Linux executable path")
-                .as_os_str()
-                .as_bytes(),
-        )
-        .expect("executable path has no NUL")
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                eprintln!("ipcbench: cannot locate Linux executable: {error}");
+                std::process::exit(2);
+            }
+        };
+        match CString::new(exe.as_os_str().as_bytes()) {
+            Ok(cstr) => cstr,
+            Err(error) => {
+                eprintln!("ipcbench: executable path contains interior NUL: {error}");
+                std::process::exit(2);
+            }
+        }
     } else {
-        CString::new("/partitions/C/apps/ipcbench/ipcbench.elf").expect("fixed exec path")
+        c"/partitions/C/apps/ipcbench/ipcbench.elf".to_owned()
     }
 }
 
 fn debug_line(message: &str) {
-    if let Some(buffer) = BUFFERED_OUTPUT.lock().unwrap().as_mut() {
+    if let Some(buffer) = BUFFERED_OUTPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_mut()
+    {
         buffer.push(message.to_owned());
         return;
     }
@@ -593,8 +604,7 @@ struct LifecycleStampMapping {
 
 impl LifecycleStampMapping {
     unsafe fn new() -> Result<Self, i32> {
-        let name =
-            CString::new("ipcbench-lifecycle").expect("fixed lifecycle memfd name contains no NUL");
+        let name = c"ipcbench-lifecycle".to_owned();
         // No MFD_CLOEXEC: the exec replacement child remaps this exact fd.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
         if fd < 0 {
@@ -622,8 +632,12 @@ impl LifecycleStampMapping {
         if read != bytes.len() as isize {
             return Err(last_errno());
         }
-        let before = u64::from_le_bytes(bytes[..8].try_into().expect("fixed stamp width"));
-        let after = u64::from_le_bytes(bytes[8..].try_into().expect("fixed stamp width"));
+        let before = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let after = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
         Ok((before, after))
     }
 
@@ -716,7 +730,7 @@ fn probe_fork_exit_wait(tsc_khz: u64) {
 /// preventing recursive benchmark execution after replacement.
 fn probe_fork_exec_exit_wait(tsc_khz: u64) {
     let path = benchmark_executable();
-    let child_arg = CString::new("--lifecycle-child").expect("fixed child argument");
+    let child_arg = c"--lifecycle-child".to_owned();
     let argv = [path.as_ptr(), child_arg.as_ptr(), ptr::null()];
     let envp = [ptr::null()];
     let mut failure_stage = "unknown";
@@ -925,7 +939,7 @@ fn probe_exec_replace_single_thread(tsc_khz: u64) {
         }
     };
     let path = benchmark_executable();
-    let child_mode = CString::new("--exec-replace-child").expect("fixed child mode");
+    let child_mode = c"--exec-replace-child".to_owned();
     let envp = [ptr::null()];
     let mut failure = "unknown";
     let result = measure_stamped(EXEC_REPLACE_ITERS, EXEC_REPLACE_WARMUP, || unsafe {
@@ -937,8 +951,12 @@ fn probe_exec_replace_single_thread(tsc_khz: u64) {
         let pid = linux_fork_syscall();
         if pid == 0 {
             let before = tsc();
-            let fd = CString::new(mapping.fd.to_string()).expect("fd decimal has no NUL");
-            let before_arg = CString::new(before.to_string()).expect("tsc decimal has no NUL");
+            let (Ok(fd), Ok(before_arg)) = (
+                CString::new(mapping.fd.to_string()),
+                CString::new(before.to_string()),
+            ) else {
+                libc::_exit(126);
+            };
             let argv = [
                 path.as_ptr(),
                 child_mode.as_ptr(),
@@ -1174,7 +1192,9 @@ fn run_all_probes(tsc_khz: u64) {
     measure_split_mapping_survives("mmap_split_survives_3_pages", 3, 64, tsc_khz);
     // The default bench always checks persistent syscall/IPC cost after each
     // lifecycle change, not only when a diagnostic suite is explicitly selected.
-    *BUFFERED_OUTPUT.lock().unwrap() = Some(Vec::new());
+    *BUFFERED_OUTPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
     state_probes::run(tsc_khz);
 }
 
@@ -1397,25 +1417,40 @@ fn main() {
     let _program = args.next();
     match args.next().as_deref() {
         Some("--linux-baseline") => {
-            let suite = args.next().expect("--linux-baseline requires a core suite name");
+            let Some(suite) = args.next() else {
+                eprintln!("ipcbench: --linux-baseline requires a core suite name");
+                std::process::exit(2);
+            };
             assert!(core_contract::is_suite(&suite), "unknown Linux baseline suite");
             LINUX_OUTPUT.store(true, std::sync::atomic::Ordering::Relaxed);
             debug_line("ipcbench: begin");
             let khz = calibrate_tsc_khz();
             debug_line(&format!("ipcbench: tsc_khz={khz}"));
-            *BUFFERED_OUTPUT.lock().unwrap() = Some(Vec::new());
+            *BUFFERED_OUTPUT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
             probe_vmexit_cpuid(khz);
             probe_tsc_overhead(khz);
             // Linux has no RustOS safety preflight. Take its pristine sample
             // after calibration's sleep/host warmup, immediately before state
             // transitions, rather than confusing startup clock drift with tax.
             if suite == core_contract::STATE {
-                *PRISTINE_NULL.lock().unwrap() = core_paths::identity_samples();
+                *PRISTINE_NULL
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    core_paths::identity_samples();
             }
             run_single_probe(&suite, khz);
             tails::flush();
-            let lines = BUFFERED_OUTPUT.lock().unwrap().take().unwrap();
-            for line in lines { emit_line(&line); }
+            if let Some(lines) = BUFFERED_OUTPUT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                for line in lines {
+                    emit_line(&line);
+                }
+            }
             debug_line("ipcbench: end");
             return;
         }
@@ -1432,7 +1467,9 @@ fn main() {
     // Save a warm null distribution BEFORE the safety preflight itself forks,
     // maps and creates threads, or a tax introduced there could mask every
     // later checkpoint by inflating the comparison baseline.
-    *PRISTINE_NULL.lock().unwrap() = core_paths::identity_samples();
+    *PRISTINE_NULL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = core_paths::identity_samples();
     if !uaccess_selftest::run() {
         debug_line("ipcbench: uaccess-recovery FAIL");
         std::process::exit(1); // No end marker: failed safety cannot yield evidence.
@@ -1468,7 +1505,9 @@ fn main() {
             if core_contract::is_suite(&name) {
                 // No debug-port VM exits from this app between suite probes.
                 // Other services/interrupts remain part of the raw distribution.
-                *BUFFERED_OUTPUT.lock().unwrap() = Some(Vec::new());
+                *BUFFERED_OUTPUT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
             }
             run_isolated_probe(&name, tsc_khz);
             // Flush the probe's own tail charges before the log capture can
@@ -1482,7 +1521,10 @@ fn main() {
     }
 
     tails::flush();
-    let buffered = BUFFERED_OUTPUT.lock().unwrap().take();
+    let buffered = BUFFERED_OUTPUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
     if let Some(lines) = buffered {
         for line in lines { emit_line(&line); }
     }

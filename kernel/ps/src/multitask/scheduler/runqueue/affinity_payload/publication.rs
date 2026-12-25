@@ -16,9 +16,9 @@ pub(super) fn store(
         0,
         "scheduler affinity replacement has an odd writer version"
     );
-    let committed = previous
-        .checked_add(2)
-        .expect("affinity publication epoch exhausted");
+    let Some(committed) = previous.checked_add(2) else {
+        panic!("scheduler::runqueue::affinity_payload::publication: epoch exhausted (previous={previous})");
+    };
     version.store(previous + 1, Ordering::Relaxed);
     fence(Ordering::Release);
     task.store(task_mask, Ordering::Relaxed);

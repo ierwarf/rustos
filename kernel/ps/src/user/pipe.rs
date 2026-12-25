@@ -228,11 +228,21 @@ impl PipeState {
         let mut copied = 0;
         while copied < src.len() {
             if self.tail_room() == 0 {
-                let page = staged.pop().expect("pipe append: staged pages were preflighted");
+                let Some(page) = staged.pop() else {
+                    panic!(
+                        "user::pipe: append ran out of preflighted staged pages (copied={copied}, total={})",
+                        src.len()
+                    );
+                };
                 debug_assert!(self.pages.len() < MAX_PAGES);
                 self.pages.push_back(page);
             }
-            let page = self.pages.back_mut().expect("tail page exists");
+            let Some(page) = self.pages.back_mut() else {
+                panic!(
+                    "user::pipe: tail page missing during append (copied={copied}, len={})",
+                    self.len
+                );
+            };
             let take = (src.len() - copied).min(PIPE_PAGE_SIZE - page.end);
             debug_assert_eq!(page.data.len(), page.end);
             page.data.extend_from_slice(&src[copied..copied + take]);
@@ -253,8 +263,9 @@ impl PipeState {
             front.start += take;
             discarded += take;
             if front.start == front.end {
-                let page = self.pages.pop_front().expect("front page exists");
-                grave.bury(page);
+                if let Some(page) = self.pages.pop_front() {
+                    grave.bury(page);
+                }
             }
         }
         self.len -= discarded;

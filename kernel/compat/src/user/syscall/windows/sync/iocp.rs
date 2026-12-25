@@ -24,14 +24,18 @@ use crate::multitask;
 use crate::user::process_state::{Win32IoCompletionPacket, Win32IoCompletionQueue, Win32SyncObject};
 use crate::user::sysops::usermem;
 
-fn port_queue(object: &Win32SyncObject) -> &Win32IoCompletionQueue {
-    object.completion_queue().expect("validated I/O completion port")
+fn port_queue(object: &Win32SyncObject) -> Option<&Win32IoCompletionQueue> {
+    object.completion_queue()
 }
 
 /// Return undelivered packets before waking a replacement waiter. The queue
 /// lock and the wait-table lock must never be nested.
 fn requeue_front(object: &Win32SyncObject, packets: &[Win32IoCompletionPacket]) {
-    port_queue(object).requeue_front(packets);
+    let Some(queue) = port_queue(object) else {
+        debug_assert!(false, "requeue_front called on non-IOCP sync object");
+        return;
+    };
+    queue.requeue_front(packets);
     wake_iocp_waiter(object.id());
 }
 
@@ -49,7 +53,11 @@ pub(in crate::user::syscall::windows) fn post_completion(
     status: i32,
     info: u64,
 ) {
-    port_queue(object).push(Win32IoCompletionPacket {
+    let Some(queue) = port_queue(object) else {
+        debug_assert!(false, "post_completion called on non-IOCP sync object");
+        return;
+    };
+    queue.push(Win32IoCompletionPacket {
         key,
         apc_ctx,
         status,
@@ -81,7 +89,7 @@ fn dequeue_blocking(
 ) -> Result<Option<Vec<Win32IoCompletionPacket>>, u64> {
     let deadline = deadline_from_nt_timeout(timeout_ptr)?;
     let id = object.id();
-    let queue = port_queue(object);
+    let queue = port_queue(object).ok_or(STATUS_INVALID_HANDLE)?;
     let cur_tid = multitask::current_user_thread_id().unwrap_or(0);
     if cur_tid == 0 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -196,7 +204,10 @@ pub(in crate::user::syscall::windows) fn nt_query_io_completion(frame: &SyscallF
     if len < 4 || buf_ptr == 0 {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let depth = port_queue(&object).depth();
+    let Some(queue) = port_queue(&object) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let depth = queue.depth();
     write_user_u32_checked(buf_ptr, depth)
 }
 
@@ -302,7 +313,9 @@ mod tests {
         let port = Win32SyncObject::io_completion(None, 2);
         post_completion(&port, 11, 0x1000, 0, 42);
         post_completion(&port, 22, 0x2000, -1, 0);
-        let queue = port_queue(&port);
+        let Some(queue) = port_queue(&port) else {
+            panic!("io completion object must expose a queue");
+        };
         let first = queue.pop_batch(2);
         post_completion(&port, 33, 0x3000, 0, 4);
         requeue_front(&port, &first);

@@ -126,8 +126,7 @@ impl CpuTopology {
             .position(|cpu| cpu.apic_id == bsp_apic_id)?;
         self.cpus.swap(0, bsp_position);
         for (logical_index, cpu) in self.cpus[..self.cpu_count].iter_mut().enumerate() {
-            cpu.logical_index =
-                u8::try_from(logical_index).expect("admitted CPU count exceeds logical index");
+            cpu.logical_index = u8::try_from(logical_index).ok()?;
         }
         Some(self)
     }

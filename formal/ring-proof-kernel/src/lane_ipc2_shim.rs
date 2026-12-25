@@ -23,6 +23,7 @@ pub enum IpcError {
 pub enum EndpointOwner {
     Task(u64),
     Process(u64),
+    KernelNotify { process_id: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

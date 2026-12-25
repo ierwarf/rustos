@@ -117,17 +117,15 @@ impl TtyCollection {
             return None;
         }
 
-        let needs_reset = !matches!(
-            slot.as_ref(),
-            Some(bound) if bound.handle == session
-        );
-        if needs_reset {
-            *slot = Some(BoundTtySessionState {
+        let bound = if matches!(slot.as_ref(), Some(bound) if bound.handle == session) {
+            slot.as_mut()?
+        } else {
+            slot.insert(BoundTtySessionState {
                 handle: session,
                 state: TtySessionState::new(),
-            });
-        }
-        Some(&mut slot.as_mut().expect("tty session state").state)
+            })
+        };
+        Some(&mut bound.state)
     }
 
     fn remove_input_waiter(&mut self, task_id: u64) -> bool {

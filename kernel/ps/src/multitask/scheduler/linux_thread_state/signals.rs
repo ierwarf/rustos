@@ -116,13 +116,21 @@ impl Group {
         self.cohort.begin_effects();
         let mut changed = false;
         for &(slot, id) in &self.members[..self.len] {
-            let slot_changed = self.cohort.set_job_stopped(slot, id, stop_signal.is_some())
-                .expect("job-control cohort lost original member");
+            let Some(slot_changed) = self.cohort.set_job_stopped(slot, id, stop_signal.is_some()) else {
+                panic!(
+                    "scheduler::linux_thread_state::signals: job-control cohort lost original member (slot={slot}, id={id})"
+                );
+            };
             changed |= slot_changed;
             if slot_changed { runqueue_policy::request_owner_reschedule(slot); }
         }
         if changed {
-            let pin = self.change.process_pin().expect("job-control census lost process pin");
+            let Some(pin) = self.change.process_pin() else {
+                panic!(
+                    "scheduler::linux_thread_state::signals: job-control census lost process pin (pid={})",
+                    self.pid
+                );
+            };
             if let Some(Some(parent)) = process_table::note_job_control(pin, self.pid, stop_signal)
                 && parent != 0 {
                 let event = if stop_signal.is_some() {

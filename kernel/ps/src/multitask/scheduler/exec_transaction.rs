@@ -141,9 +141,12 @@ impl ExecImageLease<'_> {
             pin.matches_exec(self.reservation, self.root),
             "staged MM credential mismatch"
         );
-        let activation = pin
-            .try_activate()
-            .expect("staged MM activation closed before exec hardware");
+        let Some(activation) = pin.try_activate() else {
+            panic!(
+                "scheduler::exec_transaction: staged MM activation closed before exec hardware (slot={}, id={})",
+                self.slot, self.task_id
+            );
+        };
         *self.pending_mm.borrow_mut() = Some(pin);
         *self.pending_activation.borrow_mut() = Some(activation);
     }
@@ -198,13 +201,21 @@ impl ExecImageLease<'_> {
         );
         self.writer.exec_stack_top(self.slot, self.task_id);
         #[cfg(not(test))]
-        self.census
-            .expect("exec publication lacks frozen membership")
-            .assert_image(
-                self.intent
-                    .expect("exec publication lacks intent image")
-                    .credential(),
-            );
+        {
+            let Some(census) = self.census else {
+                panic!(
+                    "scheduler::exec_transaction: exec publication lacks frozen membership (slot={}, id={})",
+                    self.slot, self.task_id
+                );
+            };
+            let Some(intent) = self.intent else {
+                panic!(
+                    "scheduler::exec_transaction: exec publication lacks intent image (slot={}, id={})",
+                    self.slot, self.task_id
+                );
+            };
+            census.assert_image(intent.credential());
+        }
         assert_eq!(
             runqueue::address_space::root(self.slot),
             self.root,
@@ -220,13 +231,17 @@ impl ExecImageLease<'_> {
             );
         }
         assert!(!self.published.replace(true), "exec image published twice");
-        let incoming = self
+        let Some(incoming) = self
             .pending_mm
             .borrow()
             .as_ref()
-            .expect("exec publication lacks staged MM execution custody")
-            .try_clone()
-            .expect("staged MM execution owner closed");
+            .and_then(|pin| pin.try_clone())
+        else {
+            panic!(
+                "scheduler::exec_transaction: exec publication lacks open staged MM execution custody (slot={}, id={})",
+                self.slot, self.task_id
+            );
+        };
         stack_resources::context::replace_exec_mm(
             self.slot,
             self.task_id,
@@ -235,14 +250,20 @@ impl ExecImageLease<'_> {
             incoming,
         );
         if self.current && park_current {
-            let activation = self
-                .pending_activation
-                .borrow_mut()
-                .take()
-                .expect("self exec publication lacks staged MM activation");
-            let credential =
+            let Some(activation) = self.pending_activation.borrow_mut().take() else {
+                panic!(
+                    "scheduler::exec_transaction: self exec publication lacks staged MM activation (slot={}, id={})",
+                    self.slot, self.task_id
+                );
+            };
+            let Some(credential) =
                 stack_resources::activation::bind_exec(self.slot, self.task_id, activation)
-                    .expect("self exec activation lost its exact resource MM binding");
+            else {
+                panic!(
+                    "scheduler::exec_transaction: self exec activation lost exact resource MM binding (slot={}, id={})",
+                    self.slot, self.task_id
+                );
+            };
             let cpu = nucleus_core::util::lockdep::current_cpu_index();
             super::super::cpu_local::retain_mm_activation(cpu, credential);
             let placement = self.pending_placement.borrow_mut().take();
@@ -508,9 +529,15 @@ fn with_image_inner<R>(
             ));
             #[cfg(not(test))]
             let initial_mm: Option<crate::multitask::process_table::MmExecutionPin> = None;
-            let initial_activation = initial_mm
-                .as_ref()
-                .map(|pin| pin.try_activate().expect("initial exec MM closed"));
+            let initial_activation = initial_mm.as_ref().map(|pin| {
+                let Some(act) = pin.try_activate() else {
+                    panic!(
+                        "scheduler::exec_transaction: initial exec MM closed (slot={}, id={})",
+                        slot, task_id
+                    );
+                };
+                act
+            });
             let cpu = nucleus_core::util::lockdep::current_cpu_index();
             let placement = if current {
                 super::runqueue::affinity_payload::capture_current(slot, cpu)
@@ -547,7 +574,10 @@ fn with_image_inner<R>(
                 #[cfg(test)]
                 _fixture_mm: fixture_mm,
             };
-            let outcome = callback.take().expect("exec image callback consumed twice")(&lease);
+            let Some(cb) = callback.take() else {
+                panic!("scheduler::exec_transaction: exec image callback consumed twice");
+            };
+            let outcome = cb(&lease);
             let published = lease.published.get();
             drop(lease);
             if let Some(intent_image) = intent_image {
@@ -574,7 +604,10 @@ fn with_image_inner<R>(
             stack_resources::frame_access::with_exec(slot, task_id, invoke).flatten()
         };
         if let Some(ref outcome) = outcome {
-            completion.take().expect("image completion invoked twice")(outcome);
+            let Some(complete) = completion.take() else {
+                panic!("scheduler::exec_transaction: image completion invoked twice");
+            };
+            complete(outcome);
         }
         outcome
     };

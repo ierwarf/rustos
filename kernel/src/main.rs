@@ -76,8 +76,13 @@ fn kernel_start_from_boot_info(boot_info_ptr: *const BootInfo) -> ! {
     debug::boot_trace::init(boot_info_ptr);
     debug::boot_trace::println_fmt(format_args!("kernel: _start"));
     // SAFETY: multiboot2_entry64 published validated BSP-owned BootInfo storage.
-    let boot_info =
-        unsafe { BootInfo::from_ptr(boot_info_ptr) }.expect("valid boot info before KASLR");
+    let boot_info = match unsafe { BootInfo::from_ptr(boot_info_ptr) } {
+        Ok(boot_info) => boot_info,
+        Err(error) => panic!(
+            "invalid boot info before KASLR (ptr={boot_info_ptr:p}): {}",
+            error.as_str()
+        ),
+    };
     assert!(
         nucleus_core::util::random::init(boot_info),
         "KASLR requires one-time cryptographic boot entropy"

@@ -254,7 +254,7 @@ pub(crate) fn submitted(
     }
     COLLECTOR
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .submit(work, generation, epoch, surface)
 }
 
@@ -303,7 +303,10 @@ pub(crate) fn maybe_emit(handoff_ready: bool) -> bool {
         ));
         return true;
     }
-    let origin = origin.expect("completed input frames have an origin");
+    let Some(origin) = origin else {
+        crate::sys::debug_line("uiserver: input-completion FAIL missing-origin");
+        return true;
+    };
     let log = crate::input_evidence::EvidenceLog::new();
     if !log.line("uiserver: input-completion BEGIN v=2 samples=128 warmup=16 endpoint=consume-to-observed-dvm-completion") {
         return true;
@@ -311,13 +314,17 @@ pub(crate) fn maybe_emit(handoff_ready: bool) -> bool {
     for entry in entries.iter().flatten() {
         let t = entry.ticket;
         let micros = |stamp: Instant| stamp.duration_since(origin).as_micros();
+        let Some(cpu_ns) = t.work.cpu_ns else {
+            crate::sys::debug_line("uiserver: input-completion FAIL missing-cpu-stamp");
+            return true;
+        };
         if !log.line(&format!(
             "uiserver: input-completion sample id={} first={} last={} submit={} done={} gen={} epoch={} surface={} drains={} events={} x={} y={} start={} copy={} ioctl={} cpu_ns={} k={} px={}",
             t.id, micros(t.burst.first), micros(t.burst.last), micros(t.work.accepted),
             micros(entry.completed), t.generation, t.epoch, t.surface,
             t.burst.drains, t.burst.events, t.burst.x, t.burst.y,
             micros(t.work.start), micros(t.work.copy), micros(t.work.ioctl),
-            t.work.cpu_ns.expect("only valid CPU stamps are exported"), t.work.kind,
+            cpu_ns, t.work.kind,
             t.work.upload_pixels,
         )) {
             crate::sys::debug_line("uiserver: input-completion FAIL export-not-admitted");

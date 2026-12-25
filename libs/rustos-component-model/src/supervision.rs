@@ -103,7 +103,7 @@ impl Graph {
         }
         let mut restart = c.restart;
         let policy = c.restart_policy;
-        let parent = c.parent.expect("non-root component always has a parent");
+        let parent = c.parent.ok_or(GraphError::InvalidParent)?;
         let critical = c.critical;
         if now < restart.last_exit_at {
             return Err(GraphError::InvalidState);

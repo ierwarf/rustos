@@ -134,7 +134,10 @@ fn first_turn(turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn
         }
         if atomic {
             policy.atomic_activation_pick_hints.pop();
-            policy.atomic_activation_handoff_remaining = policy.atomic_activation_handoff_remaining.checked_sub(1).expect("prefix count underflow");
+            let Some(remaining) = policy.atomic_activation_handoff_remaining.checked_sub(1) else {
+                panic!("scheduler::dispatcher: prefix count underflow");
+            };
+            policy.atomic_activation_handoff_remaining = remaining;
             if policy.atomic_activation_pick_hints.is_empty() {
                 assert_eq!(policy.atomic_activation_handoff_remaining, 0);
                 dispatch_policy::clear_atomic_activation_pending(cpu);
@@ -420,7 +423,9 @@ fn prologue(outgoing: &mut CurrentReturn<'_>, rsp: usize, voluntary: bool) -> u6
             quarantine(slot, outgoing.id(), rsp, reason);
         } else { outgoing.publish_frame(rsp, true); }
     } else { outgoing.publish_frame(rsp, false); }
-    let (cpu, _) = outgoing.original_turn().original_current().expect("outgoing lost original Current");
+    let Some((cpu, _)) = outgoing.original_turn().original_current() else {
+        panic!("scheduler::dispatcher: outgoing lost original Current (slot={slot})");
+    };
     let (task_mask, process_mask, _) = runqueue::affinity_payload::affinity_snapshot(slot);
     let eligible = task_mask & process_mask;
     let local = eligible & (1_u64 << cpu) != 0;
@@ -445,7 +450,9 @@ fn prologue(outgoing: &mut CurrentReturn<'_>, rsp: usize, voluntary: bool) -> u6
     runtime
 }
 fn claim(outgoing: &CurrentReturn<'_>, candidate: Candidate, class_sequence: u64) -> bool {
-    let cpu = outgoing.original_turn().original_current().expect("claim lost original Current").0;
+    let Some((cpu, _)) = outgoing.original_turn().original_current() else {
+        panic!("scheduler::dispatcher: claim lost original Current");
+    };
     let rsp = candidate.frame.saved_rsp();
     let turn = outgoing.original_turn();
     // Announced before the claiming CAS: a re-selected Current stays a
@@ -466,9 +473,13 @@ fn claim(outgoing: &CurrentReturn<'_>, candidate: Candidate, class_sequence: u64
 }
 fn complete(outgoing: &CurrentReturn<'_>, urgency: Urgency) -> SchedulerDispatch {
     let turn = outgoing.original_turn();
-    let (cpu, previous) = turn.original_current().expect("completion lost original Current");
+    let Some((cpu, previous)) = turn.original_current() else {
+        panic!("scheduler::dispatcher: completion lost original Current");
+    };
     assert!(turn.owns_priority_choice(), "completion lacks original priority choice");
-    let receipt = turn.claimed_return().expect("completion lacks original physical claim");
+    let Some(receipt) = turn.claimed_return() else {
+        panic!("scheduler::dispatcher: completion lacks original physical claim (cpu={cpu}, prev={previous})");
+    };
     let next = receipt.slot();
     dispatch_policy::discharge_claimed_first_turn(turn);
     runqueue::wait::set_ready_since_ticks(next, 0);
@@ -491,7 +502,10 @@ fn complete(outgoing: &CurrentReturn<'_>, urgency: Urgency) -> SchedulerDispatch
     runqueue::set_cpu_running_idle(cpu, runqueue::is_idle_slot(next));
     nucleus_core::util::lockdep::record_scheduler_dispatch(cpu, outgoing.id(), receipt.id, previous, next,
         receipt.token.saved_rsp, runqueue::is_idle_slot(next), matches!(urgency, Urgency::Atomic));
-    nucleus_core::util::lockdep::set_current_task_owner(receipt.id.checked_add(1).expect("task lock owner exhausted"));
+    let Some(owner_token) = receipt.id.checked_add(1) else {
+        panic!("scheduler::dispatcher: task lock owner exhausted (id={})", receipt.id);
+    };
+    nucleus_core::util::lockdep::set_current_task_owner(owner_token);
     SchedulerDispatch::new(receipt.token.saved_rsp, previous, next)
 }
 
@@ -499,7 +513,9 @@ pub(in crate::multitask) fn dispatch(outgoing: &mut CurrentReturn<'_>, rsp: usiz
     let turn = outgoing.original_turn();
     if !turn.owns_priority_choice() { turn.begin_priority_choice(); }
     let elapsed = prologue(outgoing, rsp, voluntary);
-    let cpu = turn.original_current().expect("dispatcher lost original turn").0;
+    let Some((cpu, _)) = turn.original_current() else {
+        panic!("scheduler::dispatcher: dispatcher lost original turn");
+    };
     // A refused fast selection may already have settled this interval, but
     // only this generic path can retain Current across another quantum.
     let runtime = dispatch_policy::account_current_burst(cpu, elapsed);
@@ -527,7 +543,9 @@ pub(in crate::multitask) fn dispatch(outgoing: &mut CurrentReturn<'_>, rsp: usiz
         if !runqueue::local_dispatch_work_pending(cpu) { break; }
         core::hint::spin_loop();
     }
-    let idle = smp::idle_slot_for_cpu(cpu).expect("dispatcher lacks fixed CPU idle");
+    let Some(idle) = smp::idle_slot_for_cpu(cpu) else {
+        panic!("scheduler::dispatcher: dispatcher lacks fixed idle slot for CPU {cpu}");
+    };
     dispatch_claim::claim_fallback(turn, idle, class_sequence);
     complete(outgoing, Urgency::Fair)
 }

@@ -210,11 +210,17 @@ impl Cohort {
     }
     fn unseal(&mut self) {
         for pin in self.pins.iter_mut() {
-            let pin = pin.take().expect("cohort lost binding pin");
-            with_writer(pin.slot(), |_| {
-                cohort_word::unseal(&task_table::get(pin.slot()).cohort_member, self.cookie);
+            let Some(pin) = pin.take() else {
+                panic!("current_identity::cohort: cohort lost binding pin (cookie={:#x})", self.cookie);
+            };
+            let slot = pin.slot();
+            if with_writer(slot, |_| {
+                cohort_word::unseal(&task_table::get(slot).cohort_member, self.cookie);
             })
-            .expect("cohort lost slot");
+            .is_none()
+            {
+                panic!("current_identity::cohort: cohort lost slot {slot}");
+            }
             drop(pin); // outside Identity51; last release may notify reaper
         }
         // The single release point of the batch: after every member is unsealed.

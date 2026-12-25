@@ -413,10 +413,10 @@ fn build_key_info_bytes(
 
 /// Splits a length-prefixed UTF-8 pair `[u32 len_a][a][b]`.
 fn split_prefixed_pair(payload: &[u8]) -> Result<(&str, &[u8]), u64> {
-    if payload.len() < 4 {
+    let Some(len_bytes) = payload.get(0..4) else {
         return Err(STATUS_INVALID_PARAMETER);
-    }
-    let len_a = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    };
+    let len_a = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
     let end_a = 4usize.checked_add(len_a).ok_or(STATUS_INVALID_PARAMETER)?;
     if end_a > payload.len() {
         return Err(STATUS_INVALID_PARAMETER);

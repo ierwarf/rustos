@@ -44,7 +44,13 @@ impl MmExecutionPin {
         }
     }
     pub(super) fn pin_for_publication(&self) -> kernel_mm::api::address_space::ExecutionPin {
-        self.pin.try_clone().expect("closed MM cannot be published")
+        let Some(pin) = self.pin.try_clone() else {
+            panic!(
+                "process_table::mm_execution: closed MM (handle={:?}, gen={}) cannot be published",
+                self.handle, self.generation
+            );
+        };
+        pin
     }
 
     pub(in crate::multitask) fn matches(&self, handle: ProcessHandle, root: u64) -> bool {

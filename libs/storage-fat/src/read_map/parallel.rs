@@ -44,12 +44,11 @@ impl ReaderPool {
     }
 
     fn put(&mut self, reader: Reader) {
-        let slot = self
-            .idle
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .expect("return borrowed FAT reader");
-        *slot = Some(reader);
+        if let Some(slot) = self.idle.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(reader);
+        } else {
+            self.created = self.created.saturating_sub(1);
+        }
     }
 }
 

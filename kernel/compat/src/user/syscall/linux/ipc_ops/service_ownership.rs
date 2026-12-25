@@ -25,7 +25,7 @@ use super::*;
 /// every mapping contends with registration and lookup. The owner changes only
 /// when a service endpoint is published, so publish it once here and let the
 /// broker read one atomic.
-pub(super) static PAGER_POLICY_OWNER: AtomicU64 = AtomicU64::new(0);
+pub(in crate::user::syscall::linux) static PAGER_POLICY_OWNER: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `process_id` owns the live pager-policy capability. Lock-free.
 pub(crate) fn process_owns_pager_policy(process_id: u64) -> bool {
@@ -43,7 +43,7 @@ pub(crate) fn process_owns_pager_policy(process_id: u64) -> bool {
 /// a previous owner cannot erase a newer one that has already republished.
 /// Without this the owner outlived its process and a recycled pid would have
 /// inherited the exclusion.
-pub(super) fn withdraw_pager_policy_owner(process_id: u64) {
+pub(in crate::user::syscall::linux) fn withdraw_pager_policy_owner(process_id: u64) {
     if process_id == 0 {
         return;
     }
@@ -73,7 +73,7 @@ pub(crate) fn process_owns_service_endpoint(process_id: u64) -> bool {
         })
 }
 
-pub(super) fn current_process_has_service_capability_locked(
+pub(in crate::user::syscall::linux) fn current_process_has_service_capability_locked(
     capability: ServiceCapability,
     process_id: u64,
 ) -> bool {
@@ -94,13 +94,13 @@ pub(super) fn current_process_has_service_capability_locked(
         })
 }
 
-pub(super) fn current_process_can_lookup_service_endpoint() -> bool {
+pub(in crate::user::syscall::linux) fn current_process_can_lookup_service_endpoint() -> bool {
     current_process_has_service_capability(
         ServiceCapability::RootSupervisor,
     )
 }
 
-pub(super) fn service_endpoint_raw(service_id: u64) -> Option<u64> {
+pub(in crate::user::syscall::linux) fn service_endpoint_raw(service_id: u64) -> Option<u64> {
     let index = service_index(service_id)?;
     Some(
         stable_published_service_endpoint(index)
@@ -109,7 +109,7 @@ pub(super) fn service_endpoint_raw(service_id: u64) -> Option<u64> {
     )
 }
 
-pub(super) fn stable_published_service_endpoint(index: usize) -> Option<PublishedServiceEndpoint> {
+pub(in crate::user::syscall::linux) fn stable_published_service_endpoint(index: usize) -> Option<PublishedServiceEndpoint> {
     // Publication stores the endpoint last and revocation clears it first.
     // An epoch/endpoint double-read therefore gives the IPC hot path a stable
     // tuple without bouncing the global mutation-lock cache line on every
@@ -128,7 +128,7 @@ pub(super) fn stable_published_service_endpoint(index: usize) -> Option<Publishe
     })
 }
 
-pub(super) fn stable_service_endpoint_snapshot(
+pub(in crate::user::syscall::linux) fn stable_service_endpoint_snapshot(
     endpoint: u64,
     owner: u64,
     owner_exiting: bool,
@@ -140,7 +140,7 @@ pub(super) fn stable_service_endpoint_snapshot(
     }
 }
 
-pub(super) fn service_index(service_id: u64) -> Option<usize> {
+pub(in crate::user::syscall::linux) fn service_index(service_id: u64) -> Option<usize> {
     let index = usize::try_from(service_id).ok()?;
     (index < MAX_SERVICE_ENDPOINTS).then_some(index)
 }

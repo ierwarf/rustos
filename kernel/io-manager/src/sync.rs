@@ -228,9 +228,14 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
                 crate::multitask::arm_block_current_task()
             }
             fn publish(&mut self) {
+                let Some(spare) = self.unused.take() else {
+                    panic!(
+                        "KernelWaitLock waiter publication lost preallocated node: task={}",
+                        self.task_id
+                    );
+                };
                 let mut waiters = self.lock.waiters.lock();
-                self.unused =
-                    waiters.push_unique_with_spare(self.task_id, self.unused.take().unwrap());
+                self.unused = waiters.push_unique_with_spare(self.task_id, spare);
                 if self.unused.is_none() {
                     self.unused = waiters.take_retired_spare();
                 }

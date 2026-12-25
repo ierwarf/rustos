@@ -85,14 +85,19 @@ pub(in crate::multitask::scheduler) fn commit(
             initial_task_rflags().bits(),
         )
     };
-    stack_resources::context::replace_exec(
+    if stack_resources::context::replace_exec(
         slot,
         id,
         bootstrap.abi,
         bootstrap.console_session,
         bootstrap.user_stack,
     )
-    .expect("owned exec image lost original context");
+    .is_none()
+    {
+        panic!(
+            "scheduler::exec_transaction::publication: owned exec image lost original context (slot={slot}, id={id})"
+        );
+    }
     runqueue::wait::set_blocked(slot, false);
     runqueue::wait::set_blocked_since_ticks(slot, 0);
     runqueue::wait::set_ready_since_ticks(
@@ -124,8 +129,12 @@ pub(in crate::multitask::scheduler) fn commit(
         kernel_stack_top: top,
         alternate_stack_base: alternate_base,
         alternate_stack_top: alternate_top,
-        stack_canary_intact: stack_resources::owned_canary_intact(slot)
-            .expect("exec image lost guard"),
+        stack_canary_intact: match stack_resources::owned_canary_intact(slot) {
+            Some(intact) => intact,
+            None => panic!(
+                "scheduler::exec_transaction::publication: exec image lost stack guard (slot={slot}, id={id})"
+            ),
+        },
         scheduler_storage_base: 0,
         scheduler_storage_end: 0,
     };

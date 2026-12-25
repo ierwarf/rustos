@@ -62,12 +62,18 @@ impl Cell {
         // before the next publication, so no clearing exchange is needed.
         let pin = self.pin.load(Ordering::Relaxed);
         let permit = self.permit.load(Ordering::Relaxed);
+        let Some(permit) = ExecutionPermit::take(permit) else {
+            panic!("scheduler::resident: resident cell lost its permit (pin={pin})");
+        };
+        // SAFETY: the winning generation CAS gives this caller exclusive access.
+        let Some(arch) = (unsafe { (*self.arch.get()).take() }) else {
+            panic!("scheduler::resident: resident cell lost its architecture (pin={pin})");
+        };
         Loans {
             pin: StackPin::from_raw(pin),
-            permit: ExecutionPermit::take(permit).expect("resident cell lost its permit"),
+            permit,
             saved_rsp: self.saved_rsp.load(Ordering::Relaxed),
-            // SAFETY: the winning generation CAS gives this caller exclusive access.
-            arch: unsafe { (*self.arch.get()).take() }.expect("resident cell lost its architecture"),
+            arch,
             cpu: self.cpu.load(Ordering::Relaxed),
         }
     }

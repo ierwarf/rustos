@@ -1,9 +1,9 @@
 # Shared-region admission counters and object refcount (kernel ipc-runtime): CAS reservation, rollback, final-drop ownership.
 source	compat_region_admission	root	0	loom,shuttle	kernel/ipc-runtime/src/ipc/region_admission.rs	shared-region admission (all-or-nothing object+byte CAS reservation) and RegionRefs (no resurrection, one final release)
 rule	compat_region_admission	pub(super)	pub(crate)
-mirror	compat_region_admission	kernel/ipc-runtime/src/ipc/mod.rs	if !SHARED_REGION_ADMISSION.reserve(
-mirror	compat_region_admission	kernel/ipc-runtime/src/ipc/mod.rs	SHARED_REGION_ADMISSION.release(byte_len);
-mirror	compat_region_admission	kernel/ipc-runtime/src/ipc/mod.rs	references: RegionRefs::new(1),
+mirror	compat_region_admission	kernel/ipc-runtime/src/ipc/shared_region.rs	if !SHARED_REGION_ADMISSION.reserve(
+mirror	compat_region_admission	kernel/ipc-runtime/src/ipc/shared_region.rs	SHARED_REGION_ADMISSION.release(byte_len);
+mirror	compat_region_admission	kernel/ipc-runtime/src/ipc/shared_region.rs	references: RegionRefs::new(1),
 proof	compat-region-object-cap	loom+shuttle	compat_region_admission	region_admission_object_cap_admits_exactly_one_racing_region	two racers for the last object slot: exactly one is admitted, the counters equal one region, and its release restores zero
 proof	compat-region-byte-rollback	loom+shuttle	compat_region_admission	region_admission_byte_refusal_rolls_back_the_object_slot	racers over the byte cap: exactly one fits, the refused racer returns its object slot so the next fitting region is admitted, and the counters never exceed the caps
 proof	compat-region-final-release	loom+shuttle	compat_region_admission	region_refs_never_resurrect_and_exactly_one_release_is_final	a retain racing the owner's release either fails or takes a reference whose release is the final one; exactly one release is final and the count ends at zero

@@ -135,7 +135,9 @@ impl<J: 'static, const SLOTS: usize, const STACK: usize> Lane<J, SLOTS, STACK> {
         spawn: impl FnOnce(usize) -> Result<(), i64>,
     ) -> Result<(), (Refusal, J)> {
         let slot = admission.slot;
-        let permit = admission.permit.take().expect("a live admission owns its permit");
+        let Some(permit) = admission.permit.take() else {
+            return Err((Refusal::NoSlot, job));
+        };
         // SAFETY: the slot is BUSY and owned by this admission; no executor
         // exists for it yet, so this is the only access to the cell.
         unsafe { *self.jobs[slot].0.get() = Some((job, permit)) };

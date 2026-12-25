@@ -55,11 +55,17 @@ impl RspHandoff {
     pub(in crate::multitask) fn capture(
         turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'_>,
     ) -> Self {
-        let (cpu, from) = turn.original_current().expect("RSP seal lacks original Current");
-        let receipt = turn.claimed_return().expect("RSP seal lacks original claim");
+        let Some((cpu, from)) = turn.original_current() else {
+            panic!("scheduler::rsp_handoff: RSP seal lacks original Current");
+        };
+        let Some(receipt) = turn.claimed_return() else {
+            panic!("scheduler::rsp_handoff: RSP seal lacks original claim (cpu={cpu}, from={from})");
+        };
         let to = receipt.slot();
         assert_ne!(from, to, "unchanged return needs no outgoing RSP seal");
-        let old = turn.outgoing_image().expect("RSP seal lacks original frozen outgoing image");
+        let Some(old) = turn.outgoing_image() else {
+            panic!("scheduler::rsp_handoff: RSP seal lacks original frozen outgoing image (cpu={cpu}, from={from})");
+        };
         assert!(old.cpu == cpu && old.slot == from, "RSP seal lost original outgoing allocation binding");
         assert!(stack_resources::cpu_leases::owns_prepared(cpu, to),
             "RSP seal lacks original incoming allocation");

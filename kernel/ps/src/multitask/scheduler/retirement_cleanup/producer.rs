@@ -210,13 +210,16 @@ impl Producer {
         if self.exact(&row)
             && !self.effects
             && self.origin.is_none()
-            && row.producer.unwrap().handoff.phase == Phase::Reserved
+            && row.producer.is_some_and(|p| p.handoff.phase == Phase::Reserved)
             && crate::multitask::current_identity::execution::kernel_executor::admit_stop_wait(
                 self.slot,
                 self.key.task_id,
             )
         {
-            row.producer.as_mut().unwrap().handoff.phase = Phase::WaitingExecutor;
+            let Some(producer) = row.producer.as_mut() else {
+                panic!("scheduler::retirement_cleanup::producer: missing producer record on wait-executor (slot={})", self.slot);
+            };
+            producer.handoff.phase = Phase::WaitingExecutor;
             row.reason = Some(self.reason);
             row.deferred = Some(self.reason);
             row.producing = false;
@@ -280,7 +283,10 @@ impl Producer {
                     .is_some_and(|r| matches!(r.handoff.phase, Phase::Reserved | Phase::Claimed)),
             "terminal process turn bound after effects"
         );
-        row.producer.as_mut().unwrap().turn = Some(turn);
+        let Some(producer) = row.producer.as_mut() else {
+            panic!("scheduler::retirement_cleanup::producer: missing producer record on bind turn (slot={})", self.slot);
+        };
+        producer.turn = Some(turn);
         self.turn = Some(turn);
     }
 
@@ -295,7 +301,10 @@ impl Producer {
                     .is_some_and(|r| matches!(r.handoff.phase, Phase::Reserved | Phase::Claimed)),
             "terminal producer lost effect admission"
         );
-        row.producer.as_mut().unwrap().handoff.phase = Phase::Effects;
+        let Some(producer) = row.producer.as_mut() else {
+            panic!("scheduler::retirement_cleanup::producer: missing producer record on begin effects (slot={})", self.slot);
+        };
+        producer.handoff.phase = Phase::Effects;
         self.effects = true;
     }
     /// Retain the SAME original loan after complete stop withdrawal, before
@@ -309,12 +318,15 @@ impl Producer {
                     && self.effects
                     && self.turn.is_none()
                     && row.producing
-                    && row.producer.unwrap().handoff.phase == Phase::Effects,
+                    && row.producer.is_some_and(|p| p.handoff.phase == Phase::Effects),
                 "terminal stop retention lost original effects owner"
             );
             row.reason = Some(self.reason);
             row.deferred = Some(self.reason);
-            row.producer.as_mut().unwrap().handoff.phase = Phase::Claimed;
+            let Some(producer) = row.producer.as_mut() else {
+                panic!("scheduler::retirement_cleanup::producer: missing producer record on stop retention (slot={})", self.slot);
+            };
+            producer.handoff.phase = Phase::Claimed;
         }
         self.effects = false;
         // Withdrawn now, whatever the claim origin was: an untouched rollback
@@ -360,10 +372,13 @@ impl Producer {
         {
             let mut row = cell(self.slot).state.lock();
             assert!(
-                self.exact(&row) && self.effects && row.producer.unwrap().handoff.phase == Phase::Effects,
+                self.exact(&row) && self.effects && row.producer.is_some_and(|p| p.handoff.phase == Phase::Effects),
                 "terminal deferral lacks exact effects owner"
             );
-            row.producer.as_mut().unwrap().handoff.phase = Phase::Deferred;
+            let Some(producer) = row.producer.as_mut() else {
+                panic!("scheduler::retirement_cleanup::producer: missing producer record on deferral (slot={})", self.slot);
+            };
+            producer.handoff.phase = Phase::Deferred;
             row.reason = Some(self.reason);
             row.deferred = Some(self.reason);
             row.producing = false;
@@ -387,7 +402,7 @@ impl Producer {
                     && self.effects
                     && row.reset_seal.is_none()
                     && row.producing
-                    && row.producer.unwrap().handoff.phase == Phase::Effects
+                    && row.producer.is_some_and(|p| p.handoff.phase == Phase::Effects)
                     && row.cleanup == CleanupState::Vacant
                     && row.kernel == KernelState::Vacant,
                 "terminal publication lacks exact producer"
@@ -418,7 +433,10 @@ impl Drop for Producer {
         }
         let mut row = cell(self.slot).state.lock();
         assert!(self.exact(&row), "terminal rollback lost exact producer");
-        let handoff = &mut row.producer.as_mut().unwrap().handoff;
+        let Some(producer) = row.producer.as_mut() else {
+            panic!("scheduler::retirement_cleanup::producer: missing producer record on rollback (slot={})", self.slot);
+        };
+        let handoff = &mut producer.handoff;
         let joined = handoff.joined_current_exit();
         match handoff.rollback(self.effects, self.origin.map(Origin::phase)) {
             Some(Phase::Poisoned) => row.producing = true,

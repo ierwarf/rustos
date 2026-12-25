@@ -532,7 +532,7 @@ pub fn record_sleepable_acquire_on(cpu: usize, owner: u64, class: u8) {
         work_budget::charge_acquire(cpu, class_index);
         work_budget::charge_site(class_index, Location::caller());
         dependency_graph::mark_class_irq_unsafe(class_index);
-        with_task_stack(owner, true, |stack| {
+        if with_task_stack(owner, true, |stack| {
             assert!(
                 !stack.classes[..stack.len].contains(&class),
                 "recursive sleepable lock-class acquisition class={}",
@@ -562,7 +562,12 @@ pub fn record_sleepable_acquire_on(cpu: usize, owner: u64, class: u8) {
             stack.classes[stack.len] = class;
             stack.len += 1;
         })
-        .expect("sleepable lock-class stack capacity exhausted");
+        .is_none()
+        {
+            panic!(
+                "sleepable lock-class stack capacity exhausted (cpu={cpu}, owner={owner:#x}, class={class})"
+            );
+        }
     }
 }
 
@@ -583,8 +588,9 @@ pub fn release_sleepable_lock(owner: u64, class: u8) {
         // One lookup for the release and, when it empties the stack, for the
         // deregistration too. Finding the slot again to free it scanned the
         // registry a second time for an index this frame already held.
-        let (index, entry) =
-            find_task_stack(owner).expect("sleepable lock-class owner is not registered");
+        let Some((index, entry)) = find_task_stack(owner) else {
+            panic!("sleepable lock-class owner is not registered (owner={owner:#x}, class={class})");
+        };
         // SAFETY: a task cannot execute concurrently on two CPUs, and its
         // stack stays registered until the last held class is released.
         let stack = unsafe { &mut *entry.stack.get() };
@@ -862,17 +868,25 @@ impl<T: ?Sized, const CLASS: u8> Deref for TrackedSpinGuard<'_, T, CLASS> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_deref()
-            .expect("tracked spin guard missing before drop")
+        match self.guard.as_deref() {
+            Some(target) => target,
+            None => panic!(
+                "tracked spin guard missing before drop (class={CLASS}, owner_cpu={})",
+                self.owner_cpu
+            ),
+        }
     }
 }
 
 impl<T: ?Sized, const CLASS: u8> DerefMut for TrackedSpinGuard<'_, T, CLASS> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard
-            .as_deref_mut()
-            .expect("tracked spin guard missing before drop")
+        match self.guard.as_deref_mut() {
+            Some(target) => target,
+            None => panic!(
+                "tracked spin guard missing before drop (class={CLASS}, owner_cpu={})",
+                self.owner_cpu
+            ),
+        }
     }
 }
 

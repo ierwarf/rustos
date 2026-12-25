@@ -491,10 +491,10 @@ pub(super) fn nt_query_directory_object(frame: &SyscallFrame) -> u64 {
         Ok(r) => r,
         Err(status) => return status,
     };
-    if raw.len() < 4 {
+    let Some(name_len_bytes) = raw.first_chunk::<4>() else {
         return STATUS_INVALID_PARAMETER;
-    }
-    let name_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    };
+    let name_len = u32::from_le_bytes(*name_len_bytes) as usize;
     let Some(end) = 4usize.checked_add(name_len).filter(|&e| e <= raw.len()) else {
         return STATUS_INVALID_PARAMETER;
     };
@@ -555,10 +555,10 @@ pub(super) fn nt_open_symbolic_link_object(frame: &SyscallFrame) -> u64 {
         Ok(r) => r,
         Err(status) => return status,
     };
-    if raw.len() < 4 {
+    let Some(path_len_bytes) = raw.first_chunk::<4>() else {
         return STATUS_INVALID_PARAMETER;
-    }
-    let path_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    };
+    let path_len = u32::from_le_bytes(*path_len_bytes) as usize;
     let Some(end) = 4usize.checked_add(path_len).filter(|&e| e <= raw.len()) else {
         return STATUS_INVALID_PARAMETER;
     };

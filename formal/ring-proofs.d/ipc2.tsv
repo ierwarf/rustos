@@ -18,12 +18,12 @@ rule	ipc2_virtual_table	    generation: u64,	    pub generation: u64,
 rule	ipc2_virtual_table	    slots: [SlotLock; VIRTUAL_SLOT_COUNT],	    pub slots: [SlotLock; VIRTUAL_SLOT_COUNT],
 rule	ipc2_virtual_table	    occupied: [AtomicU64; BITMAP_WORDS],	    pub occupied: [AtomicU64; BITMAP_WORDS],
 rule	ipc2_virtual_table	const MAX_VIRTUAL_GENERATION: u64	pub const MAX_VIRTUAL_GENERATION: u64
-mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub enum IpcError {\n    InvalidHandle,\n    PermissionDenied,\n    PeerClosed,\n    BufferTooSmall,\n    InvalidArgument,\n    NoMemory,\n}
-mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	enum EndpointOwner {\n    Task(u64),\n    Process(u64),\n}
-mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub struct FastEndpointRollback {\n    pub receiver_task_id: u64,\n    pub scheduling_context: Option<ReplySchedulingContextCustody>,\n}
-mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub struct FastReplyCompletion {\n    pub completion: ReplyCompletion,\n    pub terminal_error: Option<IpcError>,\n}
-mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub struct ReplyCompletion {\n    pub caller_task_id: u64,\n    pub scheduling_context: Option<ReplySchedulingContextCustody>,\n}
-mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/mod.rs	pub enum CancelledCallDisposition {\n    /// Reclaimed from the endpoint queue before any receiver took it.\n    Queued,\n    /// Already delivered; the receiver is still working on it.\n    InFlight,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/types.rs	pub enum IpcError {\n    InvalidHandle,\n    PermissionDenied,\n    PeerClosed,\n    BufferTooSmall,\n    InvalidArgument,\n    NoMemory,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/types.rs	pub enum EndpointOwner {\n    Task(u64),\n    Process(u64),\n    KernelNotify { process_id: u64 },\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/types.rs	pub struct FastEndpointRollback {\n    pub request_spill: Option<EndpointPayload>,\n    pub receiver_task_id: u64,\n    pub scheduling_context: Option<ReplySchedulingContextCustody>,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/types.rs	pub struct FastReplyCompletion {\n    pub completion: ReplyCompletion,\n    pub terminal_error: Option<IpcError>,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/types.rs	pub struct ReplyCompletion {\n    pub caller_task_id: u64,\n    pub scheduling_context: Option<ReplySchedulingContextCustody>,\n}
+mirror	ipc2_virtual_table	kernel/ipc-runtime/src/ipc/endpoint_lifecycle.rs	pub enum CancelledCallDisposition {\n    Queued,\n    InFlight,\n}
 source	ipc2_wake_generation	lane_ipc2	0	kani,loom,shuttle	kernel/io-manager/src/input/wake_generation.rs	inputd consumer-wake generation claim, monotonic raise and armed fence
 rule	ipc2_wake_generation	pub(super) fn 	pub fn 
 proof	ipc2-vr-reserve-distinct	loom+shuttle	ipc2_virtual_table	ipc2_vr_concurrent_reserves_get_distinct_slots	two reservers on the shared placement cursor get distinct tokens and slots, both calls visible, the bitmap matches the slots

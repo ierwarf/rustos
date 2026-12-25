@@ -952,7 +952,9 @@ pub(in crate::user::syscall::linux) fn try_send_with(
             else {
                 return Ok(Action::Fallback);
             };
-            let src = slots[src_idx].as_ref().unwrap();
+            let Some(src) = slots.get(src_idx).and_then(Option::as_ref) else {
+                return Ok(Action::Fallback);
+            };
             if src.tx_paused {
                 return Ok(Action::Fallback);
             }
@@ -1022,7 +1024,9 @@ pub(in crate::user::syscall::linux) fn try_send_with(
             }
 
             if tx_used < wire::TX_CELLS {
-                let src_mut = slots[src_idx].as_mut().unwrap();
+                let Some(src_mut) = slots.get_mut(src_idx).and_then(Option::as_mut) else {
+                    return Ok(Action::Fallback);
+                };
                 src_mut.tx_busy = true;
                 return Ok(Action::TxRing {
                     src_idx,

@@ -16,13 +16,12 @@ pub(super) fn record_placement(placements: &mut Placements, line: &str) -> Resul
     );
     let apic = super::field(line, "apic=").and_then(|value| u32::try_from(value).ok());
     let count = super::field(line, "samples=").filter(|count| *count > 0);
+    let (Some(name), Some(apic), Some(count)) = (name, apic, count) else {
+        anyhow::bail!("invalid placement observation");
+    };
+    let records = placements.entry(name.to_owned()).or_default();
     ensure!(
-        apic.is_some() && count.is_some(),
-        "invalid placement observation"
-    );
-    let records = placements.entry(name.unwrap().to_owned()).or_default();
-    ensure!(
-        records.insert(apic.unwrap(), count.unwrap()).is_none(),
+        records.insert(apic, count).is_none(),
         "duplicate placement APIC"
     );
     Ok(())
@@ -43,7 +42,7 @@ pub(super) fn validate_placements(
     }
     Ok(())
 }
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 #[path = "../../../../apps/ipcbench/src/core_contract.rs"]
 pub(super) mod contract;
@@ -83,27 +82,26 @@ pub(super) fn validate(run: &ParsedRun, suite: &str, linux: bool) -> Result<()> 
         } else {
             &["null", "ipc"][..]
         } {
+            let baseline_name = if *kind == "null" {
+                "state_pristine_null"
+            } else {
+                "state_before_ipc"
+            };
             let baseline = run
                 .results
                 .iter()
-                .find(|row| {
-                    row.name
-                        == if *kind == "null" {
-                            "state_pristine_null"
-                        } else {
-                            "state_before_ipc"
-                        }
-                })
-                .unwrap();
+                .find(|row| row.name == baseline_name)
+                .with_context(|| format!("missing state baseline {baseline_name}"))?;
             ensure!(baseline.p50 > 0, "zero state baseline");
             for phase in
                 std::iter::once("before").chain(contract::STATE_TRANSITIONS.iter().copied())
             {
+                let row_name = format!("state_{phase}_{kind}");
                 let row = run
                     .results
                     .iter()
-                    .find(|row| row.name == format!("state_{phase}_{kind}"))
-                    .unwrap();
+                    .find(|row| row.name == row_name)
+                    .with_context(|| format!("missing state row {row_name}"))?;
                 ensure!(
                     u128::from(row.p50) * 2 <= u128::from(baseline.p50) * 3,
                     "persistent state tax: {} p50={} before={} (>1.5x)",
@@ -122,7 +120,7 @@ pub(super) fn validate(run: &ParsedRun, suite: &str, linux: bool) -> Result<()> 
                 "scheduler suite is missing observed APIC distributions"
             );
         }
-        for &name in contract::probes(suite).expect("closed suite") {
+        for &name in contract::probes(suite).with_context(|| format!("unknown core-path suite {suite}"))? {
             let iters = if name == "cow_first_write" {
                 128
             } else if suite == contract::SCHEDULER {
@@ -599,14 +597,15 @@ pub(super) fn compare_linux(
         ensure!(metadata["seek_fixture_sha256"].as_str() == Some(seek_fixture(config)?.1.as_str()),
             "Linux baseline used a different immutable seek fixture");
     }
-    let anchor = |data: &ParsedRun| {
-        data.results
+    let anchor = |data: &ParsedRun| -> Result<u64> {
+        Ok(data
+            .results
             .iter()
             .find(|row| row.name == HARDWARE_ANCHOR)
-            .unwrap()
-            .p50
+            .context("missing CPUID anchor result")?
+            .p50)
     };
-    let (a, b) = (anchor(run), anchor(&linux));
+    let (a, b) = (anchor(run)?, anchor(&linux)?);
     ensure!(
         a > 0 && b > 0 && u128::from(a.abs_diff(b)) * 100 <= u128::from(b) * 3,
         "CPUID p50 anchor drift exceeds 3% (RustOS={a}, Linux={b}); no ratio claim"

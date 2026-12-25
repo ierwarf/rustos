@@ -72,11 +72,11 @@ fn with_atlas<R>(role: FontRole, f: impl FnOnce(&GlyphAtlas) -> R) -> R {
     let active = ui_assets::assets();
     if let Some(atlas) = active.atlas(role) {
         f(atlas)
-    } else {
-        let bundled = ui_assets::bundled_assets()
-            .atlas(role)
-            .expect("every bundled font role exists");
+    } else if let Some(bundled) = ui_assets::bundled_assets().atlas(role) {
         f(bundled)
+    } else {
+        crate::sys::debug_line(&format!("uiserver: missing bundled font role {role:?}"));
+        std::process::exit(134);
     }
 }
 

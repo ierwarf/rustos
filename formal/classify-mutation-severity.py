@@ -75,7 +75,7 @@ def rows(tsv: Path = TSV):
             if not raw or raw.startswith("#"):
                 continue
             fields = raw.split("\t")
-            if len(fields) != 11:
+            if len(fields) != 14:
                 raise SystemExit(f"{tsv}: malformed row {fields[0]!r} ({len(fields)} fields)")
             yield fields
 

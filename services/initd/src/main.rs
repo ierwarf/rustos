@@ -290,14 +290,18 @@ fn main() {
         // pass returns at once instead of missing it.
         let (exit_epoch, exits) = CHILD_HUB.begin_pass();
         let mut packages_changed = reap_children(exits, &mut running, &mut retry_state);
-        if !startup_complete && startup_unadmitted(&startup_entries, &initially_admitted).is_none() {
-            startup_complete = true;
-            boot_line("initd: startup admission complete");
-        }
-        if !startup_complete && Instant::now() >= startup_deadline {
-            let entry = startup_unadmitted(&startup_entries, &initially_admitted).unwrap();
-            let pids = running.keys().copied().collect::<Vec<_>>();
-            fail_closed_after_children_cleanup(&pids, &format!("initd: fatal startup timeout v=1 phase=admission exec={} package={} errno={}", entry.exec, entry.package_id, libc::ETIMEDOUT));
+        if !startup_complete {
+            match startup_unadmitted(&startup_entries, &initially_admitted) {
+                None => {
+                    startup_complete = true;
+                    boot_line("initd: startup admission complete");
+                }
+                Some(entry) if Instant::now() >= startup_deadline => {
+                    let pids = running.keys().copied().collect::<Vec<_>>();
+                    fail_closed_after_children_cleanup(&pids, &format!("initd: fatal startup timeout v=1 phase=admission exec={} package={} errno={}", entry.exec, entry.package_id, libc::ETIMEDOUT));
+                }
+                Some(_) => {}
+            }
         }
         let parent_deadline = (!startup_complete).then_some(startup_deadline);
         let watch_changed = supervision_watch::take_change();

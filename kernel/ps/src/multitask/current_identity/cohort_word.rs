@@ -42,27 +42,42 @@ pub fn begin(batch: &AtomicU64) -> Option<u64> {
 
 /// Publishes the complete phase: PENDING -> COMPLETE of exactly `epoch`.
 pub fn publish(batch: &AtomicU64, epoch: u64) {
-    batch
-        .compare_exchange(phase(epoch, PENDING), phase(epoch, COMPLETE), Ordering::AcqRel, Ordering::Acquire)
-        .expect("cohort lost exact completion epoch");
+    let Ok(_) = batch.compare_exchange(
+        phase(epoch, PENDING),
+        phase(epoch, COMPLETE),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) else {
+        panic!("current_identity::cohort_word: cohort lost exact completion epoch ({epoch})");
+    };
 }
 
 /// The single release point: PENDING or COMPLETE of `epoch` -> idle of `epoch`.
 pub fn release(batch: &AtomicU64, epoch: u64) {
     let current = batch.load(Ordering::Acquire);
     assert!(current == phase(epoch, PENDING) || current == phase(epoch, COMPLETE));
-    batch
-        .compare_exchange(current, phase(epoch, 0), Ordering::AcqRel, Ordering::Acquire)
-        .expect("cohort release lost producer");
+    let Ok(_) = batch.compare_exchange(
+        current,
+        phase(epoch, 0),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) else {
+        panic!("current_identity::cohort_word: cohort release lost producer (epoch={epoch}, current={current:#x})");
+    };
 }
 
 /// Poisons `epoch` after partial effects: PENDING or COMPLETE -> POISON.
 pub fn poison(batch: &AtomicU64, epoch: u64) {
     let current = batch.load(Ordering::Acquire);
     assert!(current == phase(epoch, PENDING) || current == phase(epoch, COMPLETE));
-    batch
-        .compare_exchange(current, phase(epoch, POISON), Ordering::AcqRel, Ordering::Acquire)
-        .expect("cohort poison lost producer");
+    let Ok(_) = batch.compare_exchange(
+        current,
+        phase(epoch, POISON),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) else {
+        panic!("current_identity::cohort_word: cohort poison lost producer (epoch={epoch}, current={current:#x})");
+    };
 }
 
 /// Seals a member with its cookie. The caller holds the slot's writer leaf.
@@ -73,9 +88,9 @@ pub fn seal(member: &AtomicU64, cookie: u64) {
 
 /// Unseals a member: clears exactly `cookie`, never a foreign seal.
 pub fn unseal(member: &AtomicU64, cookie: u64) {
-    member
-        .compare_exchange(cookie, 0, Ordering::AcqRel, Ordering::Acquire)
-        .expect("cohort unsealed a foreign slot epoch");
+    let Ok(_) = member.compare_exchange(cookie, 0, Ordering::AcqRel, Ordering::Acquire) else {
+        panic!("current_identity::cohort_word: cohort unsealed a foreign slot epoch (cookie={cookie:#x})");
+    };
 }
 
 /// Whether a member word admits work: free, or sealed by a cohort whose root batch

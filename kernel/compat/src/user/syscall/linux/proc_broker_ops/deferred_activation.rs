@@ -22,7 +22,15 @@ pub(super) fn take_exact<const N: usize, A, const CAP: usize>(
     }
     let mut grant = [const { None }; N];
     for (index, pid) in targets.iter().enumerate() {
-        grant[index] = Some(registry.remove(pid).expect("validated activation grant vanished"));
+        let Some(authority) = registry.remove(pid) else {
+            for (prev_pid, slot) in targets[..index].iter().zip(grant[..index].iter_mut()) {
+                if let Some(prev) = slot.take() {
+                    let _ = registry.insert(*prev_pid, prev);
+                }
+            }
+            return None;
+        };
+        grant[index] = Some(authority);
     }
     Some(grant)
 }

@@ -102,7 +102,7 @@ impl Geometry {
         let (root_cluster, fsinfo_sector, backup_boot_sector) = match kind {
             FatKind::Fat16 => (0, 0, 0),
             FatKind::Fat32 => (
-                u32::try_from(u32_at(44)).expect("u32 read"),
+                u32::try_from(u32_at(44)).context("FAT32 root cluster fits u32")?,
                 u16_at(48),
                 u16_at(50),
             ),
@@ -273,7 +273,7 @@ impl ShortNameGen {
         (pos, true, lossy)
     }
 
-    fn prefixed(&self, number: u32, with_checksum: bool) -> [u8; SFN_BYTES] {
+    fn prefixed(&self, number: u32, with_checksum: bool) -> Result<[u8; SFN_BYTES]> {
         let mut buf = [b' '; SFN_BYTES];
         let prefix_len = if with_checksum {
             let len = 2.min(self.basename_len);
@@ -286,9 +286,14 @@ impl ShortNameGen {
             len
         };
         buf[prefix_len] = b'~';
-        buf[prefix_len + 1] = char::from_digit(number, 10).expect("single digit") as u8;
+        let digit = u8::try_from(number)
+            .ok()
+            .filter(|&d| d < 10)
+            .map(|d| b'0' + d)
+            .context("SFN numeric suffix must be a single decimal digit")?;
+        buf[prefix_len + 1] = digit;
         buf[8..].copy_from_slice(&self.short[8..]);
-        buf
+        Ok(buf)
     }
 
     fn generate(mut self, used: &HashSet<[u8; SFN_BYTES]>) -> Result<[u8; SFN_BYTES]> {
@@ -297,13 +302,13 @@ impl ShortNameGen {
         }
         for _ in 0..64 {
             for number in 1..5 {
-                let candidate = self.prefixed(number, false);
+                let candidate = self.prefixed(number, false)?;
                 if !used.contains(&candidate) {
                     return Ok(candidate);
                 }
             }
             for number in 1..10 {
-                let candidate = self.prefixed(number, true);
+                let candidate = self.prefixed(number, true)?;
                 if !used.contains(&candidate) {
                     return Ok(candidate);
                 }
@@ -588,8 +593,8 @@ fn update_fsinfo(image: &File, geometry: &Geometry, next_cluster: u32) -> Result
         let offset = sector * geometry.bytes_per_sector;
         let mut info = [0_u8; 512];
         image.read_exact_at(&mut info, offset)?;
-        let lead = u32::from_le_bytes(info[0..4].try_into().expect("slice"));
-        let structure = u32::from_le_bytes(info[484..488].try_into().expect("slice"));
+        let lead = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+        let structure = u32::from_le_bytes([info[484], info[485], info[486], info[487]]);
         if lead != FSINFO_LEAD_SIGNATURE || structure != FSINFO_STRUCT_SIGNATURE {
             continue;
         }

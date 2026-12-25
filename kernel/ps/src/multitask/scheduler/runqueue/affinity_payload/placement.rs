@@ -94,7 +94,10 @@ impl PlacementGrant {
         &mut self,
         writer: &stack_resources::frame_access::FrameWriter,
     ) {
-        writer.exec_stack_top(self.slot, self.task_id.expect("exec placement lacks UID"));
+        let Some(task_id) = self.task_id else {
+            panic!("scheduler::runqueue::affinity_payload::placement: exec placement lacks UID (slot={})", self.slot);
+        };
+        writer.exec_stack_top(self.slot, task_id);
         let owner = runqueue::owner(self.slot);
         assert!(
             self.owner.is_some()

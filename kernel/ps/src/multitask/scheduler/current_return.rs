@@ -106,7 +106,9 @@ impl<'a> CurrentReturn<'a> {
     }
     fn check_binding(&self) {
         self.check();
-        let image = self.turn.outgoing_image().expect("return lost original frozen image");
+        let Some(image) = self.turn.outgoing_image() else {
+            panic!("scheduler::current_return: return lost original frozen image (cpu={}, slot={})", self.cpu, self.slot);
+        };
         assert!(image.cpu == self.cpu && image.slot == self.slot && image.id == self.id
             && image.matches_view(self.view), "return loan lost original UID/frame binding");
     }
@@ -229,7 +231,10 @@ impl<'a> CurrentReturn<'a> {
     }
     fn read_canary(&self) -> bool {
         self.check_binding();
-        self.turn.outgoing_image().expect("canary lost original image").canary_intact()
+        let Some(image) = self.turn.outgoing_image() else {
+            panic!("scheduler::current_return: canary lost original image (cpu={}, slot={})", self.cpu, self.slot);
+        };
+        image.canary_intact()
     }
 
     /// Publish fresh IRQ frame before releasing Running queue custody. No

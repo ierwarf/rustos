@@ -113,7 +113,7 @@ fn fork_broker_can_stage_but_only_the_matching_caller_can_activate() {
     for before in ["self.take()", "child.process_id() != pid", "current_user_ipc_identity()", "live_user_process_identity_by_pid(pid)"] {
         assert!(accept.find(before).unwrap() < publish);
     }
-    let caller = include_str!("../service_ops/ipc_helpers.rs");
+    let caller = include_str!("../service_ops/ipc_helpers/loader_exec.rs");
     let fork = caller.split_once("pub fn syscalld_fork(").unwrap().1.split_once("fn wait_for_vfork_completion").unwrap().0;
     assert!(fork.find("ForkCall::begin(").unwrap() < fork.find("call_syscalld_fork(&request)").unwrap());
     assert!(fork.find("Ok(response) if response.status == 0").unwrap() < fork.find("call.accept(").unwrap());
@@ -390,7 +390,7 @@ fn single_activation_resolves_claimed_requester_identity_not_loaderd_context() {
         .split("pub(super) fn syscall_linux_rustos_proc_validate_deferred_spawn_broker")
         .nth(1)
         .and_then(|rest| {
-            rest.split("pub(super) fn syscall_linux_rustos_proc_authorize_exec_broker")
+            rest.split("pub(super) fn syscall_linux_rustos_proc_signal_queue_broker")
                 .next()
         })
         .expect("deferred spawn validation broker");
@@ -453,8 +453,9 @@ fn loader_commit_revalidates_live_requester_role_before_consuming_authority() {
         .expect("prepare authority consumption");
     assert!(spawn_role < prepare_consume);
 
-    let exec_commit = source
-        .split("pub(super) fn syscall_linux_rustos_proc_exec_target_broker")
+    let exec_source = include_str!("exec_broker.rs");
+    let exec_commit = exec_source
+        .split("pub(in crate::user::syscall::linux) fn syscall_linux_rustos_proc_exec_target_broker")
         .nth(1)
         .and_then(|rest| rest.split("fn exec_transition_from_prepared").next())
         .expect("exec target broker");

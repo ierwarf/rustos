@@ -41,7 +41,7 @@ impl ProbeJob {
     fn create(parent: u64) -> Result<Self, i64> {
         jobs::create_child(parent).map(|handle| Self { handle: Some(handle) })
     }
-    fn raw(&self) -> u64 { self.handle.expect("retired probe job used") }
+    fn raw(&self) -> Result<u64, i64> { self.handle.ok_or(9) }
     fn retire(&mut self) -> Result<(), i64> {
         let Some(handle) = self.handle else { return Ok(()) };
         match jobs::kill(handle) {
@@ -107,33 +107,36 @@ pub(super) fn run() -> Result<(), (u32, i64)> {
     restore.armed = false;
 
     let mut parent = at(ProbeJob::create(JOB_BOOTSTRAP_ROOT_FD), 10)?;
-    require(job_policy::get_process(parent.raw(), subject) == Err(3), 44)?;
-    let mut child = at(ProbeJob::create(parent.raw()), 11)?;
-    let child_initial = at(job_policy::get(child.raw()), 12)?;
+    let parent_fd = at(parent.raw(), 10)?;
+    require(job_policy::get_process(parent_fd, subject) == Err(3), 44)?;
+    let mut child = at(ProbeJob::create(parent_fd), 11)?;
+    let child_fd = at(child.raw(), 11)?;
+    let child_initial = at(job_policy::get(child_fd), 12)?;
     require(child_initial.own == RustosJobPolicy::ALL
             && child_initial.effective == RustosJobPolicy::ALL, 13)?;
     let parent_mask = RustosJobPolicy { words: [0xff, 0xff00, 0xff0000, u64::MAX] };
-    at(job_policy::set(parent.raw(), parent_mask), 14)?;
-    require(at(job_policy::get(child.raw()), 15)?.effective == parent_mask, 16)?;
+    at(job_policy::set(parent_fd, parent_mask), 14)?;
+    require(at(job_policy::get(child_fd), 15)?.effective == parent_mask, 16)?;
     let own = RustosJobPolicy { words: [0x33, 0x3300, 0x330000, 1_u64 << 63] };
-    let set = at(job_policy::set(child.raw(), own), 17)?;
+    let set = at(job_policy::set(child_fd, own), 17)?;
     require(set.own == own && set.effective == own.intersection(parent_mask), 18)?;
     let tight = RustosJobPolicy { words: [0x0f, 0x0f00, 0x0f0000, 0] };
-    at(job_policy::set(parent.raw(), tight), 19)?;
-    require(at(job_policy::get(child.raw()), 20)?.effective == own.intersection(tight), 21)?;
+    at(job_policy::set(parent_fd, tight), 19)?;
+    require(at(job_policy::get(child_fd), 20)?.effective == own.intersection(tight), 21)?;
 
-    let inspect = Inspector(at(jobs::duplicate(child.raw(), JOB_RIGHT_INSPECT), 22)?);
+    let inspect = Inspector(at(jobs::duplicate(child_fd, JOB_RIGHT_INSPECT), 22)?);
     require(at(job_policy::get(inspect.0), 23)?.id == child_initial.id, 24)?;
     require(job_policy::set(inspect.0, RustosJobPolicy::ALL) == Err(1), 25)?;
     require(job_policy::get_process(inspect.0, subject) == Err(1), 45)?;
     drop(inspect);
-    require(at(jobs::kill(child.raw()), 26)? == 0, 27)?;
-    require(job_policy::get(child.raw()) == Err(3), 28)?;
-    let mut fresh = at(ProbeJob::create(parent.raw()), 29)?;
-    let fresh_info = at(job_policy::get(fresh.raw()), 30)?;
+    require(at(jobs::kill(child_fd), 26)? == 0, 27)?;
+    require(job_policy::get(child_fd) == Err(3), 28)?;
+    let mut fresh = at(ProbeJob::create(parent_fd), 29)?;
+    let fresh_fd = at(fresh.raw(), 29)?;
+    let fresh_info = at(job_policy::get(fresh_fd), 30)?;
     require(fresh_info.id != child_initial.id && fresh_info.own == RustosJobPolicy::ALL
             && fresh_info.effective == tight, 31)?;
-    require(job_policy::get(child.raw()) == Err(3), 32)?;
+    require(job_policy::get(child_fd) == Err(3), 32)?;
     at(child.retire(), 33)?;
     at(fresh.retire(), 34)?;
     at(parent.retire(), 35)?;

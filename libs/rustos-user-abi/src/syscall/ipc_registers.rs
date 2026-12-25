@@ -64,18 +64,11 @@ pub fn ipc_register_pack(bytes: &[u8]) -> Option<[u64; 2]> {
     if bytes.len() > IPC_REGISTER_BYTES {
         return None;
     }
-    if bytes.len() == IPC_REGISTER_BYTES {
-        return Some([
-            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-        ]);
-    }
     let mut padded = [0; IPC_REGISTER_BYTES];
     padded[..bytes.len()].copy_from_slice(bytes);
-    Some([
-        u64::from_le_bytes(padded[..8].try_into().unwrap()),
-        u64::from_le_bytes(padded[8..].try_into().unwrap()),
-    ])
+    let lo: [u8; 8] = padded[..8].try_into().ok()?;
+    let hi: [u8; 8] = padded[8..].try_into().ok()?;
+    Some([u64::from_le_bytes(lo), u64::from_le_bytes(hi)])
 }
 
 #[inline]

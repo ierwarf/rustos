@@ -436,8 +436,12 @@ impl ServiceCheckpointStore {
         }
         // Only the exact planned subtree is unlinked. Relative replay order
         // and all unrelated key indices survive, without allocation/remap.
-        let count = self.service_counts.get_mut(&service_id).expect("checkpoint count");
-        *count -= removed;
+        let Some(count) = self.service_counts.get_mut(&service_id) else {
+            debug_assert!(removed == 0, "checkpoint count missing after removing records");
+            return false;
+        };
+        debug_assert!(*count >= removed, "checkpoint count underflow");
+        *count = count.saturating_sub(removed);
         if *count == 0 {
             self.service_counts.remove(&service_id);
         }

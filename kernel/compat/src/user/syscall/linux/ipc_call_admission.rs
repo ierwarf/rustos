@@ -4,6 +4,7 @@
 //! locks and packages only the neutral reply-custody token for transport.
 
 use super::*;
+use kernel_ipc_runtime::api::EndpointCallPriority;
 
 pub(super) struct CallSchedulingAdmission {
     pub(super) priority: EndpointCallPriority,

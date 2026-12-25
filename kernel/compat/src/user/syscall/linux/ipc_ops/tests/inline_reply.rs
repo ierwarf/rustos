@@ -35,7 +35,7 @@ fn inline_deadline_wins_before_and_during_take_without_polling_again() {
 
 #[test]
 fn inline_wait_has_two_polls_and_one_transport_independent_park() {
-    let source = include_str!("../../ipc_ops.rs");
+    let source = concat!(include_str!("../fast_call.rs"), include_str!("../receive_ops.rs"));
     let body = source.split("fn collect_inline_reply<const N: usize>(").nth(1).unwrap()
         .split("unsafe fn park_register_call(").next().unwrap();
     assert!(body.contains("for armed in [false, true]"));

@@ -322,7 +322,10 @@ pub(super) fn bench(config: &Config, vcpus: u8) -> Result<()> {
     let mut cpu_ns: Vec<_> = samples.iter().map(|sample| sample.cpu_ns).collect();
     cpu_ns.sort_unstable();
     let p99_ns = cpu_ns[COUNT * 99 / 100];
-    let slowest = samples.iter().max_by_key(|s| s.cpu_ns).expect("validated sample batch");
+    let slowest = samples
+        .iter()
+        .max_by_key(|s| s.cpu_ns)
+        .context("validated UI sample batch must be nonempty")?;
     const TARGET_NS: u64 = 1_000_000;
     println!(
         "UI CPU 1ms target: p99_ns={p99_ns} max_ns={} over_1ms={}/{} {}",

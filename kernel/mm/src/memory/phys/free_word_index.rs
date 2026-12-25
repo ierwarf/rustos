@@ -52,7 +52,9 @@ impl FreeWordIndex {
     /// `backing` names at least `backing_words(bitmap_words)` aligned, zeroed
     /// words that outlive the allocator and have no other mutable owner.
     pub(super) unsafe fn from_raw(backing: *mut u64, mut bitmap_words: usize) -> Self {
-        let required = Self::backing_words(bitmap_words).expect("physical free-word index too large");
+        let Some(required) = Self::backing_words(bitmap_words) else {
+            panic!("physical free-word index too large (bitmap_words={bitmap_words})");
+        };
         let mut index = Self::EMPTY;
         let mut offset = 0;
         while bitmap_words != 0 {
@@ -304,12 +306,16 @@ impl FreeRunIndex {
     /// `backing` names at least `backing_words(bitmap_words)` aligned, zeroed
     /// words that outlive the allocator and have no other mutable owner.
     pub(super) unsafe fn from_raw(backing: *mut u64, bitmap_words: usize) -> Self {
-        let required = Self::backing_words(bitmap_words).expect("physical free-run index too large");
-        let per_order = FreeWordIndex::backing_words(bitmap_words)
-            .expect("physical free-word index too large");
+        let Some(required) = Self::backing_words(bitmap_words) else {
+            panic!("physical free-run index too large (bitmap_words={bitmap_words})");
+        };
+        let Some(per_order) = FreeWordIndex::backing_words(bitmap_words) else {
+            panic!("physical free-word index too large (bitmap_words={bitmap_words})");
+        };
         let all_free_words = bitmap_words.div_ceil(BITS_PER_WORD);
-        let per_af_order = FreeWordIndex::backing_words(all_free_words)
-            .expect("physical all-free index too large");
+        let Some(per_af_order) = FreeWordIndex::backing_words(all_free_words) else {
+            panic!("physical all-free index too large (all_free_words={all_free_words})");
+        };
         let mut index = Self::EMPTY;
         let mut offset = 0;
         for order in 0..RUN_ORDERS {

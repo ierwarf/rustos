@@ -171,7 +171,9 @@ fn claim_dispatch_inner(
         drop(attempt); // all provisional loans leave EVERY raw leaf first
         return false;
     }
-    let (claim, activation, execution, mut placement) = attempt.into_claimed().unwrap();
+    let Some((claim, activation, execution, mut placement)) = attempt.into_claimed() else {
+        panic!("scheduler::runqueue::claim: claimed attempt lost its payload");
+    };
     let next = match claim {
         Ok(next) => next,
         Err(observed) => {

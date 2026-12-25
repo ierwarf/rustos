@@ -89,8 +89,11 @@ pub fn exec_current_user_process(
             )?;
             census.mark_staged();
             lease.bind_staged_mm(&staged);
-            let published = lease.commit_image(&mut bootstrap, None)
-                .expect("authorized self exec lost its reserved scheduler target");
+        let Some(published) = lease.commit_image(&mut bootstrap, None) else {
+            panic!(
+                "multitask::current::exec: authorized self exec lost its reserved scheduler target"
+            );
+        };
             Some(super::super::process_table::finalize_exec_state(
                 staged, published,
             ))
@@ -307,8 +310,11 @@ pub fn exec_user_process_by_pid_checked(
             };
             census.mark_staged();
             lease.bind_staged_mm(&staged);
-            let published = lease.commit_image(&mut bootstrap, Some((process_id, thread_id)))
-                .expect("authorized target exec lost its reserved scheduler slot");
+        let Some(published) = lease.commit_image(&mut bootstrap, Some((process_id, thread_id))) else {
+            panic!(
+                "multitask::current::exec: authorized target exec lost its reserved scheduler slot (pid={process_id}, tid={thread_id})"
+            );
+        };
             Some(super::super::process_table::finalize_exec_state(
                 staged, published,
             ))

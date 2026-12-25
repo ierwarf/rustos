@@ -137,9 +137,10 @@ impl TransferredHandleEntry {
     }
 
     pub fn entry(&self) -> &HandleEntry {
-        self.entry
-            .as_ref()
-            .expect("transferred handle entry was already consumed")
+        let Some(entry) = self.entry.as_ref() else {
+            panic!("user::handles::table: transferred handle entry was already consumed");
+        };
+        entry
     }
 
     pub fn ipc_descriptor(&self, transfer_id: u64) -> Option<crate::ipc::KernelTransferredHandle> {
@@ -148,9 +149,10 @@ impl TransferredHandleEntry {
 
     pub fn into_entry(self) -> HandleEntry {
         let mut this = self;
-        this.entry
-            .take()
-            .expect("transferred handle entry was already consumed")
+        let Some(entry) = this.entry.take() else {
+            panic!("user::handles::table: transferred handle entry was already consumed");
+        };
+        entry
     }
 }
 
@@ -671,9 +673,10 @@ impl HandleTable {
         self.reserved.remove(&fd);
         if let Some(index) = standard_index(fd) {
             self.standard[index] = Some(entry);
-        } else {
-            let index = dynamic_index(fd).expect("validated job descriptor reservation");
+        } else if let Some(index) = dynamic_index(fd) {
             self.entries[index] = Some(entry);
+        } else {
+            panic!("user::handles::table: invalid validated job descriptor fd={fd}");
         }
         self.occupied_count += 1;
         true
@@ -721,9 +724,10 @@ impl HandleTable {
             self.reserved.remove(&fd);
             if let Some(index) = standard_index(fd) {
                 self.standard[index] = Some(transferred.into_entry());
-            } else {
-                let index = dynamic_index(fd).expect("validated descriptor reservation");
+            } else if let Some(index) = dynamic_index(fd) {
                 self.entries[index] = Some(transferred.into_entry());
+            } else {
+                panic!("user::handles::table: invalid validated descriptor reservation fd={fd}");
             }
             self.occupied_count += 1;
         }
@@ -1111,9 +1115,13 @@ fn standard_index(fd: u64) -> Option<usize> {
         .flatten()
 }
 
-fn max_dynamic_entries() -> usize {
-    usize::try_from(MAX_DYNAMIC_FD - FIRST_DYNAMIC_FD as u64 + 1)
-        .expect("dynamic descriptor ceiling must fit usize")
+const _: () = assert!(
+    (MAX_DYNAMIC_FD - FIRST_DYNAMIC_FD as u64 + 1) <= usize::MAX as u64,
+    "dynamic descriptor ceiling must fit usize"
+);
+
+const fn max_dynamic_entries() -> usize {
+    (MAX_DYNAMIC_FD - FIRST_DYNAMIC_FD as u64 + 1) as usize
 }
 
 fn acquire_entry_descriptor_reference(entry: &HandleEntry) -> bool {

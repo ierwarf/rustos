@@ -114,7 +114,7 @@ pub(in crate::user::syscall::linux) fn retire_unpublished_net_rx_buffers() {
     });
 }
 
-pub(super) enum ReceiveDestination<'a> {
+pub(in crate::user::syscall::linux) enum ReceiveDestination<'a> {
     User {
         retained_mm: &'a multitask::RetainedCurrentUserAddressSpace,
         request_ptr: u64,
@@ -139,7 +139,7 @@ pub(super) enum ReceiveDestination<'a> {
 }
 
 impl ReceiveDestination<'_> {
-    pub(super) fn net_wait(&self) -> Option<&kernel_io_manager::api::network::EndpointNetWait> {
+    pub(in crate::user::syscall::linux) fn net_wait(&self) -> Option<&kernel_io_manager::api::network::EndpointNetWait> {
         match self {
             Self::User { net_wait, .. } => *net_wait,
             Self::NetRegister { net_wait, .. } => net_wait.as_ref(),
@@ -147,7 +147,7 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn stream_tx_ready(&self) -> bool {
+    pub(in crate::user::syscall::linux) fn stream_tx_ready(&self) -> bool {
         match self {
             Self::User { tx_epoch, .. } | Self::NetRegister { tx_epoch, .. } => {
                 tx_epoch.is_some_and(|(epoch, ep)| {
@@ -158,15 +158,15 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn is_try_only(&self) -> bool {
+    pub(in crate::user::syscall::linux) fn is_try_only(&self) -> bool {
         matches!(self, Self::NetRegister { try_only: true, .. })
     }
 
-    pub(super) fn is_net_register(&self) -> bool {
+    pub(in crate::user::syscall::linux) fn is_net_register(&self) -> bool {
         matches!(self, Self::NetRegister { .. })
     }
 
-    pub(super) fn direct_frame(&mut self) -> Option<*mut SyscallFrame> {
+    pub(in crate::user::syscall::linux) fn direct_frame(&mut self) -> Option<*mut SyscallFrame> {
         match self {
             Self::Registers(frame) | Self::NetRegister { frame, .. } => {
                 Some(core::ptr::from_mut::<SyscallFrame>(*frame))
@@ -175,7 +175,7 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn arm_parked_net_wait(
+    pub(in crate::user::syscall::linux) fn arm_parked_net_wait(
         &mut self,
     ) -> kernel_io_manager::api::network::ParkedNetWait {
         match self {
@@ -187,7 +187,7 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn restore_parked_net_wait(
+    pub(in crate::user::syscall::linux) fn restore_parked_net_wait(
         &mut self,
         task_id: u64,
         parked: kernel_io_manager::api::network::ParkedNetWait,
@@ -199,7 +199,7 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn net_park_params(&self) -> Option<(u64, bool)> {
+    pub(in crate::user::syscall::linux) fn net_park_params(&self) -> Option<(u64, bool)> {
         match self {
             Self::NetRegister {
                 tx_epoch, with_net, ..
@@ -208,14 +208,14 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn handle_capacity(&self) -> usize {
+    pub(in crate::user::syscall::linux) fn handle_capacity(&self) -> usize {
         match self {
             Self::UserWithHandles(outputs) => outputs.handles.capacity,
             _ => 0,
         }
     }
 
-    pub(super) fn write_queued_handles(
+    pub(in crate::user::syscall::linux) fn write_queued_handles(
         &mut self,
         reply: KernelReplyHandle,
         request: &[u8],
@@ -229,7 +229,7 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn write_fast<const N: usize>(
+    pub(in crate::user::syscall::linux) fn write_fast<const N: usize>(
         &mut self,
         received: kernel_ipc_runtime::api::FastEndpointReceived<N>,
     ) -> Result<usize, i64> {
@@ -276,7 +276,7 @@ impl ReceiveDestination<'_> {
         }
     }
 
-    pub(super) fn write_queued(
+    pub(in crate::user::syscall::linux) fn write_queued(
         &mut self,
         reply: KernelReplyHandle,
         request: &[u8],
@@ -383,13 +383,13 @@ fn write_net_register_or_spill(
     Ok(bytes.len())
 }
 
-pub(super) fn dispatch(frame: &mut SyscallFrame) -> u64 {
+pub(in crate::user::syscall::linux) fn dispatch(frame: &mut SyscallFrame) -> u64 {
     dispatch_with(frame, None)
 }
 
 /// The identity the entry already observed (together with the pending-signal
 /// hint) for the register operation's own authentication, so it is not read twice.
-pub(super) type EntryIdentity = (u64, multitask::ProcessIdentity);
+pub(in crate::user::syscall::linux) type EntryIdentity = (u64, multitask::ProcessIdentity);
 
 fn entry_or_current(entry: Option<EntryIdentity>) -> Result<EntryIdentity, i64> {
     match entry {
@@ -398,7 +398,7 @@ fn entry_or_current(entry: Option<EntryIdentity>) -> Result<EntryIdentity, i64> 
     }
 }
 
-pub(super) fn dispatch_with(frame: &mut SyscallFrame, entry: Option<EntryIdentity>) -> u64 {
+pub(in crate::user::syscall::linux) fn dispatch_with(frame: &mut SyscallFrame, entry: Option<EntryIdentity>) -> u64 {
     let (operation, endpoint, len, word0, word1, reply, reserved) = (
         frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
     );
@@ -499,7 +499,10 @@ pub(in crate::user::syscall) fn complete_parked_register_ipc(
 
 fn complete_parked_call(frame: &mut SyscallFrame, record: &crate::user::syscall::ParkRecord) -> u64 {
     let resume_mark = phase_mark();
-    let task_id = multitask::current_task_id().expect("parked register call lost its task");
+    let Some(task_id) = multitask::current_task_id() else {
+        let _ = charge_phase(IpcCallPhase::FastResumeReturn, resume_mark);
+        return linux_errno(LINUX_EINVAL);
+    };
     let reply = KernelReplyHandle::from_raw(record.reply);
     disarm_reply_deadline_waiter(task_id);
     nucleus_core::debug::ipc_tail::record_task_tail_event(
@@ -548,7 +551,6 @@ fn complete_parked_recv(frame: &mut SyscallFrame, record: &crate::user::syscall:
     use crate::user::syscall::{NET_PARK_FLAG_HAS_DEADLINE, NET_PARK_FLAG_WITH_NET, park_kind};
 
     let take_mark = server_phase_mark();
-    let task_id = multitask::current_task_id().expect("parked register receive lost its task");
     let endpoint = KernelEndpointHandle::from_raw(record.endpoint);
     let is_reply_recv = matches!(record.kind, park_kind::RECV | park_kind::NET_RECV);
     let error = |errno| {
@@ -557,6 +559,9 @@ fn complete_parked_recv(frame: &mut SyscallFrame, record: &crate::user::syscall:
         } else {
             linux_errno(errno)
         }
+    };
+    let Some(task_id) = multitask::current_task_id() else {
+        return error(LINUX_EINVAL);
     };
     if matches!(record.kind, park_kind::NET_RECV | park_kind::NET_RECV_INITIAL) {
         let has_deadline = record.net_flags & NET_PARK_FLAG_HAS_DEADLINE != 0;
@@ -990,15 +995,16 @@ mod tests {
 
     #[test]
     fn direct_blocks_describe_themselves_before_they_can_abandon_their_frames() {
-        // The pre-handoff witness at the end of ipc_ops.rs quotes the
+        // The pre-handoff witness at the end of fast_call.rs quotes the
         // direct commit symbol. Count production calls, not test literals.
-        let (source, _) = include_str!("../ipc_ops.rs")
+        let (fast_call_source, _) = include_str!("fast_call.rs")
             .split_once("#[cfg(test)]\nmod fast_call_pre_handoff_tests {")
-            .expect("end of production IPC code");
-        let call = source
+            .expect("end of production fast-call IPC code");
+        let source = include_str!("receive_ops.rs");
+        let call = fast_call_source
             .find("park_register_call(frame, endpoint.raw(), reply.raw(), deadline_at);")
             .expect("call park record");
-        let commit = source
+        let commit = fast_call_source
             .find("multitask::commit_fast_ipc_call_handoff_direct(")
             .expect("direct call commit");
         assert!(call < commit, "the park record must exist before the call can commit");
@@ -1007,8 +1013,16 @@ mod tests {
         assert!(recv < block, "the park record must exist before the receive can commit");
         // Only register ABI operations may block directly: the buffer wrappers and
         // the legacy handlers keep their in-place continuation.
-        assert_eq!(source.matches("commit_fast_ipc_call_handoff_direct(").count(), 1);
-        assert_eq!(source.matches("commit_block_and_yield_direct(").count(), 1);
+        assert_eq!(
+            fast_call_source.matches("commit_fast_ipc_call_handoff_direct(").count()
+                + source.matches("commit_fast_ipc_call_handoff_direct(").count(),
+            1
+        );
+        assert_eq!(
+            fast_call_source.matches("commit_block_and_yield_direct(").count()
+                + source.matches("commit_block_and_yield_direct(").count(),
+            1
+        );
     }
 
     #[test]
@@ -1019,6 +1033,7 @@ mod tests {
             SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
             SYS_RUSTOS_IPC_REGISTER_REPLY,
         ] {
+            // SAFETY: SyscallFrame is plain u64 words; all-zero is a valid initial image.
             let mut frame: SyscallFrame = unsafe { core::mem::zeroed() };
             frame.rax = operation;
             frame.rsi = 17;
@@ -1036,7 +1051,7 @@ mod tests {
 
     #[test]
     fn register_output_has_exact_bytes_metadata_and_no_stale_tail() {
-        // SyscallFrame is all u64 words, so zero is a valid initial image.
+        // SAFETY: SyscallFrame is all u64 words, so zero is a valid initial image.
         let mut frame: SyscallFrame = unsafe { core::mem::zeroed() };
         assert_eq!(
             write_register_result(&mut frame, &[0xaa; 9], 17, 23, 42),

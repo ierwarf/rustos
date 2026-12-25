@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::Result;
@@ -439,7 +440,10 @@ pub(crate) fn run() -> Result<()> {
             linux_baseline,
         }) => {
             if linux_guest {
-                crate::bench::linux_guest(&config, isolate_probe.as_deref().expect("required suite"), rustos_vcpus)
+                let suite = isolate_probe
+                    .as_deref()
+                    .context("--linux-guest requires --isolate-probe <suite>")?;
+                crate::bench::linux_guest(&config, suite, rustos_vcpus)
             } else {
                 crate::bench::bench(
                     &config, baseline.as_deref(), compare.as_deref(), rustos_vcpus,

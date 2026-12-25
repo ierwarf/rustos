@@ -164,8 +164,9 @@ impl Scanner {
     }
 
     fn arguments(&mut self, args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>) {
-        self.sites.last_mut().expect("recorded call").arguments =
-            args.iter().map(Operand::from).collect();
+        if let Some(site) = self.sites.last_mut() {
+            site.arguments = args.iter().map(Operand::from).collect();
+        }
     }
 
     fn repeat(&mut self, factor: Option<u64>, f: impl FnOnce(&mut Self)) {

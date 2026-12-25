@@ -189,6 +189,7 @@ pub(super) struct DirectHugeUnmap {
     pub(super) raw: u64,
     pub(super) head: u64,
     pub(super) table: u64,
+    pd: PhysAddr,
 }
 
 pub(super) enum HugeUnmapPlan {
@@ -351,6 +352,7 @@ pub(super) fn try_map_owned_anon_huge_block(
                 raw: desired,
                 head: head.as_u64(),
                 table,
+                pd,
             })
         }
         Err(_) => {
@@ -546,6 +548,7 @@ impl ProcessAddressSpace {
                     raw,
                     head: leaf.head,
                     table,
+                    pd,
                 });
             }
             cursor = huge_span_end(cursor).ok_or(AddressSpaceError::AddressOverflow)?;
@@ -561,15 +564,8 @@ impl ProcessAddressSpace {
     /// `AddressSpaceMutationGuard`. Only hardware A/D bits may drift while the
     /// caller holds `&mut ProcessAddressSpace` and VMA writer authority.
     pub(super) fn clear_planned_huge_pde(&self, plan: &DirectHugeUnmap) {
-        let root = self.root_phys();
         let virt = VirtAddr::new(plan.base);
-        let pdpt = read_user_table_entry(root, p4_index(virt))
-            .expect("planned huge PDPT lookup failed")
-            .expect("planned huge PDPT vanished");
-        let pd = read_user_table_entry(pdpt, p3_index(virt))
-            .expect("planned huge PD lookup failed")
-            .expect("planned huge PD vanished");
-        with_user_table_entry_atomic(pd, p2_index(virt), |entry| {
+        with_user_table_entry_atomic(plan.pd, p2_index(virt), |entry| {
             let mut current = plan.raw;
             loop {
                 // ORDERING: AcqRel publishes clearing of the huge PDE to peer

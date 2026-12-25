@@ -42,7 +42,7 @@ fn run<'a>(
             .spawn_scoped(scope, || spawn(next));
         let primary = spawn(first);
         let secondary = match worker {
-            Ok(handle) => handle.join().expect("bootstrap loader worker panicked"),
+            Ok(handle) => handle.join().unwrap_or_else(|_| Err(libc::EIO)),
             // No thread started and no operation was submitted. This is the
             // only point where we can safely execute the second job inline.
             Err(_) => spawn(next),

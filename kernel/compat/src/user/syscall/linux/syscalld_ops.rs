@@ -94,9 +94,17 @@ pub(super) fn syscall_linux_syscalld_prlimit64(
         let new_limit = if new_limit_ptr != 0 {
             let mut raw = [0_u8; LINUX_RLIMIT_SIZE];
             read_user_bytes(new_limit_ptr, &mut raw)?;
+            let rlim_cur_bytes: [u8; 8] = raw
+                .get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let rlim_max_bytes: [u8; 8] = raw
+                .get(8..16)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
             let parsed = linux_abi::LinuxRlimit {
-                rlim_cur: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-                rlim_max: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+                rlim_cur: u64::from_le_bytes(rlim_cur_bytes),
+                rlim_max: u64::from_le_bytes(rlim_max_bytes),
             };
             if parsed.rlim_cur > parsed.rlim_max {
                 return Err(LINUX_EINVAL);

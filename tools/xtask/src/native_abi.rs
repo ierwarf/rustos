@@ -75,7 +75,11 @@ pub(crate) fn verify_native_elf_bytes(bytes: &[u8]) -> std::result::Result<u32, 
         return Err("not an ELF64 image".into());
     }
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
-    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phoff = u64::from_le_bytes(
+        bytes[32..40]
+            .try_into()
+            .map_err(|_| "invalid ELF64 e_phoff width")?,
+    ) as usize;
     let phnum = u16_at(56);
     if u16_at(54) != ELF64_PROGRAM_HEADER_SIZE {
         return Err("unexpected program header size".into());

@@ -147,6 +147,15 @@ impl<K: Ord, V> LruCache<K, V> {
                 None => Err(value),
             };
         }
+        if self.free_head == NIL && self.slots.len() >= NIL as usize {
+            return match replaced {
+                Some(old) => {
+                    evicted(key, old);
+                    Err(value)
+                }
+                None => Err(value),
+            };
+        }
         while self.index.len() >= self.max_entries
             || self.weight.saturating_add(weight) > self.max_weight
         {
@@ -156,7 +165,10 @@ impl<K: Ord, V> LruCache<K, V> {
             }
         }
         let key = Arc::new(key);
-        let slot = self.alloc(Node { key: key.clone(), value, weight, newer: NIL, older: NIL });
+        let slot = match self.alloc(Node { key: key.clone(), value, weight, newer: NIL, older: NIL }) {
+            Ok(slot) => slot,
+            Err(node) => return Err(node.value),
+        };
         self.index.insert(SharedKey(key), slot);
         self.weight += weight;
         self.push_front(slot);
@@ -210,7 +222,7 @@ impl<K: Ord, V> LruCache<K, V> {
         }
     }
 
-    fn alloc(&mut self, node: Node<K, V>) -> u32 {
+    fn alloc(&mut self, node: Node<K, V>) -> Result<u32, Node<K, V>> {
         if self.free_head != NIL {
             let slot = self.free_head;
             let Slot::Free { next_free } = self.slots[slot as usize] else {
@@ -218,12 +230,16 @@ impl<K: Ord, V> LruCache<K, V> {
             };
             self.free_head = next_free;
             self.slots[slot as usize] = Slot::Used(node);
-            slot
+            Ok(slot)
         } else {
-            let slot = u32::try_from(self.slots.len()).expect("slab index fits u32");
-            assert!(slot != NIL, "slab full");
+            let Ok(slot) = u32::try_from(self.slots.len()) else {
+                return Err(node);
+            };
+            if slot == NIL {
+                return Err(node);
+            }
             self.slots.push(Slot::Used(node));
-            slot
+            Ok(slot)
         }
     }
 

@@ -250,8 +250,9 @@ pub(super) fn nt_query_firmware_table_information(buf_ptr: u64, buf_len: u64, re
     if usermem::copy_from_current_user_exact(buf_ptr, &mut hdr).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
-    let provider = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-    let action = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let [p0, p1, p2, p3, a0, a1, a2, a3, ..] = hdr;
+    let provider = u32::from_le_bytes([p0, p1, p2, p3]);
+    let action = u32::from_le_bytes([a0, a1, a2, a3]);
     if provider != RSMB_SIGNATURE {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -1138,26 +1139,38 @@ pub(in crate::user::syscall::windows) fn nt_continue(frame: &mut SyscallFrame, c
     if usermem::copy_from_current_user_exact(context_ptr, &mut ctx).is_err() {
         return STATUS_INVALID_PARAMETER;
     }
-    let rflags_raw = u32::from_le_bytes(ctx[0x44..0x48].try_into().unwrap()) as u64;
-    let candidate = SyscallFrame {
-        user_rsp: u64::from_le_bytes(ctx[0x98..0xa0].try_into().unwrap()),
-        rax: u64::from_le_bytes(ctx[0x78..0x80].try_into().unwrap()),
-        rbx: u64::from_le_bytes(ctx[0x90..0x98].try_into().unwrap()),
-        user_rip: u64::from_le_bytes(ctx[0xf8..0x100].try_into().unwrap()),
-        rdx: u64::from_le_bytes(ctx[0x88..0x90].try_into().unwrap()),
-        rsi: u64::from_le_bytes(ctx[0xa8..0xb0].try_into().unwrap()),
-        rdi: u64::from_le_bytes(ctx[0xb0..0xb8].try_into().unwrap()),
-        rbp: u64::from_le_bytes(ctx[0xa0..0xa8].try_into().unwrap()),
-        r8: u64::from_le_bytes(ctx[0xb8..0xc0].try_into().unwrap()),
-        r9: u64::from_le_bytes(ctx[0xc0..0xc8].try_into().unwrap()),
-        r10: u64::from_le_bytes(ctx[0xc8..0xd0].try_into().unwrap()),
-        user_rflags: (rflags_raw & !USER_RFLAGS_FORBIDDEN_MASK)
-            | USER_RFLAGS_RESERVED_BIT_1
-            | (1 << 9),
-        r12: u64::from_le_bytes(ctx[0xd8..0xe0].try_into().unwrap()),
-        r13: u64::from_le_bytes(ctx[0xe0..0xe8].try_into().unwrap()),
-        r14: u64::from_le_bytes(ctx[0xe8..0xf0].try_into().unwrap()),
-        r15: u64::from_le_bytes(ctx[0xf0..0xf8].try_into().unwrap()),
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = ctx.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let bytes: [u8; 8] = ctx.get(off..off.checked_add(8)?)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    };
+    let Some(candidate) = (|| {
+        let rflags_raw = u64::from(read_u32(0x44)?);
+        Some(SyscallFrame {
+            user_rsp: read_u64(0x98)?,
+            rax: read_u64(0x78)?,
+            rbx: read_u64(0x90)?,
+            user_rip: read_u64(0xf8)?,
+            rdx: read_u64(0x88)?,
+            rsi: read_u64(0xa8)?,
+            rdi: read_u64(0xb0)?,
+            rbp: read_u64(0xa0)?,
+            r8: read_u64(0xb8)?,
+            r9: read_u64(0xc0)?,
+            r10: read_u64(0xc8)?,
+            user_rflags: (rflags_raw & !USER_RFLAGS_FORBIDDEN_MASK)
+                | USER_RFLAGS_RESERVED_BIT_1
+                | (1 << 9),
+            r12: read_u64(0xd8)?,
+            r13: read_u64(0xe0)?,
+            r14: read_u64(0xe8)?,
+            r15: read_u64(0xf0)?,
+        })
+    })() else {
+        return STATUS_INVALID_PARAMETER;
     };
     if syscall_return_contract(&candidate).is_none() {
         return STATUS_INVALID_PARAMETER;

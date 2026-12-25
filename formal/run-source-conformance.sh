@@ -188,8 +188,8 @@ if grep -Eq 'retired\[[^]]+\][[:space:]]*=[[:space:]]*false|retirement_cleanup\[
     static_failures=$((static_failures + 1))
 fi
 exec_stage_body="$(
-    sed -n '/^pub fn stage_exec_state(/,/^pub(super) fn finalize_exec_state(/p' \
-        kernel/ps/src/multitask/process_table.rs
+    sed -n '/^pub fn stage_exec_state(/,/^pub(in crate::multitask) fn finalize_exec_state(/p' \
+        kernel/ps/src/multitask/process_table/exec.rs
 )"
 if ! grep -Fq 'exec_commit_may_transfer(object, reservation)' <<<"$exec_stage_body" \
     || ! grep -Fq 'object.exec_state_staged = true;' <<<"$exec_stage_body"; then
@@ -218,7 +218,7 @@ fi
 # returns to `phys`.  Retirement pops that root ledger only after the
 # cross-CPU barrier and before reusing the table frames.
 fault_table_body="$(sed -n '/^pub fn ensure_current_fault_tables_at(/,$p' \
-    kernel/mm/src/memory/address_space/pager_fault_mapping.rs)"
+    kernel/mm/src/memory/address_space/pager_fault_mapping/directory.rs)"
 fault_claim_line="$(grep -n -m1 'claim_lazy_table_record' <<<"$fault_table_body" | cut -d: -f1)"
 fault_entry_line="$(grep -n -m1 'publish_user_table_entry' <<<"$fault_table_body" | cut -d: -f1)"
 fault_publish_line="$(grep -n -m1 'publish_lazy_table_record' <<<"$fault_table_body" | cut -d: -f1)"
@@ -318,7 +318,7 @@ fi
 
 gpu_present_body="$(
     sed -n '/pub(crate) fn present(/,/^    fn capability_for_slot(/p' \
-        services/uiserver/src/gpu_runtime.rs
+        services/uiserver/src/gpu_runtime/lifecycle.rs services/uiserver/src/gpu_runtime/submit.rs
 )"
 if ! grep -Fq 'let compiler_checkpoint = self.compiler.checkpoint();' <<<"$gpu_present_body" \
     || ! grep -Fq 'self.compiler.restore_rejected_submit(compiler_checkpoint);' <<<"$gpu_present_body" \
@@ -517,27 +517,27 @@ PY
 # read to every synchronous call and can classify a replacement publication
 # rather than the publication that granted authority.
 ipc_authorize_body="$(
-    sed -n '/^fn authorize_ipc_call_for_process(/,/^fn /p' \
-        kernel/compat/src/user/syscall/linux/ipc_ops.rs
+    sed -n '/^pub(in crate::user::syscall::linux) fn authorize_ipc_call_for_process(/,/^fn /p' \
+        kernel/compat/src/user/syscall/linux/ipc_ops/service_grants.rs
 )"
 ipc_fast_call_body="$(
-    sed -n '/^fn try_fast_ipc_call(/,/^fn /p' \
-        kernel/compat/src/user/syscall/linux/ipc_ops.rs
+    sed -n '/^fn try_fast_ipc_call(/,/^pub/p' \
+        kernel/compat/src/user/syscall/linux/ipc_ops/fast_call.rs
 )"
 ipc_deadline_body="$(
-    sed -n '/^fn service_reply_deadline_for_authorized_service(/,/^fn /p' \
-        kernel/compat/src/user/syscall/linux/ipc_ops.rs
+    sed -n '/^pub(in crate::user::syscall::linux) fn service_reply_deadline_for_authorized_service(/,/^fn /p' \
+        kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs
 )"
 if ! grep -Fq 'Ok(Some(index as u64))' <<<"$ipc_authorize_body" \
     || ! grep -Fq '.map(|_| None)' <<<"$ipc_authorize_body" \
-    || ! grep -Fq 'authorize_ipc_call_for_process(endpoint, retained_mm.process_id())?' kernel/compat/src/user/syscall/linux/ipc_ops.rs \
+    || ! grep -Fq 'authorize_ipc_call_for_process(endpoint, retained_mm.process_id())?' kernel/compat/src/user/syscall/linux/ipc_ops/service_grants.rs \
     || ! grep -Fq 'authorize_ipc_call_for_process(raw, identity.process_id())?' kernel/compat/src/user/syscall/linux/ipc_ops/registers.rs \
     || ! grep -Fq 'service_reply_deadline_for_authorized_service(' <<<"$ipc_fast_call_body" \
     || ! grep -Fq 'authorized_service_id,' <<<"$ipc_fast_call_body" \
     || ! grep -Fq 'service_reply_deadline_for_service(service_id, request, timeout_ms)' <<<"$ipc_deadline_body" \
     || grep -Fq 'service_endpoint(' <<<"$ipc_deadline_body" \
     || rg -Fq 'service_reply_deadline_tick_for_endpoint' \
-        kernel/compat/src/user/syscall/linux/ipc_ops.rs; then
+        kernel/compat/src/user/syscall/linux/ipc_ops.rs kernel/compat/src/user/syscall/linux/ipc_ops/*.rs; then
     echo 'synchronous IPC must derive its reply deadline from the exact service identity captured by authorization without a second publication lookup' >&2
     static_failures=$((static_failures + 1))
 fi
@@ -566,8 +566,8 @@ fi
 # task-retirement whole-slab scan here is both unnecessary and a tail-latency
 # regression.
 bounded_recv_body="$(
-    sed -n '/^fn recv_with_sender_blocking_prepared_inner[<(]/,/^}/p' \
-        kernel/compat/src/user/syscall/linux/ipc_ops.rs
+    sed -n '/^pub(in crate::user::syscall::linux) fn recv_with_sender_blocking_prepared_inner[<(]/,/^}/p' \
+        kernel/compat/src/user/syscall/linux/ipc_ops/receive_ops.rs
 )"
 if ! grep -Fq 'arm_sleep_waiter_until' <<<"$bounded_recv_body" \
     || ! grep -Fq 'remove_endpoint_waiter_for_task(endpoint, task_id)' <<<"$bounded_recv_body"; then
@@ -608,7 +608,7 @@ fi
 # forwarded path pays it every call.
 route_memo_body="$(
     sed -n '/^pub fn ioctl_route_via_devmgrd(/,/^}/p' \
-        kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers.rs
+        kernel/compat/src/user/syscall/linux/service_ops/ipc_helpers/devmgrd.rs
 )"
 if ! grep -Fq 'rustos_user_abi::syscall::devmgrd_ioctl_route(request_number)' <<<"$route_memo_body"; then
     echo 'the devmgrd ioctl route must use the shared pure ABI table instead of an IPC round trip' >&2
@@ -628,14 +628,14 @@ fi
 # edge must be published where the token moves rather than at each call site -
 # a forgotten publication is silent and strands a waiter that stopped polling.
 graph_advance_body="$(
-    sed -n '/^    fn advance_graph_generation(/,/^    }/p' services/runtimed/src/session.rs
+    sed -n '/^    pub(super) fn advance_graph_generation(/,/^    }/p' services/runtimed/src/session/runtime.rs
 )"
 if ! grep -Fq 'publish_console_graph_readiness(self.output_generation)' <<<"$graph_advance_body"; then
     echo 'the console graph token must publish its wait-set edge where the token moves' >&2
     static_failures=$((static_failures + 1))
 fi
 for mutation in create_session remove_session write_to_session handle_input_event; do
-    body="$(sed -n "/^    \(pub(crate) \)\?fn ${mutation}(/,/^    }/p" services/runtimed/src/session.rs)"
+    body="$(sed -n "/^    \(pub(crate) \|pub(super) \)\?fn ${mutation}(/,/^    }/p" services/runtimed/src/session/runtime.rs)"
     if ! grep -Fq 'advance_graph_generation()' <<<"$body"; then
         echo "console mutation ${mutation} must advance the graph token the compositor waits on" >&2
         static_failures=$((static_failures + 1))
@@ -664,7 +664,7 @@ if ! grep -Fq 'console_wait_graph(' <<<"$console_refresh_body" \
     static_failures=$((static_failures + 1))
 fi
 if ! rg -Fq 'if request_number == rustos_user_abi::console::CONSOLE_IOCTL_WAIT_GRAPH {' \
-    kernel/compat/src/user/syscall/linux/service_ops/vfs_meta.rs; then
+    kernel/compat/src/user/syscall/linux/service_ops/vfs_meta/ioctl_ops.rs; then
     echo 'the console graph wait must take the direct broker rail, never the devmgrd forward' >&2
     static_failures=$((static_failures + 1))
 fi
@@ -676,7 +676,7 @@ fi
 # time, and never reached its idle wait - a spin whose traffic lands on the same
 # endpoint carrying shell keystrokes.
 session_graph_body="$(
-    sed -n '/^fn handle_session_graph_request(/,/^fn /p' services/runtimed/src/session.rs
+    sed -n '/^pub(super) fn handle_session_graph_request(/,/^fn /p' services/runtimed/src/session/dispatch.rs
 )"
 if ! grep -Fq 'let generation = state.session_runtime.output_generation();' \
     <<<"$session_graph_body" \
@@ -717,8 +717,8 @@ fi
 # watcher through the very change it asked about, and nothing fails until a
 # taskbar silently stops updating.
 watch_service_body="$(
-    sed -n '/^pub(super) fn service_running_program_watchers(/,/^}/p' \
-        services/runtimed/src/socket.rs
+    sed -n '/^pub(crate) fn service_running_program_watchers(/,/^}/p' \
+        services/runtimed/src/socket/watchers.rs
 )"
 watch_projection_body="$(
     sed -n '/^    fn project_into(/,/^    }/p' services/runtimed/src/main.rs
@@ -803,19 +803,19 @@ dvm_block_revoke_report_body="$(sed -n '/^fn report_transport_revoke(/,/^#\[cfg(
 dvm_block_revoke_reason_body="$(sed -n '/^pub(super) enum DvmBlockRevokeReason {/,/^    #\[cfg(test)\]/p' kernel/io-manager/src/io/dvm_block/revoke.rs)"
 dvm_block_flush_read_body="$(sed -n '/^fn valid_flush_completion_keeps_transport_live_for_first_64kib_read(/,/^#\[test\]/p' kernel/io-manager/src/io/dvm_block/tests.rs)"
 dvm_block_cache_source="$(cat kernel/io-manager/src/io/dvm_block.rs)"
-dvm_input_cache_source="$(cat kernel/io-manager/src/input/dvm_ring.rs)"
+dvm_input_cache_source="$(cat kernel/io-manager/src/input/dvm_ring.rs kernel/io-manager/src/input/dvm_ring/*.rs)"
 dvm_network_cache_source="$(cat kernel/io-manager/src/io/dvm_network.rs)"
 dvm_display_cache_source="$(cat kernel/io-manager/src/io/dvm_display.rs kernel/io-manager/src/io/dvm_display/{installation,peer}.rs)"
 kernel_vm_cache_source="$(cat kernel/mm/src/memory/kernel_vm.rs)"
-input_ring_atomic_production="$(sed '/^#\[cfg(test)\]/,$d' kernel/io-manager/src/input/dvm_ring.rs)"
-host_input_ring_atomic_production="$(sed '/^#\[cfg(test)\]/,$d' libs/driver-domain-host/src/lib.rs)"
+input_ring_atomic_production="$(for f in kernel/io-manager/src/input/dvm_ring.rs kernel/io-manager/src/input/dvm_ring/*.rs; do sed '/^#\[cfg(test)\]/,$d' "$f"; done)"
+host_input_ring_atomic_production="$(sed '/^#\[cfg(test)\]$/{N;/\nmod tests;/,$d;}' libs/driver-domain-host/src/lib.rs)"
 network_ring_atomic_production="$(sed '/^#\[cfg(test)\]/,$d' kernel/io-manager/src/io/dvm_network.rs)"
-input_ring_snapshot_body="$(sed -n '/^fn copy_immutable_header_bytes(/,/^fn write_control_words_to_header_bytes(/p' kernel/io-manager/src/input/dvm_ring.rs)"
+input_ring_snapshot_body="$(sed -n '/^fn copy_immutable_header_bytes(/,/^fn write_control_words_to_header_bytes(/p' kernel/io-manager/src/input/dvm_ring/shared_control.rs)"
 host_input_ring_snapshot_body="$(sed -n '/^fn copy_immutable_input_header_bytes(/,/^fn write_control_words_to_input_header_bytes(/p' libs/driver-domain-host/src/lib.rs)"
-input_ring_load_order_body="$(sed -n '/^const fn shared_control_load_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring.rs)"
-input_ring_publish_order_body="$(sed -n '/^const fn shared_control_publish_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring.rs)"
-input_ring_update_order_body="$(sed -n '/^const fn shared_control_update_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring.rs)"
-input_ring_update_failure_order_body="$(sed -n '/^const fn shared_control_update_failure_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring.rs)"
+input_ring_load_order_body="$(sed -n '/^pub(super) const fn shared_control_load_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring/shared_control.rs)"
+input_ring_publish_order_body="$(sed -n '/^pub(super) const fn shared_control_publish_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring/shared_control.rs)"
+input_ring_update_order_body="$(sed -n '/^pub(super) const fn shared_control_update_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring/shared_control.rs)"
+input_ring_update_failure_order_body="$(sed -n '/^pub(super) const fn shared_control_update_failure_order(/,/^}/p' kernel/io-manager/src/input/dvm_ring/shared_control.rs)"
 host_input_ring_load_order_body="$(sed -n '/^const fn shared_control_load_order(/,/^}/p' libs/driver-domain-host/src/lib.rs)"
 host_input_ring_publish_order_body="$(sed -n '/^const fn shared_control_publish_order(/,/^}/p' libs/driver-domain-host/src/lib.rs)"
 mmio_mapping_body="$(sed -n '/^fn map_with_cache_mode(/,/^pub(crate) fn unmap(/p' kernel/io-manager/src/driver/mmio.rs)"
@@ -1100,11 +1100,11 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || [[ "$(rg -F -c 'return Err(storage_service_lookup_errno(endpoint));' services/vfsd/src/block.rs)" != 1 ]] \
     || [[ "$(rg -F -c 'lookup_storaged_endpoint()' services/vfsd/src/block.rs)" -lt 3 ]] \
     || ! rg -Fq '    "apps/smpqual/smpqual.elf",' tools/xtask/src/stage/mod.rs \
-    || ! rg -Fq 'entry.exec == UI_SERVER_EXEC_PATH' services/runtimed/src/socket.rs \
-    || ! rg -Fq 'super::kvm_smp_qualification::qualification_contract_for_launch(entry)' services/runtimed/src/socket.rs \
-    || ! rg -Fq 'Ok(Some(_))' services/runtimed/src/socket.rs \
-    || rg -Fq 'entry.private_smp_qualification.is_some()' services/runtimed/src/socket.rs \
-    || ! rg -Fq 'if !state.ui_ready && !may_precede_ui_ready' services/runtimed/src/socket.rs \
+    || ! rg -Fq 'entry.exec == UI_SERVER_EXEC_PATH' services/runtimed/src/socket/policy_launch.rs \
+    || ! rg -Fq 'crate::kvm_smp_qualification::qualification_contract_for_launch(entry)' services/runtimed/src/socket/policy_launch.rs \
+    || ! rg -Fq 'Ok(Some(_))' services/runtimed/src/socket/policy_launch.rs \
+    || rg -Fq 'entry.private_smp_qualification.is_some()' services/runtimed/src/socket/policy_launch.rs \
+    || ! rg -Fq 'if !state.ui_ready && !may_precede_ui_ready' services/runtimed/src/socket/policy_launch.rs \
     || ! rg -Fq 'bind_then_activate_spawned_process(' services/runtimed/src/spawn.rs \
     || ! rg -Fq 'retire_launch_failure(state, pid, stage.cleanup_stage(), err)' services/runtimed/src/spawn.rs \
     || ! grep -Fq 'record_watched_retirement(watch)' <<<"$runtimed_failed_spawn_retire_body" \
@@ -1124,7 +1124,7 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! grep -Fq 'let now_tick = crate::arch::rtc::ticks();' <<<"$smp_phase_body" \
     || ! grep -Fq 'binding.admit_phase(' <<<"$smp_phase_body" \
     || ! grep -Fq 'terminalize_binding_after_endpoint_revalidation(binding_id, target);' <<<"$smp_phase_body" \
-    || ! grep -Fq 'activations.get(&target_pid).unwrap().qualification_required' <<<"$proc_activate_body" \
+    || ! grep -Fq '.map(|authority| authority.qualification_required)' <<<"$proc_activate_body" \
     || ! grep -Fq 'activate_suspended_user_tasks_with_commit(' <<<"$proc_activate_body" \
     || ! rg -Fq 'const fn deferred_authority_is_batch_eligible(qualification_required: bool) -> bool' kernel/compat/src/user/syscall/linux/proc_broker_ops/activation_batch.rs \
     || ! rg -Fq '&& deferred_authority_is_batch_eligible(qualification_required)' kernel/compat/src/user/syscall/linux/proc_broker_ops/activation_batch.rs \
@@ -1206,8 +1206,8 @@ if [[ -z "$join_line" || -z "$complete_line" || "$complete_line" -le "$join_line
     || ! rg -Fq '(header->flags & DVM_BLOCK_FLAG_READ_ONLY) != 0U;' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
     || ! rg -Fq 'device->read_only != header_read_only ||' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
     || ! rg -Fq 'errno = EPROTO;' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
-    || ! rg -Fq 'storaged: dvm-block e2e media barrier completed generation=' services/storaged/src/main.rs \
-    || ! rg -Fq 'path=vfs-policy->block-broker->shared-ring->linux-dvm->media-barrier' services/storaged/src/main.rs \
+    || ! rg -Fq 'storaged: dvm-block e2e media barrier completed generation=' services/storaged/src/main/readiness.rs \
+    || ! rg -Fq 'path=vfs-policy->block-broker->shared-ring->linux-dvm->media-barrier' services/storaged/src/main/readiness.rs \
     || ! rg -Fq 'let rustos_runtime_image = binary_artifact(&config.root_dir, os_disk_path)?;' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'dvm_attached_block_disk: Option<KvmSuccessArtifact>,' tools/xtask/src/kvm/evidence/smp_qualification.rs \
     || ! rg -Fq 'smpqual_early_system_executable: Option<KvmSuccessArtifact>,' tools/xtask/src/kvm/evidence/smp_qualification.rs \
@@ -1275,8 +1275,8 @@ reply_custody_body="$(sed -n '/^pub fn settle_ipc_reply_scheduling_context(/,/^p
 reply_scheduler_body="$(cat kernel/ps/src/multitask/scheduler/ipc_publication.rs)"
 reply_enqueue_body="$(sed -n '/^fn enqueue_reply_wake_after_catalog(/,/^pub(super) fn enqueue_reply_wake/p' kernel/ps/src/multitask/scheduler/sync_handoff.rs)"
 reply_selection_body="$(sed -n '/^fn synchronous(/,/^fn latency(/p' kernel/ps/src/multitask/scheduler/dispatcher.rs)"
-plain_reply_body="$(sed -n '/^pub(super) fn syscall_linux_rustos_ipc_reply(/,/^pub(super) fn syscall_linux_rustos_ipc_call_with_handles/p' kernel/compat/src/user/syscall/linux/ipc_ops.rs)"
-handle_reply_body="$(sed -n '/^pub(super) fn syscall_linux_rustos_ipc_reply_with_handles/,/^pub(super) fn call_linux_syscall_endpoint/p' kernel/compat/src/user/syscall/linux/ipc_ops.rs)"
+plain_reply_body="$(sed -n '/^pub(in crate::user::syscall::linux) fn syscall_linux_rustos_ipc_reply(/,/^pub(in crate::user::syscall::linux) fn syscall_linux_rustos_ipc_call_with_handles/p' kernel/compat/src/user/syscall/linux/ipc_ops/reply_and_handles.rs)"
+handle_reply_body="$(sed -n '/^pub(in crate::user::syscall::linux) fn syscall_linux_rustos_ipc_reply_with_handles/,/^}/p' kernel/compat/src/user/syscall/linux/ipc_ops/reply_and_handles.rs)"
 reply_recv_body="$(sed -n '/^pub(super) fn syscall_linux_rustos_ipc_reply_recv_with_sender/,$p' kernel/compat/src/user/syscall/linux/ipc_reply_recv.rs)"
 reply_owned_body="$(cat kernel/ps/src/multitask/scheduler/wake_publication.rs)"
 if ! grep -Fq 'scheduler::wake_publication::reply(reply, task_id)' <<<"$reply_current_body" \
@@ -1311,10 +1311,10 @@ fi
 # calls so no internal caller can accidentally discard the token.
 ipc_runtime_source=kernel/ipc-runtime/src/ipc/mod.rs
 if ! rg -Uq 'struct ReplyObject \{[^}]*scheduling_context: Option<ReplySchedulingContextCustody>' "$ipc_runtime_source" \
-    || [ "$(rg -c 'reply_object\.scheduling_context\.take\(\)|reply\.scheduling_context\.take\(\)' "$ipc_runtime_source")" -ne 6 ] \
-    || ! rg -Fq 'pub scheduling_context: Option<ReplySchedulingContextCustody>' "$ipc_runtime_source" \
-    || ! rg -Fq 'ensure_reply_has_no_scheduling_context(reply)?;' "$ipc_runtime_source" \
-    || ! rg -Fq 'enqueue_endpoint_call_with_handles_priority_custody_owned(' kernel/compat/src/user/syscall/linux/ipc_ops.rs \
+    || [ "$(cat kernel/ipc-runtime/src/ipc/{mod,endpoint_reply,endpoint_lifecycle,fast_call}.rs | rg -c 'reply_object\.scheduling_context\.take\(\)|reply\.scheduling_context\.take\(\)')" -ne 6 ] \
+    || ! rg -Fq 'pub scheduling_context: Option<ReplySchedulingContextCustody>' kernel/ipc-runtime/src/ipc/types.rs \
+    || ! rg -Fq 'ensure_reply_has_no_scheduling_context(reply)?;' kernel/ipc-runtime/src/ipc/endpoint_reply.rs \
+    || ! rg -Fq 'enqueue_endpoint_call_with_handles_priority_custody_owned(' kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs \
     || ! rg -Fq 'settle_endpoint_scheduling_contexts(&wake_set);' kernel/ps/src/multitask/scheduler/reclaim.rs; then
     echo 'reply-owned scheduling-context custody no longer covers reply, cancel, owner failure, and retirement exactly once' >&2
     static_failures=$((static_failures + 1))
@@ -1329,7 +1329,7 @@ pager_current_source=kernel/ps/src/multitask/current/pager.rs
 ordinary_vma_publish_body="$(sed -n '/^pub fn publish_pager_vma_for_process(/,/^\/\/\/ Publishes one inherited VMA/p' "$pager_current_source")"
 inherited_vma_publish_body="$(sed -n '/^pub fn publish_inherited_pager_vma_for_process(/,/^\/\/\/ Resolve one current-task fault/p' "$pager_current_source")"
 fork_broker_body="$(sed -n '/^pub(super) fn syscall_linux_rustos_proc_fork_broker(/,/^pub(super) fn valid_process_fork_plan_locally/p' kernel/compat/src/user/syscall/linux/proc_broker_ops/fork.rs)"
-pager_template_body="$(sed -n '/^fn template_is_canonical(/,/^fn stamped_region/p' kernel/ps/src/multitask/pager_vma.rs)"
+pager_template_body="$(sed -n '/^pub(super) fn template_is_canonical(/,/^pub(in crate::multitask) fn stamped_region/p' kernel/ps/src/multitask/pager_vma/publish.rs)"
 pager_admission_source=kernel/compat/src/user/syscall/linux/mm_broker_ops/pager_admission.rs
 if ! grep -Fq '.user_range_is_unmapped(' <<<"$ordinary_vma_publish_body" \
     || grep -Fq '.user_range_is_unmapped(' <<<"$inherited_vma_publish_body" \
@@ -1353,7 +1353,7 @@ fi
 # CR0.WP set, so a read-only COW leaf faults and re-enters this same wrapper.
 copyout_ps_source=kernel/ps/src/multitask/user_copy.rs
 copyout_mm_source=kernel/mm/src/memory/address_space/user_copy.rs
-copyout_cow_source=kernel/mm/src/memory/address_space/pager_fault_mapping.rs
+copyout_cow_source=kernel/mm/src/memory/address_space/pager_fault_mapping/cow.rs
 usermem_source=kernel/ps/src/user/sysops/usermem.rs
 cow_probe_source=apps/ipcbench/src/cow_probe.rs
 if ! rg -Uq 'fn with_current_write_address_space<R>\([^)]*UserCopyAddressSpace' "$usermem_source" \

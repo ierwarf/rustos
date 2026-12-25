@@ -421,11 +421,27 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
         tickets.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)?;
         read_user_bytes_as(args.buffer_ptr, &mut bytes)?;
         for chunk in bytes.chunks_exact(core::mem::size_of::<DvmBlockTicketWire>()) {
+            let generation_bytes: [u8; 8] = chunk
+                .get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let request_id_bytes: [u8; 8] = chunk
+                .get(8..16)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let data_slot_bytes: [u8; 4] = chunk
+                .get(16..20)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
+            let reserved0_bytes: [u8; 4] = chunk
+                .get(20..24)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(LINUX_EINVAL)?;
             tickets.push(read_dvm_ticket(DvmBlockTicketWire {
-                generation: u64::from_ne_bytes(chunk[0..8].try_into().unwrap()),
-                request_id: u64::from_ne_bytes(chunk[8..16].try_into().unwrap()),
-                data_slot: u32::from_ne_bytes(chunk[16..20].try_into().unwrap()),
-                reserved0: u32::from_ne_bytes(chunk[20..24].try_into().unwrap()),
+                generation: u64::from_ne_bytes(generation_bytes),
+                request_id: u64::from_ne_bytes(request_id_bytes),
+                data_slot: u32::from_ne_bytes(data_slot_bytes),
+                reserved0: u32::from_ne_bytes(reserved0_bytes),
             })?);
         }
     }

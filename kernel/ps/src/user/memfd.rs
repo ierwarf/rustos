@@ -991,7 +991,10 @@ fn grow_then<R>(
                 // Only grows: a write ending inside the file must not shorten
                 // it (shrinking is `truncate`'s job).
                 state.len = state.len.max(len);
-                return Ok((then.take().expect("grow_then closure"))(&mut state));
+                let Some(callback) = then.take() else {
+                    panic!("user::memfd: grow_then closure consumed twice");
+                };
+                return Ok(callback(&mut state));
             }
             required_pages - state.frames.len()
         };
@@ -1008,7 +1011,10 @@ fn grow_then<R>(
         state.frames.extend(staged.frames.drain(keep..));
         let outcome = if state.frames.len() >= required_pages {
             state.len = state.len.max(len);
-            Some((then.take().expect("grow_then closure"))(&mut state))
+            let Some(callback) = then.take() else {
+                panic!("user::memfd: grow_then closure consumed twice");
+            };
+            Some(callback(&mut state))
         } else {
             None
         };

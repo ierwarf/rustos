@@ -44,21 +44,33 @@ def mutation_row(
     replace: str,
     original: str,
     max_ms: int = 60_000,
+    scope: str = "fn a",
 ) -> dict[str, str | int]:
+    raw = original.encode("utf-8")
+    start_byte = len(original[: original.index(find)].encode("utf-8"))
+    end_byte = start_byte + len(find.encode("utf-8"))
     return {
         "id": identity,
         "severity": "critical",
         "source": source,
-        "find": find,
+        "scope": scope,
+        "kind": "token_seq",
+        "match_tokens": find,
+        "sub_match": "-",
         "replace": replace,
         "occurrence": 1,
+        "anchor_spec": "1",
         "package": package,
         "features": "-",
         "target": "lib",
         "test": test,
         "max_ms": max_ms,
-        "anchor_offset": original.index(find),
-        "source_sha256": hashlib.sha256(original.encode("utf-8")).hexdigest(),
+        "anchor_start_byte": start_byte,
+        "anchor_end_byte": end_byte,
+        "anchor_offset": start_byte,
+        "matched_text": find,
+        "anchor_context_sha256": hashlib.sha256(raw).hexdigest(),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
@@ -349,7 +361,7 @@ def mismatched_cache_key_never_falls_back_to_legacy_source_match() -> None:
         summary = root / "summary.json"
         for present, key, expected_reuse in (
             (True, "old-key", False), (True, None, False),
-            (True, "new-key", True), (False, None, True),
+            (True, "new-key", True), (False, None, False),
         ):
             old = {**row, "status": "killed"}
             if present:
@@ -430,8 +442,22 @@ def severity_gate_covers_critical_high_medium_and_low() -> None:
         def registry(rows: list[tuple[str, str, str]]) -> None:
             lines = [
                 "\t".join(
-                    [identity, severity, f"{package}/lib.rs", "n = 1", f"n = {index + 2}", "1",
-                     package, "-", "lib", "tests::t", "60000"]
+                    [
+                        identity,
+                        severity,
+                        f"{package}/lib.rs",
+                        "fn f",
+                        "token_seq",
+                        "n = 1",
+                        "-",
+                        f"n = {index + 2}",
+                        "1",
+                        package,
+                        "-",
+                        "lib",
+                        "tests::t",
+                        "60000",
+                    ]
                 )
                 for index, (identity, severity, package) in enumerate(rows)
             ]
@@ -531,6 +557,85 @@ def cost_weighted_lpt_separates_heavy_kernel_ps_groups() -> None:
     )
 
 
+def ast_anchor_ignores_comments_whitespace_and_line_shifts() -> None:
+    """AST context hash and byte-span resolution survive comments and line shifts."""
+    src_a = "fn target(x: u32) -> bool { if x > 1 { true } else { false } }\n"
+    src_b = (
+        "// 한글 주석 🚀\n"
+        "fn helper_above() {}\n"
+        "/// doc comment\n"
+        "fn target( x : u32 ) -> bool {\n"
+        "    /* inline */ if x > 1 { true } else { false }\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="rustos-mutation-ast-invariance-") as raw:
+        root = Path(raw)
+        (root / "formal").mkdir()
+        (root / "sample").mkdir()
+        (root / "sample/Cargo.toml").write_text(
+            '[package]\nname = "sample"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        (root / "sample/lib.rs").write_text(src_a, encoding="utf-8")
+        tsv = (
+            "# id\tseverity\tsource\tscope\tkind\tmatch_tokens\tsub_match\treplace\t"
+            "occurrence\tpackage\tfeatures\ttarget\ttest\tmax_ms\n"
+            "m-ast\thigh\tsample/lib.rs\tfn target\tbinary\tx > 1\t-\tx >= 1\t"
+            "1\tsample\t-\tlib\ttests::t\t60000\n"
+        )
+        (root / "formal/implementation-mutations.tsv").write_text(tsv, encoding="utf-8")
+        row_a = runner.read_registry(root)[0]
+        assert row_a["anchor_line"] == 1
+        assert row_a["matched_text"] == "x > 1"
+        patched_a = runner.replace_resolved_anchor(src_a, row_a)
+        assert "if x >= 1" in patched_a
+
+        (root / "sample/lib.rs").write_text(src_b, encoding="utf-8")
+        row_b = runner.read_registry(root)[0]
+        assert row_b["anchor_line"] == 5
+        assert row_b["anchor_context_sha256"] == row_a["anchor_context_sha256"]
+        patched_b = runner.replace_resolved_anchor(src_b, row_b)
+        assert "/* inline */ if x >= 1" in patched_b
+        assert "// 한글 주석 🚀" in patched_b
+
+
+def asm_label_scoped_anchor_ignores_comments() -> None:
+    """Assembly selectors scope to their enclosing label and strip comments."""
+    src_a = (
+        "other_label:\n"
+        "    and $0xdfffffff, %eax\n"
+        "target_label:\n"
+        "    # comment before\n"
+        "    and $0xdfffffff, %eax /* inline */\n"
+    )
+    src_b = (
+        "other_label:\n"
+        "    and $0xdfffffff, %eax\n"
+        "target_label:\n"
+        "    # 한글 설명 추가\n"
+        "    // extra line\n"
+        "    and   $0xdfffffff ,  %eax\n"
+    )
+    ra = runner.resolve_asm_anchor(
+        "asm-a", Path("entry.S"), src_a, "label:target_label", "asm_instr",
+        "and $0xdfffffff, %eax", 1, None,
+    )
+    rb = runner.resolve_asm_anchor(
+        "asm-b", Path("entry.S"), src_b, "label:target_label", "asm_instr",
+        "and $0xdfffffff, %eax", 1, None,
+    )
+    assert ra["anchor_context_sha256"] == rb["anchor_context_sha256"]
+    assert rb["anchor_line"] == 6
+    try:
+        runner.resolve_asm_anchor(
+            "asm-bad", Path("entry.S"), src_a, "label:missing", "asm_instr",
+            "and $0xdfffffff, %eax", 1, None,
+        )
+    except runner.AnchorResolutionError:
+        pass
+    else:
+        raise AssertionError("missing asm label admitted")
+
+
 def main() -> int:
     witness = "ipc::tests::exact_contract"
     started = sealed_output(witness, "running 1 test\n")
@@ -571,6 +676,8 @@ def main() -> int:
     interrupted_lane_resumes_from_exact_key_checkpoint()
     severity_gate_covers_critical_high_medium_and_low()
     cost_weighted_lpt_separates_heavy_kernel_ps_groups()
+    ast_anchor_ignores_comments_whitespace_and_line_shifts()
+    asm_label_scoped_anchor_ignores_comments()
 
     print("implementation mutation runner selftest passed")
     return 0

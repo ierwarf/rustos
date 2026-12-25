@@ -13,7 +13,7 @@ const VARIABLE: &str = "RUSTOS_TIMEOUT_EXPOSE_SCALE";
 /// millisecond argument must still hold the scaled value.
 const MAX_SCALE: u64 = 100;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed={VARIABLE}");
     println!("cargo:rerun-if-changed=build.rs");
     let scale = match env::var(VARIABLE) {
@@ -22,16 +22,14 @@ fn main() {
             .parse::<u64>()
             .ok()
             .filter(|value| (1..=MAX_SCALE).contains(value))
-            .unwrap_or_else(|| {
-                panic!("{VARIABLE} must be an integer in 1..={MAX_SCALE}, got {text:?}")
-            }),
+            .ok_or_else(|| format!("{VARIABLE} must be an integer in 1..={MAX_SCALE}, got {text:?}"))?,
         Err(env::VarError::NotPresent) => 1,
-        Err(error) => panic!("{VARIABLE} is not readable: {error}"),
+        Err(error) => return Err(format!("{VARIABLE} is not readable: {error}").into()),
     };
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("cargo must set OUT_DIR")?);
     fs::write(
         out.join("timeout_scale.rs"),
         format!("pub const TIMEOUT_EXPOSE_SCALE: u64 = {scale};\n"),
-    )
-    .expect("write timeout_scale.rs");
+    )?;
+    Ok(())
 }

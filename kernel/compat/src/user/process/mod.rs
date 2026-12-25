@@ -164,26 +164,28 @@ pub struct PreparedProcessImage {
 /// makes every such return cancel the exact reservation without duplicating
 /// cleanup branches throughout loader policy.
 pub struct ProcessSpawnTransaction {
-    reservation: Option<multitask::SpawnReservation>,
+    reservation: core::mem::ManuallyDrop<multitask::SpawnReservation>,
 }
 
 impl ProcessSpawnTransaction {
-    fn take(&mut self) -> multitask::SpawnReservation {
-        self.reservation
-            .take()
-            .expect("process spawn transaction consumed more than once")
+    fn take(self) -> multitask::SpawnReservation {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop` so `Drop` will not run,
+        // and `this.reservation` is taken exactly once here.
+        unsafe { core::mem::ManuallyDrop::take(&mut this.reservation) }
     }
 }
 
 impl Drop for ProcessSpawnTransaction {
     fn drop(&mut self) {
-        if let Some(reservation) = self.reservation.take() {
-            let cancelled = multitask::cancel_process_spawn(reservation);
-            assert!(
-                cancelled,
-                "live spawn transaction failed exact cancellation"
-            );
-        }
+        // SAFETY: `drop` runs at most once, and `take` suppresses `Drop` via
+        // `ManuallyDrop::new(self)` before taking `self.reservation`.
+        let reservation = unsafe { core::mem::ManuallyDrop::take(&mut self.reservation) };
+        let cancelled = multitask::cancel_process_spawn(reservation);
+        assert!(
+            cancelled,
+            "live spawn transaction failed exact cancellation"
+        );
     }
 }
 
@@ -202,7 +204,7 @@ pub fn reserve_process_spawn_transaction_in(
         multitask::SpawnTaskError::NoFreeTaskSlot,
     ))?;
     Ok(ProcessSpawnTransaction {
-        reservation: Some(reservation),
+        reservation: core::mem::ManuallyDrop::new(reservation),
     })
 }
 
@@ -390,7 +392,7 @@ pub(crate) fn scheduling_context_admission(
 }
 
 pub fn spawn_prepared_process_with_scheduling_context(
-    mut spawn: PreparedSpawnImage,
+    spawn: PreparedSpawnImage,
     weight_micros: u64,
     policy: rustos_user_abi::syscall::RustosSchedulingContextPolicy,
 ) -> Result<SpawnedProcess, ProcessLoadError> {
@@ -407,7 +409,7 @@ pub fn spawn_prepared_process_with_scheduling_context(
 }
 
 pub fn spawn_prepared_process_for_loader_reply_with_scheduling_context(
-    mut spawn: PreparedSpawnImage,
+    spawn: PreparedSpawnImage,
     weight_micros: u64,
     policy: rustos_user_abi::syscall::RustosSchedulingContextPolicy,
 ) -> Result<SpawnedProcess, ProcessLoadError> {
@@ -424,7 +426,7 @@ pub fn spawn_prepared_process_for_loader_reply_with_scheduling_context(
 }
 
 pub fn spawn_prepared_process_suspended_with_scheduling_context(
-    mut spawn: PreparedSpawnImage,
+    spawn: PreparedSpawnImage,
     weight_micros: u64,
     policy: rustos_user_abi::syscall::RustosSchedulingContextPolicy,
 ) -> Result<SpawnedProcess, ProcessLoadError> {
@@ -441,9 +443,10 @@ pub fn spawn_prepared_process_suspended_with_scheduling_context(
 }
 
 fn release_user_stack_state(reserve_start: VirtAddr) -> multitask::UserStackState {
-    let usable_start = reserve_start
-        + u64::try_from(USER_STACK_GUARD_PAGES).expect("stack guard-page count overflow")
-            * PAGE_SIZE;
+    const {
+        assert!((USER_STACK_GUARD_PAGES as u64) as usize == USER_STACK_GUARD_PAGES);
+    }
+    let usable_start = reserve_start + (USER_STACK_GUARD_PAGES as u64) * PAGE_SIZE;
     multitask::UserStackState::new(
         usable_start.as_u64(),
         reserve_start.as_u64() + USER_STACK_RESERVE_PAGES as u64 * PAGE_SIZE,
@@ -662,7 +665,11 @@ mod tests {
         let host = include_str!("../console_host.rs");
         assert!(host.contains("root_job_authority: false,"));
         assert!(host.contains("root_job_authority: program.root_job_authority,"));
-        let brokers = include_str!("../syscall/linux/proc_broker_ops.rs");
+        let brokers = concat!(
+            include_str!("../syscall/linux/proc_broker_ops.rs"),
+            "\n",
+            include_str!("../syscall/linux/proc_broker_ops/exec_broker.rs"),
+        );
         assert_eq!(brokers.matches("root_job_authority: false,").count(), 2);
         let executive = include_str!("../../../../executive/src/boot.rs");
         let executive = executive.split("#[cfg(test)]").next().unwrap();

@@ -49,7 +49,7 @@ done
 
 # inputd has exactly one DVM transport consumer: the dedicated ingestion
 # worker. Client STATS/READ/commercial dispatch must never call the broker.
-inputd_drain_sites="$(rg -n -F 'drain_transport(' services/inputd/src/main.rs | wc -l)"
+inputd_drain_sites="$(rg -n -F 'drain_transport(' services/inputd/src/main.rs services/inputd/src/main/*.rs | wc -l)"
 [ "$inputd_drain_sites" -eq 2 ] ||
     fail "inputd transport drain escaped the sole worker/function boundary"
 if rg -n 'INPUTD_IPC_OP_DRAIN_INGEST|COMMERCIAL_MAX_INPUTD_OP_INPUT_INGEST' \
@@ -84,7 +84,7 @@ if rg -q 'via_rootd' kernel/compat/src/user/syscall/linux/ipc_ops.rs; then
 fi
 rg -q 'kernel_policy::install\(\)' services/rootd/src/main.rs ||
     fail "rootd does not install the service policy into the kernel"
-rg -q 'fn service_policy_capability' services/rootd/src/main.rs ||
+rg -q 'fn service_policy_capability' services/rootd/src/main.rs services/rootd/src/main/*.rs ||
     fail "rootd service capability policy source is missing"
 rg -qU 'subject: IPC_SERVICE_INPUTD,\s*target: IPC_SERVICE_NETD,' services/rootd/src/service_manifest.rs ||
     fail "inputd to netd lifecycle dependency is not explicitly least-authority"

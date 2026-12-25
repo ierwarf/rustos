@@ -41,7 +41,7 @@ fn reply_arm_retry_admission(expired: bool, exact_caller: bool) -> Result<(), i6
     }
 }
 
-pub(super) fn retry_refused_reply_arm(caller_task_id: u64, deadline_at: crate::arch::rtc::Deadline) -> Result<(), i64> {
+pub(in crate::user::syscall::linux) fn retry_refused_reply_arm(caller_task_id: u64, deadline_at: crate::arch::rtc::Deadline) -> Result<(), i64> {
     reply_arm_retry_admission(
         reply_deadline_expired(deadline_at),
         multitask::current_task_id() == Some(caller_task_id),
@@ -52,7 +52,7 @@ pub(super) fn retry_refused_reply_arm(caller_task_id: u64, deadline_at: crate::a
     Ok(())
 }
 
-pub(super) fn wait_for_reply_with_deadline(
+pub(in crate::user::syscall::linux) fn wait_for_reply_with_deadline(
     reply: KernelReplyHandle,
     handle_capacity: usize,
     deadline_at: Deadline,
@@ -241,7 +241,7 @@ type EndpointWaitResponse = (
     Vec<KernelTransferredHandle>,
 );
 
-pub(super) fn take_endpoint_response_for_wait(
+pub(in crate::user::syscall::linux) fn take_endpoint_response_for_wait(
     reply: KernelReplyHandle,
     handle_capacity: usize,
 ) -> Result<Option<EndpointWaitResponse>, i64> {
@@ -340,17 +340,17 @@ mod tests {
     }
 }
 
-pub(super) fn arm_reply_deadline_waiter(task_id: u64, deadline_at: crate::arch::rtc::Deadline) -> bool {
+pub(in crate::user::syscall::linux) fn arm_reply_deadline_waiter(task_id: u64, deadline_at: crate::arch::rtc::Deadline) -> bool {
     crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline_at)
 }
 
-pub(super) fn disarm_reply_deadline_waiter(task_id: u64) {
+pub(in crate::user::syscall::linux) fn disarm_reply_deadline_waiter(task_id: u64) {
     crate::arch::rtc::disarm_sleep_waiter(task_id);
 }
 
 #[repr(u64)]
 #[derive(Clone, Copy)]
-pub(super) enum ReplyCancelReason {
+pub(in crate::user::syscall::linux) enum ReplyCancelReason {
     DeadlineBeforeArm = 1,
     InvalidArm = 2,
     DeadlineAfterArm = 3,
@@ -359,7 +359,7 @@ pub(super) enum ReplyCancelReason {
     SchedulingCustody = 6,
 }
 
-pub(super) fn cancel_reply_wait(reply: KernelReplyHandle, caller_task_id: u64, reason: ReplyCancelReason) {
+pub(in crate::user::syscall::linux) fn cancel_reply_wait(reply: KernelReplyHandle, caller_task_id: u64, reason: ReplyCancelReason) {
     if matches!(reason, ReplyCancelReason::DeadlineBeforeArm | ReplyCancelReason::DeadlineAfterArm) {
         diagnostics::observe_reply_before_expiry_cancel(reply);
     }
@@ -415,7 +415,7 @@ pub(super) fn cancel_reply_wait(reply: KernelReplyHandle, caller_task_id: u64, r
     );
 }
 
-pub(super) fn record_ipc_reply_wait_failure(reply: KernelReplyHandle, caller_task_id: u64, errno: i64) {
+pub(in crate::user::syscall::linux) fn record_ipc_reply_wait_failure(reply: KernelReplyHandle, caller_task_id: u64, errno: i64) {
     debug::record_milestone(
         debug::LogCategory::Compat,
         "ipc-reply-wait-failed",

@@ -100,7 +100,9 @@ impl DvmTransportPublicationGuard<'_> {
     /// Call only after exact service publication authority has been validated.
     /// Dropping an uncommitted guard leaves the current lease unchanged.
     pub fn reset_predecessor(&mut self) {
-        let lease = self.lease.as_mut().expect("publication guard owns lease");
+        let Some(lease) = self.lease.as_mut() else {
+            panic!("dvm_network: publication guard lost its transport lease");
+        };
         self.retired |= lease.is_active();
         lease.clear();
     }

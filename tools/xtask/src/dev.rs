@@ -318,15 +318,18 @@ fn add_dvm_plan(plan: &mut DevPlan, paths: &[PathBuf]) {
     }
 
     if local_source_only {
-        let target = match local_package.expect("local source package must be known") {
-            "rustos-dvm-agent" => "dev-agent",
-            "rustos-dvm-display" => "dev-display",
-            "rustos-dvm-net" => "dev-net",
-            _ => unreachable!("dvm_local_source_package returns only known packages"),
+        let Some((target, release_target)) = local_package.and_then(|pkg| match pkg {
+            "rustos-dvm-agent" => Some(("dev-agent", "agent")),
+            "rustos-dvm-display" => Some(("dev-display", "display")),
+            "rustos-dvm-net" => Some(("dev-net", "net")),
+            _ => None,
+        }) else {
+            plan.push_stable("cargo xtask build-dvm");
+            plan.push_stable("cargo xtask verify-dvm");
+            return;
         };
         plan.push_now(format!("make -C driver-domains/linux {target}"));
         plan.push_note("dev-* compiles one cached DVM package only and deliberately blocks artifact verification until the final rebuild-*");
-        let release_target = target.strip_prefix("dev-").expect("known dev target");
         plan.push_stable(format!(
             "make -C driver-domains/linux rebuild-{release_target}"
         ));

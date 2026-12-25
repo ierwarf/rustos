@@ -911,7 +911,7 @@ mod tests {
     #[test]
     fn a_whole_job_kill_is_authorized_only_after_every_protected_pid_is_proven_outside_it() {
         // Source witness for the syscall-backed edge, which has no host fake.
-        let main = include_str!("main.rs");
+        let main = include_str!("main/memory_pressure.rs");
         let safe = main.split_once("fn job_kill_is_safe(").unwrap().1
             .split_once("fn kill_job_by_id(").unwrap().0;
         assert!(safe.contains("if job == rustos_user_abi::syscall::JOB_ID_ROOT"));

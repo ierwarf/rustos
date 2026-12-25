@@ -165,12 +165,24 @@ impl Owner {
     }
     pub(super) fn cancel_backing(&mut self, backing: super::ImmutableBacking) {
         let backings = unsafe { &mut *self.root.as_ref().backings.get() };
-        let index = backings.leases.iter().position(|old| old.same_identity(&backing)).expect("missing staged backing");
+        let Some(index) = backings
+            .leases
+            .iter()
+            .position(|old| old.same_identity(&backing))
+        else {
+            panic!("execution_lifetime::cancel_backing: missing staged backing");
+        };
         let lease = backings.leases.swap_remove(index);
         let pages = lease.pages;
         drop(lease);
         drop(backing);
-        backings.charged -= pages;
+        let Some(remaining) = backings.charged.checked_sub(pages) else {
+            panic!(
+                "execution_lifetime::cancel_backing: charged page count underflow (charged={}, pages={pages})",
+                backings.charged
+            );
+        };
+        backings.charged = remaining;
         // SAFETY: the unique owner retains this root allocation across the store.
         // ORDERING: Relaxed; census uses the scalar only, never lease contents.
         unsafe { self.root.as_ref() }.retained_pages.store(backings.charged, Ordering::Relaxed);

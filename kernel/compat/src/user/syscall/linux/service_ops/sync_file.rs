@@ -138,7 +138,10 @@ fn install(
             state.handles_mut().cancel_reservations(reservation, &slots);
         });
     };
-    let fd = i32::try_from(slots[0]).expect("Linux fd limit fits in i32");
+    let Ok(fd) = i32::try_from(slots[0]) else {
+        cancel();
+        return Err(LINUX_EMFILE);
+    };
     if let Err(err) = report_fd(fd) {
         cancel();
         return Err(err);

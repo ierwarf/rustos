@@ -117,8 +117,9 @@ impl Drop for IpcRegisterSimdGuard {
 /// scheduler transitions must continue to save and restore the full image.
 pub unsafe fn begin_ipc_register_simd() -> IpcRegisterSimdGuard {
     irq_excluded(|| {
-        let slot = crate::multitask::cpu_local::current_cpu_task_slot()
-            .expect("register IPC SIMD entry lacks current task");
+        let Some(slot) = crate::multitask::cpu_local::current_cpu_task_slot() else {
+            panic!("scheduler::runqueue::simd_tls: register IPC SIMD entry lacks current task");
+        };
         let task_id = live_identity(slot, false);
         task_table::get(slot).simd.with(|image| set_register_ipc(image, task_id, true));
         clear_fpu_owner(nucleus_core::util::lockdep::current_cpu_index());
@@ -139,8 +140,9 @@ pub unsafe fn begin_ipc_register_simd() -> IpcRegisterSimdGuard {
 /// runs on, and the syscall that set the marker has not yet returned to user.
 pub unsafe fn adopt_ipc_register_simd() -> IpcRegisterSimdGuard {
     irq_excluded(|| {
-        let slot = crate::multitask::cpu_local::current_cpu_task_slot()
-            .expect("parked register IPC resume lacks current task");
+        let Some(slot) = crate::multitask::cpu_local::current_cpu_task_slot() else {
+            panic!("scheduler::runqueue::simd_tls: parked register IPC resume lacks current task");
+        };
         let task_id = live_identity(slot, false);
         task_table::get(slot).simd.with(|image| {
             assert_eq!(image.task_id, Some(task_id), "foreign parked register IPC SIMD identity");
@@ -216,11 +218,13 @@ pub(crate) fn initialize_simd_state(slot: usize, task_id: u64) {
 
 pub(crate) fn reset_simd_state(slot: usize) {
     irq_excluded(|| {
-        let task_id = task_start::read(slot)
-            .expect("SIMD reset lacks task descriptor")
-            .id;
-        let terminal = cpu_leases::simd_reset_custody(slot)
-            .expect("SIMD reset lacks exclusive lifecycle custody");
+        let Some(start) = task_start::read(slot) else {
+            panic!("scheduler::runqueue::simd_tls: SIMD reset lacks task descriptor (slot={slot})");
+        };
+        let task_id = start.id;
+        let Some(terminal) = cpu_leases::simd_reset_custody(slot) else {
+            panic!("scheduler::runqueue::simd_tls: SIMD reset lacks exclusive lifecycle custody (slot={slot}, id={task_id})");
+        };
         task_table::get(slot).simd.replace(task_id, terminal);
     });
 }
@@ -234,9 +238,10 @@ fn live_identity(slot: usize, restoring: bool) -> u64 {
         access_has_custody(current, prepared, restoring),
         "SIMD access lacks CPU execution/selection custody"
     );
-    task_start::read(slot)
-        .expect("SIMD access lacks task descriptor")
-        .id
+    let Some(start) = task_start::read(slot) else {
+        panic!("scheduler::runqueue::simd_tls: SIMD access lacks task descriptor (slot={slot})");
+    };
+    start.id
 }
 #[inline]
 pub(crate) fn save_simd_state(slot: usize) {

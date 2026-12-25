@@ -149,7 +149,7 @@ impl Reuse {
             "reclaim ACK preceded owned detachment"
         );
         let cell = super::resource(self.slot);
-        crate::multitask::current_identity::clear_reclaimed(self.slot, self.key.id, || {
+        if crate::multitask::current_identity::clear_reclaimed(self.slot, self.key.id, || {
             cell.with(|r| {
                 r.reclaim == Some(self.key)
                     && r.context.is_none()
@@ -164,8 +164,14 @@ impl Reuse {
                     && cell.readers.load(Ordering::Acquire) == 0
             })
         })
-        .expect("reclaim identity clear lacks exact drain receipt");
-        crate::multitask::current_identity::with_reclaim_binding(self.slot, None, || {
+        .is_none()
+        {
+            panic!(
+                "scheduler::stack_resources::reuse: reclaim identity clear lacks exact drain receipt (slot={}, id={:?})",
+                self.slot, self.key.id
+            );
+        }
+        if crate::multitask::current_identity::with_reclaim_binding(self.slot, None, || {
             cell.with(|r| {
                 assert_eq!(r.reclaim, Some(self.key), "foreign reclaim ACK");
                 assert!(
@@ -189,7 +195,13 @@ impl Reuse {
                 cell.closing_notice.store(false, Ordering::Release);
             })
         })
-        .expect("reclaim ACK preceded exact identity drain");
+        .is_none()
+        {
+            panic!(
+                "scheduler::stack_resources::reuse: reclaim ACK preceded exact identity drain (slot={}, id={:?})",
+                self.slot, self.key.id
+            );
+        }
         self.live = false;
         crate::multitask::task_table::release_dynamic_slot(self.slot);
     }
@@ -200,7 +212,9 @@ impl Drop for Reuse {
             let cell = super::resource(self.slot);
             cell.with(|r| {
                 if r.reclaim == Some(self.key) {
-                    r.reclaim.as_mut().unwrap().phase = Phase::Poisoned;
+                    if let Some(reclaim) = r.reclaim.as_mut() {
+                        reclaim.phase = Phase::Poisoned;
+                    }
                     r.closing = true;
                     // ORDERING: poisoned occupancy retains close observation for abandoned effects.
                     cell.closing_notice.store(true, Ordering::Release);

@@ -114,9 +114,10 @@ fn current_cpu_index() -> usize {
 }
 
 fn user_return_reschedule_flag(logical_index: usize) -> &'static AtomicU64 {
-    USER_RETURN_RESCHEDULE_ARMED
-        .get(logical_index)
-        .expect("scheduler invariant: user-return CPU index out of range")
+    let Some(slot) = USER_RETURN_RESCHEDULE_ARMED.get(logical_index) else {
+        panic!("multitask::irq: user-return CPU index {logical_index} out of range");
+    };
+    slot
 }
 
 fn cpu_lifecycle_generation(logical_index: usize) -> u64 {
@@ -127,12 +128,16 @@ fn cpu_lifecycle_generation(logical_index: usize) -> u64 {
     }
     #[cfg(not(test))]
     {
-        let logical_index = u8::try_from(logical_index)
-            .expect("scheduler invariant: logical CPU index exceeds lifecycle identity");
-        cpu::lifecycle_snapshot(logical_index)
+        let Ok(logical_index) = u8::try_from(logical_index) else {
+            panic!("multitask::irq: logical CPU index {logical_index} exceeds lifecycle identity");
+        };
+        let Some(generation) = cpu::lifecycle_snapshot(logical_index)
             .filter(|snapshot| snapshot.state == cpu::CpuLifecycleState::Online)
             .map(|snapshot| snapshot.generation)
-            .expect("scheduler invariant: reschedule target is not Online")
+        else {
+            panic!("multitask::irq: reschedule target CPU {logical_index} is not Online");
+        };
+        generation
     }
 }
 
@@ -359,13 +364,16 @@ extern "C" fn direct_ipc_reply_dispatch(
             switched: 0,
         };
     }
-    let scheduling_context = kernel_object::api::identity::ObjectIdentity::new(
+    let Some(scheduling_context) = kernel_object::api::identity::ObjectIdentity::new(
         kernel_object::api::identity::ObjectOwner::Ps,
         kernel_object::api::identity::ObjectKind::SchedulingContext,
         context_slot,
         context_generation,
-    )
-    .expect("fast IPC direct reply carried an invalid scheduling-context identity");
+    ) else {
+        panic!(
+            "multitask::irq: fast IPC direct reply carried invalid scheduling-context identity (slot={context_slot}, gen={context_generation})"
+        );
+    };
     let mut lane_scope = nucleus_core::util::lockdep::DispatchPreemption::enter();
     lane_scope.mask_irqs();
     match super::scheduler::ipc_lane::reply(
@@ -478,8 +486,11 @@ extern "C" fn timer_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut S
             logical_index,
             cpu_lifecycle_generation(logical_index),
         );
-        let reschedule_goal = super::reschedule_observation::claim_pending(logical_index)
-            .expect("timer request lost before same-CPU scheduling safe point");
+        let Some(reschedule_goal) = super::reschedule_observation::claim_pending(logical_index) else {
+            panic!(
+                "multitask::irq: timer request lost before same-CPU scheduling safe point (cpu={logical_index})"
+            );
+        };
         // ORDERING: Release completes same-CPU request consumption before the
         // selected continuation is restored.
         user_return_reschedule_flag(logical_index).store(0, Ordering::Release);
@@ -595,8 +606,11 @@ extern "C" fn rtc_interrupt_dispatch(context_ptr: *mut SavedContext) -> *mut Sav
         logical_index,
         cpu_lifecycle_generation(logical_index),
     );
-    let reschedule_goal = super::reschedule_observation::claim_pending(logical_index)
-        .expect("RTC request lost before same-CPU scheduling safe point");
+    let Some(reschedule_goal) = super::reschedule_observation::claim_pending(logical_index) else {
+        panic!(
+            "multitask::irq: RTC request lost before same-CPU scheduling safe point (cpu={logical_index})"
+        );
+    };
     let (next_rsp, user_dispatch, runtime_profile, now_ticks) = {
         super::scheduler::runtime_profile::record_entry(super::scheduler::SchedulerEntryCause::Rtc);
         let now_ticks = crate::arch::rtc::ticks();
@@ -717,11 +731,15 @@ pub(super) fn request_target_reschedule(target: usize) {
         "scheduler targeted reschedule CPU exceeds capacity"
     );
     let snapshot = {
-        let logical_index = u8::try_from(target)
-            .expect("scheduler targeted reschedule CPU exceeds lifecycle identity");
-        cpu::lifecycle_snapshot(logical_index)
+        let Ok(logical_index) = u8::try_from(target) else {
+            panic!("multitask::irq: targeted reschedule CPU {target} exceeds lifecycle identity");
+        };
+        let Some(snapshot) = cpu::lifecycle_snapshot(logical_index)
             .filter(|snapshot| snapshot.state == cpu::CpuLifecycleState::Online)
-            .expect("scheduler targeted reschedule CPU is not Online")
+        else {
+            panic!("multitask::irq: targeted reschedule CPU {logical_index} is not Online");
+        };
+        snapshot
     };
     let publication = super::reschedule_observation::publish_request(target, snapshot.generation);
     if !publication.newly_pending && !super::scheduler::runqueue::is_cpu_running_idle(target) {
@@ -743,13 +761,16 @@ fn send_target_reschedule_ipi(target: usize, generation: u64, sequence: u64) {
     // The lifecycle's descriptor is boot-immutable and directly indexed. Avoid
     // taking the ACPI topology mutex and copying/scanning every descriptor for
     // each remote wake, while retaining exact Online-generation admission.
-    let logical_index = u8::try_from(target)
-        .expect("scheduler targeted reschedule CPU exceeds lifecycle identity");
-    let descriptor = cpu::lifecycle_snapshot(logical_index)
-        .filter(|snapshot| {
-            snapshot.state == cpu::CpuLifecycleState::Online && snapshot.generation == generation
-        })
-        .expect("scheduler targeted reschedule CPU lost its Online generation");
+    let Ok(logical_index) = u8::try_from(target) else {
+        panic!("multitask::irq: targeted reschedule CPU {target} exceeds lifecycle identity");
+    };
+    let Some(descriptor) = cpu::lifecycle_snapshot(logical_index).filter(|snapshot| {
+        snapshot.state == cpu::CpuLifecycleState::Online && snapshot.generation == generation
+    }) else {
+        panic!(
+            "multitask::irq: targeted reschedule CPU {logical_index} lost Online generation {generation}"
+        );
+    };
     super::reschedule_observation::record_notification(target, generation, sequence);
     crate::arch::msi::send_reschedule_ipi(descriptor.apic_id).unwrap_or_else(|error| {
         panic!(
@@ -782,8 +803,9 @@ pub(super) fn flush_deferred_target_reschedules() {
         scheduler_initialized(),
         current_cpu_index(),
         |target| {
-            let logical_index =
-                u8::try_from(target).expect("scheduler deferred target exceeds lifecycle identity");
+            let Ok(logical_index) = u8::try_from(target) else {
+                panic!("multitask::irq: deferred reschedule target CPU {target} exceeds lifecycle identity");
+            };
             cpu::lifecycle_snapshot(logical_index)
                 .filter(|snapshot| snapshot.state == cpu::CpuLifecycleState::Online)
                 .map(|snapshot| snapshot.generation)
@@ -844,8 +866,9 @@ extern "C" fn reschedule_ipi_interrupt_dispatch(
         }
         RescheduleIpiGate::Dispatch => {}
     }
-    let reschedule_goal = super::reschedule_observation::claim_pending(logical_index)
-        .expect("scheduler invariant: reschedule request disappeared on its target CPU");
+    let Some(reschedule_goal) = super::reschedule_observation::claim_pending(logical_index) else {
+        panic!("multitask::irq: reschedule request disappeared on target CPU {logical_index}");
+    };
     // The delivered IPI covers every request coalesced before this exact claim,
     // including a publication that raced the sender-side notify marker.
     super::reschedule_observation::record_notification(
@@ -959,13 +982,16 @@ extern "C" fn software_schedule_interrupt_dispatch(
         && let Some((reply, caller_task_id, context_owner_task_id, context_slot, context_generation)) =
         fast_ipc_reply
     {
-        let scheduling_context = kernel_object::api::identity::ObjectIdentity::new(
+        let Some(scheduling_context) = kernel_object::api::identity::ObjectIdentity::new(
             kernel_object::api::identity::ObjectOwner::Ps,
             kernel_object::api::identity::ObjectKind::SchedulingContext,
             context_slot,
             context_generation,
-        )
-        .expect("fast IPC reply trap carried an invalid scheduling-context identity");
+        ) else {
+            panic!(
+                "multitask::irq: fast IPC reply trap carried invalid scheduling-context identity (slot={context_slot}, gen={context_generation})"
+            );
+        };
         let mut lane_scope = nucleus_core::util::lockdep::DispatchPreemption::enter();
         lane_scope.mask_irqs();
         match super::scheduler::ipc_lane::reply(&lane_scope, reply, caller_task_id,
@@ -990,8 +1016,11 @@ extern "C" fn software_schedule_interrupt_dispatch(
         logical_index,
         cpu_lifecycle_generation(logical_index),
     );
-    let reschedule_goal = super::reschedule_observation::claim_pending(logical_index)
-        .expect("software scheduling request lost before dispatch");
+    let Some(reschedule_goal) = super::reschedule_observation::claim_pending(logical_index) else {
+        panic!(
+            "multitask::irq: software scheduling request lost before dispatch (cpu={logical_index})"
+        );
+    };
     let (next_rsp, user_dispatch, runtime_profile, fast_ipc_outcome) = {
         let mut entry = DispatchEntry::enter();
         entry.save_simd();
@@ -1010,14 +1039,13 @@ extern "C" fn software_schedule_interrupt_dispatch(
                 )
             })
         };
-        if fast_ipc_outcome.is_some_and(|outcome| {
-            !matches!(
+        if let Some(outcome) = fast_ipc_outcome
+            && !matches!(
                 outcome,
                 super::scheduler::FastIpcCallHandoffOutcome::CommittedSameCpu
                     | super::scheduler::FastIpcCallHandoffOutcome::CommittedCrossCpu
             )
-        }) {
-            let outcome = fast_ipc_outcome.unwrap();
+        {
             drop(switch);
             drop(entry);
             super::reschedule_observation::record_consumption(
@@ -1042,26 +1070,33 @@ extern "C" fn software_schedule_interrupt_dispatch(
             context_generation,
         )) = fast_ipc_reply
         {
-            let scheduling_context = kernel_object::api::identity::ObjectIdentity::new(
+            let Some(scheduling_context) = kernel_object::api::identity::ObjectIdentity::new(
                 kernel_object::api::identity::ObjectOwner::Ps,
                 kernel_object::api::identity::ObjectKind::SchedulingContext,
                 context_slot,
                 context_generation,
-            )
-            .expect("fast IPC reply trap carried an invalid scheduling-context identity");
+            ) else {
+                panic!(
+                    "multitask::irq: fast IPC reply trap carried invalid scheduling-context identity (slot={context_slot}, gen={context_generation})"
+                );
+            };
             let outcome = if lane_reply_woke {
                 // The lane already woke the caller through the ordinary reply wake.
                 super::scheduler::FastIpcReplyHandoffOutcome::LocalFallback
             } else {
-                super::scheduler::ipc_publication::reply_switching(
+                let Some(outcome) = super::scheduler::ipc_publication::reply_switching(
                     entry.preemption(),
                     reply,
                     caller_task_id,
                     context_owner_task_id,
                     scheduling_context,
                     &mut switch,
-                )
-                .expect("fast IPC reply trap carried stale scheduling-context custody")
+                ) else {
+                    panic!(
+                        "multitask::irq: fast IPC reply trap carried stale scheduling-context custody (reply={reply}, caller={caller_task_id})"
+                    );
+                };
+                outcome
             };
             // The producer publishes typed fair/FIFO custody, not a Direct
             // execution grant. Its successful outcome may request an attempt
@@ -1278,9 +1313,12 @@ pub fn commit_block_current_task_with_fast_reply_and_yield(
     reply: u64,
     completion: kernel_ipc_runtime::api::ReplyCompletion,
 ) -> Option<bool> {
-    let custody = completion
-        .scheduling_context
-        .expect("fast reply block transition lost scheduling-context custody");
+    let Some(custody) = completion.scheduling_context else {
+        panic!(
+            "multitask::irq: fast reply block transition lost scheduling-context custody (reply={reply}, caller={})",
+            completion.caller_task_id
+        );
+    };
     assert_eq!(
         custody.caller_task_id(),
         completion.caller_task_id,
@@ -1334,9 +1372,12 @@ pub unsafe fn commit_block_current_task_with_fast_reply_direct(
     resume_rip: u64,
     frame: u64,
 ) -> Option<bool> {
-    let custody = completion
-        .scheduling_context
-        .expect("fast reply block transition lost scheduling-context custody");
+    let Some(custody) = completion.scheduling_context else {
+        panic!(
+            "multitask::irq: fast reply block transition lost scheduling-context custody (reply={reply}, caller={})",
+            completion.caller_task_id
+        );
+    };
     assert_eq!(
         custody.caller_task_id(),
         completion.caller_task_id,
@@ -1423,11 +1464,13 @@ pub fn commit_pager_fault_block_and_yield(token: u64, continuation: PagerContinu
         let mut resumed = nucleus_core::util::lockdep::DispatchPreemption::enter();
         resumed.mask_irqs();
         // SAFETY: resumed owns the actual same-CPU Current through last effect.
-        let current = unsafe { super::scheduler::CurrentWait::capture() }
-            .expect("pager continuation lost actual Current custody");
-        super::scheduler::return_architecture::CurrentArchitecture::capture(&resumed, &current)
-            .expect("pager continuation lost original user MM/stack custody")
-            .install();
+        let Some(current) = (unsafe { super::scheduler::CurrentWait::capture() }) else {
+            panic!("multitask::irq: pager continuation lost actual Current custody");
+        };
+        let Some(arch) = super::scheduler::return_architecture::CurrentArchitecture::capture(&resumed, &current) else {
+            panic!("multitask::irq: pager continuation lost original user MM/stack custody");
+        };
+        arch.install();
         drop(current);
         drop(resumed);
         Some(published)

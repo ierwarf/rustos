@@ -86,8 +86,15 @@ pub(super) fn move_owned(
     for span in &mut spans {
         if let Err(error) = span.transfer(root.as_u64(), false, &mut moved) {
             for span in spans.iter_mut().rev().filter(|s| s.done != 0) {
-                span.transfer(root.as_u64(), true, &mut moved)
-                    .expect("relocation rollback lost an exact moved leaf");
+                if let Err(rollback_error) = span.transfer(root.as_u64(), true, &mut moved) {
+                    panic!(
+                        "relocation rollback lost an exact moved leaf root={:#x} old={:#x} new={:#x} done={} error={rollback_error:?}",
+                        root.as_u64(),
+                        span.old.as_u64(),
+                        span.new.as_u64(),
+                        span.done
+                    );
+                }
             }
             assert_eq!(moved, 0);
             mutation.flush_for_reclaim();
@@ -107,16 +114,15 @@ impl Span {
         undo: bool,
         moved: &mut usize,
     ) -> Result<(), AddressSpaceError> {
+        let Some(destination_pt) = self.destination else {
+            return Err(AddressSpaceError::InvalidFrameOwnership);
+        };
         // SAFETY: both prepared PTs remain pinned by the writer and mutation
         // guard. The slices are disjoint even when both ranges use one PT.
         let (source, destination) = unsafe {
             (
                 prepared_atomic_leaves(self.source, p1_index(self.old), self.len),
-                prepared_atomic_leaves(
-                    self.destination.expect("prepared PT"),
-                    p1_index(self.new),
-                    self.len,
-                ),
+                prepared_atomic_leaves(destination_pt, p1_index(self.new), self.len),
             )
         };
         let mut reqs = [phys::RekeyRequest {

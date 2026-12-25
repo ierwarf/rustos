@@ -69,7 +69,9 @@ ordered(body(current_ipc, 'complete_ipc_reply_wake_handoff_with_custody'), [
 # rewrite withdraws/moves/replaces its original publications. These are bounded
 # observations only, not a new process/frame grant or an IRQ-off spinning lock.
 pager_vma = Path('kernel/ps/src/multitask/pager_vma.rs').read_text()
-ordered(body(pager_vma, 'lookup_slot'), ['read_rewrite_epoch(handle, ||',
+pager_vma_lookup = Path('kernel/ps/src/multitask/pager_vma/lookup.rs').read_text()
+pager_vma_rewrite = Path('kernel/ps/src/multitask/pager_vma/rewrite.rs').read_text()
+ordered(body(pager_vma_lookup, 'lookup_slot'), ['read_rewrite_epoch(handle, ||',
     'index_tree.find_containing(address)?', 'slot.may_cover(address)', 'slot.snapshot()?',
     'region_matches_identity(', 'admit_access(region, access)'],
     'complete VMA scan is enclosed by one whole-rewrite observation')
@@ -80,9 +82,9 @@ ordered(body(rewrite_epoch, 'read_rewrite_epoch'), ['load(Ordering::Acquire)',
     'before & 1 != 0', 'PagerVmaError::Unstable', 'let result = scan()',
     'fence(Ordering::Acquire)', 'sequence.load(Ordering::Relaxed) != before',
     'PagerVmaError::Unstable', 'result'], 'VMA fault scan retries, never trusts a temporary hole')
-ordered(body(pager_vma, 'rewrite_range'), ['rewrite_range_for_policy(', 'ExecMemoryPolicy::StrictWx'],
+ordered(body(pager_vma_rewrite, 'rewrite_range'), ['rewrite_range_for_policy(', 'ExecMemoryPolicy::StrictWx'],
     'strict range rewrite delegates to the guarded policy-aware implementation')
-ordered(body(pager_vma, 'rewrite_range_for_policy'), ['let _rewrite = RangeRewrite::begin(handle)?',
+ordered(body(pager_vma_rewrite, 'rewrite_range_for_policy'), ['let _rewrite = RangeRewrite::begin(handle)?',
     'slots[slot_index].publish(None)', 'if let Err(error) = mutate()',
     'slots[targets[index]].publish(Some(rewritten[index]))'],
     'whole-rewrite interval survives withdrawal, PTE callback and all replacement/rollback effects')
@@ -239,7 +241,7 @@ for required in ['irq_entry_tests::current_with_peer(true', 'thread_creation::te
 # Both fixed-idle and original Current fallback retain the same exact physical
 # frame, generation, funding and final CAS; empty is not an unvalidated idle hint.
 claim = (base / 'dispatch_claim.rs').read_text()
-ordered(body(claim, 'claim_fallback'), ['let (cpu, original) = turn', '.original_current()',
+ordered(body(claim, 'claim_fallback'), ['let Some((cpu, original)) = turn', '.original_current()',
     'frame_publication::current_local_frame_token(original, cpu)',
     'DispatchFrame::capture_selected(', 'token.owner_generation', 'FrameCustody::Current', 'class_sequence,',
     'frame.prepare().is_some_and(FundedFrame::claim)', 'runqueue::is_idle_slot(idle_slot)',
@@ -408,8 +410,8 @@ ordered(body(producer, 'call_before_arm_observing'), [
     'CurrentWait::capture()', 'donation_publication::participant(sender.id())',
     'reply_already_dispatched(sender.original_pin(), reply)',
     'wake_publication::Binding::from_original', 'TypedWake::receive_was_withdrawn(&receiver)',
-    'donation_ledger::retains_awaiting_reply(donor.as_ref().unwrap(), reply)',
-    'last_effect.take().unwrap()()', 'inherited: false, woke: false, hinted: false',
+    'donation_ledger::retains_awaiting_reply(d, reply)',
+    'if let Some(effect) = last_effect.take() {', 'inherited: false, woke: false, hinted: false',
     'before_receive()', 'wake_publication::receive_call(receiver, endpoint,'],
     'withdrawn receive retains only exact original queued custody, never grants worker execution')
 ordered(body(producer, 'publish_with'), ['publish_switching(scope, binding, typed, target, last_effect, None)'],
@@ -612,7 +614,7 @@ ordered(body(queue_claim, 'claim_dispatch_inner'), [
     'admitted_claim(frame, funding,', '.and_then(|attempt| attempt.into_claimed())',
     'RUN_QUEUES[cpu].inner.lock()', 'let Some(attempt)',
     'admitted_claim(frame, funding,', 'if !attempt.is_claimed()',
-    'drop(rq)', 'drop(attempt)', 'attempt.into_claimed().unwrap()',
+    'drop(rq)', 'drop(attempt)', 'attempt.into_claimed()',
     'drop(rq)', 'drop(activation)', 'drop(execution)'],
     'direct refusal outside admission and local refusal outside rq before original loan Drop')
 if 'dispatch_still_eligible' in claim + runtime:
@@ -638,7 +640,7 @@ ordered(body(producer, 'call_before_arm_observing'), ['!scoped(scope)',
     'participant(receiver_id)', 'Binding::from_original', 'receive_call(receiver, endpoint,',
     'donation_publication::bind_original(scope, reply,', 'binding.original_pin()',
     'Publication::begin(scope, target)', 'sync_handoff::publish_original(target,',
-    'last_effect.take().unwrap()()',
+    'if let Some(effect) = last_effect.take() {',
     '!woke && !inherited && donation_ledger::reply_already_dispatched(sender.original_pin(), reply)',
     'if let Some(last_effect) = last_effect.take()',
     'drop(result)', 'drop(loans)', 'drop(donor)', 'drop(sender)'],
@@ -708,7 +710,7 @@ ordered(body((base / 'runqueue/ipc_handoff.rs').read_text(), 'publish_remote_wak
     'transition(slot, owner, OwnerEvent::WakeRemote, Some(target_cpu))',
     'committed.into_duty()', 'on_claimed(slot)', 'duty.publish_mailbox(weight)'],
     'remote wait retirement follows the owner claim and precedes mailbox publication')
-ipc_ops_text = Path('kernel/compat/src/user/syscall/linux/ipc_ops.rs').read_text()
+ipc_ops_text = Path('kernel/compat/src/user/syscall/linux/ipc_ops/queued_call.rs').read_text()
 enqueue_wake = body(ipc_ops_text, 'enqueue_wake_after_published')
 enqueue = body(ipc_ops_text, 'publish_queued_call')
 ordered(enqueue, ['preemption_disabled()', 'held_spin_lock_depth()', 'payload().map_err(',

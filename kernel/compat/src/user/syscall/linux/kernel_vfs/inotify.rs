@@ -217,14 +217,17 @@ pub fn add_watch(
     let key = InstanceKey { epoch, remote_id };
     let mut guard = TABLE.lock();
     let table = guard.get_or_insert_with(InotifyTable::new);
-    if !table.instances.contains_key(&key) {
-        if table.instances.len() >= MAX_INSTANCES {
-            return Err(LINUX_ENOSPC);
+    let at_capacity = table.instances.len() >= MAX_INSTANCES;
+    let inst = match table.instances.entry(key) {
+        alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        alloc::collections::btree_map::Entry::Vacant(entry) => {
+            if at_capacity {
+                return Err(LINUX_ENOSPC);
+            }
+            INSTANCE_COUNT.fetch_add(1, Ordering::Release);
+            entry.insert(Instance::new())
         }
-        table.instances.insert(key, Instance::new());
-        INSTANCE_COUNT.fetch_add(1, Ordering::Release);
-    }
-    let inst = table.instances.get_mut(&key).expect("inserted above");
+    };
     if let Some(existing) = inst
         .watches
         .iter_mut()
@@ -485,14 +488,14 @@ pub fn drain_events(epoch: u64, remote_id: u64, out: &mut [u8]) -> Result<Option
     let Some(inst) = table.instances.get_mut(&key) else {
         return Ok(None);
     };
-    if inst.events.is_empty() {
+    let Some(first) = inst.events.front() else {
         if inst.watches.is_empty() {
             table.instances.remove(&key);
             INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
         return Ok(None);
-    }
-    let first_len = inst.events.front().expect("non-empty").wire_len();
+    };
+    let first_len = first.wire_len();
     if out.len() < first_len {
         return Err(LINUX_EINVAL);
     }
@@ -502,7 +505,9 @@ pub fn drain_events(epoch: u64, remote_id: u64, out: &mut [u8]) -> Result<Option
         if written + len > out.len() {
             break;
         }
-        let ev = inst.events.pop_front().expect("front exists");
+        let Some(ev) = inst.events.pop_front() else {
+            break;
+        };
         written += ev.write_to(&mut out[written..written + len]);
     }
     if inst.events.is_empty() {

@@ -220,12 +220,14 @@ pub fn try_charge(index: usize, pages: u64) -> bool {
 /// Charges `pages` to the group and every ancestor.
 pub fn charge(index: usize, pages: u64) {
     walk(index, |cell| {
-        let old = cell
+        let Ok(old) = cell
             .usage
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
                 usage.checked_add(pages)
             })
-            .expect("charge group usage overflow");
+        else {
+            panic!("charge group {index} usage overflow (pages={pages})");
+        };
         let high = cell.high.load(Ordering::Relaxed);
         if high != UNLIMITED && old <= high && old.saturating_add(pages) > high {
             cell.high_events.fetch_add(1, Ordering::Relaxed);
@@ -363,7 +365,11 @@ mod admission_wiring_tests {
 
     #[test]
     fn every_root_claiming_site_asks_admission_before_it_claims_or_allocates() {
-        let mapping = include_str!("address_space/pager_fault_mapping.rs");
+        let mapping = alloc::format!(
+            "{}\n{}",
+            include_str!("address_space/pager_fault_mapping.rs"),
+            include_str!("address_space/pager_fault_mapping/cow.rs"),
+        );
         // Formatting is not admission authority. Preserve exact arguments but
         // ignore line wrapping and an optional trailing call comma.
         let compact: alloc::string::String =
@@ -417,7 +423,11 @@ mod admission_wiring_tests {
 
     #[test]
     fn a_refusal_is_an_out_of_frames_error_so_callers_unwind_like_a_watermark_denial() {
-        let mapping = include_str!("address_space/pager_fault_mapping.rs");
+        let mapping = alloc::format!(
+            "{}\n{}",
+            include_str!("address_space/pager_fault_mapping.rs"),
+            include_str!("address_space/pager_fault_mapping/cow.rs"),
+        );
         let sites: alloc::vec::Vec<_> = mapping
             .match_indices("if !phys::root_admits(root_phys, 1) {")
             .collect();

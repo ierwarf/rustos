@@ -44,7 +44,9 @@ pub(in crate::multitask) struct Choice {
 }
 impl Choice {
     pub(in crate::multitask) fn begin(turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'_>) -> Self {
-        let (cpu, _) = turn.original_current().expect("priority choice lacks original Current");
+        let Some((cpu, _)) = turn.original_current() else {
+            panic!("scheduler::dispatch_priority: priority choice lacks original Current");
+        };
         assert_eq!(nucleus_core::util::lockdep::held_spin_lock_depth(), 0,
             "priority choice waits inside a raw leaf");
         let phase = &PHASES[cpu];
@@ -91,7 +93,9 @@ impl<'scope, 'irq> Publication<'scope, 'irq> {
         assert!(scope.is_masked(), "priority publisher lacks original masked CPU scope");
         assert_eq!(nucleus_core::util::lockdep::held_spin_lock_depth(), 0,
             "priority publisher waits inside a raw leaf");
-        let phase = PHASES.get(target).expect("priority target exceeds CPU capacity");
+        let Some(phase) = PHASES.get(target) else {
+            panic!("scheduler::dispatch_priority: priority target CPU {target} exceeds capacity");
+        };
         // ORDERING: observe an admitted original same-CPU choice before
         // attempting publication, refusing self-wait under masked exclusion.
         assert!(scope.cpu() != target || phase.0.load(Ordering::Acquire) != CHOOSING,

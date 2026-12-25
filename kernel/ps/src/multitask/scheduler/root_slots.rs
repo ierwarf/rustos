@@ -160,9 +160,9 @@ impl RootPublication {
     }
     pub(super) fn cancel(self) {
         let Self { ticket, join, .. } = self;
-        let _cancelled = join
-            .cancel()
-            .expect("visible root cannot be unpublished rollback");
+        let Some(_cancelled) = join.cancel() else {
+            panic!("scheduler::root_slots: visible root cannot be unpublished rollback");
+        };
         // RootJoin atomically cancelled its process transaction and seal before
         // returning. A copied receipt cannot race this physical slot rollback.
         cancel_unpublished(ticket);
@@ -190,8 +190,10 @@ impl RootPublication {
         self,
         view: super::PublishedFrameView,
     ) -> super::stack_resources::StackPin {
-        self.finish_inner(Some(view))
-            .expect("root ACK lost publication backing")
+        let Some(pin) = self.finish_inner(Some(view)) else {
+            panic!("scheduler::root_slots: root ACK lost publication backing");
+        };
+        pin
     }
     fn finish_inner(
         mut self,
@@ -203,17 +205,18 @@ impl RootPublication {
             self.ticket.is_committing(),
             "root membership ACK lacks actual committing ticket"
         );
-        let context =
-            super::stack_resources::context::read(slot).expect("root membership lacks context");
+        let Some(context) = super::stack_resources::context::read(slot) else {
+            panic!("scheduler::root_slots: root membership lacks context (slot={slot})");
+        };
         assert!(
             context.user_mode
                 && context.process_handle == Some(self.handle)
                 && context.scheduling_context.is_bound_to(id),
             "root membership changed constructor process"
         );
-        self.join
-            .register()
-            .expect("root membership lost exact constructor Join");
+        if self.join.register().is_none() {
+            panic!("scheduler::root_slots: root membership lost exact constructor Join (slot={slot})");
+        }
         runqueue::admit_blocked(slot);
         let backing = view.map(|view| {
             super::frame_publication::bind_local_owner_generation(

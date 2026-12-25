@@ -581,10 +581,12 @@ fn dispatch_bulk_op(
             (st, new_privs, all_assigned, prev_bytes)
         }
         WIN32_COMPAT_OP_WILDCARD_MATCH => {
-            if payload.len() < 4 {
+            let Some(len_bytes) = payload.get(0..4) else {
                 return (STATUS_INVALID_PARAMETER, 0, 0, Vec::new());
-            }
-            let pat_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            };
+            let pat_len =
+                u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+                    as usize;
             let Some(end) = 4usize.checked_add(pat_len).filter(|&e| e <= payload.len()) else {
                 return (STATUS_INVALID_PARAMETER, 0, 0, Vec::new());
             };
@@ -633,13 +635,24 @@ fn dispatch_bulk_op(
             (STATUS_SUCCESS, 0, 0, build_rsmb_firmware_table())
         }
         WIN32_COMPAT_OP_LOCK_RANGE => {
-            if payload.len() < 17 {
+            let (Some(start_bytes), Some(len_bytes), Some(&exclusive_byte), Some(path_bytes)) = (
+                payload.get(0..8),
+                payload.get(8..16),
+                payload.get(16),
+                payload.get(17..),
+            ) else {
                 return (STATUS_INVALID_PARAMETER, 0, 0, Vec::new());
-            }
-            let start = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-            let length = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-            let exclusive = payload[16] != 0;
-            let Ok(path) = core::str::from_utf8(&payload[17..]) else {
+            };
+            let start = u64::from_le_bytes([
+                start_bytes[0], start_bytes[1], start_bytes[2], start_bytes[3],
+                start_bytes[4], start_bytes[5], start_bytes[6], start_bytes[7],
+            ]);
+            let length = u64::from_le_bytes([
+                len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3],
+                len_bytes[4], len_bytes[5], len_bytes[6], len_bytes[7],
+            ]);
+            let exclusive = exclusive_byte != 0;
+            let Ok(path) = core::str::from_utf8(path_bytes) else {
                 return (STATUS_INVALID_PARAMETER, 0, 0, Vec::new());
             };
             let st = match acquire_file_range_lock(path, header.pid, header.arg0, start, length, exclusive) {
@@ -652,8 +665,14 @@ fn dispatch_bulk_op(
             if payload.len() != 16 {
                 return (STATUS_INVALID_PARAMETER, 0, 0, Vec::new());
             }
-            let start = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-            let length = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+            let start = u64::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+                payload[4], payload[5], payload[6], payload[7],
+            ]);
+            let length = u64::from_le_bytes([
+                payload[8], payload[9], payload[10], payload[11],
+                payload[12], payload[13], payload[14], payload[15],
+            ]);
             let st = match release_file_range_lock(header.pid, header.arg0, start, length) {
                 Ok(()) => STATUS_SUCCESS,
                 Err(status) => status,
@@ -765,7 +784,10 @@ pub fn handle_bulk_request(header: &Win32CompatBulkHeader, payload: &[u8]) -> Ve
             };
             return crate::win32_lane::encode_response(&resp, &[]);
         }
-        assembled = uploads.remove(&transfer_id).expect("validated upload").data;
+        let Some(completed) = uploads.remove(&transfer_id) else {
+            return crate::win32_lane::status_reply(header.op, STATUS_INVALID_HANDLE);
+        };
+        assembled = completed.data;
         PENDING_BULK_UPLOAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
         assembled.as_slice()
     } else {

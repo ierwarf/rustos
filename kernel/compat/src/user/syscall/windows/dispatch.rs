@@ -349,9 +349,10 @@ fn apply_win32_mechanism(
 }
 
 pub(super) fn current_processor_number(online_mask: u64, logical_index: usize) -> u64 {
-    let bit = 1_u64
-        .checked_shl(u32::try_from(logical_index).expect("logical CPU index overflow"))
-        .expect("logical CPU index exceeds affinity mask");
+    let bit = u32::try_from(logical_index)
+        .ok()
+        .and_then(|shift| 1_u64.checked_shl(shift))
+        .unwrap_or(0);
     assert!(
         online_mask & bit != 0,
         "SMP invariant: Windows observed execution on a CPU outside Online"

@@ -214,9 +214,13 @@ impl ResourceCell {
         }
         // Every increment is serialized by the cell. Drops can only lower
         // this count; checked CAS cannot wrap on a concurrent decrement.
-        self.pins
+        if self
+            .pins
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_add(1))
-            .expect("stack resource pin overflow");
+            .is_err()
+        {
+            panic!("scheduler::stack_resources: stack resource pin overflow");
+        }
         true
     }
 
@@ -254,7 +258,9 @@ impl StackPin {
     /// Encode this unit for a parking cell (`slot + 1`; zero is empty). The cell
     /// owns exactly this reference until `from_raw` rebuilds the unique pin.
     pub(super) fn into_raw(self) -> usize {
-        let encoded = self.slot.checked_add(1).expect("resident pin slot overflow");
+        let Some(encoded) = self.slot.checked_add(1) else {
+            panic!("scheduler::stack_resources: resident pin slot overflow (slot={})", self.slot);
+        };
         core::mem::forget(self);
         encoded
     }
@@ -343,7 +349,9 @@ pub(super) fn storage_base(slot: usize) -> usize {
 
 pub(in crate::multitask) fn stack_bounds(slot: usize) -> (u64, u64) {
     resource(slot).with(|resources| {
-        let stack = resources.stack.as_ref().expect("task stack is allocated");
+        let Some(stack) = resources.stack.as_ref() else {
+            panic!("scheduler::stack_resources: task stack not allocated (slot={slot})");
+        };
         stack_published_bounds(stack)
     })
 }
@@ -379,7 +387,10 @@ pub(super) fn owned_canary_intact(slot: usize) -> Option<bool> {
             let storage = resources.stack.as_ref()?.as_host_slice();
             let guard = storage.get(..super::TASK_STACK_GUARD_BYTES)?;
             Some(guard.chunks_exact(core::mem::size_of::<u64>()).all(|word| {
-                u64::from_ne_bytes(word.try_into().expect("exact canary word"))
+                let Ok(bytes) = <[u8; 8]>::try_from(word) else {
+                    panic!("scheduler::stack_resources: invalid canary word width {}", word.len());
+                };
+                u64::from_ne_bytes(bytes)
                     == super::STACK_CANARY_WORD
             }))
         })

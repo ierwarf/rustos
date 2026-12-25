@@ -133,15 +133,39 @@ pub(super) fn consume_receive(
 }
 
 fn valid_error_control(bytes: &[u8]) -> bool {
+    let Some(cmsg_len) = bytes.get(..8).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
+    let Some(level) = bytes.get(8..12).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
+    let Some(kind) = bytes.get(12..16).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
+    let Some(errno) = bytes.get(16..20).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
+    let Some(origin) = bytes.get(20).copied() else {
+        return false;
+    };
+    let Some(icmp_type) = bytes.get(21).copied() else {
+        return false;
+    };
+    let Some(pad) = bytes.get(23).copied() else {
+        return false;
+    };
+    let Some(family) = bytes.get(32..34).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
     bytes.len() == 48
-        && u64::from_ne_bytes(bytes[..8].try_into().unwrap()) == 48
-        && u32::from_ne_bytes(bytes[8..12].try_into().unwrap()) == linux_abi::SOL_IP as u32
-        && u32::from_ne_bytes(bytes[12..16].try_into().unwrap()) == linux_abi::IP_RECVERR as u32
-        && (1..=4095).contains(&u32::from_ne_bytes(bytes[16..20].try_into().unwrap()))
-        && bytes[20] == 2
-        && matches!(bytes[21], 3 | 11)
-        && bytes[23] == 0
-        && u16::from_ne_bytes(bytes[32..34].try_into().unwrap()) == linux_abi::AF_INET as u16
+        && u64::from_ne_bytes(cmsg_len) == 48
+        && u32::from_ne_bytes(level) == linux_abi::SOL_IP as u32
+        && u32::from_ne_bytes(kind) == linux_abi::IP_RECVERR as u32
+        && (1..=4095).contains(&u32::from_ne_bytes(errno))
+        && origin == 2
+        && matches!(icmp_type, 3 | 11)
+        && pad == 0
+        && u16::from_ne_bytes(family) == linux_abi::AF_INET as u16
 }
 
 fn received_length_valid(

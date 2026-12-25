@@ -129,7 +129,9 @@ pub(crate) fn release_input_open_description(token: u64) -> Result<bool, i64> {
         .iter_mut()
         .find(|slot| slot.as_ref().is_some_and(|object| object.token == token))
         .ok_or(LINUX_EBADF)?;
-    let object = slot.as_mut().expect("matched input open description");
+    let Some(object) = slot.as_mut() else {
+        return Err(LINUX_EBADF);
+    };
     if object.refs > 1 {
         object.refs -= 1;
         return Ok(false);

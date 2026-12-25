@@ -50,41 +50,53 @@ impl<T, const N: usize> SnapshotSessions<T, N> {
         Ok((id, control))
     }
     fn index(&self, id: u64, owner: (u64, u64), end_ns: u64) -> Result<usize, SessionError> {
-        let index = self.slots.iter().position(|slot| slot.as_ref().is_some_and(|s| s.id == id)).ok_or(SessionError::Unknown)?;
-        let session = self.slots[index].as_ref().unwrap();
+        let (index, session) = self
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(index, slot)| slot.as_ref().filter(|s| s.id == id).map(|s| (index, s)))
+            .ok_or(SessionError::Unknown)?;
         if session.owner != owner { return Err(SessionError::Owner); }
         if session.end_ns != end_ns { return Err(SessionError::Lease); }
         Ok(index)
     }
     pub fn poll(&mut self, id: u64, owner: (u64, u64), end_ns: u64, now: u64) -> Result<SessionPoll<T>, SessionError> {
         let index = self.index(id, owner, end_ns)?;
-        let s = self.slots[index].as_ref().unwrap();
+        let s = self.slots[index].as_ref().ok_or(SessionError::Unknown)?;
         if now >= s.end_ns || s.control.cancelled() { return Err(SessionError::Lease); }
         if let State::Active = s.state {
             return Ok(SessionPoll::Pending { completed: s.control.completed.load(Ordering::Acquire), total: s.control.total.load(Ordering::Acquire) });
         }
-        let session = self.slots[index].take().unwrap();
-        match session.state { State::Ready(result) => Ok(SessionPoll::Ready(result)), State::Active => unreachable!() }
+        let session = self.slots[index].take().ok_or(SessionError::Unknown)?;
+        match session.state { State::Ready(result) => Ok(SessionPoll::Ready(result)), State::Active => Err(SessionError::Unknown) }
     }
     /// Active cancellation retains the slot until its worker acknowledges it;
     /// an old worker can never update the progress of a reused generation.
     pub fn cancel(&mut self, id: u64, owner: (u64, u64), end_ns: u64) -> Result<(), SessionError> {
         let index = self.index(id, owner, end_ns)?;
-        self.slots[index].as_ref().unwrap().control.cancel();
+        self.slots[index].as_ref().ok_or(SessionError::Unknown)?.control.cancel();
         // Ready payloads are reaped by a worker, never the namespace loop.
         Ok(())
     }
     /// Returns a rejected payload to its caller; never drops it under a lock.
     pub fn finish(&mut self, id: u64, result: Result<T, i32>, now: u64) -> Option<Result<T, i32>> {
-        let Some(index) = self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id)) else { return Some(result); };
-        let s = self.slots[index].as_ref().unwrap();
+        let Some(index) = self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id)) else {
+            return Some(result);
+        };
+        let Some(s) = self.slots[index].as_ref() else {
+            return Some(result);
+        };
         if !matches!(s.state, State::Active) { return Some(result); }
         if now >= s.end_ns || s.control.cancelled() {
             self.slots[index].take(); // Active: owns no payload.
             return Some(result);
         }
-        self.slots[index].as_mut().unwrap().state = State::Ready(result);
-        None
+        if let Some(s) = self.slots[index].as_mut() {
+            s.state = State::Ready(result);
+            None
+        } else {
+            Some(result)
+        }
     }
     /// The earliest lease end after `now` that a worker must act on, or `None`
     /// when no session has a future end to wait for. An active session that is
@@ -104,7 +116,7 @@ impl<T, const N: usize> SnapshotSessions<T, N> {
             if now < s.end_ns && !s.control.cancelled() { continue; }
             s.control.cancel();
             if matches!(s.state, State::Active) { continue; }
-            let s = self.slots[index].take().unwrap();
+            let Some(s) = self.slots[index].take() else { continue; };
             if let State::Ready(result) = s.state { return Some(result); }
         }
         None

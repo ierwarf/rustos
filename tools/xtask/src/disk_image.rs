@@ -329,24 +329,40 @@ fn read_layout(path: &Path) -> Result<Layout> {
     if &header[0..8] != b"EFI PART" {
         bail!("{} has no GPT header", path.display());
     }
-    let header_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+    let le32 = |buf: &[u8], at: usize| -> Result<u32> {
+        let slice = buf
+            .get(at..at + 4)
+            .with_context(|| format!("{} has truncated GPT 32-bit field at {at}", path.display()))?;
+        let array: [u8; 4] = slice
+            .try_into()
+            .with_context(|| format!("{} has invalid GPT 32-bit field width at {at}", path.display()))?;
+        Ok(u32::from_le_bytes(array))
+    };
+    let le64 = |buf: &[u8], at: usize| -> Result<u64> {
+        let slice = buf
+            .get(at..at + 8)
+            .with_context(|| format!("{} has truncated GPT 64-bit field at {at}", path.display()))?;
+        let array: [u8; 8] = slice
+            .try_into()
+            .with_context(|| format!("{} has invalid GPT 64-bit field width at {at}", path.display()))?;
+        Ok(u64::from_le_bytes(array))
+    };
+    let header_len = le32(&header, 12)? as usize;
     if !(92..=512).contains(&header_len) {
         bail!("{} has an invalid GPT header size", path.display());
     }
-    let stored_crc = u32::from_le_bytes(header[16..20].try_into().unwrap());
+    let stored_crc = le32(&header, 16)?;
     let mut crc_input = header[..header_len].to_vec();
     crc_input[16..20].fill(0);
     if gpt_crc32(&crc_input) != stored_crc {
         bail!("{} has a corrupt GPT header CRC", path.display());
     }
-    let le64 = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
-    let le32 = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
-    let alternate_lba = le64(32);
-    let last_usable = le64(48);
-    let entries_lba = le64(72);
-    let entry_count = le32(80);
-    let entry_bytes = le32(84);
-    let entries_crc = le32(88);
+    let alternate_lba = le64(&header, 32)?;
+    let last_usable = le64(&header, 48)?;
+    let entries_lba = le64(&header, 72)?;
+    let entry_count = le32(&header, 80)?;
+    let entry_bytes = le32(&header, 84)?;
+    let entries_crc = le32(&header, 88)?;
     let array_len = u64::from(entry_count) * u64::from(entry_bytes);
     if entry_bytes < 128 || entry_count == 0 || array_len > 1 << 20 {
         bail!("{} has an unsupported GPT entry array", path.display());
@@ -366,15 +382,22 @@ fn read_layout(path: &Path) -> Result<Layout> {
     }
     let mut partitions = Vec::new();
     for entry in entries.chunks_exact(entry_bytes as usize) {
-        let type_guid: [u8; 16] = entry[0..16].try_into().unwrap();
+        let type_guid: [u8; 16] = entry
+            .get(0..16)
+            .and_then(|s| s.try_into().ok())
+            .with_context(|| format!("{} has a truncated GPT type GUID", path.display()))?;
         if type_guid == [0; 16] {
             continue;
         }
-        let start = u64::from_le_bytes(entry[32..40].try_into().unwrap());
-        let end = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+        let start = le64(entry, 32)?;
+        let end = le64(entry, 40)?;
         if start < FIRST_USABLE_LBA || end < start || end > last_usable {
             bail!("{} has a partition outside the usable GPT range", path.display());
         }
+        let guid: [u8; 16] = entry
+            .get(16..32)
+            .and_then(|s| s.try_into().ok())
+            .with_context(|| format!("{} has a truncated GPT partition GUID", path.display()))?;
         let name: Vec<u16> = entry[56..128]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -382,11 +405,11 @@ fn read_layout(path: &Path) -> Result<Layout> {
             .collect();
         partitions.push(Partition {
             type_guid,
-            guid: entry[16..32].try_into().unwrap(),
+            guid,
             start_lba: start,
             blocks: end - start + 1,
             name: String::from_utf16_lossy(&name),
-            attributes: u64::from_le_bytes(entry[48..56].try_into().unwrap()),
+            attributes: le64(entry, 48)?,
         });
     }
     Ok(Layout { partitions })
@@ -762,7 +785,10 @@ pub(crate) fn create_os_disk(output: &Path, system_disk: &Path, c_drive: CDrive,
     }
     let mut temp = temp_beside(output)?;
     let file = temp.as_file_mut();
-    file.set_len(disk_blocks(partitions.last().unwrap().end_lba()) * SECTOR_BYTES)?;
+    let last_partition = partitions
+        .last()
+        .context("OS disk layout must contain at least one partition")?;
+    file.set_len(disk_blocks(last_partition.end_lba()) * SECTOR_BYTES)?;
     copy_range(&source, source_partition.offset(), file, system.offset(), sizes.system_bytes)?;
     if let Some(c) = partitions.get(1) {
         format_fat32(file, c, *b"RUSTOSC    ", u32::from_le_bytes(random_bytes::<4>()?))?;

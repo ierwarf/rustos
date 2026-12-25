@@ -102,7 +102,9 @@ impl Conn {
                     Frame::Incomplete => break,
                     Frame::Invalid => return Err(Close::BadFrame),
                     Frame::Complete(total) => {
-                        let request = wire::decode_request(&rest[..total]);
+                        let Some(request) = wire::decode_request(&rest[..total]) else {
+                            return Err(Close::BadFrame);
+                        };
                         let reply_size = request.reply_size;
                         let reply = handlers::dispatch(ctx, self.pid, tid, &request);
                         // Keep prefix slack bounded even for a connection

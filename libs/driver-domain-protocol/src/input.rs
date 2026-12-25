@@ -369,7 +369,7 @@ impl RustosInputFrame {
     }
 
     pub fn host_session_observation(&self) -> Option<DvmHostSessionObservation> {
-        let epoch = u32::from_be_bytes(self.bytes[8..12].try_into().expect("fixed epoch bytes"));
+        let epoch = u32::from_be_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]]);
         match self.bytes[5] {
             RUSTOS_INPUT_KIND_SESSION_START => Some(DvmHostSessionObservation::Active(epoch)),
             RUSTOS_INPUT_KIND_SESSION_END => Some(DvmHostSessionObservation::Closed(epoch)),

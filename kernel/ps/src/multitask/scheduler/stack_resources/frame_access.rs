@@ -165,8 +165,9 @@ pub(super) fn with_reserved_image<R>(
     f: impl FnOnce(&FrameWriter) -> R,
 ) -> R {
     irq_excluded(|| {
-        let writer = FrameWriter::acquire(slot, None, false, false, None, Some(ticket))
-            .expect("reserved frame construction lacks exact ticket custody");
+        let Some(writer) = FrameWriter::acquire(slot, None, false, false, None, Some(ticket)) else {
+            panic!("scheduler::stack_resources::frame_access: reserved frame construction lacks exact ticket custody (slot={slot})");
+        };
         f(&writer)
     })
 }
@@ -178,8 +179,9 @@ pub(super) fn initialize_reserved_storage(
     f: impl FnOnce(&mut [u8]),
 ) {
     irq_excluded(|| {
-        let mut writer = FrameWriter::acquire(slot, None, false, false, None, Some(ticket))
-            .expect("reserved stack initialization lacks exact ticket custody");
+        let Some(mut writer) = FrameWriter::acquire(slot, None, false, false, None, Some(ticket)) else {
+            panic!("scheduler::stack_resources::frame_access: reserved stack initialization lacks exact ticket custody (slot={slot})");
+        };
         writer.initialize(f);
     })
 }
