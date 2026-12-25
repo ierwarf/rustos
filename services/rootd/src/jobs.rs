@@ -160,6 +160,55 @@ pub(super) fn process_job_in(handle: u64, pid: u64) -> Result<u64, i64> {
     Ok(call(request(JOB_OP_PROCESS_JOB, handle, pid))?.job)
 }
 
+/// Marks (`clear = false`) or clears (`clear = true`) a direct member PID as
+/// critical to the Job behind `handle`. Requires `JOB_RIGHT_SET_CRITICAL`.
+pub(super) fn set_critical(handle: u64, pid: u64, clear: bool) -> Result<(), i64> {
+    use rustos_user_abi::syscall::{JOB_CRITICAL_CLEAR, JOB_OP_SET_CRITICAL};
+    let mut args = request(JOB_OP_SET_CRITICAL, handle, pid);
+    if clear {
+        args.flags = JOB_CRITICAL_CLEAR;
+    }
+    call(args).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Events {
+    pub(super) state: u32,
+    pub(super) events: u32,
+    pub(super) event_seq: u64,
+    pub(super) process_exits: u64,
+    pub(super) empty_events: u64,
+    pub(super) critical_exits: u64,
+    pub(super) high_crossings: u64,
+    pub(super) max_denials: u64,
+}
+
+/// Observes or waits up to `timeout_ms` (0..=60000) for matching `JOB_EVENT_*`
+/// bits after `since_seq`. Requires `JOB_RIGHT_WAIT`.
+pub(super) fn wait_events(
+    handle: u64,
+    mask: u32,
+    since_seq: u64,
+    timeout_ms: u64,
+) -> Result<Events, i64> {
+    use rustos_user_abi::syscall::JOB_OP_WAIT_EVENTS;
+    let mut args = request(JOB_OP_WAIT_EVENTS, handle, 0);
+    args.limit_mask = mask;
+    args.limit_processes = timeout_ms;
+    args.limit_threads = since_seq;
+    let reply = call(args)?;
+    Ok(Events {
+        state: reply.state,
+        events: reply.processes as u32,
+        event_seq: reply.kills,
+        process_exits: reply.remaining,
+        empty_events: reply.children,
+        critical_exits: reply.subtree_processes,
+        high_crossings: reply.usage_memory_pages,
+        max_denials: reply.effective_memory_pages,
+    })
+}
+
 pub(super) fn process_job(pid: u64) -> Result<u64, i64> {
     Ok(call(request(JOB_OP_PROCESS_JOB, JOB_BOOTSTRAP_ROOT_FD, pid))?.job)
 }

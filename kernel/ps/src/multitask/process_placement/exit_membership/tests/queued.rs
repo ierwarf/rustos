@@ -417,3 +417,37 @@ fn concurrent_terminators_and_fault_seal_elect_exactly_one_exit_owner() {
         finish(census);
     });
 }
+
+#[test]
+fn suspended_cell_does_not_head_of_line_starve_a_later_exiting_process() {
+    scheduler::with_two_exec_census_fixtures(ID, ID + 10, |h1, h2| {
+        reset_for_tests();
+        CLAIM_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
+        identity::publish_metadata(SLOT, Some(meta(h1, ID)));
+        identity::publish_metadata(PEER, Some(TaskIdentity {
+            process_handle: Some(h2),
+            process_id: Some(ID + 10),
+            ..meta(h2, ID + 10)
+        }));
+        register_root(h1, SLOT, ID, 3).unwrap();
+        register_root(h2, PEER, ID + 10, 3).unwrap();
+        let r1 = PendingExit::begin(h1, (SLOT, ID)).unwrap().publish(ID, reason());
+        let r2 = PendingExit::begin(h2, (PEER, ID + 10)).unwrap().publish(ID + 10, reason());
+        let (first, _) = claim_next().unwrap();
+        let first_h = first.handle();
+        first.suspend();
+        // Next claim MUST advance past the suspended cell to the other process.
+        let (second, _) = claim_next().unwrap();
+        assert_ne!(second.handle(), first_h, "round-robin must not re-claim suspended cell first");
+        finish(second);
+        let (resumed, _) = claim_next().unwrap();
+        assert_eq!(resumed.handle(), first_h);
+        finish(resumed);
+        assert!(r1.complete() && r2.complete());
+        unregister(h1, SLOT, ID);
+        unregister(h2, PEER, ID + 10);
+        identity::clear(SLOT);
+        identity::clear(PEER);
+        reset_for_tests();
+    });
+}

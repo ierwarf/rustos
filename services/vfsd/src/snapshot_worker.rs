@@ -46,8 +46,9 @@ pub(super) struct CompletedSnapshot {
     pub request: VfsExecutableSnapshotRequest,
 }
 
-static SESSIONS: spin::Mutex<SnapshotSessions<CompletedSnapshot, SNAPSHOT_WORKERS>> =
-    spin::Mutex::new(SnapshotSessions::new());
+static SESSIONS: rustos_svc_runtime::park_mutex::ParkMutex<
+    SnapshotSessions<CompletedSnapshot, SNAPSHOT_WORKERS>,
+> = rustos_svc_runtime::park_mutex::ParkMutex::new(SnapshotSessions::new());
 
 struct SnapshotJobSlot(UnsafeCell<MaybeUninit<SnapshotJob>>);
 

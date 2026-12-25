@@ -1152,3 +1152,38 @@ classes.
 Not measured: the true thread/process need of a browser; the Chrome package
 requests 24 processes and 144 threads as reasoned headroom (see
 `apps/chrome/RUSTOS.package.toml.example`) until a KVM run reports the peak.
+
+### Phases A–E update (2026-12-25)
+
+- **Phase A — default application budgets and retiring-job visibility (`loaderd`):**
+  separated the system process-budget ratio (`PROCESS_BUDGET_PER_THREAD_DIVISOR = 4`)
+  from per-app default shares (`DEFAULT_THREAD_SHARE_DIVISOR = 8`,
+  `DEFAULT_PROCESS_SHARE_DIVISOR = 16`), allowing up to eight unsigned default
+  applications to coexist without exhausting `application-process-budget`.
+  `ApplicationJobs::Child` tracks `retiring_polls` and logs bounded
+  diagnostics (`loaderd: retiring job stuck`) at polls 8, 32, and multiples of 64.
+- **Phase B — critical member, event wait, and exit-driven teardown:**
+  `SYS_RUSTOS_JOB` (ABI v4, wire size unchanged) adds `JOB_OP_SET_CRITICAL = 8`,
+  `JOB_OP_WAIT_EVENTS = 9`, `JOB_CRITICAL_CLEAR = 1`, and event flags
+  `JOB_EVENT_{PROCESS_EXIT,JOB_EMPTY,CRITICAL_EXIT,KILLED,MEMORY_HIGH,MEMORY_MAX,ALL}`.
+  `note_process_exit_status` notifies `job_on_process_exit_locked` under
+  `PROCESS_TABLE` and wakes `RES_JOB_PROCESS` waiters after unlock; a critical
+  member exit transitions the Job to `Killing` and drains up to 16 victims outside
+  `PROCESS_TABLE` via `job_drain_killing_pids` into
+  `terminate_process_once_and_finalize`. `job_wait_events` uses `RES_JOB_PROCESS`
+  epochs with a 10 ms bounded poll when waiting on lock-free `MEMORY_HIGH`/`MEMORY_MAX`.
+- **Phase C — unified `kmem` ceiling and 256-slot slab:**
+  `JOB_SLOTS` and `CHARGE_GROUPS` grew from 64 to 256. `kernel-mm::memory::charge`
+  tracks monotonic `max_events` per group. `kernel-mm::memory::kmem_charge` adds a
+  unified `TOTAL_GROUPS` aggregate across all classes with atomic rollback in
+  `try_charge_chain`, exposed through `JOB_KMEM_CLASS_TOTAL = 9` in
+  `SYS_RUSTOS_JOB_KMEM` and covered by the Loom witness
+  `kmem_total_limit_blocks_cross_class_race_and_rolls_back`.
+- **Phase D — policy shadow comparison:**
+  `kernel/ps/src/multitask/process_table/jobs/policy.rs` adds
+  `job_policy_check_shadow()` and `job_policy_shadow_divergences()` so legacy
+  and `JobPolicy` decisions can be compared without switching authority yet.
+- **Phase E — Win32 mixed Job memory reporting:**
+  `kernel/compat/src/user/syscall/windows/job.rs` now aggregates distinct live
+  kernel Job `usage_memory_pages` in `INFO_EXTENDED_LIMIT` when
+  `job.kernel_job_mixed` is true instead of skipping mixed jobs.

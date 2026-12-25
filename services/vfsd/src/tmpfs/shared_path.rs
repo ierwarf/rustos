@@ -5,7 +5,7 @@
 //!   handles from callers are untrusted and checked before mutation.
 //! - **Lifecycle:** Nodes live from creation until `nlink == 0` and the last
 //!   pin drops; nothing survives a `vfsd` restart.
-//! - **Concurrency:** One `spin::Mutex<State>` serializes all node mutations;
+//! - **Concurrency:** One `ParkMutex<State>` serializes all node mutations;
 //!   no method calls out while holding the lock.
 //! - **Failure:** Exhaustion returns `FsError::NoSpace`; invalid paths or
 //!   unbacked shrunken shared extents fail closed without corrupting state.
@@ -16,12 +16,13 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use storage_core::fs::{FsError, FsMetadata, FsNodeKind, FsSharedBacking, FsVolume};
 
-use super::{SharedFrames, SharedFramesFactory, CHUNK, TMPFS_MAX_FILE_SIZE};
+use super::{SharedFrames, SharedFramesFactory, SharedFramesReader, CHUNK, TMPFS_MAX_FILE_SIZE};
 
 /// Transfer buffer size for materializing and flushing `MAP_SHARED` path
 /// backings. `TMPFS_BLOCK_SIZE` (4 KiB) forces thousands of synchronous
@@ -390,6 +391,48 @@ impl SharedPathStore<(u64, String)> {
     }
 }
 
+/// Detached snapshot of one dirty shared-path entry so `SHARED_PATH_FILES`
+/// is released before any volume metadata, truncate, writeback, or barrier IPC.
+pub struct SharedPathFlushSnapshot {
+    pub reader: Arc<dyn SharedFramesReader>,
+    pub rel_path: String,
+    pub len: u64,
+}
+
+impl<K: Ord + Clone> SharedPathStore<K> {
+    /// Clones a reader snapshot for `key` if the entry exists, is dirty, and
+    /// its backing supports unlocked reading.
+    pub fn snapshot_for_flush(&self, key: &K) -> Option<Result<SharedPathFlushSnapshot, ()>> {
+        let entry = self.entries.get(key)?;
+        if !entry.dirty {
+            return Some(Err(()));
+        }
+        entry.frames.clone_reader().map(|reader| {
+            Ok(SharedPathFlushSnapshot {
+                reader,
+                rel_path: entry.rel_path.clone(),
+                len: entry.len,
+            })
+        })
+    }
+}
+
+/// Flushes a detached [`SharedPathFlushSnapshot`] with no store lock held.
+pub fn flush_shared_snapshot(
+    snapshot: &SharedPathFlushSnapshot,
+    volume: &dyn FsVolume,
+    include_barrier: bool,
+) -> Result<(), FsError> {
+    if volume.capabilities().read_only {
+        return Ok(());
+    }
+    flush_shared_reader_data(&*snapshot.reader, &snapshot.rel_path, snapshot.len, volume)?;
+    if include_barrier {
+        volume.flush()?;
+    }
+    Ok(())
+}
+
 fn flush_shared_entry(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Result<(), FsError> {
     if !entry.dirty || volume.capabilities().read_only {
         return Ok(());
@@ -402,24 +445,49 @@ fn flush_shared_entry_data(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Re
     if !entry.dirty || volume.capabilities().read_only {
         return Ok(());
     }
-    let on_disk_len = volume.metadata(&entry.rel_path)?.len;
-    if entry.len == 0 {
+    flush_shared_reader_data(entry.frames.as_ref(), &entry.rel_path, entry.len, volume)
+}
+
+trait FlushReadable {
+    fn read_chunk(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
+}
+
+impl FlushReadable for dyn SharedFrames + '_ {
+    fn read_chunk(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        self.read_at(offset, out)
+    }
+}
+
+impl FlushReadable for dyn SharedFramesReader + '_ {
+    fn read_chunk(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        self.read_at(offset, out)
+    }
+}
+
+fn flush_shared_reader_data(
+    reader: &(impl FlushReadable + ?Sized),
+    rel_path: &str,
+    len: u64,
+    volume: &dyn FsVolume,
+) -> Result<(), FsError> {
+    let on_disk_len = volume.metadata(rel_path)?.len;
+    if len == 0 {
         if on_disk_len != 0 {
-            volume.truncate(&entry.rel_path, 0)?;
+            volume.truncate(rel_path, 0)?;
         }
         return Ok(());
     }
-    if on_disk_len > entry.len {
-        volume.truncate(&entry.rel_path, entry.len)?;
+    if on_disk_len > len {
+        volume.truncate(rel_path, len)?;
     }
-    let mut heap_buf = (entry.len > CHUNK as u64).then(|| alloc_shared_path_io_buf(entry.len)).flatten();
+    let mut heap_buf = (len > CHUNK as u64).then(|| alloc_shared_path_io_buf(len)).flatten();
     let mut stack_buf = [0u8; CHUNK];
     let buf: &mut [u8] = heap_buf.as_deref_mut().unwrap_or(&mut stack_buf);
     let chunk_len = buf.len();
     let mut offset = 0u64;
-    while offset < entry.len {
-        let want = (entry.len - offset).min(chunk_len as u64) as usize;
-        let n = entry.frames.read_at(offset, &mut buf[..want])?;
+    while offset < len {
+        let want = (len - offset).min(chunk_len as u64) as usize;
+        let n = reader.read_chunk(offset, &mut buf[..want])?;
         if n == 0 || n > want {
             // Unexpected EOF in a known-length frame object is not a
             // successful flush of the requested file contents.
@@ -427,7 +495,7 @@ fn flush_shared_entry_data(entry: &SharedPathEntry, volume: &dyn FsVolume) -> Re
         }
         let mut written = 0usize;
         while written < n {
-            let (w, _) = volume.write_at(&entry.rel_path, offset + written as u64, &buf[written..n])?;
+            let (w, _) = volume.write_at(rel_path, offset + written as u64, &buf[written..n])?;
             if w == 0 {
                 return Err(FsError::Io(storage_core::StorageError::WriteZero));
             }

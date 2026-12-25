@@ -11,7 +11,7 @@
 //!   each shard has its own leaf lock, never held across IPC or user copy.
 
 use alloc::vec::Vec;
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use super::*;
 use rustos_user_abi::syscall as abi;
@@ -203,7 +203,8 @@ impl Shard {
     }
 }
 
-static TABLE: [Mutex<Shard>; SHARDS] = [const { Mutex::new(Shard::new()) }; SHARDS];
+static TABLE: [TrackedSpinLock<Shard, { LockClass::CompatVfsPathCache as u8 }>; SHARDS] =
+    [const { TrackedSpinLock::new(Shard::new()) }; SHARDS];
 
 pub(crate) fn op_is_path_query(op: u16) -> bool {
     matches!(

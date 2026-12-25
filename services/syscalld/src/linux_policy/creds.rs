@@ -24,7 +24,7 @@ use rustos_user_abi::syscall::{
     SYSCALL_OFFLOAD_OP_LINUX_GETEUID, SYSCALL_OFFLOAD_OP_LINUX_GETGID,
     SYSCALL_OFFLOAD_OP_LINUX_GETUID,
 };
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 use crate::errno;
 

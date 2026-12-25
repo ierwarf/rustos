@@ -13,10 +13,18 @@ cargo-fuzz = true
 libfuzzer-sys = "=0.4.13"
 driver-domain-protocol = { path = "../../libs/driver-domain-protocol" }
 rustos-image-admission = { path = "../../libs/rustos-image-admission" }
+rustos-user-abi = { path = "../../libs/rustos-user-abi" }
 
 [[bin]]
 name = "wire_and_image_admission"
 path = "fuzz_targets/wire_and_image_admission.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "job_and_wire_admission"
+path = "fuzz_targets/job_and_wire_admission.rs"
 test = false
 doc = false
 bench = false

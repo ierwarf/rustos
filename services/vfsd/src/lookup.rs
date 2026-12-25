@@ -77,7 +77,7 @@ pub struct Lookup {
     mount_id: u64,
     stamp: MountStamp,
     source: Arc<dyn ReadMapSupport>,
-    ready: spin::Mutex<Option<Prepared>>,
+    ready: rustos_svc_runtime::park_mutex::ParkMutex<Option<Prepared>>,
 }
 
 impl Candidate<'_> {
@@ -98,7 +98,7 @@ impl Candidate<'_> {
             mount_id: mount.id,
             stamp,
             source: mount.read_map_source.clone()?,
-            ready: spin::Mutex::new(None),
+            ready: rustos_svc_runtime::park_mutex::ParkMutex::new(None),
         })
     }
 }

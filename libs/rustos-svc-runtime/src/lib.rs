@@ -14,6 +14,7 @@ mod slot_pool;
 pub mod ipc;
 pub mod notify_wait;
 pub mod pager;
+pub mod park_mutex;
 pub mod provider_client;
 pub mod retry_backoff;
 mod drain_ack;

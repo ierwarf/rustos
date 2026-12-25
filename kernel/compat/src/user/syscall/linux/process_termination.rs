@@ -224,6 +224,16 @@ fn finish_linux_process_termination(process_id: u64, wait_status: i32) {
             rustos_user_abi::syscall::PROCD_SIGCHLD_EVENT_EXIT,
         );
     }
+    // If the exiting process was critical to its Job, `note_process_exit_status`
+    // transitioned that Job to `Killing`. Drain up to 16 remaining members here
+    // outside `PROCESS_TABLE`.
+    let mut kill_pids = [0_u64; 16];
+    let kill_count = multitask::job_drain_killing_pids(&mut kill_pids);
+    for &victim in &kill_pids[..kill_count] {
+        if victim != process_id {
+            let _ = super::terminate_process_once_and_finalize(victim);
+        }
+    }
 }
 
 /// `sealed`: the faulting task already won the scheduler's first-wins terminal

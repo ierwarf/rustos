@@ -126,7 +126,7 @@ impl PageInvalidations {
 
 fn record_page_invalidations(
     seq: &AtomicU64,
-    queue: &spin::Mutex<PageInvalidations>,
+    queue: &rustos_svc_runtime::park_mutex::ParkMutex<PageInvalidations>,
     group: &[BlockWrite<'_>],
     clear_all: bool,
 ) {
@@ -153,7 +153,7 @@ fn record_page_invalidations(
 fn quarantine_uncertain_write_shared(
     uncertain: &AtomicBool,
     seq: &AtomicU64,
-    queue: &spin::Mutex<PageInvalidations>,
+    queue: &rustos_svc_runtime::park_mutex::ParkMutex<PageInvalidations>,
 ) -> StorageError {
     uncertain.store(true, Ordering::Release);
     record_page_invalidations(seq, queue, &[], true);
@@ -179,7 +179,7 @@ pub(super) struct BootBlockDevice {
     uncertain_batch: alloc::sync::Arc<AtomicBool>,
     page_invalidation_seq: alloc::sync::Arc<AtomicU64>,
     observed_invalidation_seq: u64,
-    page_invalidations: alloc::sync::Arc<spin::Mutex<PageInvalidations>>,
+    page_invalidations: alloc::sync::Arc<rustos_svc_runtime::park_mutex::ParkMutex<PageInvalidations>>,
 }
 
 impl BootBlockDevice {
@@ -248,7 +248,7 @@ impl BootBlockDevice {
             uncertain_batch: alloc::sync::Arc::new(AtomicBool::new(false)),
             page_invalidation_seq: alloc::sync::Arc::new(AtomicU64::new(0)),
             observed_invalidation_seq: 0,
-            page_invalidations: alloc::sync::Arc::new(spin::Mutex::new(PageInvalidations::new())),
+            page_invalidations: alloc::sync::Arc::new(rustos_svc_runtime::park_mutex::ParkMutex::new(PageInvalidations::new())),
         };
         if boot && uses_local_cache_proof() {
             let proof = query_cache_proof(info.generation);
@@ -541,7 +541,7 @@ impl BootBlockDevice {
         let mut request_buf = alloc::vec::Vec::new();
         request_buf.try_reserve_exact(write_words).ok()?;
         request_buf.resize(write_words, 0);
-        let request_buf = alloc::sync::Arc::new(spin::Mutex::new((request_buf, 0usize)));
+        let request_buf = alloc::sync::Arc::new(rustos_svc_runtime::park_mutex::ParkMutex::new((request_buf, 0usize)));
         let disk = self.disk;
         let generation = self.generation;
         let block_size = self.block_size;
@@ -610,7 +610,7 @@ impl BlockDevice for BootBlockDevice {
             uncertain_batch: self.uncertain_batch.clone(),
             page_invalidation_seq: alloc::sync::Arc::new(AtomicU64::new(0)),
             observed_invalidation_seq: 0,
-            page_invalidations: alloc::sync::Arc::new(spin::Mutex::new(PageInvalidations::new())),
+            page_invalidations: alloc::sync::Arc::new(rustos_svc_runtime::park_mutex::ParkMutex::new(PageInvalidations::new())),
         }))
     }
 

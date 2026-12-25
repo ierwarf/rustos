@@ -626,11 +626,11 @@ fn cross_shard_port_conflict_reuseaddr_and_ephemeral_uniqueness() {
     let mut close_resp = NetdIpcResponse::default();
     let close1 = NetdIpcRequest { socket_token: udp_rp1, ..NetdIpcRequest::default() };
     assert_eq!(socket_lifecycle::handle_close_in(&cluster, &close1, &mut close_resp), Ok(0));
-    assert_eq!(cluster.flow_routes.read().get(&fk).copied(), Some(rp_shard));
+    assert_eq!(cluster.read_flow_routes().get(&fk).copied(), Some(rp_shard));
 
     let close2 = NetdIpcRequest { socket_token: udp_rp2, ..NetdIpcRequest::default() };
     assert_eq!(socket_lifecycle::handle_close_in(&cluster, &close2, &mut close_resp), Ok(0));
-    assert_eq!(cluster.flow_routes.read().get(&fk).copied(), None);
+    assert_eq!(cluster.read_flow_routes().get(&fk).copied(), None);
 }
 
 #[test]
@@ -764,7 +764,7 @@ fn close_linger_retains_flow_and_port_until_reap_closing() {
             );
         }
     }
-    assert_eq!(cluster.flow_routes.read().get(&flow_key).copied(), None);
+    assert_eq!(cluster.read_flow_routes().get(&flow_key).copied(), None);
     let freed = cluster.ports.with_lock(|ports| {
         !ports.conflict_for(
             libc::IPPROTO_TCP,
@@ -907,7 +907,7 @@ fn cross_shard_poll_batch_and_udp_loopback_plus_error_routing() {
     assert_eq!(remote_ep, IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 2)), 5353));
 
     let target = {
-        let routes = cluster.flow_routes.read();
+        let routes = cluster.read_flow_routes();
         crate::sharding::lookup_packet_in(&routes, 17, local_ep, remote_ep)
     };
     assert_eq!(target, cli_shard);
@@ -948,7 +948,7 @@ fn arp_reply_and_na_frames_mirror_to_all_data_shards() {
     }
 
     // Confirm route_frame_with defaults ARP/unrouted frames to Shard 0.
-    let routes = cluster.flow_routes.read();
+    let routes = cluster.read_flow_routes();
     assert_eq!(route_frame_with(&routes, &arp_reply), 0);
 }
 
@@ -989,4 +989,40 @@ fn global_slot_pool_limits_shared_across_shards() {
     let (u_shard, u_slot) = udp_allocs.pop().unwrap();
     cluster.lock_shard_quiet(u_shard).udp_rx.test_pool_release(u_slot);
     assert_eq!(cluster.lock_shard_quiet(1).udp_rx.test_pool_alloc(), Some(u_slot));
+}
+
+#[test]
+fn with_flow_route_and_shard_rolls_back_route_after_shard_release() {
+    let cluster = ShardCluster::new_for_test(4);
+    assert_eq!(crate::sharding::held_shard_depth(), 0);
+    let fk = FlowKey {
+        proto: 6,
+        local: IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::LOCALHOST), 44001),
+        remote: Some(IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::LOCALHOST), 80)),
+    };
+    let kept = cluster.with_flow_route_and_shard(fk, 2, |_| {
+        assert_eq!(crate::sharding::held_shard_depth(), 1);
+        (11, true)
+    });
+    assert_eq!(kept, 11);
+    assert_eq!(crate::sharding::held_shard_depth(), 0);
+    assert_eq!(cluster.read_flow_routes().get(&fk).copied(), Some(2));
+    let rolled_back = cluster.with_flow_route_and_shard(fk, 3, |_| {
+        assert_eq!(crate::sharding::held_shard_depth(), 1);
+        (22, false)
+    });
+    assert_eq!(rolled_back, 22);
+    assert_eq!(crate::sharding::held_shard_depth(), 0);
+    assert_eq!(cluster.read_flow_routes().get(&fk).copied(), None);
+}
+
+#[test]
+fn shard_guard_tracks_exact_depth_across_acquire_and_drop() {
+    let cluster = ShardCluster::new_for_test(2);
+    assert_eq!(crate::sharding::held_shard_depth(), 0);
+    {
+        let _guard = cluster.lock_shard_quiet(0);
+        assert_eq!(crate::sharding::held_shard_depth(), 1);
+    }
+    assert_eq!(crate::sharding::held_shard_depth(), 0);
 }

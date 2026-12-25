@@ -6,7 +6,7 @@
 # when its closure performs another atomic operation (see lane_lf_concurrency.rs).
 source	lf_charge	lane_lf	0	loom	kernel/mm/src/memory/charge.rs	kernel-mm resident-page charge groups under racing admission, rollback and slot reuse
 source	lf_kmem_charge	lane_lf	0	loom	kernel/mm/src/memory/kmem_charge.rs	hierarchical kernel-object byte charge under racing admission and rollback
-rule	lf_charge	pub const CHARGE_GROUPS: usize = 64;	pub const CHARGE_GROUPS: usize = 3;
+rule	lf_charge	pub const CHARGE_GROUPS: usize = 256;	pub const CHARGE_GROUPS: usize = 3;
 rule	lf_charge	struct Group {	pub struct Group {
 rule	lf_charge	static GROUPS: [Group; CHARGE_GROUPS] = [const { Group::new() }; CHARGE_GROUPS];	pub static GROUPS: crate::ProofTable<[Group; CHARGE_GROUPS]> = crate::ProofTable::new(); pub fn fresh_groups() -> [Group; CHARGE_GROUPS] { core::array::from_fn(|_| Group::new()) }
 rule	lf_charge	GROUPS.get(	GROUPS.table().get(
@@ -14,12 +14,17 @@ rule	lf_kmem_charge	use super::charge::{CHARGE_GROUPS, UNLIMITED};	use super::lf
 rule	lf_kmem_charge	struct Group {	pub struct Group {
 rule	lf_kmem_charge	static GROUPS: [[Group; CHARGE_GROUPS]; CLASSES] =	pub static GROUPS: crate::ProofTable<[[Group; CHARGE_GROUPS]; CLASSES]> = crate::ProofTable::new(); pub fn fresh_groups() -> [[Group; CHARGE_GROUPS]; CLASSES] { core::array::from_fn(|_| core::array::from_fn(|_| Group::new())) } const _UNUSED: () =
 rule	lf_kmem_charge	[const { [const { Group::new() }; CHARGE_GROUPS] }; CLASSES];	();
+rule	lf_kmem_charge	static TOTAL_GROUPS: [Group; CHARGE_GROUPS] = [const { Group::new() }; CHARGE_GROUPS];	pub static TOTAL_GROUPS: crate::ProofTable<[Group; CHARGE_GROUPS]> = crate::ProofTable::new(); pub fn fresh_total_groups() -> [Group; CHARGE_GROUPS] { core::array::from_fn(|_| Group::new()) }
+rule	lf_kmem_charge	TOTAL_GROUPS.get(	TOTAL_GROUPS.table().get(
 rule	lf_kmem_charge	GROUPS.get(	GROUPS.table().get(
+rule	lf_kmem_charge	pub struct SharedMeter(	#[cfg(any())] pub struct SharedMeter(
+rule	lf_kmem_charge	impl SharedMeter {	#[cfg(any())] impl SharedMeter {
 rule	lf_kmem_charge	GROUPS[	GROUPS.table()[
 proof	lf-charge-race	loom	lf_charge	racing_admissions_never_exceed_the_ancestor_limit	two children race for the last page under a limited root: the root is never observed over its limit, exactly one wins, the loser's speculative charge is rolled back
 proof	lf-charge-rollback	loom	lf_charge	rollback_of_a_refused_charge_composes_with_a_concurrent_refund	a refused charge's unconditional rollback and a concurrent charge/refund of the same child never underflow or leave a page behind
 proof	lf-charge-retainer-publication	loom	lf_charge	retainer_release_publishes_the_drained_usage	a reuse check that sees no retainer also sees the drained usage although the counters are relaxed
 proof	lf-kmem-race	loom	lf_kmem_charge	kmem_racing_admissions_never_exceed_the_ancestor_limit	the byte meter admits exactly one racer for the last byte and rolls the loser back
+proof	lf-kmem-total-race	loom	lf_kmem_charge	kmem_total_limit_blocks_cross_class_race_and_rolls_back	cross-class charges racing for the last unified total byte admit exactly one winner and roll back the loser
 proof	lf-kmem-rollback	loom	lf_kmem_charge	kmem_rollback_composes_with_a_concurrent_refund	a refused byte charge never leaves speculative bytes behind against a concurrent forced charge and refund
 source	lf_pin_owner	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/process_table/pin_owner.rs	generation-bound process-object pin, close-before-zero reap and last-release rescan notification
 rule	lf_pin_owner	use super::ProcessHandle;	use crate::ProofProcessHandle as ProcessHandle;

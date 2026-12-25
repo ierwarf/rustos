@@ -16,7 +16,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// `alarm(UINT_MAX)` is clamped like Linux's `INT_MAX` seconds.
@@ -92,7 +92,8 @@ impl AlarmTable {
     }
 }
 
-static ALARMS: Mutex<AlarmTable> = Mutex::new(AlarmTable::new());
+static ALARMS: TrackedSpinLock<AlarmTable, { LockClass::KernelAlarm as u8 }> =
+    TrackedSpinLock::new(AlarmTable::new());
 
 /// `alarm(seconds)` for the process `(pid, process_generation)`.
 pub fn set(pid: u64, process_generation: u32, seconds: u64, now_ns: u64) -> u64 {

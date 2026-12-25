@@ -105,10 +105,15 @@ pub(super) fn register_or_open_named_section(
     create: bool,
 ) -> Result<(u64, u64, u64), u64> {
     let key = normalize_name(raw_name);
-    let mut reg = WIN32_NAMED_SECTIONS.lock();
-    if let Some(existing) = reg.iter().find(|s| s.name == key) {
-        let fd = install_memfd_handle(existing.memfd.reopen())?;
-        return Ok((fd, existing.size, existing.protect));
+    let existing = {
+        let reg = WIN32_NAMED_SECTIONS.lock();
+        reg.iter()
+            .find(|s| s.name == key)
+            .map(|s| (s.memfd.reopen(), s.size, s.protect))
+    };
+    if let Some((memfd, size, protect)) = existing {
+        let fd = install_memfd_handle(memfd)?;
+        return Ok((fd, size, protect));
     }
     if !create {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
@@ -120,14 +125,24 @@ pub(super) fn register_or_open_named_section(
     let memfd = multitask::MemfdHandle::new(key.clone(), false, charge_group);
     let target_size = size.max(PAGE_SIZE);
     let _ = memfd.truncate(target_size as usize);
-    let fd = install_memfd_handle(memfd.reopen())?;
-    reg.push(NamedSectionEntry {
-        name: key,
-        memfd,
-        size: target_size,
-        protect,
-    });
-    Ok((fd, target_size, protect))
+    let (chosen, chosen_size, chosen_protect, dropped_memfd) = {
+        let mut reg = WIN32_NAMED_SECTIONS.lock();
+        if let Some(existing) = reg.iter().find(|s| s.name == key) {
+            (existing.memfd.reopen(), existing.size, existing.protect, Some(memfd))
+        } else {
+            let reopened = memfd.reopen();
+            reg.push(NamedSectionEntry {
+                name: key,
+                memfd,
+                size: target_size,
+                protect,
+            });
+            (reopened, target_size, protect, None)
+        }
+    };
+    drop(dropped_memfd);
+    let fd = install_memfd_handle(chosen)?;
+    Ok((fd, chosen_size, chosen_protect))
 }
 
 pub(super) fn nt_open_section(frame: &SyscallFrame) -> u64 {

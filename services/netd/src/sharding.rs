@@ -484,6 +484,47 @@ pub(super) struct FlowKey {
     pub(super) remote: Option<IpEndpoint>,
 }
 
+#[cfg(any(debug_assertions, test))]
+std::thread_local! {
+    static HELD_SHARD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn enter_shard_guard() {
+    #[cfg(any(debug_assertions, test))]
+    HELD_SHARD_DEPTH.with(|depth| {
+        let cur = depth.get();
+        assert_eq!(cur, 0, "netd lock order violation: attempted to acquire a second ShardState lock");
+        depth.set(cur + 1);
+    });
+}
+
+pub(super) fn leave_shard_guard() {
+    #[cfg(any(debug_assertions, test))]
+    HELD_SHARD_DEPTH.with(|depth| {
+        let cur = depth.get();
+        debug_assert!(cur > 0, "netd shard guard depth underflow");
+        depth.set(cur.saturating_sub(1));
+    });
+}
+
+#[cfg(test)]
+pub(super) fn held_shard_depth() -> usize {
+    HELD_SHARD_DEPTH.with(|depth| depth.get())
+}
+
+pub(super) fn assert_no_shard_held(op: &str) {
+    #[cfg(any(debug_assertions, test))]
+    HELD_SHARD_DEPTH.with(|depth| {
+        assert_eq!(
+            depth.get(),
+            0,
+            "netd lock order violation: {op} called while holding ShardState lock"
+        );
+    });
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = op;
+}
+
 pub(super) struct FlowRouteTable {
     routes: RwLock<HashMap<FlowKey, usize>>,
 }
@@ -496,15 +537,18 @@ impl FlowRouteTable {
     }
 
     pub(super) fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<FlowKey, usize>> {
+        assert_no_shard_held("FlowRouteTable::read");
         self.routes.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn insert(&self, key: FlowKey, shard_id: usize) {
+        assert_no_shard_held("FlowRouteTable::insert");
         let mut routes = self.routes.write().unwrap_or_else(PoisonError::into_inner);
         routes.insert(key, shard_id);
     }
 
     pub(super) fn remove(&self, key: &FlowKey) {
+        assert_no_shard_held("FlowRouteTable::remove");
         let mut routes = self.routes.write().unwrap_or_else(PoisonError::into_inner);
         routes.remove(key);
     }
@@ -975,6 +1019,7 @@ impl PostUnlockWork {
             });
         }
         if !self.retired_flows.is_empty() {
+            assert_no_shard_held("FlowRouteTable::remove_batch");
             let mut routes = cluster
                 .flow_routes
                 .routes
@@ -1145,7 +1190,7 @@ pub(super) struct ShardCluster {
     pub(super) shards: Vec<NetShard>,
     pub(super) directory: SocketDirectory,
     pub(super) ports: PortRegistry,
-    pub(super) flow_routes: FlowRouteTable,
+    flow_routes: FlowRouteTable,
     pub(super) pending_retires: PendingRetirements,
     pub(super) ext_tx_queue: Mutex<VecDeque<ExternalTxFrame>>,
     pub(super) udp_pool: Arc<udp_rx::SlotPool>,
@@ -1222,7 +1267,58 @@ impl ShardCluster {
         self.shards.len()
     }
 
+    /// Reads the flow-route table outside any `ShardState` lock.
+    pub(super) fn read_flow_routes(&self) -> std::sync::RwLockReadGuard<'_, HashMap<FlowKey, usize>> {
+        self.flow_routes.read()
+    }
+
+    /// Inserts a flow route outside any `ShardState` lock.
+    pub(super) fn insert_flow_route(&self, key: FlowKey, shard_id: usize) {
+        self.flow_routes.insert(key, shard_id);
+    }
+
+    /// Removes a flow route outside any `ShardState` lock.
+    pub(super) fn remove_flow_route(&self, key: &FlowKey) {
+        self.flow_routes.remove(key);
+    }
+
+    /// Ordered `FlowRouteTable -> ShardState` helper with automatic rollback:
+    /// publishes `key -> shard_id` before locking `shard_id`, runs `f`, drops
+    /// the shard guard FIRST, and removes `key` if `f` returns `keep == false`.
+    pub(super) fn with_flow_route_and_shard<R>(
+        &self,
+        key: FlowKey,
+        shard_id: usize,
+        f: impl FnOnce(&mut NetStateGuard<'_>) -> (R, bool),
+    ) -> R {
+        self.flow_routes.insert(key, shard_id);
+        let (result, keep) = {
+            let mut guard = self.lock_shard(shard_id);
+            f(&mut guard)
+        };
+        if !keep {
+            self.flow_routes.remove(&key);
+        }
+        result
+    }
+
+    /// Same as [`Self::with_flow_route_and_shard`] when route registration is
+    /// conditional.
+    pub(super) fn with_optional_flow_route_and_shard<R>(
+        &self,
+        key: Option<FlowKey>,
+        shard_id: usize,
+        f: impl FnOnce(&mut NetStateGuard<'_>) -> (R, bool),
+    ) -> R {
+        if let Some(fk) = key {
+            return self.with_flow_route_and_shard(fk, shard_id, f);
+        }
+        let mut guard = self.lock_shard(shard_id);
+        f(&mut guard).0
+    }
+
     pub(super) fn lock_shard<'a>(&'a self, shard_id: usize) -> NetStateGuard<'a> {
+        assert_no_shard_held("ShardCluster::lock_shard");
         let idx = shard_id.min(self.shards.len() - 1);
         match self.shards[idx].state.lock() {
             Ok(guard) => NetStateGuard::new_for_cluster(guard, self, idx, true),
@@ -1234,6 +1330,7 @@ impl ShardCluster {
     }
 
     pub(super) fn lock_shard_quiet<'a>(&'a self, shard_id: usize) -> NetStateGuard<'a> {
+        assert_no_shard_held("ShardCluster::lock_shard_quiet");
         let idx = shard_id.min(self.shards.len() - 1);
         match self.shards[idx].state.lock() {
             Ok(guard) => NetStateGuard::new_for_cluster(guard, self, idx, false),

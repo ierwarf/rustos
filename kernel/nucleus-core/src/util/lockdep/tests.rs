@@ -33,12 +33,12 @@ fn an_empty_occupancy_word_visits_nothing() {
 
 #[test]
 fn dependency_walk_detects_transitive_cycle_edge() {
-    let mut rows = [0_u64; 64];
-    rows[1] = 1 << 2;
-    rows[2] = 1 << 3;
+    let mut rows = [super::dependency_graph::ClassBits::EMPTY; 128];
+    rows[1].insert(2);
+    rows[2].insert(3);
     assert!(graph_reaches(1, 3, |node| rows[node]));
     assert!(!graph_reaches(3, 1, |node| rows[node]));
-    rows[3] = 1 << 1;
+    rows[3].insert(1);
     assert!(graph_reaches(3, 2, |node| rows[node]));
 }
 

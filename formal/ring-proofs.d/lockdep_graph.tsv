@@ -5,6 +5,8 @@
 source	lockdep_graph	lane_lockdep_graph	0	kani,loom,shuttle	kernel/nucleus-core/src/util/lockdep/dependency_graph.rs	lockdep edge admission: SeqCst insert-then-search, validated-edge cache, IRQ classification publication
 rule	lockdep_graph	#[cfg(rustos_boot_image)]	#[cfg(any())]
 rule	lockdep_graph	#[cfg(any(rustos_boot_image, test))]	#[cfg(all())]
+rule	lockdep_graph	pub(super) const fn new() -> Self {	pub fn new() -> Self {
+rule	lockdep_graph	Self([const { AtomicU64::new(0) }; BIT_WORDS])	Self(core::array::from_fn(|_| AtomicU64::new(0)))
 rule	lockdep_graph	pub(super)	pub
 rule	lockdep_graph	fn publish_irq_usage	pub fn publish_irq_usage
 proof	lockdep-edge-cycle-detected	shuttle	lockdep_graph	lockdep_opposite_edges_cannot_both_be_admitted	two CPUs admitting A->B and B->A concurrently: at least one reports Cycle (no false negative)

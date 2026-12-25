@@ -1,0 +1,15 @@
+C ChargeRetainerReleaseUsage
+"An object uncharge updates usage before AcqRel fetch_sub(1) on retainers; a reuse check observing retainers==0 via Acquire must see the drained usage"
+{ retainers=1; usage=1; }
+
+P0(atomic_int *retainers, atomic_int *usage) {
+    atomic_store_explicit(usage, 0, memory_order_relaxed);
+    int prev = atomic_fetch_sub_explicit(retainers, 1, memory_order_acq_rel);
+}
+
+P1(atomic_int *retainers, atomic_int *usage) {
+    int r = atomic_load_explicit(retainers, memory_order_acquire);
+    int u = atomic_load_explicit(usage, memory_order_relaxed);
+}
+
+exists (1:r=0 /\ 1:u=1)

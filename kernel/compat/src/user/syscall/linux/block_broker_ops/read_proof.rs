@@ -38,7 +38,10 @@ impl State {
     }
 }
 
-static PROOF: spin::Mutex<State> = spin::Mutex::new(State::new());
+static PROOF: nucleus_core::util::lockdep::TrackedSpinLock<
+    State,
+    { nucleus_core::util::lockdep::LockClass::CompatBlockReadProof as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(State::new());
 /// The live `(epoch, generation, serial)` of `PROOF.ready` (all zero when none), published under a
 /// seqlock by `change` and read lock-free by `verify_live_clean_cache`
 /// (`formal/ring-proofs.d/compat_read_proof_live.tsv`).

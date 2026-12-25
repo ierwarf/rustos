@@ -17,7 +17,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use super::super::{linux_abi, multitask, LINUX_EEXIST, LINUX_EINVAL, LINUX_ENOSPC};
 
@@ -32,7 +32,8 @@ static WATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 static INSTANCE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static EVENT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static NEXT_COOKIE: AtomicU32 = AtomicU32::new(1);
-static TABLE: Mutex<Option<InotifyTable>> = Mutex::new(None);
+static TABLE: TrackedSpinLock<Option<InotifyTable>, { LockClass::CompatKernelVfsInotify as u8 }> =
+    TrackedSpinLock::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct InstanceKey {
@@ -489,10 +490,15 @@ pub fn drain_events(epoch: u64, remote_id: u64, out: &mut [u8]) -> Result<Option
         return Ok(None);
     };
     let Some(first) = inst.events.front() else {
-        if inst.watches.is_empty() {
-            table.instances.remove(&key);
+        let removed = if inst.watches.is_empty() {
+            let inst = table.instances.remove(&key);
             INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
-        }
+            inst
+        } else {
+            None
+        };
+        drop(guard);
+        drop(removed);
         return Ok(None);
     };
     let first_len = first.wire_len();

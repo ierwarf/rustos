@@ -15,6 +15,7 @@
 //!   `process-address-space-lifecycle`, `syscall-simd-lifecycle`, and
 //!   `user-memory-access`.
 pub use crate::multitask::{
+    SleepGuard, SleepLock,
     adopt_ipc_register_simd, begin_ipc_register_simd, IpcRegisterSimdGuard,
     activate_suspended_user_task, activate_suspended_user_tasks,
     activate_suspended_user_tasks_with_commit, arm_block_current_task,
@@ -208,14 +209,16 @@ pub use crate::multitask::{
     job_create_strict_child,
     job_exec_memory_policy, job_info, job_is_within,
     job_kill_begin, job_set_limits, JobLimits, LimitMask, LIMIT_UNSET,
+    job_drain_killing_pids, job_events_info, job_set_critical, job_wait_events, JobEventsInfo,
     job_session_info, job_set_session_limit, job_charge_client_session,
     job_release_client_session, JobSessionInfo,
     job_memory_qos, job_set_memory_qos, JobMemoryQos,
-    job_kmem_class_info, job_kmem_info, job_set_kmem_class_limit, job_set_kmem_process_limit, JobKmemInfo,
+    job_kmem_class_info, job_kmem_info, job_kmem_total_info, job_set_kmem_class_limit, job_set_kmem_process_limit, job_set_kmem_total_limit, JobKmemInfo,
     acknowledge_vfs_description, reserve_vfs_description_slots, transact_vfs_description,
     DescriptionError, job_charge_client_session_token, job_release_client_session_token,
     job_drain_client_session_tokens,
-    job_policy_allows, job_policy_info, job_policy_info_for_process, job_set_policy, JobPolicy, JobPolicyInfo,
+    job_policy_allows, job_policy_check_shadow, job_policy_info, job_policy_info_for_process,
+    job_policy_shadow_divergences, job_set_policy, JobPolicy, JobPolicyInfo,
     job_subtree_contains_process,
     process_job, JobError, JobId, JobInfo, JobState, ROOT_JOB,
 };

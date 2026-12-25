@@ -374,7 +374,7 @@ fn bind_cluster_loop<'a>(
             flow_route,
         } => {
             if let Some((owner_shard, fk)) = flow_route {
-                cluster.flow_routes.insert(fk, owner_shard);
+                cluster.insert_flow_route(fk, owner_shard);
             }
             if let Some((owner_shard, port)) = attach_udp {
                 let mut state = cluster.lock_shard(owner_shard);
@@ -390,18 +390,20 @@ fn bind_cluster_loop<'a>(
             local,
         } => {
             let migrated = cluster.directory.with_write(|dir| {
-                let mut target = cluster.lock_shard(target_shard);
-                let Some(stack) = target.inet.as_mut() else {
-                    return Err(libc::ENODEV);
-                };
-                let new_h = stack.sockets.add(udp_sock);
-                inet_sock.transport = InetTransport::Udp(new_h);
-                target.inet_sockets.insert(token, inet_sock);
-                target.add_local_flow(flow_key);
-                target.suppress_local_work_wake();
-                cluster.flow_routes.insert(flow_key, target_shard);
-                dir.set_inet_shard(token, target_shard);
-                Ok(())
+                // Insert route before locking the shard and roll back after
+                // dropping the shard guard if the stack is unavailable.
+                cluster.with_flow_route_and_shard(flow_key, target_shard, |target| {
+                    let Some(stack) = target.inet.as_mut() else {
+                        return (Err(libc::ENODEV), false);
+                    };
+                    let new_h = stack.sockets.add(udp_sock);
+                    inet_sock.transport = InetTransport::Udp(new_h);
+                    target.inet_sockets.insert(token, inet_sock);
+                    target.add_local_flow(flow_key);
+                    target.suppress_local_work_wake();
+                    dir.set_inet_shard(token, target_shard);
+                    (Ok(()), true)
+                })
             });
             migrated?;
             // Run broker attach and local-route syscalls outside `directory.write`

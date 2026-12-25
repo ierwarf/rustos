@@ -4,7 +4,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use super::super::{multitask, LINUX_EAGAIN, LINUX_EINTR, LINUX_EINVAL, LINUX_EOVERFLOW};
 
@@ -69,9 +69,10 @@ struct KernelVfsLockTable {
     nodes: BTreeMap<(u64, u64), NodeLockState>,
 }
 
-static LOCK_TABLE: Mutex<KernelVfsLockTable> = Mutex::new(KernelVfsLockTable {
-    nodes: BTreeMap::new(),
-});
+static LOCK_TABLE: TrackedSpinLock<KernelVfsLockTable, { LockClass::CompatKernelVfsLocks as u8 }> =
+    TrackedSpinLock::new(KernelVfsLockTable {
+        nodes: BTreeMap::new(),
+    });
 static ACTIVE_LOCK_NODES: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]

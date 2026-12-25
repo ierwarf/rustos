@@ -180,9 +180,11 @@ static GPU_SLOTS: [GpuSlot; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
     [const { GpuSlot::new() }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 /// Kernel PRIME buffer holds retained for each submitted GPU slot so the DVM
 /// never loses custody of external virgl textures before frame completion.
-static GPU_SLOT_PRIME_HOLDS: [spin::Mutex<Vec<VirtgpuPrimeCapability>>;
-    DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
-    [const { spin::Mutex::new(Vec::new()) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
+static GPU_SLOT_PRIME_HOLDS: [nucleus_core::util::lockdep::TrackedSpinLock<
+    Vec<VirtgpuPrimeCapability>,
+    { nucleus_core::util::lockdep::LockClass::DvmDisplayPrimeHold as u8 },
+>; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize] =
+    [const { nucleus_core::util::lockdep::TrackedSpinLock::new(Vec::new()) }; DVM_GPU_RENDER_MAX_IN_FLIGHT as usize];
 /// Last invitation or recovery doorbell time for each submitted slot. The
 /// DVM consumes invitations idempotently by sequence. Recovery is based on
 /// elapsed time, not on how often callers happen to query the completion.
@@ -571,7 +573,8 @@ pub(crate) fn try_submit_gpu_atlas(
         submit_value: header.submit_value,
     });
     if !prime_holds.is_empty() {
-        *GPU_SLOT_PRIME_HOLDS[slot].lock() = prime_holds;
+        let replaced = core::mem::replace(&mut *GPU_SLOT_PRIME_HOLDS[slot].lock(), prime_holds);
+        drop(replaced);
     }
     // ORDERING: the AcqRel CAS is the final slot publication and follows all
     // payload/context Release stores under the still-live epoch claim.

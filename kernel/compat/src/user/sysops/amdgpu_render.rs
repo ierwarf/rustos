@@ -103,7 +103,10 @@ impl Inner {
 pub(crate) struct RenderFile {
     context: u32,
     busy: AtomicBool,
-    inner: spin::Mutex<Inner>,
+    inner: nucleus_core::util::lockdep::TrackedSpinLock<
+        Inner,
+        { nucleus_core::util::lockdep::LockClass::CompatGpuRenderState as u8 },
+    >,
 }
 
 impl RenderFile {
@@ -111,7 +114,7 @@ impl RenderFile {
         Self {
             context,
             busy: AtomicBool::new(false),
-            inner: spin::Mutex::new(Inner {
+            inner: nucleus_core::util::lockdep::TrackedSpinLock::new(Inner {
                 context_created: false,
                 lost: context == 0,
                 faulted: false,

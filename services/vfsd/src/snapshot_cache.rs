@@ -11,7 +11,7 @@
 //! - **Lifecycle:** Registered after an immutable-volume executable snapshot is
 //!   sealed and committed; invalidated and closed on mount-generation change,
 //!   DVM storage-epoch change, or replacement by a newer snapshot.
-//! - **Concurrency:** Protected by a leaf `spin::Mutex` that never acquires
+//! - **Concurrency:** Protected by a leaf `ParkMutex` that never acquires
 //!   `VFS_STORAGE`. `F_DUPFD_CLOEXEC` runs under the leaf lock so eviction
 //!   cannot close the fd mid-dup; all `SYS_CLOSE` and `SYS_PREAD64` syscalls
 //!   run outside the lock.
@@ -247,8 +247,8 @@ impl Drop for CachedSnapshotFd {
     }
 }
 
-static SEALED_SNAPSHOT_CACHE: spin::Mutex<SnapshotCacheSlot> =
-    spin::Mutex::new(SnapshotCacheSlot::new());
+static SEALED_SNAPSHOT_CACHE: rustos_svc_runtime::park_mutex::ParkMutex<SnapshotCacheSlot> =
+    rustos_svc_runtime::park_mutex::ParkMutex::new(SnapshotCacheSlot::new());
 
 /// Registers a newly completed sealed immutable-volume executable snapshot.
 ///

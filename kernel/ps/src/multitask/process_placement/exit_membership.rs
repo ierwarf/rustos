@@ -201,87 +201,118 @@ pub(in crate::multitask) fn snapshot_members(
     })
 }
 
-pub(in crate::multitask) fn claim_next() -> Option<(ExitMembership, Reason)> {
-    for cell in CELLS.iter() {
-        let candidate = cell.with(|s| {
-            let r = s.exit?;
-            if !r.claim_ready(s) {
-                return None;
-            }
-            let Some(handle) = s.handle else {
-                panic!("process_placement::exit_membership: queued exit lost process generation (nonce={})", r.nonce);
+static CLAIM_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn try_claim_cell(cell: &Cell) -> Option<(ExitMembership, Reason)> {
+    let candidate = cell.with(|s| {
+        let r = s.exit?;
+        if !r.claim_ready(s) {
+            return None;
+        }
+        let Some(handle) = s.handle else {
+            panic!("process_placement::exit_membership: queued exit lost process generation (nonce={})", r.nonce);
+        };
+        let Some(work) = s.exit_work.as_ref() else {
+            panic!("process_placement::exit_membership: queued exit lost durable process custody (handle={handle:?}, nonce={})", r.nonce);
+        };
+        assert!(
+            s.exit_nonce == r.nonce && work.nonce == r.nonce && work.process.handle() == handle,
+            "queued exit lost exact row owner"
+        );
+        Some((handle, work.process_id, r.nonce))
+    });
+    let (handle, process_id, nonce) = candidate?;
+    // No Class55 leaf spans the process-table command or its diagnostic.
+    // The physical exact-generation pin excludes row/PID reuse during it.
+    let _process = process_table::pin_owner::pin(handle)?;
+    if process_table::mark_process_exiting_for_handle(handle, process_id).is_none() {
+        return None;
+    }
+    cell.with(|s| {
+        let r = s.exit?;
+        if s.handle != Some(handle)
+            || s.exit_nonce != nonce
+            || r.nonce != nonce
+            || !r.claim_ready(s)
+        {
+            return None;
+        }
+        let Some(Work {
+            process,
+            process_id,
+            reason,
+            captured,
+            ..
+        }) = s.exit_work.take() else {
+            panic!("process_placement::exit_membership: queued exit work vanished (handle={handle:?}, nonce={nonce})");
+        };
+        let Captured { members, effects } = captured.unwrap_or_else(|| {
+            let Some(mut members) = s.spare_exit.take() else {
+                panic!("process_placement::exit_membership: exit snapshot buffer missing (handle={handle:?}, nonce={nonce})");
             };
-            let Some(work) = s.exit_work.as_ref() else {
-                panic!("process_placement::exit_membership: queued exit lost durable process custody (handle={handle:?}, nonce={})", r.nonce);
-            };
+            members.clear();
             assert!(
-                s.exit_nonce == r.nonce && work.nonce == r.nonce && work.process.handle() == handle,
-                "queued exit lost exact row owner"
+                members.capacity() >= s.rows.len(),
+                "exit snapshot buffer smaller than live rows"
             );
-            Some((handle, work.process_id, r.nonce))
+            for row in &s.rows {
+                members.push(row.member);
+            }
+            assert!(!members.is_empty(), "queued exit lost complete stopped membership");
+            Captured { members, effects: false }
         });
-        let Some((handle, process_id, nonce)) = candidate else {
-            continue;
+        let Some(exit) = s.exit.as_mut() else {
+            panic!("process_placement::exit_membership: exit record vanished on claim (handle={handle:?}, nonce={nonce})");
         };
-        // No Class55 leaf spans the process-table command or its diagnostic.
-        // The physical exact-generation pin excludes row/PID reuse during it.
-        let Some(_process) = process_table::pin_owner::pin(handle) else {
-            continue;
-        };
-        if process_table::mark_process_exiting_for_handle(handle, process_id).is_none() {
+        exit.phase = if effects { Phase::Effects } else { Phase::Reserved };
+        Some((
+            ExitMembership {
+                handle,
+                nonce,
+                members,
+                effects,
+                live: true,
+                _process: Some(process),
+                queued_reason: Some((process_id, reason)),
+            },
+            reason,
+        ))
+    })
+}
+
+pub(in crate::multitask) fn claim_next() -> Option<(ExitMembership, Reason)> {
+    // Round-robin across published cells so a `Suspended` census waiting on a
+    // busy/in-flight sibling cannot head-of-line starve later exiting processes.
+    let start = CLAIM_CURSOR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut count = 0usize;
+    let mut deferred_prefix: Option<&Cell> = None;
+    for (idx, cell) in CELLS.iter().enumerate() {
+        count = idx + 1;
+        let ready = cell.with(|s| s.exit.is_some_and(|r| r.claim_ready(s)));
+        if !ready {
             continue;
         }
-        if let Some(claim) = cell.with(|s| {
-            let r = s.exit?;
-            if s.handle != Some(handle)
-                || s.exit_nonce != nonce
-                || r.nonce != nonce
-                || !r.claim_ready(s)
-            {
-                return None;
+        if idx >= start {
+            if let Some(claim) = try_claim_cell(cell) {
+                CLAIM_CURSOR.store(idx + 1, core::sync::atomic::Ordering::Relaxed);
+                return Some(claim);
             }
-            let Some(Work {
-                process,
-                process_id,
-                reason,
-                captured,
-                ..
-            }) = s.exit_work.take() else {
-                panic!("process_placement::exit_membership: queued exit work vanished (handle={handle:?}, nonce={nonce})");
-            };
-            let Captured { members, effects } = captured.unwrap_or_else(|| {
-                let Some(mut members) = s.spare_exit.take() else {
-                    panic!("process_placement::exit_membership: exit snapshot buffer missing (handle={handle:?}, nonce={nonce})");
-                };
-                members.clear();
-                assert!(
-                    members.capacity() >= s.rows.len(),
-                    "exit snapshot buffer smaller than live rows"
-                );
-                for row in &s.rows {
-                    members.push(row.member);
-                }
-                assert!(!members.is_empty(), "queued exit lost complete stopped membership");
-                Captured { members, effects: false }
-            });
-            let Some(exit) = s.exit.as_mut() else {
-                panic!("process_placement::exit_membership: exit record vanished on claim (handle={handle:?}, nonce={nonce})");
-            };
-            exit.phase = if effects { Phase::Effects } else { Phase::Reserved };
-            Some((
-                ExitMembership {
-                    handle,
-                    nonce,
-                    members,
-                    effects,
-                    live: true,
-                    _process: Some(process),
-                    queued_reason: Some((process_id, reason)),
-                },
-                reason,
-            ))
-        }) {
-            return Some(claim);
+        } else if deferred_prefix.is_none() {
+            deferred_prefix = Some(cell);
+        }
+    }
+    if count != 0 && start >= count {
+        CLAIM_CURSOR.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    if deferred_prefix.is_some() {
+        for (idx, cell) in CELLS.iter().enumerate() {
+            if idx >= start {
+                break;
+            }
+            if let Some(claim) = try_claim_cell(cell) {
+                CLAIM_CURSOR.store(idx + 1, core::sync::atomic::Ordering::Relaxed);
+                return Some(claim);
+            }
         }
     }
     None

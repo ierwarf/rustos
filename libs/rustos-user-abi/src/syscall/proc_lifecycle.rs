@@ -251,6 +251,33 @@ pub const JOB_OP_OPEN_SUBTREE: u16 = 6;
 /// Sets counted limits (processes, threads) on the handle's job. Input
 /// `limit_mask` selects the dimensions; `JOB_LIMIT_UNSET` means inherit.
 pub const JOB_OP_SET_LIMITS: u16 = 7;
+/// Marks (flags=0) or clears (flags=JOB_CRITICAL_CLEAR) a direct member PID as
+/// critical to this Job. When a critical member terminates, the Job enters
+/// `Killing` and publishes `JOB_EVENT_CRITICAL_EXIT` to itself and ancestors.
+/// Requires `JOB_RIGHT_SET_CRITICAL`.
+pub const JOB_OP_SET_CRITICAL: u16 = 8;
+/// Observes or waits for monotonic Job lifecycle/pressure events.
+/// Inputs: `limit_mask` = event bits of interest (`JOB_EVENT_*`),
+/// `limit_processes` = timeout_ms (`0..=60000`), `limit_threads` = last seen
+/// `event_seq` (`0` returns immediately with current pending state).
+/// Outputs: `state`, `processes` = pending event bits, `kills` = current
+/// `event_seq`, `remaining` = process exits, `children` = job empty events,
+/// `subtree_processes` = critical exits, `usage_memory_pages` = high crossings,
+/// `effective_memory_pages` = max denials. Requires `JOB_RIGHT_WAIT`.
+pub const JOB_OP_WAIT_EVENTS: u16 = 9;
+pub const JOB_CRITICAL_CLEAR: u32 = 1;
+pub const JOB_EVENT_PROCESS_EXIT: u32 = 1 << 0;
+pub const JOB_EVENT_JOB_EMPTY: u32 = 1 << 1;
+pub const JOB_EVENT_CRITICAL_EXIT: u32 = 1 << 2;
+pub const JOB_EVENT_KILLED: u32 = 1 << 3;
+pub const JOB_EVENT_MEMORY_HIGH: u32 = 1 << 4;
+pub const JOB_EVENT_MEMORY_MAX: u32 = 1 << 5;
+pub const JOB_EVENT_ALL: u32 = JOB_EVENT_PROCESS_EXIT
+    | JOB_EVENT_JOB_EMPTY
+    | JOB_EVENT_CRITICAL_EXIT
+    | JOB_EVENT_KILLED
+    | JOB_EVENT_MEMORY_HIGH
+    | JOB_EVENT_MEMORY_MAX;
 pub const JOB_LIMIT_PROCESSES: u32 = 1 << 0;
 pub const JOB_LIMIT_THREADS: u32 = 1 << 1;
 /// Resident user data pages (4 KiB) of the job and its descendants.
@@ -321,6 +348,8 @@ pub const JOB_KMEM_CLASS_IPC_MESSAGE: u32 = 6;
 pub const JOB_KMEM_CLASS_DEVICE_BUFFER: u32 = 7;
 /// Library-cache registry heap, billed to the owning (pager) service Job.
 pub const JOB_KMEM_CLASS_LIBRARY_OBJECT: u32 = 8;
+/// Unified aggregate limit/usage across all kernel-object classes (`kmem.max_bytes`).
+pub const JOB_KMEM_CLASS_TOTAL: u32 = 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

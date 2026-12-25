@@ -18,8 +18,9 @@
 //!   + kernel_stack_bytes`) is bounded at half of physical RAM (`ram_bytes / 2`)
 //!   and capped below the directory ceiling; application process budget is a
 //!   quarter of that thread budget (`max_process_slots` upper-bounded); default
-//!   thread/process shares take `1/4` of those budgets and `1/2` of physical RAM
-//!   per process. No artificial 512-thread per-process ceiling exists.
+//!   thread/process shares take `1/8` and `1/16` of those budgets (via
+//!   `PROCESS_BUDGET_PER_THREAD_DIVISOR = 4`, `DEFAULT_THREAD_SHARE_DIVISOR = 8`,
+//!   `DEFAULT_PROCESS_SHARE_DIVISOR = 16`) and `1/2` of physical RAM per process. No artificial 512-thread per-process ceiling exists.
 //! - **Sum-of-grants invariant:** committed threads across live application
 //!   Jobs never exceed `application_thread_budget()`, nor `reservable_slots()`
 //!   backed by free RAM and free directory slots.
@@ -43,12 +44,16 @@ const EIO: i32 = 5;
 
 // ---- Default ratios (policy) -------------------------------------------------
 
+/// System ratio converting the application thread budget into the application
+/// process budget (`application_thread_budget / 4`, capped at `max_process_slots`).
+pub const PROCESS_BUDGET_PER_THREAD_DIVISOR: u64 = 4;
 /// An application that declares no thread need gets this fraction of the
-/// application thread budget (a quarter).
-pub const DEFAULT_THREAD_SHARE_DIVISOR: u64 = 4;
+/// application thread budget (one eighth, so up to eight default apps fit).
+pub const DEFAULT_THREAD_SHARE_DIVISOR: u64 = 8;
 /// An application that declares no process need gets this fraction of the
-/// application process budget (a quarter).
-pub const DEFAULT_PROCESS_SHARE_DIVISOR: u64 = 4;
+/// application process budget (one sixteenth, e.g. ~184 processes on 6 GiB RAM
+/// instead of locking 738 for a single browser/chat app).
+pub const DEFAULT_PROCESS_SHARE_DIVISOR: u64 = 16;
 /// An application that declares no memory need may resident-map this fraction of
 /// physical memory per process (a half). A ceiling, not a reservation.
 pub const DEFAULT_PROCESS_MEMORY_DIVISOR: u64 = 2;
@@ -160,7 +165,7 @@ impl Machine {
 
     /// Process slots applications may hold between them.
     pub fn process_budget(&self) -> u64 {
-        (self.application_thread_budget() / DEFAULT_THREAD_SHARE_DIVISOR)
+        (self.application_thread_budget() / PROCESS_BUDGET_PER_THREAD_DIVISOR)
             .min(self.max_process_slots)
             .max(1)
     }
@@ -489,17 +494,18 @@ mod tests {
 
     #[test]
     fn defaults_derive_from_ring3_policy_and_observed_ram() {
-        // 128 MiB -> thread budget 256, process budget 64. Default is 1/4 each.
+        // 128 MiB -> thread budget 256, process budget 64.
+        // Defaults are 1/8 threads (32) and 1/16 processes (4).
         let narrow = grant(&machine(16384, 0, 128), &NOTHING, &ApplicationRequest::NONE).unwrap();
         assert_eq!(
             narrow,
-            Grant { processes: 16, threads: 64, memory_pages_per_process: 64 * MIB / PAGE_BYTES }
+            Grant { processes: 4, threads: 32, memory_pages_per_process: 64 * MIB / PAGE_BYTES }
         );
-        // 512 MiB -> thread budget 1024, process budget 256.
+        // 512 MiB -> thread budget 1024, process budget 256 -> defaults 16 processes, 128 threads.
         let wide = grant(&machine(16384, 0, 512), &NOTHING, &ApplicationRequest::NONE).unwrap();
         assert_eq!(
             wide,
-            Grant { processes: 64, threads: 256, memory_pages_per_process: 256 * MIB / PAGE_BYTES }
+            Grant { processes: 16, threads: 128, memory_pages_per_process: 256 * MIB / PAGE_BYTES }
         );
         // Tiny machine still yields usable non-zero defaults.
         let tiny = grant(&machine(8, 0, 4), &NOTHING, &ApplicationRequest::NONE).unwrap();
@@ -507,12 +513,26 @@ mod tests {
     }
 
     #[test]
+    fn eight_default_apps_coexist_on_desktop_ram_without_exhausting_process_budget() {
+        let m = machine(16384, 0, 6144);
+        let mut committed = NOTHING;
+        for i in 0..8 {
+            let granted = grant(&m, &committed, &ApplicationRequest::NONE)
+                .unwrap_or_else(|e| panic!("default app {i} refused: {e}"));
+            committed.processes += granted.processes;
+            committed.threads += granted.threads;
+        }
+        assert!(committed.processes <= m.process_budget());
+        assert!(committed.threads <= m.application_thread_budget());
+    }
+
+    #[test]
     fn a_request_is_granted_exactly_per_dimension_including_above_512_per_process() {
         let m = machine(16384, 0, 512);
         let only_threads = grant(&m, &NOTHING, &req(0, 96, 0)).unwrap();
-        assert_eq!((only_threads.processes, only_threads.threads), (64, 96));
+        assert_eq!((only_threads.processes, only_threads.threads), (16, 96));
         let only_processes = grant(&m, &NOTHING, &req(30, 0, 0)).unwrap();
-        assert_eq!((only_processes.processes, only_processes.threads), (30, 256));
+        assert_eq!((only_processes.processes, only_processes.threads), (30, 128));
         // A single process may exceed the retired 512 per-process ceiling.
         let single_proc_many = grant(&m, &NOTHING, &req(1, 768, 4096)).unwrap();
         assert_eq!(single_proc_many, Grant { processes: 1, threads: 768, memory_pages_per_process: 4096 });
@@ -569,11 +589,11 @@ mod tests {
         assert_eq!((error.errno, error.limit, error.available),
             (EAGAIN, Limit::ApplicationProcessBudget, 54));
         assert!(grant(&m, &held, &req(54, 54, 0)).is_ok());
-        // The default (64 threads) is refused, never shrunk.
+        // The default (32 threads) is refused, never shrunk.
         let nearly = Committed { processes: 0, threads: 240, unused_threads: 0 };
         let error = grant(&m, &nearly, &ApplicationRequest::NONE).unwrap_err();
         assert_eq!((error.errno, error.limit, error.requested, error.available),
-            (EAGAIN, Limit::ApplicationThreadBudget, 64, 16));
+            (EAGAIN, Limit::ApplicationThreadBudget, 32, 16));
     }
 
     #[test]
@@ -676,5 +696,54 @@ mod tests {
         let error = grant(&machine(16384, 0, 128), &NOTHING, &req(0, 257, 0)).unwrap_err();
         let text = std::format!("{error}");
         assert_eq!(text, "limit=application-thread-budget requested=257 available=256 errno=22");
+    }
+
+    #[test]
+    fn fuzz_application_grant_invariants_50k() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+        let mut live: std::vec::Vec<Grant> = std::vec::Vec::new();
+        let mut committed = NOTHING;
+        for _ in 0..50_000 {
+            let ram_mib = 64 + (next(&mut seed) % 8192);
+            let max_slots = 8 + (next(&mut seed) % 16384);
+            let m = machine(max_slots, 0, ram_mib);
+            if !live.is_empty() && (next(&mut seed) % 3 == 0) {
+                let idx = (next(&mut seed) as usize) % live.len();
+                let removed = live.swap_remove(idx);
+                committed.processes = committed.processes.saturating_sub(removed.processes);
+                committed.threads = committed.threads.saturating_sub(removed.threads);
+                continue;
+            }
+            let r = req(
+                next(&mut seed) % (m.process_budget().saturating_mul(2).max(2)),
+                next(&mut seed) % (m.application_thread_budget().saturating_mul(2).max(2)),
+                next(&mut seed) % (m.ram_pages.saturating_mul(2).max(2)),
+            );
+            match grant(&m, &committed, &r) {
+                Ok(g) => {
+                    assert!(g.processes >= 1 && g.threads >= g.processes);
+                    assert!(g.memory_pages_per_process >= 1);
+                    assert!(g.processes.checked_mul(g.memory_pages_per_process).is_some());
+                    assert!(committed.processes.saturating_add(g.processes) <= m.process_budget());
+                    assert!(committed.threads.saturating_add(g.threads) <= m.application_thread_budget());
+                    let plan = budget_plan(g.processes, g.threads, g.job_memory_pages(), &m);
+                    assert!(plan.sessions >= 1);
+                    if next(&mut seed) % 2 == 0 {
+                        committed.processes += g.processes;
+                        committed.threads += g.threads;
+                        live.push(g);
+                    }
+                }
+                Err(refusal) => {
+                    assert!(matches!(refusal.errno, EINVAL | EAGAIN | EOVERFLOW));
+                }
+            }
+        }
     }
 }

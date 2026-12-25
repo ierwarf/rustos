@@ -35,11 +35,16 @@ use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 #[cfg(not(test))]
 use x86_64::PhysAddr;
 
 use kernel_mm::api::charge;
+use crate::multitask::SleepLock;
+
+type MemfdReconcileLock = SleepLock<(), { LockClass::MemfdReconcile as u8 }>;
+type MemfdStateLock = TrackedSpinLock<MemfdState, { LockClass::MemfdState as u8 }>;
+type MemfdOpenLock = TrackedSpinLock<MemfdOpenState, { LockClass::MemfdOpen as u8 }>;
 
 #[cfg(not(test))]
 use crate::memory::kernel_vm;
@@ -124,9 +129,9 @@ struct MemfdObject {
     charge_group: Option<usize>,
     proc_snapshot: Option<ProcSnapshotTag>,
     /// Serializes `truncate` + PTE reconciliation against concurrent `mmap`
-    /// (`reconcile_lock` -> `ProcessStateLock` -> `state`).
-    reconcile_lock: Mutex<()>,
-    state: Mutex<MemfdState>,
+    /// (`MemfdReconcile` -> `ProcessState` -> `MemfdState`).
+    reconcile_lock: MemfdReconcileLock,
+    state: MemfdStateLock,
 }
 
 #[derive(Debug)]
@@ -137,7 +142,7 @@ struct MemfdOpenState {
 
 #[derive(Clone, Debug)]
 pub struct MemfdHandle {
-    inner: Arc<Mutex<MemfdOpenState>>,
+    inner: Arc<MemfdOpenLock>,
 }
 
 #[derive(Debug)]
@@ -167,8 +172,8 @@ impl MemfdHandle {
             object_id: allocate_memfd_object_id(),
             charge_group,
             proc_snapshot: None,
-            reconcile_lock: Mutex::new(()),
-            state: Mutex::new(MemfdState {
+            reconcile_lock: MemfdReconcileLock::new(()),
+            state: TrackedSpinLock::new(MemfdState {
                 name,
                 len: 0,
                 frames: Vec::new(),
@@ -178,7 +183,7 @@ impl MemfdHandle {
             }),
         });
         Self {
-            inner: Arc::new(Mutex::new(MemfdOpenState { object, cursor: 0 })),
+            inner: Arc::new(TrackedSpinLock::new(MemfdOpenState { object, cursor: 0 })),
         }
     }
 
@@ -202,8 +207,8 @@ impl MemfdHandle {
             object_id: allocate_memfd_object_id(),
             charge_group,
             proc_snapshot: Some(ProcSnapshotTag { link, directory, ino, node, number }),
-            reconcile_lock: Mutex::new(()),
-            state: Mutex::new(MemfdState {
+            reconcile_lock: MemfdReconcileLock::new(()),
+            state: TrackedSpinLock::new(MemfdState {
                 name: String::from("proc"),
                 len: 0,
                 frames: Vec::new(),
@@ -224,7 +229,7 @@ impl MemfdHandle {
             | linux_abi::F_SEAL_WRITE
             | linux_abi::F_SEAL_FUTURE_WRITE) as u32;
         Ok(Self {
-            inner: Arc::new(Mutex::new(MemfdOpenState { object, cursor: 0 })),
+            inner: Arc::new(TrackedSpinLock::new(MemfdOpenState { object, cursor: 0 })),
         })
     }
 
@@ -275,7 +280,7 @@ impl MemfdHandle {
     pub fn reopen(&self) -> Self {
         let object = self.object();
         Self {
-            inner: Arc::new(Mutex::new(MemfdOpenState { object, cursor: 0 })),
+            inner: Arc::new(TrackedSpinLock::new(MemfdOpenState { object, cursor: 0 })),
         }
     }
 
@@ -1306,8 +1311,8 @@ mod tests {
             object_id: 1,
             charge_group: None,
             proc_snapshot: None,
-            reconcile_lock: Mutex::new(()),
-            state: Mutex::new(MemfdState {
+            reconcile_lock: MemfdReconcileLock::new(()),
+            state: TrackedSpinLock::new(MemfdState {
                 name: String::from("test"),
                 len: 0,
                 frames: Vec::new(),

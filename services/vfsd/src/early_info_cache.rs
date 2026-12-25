@@ -3,7 +3,7 @@
 
 use alloc::string::String;
 use rustos_user_abi::syscall::EARLY_SYSTEM_BROKER_PATH_CAPACITY;
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 const SLOTS: usize = 128;
 

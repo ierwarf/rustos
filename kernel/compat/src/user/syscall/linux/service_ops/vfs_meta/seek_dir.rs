@@ -161,8 +161,10 @@ struct DirEofHint {
     stamp: multitask::RemoteVfsAttrStamp,
 }
 
-static DIR_EOF_HINTS: spin::Mutex<[Option<DirEofHint>; DIR_EOF_HINT_SLOTS]> =
-    spin::Mutex::new([None; DIR_EOF_HINT_SLOTS]);
+static DIR_EOF_HINTS: nucleus_core::util::lockdep::TrackedSpinLock<
+    [Option<DirEofHint>; DIR_EOF_HINT_SLOTS],
+    { nucleus_core::util::lockdep::LockClass::CompatDirEofHint as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new([None; DIR_EOF_HINT_SLOTS]);
 
 #[inline]
 fn dir_eof_slot(remote_id: u64) -> usize {

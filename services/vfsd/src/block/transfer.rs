@@ -38,7 +38,7 @@ use super::{
     uses_write_stage, PageInvalidations, BULK_COOPERATIVE_YIELD_BYTES, BULK_READ_CALLS,
     BULK_READ_MAX_NS, BULK_READ_NS, STORAGED_ENDPOINT, TIMING_SAMPLE_PERIOD,
 };
-use super::super::{EAGAIN, EINVAL, EIO, ENOSYS, ETIMEDOUT};
+use super::super::{EAGAIN, EINVAL, EIO, ENOSPC, ENOSYS, ETIMEDOUT};
 use vfsd::{
     cooperative_bulk_yield_state, storage_error_from_linux_status, validate_dvm_block_range,
 };
@@ -174,7 +174,7 @@ pub(super) trait WriteBatchHooks {
 pub(crate) struct SharedWriteBatchHooks<'a> {
     pub(super) uncertain: &'a AtomicBool,
     pub(super) inv_seq: &'a AtomicU64,
-    pub(super) inv_queue: &'a spin::Mutex<PageInvalidations>,
+    pub(super) inv_queue: &'a rustos_svc_runtime::park_mutex::ParkMutex<PageInvalidations>,
 }
 
 impl WriteBatchHooks for SharedWriteBatchHooks<'_> {
@@ -454,10 +454,18 @@ pub(crate) fn call_storaged_bulk(
         let response = response_words
             .as_mut_ptr()
             .cast::<StoragedBulkReadResponse>();
+        let mut transient_admission = None;
         let received = loop {
             // SAFETY: `response` is the exclusive, large-enough reply buffer.
             let received = unsafe { bulk_read_round_trip(endpoint, request, response, wait_end_ns) };
             if received >= 0 {
+                break received;
+            }
+            let errno = (-received) as i32;
+            // Transient IPC admission refusal (`ENOSPC`/`EAGAIN`) is backpressure,
+            // not a dead provider endpoint: never wipe `STORAGED_ENDPOINT` for it.
+            if is_transient_ipc_admission_error(errno) {
+                transient_admission = Some(errno);
                 break received;
             }
             if cached {
@@ -469,7 +477,6 @@ pub(crate) fn call_storaged_bulk(
             } else {
                 STORAGED_ENDPOINT.store(0, Ordering::Relaxed);
             }
-            let errno = (-received) as i32;
             if should_log_storage_failure(errno) {
                 super::super::debug_line(&format!(
                     "vfsd: storaged bulk call rejected stage=ipc-call errno={errno}"
@@ -477,6 +484,24 @@ pub(crate) fn call_storaged_bulk(
             }
             return Err(errno);
         };
+        if let Some(errno) = transient_admission {
+            let Some(backoff_ms) = bulk_read_eagain_backoff_ms(
+                overload_attempt,
+                rustos_svc_runtime::syscall::monotonic_nanos(),
+                wait_end_ns,
+            ) else {
+                if should_log_storage_failure(errno) {
+                    super::super::debug_line(&format!(
+                        "vfsd: storaged bulk call rejected stage=ipc-call errno={errno}"
+                    ));
+                }
+                return Err(errno);
+            };
+            overload_attempt += 1;
+            // timing(backoff): bounded retry against transient IPC admission refusal inside wait_end_ns
+            rustos_svc_runtime::syscall::sleep_millis(backoff_ms);
+            continue;
+        }
         // SAFETY: the buffer is initialized u64 storage and outlives this borrow.
         let response_ref = unsafe { &*response };
         match validate_bulk_reply(request, response_ref, received as usize, out.len()) {
@@ -501,6 +526,10 @@ pub(crate) fn call_storaged_bulk(
             Err(errno) => return Err(errno),
         }
     }
+}
+
+pub(crate) fn is_transient_ipc_admission_error(errno: i32) -> bool {
+    matches!(errno, ENOSPC | EAGAIN)
 }
 
 // timing(backoff): cap busy-provider retries even with a distant caller deadline;
@@ -540,4 +569,19 @@ pub(crate) fn submit_storage_mutation_once(
         return Err((-received) as i32);
     }
     Ok(received as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_ipc_admission_error;
+    use crate::{EAGAIN, EIO, ENOSPC};
+
+    #[test]
+    fn transient_ipc_admission_errors_never_invalidate_cached_endpoint() {
+        assert!(is_transient_ipc_admission_error(ENOSPC));
+        assert!(is_transient_ipc_admission_error(EAGAIN));
+        assert!(!is_transient_ipc_admission_error(EIO));
+        assert!(!is_transient_ipc_admission_error(9)); // EBADF
+        assert!(!is_transient_ipc_admission_error(32)); // EPIPE
+    }
 }

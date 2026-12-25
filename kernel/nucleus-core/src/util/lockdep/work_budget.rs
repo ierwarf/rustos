@@ -72,7 +72,7 @@ const SHIPPING_BUDGET_CLASS_MASK: u64 = 1_u64 << (LockClass::ProcessState as u8)
 #[cfg(any(rustos_boot_image, test))]
 #[inline]
 const fn is_shipping_budget_class(class: u8) -> bool {
-    SHIPPING_BUDGET_CLASS_MASK & (1_u64 << class) != 0
+    class < 64 && (SHIPPING_BUDGET_CLASS_MASK & (1_u64 << class) != 0)
 }
 
 /// Records one acquisition of `class_index` on `cpu`.

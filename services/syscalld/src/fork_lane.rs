@@ -15,7 +15,7 @@ use rustos_user_abi::syscall::{
     PROC_BROKER_USER_SPACE_BASE, PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
     PROC_FORK_FLAG_NONBLOCKING, PROC_FORK_STATUS_WOULD_BLOCK, SYS_RUSTOS_PROC_FORK_BROKER,
 };
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 use crate::slow_lane::{Lane, Refusal};
 

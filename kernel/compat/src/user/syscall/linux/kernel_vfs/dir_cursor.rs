@@ -6,14 +6,14 @@
 extern crate std;
 
 use alloc::collections::VecDeque;
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use super::super::multitask;
 #[cfg(not(test))]
 use super::super::{LINUX_EINTR, LINUX_ENOMEM};
 
 pub(super) struct TmpDirCursor {
-    state: Mutex<CursorState>,
+    state: TrackedSpinLock<CursorState, { LockClass::CompatKernelVfsDirCursor as u8 }>,
 }
 
 struct CursorState {
@@ -71,7 +71,7 @@ impl CursorState {
 impl TmpDirCursor {
     pub(super) const fn new() -> Self {
         Self {
-            state: Mutex::new(CursorState {
+            state: TrackedSpinLock::new(CursorState {
                 held: false,
                 waiters: VecDeque::new(),
             }),

@@ -35,7 +35,7 @@ use rustos_user_abi::syscall::{
     MM_BROKER_OP_UNMAP, PROC_BROKER_USER_SPACE_BASE, PROC_BROKER_USER_SPACE_END_EXCLUSIVE,
     SYSCALL_OFFLOAD_PAYLOAD_CAPACITY, SYS_RUSTOS_MM_BROKER,
 };
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 use crate::errno;
 use crate::mm_table::{Acquire, MmTable};

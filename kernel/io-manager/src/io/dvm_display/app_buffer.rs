@@ -26,7 +26,7 @@ use driver_domain_protocol::{
     DVM_APP_BUFFER_RESPONSE_STATUS_OFFSET, DvmAppBuffer,
 };
 use kernel_ps::api::handles::{BufferCapability, app_buffer_pool};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 #[path = "app_buffer_state.rs"]
 mod state;
@@ -107,7 +107,8 @@ pub fn scrub_range(offset: u64, len: u64) -> bool {
     true
 }
 
-static MAILBOX: Mutex<MailboxState<BufferCapability>> = Mutex::new(MailboxState::new());
+static MAILBOX: TrackedSpinLock<MailboxState<BufferCapability>, { LockClass::DvmAppBufferMailbox as u8 }> =
+    TrackedSpinLock::new(MailboxState::new());
 
 /// The caller holds the exact live service-publication lease until this
 /// operation has published. Geometry is policy-selected; range and identity

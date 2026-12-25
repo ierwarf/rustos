@@ -19,7 +19,7 @@
 use super::*;
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::syscall::InputdReadCommitArgs;
 use x86_64::VirtAddr;
 
@@ -93,12 +93,13 @@ struct InputReadPermit {
     destination: u64,
     reader: multitask::ProcessIdentity,
     deadline: crate::arch::rtc::Deadline,
-    outcome: Mutex<InputReadOutcome>,
+    outcome: TrackedSpinLock<InputReadOutcome, { LockClass::CompatInputReadOutcome as u8 }>,
 }
 
 // There is one permit per in-flight Linux sys_read attempt; no service/raw
 // IPC code can allocate these. No map lock is held while copying or sleeping.
-static INPUT_READS: Mutex<BTreeMap<u64, Arc<InputReadPermit>>> = Mutex::new(BTreeMap::new());
+static INPUT_READS: TrackedSpinLock<BTreeMap<u64, Arc<InputReadPermit>>, { LockClass::CompatInputReads as u8 }> =
+    TrackedSpinLock::new(BTreeMap::new());
 static NEXT_INPUT_READ: AtomicU64 = AtomicU64::new(1);
 
 pub(in crate::user::syscall::linux) struct InputReadAttempt(Arc<InputReadPermit>);
@@ -125,11 +126,12 @@ impl InputReadAttempt {
             .map_err(|_| LINUX_EOVERFLOW)?;
         let permit = Arc::new(InputReadPermit {
             request: *request, source, provider, destination, reader: mm.identity(), deadline,
-            outcome: Mutex::new(InputReadOutcome::Pending),
+            outcome: TrackedSpinLock::new(InputReadOutcome::Pending),
         });
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            INPUT_READS.lock().insert(request.read_permit, Arc::clone(&permit));
+        let replaced = x86_64::instructions::interrupts::without_interrupts(|| {
+            INPUT_READS.lock().insert(request.read_permit, Arc::clone(&permit))
         });
+        drop(replaced);
         Ok(Self(permit))
     }
 
@@ -510,7 +512,7 @@ mod tests {
     use super::*;
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::syscall::InputdReadCommitArgs;
 use x86_64::VirtAddr;
 

@@ -64,8 +64,9 @@ pub(super) fn on_admitted_data_drive(path: &str) -> bool {
         || vfsd::drive_letters::on_lettered_data_drive(path)
 }
 
-pub(super) static SHARED_PATH_FILES: spin::Mutex<vfsd::tmpfs::SharedPathStore<CacheKey>> =
-    spin::Mutex::new(vfsd::tmpfs::SharedPathStore::new());
+pub(super) static SHARED_PATH_FILES: rustos_svc_runtime::park_mutex::ParkMutex<
+    vfsd::tmpfs::SharedPathStore<CacheKey>,
+> = rustos_svc_runtime::park_mutex::ParkMutex::new(vfsd::tmpfs::SharedPathStore::new());
 
 /// Mirrors whether `SHARED_PATH_FILES` may hold any entry so `open`, `read`,
 /// `pwrite`, `stat`, and demoted `fsync-worker` calls skip the spinlock when

@@ -31,7 +31,7 @@ use rustos_user_abi::windows::{
     encode_device_map, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
 };
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 const ATOM_MAX_ENTRIES: usize = 4096;
 const ATOM_STRING_BASE: u16 = 0xC000;
@@ -285,8 +285,18 @@ fn acquire_file_range_lock(
         return Ok(());
     }
     let end = start.saturating_add(length);
+    // Pre-allocate outside the lock so heap growth does not extend hold time.
+    let key = String::from(path);
+    let record = Win32FileRangeLock {
+        path: String::from(path),
+        pid,
+        fd,
+        start,
+        end,
+        exclusive,
+    };
     let mut guard = FILE_RANGE_LOCKS.lock();
-    let bucket = guard.entry(String::from(path)).or_default();
+    let bucket = guard.entry(key).or_default();
     let conflict = bucket.iter().any(|lock| {
         (lock.pid != pid || lock.fd != fd)
             && (exclusive || lock.exclusive)
@@ -294,18 +304,12 @@ fn acquire_file_range_lock(
             && start < lock.end
     });
     if conflict {
+        drop(guard);
         return Err(STATUS_LOCK_NOT_GRANTED);
     }
     let before = bucket.len();
     bucket.retain(|lock| !(lock.pid == pid && lock.fd == fd && lock.start == start && lock.end == end));
-    bucket.push(Win32FileRangeLock {
-        path: String::from(path),
-        pid,
-        fd,
-        start,
-        end,
-        exclusive,
-    });
+    bucket.push(record);
     let added = bucket.len().saturating_sub(before);
     if added > 0 {
         FILE_RANGE_LOCK_COUNT.fetch_add(added, core::sync::atomic::Ordering::Release);
@@ -352,14 +356,24 @@ pub fn release_all_file_range_locks_for_fd(pid: u64, fd: u64) {
     if FILE_RANGE_LOCK_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let mut guard = FILE_RANGE_LOCKS.lock();
-    let mut removed = 0_usize;
-    guard.retain(|_, bucket| {
-        let before = bucket.len();
-        bucket.retain(|lock| !(lock.pid == pid && lock.fd == fd));
-        removed += before.saturating_sub(bucket.len());
-        !bucket.is_empty()
-    });
+    let mut dropped_buckets = Vec::new();
+    let removed = {
+        let mut guard = FILE_RANGE_LOCKS.lock();
+        let mut removed = 0_usize;
+        guard.retain(|_, bucket| {
+            let before = bucket.len();
+            bucket.retain(|lock| !(lock.pid == pid && lock.fd == fd));
+            removed += before.saturating_sub(bucket.len());
+            if bucket.is_empty() {
+                dropped_buckets.push(core::mem::take(bucket));
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    };
+    drop(dropped_buckets);
     if removed > 0 {
         FILE_RANGE_LOCK_COUNT.fetch_sub(removed, core::sync::atomic::Ordering::Release);
     }
@@ -367,35 +381,71 @@ pub fn release_all_file_range_locks_for_fd(pid: u64, fd: u64) {
 
 pub fn handle_process_exit_pid(dead_pid: u64) {
     if FILE_RANGE_LOCK_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-        let mut guard = FILE_RANGE_LOCKS.lock();
-        let mut removed = 0_usize;
-        guard.retain(|_, bucket| {
-            let before = bucket.len();
-            bucket.retain(|lock| lock.pid != dead_pid);
-            removed += before.saturating_sub(bucket.len());
-            !bucket.is_empty()
-        });
+        let mut dropped = Vec::new();
+        let removed = {
+            let mut guard = FILE_RANGE_LOCKS.lock();
+            let mut removed = 0_usize;
+            guard.retain(|_, bucket| {
+                let before = bucket.len();
+                bucket.retain(|lock| lock.pid != dead_pid);
+                removed += before.saturating_sub(bucket.len());
+                if bucket.is_empty() {
+                    dropped.push(core::mem::take(bucket));
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        drop(dropped);
         if removed > 0 {
             FILE_RANGE_LOCK_COUNT.fetch_sub(removed, core::sync::atomic::Ordering::Release);
         }
     }
     if PENDING_BULK_UPLOAD_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-        let mut uploads = PENDING_BULK_UPLOADS.lock();
-        let before = uploads.len();
-        uploads.retain(|_, entry| entry.pid != dead_pid);
-        let removed = before.saturating_sub(uploads.len());
+        let dropped = {
+            let mut uploads = PENDING_BULK_UPLOADS.lock();
+            let keys: Vec<u64> = uploads
+                .iter()
+                .filter_map(|(&id, entry)| (entry.pid == dead_pid).then_some(id))
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for id in keys {
+                if let Some(entry) = uploads.remove(&id) {
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        let removed = dropped.len();
         if removed > 0 {
             PENDING_BULK_UPLOAD_COUNT.fetch_sub(removed, core::sync::atomic::Ordering::Release);
         }
+        // Free multi-megabyte upload buffers outside the lock.
+        drop(dropped);
     }
     if PENDING_BULK_RESULT_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-        let mut results = PENDING_BULK_RESULTS.lock();
-        let before = results.len();
-        results.retain(|_, entry| entry.pid != dead_pid);
-        let removed = before.saturating_sub(results.len());
+        let dropped = {
+            let mut results = PENDING_BULK_RESULTS.lock();
+            let keys: Vec<u64> = results
+                .iter()
+                .filter_map(|(&id, entry)| (entry.pid == dead_pid).then_some(id))
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for id in keys {
+                if let Some(entry) = results.remove(&id) {
+                    out.push(entry);
+                }
+            }
+            out
+        };
+        let removed = dropped.len();
         if removed > 0 {
             PENDING_BULK_RESULT_COUNT.fetch_sub(removed, core::sync::atomic::Ordering::Release);
         }
+        // Free multi-megabyte result buffers outside the lock.
+        drop(dropped);
     }
 }
 
@@ -475,18 +525,32 @@ pub(crate) fn discard_undelivered_response(pid: u64, response: &[u8]) {
 }
 
 fn discard_upload(pid: u64, id: u64, offset: u32) {
-    let mut uploads = PENDING_BULK_UPLOADS.lock();
-    if uploads.get(&id).is_some_and(|entry| entry.pid == pid && entry.data.len() == offset as usize) {
-        uploads.remove(&id);
+    let dropped = {
+        let mut uploads = PENDING_BULK_UPLOADS.lock();
+        if uploads.get(&id).is_some_and(|entry| entry.pid == pid && entry.data.len() == offset as usize) {
+            uploads.remove(&id)
+        } else {
+            None
+        }
+    };
+    if dropped.is_some() {
         PENDING_BULK_UPLOAD_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
+        drop(dropped);
     }
 }
 
 fn discard_result(pid: u64, id: u64) {
-    let mut results = PENDING_BULK_RESULTS.lock();
-    if results.get(&id).is_some_and(|entry| entry.pid == pid) {
-        results.remove(&id);
+    let dropped = {
+        let mut results = PENDING_BULK_RESULTS.lock();
+        if results.get(&id).is_some_and(|entry| entry.pid == pid) {
+            results.remove(&id)
+        } else {
+            None
+        }
+    };
+    if dropped.is_some() {
         PENDING_BULK_RESULT_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
+        drop(dropped);
     }
 }
 

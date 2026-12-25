@@ -5,22 +5,22 @@ macro_rules! lockdep_graph_tests {
     ($name:ident, $tool:ident, $variant:ident, $run:path) => {
         mod $name {
             use crate::lane_lockdep_graph::$variant::lockdep_graph::{
-                EdgeRejection, admit_edge, edge_already_validated, publish_irq_usage,
+                AtomicClassBits, EdgeRejection, admit_edge, edge_already_validated,
             };
-            use $tool::sync::atomic::{AtomicU64, Ordering};
+            use $tool::sync::atomic::Ordering;
             use $tool::sync::Arc;
             use $tool::thread;
 
             struct Graph {
-                dependencies: [AtomicU64; 4],
-                validated: [AtomicU64; 4],
+                dependencies: [AtomicClassBits; 4],
+                validated: [AtomicClassBits; 4],
             }
 
             impl Graph {
                 fn new() -> Arc<Self> {
                     Arc::new(Self {
-                        dependencies: core::array::from_fn(|_| AtomicU64::new(0)),
-                        validated: core::array::from_fn(|_| AtomicU64::new(0)),
+                        dependencies: core::array::from_fn(|_| AtomicClassBits::new()),
+                        validated: core::array::from_fn(|_| AtomicClassBits::new()),
                     })
                 }
                 fn admit(&self, held: usize, class: usize) -> Result<bool, EdgeRejection> {
@@ -61,9 +61,8 @@ macro_rules! lockdep_graph_tests {
                         let graph = graph.clone();
                         thread::spawn(move || {
                             if edge_already_validated(&graph.validated, 2, 3) {
-                                assert_ne!(
-                                    graph.dependencies[2].load(Ordering::Relaxed) & (1 << 3),
-                                    0,
+                                assert!(
+                                    graph.dependencies[2].contains(3, Ordering::Relaxed),
                                     "validated edge not yet in the dependency graph"
                                 );
                             }
@@ -73,11 +72,9 @@ macro_rules! lockdep_graph_tests {
                     reader.join().unwrap();
                 });
             }
-
         }
     };
 }
-
 
 /// Store-buffering protocols whose guarantee is SeqCst: loom 0.7 treats SeqCst
 /// as acquire/release and would report the correct code, so these run under
@@ -86,23 +83,23 @@ macro_rules! lockdep_graph_sc_tests {
     ($name:ident, $tool:ident, $variant:ident, $run:path) => {
         mod $name {
             use crate::lane_lockdep_graph::$variant::lockdep_graph::{
-                EdgeRejection, admit_edge, irq_dependency_conflicts_in, publish_irq_usage,
-                record_irq_usage_in,
+                AtomicClassBits, EdgeRejection, admit_edge, irq_dependency_conflicts_in,
+                publish_irq_usage, record_irq_usage_in,
             };
-            use $tool::sync::atomic::{AtomicU64, Ordering};
+            use $tool::sync::atomic::Ordering;
             use $tool::sync::Arc;
             use $tool::thread;
 
             struct Graph {
-                dependencies: [AtomicU64; 4],
-                validated: [AtomicU64; 4],
+                dependencies: [AtomicClassBits; 4],
+                validated: [AtomicClassBits; 4],
             }
 
             impl Graph {
                 fn new() -> Arc<Self> {
                     Arc::new(Self {
-                        dependencies: core::array::from_fn(|_| AtomicU64::new(0)),
-                        validated: core::array::from_fn(|_| AtomicU64::new(0)),
+                        dependencies: core::array::from_fn(|_| AtomicClassBits::new()),
+                        validated: core::array::from_fn(|_| AtomicClassBits::new()),
                     })
                 }
                 fn admit(&self, held: usize, class: usize) -> Result<bool, EdgeRejection> {
@@ -149,23 +146,29 @@ macro_rules! lockdep_graph_sc_tests {
             }
 
             struct IrqWorld {
-                safe: AtomicU64,
-                unsafe_: AtomicU64,
-                dependencies: [AtomicU64; 4],
-                validated: [AtomicU64; 4],
+                safe: AtomicClassBits,
+                unsafe_: AtomicClassBits,
+                dependencies: [AtomicClassBits; 4],
+                validated: [AtomicClassBits; 4],
             }
 
             impl IrqWorld {
-                fn new(safe: u64, unsafe_: u64, edges: &[(usize, usize)]) -> Arc<Self> {
+                fn new(safe: &[usize], unsafe_: &[usize], edges: &[(usize, usize)]) -> Arc<Self> {
                     let world = Self {
-                        safe: AtomicU64::new(safe),
-                        unsafe_: AtomicU64::new(unsafe_),
-                        dependencies: core::array::from_fn(|_| AtomicU64::new(0)),
-                        validated: core::array::from_fn(|_| AtomicU64::new(0)),
+                        safe: AtomicClassBits::new(),
+                        unsafe_: AtomicClassBits::new(),
+                        dependencies: core::array::from_fn(|_| AtomicClassBits::new()),
+                        validated: core::array::from_fn(|_| AtomicClassBits::new()),
                     };
+                    for &c in safe {
+                        world.safe.insert(c, Ordering::SeqCst);
+                    }
+                    for &c in unsafe_ {
+                        world.unsafe_.insert(c, Ordering::SeqCst);
+                    }
                     for &(from, to) in edges {
-                        world.dependencies[from].fetch_or(1 << to, Ordering::SeqCst);
-                        world.validated[from].fetch_or(1 << to, Ordering::SeqCst);
+                        world.dependencies[from].insert(to, Ordering::SeqCst);
+                        world.validated[from].insert(to, Ordering::SeqCst);
                     }
                     Arc::new(world)
                 }
@@ -193,12 +196,10 @@ macro_rules! lockdep_graph_sc_tests {
                 }
             }
 
-            /// The same class acquired in an interrupt on one CPU and with
-            /// interrupts enabled on another: at least one is refused.
             #[test]
             fn lockdep_irq_and_process_acquisition_of_one_class_conflict() {
                 $run(|| {
-                    let world = IrqWorld::new(0, 0, &[]);
+                    let world = IrqWorld::new(&[], &[], &[]);
                     let irq = { let w = world.clone(); thread::spawn(move || w.record(2, true, false)) };
                     let task = { let w = world.clone(); thread::spawn(move || w.record(2, false, true)) };
                     let (irq, task) = (irq.join().unwrap(), task.join().unwrap());
@@ -206,13 +207,10 @@ macro_rules! lockdep_graph_sc_tests {
                 });
             }
 
-            /// Existing path S -> X -> U; S is first used in an interrupt while U
-            /// is first used with interrupts enabled, concurrently. The path
-            /// is transitive (two hops), so the later publisher must follow it.
             #[test]
             fn lockdep_new_classifications_find_transitive_path() {
                 $run(|| {
-                    let world = IrqWorld::new(0, 0, &[(0, 1), (1, 2)]);
+                    let world = IrqWorld::new(&[], &[], &[(0, 1), (1, 2)]);
                     let irq = { let w = world.clone(); thread::spawn(move || w.record(0, true, false)) };
                     let task = { let w = world.clone(); thread::spawn(move || w.record(2, false, true)) };
                     let (irq, task) = (irq.join().unwrap(), task.join().unwrap());
@@ -220,13 +218,10 @@ macro_rules! lockdep_graph_sc_tests {
                 });
             }
 
-            /// S is IRQ-safe and U is IRQ-unsafe already; edges S -> X and X -> U
-            /// are admitted concurrently on two CPUs. Whichever order they
-            /// land in, one of them reports the IRQ conflict.
             #[test]
             fn lockdep_new_edges_find_transitive_irq_conflict() {
                 $run(|| {
-                    let world = IrqWorld::new(1 << 0, 1 << 2, &[]);
+                    let world = IrqWorld::new(&[0], &[2], &[]);
                     let a = { let w = world.clone(); thread::spawn(move || w.admit(0, 1)) };
                     let b = { let w = world.clone(); thread::spawn(move || w.admit(1, 2)) };
                     let (a, b) = (a.join().unwrap(), b.join().unwrap());
@@ -237,13 +232,10 @@ macro_rules! lockdep_graph_sc_tests {
                 });
             }
 
-            /// Edge X -> U is admitted while U is concurrently classified
-            /// IRQ-unsafe and S (with the existing edge S -> X) concurrently
-            /// IRQ-safe: three protocol steps, one of them must object.
             #[test]
             fn lockdep_edge_and_both_classifications_race() {
                 $run(|| {
-                    let world = IrqWorld::new(0, 0, &[(0, 1)]);
+                    let world = IrqWorld::new(&[], &[], &[(0, 1)]);
                     let safe = { let w = world.clone(); thread::spawn(move || w.record(0, true, false)) };
                     let unsafe_ = { let w = world.clone(); thread::spawn(move || w.record(2, false, true)) };
                     let edge = { let w = world.clone(); thread::spawn(move || w.admit(1, 2)) };
@@ -260,10 +252,10 @@ macro_rules! lockdep_graph_sc_tests {
             #[test]
             fn lockdep_irq_classification_publishers_cannot_both_succeed() {
                 $run(|| {
-                    let safe = Arc::new(AtomicU64::new(0));
-                    let unsafe_ = Arc::new(AtomicU64::new(0));
-                    let side = |own: Arc<AtomicU64>, opposite: Arc<AtomicU64>| {
-                        thread::spawn(move || publish_irq_usage(&own, &opposite, 1 << 51).is_ok())
+                    let safe = Arc::new(AtomicClassBits::new());
+                    let unsafe_ = Arc::new(AtomicClassBits::new());
+                    let side = |own: Arc<AtomicClassBits>, opposite: Arc<AtomicClassBits>| {
+                        thread::spawn(move || publish_irq_usage(&own, &opposite, 92).is_ok())
                     };
                     let a = side(safe.clone(), unsafe_.clone());
                     let b = side(unsafe_.clone(), safe.clone());
@@ -274,7 +266,6 @@ macro_rules! lockdep_graph_sc_tests {
         }
     };
 }
-
 
 lockdep_graph_tests!(loom_lockdep_graph, loom, lv, crate::ring3_concurrency::loom_run);
 lockdep_graph_tests!(shuttle_lockdep_graph, shuttle, sv, crate::ring3_concurrency::shuttle_run);

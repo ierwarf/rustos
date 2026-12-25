@@ -423,8 +423,9 @@ impl TxStaging {
                     let mut offset = 0;
                     for _ in 0..accepted {
                         let Some((_, next_offset)) = net_broker_tx_batch_record(&self.records, offset) else {
+                            // Never leave `blocked = true` after clearing `frames`,
+                            // or `flush()` returns early forever and stalls RX/TX.
                             self.clear();
-                            self.blocked = true;
                             return;
                         };
                         offset = next_offset;

@@ -839,3 +839,93 @@ fn a_refused_memory_limit_leaves_the_other_dimensions_untouched() {
     assert_eq!(job_set_limits(job, mask, refused), Err(JobError::Full));
     assert_eq!(job_info(job).unwrap().limits, before, "no partial application");
 }
+
+#[test]
+fn critical_member_exit_marks_job_killing_and_notifies_ancestors() {
+    let _isolation = isolate_process_table();
+    let parent = job_create_child(ROOT_JOB).unwrap();
+    let child = job_create_child(parent).unwrap();
+    spawn_in(8101, None, Some(child)).unwrap();
+    spawn_in(8102, None, Some(child)).unwrap();
+    assert_eq!(job_set_critical(ROOT_JOB, 8101, false), Err(JobError::Root));
+    assert_eq!(job_set_critical(parent, 8101, false), Err(JobError::Stale));
+    job_set_critical(child, 8101, false).unwrap();
+    // Exiting the non-critical sibling records PROCESS_EXIT without killing the Job.
+    assert_eq!(note_process_exit_status(8102, 0), Some(true));
+    let info_mid = job_info(child).unwrap();
+    assert_eq!(info_mid.state, JobState::Live);
+    let ev_mid = job_events_info(child).unwrap();
+    assert_ne!(ev_mid.events & rustos_user_abi::syscall::JOB_EVENT_PROCESS_EXIT, 0);
+    assert_eq!(ev_mid.critical_exits, 0);
+    // Exiting the critical member transitions `child` to Killing and propagates
+    // CRITICAL_EXIT up to `parent`.
+    assert_eq!(note_process_exit_status(8101, 1), Some(true));
+    assert_eq!(job_info(child).unwrap().state, JobState::Killing);
+    let ev_child = job_events_info(child).unwrap();
+    assert_ne!(ev_child.events & rustos_user_abi::syscall::JOB_EVENT_CRITICAL_EXIT, 0);
+    assert_ne!(ev_child.events & rustos_user_abi::syscall::JOB_EVENT_KILLED, 0);
+    assert_eq!(ev_child.critical_exits, 1);
+    let ev_parent = job_events_info(parent).unwrap();
+    assert_ne!(ev_parent.events & rustos_user_abi::syscall::JOB_EVENT_CRITICAL_EXIT, 0);
+    assert_eq!(ev_parent.critical_exits, 1);
+    // Zero-timeout wait returns immediately with matching bits.
+    let waited = job_wait_events(child, rustos_user_abi::syscall::JOB_EVENT_CRITICAL_EXIT, 0, 0).unwrap();
+    assert_eq!(waited.critical_exits, 1);
+}
+
+#[test]
+fn job_kmem_total_limit_enforced_across_classes() {
+    let _isolation = isolate_process_table();
+    let job = job_create_child(ROOT_JOB).unwrap();
+    job_set_kmem_total_limit(job, 128).unwrap();
+    assert_eq!(job_kmem_total_info(job).unwrap().0, 128);
+    assert!(kernel_mm::api::kmem_charge::try_charge(
+        kernel_mm::api::kmem_charge::Class::HandleTable,
+        job.charge_group(),
+        80,
+    ));
+    assert!(!kernel_mm::api::kmem_charge::try_charge(
+        kernel_mm::api::kmem_charge::Class::IpcEndpoint,
+        job.charge_group(),
+        64,
+    ));
+    assert_eq!(job_kmem_total_info(job).unwrap().1, 80);
+    kernel_mm::api::kmem_charge::uncharge(
+        kernel_mm::api::kmem_charge::Class::HandleTable,
+        job.charge_group(),
+        80,
+    );
+    assert_eq!(job_kmem_total_info(job).unwrap().1, 0);
+}
+
+#[test]
+fn job_slab_supports_more_than_64_concurrent_jobs() {
+    let _isolation = isolate_process_table();
+    let mut created = alloc::vec::Vec::new();
+    for _ in 0..100 {
+        created.push(job_create_child(ROOT_JOB).unwrap());
+    }
+    assert_eq!(created.len(), 100);
+    for id in created {
+        job_kill_begin(id).unwrap();
+    }
+}
+
+#[test]
+fn job_policy_shadow_counts_divergences_without_changing_legacy_decision() {
+    let _isolation = isolate_process_table();
+    let job = job_create_child(ROOT_JOB).unwrap();
+    let before = job_policy_shadow_divergences();
+    // Root/default ALL policy agrees with legacy allowed.
+    assert!(job_policy_check_shadow(job, 7, true));
+    assert_eq!(job_policy_shadow_divergences(), before);
+    // Restrict op 7; shadow still returns legacy `true` while counting divergence.
+    let mut mask = JobPolicy::ALL;
+    mask.words[0] &= !(1_u64 << 7);
+    job_set_policy(job, mask).unwrap();
+    assert!(job_policy_check_shadow(job, 7, true));
+    assert_eq!(job_policy_shadow_divergences(), before + 1);
+    // If legacy already denied, no divergence is counted.
+    assert!(!job_policy_check_shadow(job, 7, false));
+    assert_eq!(job_policy_shadow_divergences(), before + 1);
+}

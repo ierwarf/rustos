@@ -524,7 +524,7 @@ pub(super) fn close_token_in(
                 return Ok(0);
             }
             for fk in drained_flows {
-                cluster.flow_routes.remove(&fk);
+                cluster.remove_flow_route(&fk);
             }
             if let Some(port) = udp_resync_port {
                 let mut state = cluster.lock_shard(shard_id);
@@ -747,7 +747,7 @@ fn cleanup_rejected_accept(cluster: &ShardCluster, accepted_token: u64, target_s
         })
     });
     for fk in drained_flows {
-        cluster.flow_routes.remove(&fk);
+        cluster.remove_flow_route(&fk);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Rootd keeps the receiver and all supervisor state on its original thread.
 //! One reusable worker owns only copied loader arguments. The private mailbox,
 //! not the coalescing endpoint notification, is the result authority.
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 pub(super) type LoaderResult = Result<u64, i64>;
 

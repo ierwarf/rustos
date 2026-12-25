@@ -7,6 +7,7 @@ rule	svc_snapshot_pipeline	#[path = "snapshot_ring.rs"]	#[allow(unused_attribute
 rule	svc_snapshot_pipeline	mod ring;	use super::vfs_snapshot_ring as ring;
 rule	svc_snapshot_pipeline	pub use crate::snapshot_geometry::RingGeometry;	pub use super::r3_snapshot_geometry::RingGeometry;
 rule	svc_snapshot_pipeline	use storage_core::file_io::{	use super::svc_storage_file_io::{
+rule	svc_snapshot_pipeline	use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;	use spin::Mutex;
 proof	svc-pipeline-no-lost-wake	loom+shuttle	svc_snapshot_pipeline	svc_pipeline_run_never_sleeps_through_a_stage_completion	the real run with a writer and a hasher helper and a compare-then-park futex host terminates, moves every byte through every stage in order, and joins both helpers
 proof	svc-pipeline-inline-stage	loom+shuttle	svc_snapshot_pipeline	svc_pipeline_run_with_one_helper_drives_the_other_stage_inline	with only the writer on a helper and the hasher inline the run still terminates with every byte delivered once and in order
 proof	svc-pipeline-refused-helper	loom+shuttle	svc_snapshot_pipeline	svc_pipeline_refused_helper_hands_its_stage_back	a helper thread that is refused its stage (scheduling demotion failed) hands it back; the run still terminates with every byte delivered once and in order, the caller is woken by the hand-back, join returns and no helper is counted

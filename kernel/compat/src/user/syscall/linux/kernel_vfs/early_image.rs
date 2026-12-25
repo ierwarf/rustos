@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use kernel_io_manager::api::{block as block_api, BootstrapImageError, EarlySystemCatalog};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use super::types::{
     path_inode, VfsDirEntry, VfsMeta, VfsNodeKind, VfsTimestamp, MOUNT_ROOT,
@@ -21,7 +21,8 @@ struct DirIndex {
     boot_ts: VfsTimestamp,
 }
 
-static EARLY_TREE_CACHE: Mutex<Option<Arc<DirIndex>>> = Mutex::new(None);
+static EARLY_TREE_CACHE: TrackedSpinLock<Option<Arc<DirIndex>>, { LockClass::CompatKernelVfsEarlyImage as u8 }> =
+    TrackedSpinLock::new(None);
 
 fn map_boot_err(err: BootstrapImageError) -> i64 {
     match err {
@@ -115,7 +116,8 @@ fn cached_tree() -> Result<Option<Arc<DirIndex>>, i64> {
         return Ok(Some(Arc::clone(existing)));
     }
     let tree = build_dir_index(catalog);
-    *EARLY_TREE_CACHE.lock() = Some(Arc::clone(&tree));
+    let previous = EARLY_TREE_CACHE.lock().replace(Arc::clone(&tree));
+    drop(previous);
     Ok(Some(tree))
 }
 

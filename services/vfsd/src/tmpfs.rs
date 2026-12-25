@@ -38,7 +38,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 use crate::tmpfs_span;
 
@@ -67,6 +67,12 @@ pub const TMP_MAX_INODES: u64 = 16 * 1024;
 pub const DEV_SHM_MAX_INODES: u64 = 4 * 1024;
 pub const RUN_MAX_INODES: u64 = 4 * 1024;
 
+/// Read-only positional reader snapshot for unlocked writeback outside
+/// `SHARED_PATH_FILES`.
+pub trait SharedFramesReader: Send + Sync {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
+}
+
 /// Frames that back one shared-backed regular file. The implementation owns
 /// the physical pages (a memfd); `TmpFs` owns the object and therefore the
 /// pages' lifetime from the filesystem's point of view.
@@ -75,6 +81,11 @@ pub trait SharedFrames: Send {
     /// descriptor number and the memfd's never-recycled object id.
     fn identity(&self) -> (u64, u64);
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
+    /// Returns a cloneable reader handle so flush/writeback can run without
+    /// holding `SHARED_PATH_FILES`.
+    fn clone_reader(&self) -> Option<alloc::sync::Arc<dyn SharedFramesReader>> {
+        None
+    }
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError>;
     /// Sets the exact byte length. Growth zero-fills; shrinking below an
     /// extent that is still mapped is `FsError::Busy`.
@@ -206,7 +217,8 @@ mod state;
 mod volume;
 
 pub use shared_path::{
-    populate_shared_frames, validate_shared_path_access, SharedPathEntry, SharedPathStore,
+    flush_shared_snapshot, populate_shared_frames, validate_shared_path_access, SharedPathEntry,
+    SharedPathFlushSnapshot, SharedPathStore,
 };
 
 #[cfg(test)]

@@ -52,9 +52,7 @@ pub(crate) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
 
     let mut migrated: Option<(InetSocket, tcp::Socket<'static>, IpEndpoint, IpEndpoint, usize, FlowKey)> = None;
     let quick_result = cluster.ports.with_lock(|ports| {
-        let mut routes = cluster
-            .flow_routes
-            .read();
+        let mut routes = cluster.read_flow_routes();
         let mut state = cluster.lock_shard(shard_id);
         let Some(inet) = state.inet_sockets.get(&token) else {
             return Some(libc::EBADF);
@@ -175,36 +173,37 @@ pub(crate) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
         // Materialize outside directory, port, and shard locks.
         materialize_tcp_socket(&mut tcp_sock, inet_sock.options);
         let (status, need_pool) = cluster.directory.with_write(|dir| {
-            let mut state = cluster.lock_shard(target_shard);
-            let Some(stack) = state.inet.as_mut() else {
-                return (libc::ENODEV, None);
-            };
-            cluster.flow_routes.insert(flow_key, target_shard);
-            dir.set_inet_shard(token, target_shard);
-            let new_handle = stack.sockets.add(tcp_sock);
-            let mut inet_sock = inet_sock;
-            inet_sock.transport = InetTransport::Tcp(new_handle);
-            state.inet_sockets.insert(token, inet_sock);
-            state.add_local_flow(flow_key);
-            let (status, need_pool) = begin_inet_connect_on_bound(
-                &mut state,
-                token,
-                concrete_local.port,
-                remote_ep.addr,
-                remote_ep.port,
-                connect_timeout,
-                connect_timeout_ms,
-                true,
-            );
-            if !matches!(status, 0 | libc::EINPROGRESS) {
-                state.remove_local_flow(&flow_key);
-                if let Some(s) = state.inet_sockets.get_mut(&token) {
-                    s.flow_keys.retain(|k| k != &flow_key);
+            // Insert route before locking the shard and roll back after
+            // dropping the shard guard on failure.
+            cluster.with_flow_route_and_shard(flow_key, target_shard, |state| {
+                let Some(stack) = state.inet.as_mut() else {
+                    return ((libc::ENODEV, None), false);
+                };
+                dir.set_inet_shard(token, target_shard);
+                let new_handle = stack.sockets.add(tcp_sock);
+                let mut inet_sock = inet_sock;
+                inet_sock.transport = InetTransport::Tcp(new_handle);
+                state.inet_sockets.insert(token, inet_sock);
+                state.add_local_flow(flow_key);
+                let (status, need_pool) = begin_inet_connect_on_bound(
+                    state,
+                    token,
+                    concrete_local.port,
+                    remote_ep.addr,
+                    remote_ep.port,
+                    connect_timeout,
+                    connect_timeout_ms,
+                    true,
+                );
+                let keep = matches!(status, 0 | libc::EINPROGRESS);
+                if !keep {
+                    state.remove_local_flow(&flow_key);
+                    if let Some(s) = state.inet_sockets.get_mut(&token) {
+                        s.flow_keys.retain(|k| k != &flow_key);
+                    }
                 }
-                drop(state);
-                cluster.flow_routes.remove(&flow_key);
-            }
-            (status, need_pool)
+                ((status, need_pool), keep)
+            })
         });
         if let Some(pool) = need_pool {
             attach_stream_after_unlock(cluster, target_shard, token, pool, true);
@@ -236,45 +235,40 @@ pub(crate) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
     let attempt = |prepared: &mut Option<tcp::Socket<'static>>,
                    allow_stock_miss: bool|
      -> ConnectAttempt {
-        let mut flow_key_added: Option<FlowKey> = None;
-        if local_port != 0 && cluster.shard_count() > 1 {
-            let fk = FlowKey {
-                proto: 6,
-                local: concrete_local_ep,
-                remote: Some(IpEndpoint::new(remote, port)),
-            };
-            cluster.flow_routes.insert(fk, shard_id);
-            flow_key_added = Some(fk);
-        }
-        let mut state = cluster.lock_shard(shard_id);
-        if let Some(fk) = flow_key_added {
-            state.add_local_flow(fk);
-            if let Some(s) = state.inet_sockets.get_mut(&token) {
-                s.flow_keys.push(fk);
-            }
-        }
-        let outcome = begin_inet_connect_in_state_inner(
-            &mut state,
-            token,
-            remote,
-            port,
-            connect_timeout,
-            connect_timeout_ms,
-            prepared,
-            allow_stock_miss,
-            true,
-        );
-        if !matches!(outcome, ConnectAttempt::Done(0 | libc::EINPROGRESS, _)) {
+        let flow_key_added = (local_port != 0 && cluster.shard_count() > 1).then(|| FlowKey {
+            proto: 6,
+            local: concrete_local_ep,
+            remote: Some(IpEndpoint::new(remote, port)),
+        });
+        cluster.with_optional_flow_route_and_shard(flow_key_added, shard_id, |state| {
             if let Some(fk) = flow_key_added {
-                state.remove_local_flow(&fk);
+                state.add_local_flow(fk);
                 if let Some(s) = state.inet_sockets.get_mut(&token) {
-                    s.flow_keys.retain(|k| k != &fk);
+                    s.flow_keys.push(fk);
                 }
-                drop(state);
-                cluster.flow_routes.remove(&fk);
             }
-        }
-        outcome
+            let outcome = begin_inet_connect_in_state_inner(
+                state,
+                token,
+                remote,
+                port,
+                connect_timeout,
+                connect_timeout_ms,
+                prepared,
+                allow_stock_miss,
+                true,
+            );
+            let keep = matches!(outcome, ConnectAttempt::Done(0 | libc::EINPROGRESS, _));
+            if !keep {
+                if let Some(fk) = flow_key_added {
+                    state.remove_local_flow(&fk);
+                    if let Some(s) = state.inet_sockets.get_mut(&token) {
+                        s.flow_keys.retain(|k| k != &fk);
+                    }
+                }
+            }
+            (outcome, keep)
+        })
     };
     let (status, need_pool) = match attempt(&mut prepared_socket, true) {
         ConnectAttempt::Done(status, need_pool) => (status, need_pool),

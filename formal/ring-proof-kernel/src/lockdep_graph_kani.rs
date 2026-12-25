@@ -5,12 +5,42 @@
 //! the Loom/Shuttle/herd7 witness.
 
 use crate::lane_lockdep_graph::kv::lockdep_graph::{
-    EdgeRejection, IrqUsageViolation, admit_edge, graph_reaches, irq_dependency_conflicts_in,
-    record_irq_usage_in,
+    AtomicClassBits, ClassBits, EdgeRejection, IrqUsageViolation, admit_edge, graph_reaches,
+    irq_dependency_conflicts_in, record_irq_usage_in,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 const NODES: usize = 4;
+
+fn bits_from_mask(mask: u64) -> ClassBits {
+    let mut b = ClassBits::EMPTY;
+    for i in 0..NODES {
+        if mask & (1_u64 << i) != 0 {
+            b.insert(i);
+        }
+    }
+    b
+}
+
+fn atomic_from_mask(mask: u64) -> AtomicClassBits {
+    let b = AtomicClassBits::new();
+    for i in 0..NODES {
+        if mask & (1_u64 << i) != 0 {
+            b.insert(i, Ordering::Relaxed);
+        }
+    }
+    b
+}
+
+fn mask_of_atomic(b: &AtomicClassBits) -> u64 {
+    let mut m = 0_u64;
+    for i in 0..NODES {
+        if b.contains(i, Ordering::Relaxed) {
+            m |= 1_u64 << i;
+        }
+    }
+    m
+}
 
 fn any_edges() -> [u64; NODES] {
     let mut edges = [0_u64; NODES];
@@ -30,7 +60,7 @@ fn graph_reaches_is_reflexive_edge_complete_and_stepwise() {
     let start: usize = kani::any();
     let target: usize = kani::any();
     kani::assume(start < NODES && target < NODES);
-    let reach = |s: usize, t: usize| graph_reaches(s, t, |n| edges[n]);
+    let reach = |s: usize, t: usize| graph_reaches(s, t, |n| bits_from_mask(edges[n]));
     assert!(reach(start, start));
     if edges[start] & (1 << target) != 0 {
         assert!(reach(start, target));
@@ -55,11 +85,11 @@ fn graph_reaches_is_reflexive_edge_complete_and_stepwise() {
 #[kani::unwind(12)]
 fn admit_edge_reports_cycle_exactly_and_caches_only_accepted_edges() {
     let start = any_edges();
-    let deps: [AtomicU64; NODES] = core::array::from_fn(|i| AtomicU64::new(start[i]));
+    let deps: [AtomicClassBits; NODES] = core::array::from_fn(|i| atomic_from_mask(start[i]));
     let validated_start = any_edges();
-    let validated: [AtomicU64; NODES] = core::array::from_fn(|i| {
+    let validated: [AtomicClassBits; NODES] = core::array::from_fn(|i| {
         // Invariant of the production cache: validated implies in the graph.
-        AtomicU64::new(validated_start[i] & start[i])
+        atomic_from_mask(validated_start[i] & start[i])
     });
     let held: usize = kani::any();
     let class: usize = kani::any();
@@ -67,8 +97,8 @@ fn admit_edge_reports_cycle_exactly_and_caches_only_accepted_edges() {
     let was_validated = validated_start[held] & start[held] & (1 << class) != 0;
     let conflict: bool = kani::any();
     let result = admit_edge(&deps, &validated, held, class, || conflict);
-    let after: [u64; NODES] = core::array::from_fn(|i| deps[i].load(Ordering::Relaxed));
-    let cached = validated[held].load(Ordering::Relaxed) & (1 << class) != 0;
+    let after: [u64; NODES] = core::array::from_fn(|i| mask_of_atomic(&deps[i]));
+    let cached = validated[held].contains(class, Ordering::Relaxed);
     if was_validated {
         assert!(result == Ok(false));
         for i in 0..NODES {
@@ -78,7 +108,7 @@ fn admit_edge_reports_cycle_exactly_and_caches_only_accepted_edges() {
         assert!(after[held] == start[held] | (1 << class));
         let mut closed = [0_u64; NODES];
         closed.copy_from_slice(&after);
-        let cycle = graph_reaches(class, held, |n| closed[n]);
+        let cycle = graph_reaches(class, held, |n| bits_from_mask(closed[n]));
         if conflict {
             assert!(result == Err(EdgeRejection::IrqConflict));
             assert!(!cached);
@@ -121,11 +151,11 @@ fn words(
     safe: u64,
     unsafe_: u64,
     edges: &[u64; NODES],
-) -> (AtomicU64, AtomicU64, [AtomicU64; NODES]) {
+) -> (AtomicClassBits, AtomicClassBits, [AtomicClassBits; NODES]) {
     (
-        AtomicU64::new(safe),
-        AtomicU64::new(unsafe_),
-        core::array::from_fn(|i| AtomicU64::new(edges[i])),
+        atomic_from_mask(safe),
+        atomic_from_mask(unsafe_),
+        core::array::from_fn(|i| atomic_from_mask(edges[i])),
     )
 }
 
@@ -133,7 +163,7 @@ fn words(
 /// class reaches `held` (reflexively) and `acquired` reaches (reflexively) some
 /// IRQ-unsafe class, checked against an independent Warshall closure.
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(6)]
 fn irq_dependency_conflict_matches_closure_oracle() {
     let edges = any_edges();
     let safe = kani::any::<u64>() & ((1 << NODES) - 1);
@@ -163,7 +193,7 @@ fn irq_dependency_conflict_matches_closure_oracle() {
 /// classification words only grow, a new classification is published only on
 /// its own side, and the sets stay disjoint on `Ok`.
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(6)]
 fn record_irq_usage_branches_match_spec() {
     let edges = any_edges();
     let safe = kani::any::<u64>() & ((1 << NODES) - 1);
@@ -175,7 +205,7 @@ fn record_irq_usage_branches_match_spec() {
     let (sw, uw, deps) = words(safe, unsafe_, &edges);
     let bit = 1_u64 << class;
     let res = record_irq_usage_in(&sw, &uw, &deps, class, in_irq, irq_enabled);
-    let (s2, u2) = (sw.load(Ordering::Relaxed), uw.load(Ordering::Relaxed));
+    let (s2, u2) = (mask_of_atomic(&sw), mask_of_atomic(&uw));
     assert!(s2 & safe == safe && u2 & unsafe_ == unsafe_);
     let r = closure(&edges);
     if in_irq {

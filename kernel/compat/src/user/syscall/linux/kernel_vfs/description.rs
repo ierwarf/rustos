@@ -27,7 +27,7 @@ use kernel_ps::api::{KernelVfsHandle, KernelVfsObject, MemfdHandle, RemoteVfsHan
 use rustos_user_abi::syscall::{
     VfsFileIdentityWire, VFS_EARLY_SYSTEM_VOLUME_ID, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
 };
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use crate::user::handles::LibraryBinding;
 
@@ -73,10 +73,10 @@ pub struct KernelVfsDescription {
     initial_len: u64,
     read_only: bool,
     backing: KernelVfsBacking,
-    cursor: Mutex<u64>,
+    cursor: TrackedSpinLock<u64, { LockClass::CompatKernelVfsDesc as u8 }>,
     tmp_dir_cursor: TmpDirCursor,
     status_flags: AtomicU32,
-    library_binding: Mutex<LibraryBinding>,
+    library_binding: TrackedSpinLock<LibraryBinding, { LockClass::CompatKernelVfsLibBinding as u8 }>,
 }
 
 impl core::fmt::Debug for KernelVfsDescription {
@@ -210,10 +210,10 @@ impl KernelVfsDescription {
             initial_len,
             read_only,
             backing,
-            cursor: Mutex::new(0),
+            cursor: TrackedSpinLock::new(0),
             tmp_dir_cursor: TmpDirCursor::new(),
             status_flags: AtomicU32::new(status),
-            library_binding: Mutex::new(LibraryBinding::Unknown),
+            library_binding: TrackedSpinLock::new(LibraryBinding::Unknown),
         }
     }
 
@@ -418,7 +418,7 @@ impl KernelVfsDescription {
 
     fn encode_dirent64_slice(
         dir_ino: u64,
-        cursor_lock: &Mutex<u64>,
+        cursor_lock: &TrackedSpinLock<u64, { LockClass::CompatKernelVfsDesc as u8 }>,
         entries: &[VfsDirEntry],
         dst: &mut [u8],
     ) -> Result<usize, i64> {

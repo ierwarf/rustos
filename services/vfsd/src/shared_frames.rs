@@ -12,6 +12,7 @@
 //!   whose creation or sizing failed.
 use alloc::boxed::Box;
 use alloc::ffi::CString;
+use alloc::sync::Arc;
 
 use rustos_svc_runtime::syscall::{syscall1, syscall2, syscall4};
 use rustos_user_abi::linux as linux_abi;
@@ -21,7 +22,7 @@ use vfsd::shared_frames_io::{
     advance_transfer, checked_errno_from_status, decode_stat_ino, next_transfer_chunk,
     validate_fd_status, validate_transfer_window, TransferError, TransferStep, STAT_SIZE,
 };
-use vfsd::tmpfs::SharedFrames;
+use vfsd::tmpfs::{SharedFrames, SharedFramesReader};
 
 const EBUSY: i64 = 16;
 const EFBIG: i64 = 27;
@@ -50,8 +51,51 @@ fn map_transfer_error(error: TransferError) -> FsError {
     }
 }
 
+struct MemfdFd(i32);
+
+impl MemfdFd {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        validate_transfer_window(offset, out.len()).map_err(map_transfer_error)?;
+        let mut done = 0usize;
+        while done < out.len() {
+            let (position, remaining) =
+                next_transfer_chunk(offset, done, out.len()).map_err(map_transfer_error)?;
+            // SAFETY: `out[done..]` is a live writable range of the stated
+            // length for the duration of the call.
+            let status = unsafe {
+                syscall4(
+                    linux_abi::SYS_PREAD64,
+                    self.0 as u64,
+                    out[done..].as_mut_ptr() as u64,
+                    remaining as u64,
+                    position,
+                )
+            };
+            match advance_transfer(done, out.len(), status).map_err(map_transfer_error)? {
+                TransferStep::Zero => break,
+                TransferStep::Advanced(next) => done = next,
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl SharedFramesReader for MemfdFd {
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        MemfdFd::read_at(self, offset, out)
+    }
+}
+
+impl Drop for MemfdFd {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is closed only after the owning node and every
+        // unlocked flush reader snapshot have been dropped.
+        let _ = unsafe { syscall1(linux_abi::SYS_CLOSE, self.0 as u64) };
+    }
+}
+
 pub(crate) struct MemfdFrames {
-    fd: i32,
+    fd: Arc<MemfdFd>,
     object: u64,
 }
 
@@ -65,7 +109,7 @@ impl MemfdFrames {
         };
         let fd = validate_fd_status(status).map_err(map_transfer_error)?;
         // `frames` closes the descriptor on every early return below.
-        let mut frames = Self { fd, object: 0 };
+        let mut frames = Self { fd: Arc::new(MemfdFd(fd)), object: 0 };
         frames.set_len(len)?;
         let mut stat = [0u8; STAT_SIZE];
         // SAFETY: `stat` is a writable 144-byte buffer, the size of the
@@ -81,32 +125,15 @@ impl MemfdFrames {
 
 impl SharedFrames for MemfdFrames {
     fn identity(&self) -> (u64, u64) {
-        (self.fd as u64, self.object)
+        (self.fd.0 as u64, self.object)
     }
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
-        validate_transfer_window(offset, out.len()).map_err(map_transfer_error)?;
-        let mut done = 0usize;
-        while done < out.len() {
-            let (position, remaining) =
-                next_transfer_chunk(offset, done, out.len()).map_err(map_transfer_error)?;
-            // SAFETY: `out[done..]` is a live writable range of the stated
-            // length for the duration of the call.
-            let status = unsafe {
-                syscall4(
-                    linux_abi::SYS_PREAD64,
-                    self.fd as u64,
-                    out[done..].as_mut_ptr() as u64,
-                    remaining as u64,
-                    position,
-                )
-            };
-            match advance_transfer(done, out.len(), status).map_err(map_transfer_error)? {
-                TransferStep::Zero => break,
-                TransferStep::Advanced(next) => done = next,
-            }
-        }
-        Ok(done)
+        self.fd.read_at(offset, out)
+    }
+
+    fn clone_reader(&self) -> Option<Arc<dyn SharedFramesReader>> {
+        Some(self.fd.clone())
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -120,7 +147,7 @@ impl SharedFrames for MemfdFrames {
             let status = unsafe {
                 syscall4(
                     linux_abi::SYS_PWRITE64,
-                    self.fd as u64,
+                    self.fd.0 as u64,
                     data[done..].as_ptr() as u64,
                     remaining as u64,
                     position,
@@ -136,18 +163,11 @@ impl SharedFrames for MemfdFrames {
 
     fn set_len(&mut self, len: u64) -> Result<(), FsError> {
         // SAFETY: takes only integers; a stale descriptor yields EBADF.
-        let status = unsafe { syscall2(linux_abi::SYS_FTRUNCATE, self.fd as u64, len) };
+        let status = unsafe { syscall2(linux_abi::SYS_FTRUNCATE, self.fd.0 as u64, len) };
         if status < 0 {
             return Err(fs_error(status));
         }
         Ok(())
-    }
-}
-
-impl Drop for MemfdFrames {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor is owned by this object and not used again.
-        let _ = unsafe { syscall1(linux_abi::SYS_CLOSE, self.fd as u64) };
     }
 }
 

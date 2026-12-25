@@ -12,9 +12,10 @@
 use super::*;
 use kernel_object::api::handle::{HandleRights, JobHandleRights};
 use rustos_user_abi::syscall::{
-    JOB_ABI_VERSION, JOB_CREATE_APPLICATION_REALM, JOB_CREATE_STRICT_CHILD, JOB_OP_CREATE_CHILD,
-    JOB_OP_DUPLICATE_HANDLE, JOB_OP_GET_INFO,
-    JOB_OP_KILL, JOB_OP_OPEN_SUBTREE, JOB_OP_PROCESS_JOB, JOB_OP_SET_LIMITS, JOB_STATE_KILLING, JOB_STATE_LIVE, RustosJobArgs,
+    JOB_ABI_VERSION, JOB_CREATE_APPLICATION_REALM, JOB_CREATE_STRICT_CHILD, JOB_CRITICAL_CLEAR,
+    JOB_EVENT_ALL, JOB_OP_CREATE_CHILD, JOB_OP_DUPLICATE_HANDLE, JOB_OP_GET_INFO, JOB_OP_KILL,
+    JOB_OP_OPEN_SUBTREE, JOB_OP_PROCESS_JOB, JOB_OP_SET_CRITICAL, JOB_OP_SET_LIMITS,
+    JOB_OP_WAIT_EVENTS, JOB_STATE_KILLING, JOB_STATE_LIVE, RustosJobArgs,
 };
 
 const KILL_PIDS_PER_ROUND: usize = 16;
@@ -49,27 +50,35 @@ fn job_args_are_valid(args: &RustosJobArgs) -> bool {
         && args.usage_threads == 0
         && args.effective_memory_pages == 0
         && args.usage_memory_pages == 0;
-    // The limit fields are SET_LIMITS inputs and GET_INFO outputs; for every
-    // other op they must arrive zero, and for SET_LIMITS the mask must name
-    // only known dimensions.
-    let limits_ok = if args.op == JOB_OP_SET_LIMITS {
-        multitask::LimitMask::from_bits(args.limit_mask).is_some()
-    } else {
-        args.limit_mask == 0
-            && args.limit_processes == 0
-            && args.limit_threads == 0
-            && args.limit_memory_pages == 0
+    // The limit fields are SET_LIMITS inputs and GET_INFO outputs; WAIT_EVENTS
+    // reuses limit_mask (event bits), limit_processes (timeout_ms), and
+    // limit_threads (since_seq).
+    let limits_ok = match args.op {
+        JOB_OP_SET_LIMITS => multitask::LimitMask::from_bits(args.limit_mask).is_some(),
+        JOB_OP_WAIT_EVENTS => {
+            (args.limit_mask & !JOB_EVENT_ALL) == 0
+                && args.limit_processes <= 60_000
+                && args.limit_memory_pages == 0
+        }
+        _ => {
+            args.limit_mask == 0
+                && args.limit_processes == 0
+                && args.limit_threads == 0
+                && args.limit_memory_pages == 0
+        }
     };
     let selector_ok = match args.op {
         JOB_OP_PROCESS_JOB => args.pid != 0,
+        JOB_OP_SET_CRITICAL => args.pid != 0 || args.flags == JOB_CRITICAL_CLEAR,
         JOB_OP_GET_INFO | JOB_OP_CREATE_CHILD | JOB_OP_KILL | JOB_OP_DUPLICATE_HANDLE
-        | JOB_OP_OPEN_SUBTREE | JOB_OP_SET_LIMITS => args.pid == 0,
+        | JOB_OP_OPEN_SUBTREE | JOB_OP_SET_LIMITS | JOB_OP_WAIT_EVENTS => args.pid == 0,
         _ => false,
     };
     args.abi_version == JOB_ABI_VERSION
         && (args.flags == 0
             || (args.op == JOB_OP_CREATE_CHILD
-                && matches!(args.flags, JOB_CREATE_APPLICATION_REALM | JOB_CREATE_STRICT_CHILD)))
+                && matches!(args.flags, JOB_CREATE_APPLICATION_REALM | JOB_CREATE_STRICT_CHILD))
+            || (args.op == JOB_OP_SET_CRITICAL && args.flags == JOB_CRITICAL_CLEAR))
         && args.reserved0 == 0
         && args.reserved1 == 0
         && limits_ok
@@ -85,6 +94,8 @@ fn required_job_right(op: u16) -> Result<JobHandleRights, i64> {
         JOB_OP_KILL => Ok(JobHandleRights::KILL),
         JOB_OP_DUPLICATE_HANDLE | JOB_OP_OPEN_SUBTREE => Ok(JobHandleRights::DUPLICATE),
         JOB_OP_SET_LIMITS => Ok(JobHandleRights::SET_LIMITS),
+        JOB_OP_SET_CRITICAL => Ok(JobHandleRights::SET_CRITICAL),
+        JOB_OP_WAIT_EVENTS => Ok(JobHandleRights::WAIT),
         _ => Err(LINUX_EINVAL),
     }
 }
@@ -301,6 +312,28 @@ fn run_job_op(args: &mut RustosJobArgs, caller: u64) -> Result<Option<PendingJob
             return Ok(Some(pending));
         }
         JOB_OP_KILL => args.remaining = kill_job(job)?,
+        JOB_OP_SET_CRITICAL => {
+            let clear = args.flags == JOB_CRITICAL_CLEAR;
+            multitask::job_set_critical(job, args.pid, clear).map_err(job_error_errno)?;
+            args.job = job.to_raw();
+        }
+        JOB_OP_WAIT_EVENTS => {
+            let mask = if args.limit_mask == 0 { JOB_EVENT_ALL } else { args.limit_mask };
+            let ev = multitask::job_wait_events(job, mask, args.limit_threads, args.limit_processes)
+                .map_err(job_error_errno)?;
+            args.job = job.to_raw();
+            args.state = ev.state;
+            args.processes = u64::from(ev.events);
+            args.kills = ev.event_seq;
+            args.remaining = ev.process_exits;
+            args.children = ev.empty_events;
+            args.subtree_processes = ev.critical_exits;
+            args.usage_memory_pages = ev.high_crossings;
+            args.effective_memory_pages = ev.max_denials;
+            args.limit_mask = 0;
+            args.limit_processes = 0;
+            args.limit_threads = 0;
+        }
         JOB_OP_PROCESS_JOB => {
             if !multitask::job_subtree_contains_process(job, args.pid) {
                 // Do not distinguish an absent PID from an out-of-scope one.
@@ -399,7 +432,10 @@ fn authorize_direct_session_provider(caller: u64) -> Result<(), i64> {
 /// Per-boot monotonic nonce allocator for direct provider session charges.
 /// Serializes only the fast `job_charge_client_session_token` call so
 /// concurrent workers never trip `token <= owner.high_watermark`.
-static PROVIDER_DIRECT_CHARGE_NONCE: spin::Mutex<u64> = spin::Mutex::new(0);
+static PROVIDER_DIRECT_CHARGE_NONCE: nucleus_core::util::lockdep::TrackedSpinLock<
+    u64,
+    { nucleus_core::util::lockdep::LockClass::CompatDirectChargeNonce as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(0);
 
 fn execute_job_session(
     args: &mut rustos_user_abi::syscall::RustosJobSessionArgs,
@@ -556,8 +592,9 @@ pub(super) fn syscall_linux_rustos_job_kmem(ptr: u64) -> u64 {
     linux_unit_result((|| {
         let mut args: RustosJobKmemArgs = read_user_struct(ptr)?;
         let class_op = matches!(args.op, JOB_KMEM_OP_INSPECT_CLASS | JOB_KMEM_OP_SET_CLASS_LIMIT);
+        let is_total_class = class_op && args.flags == JOB_KMEM_CLASS_TOTAL;
         let flags_ok = if class_op {
-            kmem_class_from_abi(args.flags).is_some()
+            is_total_class || kmem_class_from_abi(args.flags).is_some()
         } else {
             args.flags == 0
         };
@@ -588,12 +625,20 @@ pub(super) fn syscall_linux_rustos_job_kmem(ptr: u64) -> u64 {
         })
         .ok_or(LINUX_ESRCH)??;
         if class_op {
-            // `flags` was validated against the known class ids above.
-            let class = kmem_class_from_abi(args.flags).ok_or(LINUX_EINVAL)?;
-            let (limit, usage) = if args.op == JOB_KMEM_OP_INSPECT_CLASS {
-                multitask::job_kmem_class_info(job, class)
+            let (limit, usage) = if is_total_class {
+                if args.op == JOB_KMEM_OP_INSPECT_CLASS {
+                    multitask::job_kmem_total_info(job)
+                } else {
+                    multitask::job_set_kmem_total_limit(job, args.process_object_max_bytes)
+                }
             } else {
-                multitask::job_set_kmem_class_limit(job, class, args.process_object_max_bytes)
+                // `flags` was validated against the known class ids above.
+                let class = kmem_class_from_abi(args.flags).ok_or(LINUX_EINVAL)?;
+                if args.op == JOB_KMEM_OP_INSPECT_CLASS {
+                    multitask::job_kmem_class_info(job, class)
+                } else {
+                    multitask::job_set_kmem_class_limit(job, class, args.process_object_max_bytes)
+                }
             }
             .map_err(job_error_errno)?;
             args.job = job.to_raw();

@@ -253,26 +253,36 @@ fn vfs_request_identity_admitted(request: &VfsIpcRequest, sender_pid: u64, sende
         && rustos_svc_runtime::ipc::validate_service_owner(IPC_SERVICE_LINUX_SYSCALLD, sender_pid) >= 0
 }
 
-fn reset_vfs_response_slot(
+/// Runs `f` with exclusive access to the zeroed `VFS_RESPONSE_SLOT`. The
+/// guard cannot escape the closure, preventing re-entrancy across `receive_request`
+/// or `lookups.drain`.
+fn with_vfs_response_slot<R>(
     op: u16,
     small: bool,
-) -> rustos_svc_runtime::static_storage::OwnerGuard<'static, VfsIpcResponse> {
-    let mut response = VFS_RESPONSE_SLOT
-        .try_borrow()
-        .expect("vfsd: re-entrant borrow of VFS_RESPONSE_SLOT");
-    // SAFETY: `OwnerGuard` grants exclusive mutable access to this
-    // integer-only response buffer; `len` stays within `size_of::<VfsIpcResponse>()`.
-    unsafe {
-        let len = if small {
-            rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
-        } else {
-            size_of::<VfsIpcResponse>()
-        };
-        core::ptr::write_bytes((&mut *response as *mut VfsIpcResponse).cast::<u8>(), 0, len);
-    }
-    response.version = VFS_IPC_ABI_VERSION;
-    response.op = op;
-    response
+    f: impl FnOnce(&mut VfsIpcResponse) -> R,
+) -> R {
+    VFS_RESPONSE_SLOT
+        .with_borrow(|response| {
+            // SAFETY: `OwnerSlot::with_borrow` grants exclusive mutable access
+            // to this integer-only response buffer; `len` stays within
+            // `size_of::<VfsIpcResponse>()`.
+            unsafe {
+                let len = if small {
+                    rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES
+                } else {
+                    size_of::<VfsIpcResponse>()
+                };
+                core::ptr::write_bytes(
+                    (response as *mut VfsIpcResponse).cast::<u8>(),
+                    0,
+                    len,
+                );
+            }
+            response.version = VFS_IPC_ABI_VERSION;
+            response.op = op;
+            f(response)
+        })
+        .expect("vfsd: re-entrant borrow of VFS_RESPONSE_SLOT")
 }
 
 fn vfs_reply_len(request: &VfsIpcRequest, reply: &mut VfsIpcResponse) -> usize {
@@ -511,232 +521,322 @@ fn serve(endpoint: u64, mut state: VfsState) {
             frame_len
         };
         state.drain_lifecycle_events(&mut lifecycle, &mut lifecycle_drain_failures);
+        enum Served {
+            Settled(i64),
+            Received(i64),
+            NeedsReceive,
+        }
         let mut turn = None;
-        let mut _response_guard = None;
+        let finish_reply = |response: *const u8,
+                            response_len: usize,
+                            turn: &mut Option<control_profile::Turn>,
+                            request: &mut core::mem::MaybeUninit<VfsRecvBuffer>,
+                            reply_cap: &mut u64,
+                            sender_pid: &mut u64,
+                            sender_tid: &mut u64,
+                            lookups_active: bool|
+         -> Served {
+            // The fused receive is unbounded and cannot consume owner notifications
+            // or drive due orphan-reclaim retries. Keep it on the ordinary path
+            // only when neither is pending.
+            if lookups_active || state_storage::has_pending_orphan_reclaims() {
+                let start = turn.as_ref().map(|_| monotonic_nanos());
+                // SAFETY: the response is live until this call returns; the
+                // receive owner still owns this exact one-shot capability.
+                let status = unsafe { ipc::reply(*reply_cap, response, response_len) };
+                if let Some((turn, start)) = turn.take().zip(start) {
+                    turn.finish(start, status);
+                }
+                return Served::Settled(status);
+            }
+            let reply_start = turn.as_ref().map(|_| monotonic_nanos());
+            // SAFETY: the response lives in `VFS_RESPONSE_SLOT` (borrowed by
+            // caller's closure) or a local that outlives this call; the request
+            // buffer is disjoint and every output is exclusively borrowed.
+            let next = unsafe {
+                ipc::reply_then_recv(
+                    endpoint,
+                    *reply_cap,
+                    response,
+                    response_len,
+                    request.as_mut_ptr().cast::<u8>(),
+                    VFS_RECV_BYTES,
+                    reply_cap as *mut u64,
+                    sender_pid as *mut u64,
+                    sender_tid as *mut u64,
+                    ipc::debug_line_static,
+                )
+            };
+            if let Some((turn, reply_start)) = turn.take().zip(reply_start) {
+                // Both endpoints have already attempted the measured reply.
+                turn.finish(reply_start, next);
+            }
+            if next < 0 {
+                Served::NeedsReceive
+            } else {
+                Served::Received(next)
+            }
+        };
         let served = {
             // SAFETY: all bytes within frame_len were initialized by receive or
             // normalization above. The slice ends before the next buffer reuse.
-            let request = unsafe {
+            let request_bytes = unsafe {
                 core::slice::from_raw_parts(request.as_ptr() as *const u8, frame_len)
             };
             if received as usize == size_of::<VfsExecutableSnapshotRequest>() {
                 // SAFETY: `received` equals size_of VfsExecutableSnapshotRequest exactly; the
                 // buffer is the `align(8)` VfsRecvBuffer and the request is an all-integer
                 // `repr(C)` wire struct, so alignment and every bit pattern are valid.
-                let request = unsafe { &*request.as_ptr().cast::<VfsExecutableSnapshotRequest>() };
+                let req = unsafe { &*request_bytes.as_ptr().cast::<VfsExecutableSnapshotRequest>() };
                 // The snapshot reply carries handles or is completed by the
                 // snapshot worker, so it never joins the fused turn.
                 Served::Settled(
-                    if request.requester_pid != sender_pid
-                        || request.requester_tid != sender_tid
+                    if req.requester_pid != sender_pid
+                        || req.requester_tid != sender_tid
                         || rustos_svc_runtime::ipc::validate_service_owner(
                             IPC_SERVICE_LOADERD,
                             sender_pid,
                         ) < 0
                     {
-                        reply_snapshot_status(reply_cap, request.op, EACCES)
-                    } else if request.op == VFS_EXECUTABLE_SNAPSHOT_OP_OPEN {
-                        match state.resolve_executable_snapshot_request(*request) {
+                        reply_snapshot_status(reply_cap, req.op, EACCES)
+                    } else if req.op == VFS_EXECUTABLE_SNAPSHOT_OP_OPEN {
+                        match state.resolve_executable_snapshot_request(*req) {
                             Ok(resolved) => enqueue_executable_snapshot(reply_cap, sender_pid, sender_tid, resolved),
-                            Err(errno) => reply_snapshot_status(reply_cap, request.op, errno),
+                            Err(errno) => reply_snapshot_status(reply_cap, req.op, errno),
                         }
                     } else {
-                        continue_executable_snapshot(reply_cap, sender_pid, sender_tid, request)
+                        continue_executable_snapshot(reply_cap, sender_pid, sender_tid, req)
                     },
                 )
-            } else if request.len() == size_of::<VfsIpcRequest>()
-                || vfs_large_write_wire_len(request.len())
+            } else if request_bytes.len() == size_of::<VfsIpcRequest>()
+                || vfs_large_write_wire_len(request_bytes.len())
             {
-                let extra = &request[size_of::<VfsIpcRequest>()..];
+                let extra = &request_bytes[size_of::<VfsIpcRequest>()..];
                 // SAFETY: the complete all-integer header is initialized and
                 // lives in the 8-aligned receive buffer. The suffix is separate.
-                let request = unsafe { &*request.as_ptr().cast::<VfsIpcRequest>() };
-                let admitted = vfsd::vfs_request_flags_admitted(request.flags)
-                    && vfs_request_identity_admitted(request, sender_pid, sender_tid);
+                let req = unsafe { &*request_bytes.as_ptr().cast::<VfsIpcRequest>() };
+                let req_op = req.op;
+                let admitted = vfsd::vfs_request_flags_admitted(req.flags)
+                    && vfs_request_identity_admitted(req, sender_pid, sender_tid);
                 if admitted && lookups.active() {
-                    lookups.drain(&mut state, Some(request));
+                    lookups.drain(&mut state, Some(req));
                 }
-                if !extra.is_empty() && !request.large_write_shape(extra.len()) {
-                    let len = request.wants_exact_control_reply()
+                if !extra.is_empty() && !req.large_write_shape(extra.len()) {
+                    let len = req.wants_exact_control_reply()
                         .then_some(rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES);
-                    let mut response = reset_vfs_response_slot(request.op, len.is_some());
-                    response.status = EINVAL;
-                    let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
-                    _response_guard = Some(response);
-                    Served::Reply(ptr, len.unwrap_or(size_of::<VfsIpcResponse>()))
+                    let req_copy = *req;
+                    with_vfs_response_slot(req_op, len.is_some(), |response| {
+                        response.status = EINVAL;
+                        let ptr = (response as *const VfsIpcResponse).cast::<u8>();
+                        let reply_len = len.unwrap_or(size_of::<VfsIpcResponse>());
+                        let _ = req_copy;
+                        finish_reply(
+                            ptr, reply_len, &mut turn, &mut request,
+                            &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
+                        )
+                    })
                 } else if received as usize == size_of::<VfsIpcRequest>()
-                    && rustos_user_abi::syscall::VfsLibraryReadRoute::from_request(request)
+                    && rustos_user_abi::syscall::VfsLibraryReadRoute::from_request(req)
                         .and_then(rustos_user_abi::syscall::VfsLibraryReadRoute::detached_deadline_ns)
                         .is_some()
                 {
                     // Compat forces this exact wire shape onto the queued
                     // transport. Do not delegate a legacy zero-end warm reply.
-                    let pager_admitted = request.pid == sender_pid
-                        && request.tid == sender_tid
+                    let pager_admitted = req.pid == sender_pid
+                        && req.tid == sender_tid
                         && sender_tid != 0
-                        && request.flags == 0
+                        && req.flags == 0
                         && ipc::validate_service_owner(IPC_SERVICE_PAGERD, sender_pid) >= 0;
                     let result = if pager_admitted {
-                        library_read_worker::enqueue(reply_cap, request)
+                        library_read_worker::enqueue(reply_cap, req)
                     } else {
                         Err(EACCES)
                     };
                     match result {
                         Ok(()) => Served::Settled(0),
-                        Err(errno) => {
-                            let mut response = reset_vfs_response_slot(request.op, false);
+                        Err(errno) => with_vfs_response_slot(req_op, false, |response| {
                             response.status = errno;
-                            let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
-                            _response_guard = Some(response);
-                            Served::Reply(ptr, size_of::<VfsIpcResponse>())
-                        }
+                            let ptr = (response as *const VfsIpcResponse).cast::<u8>();
+                            finish_reply(
+                                ptr, size_of::<VfsIpcResponse>(), &mut turn, &mut request,
+                                &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
+                            )
+                        }),
                     }
-                } else if request.op == VFS_IPC_OP_BULK_READ {
+                } else if req_op == VFS_IPC_OP_BULK_READ {
                     // Bulk reads offload to a transient worker and reply with a
                     // transferred memfd handle, so they never join the fused turn.
                     Served::Settled(
                         if !admitted {
                             bulk_read_worker::reply_bulk_read_status(reply_cap, EACCES, 0, 0)
                         } else {
-                            state.handle_vfs_bulk_read(reply_cap, request)
+                            state.handle_vfs_bulk_read(reply_cap, req)
                         },
                     )
-                } else if request.op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC && admitted {
+                } else if req_op == rustos_user_abi::syscall::VFS_IPC_OP_FSYNC && admitted {
                     // The device barrier of an fsync is served off this thread,
                     // so an unrelated request is not queued behind it. The
                     // lane owns the reply capability until the flush returns.
-                    match state.handle_vfs_fsync(reply_cap, request) {
+                    match state.handle_vfs_fsync(reply_cap, req) {
                         state_requests::FsyncOutcome::Deferred => Served::Settled(0),
                         state_requests::FsyncOutcome::Reply(status) => {
-                            let mut response = reset_vfs_response_slot(request.op, true);
-                            response.status = status;
-                            let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
-                            _response_guard = Some(response);
-                            Served::Reply(
-                                ptr,
-                                rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES,
-                            )
+                            with_vfs_response_slot(req_op, true, |response| {
+                                response.status = status;
+                                let ptr = (response as *const VfsIpcResponse).cast::<u8>();
+                                finish_reply(
+                                    ptr,
+                                    rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES,
+                                    &mut turn, &mut request,
+                                    &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
+                                )
+                            })
                         }
                     }
-                } else if request.op == rustos_user_abi::syscall::VFS_IPC_OP_PREAD64 && admitted {
+                } else if req_op == rustos_user_abi::syscall::VFS_IPC_OP_PREAD64 && admitted {
                     // Stateless regular-file reads needing `storaged` I/O run
                     // on `read_lane` outside `VFS_STORAGE` so they cannot stall
                     // unrelated metadata or open requests behind them.
-                    if let Some((len, plan)) = state.plan_pread64_offload(request) {
+                    if let Some((len, plan)) = state.plan_pread64_offload(req) {
                         match read_lane::submit(read_lane::ReadJob {
                             reply_cap,
-                            request: *request,
+                            request: *req,
                             len,
                             plan,
                         }) {
                             Ok(()) => Served::Settled(0),
                             Err(job) => {
-                                let small = request.wants_small_read_reply();
-                                let mut response = reset_vfs_response_slot(request.op, small);
-                                let mut readahead_buf = alloc::vec::Vec::new();
-                                let reply_len = read_lane::execute_job_into(
-                                    job.plan,
-                                    job.len,
-                                    request,
-                                    &mut response,
-                                    &mut readahead_buf,
-                                );
-                                let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
-                                _response_guard = Some(response);
-                                Served::Reply(ptr, reply_len)
+                                let small = job.request.wants_small_read_reply();
+                                with_vfs_response_slot(req_op, small, |response| {
+                                    let mut readahead_buf = alloc::vec::Vec::new();
+                                    let reply_len = read_lane::execute_job_into(
+                                        job.plan,
+                                        job.len,
+                                        &job.request,
+                                        response,
+                                        &mut readahead_buf,
+                                    );
+                                    let ptr = (response as *const VfsIpcResponse).cast::<u8>();
+                                    finish_reply(
+                                        ptr, reply_len, &mut turn, &mut request,
+                                        &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
+                                    )
+                                })
                             }
                         }
                     } else {
-                        let small = request.wants_small_read_reply() || request.wants_exact_control_reply();
-                        let mut response = reset_vfs_response_slot(request.op, small);
-                        state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), &mut response);
-                        let reply_len = vfs_reply_len(request, &mut response);
-                        let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
-                        _response_guard = Some(response);
-                        Served::Reply(ptr, reply_len)
+                        let small = req.wants_small_read_reply() || req.wants_exact_control_reply();
+                        let req_copy = *req;
+                        with_vfs_response_slot(req_op, small, |response| {
+                            state.handle_vfs_request(&req_copy, None, response);
+                            let reply_len = vfs_reply_len(&req_copy, response);
+                            let ptr = (response as *const VfsIpcResponse).cast::<u8>();
+                            finish_reply(
+                                ptr, reply_len, &mut turn, &mut request,
+                                &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
+                            )
+                        })
                     }
                 } else {
-                    turn = control_profile::Turn::begin(request);
-                    if admitted && lookups.submit(&state, endpoint, reply_cap, request, &mut turn) {
+                    turn = control_profile::Turn::begin(req);
+                    if admitted && lookups.submit(&state, endpoint, reply_cap, req, &mut turn) {
                         Served::Settled(0)
                     } else {
-                        let small = request.wants_small_read_reply() || request.wants_exact_control_reply();
-                        let mut response = reset_vfs_response_slot(request.op, small);
-                        if !admitted {
-                            response.status = EACCES;
-                        } else {
-                            state.handle_vfs_request(request, (!extra.is_empty()).then_some(extra), &mut response);
-                        }
-                        let reply_len = vfs_reply_len(request, &mut response);
-                        let ptr = (&*response as *const VfsIpcResponse).cast::<u8>();
-                        _response_guard = Some(response);
-                        Served::Reply(ptr, reply_len)
+                        let small = req.wants_small_read_reply() || req.wants_exact_control_reply();
+                        let req_copy = *req;
+                        let extra_len = extra.len();
+                        with_vfs_response_slot(req_op, small, |response| {
+                            if !admitted {
+                                response.status = EACCES;
+                            } else {
+                                // SAFETY: `extra_len` bytes past `VfsIpcRequest` are
+                                // initialized in `request`; `response` lives in
+                                // `VFS_RESPONSE_SLOT` (disjoint from `request`).
+                                let extra_slice = if extra_len == 0 {
+                                    None
+                                } else {
+                                    Some(unsafe {
+                                        core::slice::from_raw_parts(
+                                            (request.as_ptr() as *const u8)
+                                                .add(size_of::<VfsIpcRequest>()),
+                                            extra_len,
+                                        )
+                                    })
+                                };
+                                state.handle_vfs_request(&req_copy, extra_slice, response);
+                            }
+                            let reply_len = vfs_reply_len(&req_copy, response);
+                            let ptr = (response as *const VfsIpcResponse).cast::<u8>();
+                            finish_reply(
+                                ptr, reply_len, &mut turn, &mut request,
+                                &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
+                            )
+                        })
                     }
                 }
             } else if received as usize == size_of::<CommercialMaxProtocolRequest>() {
                 // SAFETY: `received` equals size_of CommercialMaxProtocolRequest exactly; same
                 // 8-aligned receive buffer and all-integer `repr(C)` layout as above.
-                let request = unsafe { &*request.as_ptr().cast::<CommercialMaxProtocolRequest>() };
-                commercial_response = if request.header.subject_pid != sender_pid
-                    || request.header.subject_tid != sender_tid
+                let req = unsafe { &*request_bytes.as_ptr().cast::<CommercialMaxProtocolRequest>() };
+                commercial_response = if req.header.subject_pid != sender_pid
+                    || req.header.subject_tid != sender_tid
                 {
                     CommercialMaxProtocolResponse {
-                        header: request.header,
+                        header: req.header,
                         status: EACCES,
                         ..CommercialMaxProtocolResponse::default()
                     }
                 } else {
-                    state.handle_commercial_request(request)
+                    state.handle_commercial_request(req)
                 };
-                Served::Reply(
+                finish_reply(
                     (&commercial_response as *const CommercialMaxProtocolResponse).cast::<u8>(),
                     size_of::<CommercialMaxProtocolResponse>(),
+                    &mut turn, &mut request,
+                    &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
                 )
             } else if received as usize == size_of::<LinuxSyscallOffloadRequest>() {
                 // SAFETY: `received` equals size_of LinuxSyscallOffloadRequest exactly; same
                 // 8-aligned receive buffer and all-integer `repr(C)` layout as above.
-                let request = unsafe { &*request.as_ptr().cast::<LinuxSyscallOffloadRequest>() };
-                linux_response = if request.pid != sender_pid || request.tid != sender_tid {
+                let req = unsafe { &*request_bytes.as_ptr().cast::<LinuxSyscallOffloadRequest>() };
+                linux_response = if req.pid != sender_pid || req.tid != sender_tid {
                     LinuxSyscallOffloadResponse {
-                        op: request.op,
+                        op: req.op,
                         status: EACCES,
                         ..LinuxSyscallOffloadResponse::default()
                     }
                 } else {
-                    state.handle_linux_request(request)
+                    state.handle_linux_request(req)
                 };
-                Served::Reply(
+                finish_reply(
                     (&linux_response as *const LinuxSyscallOffloadResponse).cast::<u8>(),
                     size_of::<LinuxSyscallOffloadResponse>(),
+                    &mut turn, &mut request,
+                    &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
                 )
             } else {
                 linux_response = LinuxSyscallOffloadResponse {
                     status: EINVAL,
                     ..LinuxSyscallOffloadResponse::default()
                 };
-                Served::Reply(
+                finish_reply(
                     (&linux_response as *const LinuxSyscallOffloadResponse).cast::<u8>(),
                     size_of::<LinuxSyscallOffloadResponse>(),
+                    &mut turn, &mut request,
+                    &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
                 )
             }
         };
-        // The fused receive is unbounded and cannot consume owner notifications
-        // or drive due orphan-reclaim retries. Keep it on the ordinary path
-        // only when neither is pending.
-        let served = match served {
-            Served::Reply(response, len)
-                if lookups.active() || state_storage::has_pending_orphan_reclaims() =>
-            {
-                let start = turn.as_ref().map(|_| monotonic_nanos());
-                // SAFETY: the response is live until this call returns; the
-                // receive owner still owns this exact one-shot capability.
-                let status = unsafe { ipc::reply(reply_cap, response, len) };
-                if let Some((turn, start)) = turn.take().zip(start) { turn.finish(start, status); }
-                Served::Settled(status)
-            }
-            other => other,
-        };
         received = match served {
+            Served::Received(next) => next,
+            Served::NeedsReceive => receive_request(
+                &mut state,
+                &mut lookups,
+                endpoint,
+                &mut request,
+                &mut reply_cap,
+                &mut sender_pid,
+                &mut sender_tid,
+            ),
             Served::Settled(reply) => {
                 if reply < 0 {
                     reply_failures = reply_failures.saturating_add(1);
@@ -756,43 +856,6 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     &mut sender_pid,
                     &mut sender_tid,
                 )
-            }
-            Served::Reply(response, response_len) => {
-                let reply_start = turn.as_ref().map(|_| monotonic_nanos());
-                // SAFETY: the response lives in a static slot or a local that
-                // outlives this call; the request buffer is disjoint and every
-                // output is exclusively borrowed.
-                let next = unsafe {
-                    ipc::reply_then_recv(
-                        endpoint,
-                        reply_cap,
-                        response,
-                        response_len,
-                        request.as_mut_ptr().cast::<u8>(),
-                        VFS_RECV_BYTES,
-                        &mut reply_cap as *mut u64,
-                        &mut sender_pid as *mut u64,
-                        &mut sender_tid as *mut u64,
-                        ipc::debug_line_static,
-                    )
-                };
-                if let Some((turn, reply_start)) = turn.zip(reply_start) {
-                    // Both endpoints have already attempted the measured reply.
-                    turn.finish(reply_start, next);
-                }
-                if next < 0 {
-                    receive_request(
-                        &mut state,
-                        &mut lookups,
-                        endpoint,
-                        &mut request,
-                        &mut reply_cap,
-                        &mut sender_pid,
-                        &mut sender_tid,
-                    )
-                } else {
-                    next
-                }
             }
         };
     }
@@ -938,10 +1001,12 @@ fn pull_proc_facts_bounded(op: u16, pid: u64, tid: u64, capacity: usize) -> Opti
     Some(out)
 }
 
-static PROC_SNAPSHOTS: spin::Mutex<BTreeMap<u64, Vec<u8>>> = spin::Mutex::new(BTreeMap::new());
+static PROC_SNAPSHOTS: rustos_svc_runtime::park_mutex::ParkMutex<BTreeMap<u64, Vec<u8>>> =
+    rustos_svc_runtime::park_mutex::ParkMutex::new(BTreeMap::new());
 
 pub(crate) fn insert_proc_snapshot(id: u64, bytes: Vec<u8>) {
-    PROC_SNAPSHOTS.lock().insert(id, bytes);
+    let evicted = { PROC_SNAPSHOTS.lock().insert(id, bytes) };
+    drop(evicted);
 }
 
 pub(crate) fn read_proc_snapshot_range(id: u64, start: u64, dest: &mut [u8]) -> Option<usize> {
@@ -955,7 +1020,8 @@ pub(crate) fn has_proc_snapshot(id: u64) -> bool {
 }
 
 pub(crate) fn remove_proc_snapshot(id: u64) {
-    PROC_SNAPSHOTS.lock().remove(&id);
+    let removed = { PROC_SNAPSHOTS.lock().remove(&id) };
+    drop(removed);
 }
 
 pub(crate) fn format_kernel_proc_snapshot(

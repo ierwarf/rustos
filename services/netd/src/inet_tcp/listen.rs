@@ -329,7 +329,7 @@ pub(crate) fn listen_tcp_in_cluster(cluster: &ShardCluster, token: u64, backlog_
     };
     if status == 0 {
         if let Some(fk) = flow_key_to_add {
-            cluster.flow_routes.insert(fk, 0);
+            cluster.insert_flow_route(fk, 0);
         }
     }
     if let Some(socket) = prepared_primary {
@@ -604,7 +604,7 @@ pub(crate) fn pop_ready_tcp_accept_in_cluster(
                 attach_stream_after_unlock(cluster, 0, accepted_token, pool, false);
             }
             if let Some(fk) = flow_key {
-                cluster.flow_routes.insert(fk, 0);
+                cluster.insert_flow_route(fk, 0);
             }
             if let Some(l) = local_ep {
                 cluster.ports.with_lock(|ports| {
@@ -637,7 +637,7 @@ pub(crate) fn pop_ready_tcp_accept_in_cluster(
         local: local_ep_val,
         remote: remote_ep,
     };
-    cluster.flow_routes.insert(flow_key, target_shard);
+    cluster.insert_flow_route(flow_key, target_shard);
 
     // Step 3: Under Shard 0, drain rx_inbox & loopback_rx for matching frames,
     // then remove the socket + termination state from Shard 0.
@@ -781,7 +781,7 @@ pub(crate) fn pop_ready_tcp_accept_in_cluster(
     drop(unused_stream);
     drop(prepared_stream);
     if res.is_err() {
-        cluster.flow_routes.remove(&flow_key);
+        cluster.remove_flow_route(&flow_key);
     }
     res
 }

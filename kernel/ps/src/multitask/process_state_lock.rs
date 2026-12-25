@@ -33,7 +33,7 @@ pub(in crate::multitask) fn preallocate_pool(min_free: usize) {
     SlabQueue::<u64>::preallocate_for_pool(&WAIT_POOL, min_free);
 }
 
-pub(super) struct ProcessStateLock<T: ?Sized> {
+pub struct SleepLock<T: ?Sized, const CLASS: u8> {
     /// Lock word and the count of tasks inside `block_until_woken_or_acquired`.
     word: LockWord,
     owner: AtomicUsize,
@@ -44,9 +44,20 @@ pub(super) struct ProcessStateLock<T: ?Sized> {
     value: UnsafeCell<T>,
 }
 
-pub(super) struct ProcessStateGuard<'a, T: ?Sized> {
-    lock: &'a ProcessStateLock<T>,
+pub struct SleepGuard<'a, T: ?Sized, const CLASS: u8> {
+    lock: &'a SleepLock<T, CLASS>,
     owner: usize,
+}
+
+pub(super) type ProcessStateLock<T> = SleepLock<T, { LockClass::ProcessState as u8 }>;
+pub(super) type ProcessStateGuard<'a, T> = SleepGuard<'a, T, { LockClass::ProcessState as u8 }>;
+
+impl<T: ?Sized, const CLASS: u8> core::fmt::Debug for SleepLock<T, CLASS> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SleepLock")
+            .field("class", &CLASS)
+            .finish_non_exhaustive()
+    }
 }
 
 struct WaitingGuard<'a>(&'a LockWord);
@@ -61,14 +72,14 @@ struct WaitQueue {
     tasks: SlabQueue<u64>,
 }
 
-struct BlockPublication<'a, T: ?Sized> {
-    lock: &'a ProcessStateLock<T>,
+struct BlockPublication<'a, T: ?Sized, const CLASS: u8> {
+    lock: &'a SleepLock<T, CLASS>,
     task_id: u64,
     owner: usize,
     acquire_site: &'static Location<'static>,
 }
 
-impl<T: ?Sized> WaitOperations for BlockPublication<'_, T> {
+impl<T: ?Sized, const CLASS: u8> WaitOperations for BlockPublication<'_, T, CLASS> {
     fn arm(&self) -> bool { super::arm_block_current_task() }
     fn enqueue(&self) -> bool { self.lock.waiters.lock().push_unique(self.task_id) }
     fn acquire(&self) -> bool { self.lock.try_acquire(self.owner, self.acquire_site) }
@@ -101,11 +112,11 @@ impl WaitQueue {
 
 // SAFETY: the owner word and scheduler wake protocol provide exclusive access
 // to T; the Send bound permits that exclusive ownership to move across CPUs.
-unsafe impl<T: ?Sized + Send> Send for ProcessStateLock<T> {}
-unsafe impl<T: ?Sized + Send> Sync for ProcessStateLock<T> {}
+unsafe impl<T: ?Sized + Send, const CLASS: u8> Send for SleepLock<T, CLASS> {}
+unsafe impl<T: ?Sized + Send, const CLASS: u8> Sync for SleepLock<T, CLASS> {}
 
-impl<T> ProcessStateLock<T> {
-    pub(super) const fn new(value: T) -> Self {
+impl<T, const CLASS: u8> SleepLock<T, CLASS> {
+    pub const fn new(value: T) -> Self {
         Self {
             word: LockWord::new(),
             owner: AtomicUsize::new(0),
@@ -118,9 +129,9 @@ impl<T> ProcessStateLock<T> {
     }
 }
 
-impl<T: ?Sized> ProcessStateLock<T> {
+impl<T: ?Sized, const CLASS: u8> SleepLock<T, CLASS> {
     #[track_caller]
-    pub(super) fn lock(&self) -> ProcessStateGuard<'_, T> {
+    pub fn lock(&self) -> SleepGuard<'_, T, CLASS> {
         self.lock_at(Location::caller())
     }
 
@@ -138,13 +149,13 @@ impl<T: ?Sized> ProcessStateLock<T> {
     pub(super) fn lock_at(
         &self,
         acquire_site: &'static Location<'static>,
-    ) -> ProcessStateGuard<'_, T> {
+    ) -> SleepGuard<'_, T, CLASS> {
         // Shipping images take the word with one CAS: ownership metadata,
         // recursion proof, context assertions and the sleepable-class registry
         // are validation and live in host, test and phase-profile builds.
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
         if self.word.try_acquire() {
-            return ProcessStateGuard { lock: self, owner: FAST_OWNER };
+            return SleepGuard { lock: self, owner: FAST_OWNER };
         }
         let owner = current_owner_token();
         self.assert_not_recursive(owner, acquire_site);
@@ -152,13 +163,13 @@ impl<T: ?Sized> ProcessStateLock<T> {
 
         loop {
             if self.try_acquire(owner, acquire_site) {
-                return ProcessStateGuard { lock: self, owner };
+                return SleepGuard { lock: self, owner };
             }
 
             spins = spins.saturating_add(1);
             if can_block_current_task() && spins >= PRE_BLOCK_SPINS {
                 if self.block_until_woken_or_acquired(owner, acquire_site) {
-                    return ProcessStateGuard { lock: self, owner };
+                    return SleepGuard { lock: self, owner };
                 }
                 spins = 0;
                 continue;
@@ -185,17 +196,17 @@ impl<T: ?Sized> ProcessStateLock<T> {
 
     #[track_caller]
     #[cfg(test)]
-    pub(super) fn try_lock(&self) -> Option<ProcessStateGuard<'_, T>> {
+    pub(super) fn try_lock(&self) -> Option<SleepGuard<'_, T, CLASS>> {
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
         return self
             .word
             .try_acquire()
-            .then_some(ProcessStateGuard { lock: self, owner: FAST_OWNER });
+            .then_some(SleepGuard { lock: self, owner: FAST_OWNER });
         #[allow(unreachable_code)]
         let acquire_site = Location::caller();
         let owner = current_owner_token();
         if self.try_acquire(owner, acquire_site) {
-            Some(ProcessStateGuard { lock: self, owner })
+            Some(SleepGuard { lock: self, owner })
         } else {
             None
         }
@@ -221,7 +232,7 @@ impl<T: ?Sized> ProcessStateLock<T> {
             if !self.word.try_acquire() {
                 return false;
             }
-            lockdep::record_sleepable_acquire_on(cpu, owner as u64, LockClass::ProcessState as u8);
+            lockdep::record_sleepable_acquire_on(cpu, owner as u64, CLASS);
             self.record_owner(owner, acquire_site);
             true
         })
@@ -281,7 +292,7 @@ impl<T: ?Sized> ProcessStateLock<T> {
         );
         self.clear_owner();
         let wake_waiter = self.word.release();
-        lockdep::release_sleepable_lock(owner as u64, LockClass::ProcessState as u8);
+        lockdep::release_sleepable_lock(owner as u64, CLASS);
         if wake_waiter {
             wake_first_live_waiter(&self.waiters);
         }
@@ -341,7 +352,7 @@ impl<T: ?Sized> ProcessStateLock<T> {
     }
 }
 
-impl<T: ?Sized> Deref for ProcessStateGuard<'_, T> {
+impl<T: ?Sized, const CLASS: u8> Deref for SleepGuard<'_, T, CLASS> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -349,13 +360,13 @@ impl<T: ?Sized> Deref for ProcessStateGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> DerefMut for ProcessStateGuard<'_, T> {
+impl<T: ?Sized, const CLASS: u8> DerefMut for SleepGuard<'_, T, CLASS> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         unsafe { &mut *self.lock.value.get() }
     }
 }
 
-impl<T: ?Sized> Drop for ProcessStateGuard<'_, T> {
+impl<T: ?Sized, const CLASS: u8> Drop for SleepGuard<'_, T, CLASS> {
     fn drop(&mut self) {
         self.lock.unlock(self.owner);
     }
@@ -423,11 +434,16 @@ fn can_block_current_task() -> bool {
 }
 
 fn current_owner_token() -> usize {
-    #[cfg(test)]
+    #[cfg(not(rustos_boot_image))]
     {
-        1
+        extern crate std;
+        static NEXT_TEST_OWNER: AtomicUsize = AtomicUsize::new(1);
+        std::thread_local! {
+            static TEST_OWNER: usize = NEXT_TEST_OWNER.fetch_add(1, Ordering::Relaxed);
+        }
+        TEST_OWNER.with(|owner| *owner)
     }
-    #[cfg(not(test))]
+    #[cfg(rustos_boot_image)]
     {
         super::current_task_id()
             .map(|task_id| task_id.saturating_add(1) as usize)

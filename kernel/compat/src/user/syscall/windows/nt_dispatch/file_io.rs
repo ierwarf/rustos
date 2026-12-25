@@ -997,7 +997,10 @@ pub(super) fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
     }
 }
 
-pub(super) static DELETE_ON_CLOSE_FDS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
+pub(super) static DELETE_ON_CLOSE_FDS: nucleus_core::util::lockdep::TrackedSpinLock<
+    Vec<(u64, u64)>,
+    { nucleus_core::util::lockdep::LockClass::Win32DeleteOnClose as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(Vec::new());
 
 pub(in crate::user::syscall::windows) fn current_win32_pid() -> u64 {
     multitask::current_user_snapshot()

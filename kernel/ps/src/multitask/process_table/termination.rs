@@ -36,9 +36,16 @@ pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<bool> {
     object.child_state_change = None;
     object.exiting = true;
     let parent = object.parent_process_id;
+    let job = object.job;
     publish_slot_visibility(index, &table.slots[index]);
+    let job_notify = super::jobs::job_on_process_exit_locked(&mut table, job, process_id);
     drop(table);
     super::super::vfork_wait::complete_vfork(process_id);
+    if job_notify {
+        super::super::resource_wait::notify_resource(
+            super::super::resource_wait::RES_JOB_PROCESS,
+        );
+    }
     // Publish first, wake second: a parent parked in `wait4` re-runs
     // `wait_for_child` and finds this status.
     if let Some(parent) = parent {

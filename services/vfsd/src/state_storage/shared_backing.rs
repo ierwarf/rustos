@@ -260,49 +260,86 @@ pub(crate) fn sync_shared_backing_by_object_unlocked(object_id: u64) -> Result<(
     if targets.is_empty() {
         return Ok(());
     }
-    let mut shared = SHARED_PATH_FILES.lock();
-    shared.sync_generation(mount_gen);
-    for (key, volume) in targets {
-        shared
-            .flush_entry(&key, &*volume)
-            .map_err(vfsd::map_fs_error)?;
+    let snapshots = {
+        let mut shared = SHARED_PATH_FILES.lock();
+        shared.sync_generation(mount_gen);
+        let mut out = Vec::with_capacity(targets.len());
+        for (key, volume) in targets {
+            match shared.snapshot_for_flush(&key) {
+                Some(Ok(snapshot)) => out.push((key, volume, Some(snapshot))),
+                Some(Err(())) => {}
+                None => out.push((key, volume, None)),
+            }
+        }
+        out
+    };
+    for (key, volume, snapshot) in snapshots {
+        if let Some(snapshot) = snapshot {
+            vfsd::tmpfs::flush_shared_snapshot(&snapshot, &*volume, true)
+                .map_err(vfsd::map_fs_error)?;
+        } else {
+            let mut shared = SHARED_PATH_FILES.lock();
+            shared.sync_generation(mount_gen);
+            shared
+                .flush_entry(&key, &*volume)
+                .map_err(vfsd::map_fs_error)?;
+        }
     }
     Ok(())
 }
 
 /// Writes any shared-mapping dirty pages and issues `FsVolume::flush` for
-/// `key` without holding [`lock_vfs_storage`].
+/// `key` without holding [`lock_vfs_storage`] or `SHARED_PATH_FILES` across I/O.
 pub(crate) fn flush_shared_entry_for_key(
     key: &CacheKey,
     mount_generation: u64,
     volume: &dyn storage_core::fs::FsVolume,
 ) -> Result<(), i32> {
-    if !SHARED_PATH_FILES_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
-        return Ok(());
-    }
-    let mut shared = SHARED_PATH_FILES.lock();
-    shared.sync_generation(mount_generation);
-    shared
-        .flush_entry(key, volume)
-        .map_err(vfsd::map_fs_error)
+    flush_shared_entry_with_barrier(key, mount_generation, volume, true)
 }
 
 /// Writes any shared-mapping dirty pages for `key` into `volume` without
-/// holding [`lock_vfs_storage`] and without issuing a duplicate
-/// `FsVolume::flush`.
+/// holding [`lock_vfs_storage`] or `SHARED_PATH_FILES` across I/O and without
+/// issuing a duplicate `FsVolume::flush`.
 pub(crate) fn flush_shared_entry_data_for_key(
     key: &CacheKey,
     mount_generation: u64,
     volume: &dyn storage_core::fs::FsVolume,
 ) -> Result<(), i32> {
+    flush_shared_entry_with_barrier(key, mount_generation, volume, false)
+}
+
+fn flush_shared_entry_with_barrier(
+    key: &CacheKey,
+    mount_generation: u64,
+    volume: &dyn storage_core::fs::FsVolume,
+    include_barrier: bool,
+) -> Result<(), i32> {
     if !SHARED_PATH_FILES_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    let mut shared = SHARED_PATH_FILES.lock();
-    shared.sync_generation(mount_generation);
-    shared
-        .flush_entry_data(key, volume)
-        .map_err(vfsd::map_fs_error)
+    let snapshot = {
+        let mut shared = SHARED_PATH_FILES.lock();
+        shared.sync_generation(mount_generation);
+        match shared.snapshot_for_flush(key) {
+            Some(Ok(snapshot)) => Some(snapshot),
+            Some(Err(())) => return Ok(()),
+            None => {
+                // Non-MemfdFrames test double: fallback runs under ParkMutex.
+                return if include_barrier {
+                    shared.flush_entry(key, volume)
+                } else {
+                    shared.flush_entry_data(key, volume)
+                }
+                .map_err(vfsd::map_fs_error);
+            }
+        }
+    };
+    if let Some(snapshot) = snapshot {
+        vfsd::tmpfs::flush_shared_snapshot(&snapshot, volume, include_barrier)
+            .map_err(vfsd::map_fs_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn flush_dirty_batch_unlocked(

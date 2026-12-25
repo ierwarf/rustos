@@ -73,8 +73,9 @@ pub(super) fn spawn(
         Ok(prepared) => prepared,
         Err(failure) => {
             if let Some(refusal) = failure.refusal {
+                let summary = applications.describe_committed();
                 debug_line(&format!(
-                    "loaderd: application job refused {refusal} request={}/{}/{} (processes/threads/pages-per-process, 0=default)",
+                    "loaderd: application job refused {refusal} request={}/{}/{} (processes/threads/pages-per-process, 0=default) {summary}",
                     request.application_request.processes,
                     request.application_request.threads,
                     request.application_request.memory_pages_per_process,

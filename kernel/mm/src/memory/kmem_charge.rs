@@ -69,18 +69,30 @@ impl Group {
 static GROUPS: [[Group; CHARGE_GROUPS]; CLASSES] =
     [const { [const { Group::new() }; CHARGE_GROUPS] }; CLASSES];
 
+/// Unified aggregate across all kernel-object classes (`kmem.max_bytes`).
+static TOTAL_GROUPS: [Group; CHARGE_GROUPS] = [const { Group::new() }; CHARGE_GROUPS];
+
 fn group(class: Class, index: usize) -> Option<&'static Group> {
     GROUPS.get(class as usize)?.get(index)
 }
 
-/// Makes `index` a fresh group below `parent` for every class, with no limit.
-/// Usage is left alone: bytes of a previous tenant may still be draining.
+fn total_group(index: usize) -> Option<&'static Group> {
+    TOTAL_GROUPS.get(index)
+}
+
+/// Makes `index` a fresh group below `parent` for every class and the unified
+/// total, with no limit. Usage is left alone: bytes of a previous tenant may
+/// still be draining.
 pub fn init_group(index: usize, parent: Option<usize>) {
+    let encoded_parent = parent.map_or(NO_PARENT, |p| p as u32);
     for class in 0..CLASSES {
         let Some(cell) = GROUPS[class].get(index) else { continue };
         cell.limit.store(UNLIMITED, Ordering::Relaxed);
-        cell.parent
-            .store(parent.map_or(NO_PARENT, |p| p as u32), Ordering::Relaxed);
+        cell.parent.store(encoded_parent, Ordering::Relaxed);
+    }
+    if let Some(cell) = TOTAL_GROUPS.get(index) {
+        cell.limit.store(UNLIMITED, Ordering::Relaxed);
+        cell.parent.store(encoded_parent, Ordering::Relaxed);
     }
 }
 
@@ -90,8 +102,18 @@ pub fn set_limit(class: Class, index: usize, bytes: u64) {
     }
 }
 
+pub fn set_total_limit(index: usize, bytes: u64) {
+    if let Some(cell) = total_group(index) {
+        cell.limit.store(bytes, Ordering::Relaxed);
+    }
+}
+
 pub fn limit(class: Class, index: usize) -> u64 {
     group(class, index).map_or(UNLIMITED, |cell| cell.limit.load(Ordering::Relaxed))
+}
+
+pub fn total_limit(index: usize) -> u64 {
+    total_group(index).map_or(UNLIMITED, |cell| cell.limit.load(Ordering::Relaxed))
 }
 
 pub fn usage(class: Class, index: usize) -> u64 {
@@ -110,23 +132,20 @@ pub fn class_total_usage(class: Class) -> u64 {
 
 /// Total bytes charged in any class; the job layer reuses a slot only at zero.
 pub fn total_usage(index: usize) -> u64 {
-    (0..CLASSES)
-        .filter_map(|class| GROUPS[class].get(index))
-        .map(|cell| cell.usage.load(Ordering::Relaxed))
-        .fold(0, u64::saturating_add)
+    total_group(index).map_or(0, |cell| cell.usage.load(Ordering::Relaxed))
 }
 
-/// Charges `bytes` to the group and every ancestor, or charges nothing.
-pub fn try_charge(class: Class, index: usize, bytes: u64) -> bool {
-    if bytes == 0 {
-        return true;
-    }
-    let mut visited: [Option<&'static Group>; MAX_DEPTH] = [None; MAX_DEPTH];
+fn try_charge_chain(
+    fetch: impl Fn(usize) -> Option<&'static Group>,
+    index: usize,
+    bytes: u64,
+    visited: &mut [Option<&'static Group>; MAX_DEPTH],
+) -> (bool, usize) {
     let mut count = 0;
     let mut cursor = index;
     let mut ok = true;
     for _ in 0..MAX_DEPTH {
-        let Some(cell) = group(class, cursor) else { break };
+        let Some(cell) = fetch(cursor) else { break };
         let charged = cell
             .usage
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
@@ -150,22 +169,54 @@ pub fn try_charge(class: Class, index: usize, bytes: u64) -> bool {
         for cell in visited[..count].iter().flatten() {
             cell.usage.fetch_sub(bytes, Ordering::Relaxed);
         }
+        return (false, 0);
     }
-    ok
+    (true, count)
 }
 
-/// Whether `bytes` more would fit under every limit on the path to the root,
-/// charging nothing. Advisory, like `charge::would_admit`.
+/// Charges `bytes` to the class chain and the unified total chain, or charges nothing.
+pub fn try_charge(class: Class, index: usize, bytes: u64) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut class_visited: [Option<&'static Group>; MAX_DEPTH] = [None; MAX_DEPTH];
+    let (ok_class, class_count) =
+        try_charge_chain(|idx| group(class, idx), index, bytes, &mut class_visited);
+    if !ok_class {
+        return false;
+    }
+    let mut total_visited: [Option<&'static Group>; MAX_DEPTH] = [None; MAX_DEPTH];
+    let (ok_total, _) = try_charge_chain(total_group, index, bytes, &mut total_visited);
+    if !ok_total {
+        for cell in class_visited[..class_count].iter().flatten() {
+            cell.usage.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether `bytes` more would fit under every class and total limit on the
+/// path to the root, charging nothing. Advisory, like `charge::would_admit`.
 pub fn would_admit(class: Class, index: usize, bytes: u64) -> bool {
     let mut cursor = index;
     for _ in 0..MAX_DEPTH {
-        let Some(cell) = group(class, cursor) else { return true };
+        let Some(cell) = group(class, cursor) else { break };
         let limit = cell.limit.load(Ordering::Relaxed);
         let Some(total) = cell.usage.load(Ordering::Relaxed).checked_add(bytes) else {
             return false;
         };
         if limit != UNLIMITED && total > limit {
             return false;
+        }
+        if let Some(tcell) = total_group(cursor) {
+            let tlimit = tcell.limit.load(Ordering::Relaxed);
+            let Some(ttotal) = tcell.usage.load(Ordering::Relaxed).checked_add(bytes) else {
+                return false;
+            };
+            if tlimit != UNLIMITED && ttotal > tlimit {
+                return false;
+            }
         }
         let parent = cell.parent.load(Ordering::Relaxed);
         if parent == NO_PARENT {
@@ -179,16 +230,31 @@ pub fn would_admit(class: Class, index: usize, bytes: u64) -> bool {
 /// One owner's meter shared with the physical execution root. The root's
 /// clone keeps its accounting alive through delayed cold reclamation.
 #[derive(Clone, Debug)]
-pub struct SharedMeter(alloc::sync::Arc<spin::Mutex<Meter>>);
+pub struct SharedMeter(
+    alloc::sync::Arc<
+        nucleus_core::util::lockdep::TrackedSpinLock<
+            Meter,
+            { nucleus_core::util::lockdep::LockClass::KmemChargeMeter as u8 },
+        >,
+    >,
+);
 impl SharedMeter {
-    pub fn new(class: Class) -> Self { Self(alloc::sync::Arc::new(spin::Mutex::new(Meter::new(class)))) }
+    pub fn new(class: Class) -> Self {
+        Self(alloc::sync::Arc::new(
+            nucleus_core::util::lockdep::TrackedSpinLock::new(Meter::new(class)),
+        ))
+    }
     pub fn charged(&self) -> u64 { self.0.lock().charged() }
     pub fn bind(&self, group: usize, total: u64) -> bool { self.0.lock().bind(group, total) }
     pub fn set_total(&self, total: u64) -> bool { self.0.lock().set_total(total) }
     pub fn set_total_forced(&self, total: u64) { self.0.lock().set_total_forced(total) }
     pub fn would_admit(&self, total: u64) -> bool { self.0.lock().would_admit(total) }
     pub fn try_peer(&self, total: u64) -> Option<Self> {
-        self.0.lock().try_peer(total).map(|peer| Self(alloc::sync::Arc::new(spin::Mutex::new(peer))))
+        self.0.lock().try_peer(total).map(|peer| {
+            Self(alloc::sync::Arc::new(
+                nucleus_core::util::lockdep::TrackedSpinLock::new(peer),
+            ))
+        })
     }
 }
 
@@ -322,6 +388,12 @@ pub fn charge_forced(class: Class, index: usize, bytes: u64) {
             usage.checked_add(bytes)
         });
         assert!(updated.is_ok(), "kmem charge group usage overflow");
+        if let Some(tcell) = total_group(cursor) {
+            let tupdated = tcell.usage.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
+                usage.checked_add(bytes)
+            });
+            assert!(tupdated.is_ok(), "kmem total charge group usage overflow");
+        }
         let parent = cell.parent.load(Ordering::Relaxed);
         if parent == NO_PARENT {
             return;
@@ -343,6 +415,12 @@ pub fn uncharge(class: Class, index: usize, bytes: u64) {
             usage.checked_sub(bytes)
         });
         assert!(updated.is_ok(), "kmem charge group usage underflow");
+        if let Some(tcell) = total_group(cursor) {
+            let tupdated = tcell.usage.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
+                usage.checked_sub(bytes)
+            });
+            assert!(tupdated.is_ok(), "kmem total charge group usage underflow");
+        }
         let parent = cell.parent.load(Ordering::Relaxed);
         if parent == NO_PARENT {
             return;
@@ -407,6 +485,77 @@ mod tests {
         uncharge(Class::PageTable, 63, 3 * 4096);
         uncharge(Class::Vma, 63, 7);
         assert_eq!(total_usage(62), 0);
+    }
+
+    #[test]
+    fn unified_total_limit_caps_aggregate_across_classes_and_rolls_back() {
+        init_group(70, None);
+        init_group(71, Some(70));
+        set_total_limit(70, 100);
+        assert!(try_charge(Class::HandleTable, 71, 60));
+        assert!(!try_charge(Class::Vma, 71, 50), "aggregate limit across classes binds");
+        assert_eq!(usage(Class::Vma, 71), 0, "class charge rolled back when total refused");
+        assert_eq!(usage(Class::HandleTable, 71), 60);
+        assert_eq!(total_usage(70), 60);
+        assert!(try_charge(Class::Vma, 71, 40));
+        assert_eq!(total_usage(70), 100);
+        assert_eq!(total_limit(70), 100);
+        uncharge(Class::HandleTable, 71, 60);
+        uncharge(Class::Vma, 71, 40);
+        assert_eq!(total_usage(70), 0);
+    }
+
+    #[test]
+    fn fuzz_kmem_charge_hierarchy_and_total_20k() {
+        // Dedicated range 200..216 so parallel unit tests never collide.
+        const ROOT: usize = 200;
+        const CHILD_BASE: usize = 201;
+        const CHILDREN: usize = 4;
+        init_group(ROOT, None);
+        set_total_limit(ROOT, 4096);
+        for c in 0..CHILDREN {
+            init_group(CHILD_BASE + c, Some(ROOT));
+            set_limit(Class::HandleTable, CHILD_BASE + c, 2048);
+            set_total_limit(CHILD_BASE + c, 2500);
+        }
+        let mut held = [[0u64; CLASSES]; CHILDREN];
+        let mut seed = 0x243f_6a88_85a3_08d3_u64;
+        let next = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+        let all_classes = [
+            Class::HandleTable, Class::IpcEndpoint, Class::PageTable, Class::Thread,
+            Class::Vma, Class::IpcMessage, Class::DeviceBuffer, Class::LibraryObject,
+        ];
+        for _ in 0..20_000 {
+            let c = (next(&mut seed) as usize) % CHILDREN;
+            let ci = (next(&mut seed) as usize) % CLASSES;
+            let class = all_classes[ci];
+            let bytes = 1 + (next(&mut seed) % 512);
+            if next(&mut seed) % 2 == 0 {
+                if try_charge(class, CHILD_BASE + c, bytes) {
+                    held[c][ci] += bytes;
+                }
+            } else if held[c][ci] != 0 {
+                let release = bytes.min(held[c][ci]);
+                uncharge(class, CHILD_BASE + c, release);
+                held[c][ci] -= release;
+            }
+            let expected_root: u64 = held.iter().flatten().sum();
+            assert_eq!(total_usage(ROOT), expected_root);
+            assert!(expected_root <= 4096);
+        }
+        for c in 0..CHILDREN {
+            for ci in 0..CLASSES {
+                if held[c][ci] != 0 {
+                    uncharge(all_classes[ci], CHILD_BASE + c, held[c][ci]);
+                }
+            }
+        }
+        assert_eq!(total_usage(ROOT), 0);
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub use scheduler_diag::{
 #[cfg(rustos_boot_image)]
 use spin_budget::{RAW_SPIN_CYCLE_LIMIT, raw_spin_wait_exceeded};
 
-pub const MAX_LOCK_CLASSES: usize = 64;
+pub const MAX_LOCK_CLASSES: usize = 128;
 pub const MAX_TRACKED_CPUS: usize = 16;
 #[cfg(rustos_boot_image)]
 const MAX_HELD_LOCK_DEPTH: usize = 16;
@@ -169,6 +169,85 @@ pub enum LockClass {
     /// Virtual kernel-stack window allocator (`PML4[259]`); never nested across
     /// frame allocation, heap allocation, or TLB shootdown.
     KernelStackVm = 63,
+    /// Sleepable memfd truncate/reconcile/mmap serializer:
+    /// `MemfdReconcile -> ProcessState -> MemfdState`.
+    MemfdReconcile = 64,
+    /// Per-memfd object metadata and frame vector leaf.
+    MemfdState = 65,
+    /// Per-memfd open description cursor/object handle; may acquire `MemfdState`.
+    MemfdOpen = 66,
+    /// Per-open-description opaque compat device state.
+    RemoteVfsDeviceState = 67,
+    /// Per-open-description VFS attribute cache leaf.
+    RemoteVfsAttrCache = 68,
+    /// Job/session token index leaf.
+    SessionIndex = 69,
+    /// Process POSIX alarm table leaf.
+    KernelAlarm = 70,
+    /// GPU/DMA pool lease table leaf.
+    PoolLease = 71,
+    /// App-buffer device aperture pool leaf.
+    DeviceBufferPool = 72,
+    /// Shared kernel memory charge meter leaf.
+    KmemChargeMeter = 73,
+    /// Early boot/platform HAL hardware state (`ACPI`, `TSC`, `CMOS`).
+    HalFirmware = 74,
+    /// Boot-volume early catalog cache and wait list.
+    BootVolumeCache = 75,
+    /// DVM display app-buffer mailbox leaf.
+    DvmAppBufferMailbox = 76,
+    /// DVM display GPU slot PRIME hold array leaf.
+    DvmDisplayPrimeHold = 77,
+    /// DVM GPU RPC transport state.
+    DvmGpuRpcState = 78,
+    /// DVM GPU RPC deferred PRIME/pool release queue leaf.
+    DvmGpuRpcReleaseQueue = 79,
+    /// Compat library cache registry.
+    CompatLibraryCache = 80,
+    /// Compat VFS clean-page cache state.
+    CompatVfsCleanCache = 81,
+    /// Compat app-buffer broker state (sleepable `SleepLock`).
+    CompatAppBufferBroker = 82,
+    /// Compat block read-proof cache leaf.
+    CompatBlockReadProof = 83,
+    /// Compat input read permit map.
+    CompatInputReads = 84,
+    /// Compat input read permit outcome leaf.
+    CompatInputReadOutcome = 85,
+    /// Compat direct-charge monotonic nonce leaf.
+    CompatDirectChargeNonce = 86,
+    /// Compat net-broker scratch buffer pool leaf.
+    CompatBrokerScratch = 87,
+    /// Compat VFS directory EOF hint cache leaf.
+    CompatDirEofHint = 88,
+    /// Compat VFS path metadata cache shard leaf.
+    CompatVfsPathCache = 89,
+    /// Compat stream-tx close ring leaf.
+    CompatCloseRing = 90,
+    /// Compat render device inner state (`amdgpu` / `virtgpu`).
+    CompatGpuRenderState = 91,
+    /// Compat virtgpu render profile leaf.
+    CompatGpuRenderProfile = 92,
+    /// Compat virtgpu dead-context queue leaf.
+    CompatGpuDeadContexts = 93,
+    /// Compat kernel-VFS description cursor / library binding leaf.
+    CompatKernelVfsDesc = 94,
+    /// Compat kernel-VFS directory cursor leaf.
+    CompatKernelVfsDirCursor = 95,
+    /// Compat kernel-VFS early image index cache leaf.
+    CompatKernelVfsEarlyImage = 96,
+    /// Compat kernel-VFS inotify table leaf.
+    CompatKernelVfsInotify = 97,
+    /// Compat kernel-VFS byte-range lock table leaf.
+    CompatKernelVfsLocks = 98,
+    /// Compat kernel-VFS tmpfs state (sleepable `SleepLock`).
+    CompatKernelVfsTmpfs = 99,
+    /// Win32 delete-on-close fd set leaf.
+    Win32DeleteOnClose = 100,
+    /// DVM display app-buffer / GPU state (extra distinct leaf if needed).
+    BootVolumeWaiters = 101,
+    /// Per-open-description library binding leaf inside kernel-VFS.
+    CompatKernelVfsLibBinding = 102,
 }
 #[cfg(rustos_boot_image)]
 #[derive(Clone, Copy)]
@@ -288,6 +367,14 @@ struct PendingAcquire {
 /// local `without_interrupts` wrapper at process-context call sites.
 pub struct TrackedSpinLock<T: ?Sized, const CLASS: u8> {
     inner: Mutex<T>,
+}
+
+impl<T: ?Sized, const CLASS: u8> core::fmt::Debug for TrackedSpinLock<T, CLASS> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TrackedSpinLock")
+            .field("class", &CLASS)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct TrackedSpinGuard<'a, T: ?Sized, const CLASS: u8> {
@@ -639,6 +726,11 @@ impl<T, const CLASS: u8> TrackedSpinLock<T, CLASS> {
 }
 
 impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
+
     #[track_caller]
     pub fn lock(&self) -> TrackedSpinGuard<'_, T, CLASS> {
         #[cfg(rustos_boot_image)]

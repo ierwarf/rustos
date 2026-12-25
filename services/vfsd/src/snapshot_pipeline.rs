@@ -31,7 +31,7 @@
 //!   costs latency, never progress.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 use storage_core::file_io::{
     FileIdentity, ReadAt, TransferControl, TransferError, TransferFailure, WriteAt,
 };

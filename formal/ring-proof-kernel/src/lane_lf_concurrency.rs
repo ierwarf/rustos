@@ -22,6 +22,7 @@ macro_rules! lf_charge_concurrency {
 
             fn bytes_hierarchy() {
                 bytes::GROUPS.install(bytes::fresh_groups());
+                bytes::TOTAL_GROUPS.install(bytes::fresh_total_groups());
                 bytes::init_group(0, None);
                 bytes::init_group(1, Some(0));
                 bytes::set_limit(bytes::Class::HandleTable, 0, 1);
@@ -136,6 +137,30 @@ macro_rules! lf_charge_concurrency {
                     other.join().unwrap();
                     assert_eq!(bytes::usage(class, 1), 0, "no speculative byte survives");
                     assert_eq!(bytes::total_usage(1), 0);
+                });
+            }
+
+            #[test]
+            fn kmem_total_limit_blocks_cross_class_race_and_rolls_back() {
+                let _serial = bytes::GROUPS.exclusive();
+                $run(|| {
+                    bytes::GROUPS.install(bytes::fresh_groups());
+                    bytes::TOTAL_GROUPS.install(bytes::fresh_total_groups());
+                    bytes::init_group(0, None);
+                    bytes::init_group(1, Some(0));
+                    bytes::set_total_limit(0, 1);
+                    let a = thread::spawn(|| bytes::try_charge(bytes::Class::HandleTable, 1, 1));
+                    let b = thread::spawn(|| bytes::try_charge(bytes::Class::Vma, 1, 1));
+                    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+                    assert!(a ^ b, "exactly one class wins the final total byte");
+                    assert_eq!(bytes::total_usage(0), 1);
+                    assert_eq!(bytes::total_usage(1), 1);
+                    assert_eq!(
+                        bytes::usage(bytes::Class::HandleTable, 1)
+                            + bytes::usage(bytes::Class::Vma, 1),
+                        1,
+                        "losing class rolled back cleanly"
+                    );
                 });
             }
         }

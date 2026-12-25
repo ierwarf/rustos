@@ -367,6 +367,53 @@ fn report_endpoint_receivers(endpoint: u64) {
     }
 }
 
+/// Emits one readable companion line (at most once per profile window, outside
+/// the scheduler guard) attributing a latched budget exhaustion to its PID,
+/// slot, run-queue state, and window overrun counters.
+fn report_budget_exhaustion_detail(
+    owner_task_id: u64,
+    charged_ns: u64,
+    counters: &super::scheduling_context::SchedulingContextRuntimeCounters,
+) {
+    let mut matched = None;
+    for slot in crate::multitask::task_table::active_slots() {
+        let task_id = current_identity::read_dispatch(slot)
+            .and_then(|publication| publication.task_id);
+        if task_id == Some(owner_task_id) {
+            matched = Some(slot);
+            break;
+        }
+    }
+    let (slot_str, pid, rq_cpu, rq_state, blocked, armed, wait_kind, wait_obj) = match matched {
+        Some(slot) => {
+            let pid = super::stack_resources::context::read(slot)
+                .and_then(|ctx| ctx.process_id)
+                .unwrap_or(0);
+            let owner = super::runqueue::owner(slot);
+            let (wk, wo) = super::runqueue::wait::reason_snapshot(slot);
+            (
+                slot as i64,
+                pid,
+                owner.cpu.map_or(-1i64, |c| c as i64),
+                owner.state as u8,
+                u8::from(super::runqueue::wait::blocked(slot)),
+                u8::from(super::runqueue::wait::armed(slot)),
+                wk,
+                wo,
+            )
+        }
+        None => (-1i64, 0, -1i64, 0, 0, 0, 0, 0),
+    };
+    let line = alloc::format!(
+        "scheduling-budget-detail tid={owner_task_id} pid={pid} slot={slot_str} charged_ns={charged_ns} ctx_exh={} ctx_ovr_ns={} dom_exh={} dom_ovr_ns={} rq_cpu={rq_cpu} rq_state={rq_state} blocked={blocked} armed={armed} wait_kind={wait_kind} wait_obj={wait_obj:#x}",
+        counters.context.exhaustions,
+        counters.context.overrun_ns,
+        counters.domain.exhaustions,
+        counters.domain.overrun_ns,
+    );
+    crate::debug::write_debugcon_only_line(line.as_bytes());
+}
+
 pub fn drain_scheduler_runtime_profile() -> usize {
     // Budget counters share the scheduler's one-second profile window.  They
     // used to be drained before this readiness check, so the fast
@@ -408,6 +455,7 @@ pub fn drain_scheduler_runtime_profile() -> usize {
             owner_task_id,
             charged_ns,
         );
+        report_budget_exhaustion_detail(owner_task_id, charged_ns, &scheduling_context);
     }
     // Divergences are the signal; they are never gated.
     // A divergence here means a slot mutated its identity without

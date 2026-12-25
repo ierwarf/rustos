@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use spin::{Mutex, MutexGuard};
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinGuard, TrackedSpinLock};
 
 use super::teardown_gate::TeardownGate;
 use driver_domain_protocol::DVM_APP_BUFFER_APERTURE_BYTES;
@@ -494,12 +494,12 @@ impl BufferPool {
 
 // This registry is never reset on service restart: unreclaimed slots from an
 // old epoch must continue to exclude the corresponding aperture ranges.
-static APP_BUFFER_POOL: Mutex<BufferPool> =
-    Mutex::new(BufferPool::new(DVM_APP_BUFFER_APERTURE_BYTES));
+static APP_BUFFER_POOL: TrackedSpinLock<BufferPool, { LockClass::DeviceBufferPool as u8 }> =
+    TrackedSpinLock::new(BufferPool::new(DVM_APP_BUFFER_APERTURE_BYTES));
 
 /// Kernel-internal custody lock. Do not hold across IPC, user copy, or scrub.
 /// Authorization and the publication lease must be held by the caller.
-pub fn app_buffer_pool() -> MutexGuard<'static, BufferPool> {
+pub fn app_buffer_pool() -> TrackedSpinGuard<'static, BufferPool, { LockClass::DeviceBufferPool as u8 }> {
     APP_BUFFER_POOL.lock()
 }
 

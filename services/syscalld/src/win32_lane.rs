@@ -15,7 +15,7 @@ use rustos_user_abi::syscall::{
     WIN32_COMPAT_BULK_MAX_TOTAL, WIN32_COMPAT_OP_BULK_FETCH_RESULT,
 };
 use rustos_user_abi::windows::{STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY};
-use spin::Mutex;
+use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 use crate::{errno, win32_compat};
 

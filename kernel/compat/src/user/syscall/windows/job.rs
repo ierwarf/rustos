@@ -637,6 +637,25 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
                 if live_bytes > peak_job_memory_used {
                     peak_job_memory_used = live_bytes;
                 }
+            } else if job.kernel_job_mixed {
+                // Members span multiple kernel Jobs: aggregate distinct kernel
+                // Job usages instead of falling back to a stale peak.
+                let mut seen: Vec<multitask::JobId> = Vec::new();
+                let mut total_pages = 0_u64;
+                for &pid in &job.pids {
+                    if let Some(kjob) = multitask::process_job(pid)
+                        && !seen.contains(&kjob)
+                    {
+                        seen.push(kjob);
+                        if let Ok(kinfo) = multitask::job_info(kjob) {
+                            total_pages = total_pages.saturating_add(kinfo.usage_memory_pages);
+                        }
+                    }
+                }
+                let live_bytes = total_pages.saturating_mul(4096);
+                if live_bytes > peak_job_memory_used {
+                    peak_job_memory_used = live_bytes;
+                }
             }
             let mut out = [0_u8; NEED];
             fill_basic_limit_bytes(&job, &mut out);

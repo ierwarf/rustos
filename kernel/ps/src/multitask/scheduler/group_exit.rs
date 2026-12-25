@@ -241,5 +241,87 @@ pub(in crate::multitask) fn quiesce_siblings_step(
     Ok(!waiting)
 }
 
+/// Emits a bounded, lock-free diagnostic summary for up to 4 unquiesced
+/// sibling tasks when `quiesce_process_siblings_off_cpu` hits its deadline.
+pub(in crate::multitask) fn report_unquiesced_siblings(
+    process_id: u64,
+    handle: crate::multitask::process_table::ProcessHandle,
+    exclude: Option<(usize, u64)>,
+    members: &[((usize, u64), bool)],
+) {
+    let mut reported = 0usize;
+    let mut stuck_total = 0usize;
+    for &((slot, id), row_stopped) in members {
+        if exclude == Some((slot, id)) {
+            continue;
+        }
+        let start_id = stack_resources::task_start::read(slot).map(|s| s.id);
+        let exec_owner = crate::multitask::cpu_local::task_execution_owner(slot);
+        let exec_count = identity::execution::count(slot);
+        let frozen = outgoing_image::frozen(slot);
+        let deferred = retirement_cleanup::deferred(slot).is_some();
+        let drained = exec_owner.is_none() && exec_count == 0 && !frozen && !deferred;
+        let reason = if start_id != Some(id) {
+            if start_id.is_none() && !drained {
+                "start-cleared-draining"
+            } else {
+                continue;
+            }
+        } else if let Some(context) = stack_resources::context::read(slot) {
+            let retired = identity::lifecycle(slot).retired;
+            if context.process_handle != Some(handle)
+                && !(retired && context.process_handle.is_none())
+            {
+                continue;
+            }
+            let logically_stopped = row_stopped || identity::terminal_retired_matches(slot, id);
+            if !logically_stopped {
+                "not-stopped"
+            } else if !drained {
+                "still-draining"
+            } else {
+                continue;
+            }
+        } else {
+            "no-context"
+        };
+        stuck_total += 1;
+        if reported >= 4 {
+            continue;
+        }
+        reported += 1;
+        let owner = runqueue::owner(slot);
+        let (wait_kind, wait_obj) = runqueue::wait::reason_snapshot(slot);
+        let blocked = runqueue::wait::blocked(slot);
+        let armed = runqueue::wait::armed(slot);
+        let retired = identity::lifecycle(slot).retired;
+        let exec_cpu = match exec_owner {
+            Some(crate::multitask::cpu_local::TaskExecutionOwner::Current(cpu)) => (cpu as i64, "cur"),
+            Some(crate::multitask::cpu_local::TaskExecutionOwner::Transition(cpu)) => (cpu as i64, "trn"),
+            None => (-1, "none"),
+        };
+        let rq_cpu = owner.cpu.map_or(-1i64, |c| c as i64);
+        let line = alloc::format!(
+            "sibling-quiesce-stuck pid={process_id} tid={id} slot={slot} reason={reason} row_stopped={} retired={} exec_owner={}:{} rq_cpu={rq_cpu} rq_state={} exec_count={exec_count} frozen={} deferred={} blocked={} armed={} wait_kind={wait_kind} wait_obj={wait_obj:#x}",
+            u8::from(row_stopped),
+            u8::from(retired),
+            exec_cpu.1,
+            exec_cpu.0,
+            owner.state as u8,
+            u8::from(frozen),
+            u8::from(deferred),
+            u8::from(blocked),
+            u8::from(armed),
+        );
+        crate::debug::write_debugcon_only_line(line.as_bytes());
+    }
+    let summary = alloc::format!(
+        "sibling-quiesce-summary pid={process_id} members={} stuck={stuck_total} reported={reported} exclude={:?}",
+        members.len(),
+        exclude,
+    );
+    crate::debug::write_debugcon_only_line(summary.as_bytes());
+}
+
 #[cfg(test)]
 mod tests;

@@ -319,6 +319,14 @@ impl<T> OwnerSlot<T> {
             .ok()
             .map(|_| OwnerGuard { slot: self })
     }
+
+    /// Runs `f` with exclusive access to the slot, guaranteeing release on
+    /// scope exit (including early returns) so callers cannot hold the borrow
+    /// across unrelated operations such as receive loops or drains.
+    pub fn with_borrow<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut guard = self.try_borrow()?;
+        Some(f(&mut guard))
+    }
 }
 
 /// Page-aligned bootstrap heap buffer claimed once before allocator init.
@@ -402,7 +410,13 @@ mod tests {
         let mut g = slot.try_borrow().expect("borrow");
         *g = 123;
         assert!(slot.try_borrow().is_none());
+        assert!(slot.with_borrow(|_| 1).is_none());
         drop(g);
+        let next = slot.with_borrow(|v| {
+            assert!(slot.try_borrow().is_none());
+            *v + 1
+        });
+        assert_eq!(next, Some(124));
         assert_eq!(*slot.try_borrow().expect("reborrow"), 123);
     }
 

@@ -36,7 +36,7 @@
 //! - `io`: `try_read_range`, `try_write_range`, `drain_dirty`, `ack_dirty`.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 #[path = "vfs_clean_cache_identity.rs"]
 mod identity;
@@ -88,7 +88,8 @@ const MAX_RETIRED_TOMBSTONES: usize = 1024;
 static POOL_AT_CAPACITY: AtomicBool = AtomicBool::new(false);
 static CACHED_MAX_CLEAN_PAGES: AtomicUsize = AtomicUsize::new(0);
 static INOTIFY_WATCHES_ACTIVE: AtomicBool = AtomicBool::new(false);
-static CACHE: Mutex<CacheState> = Mutex::new(CacheState::new());
+static CACHE: TrackedSpinLock<CacheState, { LockClass::CompatVfsCleanCache as u8 }> =
+    TrackedSpinLock::new(CacheState::new());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CleanCacheError {

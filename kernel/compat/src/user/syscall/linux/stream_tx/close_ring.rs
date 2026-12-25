@@ -28,7 +28,10 @@ struct CloseRingState {
     backing: Arc<SlotBacking>,
 }
 
-static CLOSE_RING: spin::Mutex<Option<CloseRingState>> = spin::Mutex::new(None);
+static CLOSE_RING: nucleus_core::util::lockdep::TrackedSpinLock<
+    Option<CloseRingState>,
+    { nucleus_core::util::lockdep::LockClass::CompatCloseRing as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(None);
 
 #[inline]
 fn header(backing: &SlotBacking) -> &wire::Header {

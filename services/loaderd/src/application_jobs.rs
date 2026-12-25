@@ -227,6 +227,7 @@ struct Child {
     authority: Authority,
     leader: Option<u64>,
     retiring: bool,
+    retiring_polls: u32,
     /// What this Job was granted; counted against the application budgets until
     /// the Job is reclaimed (the child leaves `children` only then).
     granted_processes: u64,
@@ -246,6 +247,50 @@ fn request(op: u16, handle: u64) -> RustosJobArgs {
 impl ApplicationJobs {
     /// Readiness only: prepare still revalidates the live typed realm authority.
     pub fn realm_configured(&self) -> bool { self.realm.is_some() }
+
+    /// Bounded diagnostic summary of currently retained application Jobs for
+    /// refusal logs (pure read of tracked custody; no syscalls).
+    pub fn describe_committed(&self) -> alloc::string::String {
+        use core::fmt::Write as _;
+        let mut retiring = 0usize;
+        let mut committed_proc = 0u64;
+        let mut committed_thr = 0u64;
+        for child in &self.children {
+            if child.retiring {
+                retiring += 1;
+            }
+            committed_proc = committed_proc.saturating_add(child.granted_processes);
+            committed_thr = committed_thr.saturating_add(child.granted_threads);
+        }
+        let mut out = alloc::string::String::new();
+        let _ = write!(
+            out,
+            "jobs={} retiring={} tracked={}/{} live=[",
+            self.children.len(),
+            retiring,
+            committed_proc,
+            committed_thr,
+        );
+        let limit = 8usize;
+        for (idx, child) in self.children.iter().take(limit).enumerate() {
+            if idx != 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "j{}:p{}:g{}:r{}",
+                child.authority.id,
+                child.leader.unwrap_or(0),
+                child.granted_processes,
+                u8::from(child.retiring),
+            );
+        }
+        if self.children.len() > limit {
+            let _ = write!(out, ",+{}", self.children.len() - limit);
+        }
+        out.push(']');
+        out
+    }
 
     /// Called only after live rootd-owner authentication and descriptor-count
     /// validation. The receive loop still owns/closes `candidate`; we duplicate
@@ -322,6 +367,7 @@ impl ApplicationJobs {
         let handle = child.result_handle;
         self.children.push(Child {
             authority: Authority { handle, id: child.job }, leader: None, retiring: false,
+            retiring_polls: 0,
             granted_processes: granted.processes, granted_threads: granted.threads,
         });
         let mut set = request(JOB_OP_SET_LIMITS, handle);
@@ -411,7 +457,26 @@ impl ApplicationJobs {
             match jobs.call(request(JOB_OP_KILL, handle)) {
                 Ok(info) if info.remaining == 0 => { jobs.close(handle); false }
                 Err(3) => { jobs.close(handle); false }
-                _ => true,
+                other => {
+                    child.retiring_polls = child.retiring_polls.saturating_add(1);
+                    if child.retiring_polls == 8
+                        || child.retiring_polls == 32
+                        || (child.retiring_polls >= 64 && child.retiring_polls.is_multiple_of(64))
+                    {
+                        let remaining = match other {
+                            Ok(info) => info.remaining as i64,
+                            Err(errno) => -(errno as i64),
+                        };
+                        rustos_svc_runtime::ipc::debug_line(&alloc::format!(
+                            "loaderd: retiring job stuck j{} leader={} remaining={} polls={}",
+                            child.authority.id,
+                            child.leader.unwrap_or(0),
+                            remaining,
+                            child.retiring_polls,
+                        ));
+                    }
+                    true
+                }
             }
         });
     }
@@ -498,12 +563,14 @@ mod tests {
     fn child(handle: u64, id: u64, processes: u64, threads: u64) -> Child {
         Child {
             authority: Authority { handle, id }, leader: None, retiring: false,
+            retiring_polls: 0,
             granted_processes: processes, granted_threads: threads,
         }
     }
     const NONE: ApplicationRequest = ApplicationRequest::NONE;
-    /// Default grant at T_budget = 192 (process budget = 48, 4 GiB RAM).
-    const DEFAULT_LIMITS: Limits = Limits { processes: 12, threads: 48, memory_pages: 12 * 2 * GIB_PAGES };
+    /// Default grant at T_budget = 192 (process budget = 48, 4 GiB RAM):
+    /// threads = 192 / 8 = 24, processes = 48 / 16 = 3.
+    const DEFAULT_LIMITS: Limits = Limits { processes: 3, threads: 24, memory_pages: 3 * 2 * GIB_PAGES };
 
     #[test]
     fn limit_proof_only_tightens_the_explicit_hog_and_is_off_by_default() {
@@ -523,7 +590,7 @@ mod tests {
         ]);
         let prepared = state.prepare(&NONE, ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES), &mut jobs).unwrap();
         assert_eq!(prepared.limits.memory_pages, LOADER_APPLICATION_LIMIT_PROBE_PAGES);
-        assert_eq!((prepared.limits.processes, prepared.limits.threads), (12, 48));
+        assert_eq!((prepared.limits.processes, prepared.limits.threads), (3, 24));
         let mut jobs = fake(vec![
             (JOB_OP_GET_INFO, Ok(usage(80, 0))),
             (JOB_OP_CREATE_CHILD, Ok(info(81, 9))),
@@ -568,11 +635,11 @@ mod tests {
         let mut state = installed();
         let mut jobs = fake(vec![
             (JOB_OP_CREATE_CHILD, Ok(info(80, 8))),
-            (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 48, threads: 192, memory_pages: 48 * 2 * GIB_PAGES }))),
+            (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 12, threads: 96, memory_pages: 12 * 2 * GIB_PAGES }))),
         ]);
         jobs.machine = Machine { ram_pages: 4 * GIB_PAGES, ..machine(1024, 56) };
         let prepared = state.prepare(&NONE, Inherit, &mut jobs).unwrap();
-        assert_eq!((prepared.limits.processes, prepared.limits.threads), (48, 192));
+        assert_eq!((prepared.limits.processes, prepared.limits.threads), (12, 96));
     }
 
     #[test]
@@ -665,7 +732,7 @@ mod tests {
         let mut jobs = fake(vec![
             (JOB_OP_GET_INFO, Err(3)),
             (JOB_OP_CREATE_CHILD, Ok(info(81, 9))),
-            (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 12, threads: 192, memory_pages: 12 * 2 * GIB_PAGES }))),
+            (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 3, threads: 192, memory_pages: 3 * 2 * GIB_PAGES }))),
         ]);
         jobs.machine = machine(256, 1);
         assert!(state.prepare(&ApplicationRequest { threads: 192, ..NONE }, Inherit, &mut jobs).is_ok());
@@ -679,13 +746,13 @@ mod tests {
     #[test]
     fn a_retiring_job_keeps_counting_until_it_is_reclaimed() {
         let mut state = installed();
-        state.children.push(Child { retiring: true, ..child(8, 80, 10, 150) });
-        let mut jobs = fake(vec![(JOB_OP_GET_INFO, Ok(usage(80, 150)))]);
+        state.children.push(Child { retiring: true, ..child(8, 80, 10, 180) });
+        let mut jobs = fake(vec![(JOB_OP_GET_INFO, Ok(usage(80, 180)))]);
         let failure = state.prepare(&NONE, Inherit, &mut jobs).unwrap_err();
         let refusal = failure.refusal.unwrap();
-        // The default (48) does not fit beside the retiring Job's 150 of 192.
+        // The default (24) does not fit beside the retiring Job's 180 of 192.
         assert_eq!((failure.errno, refusal.limit, refusal.requested, refusal.available),
-            (11, Limit::ApplicationThreadBudget, 48, 42));
+            (11, Limit::ApplicationThreadBudget, 24, 12));
     }
 
     #[test]
@@ -699,7 +766,7 @@ mod tests {
         ]);
         let failure = state.prepare(&NONE, Inherit, &mut jobs).unwrap_err();
         let refusal = failure.refusal.unwrap();
-        assert_eq!((refusal.limit, refusal.requested, refusal.available), (Limit::AncestorJob, 48, 20));
+        assert_eq!((refusal.limit, refusal.requested, refusal.available), (Limit::AncestorJob, 24, 20));
         assert!(state.children.is_empty(), "the Job was retired");
         assert_eq!(jobs.closed, vec![8]);
         assert!(jobs.enforced.is_empty());
@@ -907,5 +974,25 @@ mod tests {
         state.collect(&mut jobs);
         assert!(state.children.is_empty());
         assert_eq!(jobs.closed, vec![8]);
+    }
+
+    #[test]
+    fn describe_committed_summarizes_live_and_retiring_jobs_bounded() {
+        let mut state = installed();
+        assert_eq!(
+            state.describe_committed(),
+            "jobs=0 retiring=0 tracked=0/0 live=[]"
+        );
+        for i in 0..10u64 {
+            state.children.push(Child {
+                leader: Some(100 + i),
+                retiring: i % 3 == 0,
+                ..child(10 + i, 200 + i, 738, 1000)
+            });
+        }
+        let summary = state.describe_committed();
+        assert!(summary.starts_with("jobs=10 retiring=4 tracked=7380/10000 live=["));
+        assert!(summary.contains("j200:p100:g738:r1"));
+        assert!(summary.ends_with(",+2]"));
     }
 }

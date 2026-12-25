@@ -233,6 +233,12 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
         }
         let now = crate::arch::clock::monotonic_nanos();
         if now >= deadline {
+            super::super::scheduler::group_exit::report_unquiesced_siblings(
+                process_id,
+                handle,
+                exclude,
+                &members,
+            );
             crate::debug::record_milestone(
                 crate::debug::LogCategory::Process,
                 "sibling-quiesce-timeout",

@@ -31,7 +31,8 @@ use kernel_ps::api::handles::{app_buffer_pool, arm_teardown_waiter, disarm_teard
 use rustos_user_abi::syscall::{RustosAppBufferBrokerArgs, APP_BUFFER_BROKER_BEGIN,
     APP_BUFFER_BROKER_TAKE, APP_BUFFER_BROKER_CANCEL, APP_BUFFER_BROKER_REAP, APP_BUFFER_BROKER_WAIT,
     APP_BUFFER_BROKER_WAIT_RETIRE, APP_BUFFER_BROKER_TEARDOWN_EPOCH, APP_BUFFER_BROKER_WAIT_TEARDOWN};
-use spin::Mutex;
+use kernel_ps::api::SleepLock;
+use nucleus_core::util::lockdep::LockClass;
 
 struct Active { capability: BufferCapability, record: DvmAppBuffer }
 struct Pending {
@@ -52,7 +53,10 @@ struct Pending {
     retiring: bool,
 }
 struct State { pending: Option<Pending>, active: Vec<Active> }
-static STATE: Mutex<State> = Mutex::new(State { pending: None, active: Vec::new() });
+/// Sleepable because `begin` and `progress` take `ProcessStateLock` and
+/// perform bounded mailbox handoffs/allocations while holding broker custody.
+static STATE: SleepLock<State, { LockClass::CompatAppBufferBroker as u8 }> =
+    SleepLock::new(State { pending: None, active: Vec::new() });
 
 fn live_owner() -> Result<(u64, u64), i64> {
     let pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;

@@ -383,6 +383,7 @@ impl<'a> NetStateGuard<'a> {
         shard_id: usize,
         publishes_local_work: bool,
     ) -> Self {
+        crate::sharding::enter_shard_guard();
         Self {
             state: core::mem::ManuallyDrop::new(state),
             taken: false,
@@ -461,6 +462,9 @@ impl NetStateGuard<'_> {
         self.taken = true;
         // SAFETY: `self.taken` prevents `Drop` or any later call from accessing `self.state`.
         unsafe { core::mem::ManuallyDrop::drop(&mut self.state) };
+        if self.cluster.is_some() {
+            crate::sharding::leave_shard_guard();
+        }
         Some(PostUnlockWork {
             retired_ports,
             retired_flows,

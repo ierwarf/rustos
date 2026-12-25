@@ -26,12 +26,15 @@ pub use vfs_description::{
     DescriptionError,
 };
 pub use rustos_user_abi::syscall::RustosJobPolicy as JobPolicy;
-pub use policy::{JobPolicyInfo, job_policy_allows, job_policy_info, job_policy_info_for_process, job_set_policy};
+pub use policy::{
+    JobPolicyInfo, job_policy_allows, job_policy_check_shadow, job_policy_info,
+    job_policy_info_for_process, job_policy_shadow_divergences, job_set_policy,
+};
 
 /// Slab capacity of the job table. An internal bound of this implementation, not
 /// an ABI value: it moves into the root job's `jobs.max` policy when the process
 /// table gets its directory (see `docs/architecture/job-model.md`, phase 2a).
-pub(super) const JOB_SLOTS: usize = 64;
+pub(super) const JOB_SLOTS: usize = 256;
 // One charge group per job slot, indexed the same way.
 const _: () = assert!(JOB_SLOTS == kernel_mm::api::charge::CHARGE_GROUPS);
 /// Deepest nesting below the root job.
@@ -182,6 +185,16 @@ pub(super) struct JobSlot {
     /// Exact boxed ProcessObject allocation budget (bytes). Other kernel
     /// allocations are not yet included in this dimension.
     kmem_process_limit_bytes: u64,
+    /// Direct member PID whose termination marks this Job `Killing` and raises
+    /// `JOB_EVENT_CRITICAL_EXIT` up the ancestor chain (`0` = none).
+    critical_pid: u64,
+    /// Monotonic event sequence for `JOB_OP_WAIT_EVENTS`.
+    event_seq: u64,
+    /// Sticky `JOB_EVENT_*` summary bits.
+    events_pending: u64,
+    event_process_exits: u64,
+    event_empty: u64,
+    event_critical_exits: u64,
 }
 
 impl JobSlot {
@@ -199,6 +212,12 @@ impl JobSlot {
             subtree_sessions: 0,
             session_limit: LIMIT_UNSET,
             kmem_process_limit_bytes: LIMIT_UNSET,
+            critical_pid: 0,
+            event_seq: 0,
+            events_pending: 0,
+            event_process_exits: 0,
+            event_empty: 0,
+            event_critical_exits: 0,
         }
     }
 
@@ -452,6 +471,12 @@ impl ProcessTable {
             slot.session_limit = LIMIT_UNSET;
             slot.kmem_process_limit_bytes = LIMIT_UNSET;
             slot.subtree_sessions = 0;
+            slot.critical_pid = 0;
+            slot.event_seq = 0;
+            slot.events_pending = 0;
+            slot.event_process_exits = 0;
+            slot.event_empty = 0;
+            slot.event_critical_exits = 0;
             // Generation exhaustion retires the slot permanently, exactly like
             // a process slot: reusing generation one would alias a stale id.
             slot.generation = slot.generation.checked_add(1).unwrap_or(0);
@@ -505,6 +530,12 @@ fn job_create_child_inner(parent: JobId, requested: Option<ExecMemoryPolicy>) ->
     slot.subtree_sessions = 0;
     slot.session_limit = LIMIT_UNSET;
     slot.kmem_process_limit_bytes = LIMIT_UNSET;
+    slot.critical_pid = 0;
+    slot.event_seq = 0;
+    slot.events_pending = 0;
+    slot.event_process_exits = 0;
+    slot.event_empty = 0;
+    slot.event_critical_exits = 0;
     kernel_mm::api::charge::init_group(index, Some(parent.index as usize));
     kernel_mm::api::kmem_charge::init_group(index, Some(parent.index as usize));
     let job = table.job_id_of(index as u32);
@@ -611,6 +642,8 @@ pub fn job_kill_begin(id: JobId) -> Result<(), JobError> {
             if slot.state != JobState::Killing {
                 slot.state = JobState::Killing;
                 slot.kills = slot.kills.saturating_add(1);
+                slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_KILLED);
+                slot.event_seq = slot.event_seq.saturating_add(1);
             }
         }
     }
@@ -728,6 +761,227 @@ pub fn job_set_kmem_class_limit(
     let index = id.index as usize;
     kernel_mm::api::kmem_charge::set_limit(class, index, bytes);
     Ok((bytes, kernel_mm::api::kmem_charge::usage(class, index)))
+}
+
+/// Limit and usage, in bytes, of the unified aggregate across all kmem classes.
+pub fn job_kmem_total_info(id: JobId) -> Result<(u64, u64), JobError> {
+    let table = PROCESS_TABLE.lock();
+    table.job_slot(id).ok_or(JobError::Stale)?;
+    let index = id.index as usize;
+    Ok((
+        kernel_mm::api::kmem_charge::total_limit(index),
+        kernel_mm::api::kmem_charge::total_usage(index),
+    ))
+}
+
+pub fn job_set_kmem_total_limit(id: JobId, bytes: u64) -> Result<(u64, u64), JobError> {
+    let table = PROCESS_TABLE.lock();
+    let slot = table.job_slot(id).ok_or(JobError::Stale)?;
+    if slot.state == JobState::Killing {
+        return Err(JobError::Killing);
+    }
+    let index = id.index as usize;
+    kernel_mm::api::kmem_charge::set_total_limit(index, bytes);
+    Ok((bytes, kernel_mm::api::kmem_charge::total_usage(index)))
+}
+
+/// Monotonic lifecycle and memory-pressure event snapshot for one Job.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JobEventsInfo {
+    pub state: u32,
+    pub events: u32,
+    pub event_seq: u64,
+    pub process_exits: u64,
+    pub empty_events: u64,
+    pub critical_exits: u64,
+    pub high_crossings: u64,
+    pub max_denials: u64,
+}
+
+fn job_events_info_locked(table: &ProcessTable, id: JobId) -> Result<JobEventsInfo, JobError> {
+    let slot = table.job_slot(id).ok_or(JobError::Stale)?;
+    let idx = id.index as usize;
+    let high_crossings = kernel_mm::api::charge::high_events(idx);
+    let max_denials = kernel_mm::api::charge::max_events(idx);
+    let mut events = slot.events_pending as u32;
+    if high_crossings != 0 {
+        events |= rustos_user_abi::syscall::JOB_EVENT_MEMORY_HIGH;
+    }
+    if max_denials != 0 {
+        events |= rustos_user_abi::syscall::JOB_EVENT_MEMORY_MAX;
+    }
+    let event_seq = slot
+        .event_seq
+        .saturating_add(high_crossings)
+        .saturating_add(max_denials);
+    Ok(JobEventsInfo {
+        state: match slot.state {
+            JobState::Live => rustos_user_abi::syscall::JOB_STATE_LIVE,
+            JobState::Killing => rustos_user_abi::syscall::JOB_STATE_KILLING,
+        },
+        events,
+        event_seq,
+        process_exits: slot.event_process_exits,
+        empty_events: slot.event_empty,
+        critical_exits: slot.event_critical_exits,
+        high_crossings,
+        max_denials,
+    })
+}
+
+pub fn job_events_info(id: JobId) -> Result<JobEventsInfo, JobError> {
+    let table = PROCESS_TABLE.lock();
+    job_events_info_locked(&table, id)
+}
+
+/// Marks (or clears) a direct live member process as critical to `id`.
+/// The root job cannot have a critical process.
+pub fn job_set_critical(id: JobId, pid: u64, clear: bool) -> Result<(), JobError> {
+    if id == ROOT_JOB {
+        return Err(JobError::Root);
+    }
+    let mut table = PROCESS_TABLE.lock();
+    let state = table.job_slot(id).ok_or(JobError::Stale)?.state;
+    if state == JobState::Killing {
+        return Err(JobError::Killing);
+    }
+    if clear {
+        let slot = &mut table.jobs[id.index as usize];
+        if pid == 0 || slot.critical_pid == pid {
+            slot.critical_pid = 0;
+        }
+        return Ok(());
+    }
+    let member_ok = table
+        .find_pid_slot(pid, |_| true)
+        .and_then(|s| table.slots[s].object.as_deref())
+        .is_some_and(|obj| !obj.exiting && obj.job == id);
+    if !member_ok {
+        return Err(JobError::Stale);
+    }
+    table.jobs[id.index as usize].critical_pid = pid;
+    Ok(())
+}
+
+/// Called under `PROCESS_TABLE` when `pid` publishes its exit status. Records
+/// lifecycle events up the ancestor chain and, if `pid` was marked critical to
+/// `job`, transitions `job` and its descendants to `Killing`. Returns `true`
+/// when callers should notify `RES_JOB_PROCESS` and drain killing members.
+pub(super) fn job_on_process_exit_locked(table: &mut ProcessTable, job: JobId, pid: u64) -> bool {
+    if table.job_slot(job).is_none() {
+        return false;
+    }
+    let critical_hit = job != ROOT_JOB && table.jobs[job.index as usize].critical_pid == pid;
+    if critical_hit {
+        table.jobs[job.index as usize].critical_pid = 0;
+        for index in 0..JOB_SLOTS {
+            if table.jobs[index].in_use && table.job_contains(job.index, index as u32) {
+                policy::invalidate_job(index);
+                let slot = &mut table.jobs[index];
+                if slot.state != JobState::Killing {
+                    slot.state = JobState::Killing;
+                    slot.kills = slot.kills.saturating_add(1);
+                }
+                slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_KILLED);
+                slot.event_seq = slot.event_seq.saturating_add(1);
+            }
+        }
+    }
+    let mut cursor = job.index;
+    for _ in 0..=usize::from(JOB_MAX_DEPTH) {
+        if !table.jobs[cursor as usize].in_use {
+            break;
+        }
+        let became_empty = table.live_member_count(cursor, true) == 0;
+        let slot = &mut table.jobs[cursor as usize];
+        slot.event_process_exits = slot.event_process_exits.saturating_add(1);
+        slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_PROCESS_EXIT);
+        if became_empty {
+            slot.event_empty = slot.event_empty.saturating_add(1);
+            slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_JOB_EMPTY);
+        }
+        if critical_hit {
+            slot.event_critical_exits = slot.event_critical_exits.saturating_add(1);
+            slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_CRITICAL_EXIT);
+        }
+        slot.event_seq = slot.event_seq.saturating_add(1);
+        if slot.parent == NO_PARENT {
+            break;
+        }
+        cursor = slot.parent;
+    }
+    true
+}
+
+/// Collects up to `out.len()` live non-exiting PIDs belonging to any `Killing`
+/// Job so critical-exit kills complete asynchronously outside `PROCESS_TABLE`.
+pub fn job_drain_killing_pids(out: &mut [u64]) -> usize {
+    let mut table = PROCESS_TABLE.lock();
+    let mut count = 0usize;
+    for slot in table.slots.iter() {
+        if count >= out.len() {
+            break;
+        }
+        let Some(object) = slot.object.as_deref() else { continue };
+        if object.exiting {
+            continue;
+        }
+        let jidx = object.job.index as usize;
+        if table
+            .jobs
+            .get(jidx)
+            .is_some_and(|j| j.in_use && j.state == JobState::Killing)
+        {
+            out[count] = object.process_id;
+            count += 1;
+        }
+    }
+    table.release_dead_jobs();
+    count
+}
+
+/// Observes or waits up to `timeout_ms` for matching events on `id`.
+pub fn job_wait_events(
+    id: JobId,
+    mask: u32,
+    since_seq: u64,
+    timeout_ms: u64,
+) -> Result<JobEventsInfo, JobError> {
+    let ready = |info: &JobEventsInfo| {
+        (info.events & mask) != 0 && (since_seq == 0 || info.event_seq > since_seq)
+    };
+    let info = job_events_info(id)?;
+    if timeout_ms == 0 || ready(&info) {
+        return Ok(info);
+    }
+    let deadline = crate::arch::clock::monotonic_nanos()
+        .saturating_add(timeout_ms.min(60_000).saturating_mul(1_000_000));
+    loop {
+        let epochs = super::super::resource_wait::snapshot_resource_epochs();
+        let info = job_events_info(id)?;
+        if ready(&info) {
+            return Ok(info);
+        }
+        let now = crate::arch::clock::monotonic_nanos();
+        if now >= deadline {
+            return Ok(info);
+        }
+        let step_deadline = if (mask
+            & (rustos_user_abi::syscall::JOB_EVENT_MEMORY_HIGH
+                | rustos_user_abi::syscall::JOB_EVENT_MEMORY_MAX))
+            != 0
+        {
+            // Fault-path charge updates are lock-free and do not wake waiters directly.
+            deadline.min(now.saturating_add(10_000_000))
+        } else {
+            deadline
+        };
+        let _ = super::super::resource_wait::wait_for_resource_change(
+            super::super::resource_wait::RES_JOB_PROCESS,
+            &epochs,
+            step_deadline,
+        );
+    }
 }
 
 pub fn job_set_kmem_process_limit(id: JobId, bytes: u64) -> Result<JobKmemInfo, JobError> {

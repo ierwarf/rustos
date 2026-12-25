@@ -821,6 +821,16 @@ source_anchors = [
 ]
 
 [[atomic_edge]]
+id = "charge-retainer-release-usage"
+invariant = "a charge-group reuse check that Acquire-loads retainers == 0 must observe the drained usage stored before the holder's AcqRel fetch_sub(1)"
+herd_test = "formal/litmus/rc11/charge_retainer_release_usage.litmus"
+herd_mutant = "formal/litmus/rc11/charge_retainer_release_usage.mutant.litmus"
+herd_cat = "rc11.cat"
+source_anchors = [
+  { source = "kernel/mm/src/memory/charge.rs", text = ["cell.retainers.fetch_sub(1, Ordering::AcqRel);", "group(index).map_or(0, |cell| cell.retainers.load(Ordering::Acquire))", "group(index).map_or(0, |cell| cell.usage.load(Ordering::Relaxed))"] },
+]
+
+[[atomic_edge]]
 id = "compat-pager-control-request"
 invariant = "a pager control request published before the wake lookup and a pager armed before its recheck cannot both miss each other"
 herd_test = "formal/litmus/rc11/compat_pager_control_request.litmus"
@@ -1193,7 +1203,7 @@ herd_test = "formal/litmus/rc11/lockdep_edge_insert_search.litmus"
 herd_mutant = "formal/litmus/rc11/lockdep_edge_insert_search.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/nucleus-core/src/util/lockdep/dependency_graph.rs", text = ["dependencies[held_index].fetch_or(1_u64 << class_index, Ordering::SeqCst);", "dependencies[node].load(Ordering::SeqCst)"] },
+  { source = "kernel/nucleus-core/src/util/lockdep/dependency_graph.rs", text = ["dependencies[held_index].insert(class_index, Ordering::SeqCst);", "dependencies[node].load(Ordering::SeqCst)"] },
 ]
 
 [[atomic_edge]]
@@ -1203,7 +1213,7 @@ herd_test = "formal/litmus/rc11/lockdep_irq_class_publish.litmus"
 herd_mutant = "formal/litmus/rc11/lockdep_irq_class_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/nucleus-core/src/util/lockdep/dependency_graph.rs", text = ["own.fetch_or(bit, Ordering::SeqCst);", "let opposite_classes = opposite.load(Ordering::SeqCst);"] },
+  { source = "kernel/nucleus-core/src/util/lockdep/dependency_graph.rs", text = ["own.insert(class, Ordering::SeqCst);", "let opposite_classes = opposite.load(Ordering::SeqCst);"] },
 ]
 
 [[atomic_edge]]

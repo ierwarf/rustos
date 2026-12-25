@@ -136,23 +136,28 @@ impl Owner {
 impl Pending {
     fn finish(self, state: &mut VfsState, prepared: Prepared) {
         let request = self.lookup.request();
-        let mut response =
-            super::reset_vfs_response_slot(request.op, request.wants_exact_control_reply());
-        if !state.finish_lookup(&self.lookup, prepared, &mut response) {
-            state.handle_vfs_request(request, None, &mut response);
-        }
-        let len = super::vfs_reply_len(request, &mut response);
-        let start = self.turn.as_ref().map(|_| super::monotonic_nanos());
-        // SAFETY: this consumes the pending turn's unique capability on the
-        // same task that received it, and `response` remains exclusively
-        // borrowed by `OwnerGuard` across the syscall.
-        let status = unsafe {
-            ipc::reply(
-                self.reply_cap,
-                (&*response as *const super::VfsIpcResponse).cast(),
-                len,
-            )
-        };
+        let (status, start) = super::with_vfs_response_slot(
+            request.op,
+            request.wants_exact_control_reply(),
+            |response| {
+                if !state.finish_lookup(&self.lookup, prepared, response) {
+                    state.handle_vfs_request(request, None, response);
+                }
+                let len = super::vfs_reply_len(request, response);
+                let start = self.turn.as_ref().map(|_| super::monotonic_nanos());
+                // SAFETY: this consumes the pending turn's unique capability on the
+                // same task that received it, and `response` remains exclusively
+                // borrowed by `OwnerSlot::with_borrow` across the syscall.
+                let status = unsafe {
+                    ipc::reply(
+                        self.reply_cap,
+                        (response as *const super::VfsIpcResponse).cast(),
+                        len,
+                    )
+                };
+                (status, start)
+            },
+        );
         if let Some((turn, start)) = self.turn.zip(start) {
             turn.finish(start, status);
         }

@@ -28,7 +28,9 @@ source	bulk_plan	root	3	kani,loom,shuttle	services/vfsd/src/bulk_plan.rs	vfsd pa
 source	locks	root	3	kani	services/vfsd/src/locks.rs	vfsd POSIX/OFD/flock record lock table
 source	transport_lifecycle	root	0	kani,loom,shuttle	kernel/io-manager/src/transport_lifecycle.rs	cross-domain transport claim/revoke epoch word
 source	remote_vfs_ref_count	root	0	loom,shuttle	kernel/compat/src/user/syscall/linux/service_ops/vfs_socket/ref_count.rs	remote VFS pin count and final retirement
-rule	charge	pub const CHARGE_GROUPS: usize = 64;	pub const CHARGE_GROUPS: usize = 4;
+rule	charge	pub const CHARGE_GROUPS: usize = 256;	pub const CHARGE_GROUPS: usize = 4;
+rule	kmem_charge	pub struct SharedMeter(	#[cfg(any())] pub struct SharedMeter(
+rule	kmem_charge	impl SharedMeter {	#[cfg(any())] impl SharedMeter {
 rule	storage_gate	pub const SPINS_BEFORE_PARK: u32 = 4_096;	pub const SPINS_BEFORE_PARK: u32 = 2;
 # mirror <id> <file> <text>: text the crate copies by hand (a constant or a
 # type a registered file reaches through `super::`); the build fails if the

@@ -120,7 +120,10 @@ pub(crate) fn decide_bind(
     }
 }
 
-pub(crate) static REGISTRY: spin::Mutex<Registry> = spin::Mutex::new(Registry::new());
+pub(crate) static REGISTRY: nucleus_core::util::lockdep::TrackedSpinLock<
+    Registry,
+    { nucleus_core::util::lockdep::LockClass::CompatLibraryCache as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(Registry::new());
 
 /// Guest mappings served by aliasing a sealed object, and the pages they hold.
 /// Monotonic diagnostics only; no decision reads them.

@@ -582,6 +582,18 @@ pub(in crate::multitask) fn with_exec_census_fixture(
     f(handle);
 }
 
+#[cfg(test)]
+pub(in crate::multitask) fn with_two_exec_census_fixtures(
+    id1: u64,
+    id2: u64,
+    f: impl FnOnce(process_table::ProcessHandle, process_table::ProcessHandle),
+) {
+    let _namespace = tests::boxed_scheduler();
+    let h1 = tests::test_process(id1);
+    let h2 = tests::test_process(id2);
+    f(h1, h2);
+}
+
 
 
 #[cfg(test)]

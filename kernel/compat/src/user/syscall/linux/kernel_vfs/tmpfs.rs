@@ -11,7 +11,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use spin::Mutex;
+use kernel_ps::api::SleepLock;
+use nucleus_core::util::lockdep::LockClass;
 
 use super::super::{
     linux_abi, multitask, LINUX_EACCES, LINUX_EINVAL, LINUX_ENOENT, LINUX_ENOMEM, LINUX_EPERM,
@@ -199,7 +200,9 @@ pub struct TmpFs {
     mount_point: &'static str,
     quota_bytes: u64,
     max_inodes: u64,
-    state: Mutex<TmpFsState>,
+    /// Sleepable because `ensure_shared_memfd` and `snapshot_exec_memfd`
+    /// acquire `MemfdReconcile` while keeping inode promotion/snapshot atomic.
+    state: SleepLock<TmpFsState, { LockClass::CompatKernelVfsTmpfs as u8 }>,
 }
 
 impl core::fmt::Debug for TmpFs {
@@ -260,7 +263,7 @@ impl TmpFs {
             mount_point,
             quota_bytes,
             max_inodes: max_inodes.max(2),
-            state: Mutex::new(TmpFsState {
+            state: SleepLock::new(TmpFsState {
                 next_ino: 2,
                 used_bytes: 0,
                 inodes,
@@ -289,9 +292,9 @@ impl TmpFs {
         Ok(ino)
     }
 
-    fn reap_if_unreferenced(state: &mut TmpFsState, ino: u64) {
+    fn reap_if_unreferenced(state: &mut TmpFsState, ino: u64) -> Option<TmpInode> {
         if ino == ROOT_INO {
-            return;
+            return None;
         }
         let should_remove = state
             .inodes
@@ -299,18 +302,20 @@ impl TmpFs {
             .is_some_and(|node| node.nlink == 0 && node.open_refs == 0);
         if should_remove {
             if let Some(node) = state.inodes.remove(&ino) {
-                match node.payload {
+                match &node.payload {
                     TmpNodePayload::Regular(FileStorage::Chunks { chunks, .. }) => {
                         let freed = (chunks.len() as u64) * (CHUNK_SIZE as u64);
                         state.used_bytes = state.used_bytes.saturating_sub(freed);
                     }
                     TmpNodePayload::Regular(FileStorage::Memfd { reserved_bytes, .. }) => {
-                        state.used_bytes = state.used_bytes.saturating_sub(reserved_bytes);
+                        state.used_bytes = state.used_bytes.saturating_sub(*reserved_bytes);
                     }
                     _ => {}
                 }
+                return Some(node);
             }
         }
+        None
     }
 
     pub fn pin(&self, ino: u64) -> bool {
@@ -324,11 +329,14 @@ impl TmpFs {
     }
 
     pub fn unpin(&self, ino: u64) {
-        let mut st = self.state.lock();
-        if let Some(node) = st.inodes.get_mut(&ino) {
-            node.open_refs = node.open_refs.saturating_sub(1);
-        }
-        Self::reap_if_unreferenced(&mut st, ino);
+        let reaped = {
+            let mut st = self.state.lock();
+            if let Some(node) = st.inodes.get_mut(&ino) {
+                node.open_refs = node.open_refs.saturating_sub(1);
+            }
+            Self::reap_if_unreferenced(&mut st, ino)
+        };
+        drop(reaped);
     }
 
     pub fn stat_ino(&self, ino: u64) -> Result<VfsMeta, i64> {
@@ -839,7 +847,9 @@ impl TmpFs {
             child.nlink = child.nlink.saturating_sub(1);
             child.ctime = now;
         }
-        Self::reap_if_unreferenced(&mut st, child_ino);
+        let reaped = Self::reap_if_unreferenced(&mut st, child_ino);
+        drop(st);
+        drop(reaped);
         Ok(())
     }
 
@@ -882,7 +892,9 @@ impl TmpFs {
             child.nlink = 0;
             child.ctime = now;
         }
-        Self::reap_if_unreferenced(&mut st, child_ino);
+        let reaped = Self::reap_if_unreferenced(&mut st, child_ino);
+        drop(st);
+        drop(reaped);
         Ok(())
     }
 
@@ -1057,7 +1069,7 @@ impl TmpFs {
                 dp.nlink = dp.nlink.saturating_add(1);
             }
         }
-        if let Some(dst_ino) = dst_existing {
+        let reaped = if let Some(dst_ino) = dst_existing {
             if dst_meta_kind(&st, dst_ino) == Some(VfsNodeKind::Directory)
                 && let Some(dp) = st.inodes.get_mut(&dst_parent_ino)
             {
@@ -1067,8 +1079,10 @@ impl TmpFs {
                 d.nlink = d.nlink.saturating_sub(1);
                 d.ctime = now;
             }
-            Self::reap_if_unreferenced(&mut st, dst_ino);
-        }
+            Self::reap_if_unreferenced(&mut st, dst_ino)
+        } else {
+            None
+        };
         if let Some(TmpNodePayload::Directory(c)) = st.inodes.get_mut(&dst_parent_ino).map(|n| &mut n.payload) {
             c.insert_checked(dst_name, src_ino, src_meta.kind);
         }
@@ -1083,6 +1097,8 @@ impl TmpFs {
         if let Some(s) = st.inodes.get_mut(&src_ino) {
             s.ctime = now;
         }
+        drop(st);
+        drop(reaped);
         Ok(())
     }
 
@@ -1214,6 +1230,7 @@ impl TmpFs {
             let mut st = self.state.lock();
             let cur_used = st.used_bytes;
             let mut next_used = None;
+            let mut released_chunks = BTreeMap::new();
             let res = {
                 let node = st.inodes.get_mut(&ino).ok_or(LINUX_ENOENT)?;
                 match &mut node.payload {
@@ -1233,15 +1250,8 @@ impl TmpFs {
                         let old_len = *len;
                         if new_len < old_len {
                             let keep_chunks = new_len.div_ceil(CHUNK_SIZE as u64);
-                            let mut freed_chunks = 0_u64;
-                            chunks.retain(|&idx, _| {
-                                if idx >= keep_chunks {
-                                    freed_chunks += 1;
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
+                            released_chunks = chunks.split_off(&keep_chunks);
+                            let freed_chunks = released_chunks.len() as u64;
                             let tail = (new_len % (CHUNK_SIZE as u64)) as usize;
                             if tail != 0 {
                                 let last_idx = new_len / (CHUNK_SIZE as u64);
@@ -1267,6 +1277,8 @@ impl TmpFs {
             if let Some(u) = next_used {
                 st.used_bytes = u;
             }
+            drop(st);
+            drop(released_chunks);
             match res {
                 Some(pair) => pair,
                 None => return Ok(()),

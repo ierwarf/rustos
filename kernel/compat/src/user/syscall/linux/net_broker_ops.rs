@@ -120,7 +120,10 @@ fn dispatch_net_broker(args: &RustosNetBrokerArgs) -> Result<u64, i64> {
 /// `token <= owner.high_watermark`. Reuses `PROCESS_TABLE.session_tokens`, so
 /// `rootd`'s existing `job_drain_client_session_tokens` reclaims every charge
 /// on `netd` exit or restart.
-static NET_DIRECT_CHARGE_NONCE: spin::Mutex<u64> = spin::Mutex::new(0);
+static NET_DIRECT_CHARGE_NONCE: nucleus_core::util::lockdep::TrackedSpinLock<
+    u64,
+    { nucleus_core::util::lockdep::LockClass::CompatDirectChargeNonce as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(0);
 
 fn charge_client_session(
     netd_pid: u64,
@@ -327,20 +330,25 @@ struct BrokerScratchGuard {
     slot: Option<(usize, Vec<u8>)>,
 }
 
-static BROKER_SCRATCH_POOL: spin::Mutex<[Option<Vec<u8>>; 2]> = spin::Mutex::new([None, None]);
+static BROKER_SCRATCH_POOL: nucleus_core::util::lockdep::TrackedSpinLock<
+    [Option<Vec<u8>>; 2],
+    { nucleus_core::util::lockdep::LockClass::CompatBrokerScratch as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new([None, None]);
 
 impl BrokerScratchGuard {
     fn acquire(len: usize) -> Result<(Self, Vec<u8>), i64> {
-        {
+        let taken = {
             let mut pool = BROKER_SCRATCH_POOL.lock();
-            for (idx, slot) in pool.iter_mut().enumerate() {
-                if let Some(mut buf) = slot.take() {
-                    if buf.len() < len {
-                        buf.resize(len, 0);
-                    }
-                    return Ok((Self { slot: Some((idx, Vec::new())) }, buf));
-                }
+            pool.iter_mut()
+                .enumerate()
+                .find_map(|(idx, slot)| slot.take().map(|buf| (idx, buf)))
+        };
+        if let Some((idx, mut buf)) = taken {
+            if buf.len() < len {
+                buf.try_reserve(len - buf.len()).map_err(|_| LINUX_ENOMEM)?;
+                buf.resize(len, 0);
             }
+            return Ok((Self { slot: Some((idx, Vec::new())) }, buf));
         }
         let mut buf = Vec::new();
         buf.try_reserve_exact(NET_BROKER_BATCH_BUFFER_BYTES.max(len))
@@ -351,12 +359,19 @@ impl BrokerScratchGuard {
 
     fn release(mut self, buf: Vec<u8>) {
         if let Some((idx, _)) = self.slot.take() {
-            let mut pool = BROKER_SCRATCH_POOL.lock();
-            if pool[idx].is_none() {
-                pool[idx] = Some(buf);
-            } else if let Some(free) = pool.iter_mut().find(|s| s.is_none()) {
-                *free = Some(buf);
-            }
+            let overflow = {
+                let mut pool = BROKER_SCRATCH_POOL.lock();
+                if pool[idx].is_none() {
+                    pool[idx] = Some(buf);
+                    None
+                } else if let Some(free) = pool.iter_mut().find(|s| s.is_none()) {
+                    *free = Some(buf);
+                    None
+                } else {
+                    Some(buf)
+                }
+            };
+            drop(overflow);
         }
     }
 }

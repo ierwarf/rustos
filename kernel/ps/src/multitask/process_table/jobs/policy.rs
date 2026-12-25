@@ -193,6 +193,23 @@ pub fn job_policy_allows(job: JobId, operation: u16) -> bool {
         .is_some_and(|cache| cache.allows(job, operation))
 }
 
+static POLICY_SHADOW_DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+
+/// Shadow-mode comparison for migrating legacy capability checks onto
+/// `JobPolicy` without prematurely altering authorization decisions.
+/// Records divergences so overlap intervals can verify zero mismatches before cutover.
+pub fn job_policy_check_shadow(job: JobId, operation: u16, legacy_allowed: bool) -> bool {
+    let policy_allowed = job_policy_allows(job, operation);
+    if legacy_allowed && !policy_allowed {
+        POLICY_SHADOW_DIVERGENCES.fetch_add(1, Ordering::Relaxed);
+    }
+    legacy_allowed
+}
+
+pub fn job_policy_shadow_divergences() -> u64 {
+    POLICY_SHADOW_DIVERGENCES.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 pub(super) fn reset_for_tests() {
     for cache in &EFFECTIVE_POLICY { cache.invalidate(); }

@@ -154,8 +154,14 @@ impl Inner {
 pub(crate) struct RenderFile {
     pub(super) context: u32,
     pub(super) busy: AtomicBool,
-    pub(super) inner: spin::Mutex<Inner>,
-    pub(super) profile: spin::Mutex<profile::Profile>,
+    pub(super) inner: nucleus_core::util::lockdep::TrackedSpinLock<
+        Inner,
+        { nucleus_core::util::lockdep::LockClass::CompatGpuRenderState as u8 },
+    >,
+    pub(super) profile: nucleus_core::util::lockdep::TrackedSpinLock<
+        profile::Profile,
+        { nucleus_core::util::lockdep::LockClass::CompatGpuRenderProfile as u8 },
+    >,
 }
 
 struct DeadRenderContext {
@@ -167,7 +173,10 @@ struct DeadRenderContext {
 
 /// DVM contexts whose owning file was dropped and still need `CONTEXT_DESTROY`
 /// plus Ring3 lease/strike accounting in `devmgrd`.
-static DEAD_CONTEXTS: spin::Mutex<Vec<DeadRenderContext>> = spin::Mutex::new(Vec::new());
+static DEAD_CONTEXTS: nucleus_core::util::lockdep::TrackedSpinLock<
+    Vec<DeadRenderContext>,
+    { nucleus_core::util::lockdep::LockClass::CompatGpuDeadContexts as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(Vec::new());
 static NEXT_CONTEXT: AtomicU32 = AtomicU32::new(1);
 static RENDER_IOCTL_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
 
@@ -203,7 +212,7 @@ impl RenderFile {
         Self {
             context,
             busy: AtomicBool::new(false),
-            inner: spin::Mutex::new(Inner {
+            inner: nucleus_core::util::lockdep::TrackedSpinLock::new(Inner {
                 context_initialized: false,
                 lost: context == 0,
                 faulted: false,
@@ -217,7 +226,7 @@ impl RenderFile {
                 objects: BTreeMap::new(),
                 pending_execs: VecDeque::new(),
             }),
-            profile: spin::Mutex::new(profile::Profile::default()),
+            profile: nucleus_core::util::lockdep::TrackedSpinLock::new(profile::Profile::default()),
         }
     }
 }

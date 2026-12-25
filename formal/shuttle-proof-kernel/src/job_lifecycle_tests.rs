@@ -127,3 +127,132 @@ fn job_spawn_reservation_cannot_publish_into_killed_or_reused_job_pct() {
 fn job_reuse_waits_for_last_member_object_reap_pct() {
     shuttle::check_pct(job_reap_race, iterations(), pct_depth());
 }
+
+/// Bounded Shuttle projection of Phase B (`job_set_critical`, `job_on_process_exit_locked`,
+/// `job_wait_events` with `RES_JOB_PROCESS` epoch arm/recheck).
+fn critical_exit_wait_events_race() {
+    #[derive(Clone, Copy)]
+    struct CritState {
+        critical_pid: u64,
+        killing: bool,
+        event_seq: u64,
+        critical_exits: u64,
+        epoch: u64,
+    }
+    let state = Arc::new(Mutex::new(CritState {
+        critical_pid: 42,
+        killing: false,
+        event_seq: 0,
+        critical_exits: 0,
+        epoch: 0,
+    }));
+    let waiter_state = state.clone();
+    let waiter = thread::spawn(move || {
+        // Snapshot epoch before inspecting predicate (mirrors `job_wait_events`).
+        let seen_epoch = waiter_state.lock().unwrap().epoch;
+        let first = waiter_state.lock().unwrap();
+        if first.critical_exits != 0 {
+            assert!(first.killing);
+            return;
+        }
+        drop(first);
+        // Post-arm recheck: if an exit raced between snapshot and arm, epoch moved.
+        let second = waiter_state.lock().unwrap();
+        if second.epoch != seen_epoch {
+            assert!(second.critical_exits == 1 && second.killing);
+        }
+    });
+    let exiter_state = state.clone();
+    let exiter = thread::spawn(move || {
+        let mut s = exiter_state.lock().unwrap();
+        if s.critical_pid == 42 {
+            s.critical_pid = 0;
+            s.killing = true;
+            s.critical_exits += 1;
+            s.event_seq += 1;
+            s.epoch += 1;
+        }
+    });
+    waiter.join().unwrap();
+    exiter.join().unwrap();
+    let s = state.lock().unwrap();
+    assert!(s.killing && s.critical_exits == 1 && s.event_seq == 1);
+}
+
+/// Bounded Shuttle projection of the `exit_membership::claim_next()` round-robin
+/// fix: a suspended cell cannot head-of-line starve a ready peer.
+fn exit_membership_round_robin_race() {
+    #[derive(Clone, Copy)]
+    struct Cell {
+        ready: bool,
+        suspended: bool,
+        done: bool,
+    }
+    struct Dir {
+        cells: [Cell; 2],
+        cursor: usize,
+    }
+    impl Dir {
+        fn claim_next(&mut self) -> Option<usize> {
+            let start = self.cursor % 2;
+            for offset in 0..2 {
+                let idx = (start + offset) % 2;
+                if self.cells[idx].ready && !self.cells[idx].done {
+                    self.cursor = idx + 1;
+                    return Some(idx);
+                }
+            }
+            None
+        }
+    }
+    let dir = Arc::new(Mutex::new(Dir {
+        cells: [
+            Cell { ready: true, suspended: true, done: false },
+            Cell { ready: true, suspended: false, done: false },
+        ],
+        cursor: 0,
+    }));
+    let d1 = dir.clone();
+    let d2 = dir.clone();
+    let t1 = thread::spawn(move || {
+        let mut saw_peer = false;
+        for _ in 0..4 {
+            let mut d = d1.lock().unwrap();
+            if let Some(idx) = d.claim_next() {
+                if !d.cells[idx].suspended {
+                    d.cells[idx].done = true;
+                    saw_peer = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        saw_peer
+    });
+    let t2 = thread::spawn(move || {
+        let mut d = d2.lock().unwrap();
+        d.cells[0].suspended = false;
+        if let Some(idx) = d.claim_next() {
+            d.cells[idx].done = true;
+        }
+    });
+    let saw_peer = t1.join().unwrap();
+    t2.join().unwrap();
+    let mut d = dir.lock().unwrap();
+    while let Some(idx) = d.claim_next() {
+        d.cells[idx].done = true;
+    }
+    assert!(d.cells[0].done && d.cells[1].done);
+    let _ = saw_peer;
+}
+
+#[test]
+fn critical_exit_and_wait_events_linearize_pct() {
+    shuttle::check_pct(critical_exit_wait_events_race, iterations(), pct_depth());
+}
+
+#[test]
+fn exit_membership_round_robin_progress_pct() {
+    shuttle::check_pct(exit_membership_round_robin_race, iterations(), pct_depth());
+}

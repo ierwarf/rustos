@@ -51,7 +51,7 @@ struct WriteStage {
     generation: u64,
 }
 
-// SAFETY: `WriteStage` is exclusively accessed under `WRITE_STAGE` (`spin::Mutex`)
+// SAFETY: `WriteStage` is exclusively accessed under `WRITE_STAGE` (`ParkMutex`)
 // and owns its `mmap`ped sealed memfd until retirement.
 unsafe impl Send for WriteStage {}
 
@@ -68,7 +68,8 @@ impl Drop for WriteStage {
     }
 }
 
-static WRITE_STAGE: spin::Mutex<Option<WriteStage>> = spin::Mutex::new(None);
+static WRITE_STAGE: rustos_svc_runtime::park_mutex::ParkMutex<Option<WriteStage>> =
+    rustos_svc_runtime::park_mutex::ParkMutex::new(None);
 
 pub(crate) struct ReadStage {
     fd: i32,

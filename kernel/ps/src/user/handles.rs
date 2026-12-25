@@ -291,11 +291,14 @@ pub struct RemoteVfsOpenDescription {
     /// is shared by every dup/fork/transfer clone and dropped with the last
     /// close, exec-cloexec or process exit, so the device needs no fd-keyed
     /// registry that could go stale.
-    device_state: spin::Mutex<Option<Arc<dyn core::any::Any + Send + Sync>>>,
+    device_state: TrackedSpinLock<
+        Option<Arc<dyn core::any::Any + Send + Sync>>,
+        { LockClass::RemoteVfsDeviceState as u8 },
+    >,
     /// Provider attribute replies for this description, each valid only for
     /// the compat coherence stamp it was fetched under. A leaf lock: held for
     /// a copy, never across IPC or user copy.
-    attr_cache: spin::Mutex<RemoteVfsAttrCache>,
+    attr_cache: TrackedSpinLock<RemoteVfsAttrCache, { LockClass::RemoteVfsAttrCache as u8 }>,
 }
 
 /// The compat VFS mutation generation and provider endpoint epoch that were
@@ -331,8 +334,8 @@ impl RemoteVfsOpenDescription {
                 durable_cursor: 0,
                 durable_epoch,
             }),
-            device_state: spin::Mutex::new(None),
-            attr_cache: spin::Mutex::new(RemoteVfsAttrCache { stat: None, statfs: None }),
+            device_state: TrackedSpinLock::new(None),
+            attr_cache: TrackedSpinLock::new(RemoteVfsAttrCache { stat: None, statfs: None }),
         }
     }
 

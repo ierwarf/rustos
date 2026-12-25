@@ -11,7 +11,7 @@ use boot_protocol::{
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use sha2::{Digest, Sha256};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 static BOOT_INFO_PTR: AtomicPtr<BootInfo> = AtomicPtr::new(ptr::null_mut());
 static BOOTSTRAP_PHASE: AtomicU8 = AtomicU8::new(BootstrapPhase::EarlyBootstrap as u8);
@@ -64,7 +64,8 @@ impl EarlySystemCatalog {
     }
 }
 
-static CATALOG_CACHE: Mutex<Option<Arc<EarlySystemCatalog>>> = Mutex::new(None);
+static CATALOG_CACHE: TrackedSpinLock<Option<Arc<EarlySystemCatalog>>, { LockClass::BootVolumeCache as u8 }> =
+    TrackedSpinLock::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct VerifiedPayloadKey {
@@ -78,9 +79,10 @@ struct VerifiedPayloadKey {
 /// Successful digest admission is reusable because the bootloader module is
 /// immutable for the entire boot. The cache is deliberately bounded: a
 /// malformed image cannot turn path probes into unbounded ring0 allocation.
-static VERIFIED_PAYLOADS: Mutex<
+static VERIFIED_PAYLOADS: TrackedSpinLock<
     heapless::Vec<VerifiedPayloadKey, VERIFIED_PAYLOAD_CACHE_CAPACITY>,
-> = Mutex::new(heapless::Vec::new());
+    { LockClass::BootVolumeWaiters as u8 },
+> = TrackedSpinLock::new(heapless::Vec::new());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootstrapImageError {
@@ -111,7 +113,8 @@ impl BootstrapPhase {
 
 pub fn init_boot_info(boot_info_ptr: *const BootInfo) {
     VERIFIED_PAYLOADS.lock().clear();
-    *CATALOG_CACHE.lock() = None;
+    let old_catalog = CATALOG_CACHE.lock().take();
+    drop(old_catalog);
     BOOT_INFO_PTR.store(boot_info_ptr.cast_mut(), Ordering::Release);
 }
 
@@ -243,7 +246,8 @@ pub fn bootstrap_catalog() -> Result<Option<Arc<EarlySystemCatalog>>, BootstrapI
         image_len,
         entries,
     });
-    *CATALOG_CACHE.lock() = Some(Arc::clone(&catalog));
+    let previous = CATALOG_CACHE.lock().replace(Arc::clone(&catalog));
+    drop(previous);
     Ok(Some(catalog))
 }
 

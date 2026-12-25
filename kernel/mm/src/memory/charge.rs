@@ -20,7 +20,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Charge groups. Equal to the job slab size; `kernel-ps` asserts the equality.
-pub const CHARGE_GROUPS: usize = 64;
+pub const CHARGE_GROUPS: usize = 256;
 /// No limit on a group.
 pub const UNLIMITED: u64 = u64::MAX;
 const NO_PARENT: u32 = u32::MAX;
@@ -34,6 +34,7 @@ struct Group {
     high: AtomicU64,
     min: AtomicU64,
     high_events: AtomicU64,
+    max_events: AtomicU64,
     parent: AtomicU32,
 }
 
@@ -46,6 +47,7 @@ impl Group {
             high: AtomicU64::new(UNLIMITED),
             min: AtomicU64::new(0),
             high_events: AtomicU64::new(0),
+            max_events: AtomicU64::new(0),
             parent: AtomicU32::new(NO_PARENT),
         }
     }
@@ -105,6 +107,7 @@ pub fn init_group(index: usize, parent: Option<usize>) {
     cell.high.store(UNLIMITED, Ordering::Relaxed);
     cell.min.store(0, Ordering::Relaxed);
     cell.high_events.store(0, Ordering::Relaxed);
+    cell.max_events.store(0, Ordering::Relaxed);
     cell.parent
         .store(parent.map_or(NO_PARENT, |p| p as u32), Ordering::Relaxed);
 }
@@ -161,6 +164,10 @@ pub fn high_events(index: usize) -> u64 {
     group(index).map_or(0, |cell| cell.high_events.load(Ordering::Relaxed))
 }
 
+pub fn max_events(index: usize) -> u64 {
+    group(index).map_or(0, |cell| cell.max_events.load(Ordering::Relaxed))
+}
+
 /// Pages charged to this group and every descendant.
 pub fn usage(index: usize) -> u64 {
     group(index).map_or(0, |cell| cell.usage.load(Ordering::Relaxed))
@@ -197,6 +204,7 @@ pub fn try_charge(index: usize, pages: u64) -> bool {
                 (total <= cell.limit.load(Ordering::Relaxed)).then_some(total)
             });
         let Ok(old) = charged else {
+            cell.max_events.fetch_add(1, Ordering::Relaxed);
             for cell in visited[..count].iter().flatten() {
                 cell.usage.fetch_sub(pages, Ordering::Relaxed);
             }

@@ -10,7 +10,7 @@
 //!   `SESSION_TOKEN_SLOTS`.
 
 use super::{SESSION_TOKEN_SLOTS, SessionToken};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinGuard, TrackedSpinLock};
 
 const BUCKETS: usize = 1024;
 const _: () = assert!(BUCKETS.is_power_of_two());
@@ -175,9 +175,10 @@ impl SessionTokenIndex {
     }
 }
 
-static SESSION_INDEX: Mutex<SessionTokenIndex> = Mutex::new(SessionTokenIndex::new());
+static SESSION_INDEX: TrackedSpinLock<SessionTokenIndex, { LockClass::SessionIndex as u8 }> =
+    TrackedSpinLock::new(SessionTokenIndex::new());
 
 /// Must be called only while holding `PROCESS_TABLE.lock()`.
-pub(super) fn lock() -> spin::MutexGuard<'static, SessionTokenIndex> {
+pub(super) fn lock() -> TrackedSpinGuard<'static, SessionTokenIndex, { LockClass::SessionIndex as u8 }> {
     SESSION_INDEX.lock()
 }

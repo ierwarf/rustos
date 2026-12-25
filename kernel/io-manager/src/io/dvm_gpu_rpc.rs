@@ -39,7 +39,7 @@ use driver_domain_protocol::{
     DVM_GPU_RPC_TRANSPORT_SLOT_COUNT, DvmGpuRpcCompletion, DvmGpuRpcRequest, DvmGpuRpcTransportHeader,
     dvm_gpu_rpc_ring_entry_offset, dvm_gpu_rpc_slot_offset,
 };
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 mod custody;
 mod wait;
@@ -195,7 +195,8 @@ struct Inner {
     dropped_completions: u64,
 }
 
-static STATE: Mutex<Option<Inner>> = Mutex::new(None);
+static STATE: TrackedSpinLock<Option<Inner>, { LockClass::DvmGpuRpcState as u8 }> =
+    TrackedSpinLock::new(None);
 static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Task ids parked in `wait`, one per pending entry; the interrupt wakes them.
@@ -486,11 +487,13 @@ pub(crate) fn try_install() -> bool {
     if INSTALLED.load(Ordering::Acquire) {
         return true;
     }
-    let mut state = STATE.lock();
-    if state.is_some() {
+    if STATE.lock().is_some() {
         INSTALLED.store(true, Ordering::Release);
         return true;
     }
+    // Probe devices, map shared WB memory, and register MSI-X outside STATE:
+    // the MMIO registry uses a sleepable `KernelWaitLock` and must never be
+    // acquired under the raw `DvmGpuRpcState` spinlock.
     let mut installed = None;
     visit_ivshmem_devices(|device| {
         if installed.is_some() {
@@ -531,13 +534,31 @@ pub(crate) fn try_install() -> bool {
         // quiescence: zero it and name this boot before announcing readiness.
         inner.aperture.word64(DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET).store(0, Ordering::Release);
         inner.aperture.word64(DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET).store(boot_epoch(), Ordering::Release);
-        inner.aperture.word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).fetch_or(DVM_GPU_RPC_FLAG_RUSTOS_READY, Ordering::AcqRel);
         installed = Some(inner);
         true
     });
     let Some(inner) = installed else { return false };
+    let mut state = STATE.lock();
+    if state.is_some() {
+        let mapped = inner.aperture.base;
+        let registers = inner.doorbell.map(|doorbell| doorbell.registers);
+        drop(state);
+        if let Some(registers) = registers {
+            crate::driver::mmio::unmap(registers.cast());
+        }
+        crate::driver::mmio::unmap(mapped.cast());
+        INSTALLED.store(true, Ordering::Release);
+        return true;
+    }
+    // Announce readiness only after STATE owns `inner`, so an immediate
+    // completion IRQ always observes the installed transport.
+    inner
+        .aperture
+        .word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET)
+        .fetch_or(DVM_GPU_RPC_FLAG_RUSTOS_READY, Ordering::AcqRel);
     *state = Some(inner);
     INSTALLED.store(true, Ordering::Release);
+    drop(state);
     crate::debug::println!("dvm-gpu-rpc: shared render transport installed");
     true
 }
@@ -635,7 +656,8 @@ pub(crate) fn call(
 const PRIME_RELEASE_SENTINEL_CONTEXT: u32 = 1;
 const MAX_PENDING_PRIME_RELEASES: usize = 1024;
 
-static PENDING_PRIME_RELEASES: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+static PENDING_PRIME_RELEASES: TrackedSpinLock<VecDeque<(u64, u64)>, { LockClass::DvmGpuRpcReleaseQueue as u8 }> =
+    TrackedSpinLock::new(VecDeque::new());
 
 fn flush_prime_releases() {
     // Do not hold the release queue while taking STATE: completion handling
@@ -719,7 +741,8 @@ pub(crate) enum PoolRelease {
 }
 
 const MAX_PENDING_POOL_RELEASES: usize = 4096;
-static PENDING_POOL_RELEASES: Mutex<VecDeque<PoolRelease>> = Mutex::new(VecDeque::new());
+static PENDING_POOL_RELEASES: TrackedSpinLock<VecDeque<PoolRelease>, { LockClass::DvmGpuRpcReleaseQueue as u8 }> =
+    TrackedSpinLock::new(VecDeque::new());
 /// Releases dropped because the queue was full: a DVM pin leaks until its
 /// generation ends. Never a RustOS safety condition.
 static DROPPED_POOL_RELEASES: AtomicU64 = AtomicU64::new(0);

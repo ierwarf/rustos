@@ -187,7 +187,7 @@ fn readiness_wait(
 pub(super) fn run_readiness_turn_in(
     cluster: &ShardCluster,
 ) -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
-    let routes_guard = (cluster.shard_count() > 1).then(|| cluster.flow_routes.read());
+    let routes_guard = (cluster.shard_count() > 1).then(|| cluster.read_flow_routes());
     let mut state = cluster.lock_shard_quiet(0);
     // Deferred FINs exist even in builds without an application stream ring.
     let (_, more_tx_pre) = state.drain_stream_tx();

@@ -1,0 +1,15 @@
+C ChargeRetainerReleaseUsageMutant
+"Weakening retainer release/load to Relaxed lets a slot reuse check observe retainers==0 while still seeing stale nonzero usage"
+{ retainers=1; usage=1; }
+
+P0(atomic_int *retainers, atomic_int *usage) {
+    atomic_store_explicit(usage, 0, memory_order_relaxed);
+    int prev = atomic_fetch_sub_explicit(retainers, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *retainers, atomic_int *usage) {
+    int r = atomic_load_explicit(retainers, memory_order_relaxed);
+    int u = atomic_load_explicit(usage, memory_order_relaxed);
+}
+
+exists (1:r=0 /\ 1:u=1)

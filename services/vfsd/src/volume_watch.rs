@@ -42,7 +42,8 @@ const RETRY_INITIAL_MS: u64 = 50;
 const RETRY_CAP_MS: u64 = 1_000;
 const WATCH_STACK_BYTES: usize = 64 * 1024;
 
-static BOARD: spin::Mutex<Board> = spin::Mutex::new(Board::new());
+static BOARD: rustos_svc_runtime::park_mutex::ParkMutex<Board> =
+    rustos_svc_runtime::park_mutex::ParkMutex::new(Board::new());
 static LAUNCHER: WatchLauncher = WatchLauncher::new();
 
 #[cfg(not(test))]

@@ -30,7 +30,7 @@ use driver_domain_protocol::{
     validate_extent_bytes, GpuPoolExtent, GpuPoolExtentError, GpuPoolWindow,
     DVM_GPU_POOL_EXTENT_BYTES, DVM_GPU_POOL_PAGE_BYTES,
 };
-use spin::{Mutex, MutexGuard};
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinGuard, TrackedSpinLock};
 
 const REVOKED: usize = 1 << (usize::BITS - 1);
 const MAP_COUNT: usize = REVOKED - 1;
@@ -472,10 +472,11 @@ impl Default for GpuPool {
     }
 }
 
-static POOL: Mutex<GpuPool> = Mutex::new(GpuPool::new());
+static POOL: TrackedSpinLock<GpuPool, { LockClass::PoolLease as u8 }> =
+    TrackedSpinLock::new(GpuPool::new());
 
 /// The process-wide pool. Leaf lock: see the module documentation.
-pub fn pool() -> MutexGuard<'static, GpuPool> {
+pub fn pool() -> TrackedSpinGuard<'static, GpuPool, { LockClass::PoolLease as u8 }> {
     POOL.lock()
 }
 
