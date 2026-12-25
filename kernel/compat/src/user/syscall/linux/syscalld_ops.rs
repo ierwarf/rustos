@@ -557,8 +557,10 @@ pub(super) fn syscall_linux_syscalld_getrandom(user_ptr: u64, user_len: u64, fla
 }
 
 pub(super) fn syscall_linux_wait4(pid: i64, status_ptr: u64, options: u64, rusage_ptr: u64) -> u64 {
-    const WAIT4_SUPPORTED_OPTIONS: u64 =
-        (linux_abi::WNOHANG | linux_abi::WUNTRACED | linux_abi::WCONTINUED) as u64;
+    const WAIT4_SUPPORTED_OPTIONS: u64 = (linux_abi::WNOHANG
+        | linux_abi::WUNTRACED
+        | linux_abi::WCONTINUED
+        | linux_abi::__WALL) as u64;
     if options & !WAIT4_SUPPORTED_OPTIONS != 0 || pid < -1 || pid == 0 {
         return linux_errno(LINUX_EINVAL);
     }

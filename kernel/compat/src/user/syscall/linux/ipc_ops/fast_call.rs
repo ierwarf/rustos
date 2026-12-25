@@ -821,6 +821,13 @@ fn bind_or_cancel_receiver_owned_reservation(
 ) {
     if !multitask::bind_reserved_ipc_priority(reply.raw(), caller_task_id, receiver_task_id) {
         let _ = multitask::cancel_ipc_priority_reservation(caller_task_id);
+        return;
+    }
+    // The receiver may have already replied (and run `release_reply` before
+    // this reservation was promoted onto `reply`). Release the late-bound
+    // edge immediately so it cannot stay stranded in `DONATION_LEDGER`.
+    if kernel_ipc_runtime::api::endpoint_reply_custody_returned(reply, caller_task_id) {
+        let _ = multitask::release_ipc_priority(reply.raw());
     }
 }
 

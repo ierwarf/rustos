@@ -972,3 +972,35 @@ fn fast_frame_prepared_reply_handles_deliver_reject_and_reclaim_cleanly() {
         assert_eq!((cancelled, released), (1, alloc::vec![handle]));
     });
 }
+
+#[test]
+fn slab_fast_reply_reports_custody_returned_after_completion() {
+    use super::super::*;
+    with_isolated_ipc_test(|| {
+        let endpoint = create_endpoint_for_process(10).unwrap();
+        let req = [0x42_u8; IPC_FAST_INLINE_BYTES + 16];
+        let custody = super::test_scheduling_custody(7);
+        add_endpoint_receiver_waiter_with_capacity(endpoint, 31, req.len()).unwrap();
+        let (reply, _) = reserve_fast_endpoint_call_with_response_capacity(
+            endpoint,
+            70,
+            7,
+            &req,
+            64,
+            Some(custody),
+        )
+        .unwrap();
+        assert!(
+            !virtual_rendezvous::is_virtual_reply_token(reply.raw()),
+            "request exceeding inline bytes must allocate a slab REPLIES handle"
+        );
+        assert!(!endpoint_reply_custody_returned(reply, 7));
+        take_fast_endpoint_request_inline::<256>(endpoint, 31, req.len()).unwrap().unwrap();
+        assert!(!endpoint_reply_custody_returned(reply, 7));
+        let completed = complete_fast_endpoint_reply_for_task(reply, 31, b"ok").unwrap();
+        assert_eq!(completed.completion.scheduling_context, Some(custody));
+        assert!(endpoint_reply_custody_returned(reply, 7));
+        assert!(!endpoint_reply_custody_returned(reply, 8));
+        let _ = take_fast_endpoint_response_inline::<64>(reply, 7).unwrap();
+    });
+}

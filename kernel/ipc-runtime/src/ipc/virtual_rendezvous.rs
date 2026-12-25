@@ -107,6 +107,10 @@ pub(super) fn received_request_retains_custody(reply_id: u64, caller_task_id: u6
     VIRTUAL.received_request_retains_custody(reply_id, caller_task_id)
 }
 
+pub(super) fn reply_custody_returned(reply_id: u64, caller_task_id: u64) -> bool {
+    VIRTUAL.reply_custody_returned(reply_id, caller_task_id)
+}
+
 pub(super) fn endpoint_receiver_process_for_reply(reply_id: u64) -> Option<u64> {
     VIRTUAL.endpoint_receiver_process_for_reply(reply_id)
 }

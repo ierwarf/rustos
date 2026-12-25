@@ -86,10 +86,18 @@ dependencies = [
  "driver-domain-protocol",
  "libfuzzer-sys",
  "rustos-image-admission",
+ "rustos-user-abi",
 ]
 
 [[package]]
 name = "rustos-image-admission"
+version = "0.1.0"
+dependencies = [
+ "rustos-user-abi",
+]
+
+[[package]]
+name = "rustos-user-abi"
 version = "0.1.0"
 
 [[package]]

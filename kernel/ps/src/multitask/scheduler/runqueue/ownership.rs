@@ -543,11 +543,13 @@ pub(in crate::multitask::scheduler) enum BlockedReturn {
 }
 
 /// A queue edit the caller performs for [`RunOwnerWord::claim_blocked_wake`]:
-/// provisional membership before the CAS, rolled back when the CAS is lost.
+/// `BeforeCas` runs immediately before each `Blocked -> Local` attempt;
+/// `Insert` runs only after that CAS succeeds so two CPUs waking the same
+/// `Blocked` slot under different queue locks never race on `rq_cpu`/`rq_prev`/`rq_next`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::multitask::scheduler) enum QueueEdit {
+    BeforeCas,
     Insert,
-    Remove,
 }
 
 /// How [`RunOwnerWord::claim_blocked_wake`] ended.
@@ -811,8 +813,9 @@ impl RunOwnerWord {
 
     /// The wake of a `Blocked` task: CASes `Blocked -> Local` against the exact
     /// observed word, retrying on a lost race, and reports every other state
-    /// without writing. The caller holds the target queue and performs `queue`
-    /// edits (provisional insert before the CAS, remove when it is lost).
+    /// without writing. The caller holds the target queue and inserts the slot
+    /// only after `Ok(committed)` so racing wakers on distinct CPUs never touch
+    /// the slot's intrusive runqueue links before owning `Local(cpu)`.
     pub(super) fn claim_blocked_wake(
         &self,
         slot: usize,
@@ -837,13 +840,13 @@ impl RunOwnerWord {
             if observed.state != RunOwnerState::Blocked {
                 return BlockedWake::Rejected;
             }
-            queue(QueueEdit::Insert);
+            queue(QueueEdit::BeforeCas);
             if let Ok(committed) =
                 self.transition(slot, observed, OwnerEvent::WakeLocal, Some(cpu), &mut settle)
             {
+                queue(QueueEdit::Insert);
                 return BlockedWake::Claimed(committed);
             }
-            queue(QueueEdit::Remove);
         }
     }
 

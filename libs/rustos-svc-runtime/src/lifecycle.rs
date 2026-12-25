@@ -57,21 +57,30 @@ impl DrainCursor {
     fn drain_observed(
         &mut self,
         seq: Option<u64>,
-        fetch: impl FnOnce(&mut [LifecycleEventWire; LIFECYCLE_DRAIN_MAX_EVENTS]) -> Result<usize, i64>,
+        mut fetch: impl FnMut(&mut [LifecycleEventWire; LIFECYCLE_DRAIN_MAX_EVENTS]) -> Result<usize, i64>,
         mut apply: impl FnMut(&LifecycleEventWire),
     ) -> Result<(), i64> {
+        const MAX_DRAIN_BATCHES: usize = 8;
         if self.ack.is_current(seq) {
             return Ok(());
         }
         self.ack.begin_turn();
         let mut events = [LifecycleEventWire::default(); LIFECYCLE_DRAIN_MAX_EVENTS];
-        let count = fetch(&mut events)?;
-        for event in events.get(..count).ok_or(71)? {
-            apply(event);
+        let mut last_count = 0usize;
+        for _ in 0..MAX_DRAIN_BATCHES {
+            let count = fetch(&mut events)?;
+            for event in events.get(..count).ok_or(71)? {
+                apply(event);
+            }
+            last_count = count;
+            if count < events.len() {
+                break;
+            }
         }
         // A later notification (even if seen during copyout) must be checked
-        // next turn. Never sample again to acknowledge this turn.
-        self.ack.finish_turn(seq, count, events.len());
+        // next turn. Never sample again to acknowledge this turn; only a short
+        // final batch acknowledges `seq`.
+        self.ack.finish_turn(seq, last_count, events.len());
         Ok(())
     }
 }
@@ -106,10 +115,10 @@ mod tests {
         let mut applied = 0;
         cursor.drain_observed(seq, |_| Ok(LIFECYCLE_DRAIN_MAX_EVENTS), |_| applied += 1).unwrap();
         cursor.drain_observed(seq, |_| Ok(1), |_| applied += 1).unwrap();
-        assert_eq!(applied, LIFECYCLE_DRAIN_MAX_EVENTS + 1);
+        assert_eq!(applied, 8 * LIFECYCLE_DRAIN_MAX_EVENTS + 1);
         cursor.drain_observed(seq, |_| panic!("unneeded broker round trip"), |_| {}).unwrap();
         cursor.drain_observed(Some(10), |_| Ok(1), |_| applied += 1).unwrap();
-        assert_eq!(applied, LIFECYCLE_DRAIN_MAX_EVENTS + 2);
+        assert_eq!(applied, 8 * LIFECYCLE_DRAIN_MAX_EVENTS + 2);
     }
 
     #[test]
@@ -117,6 +126,33 @@ mod tests {
         let mut cursor = DrainCursor::new();
         for _ in 0..2 { cursor.drain_observed(None, |_| Ok(1), |_| {}).unwrap(); }
         assert_eq!(cursor.drain_observed(Some(1), |_| Ok(LIFECYCLE_DRAIN_MAX_EVENTS + 1), |_| unreachable!()), Err(71));
+        assert_eq!(cursor.ack.acknowledged(), None);
+    }
+
+    #[test]
+    fn full_batch_burst_drains_multiple_batches_and_acks_only_short_tail() {
+        let mut cursor = DrainCursor::new();
+        let mut calls = 0usize;
+        let mut applied = 0usize;
+        cursor
+            .drain_observed(
+                Some(42),
+                |_| {
+                    calls += 1;
+                    Ok(if calls < 3 { LIFECYCLE_DRAIN_MAX_EVENTS } else { 5 })
+                },
+                |_| applied += 1,
+            )
+            .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(applied, 2 * LIFECYCLE_DRAIN_MAX_EVENTS + 5);
+        assert_eq!(cursor.ack.acknowledged(), Some(42));
+        // A sustained full burst stops at the bounded budget without acking `seq`.
+        let mut calls2 = 0usize;
+        cursor
+            .drain_observed(Some(43), |_| { calls2 += 1; Ok(LIFECYCLE_DRAIN_MAX_EVENTS) }, |_| {})
+            .unwrap();
+        assert_eq!(calls2, 8);
         assert_eq!(cursor.ack.acknowledged(), None);
     }
 }

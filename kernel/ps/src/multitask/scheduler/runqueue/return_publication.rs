@@ -70,7 +70,6 @@ fn publish_return_inner(
         );
         let local = observed.runnable && allow_local;
         let committed = if local {
-            rq.insert(slot, weight);
             before_cas(slot);
             transition(slot, observed, OwnerEvent::ReturnLocal, Some(cpu))
         } else {
@@ -83,6 +82,7 @@ fn publish_return_inner(
         if let Ok(committed) = committed {
             let next = committed.next;
             if local {
+                rq.insert(slot, weight);
                 committed.into_duty().run_queue_inserted(&rq);
                 frame_publication::bind_local_owner_generation(slot, next.generation);
                 RUN_QUEUES[cpu].publish_load(&mut rq);
@@ -99,11 +99,8 @@ fn publish_return_inner(
         }
         // A raced wake changes run intent, so retry the SAME original Running
         // CPU rather than force its earlier blocked decision. Terminal always
-        // wins. No provisional queue entry survives a failed owner CAS.
-        if local {
-            rq.remove(slot, weight);
-            RUN_QUEUES[cpu].publish_load(&mut rq);
-        }
+        // wins. Because `rq.insert` runs only after the CAS succeeds, a lost
+        // attempt never touches runqueue membership.
     }
 }
 
@@ -143,14 +140,8 @@ fn publish_blocked_wake_inner_clearing(
     validate_cpu(cpu);
     let mut rq = RUN_QUEUES[cpu].inner.lock();
     let claimed = claim_blocked_wake(slot, cpu, |edit| match edit {
-        QueueEdit::Insert => {
-            rq.insert(slot, weight);
-            before_cas(slot);
-        }
-        QueueEdit::Remove => {
-            rq.remove(slot, weight);
-            RUN_QUEUES[cpu].publish_load(&mut rq);
-        }
+        QueueEdit::BeforeCas => before_cas(slot),
+        QueueEdit::Insert => rq.insert(slot, weight),
     });
     match claimed {
         BlockedWake::Rejected => RemoteWakeOutcome::Rejected,

@@ -1046,18 +1046,13 @@ pub(in crate::multitask::scheduler) fn pair_break_local(
         if expected.state != RunOwnerState::Paired || expected.cpu != Some(cpu) {
             return None;
         }
-        rq.insert(slot, weight);
-        match transition(slot, expected, OwnerEvent::PairBreakLocal, Some(cpu)) {
-            Ok(committed) => {
-                let next = committed.next;
-                committed.into_duty().run_queue_inserted(&rq);
-                frame_publication::bind_local_owner_generation(slot, next.generation);
-                RUN_QUEUES[cpu].publish_load(&mut rq);
-                return Some(next);
-            }
-            Err(_) => {
-                rq.remove(slot, weight);
-            }
+        if let Ok(committed) = transition(slot, expected, OwnerEvent::PairBreakLocal, Some(cpu)) {
+            let next = committed.next;
+            rq.insert(slot, weight);
+            committed.into_duty().run_queue_inserted(&rq);
+            frame_publication::bind_local_owner_generation(slot, next.generation);
+            RUN_QUEUES[cpu].publish_load(&mut rq);
+            return Some(next);
         }
     }
 }

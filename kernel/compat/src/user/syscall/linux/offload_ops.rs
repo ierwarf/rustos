@@ -142,7 +142,11 @@ lazy_static! {
     static ref VFSD_LIFECYCLE_EVENTS: TrackedSpinLock<ProcessEventQueue, { LockClass::CompatLifecycle as u8 }> =
         TrackedSpinLock::new(ProcessEventQueue::new());
 }
-type ProcessEventQueue = LifecycleEventQueue<LIFECYCLE_DRAIN_MAX_EVENTS>;
+// Wire drain batch stays `LIFECYCLE_DRAIN_MAX_EVENTS` (32), while the internal
+// per-consumer FIFO buffers 256 events so fork/exit bursts do not trigger
+// false overflows before a policy service finishes its current IPC turn.
+const LIFECYCLE_QUEUE_CAPACITY: usize = 256;
+type ProcessEventQueue = LifecycleEventQueue<LIFECYCLE_QUEUE_CAPACITY>;
 static ROOTD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
 static SYSCALLD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
 static VFSD_LIFECYCLE_EVENTS_OVERFLOWED: AtomicBool = AtomicBool::new(false);
@@ -382,6 +386,34 @@ impl Drop for LifecycleDrainClaim {
     }
 }
 
+fn push_for_consumer(consumer: LifecycleConsumer, event: LifecycleEventWire) {
+    let mut events = consumer.events().lock();
+    let coalesces_unobserved = matches!(
+        consumer,
+        LifecycleConsumer::LinuxSyscallPolicy | LifecycleConsumer::VfsPolicy
+    );
+    let pushed = if coalesces_unobserved
+        && !consumer.drain_in_progress().load(Ordering::Acquire)
+    {
+        events.push_coalescing_unobserved_exit(event)
+    } else {
+        events.push(event)
+    };
+    if !pushed {
+        // Each consumer owns independent evidence. Rootd treats overflow
+        // as terminal; policy services discard/revalidate cached per-process
+        // state after observing their private overflow and then resume.
+        consumer.overflowed().store(true, Ordering::Release);
+    }
+    notify_lifecycle_consumer(consumer);
+    drop(events);
+    if consumer == LifecycleConsumer::RootSupervisor && event.event == LIFECYCLE_EVENT_EXIT {
+        // Publish evidence before ringing the latched supervisor endpoint,
+        // and never take the IPC registry lock under the queue lock.
+        super::ipc_ops::notify_rootd_supervisor();
+    }
+}
+
 pub(crate) fn record_process_exit(pid: u64, parent_pid: u64, exit_status: i32) {
     let event = LifecycleEventWire {
         event: LIFECYCLE_EVENT_EXIT,
@@ -395,28 +427,7 @@ pub(crate) fn record_process_exit(pid: u64, parent_pid: u64, exit_status: i32) {
         LifecycleConsumer::LinuxSyscallPolicy,
         LifecycleConsumer::VfsPolicy,
     ] {
-        let mut events = consumer.events().lock();
-        let pushed = if consumer == LifecycleConsumer::LinuxSyscallPolicy
-            && !consumer.drain_in_progress().load(Ordering::Acquire)
-        {
-            events.push_coalescing_unobserved_exit(event)
-        } else {
-            events.push(event)
-        };
-        if !pushed {
-            // Each consumer owns independent evidence. Rootd treats overflow
-            // as terminal; policy services discard all cached per-process
-            // state after observing their private overflow and then resume
-            // from an empty queue.
-            consumer.overflowed().store(true, Ordering::Release);
-        }
-        notify_lifecycle_consumer(consumer);
-        drop(events);
-        if consumer == LifecycleConsumer::RootSupervisor {
-            // Publish evidence before ringing the latched supervisor endpoint,
-            // and never take the IPC registry lock under the queue lock.
-            super::ipc_ops::notify_rootd_supervisor();
-        }
+        push_for_consumer(consumer, event);
     }
     // The creator of a watched start-suspended child learns the exact terminal
     // status only after every policy service has its own queue entry.
@@ -442,18 +453,7 @@ pub(crate) fn record_process_exec(pid: u64) {
 
 fn push_lifecycle_event(consumers: &[LifecycleConsumer], event: LifecycleEventWire) {
     for &consumer in consumers {
-        let mut events = consumer.events().lock();
-        let pushed = if consumer == LifecycleConsumer::LinuxSyscallPolicy
-            && !consumer.drain_in_progress().load(Ordering::Acquire)
-        {
-            events.push_coalescing_unobserved_exit(event)
-        } else {
-            events.push(event)
-        };
-        if !pushed {
-            consumer.overflowed().store(true, Ordering::Release);
-        }
-        notify_lifecycle_consumer(consumer);
+        push_for_consumer(consumer, event);
     }
 }
 
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn full_lifecycle_queue_rejects_loss_instead_of_dropping_oldest_exit() {
         let mut events = ProcessEventQueue::new();
-        for pid in 1..=LIFECYCLE_DRAIN_MAX_EVENTS as u64 {
+        for pid in 1..=LIFECYCLE_QUEUE_CAPACITY as u64 {
             assert!(events.push(LifecycleEventWire {
                 event: LIFECYCLE_EVENT_EXIT,
                 pid,
@@ -589,8 +589,28 @@ mod tests {
             pid: u64::MAX,
             ..LifecycleEventWire::default()
         }));
-        assert_eq!(events.len(), LIFECYCLE_DRAIN_MAX_EVENTS);
+        assert_eq!(events.len(), LIFECYCLE_QUEUE_CAPACITY);
         assert_eq!(events.prefix(1)[0].pid, 1);
+    }
+
+    #[test]
+    fn vfsd_unobserved_fork_exit_burst_never_overflows() {
+        let mut events = ProcessEventQueue::new();
+        for pid in 50_000..52_000_u64 {
+            assert!(events.push_coalescing_unobserved_exit(LifecycleEventWire {
+                event: LIFECYCLE_EVENT_FORK,
+                pid,
+                parent_pid: 1,
+                ..LifecycleEventWire::default()
+            }));
+            assert!(events.push_coalescing_unobserved_exit(LifecycleEventWire {
+                event: LIFECYCLE_EVENT_EXIT,
+                pid,
+                parent_pid: 1,
+                ..LifecycleEventWire::default()
+            }));
+        }
+        assert_eq!(events.len(), 0);
     }
 
     #[test]
@@ -704,30 +724,40 @@ mod tests {
 
     #[test]
     fn fork_and_abandoned_fork_reach_both_syscalld_and_vfsd() {
-        let _ = LifecycleConsumer::LinuxSyscallPolicy.events().lock().drain_prefix(64);
-        let _ = LifecycleConsumer::VfsPolicy.events().lock().drain_prefix(64);
+        LifecycleConsumer::LinuxSyscallPolicy.events().lock().clear();
+        LifecycleConsumer::VfsPolicy.events().lock().clear();
+        LifecycleConsumer::VfsPolicy
+            .drain_in_progress()
+            .store(false, Ordering::Release);
 
+        // Both syscalld and vfsd drain before every request, so an unobserved
+        // fork+exit pair cancels cleanly instead of overflowing either queue.
         record_process_fork(42, 7);
         record_process_fork_abandoned(42);
+        assert_eq!(LifecycleConsumer::VfsPolicy.events().lock().len(), 0);
+        assert_eq!(
+            LifecycleConsumer::LinuxSyscallPolicy.events().lock().len(),
+            0
+        );
 
-        // vfsd always observes the exact fork + exit pair.
-        {
-            let mut events = LifecycleConsumer::VfsPolicy.events().lock();
-            assert_eq!(events.len(), 2);
-            let slice = events.prefix(2);
-            assert_eq!(slice[0].event, LIFECYCLE_EVENT_FORK);
-            assert_eq!(slice[0].pid, 42);
-            assert_eq!(slice[0].parent_pid, 7);
-            assert_eq!(slice[1].event, LIFECYCLE_EVENT_EXIT);
-            assert_eq!(slice[1].pid, 42);
-            events.drain_prefix(2);
-        }
-        // syscalld drains before every request, so an unobserved fork+exit
-        // pair cancels cleanly instead of occupying queue slots.
-        {
-            let events = LifecycleConsumer::LinuxSyscallPolicy.events().lock();
-            assert_eq!(events.len(), 0);
-        }
+        // While a drain is in progress, producers preserve both events intact.
+        LifecycleConsumer::VfsPolicy
+            .drain_in_progress()
+            .store(true, Ordering::Release);
+        record_process_fork(43, 7);
+        record_process_fork_abandoned(43);
+        LifecycleConsumer::VfsPolicy
+            .drain_in_progress()
+            .store(false, Ordering::Release);
+        let mut events = LifecycleConsumer::VfsPolicy.events().lock();
+        assert_eq!(events.len(), 2);
+        let slice = events.prefix(2);
+        assert_eq!(slice[0].event, LIFECYCLE_EVENT_FORK);
+        assert_eq!(slice[0].pid, 43);
+        assert_eq!(slice[0].parent_pid, 7);
+        assert_eq!(slice[1].event, LIFECYCLE_EVENT_EXIT);
+        assert_eq!(slice[1].pid, 43);
+        events.drain_prefix(2);
     }
 
     #[test]

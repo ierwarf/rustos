@@ -548,6 +548,8 @@ raw_i32! {
     WUNTRACED = linux::WUNTRACED;
     WCONTINUED = linux::WCONTINUED;
 }
+/// Wait for all children regardless of clone/fork type (Linux `wait4(2)`).
+pub const __WALL: i32 = 0x4000_0000;
 
 raw_i16! {
     POLLIN = linux::POLLIN;

@@ -79,7 +79,7 @@ mod tests {
             < restart.find("job_lease::ensure(&mut leases[index])").unwrap());
         let blocking = main.split_once("fn spawn_exec_via_loaderd_blocking(").unwrap().1;
         let expected = blocking.find("jobs::info(job_handle)?.id").unwrap();
-        let send = blocking.find("jobs::call_loader(endpoint as u64, job_handle, request, response)").unwrap();
+        let send = blocking.find("jobs::call_loader(endpoint as u64, job_handle, &request, &mut response)").unwrap();
         let verify = blocking.find("jobs::process_job(response.pid as u64) != Ok(expected_job)").unwrap();
         assert!(expected < send && send < verify && verify < blocking.find("Ok(response.pid as u64)").unwrap());
     }

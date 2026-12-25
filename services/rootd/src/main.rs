@@ -93,7 +93,7 @@ use scheduling_policy::{
 use service_manifest::*;
 
 use core::arch::asm;
-use core::cell::UnsafeCell;
+use rustos_svc_runtime::static_storage::OwnerSlot;
 use core::mem::size_of;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
@@ -187,16 +187,13 @@ struct PressureState {
     governor: memory_governor::MemoryGovernor,
     probe: Option<application_limit_probe::Probe>,
 }
-static PRESSURE_STATE: RootdIpcCell<PressureState> = RootdIpcCell(UnsafeCell::new(PressureState {
+static PRESSURE_STATE: OwnerSlot<PressureState> = OwnerSlot::new(PressureState {
     governor: memory_governor::MemoryGovernor::new(),
     probe: None,
-}));
+});
 #[cfg(not(test))]
 static PRESSURE_THREAD_STACK: rustos_svc_runtime::static_storage::ThreadStacks<1, PRESSURE_THREAD_STACK_BYTES> =
     rustos_svc_runtime::static_storage::ThreadStacks::new();
-struct RootdIpcCell<T>(UnsafeCell<T>);
-
-unsafe impl<T> Sync for RootdIpcCell<T> {}
 
 #[derive(Clone, Copy)]
 struct IpcSenderIdentity {
@@ -204,10 +201,10 @@ struct IpcSenderIdentity {
     tid: u64,
 }
 
-static SUPERVISOR_LOADER_REQUEST: RootdIpcCell<LoaderSpawnRequest> =
-    RootdIpcCell(UnsafeCell::new(LoaderSpawnRequest::EMPTY));
-static SUPERVISOR_LOADER_RESPONSE: RootdIpcCell<LoaderSpawnResponse> =
-    RootdIpcCell(UnsafeCell::new(LoaderSpawnResponse::EMPTY));
+static SUPERVISOR_LOADER_REQUEST: OwnerSlot<LoaderSpawnRequest> =
+    OwnerSlot::new(LoaderSpawnRequest::EMPTY);
+static SUPERVISOR_LOADER_RESPONSE: OwnerSlot<LoaderSpawnResponse> =
+    OwnerSlot::new(LoaderSpawnResponse::EMPTY);
 
 const LOADER_WORKER_STACK_BYTES: usize = 64 * 1024;
 /// Wake-loss backstop; ordinary completion notifies the supervisor endpoint.

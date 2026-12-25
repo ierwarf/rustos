@@ -4,9 +4,9 @@ use libfuzzer_sys::fuzz_target;
 use rustos_user_abi::application_request::ApplicationRequest;
 use rustos_user_abi::syscall::{
     RustosJobArgs, RustosJobKmemArgs, RustosJobMemoryQosArgs, RustosJobPolicy,
-    RustosJobPolicyArgs, RustosJobSessionArgs, JOB_EVENT_ALL, JOB_KMEM_CLASS_TOTAL,
-    JOB_OP_WAIT_EVENTS, JOB_POLICY_ABI_VERSION, JOB_POLICY_OP_GET,
-    JOB_POLICY_OP_GET_PROCESS, JOB_POLICY_OP_SET,
+    RustosJobPolicyArgs, RustosJobSessionArgs, JOB_EVENT_ALL, JOB_KMEM_ABI_VERSION,
+    JOB_KMEM_CLASS_TOTAL, JOB_KMEM_OP_SET_CLASS_LIMIT, JOB_OP_WAIT_EVENTS,
+    JOB_POLICY_ABI_VERSION, JOB_POLICY_OP_GET, JOB_POLICY_OP_GET_PROCESS, JOB_POLICY_OP_SET,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -70,9 +70,18 @@ fuzz_target!(|data: &[u8]| {
         limit_threads: words[2],
         ..RustosJobArgs::default()
     };
+    for &op in &[0_u16, 1, 63, 64, 255, 256, u16::MAX] {
+        let updated = p1.with_operation(op, (words[5] & 1) != 0);
+        assert_eq!(updated.is_some(), op < 256);
+        if let Some(u) = updated {
+            assert_eq!(u.allows(op), (words[5] & 1) != 0);
+        }
+    }
     let _ = RustosJobKmemArgs {
-        op: JOB_KMEM_CLASS_TOTAL,
-        limit_bytes: words[3],
+        abi_version: JOB_KMEM_ABI_VERSION,
+        op: JOB_KMEM_OP_SET_CLASS_LIMIT,
+        flags: JOB_KMEM_CLASS_TOTAL,
+        process_object_max_bytes: words[3],
         ..RustosJobKmemArgs::default()
     };
     let _ = RustosJobMemoryQosArgs::default();

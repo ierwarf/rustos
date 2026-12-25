@@ -1283,6 +1283,10 @@ fn runtime_stall_or_crash_observed(log: &str) -> bool {
         "memory allocation of ",
         "fatal service endpoint not ready",
         "BUG:",
+        "sibling-quiesce-stuck",
+        "process-teardown-skipped-",
+        "loaderd: retiring job stuck",
+        "vfsd: lifecycle evidence overflow",
         LIBRARY_MAP_PROBE_FAIL_MARKER,
         APP_DMABUF_PROBE_FAIL_MARKER,
     ];
@@ -1752,6 +1756,21 @@ mod lossy_log_tests {
         assert!(!runtime_stall_or_crash_observed(&format!(
             "user-debug payload={marker}\\n"
         )));
+    }
+
+    #[test]
+    fn severe_lifecycle_and_quiesce_anomalies_fail_smoke() {
+        for marker in [
+            "sibling-quiesce-stuck pid=225",
+            "name=process-teardown-skipped-quiesce-timeout arg0=0xe1",
+            "user-debug payload=loaderd: retiring job stuck id=1\\n",
+            "user-debug payload=vfsd: lifecycle evidence overflow; known cwd retained, lost forks unrecovered\\n",
+        ] {
+            assert!(
+                runtime_stall_or_crash_observed(marker),
+                "expected failure gate to catch {marker:?}"
+            );
+        }
     }
 
     #[test]

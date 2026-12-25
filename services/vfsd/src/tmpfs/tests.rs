@@ -5,7 +5,7 @@
 //!   handles from callers are untrusted and checked before mutation.
 //! - **Lifecycle:** Nodes live from creation until `nlink == 0` and the last
 //!   pin drops; nothing survives a `vfsd` restart.
-//! - **Concurrency:** One `spin::Mutex<State>` serializes all node mutations;
+//! - **Concurrency:** One `ParkMutex<State>` serializes all node mutations;
 //!   no method calls out while holding the lock.
 //! - **Failure:** Exhaustion returns `FsError::NoSpace`; invalid paths or
 //!   unbacked shrunken shared extents fail closed without corrupting state.

@@ -217,18 +217,18 @@ pub(super) fn run_pressure_pass() {
     let Some(snapshot) = PRESSURE_GATE.read_protected(&mut protected) else {
         return;
     };
-    // SAFETY: the gate admits one pass at a time and nothing else touches the state.
-    let state = unsafe { &mut *PRESSURE_STATE.0.get() };
-    let probe = state
-        .probe
-        .get_or_insert_with(application_limit_probe::Probe::default);
-    supervise_memory_pressure(
-        &mut state.governor,
-        probe,
-        &protected[..snapshot.len],
-        snapshot.overflow,
-        snapshot.realm,
-    );
+    let _ = PRESSURE_STATE.with_borrow(|state| {
+        let probe = state
+            .probe
+            .get_or_insert_with(application_limit_probe::Probe::default);
+        supervise_memory_pressure(
+            &mut state.governor,
+            probe,
+            &protected[..snapshot.len],
+            snapshot.overflow,
+            snapshot.realm,
+        );
+    });
 }
 
 /// Starts the pressure thread, one `clone` attempt per call and at most every

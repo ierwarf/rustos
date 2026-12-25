@@ -270,6 +270,18 @@ fn abandoned_queued_effects_preserve_work_pin_and_never_ack_stopped_metadata() {
     });
 }
 #[test]
+fn closed_pin_cell_waiting_on_queued_exit_work_still_claims_and_reaps() {
+    fixture(|h| {
+        let receipt = submit(h);
+        assert!(!process_table::pin_owner::close_for_tests(h.index(), h.generation()));
+        assert_eq!(process_table::reap_exited_processes(), 0);
+        let (census, _) = claim_next().expect("queued exit must reuse its own pin after close");
+        finish(census);
+        assert!(receipt.complete());
+        assert!(process_table::pin_owner::take_reap_notification_for_tests());
+    });
+}
+#[test]
 fn completion_watermark_survives_row_release_but_absence_and_next_unfinished_nonce_do_not_ack() {
     fixture(|h| {
         let receipt = submit(h);

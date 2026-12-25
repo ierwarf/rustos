@@ -428,6 +428,21 @@ impl VirtualTable {
                 .is_some_and(|held| held.caller_task_id() == caller_task_id)
     }
 
+    /// Confirms that a virtual rendezvous token already crossed its terminal
+    /// reply transition (or retired) so a late caller-side bind cannot strand
+    /// a `DONATION_LEDGER` entry.
+    pub fn reply_custody_returned(&self, reply_id: u64, caller_task_id: u64) -> bool {
+        let Some((idx, expected_gen)) = decode_token(reply_id) else {
+            return false;
+        };
+        let slot = self.slots[idx].lock();
+        !slot.occupied
+            || slot.generation != expected_gen
+            || (slot.caller_task_id == caller_task_id
+                && slot.used
+                && slot.scheduling_context.is_none())
+    }
+
     pub fn endpoint_receiver_process_for_reply(&self, reply_id: u64) -> Option<u64> {
         let (idx, expected_gen) = decode_token(reply_id)?;
         let slot = self.slots[idx].lock();

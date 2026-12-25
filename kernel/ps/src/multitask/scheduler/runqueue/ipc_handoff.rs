@@ -153,16 +153,14 @@ pub(in crate::multitask::scheduler) fn materialize_direct_handoff_with_generatio
     // `RunOwnerState::may_lower_run_intent`), so only a custody change ends
     // this consumed record's claim on the task: a metadata write retries.
     let next = loop {
-        rq.insert(slot, weight);
         match transition(slot, observed, OwnerEvent::Materialize, Some(cpu)) {
             Ok(committed) => {
                 let next = committed.next;
+                rq.insert(slot, weight);
                 committed.into_duty().run_queue_inserted(&rq);
                 break next;
             }
             Err(winner) => {
-                rq.remove(slot, weight);
-                RUN_QUEUES[cpu].publish_load(&mut rq);
                 if winner.generation != observed.generation
                     || winner.state != RunOwnerState::DirectHandoff
                 {
@@ -295,11 +293,11 @@ pub(in crate::multitask::scheduler) fn drain_remote_wakes(cpu: usize) -> usize {
                     record.slot, record.generation
                 );
             }
-            rq.insert(record.slot, record.weight);
             // Lock-free run-intent and wait writers may change metadata bits of
             // the `RemoteQueued` owner under this adoption; custody (state, CPU,
             // generation) can only end in a terminal withdrawal while the exact
-            // mailbox record is held.
+            // mailbox record is held. Insert into `rq` only after winning `Adopt`
+            // so a terminal withdrawal never races with runqueue DLL links.
             #[cfg(test)]
             if TEST_ADOPTION_RETIRE_SLOT
                 .compare_exchange(record.slot, usize::MAX, Ordering::SeqCst, Ordering::SeqCst)
@@ -313,6 +311,7 @@ pub(in crate::multitask::scheduler) fn drain_remote_wakes(cpu: usize) -> usize {
                 match transition(record.slot, expected, OwnerEvent::Adopt, Some(cpu)) {
                     Ok(committed) => {
                         let next = committed.next;
+                        rq.insert(record.slot, record.weight);
                         committed.into_duty().run_queue_inserted(&rq);
                         break Some(next);
                     }
@@ -322,7 +321,6 @@ pub(in crate::multitask::scheduler) fn drain_remote_wakes(cpu: usize) -> usize {
                         // A remote terminal withdrawal (possibly already released and
                         // the slot reused) took the task off its mailbox custody after
                         // the load above; it no longer needs the queue.
-                        rq.remove(record.slot, record.weight);
                         break None;
                     }
                     Err(winner) => {

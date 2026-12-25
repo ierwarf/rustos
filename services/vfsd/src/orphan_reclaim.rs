@@ -591,18 +591,23 @@ mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
     use alloc::string::ToString;
-    use spin::Mutex;
+    use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
     use storage_core::fs::{
         FsCapabilities, FsDirEntry, FsMetadata, FsOpenOptions, FsStatFs, FsTimestamp,
     };
     use storage_core::StorageError;
 
-    #[derive(Debug)]
     struct MockFatVolume {
         files: Mutex<BTreeMap<String, Vec<u8>>>,
         dirs: Mutex<Vec<String>>,
         unlink_results: Mutex<Vec<Result<(), FsError>>>,
         unlink_calls: Mutex<Vec<String>>,
+    }
+
+    impl core::fmt::Debug for MockFatVolume {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("MockFatVolume").finish_non_exhaustive()
+        }
     }
 
     impl MockFatVolume {

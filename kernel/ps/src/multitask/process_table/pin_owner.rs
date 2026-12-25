@@ -155,6 +155,14 @@ pub(in crate::multitask) fn pin(handle: ProcessHandle) -> Option<ProcessObjectPi
 }
 
 #[cfg(test)]
+pub(in crate::multitask) fn close_for_tests(index: usize, generation: u32) -> bool {
+    close(index, generation)
+}
+#[cfg(test)]
+pub(in crate::multitask) fn take_reap_notification_for_tests() -> bool {
+    take_reap_notification()
+}
+#[cfg(test)]
 pub(super) fn reset_for_tests() {
     for cell in PINS.iter() {
         let state = cell.0.load(Ordering::Acquire);

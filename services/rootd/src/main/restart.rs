@@ -433,11 +433,10 @@ pub(super) fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros
     if path.is_empty() || path.len() >= LOADER_SPAWN_ARG_BYTES {
         return Err(22);
     }
-    // SAFETY: only the private loader worker uses this request buffer,
-    // and the one-slot mailbox admits just one operation.
-    let request = unsafe { &mut *SUPERVISOR_LOADER_REQUEST.0.get() };
+    let request_slot = SUPERVISOR_LOADER_REQUEST.try_borrow().ok_or(16_i64)?;
+    let mut request = request_slot;
     *request = LoaderSpawnRequest::SPAWN;
-    set_spawn_path(request, path).map_err(i64::from)?;
+    set_spawn_path(&mut request, path).map_err(i64::from)?;
     let requester_pid = syscall0(SYS_GETPID);
     if requester_pid <= 0 {
         return Err(22);
@@ -455,11 +454,9 @@ pub(super) fn spawn_exec_via_loaderd_blocking(path: &'static [u8], weight_micros
     request.argv_count = 1;
     request.argv_bytes_len = pack_cstrings([path], &mut request.argv_bytes).map_err(i64::from)?;
 
-    // SAFETY: only the private loader worker uses this response buffer,
-    // and the blocking call returns before the next job.
-    let response = unsafe { &mut *SUPERVISOR_LOADER_RESPONSE.0.get() };
+    let mut response = SUPERVISOR_LOADER_RESPONSE.try_borrow().ok_or(16_i64)?;
     *response = LoaderSpawnResponse::EMPTY;
-    let result = jobs::call_loader(endpoint as u64, job_handle, request, response)?;
+    let result = jobs::call_loader(endpoint as u64, job_handle, &request, &mut response)?;
     if result != size_of::<LoaderSpawnResponse>()
         || response.version != LOADER_REQUEST_ABI_VERSION
         || response.op != LOADER_OP_SPAWN_EXEC

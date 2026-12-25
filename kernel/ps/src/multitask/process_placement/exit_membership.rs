@@ -204,7 +204,7 @@ pub(in crate::multitask) fn snapshot_members(
 static CLAIM_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn try_claim_cell(cell: &Cell) -> Option<(ExitMembership, Reason)> {
-    let candidate = cell.with(|s| {
+    let (handle, prev_phase, work) = cell.with(|s| {
         let r = s.exit?;
         if !r.claim_ready(s) {
             return None;
@@ -212,41 +212,57 @@ fn try_claim_cell(cell: &Cell) -> Option<(ExitMembership, Reason)> {
         let Some(handle) = s.handle else {
             panic!("process_placement::exit_membership: queued exit lost process generation (nonce={})", r.nonce);
         };
-        let Some(work) = s.exit_work.as_ref() else {
+        let Some(work) = s.exit_work.take() else {
             panic!("process_placement::exit_membership: queued exit lost durable process custody (handle={handle:?}, nonce={})", r.nonce);
         };
         assert!(
             s.exit_nonce == r.nonce && work.nonce == r.nonce && work.process.handle() == handle,
             "queued exit lost exact row owner"
         );
-        Some((handle, work.process_id, r.nonce))
-    });
-    let (handle, process_id, nonce) = candidate?;
+        let prev_phase = r.phase;
+        let Some(exit) = s.exit.as_mut() else {
+            panic!("process_placement::exit_membership: exit record vanished on claim (handle={handle:?}, nonce={})", r.nonce);
+        };
+        // Reserve before dropping the leaf so no concurrent claimant observes
+        // `exit_work == None` while this owner runs `mark_process_exiting`.
+        // Reuse `work.process` instead of taking a second `pin_owner::pin`:
+        // if `reap_exited_processes` already closed the pin cell waiting on
+        // this very pin, acquiring a second pin would deadlock forever.
+        exit.phase = Phase::Reserved;
+        Some((handle, prev_phase, work))
+    })?;
+    let nonce = work.nonce;
+    let process_id = work.process_id;
+    let reason = work.reason;
     // No Class55 leaf spans the process-table command or its diagnostic.
-    // The physical exact-generation pin excludes row/PID reuse during it.
-    let _process = process_table::pin_owner::pin(handle)?;
+    // `work.process` already keeps this exact generation's allocation live.
     if process_table::mark_process_exiting_for_handle(handle, process_id).is_none() {
+        let mut rejected_work = None;
+        cell.with(|s| {
+            if s.handle == Some(handle) && s.exit_nonce == nonce {
+                assert!(
+                    s.exit_work.replace(work).is_none(),
+                    "exit rollback duplicated durable process custody"
+                );
+                if let Some(exit) = s.exit.as_mut() {
+                    exit.phase = prev_phase;
+                }
+            } else {
+                rejected_work = Some(work);
+            }
+        });
+        drop(rejected_work);
         return None;
     }
     cell.with(|s| {
-        let r = s.exit?;
-        if s.handle != Some(handle)
-            || s.exit_nonce != nonce
-            || r.nonce != nonce
-            || !r.claim_ready(s)
-        {
-            return None;
-        }
-        let Some(Work {
-            process,
-            process_id,
-            reason,
-            captured,
-            ..
-        }) = s.exit_work.take() else {
-            panic!("process_placement::exit_membership: queued exit work vanished (handle={handle:?}, nonce={nonce})");
+        let Some(exit) = s.exit.as_mut() else {
+            panic!("process_placement::exit_membership: exit record vanished after mark (handle={handle:?}, nonce={nonce})");
         };
-        let Captured { members, effects } = captured.unwrap_or_else(|| {
+        assert!(
+            s.handle == Some(handle) && s.exit_nonce == nonce && exit.phase == Phase::Reserved,
+            "exit claim lost reserved row owner"
+        );
+        let Captured { members, effects } = work.captured.unwrap_or_else(|| {
             let Some(mut members) = s.spare_exit.take() else {
                 panic!("process_placement::exit_membership: exit snapshot buffer missing (handle={handle:?}, nonce={nonce})");
             };
@@ -261,10 +277,9 @@ fn try_claim_cell(cell: &Cell) -> Option<(ExitMembership, Reason)> {
             assert!(!members.is_empty(), "queued exit lost complete stopped membership");
             Captured { members, effects: false }
         });
-        let Some(exit) = s.exit.as_mut() else {
-            panic!("process_placement::exit_membership: exit record vanished on claim (handle={handle:?}, nonce={nonce})");
-        };
-        exit.phase = if effects { Phase::Effects } else { Phase::Reserved };
+        if effects {
+            exit.phase = Phase::Effects;
+        }
         Some((
             ExitMembership {
                 handle,
@@ -272,7 +287,7 @@ fn try_claim_cell(cell: &Cell) -> Option<(ExitMembership, Reason)> {
                 members,
                 effects,
                 live: true,
-                _process: Some(process),
+                _process: Some(work.process),
                 queued_reason: Some((process_id, reason)),
             },
             reason,

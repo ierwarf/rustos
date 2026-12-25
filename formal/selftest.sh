@@ -220,6 +220,10 @@ formal/check-smp-source-assumptions.py
     exit 1
 }
 formal/check-kernel-policy-boundary.sh
+python3 formal/check-kernel-lock-nesting.py --self-test
+python3 formal/check-kernel-lock-nesting.py
+python3 formal/check-ring3-concurrency.py --self-test
+python3 formal/check-ring3-concurrency.py
 python3 formal/check-proof-boundaries.py
 [[ -x formal/run-spec-mutations.sh ]] || {
     echo "formal/run-spec-mutations.sh must be executable" >&2

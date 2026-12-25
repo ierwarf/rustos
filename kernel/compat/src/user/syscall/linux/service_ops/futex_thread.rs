@@ -851,7 +851,13 @@ fn futex_wait(
     op: u64,
 ) -> Result<u64, i64> {
     let deadline_at = futex_wait_deadline(op, timeout_ptr)?;
-    let (task_id, address_space_root, retained) = current_futex_binding()?;
+    let Some((task_id, abi, address_space_root)) = multitask::current_user_wait_binding() else {
+        return Err(LINUX_ENOSYS);
+    };
+    // abi(guard): the operation exists for one personality only
+    if abi != crate::user::abi::UserAbi::Linux {
+        return Err(LINUX_ENOSYS);
+    }
     let private = op & linux_abi::FUTEX_PRIVATE_FLAG != 0;
     let mut tried_private_fault_in = false;
     loop {
@@ -864,39 +870,55 @@ fn futex_wait(
             }
             multitask::cond_resched();
         }
-        let registration = retained
-            .try_with_process_state(|process_state| {
-                assert_eq!(
-                    process_state.address_space().root_phys().as_u64(),
-                    address_space_root,
-                    "futex invariant: scheduler and retained process disagree on address-space root"
-                );
-                let key = if private {
-                    // The exact mm generation and address are the identity; the
-                    // atomic load below admits the entire readable word. Do not
-                    // require writable memory or walk the same private page twice.
-                    private_futex_key(process_state, address_space_root, uaddr)
-                } else {
-                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?
-                };
-                // Linearization point: the retained process state protects this
-                // mapping while the atomic compare and waiter publication run in
-                // the same futex transaction. WAKE cannot pass between them.
-                let mut waiters = FUTEX_WAITERS.lock();
-                let actual = process_state
-                    .address_space()
-                    .atomic_load_user_u32(uaddr)
-                    .map_err(user_pointer_error_to_linux_errno)?;
-                if actual != expected {
-                    return Err(LINUX_EAGAIN);
+        // Scope `retained` strictly to key lookup + atomic compare + waiter
+        // insertion. Holding a `ProcessObjectPin` across
+        // `commit_block_current_task_and_yield()` leaks it permanently if this
+        // thread is retired while sleeping, wedging process reaping at job limit.
+        let registration = {
+            let bound = current_futex_binding();
+            match bound {
+                Err(errno) => Err(errno),
+                Ok((bound_task_id, bound_root, retained)) => {
+                    if bound_task_id != task_id || bound_root != address_space_root {
+                        Err(LINUX_EINTR)
+                    } else {
+                        retained
+                            .try_with_process_state(|process_state| {
+                                assert_eq!(
+                                    process_state.address_space().root_phys().as_u64(),
+                                    address_space_root,
+                                    "futex invariant: scheduler and retained process disagree on address-space root"
+                                );
+                                let key = if private {
+                                    // The exact mm generation and address are the identity; the
+                                    // atomic load below admits the entire readable word. Do not
+                                    // require writable memory or walk the same private page twice.
+                                    private_futex_key(process_state, address_space_root, uaddr)
+                                } else {
+                                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?
+                                };
+                                // Linearization point: the retained process state protects this
+                                // mapping while the atomic compare and waiter publication run in
+                                // the same futex transaction. WAKE cannot pass between them.
+                                let mut waiters = FUTEX_WAITERS.lock();
+                                let actual = process_state
+                                    .address_space()
+                                    .atomic_load_user_u32(uaddr)
+                                    .map_err(user_pointer_error_to_linux_errno)?;
+                                if actual != expected {
+                                    return Err(LINUX_EAGAIN);
+                                }
+                                waiters.insert(FutexWaiter {
+                                    key,
+                                    task_id,
+                                    bitset,
+                                })
+                            })
+                            .unwrap_or(Err(LINUX_EINTR))
+                    }
                 }
-                waiters.insert(FutexWaiter {
-                    key,
-                    task_id,
-                    bitset,
-                })
-            })
-            .unwrap_or(Err(LINUX_EINTR));
+            }
+        };
         if let Err(errno) = registration {
             let _ = multitask::cancel_block_current_task();
             if private && errno == LINUX_EFAULT && !tried_private_fault_in {
@@ -1238,6 +1260,7 @@ fn futex_requeue_inner(
     Ok((woken + requeued) as u64)
 }
 
+#[track_caller]
 fn current_futex_binding() -> Result<(u64, u64, multitask::RetainedCurrentUserAddressSpace), i64> {
     let Some((task_id, abi, address_space_root)) = multitask::current_user_wait_binding() else {
         return Err(LINUX_ENOSYS);

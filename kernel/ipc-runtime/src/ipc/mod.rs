@@ -367,14 +367,24 @@ pub fn endpoint_diagnostic(endpoint: u64) -> Option<(u64, u64, u64, bool)> {
 /// Confirms that the exact live reply already crossed its terminal reply
 /// transition and returned scheduling-context custody to `caller_task_id`.
 pub fn endpoint_reply_custody_returned(reply: KernelReplyHandle, caller_task_id: u64) -> bool {
-    let Some((message_id, returned)) = REPLIES.with(reply.raw(), |reply_object| {
+    if virtual_rendezvous::is_virtual_reply_token(reply.raw()) {
+        return virtual_rendezvous::reply_custody_returned(reply.raw(), caller_task_id);
+    }
+    let Some((fast_caller_matches, message_id, returned)) = REPLIES.with(reply.raw(), |reply_object| {
         (
+            reply_object
+                .fast_frame
+                .as_ref()
+                .map(|frame| frame.caller_task_id == caller_task_id),
             reply_object.message_id,
             reply_object.used && reply_object.scheduling_context.is_none(),
         )
     }) else {
         return false;
     };
+    if let Some(caller_matches) = fast_caller_matches {
+        return returned && caller_matches;
+    }
     returned
         && ENDPOINT_MESSAGES
             .with(message_id, |message| {
