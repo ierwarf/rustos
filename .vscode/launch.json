@@ -2,10 +2,24 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "RustOS: verified KVM desktop",
+      "name": "RustOS: [Debug] KVM desktop (O2)",
       "type": "node-terminal",
       "request": "launch",
-      "command": "mkdir -p \"$HOME/.local/share/rustos-disks\" && exec env KVM_RUSTOS_MEMORY_MIB=6144 cargo xtask kvm-run --build --rustos-vcpus 16 --os-disk \"$HOME/.local/share/rustos-disks/os.img\" --disk \"$HOME/.local/share/rustos-disks/d.img\"",
+      "command": "mkdir -p \"$HOME/.local/share/rustos-disks\" && exec env RUSTOS_PROFILE=debug KVM_RUSTOS_MEMORY_MIB=6144 cargo xtask kvm-run --build --rustos-vcpus 16 --os-disk \"$HOME/.local/share/rustos-disks/os.img\" --disk \"$HOME/.local/share/rustos-disks/d.img\"",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "RustOS: [Release] KVM desktop (O3, no log)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "mkdir -p \"$HOME/.local/share/rustos-disks\" && exec env RUSTOS_PROFILE=release KVM_RUSTOS_MEMORY_MIB=6144 cargo xtask kvm-run --build --rustos-vcpus 16 --os-disk \"$HOME/.local/share/rustos-disks/os.img\" --disk \"$HOME/.local/share/rustos-disks/d.img\"",
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "RustOS: [Full Debug] KVM desktop (O2, KCOV)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "mkdir -p \"$HOME/.local/share/rustos-disks\" && exec env RUSTOS_PROFILE=fuzz KVM_RUSTOS_MEMORY_MIB=6144 cargo xtask kvm-run --build --rustos-vcpus 16 --os-disk \"$HOME/.local/share/rustos-disks/os.img\" --disk \"$HOME/.local/share/rustos-disks/d.img\"",
       "cwd": "${workspaceFolder}"
     }
   ]

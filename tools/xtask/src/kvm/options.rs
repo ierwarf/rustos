@@ -1199,7 +1199,7 @@ pub(crate) fn kvm_run_command(
     let interactive_boot_started = Instant::now();
 
     println!(
-        "xtask: interactive KVM DVM guests started in {} ms; user-visible first-frame readiness is required before the outer smoke timeout",
+        "xtask: interactive KVM DVM guests started in {} ms; close the window or press Ctrl-C to stop (xtask will not force-stop running guests on timeouts or log warnings)",
         started_at.elapsed().as_millis(),
     );
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1251,22 +1251,8 @@ fn install_interactive_stop_handlers() {
     }
 }
 
-fn interactive_deadline_expired(ready: bool, boot_elapsed: Duration, recovery_elapsed: Option<Duration>, timeout: Duration) -> bool {
-    if ready { recovery_elapsed.is_some_and(|elapsed| elapsed >= timeout) }
-    else { boot_elapsed >= timeout }
-}
-
-#[cfg(test)]
-mod interactive_deadline_tests {
-    use super::*;
-    #[test]
-    fn quiet_startup_and_recovery_expire_but_ready_idle_is_unbounded() {
-        let limit = Duration::from_secs(120);
-        assert!(!interactive_deadline_expired(false, limit - Duration::from_secs(1), None, limit));
-        assert!(interactive_deadline_expired(false, limit, None, limit));
-        assert!(!interactive_deadline_expired(true, limit * 2, None, limit));
-        assert!(interactive_deadline_expired(true, limit * 2, Some(limit), limit));
-    }
+fn interactive_logging_disabled(config: &Config) -> bool {
+    config.profile.as_deref() == Some("release")
 }
 
 fn run_interactive_session(
@@ -1281,13 +1267,23 @@ fn run_interactive_session(
     dvm: &mut Child,
 ) -> Result<()> {
     install_interactive_stop_handlers();
+    let logging_disabled = interactive_logging_disabled(config);
     let mut pointer_observed = false;
     let mut readiness_verified = false;
-    let mut recovery_started = None;
+    let mut stall_warned = false;
+    let mut startup_failure_warned = false;
+    if logging_disabled {
+        println!(
+            "xtask: interactive release session has compile-time logging disabled; skipping log-based readiness/acceptance checks"
+        );
+    }
     loop {
         if INTERACTIVE_STOP_SIGNAL.load(Ordering::SeqCst) {
             stop_guest(dvm);
             stop_guest(rustos);
+            if logging_disabled {
+                return Ok(());
+            }
             return validate_interactive_session(layout, pointer_observed);
         }
         if let Some(_status) = dvm_sidecars
@@ -1296,6 +1292,9 @@ fn run_interactive_session(
         {
             stop_guest(dvm);
             stop_guest(rustos);
+            if logging_disabled {
+                return Ok(());
+            }
             return validate_interactive_session(layout, pointer_observed);
         }
         if let Some(status) = dvm
@@ -1305,6 +1304,9 @@ fn run_interactive_session(
             stop_guest(rustos);
             if !status.success() {
                 bail!("interactive Linux DVM session exited with {status}")
+            }
+            if logging_disabled {
+                return Ok(());
             }
             validate_interactive_session(layout, pointer_observed)?;
             return Ok(());
@@ -1318,11 +1320,14 @@ fn run_interactive_session(
         }
         let rustos_log = read_runtime_log_if_present(&layout.debugcon_log)?;
         let dvm_log = read_runtime_log_if_present(&layout.dvm_serial_log)?;
-        if runtime_stall_or_crash_observed(&rustos_log) || runtime_stall_or_crash_observed(&dvm_log)
+        if !stall_warned
+            && (runtime_stall_or_crash_observed(&rustos_log)
+                || runtime_stall_or_crash_observed(&dvm_log))
         {
+            stall_warned = true;
             let reason =
                 "interactive KVM DVM session observed a watchdog, stall, crash, or relay stop";
-            let evidence = write_kvm_failure_summary(
+            match write_kvm_failure_summary(
                 layout,
                 reason,
                 interactive_boot_started.elapsed(),
@@ -1330,40 +1335,28 @@ fn run_interactive_session(
                 &dvm_log,
                 &[],
                 &[],
-            )?;
-            stop_guest(dvm);
-            stop_guest(rustos);
-            bail!(
-                "{reason}; evidence={}; inspect {} and {}",
-                evidence.display(),
-                layout.debugcon_log.display(),
-                layout.dvm_serial_log.display(),
+            ) {
+                Ok(evidence) => eprintln!(
+                    "xtask: warning: {reason}; keeping guests running for inspection; evidence={}; inspect {} and {}",
+                    evidence.display(),
+                    layout.debugcon_log.display(),
+                    layout.dvm_serial_log.display(),
+                ),
+                Err(error) => eprintln!(
+                    "xtask: warning: {reason}; failed to write evidence ({error:#}); keeping guests running"
+                ),
+            }
+        }
+        if !startup_failure_warned
+            && let Some(reason) = startup_failure_detail(&rustos_log)
+                .or_else(|| dvm_display_failure(&dvm_log, options.physical_gpu_bdf.is_some()))
+        {
+            startup_failure_warned = true;
+            eprintln!(
+                "xtask: warning: interactive startup reported an issue: {reason}; keeping guests running"
             );
         }
-        let display_state = latest_display_recovery(&dvm_log).map(|record| record.state);
-        if let Some(reason) = startup_failure_detail(&rustos_log)
-            .or_else(|| dvm_display_failure(&dvm_log, options.physical_gpu_bdf.is_some()))
-        {
-            stop_guest(dvm);
-            stop_guest(rustos);
-            bail!("interactive startup failed: {reason}");
-        }
-        let recovering = readiness_verified && matches!(display_state,
-            Some(DisplayRecoveryState::Starting | DisplayRecoveryState::Recovering));
-        if recovering {
-            recovery_started.get_or_insert_with(Instant::now);
-        } else {
-            recovery_started = None;
-        }
-        let timeout = Duration::from_secs(DEFAULT_SMOKE_TIMEOUT);
-        if interactive_deadline_expired(readiness_verified, interactive_boot_started.elapsed(), recovery_started.map(|started| started.elapsed()), timeout) {
-            let reason = if recovering { "interactive display recovery timed out" } else { "interactive startup timed out" };
-            let evidence = write_kvm_failure_summary(layout, reason, interactive_boot_started.elapsed(), &rustos_log, &dvm_log, &[], &[])?;
-            stop_guest(dvm);
-            stop_guest(rustos);
-            bail!("{reason}; evidence={}", evidence.display());
-        }
-        if !readiness_verified && interactive_display_ready(layout, &rustos_log, &dvm_log) {
+        if !logging_disabled && !readiness_verified && interactive_display_ready(layout, &rustos_log, &dvm_log) {
             if let Err(error) = crate::formal_contracts::record_kvm_runtime_trace(
                 &config.root_dir,
                 crate::formal_contracts::KvmRuntimeObservation {
@@ -1385,9 +1378,9 @@ fn run_interactive_session(
                 &layout.system_disk,
                 dvm_manifest,
             ) {
-                stop_guest(dvm);
-                stop_guest(rustos);
-                return Err(error).context("record interactive product boot trace");
+                eprintln!(
+                    "xtask: warning: failed to record interactive product boot trace ({error:#}); keeping guests running"
+                );
             }
             readiness_verified = true;
             let pointer_hint = if options.physical_usb_bdf.is_some() {
@@ -1400,7 +1393,7 @@ fn run_interactive_session(
                 started_at.elapsed().as_millis(),
             );
         }
-        if !pointer_observed && rustos_log.contains(DVM_POINTER_INGRESS_MARKER) {
+        if !logging_disabled && !pointer_observed && rustos_log.contains(DVM_POINTER_INGRESS_MARKER) {
             pointer_observed = true;
             println!(
                 "xtask: interactive KVM DVM observed real absolute-pointer ingress; acceptance evidence will be checked when the session closes"

@@ -310,6 +310,9 @@ pub(super) fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> u64 {
                 }
             })())
         }
+        rustos_user_abi::syscall::SYS_RUSTOS_KCOV_SUBMIT => {
+            service_ops::kcov_ops::syscall_rustos_kcov_submit(rdi, rsi, rdx)
+        }
         linux_abi::SYS_RUSTOS_PROC_PREPARE_BROKER => {
             syscall_linux_rustos_proc_prepare_broker(rdi)
         }

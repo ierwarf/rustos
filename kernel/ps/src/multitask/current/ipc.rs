@@ -142,6 +142,8 @@ pub fn task_has_system_scheduling_class(task_id: u64) -> bool {
 /// Associates a live synchronous IPC reply with a caller-to-server priority
 /// donation. The reply/cancellation paths revoke it before waking the caller.
 pub fn inherit_ipc_priority(reply: u64, donor_task_id: u64, receiver_task_id: u64) -> bool {
+    #[cfg(rustos_kcov)]
+    crate::user::kcov::attach_proxy_for_ipc(donor_task_id, receiver_task_id);
     scheduler::donation_publication::bind(reply, donor_task_id, receiver_task_id, true)
 }
 
@@ -159,6 +161,8 @@ pub fn inherit_pager_fault_priority(
     donor_task_id: u64,
     receiver_task_id: u64,
 ) -> bool {
+    #[cfg(rustos_kcov)]
+    crate::user::kcov::attach_proxy_for_ipc(donor_task_id, receiver_task_id);
     scheduler::donation_publication::pager(fault_token, donor_task_id, receiver_task_id)
 }
 
@@ -189,6 +193,8 @@ pub fn bind_reserved_ipc_priority(reply: u64, donor_task_id: u64, receiver_task_
 }
 
 pub fn release_ipc_priority(reply: u64) -> bool {
+    #[cfg(rustos_kcov)]
+    crate::user::kcov::detach_proxy_current_task();
     interrupts::without_interrupts(|| {
         scheduler::release_reply_donation(
             reply,

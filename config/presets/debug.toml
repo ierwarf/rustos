@@ -25,11 +25,12 @@ debug = "info"
 heartbeat = "info"
 
 [kernel.build]
-# Hardened/release-oriented kernel build knobs. Copy this block, or this whole
-# file, into config/rustos.toml when testing a release-shaped image.
+# Tier 2: Normal Debug (RUSTOS_PROFILE=debug, default F5 desktop profile).
+# Balanced O2 performance with logging, overflow checks, frame pointers, and
+# basic debuginfo enabled.
 
 codegen_units = 1
-opt_level = "1"
+opt_level = "2"
 overflow_checks = true
 debug_assertions = false
 lto = "thin"
@@ -42,4 +43,5 @@ panic = "abort"
 # The fixed-physical bootstrap relocates the static PIE before Rust entry.
 relocation_model = "pic"
 strip = "none"
+kcov = false
 extra_rustflags = []

@@ -18,11 +18,15 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+#[cfg(rustos_kcov)]
+use alloc::sync::Weak;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(rustos_kcov)]
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(rustos_kcov)]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use nucleus_core::kcov::{self, KcovBufferView};
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
@@ -33,7 +37,8 @@ use crate::user::memfd::{MemfdError, MemfdHandle};
 pub const KCOV_INIT_TRACE64: u64 = 0x8008_6301;
 pub const KCOV_ENABLE: u64 = 0x6364;
 pub const KCOV_DISABLE: u64 = 0x6365;
-pub const KCOV_TRACE_PC: u64 = 0;
+pub const KCOV_TRACE_PC: u64 = kcov::KCOV_MODE_TRACE_PC;
+pub const KCOV_TRACE_CMP: u64 = kcov::KCOV_MODE_TRACE_CMP;
 
 /// Maximum trace buffer entries (`1 Mi * 8 = 8 MiB`, covering Syzkaller's `kCoverSize` and `kExtraCoverSize`).
 pub const KCOV_MAX_ENTRIES: u64 = 1024 << 10;
@@ -98,8 +103,17 @@ impl core::fmt::Debug for KcovState {
 
 static NEXT_KCOV_TOKEN_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(rustos_kcov)]
+static ACTIVE_KCOV_BY_TASK: TrackedSpinLock<
+    Vec<(u64, Weak<KcovInner>)>,
+    { LockClass::LocalFdObject as u8 },
+> = TrackedSpinLock::new(Vec::new());
+
 struct KcovInner {
     token_id: u64,
+    #[cfg(rustos_kcov)]
+    active: AtomicBool,
+    proxy_count: AtomicU32,
     state: TrackedSpinLock<KcovState, { LockClass::LocalFdObject as u8 }>,
 }
 
@@ -134,6 +148,9 @@ impl KcovHandle {
         Self {
             inner: Arc::new(KcovInner {
                 token_id: NEXT_KCOV_TOKEN_ID.fetch_add(1, Ordering::Relaxed),
+                #[cfg(rustos_kcov)]
+                active: AtomicBool::new(false),
+                proxy_count: AtomicU32::new(0),
                 state: TrackedSpinLock::new(KcovState {
                     buffer: None,
                     attached_slot: None,
@@ -183,6 +200,7 @@ impl KcovHandle {
         let view = Box::new(KcovBufferView {
             pages_ptr: pages_box.as_ptr(),
             max_entries: entries,
+            mode: AtomicU64::new(KCOV_TRACE_PC),
         });
         #[cfg_attr(not(rustos_kcov), allow(unused_mut))]
         let mut state = self.inner.state.lock();
@@ -198,7 +216,7 @@ impl KcovHandle {
     }
 
     pub fn enable(&self, mode: u64) -> Result<(), KcovError> {
-        if mode != KCOV_TRACE_PC {
+        if mode != KCOV_TRACE_PC && mode != KCOV_TRACE_CMP {
             return Err(KcovError::Unsupported);
         }
         let Some(slot) = crate::multitask::current_cpu_task_slot() else {
@@ -206,12 +224,15 @@ impl KcovHandle {
         };
         #[cfg_attr(not(rustos_kcov), allow(unused_mut))]
         let mut state = self.inner.state.lock();
-        if state.attached_slot.is_some() {
+        if state.attached_slot.is_some() || self.inner.proxy_count.load(Ordering::Acquire) != 0 {
             return Err(KcovError::Busy);
         }
         let Some(buffer) = state.buffer.as_ref() else {
             return Err(KcovError::Invalid);
         };
+        // ORDERING: Release sets the mode before `view_ptr` is published to
+        // the task slot or any CPU slot.
+        buffer.view.mode.store(mode, Ordering::Release);
         let view_ptr = buffer.view_ptr();
         #[cfg(rustos_kcov)]
         {
@@ -231,11 +252,18 @@ impl KcovHandle {
             }
             // Pin `self.inner` on the task so `close(fd)` while attached keeps
             // `KcovBuffer` alive until `disable()` or `detach_current_task()`.
+            // Bit 0 is 0 for the primary owner and 1 for IPC proxy attachments.
             let prev_owner =
                 kcov_owner.swap(Arc::into_raw(self.inner.clone()) as *mut (), Ordering::AcqRel);
             debug_assert!(prev_owner.is_null());
+            self.inner.active.store(true, Ordering::Release);
             state.attached_slot = Some(slot);
             drop(state);
+            if let Some(tid) = crate::multitask::current_task_id() {
+                let mut reg = ACTIVE_KCOV_BY_TASK.lock();
+                reg.retain(|(existing_tid, weak)| *existing_tid != tid && weak.strong_count() != 0);
+                reg.push((tid, Arc::downgrade(&self.inner)));
+            }
             kcov::note_enabled();
             #[cfg(not(test))]
             x86_64::instructions::interrupts::without_interrupts(|| {
@@ -276,12 +304,14 @@ impl KcovHandle {
                 if state.attached_slot != Some(slot) {
                     return false;
                 }
+                self.inner.active.store(false, Ordering::Release);
                 state.attached_slot = None;
                 state
                     .buffer
                     .as_ref()
                     .map_or(ptr::null_mut(), KcovBuffer::view_ptr)
             };
+            unregister_active_inner(&self.inner);
             let mut released_owner = ptr::null_mut();
             let mut cleared_view = false;
             if let Some((kcov_view, kcov_owner)) = crate::multitask::kcov_slots_for_task(slot) {
@@ -302,6 +332,7 @@ impl KcovHandle {
                 kcov::note_disabled();
             }
             if !released_owner.is_null() {
+                debug_assert_eq!(released_owner as usize & 1, 0);
                 // SAFETY: single-winner transfer paired with `Arc::into_raw` in `enable()`.
                 // Deactivation completed above, so no CPU or task still reads this view.
                 unsafe {
@@ -318,33 +349,64 @@ impl KcovHandle {
     }
 }
 
+#[cfg(rustos_kcov)]
+fn unregister_active_inner(inner: &Arc<KcovInner>) {
+    let target_ptr = Arc::as_ptr(inner);
+    let mut reg = ACTIVE_KCOV_BY_TASK.lock();
+    reg.retain(|(_, weak)| weak.strong_count() != 0 && weak.as_ptr() != target_ptr);
+}
+
+#[cfg(rustos_kcov)]
+const KCOV_PROXY_TAG: usize = 1;
+
 /// Clears any KCOV attachment owned by `slot` (sibling quiesce or slot reclaim).
-/// Uses a single-winner `kcov_owner.swap(null)` so concurrent callers can never
-/// double-free the pinned `Arc<KcovInner>` or double-decrement `KCOV_GLOBAL_ENABLED`.
+/// Handles both primary owners (`tag == 0`) and IPC proxy attachments
+/// (`tag == 1`) with a single-winner `kcov_owner.swap(null)`.
 #[cfg(rustos_kcov)]
 pub(crate) fn detach_task_slot(slot: usize) {
     let Some((kcov_view, kcov_owner)) = crate::multitask::kcov_slots_for_task(slot) else {
         return;
     };
-    let owner_ptr = kcov_owner.swap(ptr::null_mut(), Ordering::AcqRel);
-    if owner_ptr.is_null() {
+    let raw_owner = kcov_owner.swap(ptr::null_mut(), Ordering::AcqRel);
+    if raw_owner.is_null() {
         return;
     }
-    // SAFETY: single-winner transfer paired with `Arc::into_raw` in `enable()`.
-    let handle = KcovHandle {
-        inner: unsafe { Arc::from_raw(owner_ptr as *const KcovInner) },
-    };
+    let is_proxy = (raw_owner as usize & KCOV_PROXY_TAG) != 0;
+    let owner_ptr = (raw_owner as usize & !KCOV_PROXY_TAG) as *const KcovInner;
+    // SAFETY: single-winner transfer paired with `Arc::into_raw` in `enable()`
+    // or `attach_proxy_for_ipc()`.
+    let inner = unsafe { Arc::from_raw(owner_ptr) };
+    if is_proxy {
+        let view_ptr = kcov_view.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !view_ptr.is_null() {
+            #[cfg(not(test))]
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let cpu = nucleus_core::util::lockdep::current_cpu_index();
+                kcov::clear_cpu_view_if_matches(cpu, view_ptr);
+            });
+            #[cfg(test)]
+            {
+                let cpu = nucleus_core::util::lockdep::current_cpu_index();
+                kcov::clear_cpu_view_if_matches(cpu, view_ptr);
+            }
+        }
+        inner.proxy_count.fetch_sub(1, Ordering::Release);
+        drop(inner);
+        return;
+    }
     let view_ptr = {
-        let mut state = handle.inner.state.lock();
+        let mut state = inner.state.lock();
         if state.attached_slot != Some(slot) {
             return;
         }
+        inner.active.store(false, Ordering::Release);
         state.attached_slot = None;
         state
             .buffer
             .as_ref()
             .map_or(ptr::null_mut(), KcovBuffer::view_ptr)
     };
+    unregister_active_inner(&inner);
     let cleared_view = kcov_view
         .compare_exchange(
             view_ptr,
@@ -356,6 +418,174 @@ pub(crate) fn detach_task_slot(slot: usize) {
     kcov::deactivate_view(view_ptr);
     if cleared_view {
         kcov::note_disabled();
+    }
+}
+
+/// Attaches the sender task's active `KCOV` buffer to the currently executing
+/// Ring 3 service task as a proxy so both Ring 0 syscalls made by the service
+/// and Ring 3 PCs flushed via `SYS_RUSTOS_KCOV_SUBMIT` feed the caller's cover.
+pub fn attach_proxy_for_ipc(donor_task_id: u64, receiver_task_id: u64) {
+    #[cfg(rustos_kcov)]
+    {
+        if !kcov::is_globally_enabled()
+            || donor_task_id == 0
+            || donor_task_id == receiver_task_id
+            || nucleus_core::util::lockdep::held_spin_lock_depth() != 0
+            || nucleus_core::util::lockdep::irq_context_depth() != 0
+        {
+            return;
+        }
+        if crate::multitask::current_task_id() != Some(receiver_task_id) {
+            return;
+        }
+        let Some(server_slot) = crate::multitask::current_cpu_task_slot() else {
+            return;
+        };
+        let Some((kcov_view, kcov_owner)) = crate::multitask::kcov_slots_for_task(server_slot)
+        else {
+            return;
+        };
+        if !kcov_view.load(Ordering::Acquire).is_null()
+            || !kcov_owner.load(Ordering::Acquire).is_null()
+        {
+            return;
+        }
+        let inner = {
+            let reg = ACTIVE_KCOV_BY_TASK.lock();
+            reg.iter()
+                .find(|(tid, _)| *tid == donor_task_id)
+                .and_then(|(_, weak)| weak.upgrade())
+        };
+        let Some(inner) = inner else {
+            return;
+        };
+        if !inner.active.load(Ordering::Acquire) {
+            return;
+        }
+        let view_ptr = {
+            let state = inner.state.lock();
+            state
+                .buffer
+                .as_ref()
+                .map_or(ptr::null_mut(), KcovBuffer::view_ptr)
+        };
+        if view_ptr.is_null() {
+            return;
+        }
+        inner.proxy_count.fetch_add(1, Ordering::AcqRel);
+        if kcov_view
+            .compare_exchange(
+                ptr::null_mut(),
+                view_ptr,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            inner.proxy_count.fetch_sub(1, Ordering::Release);
+            return;
+        }
+        let tagged = (Arc::into_raw(inner) as usize | KCOV_PROXY_TAG) as *mut ();
+        let prev = kcov_owner.swap(tagged, Ordering::AcqRel);
+        debug_assert!(prev.is_null());
+        #[cfg(not(test))]
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let cpu = nucleus_core::util::lockdep::current_cpu_index();
+            kcov::set_cpu_view(cpu, view_ptr);
+        });
+        #[cfg(test)]
+        {
+            let cpu = nucleus_core::util::lockdep::current_cpu_index();
+            kcov::set_cpu_view(cpu, view_ptr);
+        }
+    }
+    #[cfg(not(rustos_kcov))]
+    let _ = (donor_task_id, receiver_task_id);
+}
+
+/// Detaches any proxy `KCOV` attachment held by the current service task.
+/// Primary owners (bit 0 == 0) are left untouched.
+pub fn detach_proxy_current_task() {
+    #[cfg(rustos_kcov)]
+    {
+        if !kcov::is_globally_enabled() {
+            return;
+        }
+        let Some(slot) = crate::multitask::current_cpu_task_slot() else {
+            return;
+        };
+        let Some((kcov_view, kcov_owner)) = crate::multitask::kcov_slots_for_task(slot) else {
+            return;
+        };
+        let observed = kcov_owner.load(Ordering::Acquire);
+        if observed.is_null() || (observed as usize & KCOV_PROXY_TAG) == 0 {
+            return;
+        }
+        let raw_owner = kcov_owner.swap(ptr::null_mut(), Ordering::AcqRel);
+        if raw_owner.is_null() || (raw_owner as usize & KCOV_PROXY_TAG) == 0 {
+            if !raw_owner.is_null() {
+                kcov_owner.store(raw_owner, Ordering::Release);
+            }
+            return;
+        }
+        let view_ptr = kcov_view.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !view_ptr.is_null() {
+            #[cfg(not(test))]
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let cpu = nucleus_core::util::lockdep::current_cpu_index();
+                kcov::clear_cpu_view_if_matches(cpu, view_ptr);
+            });
+            #[cfg(test)]
+            {
+                let cpu = nucleus_core::util::lockdep::current_cpu_index();
+                kcov::clear_cpu_view_if_matches(cpu, view_ptr);
+            }
+        }
+        let owner_ptr = (raw_owner as usize & !KCOV_PROXY_TAG) as *const KcovInner;
+        // SAFETY: paired with `Arc::into_raw` in `attach_proxy_for_ipc()`.
+        let inner = unsafe { Arc::from_raw(owner_ptr) };
+        inner.proxy_count.fetch_sub(1, Ordering::Release);
+        drop(inner);
+    }
+}
+
+/// Appends Ring 3 tagged PCs from a static-PIE service into the calling task's
+/// currently attached `KCOV` buffer (proxy or primary). Returns the number of
+/// PCs appended.
+pub fn submit_user_trace(mode: u64, pcs: &[u64]) -> usize {
+    #[cfg(rustos_kcov)]
+    {
+        if !kcov::is_globally_enabled() || mode != KCOV_TRACE_PC || pcs.is_empty() {
+            return 0;
+        }
+        let Some(slot) = crate::multitask::current_cpu_task_slot() else {
+            return 0;
+        };
+        let Some((kcov_view, kcov_owner)) = crate::multitask::kcov_slots_for_task(slot) else {
+            return 0;
+        };
+        let raw_owner = kcov_owner.load(Ordering::Acquire);
+        if raw_owner.is_null() {
+            return 0;
+        }
+        let view_ptr = kcov_view.load(Ordering::Acquire);
+        if view_ptr.is_null() {
+            return 0;
+        }
+        let owner_ptr = (raw_owner as usize & !KCOV_PROXY_TAG) as *const KcovInner;
+        // SAFETY: `kcov_owner` stays pinned on this executing task across the
+        // non-yielding syscall body, so `inner` and its `KcovBuffer` remain
+        // alive for the full `append_ring3_pc_batch` call.
+        let inner = unsafe { &*owner_ptr };
+        if !inner.active.load(Ordering::Acquire) {
+            return 0;
+        }
+        unsafe { kcov::append_ring3_pc_batch(view_ptr, pcs) }
+    }
+    #[cfg(not(rustos_kcov))]
+    {
+        let _ = (mode, pcs);
+        0
     }
 }
 
@@ -410,6 +640,12 @@ mod tests {
             (linux_abi::F_SEAL_SEAL | linux_abi::F_SEAL_SHRINK | linux_abi::F_SEAL_GROW) as u32
         );
         assert_eq!(handle.init_trace(64, None), Err(KcovError::Invalid));
-        assert_eq!(handle.enable(1), Err(KcovError::Unsupported));
+        assert_eq!(handle.enable(99), Err(KcovError::Unsupported));
+        // On host tests without `rustos_kcov`, valid modes pass mode
+        // validation before returning `Unsupported` (or `Invalid` without a task).
+        assert!(matches!(
+            handle.enable(KCOV_TRACE_CMP),
+            Err(KcovError::Invalid | KcovError::Unsupported)
+        ));
     }
 }

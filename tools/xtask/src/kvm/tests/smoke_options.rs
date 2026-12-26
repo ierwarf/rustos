@@ -379,6 +379,11 @@
         let guest = include_str!("../guest.rs");
         assert!(guest.contains("bins.passt.as_deref().filter(|_| options.dvm_network_shmem)"));
         let launch = include_str!("../../../../../.vscode/launch.json");
-        assert!(launch.contains("\"RustOS: verified KVM desktop\""));
+        assert!(launch.contains("\"RustOS: [Debug] KVM desktop (O2)\""));
+        assert!(launch.contains("\"RustOS: [Release] KVM desktop (O3, no log)\""));
+        assert!(launch.contains("\"RustOS: [Full Debug] KVM desktop (O2, KCOV)\""));
+        assert!(launch.contains("RUSTOS_PROFILE=debug"));
+        assert!(launch.contains("RUSTOS_PROFILE=release"));
+        assert!(launch.contains("RUSTOS_PROFILE=fuzz"));
         assert!(!launch.contains("offline KVM desktop"));
     }

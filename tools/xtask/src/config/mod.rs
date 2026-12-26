@@ -1,16 +1,21 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use anyhow::bail;
+
 use crate::Result;
 use crate::util::{default_root_dir, env_os, env_path, env_string, split_whitespace_owned};
 
 mod project;
 
 pub(crate) use project::{
-    ProjectConfig, effective_config_toml, load_project_config, validate_project_config_text,
+    ProjectConfig, effective_config_toml, load_project_config_with_default,
+    validate_project_config_text,
 };
 
 pub(crate) struct Config {
+    pub(crate) profile: Option<String>,
+    pub(crate) project_config_path: PathBuf,
     pub(crate) project: ProjectConfig,
     pub(crate) root_dir: PathBuf,
     pub(crate) workspace_manifest: PathBuf,
@@ -58,11 +63,25 @@ pub(crate) struct Config {
 impl Config {
     pub(crate) fn from_env() -> Result<Self> {
         let root_dir = env_path("ROOT_DIR").unwrap_or_else(default_root_dir);
-        let project = load_project_config(&root_dir)?;
+        let profile = parse_rustos_profile(env_string("RUSTOS_PROFILE"))?;
+        let default_config_path = match profile.as_deref() {
+            Some(name) => root_dir
+                .join("config/presets")
+                .join(format!("{name}.toml")),
+            None => root_dir.join("config/rustos.toml"),
+        };
+        let project = load_project_config_with_default(&root_dir, &default_config_path)?;
+        let project_config_path = project
+            .source
+            .path()
+            .map(PathBuf::from)
+            .unwrap_or(default_config_path);
         let workspace_manifest =
             env_path("WORKSPACE_MANIFEST").unwrap_or_else(|| root_dir.join("Cargo.toml"));
-        let cargo_target_dir =
-            env_path("CARGO_TARGET_DIR").unwrap_or_else(|| root_dir.join("target"));
+        let cargo_target_dir = env_path("CARGO_TARGET_DIR").unwrap_or_else(|| match profile.as_deref() {
+            Some(name) => root_dir.join("target/profiles").join(name),
+            None => root_dir.join("target"),
+        });
 
         let cargo = env_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
         let rustup = env_os("RUSTUP").unwrap_or_else(|| OsString::from("rustup"));
@@ -84,16 +103,20 @@ impl Config {
 
         let assets_dir = env_path("ASSETS_DIR").unwrap_or_else(|| root_dir.join("assets"));
         let build_dir = env_path("BUILD_DIR").unwrap_or_else(|| root_dir.join("build"));
+        let output_dir = match profile.as_deref() {
+            Some(name) => build_dir.join("profiles").join(name),
+            None => build_dir.clone(),
+        };
         let logs_dir = env_path("LOGS_DIR").unwrap_or_else(|| root_dir.join("logs"));
-        let artifact_dir = env_path("ARTIFACT_DIR").unwrap_or_else(|| build_dir.join("artifacts"));
-        let image_dir = env_path("IMAGE_DIR").unwrap_or_else(|| build_dir.join("image"));
+        let artifact_dir = env_path("ARTIFACT_DIR").unwrap_or_else(|| output_dir.join("artifacts"));
+        let image_dir = env_path("IMAGE_DIR").unwrap_or_else(|| output_dir.join("image"));
         let data_image_dir =
-            env_path("DATA_IMAGE_DIR").unwrap_or_else(|| build_dir.join("data-image"));
+            env_path("DATA_IMAGE_DIR").unwrap_or_else(|| output_dir.join("data-image"));
         let system_disk_image =
-            env_path("SYSTEM_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-system.img"));
+            env_path("SYSTEM_DISK_IMAGE").unwrap_or_else(|| output_dir.join("rustos-system.img"));
         let esp_disk_image =
-            env_path("ESP_DISK_IMAGE").unwrap_or_else(|| build_dir.join("rustos-esp.img"));
-        let ch_artifact_dir = artifact_dir.join("cloud-hypervisor/55.0");
+            env_path("ESP_DISK_IMAGE").unwrap_or_else(|| output_dir.join("rustos-esp.img"));
+        let ch_artifact_dir = build_dir.join("artifacts/cloud-hypervisor/55.0");
         let cloud_hypervisor_bin = env_path("KVM_CLOUD_HYPERVISOR_BIN")
             .unwrap_or_else(|| ch_artifact_dir.join("cloud-hypervisor"));
         let cloud_hypervisor_firmware = env_path("KVM_CLOUD_HYPERVISOR_FIRMWARE")
@@ -127,6 +150,8 @@ impl Config {
         let storage_epoch_signing_key = env_path("RUSTOS_STORAGE_EPOCH_SIGNING_KEY")
             .unwrap_or_else(|| build_dir.join("dev-storage-epoch-ed25519.key"));
         Ok(Self {
+            profile,
+            project_config_path,
             project,
             image_asset_overlay_dir: env_path("IMAGE_ASSET_OVERLAY_DIR")
                 .unwrap_or_else(|| assets_dir.join("image")),
@@ -216,13 +241,59 @@ impl Config {
     }
 }
 
+fn parse_rustos_profile(raw: Option<String>) -> Result<Option<String>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed {
+        "release" | "debug" | "fuzz" => Ok(Some(trimmed.to_owned())),
+        other => bail!("invalid RUSTOS_PROFILE={other:?}: expected release, debug, or fuzz"),
+    }
+}
+
 pub(crate) fn check(config: &Config) -> Result<()> {
     let _ = effective_config_toml(&config.project);
-    eprintln!("xtask: config ok ({})", config.project.source.label());
+    let profile = config.profile.as_deref().unwrap_or("default");
+    eprintln!(
+        "xtask: config ok (profile={profile}, {})",
+        config.project.source.label()
+    );
     Ok(())
 }
 
 pub(crate) fn show(config: &Config) -> Result<()> {
+    let profile = config.profile.as_deref().unwrap_or("default");
+    println!("# profile: {profile}");
+    println!("# target_dir: {}", config.cargo_target_dir.display());
+    println!("# artifact_dir: {}", config.artifact_dir.display());
+    println!("# image_dir: {}", config.image_dir.display());
+    println!(
+        "# system_disk_image: {}",
+        config.system_disk_image.display()
+    );
     print!("{}", effective_config_toml(&config.project));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rustos_profile;
+
+    #[test]
+    fn parse_rustos_profile_accepts_three_tiers_and_empty() {
+        assert_eq!(parse_rustos_profile(None).unwrap(), None);
+        assert_eq!(parse_rustos_profile(Some(String::new())).unwrap(), None);
+        assert_eq!(parse_rustos_profile(Some("  ".into())).unwrap(), None);
+        for name in ["release", "debug", "fuzz"] {
+            assert_eq!(
+                parse_rustos_profile(Some(name.into())).unwrap().as_deref(),
+                Some(name)
+            );
+        }
+        assert!(parse_rustos_profile(Some("nightly".into())).is_err());
+    }
 }

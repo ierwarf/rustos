@@ -141,8 +141,11 @@ pub use crate::user::local_wait::{
     LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWake,
 };
 pub use crate::user::kcov::{
-    KCOV_DISABLE, KCOV_ENABLE, KCOV_INIT_TRACE64, KCOV_MAX_ENTRIES, KCOV_TRACE_PC, KcovError,
-    KcovHandle, detach_current_task as detach_current_kcov,
+    KCOV_DISABLE, KCOV_ENABLE, KCOV_INIT_TRACE64, KCOV_MAX_ENTRIES, KCOV_TRACE_CMP, KCOV_TRACE_PC,
+    KcovError, KcovHandle, attach_proxy_for_ipc as attach_proxy_kcov_for_ipc,
+    detach_current_task as detach_current_kcov,
+    detach_proxy_current_task as detach_proxy_kcov_current_task,
+    submit_user_trace as submit_user_kcov_trace,
 };
 pub use crate::user::memfd::{MemfdError, MemfdHandle, MemfdMappingHold, ProcSnapshotInfo};
 pub use crate::user::pipe::{

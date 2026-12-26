@@ -106,6 +106,9 @@ pub(super) unsafe fn receive(
     }
     let result =
         unsafe { ipc_register_syscall(SYS_RUSTOS_IPC_REGISTER_RECV, endpoint, 0, [0; 2], 0) };
+    if result.status >= 0 {
+        crate::kcov::reset_local();
+    }
     Some(unsafe { receive_result(result, request, reply, pid, tid) })
 }
 
@@ -129,6 +132,7 @@ pub(super) unsafe fn reply_receive(
         return None;
     }
     let payload = unsafe { words(response, response_len) }?;
+    crate::kcov::flush_to_kernel();
     let result = unsafe {
         ipc_register_syscall(
             SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
@@ -138,6 +142,9 @@ pub(super) unsafe fn reply_receive(
             reply_cap,
         )
     };
+    if result.status >= 0 {
+        crate::kcov::reset_local();
+    }
     Some(unsafe { receive_result(result, request, reply, pid, tid) })
 }
 

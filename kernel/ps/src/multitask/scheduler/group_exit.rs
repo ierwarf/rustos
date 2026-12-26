@@ -138,6 +138,46 @@ fn request_member_owner(slot: usize) {
     let _ = target;
 }
 
+/// Exact wait cause captured inside `quiesce_siblings_step` while IRQs are
+/// still masked, so a member that finishes draining before the post-timeout
+/// diagnostic scan cannot mask why the step returned `Ok(false)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::multitask) struct QuiesceWaitSnapshot {
+    pub(in crate::multitask) reason: &'static str,
+    pub(in crate::multitask) slot: usize,
+    pub(in crate::multitask) tid: u64,
+    pub(in crate::multitask) row_stopped: bool,
+    pub(in crate::multitask) retired: bool,
+    pub(in crate::multitask) has_exec_owner: bool,
+    pub(in crate::multitask) exec_count: u32,
+    pub(in crate::multitask) frozen: bool,
+    pub(in crate::multitask) deferred: bool,
+}
+
+/// Bounded scalar telemetry collected across `quiesce_process_siblings_off_cpu`
+/// iterations without locking or allocating.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::multitask) struct QuiesceStepStats {
+    pub(in crate::multitask) joins_pending_hits: u64,
+    pub(in crate::multitask) pin_none_hits: u64,
+    pub(in crate::multitask) last_wait: Option<QuiesceWaitSnapshot>,
+}
+
+impl QuiesceStepStats {
+    fn record_wait(&mut self, wait: QuiesceWaitSnapshot) {
+        self.last_wait = Some(wait);
+    }
+}
+
+fn check_member_drained(slot: usize) -> (bool, bool, u32, bool, bool) {
+    let has_exec_owner = crate::multitask::cpu_local::task_execution_owner(slot).is_some();
+    let exec_count = identity::execution::count(slot);
+    let frozen = outgoing_image::frozen(slot);
+    let deferred = retirement_cleanup::deferred(slot).is_some();
+    let drained = !has_exec_owner && exec_count == 0 && !frozen && !deferred;
+    (drained, has_exec_owner, exec_count, frozen, deferred)
+}
+
 /// One non-allocating step of the exact off-CPU and borrower-drained sibling
 /// quiesce barrier. Returns:
 /// - `Ok(true)` when every non-`exclude` member is logically stopped AND
@@ -151,6 +191,7 @@ pub(in crate::multitask) fn quiesce_siblings_step(
     handle: crate::multitask::process_table::ProcessHandle,
     exclude: Option<(usize, u64)>,
     members: &mut alloc::vec::Vec<((usize, u64), bool)>,
+    stats: &mut QuiesceStepStats,
 ) -> Result<bool, usize> {
     assert!(
         scope.is_masked(),
@@ -179,24 +220,58 @@ pub(in crate::multitask) fn quiesce_siblings_step(
         Err(needed) => return Err(needed),
     };
     if joins_pending {
+        stats.joins_pending_hits = stats.joins_pending_hits.saturating_add(1);
+        stats.record_wait(QuiesceWaitSnapshot {
+            reason: "joins-pending",
+            slot: 0,
+            tid: 0,
+            row_stopped: false,
+            retired: false,
+            has_exec_owner: false,
+            exec_count: 0,
+            frozen: false,
+            deferred: false,
+        });
         return Ok(false);
     }
     let mut waiting = false;
     for &((slot, id), row_stopped) in members.iter() {
         if stack_resources::task_start::read(slot).map(|s| s.id) != Some(id) {
-            if stack_resources::task_start::read(slot).is_none()
-                && (crate::multitask::cpu_local::task_execution_owner(slot).is_some()
-                    || identity::execution::count(slot) != 0
-                    || outgoing_image::frozen(slot)
-                    || retirement_cleanup::deferred(slot).is_some())
-            {
-                waiting = true;
-                request_member_owner(slot);
+            if stack_resources::task_start::read(slot).is_none() {
+                let (drained, has_exec_owner, exec_count, frozen, deferred) =
+                    check_member_drained(slot);
+                if !drained {
+                    waiting = true;
+                    stats.record_wait(QuiesceWaitSnapshot {
+                        reason: "start-cleared-draining",
+                        slot,
+                        tid: id,
+                        row_stopped,
+                        retired: identity::lifecycle(slot).retired,
+                        has_exec_owner,
+                        exec_count,
+                        frozen,
+                        deferred,
+                    });
+                    request_member_owner(slot);
+                }
             }
             continue;
         }
         let Some(context) = stack_resources::context::read(slot) else {
+            let (_, has_exec_owner, exec_count, frozen, deferred) = check_member_drained(slot);
             waiting = true;
+            stats.record_wait(QuiesceWaitSnapshot {
+                reason: "no-context",
+                slot,
+                tid: id,
+                row_stopped,
+                retired: identity::lifecycle(slot).retired,
+                has_exec_owner,
+                exec_count,
+                frozen,
+                deferred,
+            });
             request_member_owner(slot);
             continue;
         };
@@ -207,8 +282,8 @@ pub(in crate::multitask) fn quiesce_siblings_step(
         }
         let logically_stopped = row_stopped || identity::terminal_retired_matches(slot, id);
         if !logically_stopped {
-            waiting = true;
             if exclude.is_some() {
+                let mut pin_none = false;
                 if let Some(pin) = identity::execution::pin_donation(slot, id) {
                     let producer =
                         terminal_quarantine::begin(slot, Some(id), TaskRetireReason::Exited, false);
@@ -223,22 +298,110 @@ pub(in crate::multitask) fn quiesce_siblings_step(
                             );
                         }
                     }
+                } else {
+                    pin_none = true;
                 }
+                // Re-evaluate after our own stop attempt so retiring the final
+                // sibling completes in this step instead of returning Ok(false)
+                // (which could trigger a spurious TimedOut with stuck=0).
+                let start_now = stack_resources::task_start::read(slot).map(|s| s.id);
+                let (drained, has_exec_owner, exec_count, frozen, deferred) =
+                    check_member_drained(slot);
+                if start_now != Some(id) {
+                    if start_now.is_none() && !drained {
+                        waiting = true;
+                        stats.record_wait(QuiesceWaitSnapshot {
+                            reason: "start-cleared-draining",
+                            slot,
+                            tid: id,
+                            row_stopped,
+                            retired: identity::lifecycle(slot).retired,
+                            has_exec_owner,
+                            exec_count,
+                            frozen,
+                            deferred,
+                        });
+                        request_member_owner(slot);
+                    }
+                    continue;
+                }
+                let stopped_now = row_stopped || identity::terminal_retired_matches(slot, id);
+                if stopped_now && drained {
+                    continue;
+                }
+                let reason = if !stopped_now {
+                    if pin_none {
+                        stats.pin_none_hits = stats.pin_none_hits.saturating_add(1);
+                        "not-stopped-pin-none"
+                    } else if deferred {
+                        "not-stopped-deferred"
+                    } else {
+                        "not-stopped"
+                    }
+                } else {
+                    "still-draining"
+                };
+                waiting = true;
+                stats.record_wait(QuiesceWaitSnapshot {
+                    reason,
+                    slot,
+                    tid: id,
+                    row_stopped,
+                    retired: identity::lifecycle(slot).retired,
+                    has_exec_owner,
+                    exec_count,
+                    frozen,
+                    deferred,
+                });
+                request_member_owner(slot);
+                continue;
             }
+            let (_, has_exec_owner, exec_count, frozen, deferred) = check_member_drained(slot);
+            waiting = true;
+            stats.record_wait(QuiesceWaitSnapshot {
+                reason: "not-stopped",
+                slot,
+                tid: id,
+                row_stopped,
+                retired,
+                has_exec_owner,
+                exec_count,
+                frozen,
+                deferred,
+            });
             request_member_owner(slot);
             continue;
         }
-        let off_cpu_and_drained =
-            crate::multitask::cpu_local::task_execution_owner(slot).is_none()
-                && identity::execution::count(slot) == 0
-                && !outgoing_image::frozen(slot)
-                && retirement_cleanup::deferred(slot).is_none();
+        let (off_cpu_and_drained, has_exec_owner, exec_count, frozen, deferred) =
+            check_member_drained(slot);
         if !off_cpu_and_drained {
             waiting = true;
+            stats.record_wait(QuiesceWaitSnapshot {
+                reason: "still-draining",
+                slot,
+                tid: id,
+                row_stopped,
+                retired,
+                has_exec_owner,
+                exec_count,
+                frozen,
+                deferred,
+            });
             request_member_owner(slot);
         }
     }
     Ok(!waiting)
+}
+
+/// Loop timing and last in-scope wait cause emitted on sibling quiesce timeout.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::multitask) struct QuiesceLoopDiagnostics {
+    pub(in crate::multitask) iters: u64,
+    pub(in crate::multitask) elapsed_ms: u64,
+    pub(in crate::multitask) max_step_ms: u64,
+    pub(in crate::multitask) max_wait_ms: u64,
+    pub(in crate::multitask) yield_ms: u64,
+    pub(in crate::multitask) stats: QuiesceStepStats,
 }
 
 /// Emits a bounded, lock-free diagnostic summary for up to 4 unquiesced
@@ -248,6 +411,7 @@ pub(in crate::multitask) fn report_unquiesced_siblings(
     handle: crate::multitask::process_table::ProcessHandle,
     exclude: Option<(usize, u64)>,
     members: &[((usize, u64), bool)],
+    diag: &QuiesceLoopDiagnostics,
 ) {
     let mut reported = 0usize;
     let mut stuck_total = 0usize;
@@ -315,10 +479,32 @@ pub(in crate::multitask) fn report_unquiesced_siblings(
         );
         crate::debug::write_debugcon_only_line(line.as_bytes());
     }
+    let last_wait_text = match diag.stats.last_wait {
+        Some(w) => alloc::format!(
+            "{}:tid={}:slot={}:rs={}:ret={}:own={}:ec={}:frz={}:def={}",
+            w.reason,
+            w.tid,
+            w.slot,
+            u8::from(w.row_stopped),
+            u8::from(w.retired),
+            u8::from(w.has_exec_owner),
+            w.exec_count,
+            u8::from(w.frozen),
+            u8::from(w.deferred),
+        ),
+        None => alloc::string::String::from("none"),
+    };
     let summary = alloc::format!(
-        "sibling-quiesce-summary pid={process_id} members={} stuck={stuck_total} reported={reported} exclude={:?}",
+        "sibling-quiesce-summary pid={process_id} members={} stuck={stuck_total} reported={reported} exclude={:?} iters={} elapsed_ms={} max_step_ms={} max_wait_ms={} yield_ms={} joins_hits={} pin_none_hits={} last_wait={last_wait_text}",
         members.len(),
         exclude,
+        diag.iters,
+        diag.elapsed_ms,
+        diag.max_step_ms,
+        diag.max_wait_ms,
+        diag.yield_ms,
+        diag.stats.joins_pending_hits,
+        diag.stats.pin_none_hits,
     );
     crate::debug::write_debugcon_only_line(summary.as_bytes());
 }

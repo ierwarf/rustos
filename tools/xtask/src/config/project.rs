@@ -27,6 +27,7 @@ const DEFAULT_KERNEL_EMBED_BITCODE: bool = false;
 const DEFAULT_KERNEL_PANIC: &str = "abort";
 const DEFAULT_KERNEL_RELOCATION_MODEL: &str = "pic";
 const DEFAULT_KERNEL_STRIP: &str = "none";
+const DEFAULT_KERNEL_KCOV: bool = false;
 
 const PROJECT_CONFIG_ENV: &str = "RUSTOS_CONFIG";
 
@@ -52,6 +53,13 @@ pub(crate) enum ProjectConfigSource {
 }
 
 impl ProjectConfigSource {
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::BuiltInDefaults => None,
+            Self::Canonical(path) | Self::Override(path) => Some(path.as_path()),
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         match self {
             Self::BuiltInDefaults => String::from("internal defaults"),
@@ -151,6 +159,7 @@ pub(crate) struct KernelBuildConfig {
     pub(crate) panic: String,
     pub(crate) relocation_model: String,
     pub(crate) strip: String,
+    pub(crate) kcov: bool,
     pub(crate) extra_rustflags: Vec<String>,
 }
 
@@ -169,6 +178,7 @@ impl Default for KernelBuildConfig {
             panic: String::from(DEFAULT_KERNEL_PANIC),
             relocation_model: String::from(DEFAULT_KERNEL_RELOCATION_MODEL),
             strip: String::from(DEFAULT_KERNEL_STRIP),
+            kcov: DEFAULT_KERNEL_KCOV,
             extra_rustflags: Vec::new(),
         }
     }
@@ -274,6 +284,7 @@ struct KernelBuildConfigFile {
     panic: Option<String>,
     relocation_model: Option<String>,
     strip: Option<String>,
+    kcov: Option<bool>,
     extra_rustflags: Option<Vec<String>>,
 }
 
@@ -331,8 +342,11 @@ struct LockTelemetryConfigFile {
     warn_hold_cycles: Option<u64>,
 }
 
-pub(crate) fn load_project_config(root_dir: &Path) -> Result<ProjectConfig> {
-    let (mut config, source) = load_project_config_file(root_dir)?;
+pub(crate) fn load_project_config_with_default(
+    root_dir: &Path,
+    default_path: &Path,
+) -> Result<ProjectConfig> {
+    let (mut config, source) = load_project_config_file(root_dir, default_path)?;
     apply_env_overrides(&mut config.kernel.build)?;
     apply_fault_env_overrides(&mut config.fault_injection)?;
     apply_fuzzing_env_overrides(&mut config.fuzzing)?;
@@ -360,7 +374,10 @@ pub(crate) fn load_project_config(root_dir: &Path) -> Result<ProjectConfig> {
     })
 }
 
-fn load_project_config_file(root_dir: &Path) -> Result<(ProjectConfig, ProjectConfigSource)> {
+fn load_project_config_file(
+    root_dir: &Path,
+    default_path: &Path,
+) -> Result<(ProjectConfig, ProjectConfigSource)> {
     let (canonical_path, overridden) = if let Some(path) = env_path(PROJECT_CONFIG_ENV) {
         let resolved = if path.is_relative() && !path.is_file() {
             root_dir.join(&path)
@@ -372,7 +389,7 @@ fn load_project_config_file(root_dir: &Path) -> Result<(ProjectConfig, ProjectCo
         }
         (resolved, true)
     } else {
-        (root_dir.join("config/rustos.toml"), false)
+        (default_path.to_path_buf(), false)
     };
     if canonical_path.is_file() {
         let parsed = parse_project_config(&canonical_path)?;
@@ -451,6 +468,9 @@ fn project_from_file(file: ProjectConfigFile) -> ProjectConfig {
     }
     if let Some(value) = build.strip {
         config.kernel.build.strip = value;
+    }
+    if let Some(value) = build.kcov {
+        config.kernel.build.kcov = value;
     }
     if let Some(value) = build.extra_rustflags {
         config.kernel.build.extra_rustflags = value;
@@ -558,6 +578,9 @@ fn apply_env_overrides(build: &mut KernelBuildConfig) -> Result<()> {
     }
     if let Some(value) = env_string("RUSTOS_KERNEL_STRIP") {
         build.strip = value;
+    }
+    if let Some(value) = env_string("RUSTOS_KCOV") {
+        build.kcov = parse_bool_env("RUSTOS_KCOV", &value)?;
     }
     if let Some(value) = env_string("RUSTOS_KERNEL_EXTRA_RUSTFLAGS") {
         build.extra_rustflags = split_whitespace_owned(&value);
@@ -814,7 +837,7 @@ pub(crate) fn effective_config_toml(config: &ProjectConfig) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "# source: {}\n[kernel.build]\ncodegen_units = {}\nopt_level = {:?}\noverflow_checks = {}\ndebug_assertions = {}\nlto = {:?}\nforce_frame_pointers = {}\nincremental = {}\ndebuginfo = {:?}\nembed_bitcode = {}\npanic = {:?}\nrelocation_model = {:?}\nstrip = {:?}\nextra_rustflags = [{}]\n\n[fault_injection]\nenabled = {}\nrules = [{}]\n\n[fuzzing]\nenabled = {}\nfd_transfer_stress = {}\nstartup_delay_ms = {}\n\n[lock_telemetry]\nenabled = {}\nphase_profile = {}\nwarn_wait_cycles = {}\nwarn_hold_cycles = {}\n\n[scheduler_telemetry]\nphase_profile = {}\n\n[syscall_telemetry]\nphase_profile = {}\n\n[ipc_telemetry]\nphase_profile = {}\n\n[lifecycle_telemetry]\nphase_profile = {}\n\n[usermem_telemetry]\nphase_profile = {}\n",
+        "# source: {}\n[kernel.build]\ncodegen_units = {}\nopt_level = {:?}\noverflow_checks = {}\ndebug_assertions = {}\nlto = {:?}\nforce_frame_pointers = {}\nincremental = {}\ndebuginfo = {:?}\nembed_bitcode = {}\npanic = {:?}\nrelocation_model = {:?}\nstrip = {:?}\nkcov = {}\nextra_rustflags = [{}]\n\n[fault_injection]\nenabled = {}\nrules = [{}]\n\n[fuzzing]\nenabled = {}\nfd_transfer_stress = {}\nstartup_delay_ms = {}\n\n[lock_telemetry]\nenabled = {}\nphase_profile = {}\nwarn_wait_cycles = {}\nwarn_hold_cycles = {}\n\n[scheduler_telemetry]\nphase_profile = {}\n\n[syscall_telemetry]\nphase_profile = {}\n\n[ipc_telemetry]\nphase_profile = {}\n\n[lifecycle_telemetry]\nphase_profile = {}\n\n[usermem_telemetry]\nphase_profile = {}\n",
         config.source.label(),
         build.codegen_units,
         build.opt_level,
@@ -828,6 +851,7 @@ pub(crate) fn effective_config_toml(config: &ProjectConfig) -> String {
         build.panic,
         build.relocation_model,
         build.strip,
+        build.kcov,
         extra,
         fault.enabled,
         fault_rules,
@@ -1054,6 +1078,50 @@ mod tests {
             ]
         );
         validate_fault_injection(&fault).unwrap();
+    }
+
+    #[test]
+    fn shipped_three_tier_presets_match_expected_contracts() {
+        let presets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/presets");
+
+        let release_path = presets_dir.join("release.toml");
+        let release_text = fs_err::read_to_string(&release_path).unwrap();
+        let release_cfg = parse_project_config(&release_path).unwrap();
+        let release_log = super::build_log_cfg::parse_logging_toml(&release_text);
+        assert!(!release_log.enabled);
+        assert_eq!(release_cfg.kernel.build.opt_level, "3");
+        assert!(!release_cfg.kernel.build.overflow_checks);
+        assert!(!release_cfg.kernel.build.debug_assertions);
+        assert!(!release_cfg.kernel.build.force_frame_pointers);
+        assert_eq!(release_cfg.kernel.build.debuginfo, "0");
+        assert_eq!(release_cfg.kernel.build.strip, "debuginfo");
+        assert!(!release_cfg.kernel.build.kcov);
+
+        let debug_path = presets_dir.join("debug.toml");
+        let debug_text = fs_err::read_to_string(&debug_path).unwrap();
+        let debug_cfg = parse_project_config(&debug_path).unwrap();
+        let debug_log = super::build_log_cfg::parse_logging_toml(&debug_text);
+        assert!(debug_log.enabled);
+        assert_eq!(debug_cfg.kernel.build.opt_level, "2");
+        assert!(debug_cfg.kernel.build.overflow_checks);
+        assert!(!debug_cfg.kernel.build.debug_assertions);
+        assert!(debug_cfg.kernel.build.force_frame_pointers);
+        assert_eq!(debug_cfg.kernel.build.debuginfo, "1");
+        assert_eq!(debug_cfg.kernel.build.strip, "none");
+        assert!(!debug_cfg.kernel.build.kcov);
+
+        let fuzz_path = presets_dir.join("fuzz.toml");
+        let fuzz_text = fs_err::read_to_string(&fuzz_path).unwrap();
+        let fuzz_cfg = parse_project_config(&fuzz_path).unwrap();
+        let fuzz_log = super::build_log_cfg::parse_logging_toml(&fuzz_text);
+        assert!(fuzz_log.enabled);
+        assert_eq!(fuzz_cfg.kernel.build.opt_level, "2");
+        assert!(fuzz_cfg.kernel.build.overflow_checks);
+        assert!(fuzz_cfg.kernel.build.debug_assertions);
+        assert!(fuzz_cfg.kernel.build.force_frame_pointers);
+        assert_eq!(fuzz_cfg.kernel.build.debuginfo, "1");
+        assert_eq!(fuzz_cfg.kernel.build.strip, "none");
+        assert!(fuzz_cfg.kernel.build.kcov);
     }
 
     #[test]

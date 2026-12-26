@@ -14,7 +14,50 @@
 use super::*;
 use kernel_ps::api::{
     KCOV_DISABLE, KCOV_ENABLE, KCOV_INIT_TRACE64, KcovError, KcovHandle, detach_current_kcov,
+    submit_user_kcov_trace,
 };
+
+const KCOV_SUBMIT_MAX_ENTRIES: u64 = 512;
+
+/// Handles `SYS_RUSTOS_KCOV_SUBMIT(mode, ptr, count)` for static-PIE Ring 3
+/// services compiled with `RUSTOS_KCOV=1`.
+pub fn syscall_rustos_kcov_submit(mode: u64, ptr: u64, count: u64) -> u64 {
+    #[cfg(not(rustos_kcov))]
+    {
+        let _ = (mode, ptr, count);
+        linux_errno(LINUX_ENOSYS)
+    }
+    #[cfg(rustos_kcov)]
+    {
+        if count == 0 {
+            return 0;
+        }
+        if count > KCOV_SUBMIT_MAX_ENTRIES || ptr == 0 {
+            return linux_errno(LINUX_EINVAL);
+        }
+        let n = count as usize;
+        let byte_len = n * core::mem::size_of::<u64>();
+        let mut raw = [0u8; KCOV_SUBMIT_MAX_ENTRIES as usize * 8];
+        if usermem::copy_from_current_user_exact(ptr, &mut raw[..byte_len]).is_err() {
+            return linux_errno(LINUX_EFAULT);
+        }
+        let mut pcs = [0u64; KCOV_SUBMIT_MAX_ENTRIES as usize];
+        for i in 0..n {
+            let off = i * 8;
+            pcs[i] = u64::from_ne_bytes([
+                raw[off],
+                raw[off + 1],
+                raw[off + 2],
+                raw[off + 3],
+                raw[off + 4],
+                raw[off + 5],
+                raw[off + 6],
+                raw[off + 7],
+            ]);
+        }
+        submit_user_kcov_trace(mode, &pcs[..n]) as u64
+    }
+}
 
 pub const KCOV_PATH: &str = "/sys/kernel/debug/kcov";
 

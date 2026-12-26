@@ -35,12 +35,33 @@ pub const LOG_LEVELS: [(&str, u8); 6] = [
     ("fatal", LOG_LEVEL_FATAL),
 ];
 
+fn resolve_project_config_path_quiet(default_path: &std::path::Path) -> std::path::PathBuf {
+    match std::env::var_os("RUSTOS_CONFIG") {
+        Some(value) if !value.is_empty() => {
+            let path = std::path::PathBuf::from(value);
+            if path.is_absolute() || path.is_file() {
+                path
+            } else {
+                // `default_path` is `<repo_root>/config/rustos.toml`.
+                match default_path.parent().and_then(std::path::Path::parent) {
+                    Some(root) => root.join(path),
+                    None => path,
+                }
+            }
+        }
+        _ => default_path.to_path_buf(),
+    }
+}
+
 pub fn emit_project_config_rerun(config_path: &std::path::Path) {
-    println!("cargo:rerun-if-changed={}", config_path.display());
+    println!("cargo:rerun-if-env-changed=RUSTOS_CONFIG");
+    let resolved = resolve_project_config_path_quiet(config_path);
+    println!("cargo:rerun-if-changed={}", resolved.display());
 }
 
 pub fn read_project_config(config_path: &std::path::Path) -> std::io::Result<String> {
-    std::fs::read_to_string(config_path)
+    let resolved = resolve_project_config_path_quiet(config_path);
+    std::fs::read_to_string(resolved)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

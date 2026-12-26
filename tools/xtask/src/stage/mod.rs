@@ -279,7 +279,11 @@ fn write_early_system_image(config: &Config) -> Result<()> {
         EARLY_SYSTEM_BOOTSTRAP_PATHS,
         signing_key.verifying_key().to_bytes(),
     )?;
-    let work_dir = config.build_dir.join("early-system");
+    let work_dir = config
+        .image_dir
+        .parent()
+        .unwrap_or(&config.build_dir)
+        .join("early-system");
     fs::create_dir_all(&work_dir)?;
     let image_path = work_dir.join("early-system.img");
     let signature_path = work_dir.join("early-system.img.sig");

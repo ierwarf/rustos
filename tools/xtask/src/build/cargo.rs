@@ -62,6 +62,7 @@ pub(crate) fn apply_kernel_cargo_env<'a>(
     apply_owned_target_rustflags(command, &kernel_rustflags_env(config));
     command
         .env("CARGO_TARGET_DIR", &config.cargo_target_dir)
+        .env("RUSTOS_CONFIG", &config.project_config_path)
         .env(
             "RUSTOS_LOCK_TELEMETRY",
             config.project.lock_telemetry.enabled.to_string(),
@@ -147,9 +148,9 @@ mod tests {
 pub(crate) fn kernel_rustflags_env(config: &Config) -> String {
     let inherited = env::var("RUSTFLAGS").unwrap_or_default();
     let mut flags = config.project.kernel.build.rustflags(&inherited);
-    if matches!(env::var("RUSTOS_KCOV").as_deref(), Ok("1" | "true")) {
+    if config.project.kernel.build.kcov {
         flags.push_str(
-            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
+            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc -C llvm-args=-sanitizer-coverage-trace-compares",
         );
     }
     flags

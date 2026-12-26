@@ -208,7 +208,12 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
     let start = crate::arch::clock::monotonic_nanos();
     let deadline = start.saturating_add(GROUP_EXIT_DEADLOCK_NS);
     let mut yielded = false;
+    let mut diag = super::super::scheduler::group_exit::QuiesceLoopDiagnostics::default();
+    let mut max_step_ns = 0_u64;
+    let mut max_wait_ns = 0_u64;
     loop {
+        diag.iters = diag.iters.saturating_add(1);
+        let step_start = crate::arch::clock::monotonic_nanos();
         let step = {
             let mut scope = nucleus_core::util::lockdep::DispatchPreemption::enter();
             scope.mask_irqs();
@@ -217,12 +222,15 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
                 handle,
                 exclude,
                 &mut members,
+                &mut diag.stats,
             );
             drop(scope);
             #[cfg(not(test))]
             crate::multitask::irq::flush_deferred_target_reschedules();
             result
         };
+        let now = crate::arch::clock::monotonic_nanos();
+        max_step_ns = max_step_ns.max(now.saturating_sub(step_start));
         match step {
             Ok(true) => {
                 #[cfg(rustos_kcov)]
@@ -237,13 +245,16 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
                 continue;
             }
         }
-        let now = crate::arch::clock::monotonic_nanos();
         if now >= deadline {
+            diag.elapsed_ms = now.saturating_sub(start) / 1_000_000;
+            diag.max_step_ms = max_step_ns / 1_000_000;
+            diag.max_wait_ms = max_wait_ns / 1_000_000;
             super::super::scheduler::group_exit::report_unquiesced_siblings(
                 process_id,
                 handle,
                 exclude,
                 &members,
+                &diag,
             );
             crate::debug::record_milestone(
                 crate::debug::LogCategory::Process,
@@ -255,15 +266,22 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
         }
         if !yielded {
             yielded = true;
+            let yield_start = crate::arch::clock::monotonic_nanos();
             super::super::yield_now();
+            diag.yield_ms =
+                crate::arch::clock::monotonic_nanos().saturating_sub(yield_start) / 1_000_000;
             continue;
         }
         let step_deadline = deadline.min(now.saturating_add(1_000_000));
+        let wait_start = crate::arch::clock::monotonic_nanos();
         let _: Option<()> = super::super::resource_wait::wait_for_resource(
             super::super::resource_wait::RES_SIBLING_EXIT,
             step_deadline,
             || {},
             || None,
+        );
+        max_wait_ns = max_wait_ns.max(
+            crate::arch::clock::monotonic_nanos().saturating_sub(wait_start),
         );
     }
 }

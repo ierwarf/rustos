@@ -12,6 +12,7 @@ pub mod allocator;
 pub mod completion_wait;
 mod slot_pool;
 pub mod ipc;
+pub mod kcov;
 pub mod notify_wait;
 pub mod pager;
 pub mod park_mutex;
@@ -141,6 +142,7 @@ macro_rules! entry {
 
         #[no_mangle]
         pub unsafe extern "C" fn __rustos_svc_rt_start(stack_ptr: *const u64) -> ! {
+            $crate::kcov::init_tag(env!("CARGO_PKG_NAME"));
             let main_fn: fn() = $main;
             $crate::__runtime_entry(stack_ptr, main_fn)
         }

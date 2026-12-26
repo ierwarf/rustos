@@ -427,6 +427,8 @@ pub(in crate::user::syscall::linux) fn recv_with_sender_blocking_prepared_inner<
         match received {
             Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Fast(received)) => {
                 note_fast_ipc(IpcFastCounter::ReceiverTaken);
+                #[cfg(rustos_kcov)]
+                kernel_ps::api::attach_proxy_kcov_for_ipc(received.caller_task_id, task_id);
                 let write_mark = charge_server_phase(IpcServerPhase::RecvTake, take_mark);
                 let result = destination
                     .write_fast(received)
@@ -799,6 +801,8 @@ fn recv_endpoint_once_inner(
     {
         Ok(EndpointReceive::Fast(received)) => {
             note_fast_ipc(IpcFastCounter::ReceiverTaken);
+            #[cfg(rustos_kcov)]
+            kernel_ps::api::attach_proxy_kcov_for_ipc(received.caller_task_id, receiver_task_id);
             outputs.write_fast(received)
         }
         Ok(EndpointReceive::Queued((reply, request, _handles, caller_task_id))) => {

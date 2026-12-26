@@ -1,36 +1,43 @@
 //! Kernel code-coverage (KCOV) lock-free trace runtime.
 //!
 //! - **Owner:** `nucleus-core` owns the per-CPU active trace slot table and the
-//!   `__sanitizer_cov_trace_pc` entry stub; `kernel-ps` owns `KcovHandle` and
-//!   the backing `MemfdHandle` frames.
+//!   `__sanitizer_cov_trace_{pc,cmp*,const_cmp*,switch}` entry stubs;
+//!   `kernel-ps` owns `KcovHandle` and the backing `MemfdHandle` frames.
 //! - **Boundary:** `KcovBufferView` holds immutable higher-half direct-map page
-//!   pointers for a sealed `MemfdHandle`. Userspace may read all pages and
-//!   write page 0's count word; the kernel never dereferences user pointers.
+//!   pointers for a sealed `MemfdHandle` plus the active mode (`TRACE_PC` or
+//!   `TRACE_CMP`). Userspace may read all pages and write page 0's count word;
+//!   the kernel never dereferences user pointers.
 //! - **Lifecycle:** `enable_on_cpu` publishes a view pointer; `deactivate_view`
 //!   clears every CPU referencing it and waits for `in_trace == 0` before the
 //!   backing memory can be freed.
-//! - **Concurrency:** `__sanitizer_cov_trace_pc` runs in `global_asm!` so LLVM
-//!   never instruments it, skips IRQ contexts (`irq_depth != 0`), and uses a
-//!   per-CPU `xchg` guard (`in_trace`) against re-entrancy and concurrent drop.
-//! - **Failure:** full buffers drop new PCs silently; early boot before
+//! - **Concurrency:** All sanitizer callbacks run in `global_asm!` so LLVM
+//!   never instruments them, skip IRQ contexts (`irq_depth != 0`), guard
+//!   re-entrancy with `pushfq; cli` + per-CPU `xchg` (`in_trace`), and honor
+//!   `mode` so PC traces never corrupt a CMP buffer or vice versa.
+//! - **Failure:** full buffers drop new entries silently; early boot before
 //!   `IA32_TSC_AUX` admission returns immediately.
 //! - **Forbidden:** no locks, no heap allocations, no Rust calls, and no
-//!   user-pointer dereferences inside `__sanitizer_cov_trace_pc`.
+//!   user-pointer dereferences inside `__sanitizer_cov_trace_*`.
 
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::util::lockdep::MAX_TRACKED_CPUS;
 
-/// Immutable descriptor of one initialized KCOV trace buffer.
+pub const KCOV_MODE_TRACE_PC: u64 = 0;
+pub const KCOV_MODE_TRACE_CMP: u64 = 1;
+
+/// Immutable page descriptor plus active mode of one initialized KCOV buffer.
 ///
-/// Layout is shared with `__sanitizer_cov_trace_pc` in `global_asm!`:
+/// Layout is shared with `__sanitizer_cov_trace_*` in `global_asm!`:
 /// - offset `0`: `pages_ptr` (`*const u64`, array of higher-half 4 KiB page VAs)
 /// - offset `8`: `max_entries` (total `u64` entries including slot `0` count)
+/// - offset `16`: `mode` (`0 = KCOV_MODE_TRACE_PC`, `1 = KCOV_MODE_TRACE_CMP`)
 #[repr(C)]
 pub struct KcovBufferView {
     pub pages_ptr: *const u64,
     pub max_entries: u64,
+    pub mode: AtomicU64,
 }
 
 // SAFETY: `pages_ptr` and `max_entries` are immutable after construction, and
@@ -68,6 +75,7 @@ const _: () = assert!(core::mem::offset_of!(KcovCpuSlot, in_trace) == 8);
 const _: () = assert!(core::mem::offset_of!(KcovCpuSlot, irq_depth) == 12);
 const _: () = assert!(core::mem::offset_of!(KcovBufferView, pages_ptr) == 0);
 const _: () = assert!(core::mem::offset_of!(KcovBufferView, max_entries) == 8);
+const _: () = assert!(core::mem::offset_of!(KcovBufferView, mode) == 16);
 
 #[unsafe(no_mangle)]
 pub static KCOV_GLOBAL_ENABLED: AtomicU32 = AtomicU32::new(0);
@@ -113,6 +121,8 @@ core::arch::global_asm!(
     "    mov r9, qword ptr [r8]",
     "    test r9, r9",
     "    jz 8f",
+    "    cmp qword ptr [r9 + 16], 0",
+    "    jne 8f",
     "    mov r10, qword ptr [r9]",
     "    mov r11, qword ptr [r9 + 8]",
     "    mov rax, qword ptr [r10]",
@@ -136,6 +146,330 @@ core::arch::global_asm!(
     "9:",
     "    ret",
     ".size __sanitizer_cov_trace_pc, . - __sanitizer_cov_trace_pc",
+    // Comparison callbacks (`KCOV_TRACE_CMP = 1`).
+    // ABI: type = (size_bits) | (is_const ? 1 : 0), where size_bits is
+    // 0 (1B), 2 (2B), 4 (4B), 6 (8B). Buffer layout:
+    //   u64[0] = ncomps, then ncomps records of [type, arg1, arg2, pc].
+    // All callbacks clobber only caller-saved rax,rcx,rdx,rsi,rdi,r8-r11.
+    ".globl __sanitizer_cov_trace_cmp1",
+    ".type __sanitizer_cov_trace_cmp1, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_cmp1:",
+    "    endbr64",
+    "    movzx rdi, dil",
+    "    movzx rsi, sil",
+    "    mov r11d, 0",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_cmp1, . - __sanitizer_cov_trace_cmp1",
+    ".globl __sanitizer_cov_trace_cmp2",
+    ".type __sanitizer_cov_trace_cmp2, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_cmp2:",
+    "    endbr64",
+    "    movzx rdi, di",
+    "    movzx rsi, si",
+    "    mov r11d, 2",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_cmp2, . - __sanitizer_cov_trace_cmp2",
+    ".globl __sanitizer_cov_trace_cmp4",
+    ".type __sanitizer_cov_trace_cmp4, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_cmp4:",
+    "    endbr64",
+    "    mov edi, edi",
+    "    mov esi, esi",
+    "    mov r11d, 4",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_cmp4, . - __sanitizer_cov_trace_cmp4",
+    ".globl __sanitizer_cov_trace_cmp8",
+    ".type __sanitizer_cov_trace_cmp8, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_cmp8:",
+    "    endbr64",
+    "    mov r11d, 6",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_cmp8, . - __sanitizer_cov_trace_cmp8",
+    ".globl __sanitizer_cov_trace_const_cmp1",
+    ".type __sanitizer_cov_trace_const_cmp1, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_const_cmp1:",
+    "    endbr64",
+    "    movzx rdi, dil",
+    "    movzx rsi, sil",
+    "    mov r11d, 1",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_const_cmp1, . - __sanitizer_cov_trace_const_cmp1",
+    ".globl __sanitizer_cov_trace_const_cmp2",
+    ".type __sanitizer_cov_trace_const_cmp2, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_const_cmp2:",
+    "    endbr64",
+    "    movzx rdi, di",
+    "    movzx rsi, si",
+    "    mov r11d, 3",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_const_cmp2, . - __sanitizer_cov_trace_const_cmp2",
+    ".globl __sanitizer_cov_trace_const_cmp4",
+    ".type __sanitizer_cov_trace_const_cmp4, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_const_cmp4:",
+    "    endbr64",
+    "    mov edi, edi",
+    "    mov esi, esi",
+    "    mov r11d, 5",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_const_cmp4, . - __sanitizer_cov_trace_const_cmp4",
+    ".globl __sanitizer_cov_trace_const_cmp8",
+    ".type __sanitizer_cov_trace_const_cmp8, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_const_cmp8:",
+    "    endbr64",
+    "    mov r11d, 7",
+    "    jmp .Lkcov_cmp_common",
+    ".size __sanitizer_cov_trace_const_cmp8, . - __sanitizer_cov_trace_const_cmp8",
+    ".align 16",
+    ".Lkcov_cmp_common:",
+    "    mov eax, dword ptr [rip + {global_en}]",
+    "    test eax, eax",
+    "    jz 9f",
+    "    mov eax, dword ptr [rip + {token_ready}]",
+    "    test eax, eax",
+    "    jz 9f",
+    "    cmp rdi, rsi",
+    "    je 9f",
+    "    test rdi, rdi",
+    "    jnz 1f",
+    "    test rsi, rsi",
+    "    jz 9f",
+    "    test r11d, 1",
+    "    jnz 9f",
+    "1:",
+    "    mov r10, qword ptr [rsp]",
+    "    pushfq",
+    "    cli",
+    "    rdtscp",
+    "    sub ecx, 1",
+    "    cmp ecx, {max_cpus}",
+    "    jae 7f",
+    "    lea r8, [rip + {slots}]",
+    "    mov eax, ecx",
+    "    shl rax, 6",
+    "    add r8, rax",
+    "    cmp dword ptr [r8 + 12], 0",
+    "    jne 7f",
+    "    mov eax, 1",
+    "    xchg eax, dword ptr [r8 + 8]",
+    "    test eax, eax",
+    "    jnz 7f",
+    "    push r8",
+    "    mov r9, qword ptr [r8]",
+    "    test r9, r9",
+    "    jz 8f",
+    "    cmp qword ptr [r9 + 16], 1",
+    "    jne 8f",
+    "    mov r8, qword ptr [r9]",
+    "    mov rcx, qword ptr [r9 + 8]",
+    "    cmp rcx, 5",
+    "    jb 8f",
+    "    sub rcx, 1",
+    "    shr rcx, 2",
+    "    mov rax, qword ptr [r8]",
+    "    mov rdx, qword ptr [rax]",
+    "    cmp rdx, rcx",
+    "    jae 8f",
+    "    lea r9, [rdx + 1]",
+    "    lea rcx, [rdx * 4 + 1]",
+    "    sub r10, qword ptr [rip + {slide}]",
+    // Write word 0: type (r11)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], r11",
+    "    add rcx, 1",
+    // Write word 1: arg1 (rdi)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], rdi",
+    "    add rcx, 1",
+    // Write word 2: arg2 (rsi)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], rsi",
+    "    add rcx, 1",
+    // Write word 3: pc (r10)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], r10",
+    // Publish incremented ncomps only after all 4 words are stored.
+    "    mov rax, qword ptr [r8]",
+    "    mov qword ptr [rax], r9",
+    "8:",
+    "    pop r8",
+    "    mov dword ptr [r8 + 8], 0",
+    "7:",
+    "    popfq",
+    "9:",
+    "    ret",
+    ".globl __sanitizer_cov_trace_switch",
+    ".type __sanitizer_cov_trace_switch, @function",
+    ".align 16",
+    "__sanitizer_cov_trace_switch:",
+    "    endbr64",
+    "    mov eax, dword ptr [rip + {global_en}]",
+    "    test eax, eax",
+    "    jz 9f",
+    "    mov eax, dword ptr [rip + {token_ready}]",
+    "    test eax, eax",
+    "    jz 9f",
+    "    test rsi, rsi",
+    "    jz 9f",
+    "    mov r9, qword ptr [rsi]",
+    "    test r9, r9",
+    "    jz 9f",
+    "    mov r10, qword ptr [rsi + 8]",
+    "    cmp r10, 8",
+    "    jne 2f",
+    "    mov r11d, 1",
+    "    movzx rdi, dil",
+    "    jmp 5f",
+    "2:",
+    "    cmp r10, 16",
+    "    jne 3f",
+    "    mov r11d, 3",
+    "    movzx rdi, di",
+    "    jmp 5f",
+    "3:",
+    "    cmp r10, 32",
+    "    jne 4f",
+    "    mov r11d, 5",
+    "    mov edi, edi",
+    "    jmp 5f",
+    "4:",
+    "    cmp r10, 64",
+    "    jne 9f",
+    "    mov r11d, 7",
+    "5:",
+    "    mov r10, qword ptr [rsp]",
+    "    pushfq",
+    "    cli",
+    "    rdtscp",
+    "    sub ecx, 1",
+    "    cmp ecx, {max_cpus}",
+    "    jae 7f",
+    "    lea r8, [rip + {slots}]",
+    "    mov eax, ecx",
+    "    shl rax, 6",
+    "    add r8, rax",
+    "    cmp dword ptr [r8 + 12], 0",
+    "    jne 7f",
+    "    mov eax, 1",
+    "    xchg eax, dword ptr [r8 + 8]",
+    "    test eax, eax",
+    "    jnz 7f",
+    "    push r8",
+    "    push r9",
+    "    push rsi",
+    "    push r10",
+    "    mov r9, qword ptr [r8]",
+    "    test r9, r9",
+    "    jz 8f",
+    "    cmp qword ptr [r9 + 16], 1",
+    "    jne 8f",
+    "    mov r8, qword ptr [r9]",
+    "    mov rcx, qword ptr [r9 + 8]",
+    "    cmp rcx, 5",
+    "    jb 8f",
+    "    sub rcx, 1",
+    "    shr rcx, 2",
+    "    mov r10, qword ptr [rsp]",
+    "    sub r10, qword ptr [rip + {slide}]",
+    "    mov qword ptr [rsp], r10",
+    "    mov rsi, qword ptr [rsp + 8]",
+    "    add rsi, 16",
+    "    mov r9, qword ptr [rsp + 16]",
+    "    mov rax, qword ptr [r8]",
+    "    mov rdx, qword ptr [rax]",
+    // Stack: [rsp]=slid_pc, [rsp+8]=cases, [rsp+16]=remaining, [rsp+24]=cpu_slot
+    // Loop regs: r8=pages_ptr, rsi=&cases[2+j], r9=remaining, r11=type, rdi=val, rdx=ncomps, rcx=max_comps
+    "6:",
+    "    test r9, r9",
+    "    jz 8f",
+    "    cmp rdx, rcx",
+    "    jae 8f",
+    "    mov r10, qword ptr [rsi]",
+    "    add rsi, 8",
+    "    dec r9",
+    "    test r10, r10",
+    "    jz 6b",
+    "    cmp r10, rdi",
+    "    je 6b",
+    // Save remaining/cases/ncomps/max_comps briefly on stack.
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push r9",
+    // Stack: [0]=rem [8]=cases [16]=ncomps [24]=max [32]=slid_pc [40]=orig_cases [48]=orig_rem [56]=cpu_slot
+    "    lea rcx, [rdx * 4 + 1]",
+    // word 0: type (r11)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], r11",
+    "    add rcx, 1",
+    // word 1: case const (r10)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], r10",
+    "    add rcx, 1",
+    // word 2: val (rdi)
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], rdi",
+    "    add rcx, 1",
+    // word 3: slid_pc ([rsp + 32])
+    "    mov r10, qword ptr [rsp + 32]",
+    "    mov rax, rcx",
+    "    shr rax, 9",
+    "    mov rax, qword ptr [r8 + rax * 8]",
+    "    mov rdx, rcx",
+    "    and rdx, 511",
+    "    mov qword ptr [rax + rdx * 8], r10",
+    "    pop r9",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    add rdx, 1",
+    "    mov rax, qword ptr [r8]",
+    "    mov qword ptr [rax], rdx",
+    "    jmp 6b",
+    "8:",
+    "    add rsp, 24",
+    "    pop r8",
+    "    mov dword ptr [r8 + 8], 0",
+    "7:",
+    "    popfq",
+    "9:",
+    "    ret",
+    ".size __sanitizer_cov_trace_switch, . - __sanitizer_cov_trace_switch",
     global_en = sym KCOV_GLOBAL_ENABLED,
     token_ready = sym KCOV_CPU_TOKEN_READY,
     max_cpus = const MAX_TRACKED_CPUS,
@@ -215,4 +549,82 @@ pub fn deactivate_view(view: *mut KcovBufferView) {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Clears `view` only from `cpu`'s active slot and waits for any in-flight
+/// trace callback on that CPU to finish (used when detaching a proxy task).
+pub fn clear_cpu_view_if_matches(cpu: usize, view: *mut KcovBufferView) {
+    if view.is_null() {
+        return;
+    }
+    if let Some(slot) = KCOV_CPU_SLOTS.get(cpu) {
+        let _ = slot
+            .buf
+            .compare_exchange(view, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
+        while slot.in_trace.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Appends a bounded batch of Ring 3 tagged PCs into `view` (must be in
+/// `KCOV_MODE_TRACE_PC`). Bit 31 is forced on every PC so Ring 3 services can
+/// never spoof Ring 0 kernel PCs.
+///
+/// # Safety
+/// Caller must keep `view` and its backing `MemfdHandle` frames alive and
+/// pinned for the duration of this call.
+pub unsafe fn append_ring3_pc_batch(view: *mut KcovBufferView, pcs: &[u64]) -> usize {
+    if view.is_null() || pcs.is_empty() {
+        return 0;
+    }
+    #[cfg(not(test))]
+    let _guard = x86_64::instructions::interrupts::without_interrupts(|| {
+        // SAFETY: caller pins `view` and interrupts are masked on this CPU.
+        unsafe { append_ring3_pc_batch_masked(view, pcs) }
+    });
+    #[cfg(test)]
+    let _guard = unsafe { append_ring3_pc_batch_masked(view, pcs) };
+    _guard
+}
+
+unsafe fn append_ring3_pc_batch_masked(view: *mut KcovBufferView, pcs: &[u64]) -> usize {
+    let view_ref = unsafe { &*view };
+    if view_ref.mode.load(Ordering::Acquire) != KCOV_MODE_TRACE_PC {
+        return 0;
+    }
+    let pages_ptr = view_ref.pages_ptr;
+    let max_entries = view_ref.max_entries;
+    if pages_ptr.is_null() || max_entries < 2 {
+        return 0;
+    }
+    let page0 = unsafe { *pages_ptr } as *mut u64;
+    if page0.is_null() {
+        return 0;
+    }
+    let mut written = 0usize;
+    let mut count = unsafe { core::ptr::read_volatile(page0) };
+    for &raw_pc in pcs {
+        let Some(next) = count.checked_add(1) else {
+            break;
+        };
+        if next >= max_entries {
+            break;
+        }
+        let page_idx = (next >> 9) as usize;
+        let word_idx = (next & 511) as usize;
+        let page = unsafe { *pages_ptr.add(page_idx) } as *mut u64;
+        if page.is_null() {
+            break;
+        }
+        // Force bit 31 so Ring 3 PCs stay strictly disjoint from Ring 0 text.
+        let tagged_pc = raw_pc | 0x8000_0000;
+        unsafe { core::ptr::write_volatile(page.add(word_idx), tagged_pc) };
+        count = next;
+        written += 1;
+    }
+    if written != 0 {
+        unsafe { core::ptr::write_volatile(page0, count) };
+    }
+    written
 }

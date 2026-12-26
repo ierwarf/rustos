@@ -20,6 +20,7 @@ pub(super) fn reply_commercial_request(reply_cap: u64, request: &CommercialMaxPr
         Ok(()) => dispatch_commercial_request(request, &mut response),
         Err(errno) => errno,
     };
+    rustos_svc_runtime::kcov::flush_to_kernel();
     syscall3(
         SYS_RUSTOS_IPC_REPLY,
         reply_cap,
@@ -38,6 +39,7 @@ pub(super) fn reply_commercial_error(
         status,
         ..CommercialMaxProtocolResponse::default()
     };
+    rustos_svc_runtime::kcov::flush_to_kernel();
     syscall3(
         SYS_RUSTOS_IPC_REPLY,
         reply_cap,

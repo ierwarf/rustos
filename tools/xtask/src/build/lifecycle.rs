@@ -62,6 +62,7 @@ const BUILD_EVIDENCE: &[&str] = &["formal", "ring3-evidence", "verify"];
 const BUILD_PRODUCT: &[&str] = &[
     "artifacts",
     "image",
+    "profiles",
     "rustos-system.img",
     "rustos-esp.img",
     "runtime-libs",
@@ -85,6 +86,7 @@ const BUILD_CONTAINERS: &[(&str, ChildRule)] = &[
 /// cache. Any other directory there is a lane's private tree.
 const TARGET_PRIMARY: &[&str] = &[
     "debug",
+    "profiles",
     "release",
     "x86_64-unknown-none",
     "x86_64-unknown-linux-gnu",

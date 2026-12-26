@@ -733,16 +733,19 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
             let reserved = net_register_recv_reserved(with_net, tx_space, stream_only, timeout_arg);
             let had_pending_reply = pending_compact_reply.is_some();
             let reg_res = match pending_compact_reply.take() {
-                Some((old_reply, resp)) => unsafe {
-                    net_register_syscall(
-                        SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
-                        endpoint,
-                        IPC_REGISTER_BYTES as u64,
-                        resp.words,
-                        old_reply,
-                        reserved,
-                    )
-                },
+                Some((old_reply, resp)) => {
+                    rustos_svc_runtime::kcov::flush_to_kernel();
+                    unsafe {
+                        net_register_syscall(
+                            SYS_RUSTOS_IPC_REGISTER_REPLY_RECV,
+                            endpoint,
+                            IPC_REGISTER_BYTES as u64,
+                            resp.words,
+                            old_reply,
+                            reserved,
+                        )
+                    }
+                }
                 None => unsafe {
                     net_register_syscall(
                         SYS_RUSTOS_IPC_REGISTER_RECV,
@@ -846,6 +849,9 @@ pub(super) fn serve_request_loop(endpoint: u64, owner: bool) {
             }
             received
         };
+        if received >= 0 {
+            rustos_svc_runtime::kcov::reset_local();
+        }
         if owner {
             if received == -(libc::EAGAIN as i64) {
                 // Network progress, deadline or endpoint notification.
@@ -949,6 +955,7 @@ unsafe fn net_register_syscall(
 }
 
 fn reply_compact_only(reply_cap: u64, response: rustos_user_abi::syscall::NetdCompactResponse) -> i64 {
+    rustos_svc_runtime::kcov::flush_to_kernel();
     unsafe {
         rustos_user_abi::syscall::ipc_register_syscall(
             rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY,
@@ -1020,6 +1027,7 @@ pub(super) fn reply_netd_response(reply_cap: u64, response: &NetdIpcResponse) ->
         // Distinct from the kernel's EINVAL (abandoned reply capability).
         return -(libc::EMSGSIZE as i64);
     };
+    rustos_svc_runtime::kcov::flush_to_kernel();
     syscall3(
         SYS_RUSTOS_IPC_REPLY,
         reply_cap,

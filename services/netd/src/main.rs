@@ -232,6 +232,7 @@ const QEMU_USERNET_GATEWAY: Ipv4Address = Ipv4Address::new(10, 0, 2, 2);
 const QEMU_USERNET_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("netd");
     run();
 }
 

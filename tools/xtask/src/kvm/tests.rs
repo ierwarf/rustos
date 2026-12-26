@@ -235,14 +235,22 @@ mod tests {
     include!("tests/smoke_options.rs");
 
     #[test]
-    fn interactive_ui_boot_uses_only_the_outer_smoke_timeout() {
+    fn interactive_ui_session_does_not_force_stop_on_timeout_or_log_heuristics() {
         let parallel_source = include_str!("guest.rs");
         let interactive_source = include_str!("options.rs");
         assert!(!parallel_source.contains("guest_deadline_reached"));
         assert!(!parallel_source.contains("BOOT_TO_UI_HARD_LIMIT_MS"));
         assert!(!interactive_source.contains("guest_deadline_reached"));
         assert!(!interactive_source.contains("BOOT_TO_UI_HARD_LIMIT_MS"));
-        assert!(interactive_source.contains("before the outer smoke timeout"));
+        let session_fn = &interactive_source[interactive_source
+            .find("fn run_interactive_session(")
+            .expect("interactive session loop")..];
+        let session_fn = &session_fn[..session_fn
+            .find("\nfn log_kvm_start_phase(")
+            .expect("end of interactive session loop")];
+        assert!(!session_fn.contains("DEFAULT_SMOKE_TIMEOUT"));
+        assert!(!session_fn.contains("interactive_deadline_expired"));
+        assert!(session_fn.contains("keeping guests running"));
     }
 
     fn display_activation_frame(category: &str, event: &str, epoch: &str, pid: &str, tid: &str) -> String {

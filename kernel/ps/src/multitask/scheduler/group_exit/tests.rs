@@ -71,3 +71,84 @@ fn actual_group_desired_ack_does_not_complete_terminal_consumers_before_original
         assert_eq!(retirement_cleanup::test_consumer_publication(slot), (true, true));
     });
 }
+
+#[test]
+fn quiesce_siblings_step_retires_member_and_records_in_scope_owner_wait() {
+    root(|slot, handle| {
+        let mut members = alloc::vec::Vec::with_capacity(4);
+        let mut stats = QuiesceStepStats::default();
+        let scope = DispatchPreemption::enter_model(0);
+        // Pass a different exclude target so `slot` is treated as the sibling
+        // to stop and drain by the exiting caller.
+        let done = quiesce_siblings_step(
+            &scope,
+            handle,
+            Some((slot + 1, ID + 1)),
+            &mut members,
+            &mut stats,
+        );
+        // `slot` is retired and published immediately, while CPU 0's fixture
+        // Current lease still keeps `has_exec_owner == true`.
+        assert_eq!(done, Ok(false));
+        assert!(identity::lifecycle(slot).retired);
+        assert_eq!(retirement_cleanup::test_consumer_publication(slot), (true, true));
+        let wait = stats.last_wait.expect("must capture wait cause inside masked step");
+        assert_eq!(wait.slot, slot);
+        assert_eq!(wait.tid, ID);
+        assert_eq!(wait.reason, "still-draining");
+        assert!(wait.retired);
+        assert!(wait.has_exec_owner);
+        assert!(!wait.deferred);
+        assert_eq!(wait.exec_count, 0);
+        // Excluding `slot` itself finishes cleanly with zero remaining siblings.
+        let done = quiesce_siblings_step(
+            &scope,
+            handle,
+            Some((slot, ID)),
+            &mut members,
+            &mut stats,
+        );
+        assert_eq!(done, Ok(true));
+    });
+}
+
+#[test]
+fn quiesce_siblings_step_records_in_scope_wait_snapshot_when_borrower_remains() {
+    root(|slot, handle| {
+        let loan = wake_publication::Binding::capture(slot, ID).unwrap();
+        let mut members = alloc::vec::Vec::with_capacity(4);
+        let mut stats = QuiesceStepStats::default();
+        let scope = DispatchPreemption::enter_model(0);
+        let done = quiesce_siblings_step(
+            &scope,
+            handle,
+            Some((slot + 1, ID + 1)),
+            &mut members,
+            &mut stats,
+        );
+        assert_eq!(done, Ok(false));
+        let wait = stats.last_wait.expect("must capture wait cause inside masked step");
+        assert_eq!(wait.slot, slot);
+        assert_eq!(wait.tid, ID);
+        assert_eq!(wait.reason, "still-draining");
+        assert!(wait.retired);
+        assert!(wait.deferred);
+        assert_eq!(wait.exec_count, 1);
+        drop(loan);
+        // Next step drains the deferred producer once the loan is dropped.
+        let done = quiesce_siblings_step(
+            &scope,
+            handle,
+            Some((slot + 1, ID + 1)),
+            &mut members,
+            &mut stats,
+        );
+        assert_eq!(done, Ok(false));
+        let wait = stats.last_wait.expect("still waiting on fixture Current owner");
+        assert_eq!(wait.reason, "still-draining");
+        assert!(wait.has_exec_owner);
+        assert!(!wait.deferred);
+        assert_eq!(wait.exec_count, 0);
+        assert_eq!(retirement_cleanup::test_consumer_publication(slot), (true, true));
+    });
+}

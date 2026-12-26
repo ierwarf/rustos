@@ -315,10 +315,30 @@ pub(super) fn consumes_deferred_fast_reply(number: u64) -> bool {
 pub(super) fn dispatch_register_ipc(
     frame: &mut SyscallFrame, entry: Option<registers::EntryIdentity>,
 ) -> u64 {
+    #[cfg(rustos_kcov)]
+    if matches!(
+        frame.rax,
+        rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY
+            | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY_RECV
+    ) {
+        kernel_ps::api::detach_proxy_kcov_current_task();
+    }
     registers::dispatch_with(frame, entry)
 }
 
 pub(super) fn dispatch_linux_rustos_ipc_syscall(frame: &mut SyscallFrame) -> u64 {
+    #[cfg(rustos_kcov)]
+    if matches!(
+        frame.rax,
+        linux_abi::SYS_RUSTOS_IPC_REPLY
+            | linux_abi::SYS_RUSTOS_IPC_REPLY_WITH_HANDLES
+            | linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER
+            | linux_abi::SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER
+            | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY
+            | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_REPLY_RECV
+    ) {
+        kernel_ps::api::detach_proxy_kcov_current_task();
+    }
     match frame.rax {
         rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_CALL
         | rustos_user_abi::syscall::SYS_RUSTOS_IPC_REGISTER_RECV

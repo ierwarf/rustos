@@ -25,21 +25,26 @@ debug = "info"
 heartbeat = "info"
 
 [kernel.build]
-# Hardened/release-oriented kernel build knobs. Copy this block, or this whole
-# file, into config/rustos.toml when testing a release-shaped image.
+# Tier 1: Pure Release (RUSTOS_PROFILE=release).
+# Compile-time logging is stripped across kernel and logging services, and
+# optimization/runtime overhead are minimized.
+# `strip = "debuginfo"` (with `debuginfo = "0"`) keeps `.symtab` intact because
+# `tools/xtask/src/build/nucleus_audit.rs` parses symbol headers from
+# `objdump -d` on `nucleus.elf`.
 
 codegen_units = 1
-opt_level = "2"
-overflow_checks = true
+opt_level = "3"
+overflow_checks = false
 debug_assertions = false
 lto = "thin"
-force_frame_pointers = true
+force_frame_pointers = false
 incremental = false
-debuginfo = "1"
+debuginfo = "0"
 embed_bitcode = true
 panic = "abort"
 # KASLR requires every kernel crate to use position-independent code.
 # The fixed-physical bootstrap relocates the static PIE before Rust entry.
 relocation_model = "pic"
-strip = "none"
+strip = "debuginfo"
+kcov = false
 extra_rustflags = []

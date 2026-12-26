@@ -278,7 +278,7 @@ pub unsafe fn recv_with_sender(
     } {
         return result;
     }
-    syscall6(
+    let ret = syscall6(
         SYS_RUSTOS_IPC_RECV_WITH_SENDER,
         endpoint,
         request_buf as u64,
@@ -286,7 +286,11 @@ pub unsafe fn recv_with_sender(
         reply_cap_out as u64,
         sender_pid_out as u64,
         sender_tid_out as u64,
-    )
+    );
+    if ret >= 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 /// Receive descriptors and the kernel-authenticated sender in one transaction.
@@ -299,7 +303,11 @@ pub unsafe fn recv_with_sender(
 #[inline]
 // SAFETY: callers own the live output buffers described by this raw ABI block.
 pub unsafe fn recv_with_handles_and_sender(args: &IpcRecvWithHandlesAndSenderArgs) -> i64 {
-    syscall1(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER, args as *const _ as u64)
+    let ret = syscall1(SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER, args as *const _ as u64);
+    if ret >= 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 /// Bounded form of the authenticated handle receive. Expiry returns -EAGAIN.
@@ -320,7 +328,12 @@ pub unsafe fn recv_with_handles_and_sender_bounded(args: &IpcRecvWithHandlesAndS
 #[inline]
 // SAFETY: callers retain the response and every receive output for the call.
 pub unsafe fn reply_recv_with_handles_and_sender(args: &IpcReplyRecvWithHandlesAndSenderArgs) -> i64 {
-    syscall1(SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER, args as *const _ as u64)
+    crate::kcov::flush_to_kernel();
+    let ret = syscall1(SYS_RUSTOS_IPC_REPLY_RECV_WITH_HANDLES_AND_SENDER, args as *const _ as u64);
+    if ret >= 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 /// Receive immediately if a request is queued, otherwise return `-EAGAIN`.
@@ -353,6 +366,7 @@ pub unsafe fn try_recv_with_sender(
 /// and the caller owns the one-shot reply capability.
 #[inline]
 pub unsafe fn reply(reply_cap: u64, response: *const u8, response_len: usize) -> i64 {
+    crate::kcov::flush_to_kernel();
     if let Some(result) = unsafe { fastcall::reply(reply_cap, response, response_len) } {
         return result;
     }
@@ -480,10 +494,15 @@ pub unsafe fn reply_recv_with_sender(
         sender_tid_ptr: sender_tid_out as u64,
         ..IpcReplyRecvWithSenderArgs::default()
     };
-    syscall1(
+    crate::kcov::flush_to_kernel();
+    let ret = syscall1(
         SYS_RUSTOS_IPC_REPLY_RECV_WITH_SENDER,
         (&args as *const IpcReplyRecvWithSenderArgs) as u64,
-    )
+    );
+    if ret >= 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 static REPLY_THEN_RECV_ABANDONED_COUNT: AtomicU64 = AtomicU64::new(0);

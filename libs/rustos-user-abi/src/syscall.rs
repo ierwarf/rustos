@@ -563,6 +563,9 @@ pub const SYS_RUSTOS_SCHED_DEMOTE_SELF: u64 = 0x5255_003d;
 /// maintenance domain (`NETD_MAINT_DOMAIN`, criticality 1), isolating close
 /// reaping, refunds, and health checks from interactive RPC/shard budget.
 pub const SYS_RUSTOS_SCHED_ENTER_MAINT_DOMAIN: u64 = 0x5255_007b;
+/// Submits a bounded batch of Ring 3 service coverage PCs (enabled only with
+/// `RUSTOS_KCOV=1`) into the calling thread's currently attached KCOV buffer.
+pub const SYS_RUSTOS_KCOV_SUBMIT: u64 = 0x5255_007c;
 
 /// RustOS-private auxv entry: virtual address of the bootstrap heap region
 /// that the kernel pre-maps for static-PIE policy services so they can run

@@ -556,7 +556,8 @@ fn check_cargo_os_binary(config: &Config, package: &str) -> Result<()> {
         .arg(package)
         .arg("--target")
         .arg(&config.kernel_target)
-        .env("CARGO_TARGET_DIR", &config.cargo_target_dir);
+        .env("CARGO_TARGET_DIR", &config.cargo_target_dir)
+        .env("RUSTOS_CONFIG", &config.project_config_path);
     run_command(&mut command)
 }
 
@@ -565,7 +566,8 @@ fn check_host_workspace(config: &Config, manifests: &[PackageManifest]) -> Resul
     workspace_check
         .arg("check")
         .arg("--workspace")
-        .env("CARGO_TARGET_DIR", &config.cargo_target_dir);
+        .env("CARGO_TARGET_DIR", &config.cargo_target_dir)
+        .env("RUSTOS_CONFIG", &config.project_config_path);
     for package in host_workspace_excludes(config, manifests) {
         workspace_check.arg("--exclude").arg(package);
     }
@@ -1416,11 +1418,15 @@ fn build_cargo_kernel_binary_dynamic(config: &Config, manifest: &PackageManifest
         .arg("--target")
         .arg(&config.kernel_target)
         .arg("--release")
-        .env("CARGO_TARGET_DIR", &config.cargo_target_dir);
-    apply_owned_target_rustflags(
-        &mut command,
-        "-Z cf-protection=branch -C jump-tables=n -C panic=abort",
-    );
+        .env("CARGO_TARGET_DIR", &config.cargo_target_dir)
+        .env("RUSTOS_CONFIG", &config.project_config_path);
+    let mut rustflags = String::from("-Z cf-protection=branch -C jump-tables=n -C panic=abort");
+    if package == "netd" && config.project.kernel.build.kcov {
+        rustflags.push_str(
+            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
+        );
+    }
+    apply_owned_target_rustflags(&mut command, &rustflags);
     run_command(&mut command)?;
 
     let binary = config
@@ -1448,7 +1454,7 @@ fn build_cargo_kernel_binary_static_pie(config: &Config, manifest: &PackageManif
     // Link our own _start (provided by rustos-svc-runtime via the `entry!`
     // macro) and produce a static PIE with no interpreter. `-no-pie` is NOT
     // used — we want PIE so the kernel can choose a load bias.
-    let rustflags = concat!(
+    let mut rustflags = String::from(concat!(
         "-C target-feature=+crt-static ",
         "-Z cf-protection=branch -C jump-tables=n ",
         "-C panic=abort ",
@@ -1456,7 +1462,12 @@ fn build_cargo_kernel_binary_static_pie(config: &Config, manifest: &PackageManif
         "-C link-arg=-nostartfiles ",
         "-C link-arg=-static-pie ",
         "-C link-arg=-Wl,--no-dynamic-linker"
-    );
+    ));
+    if config.project.kernel.build.kcov {
+        rustflags.push_str(
+            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
+        );
+    }
 
     let mut command = Command::new(&config.cargo);
     command
@@ -1467,8 +1478,9 @@ fn build_cargo_kernel_binary_static_pie(config: &Config, manifest: &PackageManif
         .arg("--target")
         .arg(&config.kernel_target)
         .arg("--release")
-        .env("CARGO_TARGET_DIR", &config.cargo_target_dir);
-    apply_owned_target_rustflags(&mut command, rustflags);
+        .env("CARGO_TARGET_DIR", &config.cargo_target_dir)
+        .env("RUSTOS_CONFIG", &config.project_config_path);
+    apply_owned_target_rustflags(&mut command, &rustflags);
     run_command(&mut command)?;
 
     let binary = config
