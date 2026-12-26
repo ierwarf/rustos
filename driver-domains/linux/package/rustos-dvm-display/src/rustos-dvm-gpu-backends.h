@@ -12,10 +12,9 @@
  * Adding a driver requires format/modifier, fence, KMS, reset and recovery
  * evidence before adding an entry here.
  */
-#define RUSTOS_GPU_SOURCE_STAGED_COPY 1U
 #define RUSTOS_GPU_SOURCE_DIRECT_DMABUF 2U
 
-#define RUSTOS_GPU_BACKEND_VIRTUAL_STAGED "virtual-staged"
+#define RUSTOS_GPU_BACKEND_VIRTUAL_DIRECT "virtual-direct"
 #define RUSTOS_GPU_BACKEND_PHYSICAL_DIRECT "physical-direct"
 
 struct rustos_gpu_backend_policy {
@@ -27,8 +26,8 @@ struct rustos_gpu_backend_policy {
 };
 
 static const struct rustos_gpu_backend_policy RUSTOS_GPU_BACKENDS[] = {
-    {"virtio_gpu", RUSTOS_GPU_BACKEND_VIRTUAL_STAGED,
-     RUSTOS_GPU_SOURCE_STAGED_COPY, "virgl", NULL},
+    {"virtio_gpu", RUSTOS_GPU_BACKEND_VIRTUAL_DIRECT,
+     RUSTOS_GPU_SOURCE_DIRECT_DMABUF, "virgl", NULL},
     {"amdgpu", RUSTOS_GPU_BACKEND_PHYSICAL_DIRECT,
      RUSTOS_GPU_SOURCE_DIRECT_DMABUF, "amd", "radeon"},
 };

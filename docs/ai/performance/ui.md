@@ -130,10 +130,12 @@ dropped frames; see [gpu-rpc](../abi/gpu-rpc.md) and the 2026-12-14 handoff.
   copy, keeps the new front pinned, and releases only the old front after the
   replacement page-flip event. An accepted DMA-BUF import or atomic ioctl is
   never a presentation claim; only the page-flip event completes scanout.
-  The virtual KVM path instead uses the explicit
-  `source-path=staged-copy zero-copy=0` GPU-composition contract because standard
-  virtio-gpu cannot import the foreign SG tables. Its virtual acceptance is not
-  physical direct-import, zero-copy, or sustained physical performance proof.
+  The virtual Cloud Hypervisor path (`virtio_gpu` + `VIRTIO_GPU_F_RESOURCE_BLOB`
+  + `/dev/udmabuf` over a sealed `O_RDONLY` `memfd`) now uses the same
+  `source-path=dmabuf zero-copy=1 staged-damage-copy=0` direct-import contract;
+  the former `staged-copy` fallback has been removed. Its virtual acceptance
+  still does not substitute for physical AMD/Intel direct-import, sustained
+  physical rate, or reset/revoke hardware proof.
   The physical contract must pass on an admitted assigned GPU; no CPU-copy or
   shadow-buffer substitute qualifies as physical zero-copy evidence.
   For NVIDIA, the open modules and both requested GSP images must have the same

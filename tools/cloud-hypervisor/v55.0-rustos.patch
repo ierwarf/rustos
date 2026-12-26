@@ -1,6 +1,6 @@
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/cloud-hypervisor/Cargo.toml cloud-hypervisor-v55.0/cloud-hypervisor/Cargo.toml
---- cloud-hypervisor-55.0/cloud-hypervisor/Cargo.toml	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/cloud-hypervisor/Cargo.toml	2026-12-04 01:49:26.939923898 +0900
+diff -ruN orig/cloud-hypervisor/Cargo.toml src/cloud-hypervisor/Cargo.toml
+--- orig/cloud-hypervisor/Cargo.toml	2026-11-20 07:50:31.000000000 +0900
++++ src/cloud-hypervisor/Cargo.toml	2026-12-27 00:13:11.079342803 +0900
 @@ -56,6 +56,7 @@
  default = ["io_uring", "kvm"]
  dhat-heap = ["dhat", "vmm/dhat-heap"] # For heap profiling
@@ -9,9 +9,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
  guest_debug = ["vmm/guest_debug"]
  igvm = ["vmm/igvm"]
  io_uring = ["vmm/io_uring"]
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/cloud-hypervisor/src/main.rs cloud-hypervisor-v55.0/cloud-hypervisor/src/main.rs
---- cloud-hypervisor-55.0/cloud-hypervisor/src/main.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/cloud-hypervisor/src/main.rs	2026-12-04 01:49:42.582097699 +0900
+diff -ruN orig/cloud-hypervisor/src/main.rs src/cloud-hypervisor/src/main.rs
+--- orig/cloud-hypervisor/src/main.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/cloud-hypervisor/src/main.rs	2026-12-27 00:13:11.079616626 +0900
 @@ -37,6 +37,9 @@
  use vmm::vm_config::DebugConsoleConfig;
  #[cfg(feature = "fw_cfg")]
@@ -80,9 +80,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          };
  
          assert_eq!(expected_vm_config, result_vm_config);
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/devices/src/ivshmem/broker.rs cloud-hypervisor-v55.0/devices/src/ivshmem/broker.rs
---- cloud-hypervisor-55.0/devices/src/ivshmem/broker.rs	1970-01-01 09:00:00.000000000 +0900
-+++ cloud-hypervisor-v55.0/devices/src/ivshmem/broker.rs	2026-12-04 01:40:47.574433303 +0900
+diff -ruN orig/devices/src/ivshmem/broker.rs src/devices/src/ivshmem/broker.rs
+--- orig/devices/src/ivshmem/broker.rs	1970-01-01 09:00:00.000000000 +0900
++++ src/devices/src/ivshmem/broker.rs	2026-12-27 00:13:11.080108919 +0900
 @@ -0,0 +1,900 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
@@ -984,9 +984,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        );
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/devices/src/ivshmem/pending.rs cloud-hypervisor-v55.0/devices/src/ivshmem/pending.rs
---- cloud-hypervisor-55.0/devices/src/ivshmem/pending.rs	1970-01-01 09:00:00.000000000 +0900
-+++ cloud-hypervisor-v55.0/devices/src/ivshmem/pending.rs	2026-12-04 01:40:46.080423766 +0900
+diff -ruN orig/devices/src/ivshmem/pending.rs src/devices/src/ivshmem/pending.rs
+--- orig/devices/src/ivshmem/pending.rs	1970-01-01 09:00:00.000000000 +0900
++++ src/devices/src/ivshmem/pending.rs	2026-12-27 00:13:11.080268909 +0900
 @@ -0,0 +1,25 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
@@ -1013,9 +1013,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        }
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/devices/src/ivshmem/worker.rs cloud-hypervisor-v55.0/devices/src/ivshmem/worker.rs
---- cloud-hypervisor-55.0/devices/src/ivshmem/worker.rs	1970-01-01 09:00:00.000000000 +0900
-+++ cloud-hypervisor-v55.0/devices/src/ivshmem/worker.rs	2026-12-04 01:46:05.382487226 +0900
+diff -ruN orig/devices/src/ivshmem/worker.rs src/devices/src/ivshmem/worker.rs
+--- orig/devices/src/ivshmem/worker.rs	1970-01-01 09:00:00.000000000 +0900
++++ src/devices/src/ivshmem/worker.rs	2026-12-27 00:13:11.080431353 +0900
 @@ -0,0 +1,357 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
@@ -1374,9 +1374,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        drop(worker);
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/devices/src/ivshmem.rs cloud-hypervisor-v55.0/devices/src/ivshmem.rs
---- cloud-hypervisor-55.0/devices/src/ivshmem.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/devices/src/ivshmem.rs	2026-12-04 01:42:30.569088316 +0900
+diff -ruN orig/devices/src/ivshmem.rs src/devices/src/ivshmem.rs
+--- orig/devices/src/ivshmem.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/devices/src/ivshmem.rs	2026-12-27 00:13:11.080538524 +0900
 @@ -3,23 +3,29 @@
  // SPDX-License-Identifier: Apache-2.0
  //
@@ -2028,9 +2028,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        assert_eq!(restored.state().iv_position, 0);
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/docs/ivshmem.md cloud-hypervisor-v55.0/docs/ivshmem.md
---- cloud-hypervisor-55.0/docs/ivshmem.md	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/docs/ivshmem.md	2026-12-04 01:17:38.545091923 +0900
+diff -ruN orig/docs/ivshmem.md src/docs/ivshmem.md
+--- orig/docs/ivshmem.md	2026-11-20 07:50:31.000000000 +0900
++++ src/docs/ivshmem.md	2026-12-27 00:13:11.080755691 +0900
 @@ -8,9 +8,8 @@
  Device Specification is available
  at https://www.qemu.org/docs/master/specs/ivshmem-spec.html.
@@ -2073,9 +2073,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +recovery. Snapshot and migration are unsupported in doorbell mode. This is a
 +single-device prototype, not a multi-aperture desktop interface. Real guest
 +interrupt delivery has not yet been validated by these unit tests.
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/pci/src/configuration.rs cloud-hypervisor-v55.0/pci/src/configuration.rs
---- cloud-hypervisor-55.0/pci/src/configuration.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/pci/src/configuration.rs	2026-12-04 01:46:15.501619536 +0900
+diff -ruN orig/pci/src/configuration.rs src/pci/src/configuration.rs
+--- orig/pci/src/configuration.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/pci/src/configuration.rs	2026-12-27 00:13:11.080893008 +0900
 @@ -157,6 +157,19 @@
      }
  }
@@ -2096,9 +2096,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
  /// Mass Storage Sub Classes
  #[derive(Copy, Clone)]
  pub enum PciMassStorageSubclass {
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/pci/src/lib.rs cloud-hypervisor-v55.0/pci/src/lib.rs
---- cloud-hypervisor-55.0/pci/src/lib.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/pci/src/lib.rs	2026-12-04 01:46:16.470632143 +0900
+diff -ruN orig/pci/src/lib.rs src/pci/src/lib.rs
+--- orig/pci/src/lib.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/pci/src/lib.rs	2026-12-27 00:13:11.081036487 +0900
 @@ -26,9 +26,9 @@
  };
  pub use self::configuration::{
@@ -2112,9 +2112,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
  };
  pub use self::device::{
      BarReprogrammingParams, DeviceRelocation, Error as PciDeviceError, PciDevice,
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/pci/src/msix.rs cloud-hypervisor-v55.0/pci/src/msix.rs
---- cloud-hypervisor-55.0/pci/src/msix.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/pci/src/msix.rs	2026-12-04 01:06:16.595214125 +0900
+diff -ruN orig/pci/src/msix.rs src/pci/src/msix.rs
+--- orig/pci/src/msix.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/pci/src/msix.rs	2026-12-27 00:13:11.081097772 +0900
 @@ -135,6 +135,8 @@
      interrupt_source_group: MaybeMutInterruptSourceGroup,
      masked: bool,
@@ -2348,9 +2348,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
      #[test]
      fn test_set_pba_bit() {
          let mut config = MsixConfig::new(
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/Cargo.toml cloud-hypervisor-v55.0/virtio-devices/Cargo.toml
---- cloud-hypervisor-55.0/virtio-devices/Cargo.toml	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/Cargo.toml	2026-12-04 01:46:18.994664933 +0900
+diff -ruN orig/virtio-devices/Cargo.toml src/virtio-devices/Cargo.toml
+--- orig/virtio-devices/Cargo.toml	2026-11-20 07:50:31.000000000 +0900
++++ src/virtio-devices/Cargo.toml	2026-12-27 00:13:11.081218027 +0900
 @@ -7,6 +7,7 @@
  
  [features]
@@ -2359,9 +2359,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
  kvm = ["pci/kvm"]
  mshv = ["pci/mshv"]
  sev_snp = ["mshv-ioctls"]
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/build.rs cloud-hypervisor-v55.0/virtio-devices/build.rs
---- cloud-hypervisor-55.0/virtio-devices/build.rs	1970-01-01 09:00:00.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/build.rs	2026-12-04 01:46:20.587685589 +0900
+diff -ruN orig/virtio-devices/build.rs src/virtio-devices/build.rs
+--- orig/virtio-devices/build.rs	1970-01-01 09:00:00.000000000 +0900
++++ src/virtio-devices/build.rs	2026-12-27 00:13:11.081256790 +0900
 @@ -0,0 +1,8 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
@@ -2371,9 +2371,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        println!("cargo:rustc-link-lib=virglrenderer");
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/device.rs cloud-hypervisor-v55.0/virtio-devices/src/device.rs
---- cloud-hypervisor-55.0/virtio-devices/src/device.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/device.rs	2026-12-04 02:05:49.213681755 +0900
+diff -ruN orig/virtio-devices/src/device.rs src/virtio-devices/src/device.rs
+--- orig/virtio-devices/src/device.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/virtio-devices/src/device.rs	2026-12-27 00:13:11.081345115 +0900
 @@ -26,6 +26,8 @@
  
  use crate::epoll_helper::EpollHelperError;
@@ -2427,15 +2427,16 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
                  device_status,
                  interrupt_cb,
                  Arc::clone(&self.pause_common),
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/gpu.rs cloud-hypervisor-v55.0/virtio-devices/src/gpu.rs
---- cloud-hypervisor-55.0/virtio-devices/src/gpu.rs	1970-01-01 09:00:00.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/gpu.rs	2026-12-04 03:54:04.954974665 +0900
-@@ -0,0 +1,2442 @@
+diff -ruN orig/virtio-devices/src/gpu.rs src/virtio-devices/src/gpu.rs
+--- orig/virtio-devices/src/gpu.rs	1970-01-01 09:00:00.000000000 +0900
++++ src/virtio-devices/src/gpu.rs	2026-12-27 00:13:11.085497848 +0900
+@@ -0,0 +1,2677 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
 +
 +use std::collections::{HashMap, HashSet, VecDeque};
 +use std::ffi::{CString, c_char, c_int, c_void};
++use std::fs::{File, OpenOptions};
 +use std::io::{self, Read, Write};
 +use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 +use std::os::unix::net::{UnixListener, UnixStream};
@@ -2484,6 +2485,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +// Virtio GPU feature bits
 +const VIRTIO_GPU_F_VIRGL: u32 = 0;
 +const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
++const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
 +const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 4;
 +
 +// Control queue command types
@@ -2498,6 +2500,11 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
 +const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
 +const VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID: u32 = 0x010b;
++const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
++
++const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 2;
++const UDMABUF_CREATE: libc::c_ulong = 0x4018_7542;
++const UDMABUF_FLAGS_CLOEXEC: u32 = 1;
 +
 +const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
 +const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
@@ -2535,6 +2542,8 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +// virglrenderer flags & constants
 +const VIRGL_RENDERER_USE_EGL: c_int = 1 << 0;
 +const VIRGL_RENDERER_THREAD_SYNC: c_int = 1 << 1;
++const VIRGL_RENDERER_USE_EXTERNAL_BLOB: c_int = 1 << 5;
++const VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF: u32 = 1;
 +const VIRGL_RES_BIND_RENDER_TARGET: u32 = 1 << 1;
 +const VIRGL_RES_BIND_SAMPLER_VIEW: u32 = 1 << 3;
 +const VIRGL_RES_BIND_SCANOUT: u32 = 1 << 18;
@@ -2661,6 +2670,50 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +}
 +
 +#[repr(C)]
++struct VirglRendererResourceCreateBlobArgs {
++    res_handle: u32,
++    ctx_id: u32,
++    blob_mem: u32,
++    blob_flags: u32,
++    blob_id: u64,
++    size: u64,
++    iovecs: *const libc::iovec,
++    num_iovs: u32,
++}
++
++#[repr(C)]
++struct VirglRendererResourceImportBlobArgs {
++    res_handle: u32,
++    blob_mem: u32,
++    fd_type: u32,
++    fd: c_int,
++    size: u64,
++}
++
++#[repr(C)]
++struct UdmabufCreate {
++    memfd: u32,
++    flags: u32,
++    offset: u64,
++    size: u64,
++}
++
++#[derive(Copy, Clone, Debug, Default)]
++#[repr(C)]
++struct VirtioGpuResourceCreateBlob {
++    hdr: VirtioGpuCtrlHdr,
++    resource_id: u32,
++    blob_mem: u32,
++    blob_flags: u32,
++    nr_entries: u32,
++    blob_id: u64,
++    size: u64,
++}
++
++// SAFETY: plain integer fields with no implicit padding.
++unsafe impl ByteValued for VirtioGpuResourceCreateBlob {}
++
++#[repr(C)]
 +struct VirglBox {
 +    x: u32,
 +    y: u32,
@@ -2685,6 +2738,12 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        args: *mut VirglRendererResourceCreateArgs,
 +        iov: *mut libc::iovec,
 +        num_iovs: u32,
++    ) -> c_int;
++    fn virgl_renderer_resource_create_blob(
++        args: *const VirglRendererResourceCreateBlobArgs,
++    ) -> c_int;
++    fn virgl_renderer_resource_import_blob(
++        args: *const VirglRendererResourceImportBlobArgs,
 +    ) -> c_int;
 +    fn virgl_renderer_resource_unref(res_handle: u32);
 +    fn virgl_renderer_resource_attach_iov(
@@ -3368,6 +3427,8 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    exported_resources: HashSet<u32>,
 +    screendump_listener: Option<UnixListener>,
 +    resources: HashMap<u32, ResourceEntry>,
++    pmem_windows: Vec<(u64, u64, File)>,
++    udmabuf_device: Option<File>,
 +    scanouts: [ScanoutState; VIRTIO_GPU_MAX_SCANOUTS],
 +    pending_replies: VecDeque<PendingReply>,
 +    last_global_fence: Option<u32>,
@@ -3375,6 +3436,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    fence_timer: Option<OwnedFd>,
 +    fence_timer_armed: bool,
 +    next_fence_seq: u32,
++    submit_scratch: Vec<u64>,
 +    virgl_initialized: bool,
 +    bounded_control: bool,
 +}
@@ -3425,7 +3487,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        let rc = unsafe {
 +            virgl_renderer_init(
 +                cookie,
-+                VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_THREAD_SYNC,
++                VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_USE_EXTERNAL_BLOB,
 +                cb_ptr,
 +            )
 +        };
@@ -4110,19 +4172,21 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                if size % 4 != 0 || req_bytes.len() < hdr_len + size {
 +                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
 +                }
-+                // Ensure 8-byte alignment for virgl_renderer_submit_cmd.
++                // Ensure 8-byte alignment for virgl_renderer_submit_cmd while reusing scratch storage.
 +                let qwords = size.div_ceil(8);
-+                let mut aligned = vec![0_u64; qwords];
++                if self.submit_scratch.len() < qwords {
++                    self.submit_scratch.resize(qwords, 0);
++                }
 +                unsafe {
 +                    ptr::copy_nonoverlapping(
 +                        req_bytes[hdr_len..hdr_len + size].as_ptr(),
-+                        aligned.as_mut_ptr().cast::<u8>(),
++                        self.submit_scratch.as_mut_ptr().cast::<u8>(),
 +                        size,
 +                    );
 +                }
 +                let rc = unsafe {
 +                    virgl_renderer_submit_cmd(
-+                        aligned.as_mut_ptr().cast(),
++                        self.submit_scratch.as_mut_ptr().cast(),
 +                        u32::from_le(req.hdr.ctx_id) as c_int,
 +                        (size / 4) as c_int,
 +                    )
@@ -4131,6 +4195,160 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
 +                }
 +                nodata_reply(&hdr, VIRTIO_GPU_RESP_OK_NODATA)
++            }
++            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
++                let Some(req) = read_struct::<VirtioGpuResourceCreateBlob>(req_bytes) else {
++                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                };
++                let res_id = u32::from_le(req.resource_id);
++                let blob_mem = u32::from_le(req.blob_mem);
++                let blob_flags = u32::from_le(req.blob_flags);
++                let nr_entries = u32::from_le(req.nr_entries) as usize;
++                let blob_id = u64::from_le(req.blob_id);
++                let size = u64::from_le(req.size);
++                if res_id == 0 || size == 0 || (size & 0xfff) != 0 {
++                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                }
++                if blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D && nr_entries > 0 && blob_id == 0 {
++                    let hdr_len = mem::size_of::<VirtioGpuResourceCreateBlob>();
++                    let entry_len = mem::size_of::<VirtioGpuMemEntry>();
++                    if req_bytes.len() < hdr_len.saturating_add(nr_entries.saturating_mul(entry_len)) {
++                        return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                    }
++                    let mut matched_window: Option<(u64, u64, &File)> = None;
++                    let mut start_offset: Option<u64> = None;
++                    let mut total: u64 = 0;
++                    for i in 0..nr_entries {
++                        let off = hdr_len + i * entry_len;
++                        let entry = *VirtioGpuMemEntry::from_slice(&req_bytes[off..off + entry_len])
++                            .unwrap();
++                        let gpa = u64::from_le(entry.addr);
++                        let len = u32::from_le(entry.length) as u64;
++                        let Some(entry_end) = gpa.checked_add(len) else {
++                            return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                        };
++                        if len == 0 || (gpa & 0xfff) != 0 || (len & 0xfff) != 0 {
++                            return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                        }
++                        let (pmem_base, _pmem_size, pmem_file) = match matched_window {
++                            Some(w) => {
++                                if gpa < w.0 || entry_end > w.0.saturating_add(w.1) {
++                                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                                }
++                                w
++                            }
++                            None => {
++                                let Some((base, psize, file)) = self.pmem_windows.iter().find(|(b, s, _)| {
++                                    b.checked_add(*s).is_some_and(|end| gpa >= *b && entry_end <= end)
++                                }) else {
++                                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                                };
++                                let w = (*base, *psize, file);
++                                matched_window = Some(w);
++                                w
++                            }
++                        };
++                        let file_off = gpa - pmem_base;
++                        if let Some(base_off) = start_offset {
++                            if file_off != base_off.saturating_add(total) {
++                                return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                            }
++                        } else {
++                            start_offset = Some(file_off);
++                        }
++                        total = match total.checked_add(len) {
++                            Some(next) => next,
++                            None => return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER),
++                        };
++                        let _ = pmem_file;
++                    }
++                    let (Some(file_off), Some((_, _, pmem_file))) = (start_offset, matched_window) else {
++                        return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                    };
++                    if total != size {
++                        return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
++                    }
++                    if self.udmabuf_device.is_none() {
++                        match OpenOptions::new().read(true).write(true).open("/dev/udmabuf") {
++                            Ok(file) => self.udmabuf_device = Some(file),
++                            Err(err) => {
++                                error!("Failed to open /dev/udmabuf for zero-copy blob: {err}");
++                                return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_UNSPEC);
++                            }
++                        }
++                    }
++                    let ufd = self.udmabuf_device.as_ref().unwrap().as_raw_fd();
++                    let create = UdmabufCreate {
++                        memfd: pmem_file.as_raw_fd() as u32,
++                        flags: UDMABUF_FLAGS_CLOEXEC,
++                        offset: file_off,
++                        size,
++                    };
++                    // SAFETY: valid initialized UdmabufCreate pointing to an open read-only sealed memfd.
++                    let dmabuf_fd = unsafe { libc::ioctl(ufd, UDMABUF_CREATE, &create) };
++                    if dmabuf_fd < 0 {
++                        error!(
++                            "UDMABUF_CREATE failed offset={file_off:#x} size={size:#x}: {}",
++                            io::Error::last_os_error()
++                        );
++                        return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_UNSPEC);
++                    }
++                    let args = VirglRendererResourceImportBlobArgs {
++                        res_handle: res_id,
++                        blob_mem,
++                        fd_type: VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF,
++                        fd: dmabuf_fd,
++                        size,
++                    };
++                    // SAFETY: args is initialized; virglrenderer takes fd ownership on success.
++                    let rc = unsafe { virgl_renderer_resource_import_blob(&args) };
++                    if rc != 0 {
++                        // SAFETY: import failed so caller retains ownership of dmabuf_fd.
++                        unsafe { libc::close(dmabuf_fd) };
++                        error!("virgl_renderer_resource_import_blob failed res={res_id} rc={rc}");
++                        return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_UNSPEC);
++                    }
++                    self.resources.insert(
++                        res_id,
++                        ResourceEntry {
++                            width: 0,
++                            height: 0,
++                            format: 0,
++                            ctx_id: u32::from_le(hdr.ctx_id),
++                            backing: None,
++                        },
++                    );
++                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_OK_NODATA);
++                }
++                if blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D && nr_entries == 0 && blob_id != 0 {
++                    let args = VirglRendererResourceCreateBlobArgs {
++                        res_handle: res_id,
++                        ctx_id: u32::from_le(hdr.ctx_id),
++                        blob_mem,
++                        blob_flags,
++                        blob_id,
++                        size,
++                        iovecs: ptr::null(),
++                        num_iovs: 0,
++                    };
++                    // SAFETY: args is initialized with null iovecs and num_iovs=0.
++                    let rc = unsafe { virgl_renderer_resource_create_blob(&args) };
++                    if rc != 0 {
++                        return nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_UNSPEC);
++                    }
++                    self.resources.insert(
++                        res_id,
++                        ResourceEntry {
++                            width: 0,
++                            height: 0,
++                            format: 0,
++                            ctx_id: u32::from_le(hdr.ctx_id),
++                            backing: None,
++                        },
++                    );
++                    return nodata_reply(&hdr, VIRTIO_GPU_RESP_OK_NODATA);
++                }
++                nodata_reply(&hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)
 +            }
 +            VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID => {
 +                let Some(req) = read_struct::<VirtioGpuResourceAssignUuid>(req_bytes) else {
@@ -4310,11 +4528,11 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            libc::itimerspec {
 +                it_interval: libc::timespec {
 +                    tv_sec: 0,
-+                    tv_nsec: 2_000_000,
++                    tv_nsec: 500_000,
 +                },
 +                it_value: libc::timespec {
 +                    tv_sec: 0,
-+                    tv_nsec: 1_000_000,
++                    tv_nsec: 250_000,
 +                },
 +            }
 +        } else {
@@ -4563,6 +4781,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +    rendernode: Option<PathBuf>,
 +    display_listener: Option<UnixListener>,
 +    screendump_listener: Option<UnixListener>,
++    pmem_windows: Vec<(u64, u64, File)>,
 +    config: VirtioGpuConfig,
 +    exit_evt: EventFd,
 +}
@@ -4583,6 +4802,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        rendernode: Option<PathBuf>,
 +        display_socket: Option<&std::path::Path>,
 +        screendump_socket: Option<&std::path::Path>,
++        pmem_windows: Vec<(u64, u64, File)>,
 +        access_platform_enabled: bool,
 +        _seccomp_action: SeccompAction,
 +        exit_evt: EventFd,
@@ -4616,6 +4836,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            let mut avail_features = (1_u64 << VIRTIO_F_VERSION_1)
 +                | (1_u64 << VIRTIO_GPU_F_VIRGL)
 +                | (1_u64 << VIRTIO_GPU_F_RESOURCE_UUID)
++                | (1_u64 << VIRTIO_GPU_F_RESOURCE_BLOB)
 +                | (1_u64 << VIRTIO_GPU_F_CONTEXT_INIT);
 +            if access_platform_enabled {
 +                avail_features |= 1_u64 << VIRTIO_F_ACCESS_PLATFORM;
@@ -4644,6 +4865,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            rendernode,
 +            display_listener,
 +            screendump_listener,
++            pmem_windows,
 +            config,
 +            exit_evt,
 +        })
@@ -4723,6 +4945,14 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            .map(UnixListener::try_clone)
 +            .transpose()
 +            .map_err(|_| ActivateError::BadActivate)?;
++        let mut pmem_windows = Vec::with_capacity(self.pmem_windows.len());
++        for (base, size, file) in &self.pmem_windows {
++            pmem_windows.push((
++                *base,
++                *size,
++                file.try_clone().map_err(|_| ActivateError::BadActivate)?,
++            ));
++        }
 +        let mut handler = GpuEpollHandler {
 +            mem,
 +            control_queue,
@@ -4747,6 +4977,8 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            exported_resources: HashSet::new(),
 +            screendump_listener,
 +            resources: HashMap::new(),
++            pmem_windows,
++            udmabuf_device: None,
 +            scanouts: [ScanoutState::default(); VIRTIO_GPU_MAX_SCANOUTS],
 +            pending_replies: VecDeque::new(),
 +            last_global_fence: None,
@@ -4754,6 +4986,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            fence_timer: None,
 +            fence_timer_armed: false,
 +            next_fence_seq: 0,
++            submit_scratch: Vec::new(),
 +            virgl_initialized: false,
 +            bounded_control: std::env::var_os("RUSTOS_CH_GPU_BOUNDED_CONTROL")
 +                .as_deref() == Some(std::ffi::OsStr::new("1")),
@@ -4811,6 +5044,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +            None,
 +            None,
 +            None,
++            Vec::new(),
 +            false,
 +            SeccompAction::Allow,
 +            EventFd::new(EFD_NONBLOCK).unwrap(),
@@ -4818,6 +5052,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        )
 +        .unwrap();
 +        assert_ne!(gpu.features() & (1 << VIRTIO_GPU_F_VIRGL), 0);
++        assert_ne!(gpu.features() & (1 << VIRTIO_GPU_F_RESOURCE_BLOB), 0);
 +        assert_ne!(gpu.features() & (1 << VIRTIO_GPU_F_CONTEXT_INIT), 0);
 +        let mut cfg = [0_u8; CONFIG_SIZE];
 +        gpu.read_config(0, &mut cfg);
@@ -4873,9 +5108,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        assert!(!GpuEpollHandler::global_fence_reached(wrap_max, 1));
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/input.rs cloud-hypervisor-v55.0/virtio-devices/src/input.rs
---- cloud-hypervisor-55.0/virtio-devices/src/input.rs	1970-01-01 09:00:00.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/input.rs	2026-12-04 01:53:10.233246611 +0900
+diff -ruN orig/virtio-devices/src/input.rs src/virtio-devices/src/input.rs
+--- orig/virtio-devices/src/input.rs	1970-01-01 09:00:00.000000000 +0900
++++ src/virtio-devices/src/input.rs	2026-12-27 00:13:11.082139012 +0900
 @@ -0,0 +1,669 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
@@ -5546,9 +5781,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +        assert_eq!(max, 0x7fff);
 +    }
 +}
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/lib.rs cloud-hypervisor-v55.0/virtio-devices/src/lib.rs
---- cloud-hypervisor-55.0/virtio-devices/src/lib.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/lib.rs	2026-12-04 02:05:47.620669478 +0900
+diff -ruN orig/virtio-devices/src/lib.rs src/virtio-devices/src/lib.rs
+--- orig/virtio-devices/src/lib.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/virtio-devices/src/lib.rs	2026-12-27 00:13:11.082243158 +0900
 @@ -23,6 +23,9 @@
  pub mod block;
  mod console;
@@ -5571,9 +5806,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
  pub use self::iommu::{AccessPlatformMapping, Iommu, IommuMapping};
  pub use self::mem::{BlocksState, Mem, VIRTIO_MEM_ALIGN_SIZE, VirtioMemMappingSource};
  pub use self::net::{Net, NetCtrlEpollHandler};
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/seccomp_filters.rs cloud-hypervisor-v55.0/virtio-devices/src/seccomp_filters.rs
---- cloud-hypervisor-55.0/virtio-devices/src/seccomp_filters.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/seccomp_filters.rs	2026-12-04 03:00:58.184700933 +0900
+diff -ruN orig/virtio-devices/src/seccomp_filters.rs src/virtio-devices/src/seccomp_filters.rs
+--- orig/virtio-devices/src/seccomp_filters.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/virtio-devices/src/seccomp_filters.rs	2026-12-27 00:13:11.082303901 +0900
 @@ -21,6 +21,8 @@
      VirtioBalloon,
      VirtioBlock,
@@ -5611,9 +5846,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          Thread::VirtioIommu => virtio_iommu_thread_rules(),
          Thread::VirtioMem => virtio_mem_thread_rules(),
          Thread::VirtioNet => virtio_net_thread_rules(),
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/thread_helper.rs cloud-hypervisor-v55.0/virtio-devices/src/thread_helper.rs
---- cloud-hypervisor-55.0/virtio-devices/src/thread_helper.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/thread_helper.rs	2026-12-04 02:06:14.261874418 +0900
+diff -ruN orig/virtio-devices/src/thread_helper.rs src/virtio-devices/src/thread_helper.rs
+--- orig/virtio-devices/src/thread_helper.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/virtio-devices/src/thread_helper.rs	2026-12-27 00:13:11.082365266 +0900
 @@ -5,6 +5,10 @@
  
  use std::panic::AssertUnwindSafe;
@@ -5808,9 +6043,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          .map(|thread| epoll_threads.push(thread))
          .map_err(|e| {
              error!("Failed to spawn thread for {name}: {e}");
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/virtio-devices/src/transport/pci_device.rs cloud-hypervisor-v55.0/virtio-devices/src/transport/pci_device.rs
---- cloud-hypervisor-55.0/virtio-devices/src/transport/pci_device.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/virtio-devices/src/transport/pci_device.rs	2026-12-04 01:46:17.889650587 +0900
+diff -ruN orig/virtio-devices/src/transport/pci_device.rs src/virtio-devices/src/transport/pci_device.rs
+--- orig/virtio-devices/src/transport/pci_device.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/virtio-devices/src/transport/pci_device.rs	2026-12-27 00:13:11.082544963 +0900
 @@ -18,8 +18,8 @@
  use pci::{
      BarReprogrammingParams, MaybeMutInterruptSourceGroup, MsixCap, MsixConfig, PciBarConfiguration,
@@ -5833,9 +6068,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
              _ => (
                  PciClassCode::Other,
                  &PciVirtioSubclass::NonTransitionalBase as &dyn PciSubclass,
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/vmm/Cargo.toml cloud-hypervisor-v55.0/vmm/Cargo.toml
---- cloud-hypervisor-55.0/vmm/Cargo.toml	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/vmm/Cargo.toml	2026-12-04 01:49:25.336905977 +0900
+diff -ruN orig/vmm/Cargo.toml src/vmm/Cargo.toml
+--- orig/vmm/Cargo.toml	2026-11-20 07:50:31.000000000 +0900
++++ src/vmm/Cargo.toml	2026-12-27 00:13:11.082652544 +0900
 @@ -10,6 +10,7 @@
  default = []
  dhat-heap = [] # For heap profiling
@@ -5844,9 +6079,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
  guest_debug = ["gdbstub", "gdbstub_arch", "kvm"]
  igvm = ["dep:igvm", "hex", "igvm_defs", "mshv-bindings", "range_map_vec"]
  io_uring = ["block/io_uring"]
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/vmm/src/config.rs cloud-hypervisor-v55.0/vmm/src/config.rs
---- cloud-hypervisor-55.0/vmm/src/config.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/vmm/src/config.rs	2026-12-04 02:05:52.536707356 +0900
+diff -ruN orig/vmm/src/config.rs src/vmm/src/config.rs
+--- orig/vmm/src/config.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/vmm/src/config.rs	2026-12-27 00:13:11.083121022 +0900
 @@ -29,7 +29,7 @@
  use virtio_bindings::virtio_ids::*;
  use virtio_devices::block::MINIMUM_BLOCK_QUEUE_SIZE;
@@ -6344,9 +6579,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          };
  
          valid_config.validate().unwrap();
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/vmm/src/device_manager.rs cloud-hypervisor-v55.0/vmm/src/device_manager.rs
---- cloud-hypervisor-55.0/vmm/src/device_manager.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/vmm/src/device_manager.rs	2026-12-04 01:56:35.830152974 +0900
+diff -ruN orig/vmm/src/device_manager.rs src/vmm/src/device_manager.rs
+--- orig/vmm/src/device_manager.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/vmm/src/device_manager.rs	2026-12-27 00:13:11.083859636 +0900
 @@ -187,7 +187,7 @@
  const CONSOLE_DEVICE_NAME: &str = "__console";
  const PVPANIC_DEVICE_NAME: &str = "__pvpanic";
@@ -6489,7 +6724,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
              false,
              hypervisor::MemoryVisibility::Shared,
          )
-@@ -3990,6 +4031,101 @@
+@@ -3990,6 +4031,130 @@
          Ok(())
      }
  
@@ -6509,6 +6744,34 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                    .clone(),
 +            };
 +            info!("Creating virtio-gpu device: id = {id}");
++            // Keep readonly display pools strictly O_RDONLY so GPU can never
++            // write RustOS compositor pixels; writable app-buffer apertures
++            // are opened O_RDWR for direct GPU blit destinations.
++            let pmem_windows: Vec<(u64, u64, std::fs::File)> = self
++                .config
++                .lock()
++                .unwrap()
++                .pmem
++                .as_ref()
++                .map(|pmems| {
++                    pmems
++                        .iter()
++                        .filter_map(|p| {
++                            let base = p.addr?;
++                            let file = OpenOptions::new()
++                                .read(true)
++                                .write(!p.readonly)
++                                .open(&p.file)
++                                .ok()?;
++                            let size = match p.size {
++                                Some(s) => s,
++                                None => file.metadata().ok()?.len(),
++                            };
++                            Some((base, size, file))
++                        })
++                        .collect()
++                })
++                .unwrap_or_default();
 +            let device = Arc::new(Mutex::new(
 +                virtio_devices::Gpu::new(
 +                    id.clone(),
@@ -6517,6 +6780,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
 +                    gpu_cfg.rendernode.clone(),
 +                    gpu_cfg.socket.as_deref(),
 +                    gpu_cfg.screendump_socket.as_deref(),
++                    pmem_windows,
 +                    self.force_access_platform | gpu_cfg.pci_common.iommu.attached(),
 +                    self.seccomp_action.clone(),
 +                    self.exit_evt
@@ -6591,7 +6855,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
      fn make_virtio_watchdog_devices(
          &mut self,
          snapshot: Option<&Snapshot>,
-@@ -5225,7 +5361,7 @@
+@@ -5225,7 +5390,7 @@
              None => ivshmem_cfg
                  .pci_common
                  .id
@@ -6600,7 +6864,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
                  .clone(),
          };
          info!("Creating ivshmem device {id}");
-@@ -5237,15 +5373,78 @@
+@@ -5237,15 +5402,78 @@
          )?;
          let snapshot = snapshot_from_id(snapshot, id.as_str());
  
@@ -6682,7 +6946,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          let (bars, new_resources) = self.allocate_pci_bars(
              Arc::clone(&ivshmem_device) as Arc<Mutex<dyn PciDevice>>,
              pci_segment_id,
-@@ -5266,7 +5465,7 @@
+@@ -5266,7 +5494,7 @@
              false,
              None,
              None,
@@ -6691,7 +6955,7 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
              false,
          )
          .map_err(DeviceManagerError::MemoryManager)?;
-@@ -5332,11 +5531,13 @@
+@@ -5332,11 +5560,13 @@
          }
  
          #[cfg(feature = "ivshmem")]
@@ -6710,9 +6974,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          }
  
          Ok(())
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/vmm/src/lib.rs cloud-hypervisor-v55.0/vmm/src/lib.rs
---- cloud-hypervisor-55.0/vmm/src/lib.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/vmm/src/lib.rs	2026-12-04 02:05:51.560699838 +0900
+diff -ruN orig/vmm/src/lib.rs src/vmm/src/lib.rs
+--- orig/vmm/src/lib.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/vmm/src/lib.rs	2026-12-27 00:13:11.084410338 +0900
 @@ -384,6 +384,8 @@
          "dhat-heap".to_string(),
          #[cfg(feature = "fw_cfg")]
@@ -6743,9 +7007,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
          })
      }
  
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/vmm/src/seccomp_filters.rs cloud-hypervisor-v55.0/vmm/src/seccomp_filters.rs
---- cloud-hypervisor-55.0/vmm/src/seccomp_filters.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/vmm/src/seccomp_filters.rs	2026-12-04 01:43:55.856678312 +0900
+diff -ruN orig/vmm/src/seccomp_filters.rs src/vmm/src/seccomp_filters.rs
+--- orig/vmm/src/seccomp_filters.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/vmm/src/seccomp_filters.rs	2026-12-27 00:13:11.084627114 +0900
 @@ -778,8 +778,21 @@
          (libc::SYS_getpgid, vec![]),
          #[cfg(target_arch = "x86_64")]
@@ -6966,9 +7230,9 @@ diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-5
      #[test]
      fn test_serial_manager_has_no_outbound_socket_rules() {
          let rules = get_seccomp_rules(Thread::SerialManager, None).unwrap();
-diff -ruN -x target -x .cargo -x vendor -x .git -x Cargo.lock cloud-hypervisor-55.0/vmm/src/vm_config.rs cloud-hypervisor-v55.0/vmm/src/vm_config.rs
---- cloud-hypervisor-55.0/vmm/src/vm_config.rs	2026-11-20 07:50:31.000000000 +0900
-+++ cloud-hypervisor-v55.0/vmm/src/vm_config.rs	2026-12-04 01:49:29.758955362 +0900
+diff -ruN orig/vmm/src/vm_config.rs src/vmm/src/vm_config.rs
+--- orig/vmm/src/vm_config.rs	2026-11-20 07:50:31.000000000 +0900
++++ src/vmm/src/vm_config.rs	2026-12-27 00:13:11.084787755 +0900
 @@ -725,12 +725,20 @@
      #[serde(default)]
      pub size: Option<u64>,

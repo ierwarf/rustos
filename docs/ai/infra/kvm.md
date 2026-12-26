@@ -295,17 +295,20 @@ Key runtime mechanics:
   completion. The same consecutive uiserver profile windows must satisfy the
   render-rate, input-gap/loss, backlog, and logical/presented-cursor predicates;
   evidence from disjoint time ranges cannot be combined. Linux 6.12 virtio-gpu
-  cannot import the foreign SG-table
-  DMA-BUF, so the standard virtual GPU cannot satisfy this gate; current QEMU
-  vmware-svga also lacks the pitchlock capability required by vmwgfx. The DVM
-  relay
-  nevertheless preserves the fixed shared ABI and can scale only when a
-  display backend genuinely requires a different mode. KVM still proves the
-  bounded control apertures. Prime-completion v2 binds the backend-selected
-  staged-copy or direct-DMA-BUF mode before host submission, and the direct
-  contract requires explicit one-plane linear ARGB8888 modifier import. The
-  sealed registry currently enables only virtio staged-copy and AMD direct
-  DMA-BUF; later physical drivers require their own registry/evidence entry.
+  cannot import a foreign SG-table DMA-BUF without host blob support; the
+  pinned Cloud Hypervisor 55.0 build enables `VIRTIO_GPU_F_RESOURCE_BLOB` plus
+  `/dev/udmabuf` import (`pmem_windows`, keeping the display `memfd` `O_RDONLY`
+  and the app-buffer `memfd` `O_RDWR`), and the DVM kernel patch
+  `0002-drm-virtio-prime-import-sg-table.patch` forwards imported SG tables as
+  HOST3D blobs. Standard QEMU vmware-svga also lacks the pitchlock capability
+  required by vmwgfx. The DVM relay preserves the fixed shared ABI and can scale
+  only when a display backend genuinely requires a different mode. KVM still
+  proves the bounded control apertures. Prime-completion v2 binds
+  `DIRECT_DMABUF` zero copy before host submission, and the direct contract
+  requires explicit one-plane linear ARGB8888 modifier import. The sealed
+  registry enables `virtio_gpu` (`virtual-direct`) and `amdgpu`
+  (`physical-direct`), both direct DMA-BUF; later physical drivers require
+  their own registry/evidence entry.
   The enabled AMD path has a source-level DMA-BUF
   import, GPU-composition, explicit-fence, and atomic-page-flip consumer, but
   its hardware gate remains failed until the assigned device supplies that
@@ -371,7 +374,7 @@ Key runtime mechanics:
   guest address, and firmware-table kind. The common QEMU IOMMUFD/VFIO,
   DMA-BUF, fence, KMS, and readiness path contains no vendor fallback. The DVM
   proof and relay consume one shared backend registry and publish
-  `backend-class=<virtual-staged|physical-direct> certification=registered`;
+  `backend-class=<virtual-direct|physical-direct> certification=registered`;
   unknown profiles, unknown DRM drivers, and multiple eligible render nodes
   fail closed. `--physical-gpu` and `--gpu-firmware` are the generic lab CLI;
   the old AMD option names are compatibility aliases only. The reset-disabled

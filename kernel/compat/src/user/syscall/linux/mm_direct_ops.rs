@@ -107,12 +107,17 @@ impl MmOpGuard {
         self.target
     }
 
-    fn with_state<R>(&self, f: impl FnOnce(&multitask::UserProcessState) -> R) -> R {
-        self.retained.with_process_state(f)
+    fn with_state<R>(&self, f: impl FnOnce(&multitask::UserProcessState) -> R) -> Result<R, i64> {
+        self.retained.try_with_process_state(f).ok_or(LINUX_ESRCH)
     }
 
-    fn with_state_mut<R>(&self, f: impl FnOnce(&mut multitask::UserProcessState) -> R) -> R {
-        self.retained.with_process_state_mut(f)
+    fn with_state_mut<R>(
+        &self,
+        f: impl FnOnce(&mut multitask::UserProcessState) -> R,
+    ) -> Result<R, i64> {
+        self.retained
+            .try_with_process_state_mut(f)
+            .ok_or(LINUX_ESRCH)
     }
 
     fn finish_with(self, f: impl FnOnce(&mut multitask::UserProcessState)) {
@@ -269,7 +274,7 @@ fn find_free_region(
         None => guard.with_state(|ps| {
             ps.vmas()
                 .next_fit_with_wrap(lower_bound, user_range_end, requested.max(lower_bound), len, PAGE_SIZE)
-        }),
+        })?,
     }
     .ok_or(LINUX_ENOMEM)?;
     let mut candidate = first;
@@ -293,7 +298,7 @@ fn find_free_region(
             .with_state(|ps| {
                 ps.vmas()
                     .next_fit_with_wrap(lower_bound, user_range_end, c_end, len, PAGE_SIZE)
-            })
+            })?
             .ok_or(LINUX_ENOMEM)?;
         if next <= candidate {
             if wrapped {
@@ -321,11 +326,11 @@ fn replace_fixed_range_after_prevalidation(
             || vmas
                 .overlapping(start, end)
                 .any(|vma| vma.kind != UserVmaKind::Reserved)
-    });
+    })?;
     if !has_non_reserved && new_kind == UserVmaKind::Reserved {
         guard.with_state_mut(|ps| {
             ps.vmas_mut().remove_range(start, end);
-        });
+        })?;
         return Ok(());
     }
     if has_non_reserved {
@@ -334,7 +339,7 @@ fn replace_fixed_range_after_prevalidation(
     }
     guard.with_state_mut(|ps| {
         ps.vmas_mut().remove_range(start, end);
-    });
+    })?;
     Ok(())
 }
 
@@ -959,7 +964,7 @@ pub(super) fn execute_direct_mremap(
             ext_vma_overlap,
             ext_prot,
         ))
-    })?;
+    })??;
 
     if vma_count.saturating_add(2 + USER_VMA_SPLIT_HEADROOM) > MAX_USER_VMA_RECORDS {
         return Err(LINUX_ENOMEM);
@@ -1044,7 +1049,7 @@ pub(super) fn execute_direct_mremap(
                     0,
                 );
                 execute_mm_broker_op(&args, target).inspect_err(|_| {
-                    guard.with_state_mut(|ps| restore_mmap_next_in(ps, mmap_next));
+                    let _ = guard.with_state_mut(|ps| restore_mmap_next_in(ps, mmap_next));
                 })?;
             }
             guard.with_state_mut(|ps| {
@@ -1056,7 +1061,7 @@ pub(super) fn execute_direct_mremap(
                     kind: ext_kind,
                 });
                 ps.advance_linux_mmap_next(old_end + ext_len);
-            });
+            })?;
             return Ok(old_addr);
         }
         if !request.may_move {
@@ -1081,7 +1086,7 @@ pub(super) fn execute_direct_mremap(
                     .map(|v| v & !(PAGE_SIZE - 1))?;
                 ps.vmas()
                     .next_fit_with_wrap(lower, user_range_end, mmap_next, total, PAGE_SIZE)
-            });
+            })?;
             find_free_region(
                 &guard,
                 target,
@@ -1101,7 +1106,7 @@ pub(super) fn execute_direct_mremap(
         execute_mm_broker_op(&args, target)?;
         guard.with_state_mut(|ps| {
             ps.vmas_mut().remove_range(destination, destination + total);
-        });
+        })?;
     }
     if request.old_len > request.new_len {
         let drop_start = old_addr + request.new_len;
@@ -1118,7 +1123,7 @@ pub(super) fn execute_direct_mremap(
         execute_mm_broker_op(&args, target)?;
         guard.with_state_mut(|ps| {
             ps.vmas_mut().remove_range(drop_start, old_end);
-        });
+        })?;
     }
     if extension_len != 0 {
         if !reserved {
@@ -1133,7 +1138,7 @@ pub(super) fn execute_direct_mremap(
                 0,
             );
             execute_mm_broker_op(&args, target).inspect_err(|_| {
-                guard.with_state_mut(|ps| restore_mmap_next_in(ps, mmap_next));
+                let _ = guard.with_state_mut(|ps| restore_mmap_next_in(ps, mmap_next));
             })?;
         }
         guard.with_state_mut(|ps| {
@@ -1144,7 +1149,7 @@ pub(super) fn execute_direct_mremap(
                 mmap_flags: linux_abi::MAP_PRIVATE | linux_abi::MAP_ANONYMOUS,
                 kind: ext_kind,
             });
-        });
+        })?;
     }
     let move_args = broker_args(
         target,

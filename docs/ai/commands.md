@@ -426,9 +426,14 @@ reported as guest boot latency. Guest milestones remain a separate clock.
   mapping is read-only. The module retains a DMA-BUF exporter, but the current
   GPU-command relay does not import those GUI surface slots: the former branch
   was unreachable under the mandatory nonzero V3 atlas header and has been
-  retired. QEMU validates staged atlas upload plus fixed GLES composition and
-  must report `source-path=staged-copy zero-copy=0`. Physical AMD read-only
-  atlas import, GPU composition, and atomic scanout have an explicit
+  retired. On Cloud Hypervisor (`VIRTIO_GPU_F_RESOURCE_BLOB` + `/dev/udmabuf`
+  over a sealed `O_RDONLY` `memfd`), `virtio_gpu` imports the read-only atlas
+  slots directly with `source-path=dmabuf zero-copy=1 staged-damage-copy=0`;
+  the former `staged-copy` / `DISPLAY_RELAY_SCHEMA=2` fallback has been
+  removed (fail-closed). App-buffer backing (`--app-dmabuf-probe
+  --app-dmabuf-virtio-gpu`) likewise runs `virtio-direct` over a sealed `O_RDWR`
+  `memfd` with `EGL_ANDROID_native_fence_sync` (`sync_file`). Physical AMD
+  read-only atlas import, GPU composition, and atomic scanout have an explicit
   authenticated physical-AMD relay mode. `physical-gpu-status.md` records the
   observed physical run and remaining unaccepted performance/lifecycle gates;
   this KVM command must not bind a physical GPU or claim their evidence. V2,

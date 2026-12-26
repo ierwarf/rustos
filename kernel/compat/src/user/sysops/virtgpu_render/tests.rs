@@ -119,7 +119,7 @@ fn texture(format: u32, width: u32, height: u32) -> BufferObject {
         width,
         height,
         stride: width * 4,
-        shadow: None,
+        backing: None,
     }
 }
 
@@ -171,7 +171,7 @@ fn huge_transfer_dimensions_do_not_overflow() {
         width: u32::MAX,
         height: u32::MAX,
         stride: 0,
-        shadow: None,
+        backing: None,
     };
     let mut req = transfer(u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0);
     req.box_.z = u32::MAX;
@@ -192,7 +192,7 @@ fn buffer_transfer_is_a_byte_range() {
         width: 8192,
         height: 1,
         stride: 8192,
-        shadow: None,
+        backing: None,
     };
     let mut request = transfer(100, 0, 256, 1, 512);
     request.box_.y = 0;

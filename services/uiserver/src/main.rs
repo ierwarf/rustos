@@ -1508,6 +1508,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
 }
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("uiserver");
     boot_line("uiserver: main enter");
     install_panic_hook();
     boot_line("uiserver: panic hook installed");

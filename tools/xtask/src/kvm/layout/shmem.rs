@@ -135,29 +135,62 @@ fn create_dvm_network_shmem(path: &Path) -> Result<()> {
 
 
 /// Reset only after both guests have exited; truncation clears predecessor bytes.
+/// Allocate the DVM app-buffer aperture as a sealed memfd (`F_SEAL_SHRINK`) so
+/// Cloud Hypervisor's virtio-gpu can export exact source/destination subranges
+/// through `/dev/udmabuf` for zero-copy app GPU copies.
+fn create_dvm_app_buffer_aperture_memfd() -> Result<(PathBuf, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let name = std::ffi::CString::new("rustos-gui-dvm-app-buffers").expect("static cstring");
+    // SAFETY: valid NUL-terminated name and standard Linux memfd flags.
+    let raw_fd = unsafe {
+        libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC)
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("memfd_create rustos-gui-dvm-app-buffers");
+    }
+    // SAFETY: raw_fd is newly owned and checked non-negative.
+    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    file.set_len(DVM_APP_BUFFER_REGION_BYTES)
+        .context("size DVM app-buffer aperture memfd")?;
+    file.sync_all().context("flush DVM app-buffer aperture memfd")?;
+    // SAFETY: file owns raw_fd; F_SEAL_SHRINK is required by /dev/udmabuf.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("seal rustos-gui-dvm-app-buffers memfd with F_SEAL_SHRINK");
+    }
+    let path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()));
+    Ok((path, file))
+}
+
 fn create_dvm_app_buffer_aperture(path: &Path) -> Result<()> {
     if path.to_string_lossy().contains(',') {
         bail!("KVM app-buffer path contains a QEMU option separator: {}", path.display());
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true).truncate(true).read(true).write(true).open(path)
+    let is_proc_fd = path.starts_with("/proc/");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    if !is_proc_fd {
+        options.create(true).truncate(true);
+    }
+    let file = options
+        .open(path)
         .with_context(|| format!("create DVM app-buffer aperture {}", path.display()))?;
-    file.set_len(DVM_APP_BUFFER_REGION_BYTES)?;
+    if file.metadata()?.len() != DVM_APP_BUFFER_REGION_BYTES {
+        file.set_len(DVM_APP_BUFFER_REGION_BYTES)?;
+    }
     file.sync_all()?;
-    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if !is_proc_fd {
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 
 /// Allocate the production GUI-DVM three-surface pool for the KVM topology.
 /// The L0 runner creates every slot and control record before either guest
 /// starts. Neither guest gets to select an address, slot count, or queue size.
-fn create_gui_dvm_surfaces(path: &Path, geometry: DisplayGeometry) -> Result<()> {
-    if path.to_string_lossy().contains(',') {
-        bail!(
-            "KVM shared-display path contains an unsupported QEMU option separator: {}",
-            path.display()
-        );
-    }
+fn init_gui_dvm_surface_file(file: &mut std::fs::File, geometry: DisplayGeometry) -> Result<()> {
     let header = DvmGuiSurfacePoolHeader::new(
         DVM_DISPLAY_REGION_BYTES,
         geometry.width,
@@ -173,25 +206,71 @@ fn create_gui_dvm_surfaces(path: &Path, geometry: DisplayGeometry) -> Result<()>
         geometry.atlas_height,
     )
     .ok_or_else(|| anyhow::anyhow!("refusing to create invalid GPU atlas-pool header"))?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
+    if file.metadata()?.len() != DVM_DISPLAY_REGION_BYTES {
+        file.set_len(DVM_DISPLAY_REGION_BYTES)
+            .context("size DVM shared display")?;
+    }
+    file.seek(SeekFrom::Start(0))
+        .context("seek DVM shared display header")?;
+    file.write_all(&header.encode())
+        .context("initialize DVM shared display")?;
+    file.seek(SeekFrom::Start(DVM_GPU_ATLAS_POOL_HEADER_OFFSET as u64))
+        .context("seek DVM GPU atlas header")?;
+    file.write_all(&atlas_header.encode())
+        .context("initialize DVM GPU atlas header")?;
+    file.sync_all().context("flush DVM shared display")?;
+    Ok(())
+}
+
+/// Allocate the DVM read-only pixel pool as a sealed memfd (`F_SEAL_SHRINK`) so
+/// Cloud Hypervisor's virtio-gpu can export exact atlas subranges through
+/// `/dev/udmabuf` for true host+guest zero-copy virgl import.
+fn create_gui_dvm_pixels_memfd(geometry: DisplayGeometry) -> Result<(PathBuf, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let name = std::ffi::CString::new("rustos-gui-dvm-pixels").expect("static cstring");
+    // SAFETY: valid NUL-terminated name and standard Linux memfd flags.
+    let raw_fd = unsafe {
+        libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC)
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("memfd_create rustos-gui-dvm-pixels");
+    }
+    // SAFETY: raw_fd is newly owned and checked non-negative.
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    init_gui_dvm_surface_file(&mut file, geometry)?;
+    // SAFETY: file owns raw_fd; F_SEAL_SHRINK is required by /dev/udmabuf.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("seal rustos-gui-dvm-pixels memfd with F_SEAL_SHRINK");
+    }
+    let path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()));
+    Ok((path, file))
+}
+
+fn create_gui_dvm_surfaces(path: &Path, geometry: DisplayGeometry) -> Result<()> {
+    if path.to_string_lossy().contains(',') {
+        bail!(
+            "KVM shared-display path contains an unsupported QEMU option separator: {}",
+            path.display()
+        );
+    }
+    let is_proc_fd = path.starts_with("/proc/");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    if !is_proc_fd {
+        options.create(true).truncate(true);
+    }
+    let mut file = options
         .open(path)
         .with_context(|| format!("create DVM shared display {}", path.display()))?;
-    file.set_len(DVM_DISPLAY_REGION_BYTES)
-        .with_context(|| format!("size DVM shared display {}", path.display()))?;
-    file.write_all(&header.encode())
+    init_gui_dvm_surface_file(&mut file, geometry)
         .with_context(|| format!("initialize DVM shared display {}", path.display()))?;
-    file.seek(SeekFrom::Start(DVM_GPU_ATLAS_POOL_HEADER_OFFSET as u64))
-        .with_context(|| format!("seek DVM GPU atlas header {}", path.display()))?;
-    file.write_all(&atlas_header.encode())
-        .with_context(|| format!("initialize DVM GPU atlas header {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("flush DVM shared display {}", path.display()))?;
-    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restrict DVM shared display permissions {}", path.display()))?;
+    if !is_proc_fd {
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict DVM shared display permissions {}", path.display()))?;
+    }
     Ok(())
 }
 

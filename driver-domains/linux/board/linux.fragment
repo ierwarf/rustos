@@ -43,6 +43,9 @@ CONFIG_VIRTIO_INPUT=y
 CONFIG_NUMA=y
 CONFIG_X86_64_ACPI_NUMA=y
 CONFIG_ACPI_NUMA=y
+# Cloud Hypervisor advertises guest vCPUs via ACPI MADT x2APIC entries; without
+# x2APIC support Linux silently ignores every secondary vCPU and boots with 1 CPU.
+CONFIG_X86_X2APIC=y
 CONFIG_MIGRATION=y
 CONFIG_MEMORY_HOTPLUG=y
 CONFIG_MEMORY_HOTREMOVE=y

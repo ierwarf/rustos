@@ -302,8 +302,10 @@ mod tests {
         ));
         let confirmed = "rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio";
         let admitted = "rustos-dvm-display: scheduler admitted policy=rr priority=9 rttime_soft_us=50000 rttime_hard_us=100000 rttime_hard_action=terminate";
-        let active = "rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=1 source-path=staged-copy zero-copy=0 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=1";
+        let active = "rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=1 source-path=dmabuf zero-copy=1 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=0";
         assert!(dvm_display_relay_ready(&format!("{confirmed}\n{admitted} scope=completion-worker\n{active}"), false, geometry));
+        let staged = "rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=1 source-path=staged-copy zero-copy=0 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=1";
+        assert!(!dvm_display_relay_ready(&format!("{confirmed}\n{admitted} scope=completion-worker\n{staged}"), false, geometry));
         assert!(!dvm_display_relay_ready(&format!("{confirmed}\n{admitted}\n{active}"), false, geometry));
         assert!(!dvm_display_relay_ready(&format!("{confirmed}\n{active}\n{admitted} scope=completion-worker"), false, geometry));
         let bound = "rustos-dvm-display: recovery v=1 generation=2 attempt=1";
@@ -316,7 +318,7 @@ mod tests {
         assert!(!dvm_display_relay_ready(
             "rustos-dvm-display: peer readiness sent event=ivshmem-msix-uio\n\
              rustos-dvm-display: host confirmed peer readiness event=ivshmem-msix-uio\n\
-             rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=0 source-path=staged-copy zero-copy=0 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=1",
+             rustos-dvm-display: active width=2880 height=1800 stride=11776 format=BGRA8888 event=ivshmem-msix-uio irq_count=0 source-path=dmabuf zero-copy=1 gpu-composition=1 explicit-fence=1 scanout_buffers=3 cpu-final-compose=0 staged-damage-copy=0",
             false,
             geometry,
         ));
@@ -389,7 +391,7 @@ mod tests {
 
     #[test]
     fn dvm_gpu_compositor_requires_real_virgl_fences_and_bounded_latency() {
-        let ready = "rustos-dvm-gpu: ready contract=1 driver=virtio_gpu renderer=virgl_(AMD_Radeon_780M) backend-class=virtual-staged certification=registered commands=3 gpu-fence=1 acquire-fence=1 prime_us=12000 frames=120 fps_milli=60001 avg_us=400 max_us=900 wall_max_us=1000 frame_hash_a=ac8906df9029660b frame_hash_b=bc8906df9029660b hash-stable=1 hash-dynamic=1 negative=5 software=0 scheduler=rr priority=8 rttime-soft-us=50000 rttime-hard-us=100000 rttime-hard-action=terminate scheduler-restored=normal performance-target=1 scope-public-abi=0 scope-ui-connected=0 scope-scanout=0\nrustos-dvm-gpu: health sequence=1 completion_us=900 acquire-fence=1\nrustos-dvm-gpu: health sequence=2 completion_us=900 acquire-fence=1\nrustos-dvm-gpu: health sequence=3 completion_us=900 acquire-fence=1";
+        let ready = "rustos-dvm-gpu: ready contract=1 driver=virtio_gpu renderer=virgl_(AMD_Radeon_780M) backend-class=virtual-direct certification=registered commands=3 gpu-fence=1 acquire-fence=1 prime_us=12000 frames=120 fps_milli=60001 avg_us=400 max_us=900 wall_max_us=1000 frame_hash_a=ac8906df9029660b frame_hash_b=bc8906df9029660b hash-stable=1 hash-dynamic=1 negative=5 software=0 scheduler=rr priority=8 rttime-soft-us=50000 rttime-hard-us=100000 rttime-hard-action=terminate scheduler-restored=normal performance-target=1 scope-public-abi=0 scope-ui-connected=0 scope-scanout=0\nrustos-dvm-gpu: health sequence=1 completion_us=900 acquire-fence=1\nrustos-dvm-gpu: health sequence=2 completion_us=900 acquire-fence=1\nrustos-dvm-gpu: health sequence=3 completion_us=900 acquire-fence=1";
         assert!(dvm_gpu_compositor_ready(ready, VIRTUAL_GPU_EVIDENCE));
         let kernel_record = format!("[    1.027657] {ready}");
         assert!(dvm_gpu_compositor_ready(&kernel_record, VIRTUAL_GPU_EVIDENCE));
@@ -446,7 +448,7 @@ mod tests {
                 "renderer=AMD_Radeon_780M",
             )
             .replace(
-                "backend-class=virtual-staged",
+                "backend-class=virtual-direct",
                 "backend-class=physical-direct",
             );
         let physical_expected = super::GpuEvidenceExpectation {

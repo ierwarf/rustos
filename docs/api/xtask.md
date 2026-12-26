@@ -92,10 +92,14 @@ authenticated DVM input relay and bidirectional display/network shared-memory
 rings; startup alone is not success.
 
 `--gui-dvm-surfaces` now means the V3 control/pixel backing plus the private
-three-slot GPU atlas transport. In QEMU it proves only
-`source-path=staged-copy zero-copy=0` fixed-command GPU composition. It cannot
-claim the physical AMD DMA-BUF source import, explicit-fence, or atomic-scanout
-path, and no retired CPU-frame or zero-atlas relay is accepted as a fallback.
+three-slot GPU atlas transport over direct zero-copy DMA-BUF
+(`DISPLAY_RELAY_SCHEMA=3`, `source-path=dmabuf zero-copy=1 staged-damage-copy=0`)
+for both `virtio_gpu` (`virtual-direct` via `VIRTIO_GPU_F_RESOURCE_BLOB` +
+`/dev/udmabuf` + `virgl_renderer_resource_import_blob`) and `amdgpu`
+(`physical-direct`). The former `staged-copy` / `DISPLAY_RELAY_SCHEMA=2`
+fallback has been removed, and virtual runs still cannot claim physical
+hardware scanout certification. No retired CPU-frame or zero-atlas relay is
+accepted as a fallback.
 
 The explicitly non-commercial `--physical-gpu <BDF> --gpu-firmware <TABLE>`
 variant replaces the virtual GPU with one already-bound VFIO function selected
@@ -214,10 +218,13 @@ DVM input relay와 양방향 display/network shared-memory ring을 검증하며,
 guest가 시작된 것만으로는 통과하지 않습니다.
 
 `--gui-dvm-surfaces`는 V3 control/pixel backing과 private 3-slot GPU atlas
-transport를 뜻합니다. QEMU에서는 `source-path=staged-copy zero-copy=0`인
-fixed-command GPU composition만 증명합니다. 물리 DMA-BUF import나 direct
-scanout 증거로 간주하지 않으며, 폐기한 CPU-frame/zero-atlas relay를 fallback으로
-허용하지 않습니다.
+transport를 뜻하며, `virtio_gpu`(`virtual-direct`: `VIRTIO_GPU_F_RESOURCE_BLOB` +
+`/dev/udmabuf` + `virgl_renderer_resource_import_blob`)와 `amdgpu`(`physical-direct`)
+모두 `DISPLAY_RELAY_SCHEMA=3`, `source-path=dmabuf zero-copy=1 staged-damage-copy=0`
+제로카피 경로만 사용합니다. 기존 `staged-copy` / `DISPLAY_RELAY_SCHEMA=2`
+fallback은 제거되었으며, 가상 실행 결과는 물리 하드웨어 scanout 인증으로
+간주하지 않습니다. 폐기한 CPU-frame/zero-atlas relay를 fallback으로 허용하지
+않습니다.
 
 명시적인 비상용 진단 옵션인 `--physical-gpu <BDF> --gpu-firmware <TABLE>`은
 가상 GPU 대신 sealed profile registry가 선택한 이미 `vfio-pci`에 바인딩된 장치를

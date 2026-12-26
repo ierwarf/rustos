@@ -205,25 +205,38 @@ remain independently limited to 16.667 ms. Thus shader or full-upload first-use
 cost cannot destroy an epoch after it was reported ready.
 Initialization or first-frame timeout is terminal, and malformed layers never
 hide behind the transient retained-scene wait.
-In QEMU, changed atlas rectangles take one explicit staged upload into the
-virtio-GPU texture and evidence is labelled `source-path=staged-copy
-zero-copy=0`. On a registered physical backend, the same logical source is a read-only DMA-BUF
-import. Prime-completion ABI v2 authenticates that selected source mode before
-the host can publish a frame; every submit record must carry the same single
-mode for the life of that context. The sealed backend registry currently admits
-only `virtio_gpu` with staged copy and `amdgpu` with direct DMA-BUF. The shared
-`rustos-dvm-gpu-backends.h` registry is consumed by both the proof executor and
-display relay, and evidence names the exact `backend-class` plus
-`certification=registered`; the KVM gate checks those fields against the
-selected host profile instead of assuming virgl-on-AMD. Multiple eligible
-render nodes are rejected as ambiguous rather than silently picking one. Render,
-import, fence, and KMS mechanisms are driver-neutral; a later physical driver
-requires a separately reviewed registry entry and hardware evidence, never an
-optimistic fallback. The current DMA-BUF contract is deliberately one-plane
-ARGB8888 with an explicit `DRM_FORMAT_MOD_LINEAR` modifier and requires EGL
-modifier import support. Supporting another layout requires a new versioned
-format/plane/modifier descriptor and producer/consumer intersection rather than
-driver-name inference.
+Both the virtual `virtio_gpu` backend and the registered physical `amdgpu`
+backend now use the single direct DMA-BUF zero-copy path (`source-path=dmabuf
+zero-copy=1 staged-damage-copy=0`). On Cloud Hypervisor, the virtual pixel pool
+is backed by a sealed `memfd` (`F_SEAL_SHRINK`, kept strictly `O_RDONLY` in the
+VMM), `virtio_gpu` forwards imported foreign SG tables via
+`VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB` (`0002-drm-virtio-prime-import-sg-table.patch`),
+and the host binds the exact shared pages through `/dev/udmabuf` and
+`virgl_renderer_resource_import_blob` (`VIRTIO_GPU_F_RESOURCE_BLOB`). The
+former `staged-copy` / `DISPLAY_RELAY_SCHEMA=2` display fallback has been
+removed (fail-closed): prime-completion ABI v2 authenticates `DIRECT_DMABUF`
+only, and `rustos-dvm-gpu-backends.h` registers `virtio_gpu` as
+`virtual-direct` and `amdgpu` as `physical-direct` (Intel `i915`/`xe` remain
+unregistered modules). The display relay, proof executor, and
+`rustos_dvm_ivshmem_uio.c` share `RUSTOS_GPU_RENDER_MAX_BUDGET_US = 2000000`.
+The separate app-buffer probe (`rustos-dvm-app-backing.c`) likewise uses
+`virtio-direct` (`EGL_LINUX_DMA_BUF_EXT` + `glBlitFramebuffer` +
+`EGL_ANDROID_native_fence_sync`) over a second `F_SEAL_SHRINK` `memfd` window
+opened `O_RDWR` by Cloud Hypervisor. Multiple eligible render nodes are
+rejected as ambiguous rather than silently picking one. The current DMA-BUF
+contract is deliberately one-plane ARGB8888 with an explicit
+`DRM_FORMAT_MOD_LINEAR` modifier and requires EGL modifier import support.
+Supporting another layout requires a new versioned format/plane/modifier
+descriptor and producer/consumer intersection rather than driver-name
+inference.
+The DVM kernel enables `CONFIG_X86_X2APIC=y` so Cloud Hypervisor's MADT
+x2APIC entries bring up all configured vCPUs (default 4, overridable via
+`KVM_DVM_VCPUS` in `2..=8`), with thread affinity pinned to CPU 0 (display
+completion worker), CPU 1 (`rustos-dvm-net`), and CPUs `2..nproc-1`
+(`gpu-rpc` fence/worker threads). `rustos-dvm-net` enables
+`PACKET_QDISC_BYPASS` (on `raw_fd`, and on `tx_gso_fd` only when `gtso > 0` so
+software GSO segmentation is never bypassed), `SO_BUSY_POLL=50us`, and
+16-iteration clock throttling in `spin_while_active()`.
 Prime and steady-state evidence use separate checked 1024-byte and 2048-byte
 serialization bounds. Overflow is terminal and removes both evidence files;
 the KVM runner reports that publication failure immediately rather than

@@ -37,6 +37,7 @@ use crate::user::memfd::{MemfdError, MemfdHandle};
 pub const KCOV_INIT_TRACE64: u64 = 0x8008_6301;
 pub const KCOV_ENABLE: u64 = 0x6364;
 pub const KCOV_DISABLE: u64 = 0x6365;
+pub const KCOV_RESET_TRACE: u64 = 0x6368;
 pub const KCOV_TRACE_PC: u64 = kcov::KCOV_MODE_TRACE_PC;
 pub const KCOV_TRACE_CMP: u64 = kcov::KCOV_MODE_TRACE_CMP;
 
@@ -291,6 +292,25 @@ impl KcovHandle {
         if !self.detach_for_slot(slot) {
             return Err(KcovError::Invalid);
         }
+        Ok(())
+    }
+
+    /// Resets the trace buffer's entry count word in page 0 (`KCOV_RESET_TRACE`).
+    pub fn reset_trace(&self) -> Result<(), KcovError> {
+        let state = self.inner.state.lock();
+        let Some(buffer) = state.buffer.as_ref() else {
+            return Err(KcovError::Invalid);
+        };
+        let Some(&page0) = buffer._pages.first() else {
+            return Err(KcovError::Invalid);
+        };
+        let page0 = page0 as *mut u64;
+        if page0.is_null() {
+            return Err(KcovError::Invalid);
+        }
+        // SAFETY: `buffer._pages[0]` is a live, sealed kernel-writable page
+        // owned by `KcovBuffer` while `self.inner.state` is held.
+        unsafe { core::ptr::write_volatile(page0, 0) };
         Ok(())
     }
 

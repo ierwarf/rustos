@@ -10,13 +10,16 @@
 //! - **Lifecycle:** Allocated with a monotonic non-zero token and a pinned
 //!   tmpfs inode (when backed by tmpfs); `Drop` releases description locks and
 //!   unpins the inode.
-//! - **Concurrency:** `cursor` spinlock serializes byte reads/writes/seeks;
-//!   `tmp_dir_cursor` yields across copy-out so neither tmpfs namespace nor
-//!   cursor spinlocks span user-page faults; `status_flags` uses Acquire/Release.
+//! - **Concurrency:** `cursor` spinlock is a leaf protecting only the `u64`
+//!   offset word; `tmp_dir_cursor` is the sleepable gate serializing tmpfs
+//!   file and directory cursor ops across `TmpFs` (`ProcessStateLock`),
+//!   change notifications, and copy-out so neither tmpfs namespace nor cursor
+//!   spinlocks span blocking locks or user-page faults; `status_flags` uses
+//!   Acquire/Release.
 //! - **Failure:** Returns Linux errnos (`EBADF`, `EISDIR`, `ENOTDIR`, `EACCES`,
 //!   `EINVAL`, `EOVERFLOW`, `ENODEV`, `EOPNOTSUPP`, `EROFS`).
-//! - **Forbidden:** Never hold tmpfs namespace locks or `self.cursor` across a
-//!   user copy-out in `tmpfs_getdents64_with`.
+//! - **Forbidden:** Never hold tmpfs namespace locks or `self.cursor` across
+//!   `TmpFs` calls, directory change notifications, or user copy-out.
 //! - **Evidence:** Directory-cursor behavior is unit-tested in
 //!   `routing_tests.rs`.
 
@@ -249,7 +252,7 @@ impl KernelVfsDescription {
     }
 
     pub fn set_cursor(&self, next: u64) -> Result<(), i64> {
-        let _gate = self.lock_tmp_dir_cursor()?;
+        let _gate = self.lock_tmp_cursor()?;
         *self.cursor.lock() = next;
         Ok(())
     }
@@ -258,11 +261,22 @@ impl KernelVfsDescription {
         matches!(self.backing, KernelVfsBacking::TmpDir { .. })
     }
 
-    /// Serializes the shared open-description cursor with seek and copy-out.
-    /// The holder may fault/populate output pages, so contenders yield and
-    /// neither the tmpfs namespace lock nor the cursor spinlock spans copy-out.
-    fn lock_tmp_dir_cursor(&self) -> Result<Option<TmpDirCursorGuard<'_>>, i64> {
-        self.is_tmpfs_directory().then(|| self.tmp_dir_cursor.lock()).transpose()
+    fn is_tmpfs_cursor_backed(&self) -> bool {
+        matches!(
+            self.backing,
+            KernelVfsBacking::TmpFile { .. } | KernelVfsBacking::TmpDir { .. }
+        )
+    }
+
+    /// Serializes the shared open-description cursor across tmpfs calls,
+    /// change notifications, seek, and copy-out. The holder may acquire
+    /// sleepable `ProcessStateLock`s or fault output pages, so contenders
+    /// yield and neither the tmpfs namespace lock nor the cursor spinlock
+    /// spans those operations.
+    fn lock_tmp_cursor(&self) -> Result<Option<TmpDirCursorGuard<'_>>, i64> {
+        self.is_tmpfs_cursor_backed()
+            .then(|| self.tmp_dir_cursor.lock())
+            .transpose()
     }
 
     pub fn meta(&self) -> Result<VfsMeta, i64> {
@@ -280,6 +294,13 @@ impl KernelVfsDescription {
     }
 
     pub fn read(&self, dest: &mut [u8]) -> Result<usize, i64> {
+        if matches!(self.backing, KernelVfsBacking::TmpFile { .. }) {
+            let _gate = self.lock_tmp_cursor()?;
+            let offset = *self.cursor.lock();
+            let n = self.read_at_inner(offset, dest)?;
+            *self.cursor.lock() = offset.saturating_add(n as u64);
+            return Ok(n);
+        }
         let mut cursor = self.cursor.lock();
         let n = self.read_at_inner(*cursor, dest)?;
         *cursor = cursor.saturating_add(n as u64);
@@ -311,16 +332,21 @@ impl KernelVfsDescription {
     }
 
     pub fn write(&self, src: &[u8]) -> Result<usize, i64> {
-        let mut cursor = self.cursor.lock();
-        let append = (self.status_flags() & (linux_abi::O_APPEND as u32)) != 0;
-        let offset = match &self.backing {
-            KernelVfsBacking::TmpFile { fs, ino } if append => {
+        if let KernelVfsBacking::TmpFile { fs, ino } = &self.backing {
+            let _gate = self.lock_tmp_cursor()?;
+            let append = (self.status_flags() & (linux_abi::O_APPEND as u32)) != 0;
+            let offset = if append {
                 fs.stat_ino(*ino)?.size
-            }
-            _ => *cursor,
-        };
-        let n = self.write_at_inner(offset, src)?;
-        *cursor = offset.saturating_add(n as u64);
+            } else {
+                *self.cursor.lock()
+            };
+            let n = self.write_at_inner(offset, src)?;
+            *self.cursor.lock() = offset.saturating_add(n as u64);
+            return Ok(n);
+        }
+        let mut cursor = self.cursor.lock();
+        let n = self.write_at_inner(*cursor, src)?;
+        *cursor = cursor.saturating_add(n as u64);
         Ok(n)
     }
 
@@ -350,7 +376,7 @@ impl KernelVfsDescription {
         if matches!(self.backing, KernelVfsBacking::OPathOnly { .. }) {
             return Err(LINUX_EBADF);
         }
-        let _gate = self.lock_tmp_dir_cursor()?;
+        let _gate = self.lock_tmp_cursor()?;
         let size = self.len() as i128;
         let mut cur = self.cursor.lock();
         let next = match whence {
@@ -405,7 +431,7 @@ impl KernelVfsDescription {
         let KernelVfsBacking::TmpDir { fs, ino } = &self.backing else {
             return Err(check_errno_notdir());
         };
-        let _gate = self.lock_tmp_dir_cursor()?;
+        let _gate = self.lock_tmp_cursor()?;
         let start = *self.cursor.lock();
         let capacity = stage.len().min(TMPFS_GETDENTS_MAX_BYTES);
         let (written, next) = fs.encode_dirents(*ino, start, &mut stage[..capacity])?;

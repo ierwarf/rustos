@@ -149,9 +149,14 @@ gpu_pool_requested() {
     grep -q 'rustos_gpu_pool_window=' /proc/cmdline 2>/dev/null
 }
 
+gpu_pool_virtio_requested() {
+    grep -q 'rustos_gpu_pool_virtio=1' /proc/cmdline 2>/dev/null
+}
+
 load_gpu_pool_modules() {
     modprobe rustos_dvm_gpu_share || return 1
-    if [ -n "$(find "/lib/modules/$(uname -r)" -name 'rustos_gpu_pool_sim.ko*' -print -quit 2>/dev/null)" ]; then
+    if ! gpu_pool_virtio_requested &&
+       [ -n "$(find "/lib/modules/$(uname -r)" -name 'rustos_gpu_pool_sim.ko*' -print -quit 2>/dev/null)" ]; then
         modprobe rustos_gpu_pool_sim || return 1
     fi
 }

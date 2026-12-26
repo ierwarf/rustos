@@ -178,7 +178,11 @@ impl Drop for ReaderRegistration {
     }
 }
 
-#[cfg(test)]
+/// Excludes active saved-header readers (and concurrent frame writers/claims)
+/// across a claim CAS on the same `resource(slot)` leaf that `acquire` and
+/// `with_claim_activation_for_reader` use. Callers must enclose
+/// `affinity_payload::with_placement_admission` inside `claim` to preserve
+/// the scheduler lock order.
 pub(in crate::multitask::scheduler) fn with_claim_exclusion<R>(
     slot: usize,
     claim: impl FnOnce() -> R,

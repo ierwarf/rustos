@@ -80,12 +80,15 @@ non-identity VT-d/IOMMU fault-and-revoke captures, corrupted-media recovery,
 network saturation/cancellation/backpressure plus physical-NIC captures, and
 multicore CPU-time measurements remain failed release gates until their
 evidence artifacts pass. The virtual KVM GUI/input/network workload has recorded
-successful staged-atlas upload, GPU composition, and balanced WayClick windows
-(see `physical-gpu-status.md`). It must report
-`source-path=staged-copy zero-copy=0`; this is the explicit virtual transport,
-not a CPU renderer or evidence of physical read-only DMA-BUF import. The
-physical zero-copy, sustained FPS, reset/revoke, and host-recovery gates remain
-separate; virtual success cannot close them. The current Blackwell target uses
+successful direct-DMA-BUF atlas import, GPU composition, and balanced WayClick windows
+(see `physical-gpu-status.md`). Both `virtio_gpu` (via `VIRTIO_GPU_F_RESOURCE_BLOB`,
+`/dev/udmabuf`, and `virgl_renderer_resource_import_blob`) and `amdgpu` report
+`source-path=dmabuf zero-copy=1 staged-damage-copy=0` under
+`DISPLAY_RELAY_SCHEMA=3`; the former `staged-copy` / `DISPLAY_RELAY_SCHEMA=2`
+fallback has been removed. The virtual transport is still not evidence of
+physical GPU hardware readiness; the physical zero-copy, sustained FPS,
+reset/revoke, and host-recovery gates remain separate and virtual success cannot
+close them. The current Blackwell target uses
 the exact
 580.173.02 open-module/GSP pair and requires kernel-enforced signatures bound
 with their certificate and enforcement configuration to artifact-manifest

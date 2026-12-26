@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc;
 use kernel_ps::api::MemfdMappingHold;
+use kernel_ps::api::pool_lease::{self, LeaseId};
 
 use super::profile;
 use super::uapi::{
@@ -35,8 +36,9 @@ use super::uapi::{
     DRM_IOCTL_VIRTGPU_WAIT, EAGAIN, EINVAL, EIO, ENOMEM, ENOTTY, NANOS_PER_SECOND, PAGE,
     backing_errno, errno, ioctl_get_cap, ioctl_version, now_ns, round_up_page,
 };
+use super::super::amdgpu_render::pool_errno;
 use super::super::device::DeviceSysopError;
-use super::super::render_node::RenderPolicyGrant;
+use super::super::render_node::{RenderMapTarget, RenderMapping, RenderMappingHold, RenderPolicyGrant};
 use crate::multitask::MemfdHandle;
 
 /// Fixed-size guest backing. The memfd is internal, never installed as an fd.
@@ -44,6 +46,15 @@ use crate::multitask::MemfdHandle;
 pub(super) struct Shadow {
     pub(super) backing: MemfdHandle,
     pub(super) len: usize,
+}
+
+/// CPU-visible backing of a buffer object: either a direct DVM pool lease
+/// (`BO_SHARE`, zero shadow copy) or a private Ring0 shadow memfd fallback
+/// when no GPU pool is active.
+#[derive(Clone)]
+pub(super) enum ObjectBacking {
+    Shadow(Shadow),
+    Pool(LeaseId),
 }
 
 /// One published channel call of this file and when it was published.
@@ -80,7 +91,7 @@ pub(super) struct BufferObject {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) stride: u32,
-    pub(super) shadow: Option<Shadow>,
+    pub(super) backing: Option<ObjectBacking>,
 }
 
 pub(super) struct Inner {
@@ -234,14 +245,25 @@ impl RenderFile {
 impl Drop for RenderFile {
     fn drop(&mut self) {
         let inner = self.inner.get_mut();
+        {
+            // Leaf lock; dropping a file runs under handle-table locks.
+            let mut pool = pool_lease::pool();
+            for object in core::mem::take(&mut inner.objects).into_values() {
+                if let Some(ObjectBacking::Pool(lease)) = object.backing {
+                    pool.release(lease);
+                }
+            }
+        }
+        inner.gpu_bytes = 0;
+        inner.visible_bytes = 0;
         queue_dead_context(
             self.context,
             inner.grant.lease_token,
             inner.grant.devmgrd_epoch,
             inner.faulted,
         );
-        // Objects release their backing below. Any live mmap independently
-        // retains and accounts its pages through its MemfdMappingHold.
+        // Any live mmap independently retains and accounts its pages through
+        // its MemfdMappingHold or PoolMappingHold.
     }
 }
 
@@ -393,14 +415,15 @@ pub(in crate::user::sysops) fn ioctl(
 /// the hold with the mapping.
 pub(in crate::user::sysops) fn map_buffer_object(
     file: &RenderFile,
+    target: RenderMapTarget,
     offset: u64,
     len: u64,
     writable: bool,
-) -> Result<(Vec<u64>, MemfdMappingHold), i64> {
+) -> Result<RenderMapping, i64> {
     if !offset.is_multiple_of(PAGE) {
         return Err(EINVAL);
     }
-    let shadow = {
+    let backing = {
         let inner = file.inner.lock();
         if inner.lost {
             return Err(EIO);
@@ -415,10 +438,34 @@ pub(in crate::user::sysops) fn map_buffer_object(
         }
         // Pin before close can remove the object, without taking the ioctl
         // owner lock. mmap already holds the process mapping transaction.
-        object.shadow.clone().ok_or(EINVAL)?
+        object.backing.clone().ok_or(EINVAL)?
     };
-    shadow
-        .backing
-        .acquire_mapping(0, shadow.len, writable)
-        .map_err(backing_errno)
+    match backing {
+        ObjectBacking::Shadow(shadow) => {
+            let (frames, hold) = shadow
+                .backing
+                .acquire_mapping(0, shadow.len, writable)
+                .map_err(backing_errno)?;
+            Ok(RenderMapping {
+                frames,
+                hold: RenderMappingHold::Shadow(hold),
+            })
+        }
+        ObjectBacking::Pool(lease) => {
+            let (frames, hold) = pool_lease::pool()
+                .admit_mapping(
+                    lease,
+                    0,
+                    len,
+                    target.pid,
+                    target.process_generation,
+                    target.mm_generation,
+                )
+                .map_err(pool_errno)?;
+            Ok(RenderMapping {
+                frames,
+                hold: RenderMappingHold::Pool(hold),
+            })
+        }
+    }
 }

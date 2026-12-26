@@ -95,7 +95,7 @@ fn dvm_gpu_compositor_ready(log: &str, expected: GpuEvidenceExpectation) -> bool
                     .strip_prefix("renderer=")
                     .is_some_and(|value| !value.is_empty())
             })
-            && (expected.backend_class != "virtual-staged"
+            && (expected.backend_class != "virtual-direct"
                 || fields
                     .split_whitespace()
                     .find_map(|field| field.strip_prefix("renderer="))
@@ -484,7 +484,7 @@ fn dvm_display_provider_ready(log: &str, geometry: DisplayGeometry) -> bool {
             )))
 }
 
-fn dvm_display_relay_ready(log: &str, physical_amdgpu: bool, geometry: DisplayGeometry) -> bool {
+fn dvm_display_relay_ready(log: &str, _physical_amdgpu: bool, geometry: DisplayGeometry) -> bool {
     let expected_stride = DvmGuiSurfacePoolHeader::new(
         DVM_DISPLAY_REGION_BYTES,
         geometry.width,
@@ -511,15 +511,9 @@ fn dvm_display_relay_ready(log: &str, physical_amdgpu: bool, geometry: DisplayGe
             .find_map(|field| field.strip_prefix("irq_count="))
             .and_then(|value| value.parse::<u64>().ok())
             .is_some_and(|count| count > 0);
-        let transport = if physical_amdgpu {
-            line.contains("source-path=dmabuf")
-                && line.contains("zero-copy=1")
-                && line.contains("staged-damage-copy=0")
-        } else {
-            line.contains("source-path=staged-copy")
-                && line.contains("zero-copy=0")
-                && line.contains("staged-damage-copy=1")
-        };
+        let transport = line.contains("source-path=dmabuf")
+            && line.contains("zero-copy=1")
+            && line.contains("staged-damage-copy=0");
         line.contains("rustos-dvm-display: active")
             && line.contains(&format!("width={}", geometry.width))
             && line.contains(&format!("height={}", geometry.height))

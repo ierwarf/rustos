@@ -23,14 +23,17 @@ use core::mem::size_of;
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc;
 use kernel_ps::api::handles::VirtgpuPrimeCapability;
+use kernel_ps::api::pool_lease;
 
-use super::state::{BufferObject, RenderFile};
+use super::state::{BufferObject, ObjectBacking, RenderFile};
 use super::uapi::{
     DrmGemClose, DrmPrimeHandle, EBUSY, EEXIST, EINVAL, EIO, EMFILE, ENODEV, ENOMEM, ESTALE,
     MAX_CONTEXT_PARAMS, VIRTGPU_CONTEXT_PARAM_CAPSET_ID, VIRTGPU_CONTEXT_PARAM_DEBUG_NAME,
     VIRTGPU_WAIT_NOWAIT, VirtgpuContextInit, VirtgpuContextParam, VirtgpuGetCaps, VirtgpuGetparam,
-    VirtgpuMap, VirtgpuResourceCreate, VirtgpuResourceInfo, VirtgpuWait, errno, user_error,
+    VirtgpuMap, VirtgpuResourceCreate, VirtgpuResourceInfo, VirtgpuWait, errno, round_up_page,
+    user_error, validate_resource_create,
 };
+use super::super::amdgpu_render;
 use super::super::device::{DeviceSysopError, read_current_struct, write_current_struct};
 use super::super::usermem;
 use crate::multitask;
@@ -105,9 +108,7 @@ impl RenderFile {
 
     pub(super) fn resource_create(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut create = read_current_struct::<VirtgpuResourceCreate>(arg)?;
-        if create.bo_handle != 0 || create.size == 0 {
-            return Err(errno(EINVAL));
-        }
+        validate_resource_create(&create)?;
         let map_offset = {
             let mut inner = self.inner.lock();
             inner.admit_resource(u64::from(create.size))?;
@@ -164,7 +165,7 @@ impl RenderFile {
             width: create.width,
             height: create.height,
             stride: create.stride,
-            shadow: None,
+            backing: None,
         };
         {
             let mut inner = self.inner.lock();
@@ -231,12 +232,28 @@ impl RenderFile {
             let mut inner = self.inner.lock();
             let object = inner.objects.remove(&handle).ok_or(errno(EINVAL))?;
             inner.refund_resource(object.size);
-            if let Some(shadow) = &object.shadow {
-                inner.visible_bytes -= shadow.len as u64;
+            match &object.backing {
+                Some(ObjectBacking::Shadow(shadow)) => {
+                    inner.visible_bytes = inner.visible_bytes.saturating_sub(shadow.len as u64);
+                }
+                Some(ObjectBacking::Pool(_)) => {
+                    inner.visible_bytes =
+                        inner.visible_bytes.saturating_sub(round_up_page(object.size));
+                }
+                None => {}
             }
             (object, inner.lost)
         };
+        if let Some(ObjectBacking::Pool(lease)) = &object.backing {
+            // Existing mappings stay valid until TLB-synchronous unmap; the
+            // DVM keeps the dma-buf pinned until `pump()` sends `BO_UNSHARE`.
+            pool_lease::pool().release(*lease);
+        }
+        let had_pool = matches!(object.backing, Some(ObjectBacking::Pool(_)));
         drop(object);
+        if had_pool {
+            amdgpu_render::pump();
+        }
         if lost {
             // Context teardown still owns all provider objects. Local
             // close can release its backing without another RPC.
@@ -392,7 +409,7 @@ impl RenderFile {
                     width: prime.width(),
                     height: prime.height(),
                     stride: prime.stride(),
-                    shadow: None,
+                    backing: None,
                 },
             );
             Ok(true)
@@ -425,7 +442,11 @@ impl RenderFile {
 
     pub(super) fn map(&self, process_id: u64, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut map = read_current_struct::<VirtgpuMap>(arg)?;
-        self.ensure_shadow(process_id, map.handle)?;
+        if gpu_rpc::pool_ready() {
+            self.ensure_pool_share(map.handle)?;
+        } else {
+            self.ensure_shadow(process_id, map.handle)?;
+        }
         // Linux can recycle a GEM handle after close. The mmap offset is an
         // independent, never-reused token for this file's object lifetime.
         map.offset = self

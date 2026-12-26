@@ -829,15 +829,11 @@ impl GpuCompositor {
     }
 
     pub(super) fn complete_activation(&mut self) -> Result<(), i32> {
-        let (source_path, zero_copy) = match self.info.flags {
-            rustos_user_abi::device::DISPLAY_GPU_INFO_FLAG_STAGED_COPY => ("staged-copy", 0),
-            rustos_user_abi::device::DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF => ("dmabuf", 1),
-            _ => return Err(EINVAL),
-        };
+        if self.info.flags != rustos_user_abi::device::DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF {
+            return Err(EINVAL);
+        }
         let active_contract = format!(
-            "uiserver: gpu-compositor active contract=3 source-path={} zero-copy={} public-abi=0 atlas={}x{} damage-rects={}",
-            source_path,
-            zero_copy,
+            "uiserver: gpu-compositor active contract=3 source-path=dmabuf zero-copy=1 public-abi=0 atlas={}x{} damage-rects={}",
             self.info.atlas_width,
             self.info.atlas_height,
             self.activation_damage_rects,

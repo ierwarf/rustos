@@ -93,13 +93,12 @@
 #define RUSTOS_GPU_RENDER_COMMAND_BYTES 64
 #define RUSTOS_GPU_RENDER_MAX_SOURCES 9
 #define RUSTOS_GPU_RENDER_MAX_COMMANDS 512
-#define RUSTOS_GPU_RENDER_MAX_BUDGET_US 500000
+#define RUSTOS_GPU_RENDER_MAX_BUDGET_US 2000000
 #define RUSTOS_GPU_PRIME_READY 1
 #define RUSTOS_GPU_PIPELINE_PRIME_MAX_NS (500ULL * 1000ULL * 1000ULL)
 #define RUSTOS_GPU_ATLAS_FLAG_DVM_READ_ONLY 1
 #define RUSTOS_GPU_ATLAS_EXPORT_FLAG 1
 #define RUSTOS_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF 2
-#define RUSTOS_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY 1
 
 #define RUSTOS_GUI_MESSAGE_VERSION 1
 #define RUSTOS_GUI_MESSAGE_KIND_PRESENT 1
@@ -1087,10 +1086,8 @@ static bool rustos_dvm_valid_gpu_prime(struct rustos_dvm_ivshmem *state,
 	    rustos_dvm_read_le32(record + 8) != RUSTOS_GPU_PRIME_COMPLETION_VERSION ||
 	    rustos_dvm_read_le32(record + 12) != RUSTOS_GPU_PRIME_COMPLETION_BYTES ||
 	    rustos_dvm_read_le32(record + 24) != RUSTOS_GPU_PRIME_READY ||
-	    (rustos_dvm_read_le32(record + 28) !=
-		     RUSTOS_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY &&
-	     rustos_dvm_read_le32(record + 28) !=
-		     RUSTOS_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF) ||
+	    rustos_dvm_read_le32(record + 28) !=
+		    RUSTOS_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF ||
 	    memchr_inv(record + 48, 0, 16))
 		return false;
 	context_id = rustos_dvm_read_le32(record + 16);

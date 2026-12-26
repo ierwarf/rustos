@@ -579,12 +579,18 @@ fn try_cold_call(
         return None;
     };
 
-    let claimed = affinity_payload::with_placement_admission(s, Some(receiver_id), cpu, || {
-        runqueue::wait::lane_wake_clear(s, RECEIVE, endpoint, || {
-            runqueue::lane_claim(s, s_owner, cpu).ok()
+    // Share the `resource(slot)` leaf with `frame_readers::acquire` so a
+    // concurrent wake validator cannot read `saved_rsp` while this CPU activates
+    // the server's stack and overwrites it.
+    let claimed = stack_resources::frame_readers::with_claim_exclusion(s, || {
+        affinity_payload::with_placement_admission(s, Some(receiver_id), cpu, || {
+            runqueue::wait::lane_wake_clear(s, RECEIVE, endpoint, || {
+                runqueue::lane_claim(s, s_owner, cpu).ok()
+            })
         })
+        .and_then(|(claimed, grant)| claimed.map(|claimed| (claimed, grant)))
     })
-    .and_then(|(claimed, grant)| claimed.map(|claimed| (claimed, grant)));
+    .flatten();
     let Some((claimed, mut s_placement)) = claimed else {
         if runqueue::pair_resume(c, c_paired, cpu).is_err() {
             panic!("scheduler::pair: paired caller vanished during cold claim rollback (slot={c}, cpu={cpu})");

@@ -142,10 +142,7 @@ impl RenderNode {
         writable: bool,
     ) -> Result<RenderMapping, i64> {
         match self {
-            Self::Virtio(file) => {
-                let (frames, hold) = virtgpu_render::map_buffer_object(file, offset, len, writable)?;
-                Ok(RenderMapping { frames, hold: RenderMappingHold::Shadow(hold) })
-            }
+            Self::Virtio(file) => virtgpu_render::map_buffer_object(file, target, offset, len, writable),
             Self::Amdgpu(file) => amdgpu_render::map_buffer_object(file, target, offset, len),
         }
     }

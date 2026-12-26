@@ -138,6 +138,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
 }
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("devmgrd");
     debug_line("devmgrd: service start");
     let endpoint = rustos_svc_runtime::ipc::endpoint_create_with_limits(rustos_user_abi::syscall::IPC_MAX_INLINE_BYTES as u64, 0);
     if endpoint < 0 {
@@ -1257,12 +1258,18 @@ fn syscall0(number: u64) -> i64 {
 }
 
 fn syscall1(number: u64, arg0: u64) -> i64 {
+    if number == SYS_RUSTOS_IPC_REPLY_WITH_HANDLES {
+        rustos_svc_runtime::kcov::flush_to_kernel();
+    }
     // SAFETY: The caller constructs `arg0` according to the selected RustOS
     // syscall ABI and retains any referenced storage through the call.
     unsafe { rustos_svc_runtime::syscall::syscall1(number, arg0) }
 }
 
 fn syscall3(number: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    if number == SYS_RUSTOS_IPC_REPLY || number == SYS_RUSTOS_IPC_REPLY_WITH_HANDLES {
+        rustos_svc_runtime::kcov::flush_to_kernel();
+    }
     // SAFETY: The caller owns the typed RustOS ABI envelope represented by
     // these three words and retains pointed-to storage until return.
     unsafe { rustos_svc_runtime::syscall::syscall3(number, arg0, arg1, arg2) }
@@ -1271,7 +1278,11 @@ fn syscall3(number: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
 fn syscall6(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
     // SAFETY: The caller validates the six-word RustOS syscall contract and
     // keeps every referenced input/output object live for the synchronous call.
-    unsafe { rustos_svc_runtime::syscall::syscall6(number, arg0, arg1, arg2, arg3, arg4, arg5) }
+    let ret = unsafe { rustos_svc_runtime::syscall::syscall6(number, arg0, arg1, arg2, arg3, arg4, arg5) };
+    if number == SYS_RUSTOS_IPC_RECV_WITH_SENDER && ret >= 0 {
+        rustos_svc_runtime::kcov::reset_local();
+    }
+    ret
 }
 
 fn debug_line(message: &str) {

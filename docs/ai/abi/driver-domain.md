@@ -88,8 +88,9 @@ the enabled x86 AMD topology must report coherent DMA before
 The physical AMD mode imports those three slots as read-only EGL DMA-BUF source
 images, composes with GLES into a separate three-buffer GBM scanout pool, waits
 an explicit native fence, and submits an atomic KMS page flip. It never uploads
-the source with `glTexSubImage2D` and cannot report physical readiness through
-the virtio staged-copy fallback. This source implementation and the model do
+the source with `glTexSubImage2D` and fails closed if DMA-BUF import or fence
+acquisition is unavailable (the former `staged-copy` fallback is retired).
+This source implementation and the model do
 not substitute for the still-required physical import, page-flip, and sustained
 performance capture. The consumer validates each release against the matching
 host record before it writes the one outstanding control sequence. Its MSI-X
@@ -159,10 +160,14 @@ only after that bounded setup phase; prime time cannot be reported as a
 completed frame. A target miss cannot be relabeled as success, but it also
 cannot manufacture device loss while the bounded fence wait is still live.
 
-The transport has two explicit, non-interchangeable evidence modes. QEMU
-implements `source-path=staged-copy zero-copy=0`: only damaged atlas rectangles
-are copied once from uiserver's complete service-owned atlas into the exact
-selected host-created transport slot. Display GPU ABI v5 maps only that
+The display transport uses a single zero-copy evidence mode across both
+virtual (`virtio_gpu` via Cloud Hypervisor `VIRTIO_GPU_F_RESOURCE_BLOB` +
+`/dev/udmabuf` + `virgl_renderer_resource_import_blob` over a sealed `O_RDONLY`
+`memfd`) and physical (`amdgpu`) backends: `source-path=dmabuf zero-copy=1
+staged-damage-copy=0`. The former `staged-copy` / `DISPLAY_RELAY_SCHEMA=2`
+display mode has been removed and is rejected across the protocol, kernel,
+`uiserver`, DVM module, relay, agent, and `xtask`. Display GPU ABI v5 maps only
+that
 slot-scoped pixel range into uiserver with the same write-combine memory type
 as its ring0 alias; command/control pages and other slots remain unreachable.
 The commit request carries no user pointer. Ring0 validates the surface
@@ -283,19 +288,19 @@ frames.
 The source descriptor is currently fixed to one-plane ARGB8888, provider-owned
 stride, and explicit `DRM_FORMAT_MOD_LINEAR`; the direct path requires EGL
 modifier-import support. The sealed backend registry certifies only
-`virtio_gpu` staged-copy and `amdgpu` direct-DMA-BUF today. The executor itself
-contains no vendor-specific render/import branch. Enabling a later physical GPU
-requires a new registry entry, supply/evidence gates, and a versioned descriptor
-extension if its producer/consumer format-modifier intersection differs.
-The DVM relay-to-agent readiness lock is mode-exact. Virtio fallback retains
-schema 2 with `MODE=gpu-compositor-staged-copy`, `ZERO_COPY=0`,
-`GPU_COMPOSITION=1`, and `EXPLICIT_FENCE=1`. An amdgpu-bound agent instead
-requires schema 3 with `MODE=gpu-compositor-dmabuf-source`, `SOURCE_PATH=dmabuf`,
-zero copy, GPU composition, explicit fence, atomic KMS, exactly three scanout
-buffers, no staged damage copy, and no CPU final composition. Cross-mode
-payloads fail closed while the relay holds its lock; the old direct-scanout
-label remains rejected. `xtask check` cross-checks both C sources so readiness
-cannot claim a transport that did not run. The display process first owns a singleton
+`virtio_gpu` (`virtual-direct`) and `amdgpu` (`physical-direct`), both using
+direct DMA-BUF zero copy. The executor itself contains no vendor-specific
+render/import branch (Intel `i915`/`xe` remain unregistered modules). Enabling
+a later physical GPU requires a new registry entry, supply/evidence gates, and
+a versioned descriptor extension if its producer/consumer format-modifier
+intersection differs.
+The DVM relay-to-agent readiness lock enforces schema 3 for every bound display
+driver: `MODE=gpu-compositor-dmabuf-source`, `SOURCE_PATH=dmabuf`, zero copy,
+GPU composition, explicit fence, atomic KMS, exactly three scanout buffers, no
+staged damage copy, and no CPU final composition. Legacy schema-2 payloads fail
+closed while the relay holds its lock; the old direct-scanout label remains
+rejected. `xtask check` cross-checks both C sources so readiness cannot claim a
+transport that did not run. The display process first owns a singleton
 lock, writes and fsyncs the exact payload on one locked fixed-name candidate,
 and atomically renames that inode to the ready path. Ordinary failure closes
 the ready lock before scheduler restoration; process exit and the RT hard limit
@@ -355,7 +360,7 @@ ring synchronized with C11 atomics (Dekker `SeqCst`-fenced `worker_waiting` +
 `FUTEX_WAIT_PRIVATE`/`FUTEX_WAKE_PRIVATE`) to a separate RR9 worker with the
 same 50/100 ms continuous RT CPU limits. No `AF_UNIX SOCK_SEQPACKET` socket or
 sysfs completion `pwrite` hop is used, so forked children inherit zero
-completion sockets. Both `direct-dmabuf` and `staged-copy` modes open and
+completion sockets. The `direct-dmabuf` relay opens and
 strictly `fstat`-validate `/dev/rustos-dvm-display-dmabuf` (`S_ISCHR`,
 `st_uid == 0`, `(st_mode & 077) == 0`, fail closed if missing). The worker
 publishes each validated 256-byte completion record through

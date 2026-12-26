@@ -459,6 +459,9 @@ fn spawn_dvm_guest(
             gpu_pool_gpa_for(rustos_guest_memory_mib(options)?)?,
             pool.bytes,
         ));
+        if !options.gpu_pool_probe {
+            dvm_append.push_str(" rustos_gpu_pool_virtio=1");
+        }
     }
     if guest_display == GuestDisplay::DvmGtk {
         let render_node =
@@ -470,11 +473,16 @@ fn spawn_dvm_guest(
         );
         dvm_command.env("DRI_PRIME", dri_prime);
     }
-    println!("xtask: Linux DVM RAM={} MiB (excluding any GPU pool)", layout.dvm_ram_mib);
+    let dvm_cpus = std::env::var("KVM_DVM_VCPUS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|count| (2..=8).contains(count))
+        .unwrap_or(4);
+    println!("xtask: Linux DVM RAM={} MiB vCPUs={dvm_cpus} (excluding any GPU pool)", layout.dvm_ram_mib);
     dvm_command
         .arg("--cpus")
-        .arg("boot=2")
-        .args(gpu_pool_dvm_memory_args(passt_socket.is_some(), layout.gpu_pool.as_ref(), layout.dvm_ram_mib, 2)?)
+        .arg(format!("boot={dvm_cpus}"))
+        .args(gpu_pool_dvm_memory_args(passt_socket.is_some(), layout.gpu_pool.as_ref(), layout.dvm_ram_mib, dvm_cpus)?)
         .arg("--console")
         .arg("off")
         .arg("--kernel")

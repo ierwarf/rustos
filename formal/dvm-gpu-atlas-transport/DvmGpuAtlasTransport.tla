@@ -5,12 +5,13 @@ EXTENDS Naturals, FiniteSets
 Private RustOS UI-atlas to display-DVM ownership contract.
 
 One frame atomically publishes one immutable atlas slot and one fixed command
-batch. QEMU may stage the published pixels once into a virtio-GPU texture, but
-that mode can never claim zero copy. A registered physical backend may instead
-grant device-read DMA-BUF authority. Backend certification is separate from
-the common frame mechanism: only a registered backend-class/mode pair enters
-the state machine. Both modes release the source after the GPU fence. The old
-front output is released only by a later presentation fence.
+batch. Both registered virtual (`virtio_gpu` via `VIRTIO_GPU_F_RESOURCE_BLOB`
+plus `/dev/udmabuf` blob import) and physical (`amdgpu`) backends grant
+device-read DMA-BUF authority only; the former staged-copy mode has been
+removed. Backend certification is separate from the common frame mechanism:
+only a registered backend-class/mode pair enters the state machine. All modes
+release the source after the GPU fence. The old front output is released only
+by a later presentation fence.
 
 Concrete owners:
   libs/driver-domain-protocol/src/lib.rs
@@ -21,13 +22,12 @@ Concrete owners:
 
 CONSTANTS Slots, Values, Outputs, MaxEpoch, MaxGeneration
 
-StagedCopy == "staged-copy"
 DirectDmaBuf == "dmabuf"
-Modes == {StagedCopy, DirectDmaBuf}
+Modes == {DirectDmaBuf}
 LinearArgb8888 == "argb8888-linear-1plane"
-VirtualStaged == "virtual-staged"
+VirtualDirect == "virtual-direct"
 PhysicalDirect == "physical-direct"
-BackendClasses == {VirtualStaged, PhysicalDirect}
+BackendClasses == {VirtualDirect, PhysicalDirect}
 
 NoDamage == "none"
 PartialDamage == "partial"
@@ -71,7 +71,6 @@ VARIABLES backendClass,
           batchEpoch,
           batchGeneration,
           batchDamage,
-          stagedCopied,
           textureValue,
           gpuFence,
           presentFence,
@@ -86,13 +85,13 @@ VARIABLES backendClass,
 
 vars == <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotState, slotEpoch,
           slotGeneration, batchState, batchSlot, batchEpoch, batchGeneration,
-          batchDamage, stagedCopied, textureValue, gpuFence, presentFence, outputState, outputValue,
+          batchDamage, textureValue, gpuFence, presentFence, outputState, outputValue,
           batchOutput, frontOutput, sourceReadAuthority, sourceWriteAuthority,
           zeroCopyEvidence, cpuComposedAccepted>>
 
 Init ==
     /\ backendClass \in BackendClasses
-    /\ mode = IF backendClass = VirtualStaged THEN StagedCopy ELSE DirectDmaBuf
+    /\ mode = DirectDmaBuf
     \* The DVM prime completion authenticates the selected source mode. The
     \* host caches that exact value as the immutable submit-record mode.
     /\ wireSubmitMode = mode
@@ -110,7 +109,6 @@ Init ==
     /\ batchEpoch = [v \in Values |-> 0]
     /\ batchGeneration = [v \in Values |-> 0]
     /\ batchDamage = [v \in Values |-> NoDamage]
-    /\ stagedCopied = [v \in Values |-> FALSE]
     /\ textureValue = 0
     /\ gpuFence = [v \in Values |-> FALSE]
     /\ presentFence = [v \in Values |-> FALSE]
@@ -132,7 +130,7 @@ BeginWrite(s) ==
     /\ slotEpoch' = [slotEpoch EXCEPT ![s] = epoch]
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotGeneration,
                   batchState, batchSlot, batchEpoch, batchGeneration,
-                  batchDamage, stagedCopied, textureValue, gpuFence,
+                  batchDamage, textureValue, gpuFence,
                   presentFence, outputState,
                   outputValue, batchOutput, frontOutput, sourceReadAuthority,
                   sourceWriteAuthority, zeroCopyEvidence,
@@ -158,7 +156,7 @@ PublishBatch(s, v, damage) ==
     /\ batchGeneration' =
          [batchGeneration EXCEPT ![v] = slotGeneration[s]]
     /\ batchDamage' = [batchDamage EXCEPT ![v] = damage]
-    /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, slotEpoch, slotGeneration, stagedCopied, gpuFence,
+    /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, slotEpoch, slotGeneration, gpuFence,
                   presentFence, outputState, outputValue, batchOutput,
                   frontOutput, sourceReadAuthority, sourceWriteAuthority,
                   textureValue, zeroCopyEvidence, cpuComposedAccepted>>
@@ -174,27 +172,10 @@ AcquireBatch(v) ==
     /\ slotState' = [slotState EXCEPT ![batchSlot[v]] = Acquired]
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotEpoch,
                   slotGeneration, batchState, batchSlot, batchEpoch,
-                  batchGeneration, batchDamage, stagedCopied, textureValue,
+                  batchGeneration, batchDamage, textureValue,
                   gpuFence, presentFence,
                   outputState, outputValue, batchOutput, frontOutput,
                   sourceReadAuthority, sourceWriteAuthority, zeroCopyEvidence,
-                  cpuComposedAccepted>>
-
-StageCopy(v) ==
-    /\ online
-    /\ mode = StagedCopy
-    /\ v \in Values
-    /\ batchState[v] = Queued
-    /\ batchEpoch[v] = epoch
-    /\ batchSlot[v] \in Slots
-    /\ slotState[batchSlot[v]] = Acquired
-    /\ stagedCopied' = [stagedCopied EXCEPT ![v] = TRUE]
-    /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotState, slotEpoch,
-                  slotGeneration, batchState, batchSlot, batchEpoch,
-                  batchGeneration, batchDamage, textureValue, gpuFence,
-                  presentFence, outputState,
-                  outputValue, batchOutput, frontOutput, sourceReadAuthority,
-                  sourceWriteAuthority, zeroCopyEvidence,
                   cpuComposedAccepted>>
 
 BeginGpu(v, o) ==
@@ -206,7 +187,7 @@ BeginGpu(v, o) ==
     /\ batchSlot[v] \in Slots
     /\ slotState[batchSlot[v]] = Acquired
     /\ slotGeneration[batchSlot[v]] = batchGeneration[v]
-    /\ (mode = DirectDmaBuf \/ stagedCopied[v])
+    /\ mode = DirectDmaBuf
     /\ v = textureValue + 1
     /\ outputState[o] = OutputFree
     /\ slotState' = [slotState EXCEPT ![batchSlot[v]] = GpuReading]
@@ -218,7 +199,7 @@ BeginGpu(v, o) ==
     /\ sourceReadAuthority' = sourceReadAuthority \cup {batchSlot[v]}
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotEpoch,
                   slotGeneration, batchSlot, batchEpoch, batchGeneration,
-                  batchDamage, stagedCopied, gpuFence, presentFence, frontOutput,
+                  batchDamage, gpuFence, presentFence, frontOutput,
                   sourceWriteAuthority, zeroCopyEvidence,
                   cpuComposedAccepted>>
 
@@ -235,7 +216,7 @@ CompleteGpu(v) ==
     /\ sourceReadAuthority' = sourceReadAuthority \ {batchSlot[v]}
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotEpoch,
                   slotGeneration, batchSlot, batchEpoch, batchGeneration,
-                  batchDamage, stagedCopied, textureValue, presentFence,
+                  batchDamage, textureValue, presentFence,
                   outputState, outputValue,
                   batchOutput, frontOutput, sourceWriteAuthority,
                   zeroCopyEvidence, cpuComposedAccepted>>
@@ -249,7 +230,7 @@ ReportZeroCopy(v) ==
     /\ zeroCopyEvidence' = zeroCopyEvidence \cup {v}
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotState, slotEpoch,
                   slotGeneration, batchState, batchSlot, batchEpoch,
-                  batchGeneration, batchDamage, stagedCopied, textureValue,
+                  batchGeneration, batchDamage, textureValue,
                   gpuFence, presentFence,
                   outputState, outputValue, batchOutput, frontOutput,
                   sourceReadAuthority, sourceWriteAuthority,
@@ -276,7 +257,7 @@ Present(v) ==
        /\ frontOutput' = target
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotState, slotEpoch,
                   slotGeneration, batchSlot, batchEpoch, batchGeneration,
-                  batchDamage, stagedCopied, textureValue, gpuFence,
+                  batchDamage, textureValue, gpuFence,
                   batchOutput, sourceReadAuthority,
                   sourceWriteAuthority, zeroCopyEvidence,
                   cpuComposedAccepted>>
@@ -292,7 +273,7 @@ RecycleAtlas(s) ==
     /\ slotState' = [slotState EXCEPT ![s] = Free]
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, online, publishedValue, slotEpoch,
                   slotGeneration, batchState, batchSlot, batchEpoch,
-                  batchGeneration, batchDamage, stagedCopied, textureValue,
+                  batchGeneration, batchDamage, textureValue,
                   gpuFence, presentFence,
                   outputState, outputValue, batchOutput, frontOutput,
                   sourceReadAuthority, sourceWriteAuthority, zeroCopyEvidence,
@@ -310,7 +291,7 @@ Revoke ==
     /\ sourceReadAuthority' = {}
     /\ sourceWriteAuthority' = {}
     /\ UNCHANGED <<backendClass, mode, wireSubmitMode, sourceLayout, epoch, publishedValue, slotEpoch, slotGeneration,
-                  batchSlot, batchEpoch, batchGeneration, stagedCopied,
+                  batchSlot, batchEpoch, batchGeneration,
                   batchDamage, textureValue, gpuFence, presentFence,
                   batchOutput, zeroCopyEvidence,
                   cpuComposedAccepted>>
@@ -329,7 +310,6 @@ Reset ==
     /\ batchEpoch' = [v \in Values |-> 0]
     /\ batchGeneration' = [v \in Values |-> 0]
     /\ batchDamage' = [v \in Values |-> NoDamage]
-    /\ stagedCopied' = [v \in Values |-> FALSE]
     /\ textureValue' = 0
     /\ gpuFence' = [v \in Values |-> FALSE]
     /\ presentFence' = [v \in Values |-> FALSE]
@@ -350,7 +330,6 @@ Next ==
     \/ \E s \in Slots, v \in Values, damage \in DamageKinds :
          PublishBatch(s, v, damage)
     \/ \E v \in Values : AcquireBatch(v)
-    \/ \E v \in Values : StageCopy(v)
     \/ \E v \in Values, o \in Outputs : BeginGpu(v, o)
     \/ \E v \in Values : CompleteGpu(v)
     \/ \E v \in Values : ReportZeroCopy(v)
@@ -378,7 +357,6 @@ TypeOK ==
     /\ batchEpoch \in [Values -> 0..MaxEpoch]
     /\ batchGeneration \in [Values -> 0..MaxGeneration]
     /\ batchDamage \in [Values -> DamageKinds]
-    /\ stagedCopied \in [Values -> BOOLEAN]
     /\ textureValue \in 0..Cardinality(Values)
     /\ gpuFence \in [Values -> BOOLEAN]
     /\ presentFence \in [Values -> BOOLEAN]
@@ -399,8 +377,8 @@ AtlasMappingGenerationIsProviderEpoch ==
 SubmitModeMatchesAuthenticatedPrime == wireSubmitMode = mode
 
 BackendModeIsRegistered ==
-    \/ /\ backendClass = VirtualStaged
-       /\ mode = StagedCopy
+    \/ /\ backendClass = VirtualDirect
+       /\ mode = DirectDmaBuf
     \/ /\ backendClass = PhysicalDirect
        /\ mode = DirectDmaBuf
 
@@ -420,10 +398,6 @@ ExecutionRequiresAcquire ==
         /\ batchSlot[v] \in Slots
         /\ slotState[batchSlot[v]] = GpuReading
         /\ batchSlot[v] \in sourceReadAuthority
-
-StagedExecutionRequiresCopy ==
-    mode = StagedCopy =>
-        \A v \in Values : batchState[v] = Executing => stagedCopied[v]
 
 InitialAtlasIsFullyDefined ==
     batchState[1] # Idle => batchDamage[1] = FullDamage
@@ -457,9 +431,6 @@ FrontIsPresented ==
         /\ outputValue[o] \in Values
         /\ batchState[outputValue[o]] = Presented
         /\ presentFence[outputValue[o]]
-
-StagedNeverClaimsZeroCopy ==
-    mode = StagedCopy => zeroCopyEvidence = {}
 
 ZeroCopyRequiresCompletedDirectRead ==
     \A v \in zeroCopyEvidence :

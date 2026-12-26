@@ -146,9 +146,9 @@ impl Drop for RenderFile {
     }
 }
 
-/// True when the worker serves the native render-node backend.
+/// True when the worker serves the native/sim render-node backend (no virgl capsets).
 pub(super) fn backend_selected() -> bool {
-    gpu_rpc::pool_ready()
+    gpu_rpc::pool_ready() && gpu_rpc::capset_mask() == 0
 }
 
 fn round_up_page(value: u64) -> Option<u64> {
@@ -173,7 +173,7 @@ fn write_user_bytes(arg: u64, bytes: &[u8]) -> Result<(), DeviceSysopError> {
     usermem::write_current_user_bytes(arg, bytes).map_err(user_error)
 }
 
-fn pool_errno(error: PoolError) -> i64 {
+pub(super) fn pool_errno(error: PoolError) -> i64 {
     match error {
         PoolError::NotQuiescent => EAGAIN,
         PoolError::Exhausted | PoolError::Holders => ENOMEM,

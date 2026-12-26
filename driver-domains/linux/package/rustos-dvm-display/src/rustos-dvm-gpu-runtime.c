@@ -152,7 +152,6 @@ struct rustos_gpu_runtime {
     uint32_t atlas_width;
     uint32_t atlas_height;
     uint32_t atlas_stride_bytes;
-    uint32_t staged_atlas_rows;
     bool buffer_age;
     struct gpu_command commands[2][GPU_MAX_COMMANDS];
     uint32_t current_commands, previous_count;
@@ -1317,9 +1316,8 @@ fail:
  * snapshot, regardless of the damage list. Existing rows receive all damage
  * even when not sampled by this frame, so hiding a layer cannot stale it. */
 static int decode_scene(struct rustos_gpu_runtime *runtime, const uint8_t *batch,
-                        const struct gpu_batch_header *header, uint32_t *rows)
+                        const struct gpu_batch_header *header)
 {
-    uint32_t extent = runtime->staged_atlas_rows;
     bool has_texture = false;
     for (uint32_t i = 0U; i < header->command_count; i++) {
         struct gpu_command *command = &runtime->commands[runtime->current_commands][i];
@@ -1328,46 +1326,14 @@ static int decode_scene(struct rustos_gpu_runtime *runtime, const uint8_t *batch
             (size_t)i * GPU_COMMAND_BYTES;
         if (parse_command(runtime, header->source_count, encoded, i, command) != 0)
             return -1;
-        if (command->kind == GPU_COMMAND_TEXTURED_QUAD) {
+        if (command->kind == GPU_COMMAND_TEXTURED_QUAD)
             has_texture = true;
-            if (command->source_index == 0U) {
-                uint32_t needed = rustos_atlas_sample_rows(
-                    (uint32_t)command->source_v + command->source_height, runtime->atlas_height);
-                if (needed > extent)
-                    extent = needed;
-            }
-        }
     }
     if (!has_texture) {
         errno = EPROTO;
         return -1;
     }
-    *rows = extent;
     return 0;
-}
-
-static void upload_staged_atlas_rect(const struct rustos_gpu_runtime *runtime,
-                                     const uint8_t *atlas_pixels, uint32_t x,
-                                     uint32_t y, uint32_t width, uint32_t height)
-{
-    uint32_t row_offset = 0U;
-    /* Preserve the bounded strip submission / RT-time yield. */
-    while (row_offset < height) {
-        uint32_t strip_height = height - row_offset;
-        if (strip_height > 256U)
-            strip_height = 256U;
-        const uint8_t *pixels = atlas_pixels +
-            (size_t)(y + row_offset) * runtime->atlas_stride_bytes + (size_t)x * 4U;
-        glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)x, (GLint)(y + row_offset),
-                        (GLsizei)width, (GLsizei)strip_height, GL_BGRA_EXT,
-                        GL_UNSIGNED_BYTE, pixels);
-        row_offset += strip_height;
-        if (row_offset < height) {
-            const struct timespec rttime_yield = {.tv_sec = 0, .tv_nsec = 1000};
-            glFlush();
-            (void)nanosleep(&rttime_yield, NULL);
-        }
-    }
 }
 
 static void scissor_output(struct output_box b, uint32_t height)
@@ -1390,7 +1356,6 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     GLuint bound_textures[GPU_MAX_SOURCES] = {0};
     GLuint active_texture = 0U;
     uint32_t index;
-    uint32_t staged_rows = 0U;
     bool external_source_drawn = false;
     int source_referenced = 0;
     uint64_t now_ns, remaining_ns;
@@ -1400,8 +1365,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         runtime->stage = "gpu-batch-validate";
     if (runtime == NULL)
         return reject_source_acquire_fence(source_acquire_fence_fd, EINVAL);
-    if ((runtime->dmabuf_sources_ready && source_acquire_fence_fd < 0) ||
-        (!runtime->dmabuf_sources_ready && source_acquire_fence_fd >= 0) ||
+    if (!runtime->dmabuf_sources_ready || source_acquire_fence_fd < 0 ||
         atlas_pixels == NULL ||
         (damage_count != 0U && damage == NULL) || damage_count > 64U ||
         batch == NULL || frame == NULL || watchdog_deadline_ns == NULL ||
@@ -1463,7 +1427,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
         runtime->stage = "gpu-batch-initial-damage";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
-    if (decode_scene(runtime, batch, &header, &staged_rows) != 0) {
+    if (decode_scene(runtime, batch, &header) != 0) {
         runtime->stage = "gpu-batch-scene";
         return reject_source_acquire_fence(source_acquire_fence_fd, EPROTO);
     }
@@ -1504,47 +1468,18 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                    frame->operation_deadline_ns, memory_order_acq_rel, memory_order_acquire))
             ;
     }
-    bound_textures[0] = runtime->dmabuf_sources_ready
-        ? runtime->dmabuf_source_textures[binding_slot]
-        : runtime->source_texture;
+    bound_textures[0] = runtime->dmabuf_source_textures[binding_slot];
     for (index = 1U; index < header.source_count; index++) {
         if (acquire_external_source_texture(runtime, &sources[index], &bound_textures[index]) != 0)
             return reject_source_acquire_fence(source_acquire_fence_fd, errno);
     }
-    runtime->stage = runtime->dmabuf_sources_ready
-        ? "gpu-batch-dmabuf-acquire"
-        : "gpu-batch-atlas-upload";
+    runtime->stage = "gpu-batch-dmabuf-acquire";
     glActiveTexture(GL_TEXTURE0);
     active_texture = bound_textures[0];
     glBindTexture(GL_TEXTURE_2D, active_texture);
-    if (runtime->dmabuf_sources_ready) {
-        if (wait_external_source_acquire(runtime, source_acquire_fence_fd) != 0)
-            return -1;
-        source_acquire_fence_fd = -1;
-    } else {
-        uint64_t upload_started_ns, upload_finished_ns;
-        uint32_t old_rows = runtime->staged_atlas_rows;
-        if (monotonic_ns(&upload_started_ns) != 0)
-            return -1;
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(runtime->atlas_stride_bytes / 4U));
-        for (index = 0U; index < damage_count; index++) {
-            uint32_t rows = rustos_atlas_dirty_rows(damage[index].y, damage[index].height, old_rows);
-            upload_staged_atlas_rect(runtime, atlas_pixels, damage[index].x,
-                                    damage[index].y, damage[index].width, rows);
-            frame->staged_uploaded_pixels += (uint64_t)rows * damage[index].width;
-        }
-        if (staged_rows > old_rows) {
-            upload_staged_atlas_rect(runtime, atlas_pixels, 0U, old_rows,
-                                    runtime->atlas_width, staged_rows - old_rows);
-            frame->staged_uploaded_pixels +=
-                (uint64_t)(staged_rows - old_rows) * runtime->atlas_width;
-        }
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        if (monotonic_ns(&upload_finished_ns) != 0)
-            return -1;
-        frame->staged_upload_ns = upload_finished_ns - upload_started_ns;
-    }
+    if (wait_external_source_acquire(runtime, source_acquire_fence_fd) != 0)
+        return -1;
+    source_acquire_fence_fd = -1;
     runtime->completed_acquire = header.acquire_value;
     runtime->last_content_epoch = sources[0].content_epoch;
     runtime->stage = "gpu-batch-render-clock";
@@ -1572,20 +1507,27 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     }
     runtime->stage = "gpu-batch-command-draw";
     const struct gpu_command *commands = runtime->commands[runtime->current_commands];
+    const struct gpu_command *previous_commands =
+        runtime->commands[1U - runtime->current_commands];
     const struct output_box full = {0, 0, runtime->output_width, runtime->output_height};
-    bool staged_only = !runtime->dmabuf_sources_ready && header.source_count == 1U;
-    struct output_region delta = single_region(full);
+    /* `uiserver`'s snapshot_damage_for_slot_into() guarantees `damage[]` is
+     * cumulative since the submitted slot's retained epoch (<= previous frame),
+     * so scene_delta() is always a conservative superset of the frame-to-frame
+     * delta while external DMA-BUF sources (source_index != 0) are always
+     * marked damaged. Falls back to full redraw whenever EGL_EXT_buffer_age is
+     * absent, reports age outside [1, 3], or has no previous scene. */
     EGLint age = 0;
-    if (staged_only && runtime->buffer_age) {
-        delta = scene_delta(full, runtime->commands[1U - runtime->current_commands],
-                            runtime->previous_count, commands, header.command_count,
-                            runtime->atlas_width, runtime->atlas_height, damage, damage_count);
-        if (!eglQuerySurface(runtime->egl_display, runtime->egl_surface, EGL_BUFFER_AGE_EXT, &age)) {
-            (void)eglGetError();
-            runtime->buffer_age = false;
-            age = 0;
-        }
-    }
+    if (runtime->buffer_age && runtime->previous_count != 0U &&
+        !eglQuerySurface(runtime->egl_display, runtime->egl_surface,
+                         EGL_BUFFER_AGE_EXT, &age))
+        age = 0;
+    struct output_region delta =
+        (age >= 1 && age <= 3 && runtime->previous_count != 0U)
+            ? scene_delta(full, previous_commands, runtime->previous_count,
+                          commands, header.command_count,
+                          runtime->atlas_width, runtime->atlas_height,
+                          damage, damage_count)
+            : single_region(full);
     struct output_region repair = output_repair(full, delta, runtime->previous_delta, age);
     /* No-change submissions still issue the normal draw/fence/swap. KMS
      * gets a conservative superset of the front-to-front change. */
@@ -1675,10 +1617,9 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
      * its replacement always starts with an invalid scene and full delta. */
     runtime->previous_delta[1] = runtime->previous_delta[0];
     runtime->previous_delta[0] = delta;
-    runtime->previous_count = staged_only ? header.command_count : 0U;
+    runtime->previous_count = header.command_count;
     runtime->current_commands = 1U - runtime->current_commands;
     runtime->expected_submit = header.submit_value;
-    runtime->staged_atlas_rows = staged_rows;
     runtime->atlas_generation = generation;
     runtime->last_sequence = sequence;
     return 0;

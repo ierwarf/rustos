@@ -352,3 +352,44 @@ fn dev_shm_symlinks_route_to_their_target_owner() {
         }
     }
 }
+
+#[test]
+fn tmpfs_file_read_write_append_and_seek_preserve_cursor_without_spinlock() {
+    let fs = alloc::boxed::Box::leak(alloc::boxed::Box::new(TmpFs::new(
+        MOUNT_TMP, "/tmp", TMP_QUOTA_BYTES, TMP_MAX_INODES, 0o777,
+    )));
+    let root = fs.root_ino();
+    let who = VfsIdentity::root();
+    let TmpOpenTarget::Ino { ino, .. } = fs
+        .create_regular(root, "cursor.bin", 0o600, &who, true)
+        .unwrap()
+    else {
+        panic!("regular file is not a symlink");
+    };
+    assert!(fs.pin(ino));
+    let desc = KernelVfsDescription::new(
+        MOUNT_TMP,
+        ino,
+        RemoteVfsHandleKind::File,
+        String::from("/tmp/cursor.bin"),
+        0,
+        false,
+        KernelVfsBacking::TmpFile { fs, ino },
+        0,
+    );
+    assert_eq!(desc.write(b"hello"), Ok(5));
+    assert_eq!(desc.cursor(), 5);
+    assert_eq!(desc.lseek(0, 0), Ok(0));
+    let mut buf = [0u8; 8];
+    assert_eq!(desc.read(&mut buf), Ok(5));
+    assert_eq!(&buf[..5], b"hello");
+    assert_eq!(desc.cursor(), 5);
+    assert_eq!(desc.lseek(0, 0), Ok(0));
+    desc.set_status_flags(super::super::linux_abi::O_APPEND as u32);
+    assert_eq!(desc.write(b"!"), Ok(1));
+    assert_eq!(desc.cursor(), 6);
+    assert_eq!(desc.lseek(0, 0), Ok(0));
+    assert_eq!(desc.read(&mut buf), Ok(6));
+    assert_eq!(&buf[..6], b"hello!");
+    assert_eq!(nucleus_core::util::lockdep::held_spin_lock_depth(), 0);
+}

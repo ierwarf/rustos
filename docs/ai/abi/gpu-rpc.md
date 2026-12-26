@@ -198,11 +198,11 @@ is invented: every value is the real device's.
 
 ## Native render node over the GPU pool (A0v, implemented, not booted)
 
-A second backend of the same node. When the worker sets `POOL_READY` (and
-publishes a valid `DvmGpuPoolDescriptor` at header offset 128), `render_node::admit`
-installs `amdgpu_render::RenderFile` instead of the virtio backend. The worker
-opens one native DRM render fd per context (`CONTEXT_CREATE` with
-`DVM_GPU_RPC_CONTEXT_NATIVE`). Contract:
+A second backend of the same node. When the worker sets `POOL_READY` without
+virgl capsets (`capset_mask == 0`) and publishes a valid `DvmGpuPoolDescriptor`
+at header offset 128, `render_node::admit` installs `amdgpu_render::RenderFile`
+instead of the virtio backend. The worker opens one native DRM render fd per
+context (`CONTEXT_CREATE` with `DVM_GPU_RPC_CONTEXT_NATIVE`). Contract:
 
 - Ops: `DRM_IOCTL` (whitelisted flattened struct only), `BO_SHARE`,
   `BO_UNSHARE`, `POOL_RELEASE_GENERATION`; wire layout in
@@ -222,6 +222,37 @@ opens one native DRM render fd per context (`CONTEXT_CREATE` with
 - Validation: host tests only so far (`cargo test -p kernel-ps pool_lease`,
   `-p driver-domain-protocol`, `-p kernel-compat amdgpu`). No KVM boot and no
   real amdgpu has exercised it.
+
+## Virtio-gpu render node over the GPU pool (`pool=virtio`)
+
+When the host attaches the shared GPU pool window to a virtual virtio-gpu
+topology, it passes `rustos_gpu_pool_window=<gpa>,<bytes> rustos_gpu_pool_virtio=1`
+on the DVM kernel cmdline (xtask does this automatically for non-physical
+`--dvm-gpu-rpc` runs). `S48rustos-dvm-net` loads only `rustos_dvm_gpu_share`
+(never `rustos_gpu_pool_sim`), and `rustos-dvm-gpu-rpc` publishes **both**
+virgl capsets and `POOL_READY` + `DvmGpuPoolDescriptor`.
+
+* Because `capset_mask != 0`, `render_node::admit` still selects
+  `RenderNode::Virtio`.
+* The DVM worker wraps `DRM_IOCTL_VIRTGPU_RESOURCE_CREATE` in
+  `set_mempolicy(MPOL_BIND, pool.node)` / restore `MPOL_DEFAULT` so `drm_gem_shmem`
+  BO pages allocate on the pool NUMA node; `rustos_dvm_gpu_share` still rejects
+  any page outside `[dvm_gpa, dvm_gpa + bytes)` with `-EXDEV`.
+* On `VIRTGPU_MAP`, `virtgpu_render` calls `OP_BO_SHARE`, claims the verified
+  WB extents through `pool_lease`, and stores `ObjectBacking::Pool(lease)`
+  instead of creating a Ring0 `virtgpu-shadow` memfd or downloading initial
+  bytes. `mmap` installs `RenderMappingHold::Pool(hold)` directly.
+* On `TRANSFER_{TO,FROM}_HOST`, pool-mode BOs without a shadow issue one
+  metadata-only `DVM_GPU_RPC_TRANSFER_IOCTL` request with `NO_SLOT` (no
+  `TRANSFER_COPY`). `EXECBUFFER` skips shadow staging, uploads, readbacks, and
+  delta copies for `ObjectBacking::Pool` objects.
+* When no pool is published (`!gpu_rpc::pool_ready()`), `virtgpu_render` keeps
+  its existing `ObjectBacking::Shadow` fallback unchanged.
+* Host/KVM verification (2026-12-26): 1-vCPU `--dvm-gpu-rpc` (`virtgpu: PASS
+  (13 checks, 0 failures)`) and `--mesa-virgl-probe` (`virtgpu: PASS (17 checks,
+  0 failures)`, `pool=virtio`, `exec_shadow=0/whole0/up0B/down0B`,
+  `shadow_sync=0B`, `shadow_copy=read0us/write0us`). Multi-vCPU/Chrome
+  re-qualification remains open.
 
 ## Not built (disconnected)
 

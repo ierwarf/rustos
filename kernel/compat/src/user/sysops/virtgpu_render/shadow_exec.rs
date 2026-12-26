@@ -26,16 +26,18 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc;
+use kernel_ps::api::pool_lease::{self, PoolError};
 
 use super::exec_sync;
 use super::profile;
 use super::shadow_delta;
-use super::state::{ExecShadowChunk, PendingExec, PendingRpc, RenderFile, Shadow};
+use super::state::{ExecShadowChunk, ObjectBacking, PendingExec, PendingRpc, RenderFile, Shadow};
 use super::uapi::{
-    E2BIG, EINVAL, EIO, ENOMEM, ESRCH, VIRTGPU_EXECBUF_FENCE_FD_IN, VIRTGPU_EXECBUF_FENCE_FD_OUT,
-    VIRTGPU_EXECBUF_RING_IDX, VirtgpuExecbuffer, VirtgpuTransfer, backing_errno, errno, now_ns,
-    round_up_page, transfer_extent, user_error, virgl_format_bytes,
+    E2BIG, EAGAIN, EINVAL, EIO, ENOMEM, ESRCH, VIRTGPU_EXECBUF_FENCE_FD_IN,
+    VIRTGPU_EXECBUF_FENCE_FD_OUT, VIRTGPU_EXECBUF_RING_IDX, VirtgpuExecbuffer, VirtgpuTransfer,
+    backing_errno, errno, now_ns, round_up_page, transfer_extent, user_error, virgl_format_bytes,
 };
+use super::super::amdgpu_render;
 use super::super::device::{DeviceSysopError, read_current_struct, write_current_struct};
 use super::super::usermem;
 use crate::multitask::{self, MemfdHandle};
@@ -83,6 +85,98 @@ pub(super) fn shadow_transfer_index(step: u64, chunks: u64, to_host: bool) -> u6
 }
 
 impl RenderFile {
+    /// Pin a virtio-gpu buffer object's pool pages directly via `BO_SHARE` so
+    /// user space maps them without a Ring0 shadow memfd or `TRANSFER_COPY`.
+    pub(super) fn ensure_pool_share(&self, handle: u32) -> Result<(), DeviceSysopError> {
+        let bytes = {
+            let mut inner = self.inner.lock();
+            let object = inner.objects.get(&handle).ok_or(errno(EINVAL))?;
+            match &object.backing {
+                Some(ObjectBacking::Pool(_)) => return Ok(()),
+                Some(ObjectBacking::Shadow(_)) => return Err(errno(EINVAL)),
+                None => {}
+            }
+            let bytes = round_up_page(object.size);
+            if bytes == 0 || bytes > wire::DVM_GPU_POOL_MAX_BO_BYTES {
+                return Err(errno(EINVAL));
+            }
+            inner.admit_visible(bytes)?;
+            bytes
+        };
+        let refund = |file: &Self| {
+            let mut inner = file.inner.lock();
+            inner.visible_bytes = inner.visible_bytes.saturating_sub(bytes);
+        };
+        // Ensure the verified window is installed and `WINDOW_QUIESCENT` is
+        // published for the current provider generation before `BO_SHARE`.
+        amdgpu_render::pump();
+        let extents_capacity = (bytes / wire::DVM_GPU_POOL_PAGE_BYTES)
+            .min(wire::DVM_GPU_POOL_MAX_EXTENTS as u64) as usize
+            * wire::DVM_GPU_POOL_EXTENT_BYTES;
+        let mut response = Vec::new();
+        if response.try_reserve_exact(extents_capacity).is_err() {
+            refund(self);
+            return Err(errno(ENOMEM));
+        }
+        response.resize(extents_capacity, 0);
+        let mut args = [0u64; 12];
+        args[0] = u64::from(handle);
+        args[1] = bytes;
+        let mut reply = self.rpc(wire::DVM_GPU_RPC_OP_BO_SHARE, args, &[], &mut response);
+        if matches!(reply, Err(DeviceSysopError::Errno(code)) if code == EAGAIN) {
+            amdgpu_render::pump();
+            reply = self.rpc(wire::DVM_GPU_RPC_OP_BO_SHARE, args, &[], &mut response);
+        }
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                refund(self);
+                return Err(error);
+            }
+        };
+        let Some(generation) = self.inner.lock().provider_generation else {
+            refund(self);
+            return Err(errno(EIO));
+        };
+        let Some(share) = wire::DvmGpuPoolShareReply::from_results(
+            &reply.results,
+            bytes,
+            reply.payload_bytes,
+        ) else {
+            if reply.results[0] != 0 {
+                gpu_rpc::enqueue_pool_unshare(generation, reply.results[0]);
+            }
+            refund(self);
+            return Err(errno(EIO));
+        };
+        let claimed = if share.cache != wire::DVM_GPU_POOL_CACHE_WB {
+            Err(PoolError::Overlap)
+        } else {
+            pool_lease::pool().claim(generation, share.share_id, bytes, &response[..reply.payload_bytes])
+        };
+        match claimed {
+            Ok(lease) => {
+                let mut inner = self.inner.lock();
+                if !inner.lost
+                    && let Some(object) = inner.objects.get_mut(&handle)
+                    && object.backing.is_none()
+                {
+                    object.backing = Some(ObjectBacking::Pool(lease));
+                    return Ok(());
+                }
+                drop(inner);
+                pool_lease::pool().release(lease);
+                refund(self);
+                Err(errno(EIO))
+            }
+            Err(error) => {
+                gpu_rpc::enqueue_pool_unshare(generation, share.share_id);
+                refund(self);
+                Err(errno(amdgpu_render::pool_errno(error)))
+            }
+        }
+    }
+
     pub(super) fn ensure_shadow(
         &self,
         process_id: u64,
@@ -91,8 +185,10 @@ impl RenderFile {
         let len = {
             let mut inner = self.inner.lock();
             let object = inner.objects.get(&handle).ok_or(errno(EINVAL))?;
-            if let Some(shadow) = &object.shadow {
-                return Ok(shadow.clone());
+            match &object.backing {
+                Some(ObjectBacking::Shadow(shadow)) => return Ok(shadow.clone()),
+                Some(ObjectBacking::Pool(_)) => return Err(errno(EINVAL)),
+                None => {}
             }
             let len = usize::try_from(round_up_page(object.size)).map_err(|_| errno(ENOMEM))?;
             inner.admit_visible(len as u64)?;
@@ -125,7 +221,7 @@ impl RenderFile {
         if let (Ok(shadow), Some(object)) = (&result, inner.objects.get_mut(&handle))
             && !lost
         {
-            object.shadow = Some(shadow.clone());
+            object.backing = Some(ObjectBacking::Shadow(shadow.clone()));
             return result;
         }
         inner.visible_bytes -= len as u64;
@@ -441,14 +537,41 @@ impl RenderFile {
         if transfer.stride != 0 || transfer.layer_stride != 0 {
             return Err(errno(EINVAL));
         }
-        let object = self
-            .inner
-            .lock()
-            .objects
-            .get(&transfer.bo_handle)
-            .cloned()
-            .ok_or(errno(EINVAL))?;
+        let (object, has_shadow) = {
+            let inner = self.inner.lock();
+            let object = inner
+                .objects
+                .get(&transfer.bo_handle)
+                .cloned()
+                .ok_or(errno(EINVAL))?;
+            let has_shadow = matches!(object.backing, Some(ObjectBacking::Shadow(_)));
+            (object, has_shadow)
+        };
         let bytes = transfer_extent(&object, &transfer)?;
+        if !has_shadow && gpu_rpc::pool_ready() {
+            // Pool-backed (and unmapped pool-mode) BOs live directly in the
+            // DVM's shared pool pages; only the metadata ioctl crosses RSDVMGR1.
+            self.drain_pending_execs_for_handle(transfer.bo_handle)?;
+            let mut args = [0u64; 12];
+            args[0] = u64::from(transfer.bo_handle);
+            args[1] = u64::from(transfer.box_.x);
+            args[2] = u64::from(transfer.box_.y);
+            args[3] = u64::from(transfer.box_.z);
+            args[4] = u64::from(transfer.box_.w);
+            args[5] = u64::from(transfer.box_.h);
+            args[6] = u64::from(transfer.box_.d);
+            args[7] = u64::from(transfer.level);
+            args[8] = u64::from(transfer.offset);
+            args[9] = 0;
+            args[10] = wire::DVM_GPU_RPC_TRANSFER_IOCTL;
+            let op = if to_host {
+                wire::DVM_GPU_RPC_OP_TRANSFER_TO_HOST
+            } else {
+                wire::DVM_GPU_RPC_OP_TRANSFER_FROM_HOST
+            };
+            self.rpc(op, args, &[], &mut [])?;
+            return Ok(0);
+        }
         let shadow = self.ensure_shadow(process_id, transfer.bo_handle)?;
         self.drain_pending_execs_for_handle(transfer.bo_handle)?;
         let base = u64::from(transfer.offset);
@@ -551,7 +674,7 @@ impl RenderFile {
                 let Some(object) = inner.objects.get(&handle) else {
                     continue;
                 };
-                let Some(shadow) = object.shadow.clone() else {
+                let Some(ObjectBacking::Shadow(shadow)) = object.backing.clone() else {
                     continue;
                 };
                 has_shared_prime |= object.shared_prime || object.bind.is_none();

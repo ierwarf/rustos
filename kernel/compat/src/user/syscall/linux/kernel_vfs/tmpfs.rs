@@ -1141,10 +1141,11 @@ impl TmpFs {
     pub fn write_at(&self, ino: u64, offset: u64, src: &[u8]) -> Result<usize, i64> {
         super::types::validate_rw_range(offset, src.len())?;
         let end = offset + (src.len() as u64);
-        let handle = {
+        let (handle, reserved_extra) = {
             let mut st = self.state.lock();
             let cur_used = st.used_bytes;
             let mut next_used = None;
+            let mut reserved_extra = 0_u64;
             let res = {
                 let node = st.inodes.get_mut(&ino).ok_or(LINUX_ENOENT)?;
                 match &mut node.payload {
@@ -1157,6 +1158,7 @@ impl TmpFs {
                             }
                             *reserved_bytes = needed;
                             next_used = Some(cur_used + extra);
+                            reserved_extra = extra;
                         }
                         Ok(Some(handle.clone()))
                     }
@@ -1206,12 +1208,32 @@ impl TmpFs {
                 st.used_bytes = u;
             }
             match res {
-                Some(h) => h,
+                Some(h) => (h, reserved_extra),
                 None => return Ok(src.len()),
             }
         };
         let off = usize::try_from(offset).map_err(|_| LINUX_EINVAL)?;
-        let written = handle.write_at(off, src).map_err(map_memfd_err)?;
+        let written = match handle.write_at(off, src).map_err(map_memfd_err) {
+            Ok(n) => n,
+            Err(err) => {
+                if reserved_extra != 0 {
+                    let actual = (handle.len() as u64).div_ceil(TMPFS_BLOCK_SIZE) * TMPFS_BLOCK_SIZE;
+                    let mut st = self.state.lock();
+                    let mut refunded = 0_u64;
+                    if let Some(node) = st.inodes.get_mut(&ino)
+                        && let TmpNodePayload::Regular(FileStorage::Memfd {
+                            reserved_bytes, ..
+                        }) = &mut node.payload
+                    {
+                        let next_reserved = reserved_bytes.saturating_sub(reserved_extra).max(actual);
+                        refunded = reserved_bytes.saturating_sub(next_reserved);
+                        *reserved_bytes = next_reserved;
+                    }
+                    st.used_bytes = st.used_bytes.saturating_sub(refunded);
+                }
+                return Err(err);
+            }
+        };
         let now = VfsTimestamp::now();
         let mut st = self.state.lock();
         if let Some(node) = st.inodes.get_mut(&ino) {
@@ -1226,10 +1248,11 @@ impl TmpFs {
         if new_len > i64::MAX as u64 {
             return Err(LINUX_EINVAL);
         }
-        let (handle, needed) = {
+        let (handle, needed, reserved_extra) = {
             let mut st = self.state.lock();
             let cur_used = st.used_bytes;
             let mut next_used = None;
+            let mut reserved_extra = 0_u64;
             let mut released_chunks = BTreeMap::new();
             let res = {
                 let node = st.inodes.get_mut(&ino).ok_or(LINUX_ENOENT)?;
@@ -1243,8 +1266,9 @@ impl TmpFs {
                             }
                             *reserved_bytes = needed;
                             next_used = Some(cur_used + extra);
+                            reserved_extra = extra;
                         }
-                        Ok(Some((handle.clone(), needed)))
+                        Ok(Some((handle.clone(), needed, reserved_extra)))
                     }
                     TmpNodePayload::Regular(FileStorage::Chunks { len, chunks }) => {
                         let old_len = *len;
@@ -1285,7 +1309,23 @@ impl TmpFs {
             }
         };
         let target = usize::try_from(new_len).map_err(|_| LINUX_EINVAL)?;
-        handle.truncate(target).map_err(map_memfd_err)?;
+        if let Err(err) = handle.truncate(target).map_err(map_memfd_err) {
+            if reserved_extra != 0 {
+                let actual = (handle.len() as u64).div_ceil(TMPFS_BLOCK_SIZE) * TMPFS_BLOCK_SIZE;
+                let mut st = self.state.lock();
+                let mut refunded = 0_u64;
+                if let Some(node) = st.inodes.get_mut(&ino)
+                    && let TmpNodePayload::Regular(FileStorage::Memfd { reserved_bytes, .. }) =
+                        &mut node.payload
+                {
+                    let next_reserved = reserved_bytes.saturating_sub(reserved_extra).max(actual);
+                    refunded = reserved_bytes.saturating_sub(next_reserved);
+                    *reserved_bytes = next_reserved;
+                }
+                st.used_bytes = st.used_bytes.saturating_sub(refunded);
+            }
+            return Err(err);
+        }
         let now = VfsTimestamp::now();
         let mut st = self.state.lock();
         let old_reserved = if let Some(node) = st.inodes.get_mut(&ino) {

@@ -379,6 +379,10 @@ impl RetainedCurrentUserProcessState {
         result
     }
 
+    pub fn try_with_process_state<R>(&self, f: impl FnOnce(&UserProcessState) -> R) -> Option<R> {
+        self.process.with_visible_state(|_, state| f(state))
+    }
+
     pub fn try_with_process_state_mut<R>(
         &self,
         f: impl FnOnce(&mut UserProcessState) -> R,

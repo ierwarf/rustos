@@ -87,6 +87,74 @@ pub(super) const VIRTGPU_WAIT_NOWAIT: u32 = 1;
 /// virtio-gpu `PIPE_BUFFER` resource target.
 pub(super) const PIPE_BUFFER: u32 = 0;
 
+/// Rejects malformed `RESOURCE_CREATE` geometry before spending a DVM RPC or
+/// triggering asynchronous `virtio_gpu` host errors (`INVALID_RESOURCE_ID` /
+/// `OUT_OF_MEMORY`) in the driver domain kernel log.
+pub(super) fn validate_resource_create(c: &VirtgpuResourceCreate) -> Result<(), DeviceSysopError> {
+    const VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP: u32 = 1;
+    const MAX_TEXELS: u64 = 16_384 * 16_384;
+
+    if c.bo_handle != 0
+        || c.size == 0
+        || c.target > 8
+        || c.format == 0
+        || c.format > 330
+        || c.width == 0
+        || c.height == 0
+        || c.depth == 0
+        || c.array_size == 0
+        || (c.flags & !VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP) != 0
+    {
+        return Err(errno(EINVAL));
+    }
+    if c.nr_samples > 1 && (c.nr_samples > 16 || !c.nr_samples.is_power_of_two()) {
+        return Err(errno(EINVAL));
+    }
+    let max_dim = c.width.max(c.height).max(c.depth);
+    let max_level = 31 - max_dim.leading_zeros();
+    if c.last_level > max_level {
+        return Err(errno(EINVAL));
+    }
+    let geometry_ok = match c.target {
+        0 /* PIPE_BUFFER */ => {
+            c.height == 1 && c.depth == 1 && c.array_size == 1 && c.last_level == 0 && c.nr_samples <= 1
+        }
+        1 /* PIPE_TEXTURE_1D */ => {
+            c.height == 1 && c.depth == 1 && c.array_size == 1 && c.nr_samples <= 1
+        }
+        2 /* PIPE_TEXTURE_2D */ => {
+            c.depth == 1 && c.array_size == 1 && (c.nr_samples <= 1 || c.last_level == 0)
+        }
+        3 /* PIPE_TEXTURE_3D */ => c.array_size == 1 && c.nr_samples <= 1,
+        4 /* PIPE_TEXTURE_CUBE */ => {
+            c.depth == 1 && c.array_size == 6 && c.width == c.height && c.nr_samples <= 1
+        }
+        5 /* PIPE_TEXTURE_RECT */ => {
+            c.depth == 1 && c.array_size == 1 && c.last_level == 0 && c.nr_samples <= 1
+        }
+        6 /* PIPE_TEXTURE_1D_ARRAY */ => {
+            c.height == 1 && c.depth == 1 && c.nr_samples <= 1
+        }
+        7 /* PIPE_TEXTURE_2D_ARRAY */ => c.depth == 1 && (c.nr_samples <= 1 || c.last_level == 0),
+        8 /* PIPE_TEXTURE_CUBE_ARRAY */ => {
+            c.depth == 1 && c.array_size >= 6 && c.array_size % 6 == 0 && c.width == c.height && c.nr_samples <= 1
+        }
+        _ => false,
+    };
+    if !geometry_ok {
+        return Err(errno(EINVAL));
+    }
+    let texels = u64::from(c.width)
+        .checked_mul(u64::from(c.height))
+        .and_then(|v| v.checked_mul(u64::from(c.depth)))
+        .and_then(|v| v.checked_mul(u64::from(c.array_size)))
+        .ok_or(errno(EINVAL))?;
+    if texels > MAX_TEXELS {
+        return Err(errno(EINVAL));
+    }
+    Ok(())
+}
+
 const DRIVER_NAME: &[u8] = b"virtio_gpu";
 const DRIVER_DATE: &[u8] = b"0";
 const DRIVER_DESC: &[u8] = b"virtio GPU";

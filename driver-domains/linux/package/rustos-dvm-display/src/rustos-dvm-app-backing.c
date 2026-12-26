@@ -87,23 +87,8 @@ static int open_registered_gpu(int virtio)
     return render;
 }
 
-/* The DVM's pinned virtgpu driver does not import a foreign DMA-BUF as a
- * virgl resource. Use the actual source and destination fds here, not a
- * synthetic fd or import from a second file of the same DRM device. */
-static void require_virtio_prime_rejection(int render, int fd)
-{
-    uint32_t gem = 0;
-    if (drmPrimeFDToHandle(render, fd, &gem) == 0) {
-        if (drmCloseBufferHandle(render, gem) != 0)
-            fail("close-unexpected-prime-import", (unsigned)errno);
-        fail("virtio-prime-now-supported-requalify-direct-path", EPROTO);
-    }
-    if (errno != ENODEV)
-        fail("virtio-prime-unexpected-error", (unsigned)errno);
-}
-
 /* Resolve before touching the render targets: a missing native-fence API
- * must refuse the physical probe before any draw can be submitted. */
+ * must refuse the GPU probe before any draw can be submitted. */
 struct native_fence_api {
     PFNEGLCREATESYNCKHRPROC create;
     PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup;
@@ -182,7 +167,7 @@ static void gpu_copy(int virtio)
         fail("initialize-egl", (unsigned)eglGetError());
     const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
     if (!extensions || !strstr(extensions, "EGL_KHR_no_config_context") ||
-        (!virtio && !strstr(extensions, "EGL_EXT_image_dma_buf_import_modifiers")))
+        !strstr(extensions, "EGL_EXT_image_dma_buf_import_modifiers"))
         fail("egl-context-extensions", ENOTSUP);
     const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     EGLContext context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, version);
@@ -193,23 +178,16 @@ static void gpu_copy(int virtio)
         (virtio ? strncmp(renderer, "virgl", 5) != 0 :
             (!strstr(renderer, "radeonsi") && !strstr(renderer, "Radeon"))))
         fail("wrong-gl-renderer", ENODEV);
-    struct native_fence_api native_fence = {0};
-    PFNEGLCREATEIMAGEKHRPROC create_image = NULL;
-    PFNEGLDESTROYIMAGEKHRPROC destroy_image = NULL;
+    struct native_fence_api native_fence = physical_native_fence_api(display);
+    PFNEGLCREATEIMAGEKHRPROC create_image =
+        (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    PFNEGLDESTROYIMAGEKHRPROC destroy_image =
+        (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     typedef void (*target_texture_fn)(GLenum, void *);
-    target_texture_fn image_texture = NULL;
-    if (virtio) {
-        require_virtio_prime_rejection(fd, APP_BACKING_SOURCE_FD);
-        require_virtio_prime_rejection(fd, APP_BACKING_DEST_FD);
-        fprintf(stderr, "rustos-dvm-app-backing: virtio-gpu renderer=%s prime-source=ENODEV prime-destination=ENODEV\n", renderer);
-    } else {
-        native_fence = physical_native_fence_api(display);
-        create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
-        destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
-        image_texture = (target_texture_fn)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-        if (!create_image || !destroy_image || !image_texture)
-            fail("dmabuf-image-entrypoints", ENOSYS);
-    }
+    target_texture_fn image_texture =
+        (target_texture_fn)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (!create_image || !destroy_image || !image_texture)
+        fail("dmabuf-image-entrypoints", ENOSYS);
     EGLImageKHR images[2];
     GLuint textures[2], framebuffers[2];
     glGenTextures(2, textures);
@@ -217,30 +195,18 @@ static void gpu_copy(int virtio)
     for (unsigned i = 0; i < 2; ++i) {
         const int backing_fd = i == 0 ? APP_BACKING_SOURCE_FD : APP_BACKING_DEST_FD;
         glBindTexture(GL_TEXTURE_2D, textures[i]);
-        if (virtio) {
-            // Upload the original source and the destination's poison to
-            // two distinct GPU-owned textures. RGBA is a byte-wise staging
-            // format here; there is no color or sRGB conversion.
-            void *pixels = map_page(backing_fd, 0, PROT_READ);
-            cpu_sync(backing_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, APP_BACKING_WIDTH,
-                         APP_BACKING_HEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-            cpu_sync(backing_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-            unmap_page(pixels);
-        } else {
-            const EGLint import[] = {
-                EGL_WIDTH, APP_BACKING_WIDTH, EGL_HEIGHT, APP_BACKING_HEIGHT,
-                EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ARGB8888,
-                EGL_DMA_BUF_PLANE0_FD_EXT, backing_fd,
-                EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, APP_BACKING_STRIDE,
-                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
-                EGL_NONE,
-            };
-            images[i] = create_image(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, import);
-            if (images[i] == EGL_NO_IMAGE_KHR)
-                fail(i == 0 ? "gpu-source-import" : "gpu-destination-import", (unsigned)eglGetError());
-            image_texture(GL_TEXTURE_2D, images[i]);
-        }
+        const EGLint import[] = {
+            EGL_WIDTH, APP_BACKING_WIDTH, EGL_HEIGHT, APP_BACKING_HEIGHT,
+            EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ARGB8888,
+            EGL_DMA_BUF_PLANE0_FD_EXT, backing_fd,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0, EGL_DMA_BUF_PLANE0_PITCH_EXT, APP_BACKING_STRIDE,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0,
+            EGL_NONE,
+        };
+        images[i] = create_image(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, import);
+        if (images[i] == EGL_NO_IMAGE_KHR)
+            fail(i == 0 ? "gpu-source-import" : "gpu-destination-import", (unsigned)eglGetError());
+        image_texture(GL_TEXTURE_2D, images[i]);
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffers[i]);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
         GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -252,35 +218,17 @@ static void gpu_copy(int virtio)
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffers[1]);
     glBlitFramebuffer(0, 0, APP_BACKING_WIDTH, APP_BACKING_HEIGHT,
                       0, 0, APP_BACKING_WIDTH, APP_BACKING_HEIGHT, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    wait_physical_native_fence(display, native_fence);
     if (virtio) {
-        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        GLenum error = glGetError();
-        if (!fence || error != GL_NO_ERROR)
-            quarantine(error);
-        GLenum wait = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 750000000ULL);
-        if (wait != GL_ALREADY_SIGNALED && wait != GL_CONDITION_SATISFIED)
-            quarantine(wait);
-        glDeleteSync(fence);
-        void *pixels = map_page(APP_BACKING_DEST_FD, 0, PROT_READ | PROT_WRITE);
-        cpu_sync(APP_BACKING_DEST_FD, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffers[1]);
-        glReadPixels(0, 0, APP_BACKING_WIDTH, APP_BACKING_HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        error = glGetError();
-        cpu_sync(APP_BACKING_DEST_FD, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-        unmap_page(pixels);
-        if (error != GL_NO_ERROR)
-            fail("virtio-readback", error);
+        fprintf(stderr, "rustos-dvm-app-backing: virtio-native-fence driver=virtio_gpu device=1af4:1050 sync_file=completed\n");
     } else {
-        wait_physical_native_fence(display, native_fence);
         fprintf(stderr, "rustos-dvm-app-backing: physical-native-fence driver=amdgpu device=1002:1900 sync_file=completed\n");
     }
     glDeleteFramebuffers(2, framebuffers);
     glDeleteTextures(2, textures);
-    if (!virtio) {
-        for (unsigned i = 0; i < 2; ++i)
-            if (!destroy_image(display, images[i]))
-                fail("destroy-imported-image", (unsigned)eglGetError());
-    }
+    for (unsigned i = 0; i < 2; ++i)
+        if (!destroy_image(display, images[i]))
+            fail("destroy-imported-image", (unsigned)eglGetError());
     if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) ||
         !eglDestroyContext(display, context) || !eglTerminate(display))
         fail("release-egl-imports", (unsigned)eglGetError());
@@ -341,10 +289,10 @@ static void wait_for_backing_ready(const _Atomic uint32_t *src_control,
 int main(int argc, char **argv)
 {
     if (argc != 2 || (strcmp(argv[1], "cpu") != 0 && strcmp(argv[1], "gpu") != 0 &&
-                      strcmp(argv[1], "virtio-staged") != 0))
+                      strcmp(argv[1], "virtio-direct") != 0))
         fail("worker-mode", EINVAL);
     const int gpu = strcmp(argv[1], "gpu") == 0;
-    const int virtio = strcmp(argv[1], "virtio-staged") == 0;
+    const int virtio = strcmp(argv[1], "virtio-direct") == 0;
     struct sched_param normal = {0};
     if (sched_setscheduler(0, SCHED_OTHER, &normal) != 0)
         fail("worker-scheduling", (unsigned)errno);
@@ -356,10 +304,8 @@ int main(int argc, char **argv)
     _Atomic uint32_t *src_control = map_page(APP_BACKING_SOURCE_FD, APP_BACKING_PAGE, PROT_READ);
     _Atomic uint32_t *dest_control = map_page(APP_BACKING_DEST_FD, APP_BACKING_PAGE, PROT_READ | PROT_WRITE);
     wait_for_backing_ready(src_control, dest_control);
-    if (virtio) {
-        gpu_copy(1);
-    } else if (gpu) {
-        gpu_copy(0);
+    if (virtio || gpu) {
+        gpu_copy(virtio);
         // Drain synchronization before the non-GPU control word is committed.
         cpu_sync(APP_BACKING_DEST_FD, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
         cpu_sync(APP_BACKING_DEST_FD, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);

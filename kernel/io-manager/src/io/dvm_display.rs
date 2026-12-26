@@ -37,7 +37,7 @@ use driver_domain_protocol::{
     DVM_GPU_ATLAS_CONTEXT_ID_OFFSET, DVM_GPU_ATLAS_DAMAGE_BYTES, DVM_GPU_ATLAS_POOL_HEADER_OFFSET,
     DVM_GPU_ATLAS_PRIME_COMPLETION_OFFSET, DVM_GPU_ATLAS_PRIME_FENCE_OFFSET,
     DVM_GPU_ATLAS_SUBMIT_BYTES, DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
-    DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY, DVM_GPU_PRIME_COMPLETION_BYTES,
+    DVM_GPU_PRIME_COMPLETION_BYTES,
     DVM_GPU_RENDER_HEADER_BYTES, DVM_GPU_RENDER_MAX_BATCH_BYTES, DVM_GPU_RENDER_MAX_IN_FLIGHT,
     DVM_GPU_RENDER_MAX_SOURCES, DVM_GPU_RENDER_SOURCE_BYTES, DVM_GUI_SURFACE_POOL_DVM_RECORD_OFFSET,
     DVM_GUI_SURFACE_POOL_DVM_SEQUENCE_OFFSET, DVM_GUI_SURFACE_POOL_HEADER_BYTES,
@@ -365,10 +365,7 @@ pub(crate) fn gpu_atlas_info_snapshot() -> Option<GpuAtlasInfo> {
         && GPU_ATLAS_SLOT_BYTES.load(Ordering::Acquire) != 0
         && info.context_epoch != 0
         && info.prime_duration_ns != 0
-        && matches!(
-            info.submit_flags,
-            DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-        ))
+        && info.submit_flags == DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF)
     .then_some(info)
 }
 
@@ -537,10 +534,7 @@ pub(crate) fn try_submit_gpu_atlas(
     // ORDERING: Acquire pairs with the Release store of the prime-proven submit flags
     // (drain_dvm_control); they select the staged/direct path and are validated.
     let submit_flags = GPU_SUBMIT_FLAGS.load(Ordering::Acquire);
-    if !matches!(
-        submit_flags,
-        DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-    ) {
+    if submit_flags != DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF {
         // ORDERING: Release abandons the claim (unsupported submit flags).
         GPU_SLOTS[slot].abandon();
         return DvmGpuSubmitOutcome::Unavailable;

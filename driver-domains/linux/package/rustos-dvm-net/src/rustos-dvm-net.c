@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +70,8 @@
  * a wake-up. The doorbell stays disarmed meanwhile, which also spares RustOS an
  * exit per transmit. Idle links never spin. */
 #define ACTIVE_SPIN_NS 500000LL
+#define ACTIVE_SPIN_CLOCK_STRIDE 16U
+#define RAW_SOCKET_BUSY_POLL_US 50
 
 _Static_assert(USED_BYTES <= APERTURE_BYTES, "network rings exceed BAR2");
 _Static_assert((FLAGS % _Alignof(uint32_t)) == 0U, "flags must be atomic aligned");
@@ -338,12 +341,23 @@ static void open_tx_gso_socket(struct raw_endpoint *endpoint) {
         return;
     }
     /* packet_snd reads skb->protocol from msg_name->sll_protocol; keep bind
-     * protocol at 0 so no RX packets queue on tx_gso_fd, while TX stamps IPv4. */
+     * protocol at 0 so no RX packets queue on tx_gso_fd, while TX stamps IPv4.
+     * Only bypass qdisc when the NIC provides hardware TSO: dev_direct_xmit()
+     * skips validate_xmit_skb() software segmentation. */
+    int qdisc_bypass = 0;
+#ifdef PACKET_QDISC_BYPASS
+    if (gtso > 0) {
+        int one = 1;
+        if (setsockopt(fd, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one)) == 0)
+            qdisc_bypass = 1;
+    }
+#endif
     addr.sll_protocol = htons(ETH_P_IP);
     endpoint->tx_gso_fd = fd;
     endpoint->tx_gso_address = addr;
     endpoint->tx_caps = TX_CAP_GSO_TCPV4;
-    relay_log("rustos-dvm-net: tx_gso enabled ggso=%d gtso=%d gsg=%d%s\n", ggso, gtso, gsg,
+    relay_log("rustos-dvm-net: tx_gso enabled ggso=%d gtso=%d gsg=%d qdisc_bypass=%d%s\n",
+              ggso, gtso, gsg, qdisc_bypass,
               gtso > 0 ? "" : " segmentation=software");
 }
 
@@ -369,6 +383,18 @@ static int raw_socket(struct raw_endpoint *endpoint) {
         errno = saved_errno;
         return -1;
     }
+#ifdef PACKET_QDISC_BYPASS
+    {
+        int one = 1;
+        (void)setsockopt(endpoint->fd, SOL_PACKET, PACKET_QDISC_BYPASS, &one, sizeof(one));
+    }
+#endif
+#ifdef SO_BUSY_POLL
+    {
+        int busy_poll_us = RAW_SOCKET_BUSY_POLL_US;
+        (void)setsockopt(endpoint->fd, SOL_SOCKET, SO_BUSY_POLL, &busy_poll_us, sizeof(busy_poll_us));
+    }
+#endif
     open_tx_gso_socket(endpoint);
     return 0;
 }
@@ -618,16 +644,24 @@ static int64_t monotonic_ns(void) {
  * frame moving in either direction. Returns -1 on a kick failure. */
 static int spin_while_active(struct shared_net *net, const struct raw_endpoint *raw) {
     int64_t deadline = monotonic_ns() + ACTIVE_SPIN_NS;
-    while (monotonic_ns() < deadline) {
+    unsigned int idle_spins = 0U;
+    for (;;) {
         uint32_t tx_before = net->tx_tail, rx_before = net->rx_head;
         drain_tx(raw, net);
         drain_rx(raw, net);
         if (notify_rustos_progress(net, net->rx_head != rx_before, net->tx_tail != tx_before) < 0)
             return -1;
-        if (net->tx_tail != tx_before || net->rx_head != rx_before)
+        if (net->tx_tail != tx_before || net->rx_head != rx_before) {
             deadline = monotonic_ns() + ACTIVE_SPIN_NS;
-        else
+            idle_spins = 0U;
+        } else {
             __builtin_ia32_pause();
+            if (++idle_spins >= ACTIVE_SPIN_CLOCK_STRIDE) {
+                idle_spins = 0U;
+                if (monotonic_ns() >= deadline)
+                    break;
+            }
+        }
     }
     return 0;
 }
@@ -699,8 +733,18 @@ static int relay_loop(struct shared_net *net, const struct raw_endpoint *raw) {
     }
 }
 
+static void pin_to_cpu(int cpu) {
+    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc < 4 || cpu < 0 || cpu >= nproc) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(cpu, &cpuset);
+    (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || strcmp(argv[1], "serve")) { fprintf(stderr, "usage: %s serve\n", argv[0]); return EXIT_FAILURE; }
+    pin_to_cpu(1);
     for (;;) {
         struct shared_net net; struct raw_endpoint raw;
         if (open_shared(&net) || activate_interface("eth0")) { close_shared(&net); sleep(1); continue; }

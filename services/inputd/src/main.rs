@@ -101,6 +101,7 @@ fn start_supervisor_heartbeat()->Result<(),std::io::Error>{
 }
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("inputd");
     observability_client::info!("inputd", service, "service started");
     service_loop::run();
 }

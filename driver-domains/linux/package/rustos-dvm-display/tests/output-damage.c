@@ -67,6 +67,18 @@ int main(void)
     next[2].rotation = 0;
     next[0].rgba++;
     expect_full(scene_delta(full, scene, 3, next, 3, 100, 100, NULL, 0));
+    /* External DMA-BUF sources (source_index != 0) must always be marked
+     * damaged even when their command entry and atlas damage are unchanged. */
+    struct gpu_command ext_scene[2] = {
+        {.kind = GPU_COMMAND_CLEAR},
+        {.kind = GPU_COMMAND_TEXTURED_QUAD, .source_index = 1U,
+         .source_width = UINT16_MAX, .source_height = UINT16_MAX,
+         .destination_x = 10, .destination_y = 20,
+         .destination_width = 30, .destination_height = 25},
+    };
+    struct output_region ext_delta = scene_delta(full, ext_scene, 2, ext_scene, 2, 100, 100, NULL, 0);
+    assert(ext_delta.count == 1 && covers(ext_delta, 10, 20) && covers(ext_delta, 39, 44) &&
+           !covers(ext_delta, 5, 5));
     const struct output_region history[] = {single_region((struct output_box){12, 2, 30, 25}),
                                              single_region((struct output_box){5, 1, 22, 48})};
     expect_full(output_repair(full, move, history, 0));

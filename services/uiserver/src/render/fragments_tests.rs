@@ -131,7 +131,7 @@ fn desktop_and_2530x1390_maximized_window_fit_actual_2688x2560_atlas() {
             context_id: 1,
             context_epoch: 1,
             status: driver_domain_protocol::DvmGpuPrimeCompletionStatus::Ready,
-            submit_flags: driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
+            submit_flags: driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
             fence_value: 1,
             duration_ns: 1,
         })

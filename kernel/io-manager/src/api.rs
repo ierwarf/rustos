@@ -341,7 +341,7 @@ pub mod gpu_rpc {
         crate::io::dvm_gpu_rpc::generation()
     }
 
-    /// True once the worker published a GPU pool and serves native render fds.
+    /// True once the worker published a valid GPU pool descriptor.
     pub fn pool_ready() -> bool {
         crate::io::dvm_gpu_rpc::pool_ready()
     }

@@ -484,6 +484,7 @@ fn phase_listener(broker: &mut Broker) -> turn::Served {
 }
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("runtimed");
     spawn::debug_line("runtimed: service start");
     boot_line("runtimed: service start");
     let listener = match socket::bind_listener(DEFAULT_RUNTIME_SOCKET_PATH) {

@@ -74,6 +74,7 @@ fn flush_log(ctx: &mut Ctx) {
 }
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("winsrvd");
     let path = listener::socket_path();
     let listener = match listener::bind(&path) {
         Ok(listener) => listener,

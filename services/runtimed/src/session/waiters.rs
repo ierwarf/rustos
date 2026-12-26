@@ -311,6 +311,7 @@ fn answer_parked_console_graph_wait(waiter: ConsoleGraphWaiter, state: &mut Brok
     // SAFETY: `response` is a live initialized local valid for the reply call;
     // `waiter.reply_cap` is owned exclusively by this parked graph waiter.
     let reply = unsafe {
+        rustos_svc_runtime::kcov::flush_to_kernel();
         rustos_svc_runtime::syscall::syscall3(
             SYS_RUSTOS_IPC_REPLY,
             waiter.reply_cap,
@@ -391,6 +392,7 @@ fn answer_parked_console_read(waiter: ConsoleReadWaiter, state: &mut BrokerState
     // SAFETY: `response` is a live initialized local valid for the reply call;
     // `waiter.reply_cap` is owned exclusively by this parked graph waiter.
     let reply = unsafe {
+        rustos_svc_runtime::kcov::flush_to_kernel();
         rustos_svc_runtime::syscall::syscall3(
             SYS_RUSTOS_IPC_REPLY,
             waiter.reply_cap,

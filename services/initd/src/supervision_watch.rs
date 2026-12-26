@@ -61,6 +61,9 @@ fn listen(endpoint: u64) -> ! {
             // private to this thread and remain live for the bounded receive.
             let result = unsafe { syscall::syscall2(SYS_RUSTOS_IPC_RECV_WITH_SENDER_BOUNDED,
                 (&args as *const IpcRecvWithSenderArgs) as u64, AUDIT_INTERVAL.as_millis() as u64) };
+            if result >= 0 {
+                rustos_svc_runtime::kcov::reset_local();
+            }
             match receive_action(result == -i64::from(libc::EAGAIN), start.elapsed() < AUDIT_INTERVAL) {
                 ReceiveAction::Notify => { changed(); continue; }
                 ReceiveAction::ReRegister { backoff: true } => {

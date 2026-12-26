@@ -8,7 +8,7 @@
 use crate::lane_w3_dvm_gpu::kv::w3_dvm_gpu::{
     DVM_GPU_ATLAS_COMMAND_SLOT_BYTES, DVM_GPU_ATLAS_COMPLETION_REQUIRED_FLAGS,
     DVM_GPU_ATLAS_DAMAGE_BYTES, DVM_GPU_ATLAS_MAX_DAMAGE_RECTS, DVM_GPU_ATLAS_SUBMIT_BYTES,
-    DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF, DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
+    DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
     DVM_GPU_COLD_RENDER_BUDGET_US, DVM_GPU_COLD_SUBMIT_COUNT, DVM_GPU_PIPELINE_PRIME_MAX_US,
     DVM_GPU_PIXEL_FORMAT_BGRA8888, DVM_GPU_PIXEL_FORMAT_BGRX8888, DVM_GPU_PIXEL_FORMAT_RGBA8888,
     DVM_GPU_PIXEL_FORMAT_RGBX8888, DVM_GPU_RENDER_HEADER_BYTES, DVM_GPU_RENDER_MAX_BATCH_BYTES,
@@ -281,7 +281,6 @@ fn w3_dvm_gpu_atlas_submit_and_source_binding() {
     let encoded = submit.encode();
     let decoded = DvmGpuAtlasSubmit::decode(&encoded);
     if submit.is_valid() {
-        kani::cover!(submit.flags == DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY);
         kani::cover!(submit.flags == DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF);
         assert!(submit.slot < DVM_GPU_RENDER_MAX_IN_FLIGHT);
         assert!(submit.batch_bytes as usize >= DVM_GPU_RENDER_HEADER_BYTES);
@@ -389,10 +388,7 @@ fn w3_dvm_gpu_atlas_and_prime_completion_soundness() {
         if prime.status == DvmGpuPrimeCompletionStatus::Ready {
             assert!(prime.duration_ns != 0);
             assert!(prime.duration_ns <= u64::from(DVM_GPU_PIPELINE_PRIME_MAX_US) * 1_000);
-            assert!(matches!(
-                prime.submit_flags,
-                DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-            ));
+            assert!(prime.submit_flags == DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF);
         } else {
             assert!(prime.duration_ns == 0 && prime.submit_flags == 0);
         }
@@ -506,7 +502,7 @@ fn w3_dvm_gpu_timeline_state_machine_invariants() {
         context_id: ctx_id,
         context_epoch: epoch,
         status: DvmGpuPrimeCompletionStatus::Ready,
-        submit_flags: DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
+        submit_flags: DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
         fence_value: 1,
         duration_ns: 1_000,
     };

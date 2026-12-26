@@ -99,7 +99,7 @@ fn prime_timeline(timeline: &mut DvmGpuTimeline, epoch: u32) {
         context_id: 7,
         context_epoch: epoch,
         status: DvmGpuPrimeCompletionStatus::Ready,
-        submit_flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
+        submit_flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
         fence_value: 9,
         duration_ns: 400_000,
     };
@@ -107,16 +107,13 @@ fn prime_timeline(timeline: &mut DvmGpuTimeline, epoch: u32) {
         DvmGpuPrimeCompletion::decode(&completion.encode()),
         Some(completion)
     );
-    let direct = DvmGpuPrimeCompletion {
-        submit_flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
+    let staged = DvmGpuPrimeCompletion {
+        submit_flags: 1,
         ..completion
     };
-    assert_eq!(
-        DvmGpuPrimeCompletion::decode(&direct.encode()),
-        Some(direct)
-    );
+    assert!(!staged.is_valid());
     let ambiguous = DvmGpuPrimeCompletion {
-        submit_flags: super::DVM_GPU_ATLAS_SUBMIT_KNOWN_FLAGS,
+        submit_flags: 1 | super::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
         ..completion
     };
     assert!(!ambiguous.is_valid());
@@ -419,7 +416,7 @@ fn gpu_atlas_transport_separates_immutable_sources_from_completions() {
         generation: source.generation,
         sequence: 1,
         context_epoch: header.context_epoch,
-        flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
+        flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
         content_epoch: source.content_epoch,
         damage_count: 1,
     };
@@ -440,8 +437,11 @@ fn gpu_atlas_transport_separates_immutable_sources_from_completions() {
     extended_submit.slot = 0;
     assert!(non_atlas.is_valid());
     assert!(!extended_submit.matches_atlas_source(with_prime, non_atlas));
+    let mut staged = submit;
+    staged.flags = 1;
+    assert!(!staged.is_valid());
     let mut ambiguous = submit;
-    ambiguous.flags = super::DVM_GPU_ATLAS_SUBMIT_KNOWN_FLAGS;
+    ambiguous.flags = 1 | super::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF;
     assert!(!ambiguous.is_valid());
 
     let render = gpu_completion(1, DvmGpuRenderCompletionStatus::Completed);
@@ -585,7 +585,7 @@ fn gpu_timeline_requires_prime_and_acquire_and_retires_outputs_in_fence_order() 
         context_id: 7,
         context_epoch: 11,
         status: DvmGpuPrimeCompletionStatus::Ready,
-        submit_flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
+        submit_flags: super::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
         fence_value: 4,
         duration_ns: u64::from(super::DVM_GPU_PIPELINE_PRIME_MAX_US) * 1_000 + 1,
     };

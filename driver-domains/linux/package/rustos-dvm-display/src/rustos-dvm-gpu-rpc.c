@@ -40,6 +40,7 @@
 #include <linux/sync_file.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -52,6 +53,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -892,9 +894,22 @@ static bool fence_complete_if_signaled(unsigned slot, int fd, uint32_t context, 
     return true;
 }
 
+static void pin_thread_cpu(int cpu)
+{
+    const long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+
+    if (nproc < 4 || cpu < 0 || cpu >= nproc)
+        return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(cpu, &cpuset);
+    (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
+}
+
 static void *fence_thread(void *argument)
 {
     (void)argument;
+    pin_thread_cpu(2);
     while (!stop_requested) {
         struct pollfd polls[MAX_FENCES + 1U];
         unsigned index_of[MAX_FENCES + 1U];
@@ -1177,6 +1192,13 @@ struct pool_config {
 };
 
 #define POOL_CMDLINE_KEY "rustos_gpu_pool_window="
+#define POOL_VIRTIO_CMDLINE_KEY "rustos_gpu_pool_virtio=1"
+#ifndef MPOL_DEFAULT
+#define MPOL_DEFAULT 0
+#endif
+#ifndef MPOL_BIND
+#define MPOL_BIND 2
+#endif
 #define POOL_DRM_AMDGPU "amdgpu"
 #define SIM_FAULT_MODES 4U
 /* Synthetic PCI-style identity of the simulator: the header requires a
@@ -1185,10 +1207,26 @@ struct pool_config {
 #define SIM_IDENTITY_DEVICE 0x1ff0U
 
 static bool pool_mode;
+static bool pool_virtio;
 static bool pool_sim;
 static int share_fd = -1;
 static struct pool_config pool;
 static uint64_t last_epoch;
+
+static bool pool_active(void)
+{
+    return pool_mode || pool_virtio;
+}
+
+static int set_thread_pool_mempolicy(bool enable)
+{
+    if (!enable)
+        return syscall(SYS_set_mempolicy, MPOL_DEFAULT, NULL, 0UL) == 0 ? 0 : -errno;
+    if (pool.node >= 64U)
+        return -EINVAL;
+    unsigned long mask = 1UL << pool.node;
+    return syscall(SYS_set_mempolicy, MPOL_BIND, &mask, sizeof(mask) * 8UL) == 0 ? 0 : -errno;
+}
 #ifdef RUSTOS_DVM_GPU_POOL_SIM
 static volatile sig_atomic_t restart_requested;
 static _Atomic uint64_t armed_fault;
@@ -1455,7 +1493,22 @@ static int pool_find_render_node(uint8_t identity[IDENTITY_BYTES])
     }
 }
 
-static int pool_setup(void)
+static int find_render_node(uint64_t *capsets);
+
+static bool pool_virtio_requested(void)
+{
+    char cmdline[4096];
+    char *save = NULL;
+
+    if (!read_small_file("/proc/cmdline", cmdline, sizeof(cmdline)))
+        return false;
+    for (char *token = strtok_r(cmdline, " \t\n", &save); token != NULL; token = strtok_r(NULL, " \t\n", &save))
+        if (strcmp(token, POOL_VIRTIO_CMDLINE_KEY) == 0)
+            return true;
+    return false;
+}
+
+static int pool_setup(uint64_t *capsets)
 {
     struct rustos_gpu_share_window window;
     const int status = pool_load_config(&pool);
@@ -1475,6 +1528,14 @@ static int pool_setup(void)
     if (checked_ioctl(share_fd, RUSTOS_GPU_SHARE_IOC_SET_WINDOW, &window) != 0) {
         fprintf(stderr, TAG ": share module refused the pool window: %s\n", strerror(errno));
         return -EINVAL;
+    }
+    if (pool_virtio_requested()) {
+        if (find_render_node(capsets) != 0) {
+            fprintf(stderr, TAG ": no virtio-gpu render node with a virgl capset for pool mode\n");
+            return -ENODEV;
+        }
+        pool_virtio = true;
+        return 0;
     }
     if (pool_find_render_node(render_identity) != 0) {
         fprintf(stderr, TAG ": no pool render node (amdgpu%s)\n",
@@ -1511,7 +1572,7 @@ static void pool_check_epoch(void)
     const uint64_t epoch = load64(OFF_EPOCH);
     struct rustos_gpu_share_epoch report;
 
-    if (!pool_mode || epoch == 0U || epoch == last_epoch)
+    if (!pool_active() || epoch == 0U || epoch == last_epoch)
         return;
     memset(&report, 0, sizeof(report));
     report.epoch = epoch;
@@ -1654,7 +1715,7 @@ static int pool_bo_share(struct context *context, const struct request *request,
  * the render fd and even the RustOS context that created it. */
 static int pool_lease_op(const struct request *request, uint64_t *results)
 {
-    if (!pool_mode)
+    if (!pool_active())
         return -EOPNOTSUPP;
     if (request->op == OP_BO_UNSHARE) {
         struct rustos_gpu_share_release release = { .share_id = request->args[0], .generation = request->args[1] };
@@ -1882,6 +1943,68 @@ static int pool_dispatch(struct context *context, const struct request *request,
     }
 }
 
+static int validate_resource_create(const struct drm_virtgpu_resource_create *c)
+{
+    static const uint64_t max_texels = 16384ULL * 16384ULL;
+
+    if (c->size == 0U || c->target > 8U || c->format == 0U || c->format > 330U ||
+        c->width == 0U || c->height == 0U || c->depth == 0U || c->array_size == 0U ||
+        (c->flags & ~1U) != 0U)
+        return -EINVAL;
+    if (c->nr_samples > 1U &&
+        (c->nr_samples > 16U || (c->nr_samples & (c->nr_samples - 1U)) != 0U))
+        return -EINVAL;
+    uint32_t max_dim = c->width > c->height ? c->width : c->height;
+    if (c->depth > max_dim)
+        max_dim = c->depth;
+    uint32_t max_level = 0U;
+    for (uint32_t d = max_dim; d > 1U; d >>= 1U)
+        ++max_level;
+    if (c->last_level > max_level)
+        return -EINVAL;
+    bool ok = false;
+    switch (c->target) {
+    case 0U: /* PIPE_BUFFER */
+        ok = c->height == 1U && c->depth == 1U && c->array_size == 1U &&
+             c->last_level == 0U && c->nr_samples <= 1U;
+        break;
+    case 1U: /* PIPE_TEXTURE_1D */
+        ok = c->height == 1U && c->depth == 1U && c->array_size == 1U && c->nr_samples <= 1U;
+        break;
+    case 2U: /* PIPE_TEXTURE_2D */
+        ok = c->depth == 1U && c->array_size == 1U && (c->nr_samples <= 1U || c->last_level == 0U);
+        break;
+    case 3U: /* PIPE_TEXTURE_3D */
+        ok = c->array_size == 1U && c->nr_samples <= 1U;
+        break;
+    case 4U: /* PIPE_TEXTURE_CUBE */
+        ok = c->depth == 1U && c->array_size == 6U && c->width == c->height && c->nr_samples <= 1U;
+        break;
+    case 5U: /* PIPE_TEXTURE_RECT */
+        ok = c->depth == 1U && c->array_size == 1U && c->last_level == 0U && c->nr_samples <= 1U;
+        break;
+    case 6U: /* PIPE_TEXTURE_1D_ARRAY */
+        ok = c->height == 1U && c->depth == 1U && c->nr_samples <= 1U;
+        break;
+    case 7U: /* PIPE_TEXTURE_2D_ARRAY */
+        ok = c->depth == 1U && (c->nr_samples <= 1U || c->last_level == 0U);
+        break;
+    case 8U: /* PIPE_TEXTURE_CUBE_ARRAY */
+        ok = c->depth == 1U && c->array_size >= 6U && (c->array_size % 6U) == 0U &&
+             c->width == c->height && c->nr_samples <= 1U;
+        break;
+    default:
+        ok = false;
+        break;
+    }
+    if (!ok)
+        return -EINVAL;
+    const __uint128_t texels = (__uint128_t)c->width * c->height * c->depth * c->array_size;
+    if (texels > max_texels)
+        return -EINVAL;
+    return 0;
+}
+
 static void execute(const struct request *request, bool parallel_copy)
 {
     uint64_t results[12] = { 0 };
@@ -1978,7 +2101,21 @@ static void execute(const struct request *request, bool parallel_copy)
             if (request->args[i] > UINT32_MAX)
                 result = -EINVAL;
         if (result == 0)
-            result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create);
+            result = validate_resource_create(&create);
+        if (result == 0) {
+            if (pool_virtio) {
+                const int mpol = set_thread_pool_mempolicy(true);
+
+                if (mpol != 0) {
+                    result = mpol;
+                } else {
+                    result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create);
+                    (void)set_thread_pool_mempolicy(false);
+                }
+            } else {
+                result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create);
+            }
+        }
         if (result == 0) {
             struct context_resource meta = {
                 .bo_handle = create.bo_handle,
@@ -1988,6 +2125,8 @@ static void execute(const struct request *request, bool parallel_copy)
                 .height = create.height,
                 .stride = create.stride,
                 .size = create.size,
+                .bytes = ((uint64_t)create.size + 4095ULL) & ~4095ULL,
+                .shareable = pool_virtio,
             };
 
             context_record_resource(context, &meta);
@@ -2107,6 +2246,8 @@ static void execute(const struct request *request, bool parallel_copy)
                             .height = meta.height,
                             .stride = meta.stride,
                             .size = info.size,
+                            .bytes = ((uint64_t)info.size + 4095ULL) & ~4095ULL,
+                            .shareable = pool_virtio,
                         };
                         context_record_resource(context, &item);
                     }
@@ -2123,9 +2264,11 @@ static void execute(const struct request *request, bool parallel_copy)
         break;
     }
     case OP_DRM_IOCTL:
-    case OP_BO_SHARE:
         /* The native render-node backend is not configured. */
         result = -EOPNOTSUPP;
+        break;
+    case OP_BO_SHARE:
+        result = pool_virtio ? pool_bo_share(context, request, results, &payload_bytes) : -EOPNOTSUPP;
         break;
     default:
         result = -ENOSYS;
@@ -2351,6 +2494,10 @@ static void enqueue(const struct request *request)
 static void *worker_thread(void *argument)
 {
     const unsigned worker_slot = (unsigned)(uintptr_t)argument;
+    const long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+
+    if (nproc >= 4)
+        pin_thread_cpu(2 + (int)(worker_slot % (unsigned)(nproc - 2)));
 
     pthread_mutex_lock(&job_lock);
     for (;;) {
@@ -2564,14 +2711,14 @@ int main(void)
         return EXIT_FAILURE;
     }
     {
-        const int pool_status = pool_setup();
+        const int pool_status = pool_setup(&capsets);
 
         if (pool_status != 0 && pool_status != -ENOENT) {
             fprintf(stderr, TAG ": GPU pool configuration failed (%d)\n", pool_status);
             return EXIT_FAILURE;
         }
     }
-    if (!pool_mode && find_render_node(&capsets) != 0) {
+    if (!pool_active() && find_render_node(&capsets) != 0) {
         fprintf(stderr, TAG ": no virtio-gpu render node with a virgl capset\n");
         return EXIT_FAILURE;
     }
@@ -2610,7 +2757,7 @@ int main(void)
     store_fence();
     uint32_t ready_flags = FLAG_DVM_READY;
 
-    if (pool_mode) {
+    if (pool_active()) {
         /* DvmGpuPoolDescriptor (32 bytes, gpu_pool.rs): gpa, bytes, dvm_gpa,
          * node + reserved. Published before POOL_READY; the flags are set in
          * one atomic OR so DVM_READY never appears without the descriptor. */
@@ -2625,8 +2772,9 @@ int main(void)
     ring_doorbell();
     fprintf(stderr, TAG ": ready render=%s capsets=%#llx workers=%u generation=%llu pci=%04x:%04x%s\n", render_path,
             (unsigned long long)capsets, started, (unsigned long long)generation,
-            get16(render_identity, 0), get16(render_identity, 2), pool_mode ? (pool_sim ? " pool=sim" : " pool=native") : "");
-    if (pool_mode)
+            get16(render_identity, 0), get16(render_identity, 2),
+            pool_mode ? (pool_sim ? " pool=sim" : " pool=native") : (pool_virtio ? " pool=virtio" : ""));
+    if (pool_active())
         fprintf(stderr, TAG ": pool rustos_gpa=%#llx dvm_gpa=%#llx bytes=%#llx node=%u\n",
                 (unsigned long long)pool.gpa, (unsigned long long)pool.dvm_gpa, (unsigned long long)pool.bytes,
                 pool.node);

@@ -5,6 +5,24 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## Zero-Copy Docs/TLA+ Sync & Syzkaller `round8`/`round8b` (`dvm_gpu_rpc` Fix) — 2026-12-26 (unsealed, no commit)
+
+- **Docs & TLA+ synced to direct-DMA-BUF-only (`DISPLAY_RELAY_SCHEMA=3`, `virtual-direct`):**
+  - Updated `driver-domains/linux/MODEL.md`, `docs/ai/abi/driver-domain.md`, `docs/ai/commands.md`, `docs/ai/commercial-quality-gates.md`, `docs/ai/infra/kvm.md`, `docs/ai/performance/ui.md`, `docs/api/xtask.md`, `formal/CONFORMANCE.md`, `formal/COVERAGE.md`, `formal/REVIEW.md`, and `formal/dvm-gpu-atlas-transport/DvmGpuAtlasTransport.{tla,cfg}` (removed `StagedCopy`/`VirtualStaged`/`stagedCopied`/`StageCopy`/`StagedExecutionRequiresCopy`/`StagedNeverClaimsZeroCopy`; kept historical evidence logs untouched).
+- **Bug found by `round8` syzkaller & fixed (`kernel/io-manager/src/io/dvm_gpu_rpc.rs`):**
+  - `round8-boot2-dvm.log` hit `completion ring unusable (-110) op=17 ticket=300..307` (all 8 DVM workers blocked 5 s in `post_completion()`) right after `virtgpuprobe` exited (`context 1 closed execbuffers=2 resources=73`). Waiter-less fire-and-forget `BO_UNSHARE`/`PRIME_RELEASE`/`POOL_RELEASE_GENERATION` could overflow the 64-entry completion ring before any RPC waiter drained it.
+  - Added `Inner::completion_headroom()` (`request_producer.saturating_sub(completion_consumer) < limit`), `Inner::release_ring_space()` reserving 16 completion slots for ordinary RPCs and `FENCE_SIGNAL`s, drained completions before enqueue in `flush_prime_releases()`/`flush_pool_releases()`, exempted `DVM_GPU_RPC_OP_BO_UNSHARE`/`DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION` from `dropped_completions`, and added `pool_release_fire_and_forget_respects_completion_headroom`.
+- **Verified:**
+  - `cargo test -p kernel-io-manager -- dvm_gpu_rpc`: **18/18 passed**.
+  - Rebuilt signed `RUSTOS_PROFILE=fuzz` (`build/profiles/fuzz/`).
+  - `round8` (2×180 s, `round8-zerocopy.cfg`, 8-vCPU RustOS + 4-vCPU x2APIC DVM): `rc1=0 rc2=0`, 11,892 execs, coverage 9,001, corpus 241, 0 crashes.
+  - `round8b` (1×180 s after fix, reusing `workdir-zerocopy`): `exit=0`, `terminal_ms=403`, 6,093 execs (30–38/s), coverage **9,453**, corpus 268, **0 crashes**, **0 `completion ring unusable`**, `round8b-vmm.stderr.log` **0 bytes**, `source-path=dmabuf zero-copy=1 staged-damage-copy=0`, `relay_cpu_copy_us_avg=0`.
+- **Open / unverified:**
+  - TLC was not re-run on the updated `DvmGpuAtlasTransport.tla` (72,592-state run in `CONFORMANCE.md` predates `StagedCopy` removal); `formal/verify-all.sh --profile pr` remains unsealed.
+  - `round8-boot2` / `round8b` logged transient `rustos-dvm-net: transmit paused errno=105 flags=0x1043` (`ENOBUFS` backpressure; recovered via `POLLOUT`/`TX_RETRY_MS`).
+  - `round8-boot1-vmm.stderr.log` logged pre-existing host `virgl_fence_set_fd: failed err=-9` (also seen in older `build/cow20-*` and `build/go-rem-pressure` logs); not changed.
+  - `rustos-dvm-app-backing` (`--app-dmabuf-probe --app-dmabuf-virtio-gpu`) is a private cmdline worker and was not re-executed inside syzkaller (last live-verified before this `dvm_gpu_rpc.rs` change).
+
 ## Cooperative `switch_to`, `pair`/`FpuOwner` Diet, `netd_close_ring`, `NETD_MAINT_DOMAIN`, & VFS/netd Fusions — 2026-12-24 (unsealed, no commit)
 
 - **Implemented (NO `PKU`/`OSPKE`; `smoltcp =0.13.0` left unvendored):**

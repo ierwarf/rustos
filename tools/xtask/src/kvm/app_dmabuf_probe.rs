@@ -161,14 +161,14 @@ fn validate_app_dmabuf_probe_log(log: &str) -> Result<AppDmabufProbeEvidence> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppBackingMode {
     CpuControl,
-    VirtioGpuStaged,
+    VirtioGpuDirect,
     PhysicalGpu,
 }
 
 impl AppBackingMode {
     fn from_options(options: &SmokeOptions) -> Self {
         if options.app_dmabuf_virtio_gpu {
-            Self::VirtioGpuStaged
+            Self::VirtioGpuDirect
         } else if options.physical_gpu_bdf.is_some() {
             Self::PhysicalGpu
         } else {
@@ -179,7 +179,7 @@ impl AppBackingMode {
     fn boot_arg(self) -> &'static str {
         match self {
             Self::CpuControl => " rustos.dvm.app-backing=cpu",
-            Self::VirtioGpuStaged => " rustos.dvm.app-backing=virtio-staged",
+            Self::VirtioGpuDirect => " rustos.dvm.app-backing=virtio-direct",
             Self::PhysicalGpu => " rustos.dvm.app-backing=gpu",
         }
     }
@@ -187,7 +187,7 @@ impl AppBackingMode {
     fn description(self) -> &'static str {
         match self {
             Self::CpuControl => "CPU control, not GPU evidence",
-            Self::VirtioGpuStaged => "virtio-gpu/virgl + GPU fence (CPU upload/readback, no direct PRIME)",
+            Self::VirtioGpuDirect => "virtio-gpu/virgl direct DMA-BUF zero-copy + native sync_file fence",
             Self::PhysicalGpu => "hardware EGL + GPU fence",
         }
     }
@@ -195,21 +195,17 @@ impl AppBackingMode {
 
 const PHYSICAL_NATIVE_FENCE_MARKER: &str =
     "rustos-dvm-app-backing: physical-native-fence driver=amdgpu device=1002:1900 sync_file=completed";
+const VIRTIO_NATIVE_FENCE_MARKER: &str =
+    "rustos-dvm-app-backing: virtio-native-fence driver=virtio_gpu device=1af4:1050 sync_file=completed";
 
-/// Require native sync_file evidence before the physical copy marker, cross-VM
+/// Require native sync_file evidence before the GPU copy marker, cross-VM
 /// byte comparison, and both range retirements. A generic GL fence is not enough.
 fn validate_app_backing_probe_log(rustos: &str, dvm: &str, mode: AppBackingMode) -> Result<()> {
     let copy = match mode {
         AppBackingMode::CpuControl => "rustos-dvm-app-backing: copied mode=cpu bytes=4096 fence=none",
-        AppBackingMode::VirtioGpuStaged => "rustos-dvm-app-backing: copied mode=virtio-staged bytes=4096 fence=signaled",
+        AppBackingMode::VirtioGpuDirect => "rustos-dvm-app-backing: copied mode=virtio-direct bytes=4096 fence=signaled",
         AppBackingMode::PhysicalGpu => "rustos-dvm-app-backing: copied mode=gpu bytes=4096 fence=signaled",
     };
-    if mode == AppBackingMode::VirtioGpuStaged && !dvm.lines().any(|line| {
-        line.contains("rustos-dvm-app-backing: virtio-gpu renderer=virgl")
-            && line.contains(" prime-source=ENODEV prime-destination=ENODEV")
-    }) {
-        bail!("DVM did not report virgl and the external PRIME restriction for both fds");
-    }
     if dvm.contains("rustos-dvm-app-backing: FAIL") {
         bail!("DVM backing worker failed");
     }
@@ -223,6 +219,11 @@ fn validate_app_backing_probe_log(rustos: &str, dvm: &str, mode: AppBackingMode)
         .is_some_and(|index| index < copy_index)
     {
         bail!("DVM did not complete exactly one physical AMD sync_file before reporting the copy");
+    }
+    if mode == AppBackingMode::VirtioGpuDirect && !matching(VIRTIO_NATIVE_FENCE_MARKER)
+        .is_some_and(|index| index < copy_index)
+    {
+        bail!("DVM did not complete exactly one virtio-gpu direct DMA-BUF sync_file before reporting the copy");
     }
     for role in ["source", "destination"] {
         let stale = format!("rustos-dvm-app-backing: stale mmap refused role={role}");
@@ -332,10 +333,9 @@ mod app_dmabuf_probe_tests {
         let cpu = format!("rustos-dvm-app-backing: copied mode=cpu bytes=4096 fence=none\n{stale}");
         let gpu_old = format!("rustos-dvm-app-backing: copied mode=gpu bytes=4096 fence=signaled\n{stale}");
         let gpu = format!("{PHYSICAL_NATIVE_FENCE_MARKER}\n{gpu_old}");
-        use AppBackingMode::{CpuControl, PhysicalGpu, VirtioGpuStaged};
-        let staged = format!("rustos-dvm-app-backing: copied mode=virtio-staged bytes=4096 fence=signaled\n{stale}");
-        let prime = "rustos-dvm-app-backing: virtio-gpu renderer=virgl (AMD) prime-source=ENODEV prime-destination=ENODEV";
-        let virtio = format!("{prime}\n{staged}");
+        use AppBackingMode::{CpuControl, PhysicalGpu, VirtioGpuDirect};
+        let virtio_old = format!("rustos-dvm-app-backing: copied mode=virtio-direct bytes=4096 fence=signaled\n{stale}");
+        let virtio = format!("{VIRTIO_NATIVE_FENCE_MARKER}\n{virtio_old}");
         assert!(validate_app_backing_probe_log(&join(&lines), &cpu, CpuControl).is_ok());
         assert!(validate_app_backing_probe_log(&join(&lines), &gpu, PhysicalGpu).is_ok());
         for incorrect in [
@@ -348,10 +348,10 @@ mod app_dmabuf_probe_tests {
         ] {
             assert!(validate_app_backing_probe_log(&join(&lines), &incorrect, PhysicalGpu).is_err(), "{incorrect}");
         }
-        assert!(validate_app_backing_probe_log(&join(&lines), &virtio, VirtioGpuStaged).is_ok());
+        assert!(validate_app_backing_probe_log(&join(&lines), &virtio, VirtioGpuDirect).is_ok());
         assert!(validate_app_backing_probe_log(&join(&lines), &cpu, PhysicalGpu).is_err());
-        assert!(validate_app_backing_probe_log(&join(&lines), &gpu, VirtioGpuStaged).is_err());
-        assert!(validate_app_backing_probe_log(&join(&lines), &staged, VirtioGpuStaged).is_err());
+        assert!(validate_app_backing_probe_log(&join(&lines), &gpu, VirtioGpuDirect).is_err());
+        assert!(validate_app_backing_probe_log(&join(&lines), &virtio_old, VirtioGpuDirect).is_err());
         assert!(validate_app_backing_probe_log(&join(&lines), "", CpuControl).is_err());
         let last = lines.pop().unwrap();
         assert!(validate_app_backing_probe_log(&join(&lines), &cpu, CpuControl).is_err());
@@ -448,7 +448,7 @@ mod app_dmabuf_probe_tests {
         let parse = |args: &[&str]| parse_smoke_options(args.iter().map(|s| (*s).to_owned()));
         let parsed = parse(&["--app-dmabuf-virtio-gpu"]).unwrap();
         assert!(parsed.app_dmabuf_probe && parsed.gui_dvm_surfaces);
-        assert_eq!(AppBackingMode::from_options(&parsed), AppBackingMode::VirtioGpuStaged);
+        assert_eq!(AppBackingMode::from_options(&parsed), AppBackingMode::VirtioGpuDirect);
         let err = parse(&["--app-dmabuf-virtio-gpu", "--physical-gpu", "0000:65:00.0", "--gpu-firmware", "unused"])
             .err().expect("virtio probe must reject physical passthrough");
         assert!(err.to_string().contains("never uses physical GPU passthrough"));

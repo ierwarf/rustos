@@ -119,33 +119,30 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
     } else {
         None
     };
-    let gui_dvm_pixels = if let Some(directory) = display_backing_dir
-        .as_ref()
-        .filter(|_| options.gui_dvm_surfaces)
-    {
-        let path = directory.path().join("dvm-display.pmem");
-        create_gui_dvm_surfaces(&path, display_geometry)?;
-        Some(path)
+    let (gui_dvm_pixels, gui_dvm_pixels_memfd) = if options.gui_dvm_surfaces {
+        let (path, memfd) = create_gui_dvm_pixels_memfd(display_geometry)?;
+        (Some(path), Some(memfd))
     } else {
-        None
+        (None, None)
     };
-    let gui_dvm_app_buffers = if let Some(directory) = display_backing_dir
-        .as_ref()
-        .filter(|_| options.gui_dvm_surfaces)
-    {
-        let path = directory.path().join("dvm-app-buffers.pmem");
-        create_dvm_app_buffer_aperture(&path)?;
-        Some(path)
+    let (gui_dvm_app_buffers, gui_dvm_app_buffers_memfd) = if options.gui_dvm_surfaces {
+        let (path, memfd) = create_dvm_app_buffer_aperture_memfd()?;
+        (Some(path), Some(memfd))
     } else {
-        None
+        (None, None)
     };
-    // The A0v GPU pool: one tmpfs file mapped by RustOS as a virtio-pmem window
+    // The GPU pool: one tmpfs file mapped by RustOS as a virtio-pmem window
     // and by the DVM as its NUMA node 1 memory zone (docs/ai/chrome-gpu-a0v-pool-window.md).
-    let gpu_pool = if options.gpu_pool_probe {
+    // Used by both `--gpu-pool-probe` (native/sim) and virtual virtio-gpu
+    // `--dvm-gpu-rpc` so BOs map directly via `BO_SHARE` instead of shadow copies.
+    let gpu_pool = if options.gpu_pool_probe
+        || (options.dvm_gpu_rpc && options.gui_dvm_surfaces && options.physical_gpu_bdf.is_none())
+    {
         let directory = display_backing_dir
             .as_ref()
-            .context("--gpu-pool-probe lost its tmpfs backing directory")?;
-        let bytes = options.gpu_pool_mib.context("--gpu-pool-probe has no resolved pool size")? * GPU_POOL_MIB_BYTES;
+            .context("GPU pool lost its tmpfs backing directory")?;
+        let mib = options.gpu_pool_mib.unwrap_or(GPU_POOL_DEFAULT_MIB);
+        let bytes = mib * GPU_POOL_MIB_BYTES;
         let file = directory.path().join("gpu-pool.pmem");
         create_gpu_pool_backing(&file, bytes)?;
         Some(GpuPoolLayout { file, bytes })
@@ -214,7 +211,10 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
                 options.proc_stress,
                 options.local_fd_probe,
                 options.virtgpu_render_probe.then(|| virtgpu_probe_contract(options.mesa_virgl_probe)),
-                gpu_pool.as_ref().map(|pool| gpu_pool_probe_contract(pool.bytes)),
+                options
+                    .gpu_pool_probe
+                    .then(|| gpu_pool.as_ref().map(|pool| gpu_pool_probe_contract(pool.bytes)))
+                    .flatten(),
                 options.chrome_compat_probe.then_some(options.chrome_probe_persist.as_deref()),
                 options.fault_probe,
                 options.library_map_probe.then(|| library_probe_contract(options.library_reclaim_probe)),
@@ -334,6 +334,8 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
         dvm_vsock_generation: AtomicU32::new(0),
         dvm_control_secret,
         _display_backing_dir: display_backing_dir,
+        _gui_dvm_pixels_memfd: gui_dvm_pixels_memfd,
+        _gui_dvm_app_buffers_memfd: gui_dvm_app_buffers_memfd,
         gui_dvm_surfaces,
         gui_dvm_pixels,
         gui_dvm_app_buffers,

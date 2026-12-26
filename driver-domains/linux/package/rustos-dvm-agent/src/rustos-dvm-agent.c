@@ -1083,14 +1083,7 @@ static int supported_display_driver_is_bound(void) {
 }
 
 static int display_relay_is_ready(void) {
-    static const char staged_expected[] =
-        "DISPLAY_RELAY_SCHEMA=2\n"
-        "STATE=ready\n"
-        "MODE=gpu-compositor-staged-copy\n"
-        "ZERO_COPY=0\n"
-        "GPU_COMPOSITION=1\n"
-        "EXPLICIT_FENCE=1\n";
-    static const char amdgpu_expected[] =
+    static const char expected[] =
         "DISPLAY_RELAY_SCHEMA=3\n"
         "STATE=ready\n"
         "MODE=gpu-compositor-dmabuf-source\n"
@@ -1102,27 +1095,14 @@ static int display_relay_is_ready(void) {
         "SCANOUT_BUFFERS=3\n"
         "STAGED_DAMAGE_COPY=0\n"
         "CPU_FINAL_COMPOSE=0\n";
-    char driver[64];
     char state[512];
-    const char *expected;
-    size_t expected_length;
+    const size_t expected_length = sizeof(expected) - 1U;
     int fd = open(DISPLAY_READY_LOCK, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     ssize_t length;
     int locked;
     int saved;
     if (fd < 0)
         return 0;
-    if (!display_driver_name(driver)) {
-        close(fd);
-        return 0;
-    }
-    if (strcmp(driver, "amdgpu") == 0) {
-        expected = amdgpu_expected;
-        expected_length = sizeof(amdgpu_expected) - 1U;
-    } else {
-        expected = staged_expected;
-        expected_length = sizeof(staged_expected) - 1U;
-    }
     length = read(fd, state, sizeof(state));
     if (length != (ssize_t)expected_length || memcmp(state, expected, expected_length) != 0) {
         close(fd);

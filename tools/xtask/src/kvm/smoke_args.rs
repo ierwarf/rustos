@@ -108,6 +108,9 @@ struct SmokeOptions {
     gpu_render_selftest: bool,
     /// Fifth fixed ivshmem channel: RustOS app render RPC to the DVM virgl worker.
     dvm_gpu_rpc: bool,
+    /// Explicit lab-only opt-in allowing `--dvm-gpu-rpc` with `--dvm-network-shmem`
+    /// for fuzzing until GPU client isolation is qualified.
+    allow_networked_gpu_rpc_lab: bool,
     /// Arm `apps/virtgpuprobe` on the boot OS disk and require its pass markers.
     virtgpu_render_probe: bool,
     mesa_virgl_probe: bool,
@@ -216,6 +219,7 @@ where
         app_dmabuf_virtio_gpu: false,
         gpu_render_selftest: false,
         dvm_gpu_rpc: false,
+        allow_networked_gpu_rpc_lab: false,
         virtgpu_render_probe: false,
         mesa_virgl_probe: false,
         gpu_pool_probe: false,
@@ -383,6 +387,7 @@ where
             }
             "--gpu-render-selftest" => options.gpu_render_selftest = true,
             "--dvm-gpu-rpc" => options.dvm_gpu_rpc = true,
+            "--allow-networked-gpu-rpc-lab" => options.allow_networked_gpu_rpc_lab = true,
             "--mesa-virgl-probe" => options.mesa_virgl_probe = true,
             "--gpu-pool-probe" => options.gpu_pool_probe = true,
             "--gpu-pool-mib" => {
@@ -691,8 +696,8 @@ where
             bail!("--mesa-virgl-probe needs the private Mesa bundle; run `python3 tools/agent/build-mesa-virgl.py` first");
         }
     }
-    if options.gpu_pool_mib.is_some() && !options.gpu_pool_probe {
-        bail!("--gpu-pool-mib needs --gpu-pool-probe");
+    if options.gpu_pool_mib.is_some() && !options.gpu_pool_probe && !options.dvm_gpu_rpc {
+        bail!("--gpu-pool-mib needs --gpu-pool-probe or --dvm-gpu-rpc");
     }
     if options.gpu_pool_probe {
         // The pool lane replaces the virtio-gpu behind the render fd with the
@@ -733,8 +738,13 @@ where
         if options.gpu_render_selftest {
             bail!("--gpu-render-selftest deliberately rejects a fenced command; run it separately from --dvm-gpu-rpc");
         }
-        if options.dvm_network_shmem || options.physical_usb_bdf.is_some() {
+        if options.physical_usb_bdf.is_some()
+            || (options.dvm_network_shmem && !options.allow_networked_gpu_rpc_lab)
+        {
             bail!("--dvm-gpu-rpc is an offline lab topology until GPU client isolation is qualified");
+        }
+        if options.dvm_network_shmem && options.allow_networked_gpu_rpc_lab {
+            eprintln!("xtask: WARNING: --allow-networked-gpu-rpc-lab enables unisolated networked GPU RPC for lab fuzzing only");
         }
         // The probe is a session program: it starts with the graphical session.
         options.gui_dvm_surfaces = true;

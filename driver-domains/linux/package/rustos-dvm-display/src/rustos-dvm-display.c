@@ -93,7 +93,6 @@
     ((uint64_t)RUSTOS_GPU_PIPELINE_PRIME_BUDGET_US * 1000ULL)
 #define GPU_RENDER_VERSION 1U
 #define GPU_PRIME_COMPLETION_VERSION 2U
-#define GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY 1U
 #define GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF 2U
 #define SCANOUT_BUFFER_COUNT 3U
 #define NO_SCANOUT_BUFFER UINT32_MAX
@@ -101,12 +100,9 @@
 #define RUSTOS_DVM_DMABUF_EXPORT_ATLAS 1U
 
 enum gpu_source_mode {
-    GPU_SOURCE_STAGED_COPY = RUSTOS_GPU_SOURCE_STAGED_COPY,
     GPU_SOURCE_DIRECT_DMABUF = RUSTOS_GPU_SOURCE_DIRECT_DMABUF,
 };
 
-_Static_assert(GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY == RUSTOS_GPU_SOURCE_STAGED_COPY,
-               "staged-copy source mode contract drift");
 _Static_assert(GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF == RUSTOS_GPU_SOURCE_DIRECT_DMABUF,
                "direct-DMA-BUF source mode contract drift");
 
@@ -427,6 +423,8 @@ static int display_scheduler_enter(struct display_scheduler_guard *guard) {
  * frame by at most this long instead of wedging the relay until the next
  * unrelated interrupt. */
 #define DISPLAY_UIO_RESCAN_MS 20
+#define DISPLAY_UIO_ACTIVE_RESCAN_MS 4
+#define DISPLAY_ACTIVE_RESCAN_WINDOW_NS (500ULL * 1000ULL * 1000ULL)
 #define DISPLAY_SLOW_FRAME_NS (40ULL * 1000ULL * 1000ULL)
 #define DISPLAY_DIAG_INTERVAL_NS (2ULL * 1000ULL * 1000ULL * 1000ULL)
 #define DISPLAY_RETRY_SECONDS 1U
@@ -579,7 +577,7 @@ static const char *app_backing_mode(void) {
     for (char *word = strtok_r(line, " \t\n", &save); word; word = strtok_r(NULL, " \t\n", &save)) {
         const char *found = strcmp(word, "rustos.dvm.app-backing=cpu") == 0 ? "cpu" :
                             strcmp(word, "rustos.dvm.app-backing=gpu") == 0 ? "gpu" :
-                            strcmp(word, "rustos.dvm.app-backing=virtio-staged") == 0 ? "virtio-staged" : NULL;
+                            strcmp(word, "rustos.dvm.app-backing=virtio-direct") == 0 ? "virtio-direct" : NULL;
         if (found) {
             if (mode)
                 return NULL;
@@ -608,6 +606,16 @@ static bool gpu_render_selftest_requested(void) {
             return true;
     }
     return false;
+}
+
+static void pin_current_thread_cpu(int cpu) {
+    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc < 4 || cpu < 0 || cpu >= nproc)
+        return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(cpu, &cpuset);
+    (void)sched_setaffinity(0, sizeof(cpuset), &cpuset);
 }
 
 /* Detached by a double fork so the relay never owns a zombie it would have to
@@ -1647,14 +1655,7 @@ static int claim_display_process_owner(void) {
     return owner_fd;
 }
 
-static int publish_display_ready_lock(int dmabuf_sources) {
-    static const char staged_state[] =
-        "DISPLAY_RELAY_SCHEMA=2\n"
-        "STATE=ready\n"
-        "MODE=gpu-compositor-staged-copy\n"
-        "ZERO_COPY=0\n"
-        "GPU_COMPOSITION=1\n"
-        "EXPLICIT_FENCE=1\n";
+static int publish_display_ready_lock(void) {
     static const char dmabuf_state[] =
         "DISPLAY_RELAY_SCHEMA=3\n"
         "STATE=ready\n"
@@ -1667,9 +1668,8 @@ static int publish_display_ready_lock(int dmabuf_sources) {
         "SCANOUT_BUFFERS=3\n"
         "STAGED_DAMAGE_COPY=0\n"
         "CPU_FINAL_COMPOSE=0\n";
-    const char *state = dmabuf_sources ? dmabuf_state : staged_state;
-    size_t state_length = dmabuf_sources ? sizeof(dmabuf_state) - 1U
-                                         : sizeof(staged_state) - 1U;
+    const char *state = dmabuf_state;
+    size_t state_length = sizeof(dmabuf_state) - 1U;
     struct stat file_state;
     int directory_fd = open_display_state_directory();
     int ready_fd = -1;
@@ -1729,7 +1729,7 @@ static int write_complete(int fd, const void *buffer, size_t length) {
     return 0;
 }
 
-static int publish_display_evidence(const struct kms_display *display, int dmabuf_sources,
+static int publish_display_evidence(const struct kms_display *display,
                                     uint64_t sample_sequence,
                                     uint64_t sample_monotonic_ns, uint64_t window_ns,
                                     uint64_t pageflip_completions, uint64_t frame_hz_milli,
@@ -1747,16 +1747,14 @@ static int publish_display_evidence(const struct kms_display *display, int dmabu
         "CPU_COPY_US_AVG=0\nPAGEFLIP_LATENCY_US_AVG=%llu\n"
         "PAGEFLIP_LATENCY_US_MAX=%llu\nATOMIC_COMMIT_US_AVG=%llu\n"
         "CONNECTOR_ID=%u\nMODE_WIDTH=%u\nMODE_HEIGHT=%u\n"
-        "SOURCE_PATH=%s\nZERO_COPY=%s\nGPU_COMPOSITION=yes\nEXPLICIT_FENCE=yes\n"
-        "ATOMIC_KMS_SCANOUT=yes\nSCANOUT_BUFFERS=3\nSTAGED_DAMAGE_COPY=%s\n",
+        "SOURCE_PATH=dmabuf\nZERO_COPY=yes\nGPU_COMPOSITION=yes\nEXPLICIT_FENCE=yes\n"
+        "ATOMIC_KMS_SCANOUT=yes\nSCANOUT_BUFFERS=3\nSTAGED_DAMAGE_COPY=no\n",
         (unsigned long long)sample_sequence, (unsigned long long)sample_monotonic_ns,
         (unsigned long long)window_ns, (unsigned long long)pageflip_completions,
         (unsigned long long)frame_hz_milli, (unsigned long long)pageflip_latency_us_avg,
         (unsigned long long)pageflip_latency_us_max,
         (unsigned long long)atomic_commit_us_avg, display->connector_id,
-        display->mode.hdisplay, display->mode.vdisplay,
-        dmabuf_sources ? "dmabuf" : "staged-copy",
-        dmabuf_sources ? "yes" : "no", dmabuf_sources ? "no" : "yes");
+        display->mode.hdisplay, display->mode.vdisplay);
     if (length <= 0 || (size_t)length >= sizeof(state)) {
         errno = EOVERFLOW;
         return -1;
@@ -1787,7 +1785,7 @@ static int publish_display_evidence(const struct kms_display *display, int dmabu
     return 0;
 }
 
-static int report_relay_stats(struct kms_display *display, int dmabuf_sources,
+static int report_relay_stats(struct kms_display *display,
                               uint64_t pageflip_completions,
                               uint64_t atomic_commit_time_ns,
                               uint64_t atomic_commit_measurements, uint64_t *last_reported_ns,
@@ -1871,7 +1869,7 @@ static int report_relay_stats(struct kms_display *display, int dmabuf_sources,
         errno = EOVERFLOW;
         return -1;
     }
-    if (publish_display_evidence(display, dmabuf_sources, *sample_sequence + 1U, now, elapsed_ns,
+    if (publish_display_evidence(display, *sample_sequence + 1U, now, elapsed_ns,
                                  submitted_frames, frame_hz_milli,
                                  average_pageflip_latency_us, maximum_pageflip_latency_us,
                                  average_atomic_commit_us) != 0)
@@ -2224,6 +2222,9 @@ static int atomic_gpu_page_flip(struct kms_display *display,
                 goto fail_fences;
             }
             deadline_ns = gpu_deadline_min(frame->operation_deadline_ns, present_cap_ns);
+            if (render_completed_ns > frame->output_locked_ns)
+                frame->in_fence_wait_us =
+                    (render_completed_ns - frame->output_locked_ns) / 1000ULL;
             render_complete = 1;
         }
     }
@@ -2240,6 +2241,8 @@ static int atomic_gpu_page_flip(struct kms_display *display,
     *render_time_ns = render_completed_ns - frame->render_started_ns;
     if (monotonic_time_ns(presented_ns) != 0)
         return -1;
+    if (*presented_ns > render_completed_ns)
+        frame->out_fence_wait_us = (*presented_ns - render_completed_ns) / 1000ULL;
     if (commit_completed_ns <= commit_started_ns || *presented_ns <= commit_started_ns) {
         errno = EPROTO;
         return -1;
@@ -2367,7 +2370,11 @@ static int open_gpu_kms_display(const struct shared_display *shared,
     display->source_exporter_fd = open_validated_dmabuf_device();
     if (display->source_exporter_fd < 0)
         goto fail_runtime;
-    if (backend->source_mode == GPU_SOURCE_DIRECT_DMABUF) {
+    if (backend->source_mode != GPU_SOURCE_DIRECT_DMABUF) {
+        errno = EOPNOTSUPP;
+        goto fail_runtime;
+    }
+    {
         size_t slot;
         int exporter = display->source_exporter_fd;
         for (slot = 0U; slot < GPU_ATLAS_SLOT_COUNT; slot++) {
@@ -2525,7 +2532,6 @@ static const uint8_t *gpu_pixel_pointer(const struct shared_display *shared,
 
 static int select_gpu_submission(const struct shared_display *shared,
                                  struct gpu_submission *submission,
-                                 int dmabuf_sources,
                                  uint64_t queued_sequence[GPU_ATLAS_SLOT_COUNT]) {
     uint64_t selected_sequence = UINT64_MAX;
     uint32_t selected_slot = UINT32_MAX;
@@ -2580,9 +2586,7 @@ static int select_gpu_submission(const struct shared_display *shared,
         read_le64(record + 24U) == 0U ||
         read_le64(record + 32U) != selected_sequence ||
         read_le32(record + 40U) == 0U ||
-        read_le32(record + 44U) != (dmabuf_sources
-            ? GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-            : GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY) ||
+        read_le32(record + 44U) != GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF ||
         read_le64(record + 48U) == 0U ||
         read_le32(record + 56U) > GPU_ATLAS_MAX_DAMAGE_RECTS ||
         !bytes_all_zero(record + 60U, 4U)) {
@@ -2814,6 +2818,7 @@ static void *gpu_completion_main(void *arg) {
     uint64_t atlas_generation = 0U;
     uint32_t context_epoch = 0U;
     uint64_t tail = 0U;
+    pin_current_thread_cpu(0);
     for (;;) {
         uint64_t head;
         for (;;) {
@@ -3057,8 +3062,7 @@ fail: {
 }
 
 static int publish_gpu_prime(const struct shared_display *shared,
-                             uint64_t prime_duration_ns,
-                             int dmabuf_sources) {
+                             uint64_t prime_duration_ns) {
     char path[PATH_MAX];
     uint8_t completion[GPU_PRIME_COMPLETION_BYTES] = {0};
     uint32_t context_id;
@@ -3086,9 +3090,7 @@ static int publish_gpu_prime(const struct shared_display *shared,
     write_le32(completion + 16U, context_id);
     write_le32(completion + 20U, context_epoch);
     write_le32(completion + 24U, 1U);
-    write_le32(completion + 28U, dmabuf_sources
-        ? GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-        : GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY);
+    write_le32(completion + 28U, GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF);
     write_le64(completion + 32U, fence_value);
     write_le64(completion + 40U, prime_duration_ns);
     fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -3105,9 +3107,8 @@ static int publish_gpu_prime(const struct shared_display *shared,
 }
 
 static int acknowledge_gpu_host_invitation(const struct shared_display *shared,
-                                            uint64_t prime_duration_ns,
-                                            int dmabuf_sources) {
-    if (publish_gpu_prime(shared, prime_duration_ns, dmabuf_sources) != 0)
+                                            uint64_t prime_duration_ns) {
+    if (publish_gpu_prime(shared, prime_duration_ns) != 0)
         return -1;
     return acknowledge_host_invitation(shared);
 }
@@ -3155,6 +3156,7 @@ static int serve_gpu_display(struct shared_display *shared) {
     uint32_t event_count = 0U;
     uint64_t diag_wakes = 0U;
     uint64_t diag_rescan_hits = 0U;
+    uint64_t last_frame_ns = 0U;
     uint64_t diag_max_frame_ns = 0U;
     uint64_t diag_last_ns = 0U;
     uint64_t diag_last_slow_ns = 0U;
@@ -3185,7 +3187,12 @@ static int serve_gpu_display(struct shared_display *shared) {
         return -1;
     }
     gpu_watchdog_arm(startup_deadline);
-    const int dmabuf_sources = rustos_gpu_runtime_uses_dmabuf_sources(runtime);
+    if (!rustos_gpu_runtime_uses_dmabuf_sources(runtime)) {
+        relay_log("rustos-dvm-display: zero-copy DMA-BUF sources required but not ready\n");
+        close_gpu_kms_display(&display, runtime);
+        gpu_watchdog_stop(&watchdog);
+        return -1;
+    }
     shared->uio_fd = open_uio_interrupt(shared);
     if (shared->uio_fd < 0 || map_gpu_pixel_pool(shared) != 0) {
         relay_log("rustos-dvm-display: GPU read-only pixel mapping unavailable errno=%d\n",
@@ -3195,9 +3202,8 @@ static int serve_gpu_display(struct shared_display *shared) {
         return -1;
     }
     relay_log("rustos-dvm-display: gpu-compositor primed contract=3 driver=%s renderer=%s "
-              "source-path=%s zero-copy=%u explicit-fence=1 public-abi=0 bootstrap=local-nonblack prime_us=%llu prime-present=%s\n",
+              "source-path=dmabuf zero-copy=1 explicit-fence=1 public-abi=0 bootstrap=local-nonblack prime_us=%llu prime-present=%s\n",
               rustos_gpu_runtime_driver(runtime), rustos_gpu_runtime_renderer(runtime),
-              dmabuf_sources ? "dmabuf" : "staged-copy", dmabuf_sources ? 1U : 0U,
               (unsigned long long)((prime_duration_ns + 999U) / 1000U),
               prime_present_fence ? "out-fence" : "blocking-atomic");
     if (monotonic_time_ns(&last_reported_ns) != 0)
@@ -3213,8 +3219,7 @@ static int serve_gpu_display(struct shared_display *shared) {
             if (host_invitation_pending(shared, &invitation_pending) != 0)
                 break;
             if (invitation_pending) {
-                if (acknowledge_gpu_host_invitation(shared, prime_duration_ns,
-                                                    dmabuf_sources) != 0)
+                if (acknowledge_gpu_host_invitation(shared, prime_duration_ns) != 0)
                     break;
                 peer_ready_sent = 1;
             }
@@ -3235,9 +3240,19 @@ static int serve_gpu_display(struct shared_display *shared) {
         }
         {
             struct pollfd uio_poll = {.fd = shared->uio_fd, .events = POLLIN, .revents = 0};
+            int poll_timeout_ms = -1;
             int poll_result;
+            if (peer_ready_confirmed) {
+                uint64_t poll_now_ns = 0U;
+                if (last_frame_ns != 0U && monotonic_time_ns(&poll_now_ns) == 0 &&
+                    poll_now_ns >= last_frame_ns &&
+                    poll_now_ns - last_frame_ns < DISPLAY_ACTIVE_RESCAN_WINDOW_NS)
+                    poll_timeout_ms = DISPLAY_UIO_ACTIVE_RESCAN_MS;
+                else
+                    poll_timeout_ms = DISPLAY_UIO_RESCAN_MS;
+            }
             do {
-                poll_result = poll(&uio_poll, 1U, peer_ready_confirmed ? DISPLAY_UIO_RESCAN_MS : -1);
+                poll_result = poll(&uio_poll, 1U, poll_timeout_ms);
             } while (poll_result < 0 && errno == EINTR);
             if (poll_result < 0)
                 break;
@@ -3257,8 +3272,7 @@ static int serve_gpu_display(struct shared_display *shared) {
             }
         }
         if (!peer_ready_sent) {
-            if (acknowledge_gpu_host_invitation(shared, prime_duration_ns,
-                                                dmabuf_sources) != 0)
+            if (acknowledge_gpu_host_invitation(shared, prime_duration_ns) != 0)
                 break;
             peer_ready_sent = 1;
         }
@@ -3288,7 +3302,7 @@ static int serve_gpu_display(struct shared_display *shared) {
             int acquire_fence_fd = -1;
             uint64_t frame_started_ns = 0U;
             uint64_t frame_finished_ns = 0U;
-            int selected = select_gpu_submission(shared, &submission, dmabuf_sources,
+            int selected = select_gpu_submission(shared, &submission,
                                                  queued_sequence);
             if (selected < 0)
                 goto fail;
@@ -3316,12 +3330,10 @@ static int serve_gpu_display(struct shared_display *shared) {
                                  gpu_deadline_min(hard_deadline, startup_deadline));
             }
             frame_in_flight = 1;
-            if (dmabuf_sources) {
-                display.setup_stage = "gpu-dmabuf-acquire";
-                acquire_fence_fd = acquire_gpu_source_fence(&display, &submission);
-                if (acquire_fence_fd < 0)
-                    goto fail;
-            }
+            display.setup_stage = "gpu-dmabuf-acquire";
+            acquire_fence_fd = acquire_gpu_source_fence(&display, &submission);
+            if (acquire_fence_fd < 0)
+                goto fail;
             if (rustos_gpu_runtime_render_batch(runtime, submission.atlas_pixels,
                     (size_t)shared->atlas.atlas_slot_bytes, submission.damage,
                     submission.damage_count, submission.batch,
@@ -3351,6 +3363,7 @@ static int serve_gpu_display(struct shared_display *shared) {
             if (frame_started_ns != 0U && monotonic_time_ns(&frame_finished_ns) == 0 &&
                 frame_finished_ns > frame_started_ns) {
                 uint64_t frame_ns = frame_finished_ns - frame_started_ns;
+                last_frame_ns = frame_finished_ns;
                 if (frame_ns > diag_max_frame_ns)
                     diag_max_frame_ns = frame_ns;
                 if (frame_ns > DISPLAY_SLOW_FRAME_NS &&
@@ -3369,14 +3382,16 @@ static int serve_gpu_display(struct shared_display *shared) {
                         frame_finished_ns >= presented_ns) {
                         relay_log("rustos-dvm-display: slow-frame-phases seq=%llu draw_issue_us=%llu "
                                   "fence_export_us=%llu swap_lock_us=%llu after_output_us=%llu "
-                                  "completion_relay_us=%llu upload_us=%llu\n",
+                                  "in_fence_wait_us=%llu out_fence_wait_us=%llu "
+                                  "completion_relay_us=%llu\n",
                                   (unsigned long long)frame.sequence,
                                   (unsigned long long)((frame.draw_issued_ns - frame.render_started_ns) / 1000ULL),
                                   (unsigned long long)((frame.fence_exported_ns - frame.draw_issued_ns) / 1000ULL),
                                   (unsigned long long)((frame.output_locked_ns - frame.fence_exported_ns) / 1000ULL),
                                   (unsigned long long)((presented_ns - frame.output_locked_ns) / 1000ULL),
-                                  (unsigned long long)((frame_finished_ns - presented_ns) / 1000ULL),
-                                  (unsigned long long)(frame.staged_upload_ns / 1000ULL));
+                                  (unsigned long long)frame.in_fence_wait_us,
+                                  (unsigned long long)frame.out_fence_wait_us,
+                                  (unsigned long long)((frame_finished_ns - presented_ns) / 1000ULL));
                     }
                 }
             }
@@ -3390,7 +3405,7 @@ static int serve_gpu_display(struct shared_display *shared) {
             if (render_time_ns > gpu_metrics.render_max_ns)
                 gpu_metrics.render_max_ns = render_time_ns;
             if (ready_lock < 0 && peer_ready_confirmed) {
-                ready_lock = publish_display_ready_lock(dmabuf_sources);
+                ready_lock = publish_display_ready_lock();
                 if (ready_lock < 0)
                     goto fail;
             }
@@ -3401,29 +3416,21 @@ static int serve_gpu_display(struct shared_display *shared) {
                     DISPLAY_RELAY_RR_PRIORITY, DISPLAY_RELAY_RTTIME_SOFT_US,
                     DISPLAY_RELAY_RTTIME_HARD_US);
                 relay_log(
-                    "rustos-dvm-display: active width=%u height=%u stride=%u format=BGRA8888 event=ivshmem-msix-uio irq_count=%u source-path=%s zero-copy=%u gpu-composition=1 explicit-fence=1 scanout_buffers=%u cpu-final-compose=0 staged-damage-copy=%u\n",
+                    "rustos-dvm-display: active width=%u height=%u stride=%u format=BGRA8888 event=ivshmem-msix-uio irq_count=%u source-path=dmabuf zero-copy=1 gpu-composition=1 explicit-fence=1 scanout_buffers=%u cpu-final-compose=0 staged-damage-copy=0\n",
                     shared->header.width, shared->header.height,
-                    shared->header.stride_bytes, event_count,
-                    dmabuf_sources ? "dmabuf" : "staged-copy",
-                    dmabuf_sources ? 1U : 0U, SCANOUT_BUFFER_COUNT,
-                    dmabuf_sources ? 0U : 1U);
+                    shared->header.stride_bytes, event_count, SCANOUT_BUFFER_COUNT);
                 active_logged = 1;
             }
             if (presented_frames == 1U ||
                 (recovery_generation != 0U && ready_marker_generation != recovery_generation) ||
                 presented_frames % GPU_FRAME_LOG_INTERVAL == 0U) {
                 relay_log("rustos-dvm-display: gpu-frame sequence=%llu submit=%llu "
-                          "output=%u render_us=%llu source-path=%s zero-copy=%u "
-                          "gpu-fence=1 present-fence=1 "
-                          "staged_upload_us=%llu staged_upload_pixels=%llu buffer_age=%d repair_pixels=%u\n",
+                          "output=%u render_us=%llu source-path=dmabuf zero-copy=1 "
+                          "gpu-fence=1 present-fence=1 buffer_age=%d repair_pixels=%u\n",
                           (unsigned long long)frame.sequence,
                           (unsigned long long)frame.submit_value, frame.output_index,
                           (unsigned long long)((render_time_ns + 999U) / 1000U),
-                          dmabuf_sources ? "dmabuf" : "staged-copy",
-                          dmabuf_sources ? 1U : 0U,
-                          (unsigned long long)(frame.staged_upload_ns / 1000ULL),
-                          (unsigned long long)frame.staged_uploaded_pixels, frame.buffer_age,
-                          frame.repair_pixels);
+                          frame.buffer_age, frame.repair_pixels);
             }
             if (active_logged && recovery_generation != 0U &&
                 ready_marker_generation != recovery_generation) {
@@ -3431,7 +3438,7 @@ static int serve_gpu_display(struct shared_display *shared) {
                 ready_marker_generation = recovery_generation;
                 gpu_watchdog_arm(0U);
             }
-            if (report_relay_stats(&display, dmabuf_sources, presented_frames,
+            if (report_relay_stats(&display, presented_frames,
                                    atomic_commit_time_ns,
                                    atomic_commit_measurements, &last_reported_ns,
                                    &last_pageflip_completions,
@@ -3447,7 +3454,7 @@ static int serve_gpu_display(struct shared_display *shared) {
         service_app_backing(backing_mode, app_exports, &backing_worker);
         if (presented_frames != frames_before || event_pass) {
             uint64_t diag_now_ns;
-            if (report_relay_stats(&display, dmabuf_sources, presented_frames,
+            if (report_relay_stats(&display, presented_frames,
                                    atomic_commit_time_ns,
                                    atomic_commit_measurements, &last_reported_ns,
                                    &last_pageflip_completions, &last_atomic_commit_time_ns,

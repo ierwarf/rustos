@@ -282,11 +282,38 @@ impl Inner {
         driver_domain_protocol::DvmGpuRpcIdentity::decode(&bytes).filter(|identity| identity.is_valid())
     }
 
+    fn completion_headroom(&self, limit: u64) -> bool {
+        // `completion_consumer` is RustOS-owned and can exceed
+        // `request_producer` after asynchronous `FENCE_SIGNAL` or dropped
+        // malformed completions; that means zero owed request completions.
+        self.request_producer.saturating_sub(self.completion_consumer) < limit
+    }
+
     fn ring_space(&self) -> bool {
         let consumer = observe_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET));
+        let depth = u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH);
         // A forged consumer outside [producer - depth, producer] reads as "no
         // space"; it can stall calls but never rewind RustOS-owned state.
-        ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH))
+        // Also bound outstanding requests against our completion consumer so
+        // requests that already left the request ring cannot overflow the
+        // peer's fixed-depth completion ring before we drain it.
+        ring_has_space_u64(self.request_producer, consumer, depth)
+            && self.completion_headroom(depth)
+    }
+
+    fn release_ring_space(&self) -> bool {
+        let consumer = observe_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET));
+        let depth = u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH);
+        // Fire-and-forget releases (`BO_UNSHARE`, `PRIME_RELEASE`,
+        // `POOL_RELEASE_GENERATION`) have no waiter calling
+        // `drain_completions()`. Reserve completion-ring headroom for ordinary
+        // RPC replies and asynchronous `FENCE_SIGNAL` completions so a burst
+        // of closes (e.g. a process releasing >64 BOs) can never stall every
+        // DVM worker inside `post_completion()`.
+        const RELEASE_COMPLETION_RESERVE: u64 = 16;
+        let limit = depth - RELEASE_COMPLETION_RESERVE;
+        ring_has_space_u64(self.request_producer, consumer, limit)
+            && self.completion_headroom(limit)
     }
 
     fn take_slot(&mut self) -> Option<u32> {
@@ -360,7 +387,12 @@ impl Inner {
         let Some(index) = self.pending.iter().position(|entry| {
             entry.state.admits_reply(ReplyKey { ticket: entry.ticket, context: entry.context, op: entry.op }, key)
         }) else {
-            if completion.op != DVM_GPU_RPC_OP_PRIME_RELEASE {
+            if !matches!(
+                completion.op,
+                DVM_GPU_RPC_OP_PRIME_RELEASE
+                    | DVM_GPU_RPC_OP_BO_UNSHARE
+                    | DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION
+            ) {
                 self.dropped_completions += 1;
             }
             return;
@@ -674,10 +706,12 @@ fn flush_prime_releases() {
             && let Some(inner) = guard.as_mut()
             && let Some(active_generation) = inner.generation()
         {
-            if active_generation == expected_generation {
-                if !enqueue_prime_release_into(inner, expected_generation, export_id) {
-                    requeue = true;
-                }
+            if inner.drain_completions(wake_waiter).is_err() {
+                requeue = true;
+            } else if active_generation == expected_generation
+                && !enqueue_prime_release_into(inner, expected_generation, export_id)
+            {
+                requeue = true;
             }
         } else {
             requeue = true;
@@ -697,7 +731,7 @@ fn enqueue_prime_release_into(
     expected_generation: u64,
     export_id: u64,
 ) -> bool {
-    if !inner.ring_space() {
+    if !inner.release_ring_space() {
         return false;
     }
     let ticket = inner.next_ticket;
@@ -748,7 +782,7 @@ static PENDING_POOL_RELEASES: TrackedSpinLock<VecDeque<PoolRelease>, { LockClass
 static DROPPED_POOL_RELEASES: AtomicU64 = AtomicU64::new(0);
 
 fn enqueue_pool_release_into(inner: &mut Inner, release: PoolRelease) -> bool {
-    if !inner.ring_space() {
+    if !inner.release_ring_space() {
         return false;
     }
     let ticket = inner.next_ticket;
@@ -789,21 +823,32 @@ fn enqueue_pool_release_into(inner: &mut Inner, release: PoolRelease) -> bool {
 /// longer active is dropped (the generation release covers its pin); a
 /// generation release waits for the next worker incarnation to exist.
 pub(crate) fn flush_pool_releases() {
+    // Always reclaim already-finished completions (including prior fire-and-
+    // forget releases) even when no new release is queued.
+    if let Some(mut guard) = STATE.try_lock()
+        && let Some(inner) = guard.as_mut()
+    {
+        let _ = inner.drain_completions(wake_waiter);
+    }
     for _ in 0..16 {
         let Some(release) = PENDING_POOL_RELEASES.lock().pop_front() else { break };
         let mut requeue = false;
         if let Some(mut guard) = STATE.try_lock()
             && let Some(inner) = guard.as_mut()
         {
-            match (inner.generation(), release) {
-                (Some(active), PoolRelease::Share { generation, .. }) if active == generation => {
-                    requeue = !enqueue_pool_release_into(inner, release);
+            if inner.drain_completions(wake_waiter).is_err() {
+                requeue = true;
+            } else {
+                match (inner.generation(), release) {
+                    (Some(active), PoolRelease::Share { generation, .. }) if active == generation => {
+                        requeue = !enqueue_pool_release_into(inner, release);
+                    }
+                    (Some(active), PoolRelease::Generation { old_generation }) if active != old_generation => {
+                        requeue = !enqueue_pool_release_into(inner, release);
+                    }
+                    (None, PoolRelease::Generation { .. }) => requeue = true,
+                    _ => {}
                 }
-                (Some(active), PoolRelease::Generation { old_generation }) if active != old_generation => {
-                    requeue = !enqueue_pool_release_into(inner, release);
-                }
-                (None, PoolRelease::Generation { .. }) => requeue = true,
-                _ => {}
             }
         } else {
             requeue = true;
@@ -1952,6 +1997,41 @@ mod tests {
         assert_eq!(request.args[0], 77);
         assert_eq!(request.args[1], 1);
         harness.peer_complete(reply_for(&request, 0, [0; 12]));
+        inner.drain_completions(|_| {}).unwrap();
+        assert_eq!(inner.dropped_completions, 0);
+    }
+
+    #[test]
+    fn pool_release_fire_and_forget_respects_completion_headroom() {
+        let (mut harness, mut inner) = Harness::new();
+        harness.peer_mark_ready(0x6);
+        // Simulate a burst of >48 BO_UNSHARE releases while no RPC waiter is
+        // draining completions: enqueue must stop at `RING_DEPTH - 16` so the
+        // peer's 64-entry completion ring can never fill up and stall workers.
+        for share_id in 1..=48u64 {
+            assert!(
+                enqueue_pool_release_into(&mut inner, PoolRelease::Share { generation: 1, share_id }),
+                "share_id={share_id}"
+            );
+            let request = harness.peer_take_request();
+            assert_eq!(request.op, DVM_GPU_RPC_OP_BO_UNSHARE);
+            harness.peer_complete(reply_for(&request, 0, [0; 12]));
+        }
+        assert!(
+            !enqueue_pool_release_into(&mut inner, PoolRelease::Share { generation: 1, share_id: 49 }),
+            "49th undrained BO_UNSHARE must defer before filling completion ring"
+        );
+        // Ordinary RPC calls still retain reserved headroom.
+        assert!(inner.ring_space());
+        inner.drain_completions(|_| {}).unwrap();
+        assert_eq!(inner.dropped_completions, 0);
+        assert!(enqueue_pool_release_into(&mut inner, PoolRelease::Share { generation: 1, share_id: 49 }));
+        let request = harness.peer_take_request();
+        harness.peer_complete(reply_for(&request, 0, [0; 12]));
+        assert!(enqueue_pool_release_into(&mut inner, PoolRelease::Generation { old_generation: 1 }));
+        let gen_req = harness.peer_take_request();
+        assert_eq!(gen_req.op, DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION);
+        harness.peer_complete(reply_for(&gen_req, 0, [0; 12]));
         inner.drain_completions(|_| {}).unwrap();
         assert_eq!(inner.dropped_completions, 0);
     }

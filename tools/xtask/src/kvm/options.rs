@@ -34,7 +34,7 @@ struct GpuEvidenceExpectation {
 
 const VIRTUAL_GPU_EVIDENCE: GpuEvidenceExpectation = GpuEvidenceExpectation {
     drm_driver: "virtio_gpu",
-    backend_class: "virtual-staged",
+    backend_class: "virtual-direct",
 };
 
 #[derive(Debug)]
@@ -115,6 +115,8 @@ struct KvmLayout {
     // Keep the private tmpfs directory alive until both VMM children have
     // exited. Dropping it then removes both DMA-pinnable display backings.
     _display_backing_dir: Option<TempDir>,
+    _gui_dvm_pixels_memfd: Option<std::fs::File>,
+    _gui_dvm_app_buffers_memfd: Option<std::fs::File>,
     gui_dvm_surfaces: Option<PathBuf>,
     gui_dvm_pixels: Option<PathBuf>,
     gui_dvm_app_buffers: Option<PathBuf>,
@@ -1062,6 +1064,7 @@ pub(crate) fn kvm_run_command(
         gui_dvm_surfaces: true,
         dvm_network_shmem: true,
         dvm_gpu_rpc,
+        allow_networked_gpu_rpc_lab: false,
         virtgpu_render_probe: false,
         mesa_virgl_probe: false,
         gpu_pool_probe: false,

@@ -25,7 +25,7 @@ use console_abi::{
 pub(crate) use console_abi::{ConsoleSessionInfo, ConsoleStateInfo};
 pub(crate) use device_abi::{
     DISPLAY_GPU_ABI_VERSION, DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF,
-    DISPLAY_GPU_INFO_FLAG_STAGED_COPY, DISPLAY_GPU_SUBMIT_FLAG_STAGED_COPY,
+    DISPLAY_GPU_SUBMIT_FLAG_DIRECT_DMABUF,
     DisplayGpuCompletionQuery, DisplayGpuInfo, DisplayInfo, DisplaySurfaceCreate,
     INPUT_ACTION_NONE, INPUT_ACTION_PRESSED, INPUT_ACTION_RELEASED, INPUT_ACTION_REPEATED,
     INPUT_KIND_KEYBOARD, INPUT_KIND_POINTER_BUTTON, INPUT_KIND_POINTER_MOTION,
@@ -196,6 +196,7 @@ fn serve_display_policy(endpoint: u64) {
             receive_backoff = (receive_backoff * 2).min(std::time::Duration::from_millis(250));
             continue;
         }
+        rustos_svc_runtime::kcov::reset_local();
         // timing(backoff): reset after a successful receive.
         receive_backoff = std::time::Duration::from_millis(10);
         let trace_first_request = first_request;
@@ -208,6 +209,7 @@ fn serve_display_policy(endpoint: u64) {
         if trace_first_request {
             boot_line("uiserver: display policy first response built");
         }
+        rustos_svc_runtime::kcov::flush_to_kernel();
         let reply = unsafe {
             syscall3(
                 SYS_RUSTOS_IPC_REPLY,
@@ -624,10 +626,7 @@ pub(crate) fn display_gpu_get_info(fd: RawFd) -> Result<DisplayGpuInfo, i32> {
     let mut info = DisplayGpuInfo::default();
     ioctl_with_mut(fd, DISPLAY_IOCTL_GPU_GET_INFO, &mut info)?;
     if info.version != DISPLAY_GPU_ABI_VERSION
-        || !matches!(
-            info.flags,
-            DISPLAY_GPU_INFO_FLAG_STAGED_COPY | DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF
-        )
+        || info.flags != DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF
         || info.atlas_width == 0
         || info.atlas_height == 0
         || info.atlas_stride_bytes < info.atlas_width.saturating_mul(4)
@@ -693,7 +692,7 @@ pub(crate) fn display_gpu_submit_ext(
         .collect();
     let mut base = DisplayGpuSubmitRequest {
         surface_handle,
-        flags: DISPLAY_GPU_SUBMIT_FLAG_STAGED_COPY,
+        flags: DISPLAY_GPU_SUBMIT_FLAG_DIRECT_DMABUF,
         reserved: 0,
         batch_ptr: batch.as_ptr() as u64,
         batch_len: u32::try_from(batch.len()).map_err(|_| EINVAL)?,

@@ -13,7 +13,7 @@ pub const DVM_GPU_RENDER_COMPLETION_MAGIC: [u8; 8] = *b"RSGPUD01";
 pub const DVM_GPU_PRIME_COMPLETION_MAGIC: [u8; 8] = *b"RSGPUP01";
 pub const DVM_GPU_PRESENT_COMPLETION_MAGIC: [u8; 8] = *b"RSGPUF01";
 pub const DVM_GPU_RENDER_VERSION: u32 = 1;
-/// Prime v2 authenticates the selected staged-copy or direct-DMA-BUF source
+/// Prime v2 authenticates the direct-DMA-BUF zero-copy source mode.
 /// mode in bytes 28..32 before the host admits the first submission.
 pub const DVM_GPU_PRIME_COMPLETION_VERSION: u32 = 2;
 pub const DVM_GPU_RENDER_HEADER_BYTES: usize = 64;
@@ -113,10 +113,8 @@ pub const DVM_GPU_ATLAS_CONTEXT_EPOCH_OFFSET: usize = 2148;
 pub const DVM_GPU_ATLAS_PRIME_FENCE_OFFSET: usize = 2152;
 pub const DVM_GPU_ATLAS_POOL_FLAG_DVM_READ_ONLY: u32 = 1;
 pub const DVM_GPU_ATLAS_POOL_KNOWN_FLAGS: u32 = DVM_GPU_ATLAS_POOL_FLAG_DVM_READ_ONLY;
-pub const DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY: u32 = 1;
 pub const DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF: u32 = 1 << 1;
-pub const DVM_GPU_ATLAS_SUBMIT_KNOWN_FLAGS: u32 =
-    DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF;
+pub const DVM_GPU_ATLAS_SUBMIT_KNOWN_FLAGS: u32 = DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF;
 pub const DVM_GPU_ATLAS_COMPLETION_FLAG_GPU_DONE: u32 = 1;
 pub const DVM_GPU_ATLAS_COMPLETION_FLAG_PRESENTED: u32 = 1 << 1;
 pub const DVM_GPU_ATLAS_COMPLETION_REQUIRED_FLAGS: u32 =
@@ -783,11 +781,7 @@ impl DvmGpuPrimeCompletion {
                 DvmGpuPrimeCompletionStatus::Ready => {
                     self.duration_ns != 0
                         && self.duration_ns <= u64::from(DVM_GPU_PIPELINE_PRIME_MAX_US) * 1_000
-                        && matches!(
-                            self.submit_flags,
-                            DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY
-                                | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-                        )
+                        && self.submit_flags == DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
                 }
                 _ => self.duration_ns == 0 && self.submit_flags == 0,
             }
@@ -1164,10 +1158,7 @@ impl DvmGpuAtlasSubmit {
             && self.generation != 0
             && self.sequence != 0
             && self.context_epoch != 0
-            && matches!(
-                self.flags,
-                DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY | DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-            )
+            && self.flags == DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
             && self.content_epoch != 0
             && self.damage_count <= DVM_GPU_ATLAS_MAX_DAMAGE_RECTS
     }

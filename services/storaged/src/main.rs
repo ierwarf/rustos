@@ -109,6 +109,7 @@ static EXTRA_DISK_INFO: std::sync::RwLock<(u64, [Option<block::BlockInfo>; block
 // boot-time work source themselves.
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("storaged");
     observability_client::info!("storaged", service, "service started");
     debug_line("storaged: endpoint create begin");
     let endpoint = rustos_svc_runtime::ipc::endpoint_create_with_limits(
@@ -370,6 +371,9 @@ fn serve(endpoint: u64) {
 
 
 fn syscall3(number: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    if number == SYS_RUSTOS_IPC_REPLY {
+        rustos_svc_runtime::kcov::flush_to_kernel();
+    }
     // SAFETY: Callers supply RustOS broker syscall numbers and keep any pointed
     // IPC buffers valid for the duration of the synchronous syscall.
     unsafe { rustos_svc_runtime::syscall::syscall3(number, arg0, arg1, arg2) }

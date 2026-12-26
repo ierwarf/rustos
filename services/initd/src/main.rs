@@ -223,6 +223,7 @@ fn startup_unadmitted<'a>(entries: &'a [StartupLaunchEntry], admitted: &BTreeSet
 }
 
 fn main() {
+    rustos_svc_runtime::kcov::init_tag("initd");
     // Functional ceiling is distinct from the 10-second product SLO.
     let startup_deadline = Instant::now() + Duration::from_secs(120);
     boot_line("initd: main enter");

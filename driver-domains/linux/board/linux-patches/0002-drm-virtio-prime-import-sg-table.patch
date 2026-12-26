@@ -1,0 +1,136 @@
+From: RustOS DVM <rustos@localhost>
+Subject: [PATCH] drm/virtio: import foreign DMA-BUFs as host3d blob resources
+
+Allow virtio-gpu to import read-only foreign DMA-BUFs (such as the
+rustos_dvm_ivshmem_uio dev_pagemap atlas slots) when the host advertises
+VIRTIO_GPU_F_RESOURCE_BLOB. The imported sg_table is forwarded directly via
+VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB (blob_id=0, blob_mem=HOST3D) so the host
+VMM can bind the shared pages through udmabuf + virgl_renderer_resource_import_blob
+with zero guest or host pixel copies.
+
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -461,6 +461,10 @@
+ 			     struct virtio_gpu_object_params *params,
+ 			     struct virtio_gpu_object **bo_ptr,
+ 			     struct virtio_gpu_fence *fence);
++int virtio_gpu_object_import_blob(struct virtio_gpu_device *vgdev,
++				  struct dma_buf_attachment *attach,
++				  struct sg_table *table,
++				  struct virtio_gpu_object **bo_ptr);
+ 
+ bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo);
+ 
+--- a/drivers/gpu/drm/virtio/virtgpu_object.c
++++ b/drivers/gpu/drm/virtio/virtgpu_object.c
+@@ -23,6 +23,7 @@
+  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <linux/dma-buf.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/moduleparam.h>
+ 
+@@ -247,3 +248,84 @@
+ 	drm_gem_shmem_free(shmem_obj);
+ 	return ret;
+ }
++
++int virtio_gpu_object_import_blob(struct virtio_gpu_device *vgdev,
++				  struct dma_buf_attachment *attach,
++				  struct sg_table *table,
++				  struct virtio_gpu_object **bo_ptr)
++{
++	bool use_dma_api = !virtio_has_dma_quirk(vgdev->vdev);
++	struct virtio_gpu_object_params params = { 0 };
++	struct virtio_gpu_object_shmem *shmem;
++	struct drm_gem_shmem_object *dshmem;
++	struct virtio_gpu_object *bo;
++	struct virtio_gpu_mem_entry *ents;
++	struct scatterlist *sg;
++	unsigned int nents;
++	size_t size;
++	int si;
++	int ret;
++
++	if (!vgdev->has_resource_blob || !attach || !attach->dmabuf || !table)
++		return -ENODEV;
++	size = attach->dmabuf->size;
++	if (!size || !PAGE_ALIGNED(size))
++		return -EINVAL;
++	nents = use_dma_api ? table->nents : table->orig_nents;
++	if (!nents)
++		return -EINVAL;
++
++	shmem = kzalloc(sizeof(*shmem), GFP_KERNEL);
++	if (!shmem)
++		return -ENOMEM;
++	dshmem = &shmem->base.base;
++	dshmem->base.funcs = &virtio_gpu_shmem_funcs;
++	drm_gem_private_object_init(vgdev->ddev, &dshmem->base, size);
++	dshmem->sgt = table;
++	bo = &shmem->base;
++
++	ret = virtio_gpu_resource_id_get(vgdev, &bo->hw_res_handle);
++	if (ret < 0)
++		goto err_release;
++
++	ents = kvmalloc_array(nents, sizeof(*ents), GFP_KERNEL);
++	if (!ents) {
++		ret = -ENOMEM;
++		goto err_put_id;
++	}
++	if (use_dma_api) {
++		for_each_sgtable_dma_sg(table, sg, si) {
++			ents[si].addr = cpu_to_le64(sg_dma_address(sg));
++			ents[si].length = cpu_to_le32(sg_dma_len(sg));
++			ents[si].padding = 0;
++		}
++	} else {
++		for_each_sgtable_sg(table, sg, si) {
++			ents[si].addr = cpu_to_le64(sg_phys(sg));
++			ents[si].length = cpu_to_le32(sg->length);
++			ents[si].padding = 0;
++		}
++	}
++
++	bo->host3d_blob = true;
++	bo->blob_mem = VIRTGPU_BLOB_MEM_HOST3D;
++	bo->blob_flags = VIRTGPU_BLOB_FLAG_USE_SHAREABLE;
++	params.blob_mem = VIRTGPU_BLOB_MEM_HOST3D;
++	params.blob_flags = VIRTGPU_BLOB_FLAG_USE_SHAREABLE;
++	params.blob_id = 0;
++	params.size = size;
++	params.blob = true;
++
++	virtio_gpu_cmd_resource_create_blob(vgdev, bo, &params, ents, nents);
++	virtio_gpu_notify(vgdev);
++
++	*bo_ptr = bo;
++	return 0;
++
++err_put_id:
++	virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
++err_release:
++	drm_gem_object_release(&dshmem->base);
++	kfree(shmem);
++	return ret;
++}
+--- a/drivers/gpu/drm/virtio/virtgpu_prime.c
++++ b/drivers/gpu/drm/virtio/virtgpu_prime.c
+@@ -166,5 +166,14 @@
+ 	struct drm_device *dev, struct dma_buf_attachment *attach,
+ 	struct sg_table *table)
+ {
+-	return ERR_PTR(-ENODEV);
++	struct virtio_gpu_device *vgdev = dev->dev_private;
++	struct virtio_gpu_object *bo;
++	int ret;
++
++	if (!vgdev || !vgdev->has_resource_blob)
++		return ERR_PTR(-ENODEV);
++	ret = virtio_gpu_object_import_blob(vgdev, attach, table, &bo);
++	if (ret)
++		return ERR_PTR(ret);
++	return &bo->base.base;
+ }

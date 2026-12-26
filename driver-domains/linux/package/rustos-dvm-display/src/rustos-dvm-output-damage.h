@@ -103,6 +103,12 @@ static inline struct output_region scene_delta(struct output_box full,
             output_add(&region, command_bounds(prev + i, full));
             output_add(&region, command_bounds(c, full));
         } else if (c->kind == GPU_COMMAND_TEXTURED_QUAD) {
+            if (c->source_index != 0U) {
+                /* External DMA-BUF sources (e.g. Chrome WebGL/video) can
+                 * mutate independently of atlas slot 0's `damage[]`. */
+                output_add(&region, command_bounds(c, full));
+                continue;
+            }
             for (uint32_t j = 0; j < damage_count; ++j) {
                 struct output_box box;
                 if (!project_axis(damage[j].x, damage[j].width, atlas_width,

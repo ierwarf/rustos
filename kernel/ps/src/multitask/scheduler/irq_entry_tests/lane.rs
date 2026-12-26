@@ -417,3 +417,45 @@ fn actual_lane_reply_declines_a_caller_that_slept_longer_than_a_millisecond() {
         set_scheduler_current_task_scratch_for_cpu(0, peer);
     });
 }
+
+#[test]
+fn lane_claim_exclusion_blocks_while_a_frame_reader_holds_the_receiver() {
+    current_with_peer(true, |slot, peer| {
+        let peer = peer.unwrap();
+        quiet_fifo();
+        make_kernel_frame(slot);
+        make_kernel_frame(peer);
+        park_receiver(slot, peer);
+        let peer_before = runqueue::owner(peer);
+        let pin = stack_resources::cpu_leases::pin_initial(peer, ID + 1).expect("peer pin");
+        // SAFETY: host unit test with exclusive fixture ownership; holds a
+        // concurrent saved-header reader identical to `wake_publication.rs`.
+        let reader = unsafe { stack_resources::frame_readers::acquire(&pin, 0) }
+            .expect("reader must acquire while peer is Blocked");
+        // While a saved-header reader is open, the lane claim leaf must refuse
+        // so `ipc_lane::finish` / `pair::try_call` fall back instead of
+        // switching onto `peer` and overwriting its saved frame.
+        let mut entered = false;
+        let refused = stack_resources::frame_readers::with_claim_exclusion(peer, || {
+            entered = true;
+            runqueue::lane_claim(peer, peer_before, 0)
+        });
+        assert!(refused.is_none(), "lane claim leaf must refuse while FrameReader is held");
+        assert!(!entered);
+        assert_eq!(runqueue::owner(peer), peer_before);
+        assert!(resident::is_resident(peer, peer_before.generation));
+
+        // Once the reader drops, the lane claim leaf admits the exact Blocked -> Running CAS.
+        drop(reader);
+        let claimed = stack_resources::frame_readers::with_claim_exclusion(peer, || {
+            runqueue::lane_claim(peer, peer_before, 0)
+        })
+        .expect("lane claim leaf must admit after last FrameReader drops")
+        .expect("lane_claim CAS must succeed");
+        let running = claimed.running();
+        assert_eq!(running.state, runqueue::RunOwnerState::Running);
+        let loans = claimed.take_resident().expect("resident loans");
+        drop(loans);
+        drop(pin);
+    });
+}

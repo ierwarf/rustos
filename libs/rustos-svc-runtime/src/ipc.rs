@@ -315,7 +315,11 @@ pub unsafe fn recv_with_handles_and_sender(args: &IpcRecvWithHandlesAndSenderArg
 /// # Safety
 /// The same output lifetime and disjointness requirements as `recv_with_handles_and_sender` apply.
 pub unsafe fn recv_with_handles_and_sender_bounded(args: &IpcRecvWithHandlesAndSenderArgs, timeout_ms: u64) -> i64 {
-    syscall2(rustos_user_abi::syscall::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED, args as *const _ as u64, timeout_ms)
+    let ret = syscall2(rustos_user_abi::syscall::SYS_RUSTOS_IPC_RECV_WITH_HANDLES_AND_SENDER_BOUNDED, args as *const _ as u64, timeout_ms);
+    if ret >= 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 /// Commit a byte reply, then receive bytes, descriptors and stamped sender.

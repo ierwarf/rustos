@@ -21,9 +21,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(rustos_kcov)]
-const RING_CAP: usize = 1024;
+const RING_CAP: usize = 4096;
 #[cfg(rustos_kcov)]
-const FLUSH_CHUNK: usize = 256;
+const FLUSH_CHUNK: usize = 512;
 
 #[cfg(rustos_kcov)]
 #[unsafe(no_mangle)]
@@ -34,6 +34,9 @@ pub static KCOV_RING_LOCK: AtomicU32 = AtomicU32::new(0);
 #[cfg(rustos_kcov)]
 #[unsafe(no_mangle)]
 pub static KCOV_RING_LEN: AtomicU32 = AtomicU32::new(0);
+#[cfg(rustos_kcov)]
+#[unsafe(no_mangle)]
+pub static KCOV_LAST_PC: AtomicU64 = AtomicU64::new(0);
 #[cfg(rustos_kcov)]
 #[unsafe(no_mangle)]
 pub static KCOV_RING_BUF: [AtomicU64; RING_CAP] = [const { AtomicU64::new(0) }; RING_CAP];
@@ -71,6 +74,7 @@ pub fn reset_local() {
             .is_ok()
         {
             KCOV_RING_LEN.store(0, Ordering::Release);
+            KCOV_LAST_PC.store(0, Ordering::Relaxed);
             KCOV_RING_LOCK.store(0, Ordering::Release);
         }
     }
@@ -84,68 +88,36 @@ pub fn flush_to_kernel() {
         if KCOV_SVC_TAG.load(Ordering::Acquire) == 0 || KCOV_RING_LEN.load(Ordering::Relaxed) == 0 {
             return;
         }
-        // Try-lock avoids spinning or deadlocking if another service thread is
-        // currently draining; the next RPC reply flushes remaining PCs.
-        if KCOV_RING_LOCK
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let len = (KCOV_RING_LEN.load(Ordering::Relaxed) as usize).min(RING_CAP);
+        // Drain from the tail in O(N) without shifting the remaining ring.
+        // Try-lock avoids spinning or deadlocking across multi-threaded services.
         let mut chunk = [0u64; FLUSH_CHUNK];
-        let mut offset = 0usize;
-        if len <= FLUSH_CHUNK {
-            for (dst, slot) in chunk[..len].iter_mut().zip(KCOV_RING_BUF[..len].iter()) {
-                *dst = slot.load(Ordering::Relaxed);
-            }
-            KCOV_RING_LEN.store(0, Ordering::Release);
-            KCOV_RING_LOCK.store(0, Ordering::Release);
-            if len != 0 {
-                // SAFETY: `chunk` is valid for `len` initialized `u64` words.
-                unsafe {
-                    let _ = crate::syscall::syscall3(
-                        rustos_user_abi::syscall::SYS_RUSTOS_KCOV_SUBMIT,
-                        0,
-                        chunk.as_ptr() as u64,
-                        len as u64,
-                    );
-                }
-            }
-            return;
-        }
-        // Drain up to FLUSH_CHUNK entries per call, keeping remainder compacted.
-        while offset < len {
-            let take = (len - offset).min(FLUSH_CHUNK);
-            for i in 0..take {
-                chunk[i] = KCOV_RING_BUF[offset + i].load(Ordering::Relaxed);
-            }
-            offset += take;
-            if offset >= len {
-                KCOV_RING_LEN.store(0, Ordering::Release);
-                KCOV_RING_LOCK.store(0, Ordering::Release);
-                // SAFETY: `chunk` holds `take` initialized `u64` words.
-                unsafe {
-                    let _ = crate::syscall::syscall3(
-                        rustos_user_abi::syscall::SYS_RUSTOS_KCOV_SUBMIT,
-                        0,
-                        chunk.as_ptr() as u64,
-                        take as u64,
-                    );
-                }
+        for _ in 0..(RING_CAP / FLUSH_CHUNK) {
+            if KCOV_RING_LOCK
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return;
             }
-            // Temporarily release lock around the syscall while remembering
-            // progress is impossible without dropping; flush first chunk then
-            // keep remaining entries shifted to index 0 for the next reply.
-            let remaining = len - offset;
-            for i in 0..remaining {
-                let val = KCOV_RING_BUF[offset + i].load(Ordering::Relaxed);
-                KCOV_RING_BUF[i].store(val, Ordering::Relaxed);
+            let len = (KCOV_RING_LEN.load(Ordering::Relaxed) as usize).min(RING_CAP);
+            if len == 0 {
+                KCOV_LAST_PC.store(0, Ordering::Relaxed);
+                KCOV_RING_LOCK.store(0, Ordering::Release);
+                return;
             }
-            KCOV_RING_LEN.store(remaining as u32, Ordering::Release);
+            let take = len.min(FLUSH_CHUNK);
+            let start = len - take;
+            for (dst, slot) in chunk[..take]
+                .iter_mut()
+                .zip(KCOV_RING_BUF[start..len].iter())
+            {
+                *dst = slot.load(Ordering::Relaxed);
+            }
+            KCOV_RING_LEN.store(start as u32, Ordering::Release);
+            if start == 0 {
+                KCOV_LAST_PC.store(0, Ordering::Relaxed);
+            }
             KCOV_RING_LOCK.store(0, Ordering::Release);
-            // SAFETY: `chunk` holds `take` initialized `u64` words.
+            // SAFETY: `chunk` is valid for `take` initialized `u64` words.
             unsafe {
                 let _ = crate::syscall::syscall3(
                     rustos_user_abi::syscall::SYS_RUSTOS_KCOV_SUBMIT,
@@ -154,9 +126,10 @@ pub fn flush_to_kernel() {
                     take as u64,
                 );
             }
-            return;
+            if start == 0 {
+                return;
+            }
         }
-        KCOV_RING_LOCK.store(0, Ordering::Release);
     }
 }
 
@@ -171,13 +144,9 @@ core::arch::global_asm!(
     "    mov r8d, dword ptr [rip + {svc_tag}]",
     "    test r8d, r8d",
     "    jz 9f",
-    "    mov eax, 1",
-    "    xchg eax, dword ptr [rip + {ring_lock}]",
-    "    test eax, eax",
-    "    jnz 9f",
     "    mov ecx, dword ptr [rip + {ring_len}]",
     "    cmp ecx, {ring_cap}",
-    "    jae 8f",
+    "    jae 9f",
     "    mov rdi, qword ptr [rsp]",
     "    lea rsi, [rip + __ehdr_start]",
     "    sub rdi, rsi",
@@ -187,6 +156,16 @@ core::arch::global_asm!(
     "    or rdi, r8",
     "    mov eax, 0x80000000",
     "    or rdi, rax",
+    "    cmp rdi, qword ptr [rip + {last_pc}]",
+    "    je 9f",
+    "    mov eax, 1",
+    "    xchg eax, dword ptr [rip + {ring_lock}]",
+    "    test eax, eax",
+    "    jnz 9f",
+    "    mov ecx, dword ptr [rip + {ring_len}]",
+    "    cmp ecx, {ring_cap}",
+    "    jae 8f",
+    "    mov qword ptr [rip + {last_pc}], rdi",
     "    lea rsi, [rip + {ring_buf}]",
     "    mov eax, ecx",
     "    mov qword ptr [rsi + rax * 8], rdi",
@@ -200,6 +179,7 @@ core::arch::global_asm!(
     svc_tag = sym KCOV_SVC_TAG,
     ring_lock = sym KCOV_RING_LOCK,
     ring_len = sym KCOV_RING_LEN,
+    last_pc = sym KCOV_LAST_PC,
     ring_buf = sym KCOV_RING_BUF,
     ring_cap = const RING_CAP,
 );
@@ -209,9 +189,12 @@ mod tests {
     use super::tag_for_name;
 
     #[test]
-    fn core_static_pie_services_get_distinct_nonzero_tags() {
-        let names = ["vfsd", "syscalld", "loaderd", "pagerd", "rootd", "netd"];
-        let tags: [u32; 6] = core::array::from_fn(|i| tag_for_name(names[i]));
+    fn all_ring3_services_get_distinct_nonzero_tags() {
+        let names = [
+            "devmgrd", "initd", "inputd", "loaderd", "netd", "pagerd", "rootd",
+            "runtimed", "storaged", "syscalld", "uiserver", "vfsd", "winsrvd",
+        ];
+        let tags: [u32; 13] = core::array::from_fn(|i| tag_for_name(names[i]));
         for (i, &tag) in tags.iter().enumerate() {
             assert!((1..=127).contains(&tag), "tag out of range for {}", names[i]);
             for (j, &other) in tags.iter().enumerate() {

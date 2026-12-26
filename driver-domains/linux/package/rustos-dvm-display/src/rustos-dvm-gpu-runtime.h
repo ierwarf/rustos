@@ -36,10 +36,10 @@ struct rustos_gpu_frame {
     uint64_t draw_issued_ns;
     uint64_t fence_exported_ns;
     uint64_t output_locked_ns;
+    uint64_t in_fence_wait_us;
+    uint64_t out_fence_wait_us;
     uint64_t render_deadline_ns;
     uint64_t operation_deadline_ns;
-    uint64_t staged_upload_ns;
-    uint64_t staged_uploaded_pixels;
     struct rustos_gpu_damage repair[RUSTOS_GPU_REPAIR_MAX];
     uint32_t repair_count, repair_pixels;
     int buffer_age;

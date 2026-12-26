@@ -129,6 +129,7 @@ pub(crate) fn service_session_endpoint(
     if received < 0 {
         return false;
     }
+    rustos_svc_runtime::kcov::reset_local();
     let mut response = CommercialMaxProtocolResponse {
         header: request.header,
         ..CommercialMaxProtocolResponse::default()
@@ -179,6 +180,7 @@ pub(crate) fn service_session_endpoint(
                                 // SAFETY: `worker_resp` is a live initialized local valid for the reply call;
                                 // `reply_cap` is owned by this detached worker thread.
                                 let _ = unsafe {
+                                    rustos_svc_runtime::kcov::flush_to_kernel();
                                     rustos_svc_runtime::syscall::syscall3(
                                         SYS_RUSTOS_IPC_REPLY,
                                         reply_cap,
@@ -223,6 +225,7 @@ pub(crate) fn service_session_endpoint(
                                 // SAFETY: `worker_resp` is a live initialized local valid for the reply call;
                                 // `reply_cap` is owned by this detached worker thread.
                                 let _ = unsafe {
+                                    rustos_svc_runtime::kcov::flush_to_kernel();
                                     rustos_svc_runtime::syscall::syscall3(
                                         SYS_RUSTOS_IPC_REPLY,
                                         reply_cap,
@@ -245,6 +248,7 @@ pub(crate) fn service_session_endpoint(
                     // SAFETY: `worker_resp` is a live initialized local valid for the reply call;
                     // `reply_cap` is owned exclusively by this worker thread.
                     let _ = unsafe {
+                        rustos_svc_runtime::kcov::flush_to_kernel();
                         rustos_svc_runtime::syscall::syscall3(
                             SYS_RUSTOS_IPC_REPLY,
                             reply_cap,
@@ -304,6 +308,7 @@ pub(crate) fn service_session_endpoint(
     // SAFETY: `response` is a live initialized local valid for the reply call;
     // `reply_cap` was received above and was not transferred to a waiter or worker.
     let reply = unsafe {
+        rustos_svc_runtime::kcov::flush_to_kernel();
         rustos_svc_runtime::syscall::syscall3(
             SYS_RUSTOS_IPC_REPLY,
             reply_cap,

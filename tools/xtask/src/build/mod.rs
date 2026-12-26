@@ -101,12 +101,17 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         )
     })?;
     for token in [
-        "\"DISPLAY_RELAY_SCHEMA=2\\n\"",
+        "\"DISPLAY_RELAY_SCHEMA=3\\n\"",
         "\"STATE=ready\\n\"",
-        "\"MODE=gpu-compositor-staged-copy\\n\"",
-        "\"ZERO_COPY=0\\n\"",
+        "\"MODE=gpu-compositor-dmabuf-source\\n\"",
+        "\"SOURCE_PATH=dmabuf\\n\"",
+        "\"ZERO_COPY=1\\n\"",
         "\"GPU_COMPOSITION=1\\n\"",
-        "\"EXPLICIT_FENCE=1\\n\";",
+        "\"EXPLICIT_FENCE=1\\n\"",
+        "\"ATOMIC_KMS_SCANOUT=1\\n\"",
+        "\"SCANOUT_BUFFERS=3\\n\"",
+        "\"STAGED_DAMAGE_COPY=0\\n\"",
+        "\"CPU_FINAL_COMPOSE=0\\n\";",
     ] {
         require_contract_token(&relay, &relay_path, token)?;
         require_contract_token(&agent, &agent_path, token)?;
@@ -152,18 +157,11 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         &module_path,
         &format!("#define RUSTOS_GPU_PRIME_COMPLETION_VERSION {prime_version}"),
     )?;
-    for (relay_name, module_name, value) in [
-        (
-            "GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY",
-            "RUSTOS_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY",
-            driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY,
-        ),
-        (
-            "GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF",
-            "RUSTOS_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF",
-            driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
-        ),
-    ] {
+    for (relay_name, module_name, value) in [(
+        "GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF",
+        "RUSTOS_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF",
+        driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF,
+    )] {
         require_contract_token(
             &relay,
             &relay_path,
@@ -176,9 +174,8 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         )?;
     }
     for token in [
-        "{\"virtio_gpu\", RUSTOS_GPU_BACKEND_VIRTUAL_STAGED,",
+        "{\"virtio_gpu\", RUSTOS_GPU_BACKEND_VIRTUAL_DIRECT,",
         "{\"amdgpu\", RUSTOS_GPU_BACKEND_PHYSICAL_DIRECT,",
-        "#define RUSTOS_GPU_SOURCE_STAGED_COPY 1U",
         "#define RUSTOS_GPU_SOURCE_DIRECT_DMABUF 2U",
     ] {
         require_contract_token(&backend_header, &backend_header_path, token)?;
@@ -283,7 +280,7 @@ fn validate_dvm_gpu_contract(config: &Config) -> Result<()> {
         "exporter = open(RUSTOS_DVM_DMABUF_DEVICE,",
         "if (rustos_gpu_runtime_import_dmabuf_sources(",
         "acquire_fence_fd = acquire_gpu_source_fence(&display, &submission);",
-        "const int dmabuf_sources = rustos_gpu_runtime_uses_dmabuf_sources(runtime);",
+        "if (!rustos_gpu_runtime_uses_dmabuf_sources(runtime)) {",
         "pollfds[2].fd = frame->in_fence_fd;",
         "\"MODE=gpu-compositor-dmabuf-source\\n\"",
         "\"ATOMIC_KMS_SCANOUT=1\\n\"",
@@ -1421,7 +1418,9 @@ fn build_cargo_kernel_binary_dynamic(config: &Config, manifest: &PackageManifest
         .env("CARGO_TARGET_DIR", &config.cargo_target_dir)
         .env("RUSTOS_CONFIG", &config.project_config_path);
     let mut rustflags = String::from("-Z cf-protection=branch -C jump-tables=n -C panic=abort");
-    if package == "netd" && config.project.kernel.build.kcov {
+    if manifest.kind == crate::package_manifest::PackageKind::Service
+        && config.project.kernel.build.kcov
+    {
         rustflags.push_str(
             " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
         );

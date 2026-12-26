@@ -397,14 +397,20 @@ fn finish(
     };
     // The point of no return: the parked task leaves its wait and becomes Running
     // (owner-table row `Blocked --LaneClaim--> Running`, duty `ResidentTake`).
+    // Share the `resource(slot)` leaf with `frame_readers::acquire` so a
+    // concurrent wake validator cannot read `saved_rsp` while this CPU activates
+    // the stack and overwrites it.
     let (kind, key) = to.wait;
     let claim = || {
-        runqueue::affinity_payload::with_placement_admission(to.slot, Some(to.id), cpu, || {
-            runqueue::wait::lane_wake_clear(to.slot, kind, key, || {
-                runqueue::lane_claim(to.slot, to.owner, cpu).ok()
+        stack_resources::frame_readers::with_claim_exclusion(to.slot, || {
+            runqueue::affinity_payload::with_placement_admission(to.slot, Some(to.id), cpu, || {
+                runqueue::wait::lane_wake_clear(to.slot, kind, key, || {
+                    runqueue::lane_claim(to.slot, to.owner, cpu).ok()
+                })
             })
+            .and_then(|(claimed, grant)| claimed.map(|claimed| (claimed, grant)))
         })
-        .and_then(|(claimed, grant)| claimed.map(|claimed| (claimed, grant)))
+        .flatten()
     };
     let now = clock.monotonic_nanos;
     let claimed = match (funding.as_ref(), shuttled) {

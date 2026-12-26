@@ -476,20 +476,16 @@ impl GpuCompositor {
         // GPU_GET_INFO carries the DVM-produced, kernel-module-validated
         // completion for the fixed GLES pipeline and initial KMS frame. The
         // local scheduler advances only from that measured transport record.
-        let submit_flags = match info.flags {
-            rustos_user_abi::device::DISPLAY_GPU_INFO_FLAG_STAGED_COPY => {
-                driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY
-            }
-            rustos_user_abi::device::DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF => {
-                driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
-            }
-            _ => {
-                debug_line(&format!(
-                    "uiserver: GPU initialization rejected stage=provider-flags flags={:#x}",
-                    info.flags
-                ));
-                return Err(EINVAL);
-            }
+        let submit_flags = if info.flags
+            == rustos_user_abi::device::DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF
+        {
+            driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
+        } else {
+            debug_line(&format!(
+                "uiserver: GPU initialization rejected stage=provider-flags flags={:#x}",
+                info.flags
+            ));
+            return Err(EINVAL);
         };
         compiler
             .complete_prime(DvmGpuPrimeCompletion {

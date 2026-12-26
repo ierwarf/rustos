@@ -19,7 +19,7 @@ use crate::io::gui;
 use crate::memory::paging;
 use crate::user::abi::device::{
     self, DISPLAY_GPU_ABI_VERSION, DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF,
-    DISPLAY_GPU_INFO_FLAG_STAGED_COPY, DISPLAY_GPU_SUBMIT_FLAG_STAGED_COPY,
+    DISPLAY_GPU_SUBMIT_FLAG_DIRECT_DMABUF,
     DISPLAY_INFO_FLAG_GPU_COMPOSITOR, DISPLAY_SURFACE_FLAG_GPU_ATLAS, DisplayGpuCompletionQuery,
     DisplayGpuDamage, DisplayGpuExternalSource, DisplayGpuInfo, DisplayGpuSubmitExtRequest,
     DisplayGpuSubmitRequest, DisplayInfo, DisplayPresentRectRequest, DisplayPresentRequest,
@@ -182,14 +182,12 @@ pub(crate) fn ioctl(
                 .ok_or(DeviceError::DisplayUnavailable)?;
             let info = DisplayGpuInfo {
                 version: DISPLAY_GPU_ABI_VERSION,
-                flags: match gpu.submit_flags {
-                    driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_STAGED_COPY => {
-                        DISPLAY_GPU_INFO_FLAG_STAGED_COPY
-                    }
-                    driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF => {
-                        DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF
-                    }
-                    _ => return Err(DeviceError::DisplayUnavailable),
+                flags: if gpu.submit_flags
+                    == driver_domain_protocol::DVM_GPU_ATLAS_SUBMIT_FLAG_DIRECT_DMABUF
+                {
+                    DISPLAY_GPU_INFO_FLAG_DIRECT_DMABUF
+                } else {
+                    return Err(DeviceError::DisplayUnavailable);
                 },
                 atlas_width: gpu.width,
                 atlas_height: gpu.height,
@@ -542,7 +540,7 @@ fn handle_gpu_submit(
     request: &DisplayGpuSubmitRequest,
     external_sources: &[DisplayGpuExternalSource],
 ) -> Result<u64, DeviceError> {
-    if request.flags != DISPLAY_GPU_SUBMIT_FLAG_STAGED_COPY
+    if request.flags != DISPLAY_GPU_SUBMIT_FLAG_DIRECT_DMABUF
         || request.reserved != 0
         || request.batch_ptr == 0
         || request.batch_len == 0
