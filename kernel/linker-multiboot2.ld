@@ -17,9 +17,11 @@ SECTIONS
 
   .text : ALIGN(8)
   {
+    _stext = .;
     KEEP(*(.multiboot2.header))
     KEEP(*(.text._start))
     *(.text .text.*)
+    _etext = .;
   } :text
 
   . = ALIGN(4096);

@@ -350,6 +350,37 @@ fn btree_mappings_support_ordered_overlap_split_unmap_and_vfork_locals() {
     assert!(state.shared_memfd_range_forbids_write_upgrade(0x80000, 0x81000));
     assert!(state.shared_memfd_range_forbids_write_upgrade(0x83000, 0x84000));
 
+    // Shared memfd opened writable (may_write=true) allows write upgrade while unsealed,
+    // blocks F_SEAL_WRITE once upgraded, and refuses upgrade once sealed.
+    let rw_memfd = MemfdHandle::new(String::from("rw-upgrade"), true, None);
+    rw_memfd.truncate(2 * 4096).unwrap();
+    let (_f, _p, rw_ro_hold) = rw_memfd
+        .acquire_mapping_with_eof_guard_may_write(0, 2 * 4096, false, true)
+        .unwrap();
+    state.record_shared_memfd_mapping(0x90000, 2 * 4096, 0, flags, rw_ro_hold);
+    assert!(!state.shared_memfd_range_forbids_write_upgrade(0x90000, 0x91000));
+    let upgraded = state
+        .prepare_shared_memfd_write_upgrade(0x90000, 0x91000)
+        .unwrap();
+    assert_eq!(upgraded.len(), 1);
+    assert_eq!(
+        rw_memfd.add_seals(crate::user::linux::F_SEAL_WRITE as u32),
+        Err(crate::user::memfd::MemfdError::Busy)
+    );
+    state.update_shared_memfd_page_flags_with_upgrades(
+        0x90000,
+        0x91000,
+        flags | PageTableFlags::WRITABLE,
+        upgraded,
+    );
+    assert!(!state.shared_memfd_range_forbids_write_upgrade(0x91000, 0x92000));
+    state.release_shared_memfd_mappings_in_range(0x90000, 0x91000);
+    assert_eq!(rw_memfd.add_seals(crate::user::linux::F_SEAL_WRITE as u32), Ok(()));
+    assert!(state.shared_memfd_range_forbids_write_upgrade(0x91000, 0x92000));
+    assert!(state
+        .prepare_shared_memfd_write_upgrade(0x91000, 0x92000)
+        .is_none());
+
     // ProcessStateBundle vfork_locals BTreeMap lookup/replace/remove.
     let v1 = state.fork_clone_vfork_local(false, Some("/child1"));
     let v2 = state.fork_clone_vfork_local(false, Some("/child2"));

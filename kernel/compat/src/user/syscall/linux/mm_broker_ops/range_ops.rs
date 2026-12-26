@@ -98,12 +98,16 @@ pub(super) fn broker_protect(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(
         t.process_generation,
         t.mm_generation,
         |process_state| {
-            // Re-check under the lock that performs the PTE rewrite.
-            if page_flags.contains(PageTableFlags::WRITABLE)
-                && process_state.shared_memfd_range_forbids_write_upgrade(start, end)
-            {
-                return Err(LINUX_EACCES);
-            }
+            // Atomically reserve writable holds against F_SEAL_WRITE under the
+            // lock that performs the PTE rewrite. If `protect_user_bytes` fails,
+            // `upgraded` drops and releases the provisional writable counts.
+            let upgraded = if page_flags.contains(PageTableFlags::WRITABLE) {
+                process_state
+                    .prepare_shared_memfd_write_upgrade(start, end)
+                    .ok_or(LINUX_EACCES)?
+            } else {
+                alloc::vec::Vec::new()
+            };
             if !process_state.admit_immutable_mapping_edit(start, end) {
                 return Err(LINUX_ENOMEM);
             }
@@ -112,7 +116,12 @@ pub(super) fn broker_protect(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(
                 .protect_user_bytes(VirtAddr::new(start), len, page_flags)
                 .map_err(address_space_error_to_linux_errno);
             if result.is_ok() {
-                process_state.update_shared_memfd_page_flags_in_range(start, end, page_flags);
+                process_state.update_shared_memfd_page_flags_with_upgrades(
+                    start,
+                    end,
+                    page_flags,
+                    upgraded,
+                );
             }
             process_state.sync_mapping_kmem();
             result

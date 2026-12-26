@@ -1,6 +1,8 @@
 pub(crate) mod slot_dir;
 pub(in crate::multitask) mod irq_pool;
 pub(in crate::multitask) mod task_table;
+#[cfg(rustos_kcov)]
+pub(crate) use self::task_table::{kcov_slots_for_task, kcov_view_for_slot};
 mod child_wait;
 mod child_waiter_table;
 mod resource_wait;
@@ -27,6 +29,7 @@ pub use self::housekeeping_kick::{
     take_service_cleanup_kick, task_slot_available,
 };
 mod cpu_local;
+pub(crate) use cpu_local::current_cpu_task_slot;
 mod current;
 mod user_copy;
 pub(crate) use {current::with_current_user_copy_mm, user_copy::UserCopyAddressSpace};

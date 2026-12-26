@@ -249,13 +249,13 @@ pub(super) fn broker_map_memfd_shared(args: &RustosMmBrokerArgs, t: MmTarget) ->
     let start = checked_page_addr(args.addr)?;
     let mapping_end = checked_mapping_end(start, page_count(len)?)?;
     let writable = args.prot & linux_abi::PROT_WRITE != 0;
-    let memfd = memfd_source(t, args.fd, writable)?;
+    let (memfd, may_write) = memfd_source_with_may_write(t, args.fd, writable)?;
     let offset = usize::try_from(args.offset).map_err(|_| LINUX_EINVAL)?;
     let page_flags = protection_to_page_flags(args.prot)?;
 
     let result = memfd.with_reconcile_lock(|| {
         let (frames, page_count, hold) = memfd
-            .acquire_mapping_with_eof_guard(offset, len, writable)
+            .acquire_mapping_with_eof_guard_may_write(offset, len, writable, may_write)
             .map_err(memfd_error_to_errno)?;
         multitask::with_process_state_by_generation_mut(
             t.pid,

@@ -3,6 +3,7 @@ use crate::user::epoll::EpollHandle;
 use crate::user::eventfd::EventFdHandle;
 use crate::user::sync_file::SyncFileHandle;
 use crate::user::linux as linux_abi;
+use crate::user::kcov::KcovHandle;
 use crate::user::memfd::MemfdHandle;
 use crate::user::pipe::PipeHandle;
 use crate::user::timerfd::TimerFdHandle;
@@ -256,6 +257,7 @@ pub enum KernelHandle {
     SyncFile(SyncFileHandle),
     TimerFd(TimerFdHandle),
     InetSocket(InetSocketHandle),
+    Kcov(KcovHandle),
     Memfd(MemfdHandle),
     Pipe(PipeHandle),
     RemoteVfs(RemoteVfsHandle),
@@ -761,6 +763,7 @@ impl KernelHandle {
                 socket.token_id(),
             )
             .unwrap_or_else(|| HandleToken::new(HandleOwner::Compat, socket.token_id())),
+            Self::Kcov(kcov) => HandleToken::new(HandleOwner::Compat, kcov.token_id()),
             Self::Memfd(memfd) => HandleToken::new(HandleOwner::Compat, memfd.token_id()),
             Self::RemoteVfs(remote) => {
                 let id = remote.token_id();
@@ -852,6 +855,7 @@ impl KernelHandle {
                     .union(SocketHandleRights::RECV)
                     .union(SocketHandleRights::TRANSFER),
             ),
+            Self::Kcov(_) => HandleRights::Memfd(file_rights_from_status_flags(status_flags)),
             Self::Memfd(_) => HandleRights::Memfd(file_rights_from_status_flags(status_flags)),
             Self::RemoteVfs(remote) => match remote.kind() {
                 RemoteVfsHandleKind::File => {

@@ -188,16 +188,18 @@ pub(crate) fn note_registry_deadline(due_nanos: u64) {
     if !registry_edge::needs_kick(&BSP_EDGE_NANOS, due_nanos) {
         return;
     }
-    if nucleus_core::util::lockdep::current_cpu_index() == 0 {
-        x86_64::instructions::interrupts::without_interrupts(rearm_bsp_for_registry);
-        return;
-    }
-    let Some(bsp) = super::smp::snapshot(0) else {
-        panic!("local timer invariant: the BSP lost its lifecycle descriptor (due_nanos={due_nanos})");
-    };
-    let bsp_apic_id = bsp.apic_id;
-    super::msi::send_timer_kick_ipi(bsp_apic_id).unwrap_or_else(|error| {
-        panic!("local timer invariant: kick IPI to the BSP failed: {error:?}")
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if nucleus_core::util::lockdep::current_cpu_index() == 0 {
+            rearm_bsp_for_registry();
+            return;
+        }
+        let Some(bsp) = super::smp::snapshot(0) else {
+            panic!("local timer invariant: the BSP lost its lifecycle descriptor (due_nanos={due_nanos})");
+        };
+        let bsp_apic_id = bsp.apic_id;
+        super::msi::send_timer_kick_ipi(bsp_apic_id).unwrap_or_else(|error| {
+            panic!("local timer invariant: kick IPI to the BSP failed: {error:?}")
+        });
     });
 }
 

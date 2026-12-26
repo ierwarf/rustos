@@ -146,7 +146,13 @@ mod tests {
 
 pub(crate) fn kernel_rustflags_env(config: &Config) -> String {
     let inherited = env::var("RUSTFLAGS").unwrap_or_default();
-    config.project.kernel.build.rustflags(&inherited)
+    let mut flags = config.project.kernel.build.rustflags(&inherited);
+    if matches!(env::var("RUSTOS_KCOV").as_deref(), Ok("1" | "true")) {
+        flags.push_str(
+            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
+        );
+    }
+    flags
 }
 
 fn rustc_wrapper_is_sccache(config: &Config) -> bool {

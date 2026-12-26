@@ -113,6 +113,10 @@ pub(in crate::multitask) struct Task {
     pub(super) win32_override_rax: AtomicU64,
     pub(super) debug_regs: [AtomicU64; 6],
     pub(super) has_debug_regs: AtomicBool,
+    #[cfg(rustos_kcov)]
+    pub(crate) kcov_view: AtomicPtr<nucleus_core::kcov::KcovBufferView>,
+    #[cfg(rustos_kcov)]
+    pub(crate) kcov_owner: AtomicPtr<()>,
 }
 
 // SAFETY: Every field in `Task` is atomic, lock-protected, or (`rq_prev/next/cpu`)
@@ -217,6 +221,10 @@ impl Task {
                 AtomicU64::new(0x0400),
             ]);
             addr_of_mut!((*raw).has_debug_regs).write(AtomicBool::new(false));
+            #[cfg(rustos_kcov)]
+            addr_of_mut!((*raw).kcov_view).write(AtomicPtr::new(core::ptr::null_mut()));
+            #[cfg(rustos_kcov)]
+            addr_of_mut!((*raw).kcov_owner).write(AtomicPtr::new(core::ptr::null_mut()));
             Some(Box::from_raw(raw))
         }
     }
@@ -357,6 +365,25 @@ pub(in crate::multitask) fn try_get(slot: usize) -> Option<&'static Task> {
         return ensure_slot(slot);
     }
     None
+}
+
+#[cfg(rustos_kcov)]
+#[inline]
+pub(crate) fn kcov_slots_for_task(
+    slot: usize,
+) -> Option<(
+    &'static AtomicPtr<nucleus_core::kcov::KcovBufferView>,
+    &'static AtomicPtr<()>,
+)> {
+    try_get(slot).map(|task| (&task.kcov_view, &task.kcov_owner))
+}
+
+#[cfg(rustos_kcov)]
+#[inline]
+pub(crate) fn kcov_view_for_slot(
+    slot: usize,
+) -> Option<&'static AtomicPtr<nucleus_core::kcov::KcovBufferView>> {
+    try_get(slot).map(|task| &task.kcov_view)
 }
 
 #[inline]
@@ -502,6 +529,8 @@ fn pop_free_dynamic_slot() -> Option<u32> {
 }
 
 pub(in crate::multitask) fn release_dynamic_slot(slot: usize) {
+    #[cfg(rustos_kcov)]
+    crate::user::kcov::detach_task_slot(slot);
     set_slot_active(slot, false);
     if slot < INITIAL_DYNAMIC_SLOT as usize || slot >= MAX_TASK_SLOTS {
         return;

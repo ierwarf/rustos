@@ -149,6 +149,9 @@ pub struct MemfdHandle {
 struct MemfdMappingToken {
     object: Arc<MemfdObject>,
     writable: bool,
+    /// True when the mapping originated from a writable fd (`VM_MAYWRITE`),
+    /// allowing a later `mprotect(PROT_WRITE)` if no write seal is active.
+    may_write: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -518,6 +521,25 @@ impl MemfdHandle {
         self.object().state.lock().seals
     }
 
+    /// Returns the higher-half direct-map virtual address of every backing frame.
+    /// Callers must seal `F_SEAL_SHRINK | F_SEAL_GROW` first so the slice stays stable.
+    pub fn frame_virt_addrs(&self) -> Vec<u64> {
+        let object = self.object();
+        let state = object.state.lock();
+        #[cfg(not(test))]
+        {
+            state
+                .frames
+                .iter()
+                .map(|&phys| kernel_vm::higher_half_addr(phys))
+                .collect()
+        }
+        #[cfg(test)]
+        {
+            state.frames.clone()
+        }
+    }
+
     pub fn add_seals(&self, seals: u32) -> Result<(), MemfdError> {
         let allowed = (linux_abi::F_SEAL_SEAL
             | linux_abi::F_SEAL_SHRINK
@@ -578,6 +600,16 @@ impl MemfdHandle {
         len: usize,
         writable: bool,
     ) -> Result<(Vec<u64>, usize, MemfdMappingHold), MemfdError> {
+        self.acquire_mapping_with_eof_guard_may_write(offset, len, writable, writable)
+    }
+
+    pub fn acquire_mapping_with_eof_guard_may_write(
+        &self,
+        offset: usize,
+        len: usize,
+        writable: bool,
+        may_write: bool,
+    ) -> Result<(Vec<u64>, usize, MemfdMappingHold), MemfdError> {
         if len == 0 || offset & (PAGE_SIZE - 1) != 0 {
             return Err(MemfdError::InvalidArgument);
         }
@@ -612,7 +644,11 @@ impl MemfdHandle {
             frames,
             page_count,
             MemfdMappingHold {
-                token: Arc::new(MemfdMappingToken { object, writable }),
+                token: Arc::new(MemfdMappingToken {
+                    object,
+                    writable,
+                    may_write: writable || may_write,
+                }),
             },
         ))
     }
@@ -659,7 +695,11 @@ impl MemfdHandle {
         Ok((
             frames,
             MemfdMappingHold {
-                token: Arc::new(MemfdMappingToken { object, writable }),
+                token: Arc::new(MemfdMappingToken {
+                    object,
+                    writable,
+                    may_write: writable,
+                }),
             },
         ))
     }
@@ -682,10 +722,51 @@ impl MemfdMappingHold {
     }
 
     /// Whether this mapping was admitted writable. A mapping admitted
-    /// read-only (for example under `F_SEAL_WRITE`) must never be upgraded to
-    /// write later, or the seal would be bypassed through `mprotect`.
+    /// read-only (for example under `F_SEAL_WRITE` or an `O_RDONLY` fd) must
+    /// never be upgraded to write later, or the seal would be bypassed through
+    /// `mprotect`.
     pub fn is_writable(&self) -> bool {
         self.token.writable
+    }
+
+    /// Whether a subsequent `mprotect(PROT_WRITE)` is currently allowed.
+    /// Does not reserve a writable mapping count; call
+    /// [`Self::try_upgrade_to_writable`] at the commit edge.
+    pub fn can_upgrade_to_writable(&self) -> bool {
+        if self.token.writable {
+            return true;
+        }
+        if !self.token.may_write {
+            return false;
+        }
+        let state = self.token.object.state.lock();
+        state.seals & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32 == 0
+    }
+
+    /// Atomically checks write seals and acquires a writable mapping hold.
+    /// Dropping the returned hold releases its incremented counts.
+    pub fn try_upgrade_to_writable(&self) -> Result<MemfdMappingHold, MemfdError> {
+        if self.token.writable {
+            return Ok(self.clone());
+        }
+        if !self.token.may_write {
+            return Err(MemfdError::PermissionDenied);
+        }
+        let mut state = self.token.object.state.lock();
+        if state.seals & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32 != 0 {
+            return Err(MemfdError::PermissionDenied);
+        }
+        let (mapping_count, writable_mapping_count) =
+            next_mapping_counts(state.mapping_count, state.writable_mapping_count, true)?;
+        state.mapping_count = mapping_count;
+        state.writable_mapping_count = writable_mapping_count;
+        Ok(MemfdMappingHold {
+            token: Arc::new(MemfdMappingToken {
+                object: self.token.object.clone(),
+                writable: true,
+                may_write: true,
+            }),
+        })
     }
 
     pub fn path(&self) -> String {

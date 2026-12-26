@@ -253,13 +253,33 @@ impl UserProcessState {
             .collect()
     }
 
-    /// Whether any part of `[start, end)` is a shared memfd mapping that was
-    /// admitted read-only. Such a range may not gain write permission: the
-    /// writable admission is where `F_SEAL_WRITE` and the writable-mapping
-    /// count are enforced, so a later `mprotect(PROT_WRITE)` would bypass both.
+    /// Whether any part of `[start, end)` is a shared memfd mapping that cannot
+    /// be upgraded to writable (`O_RDONLY` fd or active `F_SEAL_WRITE` /
+    /// `F_SEAL_FUTURE_WRITE`). Read-only checks only; commit via
+    /// [`Self::prepare_shared_memfd_write_upgrade`].
     pub fn shared_memfd_range_forbids_write_upgrade(&self, start: u64, end: u64) -> bool {
         overlapping_entries(&self.mm.shared_memfd_mappings, start, end, |_, m| m.end())
-            .any(|(_, mapping)| !mapping.hold.is_writable())
+            .any(|(_, mapping)| !mapping.hold.can_upgrade_to_writable())
+    }
+
+    /// Acquires writable `MemfdMappingHold`s for every overlapping read-only
+    /// shared memfd entry in `[start, end)` atomically against write seals.
+    /// Returns `None` if any overlapping mapping forbids write upgrade.
+    pub fn prepare_shared_memfd_write_upgrade(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Option<Vec<(u64, MemfdMappingHold)>> {
+        let mut upgraded = Vec::new();
+        for (key, mapping) in
+            overlapping_entries(&self.mm.shared_memfd_mappings, start, end, |_, m| m.end())
+        {
+            if !mapping.hold.is_writable() {
+                let hold = mapping.hold.try_upgrade_to_writable().ok()?;
+                upgraded.push((key, hold));
+            }
+        }
+        Some(upgraded)
     }
 
     pub fn release_shared_memfd_mappings_in_range(&mut self, start: u64, end: u64) {
@@ -315,6 +335,16 @@ impl UserProcessState {
         end: u64,
         page_flags: PageTableFlags,
     ) {
+        self.update_shared_memfd_page_flags_with_upgrades(start, end, page_flags, Vec::new());
+    }
+
+    pub fn update_shared_memfd_page_flags_with_upgrades(
+        &mut self,
+        start: u64,
+        end: u64,
+        page_flags: PageTableFlags,
+        mut upgraded: Vec<(u64, MemfdMappingHold)>,
+    ) {
         let keys = overlapping_keys(&self.mm.shared_memfd_mappings, start, end, |_, m| m.end());
         if keys.is_empty() {
             return;
@@ -327,6 +357,11 @@ impl UserProcessState {
                 self.mm.shared_memfd_mappings.insert(key, mapping);
                 continue;
             };
+            let mid_hold = upgraded
+                .iter()
+                .position(|(k, _)| *k == key)
+                .map(|idx| upgraded.swap_remove(idx).1)
+                .unwrap_or_else(|| mapping.hold.clone());
             if let Some(left_len) = split.left_len {
                 self.mm.shared_memfd_mappings.insert(
                     mapping.start,
@@ -353,7 +388,7 @@ impl UserProcessState {
                         ),
                     },
                     page_flags,
-                    hold: mapping.hold.clone(),
+                    hold: mid_hold,
                 },
             );
             if let Some((len, delta)) = split.right {

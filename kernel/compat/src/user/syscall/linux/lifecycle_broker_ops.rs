@@ -53,6 +53,25 @@ pub(crate) fn cleanup_retired_task_runtime_state(
             let (prepares, tickets, transitions) =
                 proc_broker_ops::cleanup_proc_broker_state_for_process(process_id);
             removed += prepares + tickets + transitions;
+            // If an external SIGKILL/termination race retired the winning
+            // self-terminator mid-`finish_linux_process_termination`, its
+            // claimed `pending_exit_status` is still unpublished. Publish it
+            // now (write-once) so a parent parked in `wait4` never deadlocks.
+            if multitask::is_user_process_exiting(process_id)
+                && let Some(wait_status) = multitask::pending_exit_status_of(process_id)
+            {
+                let parent = multitask::parent_process_id_of(process_id).unwrap_or(0);
+                offload_ops::record_process_exit(process_id, parent, wait_status);
+                if super::super::process_termination::should_queue_exit_sigchld(
+                    multitask::note_process_exit_status(process_id, wait_status),
+                    parent,
+                ) {
+                    multitask::queue_linux_process_sigchld(
+                        parent,
+                        rustos_user_abi::syscall::PROCD_SIGCHLD_EVENT_EXIT,
+                    );
+                }
+            }
         }
     }
     removed

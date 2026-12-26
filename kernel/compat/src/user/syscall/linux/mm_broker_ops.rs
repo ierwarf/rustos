@@ -38,6 +38,7 @@ pub(super) use range_ops::unmap_user_range;
 use backing_io::{
     broker_rights, checked_len, checked_mapping_end, checked_page_addr, copy_file_mapping,
     copy_path, file_mapping_source, linux_prot_is_rwx, memfd_error_to_errno, memfd_source,
+    memfd_source_with_may_write,
     owned_protection_to_page_flags, page_count, protection_to_page_flags, publish_map_result,
     read_source_range, surface_page_flags, validate_target_exec_policy, write_out,
 };

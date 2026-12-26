@@ -442,6 +442,9 @@ pub(in crate::user::syscall::linux::service_ops) fn proc_fd_link_text(target_fd:
             multitask::KernelHandle::InetSocket(socket) => {
                 alloc::format!("socket:[{}]", socket.token_id())
             }
+            multitask::KernelHandle::Kcov(_) => {
+                alloc::string::String::from(super::super::kcov_ops::KCOV_PATH)
+            }
             multitask::KernelHandle::KernelVfs(kv) => alloc::string::String::from(kv.path()),
             multitask::KernelHandle::RemoteVfs(remote) => remote.path(),
             multitask::KernelHandle::VfsDirectory(dir) => alloc::string::String::from(dir.path()),

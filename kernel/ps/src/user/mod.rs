@@ -1,6 +1,7 @@
 pub mod abi;
 pub mod epoll;
 pub mod eventfd;
+pub mod kcov;
 pub mod sync_file;
 pub mod alarm;
 pub mod handles;

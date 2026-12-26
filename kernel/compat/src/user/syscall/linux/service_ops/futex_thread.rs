@@ -1657,6 +1657,8 @@ pub(crate) fn cleanup_retired_linux_thread_state(
 }
 
 pub fn cleanup_linux_thread_exit() {
+    #[cfg(rustos_kcov)]
+    super::kcov_ops::detach_current_task();
     if let Some(task_id) = multitask::current_user_thread_id() {
         clear_futex_waiter(task_id);
         crate::arch::rtc::disarm_sleep_waiter(task_id);
@@ -1904,7 +1906,13 @@ fn deliver_tgkill(tgid: u64, tid: u64, signal: u64) -> Result<(), i64> {
         && signal == linux_abi::SIGKILL
         && sender_pid != tgid
     {
-        super::super::terminate_process_once_and_finalize(tgid);
+        // Do not call `terminate_process_once_and_finalize` against a process
+        // that is already executing its own `finish_linux_process_termination`:
+        // `Reason::Terminated` would forcibly retire the winning terminator
+        // mid-teardown before it finishes closing handles or publishing status.
+        if !multitask::is_user_process_exiting(tgid) {
+            super::super::terminate_process_once_and_finalize(tgid);
+        }
         return Ok(());
     }
     match queued {

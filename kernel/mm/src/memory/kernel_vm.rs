@@ -1419,6 +1419,8 @@ fn rebase_loaded_kernel_image_to_higher_half(
     let high_bias = crate::lowlevel::address::kernel_image_addr(load_bias)
         .checked_sub(KERNEL_LOAD_BIAS_MIN)
         .ok_or("kernel image bias overflow")?;
+    #[cfg(rustos_kcov)]
+    nucleus_core::kcov::set_text_slide(high_bias);
     let rela_count = relocations.size / ELF64_RELA_ENTRY_SIZE;
     let mut applied = 0usize;
     for index in 0..rela_count {

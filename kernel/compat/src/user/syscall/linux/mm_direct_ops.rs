@@ -483,6 +483,7 @@ pub(super) fn direct_mmap(
                 KernelHandle::KernelVfs(r) if r.kind() == RemoteVfsHandleKind::File => {
                     MmapFdKind::File
                 }
+                KernelHandle::Kcov(k) if k.memfd().is_some() => MmapFdKind::Memfd,
                 KernelHandle::Memfd(_) => MmapFdKind::Memfd,
                 KernelHandle::DisplaySurface(_) => MmapFdKind::DisplaySurface,
                 KernelHandle::DeviceBuffer(_) => MmapFdKind::DeviceBuffer,

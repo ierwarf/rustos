@@ -107,6 +107,10 @@ pub fn syscall_linux_ioctl(fd: u64, request_number: u64, arg: u64) -> u64 {
     if let Some(local) = super::super::local_fd::current_local_fd(fd) {
         return super::super::local_fd::ioctl(&local, request_number, arg);
     }
+    #[cfg(rustos_kcov)]
+    if let Some(multitask::KernelHandle::Kcov(kcov)) = current_kernel_handle(fd) {
+        return super::super::kcov_ops::ioctl_kcov(&kcov, request_number, arg);
+    }
     if request_number == linux_abi::FIONREAD
         && let Some(result) = super::super::vfs_socket::try_inotify_fionread(fd, arg)
     {
@@ -227,6 +231,7 @@ fn kernel_handle_kind_code(handle: &multitask::KernelHandle) -> u64 {
         multitask::KernelHandle::EventFd(_) => rustos_user_abi::handle_kind::HANDLE_KIND_EVENTFD,
         multitask::KernelHandle::SyncFile(_) => rustos_user_abi::handle_kind::HANDLE_KIND_SYNC_FILE,
         multitask::KernelHandle::TimerFd(_) => rustos_user_abi::handle_kind::HANDLE_KIND_TIMERFD,
+        multitask::KernelHandle::Kcov(_) => rustos_user_abi::handle_kind::HANDLE_KIND_MEMFD,
         multitask::KernelHandle::Job(_) => rustos_user_abi::handle_kind::HANDLE_KIND_JOB,
     }
 }

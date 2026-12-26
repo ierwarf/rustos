@@ -489,26 +489,29 @@ pub fn send_tlb_shootdown_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
 }
 
 fn send_private_fixed_ipi(apic_id: u32, vector: u8) -> Result<(), StartupIpiError> {
-    let logical_index = nucleus_core::util::lockdep::current_cpu_index();
-    // ORDERING: Acquire forbids an ICR write until this CPU's local APIC has
-    // completed SVR programming.
-    if logical_index >= MAX_SUPPORTED_CPUS
-        || !LOCAL_APIC_READY[logical_index].load(Ordering::Acquire)
-    {
-        return Err(StartupIpiError::LocalApicUnavailable);
-    }
-    // `hardware_apic_id` derives the identity with CPUID, which is three
-    // unconditional VM exits on a virtualized topology. This runs on every
-    // reschedule and every TLB shootdown, and at eight vCPUs it was the single
-    // most expensive thing either path did. The dense identity map answers the
-    // same question -- "is this destination me" -- without leaving the guest.
-    if apic_id > u32::from(u8::MAX) || apic_id == nucleus_core::util::lockdep::current_apic_id() {
-        return Err(StartupIpiError::UnsupportedDestination);
-    }
+    interrupts::without_interrupts(|| {
+        let logical_index = nucleus_core::util::lockdep::current_cpu_index();
+        // ORDERING: Acquire forbids an ICR write until this CPU's local APIC has
+        // completed SVR programming.
+        if logical_index >= MAX_SUPPORTED_CPUS
+            || !LOCAL_APIC_READY[logical_index].load(Ordering::Acquire)
+        {
+            return Err(StartupIpiError::LocalApicUnavailable);
+        }
+        // `hardware_apic_id` derives the identity with CPUID, which is three
+        // unconditional VM exits on a virtualized topology. This runs on every
+        // reschedule and every TLB shootdown, and at eight vCPUs it was the single
+        // most expensive thing either path did. The dense identity map answers the
+        // same question -- "is this destination me" -- without leaving the guest.
+        if apic_id > u32::from(u8::MAX) || apic_id == nucleus_core::util::lockdep::current_apic_id()
+        {
+            return Err(StartupIpiError::UnsupportedDestination);
+        }
 
-    let (destination, command) =
-        fixed_icr_words(apic_id, vector).ok_or(StartupIpiError::InvalidVector)?;
-    interrupts::without_interrupts(|| write_icr(destination, command))
+        let (destination, command) =
+            fixed_icr_words(apic_id, vector).ok_or(StartupIpiError::InvalidVector)?;
+        write_icr(destination, command)
+    })
 }
 
 fn startup_icr_words(apic_id: u32, startup_vector: u8) -> Option<(u32, u32, u32, u32)> {

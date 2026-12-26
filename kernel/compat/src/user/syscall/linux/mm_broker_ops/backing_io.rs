@@ -57,19 +57,34 @@ pub(super) fn file_mapping_source(t: MmTarget, fd: u64) -> Result<FileMappingSou
 }
 
 pub(super) fn memfd_source(t: MmTarget, fd: u64, writable: bool) -> Result<MemfdHandle, i64> {
+    memfd_source_with_may_write(t, fd, writable).map(|(memfd, _)| memfd)
+}
+
+pub(super) fn memfd_source_with_may_write(
+    t: MmTarget,
+    fd: u64,
+    writable: bool,
+) -> Result<(MemfdHandle, bool), i64> {
     let Some(source) = multitask::with_process_state_by_generation_mut(
         t.pid,
         t.process_generation,
         t.mm_generation,
         |process_state| {
             let entry = process_state.handles().get_entry(fd).ok_or(LINUX_EBADF)?;
+            let may_write = entry.rights().allows_write();
             match entry.handle() {
-                KernelHandle::Memfd(memfd) => {
-                    if !entry.rights().allows_read() || (writable && !entry.rights().allows_write())
-                    {
+                KernelHandle::Kcov(kcov) => {
+                    let memfd = kcov.memfd().ok_or(LINUX_EINVAL)?;
+                    if !entry.rights().allows_read() || (writable && !may_write) {
                         return Err(LINUX_EACCES);
                     }
-                    Ok(memfd.clone())
+                    Ok((memfd, may_write))
+                }
+                KernelHandle::Memfd(memfd) => {
+                    if !entry.rights().allows_read() || (writable && !may_write) {
+                        return Err(LINUX_EACCES);
+                    }
+                    Ok((memfd.clone(), may_write))
                 }
                 _ => Err(LINUX_EINVAL),
             }

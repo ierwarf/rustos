@@ -4,6 +4,7 @@ mod anon_stat;
 pub mod file_ops;
 pub mod futex_thread;
 pub mod ipc_helpers;
+pub mod kcov_ops;
 pub(in crate::user::syscall) mod local_fd;
 mod local_memfd_io;
 pub(in crate::user::syscall) mod local_unix;

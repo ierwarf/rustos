@@ -452,6 +452,8 @@ pub fn finalize_cpu_identities(cpu_count: usize) {
             // ORDERING: Release admits the CPU-local token only after the
             // immutable dense topology is visible.
             RDTSCP_CPU_TOKEN_ADMITTED.store(true, Ordering::Release);
+            #[cfg(rustos_kcov)]
+            crate::kcov::mark_cpu_token_ready();
             if rdpid_admitted {
                 // ORDERING: Release after every admission and the published map.
                 CPU_TOKEN_FAST.store(true, Ordering::Release);

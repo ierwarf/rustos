@@ -359,7 +359,7 @@ pub(super) fn current_cpu_task_is_idle(logical_index: usize) -> bool {
 /// Deriving it twice was not merely redundant: the admission and the slot read
 /// would answer for two separately derived CPUs, so the saving is incidental to
 /// making the pair name one CPU by construction.
-pub(super) fn current_cpu_task_slot() -> Option<usize> {
+pub(crate) fn current_cpu_task_slot() -> Option<usize> {
     let logical_index = nucleus_core::util::lockdep::current_cpu_index();
     if !cpu_task_slot_admitted(logical_index) {
         return None;
@@ -494,6 +494,8 @@ pub(super) fn commit_context_switch_at_rsp(logical_index: usize, observed_rsp: O
         PAIR_ACK_ACTIVE[logical_index].store(false, Ordering::Relaxed);
         // ORDERING: Release makes the stack switch precede the transition clear.
         TRANSITION_ACTIVE[logical_index].store(false, Ordering::Release);
+        #[cfg(rustos_kcov)]
+        crate::user::kcov::sync_current_cpu(logical_index);
         return;
     }
     let lane_from = LANE_ACK_FROM[logical_index].load(Ordering::Relaxed);
@@ -511,6 +513,8 @@ pub(super) fn commit_context_switch_at_rsp(logical_index: usize, observed_rsp: O
             LANE_ACK_RSP[logical_index].load(Ordering::Relaxed),
             LANE_ACK_GENERATION[logical_index].load(Ordering::Relaxed) as u64,
         );
+        #[cfg(rustos_kcov)]
+        crate::user::kcov::sync_current_cpu(logical_index);
         return;
     }
     let Some(commit) = dispatch_turn::begin_commit(logical_index) else {
@@ -543,6 +547,8 @@ pub(super) fn commit_context_switch_at_rsp(logical_index: usize, observed_rsp: O
     // Keep local reentry closed until the outgoing allocation has also been
     // released on the incoming RSP. A duplicate cannot spend a producer turn.
     commit.finish();
+    #[cfg(rustos_kcov)]
+    crate::user::kcov::sync_current_cpu(logical_index);
 }
 
 pub(super) fn task_slot_is_running(slot: usize) -> bool {

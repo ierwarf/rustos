@@ -75,7 +75,13 @@ pub(super) fn effective_open_flags(flags: u64) -> Result<u64, i64> {
 
 pub(super) fn syscall_linux_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
     match effective_open_flags(flags) {
-        Ok(flags) => syscall_linux_vfs_openat(dirfd, path_ptr, flags, mode),
+        Ok(flags) => {
+            #[cfg(rustos_kcov)]
+            if let Some(result) = super::service_ops::kcov_ops::try_open_kcov(path_ptr, flags) {
+                return result;
+            }
+            syscall_linux_vfs_openat(dirfd, path_ptr, flags, mode)
+        }
         Err(errno) => linux_errno(errno),
     }
 }

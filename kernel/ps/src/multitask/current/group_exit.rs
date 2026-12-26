@@ -224,7 +224,13 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
             result
         };
         match step {
-            Ok(true) => return SiblingQuiesceOutcome::Quiesced,
+            Ok(true) => {
+                #[cfg(rustos_kcov)]
+                for &((slot, _), _) in &members {
+                    crate::user::kcov::detach_task_slot(slot);
+                }
+                return SiblingQuiesceOutcome::Quiesced;
+            }
             Ok(false) => {}
             Err(needed) => {
                 members.reserve(needed.saturating_sub(members.capacity()));

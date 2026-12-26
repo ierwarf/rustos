@@ -435,6 +435,8 @@ pub fn enter_irq_context() -> IrqContextGuard {
             previous < MAX_HELD_LOCK_DEPTH,
             "interrupt-context nesting exceeded bound"
         );
+        #[cfg(rustos_kcov)]
+        crate::kcov::irq_enter(cpu);
         return IrqContextGuard {
             cpu,
             entry_identity_count,
@@ -710,6 +712,8 @@ impl Drop for IrqContextGuard {
             // ORDERING: CPU-private nesting; see the matching entry increment.
             let previous = cpu_counter::dec(&CPU_LOCK_STATE[self.cpu].irq_context_depth);
             assert!(previous != 0, "interrupt-context depth underflow");
+            #[cfg(rustos_kcov)]
+            crate::kcov::irq_exit(self.cpu);
             // Every identity derivation this handler made belongs to the
             // handler, not to whatever it interrupted.
             work_budget::restore_identity_count_on(self.cpu, self.entry_identity_count);
