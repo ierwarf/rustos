@@ -207,6 +207,7 @@ pub struct HandleTable {
     kmem: Option<KmemBinding>,
     occupied_count: usize,
     lowest_free_hint: u64,
+    may_have_display_surface: bool,
 }
 
 impl Clone for HandleTable {
@@ -237,6 +238,12 @@ impl Clone for HandleTable {
                     .find_map(|(i, e)| e.is_none().then_some(FIRST_DYNAMIC_FD as u64 + i as u64))
             })
             .unwrap_or(FIRST_DYNAMIC_FD as u64 + entries.len() as u64);
+        let may_have_display_surface = self.may_have_display_surface
+            && standard
+                .iter()
+                .chain(entries.iter())
+                .flatten()
+                .any(|e| matches!(e.handle(), KernelHandle::DisplaySurface(_)));
         Self {
             standard,
             entries,
@@ -248,6 +255,7 @@ impl Clone for HandleTable {
             kmem: None,
             occupied_count,
             lowest_free_hint,
+            may_have_display_surface,
         }
     }
 }
@@ -271,6 +279,9 @@ impl HandleTable {
     pub fn replace_standard_entry(&mut self, slot: usize, entry: HandleEntry) -> Option<HandleEntry> {
         if slot >= FIRST_DYNAMIC_FD as usize {
             return None;
+        }
+        if matches!(entry.handle(), KernelHandle::DisplaySurface(_)) {
+            self.may_have_display_surface = true;
         }
         let prev = self.standard[slot].replace(entry);
         if prev.is_none() {
@@ -306,6 +317,7 @@ impl HandleTable {
             kmem: None,
             occupied_count: FIRST_DYNAMIC_FD as usize,
             lowest_free_hint: FIRST_DYNAMIC_FD as u64,
+            may_have_display_surface: false,
         }
     }
 
@@ -408,6 +420,9 @@ impl HandleTable {
         let Some(slot) = self.find_slot_min(min_fd) else {
             return Err(entry);
         };
+        if matches!(entry.handle(), KernelHandle::DisplaySurface(_)) {
+            self.may_have_display_surface = true;
+        }
         let fd = match slot {
             FreeSlot::Standard(index) => {
                 self.standard[index] = Some(entry);
@@ -489,11 +504,14 @@ impl HandleTable {
     }
 
     pub fn get_entry_mut(&mut self, fd: u64) -> Option<&mut HandleEntry> {
-        if let Some(index) = standard_index(fd) {
-            return self.standard.get_mut(index)?.as_mut();
-        }
-        let index = dynamic_index(fd)?;
-        self.entries.get_mut(index)?.as_mut()
+        let entry = if let Some(index) = standard_index(fd) {
+            self.standard.get_mut(index)?.as_mut()?
+        } else {
+            let index = dynamic_index(fd)?;
+            self.entries.get_mut(index)?.as_mut()?
+        };
+        self.may_have_display_surface = true;
+        Some(entry)
     }
 
     pub fn is_reserved(&self, fd: u64) -> bool {
@@ -722,10 +740,14 @@ impl HandleTable {
         }
         for (fd, transferred) in slots.iter().copied().zip(entries) {
             self.reserved.remove(&fd);
+            let entry = transferred.into_entry();
+            if matches!(entry.handle(), KernelHandle::DisplaySurface(_)) {
+                self.may_have_display_surface = true;
+            }
             if let Some(index) = standard_index(fd) {
-                self.standard[index] = Some(transferred.into_entry());
+                self.standard[index] = Some(entry);
             } else if let Some(index) = dynamic_index(fd) {
-                self.entries[index] = Some(transferred.into_entry());
+                self.entries[index] = Some(entry);
             } else {
                 panic!("user::handles::table: invalid validated descriptor reservation fd={fd}");
             }
@@ -735,6 +757,9 @@ impl HandleTable {
     }
 
     pub fn display_surface_count(&self) -> usize {
+        if !self.may_have_display_surface {
+            return 0;
+        }
         self.standard
             .iter()
             .chain(self.entries.iter())
@@ -968,6 +993,9 @@ impl HandleTable {
         if !acquire_entry_descriptor_reference(&entry) {
             return None;
         }
+        if matches!(entry.handle(), KernelHandle::DisplaySurface(_)) {
+            self.may_have_display_surface = true;
+        }
         if let Some(index) = standard_index(new_fd) {
             let replaced = self.standard[index].replace(entry);
             if replaced.is_none() {
@@ -1033,9 +1061,10 @@ impl HandleTable {
     /// Clears surface mappings completely contained within `[start, end)` in
     /// one pass without allocating a temporary vector.
     pub fn clear_covered_surface_mappings(&mut self, start: u64, end: u64) {
-        if start >= end {
+        if start >= end || !self.may_have_display_surface {
             return;
         }
+        let mut saw_surface = false;
         for entry in self.standard.iter_mut().chain(self.entries.iter_mut()) {
             let Some(entry) = entry.as_mut() else {
                 continue;
@@ -1043,6 +1072,7 @@ impl HandleTable {
             let KernelHandle::DisplaySurface(surface) = entry.handle_mut() else {
                 continue;
             };
+            saw_surface = true;
             let Some(region) = surface.mapped_region() else {
                 continue;
             };
@@ -1052,11 +1082,14 @@ impl HandleTable {
                 surface.clear_mapping();
             }
         }
+        if !saw_surface {
+            self.may_have_display_surface = false;
+        }
     }
 
     pub fn surface_overlap_segments(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         let mut segments = Vec::new();
-        if start >= end {
+        if start >= end || !self.may_have_display_surface {
             return segments;
         }
 

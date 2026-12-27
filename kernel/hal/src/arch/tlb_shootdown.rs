@@ -471,6 +471,7 @@ fn acquire_space(root: u64) -> (Hold, bool) {
         );
         let restore_interrupts = interrupts::are_enabled();
         let mut deadline = super::clock::SpinDeadline::start();
+        let mut backoff = 1_u32;
         loop {
             if restore_interrupts {
                 interrupts::disable();
@@ -486,12 +487,18 @@ fn acquire_space(root: u64) -> (Hold, bool) {
                 interrupts::enable();
             }
             // A caller that entered with interrupts off cannot take the IPI,
-            // so it answers its own requests here instead.
-            service_requests();
+            // so it answers its own requests here instead. When interrupts are
+            // enabled, skip `without_interrupts` unless a request is pending.
+            if !restore_interrupts || PENDING[current_cpu_index()].load(Ordering::Relaxed) != 0 {
+                service_requests();
+            }
             if deadline.elapsed_nanos() >= PROTOCOL_ACQUIRE_TIMEOUT_NS {
                 panic!("TLB invariant: protocol lock acquisition timed out");
             }
-            spin_loop();
+            for _ in 0..backoff {
+                spin_loop();
+            }
+            backoff = (backoff << 1).min(64);
         }
     }
     #[cfg(not(rustos_boot_image))]

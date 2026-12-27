@@ -264,20 +264,27 @@ impl ProcessTable {
         false
     }
 
+    fn live_member_counts(&self, job: u32) -> (u64, u64) {
+        let mut own = 0_u64;
+        let mut subtree = 0_u64;
+        for object in self.slots.iter().filter_map(|slot| slot.object.as_deref()) {
+            if object.exiting {
+                continue;
+            }
+            let member = object.job.index;
+            if member == job {
+                own += 1;
+                subtree += 1;
+            } else if self.job_contains(job, member) {
+                subtree += 1;
+            }
+        }
+        (own, subtree)
+    }
+
     fn live_member_count(&self, job: u32, subtree: bool) -> u64 {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.object.as_deref())
-            .filter(|object| !object.exiting)
-            .filter(|object| {
-                let member = object.job.index;
-                if subtree {
-                    self.job_contains(job, member)
-                } else {
-                    member == job
-                }
-            })
-            .count() as u64
+        let (own, sub) = self.live_member_counts(job);
+        if subtree { sub } else { own }
     }
 
     /// Any process object still naming `job`, exiting or not. A slot may be
@@ -546,13 +553,14 @@ fn job_create_child_inner(parent: JobId, requested: Option<ExecMemoryPolicy>) ->
 pub fn job_info(id: JobId) -> Result<JobInfo, JobError> {
     let table = PROCESS_TABLE.lock();
     let slot = *table.job_slot(id).ok_or(JobError::Stale)?;
+    let (processes, subtree_processes) = table.live_member_counts(id.index);
     Ok(JobInfo {
         id,
         parent: (slot.parent != NO_PARENT).then(|| table.job_id_of(slot.parent)),
         depth: slot.depth,
         state: slot.state,
-        processes: table.live_member_count(id.index, false),
-        subtree_processes: table.live_member_count(id.index, true),
+        processes,
+        subtree_processes,
         children: table.child_count(id.index),
         kills: slot.kills,
         limits: JobLimits {

@@ -5,6 +5,40 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## Syz-PerfFuzz Implementation, `MAP_SHARED|MAP_ANONYMOUS` Fix & 4 Kernel Optimizations — 2026-12-27 (unsealed, no commit)
+
+- **Syz-PerfFuzz (`build/syzkaller/executor/executor.cc`, `build/syzkaller/round10-perffuzz.cfg`, opt-in via `RUSTOS_PERFFUZZ=1` or `/partitions/C/apps/syzexec/perffuzz.on`):**
+  - Added PerfFuzz-style per-PC hit-count feedback (`kPerfFuzzHitBase = 0x0000_0050_0000_0000`, 2 MiB span / 32 KB in `CoverFilter`) and SlowFuzz-style per-syscall `rdtsc` latency-bucket feedback (`kPerfFuzzLatencyBase = 0x0000_0050_0020_0000`, 4 MiB span / 64 KB in `CoverFilter`, skipping pure sleep/wait calls), plus rate-limited `perffuzz-slow`/`perffuzz-hot` diagnostics via `SYS_RUSTOS_DEBUG_PRINT` (`0x5255_0001`).
+  - Rebuilt `build/syzkaller/bin/linux_amd64/syz-executor` (5,080,336 B) and installed into `build/syzkaller/rustos-syz.img` (`C:/apps/syzexec/`).
+- **Bug found by `round10-boot1` (`shared=0`) & fixed (`MAP_SHARED | MAP_ANONYMOUS`):**
+  - `kernel/compat/src/user/syscall/linux/{mm_direct_ops.rs,mm_broker_ops.rs,mm_broker_ops/mapping_ops.rs}`: `classify_mmap_plan` previously rejected `(true, true, None)` with `EINVAL`. Added `MmapPlan::AnonShared` backed by an anonymous `MemfdHandle` charged to `current_user_job_charge_group()` + unit test `classify_mmap_plan_accepts_anonymous_shared`. Verified live in `round10-boot2` (`perffuzz-init enabled=1 tsc_per_us=3991 shared=1 errno=0`).
+- **4 kernel optimizations driven by `round10-boot2` symbolization (779 slow / 574 hot lines):**
+  1. `kernel/ps/src/user/handles/table.rs`: added `may_have_display_surface: bool` (conservatively armed on `DisplaySurface` insert or `get_entry_mut`, self-cleared on empty scan) to bypass full-fd-table scans in `surface_overlap_segments`/`clear_covered_surface_mappings`/`display_surface_count` on every `mmap`/`munmap`/`mprotect`.
+  2. `kernel/ps/src/multitask/process_table/jobs.rs`: replaced double full-table `live_member_count` scans in `job_info()` (`execve` hot spot) with single-pass `live_member_counts` and direct-member short-circuit before `job_contains`.
+  3. `kernel/hal/src/arch/tlb_shootdown.rs`: added exponential `spin_loop()` backoff (`1..=64`) in `acquire_space()` and skipped `without_interrupts`/`service_requests()` when interrupts are enabled and `PENDING[cpu] == 0`.
+  4. `kernel/ps/src/multitask/cpu_local.rs`: bounded `slot_has_remote_owner()` by `ADMITTED_CPU_BOUND` (matching `task_execution_owner`).
+- **Verified:**
+  - `cargo test -p kernel-compat -- mm_`: **46/46 passed**.
+  - `cargo test -p kernel-ps -- surface_overlap` / `jobs::tests` / `cpu_local::tests` (7/7) and `cargo test -p kernel-hal -- tlb_shootdown` (10/10): **passed**.
+  - `round10-boot1` (180 s, full scope): `coverage=16,992`, `corpus=837`, `exec=8,124 (42–79/s)`, 0 panics/VMM stderr.
+  - `round10-boot2` (180 s, `shared=1`): `coverage=15,913`, `corpus=844`, `exec=10,129 (53–77/s)`, 0 panics/VMM stderr, `terminal_ms=292`, `perffuzz-slow=779`, `perffuzz-hot=574`.
+  - `round10-boot3` (180 s post-optimization): `coverage=15,787`, `corpus=842`, `exec=7,751 (40–71/s)`, 0 panics/VMM stderr, `terminal_ms=292`; `HandleTable::surface_overlap_segments` and `clear_covered_surface_mappings` dropped out of top 15 hot functions; top remaining spikes noted below.
+- **Open next-round hotspots (observed in `round10-boot3`):**
+  - `cpu_local::scan_task_execution_owner` (710 `top=` hits, called inside retry loop at `wake_publication.rs:557`).
+  - `PhysAllocatorState::spin_lean`, `ProcessTable::spin_lean`, `IdentityWriter::spin_lean`, `SlotState::spin_lean`.
+  - `clone_user_space_cow_after_demote` (848 ms max on giant fuzzer-mapped `syz_clone`).
+  - `formal/verify-all.sh --profile pr` remains unsealed; `diskbench errno=11` from earlier refresh remains open.
+
+## Zero-Copy Docs/TLA+ Sync, Display Partial Damage & Full Linux Benchmark Refresh — 2026-12-27 (unsealed, no commit)
+
+- **Fresh Linux-vs-RustOS benchmark report:** [os-vs-linux-2026-12-27.md](performance/os-vs-linux-2026-12-27.md) (raw logs in `build/verify/bench-2026-12-27/`; reusable Linux comparator moved to `build/linux-bench/{bzImage,seed.img}`).
+- **Display/tetr.io stutter optimizations:** enabled `EGL_EXT_buffer_age` + `scene_delta()` (with external DMA-BUF `source_index != 0` always damaged; `repair_pixels 5,184,000 -> 9,991`, `render_us 520-660 µs`), adaptive `4 ms` active missed-doorbell rescan + `in_fence_wait_us`/`out_fence_wait_us` phase logging, and Cloud Hypervisor `SUBMIT_3D` `submit_scratch` reuse + `250/500 µs` fallback `sync_fence_timer`. Verified with `--min-ui-fps 50` (66.7 FPS locked), `--app-dmabuf-probe --app-dmabuf-virtio-gpu` (`virtio-direct`), and `round9` syzkaller (180 s, 6,374 execs, coverage 10,335, 0 crashes, 0-byte VMM stderr).
+- **Fixed `tools/bench/run-perf-gap.sh`:** symlinked `build/artifacts/cloud-hypervisor` into `$out/runtime/artifacts/` so `xtask` finds the VMM when `BUILD_DIR="$out/runtime"`.
+- **Open defects discovered during refresh:**
+  - `diskbench: FAIL stage=read errno=11` (`EAGAIN`) occurred in `small-copy` on `rustos-1` (1-vCPU CH 55.0); needs root-cause investigation.
+  - `qemu-system-x86_64` 11.1.4 + `-machine q35` produced zero serial output for both `dvm.bzImage` and `sweep1220/bzImage`; CH 55.0 completed `diskbench` Linux in 0.44 s.
+- **Cleanup:** removed old `build/verify/*` scratch artifacts (~37 GiB) and unreferenced dated docs (`docs/ai/performance/os-vs-linux-2026-12-16.md`, `docs/benchmarks/{daytime-2026-12-19,gpu-virt-2026-12-20,gui-latency-2026-12-20,kvm-16vcpu-2026-12-19,netd-socket-lifecycle-2026-12-20,overnight-2026-12-19,perf-wave-2026-12-20,sweep-2026-12-20}.md`). Kept `docs/benchmarks/{README.md,ipc-baseline.txt,core-path-bundle.md,core-paths-progress.md,cow-2026-12-20.md}` (referenced/bound).
+
 ## Zero-Copy Docs/TLA+ Sync & Syzkaller `round8`/`round8b` (`dvm_gpu_rpc` Fix) — 2026-12-26 (unsealed, no commit)
 
 - **Docs & TLA+ synced to direct-DMA-BUF-only (`DISPLAY_RELAY_SCHEMA=3`, `virtual-direct`):**

@@ -219,6 +219,11 @@ fn broker_tmpfs_exec_snapshot(args: &RustosMmBrokerArgs) -> Result<(), i64> {
     Ok(())
 }
 
+pub(super) fn execute_mm_map_anon_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
+    mapping_ops::map_anon_shared_memfd(args, t)?;
+    lock_new_mapping_for_mlockall(args, t)
+}
+
 pub(super) fn execute_mm_broker_op(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
     let outcome = match args.op {
         MM_BROKER_OP_QUERY_LAYOUT => broker_query_layout(args, t),

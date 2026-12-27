@@ -245,11 +245,34 @@ pub(super) fn broker_map_file_private(args: &RustosMmBrokerArgs, t: MmTarget) ->
 }
 
 pub(super) fn broker_map_memfd_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
+    let writable = args.prot & linux_abi::PROT_WRITE != 0;
+    let (memfd, may_write) = memfd_source_with_may_write(t, args.fd, writable)?;
+    map_memfd_handle_shared(args, t, &memfd, may_write)
+}
+
+/// Maps a freshly created anonymous `MemfdHandle` with `MAP_SHARED | MAP_ANONYMOUS`
+/// semantics so subsequent `fork`/`clone` callers share the exact same frames.
+pub(super) fn map_anon_shared_memfd(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<(), i64> {
+    let len = checked_len(args.len)?;
+    let memfd = multitask::MemfdHandle::new(
+        alloc::string::String::from("anon_shared"),
+        false,
+        multitask::current_user_job_charge_group(),
+    );
+    memfd.truncate(len).map_err(memfd_error_to_errno)?;
+    map_memfd_handle_shared(args, t, &memfd, true)
+}
+
+fn map_memfd_handle_shared(
+    args: &RustosMmBrokerArgs,
+    t: MmTarget,
+    memfd: &multitask::MemfdHandle,
+    may_write: bool,
+) -> Result<(), i64> {
     let len = checked_len(args.len)?;
     let start = checked_page_addr(args.addr)?;
     let mapping_end = checked_mapping_end(start, page_count(len)?)?;
     let writable = args.prot & linux_abi::PROT_WRITE != 0;
-    let (memfd, may_write) = memfd_source_with_may_write(t, args.fd, writable)?;
     let offset = usize::try_from(args.offset).map_err(|_| LINUX_EINVAL)?;
     let page_flags = protection_to_page_flags(args.prot)?;
 

@@ -581,11 +581,13 @@ pub(super) fn task_execution_owner(slot: usize) -> Option<TaskExecutionOwner> {
 }
 
 fn slot_has_remote_owner(logical_index: usize, slot: usize) -> bool {
+    // ORDERING: Acquire pairs with the bound raise that precedes an admission.
+    let bound = ADMITTED_CPU_BOUND.load(Ordering::Acquire).min(MAX_TRACKED_CPUS);
     slot_has_owner_in(
-        &CURRENT_TASK_SLOTS,
-        &CURRENT_TASK_ACTIVE,
-        &TRANSITION_FROM_SLOTS,
-        &TRANSITION_ACTIVE,
+        &CURRENT_TASK_SLOTS[..bound],
+        &CURRENT_TASK_ACTIVE[..bound],
+        &TRANSITION_FROM_SLOTS[..bound],
+        &TRANSITION_ACTIVE[..bound],
         logical_index,
         slot,
     )

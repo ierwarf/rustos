@@ -154,7 +154,8 @@ if [[ -n "${PERF_GAP_RUSTOS_PRESSURE:-}" ]]; then
     pressure=(--host-cpu-pressure "$PERF_GAP_RUSTOS_PRESSURE")
 fi
 [[ "$out" = "$root"/build/* && ! -e "$out" && "$runs" =~ ^[1-9][0-9]*$ && "$n" =~ ^[1-9][0-9]*$ ]]
-mkdir -p "$out/data" "$out/fat-helper" "$out/runtime/kvm"
+mkdir -p "$out/data" "$out/fat-helper" "$out/runtime/kvm" "$out/runtime/artifacts"
+ln -sfn "$root/build/artifacts/cloud-hypervisor" "$out/runtime/artifacts/cloud-hypervisor"
 app="$out/data/apps/perfmore"
 if [[ "$probe" == netd-poll-batch ]]; then
     cp -a "$images/data-image/." "$out/data/"

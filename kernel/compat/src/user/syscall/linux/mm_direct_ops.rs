@@ -157,6 +157,7 @@ enum MmapFdKind {
 enum MmapPlan {
     Reserved,
     Anonymous,
+    AnonShared,
     FilePrivate,
     FileShared,
     MemfdShared,
@@ -196,8 +197,9 @@ fn classify_mmap_plan(
     fd_kind: Option<MmapFdKind>,
 ) -> Result<MmapPlan, i64> {
     match (anonymous, shared, fd_kind) {
-        (true, false, None) if prot_none => Ok(MmapPlan::Reserved),
+        (true, _, None) if prot_none => Ok(MmapPlan::Reserved),
         (true, false, None) => Ok(MmapPlan::Anonymous),
+        (true, true, None) => Ok(MmapPlan::AnonShared),
         (false, false, Some(MmapFdKind::File)) => Ok(MmapPlan::FilePrivate),
         (false, true, Some(MmapFdKind::File)) => Ok(MmapPlan::FileShared),
         (false, false, Some(MmapFdKind::Memfd)) if !writable => Ok(MmapPlan::MemfdShared),
@@ -616,6 +618,7 @@ pub(super) fn direct_mmap(
     let (op, kind) = match plan {
         MmapPlan::Reserved => (0_u16, UserVmaKind::Reserved),
         MmapPlan::Anonymous => (MM_BROKER_OP_MAP_ANON, UserVmaKind::Anonymous),
+        MmapPlan::AnonShared => (MM_BROKER_OP_MAP_MEMFD_SHARED, UserVmaKind::MemfdShared),
         MmapPlan::FilePrivate => (MM_BROKER_OP_MAP_FILE_PRIVATE, UserVmaKind::FilePrivate),
         MmapPlan::FileShared => (MM_BROKER_OP_MAP_FILE_SHARED, UserVmaKind::MemfdShared),
         MmapPlan::MemfdShared => (MM_BROKER_OP_MAP_MEMFD_SHARED, UserVmaKind::MemfdShared),
@@ -700,6 +703,13 @@ pub(super) fn direct_mmap(
             }
         }
         if let Err(errno) = outcome {
+            guard.finish_with(|ps| restore_mmap_next_in(ps, mmap_next));
+            return Err(errno);
+        }
+    } else if plan == MmapPlan::AnonShared {
+        let mut args = broker_args(target, op, addr, map_len, prot, 0, u64::MAX, 0);
+        args.deadline_ns = deadline_ns;
+        if let Err(errno) = super::mm_broker_ops::execute_mm_map_anon_shared(&args, target) {
             guard.finish_with(|ps| restore_mmap_next_in(ps, mmap_next));
             return Err(errno);
         }
@@ -1247,5 +1257,21 @@ mod tests {
         assert_eq!(mprotect_plan(vm.iter(), 4096, 20480, linux_abi::PROT_WRITE).err(), Some(LINUX_EACCES));
         let rwx = linux_abi::PROT_WRITE | linux_abi::PROT_EXEC;
         assert_eq!(mprotect_plan(vm.iter(), 4096, 20480, rwx).err(), Some(LINUX_EACCES));
+    }
+
+    #[test]
+    fn classify_mmap_plan_accepts_anonymous_shared() {
+        assert_eq!(
+            classify_mmap_plan(true, true, false, true, None),
+            Ok(MmapPlan::AnonShared)
+        );
+        assert_eq!(
+            classify_mmap_plan(true, true, true, false, None),
+            Ok(MmapPlan::Reserved)
+        );
+        assert_eq!(
+            classify_mmap_plan(true, false, false, true, None),
+            Ok(MmapPlan::Anonymous)
+        );
     }
 }
