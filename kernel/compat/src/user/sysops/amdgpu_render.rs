@@ -25,21 +25,30 @@
 //! - **Provider restart:** [`pump`] revokes every lease of an older provider
 //!   generation, force-unmaps the applications' mappings, and only then
 //!   publishes `WINDOW_QUIESCENT` for the new generation.
-//! - **Refused, not emulated:** every ioctl other than the subset below,
-//!   `GEM_USERPTR` and command submission included. The worker enforces the
-//!   same whitelist; RustOS never forwards a user pointer.
+//! - **Concurrency:** Fine-grained per-file locking replaces the old global
+//!   `busy: AtomicBool` serializer. `inner` guards only the object table and
+//!   accounting; `ring` guards only the lock-free per-context SPSC ring push /
+//!   completion drain. Blocking waits (`WAIT_CS`, `SYNCOBJ_WAIT`) never stall
+//!   concurrent submissions (`GEM_CREATE`, `VA`, `CS`, `GEM_MMAP`) on the same
+//!   open DRM file.
+//! - **UAPI & USWC:** Admits `GEM_CREATE` (including `CPU_GTT_USWC`),
+//!   `GEM_MMAP`, `GEM_CLOSE`, `CTX`, `VA`, pointer-free `CS`, `WAIT_CS`,
+//!   allowlisted `INFO`, and `SYNCOBJ_{CREATE,DESTROY,WAIT,RESET,SIGNAL}` with
+//!   bounded inline handle-list marshaling (never forwarding user pointers).
+//!   `BO_SHARE` reuses a per-file extent scratch buffer and threads the exact
+//!   `WB`/`WC` cache attribute into `pool_lease` and `kernel-mm`.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use driver_domain_protocol as wire;
-use kernel_io_manager::api::gpu_rpc::{self, GpuRpcError};
+use kernel_io_manager::api::gpu_rpc::{self, CtxInlineIoctl, CtxRing, GpuRpcError};
 use kernel_ps::api::pool_lease::{self, LeaseId, PoolError};
 
 use super::device::DeviceSysopError;
 use super::render_node::{RenderMapTarget, RenderMapping, RenderMappingHold, RenderPolicyGrant};
 use super::usermem;
-use super::virtgpu_render::{Busy, errno, queue_dead_context, rpc_error};
+use super::virtgpu_render::{errno, queue_dead_context_with_ring, rpc_error};
 
 const EIO: i64 = 5;
 const EAGAIN: i64 = 11;
@@ -58,15 +67,34 @@ const MAP_OFFSET_SHIFT: u32 = 28;
 const MAP_OFFSET_MASK: u64 = (1 << MAP_OFFSET_SHIFT) - 1;
 const GEM_CREATE_BYTES: usize = 32;
 const GEM_HANDLE_BYTES: usize = 8;
+const AMDGPU_CTX_BYTES: usize = 16;
+const AMDGPU_GEM_VA_BYTES: usize = 64;
+const AMDGPU_CS_BYTES: usize = 24;
+const AMDGPU_WAIT_CS_BYTES: usize = 32;
+const AMDGPU_INFO_BYTES: usize = 32;
+const SYNCOBJ_CREATE_BYTES: usize = 8;
+const SYNCOBJ_DESTROY_BYTES: usize = 8;
+const SYNCOBJ_WAIT_BYTES: usize = 40;
+const SYNCOBJ_ARRAY_BYTES: usize = 16;
 const MAX_FORWARDED_BYTES: usize = 64;
+const MAX_CACHED_SHARE_BUF: usize = 256 * 1024;
+const MAX_STASHED_REPLIES: usize = wire::DVM_GPU_RPC_CTX_RING_DEPTH as usize;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContextInit {
+    Absent,
+    Creating,
+    Ready,
+}
 
 struct BufferObject {
     bytes: u64,
     lease: Option<LeaseId>,
+    sharing: bool,
 }
 
 struct Inner {
-    context_created: bool,
+    context_init: ContextInit,
     lost: bool,
     faulted: bool,
     provider_generation: Option<u64>,
@@ -74,6 +102,13 @@ struct Inner {
     gpu_bytes: u64,
     visible_bytes: u64,
     objects: BTreeMap<u32, BufferObject>,
+    /// Reusable extent scratch buffer for `BO_SHARE` (avoids per-call alloc).
+    share_buf: Vec<u8>,
+}
+
+struct RingState {
+    ring: Option<CtxRing>,
+    replies: BTreeMap<u64, wire::DvmGpuRpcInlineCompletion>,
 }
 
 impl Inner {
@@ -102,10 +137,13 @@ impl Inner {
 /// Per-open-file render state (see the module documentation).
 pub(crate) struct RenderFile {
     context: u32,
-    busy: AtomicBool,
     inner: nucleus_core::util::lockdep::TrackedSpinLock<
         Inner,
         { nucleus_core::util::lockdep::LockClass::CompatGpuRenderState as u8 },
+    >,
+    ring: nucleus_core::util::lockdep::TrackedSpinLock<
+        RingState,
+        { nucleus_core::util::lockdep::LockClass::CompatGpuRenderProfile as u8 },
     >,
 }
 
@@ -113,9 +151,8 @@ impl RenderFile {
     pub(super) fn new_with_grant(context: u32, grant: RenderPolicyGrant) -> Self {
         Self {
             context,
-            busy: AtomicBool::new(false),
             inner: nucleus_core::util::lockdep::TrackedSpinLock::new(Inner {
-                context_created: false,
+                context_init: ContextInit::Absent,
                 lost: context == 0,
                 faulted: false,
                 provider_generation: None,
@@ -123,6 +160,11 @@ impl RenderFile {
                 gpu_bytes: 0,
                 visible_bytes: 0,
                 objects: BTreeMap::new(),
+                share_buf: Vec::new(),
+            }),
+            ring: nucleus_core::util::lockdep::TrackedSpinLock::new(RingState {
+                ring: None,
+                replies: BTreeMap::new(),
             }),
         }
     }
@@ -130,6 +172,7 @@ impl RenderFile {
 
 impl Drop for RenderFile {
     fn drop(&mut self) {
+        let ctx_ring_slot = self.ring.get_mut().ring.take().map(|ring| ring.slot());
         let inner = self.inner.get_mut();
         {
             // Leaf lock; dropping a file runs under handle-table locks.
@@ -142,7 +185,13 @@ impl Drop for RenderFile {
         }
         inner.gpu_bytes = 0;
         inner.visible_bytes = 0;
-        queue_dead_context(self.context, inner.grant.lease_token, inner.grant.devmgrd_epoch, inner.faulted);
+        queue_dead_context_with_ring(
+            self.context,
+            inner.grant.lease_token,
+            inner.grant.devmgrd_epoch,
+            inner.faulted,
+            ctx_ring_slot,
+        );
     }
 }
 
@@ -179,16 +228,20 @@ pub(super) fn pool_errno(error: PoolError) -> i64 {
         PoolError::Exhausted | PoolError::Holders => ENOMEM,
         PoolError::Range => EINVAL,
         PoolError::Revoked | PoolError::Stale => ESTALE,
-        PoolError::NoWindow | PoolError::WindowChanged | PoolError::Extents(_) | PoolError::Overlap => EIO,
+        PoolError::NoWindow
+        | PoolError::WindowChanged
+        | PoolError::Extents(_)
+        | PoolError::Overlap
+        | PoolError::CacheMismatch => EIO,
     }
 }
 
 /// Handle the native UAPI subset for an already pinned, admitted description.
+/// No coarse per-file serializer is held: waits and submissions run concurrently.
 pub(super) fn ioctl(file: &RenderFile, _process_id: u64, request: u64, arg: u64) -> Result<u64, DeviceSysopError> {
     let Ok(code) = u32::try_from(request) else {
         return Err(errno(ENOTTY));
     };
-    let _operation = Busy::acquire(&file.busy);
     if file.inner.lock().lost && code != wire::DRM_IOCTL_GEM_CLOSE {
         return Err(errno(EIO));
     }
@@ -196,6 +249,19 @@ pub(super) fn ioctl(file: &RenderFile, _process_id: u64, request: u64, arg: u64)
         wire::DRM_IOCTL_GEM_CLOSE => file.gem_close(arg),
         wire::DRM_IOCTL_AMDGPU_GEM_CREATE => file.gem_create(arg),
         wire::DRM_IOCTL_AMDGPU_GEM_MMAP => file.gem_mmap(arg),
+        wire::DRM_IOCTL_AMDGPU_CTX => file.forward_value_ioctl(code, arg, AMDGPU_CTX_BYTES, true),
+        wire::DRM_IOCTL_AMDGPU_GEM_VA => file.amdgpu_gem_va(arg),
+        wire::DRM_IOCTL_AMDGPU_CS => file.amdgpu_cs(arg),
+        wire::DRM_IOCTL_AMDGPU_WAIT_CS => file.forward_value_ioctl(code, arg, AMDGPU_WAIT_CS_BYTES, true),
+        wire::DRM_IOCTL_AMDGPU_INFO => file.amdgpu_info(arg),
+        wire::DRM_IOCTL_SYNCOBJ_CREATE => file.forward_value_ioctl(code, arg, SYNCOBJ_CREATE_BYTES, true),
+        wire::DRM_IOCTL_SYNCOBJ_DESTROY => file.forward_value_ioctl(code, arg, SYNCOBJ_DESTROY_BYTES, true),
+        wire::DRM_IOCTL_SYNCOBJ_WAIT => file.syncobj_wait(arg),
+        wire::DRM_IOCTL_SYNCOBJ_RESET => file.syncobj_array(code, arg),
+        wire::DRM_IOCTL_SYNCOBJ_SIGNAL => file.syncobj_array(code, arg),
+        wire::DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD | wire::DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => {
+            Err(errno(EOPNOTSUPP))
+        }
         code if is_sim_ioctl(code) && gpu_rpc::pool_sim() => file.forward_sim(code, arg),
         _ => Err(errno(ENOTTY)),
     }
@@ -210,6 +276,18 @@ fn is_sim_ioctl(code: u32) -> bool {
             | wire::DVM_GPU_POOL_SIM_IOCTL_RESTART_WORKER
             | wire::DVM_GPU_POOL_SIM_IOCTL_POISON_FREED
             | wire::DVM_GPU_POOL_SIM_IOCTL_FAULT_INJECT
+            | wire::DVM_GPU_POOL_SIM_IOCTL_CACHE_INFO
+    )
+}
+
+fn is_allowed_info_query(query: u32) -> bool {
+    matches!(
+        query,
+        wire::AMDGPU_INFO_ACCEL_WORKING
+            | wire::AMDGPU_INFO_HW_IP_INFO
+            | wire::AMDGPU_INFO_FW_VERSION_QUERY
+            | wire::AMDGPU_INFO_DEV_INFO
+            | wire::AMDGPU_INFO_MEMORY
     )
 }
 
@@ -268,23 +346,377 @@ impl RenderFile {
     }
 
     fn ensure_context(&self) -> Result<(), DeviceSysopError> {
-        if self.inner.lock().context_created {
+        loop {
+            let state = {
+                let mut inner = self.inner.lock();
+                if inner.lost {
+                    return Err(errno(EIO));
+                }
+                match inner.context_init {
+                    ContextInit::Ready => return Ok(()),
+                    ContextInit::Creating => ContextInit::Creating,
+                    ContextInit::Absent => {
+                        inner.context_init = ContextInit::Creating;
+                        ContextInit::Absent
+                    }
+                }
+            };
+            if state == ContextInit::Creating {
+                gpu_rpc::pause();
+                continue;
+            }
+            // Piggyback a lock-free per-context SPSC ring slot on
+            // `OP_CONTEXT_CREATE` (`args[1] = slot + 1`) so native `open()`
+            // completes in one control-ring RPC instead of two. If the DVM
+            // declines or all 64 slots are busy, calls fall back cleanly to
+            // the global ring.
+            let piggyback_slot = gpu_rpc::alloc_ctx_ring_slot();
+            let mut args = [0; 12];
+            args[0] = wire::DVM_GPU_RPC_CONTEXT_NATIVE;
+            if let Some(slot) = piggyback_slot {
+                args[1] = u64::from(slot) + 1;
+            }
+            let created = self.rpc(wire::DVM_GPU_RPC_OP_CONTEXT_CREATE, args, &[], &mut []);
+            let (reply, generation) = match created {
+                Ok(res) => res,
+                Err(error) => {
+                    if let Some(slot) = piggyback_slot {
+                        gpu_rpc::release_ctx_ring_slot(slot);
+                    }
+                    self.inner.lock().context_init = ContextInit::Absent;
+                    return Err(error);
+                }
+            };
+            if let Some(slot) = piggyback_slot {
+                if reply.results[0] != 0
+                    && let Ok(ctx_ring) = gpu_rpc::ctx_ring_from_attach_reply(
+                        slot,
+                        self.context,
+                        generation,
+                        reply.results[0],
+                        reply.results[1],
+                    )
+                {
+                    let mut ring_state = self.ring.lock();
+                    ring_state.replies.clear();
+                    ring_state.ring = Some(ctx_ring);
+                } else if reply.results[0] == 0 {
+                    gpu_rpc::release_ctx_ring_slot(slot);
+                }
+            }
+            self.inner.lock().context_init = ContextInit::Ready;
             return Ok(());
         }
-        let mut args = [0; 12];
-        args[0] = wire::DVM_GPU_RPC_CONTEXT_NATIVE;
-        self.rpc(wire::DVM_GPU_RPC_OP_CONTEXT_CREATE, args, &[], &mut [])?;
-        self.inner.lock().context_created = true;
-        Ok(())
     }
 
-    /// Forward one whitelisted ioctl as its flattened struct.
+    fn take_reply_from_ctx_ring(
+        &self,
+        ticket: u64,
+    ) -> Result<Option<wire::DvmGpuRpcInlineCompletion>, DeviceSysopError> {
+        let mut ring_state = self.ring.lock();
+        if let Some(reply) = ring_state.replies.remove(&ticket) {
+            return Ok(Some(reply));
+        }
+        let RingState { ring, replies } = &mut *ring_state;
+        let Some(ctx_ring) = ring.as_mut() else {
+            return Err(errno(ENODEV));
+        };
+        let mut found = None;
+        let drained = ctx_ring.drain_completions_while(|completion| {
+            if completion.ticket == ticket {
+                found = Some(completion);
+                true
+            } else if replies.len() < MAX_STASHED_REPLIES {
+                replies.insert(completion.ticket, completion);
+                true
+            } else {
+                false
+            }
+        });
+        match drained {
+            Ok(_) => Ok(found),
+            Err(error) => {
+                drop(ring_state);
+                match error {
+                    GpuRpcError::Unavailable => self.lose(false),
+                    GpuRpcError::Protocol | GpuRpcError::Timeout => self.lose(true),
+                    _ => {}
+                }
+                Err(rpc_error(error))
+            }
+        }
+    }
+
+    /// Execute one inline `DRM_IOCTL` over the context's lock-free SPSC ring
+    /// (bypassing global `STATE.lock()` and 1 MiB heap slot allocation).
+    /// Returns `Ok(None)` when no context ring is attached.
+    fn try_drm_ioctl_ctx_ring(
+        &self,
+        code: u32,
+        payload: &[u8],
+        response: &mut [u8],
+    ) -> Result<Option<usize>, DeviceSysopError> {
+        if payload.len() > wire::DVM_GPU_RPC_INLINE_REQ_MAX_BYTES
+            || response.len() > wire::DVM_GPU_RPC_INLINE_CMP_MAX_BYTES
+        {
+            return Ok(None);
+        }
+        let ticket = loop {
+            let submitted = {
+                let mut ring_state = self.ring.lock();
+                let Some(ctx_ring) = ring_state.ring.as_mut() else {
+                    return Ok(None);
+                };
+                if !ctx_ring.is_active() {
+                    return Ok(None);
+                }
+                let mut tickets = [0u64; 1];
+                match ctx_ring.submit_inline_batch(
+                    &[CtxInlineIoctl {
+                        cmd: code,
+                        payload,
+                        response_capacity: response.len() as u32,
+                    }],
+                    &mut tickets,
+                    gpu_rpc::ring_doorbell_lockfree,
+                ) {
+                    Ok(1) => Ok(Some(tickets[0])),
+                    Ok(_) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            };
+            match submitted {
+                Ok(Some(ticket)) => break ticket,
+                Ok(None) => {
+                    // Drain any completions that freed ring space, then yield.
+                    let _ = self.take_reply_from_ctx_ring(0);
+                    gpu_rpc::wait_ctx_ring_slice(|| {
+                        let ring_state = self.ring.lock();
+                        ring_state
+                            .ring
+                            .as_ref()
+                            .is_none_or(|r| !r.is_active() || r.free_space().unwrap_or(1) > 0)
+                    });
+                }
+                Err(GpuRpcError::Unavailable) => return Ok(None),
+                Err(err) => {
+                    self.lose(matches!(err, GpuRpcError::Protocol | GpuRpcError::Timeout));
+                    return Err(rpc_error(err));
+                }
+            }
+        };
+
+        // Adaptive spin before parking on the shared IRQ wake epoch.
+        // The wakeup predicate must never discard a matching completion:
+        // store it in `reply_cell` so the caller observes it on return.
+        let poll_start = crate::arch::rtc::monotonic_nanos();
+        let deadline_ns = poll_start.saturating_add(30_000_000_000);
+        let poll_deadline_ns = poll_start.saturating_add(gpu_rpc::rpc_poll_budget_ns());
+        let reply = {
+            let mut got = self.take_reply_from_ctx_ring(ticket)?;
+            if got.is_none() {
+                let mut spin_iter = 0u32;
+                let mut now_ns = poll_start;
+                while now_ns < poll_deadline_ns {
+                    for _ in 0..16 {
+                        core::hint::spin_loop();
+                    }
+                    got = self.take_reply_from_ctx_ring(ticket)?;
+                    spin_iter = spin_iter.wrapping_add(1);
+                    if got.is_some() {
+                        if spin_iter & 7 != 0 {
+                            now_ns = crate::arch::rtc::monotonic_nanos();
+                        }
+                        gpu_rpc::record_rpc_poll_hit(now_ns.saturating_sub(poll_start));
+                        break;
+                    }
+                    if spin_iter & 7 == 0 {
+                        now_ns = crate::arch::rtc::monotonic_nanos();
+                    }
+                }
+            }
+            if got.is_none() {
+                gpu_rpc::record_rpc_poll_miss();
+            }
+            let reply_cell: core::cell::Cell<
+                Option<Result<wire::DvmGpuRpcInlineCompletion, DeviceSysopError>>,
+            > = core::cell::Cell::new(None);
+            while got.is_none() {
+                if self.inner.lock().lost {
+                    return Err(errno(EIO));
+                }
+                if self.ring.lock().ring.as_ref().is_none_or(|r| !r.is_active()) {
+                    return Err(errno(EIO));
+                }
+                if crate::arch::rtc::monotonic_nanos() >= deadline_ns {
+                    self.lose(true);
+                    return Err(rpc_error(GpuRpcError::Timeout));
+                }
+                gpu_rpc::wait_ctx_ring_slice(|| {
+                    if let Some(done) = reply_cell.take() {
+                        reply_cell.set(Some(done));
+                        return true;
+                    }
+                    if self.inner.lock().lost {
+                        reply_cell.set(Some(Err(errno(EIO))));
+                        return true;
+                    }
+                    if crate::arch::rtc::monotonic_nanos() >= deadline_ns {
+                        reply_cell.set(Some(Err(rpc_error(GpuRpcError::Timeout))));
+                        return true;
+                    }
+                    match self.take_reply_from_ctx_ring(ticket) {
+                        Ok(Some(done)) => {
+                            reply_cell.set(Some(Ok(done)));
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            reply_cell.set(Some(Err(err)));
+                            true
+                        }
+                    }
+                });
+                if let Some(done) = reply_cell.take() {
+                    got = Some(done?);
+                } else {
+                    got = self.take_reply_from_ctx_ring(ticket)?;
+                }
+            }
+            got.unwrap()
+        };
+        if reply.status != wire::DVM_GPU_RPC_STATUS_OK {
+            return Err(errno(i64::from(reply.status).saturating_abs()));
+        }
+        let produced = (reply.payload_bytes as usize).min(response.len());
+        response[..produced].copy_from_slice(&reply.inline_data[..produced]);
+        Ok(Some(produced))
+    }
+
+    /// Forward one whitelisted ioctl as its flattened struct. Uses the
+    /// lock-free per-context SPSC inline ring whenever attached and in bounds.
     fn drm_ioctl(&self, code: u32, payload: &[u8], response: &mut [u8]) -> Result<usize, DeviceSysopError> {
         self.ensure_context()?;
+        if let Some(produced) = self.try_drm_ioctl_ctx_ring(code, payload, response)? {
+            return Ok(produced);
+        }
         let mut args = [0; 12];
         args[0] = u64::from(code);
         let (reply, _) = self.rpc(wire::DVM_GPU_RPC_OP_DRM_IOCTL, args, payload, response)?;
         Ok(reply.payload_bytes.min(response.len()))
+    }
+
+    fn forward_value_ioctl(
+        &self,
+        code: u32,
+        arg: u64,
+        size: usize,
+        has_reply: bool,
+    ) -> Result<u64, DeviceSysopError> {
+        let mut input = [0u8; MAX_FORWARDED_BYTES];
+        read_user_bytes(arg, &mut input[..size])?;
+        if has_reply {
+            let mut output = [0u8; MAX_FORWARDED_BYTES];
+            let produced = self.drm_ioctl(code, &input[..size], &mut output[..size])?;
+            write_user_bytes(arg, &output[..produced])?;
+        } else {
+            let _ = self.drm_ioctl(code, &input[..size], &mut [])?;
+        }
+        Ok(0)
+    }
+
+    /// `AMDGPU_GEM_VA`: rejects non-zero user pointer arrays (`input_fence_syncobj_handles`).
+    fn amdgpu_gem_va(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_GEM_VA_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let num_handles = u32::from_le_bytes(raw[52..56].try_into().unwrap());
+        let handles_ptr = u64::from_le_bytes(raw[56..64].try_into().unwrap());
+        if num_handles != 0 || handles_ptr != 0 {
+            return Err(errno(EINVAL));
+        }
+        let _ = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_GEM_VA, &raw, &mut [])?;
+        Ok(0)
+    }
+
+    /// `AMDGPU_CS`: only pointer-free (`num_chunks == 0 && chunks == 0`)
+    /// submissions are admitted here; non-zero user pointers are refused.
+    fn amdgpu_cs(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_CS_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let num_chunks = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let chunks_ptr = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        if num_chunks != 0 || chunks_ptr != 0 {
+            return Err(errno(EINVAL));
+        }
+        let mut out = [0u8; AMDGPU_CS_BYTES];
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_CS, &raw, &mut out)?;
+        write_user_bytes(arg, &out[..produced])?;
+        Ok(0)
+    }
+
+    /// `AMDGPU_INFO`: allowlists non-register queries, zeroes `return_pointer`
+    /// on the wire, and copies the bounded DVM response back to user memory.
+    fn amdgpu_info(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_INFO_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let return_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let return_size = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let query = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        if !is_allowed_info_query(query) {
+            return Err(errno(EOPNOTSUPP));
+        }
+        if return_ptr == 0 || return_size == 0 || return_size > wire::DVM_GPU_POOL_MAX_INLINE_INFO_BYTES {
+            return Err(errno(EINVAL));
+        }
+        raw[0..8].fill(0);
+        let mut out = [0u8; wire::DVM_GPU_POOL_MAX_INLINE_INFO_BYTES];
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_INFO, &raw, &mut out[..return_size])?;
+        write_user_bytes(return_ptr, &out[..produced])?;
+        Ok(0)
+    }
+
+    /// `SYNCOBJ_WAIT`: packs the caller's `u32` handle array inline right
+    /// after the 40-byte header with `handles = 0` on the wire.
+    fn syncobj_wait(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; SYNCOBJ_WAIT_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let handles_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let count = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+        if count == 0 || count > wire::DVM_GPU_POOL_MAX_SYNCOBJ_WAIT_HANDLES || handles_ptr == 0 {
+            return Err(errno(EINVAL));
+        }
+        let handle_bytes = count * 4;
+        let mut wire_req = [0u8; wire::DVM_GPU_RPC_INLINE_REQ_MAX_BYTES];
+        wire_req[..SYNCOBJ_WAIT_BYTES].copy_from_slice(&raw);
+        wire_req[0..8].fill(0);
+        read_user_bytes(handles_ptr, &mut wire_req[SYNCOBJ_WAIT_BYTES..SYNCOBJ_WAIT_BYTES + handle_bytes])?;
+        let mut out = [0u8; SYNCOBJ_WAIT_BYTES];
+        let produced = self.drm_ioctl(
+            wire::DRM_IOCTL_SYNCOBJ_WAIT,
+            &wire_req[..SYNCOBJ_WAIT_BYTES + handle_bytes],
+            &mut out,
+        )?;
+        write_user_bytes(arg, &out[..produced])?;
+        Ok(0)
+    }
+
+    /// `SYNCOBJ_RESET` / `SYNCOBJ_SIGNAL`: packs the caller's `u32` handle
+    /// array inline after the 16-byte header with `handles = 0` on the wire.
+    fn syncobj_array(&self, code: u32, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; SYNCOBJ_ARRAY_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let handles_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        if count == 0 || count > wire::DVM_GPU_POOL_MAX_SYNCOBJ_ARRAY_HANDLES || handles_ptr == 0 {
+            return Err(errno(EINVAL));
+        }
+        let handle_bytes = count * 4;
+        let mut wire_req = [0u8; wire::DVM_GPU_RPC_INLINE_REQ_MAX_BYTES];
+        wire_req[..SYNCOBJ_ARRAY_BYTES].copy_from_slice(&raw);
+        wire_req[0..8].fill(0);
+        read_user_bytes(handles_ptr, &mut wire_req[SYNCOBJ_ARRAY_BYTES..SYNCOBJ_ARRAY_BYTES + handle_bytes])?;
+        let _ = self.drm_ioctl(code, &wire_req[..SYNCOBJ_ARRAY_BYTES + handle_bytes], &mut [])?;
+        Ok(0)
     }
 
     fn gem_create(&self, arg: u64) -> Result<u64, DeviceSysopError> {
@@ -332,7 +764,7 @@ impl RenderFile {
         };
         {
             let mut inner = self.inner.lock();
-            if inner.objects.insert(handle, BufferObject { bytes, lease: None }).is_some() {
+            if inner.objects.insert(handle, BufferObject { bytes, lease: None, sharing: false }).is_some() {
                 // The DVM reported a handle that is already live: a provider
                 // bug, and the earlier object's accounting is now ambiguous.
                 inner.lost = true;
@@ -351,19 +783,32 @@ impl RenderFile {
             .and_then(|s| s.try_into().ok())
             .ok_or(errno(EINVAL))?;
         let handle = u32::from_le_bytes(handle_bytes);
-        let (bytes, shared) = {
-            let inner = self.inner.lock();
-            let object = inner.objects.get(&handle).ok_or(errno(EINVAL))?;
-            (object.bytes, object.lease.is_some())
+        let (bytes, already_shared) = loop {
+            let mut inner = self.inner.lock();
+            let object = inner.objects.get_mut(&handle).ok_or(errno(EINVAL))?;
+            if object.lease.is_some() {
+                break (object.bytes, true);
+            }
+            if !object.sharing {
+                object.sharing = true;
+                break (object.bytes, false);
+            }
+            drop(inner);
+            gpu_rpc::pause();
         };
-        if !shared {
-            self.share(handle, bytes)?;
+        if !already_shared {
+            let share_result = self.share(handle, bytes);
+            if let Some(object) = self.inner.lock().objects.get_mut(&handle) {
+                object.sharing = false;
+            }
+            share_result?;
         }
         write_user_bytes(arg, &(u64::from(handle) << MAP_OFFSET_SHIFT).to_le_bytes())?;
         Ok(0)
     }
 
     /// `BO_SHARE`: the only step that makes DVM memory visible to RustOS.
+    /// Reuses a per-file extent buffer and accepts both `WB` and `WC` (`USWC`).
     fn share(&self, handle: u32, bytes: u64) -> Result<(), DeviceSysopError> {
         self.ensure_context()?;
         self.inner.lock().admit_visible(bytes)?;
@@ -372,47 +817,61 @@ impl RenderFile {
             inner.visible_bytes = inner.visible_bytes.saturating_sub(bytes);
         };
         let extents_capacity = (bytes / PAGE).min(wire::DVM_GPU_POOL_MAX_EXTENTS as u64) as usize * wire::DVM_GPU_POOL_EXTENT_BYTES;
-        let mut response = Vec::new();
-        if response.try_reserve_exact(extents_capacity).is_err() {
-            refund(self);
-            return Err(errno(ENOMEM));
+        let mut response = core::mem::take(&mut self.inner.lock().share_buf);
+        if response.len() < extents_capacity {
+            if response.try_reserve_exact(extents_capacity - response.len()).is_err() {
+                refund(self);
+                return Err(errno(ENOMEM));
+            }
+            response.resize(extents_capacity, 0);
         }
-        response.resize(extents_capacity, 0);
+        let return_buf = |file: &Self, mut buf: Vec<u8>| {
+            if buf.capacity() <= MAX_CACHED_SHARE_BUF {
+                let mut inner = file.inner.lock();
+                if inner.share_buf.capacity() < buf.capacity() {
+                    buf.truncate(buf.len());
+                    inner.share_buf = buf;
+                }
+            }
+        };
         let mut args = [0; 12];
         args[0] = u64::from(handle);
         args[1] = bytes;
-        let (reply, generation) = match self.rpc(wire::DVM_GPU_RPC_OP_BO_SHARE, args, &[], &mut response) {
+        let (reply, generation) = match self.rpc(
+            wire::DVM_GPU_RPC_OP_BO_SHARE,
+            args,
+            &[],
+            &mut response[..extents_capacity],
+        ) {
             Ok(result) => result,
             Err(error) => {
+                return_buf(self, response);
                 refund(self);
                 return Err(error);
             }
         };
         let Some(share) = wire::DvmGpuPoolShareReply::from_results(&reply.results, bytes, reply.payload_bytes) else {
-            // Malformed report: the pin (if any) is undone best-effort and the
-            // provider is held responsible.
             if reply.results[0] != 0 {
                 gpu_rpc::enqueue_pool_unshare(generation, reply.results[0]);
             }
-            // A provider fault, not the client's: refuse this mapping but keep
-            // the file usable and never strike the application for it.
+            return_buf(self, response);
             refund(self);
             return Err(errno(EIO));
         };
-        let claimed = if share.cache != wire::DVM_GPU_POOL_CACHE_WB {
-            // One memory type per physical page: A0v maps WB only.
-            Err(PoolError::Overlap)
-        } else {
-            pool_lease::pool().claim(generation, share.share_id, bytes, &response[..reply.payload_bytes])
-        };
+        let claimed = pool_lease::pool().claim(
+            generation,
+            share.share_id,
+            bytes,
+            share.cache,
+            &response[..reply.payload_bytes],
+        );
+        return_buf(self, response);
         match claimed {
             Ok(lease) => {
                 let mut inner = self.inner.lock();
                 match inner.objects.get_mut(&handle) {
                     Some(object) => object.lease = Some(lease),
                     None => {
-                        // Closed while the call was in flight (impossible under
-                        // the per-file operation lock); release defensively.
                         drop(inner);
                         pool_lease::pool().release(lease);
                         refund(self);
@@ -424,7 +883,7 @@ impl RenderFile {
             Err(error) => {
                 gpu_rpc::enqueue_pool_unshare(generation, share.share_id);
                 refund(self);
-                if matches!(error, PoolError::Extents(_) | PoolError::Overlap | PoolError::NoWindow) {
+                if matches!(error, PoolError::Extents(_) | PoolError::Overlap | PoolError::NoWindow | PoolError::CacheMismatch) {
                     nucleus_core::debug::record_milestone(
                         nucleus_core::debug::LogCategory::Compat,
                         "gpu-pool-share-refused",
@@ -432,6 +891,7 @@ impl RenderFile {
                         match error {
                             PoolError::Extents(_) => 1,
                             PoolError::Overlap => 2,
+                            PoolError::CacheMismatch => 4,
                             _ => 3,
                         },
                     );
@@ -449,7 +909,17 @@ impl RenderFile {
             .and_then(|s| s.try_into().ok())
             .ok_or(errno(EINVAL))?;
         let handle = u32::from_le_bytes(handle_bytes);
-        let known = self.inner.lock().objects.contains_key(&handle);
+        let known = loop {
+            let inner = self.inner.lock();
+            match inner.objects.get(&handle) {
+                None => break false,
+                Some(object) if object.sharing => {
+                    drop(inner);
+                    gpu_rpc::pause();
+                }
+                Some(_) => break true,
+            }
+        };
         if !known {
             nucleus_core::debug::record_milestone(
                 nucleus_core::debug::LogCategory::Compat,
@@ -528,10 +998,15 @@ pub(super) fn map_buffer_object(
         }
         inner.objects.get(&handle).and_then(|object| object.lease).ok_or(EINVAL)?
     };
-    let (frames, hold) = pool_lease::pool()
-        .admit_mapping(lease, within, len, target.pid, target.process_generation, target.mm_generation)
-        .map_err(pool_errno)?;
-    Ok(RenderMapping { frames, hold: RenderMappingHold::Pool(hold) })
+    let (frames, hold, write_combine) = {
+        let mut pool = pool_lease::pool();
+        let write_combine = pool.lease_cache(lease) == Some(wire::DVM_GPU_POOL_CACHE_WC);
+        let (frames, hold) = pool
+            .admit_mapping(lease, within, len, target.pid, target.process_generation, target.mm_generation)
+            .map_err(pool_errno)?;
+        (frames, hold, write_combine)
+    };
+    Ok(RenderMapping { frames, write_combine, hold: RenderMappingHold::Pool(hold) })
 }
 
 static PUMP_BUSY: AtomicBool = AtomicBool::new(false);
@@ -550,6 +1025,9 @@ pub(crate) fn pump() {
 
 fn pump_once() {
     let generation = if gpu_rpc::pool_ready() { gpu_rpc::generation().unwrap_or(0) } else { 0 };
+    if generation == 0 && !gpu_rpc::has_pending_pool_releases() {
+        return;
+    }
     if generation != 0
         && pool_lease::pool().window().is_none()
         && VERIFY_TRIED_GENERATION.swap(generation, Ordering::AcqRel) != generation
@@ -624,12 +1102,16 @@ mod tests {
             wire::DVM_GPU_POOL_SIM_IOCTL_RESTART_WORKER,
             wire::DVM_GPU_POOL_SIM_IOCTL_POISON_FREED,
             wire::DVM_GPU_POOL_SIM_IOCTL_FAULT_INJECT,
+            wire::DVM_GPU_POOL_SIM_IOCTL_CACHE_INFO,
         ] {
             assert!(is_sim_ioctl(code));
             assert!(((code >> 16) & 0x3fff) as usize <= MAX_FORWARDED_BYTES);
         }
         assert!(!is_sim_ioctl(wire::DRM_IOCTL_AMDGPU_GEM_CREATE));
         assert!(!is_sim_ioctl(0xc040_6444));
+        assert!(is_allowed_info_query(wire::AMDGPU_INFO_DEV_INFO));
+        assert!(is_allowed_info_query(wire::AMDGPU_INFO_MEMORY));
+        assert!(!is_allowed_info_query(0x09)); // READ_MMR_REG refused
     }
 
     fn grant(max_objects: usize, gpu: u64, visible: u64) -> RenderPolicyGrant {
@@ -654,8 +1136,8 @@ mod tests {
         assert!(inner.admit_resource(4096).is_err(), "over the byte limit");
         assert!(inner.admit_visible(4096).is_ok());
         assert!(inner.admit_visible(4096).is_err());
-        inner.objects.insert(1, BufferObject { bytes: 4096, lease: None });
-        inner.objects.insert(2, BufferObject { bytes: 4096, lease: None });
+        inner.objects.insert(1, BufferObject { bytes: 4096, lease: None, sharing: false });
+        inner.objects.insert(2, BufferObject { bytes: 4096, lease: None, sharing: false });
         inner.gpu_bytes = 0;
         assert!(inner.admit_resource(4096).is_err(), "over the object count");
     }
@@ -665,7 +1147,7 @@ mod tests {
         let file = RenderFile::new_with_grant(1, grant(4, 1 << 20, 1 << 20));
         let target = RenderMapTarget { pid: 1, process_generation: 1, mm_generation: 1 };
         assert_eq!(map_buffer_object(&file, target, 1 << MAP_OFFSET_SHIFT, PAGE).err(), Some(EINVAL));
-        file.inner.lock().objects.insert(1, BufferObject { bytes: PAGE, lease: None });
+        file.inner.lock().objects.insert(1, BufferObject { bytes: PAGE, lease: None, sharing: false });
         assert_eq!(map_buffer_object(&file, target, 1 << MAP_OFFSET_SHIFT, PAGE).err(), Some(EINVAL));
         assert_eq!(map_buffer_object(&file, target, 0, PAGE).err(), Some(EINVAL));
         assert_eq!(map_buffer_object(&file, target, 1, PAGE).err(), Some(EINVAL));

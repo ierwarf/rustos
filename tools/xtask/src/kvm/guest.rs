@@ -459,7 +459,9 @@ fn spawn_dvm_guest(
             gpu_pool_gpa_for(rustos_guest_memory_mib(options)?)?,
             pool.bytes,
         ));
-        if !options.gpu_pool_probe {
+        if !options.gpu_pool_probe
+            && std::env::var("RUSTOS_DVM_GPU_POOL_MODE").as_deref() != Ok("sim")
+        {
             dvm_append.push_str(" rustos_gpu_pool_virtio=1");
         }
     }

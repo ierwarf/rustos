@@ -17,16 +17,191 @@
 //!   in `virtgpu_render/tests.rs`.
 
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc::{self, GpuRpcError};
+use kernel_ps::api::{FenceSource, FenceState};
 
 use super::state::{PendingRpc, RenderFile};
-use super::uapi::{EAGAIN, EIO, ENOBUFS, ENODEV, FENCE_TIMEOUT_NANOS, errno, now_ns, rpc_error};
+use super::uapi::{
+    EAGAIN, EINVAL, EIO, ENOBUFS, ENODEV, ETIMEDOUT, FENCE_TIMEOUT_NANOS, errno, now_ns,
+    rpc_error,
+};
 use super::super::device::DeviceSysopError;
+
+const FENCE_PENDING: u8 = 0;
+const FENCE_LATCHING: u8 = 1;
+const FENCE_SIGNALED: u8 = 2;
+const FENCE_FAILED: u8 = 3;
+
+/// Shared handle to one issued `EXECBUFFER` fence ticket.
+///
+/// Multiple observers (`PendingExec`, `dup()`ed `sync_file` fds, `SYNC_IOC_MERGE`,
+/// `poll`/`epoll`) share this object. It polls/waits non-retiringly and releases
+/// the kernel scoreboard slot exactly once when the terminal state is latched
+/// (or on `Drop` if never latched).
+pub(super) struct SharedGpuFence {
+    generation: u64,
+    ticket: u64,
+    state: AtomicU8,
+    timestamp_ns: AtomicU64,
+    errno: AtomicI32,
+    unavailable: AtomicBool,
+}
+
+impl SharedGpuFence {
+    pub(super) fn new(generation: u64, ticket: u64) -> Self {
+        Self {
+            generation,
+            ticket,
+            state: AtomicU8::new(FENCE_PENDING),
+            timestamp_ns: AtomicU64::new(0),
+            errno: AtomicI32::new(0),
+            unavailable: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn is_unavailable(&self) -> bool {
+        self.unavailable.load(Ordering::Acquire)
+    }
+
+    fn load_terminal(&self) -> Option<FenceState> {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                FENCE_PENDING => return None,
+                FENCE_LATCHING => core::hint::spin_loop(),
+                FENCE_SIGNALED => {
+                    return Some(FenceState::Signaled {
+                        timestamp_ns: self.timestamp_ns.load(Ordering::Relaxed),
+                    });
+                }
+                FENCE_FAILED => {
+                    return Some(FenceState::Failed {
+                        errno: self.errno.load(Ordering::Relaxed),
+                    });
+                }
+                _ => return Some(FenceState::Failed { errno: EIO as i32 }),
+            }
+        }
+    }
+
+    fn latch(&self, state: FenceState, unavailable: bool) -> FenceState {
+        if self
+            .state
+            .compare_exchange(
+                FENCE_PENDING,
+                FENCE_LATCHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return self.load_terminal().unwrap_or(state);
+        }
+        let next = match state {
+            FenceState::Signaled { timestamp_ns } => {
+                self.timestamp_ns.store(timestamp_ns, Ordering::Relaxed);
+                FENCE_SIGNALED
+            }
+            FenceState::Failed { errno } => {
+                self.errno.store(errno, Ordering::Relaxed);
+                self.unavailable.store(unavailable, Ordering::Relaxed);
+                FENCE_FAILED
+            }
+            FenceState::Pending => FENCE_PENDING,
+        };
+        self.state.store(next, Ordering::Release);
+        if next != FENCE_PENDING {
+            gpu_rpc::fence_release(self.ticket);
+        }
+        state
+    }
+
+    fn map_rpc_error(error: GpuRpcError) -> (i32, bool) {
+        match error {
+            GpuRpcError::Unavailable => (ENODEV as i32, true),
+            GpuRpcError::Invalid => (EINVAL as i32, false),
+            GpuRpcError::Timeout => (ETIMEDOUT as i32, false),
+            GpuRpcError::Protocol => (EIO as i32, false),
+            GpuRpcError::NoFenceCredit => (EAGAIN as i32, false),
+        }
+    }
+
+    pub(super) fn poll(&self) -> FenceState {
+        if let Some(done) = self.load_terminal() {
+            return done;
+        }
+        match gpu_rpc::fence_peek_for_generation(self.generation, self.ticket) {
+            Ok(None) => FenceState::Pending,
+            Ok(Some(0)) => self.latch(
+                FenceState::Signaled {
+                    timestamp_ns: now_ns(),
+                },
+                false,
+            ),
+            Ok(Some(failed)) => self.latch(
+                FenceState::Failed {
+                    errno: failed.saturating_abs().max(1),
+                },
+                false,
+            ),
+            Err(err) => {
+                let (errno, unavailable) = Self::map_rpc_error(err);
+                self.latch(FenceState::Failed { errno }, unavailable)
+            }
+        }
+    }
+
+    pub(super) fn wait(&self) -> FenceState {
+        if let Some(done) = self.load_terminal() {
+            return done;
+        }
+        match gpu_rpc::fence_wait_peek_for_generation(
+            self.generation,
+            self.ticket,
+            FENCE_TIMEOUT_NANOS,
+        ) {
+            Ok(0) => self.latch(
+                FenceState::Signaled {
+                    timestamp_ns: now_ns(),
+                },
+                false,
+            ),
+            Ok(failed) => self.latch(
+                FenceState::Failed {
+                    errno: failed.saturating_abs().max(1),
+                },
+                false,
+            ),
+            Err(err) => {
+                let (errno, unavailable) = Self::map_rpc_error(err);
+                self.latch(FenceState::Failed { errno }, unavailable)
+            }
+        }
+    }
+}
+
+impl FenceSource for SharedGpuFence {
+    fn poll_state(&self) -> FenceState {
+        self.poll()
+    }
+
+    fn wait_state(&self) -> FenceState {
+        self.wait()
+    }
+}
+
+impl Drop for SharedGpuFence {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == FENCE_PENDING {
+            gpu_rpc::fence_release(self.ticket);
+        }
+    }
+}
 
 impl RenderFile {
     pub(super) fn lose(&self, faulted: bool) {
-        let pending = {
+        let _pending = {
             let mut inner = self.inner.lock();
             inner.lost = true;
             if faulted {
@@ -34,43 +209,27 @@ impl RenderFile {
             }
             core::mem::take(&mut inner.pending_execs)
         };
-        for exec in pending {
-            gpu_rpc::fence_release(exec.ticket);
-        }
     }
 
     /// Waits for one issued `EXECBUFFER` fence, records blocking fence time,
     /// and marks the context lost (releasing any remaining pending fences) on
     /// GPU fault, timeout, or provider loss.
-    pub(super) fn wait_exec_fence(
-        &self,
-        expected_generation: u64,
-        ticket: u64,
-    ) -> Result<u64, DeviceSysopError> {
+    pub(super) fn wait_exec_fence(&self, fence: &SharedGpuFence) -> Result<u64, DeviceSysopError> {
         let fence_started_ns = now_ns();
-        let status = gpu_rpc::fence_wait_for_generation(
-            expected_generation,
-            ticket,
-            FENCE_TIMEOUT_NANOS,
-        );
-        if status.is_err() {
-            gpu_rpc::fence_release(ticket);
-        }
-        match status {
-            Ok(0) => {
-                let fence_timestamp_ns = now_ns();
+        match fence.wait() {
+            FenceState::Signaled { timestamp_ns } => {
                 self.profile
                     .lock()
-                    .record_fence(fence_timestamp_ns.saturating_sub(fence_started_ns));
-                Ok(fence_timestamp_ns)
+                    .record_fence(timestamp_ns.saturating_sub(fence_started_ns));
+                Ok(timestamp_ns)
             }
-            Ok(failed) => {
+            FenceState::Failed { errno: code } => {
+                self.lose(!fence.is_unavailable());
+                Err(errno(i64::from(code).saturating_abs().max(1)))
+            }
+            FenceState::Pending => {
                 self.lose(true);
-                Err(errno(i64::from(failed).saturating_abs()))
-            }
-            Err(error) => {
-                self.lose(!matches!(error, gpu_rpc::GpuRpcError::Unavailable));
-                Err(rpc_error(error))
+                Err(errno(EIO))
             }
         }
     }
@@ -79,31 +238,24 @@ impl RenderFile {
     /// the front of the per-file FIFO queue.
     pub(super) fn reap_completed_execs(&self) -> Result<(), DeviceSysopError> {
         loop {
-            let front = {
-                let inner = self.inner.lock();
-                inner
-                    .pending_execs
-                    .front()
-                    .map(|exec| (exec.generation, exec.ticket))
-            };
-            let Some((generation, ticket)) = front else {
+            let front = self
+                .inner
+                .lock()
+                .pending_execs
+                .front()
+                .map(|exec| exec.fence.clone());
+            let Some(fence) = front else {
                 return Ok(());
             };
-            match gpu_rpc::fence_poll_for_generation(generation, ticket) {
-                Ok(None) => return Ok(()),
-                Ok(Some(0)) => {
+            match fence.poll() {
+                FenceState::Pending => return Ok(()),
+                FenceState::Signaled { .. } => {
                     let _ = self.inner.lock().pending_execs.pop_front();
                 }
-                Ok(Some(failed)) => {
+                FenceState::Failed { errno: code } => {
                     let _ = self.inner.lock().pending_execs.pop_front();
-                    self.lose(true);
-                    return Err(errno(i64::from(failed).saturating_abs()));
-                }
-                Err(error) => {
-                    let _ = self.inner.lock().pending_execs.pop_front();
-                    gpu_rpc::fence_release(ticket);
-                    self.lose(!matches!(error, gpu_rpc::GpuRpcError::Unavailable));
-                    return Err(rpc_error(error));
+                    self.lose(!fence.is_unavailable());
+                    return Err(errno(i64::from(code).saturating_abs().max(1)));
                 }
             }
         }
@@ -113,7 +265,7 @@ impl RenderFile {
         for _ in 0..count {
             let next = self.inner.lock().pending_execs.pop_front();
             let Some(exec) = next else { break };
-            self.wait_exec_fence(exec.generation, exec.ticket)?;
+            self.wait_exec_fence(&exec.fence)?;
         }
         Ok(())
     }

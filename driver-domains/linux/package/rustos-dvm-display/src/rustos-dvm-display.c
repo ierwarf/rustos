@@ -423,7 +423,10 @@ static int display_scheduler_enter(struct display_scheduler_guard *guard) {
  * frame by at most this long instead of wedging the relay until the next
  * unrelated interrupt. */
 #define DISPLAY_UIO_RESCAN_MS 20
-#define DISPLAY_UIO_ACTIVE_RESCAN_MS 4
+/* Safety net for a lost/coalesced MSI-X edge only; normal frames arrive via
+ * UIO IRQ (verified 1:1 `irqs == frames`). 1 ms caused premature timeouts
+ * between `invitation` write and IRQ delivery under heavy host CPU load. */
+#define DISPLAY_UIO_ACTIVE_RESCAN_MS 8
 #define DISPLAY_ACTIVE_RESCAN_WINDOW_NS (500ULL * 1000ULL * 1000ULL)
 #define DISPLAY_SLOW_FRAME_NS (40ULL * 1000ULL * 1000ULL)
 #define DISPLAY_DIAG_INTERVAL_NS (2ULL * 1000ULL * 1000ULL * 1000ULL)
@@ -2659,6 +2662,23 @@ static int select_gpu_submission(const struct shared_display *shared,
     return 1;
 }
 
+static int has_unqueued_gpu_submission(const struct shared_display *shared,
+                                       const uint64_t queued_sequence[GPU_ATLAS_SLOT_COUNT]) {
+    uint32_t slot;
+    for (slot = 0U; slot < GPU_ATLAS_SLOT_COUNT; slot++) {
+        uint64_t invitation = read_le64(shared->base + GPU_ATLAS_INVITATION_OFFSET +
+                                        slot * sizeof(uint64_t));
+        uint64_t acknowledged = read_le64(shared->base + GPU_ATLAS_COMPLETION_ACK_OFFSET +
+                                          slot * sizeof(uint64_t));
+        uint64_t completed = read_le64(shared->base + GPU_ATLAS_COMPLETION_SEQUENCE_OFFSET +
+                                       slot * sizeof(uint64_t));
+        if (invitation != 0U && invitation != acknowledged && invitation != completed &&
+            (queued_sequence == NULL || invitation != queued_sequence[slot]))
+            return 1;
+    }
+    return 0;
+}
+
 static uint32_t count_pending_gpu_submissions(const struct shared_display *shared) {
     uint32_t pending = 0U;
     uint32_t slot;
@@ -3155,6 +3175,7 @@ static int serve_gpu_display(struct shared_display *shared) {
     int ready_lock = -1;
     uint32_t event_count = 0U;
     uint64_t diag_wakes = 0U;
+    uint64_t diag_empty_wakes = 0U;
     uint64_t diag_rescan_hits = 0U;
     uint64_t last_frame_ns = 0U;
     uint64_t diag_max_frame_ns = 0U;
@@ -3238,7 +3259,9 @@ static int serve_gpu_display(struct shared_display *shared) {
                     gpu_watchdog_arm(0U);
             }
         }
-        {
+        if (peer_ready_confirmed && has_unqueued_gpu_submission(shared, queued_sequence)) {
+            event_pass = 1;
+        } else {
             struct pollfd uio_poll = {.fd = shared->uio_fd, .events = POLLIN, .revents = 0};
             int poll_timeout_ms = -1;
             int poll_result;
@@ -3313,10 +3336,12 @@ static int serve_gpu_display(struct shared_display *shared) {
                  * coalesced edge on the host-to-DVM direction. */
                 timed_out = 0;
                 diag_rescan_hits++;
-                relay_log("rustos-dvm-display: rescan found pending submission without doorbell "
-                          "slot=%u sequence=%llu hits=%llu\n", submission.slot,
-                          (unsigned long long)submission.sequence,
-                          (unsigned long long)diag_rescan_hits);
+                if (diag_rescan_hits <= 4U || (diag_rescan_hits & 31U) == 0U) {
+                    relay_log("rustos-dvm-display: rescan found pending submission without doorbell "
+                              "slot=%u sequence=%llu hits=%llu\n", submission.slot,
+                              (unsigned long long)submission.sequence,
+                              (unsigned long long)diag_rescan_hits);
+                }
             }
             if (monotonic_time_ns(&frame_started_ns) != 0)
                 goto fail;
@@ -3452,6 +3477,8 @@ static int serve_gpu_display(struct shared_display *shared) {
          * the ioctl/BAR2 check does not sit ahead of GPU frame dispatch. */
         service_app_export(display.source_exporter_fd, &app_exports);
         service_app_backing(backing_mode, app_exports, &backing_worker);
+        if (event_pass && presented_frames == frames_before)
+            diag_empty_wakes++;
         if (presented_frames != frames_before || event_pass) {
             uint64_t diag_now_ns;
             if (report_relay_stats(&display, presented_frames,
@@ -3466,10 +3493,12 @@ static int serve_gpu_display(struct shared_display *shared) {
                 diag_now_ns - diag_last_ns >= DISPLAY_DIAG_INTERVAL_NS) {
                 diag_last_ns = diag_now_ns;
                 relay_log("rustos-dvm-display: relay-diag frames=%llu pending=%u wakes=%llu "
-                          "rescan_hits=%llu max_frame_us=%llu log_drops=%llu\n",
+                          "empty_wakes=%llu irqs=%u rescan_hits=%llu max_frame_us=%llu log_drops=%llu\n",
                           (unsigned long long)presented_frames,
                           count_pending_gpu_submissions(shared),
                           (unsigned long long)diag_wakes,
+                          (unsigned long long)diag_empty_wakes,
+                          event_count,
                           (unsigned long long)diag_rescan_hits,
                           (unsigned long long)(diag_max_frame_ns / 1000ULL),
                           (unsigned long long)relay_log_dropped);

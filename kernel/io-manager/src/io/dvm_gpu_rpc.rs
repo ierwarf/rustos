@@ -26,23 +26,30 @@ use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use driver_domain_protocol::{
-    DVM_GPU_RPC_FLAG_DVM_READY, DVM_GPU_RPC_FLAG_POOL_READY, DVM_GPU_RPC_FLAG_POOL_SIM, DVM_GPU_RPC_FLAG_RUSTOS_READY,
-    DVM_GPU_RPC_OP_BO_UNSHARE, DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION, DVM_GPU_RPC_TRANSPORT_POOL_OFFSET,
-    DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET, DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET, DvmGpuPoolDescriptor, DVM_GPU_RPC_NO_SLOT, DVM_GPU_RPC_OP_EXECBUFFER,
-    DVM_GPU_RPC_OP_FENCE_SIGNAL, DVM_GPU_RPC_OP_PRIME_EXPORT, DVM_GPU_RPC_OP_PRIME_RELEASE,
-    DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES, DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET,
-    DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET, DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET,
+    DVM_GPU_RPC_CTX_RING_COUNT, DVM_GPU_RPC_CTX_RING_DEPTH, DVM_GPU_RPC_FLAG_CTX_RINGS,
+    DVM_GPU_RPC_FLAG_DVM_READY, DVM_GPU_RPC_FLAG_POOL_READY, DVM_GPU_RPC_FLAG_POOL_SIM,
+    DVM_GPU_RPC_FLAG_RUSTOS_READY, DVM_GPU_RPC_OP_BO_UNSHARE, DVM_GPU_RPC_OP_CTX_RING_ATTACH,
+    DVM_GPU_RPC_OP_CTX_RING_DETACH, DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION,
+    DVM_GPU_RPC_TRANSPORT_POOL_OFFSET, DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET,
+    DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET, DvmGpuPoolDescriptor, DVM_GPU_RPC_NO_SLOT,
+    DVM_GPU_RPC_OP_EXECBUFFER, DVM_GPU_RPC_OP_FENCE_SIGNAL, DVM_GPU_RPC_OP_PRIME_EXPORT,
+    DVM_GPU_RPC_OP_PRIME_RELEASE, DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES,
+    DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET, DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET,
+    DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET,
     DVM_GPU_RPC_TRANSPORT_COMPLETION_RING_OFFSET, DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET,
     DVM_GPU_RPC_TRANSPORT_HEADER_BYTES, DVM_GPU_RPC_TRANSPORT_RECORD_BYTES,
     DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET, DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET,
-    DVM_GPU_RPC_TRANSPORT_REQUEST_RING_OFFSET, DVM_GPU_RPC_TRANSPORT_RING_DEPTH, DVM_GPU_RPC_TRANSPORT_SLOT_BYTES,
-    DVM_GPU_RPC_TRANSPORT_SLOT_COUNT, DvmGpuRpcCompletion, DvmGpuRpcRequest, DvmGpuRpcTransportHeader,
+    DVM_GPU_RPC_TRANSPORT_REQUEST_RING_OFFSET, DVM_GPU_RPC_TRANSPORT_RING_DEPTH,
+    DVM_GPU_RPC_TRANSPORT_SLOT_BYTES, DVM_GPU_RPC_TRANSPORT_SLOT_COUNT, DvmGpuRpcCompletion,
+    DvmGpuRpcRequest, DvmGpuRpcTransportHeader, dvm_gpu_rpc_ctx_ring_offset,
     dvm_gpu_rpc_ring_entry_offset, dvm_gpu_rpc_slot_offset,
 };
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
+mod ctx_ring;
 mod custody;
 mod wait;
+pub use ctx_ring::{CtxInlineIoctl, CtxRing};
 use super::dvm_cursor::{outstanding_u64, ring_has_space_u64};
 use custody::{FenceEntry, FenceState, PendingState, ReplyKey, observe_cursor, publish_cursor};
 use wait::{AdaptivePoll, FenceWaiters, publish_irq, with_irq_recheck};
@@ -65,7 +72,7 @@ pub(crate) const CALL_TIMEOUT_NANOS: u64 = 30_000_000_000;
 /// Fast RPCs and short fences avoid scheduler block/RTC/HLT round-trips and
 /// 4 ms quantum reschedule tails, while slow waits decay back to `min_ns` and
 /// park immediately.
-const POLL_PAUSE_ITERS: usize = 64;
+const POLL_PAUSE_ITERS: usize = 16;
 const ADAPTIVE_POLL_MIN_NANOS: u64 = 16_000;
 const ADAPTIVE_POLL_INITIAL_NANOS: u64 = 64_000;
 const RPC_POLL_MAX_NANOS: u64 = 180_000;
@@ -199,6 +206,12 @@ struct Inner {
 static STATE: TrackedSpinLock<Option<Inner>, { LockClass::DvmGpuRpcState as u8 }> =
     TrackedSpinLock::new(None);
 static INSTALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Lock-free copies of the permanent BAR0 doorbell and BAR2 aperture pointers
+/// so per-context SPSC rings never acquire the global `STATE` lock.
+static DOORBELL_REGS: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static APERTURE_BASE: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Task ids parked in `wait`, one per pending entry; the interrupt wakes them.
 static WAITERS: [AtomicU64; PENDING_ENTRIES] = [const { AtomicU64::new(0) }; PENDING_ENTRIES];
@@ -603,6 +616,10 @@ pub(crate) fn try_install() -> bool {
     }
     // Announce readiness only after STATE owns `inner`, so an immediate
     // completion IRQ always observes the installed transport.
+    APERTURE_BASE.store(inner.aperture.base, Ordering::Release);
+    if let Some(doorbell) = &inner.doorbell {
+        DOORBELL_REGS.store(doorbell.registers, Ordering::Release);
+    }
     inner
         .aperture
         .word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET)
@@ -614,14 +631,54 @@ pub(crate) fn try_install() -> bool {
     true
 }
 
+/// Lock-free read of the shared header flags word (`0` if not installed).
+fn header_flags_lockfree() -> u32 {
+    if !INSTALLED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return 0;
+    }
+    // SAFETY: permanent aperture mapping; flags offset is 4-aligned inside header.
+    unsafe { (*base.add(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).cast::<AtomicU32>()).load(Ordering::Acquire) }
+}
+
+fn dvm_ready_lockfree() -> bool {
+    let flags = header_flags_lockfree();
+    if flags & DVM_GPU_RPC_FLAG_DVM_READY == 0 {
+        return false;
+    }
+    if flags & DVM_GPU_RPC_FLAG_POOL_READY != 0 {
+        return true;
+    }
+    capset_mask_lockfree() != 0
+}
+
+fn capset_mask_lockfree() -> u64 {
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return 0;
+    }
+    // SAFETY: permanent aperture mapping; offset is 8-aligned inside header.
+    unsafe {
+        (*base.add(DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET).cast::<AtomicU64>())
+            .load(Ordering::Acquire)
+            & driver_domain_protocol::DVM_GPU_RPC_ADMITTED_CAPSET_MASK
+    }
+}
+
 /// True when the aperture is installed and the DVM worker published readiness.
 pub(crate) fn ready() -> bool {
-    INSTALLED.load(Ordering::Acquire) && STATE.lock().as_ref().is_some_and(Inner::dvm_ready)
+    dvm_ready_lockfree()
 }
 
 /// virtio-gpu capset ids the worker advertised (bit `n` = capset `n`).
 pub(crate) fn capset_mask() -> u64 {
-    STATE.lock().as_ref().map_or(0, Inner::capset_mask)
+    if !INSTALLED.load(Ordering::Acquire) {
+        return 0;
+    }
+    capset_mask_lockfree()
 }
 
 /// PCI identity of the virtio-gpu device behind the worker, once it is ready.
@@ -631,10 +688,21 @@ pub(crate) fn identity() -> Option<driver_domain_protocol::DvmGpuRpcIdentity> {
 
 /// Active DVM provider generation once `DVM_READY` is published (`None` when unavailable).
 pub(crate) fn generation() -> Option<u64> {
-    INSTALLED
+    if !dvm_ready_lockfree() {
+        return None;
+    }
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return None;
+    }
+    // SAFETY: permanent aperture mapping; offset is 8-aligned inside header.
+    let generation = unsafe {
+        (*base
+            .add(driver_domain_protocol::DVM_GPU_RPC_TRANSPORT_GENERATION_OFFSET)
+            .cast::<AtomicU64>())
         .load(Ordering::Acquire)
-        .then(|| STATE.lock().as_ref().and_then(Inner::generation))
-        .flatten()
+    };
+    (generation != 0).then_some(generation)
 }
 
 /// Non-zero value that differs between boots: the TSC keeps running across a
@@ -650,13 +718,164 @@ fn boot_epoch() -> u64 {
 
 /// True when the worker serves the native render-node backend.
 pub(crate) fn pool_ready() -> bool {
-    INSTALLED.load(Ordering::Acquire) && STATE.lock().as_ref().is_some_and(|inner| inner.pool_descriptor().is_some())
+    dvm_ready_lockfree() && (header_flags_lockfree() & DVM_GPU_RPC_FLAG_POOL_READY != 0)
 }
 
 /// Test images only: the render backend is the pool simulator.
 pub(crate) fn pool_sim() -> bool {
-    INSTALLED.load(Ordering::Acquire)
-        && STATE.lock().as_ref().is_some_and(|inner| inner.dvm_ready() && inner.flags() & DVM_GPU_RPC_FLAG_POOL_SIM != 0)
+    dvm_ready_lockfree() && (header_flags_lockfree() & DVM_GPU_RPC_FLAG_POOL_SIM != 0)
+}
+
+/// True when the worker advertises per-context lock-free SPSC rings.
+pub(crate) fn ctx_rings_ready() -> bool {
+    dvm_ready_lockfree() && (header_flags_lockfree() & DVM_GPU_RPC_FLAG_CTX_RINGS != 0)
+}
+
+pub(crate) fn rpc_poll_budget_ns() -> u64 {
+    RPC_POLL.budget_ns()
+}
+
+pub(crate) fn record_rpc_poll_hit(elapsed_ns: u64) {
+    RPC_POLL.record_hit(elapsed_ns);
+}
+
+pub(crate) fn record_rpc_poll_miss() {
+    RPC_POLL.record_miss();
+}
+
+/// Lock-free bitmap of free per-context SPSC ring slots (`0..64`).
+static FREE_CTX_RINGS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Lock-free allocation of one per-context SPSC ring slot (`0..64`).
+pub(crate) fn alloc_ctx_ring_slot() -> Option<u32> {
+    if !ctx_rings_ready() {
+        return None;
+    }
+    let mut cur = FREE_CTX_RINGS.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return None;
+        }
+        let bit = cur.trailing_zeros();
+        if bit >= DVM_GPU_RPC_CTX_RING_COUNT {
+            return None;
+        }
+        let next = cur & !(1u64 << bit);
+        match FREE_CTX_RINGS.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(bit),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Return a context ring slot bit to `FREE_CTX_RINGS` after DVM confirmed
+/// `OP_CONTEXT_DESTROY` (or after a failed/declined attach).
+pub(crate) fn release_ctx_ring_slot(slot: u32) {
+    if slot < DVM_GPU_RPC_CTX_RING_COUNT {
+        FREE_CTX_RINGS.fetch_or(1u64 << slot, Ordering::Release);
+    }
+}
+
+/// Validate a DVM ring-attach reply (`OP_CTX_RING_ATTACH` or piggybacked on
+/// `OP_CONTEXT_CREATE`) and construct the [`CtxRing`] handle. On error, the
+/// caller's slot is returned cleanly (and detached if the reply was malformed).
+pub(crate) fn ctx_ring_from_attach_reply(
+    slot: u32,
+    context: u32,
+    active_gen: u64,
+    offset: u64,
+    depth: u64,
+) -> Result<CtxRing, GpuRpcError> {
+    let expected_offset = dvm_gpu_rpc_ctx_ring_offset(slot);
+    if offset != expected_offset || depth != u64::from(DVM_GPU_RPC_CTX_RING_DEPTH) {
+        let mut detach_args = [0u64; 12];
+        detach_args[0] = u64::from(slot);
+        let _ = call_for_generation(active_gen, context, DVM_GPU_RPC_OP_CTX_RING_DETACH, detach_args, &[], &mut []);
+        release_ctx_ring_slot(slot);
+        return Err(GpuRpcError::Protocol);
+    }
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        release_ctx_ring_slot(slot);
+        return Err(GpuRpcError::Unavailable);
+    }
+    // SAFETY: `expected_offset + STRIDE <= APERTURE_BYTES`, verified at compile
+    // time in `driver_domain_protocol::gpu_rpc`.
+    let ring = unsafe { CtxRing::from_raw(slot, context, active_gen, base.add(expected_offset as usize)) };
+    if !ring.is_active() {
+        release_ctx_ring_slot(slot);
+        return Err(GpuRpcError::Protocol);
+    }
+    Ok(ring)
+}
+
+/// Lock-free MMIO doorbell ring for per-context SPSC rings.
+pub(crate) fn ring_doorbell_lockfree() {
+    let regs = DOORBELL_REGS.load(Ordering::Acquire);
+    if !regs.is_null() {
+        // ORDERING: caller already published the record + Release cursor and
+        // checked `doorbell_suppressed` across a SeqCst fence.
+        // SAFETY: permanent uncached BAR0 mapping stored once during install.
+        unsafe {
+            regs.add(DOORBELL_REGISTER)
+                .cast::<u32>()
+                .write_volatile(PEER_1_VECTOR_0.to_le());
+        }
+    }
+}
+
+/// Attach a dedicated 128 KiB per-context SPSC ring slot via the control ring.
+pub(crate) fn attach_ctx_ring(expected_generation: u64, context: u32) -> Result<CtxRing, GpuRpcError> {
+    if !ctx_rings_ready() || context == 0 {
+        return Err(GpuRpcError::Unavailable);
+    }
+    let slot = alloc_ctx_ring_slot().ok_or(GpuRpcError::NoFenceCredit)?;
+    let mut args = [0u64; 12];
+    args[0] = u64::from(slot);
+    let reply = call_for_generation(
+        expected_generation,
+        context,
+        DVM_GPU_RPC_OP_CTX_RING_ATTACH,
+        args,
+        &[],
+        &mut [],
+    );
+    let (reply, active_gen) = match reply {
+        Ok(res) if res.0.status == 0 => res,
+        Ok(_) => {
+            release_ctx_ring_slot(slot);
+            return Err(GpuRpcError::Unavailable);
+        }
+        Err(err) => {
+            release_ctx_ring_slot(slot);
+            return Err(err);
+        }
+    };
+    ctx_ring_from_attach_reply(slot, context, active_gen, reply.results[0], reply.results[1])
+}
+
+/// Detach a previously attached per-context SPSC ring slot and return its bit.
+pub(crate) fn detach_ctx_ring(ring: CtxRing) {
+    let slot = ring.slot();
+    let mut args = [0u64; 12];
+    args[0] = u64::from(slot);
+    let _ = call_for_generation(
+        ring.generation(),
+        ring.context(),
+        DVM_GPU_RPC_OP_CTX_RING_DETACH,
+        args,
+        &[],
+        &mut [],
+    );
+    release_ctx_ring_slot(slot);
+}
+
+/// Short adaptive sleep for per-context SPSC ring waiters with IRQ arm/recheck.
+/// Registers in `FENCE_WAITERS` so `gpu_rpc_interrupt()` wakes immediately when
+/// the DVM posts a completion doorbell instead of sleeping the full 20 ms slice.
+pub(crate) fn wait_ctx_ring_slice(ready: impl Fn() -> bool) {
+    let _armed = FENCE_WAITERS.arm(crate::multitask::current_task_id().unwrap_or(0));
+    sleep_slice(ready);
 }
 
 pub(crate) fn pool_descriptor() -> Option<DvmGpuPoolDescriptor> {
@@ -796,9 +1015,15 @@ pub(crate) enum PoolRelease {
 const MAX_PENDING_POOL_RELEASES: usize = 4096;
 static PENDING_POOL_RELEASES: TrackedSpinLock<VecDeque<PoolRelease>, { LockClass::DvmGpuRpcReleaseQueue as u8 }> =
     TrackedSpinLock::new(VecDeque::new());
+static PENDING_POOL_RELEASE_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 /// Releases dropped because the queue was full: a DVM pin leaks until its
 /// generation ends. Never a RustOS safety condition.
 static DROPPED_POOL_RELEASES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn has_pending_pool_releases() -> bool {
+    PENDING_POOL_RELEASE_COUNT.load(Ordering::Acquire) != 0
+}
 
 fn enqueue_pool_release_into(inner: &mut Inner, release: PoolRelease) -> bool {
     if !inner.release_ring_space() {
@@ -842,6 +1067,9 @@ fn enqueue_pool_release_into(inner: &mut Inner, release: PoolRelease) -> bool {
 /// longer active is dropped (the generation release covers its pin); a
 /// generation release waits for the next worker incarnation to exist.
 pub(crate) fn flush_pool_releases() {
+    if PENDING_POOL_RELEASE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     // Always reclaim already-finished completions (including prior fire-and-
     // forget releases) even when no new release is queued.
     if let Some(mut guard) = STATE.try_lock()
@@ -850,7 +1078,12 @@ pub(crate) fn flush_pool_releases() {
         let _ = inner.drain_completions(wake_waiter);
     }
     for _ in 0..16 {
-        let Some(release) = PENDING_POOL_RELEASES.lock().pop_front() else { break };
+        let Some(release) = ({
+            let mut queue = PENDING_POOL_RELEASES.lock();
+            let item = queue.pop_front();
+            PENDING_POOL_RELEASE_COUNT.store(queue.len(), Ordering::Release);
+            item
+        }) else { break };
         let mut requeue = false;
         if let Some(mut guard) = STATE.try_lock()
             && let Some(inner) = guard.as_mut()
@@ -873,7 +1106,9 @@ pub(crate) fn flush_pool_releases() {
             requeue = true;
         }
         if requeue {
-            PENDING_POOL_RELEASES.lock().push_front(release);
+            let mut queue = PENDING_POOL_RELEASES.lock();
+            queue.push_front(release);
+            PENDING_POOL_RELEASE_COUNT.store(queue.len(), Ordering::Release);
             break;
         }
     }
@@ -889,6 +1124,7 @@ pub(crate) fn enqueue_pool_release(release: PoolRelease) {
             return;
         }
         queue.push_back(release);
+        PENDING_POOL_RELEASE_COUNT.store(queue.len(), Ordering::Release);
     }
     flush_pool_releases();
 }
@@ -1459,27 +1695,27 @@ pub(crate) fn wait_with_consume_for_generation<E>(
 }
 
 /// A pending fence yields `None`; unknown tickets, malformed ring cursors
-/// and a withdrawn provider are errors, not pending work. A signaled fence
-/// is retired atomically under the same lock acquisition.
-fn fence_status_take(expected_generation: u64, ticket: u64) -> Result<Option<i32>, GpuRpcError> {
+/// and a withdrawn provider are errors, not pending work. When `retire` is
+/// true, a signaled fence is retired atomically under the same lock.
+fn fence_status(expected_generation: u64, ticket: u64, retire: bool) -> Result<Option<i32>, GpuRpcError> {
     let mut guard = STATE.lock();
     let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
     inner.drain_completions(wake_waiter)?;
     let result = inner.fence_result(expected_generation, ticket)?;
-    if result.is_some() {
+    if retire && result.is_some() {
         inner.retire_fence(ticket);
     }
     Ok(result)
 }
 
-fn try_fence_status_take(expected_generation: u64, ticket: u64) -> Result<Option<i32>, GpuRpcError> {
+fn try_fence_status(expected_generation: u64, ticket: u64, retire: bool) -> Result<Option<i32>, GpuRpcError> {
     let Some(mut guard) = STATE.try_lock() else {
         return Ok(None);
     };
     let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
     inner.drain_completions(wake_waiter)?;
     let result = inner.fence_result(expected_generation, ticket)?;
-    if result.is_some() {
+    if retire && result.is_some() {
         inner.retire_fence(ticket);
     }
     Ok(result)
@@ -1505,7 +1741,16 @@ pub(crate) fn fence_poll_for_generation(
     expected_generation: u64,
     ticket: u64,
 ) -> Result<Option<i32>, GpuRpcError> {
-    fence_status_take(expected_generation, ticket)
+    fence_status(expected_generation, ticket, true)
+}
+
+/// Non-retiring poll for shared fence objects whose owner calls
+/// [`fence_release`] exactly once after latching the terminal outcome.
+pub(crate) fn fence_peek_for_generation(
+    expected_generation: u64,
+    ticket: u64,
+) -> Result<Option<i32>, GpuRpcError> {
+    fence_status(expected_generation, ticket, false)
 }
 
 /// Wait until the fence signals, `timeout_nanos` passes, or the provider
@@ -1516,8 +1761,59 @@ pub(crate) fn fence_wait_for_generation(
     ticket: u64,
     timeout_nanos: u64,
 ) -> Result<i32, GpuRpcError> {
+    fence_wait_inner(expected_generation, ticket, timeout_nanos, true)
+}
+
+/// Non-retiring wait for shared fence objects whose owner calls
+/// [`fence_release`] exactly once after latching the terminal outcome.
+pub(crate) fn fence_wait_peek_for_generation(
+    expected_generation: u64,
+    ticket: u64,
+    timeout_nanos: u64,
+) -> Result<i32, GpuRpcError> {
+    fence_wait_inner(expected_generation, ticket, timeout_nanos, false)
+}
+
+/// Monotonic hint counter bumped on every GPU RPC doorbell interrupt before
+/// waking [`FENCE_WAITERS`].
+pub(crate) fn fence_irq_epoch() -> u64 {
+    IRQ_COUNT.load(Ordering::Acquire)
+}
+
+/// RAII registration of `task_id` for wakeups on GPU RPC doorbell interrupts.
+pub struct FenceWaitGuard {
+    inner: Option<wait::FenceWait<'static, 64>>,
+}
+
+impl FenceWaitGuard {
+    pub const fn empty() -> Self {
+        Self { inner: None }
+    }
+
+    /// True if armed (or empty) and no GPU RPC interrupt arrived since `seen_epoch`.
+    pub fn still_matches(&self, seen_epoch: u64) -> bool {
+        if self.inner.is_none() {
+            return true;
+        }
+        !wait::irq_after_arm(&IRQ_COUNT, seen_epoch)
+    }
+}
+
+pub(crate) fn arm_fence_waiter(task_id: u64) -> (FenceWaitGuard, bool) {
+    match FENCE_WAITERS.arm(task_id) {
+        Some(wait) => (FenceWaitGuard { inner: Some(wait) }, false),
+        None => (FenceWaitGuard::empty(), true),
+    }
+}
+
+fn fence_wait_inner(
+    expected_generation: u64,
+    ticket: u64,
+    timeout_nanos: u64,
+    retire: bool,
+) -> Result<i32, GpuRpcError> {
     let deadline = deadline_after(timeout_nanos);
-    if let Some(status) = fence_status_take(expected_generation, ticket)? {
+    if let Some(status) = fence_status(expected_generation, ticket, retire)? {
         return Ok(status);
     }
     // Bounded adaptive poll before parking in `sleep_slice`.
@@ -1527,7 +1823,7 @@ pub(crate) fn fence_wait_for_generation(
         for _ in 0..POLL_PAUSE_ITERS {
             core::hint::spin_loop();
         }
-        if let Some(status) = try_fence_status_take(expected_generation, ticket)? {
+        if let Some(status) = try_fence_status(expected_generation, ticket, retire)? {
             FENCE_POLL.record_hit(crate::arch::rtc::monotonic_nanos().saturating_sub(poll_start));
             return Ok(status);
         }
@@ -1546,7 +1842,7 @@ pub(crate) fn fence_wait_for_generation(
                 terminal.set(Some(done));
                 return true;
             }
-            match fence_status_take(expected_generation, ticket) {
+            match fence_status(expected_generation, ticket, retire) {
                 Ok(None) => false,
                 Ok(Some(status)) => {
                     terminal.set(Some(Ok(status)));
@@ -1561,7 +1857,7 @@ pub(crate) fn fence_wait_for_generation(
         if let Some(result) = terminal.take() {
             return result;
         }
-        if let Some(status) = fence_status_take(expected_generation, ticket)? {
+        if let Some(status) = fence_status(expected_generation, ticket, retire)? {
             return Ok(status);
         }
     }

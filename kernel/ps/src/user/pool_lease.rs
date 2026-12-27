@@ -28,7 +28,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use driver_domain_protocol::{
     validate_extent_bytes, GpuPoolExtent, GpuPoolExtentError, GpuPoolWindow,
-    DVM_GPU_POOL_EXTENT_BYTES, DVM_GPU_POOL_PAGE_BYTES,
+    DVM_GPU_POOL_CACHE_WB, DVM_GPU_POOL_CACHE_WC, DVM_GPU_POOL_EXTENT_BYTES,
+    DVM_GPU_POOL_PAGE_BYTES,
 };
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinGuard, TrackedSpinLock};
 
@@ -53,6 +54,8 @@ pub enum PoolError {
     Extents(GpuPoolExtentError),
     /// A reported page is already claimed, or the share id is already live.
     Overlap,
+    /// Unknown or mismatched CPU cache attribute (must be WB or WC).
+    CacheMismatch,
     Exhausted,
     /// Unknown lease.
     Stale,
@@ -109,6 +112,7 @@ struct Lease {
     share_id: u64,
     generation: u64,
     bytes: u64,
+    cache: u64,
     extents: Vec<GpuPoolExtent>,
     holders: Vec<Arc<HolderSlot>>,
     /// Revoked because its provider generation ended: the DVM no longer holds
@@ -305,16 +309,22 @@ impl GpuPool {
         }
     }
 
-    /// Validate a DVM `BO_SHARE` report and claim its pages. `extent_bytes` is
-    /// the untrusted response payload.
+    /// Validate a DVM `BO_SHARE` report and claim its pages with the exact
+    /// CPU cache attribute (`WB` or `WC`). `extent_bytes` is the untrusted
+    /// response payload. The exclusive `claimed` bitmap guarantees a live
+    /// physical page never carries two conflicting memory types simultaneously.
     pub fn claim(
         &mut self,
         generation: u64,
         share_id: u64,
         bytes: u64,
+        cache: u64,
         extent_bytes: &[u8],
     ) -> Result<LeaseId, PoolError> {
         let window = self.window.ok_or(PoolError::NoWindow)?;
+        if !matches!(cache, DVM_GPU_POOL_CACHE_WB | DVM_GPU_POOL_CACHE_WC) {
+            return Err(PoolError::CacheMismatch);
+        }
         if generation == 0 || generation != self.generation || !self.quiescent {
             return Err(PoolError::NotQuiescent);
         }
@@ -359,6 +369,7 @@ impl GpuPool {
                 share_id,
                 generation,
                 bytes,
+                cache,
                 extents,
                 holders: Vec::new(),
                 stale: false,
@@ -373,6 +384,10 @@ impl GpuPool {
 
     pub fn lease_identity(&self, id: LeaseId) -> Option<(u64, u64)> {
         self.leases.get(&id).map(|lease| (lease.share_id, lease.generation))
+    }
+
+    pub fn lease_cache(&self, id: LeaseId) -> Option<u64> {
+        self.leases.get(&id).map(|lease| lease.cache)
     }
 
     /// Admit one application mapping of `[offset, offset + len)` and return
@@ -508,19 +523,24 @@ mod tests {
 
     fn claim(pool: &mut GpuPool, share: u64, extents: &[(u64, u64)]) -> Result<LeaseId, PoolError> {
         let pages: u64 = extents.iter().map(|(_, pages)| pages).sum();
-        pool.claim(7, share, pages * DVM_GPU_POOL_PAGE_BYTES, &list(extents))
+        pool.claim(7, share, pages * DVM_GPU_POOL_PAGE_BYTES, DVM_GPU_POOL_CACHE_WB, &list(extents))
     }
 
     #[test]
     fn claims_are_refused_before_the_barrier_and_for_other_generations() {
         let mut pool = GpuPool::new();
         pool.install_window(WINDOW).unwrap();
-        assert_eq!(pool.claim(7, 1, 4096, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
+        assert_eq!(pool.claim(7, 1, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
         pool.observe_provider(7);
-        assert_eq!(pool.claim(7, 1, 4096, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
+        assert_eq!(pool.claim(7, 1, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
         assert_eq!(pool.try_finish_barrier(), Some(7));
-        assert_eq!(pool.claim(8, 1, 4096, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
-        assert!(pool.claim(7, 1, 4096, &list(&[(0, 1)])).is_ok());
+        assert_eq!(pool.claim(8, 1, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
+        assert!(pool.claim(7, 1, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])).is_ok());
+        assert_eq!(pool.claim(7, 2, 4096, 99, &list(&[(1, 1)])), Err(PoolError::CacheMismatch));
+        let wc_lease = pool.claim(7, 3, 4096, DVM_GPU_POOL_CACHE_WC, &list(&[(2, 1)])).unwrap();
+        assert_eq!(pool.lease_cache(wc_lease), Some(DVM_GPU_POOL_CACHE_WC));
+        // Same physical page cannot be double-claimed with a conflicting cache type.
+        assert_eq!(pool.claim(7, 4, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(2, 1)])), Err(PoolError::Overlap));
     }
 
     #[test]
@@ -557,9 +577,9 @@ mod tests {
     fn forged_extents_are_refused_without_a_claim() {
         let mut pool = ready_pool();
         let past_end = GpuPoolExtent { pfn: pfn(WINDOW.pages()), pages: 1 }.encode();
-        assert!(matches!(pool.claim(7, 1, 4096, &past_end), Err(PoolError::Extents(GpuPoolExtentError::OutOfWindow))));
+        assert!(matches!(pool.claim(7, 1, 4096, DVM_GPU_POOL_CACHE_WB, &past_end), Err(PoolError::Extents(GpuPoolExtentError::OutOfWindow))));
         assert!(matches!(
-            pool.claim(7, 1, 8192, &list(&[(0, 1)])),
+            pool.claim(7, 1, 8192, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])),
             Err(PoolError::Extents(GpuPoolExtentError::SizeMismatch))
         ));
         assert_eq!(pool.claimed_pages(), 0);
@@ -601,7 +621,7 @@ mod tests {
         let (_, hold) = pool.admit_mapping(lease, 0, 8192, 11, 3, 5).unwrap();
         assert!(pool.observe_provider(8));
         assert_eq!(pool.quiescent_generation(), None);
-        assert_eq!(pool.claim(8, 2, 4096, &list(&[(4, 1)])), Err(PoolError::NotQuiescent));
+        assert_eq!(pool.claim(8, 2, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(4, 1)])), Err(PoolError::NotQuiescent));
         assert_eq!(
             pool.stale_holders(),
             [HolderTarget { lease, pid: 11, process_generation: 3, mm_generation: 5 }]
@@ -618,8 +638,8 @@ mod tests {
         assert_eq!(pool.take_retired_generations(), [7]);
         assert!(pool.stale_holders().is_empty());
         // The old pages are claimable again, but only for the new generation.
-        assert_eq!(pool.claim(7, 3, 4096, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
-        assert!(pool.claim(8, 3, 4096, &list(&[(0, 1)])).is_ok());
+        assert_eq!(pool.claim(7, 3, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])), Err(PoolError::NotQuiescent));
+        assert!(pool.claim(8, 3, 4096, DVM_GPU_POOL_CACHE_WB, &list(&[(0, 1)])).is_ok());
     }
 
     #[test]
@@ -710,7 +730,7 @@ mod tests {
                         let claim_generation = if rng.below(8) == 0 { generation + 1 } else { generation };
                         let admitted = claim_generation == pool.generation && pool.quiescent;
                         let before = pool.claimed_pages;
-                        match pool.claim(claim_generation, 1 + rng.below(40), total * 4096, &bytes) {
+                        match pool.claim(claim_generation, 1 + rng.below(40), total * 4096, DVM_GPU_POOL_CACHE_WB, &bytes) {
                             Ok(_) => {
                                 assert!(admitted, "claim admitted outside the quiescent generation");
                                 claims += 1;

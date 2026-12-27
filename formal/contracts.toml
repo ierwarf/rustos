@@ -2706,6 +2706,10 @@ path = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs"
 models = ["dvm-transport-lifecycle/DvmTransportLifecycle"]
 
 [[source_mappings]]
+path = "kernel/io-manager/src/io/dvm_gpu_rpc/ctx_ring.rs"
+models = ["dvm-transport-lifecycle/DvmTransportLifecycle"]
+
+[[source_mappings]]
 path = "kernel/io-manager/src/io/dvm_gpu_rpc/wait.rs"
 models = ["dvm-transport-lifecycle/DvmTransportLifecycle", "scheduler-wakeup/SchedulerWakeup"]
 

@@ -269,8 +269,13 @@ ioctl은 과금/매핑/펜스/수명에 필요한 소수뿐이다(`GEM_CREATE`�
 선례: WSL2 `/dev/dxg`(게스트 UMD + 호스트 KMD 호출 전달), Fuchsia Magma(클라이언트 벤더 드라이버 +
 특권 시스템 드라이버). 세부는 이 저장소의 코드에서 도출했고 두 설계에서 가져온 것이 아니다.
 
-## 13. 구현 상태와 참고 구현 반영 (2026-12-13)
+## 13. 구현 상태와 참고 구현 반영 (2026-12-27 갱신)
 
-S1, S2, S4는 호스트 테스트 수준으로 구현했고 S3, S5는 구현 중/구현 후 검증 전이다. 부팅 증거는 아직 없다.
-상세와 참고 구현(Genode, ChromeOS) 조사 반영은 [A0v 설계](chrome-gpu-a0v-pool-window.md) 4절과 8절.
-이 문서 본문 중 과금 시점은 개정됐다: `GEM_CREATE`에서 grant 한도로 선과금하고 `GEM_MMAP`은 가시 바이트를 추가로 과금한다.
+- **1+2단계 병목 제거 완료(가상 레인 검증 완료, 물리 `vfio-pci` 미변경):**
+  - **`amdgpu` + `syncobj` UAPI 확대:** `GEM_CREATE`(USWC 허용), `GEM_MMAP`, `GEM_CLOSE`, `CTX`, `GEM_VA`, pointer-free `CS`, `WAIT_CS`, allowlist `INFO`(`ACCEL_WORKING`/`HW_IP_INFO`/`FW_VERSION`/`DEV_INFO`/`MEMORY`, 레지스터 읽기 거부), `SYNCOBJ_{CREATE,DESTROY,WAIT,RESET,SIGNAL}`(flat inline handle-list 마샬링, 사용자 포인터 미전달). `SYNCOBJ_{HANDLE_TO_FD,FD_TO_HANDLE}`는 `EOPNOTSUPP`.
+  - **Per-context 독립 SPSC 링 + 배치 제출:** `RSDVMGR1` 64 MiB aperture 미사용 tail(`0x0310_0000..0x0390_0000`)에 컨텍스트당 128 KiB 슬롯(`256 × 128 B` req/cmp, inline payload `<= 88 B / 96 B`) 배치. `FLAG_CTX_RINGS`, `OP_CTX_RING_ATTACH/DETACH`, Dekker doorbell suppression, 배치 cursor/doorbell, 전역 `STATE.lock()` 우회.
+  - **`USWC` (Write-Combining) 단일 PAT:** `rustos_dvm_gpu_share.c`에서 live extent 중첩 시 상충 `WB`/`WC`를 `-EBUSY`로 거부하고 `cache`를 `pool_lease` → `RenderMapping::write_combine` → `kernel-mm::map_existing_user_pages_at_write_combine`까지 전파.
+  - **세분화 락 & 버퍼 재사용:** `RenderFile::busy` 제거(대기와 제출 병렬화), DVM `pool_mode` 비블로킹 inline fast path, `BO_SHARE` extent 스크래치 버퍼 재사용(양측).
+  - **검증:** 호스트 단위 테스트 통과(`driver-domain-protocol` 67/67, `pool_lease` 12/12, `dvm_gpu_rpc` 21/21, `amdgpu_render` 5/5, `virtgpu_render` 29/29, `xtask -- gpu_pool_probe` 16/16), DVM 프로덕션(`out`, 50 modules) 및 시뮬레이터(`out-sim`, 51 modules) 재빌드, `--mesa-virgl-probe` 회귀 통과, 라이브 KVM `--gpu-pool-probe` **`P1..P8` 전체 통과** (`done phases=8 ok=8 failures=0`, `P8`: `cache=wc cs_seq=1 working=1 syncobj=ok`).
+- **별도 dGPU 설계 문서:** 호스트 NVIDIA RTX 5060 Max-Q (`01:00.0`, `10de:2d59`, `renderD129`) 경로는 [chrome-gpu-nvidia-tunnel-design.md](chrome-gpu-nvidia-tunnel-design.md) 참고.
+- 참고 구현(Genode, ChromeOS) 조사 반영은 [A0v 설계](chrome-gpu-a0v-pool-window.md) 4절과 8절. 과금 시점은 `GEM_CREATE` 선과금 + `GEM_MMAP` 가시 바이트 추가 과금.

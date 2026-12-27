@@ -19,6 +19,7 @@
 //!   in `virtgpu_render/tests.rs`.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use driver_domain_protocol as wire;
@@ -65,8 +66,7 @@ pub(super) struct PendingRpc {
 }
 
 pub(super) struct PendingExec {
-    pub(super) ticket: u64,
-    pub(super) generation: u64,
+    pub(super) fence: Arc<super::rpc::SharedGpuFence>,
     pub(super) handles: Vec<u32>,
 }
 
@@ -180,6 +180,7 @@ struct DeadRenderContext {
     lease_token: u64,
     devmgrd_epoch: u64,
     faulted: bool,
+    ctx_ring_slot: Option<u32>,
 }
 
 /// DVM contexts whose owning file was dropped and still need `CONTEXT_DESTROY`
@@ -188,6 +189,8 @@ static DEAD_CONTEXTS: nucleus_core::util::lockdep::TrackedSpinLock<
     Vec<DeadRenderContext>,
     { nucleus_core::util::lockdep::LockClass::CompatGpuDeadContexts as u8 },
 > = nucleus_core::util::lockdep::TrackedSpinLock::new(Vec::new());
+static DEAD_CONTEXT_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 static NEXT_CONTEXT: AtomicU32 = AtomicU32::new(1);
 static RENDER_IOCTL_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
 
@@ -199,13 +202,26 @@ pub(in crate::user::sysops) fn queue_dead_context(
     devmgrd_epoch: u64,
     faulted: bool,
 ) {
-    if context != 0 || lease_token != 0 {
-        DEAD_CONTEXTS.lock().push(DeadRenderContext {
+    queue_dead_context_with_ring(context, lease_token, devmgrd_epoch, faulted, None);
+}
+
+pub(in crate::user::sysops) fn queue_dead_context_with_ring(
+    context: u32,
+    lease_token: u64,
+    devmgrd_epoch: u64,
+    faulted: bool,
+    ctx_ring_slot: Option<u32>,
+) {
+    if context != 0 || lease_token != 0 || ctx_ring_slot.is_some() {
+        let mut queue = DEAD_CONTEXTS.lock();
+        queue.push(DeadRenderContext {
             context,
             lease_token,
             devmgrd_epoch,
             faulted,
+            ctx_ring_slot,
         });
+        DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
     }
 }
 
@@ -294,8 +310,16 @@ impl Drop for Busy<'_> {
 
 /// Sends `CONTEXT_DESTROY` and notifies `devmgrd` for every closed render file.
 pub(crate) fn reap_dead_contexts() {
+    if DEAD_CONTEXT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     loop {
-        let Some(dead) = DEAD_CONTEXTS.lock().pop() else {
+        let Some(dead) = ({
+            let mut queue = DEAD_CONTEXTS.lock();
+            let item = queue.pop();
+            DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
+            item
+        }) else {
             return;
         };
         if dead.context != 0 {
@@ -309,6 +333,9 @@ pub(crate) fn reap_dead_contexts() {
                 &mut [],
             );
             gpu_rpc::fence_release_context(dead.context);
+        }
+        if let Some(slot) = dead.ctx_ring_slot {
+            gpu_rpc::release_ctx_ring_slot(slot);
         }
         crate::user::syscall::linux::release_render_lease_via_devmgrd(
             dead.lease_token,
@@ -448,11 +475,15 @@ pub(in crate::user::sysops) fn map_buffer_object(
                 .map_err(backing_errno)?;
             Ok(RenderMapping {
                 frames,
+                write_combine: false,
                 hold: RenderMappingHold::Shadow(hold),
             })
         }
         ObjectBacking::Pool(lease) => {
-            let (frames, hold) = pool_lease::pool()
+            let mut pool = pool_lease::pool();
+            let write_combine =
+                pool.lease_cache(lease) == Some(driver_domain_protocol::DVM_GPU_POOL_CACHE_WC);
+            let (frames, hold) = pool
                 .admit_mapping(
                     lease,
                     0,
@@ -464,6 +495,7 @@ pub(in crate::user::sysops) fn map_buffer_object(
                 .map_err(pool_errno)?;
             Ok(RenderMapping {
                 frames,
+                write_combine,
                 hold: RenderMappingHold::Pool(hold),
             })
         }

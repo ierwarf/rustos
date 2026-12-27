@@ -1,10 +1,11 @@
-//! An immutable, successfully completed Linux sync_file open description.
+//! Linux `sync_file` open description.
 //!
-//! The virtgpu producer waits for the real DVM fence before creating this
-//! object. There is no pending state, writable counter, or userspace signal
-//! operation. Descriptor transfer retains this exact object.
+//! Supports both immutable pre-completed points and pending GPU RPC fences
+//! whose real status is polled/waited through a [`FenceSource`]. Descriptor
+//! transfer retains this exact object.
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::local_wait::{
     self, LocalDescription, LocalReadiness, LocalRelease, LocalReleaseEffects, LocalWaitable,
@@ -12,16 +13,76 @@ use super::local_wait::{
 use super::page_lease::PageLease;
 use crate::user::linux as linux_abi;
 
+static ACTIVE_DYNAMIC_SYNC_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast O(1) check used by `poll`/`epoll_wait` to decide whether to arm GPU
+/// fence IRQ wakeups.
+pub fn has_dynamic_sync_files() -> bool {
+    ACTIVE_DYNAMIC_SYNC_FILES.load(Ordering::Acquire) != 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FenceState {
+    Pending,
+    Signaled { timestamp_ns: u64 },
+    Failed { errno: i32 },
+}
+
+/// Provider backing for a pending `sync_file` descriptor.
+pub trait FenceSource: Send + Sync {
+    fn poll_state(&self) -> FenceState;
+    fn wait_state(&self) -> FenceState;
+}
+
+enum SyncFileBacking {
+    Completed { timestamp_ns: u64 },
+    Dynamic(Arc<dyn FenceSource>),
+}
+
 struct SyncFileObject {
     description: LocalDescription,
     _lease: PageLease,
     name: [u8; 32],
-    timestamp_ns: u64,
+    backing: SyncFileBacking,
+}
+
+impl SyncFileObject {
+    fn poll_state(&self) -> FenceState {
+        match &self.backing {
+            SyncFileBacking::Completed { timestamp_ns } => FenceState::Signaled {
+                timestamp_ns: *timestamp_ns,
+            },
+            SyncFileBacking::Dynamic(source) => source.poll_state(),
+        }
+    }
+
+    fn wait_state(&self) -> FenceState {
+        match &self.backing {
+            SyncFileBacking::Completed { timestamp_ns } => FenceState::Signaled {
+                timestamp_ns: *timestamp_ns,
+            },
+            SyncFileBacking::Dynamic(source) => source.wait_state(),
+        }
+    }
+
+    fn is_dynamic(&self) -> bool {
+        matches!(self.backing, SyncFileBacking::Dynamic(_))
+    }
 }
 
 impl LocalWaitable for SyncFileObject {
     fn readiness(&self) -> Option<LocalReadiness> {
-        (!self.description.is_closed()).then_some(LocalReadiness::uniform(linux_abi::EPOLLIN, 1))
+        if self.description.is_closed() {
+            return None;
+        }
+        let readiness = match self.poll_state() {
+            FenceState::Pending => LocalReadiness::uniform(0, 1),
+            FenceState::Signaled { .. } => LocalReadiness::uniform(linux_abi::EPOLLIN, 2),
+            FenceState::Failed { .. } => {
+                LocalReadiness::uniform(linux_abi::EPOLLIN | linux_abi::EPOLLERR, 2)
+            }
+        };
+        Some(readiness)
     }
 }
 
@@ -30,6 +91,9 @@ impl Drop for SyncFileObject {
     /// Normal paths must call `release_descriptor_reference_effects` or
     /// `release_descriptor_reference` so epoll purge runs outside all locks.
     fn drop(&mut self) {
+        if self.is_dynamic() {
+            ACTIVE_DYNAMIC_SYNC_FILES.fetch_sub(1, Ordering::Release);
+        }
         if !self.description.is_closed() {
             local_wait::unregister(self.description.token());
         }
@@ -52,7 +116,26 @@ impl SyncFileHandle {
             description: LocalDescription::new(token, false),
             _lease: lease,
             name,
-            timestamp_ns,
+            backing: SyncFileBacking::Completed { timestamp_ns },
+        });
+        let waitable: Arc<dyn LocalWaitable> = object.clone();
+        local_wait::register(token, Arc::downgrade(&waitable)).then_some(Self(object))
+    }
+
+    pub fn pending(
+        mut name: [u8; 32],
+        source: Arc<dyn FenceSource>,
+        charge_group: Option<usize>,
+    ) -> Option<Self> {
+        name[31] = 0;
+        let lease = PageLease::acquire(charge_group, 1)?;
+        let token = local_wait::allocate_token()?;
+        ACTIVE_DYNAMIC_SYNC_FILES.fetch_add(1, Ordering::Release);
+        let object = Arc::new(SyncFileObject {
+            description: LocalDescription::new(token, false),
+            _lease: lease,
+            name,
+            backing: SyncFileBacking::Dynamic(source),
         });
         let waitable: Arc<dyn LocalWaitable> = object.clone();
         local_wait::register(token, Arc::downgrade(&waitable)).then_some(Self(object))
@@ -66,8 +149,19 @@ impl SyncFileHandle {
         self.0.name
     }
 
+    pub fn poll_state(&self) -> FenceState {
+        self.0.poll_state()
+    }
+
+    pub fn wait_state(&self) -> FenceState {
+        self.0.wait_state()
+    }
+
     pub fn timestamp_ns(&self) -> u64 {
-        self.0.timestamp_ns
+        match self.0.poll_state() {
+            FenceState::Signaled { timestamp_ns } => timestamp_ns,
+            FenceState::Pending | FenceState::Failed { .. } => 0,
+        }
     }
 
     pub fn status_flags(&self) -> u64 {

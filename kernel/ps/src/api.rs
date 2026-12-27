@@ -134,7 +134,9 @@ pub use crate::user::linux::{
     LinuxVma, LinuxVmaFlags, LinuxVmaName,
 };
 pub use crate::user::eventfd::{EventFdError, EventFdHandle, EVENTFD_MAX_COUNTER};
-pub use crate::user::sync_file::SyncFileHandle;
+pub use crate::user::sync_file::{
+    FenceSource, FenceState, SyncFileHandle, has_dynamic_sync_files,
+};
 pub use crate::user::timerfd::{TimerFdError, TimerFdHandle, TimerFdRead, TimerFdSpec};
 pub use crate::user::local_wait::{
     deadline_ns_of as local_fd_deadline_ns_of, readiness_of as local_fd_readiness_of,

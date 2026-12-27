@@ -52,15 +52,56 @@ pub const DVM_GPU_RPC_TRANSPORT_POOL_OFFSET: usize = 128;
 pub const DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET: usize = 0x200;
 pub const DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET: usize = 0x240;
 
+/// `DRM_IOW('d', nr, size)` as a Linux request code.
+pub const fn drm_iow(nr: u8, size: u32) -> u32 {
+    (1u32 << 30) | (size << 16) | ((b'd' as u32) << 8) | (nr as u32)
+}
+/// `DRM_IOWR('d', nr, size)` as a Linux request code.
+pub const fn drm_iowr(nr: u8, size: u32) -> u32 {
+    (3u32 << 30) | (size << 16) | ((b'd' as u32) << 8) | (nr as u32)
+}
+/// `DRM_IOW('d', DRM_COMMAND_BASE + nr, size)` as a Linux request code.
+pub const fn drm_command_iow(nr: u8, size: u32) -> u32 {
+    drm_iow(0x40 + nr, size)
+}
 /// `DRM_IOWR('d', DRM_COMMAND_BASE + nr, size)` as a Linux request code.
 pub const fn drm_command_iowr(nr: u8, size: u32) -> u32 {
-    (3u32 << 30) | (size << 16) | ((b'd' as u32) << 8) | (0x40 + nr as u32)
+    drm_iowr(0x40 + nr, size)
 }
 /// `DRM_IOW('d', 0x09, struct drm_gem_close)`.
-pub const DRM_IOCTL_GEM_CLOSE: u32 = (1u32 << 30) | (8 << 16) | ((b'd' as u32) << 8) | 0x09;
-/// `union drm_amdgpu_gem_create` is 32 bytes, `union drm_amdgpu_gem_mmap` 8.
+pub const DRM_IOCTL_GEM_CLOSE: u32 = drm_iow(0x09, 8);
+/// amdgpu UAPI subset (exact codes verified against Linux `include/uapi/drm/amdgpu_drm.h`).
 pub const DRM_IOCTL_AMDGPU_GEM_CREATE: u32 = drm_command_iowr(0x00, 32);
 pub const DRM_IOCTL_AMDGPU_GEM_MMAP: u32 = drm_command_iowr(0x01, 8);
+pub const DRM_IOCTL_AMDGPU_CTX: u32 = drm_command_iowr(0x02, 16);
+pub const DRM_IOCTL_AMDGPU_CS: u32 = drm_command_iowr(0x04, 24);
+pub const DRM_IOCTL_AMDGPU_INFO: u32 = drm_command_iow(0x05, 32);
+pub const DRM_IOCTL_AMDGPU_GEM_VA: u32 = drm_command_iow(0x08, 64);
+pub const DRM_IOCTL_AMDGPU_WAIT_CS: u32 = drm_command_iowr(0x09, 32);
+
+/// DRM syncobj UAPI subset (verified against Linux `include/uapi/drm/drm.h`).
+pub const DRM_IOCTL_SYNCOBJ_CREATE: u32 = drm_iowr(0xbf, 8);
+pub const DRM_IOCTL_SYNCOBJ_DESTROY: u32 = drm_iowr(0xc0, 8);
+pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u32 = drm_iowr(0xc1, 24);
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u32 = drm_iowr(0xc2, 24);
+pub const DRM_IOCTL_SYNCOBJ_WAIT: u32 = drm_iowr(0xc3, 40);
+pub const DRM_IOCTL_SYNCOBJ_RESET: u32 = drm_iowr(0xc4, 16);
+pub const DRM_IOCTL_SYNCOBJ_SIGNAL: u32 = drm_iowr(0xc5, 16);
+
+/// `AMDGPU_GEM_CREATE_CPU_GTT_USWC` flag bit (requests write-combining CPU alias).
+pub const AMDGPU_GEM_CREATE_CPU_GTT_USWC: u64 = 1 << 2;
+
+/// Explicitly admitted `AMDGPU_INFO` subqueries (register reads remain refused).
+pub const AMDGPU_INFO_ACCEL_WORKING: u32 = 0x03;
+pub const AMDGPU_INFO_HW_IP_INFO: u32 = 0x06;
+pub const AMDGPU_INFO_FW_VERSION_QUERY: u32 = 0x0e;
+pub const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
+pub const AMDGPU_INFO_MEMORY: u32 = 0x19;
+
+/// Bounded pointer-free wire trailer limits for `SYNCOBJ_*` handle lists.
+pub const DVM_GPU_POOL_MAX_SYNCOBJ_WAIT_HANDLES: usize = 12;
+pub const DVM_GPU_POOL_MAX_SYNCOBJ_ARRAY_HANDLES: usize = 16;
+pub const DVM_GPU_POOL_MAX_INLINE_INFO_BYTES: usize = 96;
 
 /// Pool-simulator ioctls (test images only, `DVM_GPU_RPC_FLAG_POOL_SIM`).
 /// All words little-endian. They are replayed on the simulator's render fd and
@@ -98,6 +139,9 @@ pub const DVM_GPU_POOL_SIM_IOCTL_INFO: u32 = drm_command_iowr(0x32, 32);
 pub const DVM_GPU_POOL_SIM_IOCTL_RESTART_WORKER: u32 = drm_command_iowr(0x33, 8);
 pub const DVM_GPU_POOL_SIM_IOCTL_POISON_FREED: u32 = drm_command_iowr(0x34, 8);
 pub const DVM_GPU_POOL_SIM_IOCTL_FAULT_INJECT: u32 = drm_command_iowr(0x35, 8);
+/// Test images only: `CACHE_INFO` (16 bytes): `handle:u32, cache:u32, flags:u64`.
+/// Reports the cache attribute (`WB`/`WC`) and flags stored for the BO.
+pub const DVM_GPU_POOL_SIM_IOCTL_CACHE_INFO: u32 = drm_command_iowr(0x36, 16);
 
 /// Pool geometry published by the DVM. `gpa` is the window's physical address
 /// as RustOS sees it (extent PFNs are expressed in this address space);
@@ -320,6 +364,18 @@ mod tests {
     fn ioctl_request_codes_are_pinned() {
         assert_eq!(DRM_IOCTL_AMDGPU_GEM_CREATE, 0xc020_6440);
         assert_eq!(DRM_IOCTL_AMDGPU_GEM_MMAP, 0xc008_6441);
+        assert_eq!(DRM_IOCTL_AMDGPU_CTX, 0xc010_6442);
+        assert_eq!(DRM_IOCTL_AMDGPU_CS, 0xc018_6444);
+        assert_eq!(DRM_IOCTL_AMDGPU_INFO, 0x4020_6445);
+        assert_eq!(DRM_IOCTL_AMDGPU_GEM_VA, 0x4040_6448);
+        assert_eq!(DRM_IOCTL_AMDGPU_WAIT_CS, 0xc020_6449);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_CREATE, 0xc008_64bf);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_DESTROY, 0xc008_64c0);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, 0xc018_64c1);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, 0xc018_64c2);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_WAIT, 0xc028_64c3);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_RESET, 0xc010_64c4);
+        assert_eq!(DRM_IOCTL_SYNCOBJ_SIGNAL, 0xc010_64c5);
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DVM_GPU_POOL_SIM_IOCTL_FILL, 0xc018_6470);
         assert_eq!(DVM_GPU_POOL_SIM_IOCTL_VERIFY, 0xc020_6471);
@@ -327,6 +383,7 @@ mod tests {
         assert_eq!(DVM_GPU_POOL_SIM_IOCTL_RESTART_WORKER, 0xc008_6473);
         assert_eq!(DVM_GPU_POOL_SIM_IOCTL_POISON_FREED, 0xc008_6474);
         assert_eq!(DVM_GPU_POOL_SIM_IOCTL_FAULT_INJECT, 0xc008_6475);
+        assert_eq!(DVM_GPU_POOL_SIM_IOCTL_CACHE_INFO, 0xc010_6476);
     }
 
     #[test]

@@ -21,7 +21,7 @@ const PRIVATE_GPU_POOL_PROBE_CONTRACT_PATH: &str = "system/registry/system/gpupo
 const GPU_POOL_PROBE_CONTRACT_HEAD: &str = "contract=rustos-gpupool-probe-v1\n";
 /// Every record of the probe carries this tag.
 const GPU_POOL_PROBE_TAG: &str = "GPUPOOL_PROBE ";
-const GPU_POOL_PROBE_PHASES: [&str; 7] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+const GPU_POOL_PROBE_PHASES: [&str; 8] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8"];
 
 /// Pool geometry of the lane. The default follows the design (256 MiB). The
 /// minimum keeps the probe's own scaling meaningful (its large cases are
@@ -310,7 +310,7 @@ fn gpu_pool_check_phase(
         "P4" => {
             let child = number("child_bytes")?;
             let reused = number("reused_bytes")?;
-            let total = pool_bytes - child / 2;
+            let total = (pool_bytes / 8) * 5;
             if child != gpu_pool_p4_child_bytes(pool_bytes)
                 || reused > total
                 || reused + gpu_pool_sweep_bo_bytes(total) <= total
@@ -343,6 +343,17 @@ fn gpu_pool_check_phase(
             let errnos = gpu_pool_field(fields, phase, "errnos")?;
             if errnos.split('/').count() != 4 || errnos.split('/').any(|errno| errno.parse::<i32>().is_err()) {
                 bail!("P7 errno list `{errnos}` is not four integers");
+            }
+        }
+        "P8" => {
+            if gpu_pool_field(fields, phase, "cache")? != "wc" {
+                bail!("P8 did not verify USWC write-combining cache: {fields:?}");
+            }
+            if number("cs_seq")? == 0 || number("working")? != 1 {
+                bail!("P8 did not verify AMDGPU CS/INFO: {fields:?}");
+            }
+            if gpu_pool_field(fields, phase, "syncobj")? != "ok" {
+                bail!("P8 did not verify SYNCOBJ lifecycle: {fields:?}");
             }
         }
         _ => bail!("unknown GPU pool probe phase `{phase}`"),
@@ -529,10 +540,11 @@ mod gpu_pool_probe_tests {
             "P2" => "bos=18 pages=4300 in_pool=4300 fallbacks=0",
             "P3" => "mapping=intact",
             // child 64 MiB, total 224 MiB, 4 MiB step.
-            "P4" => "child_bytes=67108864 reused_bytes=234881024 bos=56 fallbacks=0",
+            "P4" => "child_bytes=67108864 reused_bytes=167772160 bos=40 fallbacks=0",
             "P5" => "child=SIGSEGV",
             "P6" => "revoke=SIGSEGV restart_errno=0 fresh_bos=48",
             "P7" => "modes=4 errnos=5/5/22/22",
+            "P8" => "cache=wc cs_seq=1 working=1 syncobj=ok",
             _ => unreachable!(),
         }
     }
@@ -544,7 +556,7 @@ mod gpu_pool_probe_tests {
             log.push_str(&phase_line(phase, details(phase)));
             log.push_str("interleaved kernel line\n");
         }
-        log.push_str(&debug("GPUPOOL_PROBE done phases=7 ok=7 failures=0"));
+        log.push_str(&debug("GPUPOOL_PROBE done phases=8 ok=8 failures=0"));
         log
     }
 
@@ -619,7 +631,7 @@ mod gpu_pool_probe_tests {
         let log = passing_log();
         let cut = log.find("GPUPOOL_PROBE phase=P5").unwrap();
         assert!(err(&log[..cut]).contains("P5"));
-        let no_done = log.replace(&debug("GPUPOOL_PROBE done phases=7 ok=7 failures=0"), "");
+        let no_done = log.replace(&debug("GPUPOOL_PROBE done phases=8 ok=8 failures=0"), "");
         assert!(err(&no_done).contains("done"));
         let no_start = log.replace(&debug(&format!("GPUPOOL_PROBE start pool_bytes={POOL}")), "");
         assert!(err(&no_start).contains("start"));
@@ -654,10 +666,10 @@ mod gpu_pool_probe_tests {
         assert!(err(&mutate("P3", "intact", "stale")).contains("P3"));
         assert!(validate_gpu_pool_probe_log(&mutate("P3", "intact", "faulted"), POOL).is_ok());
         // P4: the pool was not reallocated after the child's exit.
-        assert!(err(&mutate("P4", "reused_bytes=234881024", "reused_bytes=134217728")).contains("P4"));
-        assert!(err(&mutate("P4", "reused_bytes=234881024", "reused_bytes=402653184")).contains("P4"));
+        assert!(err(&mutate("P4", "reused_bytes=167772160", "reused_bytes=134217728")).contains("P4"));
+        assert!(err(&mutate("P4", "reused_bytes=167772160", "reused_bytes=402653184")).contains("P4"));
         assert!(err(&mutate("P4", "child_bytes=67108864", "child_bytes=4096")).contains("P4"));
-        assert!(err(&mutate("P4", "bos=56", "bos=0")).contains("P4"));
+        assert!(err(&mutate("P4", "bos=40", "bos=0")).contains("P4"));
         // P5: the child read inherited data instead of faulting.
         assert!(err(&mutate("P5", "SIGSEGV", "none")).contains("P5"));
         assert!(validate_gpu_pool_probe_log(&mutate("P5", "SIGSEGV", "SIGBUS"), POOL).is_ok());
@@ -686,7 +698,7 @@ mod gpu_pool_probe_tests {
             "GPUPOOL_PROBE phase=%s result=ok",
             "GPUPOOL_PROBE phase=%s result=fail reason=",
             "GPUPOOL_PROBE start pool_bytes=%llu",
-            "GPUPOOL_PROBE done phases=7 ok=%d failures=%d",
+            "GPUPOOL_PROBE done phases=8 ok=%d failures=%d",
         ] {
             assert!(source.contains(needle), "probe no longer prints `{needle}`");
         }
@@ -694,7 +706,8 @@ mod gpu_pool_probe_tests {
             assert!(source.contains(&format!("RUN_PHASE(\"{phase}\"")), "probe lost phase {phase}");
         }
         for key in ["sizes=", "rounds=", "bos=%u pages=", "in_pool=", "fallbacks=", "mapping=%s", "child_bytes=",
-            "reused_bytes=", "child=%s", "revoke=%s", "restart_errno=%d", "fresh_bos=%u", "modes=%d", "errnos="]
+            "reused_bytes=", "child=%s", "revoke=%s", "restart_errno=%d", "fresh_bos=%u", "modes=%d", "errnos=",
+            "cache=wc", "cs_seq=", "working=", "syncobj=ok"]
         {
             assert!(source.contains(key), "probe no longer reports `{key}`");
         }

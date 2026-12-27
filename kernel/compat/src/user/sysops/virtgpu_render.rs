@@ -40,5 +40,5 @@ mod tests;
 mod uapi;
 
 pub(crate) use state::{RenderFile, allocate_context_id, reap_dead_contexts};
-pub(super) use state::{Busy, ioctl, map_buffer_object, queue_dead_context};
+pub(super) use state::{Busy, ioctl, map_buffer_object, queue_dead_context_with_ring};
 pub(super) use uapi::{errno, rpc_error};

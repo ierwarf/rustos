@@ -2430,7 +2430,7 @@ diff -ruN orig/virtio-devices/src/device.rs src/virtio-devices/src/device.rs
 diff -ruN orig/virtio-devices/src/gpu.rs src/virtio-devices/src/gpu.rs
 --- orig/virtio-devices/src/gpu.rs	1970-01-01 09:00:00.000000000 +0900
 +++ src/virtio-devices/src/gpu.rs	2026-12-27 00:13:11.085497848 +0900
-@@ -0,0 +1,2677 @@
+@@ -0,0 +1,2681 @@
 +// Copyright © 2026
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -2543,6 +2543,7 @@ diff -ruN orig/virtio-devices/src/gpu.rs src/virtio-devices/src/gpu.rs
 +const VIRGL_RENDERER_USE_EGL: c_int = 1 << 0;
 +const VIRGL_RENDERER_THREAD_SYNC: c_int = 1 << 1;
 +const VIRGL_RENDERER_USE_EXTERNAL_BLOB: c_int = 1 << 5;
++const VIRGL_RENDERER_ASYNC_FENCE_CB: c_int = 1 << 8;
 +const VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF: u32 = 1;
 +const VIRGL_RES_BIND_RENDER_TARGET: u32 = 1 << 1;
 +const VIRGL_RES_BIND_SAMPLER_VIEW: u32 = 1 << 3;
@@ -3487,7 +3488,10 @@ diff -ruN orig/virtio-devices/src/gpu.rs src/virtio-devices/src/gpu.rs
 +        let rc = unsafe {
 +            virgl_renderer_init(
 +                cookie,
-+                VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_USE_EXTERNAL_BLOB,
++                VIRGL_RENDERER_USE_EGL
++                    | VIRGL_RENDERER_THREAD_SYNC
++                    | VIRGL_RENDERER_USE_EXTERNAL_BLOB
++                    | VIRGL_RENDERER_ASYNC_FENCE_CB,
 +                cb_ptr,
 +            )
 +        };

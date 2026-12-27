@@ -116,6 +116,12 @@ fn epoll_wait_until(
     loop {
         let signal_epoch_before = super::super::super::broker_ops::waitset_broker_ops::signal_epoch();
         let inotify_epoch_before = super::super::super::kernel_vfs::inotify::event_epoch();
+        let gpu_fence_dynamic = kernel_ps::api::has_dynamic_sync_files();
+        let gpu_fence_epoch_before = if gpu_fence_dynamic {
+            kernel_io_manager::api::gpu_rpc::fence_irq_epoch()
+        } else {
+            0
+        };
         let first = match collect_epoll_readiness(
             epoll.token_id(),
             maxevents,
@@ -172,6 +178,11 @@ fn epoll_wait_until(
         } else {
             super::super::super::kernel_vfs::inotify::WaiterGuard::empty()
         };
+        let (gpu_fence_waiter, gpu_fence_saturated) = if gpu_fence_dynamic {
+            kernel_io_manager::api::gpu_rpc::arm_fence_waiter(task_id)
+        } else {
+            (kernel_io_manager::api::gpu_rpc::FenceWaitGuard::empty(), false)
+        };
 
         // If no waitset signal, tmpfs inotify event, or provider revocation
         // occurred between the epoch samples before `first` and the `SeqCst`
@@ -180,6 +191,7 @@ fn epoll_wait_until(
         let armed_observations = if super::super::super::broker_ops::waitset_broker_ops::signal_epoch()
             == signal_epoch_before
             && super::super::super::kernel_vfs::inotify::event_epoch() == inotify_epoch_before
+            && gpu_fence_waiter.still_matches(gpu_fence_epoch_before)
         {
             if deadline_at.is_some_and(|deadline| deadline.reached()) {
                 super::super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
@@ -240,7 +252,11 @@ fn epoll_wait_until(
             multitask::cond_resched();
             continue;
         }
-        if !waitset_arm_is_live(arm) || !inotify_waiters.still_matches() {
+        if !waitset_arm_is_live(arm)
+            || !inotify_waiters.still_matches()
+            || !gpu_fence_waiter.still_matches(gpu_fence_epoch_before)
+        {
+            drop(gpu_fence_waiter);
             drop(inotify_waiters);
             super::super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
             let _ = multitask::cancel_block_current_task();
@@ -254,7 +270,13 @@ fn epoll_wait_until(
             }
             continue;
         }
-        if let Some(deadline) = effective_sleep_deadline(deadline_at, &armed_observations)
+        let sleep_deadline = if gpu_fence_saturated {
+            let fallback = deadline_from_nanos(250_000);
+            Some(deadline_at.map_or(fallback, |d| d.min(fallback)))
+        } else {
+            deadline_at
+        };
+        if let Some(deadline) = effective_sleep_deadline(sleep_deadline, &armed_observations)
             && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
         {
             super::super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);

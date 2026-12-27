@@ -90,6 +90,25 @@ CPUID 앵커 편차 ~4.0% (`RustOS=4120`, `Linux=3960` — `xtask`의 3% 자동 
 
 디스플레이 합성기(`--min-ui-fps 50` / `round9`): 부분 손상 합성으로 `repair_pixels` `5,184,000 → 9,991` (519배 감소), `gpu-frame render_us` `1,900~2,700 → 520~660 µs`, `pageflip_latency_us_avg` `439~538 µs`, 66.7 FPS 고정.
 
+### 3-1. 실성능 GPU 워크로드 (`apps/virtgpuprobe/virtgpu_probe.c`, `1024×1024`, `timer_query=1 fence_sync=1`, 각 1회)
+
+DVM GPU RPC 핫폴링/전용 CPU 핀(`rustos-dvm-gpu-rpc.c`, `dvm_gpu_rpc.rs`) 및 펜딩 `sync_file` 기반 비동기 `VIRTGPU_EXECBUF_FENCE_FD_OUT`(`sync_file.rs`, `virtgpu_render/{rpc,shadow_exec,state}.rs`, `poll_epoll/{poll_scan,epoll_wait}.rs`) 적용 전후 비교입니다.
+
+| 워크로드 | Linux `radeonsi` GPU / Wall p50 | RustOS 최적화 전 (`realbench-1`) | RustOS 펜딩 `sync_file` (`realbench-3`) | RustOS 재설계 (`realbench-5`) | 최종 비율 (R/L) |
+|---|---:|---:|---:|---:|---:|
+| `alu` (64-iter) | 354 / 452 µs (sub 1) | 352 / 600 µs (sub 56) | 428 / 662 µs (sub 31) | **404 / 638 µs (sub 29)** | GPU 1.14× / Wall 1.41× |
+| `fillrate` (16 layers) | 1,297 / 1,439 µs (`11,658 MPix/s`, sub 2) | 1,293 / 1,617 µs (`10,374`, sub 120) | 1,286 / 1,567 µs (`10,700`, sub 68) | **1,303 / 1,637 µs (`10,243`, sub 44)** | GPU 1.00× / Wall 1.14× |
+| `drawcalls` (64 quads) | 950 / 1,078 µs (sub 2) | 966 / 1,338 µs (sub 137) | 966 / 1,303 µs (sub 59) | **966 / 1,324 µs (sub 64)** | GPU 1.02× / Wall 1.23× |
+| `drawcalls` (512 quads) | 4,702 / 5,179 µs (sub 20) | 5,076 / 6,177 µs (sub 392) | 4,807 / 5,788 µs (sub 321) | **4,937 / 5,974 µs (sub 344)** | GPU 1.05× / Wall 1.15× |
+| `texbw` (8 bilinear taps) | 101 / 190 µs (`198.1 GB/s`, sub 1) | 144 / 381 µs (`98.9`, sub 63) | 136 / 392 µs (`96.1`, sub 55) | **132 / 362 µs (`104.0`, sub 32)** | GPU 1.31× / Wall 1.91× |
+| `async_pipeline` (3-buffered, 120f) | **1,749.1 FPS** (`sub=55 / p50=527 / p99=1,116 / max=1,661 µs`) | 1,100.3 FPS (`sub=902 / p50=910 / max=1,386 µs`) | 1,802.8 FPS (`sub=113 / p50=524 / p99=1,069 / max=1,206 µs`) | **1,830.2 FPS** (`sub=97 / p50=529 / p95=594 / p99=639 / max=1,259 µs`, `over_16ms=0`) | **1.05× (Linux 상회, p99 43% 단축)** |
+
+- `virtgpu-profile:` 개선 (`realbench-1` → `realbench-5`): Window 1 `exec` 총시간 `506 ms → 151 ms` (`rpc` 평균 `81 → 43.0 µs/call`), Window 2 `exec` 총시간 `748 ms → 103 ms` (`480 → 65 µs/call`, `rpc` 평균 `105 → 56.1 µs/call`, `fence` `705 → 108.5 ms`).
+- **업스트림 기반 구조 재설계 (`realbench-5`):** Cloud Hypervisor `__gpu`에 `VIRGL_RENDERER_ASYNC_FENCE_CB` (`1 << 8`) 활성화, `rustos-dvm-gpu-rpc.c` 단일 오너 인라인 패스트패스(`main → worker 0` 홉 제거), `rustos-dvm-gpu-runtime.c` `EGL_IMG_context_priority` (`HIGH`) 요청(미지원 시 기본값 폴백).
+- **UIO 이중 도어벨 제거 (`peer.rs`):** `drain_dvm_control()`에서 `signal_gui_dvm(expected)`를 `if !already_confirmed` 안으로 이동해 프레임당 불필요한 역방향 도어벨을 완전히 제거했습니다(`irqs` `369 → 200` / `197`프레임, `empty_wakes` `200 → 13`, `rescan_hits` `19 → 10`).
+- 2880×1800 합성기 `--min-ui-fps 50`: `sample_sequence=2..4` **`66.6–66.7 FPS` 고정**, `pageflip_latency_us_avg` **`718–903 µs`** (`max 2,348–4,290 µs`), `gpu_render_us_avg` **`827–1,009 µs`**; `wayclick` 창 **`87.8–94.6 FPS`** (`max_callback_gap_ms=15–17`, `terminal_ms=197`).
+- 원시 로그: `build/gpu-matrix/{linux,rustos}-realbench-{1,2,3,4,5}.log`.
+
 ## 4. 네트워크 `netprobe` (RustOS 1·8 vCPU vs 호스트 Linux)
 
 | 항목 | 호스트 Linux | RustOS 1 vCPU | RustOS 8 vCPU |

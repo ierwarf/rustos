@@ -16,11 +16,16 @@
  * (libs/driver-domain-protocol/src/gpu_pool.rs pins the request codes):
  *   DRM_AMDGPU_GEM_CREATE  0xc0206440  (union drm_amdgpu_gem_create, 32 bytes)
  *   DRM_AMDGPU_GEM_MMAP    0xc0086441  (union drm_amdgpu_gem_mmap, 8 bytes)
+ *   DRM_AMDGPU_CTX         0xc0106442  (union drm_amdgpu_ctx, 16 bytes)
+ *   DRM_AMDGPU_CS          0xc0186444  (union drm_amdgpu_cs, 24 bytes)
+ *   DRM_AMDGPU_INFO        0x40206445  (struct drm_amdgpu_info, 32 bytes)
+ *   DRM_AMDGPU_GEM_VA      0x40406448  (struct drm_amdgpu_gem_va, 64 bytes)
+ *   DRM_AMDGPU_WAIT_CS     0xc0206449  (union drm_amdgpu_wait_cs, 32 bytes)
+ *   DRM_IOCTL_SYNCOBJ_*    0xbf..0xc5  (in-sim signaled state table)
  *   DRM_IOCTL_GEM_CLOSE / PRIME_*      (DRM core)
- * and the simulator ioctls FILL, VERIFY, INFO and POISON_FREED. RESTART_WORKER
- * and FAULT_INJECT concern the render worker process, not the DRM device: the
- * worker answers them itself and they never reach this driver (they are
- * -ENOTTY here).
+ * and the simulator ioctls FILL, VERIFY, INFO, POISON_FREED and CACHE_INFO.
+ * RESTART_WORKER and FAULT_INJECT concern the render worker process, not the
+ * DRM device: the worker answers them itself and they never reach this driver.
  *
  * Pages come from alloc_pages_node(dev_to_node(dev)) exactly like TTM's pool.
  * Like TTM's order-0 path there is no __GFP_THISNODE: when the pool node is
@@ -35,8 +40,9 @@
  * callback, i.e. only after the last reference is gone: a buffer shared with
  * RustOS stays alive through the dma-buf reference rustos_dvm_gpu_share holds.
  *
- * AMDGPU_GEM_CREATE_CPU_GTT_USWC is refused (-EINVAL): the worker must strip it
- * (shareable buffers are write-back), so a worker that forgot fails here.
+ * AMDGPU_GEM_CREATE_CPU_GTT_USWC is accepted: the simulator records WC on the
+ * BO and applies pgprot_writecombine() in sim_bo_fault(), while CACHE_INFO
+ * reports the attribute back for end-to-end verification.
  */
 
 #include <linux/atomic.h>
@@ -44,11 +50,13 @@
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nodemask.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -68,6 +76,13 @@ module_param(max_mib, ulong, 0444);
 MODULE_PARM_DESC(max_mib, "Upper bound on live buffer bytes in MiB");
 
 #define SIM_MAX_BO_BYTES RUSTOS_GPU_POOL_MAX_BO_BYTES
+#define SIM_MAX_CTXS 64U
+
+struct sim_file_state {
+	struct mutex lock;
+	bool ctx_used[SIM_MAX_CTXS];
+	u64 next_cs_seq;
+};
 
 struct sim_device {
 	struct drm_device drm;
@@ -78,6 +93,8 @@ struct sim_bo {
 	struct drm_gem_object base;
 	struct page **pages;
 	unsigned long npages;
+	u64 domain_flags;
+	u32 cache;
 };
 
 static struct platform_device *sim_pdev;
@@ -124,6 +141,8 @@ static vm_fault_t sim_bo_fault(struct vm_fault *vmf)
 
 	if (pgoff >= bo->npages)
 		return VM_FAULT_SIGBUS;
+	if (bo->cache == RUSTOS_GPU_POOL_CACHE_WC)
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	return vmf_insert_pfn(vma, vmf->address, page_to_pfn(bo->pages[pgoff]));
 }
 
@@ -192,7 +211,6 @@ static int sim_gem_create(struct drm_device *dev, void *data,
 			    RUSTOS_AMDGPU_GEM_DOMAIN_VRAM)))
 		return -EINVAL;
 	if ((in.domain_flags & ~RUSTOS_AMDGPU_GEM_CREATE_ADMITTED_FLAGS) ||
-	    (in.domain_flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_GTT_USWC) ||
 	    ((in.domain_flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
 	     (in.domain_flags & RUSTOS_AMDGPU_GEM_CREATE_NO_CPU_ACCESS)))
 		return -EINVAL;
@@ -211,6 +229,9 @@ static int sim_gem_create(struct drm_device *dev, void *data,
 		return -ENOMEM;
 	}
 	bo->npages = size >> PAGE_SHIFT;
+	bo->domain_flags = in.domain_flags;
+	bo->cache = (in.domain_flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_GTT_USWC) ?
+		RUSTOS_GPU_POOL_CACHE_WC : RUSTOS_GPU_POOL_CACHE_WB;
 	bo->base.funcs = &sim_bo_funcs;
 	drm_gem_private_object_init(dev, &bo->base, size);
 	ret = sim_bo_alloc_pages(sim, bo);
@@ -368,6 +389,211 @@ static int sim_ioctl_info(struct drm_device *dev, void *data,
 	return 0;
 }
 
+static int sim_open(struct drm_device *dev, struct drm_file *file)
+{
+	struct sim_file_state *st;
+
+	st = kzalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return -ENOMEM;
+	mutex_init(&st->lock);
+	st->next_cs_seq = 1;
+	file->driver_priv = st;
+	return 0;
+}
+
+static void sim_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	struct sim_file_state *st = file->driver_priv;
+
+	if (st) {
+		mutex_destroy(&st->lock);
+		kfree(st);
+		file->driver_priv = NULL;
+	}
+}
+
+static int sim_amdgpu_ctx(struct drm_device *dev, void *data,
+			  struct drm_file *file)
+{
+	struct sim_file_state *st = file->driver_priv;
+	struct rustos_amdgpu_ctx args;
+	u32 i;
+	int ret = 0;
+
+	if (!st)
+		return -ENODEV;
+	memcpy(&args, data, sizeof(args));
+	mutex_lock(&st->lock);
+	switch (args.op) {
+	case 1: /* AMDGPU_CTX_OP_ALLOC_CTX */
+		ret = -ENOSPC;
+		for (i = 0; i < SIM_MAX_CTXS; i++) {
+			if (!st->ctx_used[i]) {
+				st->ctx_used[i] = true;
+				memset(data, 0, sizeof(args));
+				args.op = i + 1U; /* out.state.ctx_id at offset 0 */
+				memcpy(data, &args.op, sizeof(args.op));
+				ret = 0;
+				break;
+			}
+		}
+		break;
+	case 2: /* AMDGPU_CTX_OP_FREE_CTX */
+		if (args.ctx_id == 0 || args.ctx_id > SIM_MAX_CTXS ||
+		    !st->ctx_used[args.ctx_id - 1U]) {
+			ret = -ENOENT;
+			break;
+		}
+		st->ctx_used[args.ctx_id - 1U] = false;
+		memset(data, 0, sizeof(args));
+		break;
+	case 3: /* AMDGPU_CTX_OP_QUERY_STATE */
+		if (args.ctx_id == 0 || args.ctx_id > SIM_MAX_CTXS ||
+		    !st->ctx_used[args.ctx_id - 1U]) {
+			ret = -ENOENT;
+			break;
+		}
+		memset(data, 0, sizeof(args));
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&st->lock);
+	return ret;
+}
+
+static int sim_amdgpu_gem_va(struct drm_device *dev, void *data,
+			     struct drm_file *file)
+{
+	struct rustos_amdgpu_gem_va args;
+	struct drm_gem_object *obj;
+	struct sim_bo *bo;
+	u64 end;
+
+	memcpy(&args, data, sizeof(args));
+	if (args.pad || args.operation < 1U || args.operation > 4U)
+		return -EINVAL;
+	if (args.num_syncobj_handles != 0U || args.input_fence_syncobj_handles != 0U)
+		return -EINVAL;
+	if ((args.va_address | args.offset_in_bo | args.map_size) & (PAGE_SIZE - 1))
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args.handle);
+	if (!obj)
+		return -ENOENT;
+	bo = to_sim_bo(obj);
+	if (check_add_overflow(args.offset_in_bo, args.map_size, &end) ||
+	    end > ((u64)bo->npages << PAGE_SHIFT)) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	drm_gem_object_put(obj);
+	return 0;
+}
+
+static int sim_amdgpu_cs(struct drm_device *dev, void *data,
+			 struct drm_file *file)
+{
+	struct sim_file_state *st = file->driver_priv;
+	struct rustos_amdgpu_cs args;
+	u64 seq;
+
+	if (!st)
+		return -ENODEV;
+	memcpy(&args, data, sizeof(args));
+	if (args.num_chunks != 0 || args.chunks != 0)
+		return -EINVAL;
+	mutex_lock(&st->lock);
+	if (args.ctx_id == 0 || args.ctx_id > SIM_MAX_CTXS ||
+	    !st->ctx_used[args.ctx_id - 1U]) {
+		mutex_unlock(&st->lock);
+		return -ENOENT;
+	}
+	seq = st->next_cs_seq++;
+	mutex_unlock(&st->lock);
+	memset(data, 0, sizeof(args));
+	memcpy(data, &seq, sizeof(seq)); /* out.handle = seq */
+	return 0;
+}
+
+static int sim_amdgpu_wait_cs(struct drm_device *dev, void *data,
+			      struct drm_file *file)
+{
+	struct sim_file_state *st = file->driver_priv;
+	struct rustos_amdgpu_wait_cs args;
+
+	if (!st)
+		return -ENODEV;
+	memcpy(&args, data, sizeof(args));
+	mutex_lock(&st->lock);
+	if (args.ctx_id == 0 || args.ctx_id > SIM_MAX_CTXS ||
+	    !st->ctx_used[args.ctx_id - 1U] || args.handle == 0 ||
+	    args.handle >= st->next_cs_seq) {
+		mutex_unlock(&st->lock);
+		return -ENOENT;
+	}
+	mutex_unlock(&st->lock);
+	memset(data, 0, sizeof(args)); /* out.status = 0 (already complete) */
+	return 0;
+}
+
+static int sim_amdgpu_info(struct drm_device *dev, void *data,
+			   struct drm_file *file)
+{
+	struct rustos_amdgpu_info args;
+	u8 buf[RUSTOS_GPU_POOL_MAX_INLINE_INFO_BYTES] = { };
+	u32 copy_len;
+
+	memcpy(&args, data, sizeof(args));
+	if (!args.return_pointer || !args.return_size)
+		return -EINVAL;
+	copy_len = min_t(u32, args.return_size, sizeof(buf));
+	switch (args.query) {
+	case RUSTOS_AMDGPU_INFO_ACCEL_WORKING: {
+		u32 working = 1U;
+
+		memcpy(buf, &working, min_t(u32, copy_len, sizeof(working)));
+		break;
+	}
+	case RUSTOS_AMDGPU_INFO_MEMORY: {
+		u64 gtt_total = (u64)max_mib << 20;
+		u64 gtt_used = (u64)atomic64_read(&sim_live_bytes);
+
+		if (copy_len >= 16U) {
+			memcpy(buf + 0, &gtt_total, sizeof(gtt_total));
+			memcpy(buf + 8, &gtt_used, sizeof(gtt_used));
+		}
+		break;
+	}
+	case RUSTOS_AMDGPU_INFO_DEV_INFO:
+	case RUSTOS_AMDGPU_INFO_HW_IP_INFO:
+	case RUSTOS_AMDGPU_INFO_FW_VERSION:
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (copy_to_user(u64_to_user_ptr(args.return_pointer), buf, copy_len))
+		return -EFAULT;
+	return 0;
+}
+
+static int sim_ioctl_cache_info(struct drm_device *dev, void *data,
+				struct drm_file *file)
+{
+	struct rustos_sim_cache_info *args = data;
+	struct drm_gem_object *obj;
+	struct sim_bo *bo;
+
+	bo = sim_lookup(file, args->handle, &obj);
+	if (!bo)
+		return -ENOENT;
+	args->cache = bo->cache;
+	args->domain_flags = bo->domain_flags;
+	drm_gem_object_put(obj);
+	return 0;
+}
+
 static int sim_ioctl_poison(struct drm_device *dev, void *data,
 			    struct drm_file *file)
 {
@@ -384,6 +610,21 @@ static int sim_ioctl_poison(struct drm_device *dev, void *data,
 #define DRM_IOCTL_SIM_GEM_MMAP \
 	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_MMAP, \
 		 struct rustos_amdgpu_gem_mmap)
+#define DRM_IOCTL_SIM_CTX \
+	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_CTX, \
+		 struct rustos_amdgpu_ctx)
+#define DRM_IOCTL_SIM_CS \
+	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_CS, \
+		 struct rustos_amdgpu_cs)
+#define DRM_IOCTL_SIM_AMDGPU_INFO \
+	DRM_IOW(RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_INFO, \
+		struct rustos_amdgpu_info)
+#define DRM_IOCTL_SIM_GEM_VA \
+	DRM_IOW(RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_VA, \
+		struct rustos_amdgpu_gem_va)
+#define DRM_IOCTL_SIM_WAIT_CS \
+	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_WAIT_CS, \
+		 struct rustos_amdgpu_wait_cs)
 #define DRM_IOCTL_SIM_FILL \
 	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_SIM_NR_FILL, \
 		 struct rustos_sim_fill)
@@ -396,28 +637,45 @@ static int sim_ioctl_poison(struct drm_device *dev, void *data,
 #define DRM_IOCTL_SIM_POISON_FREED \
 	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_SIM_NR_POISON_FREED, \
 		 struct rustos_sim_u64)
+#define DRM_IOCTL_SIM_CACHE_INFO \
+	DRM_IOWR(RUSTOS_DRM_COMMAND_BASE + RUSTOS_SIM_NR_CACHE_INFO, \
+		 struct rustos_sim_cache_info)
 
 /* The request codes are pinned by gpu_pool.rs. */
 static_assert(DRM_IOCTL_SIM_GEM_CREATE == 0xc0206440);
 static_assert(DRM_IOCTL_SIM_GEM_MMAP == 0xc0086441);
+static_assert(DRM_IOCTL_SIM_CTX == 0xc0106442);
+static_assert(DRM_IOCTL_SIM_CS == 0xc0186444);
+static_assert(DRM_IOCTL_SIM_AMDGPU_INFO == 0x40206445);
+static_assert(DRM_IOCTL_SIM_GEM_VA == 0x40406448);
+static_assert(DRM_IOCTL_SIM_WAIT_CS == 0xc0206449);
 static_assert(DRM_IOCTL_SIM_FILL == 0xc0186470);
 static_assert(DRM_IOCTL_SIM_VERIFY == 0xc0206471);
 static_assert(DRM_IOCTL_SIM_INFO == 0xc0206472);
 static_assert(DRM_IOCTL_SIM_POISON_FREED == 0xc0086474);
+static_assert(DRM_IOCTL_SIM_CACHE_INFO == 0xc0106476);
 
 static const struct drm_ioctl_desc sim_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(SIM_GEM_CREATE, sim_gem_create, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIM_GEM_MMAP, sim_gem_mmap, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SIM_CTX, sim_amdgpu_ctx, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SIM_CS, sim_amdgpu_cs, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SIM_AMDGPU_INFO, sim_amdgpu_info, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SIM_GEM_VA, sim_amdgpu_gem_va, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SIM_WAIT_CS, sim_amdgpu_wait_cs, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIM_FILL, sim_ioctl_fill, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIM_VERIFY, sim_ioctl_verify, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIM_INFO, sim_ioctl_info, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(SIM_POISON_FREED, sim_ioctl_poison, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(SIM_CACHE_INFO, sim_ioctl_cache_info, DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(sim_fops);
 
 static const struct drm_driver sim_driver = {
-	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ,
+	.open = sim_open,
+	.postclose = sim_postclose,
 	.ioctls = sim_ioctls,
 	.num_ioctls = ARRAY_SIZE(sim_ioctls),
 	.fops = &sim_fops,

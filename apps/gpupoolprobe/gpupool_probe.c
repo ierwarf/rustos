@@ -10,7 +10,7 @@
  * kernel debug channel:
  *
  *   GPUPOOL_PROBE phase=Pn result=ok|fail <key=value>...
- *   GPUPOOL_PROBE done phases=7 ok=N failures=M
+ *   GPUPOOL_PROBE done phases=8 ok=N failures=M
  *
  * RustOS terminates a process that takes a user fault (there is no signal
  * handler delivery for faults), so every check that is expected to fault runs
@@ -49,6 +49,10 @@
 #define DRM_IOCTL_BASE 'd'
 #define DRM_COMMAND_BASE 0x40
 #define AMDGPU_GEM_DOMAIN_GTT 0x2ULL
+#define AMDGPU_GEM_CREATE_CPU_GTT_USWC (1ULL << 2)
+#define AMDGPU_INFO_ACCEL_WORKING 0x03U
+#define AMDGPU_INFO_MEMORY 0x19U
+#define AMDGPU_INFO_READ_MMR_REG 0x09U
 
 union amdgpu_gem_create {
     struct { uint64_t bo_size, alignment, domains, domain_flags; } in;
@@ -58,6 +62,22 @@ union amdgpu_gem_mmap {
     struct { uint32_t handle, pad; } in;
     struct { uint64_t addr_ptr; } out;
 };
+struct amdgpu_ctx_req { uint32_t op, flags, ctx_id; int32_t priority; };
+struct amdgpu_gem_va_req {
+    uint32_t handle, pad, operation, flags;
+    uint64_t va_address, offset_in_bo, map_size;
+    uint64_t vm_timeline_point;
+    uint32_t vm_timeline_syncobj_out, num_syncobj_handles;
+    uint64_t input_fence_syncobj_handles;
+};
+struct amdgpu_cs_req { uint32_t ctx_id, bo_list_handle, num_chunks, flags; uint64_t chunks; };
+struct amdgpu_wait_cs_req { uint64_t handle, timeout; uint32_t ip_type, ip_instance, ring, ctx_id; };
+struct amdgpu_info_req { uint64_t return_pointer; uint32_t return_size, query; uint64_t param0, param1; };
+struct syncobj_create_req { uint32_t handle, flags; };
+struct syncobj_destroy_req { uint32_t handle, pad; };
+struct syncobj_handle_req { uint32_t handle, flags; int32_t fd; uint32_t pad; uint64_t point; };
+struct syncobj_wait_req { uint64_t handles; int64_t timeout_nsec; uint32_t count_handles, flags, first_signaled, pad; uint64_t deadline_nsec; };
+struct syncobj_array_req { uint64_t handles; uint32_t count_handles, pad; };
 struct drm_gem_close_req { uint32_t handle, pad; };
 
 /* Pool-simulator ioctls (libs/driver-domain-protocol/src/gpu_pool.rs). */
@@ -65,9 +85,21 @@ struct sim_fill { uint32_t handle, pattern; uint64_t offset, bytes; };
 struct sim_verify { uint32_t handle, pattern; uint64_t offset, bytes, mismatches; };
 struct sim_info { uint32_t handle, pad; uint64_t pages, pages_in_pool, node_fallbacks; };
 struct sim_u64 { uint64_t value; };
+struct sim_cache_info { uint32_t handle, cache; uint64_t domain_flags; };
 
 #define IOCTL_GEM_CREATE _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x00, union amdgpu_gem_create)
 #define IOCTL_GEM_MMAP _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x01, union amdgpu_gem_mmap)
+#define IOCTL_AMDGPU_CTX _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x02, struct amdgpu_ctx_req)
+#define IOCTL_AMDGPU_CS _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x04, struct amdgpu_cs_req)
+#define IOCTL_AMDGPU_INFO _IOW(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x05, struct amdgpu_info_req)
+#define IOCTL_AMDGPU_GEM_VA _IOW(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x08, struct amdgpu_gem_va_req)
+#define IOCTL_AMDGPU_WAIT_CS _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x09, struct amdgpu_wait_cs_req)
+#define IOCTL_SYNCOBJ_CREATE _IOWR(DRM_IOCTL_BASE, 0xbf, struct syncobj_create_req)
+#define IOCTL_SYNCOBJ_DESTROY _IOWR(DRM_IOCTL_BASE, 0xc0, struct syncobj_destroy_req)
+#define IOCTL_SYNCOBJ_HANDLE_TO_FD _IOWR(DRM_IOCTL_BASE, 0xc1, struct syncobj_handle_req)
+#define IOCTL_SYNCOBJ_WAIT _IOWR(DRM_IOCTL_BASE, 0xc3, struct syncobj_wait_req)
+#define IOCTL_SYNCOBJ_RESET _IOWR(DRM_IOCTL_BASE, 0xc4, struct syncobj_array_req)
+#define IOCTL_SYNCOBJ_SIGNAL _IOWR(DRM_IOCTL_BASE, 0xc5, struct syncobj_array_req)
 #define IOCTL_GEM_CLOSE _IOW(DRM_IOCTL_BASE, 0x09, struct drm_gem_close_req)
 #define IOCTL_SIM_FILL _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x30, struct sim_fill)
 #define IOCTL_SIM_VERIFY _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x31, struct sim_verify)
@@ -75,13 +107,25 @@ struct sim_u64 { uint64_t value; };
 #define IOCTL_SIM_RESTART_WORKER _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x33, struct sim_u64)
 #define IOCTL_SIM_POISON_FREED _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x34, struct sim_u64)
 #define IOCTL_SIM_FAULT_INJECT _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x35, struct sim_u64)
+#define IOCTL_SIM_CACHE_INFO _IOWR(DRM_IOCTL_BASE, DRM_COMMAND_BASE + 0x36, struct sim_cache_info)
 
 /* The request codes are an ABI shared with the DVM; a drift fails the build.
  * tools/xtask/src/kvm/gpu_pool_probe.rs pins the same literals. */
 _Static_assert(sizeof(union amdgpu_gem_create) == 32, "amdgpu gem_create size");
 _Static_assert(sizeof(union amdgpu_gem_mmap) == 8, "amdgpu gem_mmap size");
+_Static_assert(sizeof(struct amdgpu_gem_va_req) == 64, "amdgpu gem_va size");
 _Static_assert(IOCTL_GEM_CREATE == 0xc0206440u, "GEM_CREATE request code");
 _Static_assert(IOCTL_GEM_MMAP == 0xc0086441u, "GEM_MMAP request code");
+_Static_assert(IOCTL_AMDGPU_CTX == 0xc0106442u, "AMDGPU_CTX request code");
+_Static_assert(IOCTL_AMDGPU_CS == 0xc0186444u, "AMDGPU_CS request code");
+_Static_assert(IOCTL_AMDGPU_INFO == 0x40206445u, "AMDGPU_INFO request code");
+_Static_assert(IOCTL_AMDGPU_GEM_VA == 0x40406448u, "AMDGPU_GEM_VA request code");
+_Static_assert(IOCTL_AMDGPU_WAIT_CS == 0xc0206449u, "AMDGPU_WAIT_CS request code");
+_Static_assert(IOCTL_SYNCOBJ_CREATE == 0xc00864bfu, "SYNCOBJ_CREATE request code");
+_Static_assert(IOCTL_SYNCOBJ_DESTROY == 0xc00864c0u, "SYNCOBJ_DESTROY request code");
+_Static_assert(IOCTL_SYNCOBJ_WAIT == 0xc02864c3u, "SYNCOBJ_WAIT request code");
+_Static_assert(IOCTL_SYNCOBJ_RESET == 0xc01064c4u, "SYNCOBJ_RESET request code");
+_Static_assert(IOCTL_SYNCOBJ_SIGNAL == 0xc01064c5u, "SYNCOBJ_SIGNAL request code");
 _Static_assert(IOCTL_GEM_CLOSE == 0x40086409u, "GEM_CLOSE request code");
 _Static_assert(IOCTL_SIM_FILL == 0xc0186470u, "SIM_FILL request code");
 _Static_assert(IOCTL_SIM_VERIFY == 0xc0206471u, "SIM_VERIFY request code");
@@ -89,6 +133,7 @@ _Static_assert(IOCTL_SIM_INFO == 0xc0206472u, "SIM_INFO request code");
 _Static_assert(IOCTL_SIM_RESTART_WORKER == 0xc0086473u, "SIM_RESTART_WORKER request code");
 _Static_assert(IOCTL_SIM_POISON_FREED == 0xc0086474u, "SIM_POISON_FREED request code");
 _Static_assert(IOCTL_SIM_FAULT_INJECT == 0xc0086475u, "SIM_FAULT_INJECT request code");
+_Static_assert(IOCTL_SIM_CACHE_INFO == 0xc0106476u, "SIM_CACHE_INFO request code");
 
 #define POISON 0xdeadbeefu
 #define FAULT_MODE_COUNT 4
@@ -911,15 +956,17 @@ static int p4_child(const uint64_t *ctx, int arg) {
 static int phase_p4(uint64_t pool, char *detail, size_t detail_len) {
     uint64_t ctx[CTX_WORDS] = { pool };
     uint64_t child_bytes = p4_child_bytes(pool);
-    struct child_result r;
-    if (run_child(p4_child, ctx, 0, 120000U, &r) != 0 || child_must_succeed(&r) != 0) {
-        return -1;
+    /* Run two exiting children (2 * child_bytes cumulative) so a leak on exit
+     * cannot fit alongside the reallocation sweep below, while keeping enough
+     * headroom below the node's managed ceiling (~227.5 MiB on a 256 MiB zone)
+     * that Linux boot/pagecache/watermark overhead cannot trigger false -EXDEV. */
+    for (unsigned round = 0; round < 2; ++round) {
+        struct child_result r;
+        if (run_child(p4_child, ctx, 0, 120000U, &r) != 0 || child_must_succeed(&r) != 0) {
+            return -1;
+        }
     }
-    /* The pool must be reusable: with the child's BO leaked, the pool could
-     * not cover this much and the simulator would fall back to other nodes
-     * (caught by the in-pool check) or refuse. The lease return after the
-     * exit is asynchronous, so the first allocation waits for it. */
-    uint64_t total = pool - child_bytes / 2;
+    uint64_t total = (pool / 8) * 5;
     struct sweep sweep;
     if (sweep_run(&sweep, total, sweep_bo_bytes(total), 0x42, 30000U) != 0) {
         return -1;
@@ -1211,6 +1258,249 @@ static int phase_p7(int *fdp, char *detail, size_t detail_len) {
     return 0;
 }
 
+/* ---- P8: USWC + amdgpu UAPI (CTX/VA/CS/WAIT_CS/INFO/SYNCOBJ) ------------ */
+
+static int phase_p8(int *fdp, char *detail, size_t detail_len) {
+    struct bo wc;
+    if (bo_create_wait(fdp, &wc, 16 * PAGE, 60000U, 0, 1) != 0) {
+        return -1;
+    }
+    int fd = wc.fd;
+    bo_release(&wc);
+
+    /* 1. USWC BO creation, CACHE_INFO=WC, mmap WC round trip. */
+    union amdgpu_gem_create create;
+    memset(&create, 0, sizeof(create));
+    create.in.bo_size = 16 * PAGE;
+    create.in.alignment = PAGE;
+    create.in.domains = AMDGPU_GEM_DOMAIN_GTT;
+    create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_GTT_USWC;
+    if (ioctl_retry(fd, IOCTL_GEM_CREATE, &create) != 0 || create.out.handle == 0) {
+        FAIL("uswc-create", 0, 0);
+    }
+    uint32_t handle = create.out.handle;
+    struct sim_cache_info cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
+    cinfo.handle = handle;
+    if (ioctl_retry(fd, IOCTL_SIM_CACHE_INFO, &cinfo) != 0) {
+        (void)gem_close(fd, handle);
+        FAIL("uswc-cache-info", handle, 0);
+    }
+    if (cinfo.cache != 1U || (cinfo.domain_flags & AMDGPU_GEM_CREATE_CPU_GTT_USWC) == 0) {
+        (void)gem_close(fd, handle);
+        FAIL("uswc-cache-mismatch", cinfo.cache, (long long)cinfo.domain_flags);
+    }
+    uint64_t offset = 0;
+    if (gem_mmap_offset(fd, handle, &offset) != 0) {
+        (void)gem_close(fd, handle);
+        FAIL("uswc-mmap-offset", handle, 0);
+    }
+    volatile uint32_t *map = mmap(NULL, 16 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)offset);
+    if (map == MAP_FAILED) {
+        (void)gem_close(fd, handle);
+        FAIL("uswc-mmap", handle, 0);
+    }
+    const uint32_t pat_a = 0x55aa33ccu;
+    for (size_t i = 0; i < (16 * PAGE) / sizeof(uint32_t); ++i) {
+        map[i] = pat_a;
+    }
+    uint64_t bad = 0;
+    if (sim_verify(fd, handle, pat_a, 0, 16 * PAGE, &bad) != 0 || bad != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("uswc-app-to-dvm", (long long)bad, 0);
+    }
+    const uint32_t pat_b = 0xa1b2c3d4u;
+    if (sim_fill(fd, handle, pat_b, 0, 16 * PAGE) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("uswc-sim-fill", handle, 0);
+    }
+    for (size_t i = 0; i < (16 * PAGE) / sizeof(uint32_t); ++i) {
+        if (map[i] != pat_b) {
+            munmap((void *)map, 16 * PAGE);
+            (void)gem_close(fd, handle);
+            FAIL("uswc-dvm-to-app", (long long)i, (long long)map[i]);
+        }
+    }
+
+    /* 2. AMDGPU_CTX, GEM_VA, CS, WAIT_CS, INFO (over SPSC ring). */
+    struct amdgpu_ctx_req ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.op = 1; /* ALLOC_CTX */
+    if (ioctl_retry(fd, IOCTL_AMDGPU_CTX, &ctx) != 0 || ctx.op == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("ctx-alloc", ctx.op, 0);
+    }
+    uint32_t ctx_id = ctx.op;
+
+    struct amdgpu_gem_va_req va;
+    memset(&va, 0, sizeof(va));
+    va.handle = handle;
+    va.operation = 1; /* MAP */
+    va.va_address = 0x10000000ULL;
+    va.map_size = 16 * PAGE;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_GEM_VA, &va) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("gem-va-map", handle, 0);
+    }
+    /* Non-zero user pointer array must be refused. */
+    va.num_syncobj_handles = 1;
+    va.input_fence_syncobj_handles = 0x1000ULL;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_GEM_VA, &va) == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("gem-va-ptr-accepted", 0, 0);
+    }
+
+    struct amdgpu_cs_req cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.ctx_id = ctx_id;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_CS, &cs) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("cs-submit", ctx_id, 0);
+    }
+    uint64_t seq = 0;
+    memcpy(&seq, &cs, sizeof(seq));
+    if (seq == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("cs-zero-seq", ctx_id, 0);
+    }
+    struct amdgpu_cs_req bad_cs;
+    memset(&bad_cs, 0, sizeof(bad_cs));
+    bad_cs.ctx_id = ctx_id;
+    bad_cs.num_chunks = 1;
+    bad_cs.chunks = 0x1000ULL;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_CS, &bad_cs) == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("cs-ptr-accepted", ctx_id, 0);
+    }
+
+    struct amdgpu_wait_cs_req wait_cs;
+    memset(&wait_cs, 0, sizeof(wait_cs));
+    wait_cs.handle = seq;
+    wait_cs.ctx_id = ctx_id;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_WAIT_CS, &wait_cs) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("wait-cs", (long long)seq, ctx_id);
+    }
+
+    uint32_t working = 0;
+    struct amdgpu_info_req info;
+    memset(&info, 0, sizeof(info));
+    info.return_pointer = (uintptr_t)&working;
+    info.return_size = sizeof(working);
+    info.query = AMDGPU_INFO_ACCEL_WORKING;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) != 0 || working != 1U) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("info-accel-working", working, 0);
+    }
+    uint64_t mem_info[2] = { 0, 0 };
+    memset(&info, 0, sizeof(info));
+    info.return_pointer = (uintptr_t)mem_info;
+    info.return_size = sizeof(mem_info);
+    info.query = AMDGPU_INFO_MEMORY;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) != 0 || mem_info[0] == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("info-memory", (long long)mem_info[0], 0);
+    }
+    /* Register read query must be refused. */
+    memset(&info, 0, sizeof(info));
+    info.return_pointer = (uintptr_t)&working;
+    info.return_size = sizeof(working);
+    info.query = AMDGPU_INFO_READ_MMR_REG;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("info-mmr-accepted", 0, 0);
+    }
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.op = 2; /* FREE_CTX */
+    ctx.ctx_id = ctx_id;
+    if (ioctl_retry(fd, IOCTL_AMDGPU_CTX, &ctx) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("ctx-free", ctx_id, 0);
+    }
+
+    /* 3. DRM core SYNCOBJ lifecycle via inline handle-list marshaling. */
+    struct syncobj_create_req sc = { 0 };
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_CREATE, &sc) != 0 || sc.handle == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-create", sc.handle, 0);
+    }
+    uint32_t sh = sc.handle;
+    struct syncobj_wait_req sw;
+    memset(&sw, 0, sizeof(sw));
+    sw.handles = (uintptr_t)&sh;
+    sw.count_handles = 1;
+    sw.flags = (1U << 1); /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT */
+    sw.timeout_nsec = 0;
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_WAIT, &sw) == 0 || errno != ETIME) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-wait-unsignaled", errno, 0);
+    }
+    struct syncobj_array_req sa = { .handles = (uintptr_t)&sh, .count_handles = 1 };
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_SIGNAL, &sa) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-signal", sh, 0);
+    }
+    memset(&sw, 0, sizeof(sw));
+    sw.handles = (uintptr_t)&sh;
+    sw.count_handles = 1;
+    sw.timeout_nsec = 0;
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_WAIT, &sw) != 0 || sw.first_signaled != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-wait-signaled", sw.first_signaled, 0);
+    }
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_RESET, &sa) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-reset", sh, 0);
+    }
+    memset(&sw, 0, sizeof(sw));
+    sw.handles = (uintptr_t)&sh;
+    sw.count_handles = 1;
+    sw.flags = (1U << 1); /* DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT */
+    sw.timeout_nsec = 0;
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_WAIT, &sw) == 0 || errno != ETIME) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-wait-reset", errno, 0);
+    }
+    struct syncobj_handle_req shfd = { .handle = sh };
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_HANDLE_TO_FD, &shfd) == 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-handle-to-fd-accepted", sh, 0);
+    }
+    struct syncobj_destroy_req sd = { .handle = sh };
+    if (ioctl_retry(fd, IOCTL_SYNCOBJ_DESTROY, &sd) != 0) {
+        munmap((void *)map, 16 * PAGE);
+        (void)gem_close(fd, handle);
+        FAIL("syncobj-destroy", sh, 0);
+    }
+
+    munmap((void *)map, 16 * PAGE);
+    (void)gem_close(fd, handle);
+    snprintf(detail, detail_len, "cache=wc cs_seq=%llu working=%u syncobj=ok",
+             (unsigned long long)seq, working);
+    return 0;
+}
+
 /* ---- driver ------------------------------------------------------------- */
 
 #define RUN_PHASE(name, call) \
@@ -1237,7 +1527,7 @@ int main(void) {
     }
     if (pool < 16 * MIB || pool % (2 * MIB) != 0) {
         say("GPUPOOL_PROBE phase=P1 result=fail reason=bad-pool-size a=%llu b=0 errno=0", (unsigned long long)pool);
-        say("GPUPOOL_PROBE done phases=7 ok=0 failures=1");
+        say("GPUPOOL_PROBE done phases=8 ok=0 failures=1");
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -1251,7 +1541,8 @@ int main(void) {
     RUN_PHASE("P5", phase_p5(&fd, detail, sizeof(detail)));
     RUN_PHASE("P6", phase_p6(pool, &fd, detail, sizeof(detail)));
     RUN_PHASE("P7", phase_p7(&fd, detail, sizeof(detail)));
+    RUN_PHASE("P8", phase_p8(&fd, detail, sizeof(detail)));
 
-    say("GPUPOOL_PROBE done phases=7 ok=%d failures=%d", phases_ok, phases_failed);
+    say("GPUPOOL_PROBE done phases=8 ok=%d failures=%d", phases_ok, phases_failed);
     return phases_failed == 0 ? 0 : 1;
 }

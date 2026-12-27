@@ -140,13 +140,15 @@ pub(super) fn drain_dvm_control() {
                 )
                 .as_bytes(),
             );
+            // The first host present can legitimately precede Linux-DVM boot. In
+            // that order its original doorbell is unobservable, so confirmation
+            // is also the single replay-safe wakeup that lets the DVM consume the
+            // already committed slot. `GUI_DVM_PEER_READY` is set first, therefore
+            // `signal_gui_dvm` cannot rewrite the accepted invitation. Gate it
+            // once per invitation so every later control IRQ does not echo a
+            // spurious doorbell back to the DVM (`empty_wakes == frames`).
+            signal_gui_dvm(expected);
         }
-        // The first host present can legitimately precede Linux-DVM boot. In
-        // that order its original doorbell is unobservable, so confirmation
-        // is also the single replay-safe wakeup that lets the DVM consume the
-        // already committed slot. `GUI_DVM_PEER_READY` is set first, therefore
-        // `signal_gui_dvm` cannot rewrite the accepted invitation.
-        signal_gui_dvm(expected);
     }
     let sequence = read_u64(DVM_GUI_SURFACE_POOL_DVM_SEQUENCE_OFFSET);
     // ORDERING: Acquire read of the acknowledged sequence; stored (Release) only by the exclusive CONTROL_DRAIN owner, revoke_transport or install.

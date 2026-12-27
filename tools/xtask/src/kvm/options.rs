@@ -910,13 +910,16 @@ fn run_one_smoke_unarchived(
                 .with_context(|| format!("read {}", layout.debugcon_log.display()))?;
             let evidence = gpu_pool_probe_evidence(&options, &layout, &rustos_log)?;
             println!(
-                "xtask: gpu pool probe: P1..P7 passed over a {} MiB window ({} pool pages, {} node fallbacks; close-while-mapped {}; forced revoke {}); the DVM attested the simulator image and the window",
+                "xtask: gpu pool probe: P1..P8 passed over a {} MiB window ({} pool pages, {} node fallbacks; close-while-mapped {}; forced revoke {}); the DVM attested the simulator image and the window",
                 evidence.pool_bytes / GPU_POOL_MIB_BYTES,
                 evidence.p2_pages,
                 evidence.p2_fallbacks,
                 evidence.p3_mapping,
                 evidence.p6_revoke,
             );
+        } else if std::env::var("RUSTOS_DVM_GPU_POOL_MODE").as_deref() == Ok("sim") {
+            validate_gpu_pool_worker_log(&dvm_log)?;
+            println!("xtask: gpu pool worker: RSDVMGR1 adapter bound and the pool-simulator render worker served the pool");
         } else {
             let capsets = validate_gpu_rpc_worker_log(&dvm_log)?;
             println!("xtask: gpu rpc worker: RSDVMGR1 adapter bound and the DVM render worker advertised virgl capsets {capsets:#x}");

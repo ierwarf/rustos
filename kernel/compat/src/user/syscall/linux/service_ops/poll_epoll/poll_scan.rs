@@ -116,6 +116,11 @@ pub(super) fn wait_until_poll_ready(
     mut collect: impl FnMut() -> Result<PollReadinessState, i64>,
 ) -> Result<u64, i64> {
     loop {
+        let gpu_fence_epoch_before = if kernel_ps::api::has_dynamic_sync_files() {
+            kernel_io_manager::api::gpu_rpc::fence_irq_epoch()
+        } else {
+            0
+        };
         let first = match collect() {
             Ok(state) => state,
             Err(LINUX_ETIMEDOUT)
@@ -174,6 +179,11 @@ pub(super) fn wait_until_poll_ready(
         } else {
             super::super::super::kernel_vfs::inotify::WaiterGuard::empty()
         };
+        let (gpu_fence_waiter, gpu_fence_saturated) = if kernel_ps::api::has_dynamic_sync_files() {
+            kernel_io_manager::api::gpu_rpc::arm_fence_waiter(task_id)
+        } else {
+            (kernel_io_manager::api::gpu_rpc::FenceWaitGuard::empty(), false)
+        };
 
         let second = match collect() {
             Ok(state) => state,
@@ -218,7 +228,11 @@ pub(super) fn wait_until_poll_ready(
             multitask::cond_resched();
             continue;
         }
-        if arm.is_some_and(|arm| !waitset_arm_is_live(arm)) || !inotify_waiters.still_matches() {
+        if arm.is_some_and(|arm| !waitset_arm_is_live(arm))
+            || !inotify_waiters.still_matches()
+            || !gpu_fence_waiter.still_matches(gpu_fence_epoch_before)
+        {
+            drop(gpu_fence_waiter);
             drop(inotify_waiters);
             super::super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);
             let _ = multitask::cancel_block_current_task();
@@ -232,7 +246,13 @@ pub(super) fn wait_until_poll_ready(
             }
             continue;
         }
-        if let Some(deadline) = effective_sleep_deadline(deadline_at, &second_observations.entries)
+        let sleep_deadline = if gpu_fence_saturated {
+            let fallback = deadline_from_nanos(250_000);
+            Some(deadline_at.map_or(fallback, |d| d.min(fallback)))
+        } else {
+            deadline_at
+        };
+        if let Some(deadline) = effective_sleep_deadline(sleep_deadline, &second_observations.entries)
             && !crate::arch::rtc::arm_sleep_waiter_until(task_id, deadline)
         {
             super::super::super::broker_ops::waitset_broker_ops::remove_waitset_waiters(task_id);

@@ -251,7 +251,9 @@ static int wait_fence(int fence_fd) {
 #define EGL_OPENGL_ES_API 0x30A0
 #define EGL_CONTEXT_CLIENT_VERSION 0x3098
 #define EGL_VENDOR 0x3053
+#define EGL_EXTENSIONS 0x3055
 #define GL_RENDERER 0x1F01
+#define GL_EXTENSIONS 0x1F03
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_RGBA 0x1908
 #define GL_UNSIGNED_BYTE 0x1401
@@ -268,7 +270,23 @@ static int wait_fence(int fence_fd) {
 #define GL_COMPILE_STATUS 0x8B81
 #define GL_LINK_STATUS 0x8B82
 #define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_TEXTURE_WRAP_S 0x2802
+#define GL_TEXTURE_WRAP_T 0x2803
 #define GL_NEAREST 0x2600
+#define GL_LINEAR 0x2601
+#define GL_CLAMP_TO_EDGE 0x812F
+#define GL_BLEND 0x0BE2
+#define GL_SRC_ALPHA 0x0302
+#define GL_ONE_MINUS_SRC_ALPHA 0x0303
+#define GL_TIME_ELAPSED_EXT 0x88BF
+#define GL_QUERY_RESULT_EXT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE_EXT 0x8867
+#define EGL_SYNC_FENCE_KHR 0x30F9
+#define EGL_SYNC_FLUSH_COMMANDS_BIT_KHR 0x0001
+#define EGL_FOREVER_KHR 0xFFFFFFFFFFFFFFFFULL
+#define EGL_CONDITION_SATISFIED_KHR 0x30F6
+#define EGL_ALREADY_SIGNALED_KHR 0x30F7
 
 typedef void *(*proc_t)(const char *);
 #define GLFN(ret, name, args) static ret(*name) args
@@ -302,12 +320,34 @@ GLFN(void, glVertexAttribPointer, (unsigned, int, unsigned, unsigned char, int, 
 GLFN(void, glDrawArrays, (unsigned, int, int));
 GLFN(void, glReadPixels, (int, int, int, int, unsigned, unsigned, void *));
 GLFN(void, glFinish, (void));
+GLFN(void, glFlush, (void));
+GLFN(void, glEnable, (unsigned));
+GLFN(void, glDisable, (unsigned));
+GLFN(void, glBlendFunc, (unsigned, unsigned));
+GLFN(void, glActiveTexture, (unsigned));
+GLFN(void, glDeleteBuffers, (int, const unsigned *));
+GLFN(void, glDeleteFramebuffers, (int, const unsigned *));
+GLFN(void, glDeleteProgram, (unsigned));
+GLFN(void, glDeleteShader, (unsigned));
 GLFN(int, glGetUniformLocation, (unsigned, const char *));
 GLFN(void, glUniform1f, (int, float));
+GLFN(void, glUniform1i, (int, int));
+GLFN(void, glUniform2f, (int, float, float));
+GLFN(void, glUniform4f, (int, float, float, float, float));
 GLFN(void, glGenBuffers, (int, unsigned *));
 GLFN(void, glBindBuffer, (unsigned, unsigned));
 GLFN(void, glBufferData, (unsigned, long, const void *, unsigned));
 GLFN(unsigned, glGetError, (void));
+/* Optional extensions for true GPU timing and async fence pacing. */
+GLFN(void, glGenQueriesEXT, (int, unsigned *));
+GLFN(void, glDeleteQueriesEXT, (int, const unsigned *));
+GLFN(void, glBeginQueryEXT, (unsigned, unsigned));
+GLFN(void, glEndQueryEXT, (unsigned));
+GLFN(void, glGetQueryObjectuivEXT, (unsigned, unsigned, unsigned *));
+GLFN(void, glGetQueryObjectui64vEXT, (unsigned, unsigned, uint64_t *));
+static void *(*eglCreateSyncKHR_fn)(void *, unsigned, const int *);
+static int (*eglDestroySyncKHR_fn)(void *, void *);
+static int (*eglClientWaitSyncKHR_fn)(void *, void *, int, uint64_t);
 
 static int load_gl(proc_t get) {
 #define LOAD(name) do { name = (void *)get(#name); if (!name) { return -1; } } while (0)
@@ -319,9 +359,21 @@ static int load_gl(proc_t get) {
     LOAD(glCreateProgram); LOAD(glAttachShader); LOAD(glLinkProgram); LOAD(glGetProgramiv);
     LOAD(glUseProgram); LOAD(glGetAttribLocation); LOAD(glEnableVertexAttribArray);
     LOAD(glVertexAttribPointer); LOAD(glDrawArrays); LOAD(glReadPixels); LOAD(glFinish);
+    LOAD(glFlush); LOAD(glEnable); LOAD(glDisable); LOAD(glBlendFunc); LOAD(glActiveTexture);
+    LOAD(glDeleteBuffers); LOAD(glDeleteFramebuffers); LOAD(glDeleteProgram); LOAD(glDeleteShader);
     LOAD(glGenBuffers); LOAD(glBindBuffer); LOAD(glBufferData); LOAD(glGetError);
-    LOAD(glGetUniformLocation); LOAD(glUniform1f);
+    LOAD(glGetUniformLocation); LOAD(glUniform1f); LOAD(glUniform1i);
+    LOAD(glUniform2f); LOAD(glUniform4f);
 #undef LOAD
+    glGenQueriesEXT = (void *)get("glGenQueriesEXT");
+    glDeleteQueriesEXT = (void *)get("glDeleteQueriesEXT");
+    glBeginQueryEXT = (void *)get("glBeginQueryEXT");
+    glEndQueryEXT = (void *)get("glEndQueryEXT");
+    glGetQueryObjectuivEXT = (void *)get("glGetQueryObjectuivEXT");
+    glGetQueryObjectui64vEXT = (void *)get("glGetQueryObjectui64vEXT");
+    eglCreateSyncKHR_fn = (void *)get("eglCreateSyncKHR");
+    eglDestroySyncKHR_fn = (void *)get("eglDestroySyncKHR");
+    eglClientWaitSyncKHR_fn = (void *)get("eglClientWaitSyncKHR");
     return 0;
 }
 
@@ -675,6 +727,432 @@ static int mesa_transport_matrix(unsigned source, unsigned framebuffer) {
     return 0;
 }
 
+static int ext_supported(const char *exts, const char *name) {
+    if (!exts || !name) return 0;
+    size_t n = strlen(name);
+    const char *p = exts;
+    while ((p = strstr(p, name)) != NULL) {
+        int left_ok = (p == exts || p[-1] == ' ');
+        int right_ok = (p[n] == '\0' || p[n] == ' ');
+        if (left_ok && right_ok) return 1;
+        p += n;
+    }
+    return 0;
+}
+
+static unsigned link_program_checked(unsigned vs, const char *fs_src) {
+    unsigned fs = compile(GL_FRAGMENT_SHADER, fs_src);
+    if (!fs) return 0;
+    unsigned prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(fs);
+    int ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) { glDeleteProgram(prog); return 0; }
+    return prog;
+}
+
+/* Real GPU workload suite (runs identically on host native radeonsi and RustOS virgl):
+ * - async-pipeline: 3-buffered fenced frames (no per-frame glFinish) -> FPS, pacing p50/p95/p99/max, >16.6ms drops
+ * - drawcalls: 64 and 512 overlapping alpha-blended sprite draws -> submit vs GPU timer vs wall completion
+ * - fillrate: 16 full-screen 1024x1024 alpha-blended layers (16.7M blended px/frame) -> MPix/s
+ * - alu: 64-iter sin/cos/fmad fragment ALU on 1024x1024 -> GPU time vs wall time
+ * - texbw: 8 bilinear texture2D taps/pixel on 1024x1024 -> effective GB/s sampled */
+static int mesa_real_gpu_bench(void *display, const char *egl_exts) {
+    enum { SIDE = 1024, WARM = 8, SAMPLES = 48, ASYNC_WARM = 24, ASYNC_N = 120, RING = 3 };
+    const char *gl_exts = (const char *)glGetString(GL_EXTENSIONS);
+    int has_timer = ext_supported(gl_exts, "GL_EXT_disjoint_timer_query") &&
+                    glGenQueriesEXT && glDeleteQueriesEXT && glBeginQueryEXT &&
+                    glEndQueryEXT && glGetQueryObjectuivEXT && glGetQueryObjectui64vEXT;
+    int has_fence = ext_supported(egl_exts, "EGL_KHR_fence_sync") &&
+                    eglCreateSyncKHR_fn && eglDestroySyncKHR_fn && eglClientWaitSyncKHR_fn;
+    say("virtgpu: realbench-caps timer_query=%d fence_sync=%d side=%d", has_timer, has_fence, SIDE);
+
+    unsigned qid = 0;
+    if (has_timer) glGenQueriesEXT(1, &qid);
+
+    static const float quad_verts[] = {
+        -1.0f, -1.0f,  1.0f, -1.0f, -1.0f,  1.0f,
+         1.0f, -1.0f,  1.0f,  1.0f, -1.0f,  1.0f,
+    };
+    unsigned vbo = 0;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad_verts), quad_verts, GL_STATIC_DRAW);
+
+    unsigned vs = compile(GL_VERTEX_SHADER,
+        "attribute vec2 p; uniform vec2 off; uniform float sc; varying vec2 v_uv;\n"
+        "void main(){ v_uv = p * 0.5 + 0.5; gl_Position = vec4(p * sc + off, 0.0, 1.0); }");
+    if (!vs) return fail("mesa-realbench", "vertex shader compile");
+
+    unsigned prog_blend = link_program_checked(vs,
+        "precision mediump float; varying vec2 v_uv; uniform sampler2D tex; uniform vec4 tint;\n"
+        "void main(){ vec4 c = texture2D(tex, v_uv); gl_FragColor = vec4(c.rgb * tint.rgb, tint.a); }");
+    unsigned prog_alu = link_program_checked(vs,
+        "precision highp float; uniform float t;\n"
+        "void main(){ vec2 u = gl_FragCoord.xy / 1024.0; float a = 0.0, b = 0.5;\n"
+        "for (int i = 0; i < 64; i++) { float fi = float(i) * 0.0625;\n"
+        "a = a * 0.99 + sin(u.x * 12.0 + fi + b + t) * cos(u.y * 12.0 - fi + a); b = b * 0.98 + a * 0.1; }\n"
+        "gl_FragColor = vec4(fract(abs(a)), fract(abs(b)), 0.5, 1.0); }");
+    unsigned prog_texbw = link_program_checked(vs,
+        "precision highp float; varying vec2 v_uv; uniform sampler2D tex; uniform float t;\n"
+        "void main(){ vec4 s = vec4(0.0); float e = 1.0 / 1024.0;\n"
+        "s += texture2D(tex, v_uv + vec2( t*e,  0.0));\n"
+        "s += texture2D(tex, v_uv + vec2(-t*e,  e));\n"
+        "s += texture2D(tex, v_uv + vec2( 0.0,  t*e));\n"
+        "s += texture2D(tex, v_uv + vec2( e,   -t*e));\n"
+        "s += texture2D(tex, v_uv + vec2( 2.0*e, 3.0*e));\n"
+        "s += texture2D(tex, v_uv + vec2(-2.0*e, 5.0*e));\n"
+        "s += texture2D(tex, v_uv + vec2( 7.0*e,-3.0*e));\n"
+        "s += texture2D(tex, v_uv + vec2(-5.0*e,-7.0*e));\n"
+        "gl_FragColor = s * 0.125; }");
+    glDeleteShader(vs);
+    if (!prog_blend || !prog_alu || !prog_texbw)
+        return fail("mesa-realbench", "program link failed");
+
+    /* Checker/gradient source texture (4 MiB RGBA8) for bilinear sampling & blending. */
+    static unsigned char texdata[SIDE * SIDE * 4];
+    for (unsigned y = 0; y < SIDE; ++y) {
+        for (unsigned x = 0; x < SIDE; ++x) {
+            size_t o = ((size_t)y * SIDE + x) * 4;
+            texdata[o + 0] = (unsigned char)((x ^ y) & 0xff);
+            texdata[o + 1] = (unsigned char)((x * 3 + y) & 0xff);
+            texdata[o + 2] = (unsigned char)((y * 5 + 32) & 0xff);
+            texdata[o + 3] = 255;
+        }
+    }
+    unsigned src_tex = 0;
+    glGenTextures(1, &src_tex);
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SIDE, SIDE, 0, GL_RGBA, GL_UNSIGNED_BYTE, texdata);
+
+    unsigned rt_tex[RING] = {0}, rt_fbo[RING] = {0};
+    for (unsigned i = 0; i < RING; ++i) {
+        glGenTextures(1, &rt_tex[i]);
+        glBindTexture(GL_TEXTURE_2D, rt_tex[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SIDE, SIDE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glGenFramebuffers(1, &rt_fbo[i]);
+        glBindFramebuffer(GL_FRAMEBUFFER, rt_fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt_tex[i], 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            return fail("mesa-realbench", "ring framebuffer incomplete");
+    }
+    glViewport(0, 0, SIDE, SIDE);
+    glActiveTexture(0x84C0); /* GL_TEXTURE0 */
+    glBindTexture(GL_TEXTURE_2D, src_tex);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glFinish();
+
+    /* Helper: run one synchronous workload with CPU submit, wall done, and optional GPU timer query. */
+    uint64_t sub_ns[SAMPLES], wall_ns[SAMPLES], gpu_ns[SAMPLES];
+    unsigned char check_px[4];
+
+    /* 1. Draw-call batch scaling: 64 and 512 overlapping blended quads. */
+    static const unsigned draw_counts[2] = { 64, 512 };
+    int loc_b_p = glGetAttribLocation(prog_blend, "p");
+    int loc_b_off = glGetUniformLocation(prog_blend, "off");
+    int loc_b_sc = glGetUniformLocation(prog_blend, "sc");
+    int loc_b_tex = glGetUniformLocation(prog_blend, "tex");
+    int loc_b_tint = glGetUniformLocation(prog_blend, "tint");
+    glBindFramebuffer(GL_FRAMEBUFFER, rt_fbo[0]);
+    for (unsigned dc = 0; dc < 2; ++dc) {
+        unsigned count = draw_counts[dc];
+        glUseProgram(prog_blend);
+        glUniform1i(loc_b_tex, 0);
+        glEnableVertexAttribArray((unsigned)loc_b_p);
+        glVertexAttribPointer((unsigned)loc_b_p, 2, GL_FLOAT, 0, 0, NULL);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUniform1f(loc_b_sc, 0.25f);
+        for (unsigned i = 0; i < WARM + SAMPLES; ++i) {
+            struct timespec a, b, c;
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            if (has_timer && i >= WARM) glBeginQueryEXT(GL_TIME_ELAPSED_EXT, qid);
+            glClearColor(0.05f, 0.05f, 0.08f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (unsigned d = 0; d < count; ++d) {
+                float ox = ((float)((d + i) & 15) / 15.0f) * 1.4f - 0.7f;
+                float oy = ((float)(((d * 3 + i) >> 4) & 15) / 15.0f) * 1.4f - 0.7f;
+                glUniform2f(loc_b_off, ox, oy);
+                glUniform4f(loc_b_tint, 0.5f + 0.5f * ((d & 1) ? 1.0f : 0.3f), 0.7f, 0.9f, 0.25f);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+            }
+            if (has_timer && i >= WARM) glEndQueryEXT(GL_TIME_ELAPSED_EXT);
+            glFlush();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &c);
+            if (i >= WARM) {
+                sub_ns[i - WARM] = gpu_elapsed_ns(a, b);
+                wall_ns[i - WARM] = gpu_elapsed_ns(a, c);
+                if (has_timer) {
+                    uint64_t g = 0;
+                    glGetQueryObjectui64vEXT(qid, GL_QUERY_RESULT_EXT, &g);
+                    gpu_ns[i - WARM] = g;
+                } else {
+                    gpu_ns[i - WARM] = 0;
+                }
+            }
+        }
+        glReadPixels(SIDE / 2, SIDE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, check_px);
+        if (glGetError() || check_px[3] == 0) return fail("mesa-realbench", "drawcalls verify");
+        qsort(sub_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(wall_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(gpu_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        say("virtgpu: realbench op=drawcalls draws=%u submit_p50_us=%llu wall_p50_us=%llu wall_p95_us=%llu wall_max_us=%llu gpu_p50_us=%llu",
+            count, (unsigned long long)(sub_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(wall_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(wall_ns[(SAMPLES * 95) / 100 - 1] / 1000),
+            (unsigned long long)(wall_ns[SAMPLES - 1] / 1000),
+            (unsigned long long)(gpu_ns[SAMPLES / 2 - 1] / 1000));
+    }
+
+    /* 2. Fillrate / alpha-blend overdraw: 16 full-screen 1024x1024 layers. */
+    {
+        enum { LAYERS = 16 };
+        glUniform1f(loc_b_sc, 1.0f);
+        glUniform2f(loc_b_off, 0.0f, 0.0f);
+        for (unsigned i = 0; i < WARM + SAMPLES; ++i) {
+            struct timespec a, b, c;
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            if (has_timer && i >= WARM) glBeginQueryEXT(GL_TIME_ELAPSED_EXT, qid);
+            glClearColor(0.02f, 0.02f, 0.04f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (unsigned l = 0; l < LAYERS; ++l) {
+                glUniform4f(loc_b_tint, 0.8f, 0.6f + 0.02f * (float)l, 0.9f, 0.25f);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+            }
+            if (has_timer && i >= WARM) glEndQueryEXT(GL_TIME_ELAPSED_EXT);
+            glFlush();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &c);
+            if (i >= WARM) {
+                sub_ns[i - WARM] = gpu_elapsed_ns(a, b);
+                wall_ns[i - WARM] = gpu_elapsed_ns(a, c);
+                if (has_timer) {
+                    uint64_t g = 0;
+                    glGetQueryObjectui64vEXT(qid, GL_QUERY_RESULT_EXT, &g);
+                    gpu_ns[i - WARM] = g;
+                } else gpu_ns[i - WARM] = 0;
+            }
+        }
+        glReadPixels(SIDE / 2, SIDE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, check_px);
+        if (glGetError() || check_px[3] == 0) return fail("mesa-realbench", "fillrate verify");
+        qsort(sub_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(wall_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(gpu_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        uint64_t p50 = wall_ns[SAMPLES / 2 - 1];
+        uint64_t mpix_s = p50 ? ((uint64_t)SIDE * SIDE * LAYERS * 1000ULL) / p50 : 0;
+        say("virtgpu: realbench op=fillrate layers=%u submit_p50_us=%llu wall_p50_us=%llu wall_p95_us=%llu wall_max_us=%llu gpu_p50_us=%llu mpix_s=%llu",
+            LAYERS, (unsigned long long)(sub_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(p50 / 1000),
+            (unsigned long long)(wall_ns[(SAMPLES * 95) / 100 - 1] / 1000),
+            (unsigned long long)(wall_ns[SAMPLES - 1] / 1000),
+            (unsigned long long)(gpu_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)mpix_s);
+    }
+
+    glDisable(GL_BLEND);
+
+    /* 3. Shader ALU (64-iter sin/cos/fmad per pixel on 1024x1024). */
+    {
+        int lp = glGetAttribLocation(prog_alu, "p");
+        int loff = glGetUniformLocation(prog_alu, "off");
+        int lsc = glGetUniformLocation(prog_alu, "sc");
+        int lt = glGetUniformLocation(prog_alu, "t");
+        glUseProgram(prog_alu);
+        glEnableVertexAttribArray((unsigned)lp);
+        glVertexAttribPointer((unsigned)lp, 2, GL_FLOAT, 0, 0, NULL);
+        glUniform2f(loff, 0.0f, 0.0f);
+        glUniform1f(lsc, 1.0f);
+        for (unsigned i = 0; i < WARM + SAMPLES; ++i) {
+            struct timespec a, b, c;
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            if (has_timer && i >= WARM) glBeginQueryEXT(GL_TIME_ELAPSED_EXT, qid);
+            glUniform1f(lt, (float)i * 0.05f);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            if (has_timer && i >= WARM) glEndQueryEXT(GL_TIME_ELAPSED_EXT);
+            glFlush();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &c);
+            if (i >= WARM) {
+                sub_ns[i - WARM] = gpu_elapsed_ns(a, b);
+                wall_ns[i - WARM] = gpu_elapsed_ns(a, c);
+                if (has_timer) {
+                    uint64_t g = 0;
+                    glGetQueryObjectui64vEXT(qid, GL_QUERY_RESULT_EXT, &g);
+                    gpu_ns[i - WARM] = g;
+                } else gpu_ns[i - WARM] = 0;
+            }
+        }
+        glReadPixels(SIDE / 2, SIDE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, check_px);
+        if (glGetError() || check_px[3] != 255) return fail("mesa-realbench", "alu verify");
+        qsort(sub_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(wall_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(gpu_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        say("virtgpu: realbench op=alu iters=64 submit_p50_us=%llu wall_p50_us=%llu wall_p95_us=%llu wall_max_us=%llu gpu_p50_us=%llu",
+            (unsigned long long)(sub_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(wall_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(wall_ns[(SAMPLES * 95) / 100 - 1] / 1000),
+            (unsigned long long)(wall_ns[SAMPLES - 1] / 1000),
+            (unsigned long long)(gpu_ns[SAMPLES / 2 - 1] / 1000));
+    }
+
+    /* 4. Texture sampling bandwidth (8 bilinear taps/pixel on 1024x1024). */
+    {
+        int lp = glGetAttribLocation(prog_texbw, "p");
+        int loff = glGetUniformLocation(prog_texbw, "off");
+        int lsc = glGetUniformLocation(prog_texbw, "sc");
+        int lt = glGetUniformLocation(prog_texbw, "t");
+        int ltex = glGetUniformLocation(prog_texbw, "tex");
+        glUseProgram(prog_texbw);
+        glUniform1i(ltex, 0);
+        glEnableVertexAttribArray((unsigned)lp);
+        glVertexAttribPointer((unsigned)lp, 2, GL_FLOAT, 0, 0, NULL);
+        glUniform2f(loff, 0.0f, 0.0f);
+        glUniform1f(lsc, 1.0f);
+        for (unsigned i = 0; i < WARM + SAMPLES; ++i) {
+            struct timespec a, b, c;
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            if (has_timer && i >= WARM) glBeginQueryEXT(GL_TIME_ELAPSED_EXT, qid);
+            glUniform1f(lt, (float)(i & 7) + 1.0f);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            if (has_timer && i >= WARM) glEndQueryEXT(GL_TIME_ELAPSED_EXT);
+            glFlush();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC, &c);
+            if (i >= WARM) {
+                sub_ns[i - WARM] = gpu_elapsed_ns(a, b);
+                wall_ns[i - WARM] = gpu_elapsed_ns(a, c);
+                if (has_timer) {
+                    uint64_t g = 0;
+                    glGetQueryObjectui64vEXT(qid, GL_QUERY_RESULT_EXT, &g);
+                    gpu_ns[i - WARM] = g;
+                } else gpu_ns[i - WARM] = 0;
+            }
+        }
+        glReadPixels(SIDE / 2, SIDE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, check_px);
+        if (glGetError() || check_px[3] == 0) return fail("mesa-realbench", "texbw verify");
+        qsort(sub_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(wall_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        qsort(gpu_ns, SAMPLES, sizeof(uint64_t), compare_ns);
+        uint64_t p50 = wall_ns[SAMPLES / 2 - 1];
+        /* 8 RGBA8 reads + 1 RGBA8 write = 36 bytes/pixel. */
+        uint64_t gb_s_x10 = p50 ? ((uint64_t)SIDE * SIDE * 36ULL * 10ULL) / p50 : 0;
+        say("virtgpu: realbench op=texbw taps=8 submit_p50_us=%llu wall_p50_us=%llu wall_p95_us=%llu wall_max_us=%llu gpu_p50_us=%llu gb_s=%llu.%llu",
+            (unsigned long long)(sub_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(p50 / 1000),
+            (unsigned long long)(wall_ns[(SAMPLES * 95) / 100 - 1] / 1000),
+            (unsigned long long)(wall_ns[SAMPLES - 1] / 1000),
+            (unsigned long long)(gpu_ns[SAMPLES / 2 - 1] / 1000),
+            (unsigned long long)(gb_s_x10 / 10), (unsigned long long)(gb_s_x10 % 10));
+    }
+
+    /* 5. Async triple-buffered fenced pipeline (no per-frame glFinish). */
+    {
+        void *fences[RING] = {NULL, NULL, NULL};
+        uint64_t frame_ns[ASYNC_N], async_sub_ns[ASYNC_N];
+        glUseProgram(prog_blend);
+        glUniform1i(loc_b_tex, 0);
+        glEnableVertexAttribArray((unsigned)loc_b_p);
+        glVertexAttribPointer((unsigned)loc_b_p, 2, GL_FLOAT, 0, 0, NULL);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUniform1f(loc_b_sc, 0.5f);
+        struct timespec batch_start = {0}, batch_end = {0}, prev_done = {0};
+        for (unsigned i = 0; i < ASYNC_WARM + ASYNC_N; ++i) {
+            unsigned slot = i % RING;
+            struct timespec t0, t1;
+            if (fences[slot]) {
+                int wr = eglClientWaitSyncKHR_fn(display, fences[slot], EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
+                eglDestroySyncKHR_fn(display, fences[slot]);
+                fences[slot] = NULL;
+                if (wr != EGL_CONDITION_SATISFIED_KHR && wr != EGL_ALREADY_SIGNALED_KHR)
+                    return fail("mesa-realbench", "async fence wait");
+            }
+            if (i == ASYNC_WARM) {
+                clock_gettime(CLOCK_MONOTONIC, &batch_start);
+                prev_done = batch_start;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            glBindFramebuffer(GL_FRAMEBUFFER, rt_fbo[slot]);
+            glClearColor(0.05f, 0.08f, 0.12f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (unsigned d = 0; d < 16; ++d) {
+                float ox = ((float)((d + i) & 3) / 3.0f) * 1.0f - 0.5f;
+                float oy = ((float)(((d + i) >> 2) & 3) / 3.0f) * 1.0f - 0.5f;
+                glUniform2f(loc_b_off, ox, oy);
+                glUniform4f(loc_b_tint, 0.8f, 0.8f, 0.9f, 0.35f);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+            }
+            if (has_fence) {
+                fences[slot] = eglCreateSyncKHR_fn(display, EGL_SYNC_FENCE_KHR, NULL);
+                glFlush();
+            } else {
+                glFinish();
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            if (i >= ASYNC_WARM) {
+                async_sub_ns[i - ASYNC_WARM] = gpu_elapsed_ns(t0, t1);
+                frame_ns[i - ASYNC_WARM] = gpu_elapsed_ns(prev_done, t1);
+                prev_done = t1;
+            }
+        }
+        for (unsigned s = 0; s < RING; ++s) {
+            if (fences[s]) {
+                eglClientWaitSyncKHR_fn(display, fences[s], EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
+                eglDestroySyncKHR_fn(display, fences[s]);
+            }
+        }
+        glFinish();
+        clock_gettime(CLOCK_MONOTONIC, &batch_end);
+        glReadPixels(SIDE / 2, SIDE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, check_px);
+        if (glGetError() || check_px[3] == 0) return fail("mesa-realbench", "async verify");
+        unsigned over_16ms = 0;
+        for (unsigned i = 0; i < ASYNC_N; ++i) {
+            if (frame_ns[i] > 16666667ULL) over_16ms++;
+        }
+        qsort(async_sub_ns, ASYNC_N, sizeof(uint64_t), compare_ns);
+        qsort(frame_ns, ASYNC_N, sizeof(uint64_t), compare_ns);
+        uint64_t total_ns = gpu_elapsed_ns(batch_start, batch_end);
+        uint64_t fps_x10 = total_ns ? ((uint64_t)ASYNC_N * 10000000000ULL) / total_ns : 0;
+        say("virtgpu: realbench op=async_pipeline frames=%u fps=%llu.%llu submit_p50_us=%llu frame_p50_us=%llu frame_p95_us=%llu frame_p99_us=%llu frame_max_us=%llu over_16ms=%u",
+            ASYNC_N, (unsigned long long)(fps_x10 / 10), (unsigned long long)(fps_x10 % 10),
+            (unsigned long long)(async_sub_ns[ASYNC_N / 2 - 1] / 1000),
+            (unsigned long long)(frame_ns[ASYNC_N / 2 - 1] / 1000),
+            (unsigned long long)(frame_ns[(ASYNC_N * 95) / 100 - 1] / 1000),
+            (unsigned long long)(frame_ns[(ASYNC_N * 99) / 100 - 1] / 1000),
+            (unsigned long long)(frame_ns[ASYNC_N - 1] / 1000),
+            over_16ms);
+    }
+
+    glDisable(GL_BLEND);
+    glDeleteTextures(1, &src_tex);
+    glDeleteTextures(RING, rt_tex);
+    glDeleteFramebuffers(RING, rt_fbo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog_blend);
+    glDeleteProgram(prog_alu);
+    glDeleteProgram(prog_texbw);
+    if (has_timer) glDeleteQueriesEXT(1, &qid);
+    pass("mesa-realbench");
+    return 0;
+}
+
 static int mesa_cases_inner(void) {
     if (!linux_render_node) {
     setenv("GBM_BACKENDS_PATH", MESA_LIB "gbm", 1);
@@ -824,7 +1302,8 @@ static int mesa_cases_inner(void) {
     pass("mesa-draw");
     if (mesa_readback_bench(texture, framebuffer) != 0) return 1;
     if (mesa_shader_bench(location) != 0) return 1;
-    return mesa_transport_matrix(texture, framebuffer);
+    if (mesa_transport_matrix(texture, framebuffer) != 0) return 1;
+    return mesa_real_gpu_bench(display, query_string(display, EGL_EXTENSIONS));
 }
 
 static int many_shadow_maps(int fd) {

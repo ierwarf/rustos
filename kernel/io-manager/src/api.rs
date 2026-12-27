@@ -322,7 +322,64 @@ pub mod console {
 /// Render RPC to the DVM's virtio-gpu worker. Mechanism only: admission of
 /// which process may open a render node is Ring3 policy upstream.
 pub mod gpu_rpc {
-    pub use crate::io::dvm_gpu_rpc::{GpuRpcCall, GpuRpcClosureError, GpuRpcError, GpuRpcReply};
+    pub use crate::io::dvm_gpu_rpc::{
+        CtxInlineIoctl, CtxRing, FenceWaitGuard, GpuRpcCall, GpuRpcClosureError, GpuRpcError,
+        GpuRpcReply,
+    };
+
+    pub fn ctx_rings_ready() -> bool {
+        crate::io::dvm_gpu_rpc::ctx_rings_ready()
+    }
+
+    pub fn ring_doorbell_lockfree() {
+        crate::io::dvm_gpu_rpc::ring_doorbell_lockfree();
+    }
+
+    pub fn alloc_ctx_ring_slot() -> Option<u32> {
+        crate::io::dvm_gpu_rpc::alloc_ctx_ring_slot()
+    }
+
+    pub fn ctx_ring_from_attach_reply(
+        slot: u32,
+        context: u32,
+        active_gen: u64,
+        offset: u64,
+        depth: u64,
+    ) -> Result<CtxRing, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::ctx_ring_from_attach_reply(slot, context, active_gen, offset, depth)
+    }
+
+    pub fn attach_ctx_ring(expected_generation: u64, context: u32) -> Result<CtxRing, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::attach_ctx_ring(expected_generation, context)
+    }
+
+    pub fn detach_ctx_ring(ring: CtxRing) {
+        crate::io::dvm_gpu_rpc::detach_ctx_ring(ring);
+    }
+
+    pub fn wait_ctx_ring_slice(ready: impl Fn() -> bool) {
+        crate::io::dvm_gpu_rpc::wait_ctx_ring_slice(ready);
+    }
+
+    pub fn release_ctx_ring_slot(slot: u32) {
+        crate::io::dvm_gpu_rpc::release_ctx_ring_slot(slot);
+    }
+
+    pub fn rpc_poll_budget_ns() -> u64 {
+        crate::io::dvm_gpu_rpc::rpc_poll_budget_ns()
+    }
+
+    pub fn record_rpc_poll_hit(elapsed_ns: u64) {
+        crate::io::dvm_gpu_rpc::record_rpc_poll_hit(elapsed_ns);
+    }
+
+    pub fn record_rpc_poll_miss() {
+        crate::io::dvm_gpu_rpc::record_rpc_poll_miss();
+    }
+
+    pub fn has_pending_pool_releases() -> bool {
+        crate::io::dvm_gpu_rpc::has_pending_pool_releases()
+    }
 
     pub fn ready() -> bool {
         crate::io::dvm_gpu_rpc::ready()
@@ -478,6 +535,13 @@ pub mod gpu_rpc {
         crate::io::dvm_gpu_rpc::fence_poll_for_generation(expected_generation, ticket)
     }
 
+    pub fn fence_peek_for_generation(
+        expected_generation: u64,
+        ticket: u64,
+    ) -> Result<Option<i32>, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::fence_peek_for_generation(expected_generation, ticket)
+    }
+
     pub fn fence_wait_for_generation(
         expected_generation: u64,
         ticket: u64,
@@ -488,6 +552,26 @@ pub mod gpu_rpc {
             ticket,
             timeout_nanos,
         )
+    }
+
+    pub fn fence_wait_peek_for_generation(
+        expected_generation: u64,
+        ticket: u64,
+        timeout_nanos: u64,
+    ) -> Result<i32, GpuRpcError> {
+        crate::io::dvm_gpu_rpc::fence_wait_peek_for_generation(
+            expected_generation,
+            ticket,
+            timeout_nanos,
+        )
+    }
+
+    pub fn fence_irq_epoch() -> u64 {
+        crate::io::dvm_gpu_rpc::fence_irq_epoch()
+    }
+
+    pub fn arm_fence_waiter(task_id: u64) -> (FenceWaitGuard, bool) {
+        crate::io::dvm_gpu_rpc::arm_fence_waiter(task_id)
     }
 
     pub fn fence_release(ticket: u64) {

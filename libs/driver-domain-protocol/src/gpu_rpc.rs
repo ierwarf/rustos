@@ -112,10 +112,71 @@ pub const DVM_GPU_RPC_FLAG_POOL_READY: u32 = 1 << 2;
 /// simulator, not amdgpu, and the `DVM_GPU_POOL_SIM_*` ioctls are admitted.
 /// A production image never sets this bit.
 pub const DVM_GPU_RPC_FLAG_POOL_SIM: u32 = 1 << 3;
+/// The DVM supports per-context lock-free SPSC submit/completion rings in the
+/// aperture tail (`DVM_GPU_RPC_CTX_RINGS_OFFSET`).
+pub const DVM_GPU_RPC_FLAG_CTX_RINGS: u32 = 1 << 4;
 pub const DVM_GPU_RPC_KNOWN_FLAGS: u32 = DVM_GPU_RPC_FLAG_RUSTOS_READY
     | DVM_GPU_RPC_FLAG_DVM_READY
     | DVM_GPU_RPC_FLAG_POOL_READY
-    | DVM_GPU_RPC_FLAG_POOL_SIM;
+    | DVM_GPU_RPC_FLAG_POOL_SIM
+    | DVM_GPU_RPC_FLAG_CTX_RINGS;
+
+// Per-context lock-free SPSC rings live in the free tail above the 48 MiB heap
+// (`0x0301_0000 .. 0x0400_0000`). Each context gets one 128 KiB slot:
+//   [0x0000..0x1000) header (cache-line separated cursors + suppression flag)
+//   [0x1000..0x9000) 256 × 128-byte request ring
+//   [0x9000..0x11000) 256 × 128-byte completion ring
+pub const DVM_GPU_RPC_CTX_RINGS_OFFSET: u64 = 0x0310_0000;
+pub const DVM_GPU_RPC_CTX_RING_COUNT: u32 = 64;
+pub const DVM_GPU_RPC_CTX_RING_DEPTH: u32 = 256;
+pub const DVM_GPU_RPC_CTX_RING_HEADER_BYTES: u32 = 4096;
+pub const DVM_GPU_RPC_CTX_RING_STRIDE: u64 = 128 * 1024;
+pub const DVM_GPU_RPC_CTX_RING_REQ_OFFSET: u64 = DVM_GPU_RPC_CTX_RING_HEADER_BYTES as u64;
+pub const DVM_GPU_RPC_CTX_RING_CMP_OFFSET: u64 =
+    DVM_GPU_RPC_CTX_RING_REQ_OFFSET
+        + DVM_GPU_RPC_CTX_RING_DEPTH as u64 * DVM_GPU_RPC_TRANSPORT_RECORD_BYTES as u64;
+pub const DVM_GPU_RPC_CTX_RINGS_END: u64 =
+    DVM_GPU_RPC_CTX_RINGS_OFFSET
+        + DVM_GPU_RPC_CTX_RING_COUNT as u64 * DVM_GPU_RPC_CTX_RING_STRIDE;
+
+const _: () = assert!(DVM_GPU_RPC_CTX_RINGS_OFFSET >= DVM_GPU_RPC_TRANSPORT_USED_BYTES);
+const _: () = assert!(DVM_GPU_RPC_CTX_RINGS_END <= DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES);
+const _: () = assert!(DVM_GPU_RPC_CTX_RING_DEPTH.is_power_of_two());
+const _: () = assert!(
+    DVM_GPU_RPC_CTX_RING_CMP_OFFSET
+        + DVM_GPU_RPC_CTX_RING_DEPTH as u64 * DVM_GPU_RPC_TRANSPORT_RECORD_BYTES as u64
+        <= DVM_GPU_RPC_CTX_RING_STRIDE
+);
+
+pub const DVM_GPU_RPC_CTX_HDR_GENERATION: usize = 0x00;
+pub const DVM_GPU_RPC_CTX_HDR_CONTEXT_ID: usize = 0x08;
+pub const DVM_GPU_RPC_CTX_HDR_STATE: usize = 0x0c;
+pub const DVM_GPU_RPC_CTX_HDR_REQ_PRODUCER: usize = 0x40;
+pub const DVM_GPU_RPC_CTX_HDR_REQ_CONSUMER: usize = 0x80;
+pub const DVM_GPU_RPC_CTX_HDR_CMP_PRODUCER: usize = 0xc0;
+pub const DVM_GPU_RPC_CTX_HDR_CMP_CONSUMER: usize = 0x100;
+pub const DVM_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED: usize = 0x140;
+
+pub const DVM_GPU_RPC_CTX_RING_STATE_FREE: u32 = 0;
+pub const DVM_GPU_RPC_CTX_RING_STATE_ACTIVE: u32 = 1;
+pub const DVM_GPU_RPC_CTX_RING_STATE_REVOKED: u32 = 2;
+
+/// Record flag valid only on per-context SPSC rings: payload bytes live inline
+/// inside the 128-byte record (bytes 40..128 for requests with `args[0]`=cmd,
+/// bytes 32..128 for completions) instead of a 1 MiB heap slot.
+pub const DVM_GPU_RPC_REC_FLAG_INLINE: u16 = 1 << 0;
+pub const DVM_GPU_RPC_INLINE_REQ_MAX_BYTES: usize = 88;
+pub const DVM_GPU_RPC_INLINE_CMP_MAX_BYTES: usize = 96;
+
+pub const fn dvm_gpu_rpc_ctx_ring_offset(ring_slot: u32) -> u64 {
+    DVM_GPU_RPC_CTX_RINGS_OFFSET + ring_slot as u64 * DVM_GPU_RPC_CTX_RING_STRIDE
+}
+
+pub const fn dvm_gpu_rpc_ctx_entry_offset(ring_base: u64, cursor: u64) -> u64 {
+    ring_base
+        + (cursor % DVM_GPU_RPC_CTX_RING_DEPTH as u64)
+            * DVM_GPU_RPC_TRANSPORT_RECORD_BYTES as u64
+}
 
 /// virtio-gpu capset ids (`include/uapi/linux/virtio_gpu.h`) the worker may
 /// advertise: virgl and virgl2 (GL/GLES through a host renderer).
@@ -170,6 +231,11 @@ pub const DVM_GPU_RPC_OP_BO_UNSHARE: u16 = 17;
 /// Release every share created under `args[0]` (an older provider
 /// generation). Sent only after RustOS unmapped all of them.
 pub const DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION: u16 = 18;
+/// Attach a per-context lock-free SPSC ring slot (`args[0]` = slot index).
+/// Returns `results[0]` = aperture offset, `results[1]` = ring depth.
+pub const DVM_GPU_RPC_OP_CTX_RING_ATTACH: u16 = 19;
+/// Detach a per-context lock-free SPSC ring slot (`args[0]` = slot index).
+pub const DVM_GPU_RPC_OP_CTX_RING_DETACH: u16 = 20;
 
 /// A completion `status` is a negated Linux errno (0 = success).
 pub const DVM_GPU_RPC_STATUS_OK: i32 = 0;
@@ -237,7 +303,7 @@ fn known_request_op(op: u16) -> bool {
     matches!(
         op,
         DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_WAIT
-            | DVM_GPU_RPC_OP_PRIME_EXPORT..=DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION
+            | DVM_GPU_RPC_OP_PRIME_EXPORT..=DVM_GPU_RPC_OP_CTX_RING_DETACH
     )
 }
 
@@ -336,6 +402,11 @@ impl DvmGpuRpcRequest {
             DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION => {
                 !uses_slot && self.args[0] != 0 && self.args[1..].iter().all(|word| *word == 0)
             }
+            DVM_GPU_RPC_OP_CTX_RING_ATTACH | DVM_GPU_RPC_OP_CTX_RING_DETACH => {
+                !uses_slot
+                    && self.args[0] < u64::from(DVM_GPU_RPC_CTX_RING_COUNT)
+                    && self.args[1..].iter().all(|word| *word == 0)
+            }
             _ => true,
         }
     }
@@ -385,7 +456,7 @@ impl DvmGpuRpcCompletion {
     pub fn is_valid(&self) -> bool {
         let known = matches!(
             self.op,
-            DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION
+            DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_CTX_RING_DETACH
         );
         known
             && self.flags == 0
@@ -659,6 +730,75 @@ impl DvmGpuRpcTransportHeader {
     }
 }
 
+/// Encode a per-context SPSC inline `DRM_IOCTL` request (no heap slot).
+pub fn encode_ctx_inline_ioctl(
+    context: u32,
+    ticket: u64,
+    ioctl_cmd: u32,
+    payload: &[u8],
+    response_capacity: u32,
+) -> Option<[u8; DVM_GPU_RPC_TRANSPORT_RECORD_BYTES]> {
+    if context == 0
+        || ticket == 0
+        || ioctl_cmd == 0
+        || payload.len() > DVM_GPU_RPC_INLINE_REQ_MAX_BYTES
+        || response_capacity as usize > DVM_GPU_RPC_INLINE_CMP_MAX_BYTES
+    {
+        return None;
+    }
+    let mut bytes = [0u8; DVM_GPU_RPC_TRANSPORT_RECORD_BYTES];
+    put_u16(&mut bytes, 0, DVM_GPU_RPC_OP_DRM_IOCTL);
+    put_u16(&mut bytes, 2, DVM_GPU_RPC_REC_FLAG_INLINE);
+    put_u32(&mut bytes, 4, context);
+    put_u64(&mut bytes, 8, ticket);
+    put_u32(&mut bytes, 16, DVM_GPU_RPC_NO_SLOT);
+    put_u32(&mut bytes, 20, payload.len() as u32);
+    put_u32(&mut bytes, 24, response_capacity);
+    put_u64(&mut bytes, 32, u64::from(ioctl_cmd));
+    bytes[40..40 + payload.len()].copy_from_slice(payload);
+    Some(bytes)
+}
+
+/// Decoded completion from a per-context SPSC ring (supports inline payload).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DvmGpuRpcInlineCompletion {
+    pub op: u16,
+    pub flags: u16,
+    pub context: u32,
+    pub ticket: u64,
+    pub status: i32,
+    pub payload_bytes: u32,
+    pub inline_data: [u8; DVM_GPU_RPC_INLINE_CMP_MAX_BYTES],
+}
+
+impl DvmGpuRpcInlineCompletion {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != DVM_GPU_RPC_TRANSPORT_RECORD_BYTES || bytes[24..32] != [0; 8] {
+            return None;
+        }
+        let op = get_u16(bytes, 0)?;
+        let flags = get_u16(bytes, 2)?;
+        let context = get_u32(bytes, 4)?;
+        let ticket = get_u64(bytes, 8)?;
+        let status = get_u32(bytes, 16)? as i32;
+        let payload_bytes = get_u32(bytes, 20)?;
+        let known = matches!(op, DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_CTX_RING_DETACH);
+        if !known
+            || (flags & !DVM_GPU_RPC_REC_FLAG_INLINE) != 0
+            || context == 0
+            || ticket == 0
+            || status > 0
+            || status <= -4096
+            || payload_bytes as usize > DVM_GPU_RPC_INLINE_CMP_MAX_BYTES
+        {
+            return None;
+        }
+        let mut inline_data = [0u8; DVM_GPU_RPC_INLINE_CMP_MAX_BYTES];
+        inline_data.copy_from_slice(&bytes[32..32 + DVM_GPU_RPC_INLINE_CMP_MAX_BYTES]);
+        Some(Self { op, flags, context, ticket, status, payload_bytes, inline_data })
+    }
+}
+
 /// Byte offset of request/completion ring entry `cursor` in the aperture.
 pub const fn dvm_gpu_rpc_ring_entry_offset(ring_base: u64, cursor: u64) -> u64 {
     ring_base
@@ -859,7 +999,7 @@ mod tests {
         assert!(completion(DVM_GPU_RPC_OP_WAIT, -4096).encode().is_none());
         assert!(completion(DVM_GPU_RPC_OP_WAIT, i32::MIN).encode().is_none());
         assert!(completion(0, 0).encode().is_none());
-        assert!(completion(DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION + 1, 0).encode().is_none());
+        assert!(completion(DVM_GPU_RPC_OP_CTX_RING_DETACH + 1, 0).encode().is_none());
         let prime_export = DvmGpuRpcRequest {
             op: DVM_GPU_RPC_OP_PRIME_EXPORT,
             flags: 0,

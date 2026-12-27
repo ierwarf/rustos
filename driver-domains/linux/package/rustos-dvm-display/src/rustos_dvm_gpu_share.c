@@ -31,10 +31,11 @@
  * published), which lets RELEASE_GENERATION drop every share of one old
  * provider generation after RustOS finished unmapping them.
  *
- * The module reports write-back (RUSTOS_GPU_POOL_CACHE_WB). The worker strips
- * AMDGPU_GEM_CREATE_CPU_GTT_USWC at BO creation so a shareable BO is a
- * WB, snooped system page; the module cannot see the caching attribute of an
- * arbitrary exporter.
+ * The module supports both write-back (RUSTOS_GPU_POOL_CACHE_WB) and
+ * write-combining (RUSTOS_GPU_POOL_CACHE_WC, requested via
+ * RUSTOS_GPU_SHARE_FLAG_WC). It tracks live shared extent ranges and refuses
+ * (-EBUSY) any attach that would share a physical page already pinned with a
+ * conflicting cache attribute, guaranteeing one memory type per physical page.
  */
 
 #include <linux/atomic.h>
@@ -46,6 +47,8 @@
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
+#include <linux/mmzone.h>
+#include <linux/vmstat.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nodemask.h>
@@ -71,6 +74,9 @@ struct rustos_share {
 	u64 id;
 	u64 generation;
 	u64 bytes;
+	u32 cache;
+	u32 extent_count;
+	struct rustos_gpu_share_extent *extents;
 	struct dma_buf *buf;
 	struct dma_buf_attachment *att;
 	struct sg_table *sgt;
@@ -170,11 +176,39 @@ static int rustos_ioctl_set_window(void __user *argp)
 /* The share is already unlinked; this may sleep (the exporter may free). */
 static void rustos_share_free(struct rustos_share *share)
 {
+	kvfree(share->extents);
 	dma_buf_unmap_attachment_unlocked(share->att, share->sgt,
 					  DMA_BIDIRECTIONAL);
 	dma_buf_detach(share->buf, share->att);
 	dma_buf_put(share->buf);
 	kfree(share);
+}
+
+/* rustos_share_lock held: refuse if any extent overlaps a live share with a
+ * different cache attribute (WB vs WC). */
+static bool rustos_share_cache_conflict(const struct rustos_gpu_share_extent *extents,
+					u32 count, u32 cache)
+{
+	struct rustos_share *live;
+	u32 i, j;
+
+	list_for_each_entry(live, &rustos_shares, link) {
+		if (live->cache == cache)
+			continue;
+		for (i = 0; i < count; i++) {
+			u64 a0 = extents[i].pfn;
+			u64 a1 = a0 + extents[i].pages;
+
+			for (j = 0; j < live->extent_count; j++) {
+				u64 b0 = live->extents[j].pfn;
+				u64 b1 = b0 + live->extents[j].pages;
+
+				if (a0 < b1 && b0 < a1)
+					return true;
+			}
+		}
+	}
+	return false;
 }
 
 static void rustos_share_free_list(struct list_head *dead)
@@ -283,11 +317,13 @@ static int rustos_ioctl_attach(void __user *argp)
 	struct rustos_share *share;
 	struct dma_buf *buf;
 	size_t list_bytes;
+	u32 cache;
 	int result;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
-	if (req.flags || req.reserved || req.dmabuf_fd < 0 ||
+	if ((req.flags & ~RUSTOS_GPU_SHARE_FLAG_WC) || req.reserved ||
+	    req.dmabuf_fd < 0 ||
 	    req.generation == 0 || req.generation > U32_MAX ||
 	    !req.expected_bytes ||
 	    !IS_ALIGNED(req.expected_bytes, PAGE_SIZE) ||
@@ -295,6 +331,8 @@ static int rustos_ioctl_attach(void __user *argp)
 	    !req.extents_ptr || !req.extents_cap ||
 	    req.extents_cap > RUSTOS_GPU_POOL_MAX_EXTENTS)
 		return -EINVAL;
+	cache = (req.flags & RUSTOS_GPU_SHARE_FLAG_WC) ?
+		RUSTOS_GPU_POOL_CACHE_WC : RUSTOS_GPU_POOL_CACHE_WB;
 
 	mutex_lock(&rustos_share_lock);
 	if (!rustos_window_set || !rustos_dma_ready) {
@@ -351,13 +389,36 @@ static int rustos_ioctl_attach(void __user *argp)
 	if (result)
 		goto unpin;
 	if (b.pages_outside) {
+		u64 live_shares, live_pages;
+		pg_data_t *pgdat = NODE_DATA(w.node);
+		unsigned long nfree = 0;
+		unsigned long nmanaged = 0;
+		unsigned long nlow = 0;
+		unsigned long nhigh = 0;
+		unsigned long nfile = atomic_long_read(&pgdat->vm_stat[NR_FILE_PAGES]);
+		int zid;
+
+		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
+			struct zone *z = &pgdat->node_zones[zid];
+
+			if (!populated_zone(z))
+				continue;
+			nmanaged += zone_managed_pages(z);
+			nfree += zone_page_state(z, NR_FREE_PAGES);
+			nlow += low_wmark_pages(z);
+			nhigh += high_wmark_pages(z);
+		}
+
 		mutex_lock(&rustos_share_lock);
 		rustos_pages_outside += b.pages_outside;
 		rustos_node_fallbacks += b.node_fallbacks;
+		live_shares = rustos_live_shares;
+		live_pages = rustos_live_pages;
 		mutex_unlock(&rustos_share_lock);
-		pr_warn_ratelimited("rustos_gpu_share: refusing buffer: %llu of %llu pages outside the pool window (%llu on another NUMA node)\n",
+		pr_warn_ratelimited("rustos_gpu_share: refusing buffer: %llu of %llu pages outside the pool window (%llu on another NUMA node, live_shares=%llu live_pages=%llu n%u_managed=%lu free=%lu low=%lu high=%lu file=%lu)\n",
 				    b.pages_outside, b.total_pages,
-				    b.node_fallbacks);
+				    b.node_fallbacks, live_shares, live_pages,
+				    w.node, nmanaged, nfree, nlow, nhigh, nfile);
 		result = -EXDEV;
 		goto unpin;
 	}
@@ -385,26 +446,34 @@ static int rustos_ioctl_attach(void __user *argp)
 		result = -EAGAIN; /* the window moved while we translated */
 		goto unpin;
 	}
+	if (rustos_share_cache_conflict(b.list, b.count, cache)) {
+		mutex_unlock(&rustos_share_lock);
+		result = -EBUSY; /* conflicting WB/WC alias on the same PFN */
+		goto unpin;
+	}
 	do {
 		rustos_next_seq++;
 	} while (!rustos_next_seq);
 	req.share_id = (req.generation << 32) | rustos_next_seq;
 	req.bytes = share->bytes;
 	req.extent_count = b.count;
-	req.cache = RUSTOS_GPU_POOL_CACHE_WB;
+	req.cache = cache;
 	if (copy_to_user(argp, &req, sizeof(req))) {
 		mutex_unlock(&rustos_share_lock);
 		result = -EFAULT;
 		goto unpin;
 	}
 	share->id = req.share_id;
+	share->cache = cache;
+	share->extent_count = b.count;
+	share->extents = b.list;
+	b.list = NULL;
 	list_add_tail(&share->link, &rustos_shares);
 	rustos_live_shares++;
 	rustos_live_pages += b.total_pages;
 	rustos_attaches++;
 	mutex_unlock(&rustos_share_lock);
-	kvfree(b.list);
-	return 0; /* the share keeps the dma_buf_get() reference */
+	return 0; /* the share keeps the dma_buf_get() reference and extents */
 
 unpin:
 	kvfree(b.list);

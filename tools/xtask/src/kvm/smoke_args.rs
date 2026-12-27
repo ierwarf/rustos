@@ -750,7 +750,7 @@ where
         options.gui_dvm_surfaces = true;
         if options.gpu_pool_probe {
             options.expected_markers.extend(gpu_pool_probe_markers());
-        } else {
+        } else if std::env::var("RUSTOS_DVM_GPU_POOL_MODE").as_deref() != Ok("sim") {
             options.virtgpu_render_probe = true;
             options.expected_markers.extend(virtgpu_probe_markers(options.mesa_virgl_probe));
         }

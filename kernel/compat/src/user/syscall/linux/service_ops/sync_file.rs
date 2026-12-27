@@ -1,8 +1,9 @@
-//! Linux UAPI for immutable, successfully completed sync_files. The GPU RPC
-//! provider owns and waits for the real fence before constructing this fd.
+//! Linux UAPI for `sync_file` open descriptions (completed or pending GPU RPC
+//! fences backed by [`FenceSource`]).
 
+use alloc::sync::Arc;
 use core::mem::size_of;
-use kernel_ps::api::SyncFileHandle;
+use kernel_ps::api::{FenceSource, FenceState, SyncFileHandle};
 use rustos_user_abi::ioctl::{iow, iowr};
 
 use super::local_fd::{LocalFd, current_local_fd};
@@ -101,26 +102,52 @@ pub(crate) fn is_completed_sync_file(fd: i32) -> bool {
     get(fd).is_some()
 }
 
+/// Check whether `fd` is a `sync_file` and wait for it to reach a terminal
+/// state if pending. Returns `Ok(false)` when `fd` is not a `sync_file`,
+/// `Ok(true)` when signaled, or `Err(errno)` when the fence failed.
+pub(crate) fn wait_virtgpu_sync_file(fd: i32) -> LinuxResult<bool> {
+    let Some(LocalFd::SyncFile(ref fence)) = get(fd) else {
+        return Ok(false);
+    };
+    match fence.wait_state() {
+        FenceState::Signaled { .. } => Ok(true),
+        FenceState::Failed { errno } => Err(i64::from(errno).saturating_abs().max(1)),
+        FenceState::Pending => Err(LINUX_EIO),
+    }
+}
+
 pub(crate) fn export_completed_virtgpu_fence(
     timestamp_ns: u64,
     report_fd: impl FnOnce(i32) -> LinuxResult<()>,
 ) -> LinuxResult<i32> {
-    install(wire_name(b"rustos-virtgpu"), timestamp_ns, report_fd)
-}
-
-/// Like fd_install in Linux: reserve a descriptor, copy the number out, then
-/// publish it. A failed copy cannot leak an open fd or close someone's reused fd.
-fn install(
-    name: [u8; 32],
-    timestamp_ns: u64,
-    report_fd: impl FnOnce(i32) -> LinuxResult<()>,
-) -> LinuxResult<i32> {
     let fence = SyncFileHandle::completed(
-        name,
+        wire_name(b"rustos-virtgpu"),
         timestamp_ns,
         multitask::current_user_job_charge_group(),
     )
     .ok_or(LINUX_ENFILE)?;
+    install_handle(fence, report_fd)
+}
+
+pub(crate) fn export_pending_virtgpu_fence(
+    source: Arc<dyn FenceSource>,
+    report_fd: impl FnOnce(i32) -> LinuxResult<()>,
+) -> LinuxResult<i32> {
+    let fence = SyncFileHandle::pending(
+        wire_name(b"rustos-virtgpu"),
+        source,
+        multitask::current_user_job_charge_group(),
+    )
+    .ok_or(LINUX_ENFILE)?;
+    install_handle(fence, report_fd)
+}
+
+/// Like fd_install in Linux: reserve a descriptor, copy the number out, then
+/// publish it. A failed copy cannot leak an open fd or close someone's reused fd.
+fn install_handle(
+    fence: SyncFileHandle,
+    report_fd: impl FnOnce(i32) -> LinuxResult<()>,
+) -> LinuxResult<i32> {
     let flags = fence.status_flags();
     let entry = multitask::TransferredHandleEntry::from_initial_entry(multitask::HandleEntry::new(
         multitask::KernelHandle::SyncFile(fence),
@@ -159,6 +186,36 @@ fn install(
     }
 }
 
+struct MergedFence {
+    first: SyncFileHandle,
+    second: SyncFileHandle,
+}
+
+fn combine_fence_states(first: FenceState, second: FenceState) -> FenceState {
+    match (first, second) {
+        (FenceState::Failed { errno }, _) | (_, FenceState::Failed { errno }) => {
+            FenceState::Failed { errno }
+        }
+        (FenceState::Pending, _) | (_, FenceState::Pending) => FenceState::Pending,
+        (
+            FenceState::Signaled { timestamp_ns: a },
+            FenceState::Signaled { timestamp_ns: b },
+        ) => FenceState::Signaled {
+            timestamp_ns: a.max(b),
+        },
+    }
+}
+
+impl FenceSource for MergedFence {
+    fn poll_state(&self) -> FenceState {
+        combine_fence_states(self.first.poll_state(), self.second.poll_state())
+    }
+
+    fn wait_state(&self) -> FenceState {
+        combine_fence_states(self.first.wait_state(), self.second.wait_state())
+    }
+}
+
 fn describe(
     fence: &SyncFileHandle,
     mut info: SyncFileInfo,
@@ -166,15 +223,20 @@ fn describe(
     if info.flags != 0 || info.pad != 0 {
         return Err(LINUX_EINVAL);
     }
+    let (status, timestamp_ns) = match fence.poll_state() {
+        FenceState::Pending => (0, 0),
+        FenceState::Signaled { timestamp_ns } => (1, timestamp_ns),
+        FenceState::Failed { errno } => (-errno.saturating_abs().max(1), 0),
+    };
     let detail = (info.num_fences != 0).then(|| SyncFenceInfo {
         obj_name: fence.name(),
         driver_name: wire_name(b"rustos"),
-        status: 1,
+        status,
         flags: 0,
-        timestamp_ns: fence.timestamp_ns(),
+        timestamp_ns,
     });
     info.name = fence.name();
-    info.status = 1;
+    info.status = status;
     info.num_fences = 1;
     Ok((info, detail))
 }
@@ -199,11 +261,24 @@ pub(super) fn ioctl(fence: &SyncFileHandle, request: u64, arg: u64) -> LinuxResu
             let LocalFd::SyncFile(other) = &other else {
                 unreachable!()
             };
-            // Linux unwrap/merge collapses an all-signaled set to one point
-            // with the timestamp of its latest member.
-            let timestamp = fence.timestamp_ns().max(other.timestamp_ns());
             merge.name[31] = 0;
-            install(merge.name, timestamp, |fd| {
+            let charge_group = multitask::current_user_job_charge_group();
+            let merged = match (fence.poll_state(), other.poll_state()) {
+                (
+                    FenceState::Signaled { timestamp_ns: a },
+                    FenceState::Signaled { timestamp_ns: b },
+                ) => SyncFileHandle::completed(merge.name, a.max(b), charge_group),
+                _ => SyncFileHandle::pending(
+                    merge.name,
+                    Arc::new(MergedFence {
+                        first: fence.clone(),
+                        second: other.clone(),
+                    }),
+                    charge_group,
+                ),
+            }
+            .ok_or(LINUX_ENFILE)?;
+            install_handle(merged, |fd| {
                 merge.fence = fd;
                 write_user_struct(arg, &merge)
             })
@@ -214,7 +289,6 @@ pub(super) fn ioctl(fence: &SyncFileHandle, request: u64, arg: u64) -> LinuxResu
             if deadline.pad != 0 {
                 return Err(LINUX_EINVAL);
             }
-            // An already completed point has no producer to accelerate.
             Ok(())
         }
         _ => Err(LINUX_ENOTTY),

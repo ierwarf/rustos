@@ -27,6 +27,9 @@
 #define RUSTOS_GPU_POOL_CACHE_WB 0U
 #define RUSTOS_GPU_POOL_CACHE_WC 1U
 
+/* rustos_gpu_share_attach.flags */
+#define RUSTOS_GPU_SHARE_FLAG_WC (1U << 0)
+
 /* ---- /dev/rustos_gpu_share --------------------------------------------- */
 
 #define RUSTOS_GPU_SHARE_NAME "rustos_gpu_share"
@@ -119,11 +122,67 @@ struct rustos_gpu_share_stats {
 #define RUSTOS_GPU_SHARE_IOC_STATS \
 	_IOR(RUSTOS_GPU_SHARE_IOC_MAGIC, 0x85, struct rustos_gpu_share_stats)
 
-/* ---- amdgpu UAPI subset (include/uapi/drm/amdgpu_drm.h) ----------------- */
+/* ---- per-context SPSC rings (gpu_rpc.rs) ------------------------------- */
+
+#define RUSTOS_GPU_RPC_FLAG_CTX_RINGS (1U << 4)
+#define RUSTOS_GPU_RPC_OP_CTX_RING_ATTACH 19U
+#define RUSTOS_GPU_RPC_OP_CTX_RING_DETACH 20U
+
+#define RUSTOS_GPU_RPC_CTX_RINGS_OFFSET 0x03100000ULL
+#define RUSTOS_GPU_RPC_CTX_RING_COUNT 64U
+#define RUSTOS_GPU_RPC_CTX_RING_DEPTH 256U
+#define RUSTOS_GPU_RPC_CTX_RING_HEADER_BYTES 4096U
+#define RUSTOS_GPU_RPC_CTX_RING_STRIDE (128ULL * 1024ULL)
+#define RUSTOS_GPU_RPC_CTX_RING_REQ_OFFSET 4096ULL
+#define RUSTOS_GPU_RPC_CTX_RING_CMP_OFFSET \
+	(RUSTOS_GPU_RPC_CTX_RING_REQ_OFFSET + \
+	 (unsigned long long)RUSTOS_GPU_RPC_CTX_RING_DEPTH * 128ULL)
+
+#define RUSTOS_GPU_RPC_CTX_HDR_GENERATION 0x00U
+#define RUSTOS_GPU_RPC_CTX_HDR_CONTEXT_ID 0x08U
+#define RUSTOS_GPU_RPC_CTX_HDR_STATE 0x0cU
+#define RUSTOS_GPU_RPC_CTX_HDR_REQ_PRODUCER 0x40U
+#define RUSTOS_GPU_RPC_CTX_HDR_REQ_CONSUMER 0x80U
+#define RUSTOS_GPU_RPC_CTX_HDR_CMP_PRODUCER 0xc0U
+#define RUSTOS_GPU_RPC_CTX_HDR_CMP_CONSUMER 0x100U
+#define RUSTOS_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED 0x140U
+
+#define RUSTOS_GPU_RPC_CTX_RING_STATE_FREE 0U
+#define RUSTOS_GPU_RPC_CTX_RING_STATE_ACTIVE 1U
+#define RUSTOS_GPU_RPC_CTX_RING_STATE_REVOKED 2U
+
+#define RUSTOS_GPU_RPC_REC_FLAG_INLINE (1U << 0)
+#define RUSTOS_GPU_RPC_INLINE_REQ_MAX_BYTES 88U
+#define RUSTOS_GPU_RPC_INLINE_CMP_MAX_BYTES 96U
+
+/* ---- amdgpu & syncobj UAPI subset (include/uapi/drm/{amdgpu_,}drm.h) --- */
 
 #define RUSTOS_DRM_COMMAND_BASE 0x40U
 #define RUSTOS_DRM_AMDGPU_GEM_CREATE 0x00U
 #define RUSTOS_DRM_AMDGPU_GEM_MMAP 0x01U
+#define RUSTOS_DRM_AMDGPU_CTX 0x02U
+#define RUSTOS_DRM_AMDGPU_CS 0x04U
+#define RUSTOS_DRM_AMDGPU_INFO 0x05U
+#define RUSTOS_DRM_AMDGPU_GEM_VA 0x08U
+#define RUSTOS_DRM_AMDGPU_WAIT_CS 0x09U
+
+#define RUSTOS_DRM_SYNCOBJ_CREATE 0xbfU
+#define RUSTOS_DRM_SYNCOBJ_DESTROY 0xc0U
+#define RUSTOS_DRM_SYNCOBJ_HANDLE_TO_FD 0xc1U
+#define RUSTOS_DRM_SYNCOBJ_FD_TO_HANDLE 0xc2U
+#define RUSTOS_DRM_SYNCOBJ_WAIT 0xc3U
+#define RUSTOS_DRM_SYNCOBJ_RESET 0xc4U
+#define RUSTOS_DRM_SYNCOBJ_SIGNAL 0xc5U
+
+#define RUSTOS_AMDGPU_INFO_ACCEL_WORKING 0x03U
+#define RUSTOS_AMDGPU_INFO_HW_IP_INFO 0x06U
+#define RUSTOS_AMDGPU_INFO_FW_VERSION 0x0eU
+#define RUSTOS_AMDGPU_INFO_DEV_INFO 0x16U
+#define RUSTOS_AMDGPU_INFO_MEMORY 0x19U
+
+#define RUSTOS_GPU_POOL_MAX_SYNCOBJ_WAIT_HANDLES 12U
+#define RUSTOS_GPU_POOL_MAX_SYNCOBJ_ARRAY_HANDLES 16U
+#define RUSTOS_GPU_POOL_MAX_INLINE_INFO_BYTES 96U
 
 #define RUSTOS_AMDGPU_GEM_DOMAIN_CPU 0x1ULL
 #define RUSTOS_AMDGPU_GEM_DOMAIN_GTT 0x2ULL
@@ -169,6 +228,86 @@ struct rustos_amdgpu_gem_mmap {
 	__u32 pad;
 };
 
+/* union drm_amdgpu_ctx: 16 bytes. */
+struct rustos_amdgpu_ctx {
+	__u32 op;
+	__u32 flags;
+	__u32 ctx_id;
+	__s32 priority;
+};
+
+/* struct drm_amdgpu_gem_va: 64 bytes (Linux uapi). */
+struct rustos_amdgpu_gem_va {
+	__u32 handle;
+	__u32 pad;
+	__u32 operation;
+	__u32 flags;
+	__u64 va_address;
+	__u64 offset_in_bo;
+	__u64 map_size;
+	__u64 vm_timeline_point;
+	__u32 vm_timeline_syncobj_out;
+	__u32 num_syncobj_handles;
+	__u64 input_fence_syncobj_handles;
+};
+
+/* union drm_amdgpu_cs: 24 bytes. */
+struct rustos_amdgpu_cs {
+	__u32 ctx_id;
+	__u32 bo_list_handle;
+	__u32 num_chunks;
+	__u32 flags;
+	__u64 chunks; /* out.handle sits at offset 0 */
+};
+
+/* union drm_amdgpu_wait_cs: 32 bytes. */
+struct rustos_amdgpu_wait_cs {
+	__u64 handle;
+	__u64 timeout;
+	__u32 ip_type;
+	__u32 ip_instance;
+	__u32 ring;
+	__u32 ctx_id;
+};
+
+/* struct drm_amdgpu_info: 32 bytes. */
+struct rustos_amdgpu_info {
+	__u64 return_pointer;
+	__u32 return_size;
+	__u32 query;
+	__u64 param0;
+	__u64 param1;
+};
+
+/* struct drm_syncobj_create / destroy: 8 bytes. */
+struct rustos_syncobj_create {
+	__u32 handle;
+	__u32 flags;
+};
+
+struct rustos_syncobj_destroy {
+	__u32 handle;
+	__u32 pad;
+};
+
+/* struct drm_syncobj_wait: 40 bytes. */
+struct rustos_syncobj_wait {
+	__u64 handles;
+	__s64 timeout_nsec;
+	__u32 count_handles;
+	__u32 flags;
+	__u32 first_signaled;
+	__u32 pad;
+	__u64 deadline_nsec;
+};
+
+/* struct drm_syncobj_array: 16 bytes. */
+struct rustos_syncobj_array {
+	__u64 handles;
+	__u32 count_handles;
+	__u32 pad;
+};
+
 /* ---- pool simulator ioctls (gpu_pool.rs, test images only) -------------- */
 
 #define RUSTOS_SIM_NR_FILL 0x30U
@@ -177,6 +316,7 @@ struct rustos_amdgpu_gem_mmap {
 #define RUSTOS_SIM_NR_RESTART_WORKER 0x33U
 #define RUSTOS_SIM_NR_POISON_FREED 0x34U
 #define RUSTOS_SIM_NR_FAULT_INJECT 0x35U
+#define RUSTOS_SIM_NR_CACHE_INFO 0x36U
 
 struct rustos_sim_fill {
 	__u32 handle;
@@ -203,6 +343,12 @@ struct rustos_sim_info {
 
 struct rustos_sim_u64 {
 	__u64 value; /* RESTART_WORKER reason, POISON_FREED pattern, FAULT_INJECT mode */
+};
+
+struct rustos_sim_cache_info {
+	__u32 handle;
+	__u32 cache; /* out: RUSTOS_GPU_POOL_CACHE_WB / WC */
+	__u64 domain_flags; /* out: original GEM_CREATE flags */
 };
 
 #ifdef __KERNEL__

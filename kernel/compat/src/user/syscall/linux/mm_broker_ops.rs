@@ -550,10 +550,24 @@ fn broker_map_device_shared(args: &RustosMmBrokerArgs, t: MmTarget) -> Result<()
                 }
                 // Any failure below drops `mapping.hold`, which is correct: no
                 // PTE was left, so the lease or shadow pin is simply released.
-                let region = process_state
-                    .address_space_mut()
-                    .map_existing_user_pages_at(VirtAddr::new(start), &mapping.frames, page_flags)
-                    .map_err(address_space_error_to_linux_errno)?;
+                let region = if mapping.write_combine {
+                    process_state
+                        .address_space_mut()
+                        .map_existing_user_pages_at_write_combine(
+                            VirtAddr::new(start),
+                            &mapping.frames,
+                            page_flags,
+                        )
+                } else {
+                    process_state
+                        .address_space_mut()
+                        .map_existing_user_pages_at(
+                            VirtAddr::new(start),
+                            &mapping.frames,
+                            page_flags,
+                        )
+                }
+                .map_err(address_space_error_to_linux_errno)?;
                 match mapping.hold {
                     crate::user::sysops::render_node::RenderMappingHold::Shadow(hold) => {
                         // args.offset is a render token, not the backing offset.

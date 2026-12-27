@@ -22,6 +22,7 @@
 //!   planning and delta runs are tested in `exec_sync.rs` and `shadow_delta.rs`.
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use driver_domain_protocol as wire;
@@ -51,8 +52,9 @@ const EXEC_UPLOAD_DEPTH: usize = 4;
 /// footprint as the transmit path; no new operation or wire capability.
 const EXEC_READBACK_DEPTH: usize = 4;
 /// Maximum asynchronous `EXECBUFFER` fences kept in flight per open render
-/// file, keeping per-context scoreboard usage well below the 256-entry cap.
-const MAX_IN_FLIGHT_EXECS: usize = 8;
+/// file: enough for triple-buffered overlap while preventing one busy app
+/// context from saturating the single host virgl queue ahead of the compositor.
+const MAX_IN_FLIGHT_EXECS: usize = 3;
 
 static RENDER_EXEC_IN_FENCE_LOGS: AtomicU32 = AtomicU32::new(0);
 
@@ -149,11 +151,13 @@ impl RenderFile {
             refund(self);
             return Err(errno(EIO));
         };
-        let claimed = if share.cache != wire::DVM_GPU_POOL_CACHE_WB {
-            Err(PoolError::Overlap)
-        } else {
-            pool_lease::pool().claim(generation, share.share_id, bytes, &response[..reply.payload_bytes])
-        };
+        let claimed = pool_lease::pool().claim(
+            generation,
+            share.share_id,
+            bytes,
+            share.cache,
+            &response[..reply.payload_bytes],
+        );
         match claimed {
             Ok(lease) => {
                 let mut inner = self.inner.lock();
@@ -607,20 +611,24 @@ impl RenderFile {
         let mut exec = read_current_struct::<VirtgpuExecbuffer>(arg)?;
         let known =
             VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT | VIRTGPU_EXECBUF_RING_IDX;
-        if exec.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0
-            && !crate::user::syscall::linux::is_completed_sync_file(exec.fence_fd)
-        {
-            if RENDER_EXEC_IN_FENCE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
-                nucleus_core::debug::write_debugcon_only_line(
-                    alloc::format!(
-                        "virtgpu-render: EXECBUFFER input is not a completed sync_file pid={:?} flags={:#x}",
-                        multitask::current_user_process_id(),
-                        exec.flags,
-                    )
-                    .as_bytes(),
-                );
+        if exec.flags & VIRTGPU_EXECBUF_FENCE_FD_IN != 0 {
+            match crate::user::syscall::linux::wait_virtgpu_sync_file(exec.fence_fd) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if RENDER_EXEC_IN_FENCE_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        nucleus_core::debug::write_debugcon_only_line(
+                            alloc::format!(
+                                "virtgpu-render: EXECBUFFER input is not a sync_file pid={:?} flags={:#x}",
+                                multitask::current_user_process_id(),
+                                exec.flags,
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    return Err(errno(EINVAL));
+                }
+                Err(err) => return Err(errno(err)),
             }
-            return Err(errno(EINVAL));
         }
         if exec.flags & !known != 0
             || exec.num_in_syncobjs != 0
@@ -840,18 +848,22 @@ impl RenderFile {
             return Err(errno(EIO));
         }
         let expected_generation = self.inner.lock().provider_generation.unwrap_or(0);
-        // Asynchronous submission is safe whenever the caller did not ask for
-        // an already-signaled out-fence fd and no shadow readback is staged.
-        // Dependent ioctls (WAIT, TRANSFER, overlapping shadow upload,
-        // PRIME_EXPORT, GEM_CLOSE) drain matching fences before touching DVM state.
-        let must_sync = (exec.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0) || !staged.is_empty();
+        let fence = Arc::new(super::rpc::SharedGpuFence::new(
+            expected_generation,
+            reply.ticket,
+        ));
+        // Asynchronous submission is safe whenever no shadow readback is
+        // staged — including when the caller requested an out-fence fd.
+        // The exported `sync_file` wraps `fence` directly so triple-buffered
+        // EGL/Mesa apps overlap CPU submission and GPU execution without
+        // stalling inside `EXECBUFFER`. Dependent ioctls drain matching fences.
+        let must_sync = !staged.is_empty();
         if !must_sync {
             let queued = {
                 let mut inner = self.inner.lock();
                 if inner.pending_execs.try_reserve(1).is_ok() {
                     inner.pending_execs.push_back(PendingExec {
-                        ticket: reply.ticket,
-                        generation: expected_generation,
+                        fence: fence.clone(),
                         handles: listed,
                     });
                     true
@@ -860,13 +872,23 @@ impl RenderFile {
                 }
             };
             if queued {
+                if exec.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT != 0 {
+                    crate::user::syscall::linux::export_pending_virtgpu_fence(
+                        fence,
+                        |fd| {
+                            exec.fence_fd = fd;
+                            write_current_struct(arg, &exec).map_err(|_| 14) // EFAULT
+                        },
+                    )
+                    .map_err(errno)?;
+                }
                 self.profile
                     .lock()
                     .record_exec_phase(profile::ExecPhase::Publish, 0);
                 return Ok(0);
             }
         }
-        let fence_timestamp_ns = self.wait_exec_fence(expected_generation, reply.ticket)?;
+        let fence_timestamp_ns = self.wait_exec_fence(&fence)?;
         // Per-context EXECBUFFERs complete in FIFO order; retire any older
         // pending entries now that a newer fence on this context has signaled.
         self.drain_all_pending_execs()?;

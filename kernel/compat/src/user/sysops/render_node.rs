@@ -66,6 +66,7 @@ pub(crate) enum RenderMappingHold {
 /// Frames to map and the hold to record with the mapping.
 pub(crate) struct RenderMapping {
     pub(crate) frames: Vec<u64>,
+    pub(crate) write_combine: bool,
     pub(crate) hold: RenderMappingHold,
 }
 

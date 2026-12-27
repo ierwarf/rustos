@@ -41,7 +41,10 @@ pub(crate) use service_ops::ipc_helpers::{
     authorize_render_open_via_devmgrd, release_render_lease_via_devmgrd,
 };
 pub(crate) use mm_broker_ops::unmap_pool_holder;
-pub(crate) use service_ops::sync_file::{export_completed_virtgpu_fence, is_completed_sync_file};
+pub(crate) use service_ops::sync_file::{
+    export_completed_virtgpu_fence, export_pending_virtgpu_fence, is_completed_sync_file,
+    wait_virtgpu_sync_file,
+};
 mod stream_tx;
 mod smp_qualification_ops;
 mod proc_exit_watch;

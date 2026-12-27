@@ -962,6 +962,19 @@ static int wait_external_source_acquire(struct rustos_gpu_runtime *runtime,
     return 0;
 }
 
+#ifndef EGL_CONTEXT_PRIORITY_LEVEL_IMG
+#define EGL_CONTEXT_PRIORITY_LEVEL_IMG 0x3100
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_HIGH_IMG
+#define EGL_CONTEXT_PRIORITY_HIGH_IMG 0x3101
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_MEDIUM_IMG
+#define EGL_CONTEXT_PRIORITY_MEDIUM_IMG 0x3102
+#endif
+#ifndef EGL_CONTEXT_PRIORITY_LOW_IMG
+#define EGL_CONTEXT_PRIORITY_LOW_IMG 0x3103
+#endif
+
 int rustos_gpu_runtime_open(int drm_fd, uint32_t output_width, uint32_t output_height,
                             uint32_t atlas_width, uint32_t atlas_height,
                             uint32_t atlas_stride_bytes,
@@ -974,6 +987,11 @@ int rustos_gpu_runtime_open(int drm_fd, uint32_t output_width, uint32_t output_h
     EGLint minor = 0;
     EGLint render_buffer = EGL_NONE;
     const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    const EGLint high_priority_attributes[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 3,
+        EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG,
+        EGL_NONE,
+    };
     const char *egl_extensions;
     const char *gl_extensions;
     const GLubyte *renderer;
@@ -1059,8 +1077,25 @@ int rustos_gpu_runtime_open(int drm_fd, uint32_t output_width, uint32_t output_h
         errno = ENOSYS;
         goto fail;
     }
-    runtime->egl_context = eglCreateContext(runtime->egl_display, config, EGL_NO_CONTEXT,
-                                             context_attributes);
+    if (extension_present(egl_extensions, "EGL_IMG_context_priority")) {
+        runtime->egl_context = eglCreateContext(runtime->egl_display, config, EGL_NO_CONTEXT,
+                                                high_priority_attributes);
+        if (runtime->egl_context != EGL_NO_CONTEXT) {
+            EGLint granted = 0;
+            if (eglQueryContext(runtime->egl_display, runtime->egl_context,
+                                EGL_CONTEXT_PRIORITY_LEVEL_IMG, &granted)) {
+                const char *label = granted == EGL_CONTEXT_PRIORITY_HIGH_IMG ? "high"
+                                  : granted == EGL_CONTEXT_PRIORITY_MEDIUM_IMG ? "medium"
+                                  : granted == EGL_CONTEXT_PRIORITY_LOW_IMG ? "low"
+                                  : "unknown";
+                fprintf(stderr, "rustos-dvm-display: egl context priority=%s\n", label);
+            }
+        }
+    }
+    if (runtime->egl_context == EGL_NO_CONTEXT) {
+        runtime->egl_context = eglCreateContext(runtime->egl_display, config, EGL_NO_CONTEXT,
+                                                context_attributes);
+    }
     runtime->egl_surface = create_platform_window_surface(runtime->egl_display, config,
                                                            runtime->gbm_surface, NULL);
     if (runtime->egl_context == EGL_NO_CONTEXT || runtime->egl_surface == EGL_NO_SURFACE ||
