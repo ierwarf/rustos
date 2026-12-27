@@ -5,29 +5,41 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
-## Syz-PerfFuzz Implementation, `MAP_SHARED|MAP_ANONYMOUS` Fix & 4 Kernel Optimizations — 2026-12-27 (unsealed, no commit)
+## Syz-PerfFuzz Continuous Optimization (Waves 1–5) & VFS IPC Small Replies — 2026-12-27 (unsealed, no commit)
 
-- **Syz-PerfFuzz (`build/syzkaller/executor/executor.cc`, `build/syzkaller/round10-perffuzz.cfg`, opt-in via `RUSTOS_PERFFUZZ=1` or `/partitions/C/apps/syzexec/perffuzz.on`):**
-  - Added PerfFuzz-style per-PC hit-count feedback (`kPerfFuzzHitBase = 0x0000_0050_0000_0000`, 2 MiB span / 32 KB in `CoverFilter`) and SlowFuzz-style per-syscall `rdtsc` latency-bucket feedback (`kPerfFuzzLatencyBase = 0x0000_0050_0020_0000`, 4 MiB span / 64 KB in `CoverFilter`, skipping pure sleep/wait calls), plus rate-limited `perffuzz-slow`/`perffuzz-hot` diagnostics via `SYS_RUSTOS_DEBUG_PRINT` (`0x5255_0001`).
-  - Rebuilt `build/syzkaller/bin/linux_amd64/syz-executor` (5,080,336 B) and installed into `build/syzkaller/rustos-syz.img` (`C:/apps/syzexec/`).
-- **Bug found by `round10-boot1` (`shared=0`) & fixed (`MAP_SHARED | MAP_ANONYMOUS`):**
-  - `kernel/compat/src/user/syscall/linux/{mm_direct_ops.rs,mm_broker_ops.rs,mm_broker_ops/mapping_ops.rs}`: `classify_mmap_plan` previously rejected `(true, true, None)` with `EINVAL`. Added `MmapPlan::AnonShared` backed by an anonymous `MemfdHandle` charged to `current_user_job_charge_group()` + unit test `classify_mmap_plan_accepts_anonymous_shared`. Verified live in `round10-boot2` (`perffuzz-init enabled=1 tsc_per_us=3991 shared=1 errno=0`).
-- **4 kernel optimizations driven by `round10-boot2` symbolization (779 slow / 574 hot lines):**
-  1. `kernel/ps/src/user/handles/table.rs`: added `may_have_display_surface: bool` (conservatively armed on `DisplaySurface` insert or `get_entry_mut`, self-cleared on empty scan) to bypass full-fd-table scans in `surface_overlap_segments`/`clear_covered_surface_mappings`/`display_surface_count` on every `mmap`/`munmap`/`mprotect`.
-  2. `kernel/ps/src/multitask/process_table/jobs.rs`: replaced double full-table `live_member_count` scans in `job_info()` (`execve` hot spot) with single-pass `live_member_counts` and direct-member short-circuit before `job_contains`.
-  3. `kernel/hal/src/arch/tlb_shootdown.rs`: added exponential `spin_loop()` backoff (`1..=64`) in `acquire_space()` and skipped `without_interrupts`/`service_requests()` when interrupts are enabled and `PENDING[cpu] == 0`.
-  4. `kernel/ps/src/multitask/cpu_local.rs`: bounded `slot_has_remote_owner()` by `ADMITTED_CPU_BOUND` (matching `task_execution_owner`).
-- **Verified:**
-  - `cargo test -p kernel-compat -- mm_`: **46/46 passed**.
-  - `cargo test -p kernel-ps -- surface_overlap` / `jobs::tests` / `cpu_local::tests` (7/7) and `cargo test -p kernel-hal -- tlb_shootdown` (10/10): **passed**.
-  - `round10-boot1` (180 s, full scope): `coverage=16,992`, `corpus=837`, `exec=8,124 (42–79/s)`, 0 panics/VMM stderr.
-  - `round10-boot2` (180 s, `shared=1`): `coverage=15,913`, `corpus=844`, `exec=10,129 (53–77/s)`, 0 panics/VMM stderr, `terminal_ms=292`, `perffuzz-slow=779`, `perffuzz-hot=574`.
-  - `round10-boot3` (180 s post-optimization): `coverage=15,787`, `corpus=842`, `exec=7,751 (40–71/s)`, 0 panics/VMM stderr, `terminal_ms=292`; `HandleTable::surface_overlap_segments` and `clear_covered_surface_mappings` dropped out of top 15 hot functions; top remaining spikes noted below.
-- **Open next-round hotspots (observed in `round10-boot3`):**
-  - `cpu_local::scan_task_execution_owner` (710 `top=` hits, called inside retry loop at `wake_publication.rs:557`).
-  - `PhysAllocatorState::spin_lean`, `ProcessTable::spin_lean`, `IdentityWriter::spin_lean`, `SlotState::spin_lean`.
-  - `clone_user_space_cow_after_demote` (848 ms max on giant fuzzer-mapped `syz_clone`).
-  - `formal/verify-all.sh --profile pr` remains unsealed; `diskbench errno=11` from earlier refresh remains open.
+- **Syz-PerfFuzz harness (`build/syzkaller/executor/executor.cc`, `build/syzkaller/round10-perffuzz.cfg`):**
+  - Opt-in via `RUSTOS_PERFFUZZ=1` or `/partitions/C/apps/syzexec/perffuzz.on` (`syz-executor` 5,080,336 B installed into `build/syzkaller/rustos-syz.img` `C:/apps/syzexec/`).
+  - Fixed background cleanup bug: replaced self-matching `pkill -f` (which canceled wrapper tasks before completion notice) with strict PID-based `trap 'kill "$SYZ_PID"; wait "$SYZ_PID"' EXIT`.
+- **Compatibility bug fixed (`round10-boot1` `shared=0`):**
+  - `kernel/compat/src/user/syscall/linux/{mm_direct_ops.rs,mm_broker_ops.rs,mm_broker_ops/mapping_ops.rs}`: implemented `MmapPlan::AnonShared` (`MAP_SHARED | MAP_ANONYMOUS` backed by an anonymous `MemfdHandle`). Verified live (`shared=1 errno=0`).
+- **Wave 1 (`round10-boot2` -> `round10-boot3`):**
+  1. `kernel/ps/src/user/handles/table.rs`: `may_have_display_surface: bool` O(1) bypass on `surface_overlap_segments`/`clear_covered_surface_mappings`/`display_surface_count`.
+  2. `kernel/ps/src/multitask/process_table/jobs.rs`: single-pass `live_member_counts` in `job_info()` with direct-member short-circuit.
+  3. `kernel/hal/src/arch/tlb_shootdown.rs`: exponential `spin_loop()` backoff (`1..=64`) in `acquire_space()` and skip `without_interrupts`/`service_requests()` when IRQs enabled and `PENDING[cpu] == 0`.
+  4. `kernel/ps/src/multitask/cpu_local.rs`: bounded `slot_has_remote_owner()` by `ADMITTED_CPU_BOUND`.
+- **Wave 2 (`round10-boot3` -> `round11`):**
+  5. `kernel/mm/src/memory/charge.rs`: `#[repr(C, align(64))]` on `Group` + `fetch_add` fast path when `limit == UNLIMITED` (and in `charge()`).
+  6. `kernel/nucleus-core/src/util/lockdep/lean_acquire.rs`: bounded exponential backoff (`1..=32`) in `spin_lean()`.
+  7. `kernel/ps/src/multitask/cpu_local.rs`: replaced 4-way nested `.zip()` in `slot_has_owner_in`/`scan_task_execution_owner` with plain indexed loops.
+- **Wave 3 — VFS IPC 64 KB -> exact replies & compact requests (`round12`):**
+  8. `libs/rustos-user-abi/src/syscall/vfs_wire.rs`: added 21 zero-payload control ops (`MKDIR`, `UNLINKAT`, `RENAMEAT2`, `SYMLINKAT`, `LINKAT`, `CHMOD`, `FCHMOD`, `CHOWN`, `FCHOWN`, `SET_ATTRS`, `FTRUNCATE`, `FALLOCATE`, `CURSOR_SETTLE`, `INOTIFY_*`, `DUP`, `FCNTL`, `CHDIR`, `MOUNT`, `UMOUNT2`) plus `VFS_IPC_OP_READ`, `VFS_IPC_OP_LIBRARY_READ`, and `VFS_IPC_OP_FILE_IDENTITY` to `vfs_exact_control_reply_len`.
+  9. `services/vfsd/src/{library_read_worker.rs,main.rs}` & `services/pagerd/src/main.rs`: `LIBRARY_READ` zeroes only the 40 B header and transfers/validates exact `40 + payload_len` bytes instead of 65,536 B (40 B on error).
+  10. `libs/rustos-user-abi/src/syscall/vfs_description.rs`: extended `short_shape` to compact zero-payload small VFS requests into `<= 256 B` fast inline rendezvous.
+- **Wave 4 (`round11` -> `round12`):**
+  11. `kernel/ps/src/multitask/{process_table.rs,process_table/jobs.rs}`: added `killing_jobs: u32` O(1) early exit in `release_dead_jobs()` and moved 4 O(1) checks ahead of `child_count`/`has_any_member_object`.
+  12. `kernel/compat/src/user/syscall/linux/stream_tx.rs`: skipped `STREAM.lock()` in `has_ready_for_endpoint()` when no stream rings are bound.
+- **Wave 5 (`round12` -> `round13`):**
+  13. `kernel/compat/src/user/syscall/linux/file_lock_ops/{posix_lock_pids.rs,../file_lock_ops.rs}`: added `active: AtomicUsize` O(1) empty fast path to `PosixLockPids::contains()`/`remove()` (eliminated 256-slot Acquire scan on every `close(fd)`).
+  14. `kernel/compat/src/user/syscall/linux/stream_tx.rs`: replaced counter with `BOUND_SLOT_MASK: AtomicU64` so `has_ready_for_endpoint()` visits only bound slots.
+  15. `kernel/io-manager/src/io/dvm_gpu_rpc.rs`: added `active_fences: usize` on `Inner` so `fence_release_context()`/`retire_fence()` skip scanning 256 entries when no fences are active.
+- **Verified (all 8 vCPU, `procs=16`, 180 s each, 0 panics/0 `completion ring unusable`/0-byte VMM stderr):**
+  - `round10-boot1`: cov 16,992, exec 8,124 (42–79/s); `round10-boot2`: cov 15,913, exec 10,129 (53–77/s), `terminal_ms=292`.
+  - `round10-boot3` (Wave 1): cov 15,787, exec 7,751 (40–71/s), `terminal_ms=292`; `HandleTable::surface_*` gone.
+  - `round11` (Wave 2): cov 16,278, exec 9,264 (48–56/s), `ROUND11_RC=0`; `scan_task_execution_owner` (710→0) & `tlb_shootdown` (41→0) gone.
+  - `round12` (Wave 3+4): cov 16,645, exec 10,380 (54–58/s), `terminal_ms=276`, `ROUND12_RC=0`, `perffuzz-slow` 800→690; `release_dead_jobs` (97→0) gone.
+  - `round13` (Wave 5): cov 16,648, exec 9,432 (49–56/s), `terminal_ms=296`, `ROUND13_RC=0`; `has_ready_for_endpoint` (84→0), `note_fd_closed` (256→0), `fence_release_context` (256→0) all gone. Remaining top-15 are only KCOV/heap-canary/core scheduler atomics/tmpfs `BTreeMap`/full-VM CoW fork.
+  - Unit tests passed: `kernel-compat -- mm_` (46/46), `file_lock` (13/13), `stream_tx` (1/1); `kernel-ps -- surface_overlap` / `jobs::tests` / `cpu_local::tests` (7/7); `kernel-hal -- tlb_shootdown` (10/10); `kernel-mm -- charge::tests` (18/18); `nucleus-core -- lockdep` (27/27); `rustos-user-abi -- vfs` (14/14); `vfsd`; `pagerd` (77/77); `kernel-io-manager -- dvm_gpu_rpc` (18/18).
+- **Unverified / open:** non-KCOV release `perf-gap` re-measurement after Waves 1–5; `diskbench errno=11` from earlier refresh; `formal/verify-all.sh --profile pr` remains unsealed.
 
 ## Zero-Copy Docs/TLA+ Sync, Display Partial Damage & Full Linux Benchmark Refresh — 2026-12-27 (unsealed, no commit)
 

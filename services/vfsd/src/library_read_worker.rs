@@ -1,11 +1,10 @@
 //! Bounded library-read custody: interactive exact faults and background
 //! discovery never consume each other's queue slots or worker threads.
-use core::mem::size_of;
-
 use rustos_svc_runtime::{ipc, syscall};
 use rustos_user_abi::syscall::{
     decode_vfs_detached_warm_deadline, VfsColdLibraryReadError, VfsIpcRequest,
     VfsIpcResponse, VfsLibraryReadRoute, VFS_IPC_ABI_VERSION, VFS_IPC_OP_LIBRARY_READ,
+    VFS_IPC_RESPONSE_HEADER_BYTES,
 };
 use vfsd::reply_lane::ReplyLane;
 
@@ -54,11 +53,11 @@ impl<const N: usize> Lane<N> {
             }) else { continue };
             let (reply_cap, request) = (claim.job.reply_cap, claim.job.request);
             // SAFETY: the claim owns the slot's all-integer response. Zero
-            // padding and the unwritten payload because this wire replies at
-            // full size.
+            // only the header; this wire replies at exact header + payload_len
+            // (zero payload on error).
             let response = unsafe {
                 let ptr = claim.scratch().as_mut_ptr();
-                ptr.cast::<u8>().write_bytes(0, size_of::<VfsIpcResponse>());
+                ptr.cast::<u8>().write_bytes(0, VFS_IPC_RESPONSE_HEADER_BYTES);
                 &mut *ptr
             };
             response.version = VFS_IPC_ABI_VERSION;
@@ -71,15 +70,16 @@ impl<const N: usize> Lane<N> {
             };
             response.status = result.err().unwrap_or(0);
             if response.status != 0 {
-                response.payload.fill(0);
+                response.payload_len = 0;
             }
+            let reply_len = VFS_IPC_RESPONSE_HEADER_BYTES + (response.payload_len as usize).min(response.payload.len());
             // SAFETY: the bounded request used queued authority, exclusively
             // transferred to this worker. Never retry a terminal reply.
             let _ = unsafe {
                 ipc::reply_detached(
                     reply_cap,
                     (response as *const VfsIpcResponse).cast(),
-                    size_of::<VfsIpcResponse>(),
+                    reply_len,
                 )
             };
             // Dropping the claim returns the slot to the receive owner.

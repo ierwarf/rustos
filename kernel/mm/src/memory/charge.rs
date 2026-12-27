@@ -27,6 +27,7 @@ const NO_PARENT: u32 = u32::MAX;
 /// Deepest chain a walk follows; bounds every operation even on corruption.
 const MAX_DEPTH: usize = 9;
 
+#[repr(C, align(64))]
 struct Group {
     usage: AtomicU64,
     retainers: AtomicU64,
@@ -197,18 +198,33 @@ pub fn try_charge(index: usize, pages: u64) -> bool {
         let Some(cell) = group(cursor) else {
             return true;
         };
-        let charged = cell
-            .usage
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
-                let total = usage.checked_add(pages)?;
-                (total <= cell.limit.load(Ordering::Relaxed)).then_some(total)
-            });
-        let Ok(old) = charged else {
-            cell.max_events.fetch_add(1, Ordering::Relaxed);
-            for cell in visited[..count].iter().flatten() {
+        let limit = cell.limit.load(Ordering::Relaxed);
+        let old = if limit == UNLIMITED {
+            let prev = cell.usage.fetch_add(pages, Ordering::Relaxed);
+            if prev.checked_add(pages).is_none() {
                 cell.usage.fetch_sub(pages, Ordering::Relaxed);
+                cell.max_events.fetch_add(1, Ordering::Relaxed);
+                for cell in visited[..count].iter().flatten() {
+                    cell.usage.fetch_sub(pages, Ordering::Relaxed);
+                }
+                return false;
             }
-            return false;
+            prev
+        } else {
+            let charged = cell
+                .usage
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
+                    let total = usage.checked_add(pages)?;
+                    (total <= limit).then_some(total)
+                });
+            let Ok(prev) = charged else {
+                cell.max_events.fetch_add(1, Ordering::Relaxed);
+                for cell in visited[..count].iter().flatten() {
+                    cell.usage.fetch_sub(pages, Ordering::Relaxed);
+                }
+                return false;
+            };
+            prev
         };
         let high = cell.high.load(Ordering::Relaxed);
         if high != UNLIMITED && old <= high && old.saturating_add(pages) > high {
@@ -227,15 +243,15 @@ pub fn try_charge(index: usize, pages: u64) -> bool {
 
 /// Charges `pages` to the group and every ancestor.
 pub fn charge(index: usize, pages: u64) {
+    if pages == 0 {
+        return;
+    }
     walk(index, |cell| {
-        let Ok(old) = cell
-            .usage
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
-                usage.checked_add(pages)
-            })
-        else {
+        let old = cell.usage.fetch_add(pages, Ordering::Relaxed);
+        if old.checked_add(pages).is_none() {
+            cell.usage.fetch_sub(pages, Ordering::Relaxed);
             panic!("charge group {index} usage overflow (pages={pages})");
-        };
+        }
         let high = cell.high.load(Ordering::Relaxed);
         if high != UNLIMITED && old <= high && old.saturating_add(pages) > high {
             cell.high_events.fetch_add(1, Ordering::Relaxed);

@@ -445,6 +445,9 @@ impl ProcessTable {
     }
 
     fn release_dead_jobs(&mut self) {
+        if self.killing_jobs == 0 {
+            return;
+        }
         // A killing job with no member and no child is dead. Release leaves
         // first: repeating until nothing changes handles a chain in one call.
         loop {
@@ -452,8 +455,7 @@ impl ProcessTable {
                 let slot = &self.jobs[index];
                 slot.in_use
                     && slot.state == JobState::Killing
-                    && self.child_count(index as u32) == 0
-                    && !self.has_any_member_object(index as u32)
+                    && slot.subtree_sessions == 0
                     // Pages of an already reaped process may still be draining
                     // out of a retiring address space; the slot is not reusable
                     // while any are charged to it.
@@ -463,7 +465,8 @@ impl ProcessTable {
                     && kernel_mm::api::charge::retainers(index) == 0
                     // A reaped process's descriptor table may still be dropping.
                     && kernel_mm::api::kmem_charge::total_usage(index) == 0
-                    && slot.subtree_sessions == 0
+                    && self.child_count(index as u32) == 0
+                    && !self.has_any_member_object(index as u32)
             });
             let Some(index) = dead else { return };
             policy::invalidate_job(index);
@@ -471,6 +474,7 @@ impl ProcessTable {
             slot.in_use = false;
             slot.parent = NO_PARENT;
             slot.state = JobState::Live;
+            self.killing_jobs = self.killing_jobs.saturating_sub(1);
             // A recycled slot must not inherit its previous tenant's limits.
             slot.limits = JobLimits::UNSET;
             slot.policy = JobPolicy::ALL;
@@ -646,12 +650,20 @@ pub fn job_kill_begin(id: JobId) -> Result<(), JobError> {
     for index in 0..JOB_SLOTS {
         if table.jobs[index].in_use && table.job_contains(id.index, index as u32) {
             policy::invalidate_job(index);
-            let slot = &mut table.jobs[index];
-            if slot.state != JobState::Killing {
-                slot.state = JobState::Killing;
-                slot.kills = slot.kills.saturating_add(1);
-                slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_KILLED);
-                slot.event_seq = slot.event_seq.saturating_add(1);
+            let newly_killing = {
+                let slot = &mut table.jobs[index];
+                if slot.state != JobState::Killing {
+                    slot.state = JobState::Killing;
+                    slot.kills = slot.kills.saturating_add(1);
+                    slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_KILLED);
+                    slot.event_seq = slot.event_seq.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if newly_killing && index != 0 {
+                table.killing_jobs = table.killing_jobs.saturating_add(1);
             }
         }
     }
@@ -885,13 +897,22 @@ pub(super) fn job_on_process_exit_locked(table: &mut ProcessTable, job: JobId, p
         for index in 0..JOB_SLOTS {
             if table.jobs[index].in_use && table.job_contains(job.index, index as u32) {
                 policy::invalidate_job(index);
-                let slot = &mut table.jobs[index];
-                if slot.state != JobState::Killing {
-                    slot.state = JobState::Killing;
-                    slot.kills = slot.kills.saturating_add(1);
+                let newly_killing = {
+                    let slot = &mut table.jobs[index];
+                    let newly = if slot.state != JobState::Killing {
+                        slot.state = JobState::Killing;
+                        slot.kills = slot.kills.saturating_add(1);
+                        true
+                    } else {
+                        false
+                    };
+                    slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_KILLED);
+                    slot.event_seq = slot.event_seq.saturating_add(1);
+                    newly
+                };
+                if newly_killing && index != 0 {
+                    table.killing_jobs = table.killing_jobs.saturating_add(1);
                 }
-                slot.events_pending |= u64::from(rustos_user_abi::syscall::JOB_EVENT_KILLED);
-                slot.event_seq = slot.event_seq.saturating_add(1);
             }
         }
     }

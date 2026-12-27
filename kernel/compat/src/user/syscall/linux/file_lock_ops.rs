@@ -654,6 +654,7 @@ mod tests {
         let set = PosixLockPids::new();
         use core::sync::atomic::Ordering;
         // ORDERING: Set up two published slots, as allowed by hole reuse.
+        set.active.store(2, Ordering::Release);
         set.slots[0].store(42, Ordering::Release);
         set.slots[5].store(42, Ordering::Release);
         assert!(set.contains(42));

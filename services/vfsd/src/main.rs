@@ -654,11 +654,13 @@ fn serve(endpoint: u64, mut state: VfsState) {
                     };
                     match result {
                         Ok(()) => Served::Settled(0),
-                        Err(errno) => with_vfs_response_slot(req_op, false, |response| {
+                        Err(errno) => with_vfs_response_slot(req_op, true, |response| {
                             response.status = errno;
                             let ptr = (response as *const VfsIpcResponse).cast::<u8>();
                             finish_reply(
-                                ptr, size_of::<VfsIpcResponse>(), &mut turn, &mut request,
+                                ptr,
+                                rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES,
+                                &mut turn, &mut request,
                                 &mut reply_cap, &mut sender_pid, &mut sender_tid, lookups.active(),
                             )
                         }),

@@ -93,6 +93,7 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
     fn spin_lean(&self, acquire_site: &'static Location<'static>) -> MutexGuard<'_, T> {
         let mut wait_start_tsc = 0_u64;
         let mut spins = 0usize;
+        let mut backoff = 1usize;
         loop {
             if (spins == 0 || !self.inner.is_locked())
                 && let Some(guard) = self.inner.try_lock()
@@ -103,7 +104,7 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
                 wait_start_tsc = read_tsc();
             }
             spins += 1;
-            let wait_cycles = if spins & 0x3ff == 0 {
+            let wait_cycles = if spins & 0x3f == 0 {
                 read_tsc().saturating_sub(wait_start_tsc)
             } else {
                 0
@@ -120,7 +121,10 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
                     preemption_depth()
                 );
             }
-            spin_loop();
+            for _ in 0..backoff {
+                spin_loop();
+            }
+            backoff = (backoff << 1).min(32);
         }
     }
 }

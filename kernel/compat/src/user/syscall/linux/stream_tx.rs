@@ -140,7 +140,11 @@ pub(super) fn retire_unpublished() {
                 hdr.rx_flags.fetch_or(STREAM_RX_FLAG_RETIRED, Ordering::Release);
                 hdr.tx_flags.fetch_or(STREAM_TX_FLAG_RETIRED, Ordering::Release);
             }
-            reg.slots[i].take()
+            let taken = reg.slots[i].take();
+            if taken.as_ref().is_some_and(|s| s.token != 0) {
+                BOUND_SLOT_MASK.fetch_and(!(1u64 << i), Ordering::AcqRel);
+            }
+            taken
         });
         drop(old);
     }
@@ -192,8 +196,11 @@ fn advance_epoch_if_stale(reg: &mut Registry, epoch: u64) -> Option<Arc<SlotBack
     if reg.epoch == epoch {
         return None;
     }
-    for s in reg.slots.iter_mut() {
+    for (i, s) in reg.slots.iter_mut().enumerate() {
         if let Some(old) = s.take() {
+            if old.token != 0 {
+                BOUND_SLOT_MASK.fetch_and(!(1u64 << i), Ordering::AcqRel);
+            }
             let hdr = old.backing.header();
             hdr.rx_flags.fetch_or(STREAM_RX_FLAG_RETIRED, Ordering::Release);
             hdr.tx_flags.fetch_or(STREAM_TX_FLAG_RETIRED, Ordering::Release);
@@ -303,6 +310,9 @@ pub(super) fn attach(slot_idx: usize, token: u64, notify_endpoint: u64) -> Resul
             );
         }
         fence(Ordering::Release);
+        if slot.token == 0 {
+            BOUND_SLOT_MASK.fetch_or(1u64 << slot_idx, Ordering::AcqRel);
+        }
         slot.token = token;
         slot.notify_endpoint = effective_endpoint;
         slot.rx_paused = false;
@@ -368,6 +378,9 @@ pub(super) fn detach(slot_idx: usize, token: u64, mode: u64) -> Result<u64, i64>
                     hdr.tx_flags.fetch_or(STREAM_TX_FLAG_RETIRED, Ordering::Release);
                     if slot.rx_busy || slot.tx_busy {
                         return Ok(Step::Yield);
+                    }
+                    if slot.token != 0 {
+                        BOUND_SLOT_MASK.fetch_and(!(1u64 << slot_idx), Ordering::AcqRel);
                     }
                     slot.token = 0;
                     Ok(Step::Done(true))
@@ -633,15 +646,30 @@ fn finish_direct(reg: &mut Registry, src: usize, direct: &Direct, copied: bool) 
 }
 
 /// Level check used before parking netd on `SYS_RUSTOS_NET_RECV_WITH_SENDER_BOUNDED`.
+static BOUND_SLOT_MASK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn has_ready_for_endpoint(epoch: u64, endpoint: u64) -> bool {
     if udp::enabled() && udp::space_ready_for_endpoint(epoch, endpoint) {
         return true;
+    }
+    // ORDERING: Acquire pairs with AcqRel bit updates on bind/retire so
+    // an empty slot table never takes STREAM.lock() and active calls scan
+    // only bound slots.
+    let mut mask = BOUND_SLOT_MASK.load(Ordering::Acquire);
+    if mask == 0 {
+        return false;
     }
     let reg = STREAM.lock();
     if reg.epoch != epoch {
         return false;
     }
-    for slot in reg.slots.iter().flatten() {
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let Some(slot) = reg.slots[idx].as_ref() else {
+            continue;
+        };
         // A fused ring is moved by Ring 0, never by netd.
         if slot.token == 0 || slot.fuse.is_fused() {
             continue;

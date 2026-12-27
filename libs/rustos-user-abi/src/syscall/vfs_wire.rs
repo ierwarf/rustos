@@ -144,17 +144,48 @@ pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<us
     let len = payload_len as usize;
     let valid = match op {
         VFS_IPC_OP_OPENAT => len <= VFS_IPC_PATH_CAPACITY,
-        VFS_IPC_OP_GETDENTS64 | VFS_IPC_OP_READLINKAT | VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL => {
-            len <= VFS_IPC_PAYLOAD_CAPACITY
-        }
+        VFS_IPC_OP_GETDENTS64
+        | VFS_IPC_OP_READLINKAT
+        | VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL
+        | VFS_IPC_OP_READ
+        | VFS_IPC_OP_LIBRARY_READ => len <= VFS_IPC_PAYLOAD_CAPACITY,
         VFS_IPC_OP_FSTAT | VFS_IPC_OP_NEWFSTATAT => len == 0 || len == LINUX_STAT_SIZE,
         VFS_IPC_OP_STATX => len == 0 || len == LINUX_STATX_SIZE,
         VFS_IPC_OP_STATFS => len == 0 || len == VfsStatFsWire::WIRE_BYTES,
         VFS_IPC_OP_FILE_LOCK => len == 0 || len == VfsFileLockWire::WIRE_BYTES,
-        VFS_IPC_OP_CLOSE | VFS_IPC_OP_CHECKPOINT_ACK | VFS_IPC_OP_CHECKPOINT_ACK_BATCH
-        | VFS_IPC_OP_WRITE | VFS_IPC_OP_PWRITE64
-        | VFS_IPC_OP_FSYNC | VFS_IPC_OP_LSEEK | VFS_IPC_OP_ACCESS | VFS_IPC_OP_MKNOD
-        | VFS_IPC_OP_UNIX_SOCKET_LOOKUP | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK => len == 0,
+        VFS_IPC_OP_FILE_IDENTITY => len == 0 || len == VfsFileIdentityWire::WIRE_BYTES,
+        VFS_IPC_OP_CLOSE
+        | VFS_IPC_OP_DUP
+        | VFS_IPC_OP_CHECKPOINT_ACK
+        | VFS_IPC_OP_CHECKPOINT_ACK_BATCH
+        | VFS_IPC_OP_WRITE
+        | VFS_IPC_OP_PWRITE64
+        | VFS_IPC_OP_FTRUNCATE
+        | VFS_IPC_OP_FCNTL
+        | VFS_IPC_OP_CHDIR
+        | VFS_IPC_OP_MKDIR
+        | VFS_IPC_OP_MOUNT
+        | VFS_IPC_OP_UMOUNT2
+        | VFS_IPC_OP_UNLINKAT
+        | VFS_IPC_OP_CURSOR_SETTLE
+        | VFS_IPC_OP_FSYNC
+        | VFS_IPC_OP_LSEEK
+        | VFS_IPC_OP_RENAMEAT2
+        | VFS_IPC_OP_SYMLINKAT
+        | VFS_IPC_OP_SET_ATTRS
+        | VFS_IPC_OP_ACCESS
+        | VFS_IPC_OP_MKNOD
+        | VFS_IPC_OP_CHMOD
+        | VFS_IPC_OP_FCHMOD
+        | VFS_IPC_OP_FALLOCATE
+        | VFS_IPC_OP_CHOWN
+        | VFS_IPC_OP_FCHOWN
+        | VFS_IPC_OP_LINKAT
+        | VFS_IPC_OP_INOTIFY_INIT
+        | VFS_IPC_OP_INOTIFY_ADD_WATCH
+        | VFS_IPC_OP_INOTIFY_RM_WATCH
+        | VFS_IPC_OP_UNIX_SOCKET_LOOKUP
+        | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK => len == 0,
         _ => false,
     };
     if valid { Some(VFS_IPC_RESPONSE_HEADER_BYTES + len) } else { None }

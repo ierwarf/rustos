@@ -22,11 +22,40 @@ fn short_shape(version: u16, op: u16, path: u32, payload: u32) -> Option<usize> 
         return None;
     }
     let len = match (op, path) {
-        (VFS_IPC_OP_CLOSE, 0) => SHORT_HEADER,
-        (VFS_IPC_OP_OPENAT | VFS_IPC_OP_MKNOD | VFS_IPC_OP_UNIX_SOCKET_LOOKUP
-            | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK, path) if path != 0 => {
-            SHORT_HEADER.checked_add(path as usize)?
-        }
+        (
+            VFS_IPC_OP_CLOSE
+            | super::VFS_IPC_OP_FSTAT
+            | super::VFS_IPC_OP_FTRUNCATE
+            | super::VFS_IPC_OP_FALLOCATE
+            | super::VFS_IPC_OP_FCHMOD
+            | super::VFS_IPC_OP_FCHOWN
+            | super::VFS_IPC_OP_FSYNC
+            | super::VFS_IPC_OP_LSEEK
+            | super::VFS_IPC_OP_READ
+            | super::VFS_IPC_OP_PREAD64
+            | super::VFS_IPC_OP_FILE_IDENTITY
+            | super::VFS_IPC_OP_INOTIFY_INIT
+            | super::VFS_IPC_OP_INOTIFY_RM_WATCH,
+            0,
+        ) => SHORT_HEADER,
+        (
+            VFS_IPC_OP_OPENAT
+            | VFS_IPC_OP_MKNOD
+            | VFS_IPC_OP_UNIX_SOCKET_LOOKUP
+            | VFS_IPC_OP_UNIX_SOCKET_ROLLBACK
+            | super::VFS_IPC_OP_MKDIR
+            | super::VFS_IPC_OP_UNLINKAT
+            | super::VFS_IPC_OP_CHMOD
+            | super::VFS_IPC_OP_CHOWN
+            | super::VFS_IPC_OP_SET_ATTRS
+            | super::VFS_IPC_OP_INOTIFY_ADD_WATCH
+            | super::VFS_IPC_OP_STATX
+            | super::VFS_IPC_OP_NEWFSTATAT
+            | super::VFS_IPC_OP_ACCESS
+            | super::VFS_IPC_OP_READLINKAT
+            | super::VFS_IPC_OP_STATFS,
+            path,
+        ) if path != 0 => SHORT_HEADER.checked_add(path as usize)?,
         _ => return None,
     };
     (len <= VFS_SHORT_REQUEST_LIMIT).then_some(len)

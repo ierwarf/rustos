@@ -604,22 +604,22 @@ fn slot_has_owner_in(
     assert_eq!(slots.len(), active.len());
     assert_eq!(slots.len(), transition_slots.len());
     assert_eq!(slots.len(), transition_active.len());
-    slots
-        .iter()
-        .zip(active)
-        .zip(transition_slots)
-        .zip(transition_active)
-        .enumerate()
-        .any(
-            |(index, (((current, active), transition), transition_is_active))| {
-                index != excluded_cpu
-                // ORDERING: Acquire observes admission before its task slot.
-                && active.load(Ordering::Acquire)
-                && (current.load(Ordering::Acquire) == slot
-                    || (transition_is_active.load(Ordering::Acquire)
-                        && transition.load(Ordering::Acquire) == slot))
-            },
-        )
+    for index in 0..slots.len() {
+        if index == excluded_cpu {
+            continue;
+        }
+        // ORDERING: Acquire observes admission before its task slot.
+        if !active[index].load(Ordering::Acquire) {
+            continue;
+        }
+        if slots[index].load(Ordering::Acquire) == slot
+            || (transition_active[index].load(Ordering::Acquire)
+                && transition_slots[index].load(Ordering::Acquire) == slot)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -673,21 +673,16 @@ fn scan_task_execution_owner(
     slot: usize,
 ) -> Result<Option<TaskExecutionOwner>, ()> {
     let mut owner = None;
-    for (logical_index, (((current, active), transition), transition_is_active)) in slots
-        .iter()
-        .zip(active)
-        .zip(transition_slots)
-        .zip(transition_active)
-        .enumerate()
-    {
+    for logical_index in 0..slots.len() {
         // ORDERING: Acquire observes admission before its task slot.
-        let admitted = active.load(Ordering::Acquire);
-        let owns_current = admitted && current.load(Ordering::Acquire) == slot;
+        if !active[logical_index].load(Ordering::Acquire) {
+            continue;
+        }
+        let owns_current = slots[logical_index].load(Ordering::Acquire) == slot;
         // ORDERING: Acquire of the transition flag observes its outgoing slot
         // publication and retains that stack across the assembly switch.
-        let owns_transition = admitted
-            && transition_is_active.load(Ordering::Acquire)
-            && transition.load(Ordering::Acquire) == slot;
+        let owns_transition = transition_active[logical_index].load(Ordering::Acquire)
+            && transition_slots[logical_index].load(Ordering::Acquire) == slot;
         if owns_current || owns_transition {
             // A slot may briefly be both the published current and the
             // transition-from slot on the *same* CPU. Prefer Transition: its

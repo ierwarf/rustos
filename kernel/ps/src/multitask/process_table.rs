@@ -309,6 +309,7 @@ struct ProcessTable {
     /// trusted: lookups re-read the slot's object and compare its pid.
     pid_buckets: [u32; PID_BUCKETS],
     jobs: [jobs::JobSlot; jobs::JOB_SLOTS],
+    killing_jobs: u32,
     /// Kernel-owned exact-token resource custody. This survives a rootd
     /// process crash and cannot be forged by a guessed PID/JobId.
     session_tokens: [jobs::SessionToken; jobs::SESSION_TOKEN_SLOTS],
@@ -330,6 +331,7 @@ impl ProcessTable {
                 jobs[0] = jobs::JobSlot::root();
                 jobs
             },
+            killing_jobs: 0,
             session_tokens: [jobs::SessionToken::EMPTY; jobs::SESSION_TOKEN_SLOTS],
             session_owners: [jobs::SessionOwner::EMPTY; jobs::SESSION_OWNER_SLOTS],
             vfs_descriptions: jobs::DescriptionLedger::new(),

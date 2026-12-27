@@ -1223,7 +1223,13 @@ mod library_workers {
             if got < 0 {
                 return Err(CallError::Transport(got.unsigned_abs() as i32));
             }
-            if got as usize != size_of::<VfsIpcResponse>() {
+            let got = got as usize;
+            let header_bytes = rustos_user_abi::syscall::VFS_IPC_RESPONSE_HEADER_BYTES;
+            let valid_exact = got >= header_bytes
+                && self.response.payload_len as usize <= self.response.payload.len()
+                && got == header_bytes + self.response.payload_len as usize
+                && (self.response.status == 0 || self.response.payload_len == 0);
+            if got != size_of::<VfsIpcResponse>() && !valid_exact {
                 return Err(CallError::Protocol(71));
             }
             Ok(())

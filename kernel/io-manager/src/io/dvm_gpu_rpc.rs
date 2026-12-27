@@ -192,6 +192,7 @@ struct Inner {
     next_ticket: u64,
     pending: [Pending; PENDING_ENTRIES],
     fences: [FenceEntry; FENCE_ENTRIES],
+    active_fences: usize,
     dropped_completions: u64,
 }
 
@@ -221,6 +222,7 @@ impl Inner {
             pending: [Pending::FREE;
                 PENDING_ENTRIES],
             fences: [FenceEntry::FREE; FENCE_ENTRIES],
+            active_fences: 0,
             dropped_completions: 0,
         }
     }
@@ -428,7 +430,10 @@ impl Inner {
                             completion.status = -EPROTO_STATUS;
                         }
                     } else {
-                        fence.retire_ticket(entry.ticket);
+                        if fence.state != FenceState::Free && fence.ticket == entry.ticket {
+                            fence.retire_ticket(entry.ticket);
+                            self.active_fences = self.active_fences.saturating_sub(1);
+                        }
                     }
                 }
                 entry.state = PendingState::Done;
@@ -439,8 +444,13 @@ impl Inner {
     }
 
     fn reserve_fence(&mut self, ticket: u64, context: u32) -> Result<usize, GpuRpcError> {
-        self.fences.iter_mut().position(|fence| fence.reserve(ticket, context))
-            .ok_or(GpuRpcError::NoFenceCredit)
+        if self.active_fences >= FENCE_ENTRIES {
+            return Err(GpuRpcError::NoFenceCredit);
+        }
+        let slot = self.fences.iter_mut().position(|fence| fence.reserve(ticket, context))
+            .ok_or(GpuRpcError::NoFenceCredit)?;
+        self.active_fences += 1;
+        Ok(slot)
     }
 
     fn abandon(&mut self, index: usize) {
@@ -449,13 +459,22 @@ impl Inner {
         if let Some(slot) = entry.fence.take() {
             // This is only local observation credit: the DVM owns the real
             // fence. The distinct payload slot stays in custody for its reply.
-            self.fences[slot].retire_ticket(entry.ticket);
+            if self.fences[slot].state != FenceState::Free && self.fences[slot].ticket == entry.ticket {
+                self.fences[slot].retire_ticket(entry.ticket);
+                self.active_fences = self.active_fences.saturating_sub(1);
+            }
         }
     }
 
     fn retire_fence(&mut self, ticket: u64) {
+        if self.active_fences == 0 {
+            return;
+        }
         if let Some(fence) = self.fences.iter_mut().find(|fence| fence.ticket == ticket) {
-            fence.retire_ticket(ticket);
+            if fence.state != FenceState::Free {
+                fence.retire_ticket(ticket);
+                self.active_fences = self.active_fences.saturating_sub(1);
+            }
         }
     }
 
@@ -1559,9 +1578,17 @@ pub(crate) fn fence_release(ticket: u64) {
 /// fences and any late signal is ignored by exact (ticket, context) matching.
 pub(crate) fn fence_release_context(context: u32) {
     if let Some(inner) = STATE.lock().as_mut() {
+        if inner.active_fences == 0 {
+            return;
+        }
+        let mut active = 0usize;
         for fence in &mut inner.fences {
             fence.retire_context(context);
+            if fence.state != FenceState::Free {
+                active += 1;
+            }
         }
+        inner.active_fences = active;
     }
 }
 
