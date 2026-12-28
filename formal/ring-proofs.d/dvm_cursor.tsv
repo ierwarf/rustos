@@ -5,7 +5,8 @@ rule	dvm_cursor	pub(crate)	pub
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_block.rs	ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH))
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_block.rs	outstanding_u64(producer, self.completion_consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH))
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_block.rs	let start = ring_entry_start(
-mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	ring_has_space_u64(self.request_producer, consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH))
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	ring_has_space_u64(self.request_producer, consumer, depth)
+mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	ring_has_space_u64(self.request_producer, consumer, limit)
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_gpu_rpc.rs	outstanding_u64(producer, self.completion_consumer, u64::from(DVM_GPU_RPC_TRANSPORT_RING_DEPTH))
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	outstanding_wrapping_u32(producer, state.rx_consumer, state.header.slot_count)
 mirror	dvm_cursor	kernel/io-manager/src/io/dvm_network.rs	ring_has_space_wrapping_u32(producer, consumer, slots)

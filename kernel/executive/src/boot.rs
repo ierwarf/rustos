@@ -999,6 +999,7 @@ pub(crate) fn service_cleanup_once() -> usize {
     // blocking transactions; worst-case gap between consecutive deferred
     // drains stays bounded at one batch.
     work += compat_api::syscall::service_deferred_transfer_releases();
+    work += compat_api::syscall::service_deferred_render_contexts();
     // Retirement can include bounded service reconciliation. Bound the number
     // of complete lifecycle transactions per scheduler turn so a process-exit
     // storm cannot concatenate individually bounded waits into an unbounded UI

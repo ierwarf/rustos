@@ -719,25 +719,29 @@ impl PhysPool {
         if count == 1 {
             let shard = &self.shards[0];
             shard.with_locked(|state| {
-                for &frame in frames {
-                    state.return_to_central_locked(frame);
-                }
+                state.return_batch_to_central_locked(frames.iter().copied());
             });
             return;
         }
+        let mut mask = 0_u8;
+        for &f in frames {
+            mask |= 1_u8 << self.shard_index(f);
+        }
         for step in 0..count {
             let s = (preferred_home + step) % count;
-            if !frames.iter().any(|&f| self.shard_index(f) == s) {
+            if mask & (1_u8 << s) == 0 {
                 continue;
             }
             let shard = &self.shards[s];
             let base = shard.start_frame.load(Ordering::Relaxed);
             shard.with_locked(|state| {
-                for &frame in frames {
-                    if self.shard_index(frame) == s {
-                        state.return_to_central_locked(frame - base);
-                    }
-                }
+                state.return_batch_to_central_locked(
+                    frames
+                        .iter()
+                        .copied()
+                        .filter(|&frame| self.shard_index(frame) == s)
+                        .map(|frame| frame - base),
+                );
             });
         }
     }

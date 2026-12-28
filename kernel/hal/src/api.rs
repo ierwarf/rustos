@@ -319,7 +319,8 @@ pub use crate::arch::idt::UserExceptionFrame;
 pub use crate::hooks::{
     AnonymousPopulateStatus, HeartbeatHooks, HeartbeatSnapshot, InputEventQueueDebugSnapshot,
     InterruptHooks, PopulateCurrentAnonymousPageHook, RES_COW_MAPPINGS, RES_FRAMES,
-    RES_JOB_PROCESS, RES_PROCESS_SLOT, RES_SIBLING_EXIT, RES_TASK_SLOT, RES_VMA_STABLE,
+    RES_JOB_PROCESS, RES_PROCESS_SLOT, RES_SIBLING_EXIT, RES_TASK_SLOT, RES_VFS_CURSOR,
+    RES_VMA_STABLE,
     ResourceReturnNotifierHook, TaskHooks, TryDispatchUserExceptionHook, UserFaultDisposition,
     notify_resource_returned, populate_current_anonymous_page, register_kernel_stack_fault_hooks,
     register_populate_anonymous_page_hook, register_resource_return_notifier,

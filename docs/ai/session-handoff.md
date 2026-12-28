@@ -5,6 +5,43 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## Expanded Perffuzz Batches H–N (`round52`–`round57`) — 2026-12-28 (unsealed, no commit)
+
+- **User constraints:** `FORK_EXECUTORS = 8` kept as requested; `sudo modprobe` not run; host still carries user-configured `lapic_timer_advance=N vgif=0 vnmi=N halt_poll_ns=200000`.
+- **Expanded fuzz surfaces & bug fixes (all uncommitted):**
+  - New/expanded harnesses: `rootd` Ring3 `kcov` (`services/rootd/src/{main.rs,main/ipc_server.rs}`), `apps/wayfuzz/`, `apps/windows/nt-perffuzz/` (with `ntfuzz-err` + `GetLastError()` capped at 16), `build/syzkaller/round5{2-virtgpu-exec,3-amdgpu-pool,4-net-epoll,5-fat-rw}.cfg` (always run with `KVM_RUSTOS_MEMORY_MIB=4096`; `round53` with `RUSTOS_DVM_OUT=out-sim RUSTOS_DVM_GPU_POOL_MODE=sim`).
+  - Sleepable-lock leak on sibling kill (`DISPLAY_BACKEND` permanent `errno=19`): `lockdep::task_holds_sleepable_lock`, IRQ masking in `KernelWaitLock::try_acquire_at` (`kernel/io-manager/src/sync.rs`), guards in `group_exit.rs` and `exec_transaction/quiescence.rs`.
+  - `uiserver` silent panic hook (`services/uiserver/src/diagnostics.rs` sync `debug_line` before abort) + `vendor/wayland-backend/src/rs/server_impl/common_poll.rs:338,376` (`.unwrap()` -> `let _ = ...` for destructor-removed `wl_callback`).
+  - Win32 `VirtualAlloc`↔`MapViewOfFile` TOCTOU (`PendingWin32VaGuard`), `ntdll` `rustos_server_thread_exit()` after `LdrShutdownThread()`, `winsrvd` `MAX_CONNS = WAITSET_MAX_INTERESTS - 1` (`511`).
+  - `formal/ring-proof-kernel` `build.rs` mirror/rule drift resolved across `b_waitset.tsv`, `dvm_cursor.tsv`, `phys_cache_custody.tsv`, `mm_stack.tsv`, and `ps.tsv` (`build.rs` now passes 100%; crate check stops at pre-existing `charge.rs:21` `E0433` unresolved `nucleus_core`).
+- **Structural optimizations (Batches H–N):**
+  - Batch H–K: `rustos-fault-injection` inline fast-path, word-batched phys frame alloc & `return_batch_to_central_locked`, `RES_VFS_CURSOR` blocking gate, `memfd` pre-zeroed frames, `tlb_shootdown` pre-check, `rtc` `count_hint`, `release_dead_jobs` skip, `render_node` deferred reap.
+  - Batch L: switched all 9 interactive `criticality == 1` core services (`syscalld`, `vfsd`, `loaderd`, `initd`, `netd`, `devmgrd`, `inputd`, `storaged`, `runtimed`) in `services/rootd/src/service_manifest.rs` from `4_000_000` to `SCHEDULING_PERIOD_NS` (`10_000_000`, work-conserving); shrank `RTC_SLEEP_INITIAL_CAPACITY` `256 -> 16` (`kernel/hal/src/arch/rtc.rs`); `memfd` `allocate_with_zeroed_prefix` (`kernel/ps/src/user/memfd.rs`).
+  - Batch M: `RetiredMap::set` caller-exclusive `Relaxed` skip guard (`kernel/ps/src/multitask/scheduler/reaper/retired_map.rs`); `TrackedSpinLock::try_lock` `is_locked()` pre-check (`kernel/nucleus-core/src/util/lockdep.rs`); batched `RemoteVfs` + `Socket` (`netd_refs::acquire_batch`) handle-ref acquire in `fork()` (`open_close.rs`, `netd_refs.rs`, `fork.rs`).
+  - Batch N: raised `NETD_MAINT_SCHEDULING_POLICY` from `4_000_000` to `SCHEDULING_PERIOD_NS` (kept separate `NETD_MAINT_DOMAIN` & `criticality == 1`, kept `pagerd` 3ms + `uiserver` 6ms `criticality == 2` 90% `DEADLINE_UTILIZATION_LIMIT_PPM` cap intact) and removed the temporary `demote_budget_preserving_usage_with_criticality` helper; reverted `dvm_gpu_rpc.rs` `pause_iters` doubling (`16 -> 256`) after it regressed `round53f` from `57 -> 40/sec` (`wait_for_generation` 50k hits).
+- **Verified fuzz/profile metrics (`RUSTOS_PROFILE=fuzz`, `KVM_RUSTOS_MEMORY_MIB=4096`, `procs=16`):**
+  - `round54-net-epoll`: `19/sec` (2,485, `54d`) -> `40–42/sec` (5,216, `54e`) -> `37–39/sec` (4,920, `54f`) -> `37–38/sec` (4,880, `54g`); `domain=0x1/0x3/0x1001` refusal `43 -> 0`; `EndpointObject::spin_lean` `250,204 -> 27,194`.
+  - `round52-virtgpu-exec`: `22–23/sec` (2,867, `52d`) -> `39–45/sec` (60 s, `52f`) -> `22/sec` (`52g`) -> `33/sec` (4,339, `52h`). Note `round52e` hit `[drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1203 (command 0x106)` once (did not reproduce in `52f/52g/52h`).
+  - `round53-amdgpu-pool` (`out-sim`): `62–64/sec` (`53d`) -> `56–57/sec` (`53e`) -> `40–44/sec` (`53f`, regressed by `pause_iters`) -> `56–57/sec` (7,288, `53g`, reverted); `rtc::disarm_sleep_waiter` `64,371 ->` absent from Top 8; `dvm_gpu_rpc::Inner::spin_lean` `32,266 -> 18,878` (`53f`) / `26,884` (`53g`).
+  - `round55-fat-rw`: `41–43/sec` (`55d`) -> `34–36/sec` (`55e`) -> `32–33/sec` (`55f`) -> `11–12/sec` (`55g`, corpus drove `storaged reads=81,920` vs `1,024–2,048` in `55d–f`).
+  - `round56j-wayfuzz`: `RC=0`, `uiserver panic=0`, `!EX=0`, `exit(11/15)=0`, `wl_commit` ~127k/worker (`16–17us`), virgl `err=0`.
+  - `round57f-nt-perffuzz`: `RC=0`, all 9 ops `err=0`, 0 `ntfuzz-err`, 0 `winsrvd` crashes.
+- **Unit tests verified:** `scheduling_context` 23/23, `user::memfd` 21/21, `arch::rtc` 16/16, `rootd --features host-test` 209/209, `lockdep` 27/27, `reaper` 11/11, `dvm_gpu_rpc` 21/21, `proc_broker_ops` 50/50, `vfs_socket` 41/41 (plus prior `uiserver` wayland 163/163, `phys` 115/115, `jobs` 45/45, `winsrvd` 70/70, `group_exit` 6/6, `sync` 3/3).
+- **Final default (non-fuzz) build & 5/5 offline KVM smokes (`cargo xtask build`, `total=3.183s`; `KVM_RUSTOS_MEMORY_MIB=4096`, `--rustos-vcpus 8`, `--gui-dvm-surfaces --dvm-gpu-rpc`, `git diff --check` `RC=0`, `/tmp` temp logs removed):**
+  - `chrome` (`/tmp/os-probe-copy.img`, removed): `RC=0` (`terminal_ms=3661`, `advisory_deadline_overshoot=1`, `kvm-1798447554787-117867-0.jsonl`).
+  - `mesa`: `RC=0` (`terminal_ms=527`, `kvm-1798447567433-118026-0.jsonl`).
+  - `dmabuf`: `RC=0` (`mode=virtio-gpu/virgl direct DMA-BUF zero-copy + native sync_file fence`).
+  - `fps`: first run in `task-7427` hit `RC=1` due to Linux DVM serial-console `printk` splicing into `rustos-dvm-gpu-rpc: ready render=/dev/dri/render[    0.960709] input: ...` (`tools/xtask/src/kvm/gpu_render_selftest.rs:99-107`); standalone re-run (`task-7443`) passed `RC=0` (`terminal_ms=254`, `kvm-1798447619175-119179-0.jsonl`).
+  - `gpupool` (`out-sim`): `RC=0` (`terminal_ms=207`, `P1..P8 passed over a 256 MiB window (4104 pool pages, 0 node fallbacks)`, `kvm-1798447600008-119030-0.jsonl`).
+- **Remaining / open / unverified:**
+  - `tools/xtask/src/kvm/gpu_render_selftest.rs:99-107`: serial `printk` interleaving broke `validate_gpu_rpc_worker_log` once (same class likely caused earlier 1st `chrome` `RC=1`).
+  - `round52e` intermittent virtio-gpu DVM `[drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1203 (command 0x106)` (did not reproduce in `52f–h`).
+  - `round55g` `t=120s`: single `vfsd: storaged bulk write outcome unknown stage=ipc-call errno=22` (cause inside `SYS_RUSTOS_IPC_CALL` not yet pinned).
+  - Remaining contention under heavy `net-epoll` fork/exit churn (`round54g`): `Cleanup50::spin_lean` (436k), `ContextBudget48` (136k), `DonationLedger45` (95k), `Identity51` (93k), `Placement55` (77k); plus `frame_custody_matches` linear CPU scan (60–70k across lanes) and `round53g` `SleepWaiterTable::spin_lean` (53k).
+  - `formal/ring-proof-kernel` crate check fails at pre-existing `charge.rs:21` `E0433` (`nucleus_core`).
+  - Uncovered fuzz areas: KCOV missing in `syscalld`/`vfsd`/`loaderd`/`pagerd`; no wire/malformed fuzzing for `winsrvd`/`inputd`/`devmgrd`/`initd`/`runtimed`/ELF·PE/`storaged` write-stage; no `timerfd`/`inotify`/`AF_UNIX` `SCM_RIGHTS`/`fcntl` locks/`mremap`/`madvise`/`execve`/signals/`tmpfs`/RustOS broker ABI direct lanes; no physical GPU, DVM ring-corruption, or raw L2/L3/L4 packet fuzzing; `wayfuzz` lacks `xdg-shell`/clipboard/DnD/focus-race; `nt-perffuzz` lacks remaining NT syscalls/Winsock/dir-notify.
+  - Real-app benchmarks (Chrome/WebGL/`tetr.io`/`ipcbench`), `formal/verify-all.sh --profile pr`, commit/push not run. Host `kvm` defaults restore command: `sudo modprobe -r kvm_amd kvm && sudo modprobe kvm && sudo modprobe kvm_amd`.
+
 ## Kernel-Stack Pre-Commit Fix for `tlb-ack-liveness-timeout` (`round48`–`round51`) — 2026-12-28 (unsealed, no commit)
 
 - **Root cause proven via KVM `ftrace` (`round50-trace-1`, 117 s; 780 MB trace deleted after extraction):**

@@ -402,31 +402,53 @@ pub fn acquire_cloned_service_handle_refs(
     // publish. Never resnapshot the live parent after cloning: a sibling can
     // close/reuse an fd in between and redirect the provider refs to a
     // different open description than the one installed in the child.
-    let refs = service_handle_refs_from_table(child_state.handles());
-    let remote_ids: Vec<u64> = refs
-        .iter()
-        .filter_map(|handle_ref| match handle_ref {
-            ServiceHandleRef::RemoteVfs(remote_id) => Some(*remote_id),
-            _ => None,
-        })
-        .collect();
-    acquire_remote_vfs_descriptor_refs_batch(&remote_ids)?;
-    let mut acquired_non_remote = Vec::with_capacity(refs.len().saturating_sub(remote_ids.len()));
+    acquire_cloned_service_handle_refs_table(child_state.handles())
+}
+
+pub fn acquire_cloned_service_handle_refs_table(
+    handles: &multitask::HandleTable,
+) -> Result<Vec<ServiceHandleRef>, i64> {
+    let refs = service_handle_refs_from_table(handles);
+    let mut remote_ids = Vec::new();
+    let mut socket_tokens = Vec::new();
     for handle_ref in &refs {
-        if matches!(handle_ref, ServiceHandleRef::RemoteVfs(_)) {
+        match handle_ref {
+            ServiceHandleRef::RemoteVfs(remote_id) => remote_ids.push(*remote_id),
+            ServiceHandleRef::Socket(token) => socket_tokens.push(*token),
+            _ => {}
+        }
+    }
+    acquire_remote_vfs_descriptor_refs_batch(&remote_ids)?;
+    if let Err(errno) = netd_refs::acquire_batch(&socket_tokens) {
+        let remote_refs: Vec<ServiceHandleRef> = remote_ids
+            .iter()
+            .copied()
+            .map(ServiceHandleRef::RemoteVfs)
+            .collect();
+        release_service_handle_refs(&remote_refs);
+        return Err(errno);
+    }
+    let mut acquired_other =
+        Vec::with_capacity(refs.len().saturating_sub(remote_ids.len() + socket_tokens.len()));
+    for handle_ref in &refs {
+        if matches!(
+            handle_ref,
+            ServiceHandleRef::RemoteVfs(_) | ServiceHandleRef::Socket(_)
+        ) {
             continue;
         }
         if let Err(errno) = acquire_service_handle_ref(handle_ref) {
-            release_service_handle_refs(&acquired_non_remote);
-            let remote_refs: Vec<ServiceHandleRef> = remote_ids
+            release_service_handle_refs(&acquired_other);
+            let batched_refs: Vec<ServiceHandleRef> = remote_ids
                 .iter()
                 .copied()
                 .map(ServiceHandleRef::RemoteVfs)
+                .chain(socket_tokens.iter().copied().map(ServiceHandleRef::Socket))
                 .collect();
-            release_service_handle_refs(&remote_refs);
+            release_service_handle_refs(&batched_refs);
             return Err(errno);
         }
-        acquired_non_remote.push(handle_ref.clone());
+        acquired_other.push(handle_ref.clone());
     }
     Ok(refs)
 }

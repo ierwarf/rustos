@@ -1,5 +1,34 @@
 use super::*;
 
+/// Releases an in-flight Win32 VA reservation on every early return/retry.
+struct PendingWin32VaGuard {
+    start: u64,
+    end: u64,
+    active: bool,
+}
+
+impl PendingWin32VaGuard {
+    fn new(start: u64, end: u64) -> Self {
+        Self { start, end, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingWin32VaGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+                st.win32_objects_mut()
+                    .vmas
+                    .release_pending(self.start, self.end);
+            });
+        }
+    }
+}
+
 pub(in crate::user::syscall::windows) fn alloc_win32_private_range(
     len: u64,
     protect: u64,
@@ -25,10 +54,21 @@ pub(in crate::user::syscall::windows) fn alloc_win32_private_range(
 
     for _ in 0..8 {
         let candidate = multitask::with_current_user_process_state_mut(|_, _, st| {
-            find_free_win32_va(st.address_space(), &st.win32_objects().vmas, len, top_down)
+            let base = find_free_win32_va(
+                st.address_space(),
+                &st.win32_objects().vmas,
+                len,
+                top_down,
+            )?;
+            let end = base.checked_add(len)?;
+            st.win32_objects_mut()
+                .vmas
+                .try_reserve_pending(base, end)
+                .then_some(base)
         })
         .flatten()
         .ok_or(STATUS_NO_MEMORY)?;
+        let mut pending = PendingWin32VaGuard::new(candidate, candidate + len);
 
         let demand_published = match admit_private_anonymous_vma(
             pid,
@@ -46,6 +86,8 @@ pub(in crate::user::syscall::windows) fn alloc_win32_private_range(
 
         let committed = multitask::with_current_user_process_state_mut(|_, _, st| {
             let end = candidate + len;
+            st.win32_objects_mut().vmas.release_pending(candidate, end);
+            pending.disarm();
             if st.win32_objects().vmas.overlaps(candidate, end)
                 || !st
                     .address_space()
@@ -465,16 +507,23 @@ pub(super) fn nt_allocate_virtual_memory(
             _ => return STATUS_INVALID_PARAMETER,
         };
         let free = multitask::with_current_user_process_state_mut(|_, _, process_state| {
-            !process_state.win32_objects().vmas.overlaps(aligned_base, end)
-                && process_state
-                    .address_space()
-                    .user_range_is_unmapped(VirtAddr::new(aligned_base), page_count)
-                    .unwrap_or(false)
+            if !process_state
+                .address_space()
+                .user_range_is_unmapped(VirtAddr::new(aligned_base), page_count)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            process_state
+                .win32_objects_mut()
+                .vmas
+                .try_reserve_pending(aligned_base, end)
         })
         .unwrap_or(false);
         if !free {
             return STATUS_NO_MEMORY;
         }
+        let mut pending = PendingWin32VaGuard::new(aligned_base, end);
         if write_watch {
             let _ = multitask::mark_current_process_write_watch();
         }
@@ -496,6 +545,11 @@ pub(super) fn nt_allocate_virtual_memory(
             Err(_) => return STATUS_NO_MEMORY,
         };
         let outcome = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            process_state
+                .win32_objects_mut()
+                .vmas
+                .release_pending(aligned_base, end);
+            pending.disarm();
             if process_state.win32_objects().vmas.overlaps(aligned_base, end)
                 || !process_state
                     .address_space()

@@ -32,6 +32,13 @@ impl<const L1: usize, const L0: usize> RetiredMap<L1, L0> {
     pub(super) fn set(&self, slot: usize, candidate: bool) {
         let l1_idx = slot >> 6;
         let l1_bit = 1_u64 << (slot & 63);
+        // Updates of one slot are serialized by the caller (Cleanup50), so a
+        // Relaxed read sees the latest value of `l1_bit` and skips all SeqCst
+        // RMW cache-line bouncing whenever the slot's candidate bit is unchanged.
+        // ORDERING: Relaxed read of caller-exclusive slot bit; transitions remain SeqCst.
+        if (self.l1[l1_idx].load(Ordering::Relaxed) & l1_bit != 0) == candidate {
+            return;
+        }
         let l0_idx = l1_idx >> 6;
         let l0_bit = 1_u64 << (l1_idx & 63);
         let root_bit = 1_u64 << l0_idx;

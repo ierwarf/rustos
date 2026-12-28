@@ -523,18 +523,20 @@ fn acquire_space(root: u64) -> (Hold, bool) {
         let mut deadline = super::clock::SpinDeadline::start();
         let mut backoff = 1_u32;
         loop {
-            if restore_interrupts {
-                interrupts::disable();
-            }
-            if let Some(hold) = try_space(root) {
-                return (hold, restore_interrupts);
-            }
-            if restore_interrupts {
-                // A sender holding the gate or the stripe may need this CPU's
-                // acknowledgement; keep the interrupt window open between
-                // attempts so contention cannot suppress the IPI that lets
-                // that sender finish.
-                interrupts::enable();
+            if !GLOBAL_GATE.load(Ordering::Relaxed) && !SPACE_LOCKS[stripe(root)].is_locked() {
+                if restore_interrupts {
+                    interrupts::disable();
+                }
+                if let Some(hold) = try_space(root) {
+                    return (hold, restore_interrupts);
+                }
+                if restore_interrupts {
+                    // A sender holding the gate or the stripe may need this CPU's
+                    // acknowledgement; keep the interrupt window open between
+                    // attempts so contention cannot suppress the IPI that lets
+                    // that sender finish.
+                    interrupts::enable();
+                }
             }
             // A caller that entered with interrupts off cannot take the IPI,
             // so it answers its own requests here instead. When interrupts are

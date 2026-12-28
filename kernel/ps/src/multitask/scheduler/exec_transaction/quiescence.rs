@@ -114,6 +114,14 @@ pub(in crate::multitask::scheduler) unsafe fn guarded(
             continue;
         }
         if slot != target && (!retired || retirement_cleanup::deferred(slot).is_some()) {
+            if slot != current
+                && !retired
+                && nucleus_core::util::lockdep::task_holds_sleepable_lock(id.saturating_add(1))
+            {
+                waiting = true;
+                request_owner(slot);
+                continue;
+            }
             let Some(owner) =
                 terminal_quarantine::begin(slot, Some(id), TaskRetireReason::Exited, true)
             else {

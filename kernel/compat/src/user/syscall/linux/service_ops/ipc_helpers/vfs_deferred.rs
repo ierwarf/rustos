@@ -112,6 +112,10 @@ pub(super) struct PendingVfsMutationQueue<const N: usize> {
     /// is open. vfsd refuses a second cursor operation on a prepared
     /// description with EBUSY, so the compat layer serialises them here.
     cursor_owners: [Option<u64>; VFS_CURSOR_GATE_SLOTS],
+    /// Exact per-hash-bucket count of `Description(remote_id)` entries present
+    /// in `entries` or `in_flight`, so `try_claim_cursor` skips scanning the
+    /// queue whenever the bucket is empty.
+    desc_lane_counts: [u32; 256],
 }
 
 impl<const N: usize> PendingVfsMutationQueue<N> {
@@ -119,15 +123,46 @@ impl<const N: usize> PendingVfsMutationQueue<N> {
         Self {
             entries: RingBuffer::new(), in_flight: None, close_ack_batch_len: 0,
             retry_scalar_once: false, cursor_owners: [None; VFS_CURSOR_GATE_SLOTS],
+            desc_lane_counts: [0; 256],
         }
+    }
+
+    #[inline]
+    fn desc_bucket(remote_id: u64) -> usize {
+        ((remote_id ^ (remote_id >> 8)) as usize) & 0xff
+    }
+
+    #[inline]
+    fn inc_desc_lane(&mut self, lane: VfsMutationLane) {
+        if let VfsMutationLane::Description(id) = lane {
+            let bucket = Self::desc_bucket(id);
+            self.desc_lane_counts[bucket] = self.desc_lane_counts[bucket].saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn dec_desc_lane(&mut self, lane: VfsMutationLane) {
+        if let VfsMutationLane::Description(id) = lane {
+            let bucket = Self::desc_bucket(id);
+            debug_assert!(self.desc_lane_counts[bucket] > 0);
+            self.desc_lane_counts[bucket] = self.desc_lane_counts[bucket].saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn has_pending_desc(&self, remote_id: u64) -> bool {
+        if self.desc_lane_counts[Self::desc_bucket(remote_id)] == 0 {
+            return false;
+        }
+        let lane = VfsMutationLane::Description(remote_id);
+        self.any(|entry| entry.lane == lane)
     }
 
     /// A description is claimable only when no foreground transaction owns it
     /// and no deferred mutation (an unsettled COMMIT/CANCEL, a retained close)
     /// is queued or being replayed for it: vfsd would still see it as prepared.
     pub(super) fn try_claim_cursor(&mut self, remote_id: u64) -> VfsCursorClaim {
-        let lane = VfsMutationLane::Description(remote_id);
-        if self.cursor_owners.contains(&Some(remote_id)) || self.any(|entry| entry.lane == lane) {
+        if self.cursor_owners.contains(&Some(remote_id)) || self.has_pending_desc(remote_id) {
             return VfsCursorClaim::Busy;
         }
         match self.cursor_owners.iter_mut().find(|slot| slot.is_none()) {
@@ -150,7 +185,11 @@ impl<const N: usize> PendingVfsMutationQueue<N> {
 
     pub(super) fn push(&mut self, mut pending: PendingVfsMutation) -> bool {
         pending.lane_head = !self.any(|entry| entry.lane == pending.lane);
-        self.entries.push(pending)
+        let pushed = self.entries.push(pending);
+        if pushed {
+            self.inc_desc_lane(pending.lane);
+        }
+        pushed
     }
 
     pub(super) fn claim_close_ack_batch(&mut self) -> Option<([PendingVfsMutation; CLOSE_ACKS_PER_TURN], usize)> {
@@ -218,6 +257,8 @@ impl<const N: usize> PendingVfsMutationQueue<N> {
         };
         assert!((held.op, held.lane, held.operation_hi, held.operation_lo) ==
             (pending.op, pending.lane, pending.operation_hi, pending.operation_lo));
+        self.dec_desc_lane(held.lane);
+        let from_retry = retry.is_some();
         let next = retry.or_else(|| self.entries.remove_first(|entry| entry.lane == pending.lane));
         if let Some(mut next) = next {
             assert_eq!(next.lane, pending.lane, "replacement must stay in its typed lane");
@@ -225,6 +266,9 @@ impl<const N: usize> PendingVfsMutationQueue<N> {
             // Only lane heads rotate. Followers retain order and cannot
             // overtake a settlement whose response alone may have been lost.
             assert!(self.entries.push(next), "popped vfs mutation must have retry capacity");
+            if from_retry {
+                self.inc_desc_lane(next.lane);
+            }
         }
     }
 }
@@ -480,7 +524,11 @@ pub(in crate::user::syscall::linux::service_ops) fn service_deferred_vfs_mutatio
                 "vfs-ack-batch count={count} settled={}", mask.count_ones()
             ).as_bytes());
         }
-        return PENDING_VFS_MUTATIONS.lock().finish_close_ack_batch(mask);
+        let settled = PENDING_VFS_MUTATIONS.lock().finish_close_ack_batch(mask);
+        if settled != 0 {
+            multitask::notify_resource(multitask::RES_VFS_CURSOR);
+        }
+        return settled;
     }
     drain_pending_vfs_mutations()
 }
@@ -559,6 +607,7 @@ fn replay_pending_vfs_mutation(lane: Option<VfsMutationLane>) -> Option<bool> {
         }
     } else { None };
     PENDING_VFS_MUTATIONS.lock().finish(pending, next);
+    multitask::notify_resource(multitask::RES_VFS_CURSOR);
     Some(true)
 }
 
@@ -567,7 +616,10 @@ fn replay_pending_vfs_mutation(lane: Option<VfsMutationLane>) -> Option<bool> {
 pub(in crate::user::syscall::linux::service_ops) struct VfsCursorGate(u64);
 
 impl Drop for VfsCursorGate {
-    fn drop(&mut self) { PENDING_VFS_MUTATIONS.lock().release_cursor(self.0); }
+    fn drop(&mut self) {
+        PENDING_VFS_MUTATIONS.lock().release_cursor(self.0);
+        multitask::notify_resource(multitask::RES_VFS_CURSOR);
+    }
 }
 
 /// Orders a cursor-mutating syscall after every earlier transaction on the
@@ -575,18 +627,29 @@ impl Drop for VfsCursorGate {
 /// Reconciliation is driven here rather than left to housekeeping latency,
 /// because vfsd would answer the next cursor operation with EBUSY.
 pub(in crate::user::syscall::linux::service_ops) fn acquire_vfs_cursor_gate(remote_id: u64) -> Result<VfsCursorGate, i64> {
-    let mut start_ticks = None;
+    let mut deadline_ns = 0_u64;
     loop {
+        let snap = multitask::snapshot_resource_epochs();
         if matches!(PENDING_VFS_MUTATIONS.lock().try_claim_cursor(remote_id), VfsCursorClaim::Claimed) {
             return Ok(VfsCursorGate(remote_id));
         }
-        let now = crate::arch::rtc::ticks();
-        let started = *start_ticks.get_or_insert(now);
-        if ticks_elapsed_ms(started, now) >= VFS_CURSOR_GATE_WAIT_MS {
+        let now_ns = crate::arch::clock::monotonic_nanos();
+        if deadline_ns == 0 {
+            deadline_ns = now_ns.saturating_add(VFS_CURSOR_GATE_WAIT_MS.saturating_mul(1_000_000));
+        }
+        if now_ns >= deadline_ns {
             return Err(LINUX_ETIMEDOUT);
         }
-        if replay_pending_vfs_mutation(Some(VfsMutationLane::Description(remote_id))).is_none() {
-            multitask::cond_resched();
+        match replay_pending_vfs_mutation(Some(VfsMutationLane::Description(remote_id))) {
+            Some(true) => continue,
+            Some(false) => {
+                let step = now_ns.saturating_add(1_000_000).min(deadline_ns);
+                let _ = multitask::wait_for_resource_change(multitask::RES_VFS_CURSOR, &snap, step);
+            }
+            None => {
+                let step = now_ns.saturating_add(25_000_000).min(deadline_ns);
+                let _ = multitask::wait_for_resource_change(multitask::RES_VFS_CURSOR, &snap, step);
+            }
         }
     }
 }

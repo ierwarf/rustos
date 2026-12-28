@@ -733,6 +733,36 @@ pub(super) fn acquire(token: u64) -> Result<(), i64> {
     pin(token).map(|_| ())
 }
 
+pub(super) fn acquire_batch(tokens: &[u64]) -> Result<(), i64> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let mut final_releases = false;
+    let result = {
+        let mut registry = REFERENCES.lock();
+        let mut err = None;
+        for (idx, &token) in tokens.iter().enumerate() {
+            if let Err(errno) = registry.acquire(token) {
+                for &prev in &tokens[..idx] {
+                    if let Ok(Some(_)) = registry.release_with_epoch(prev) {
+                        final_releases = true;
+                    }
+                }
+                if final_releases {
+                    sync_global_metrics(&registry);
+                }
+                err = Some(errno);
+                break;
+            }
+        }
+        err.map_or(Ok(()), Err)
+    };
+    if final_releases {
+        multitask::kick_netd_close();
+    }
+    result
+}
+
 pub(in crate::user::syscall::linux::service_ops) fn pin(token: u64) -> Result<u64, i64> {
     REFERENCES.lock().acquire(token)
 }

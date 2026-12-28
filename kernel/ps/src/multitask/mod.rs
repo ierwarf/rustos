@@ -12,7 +12,7 @@ pub use self::child_wait::{register_child_waiter, unregister_child_waiter, wake_
 pub use self::resource_wait::{
     notify_resource, snapshot_resource_epochs, wait_for_resource, wait_for_resource_change,
     ResourceEpochSnapshot, RES_COW_MAPPINGS, RES_FRAMES, RES_JOB_PROCESS, RES_PROCESS_SLOT,
-    RES_SIBLING_EXIT, RES_TASK_SLOT, RES_VMA_STABLE,
+    RES_SIBLING_EXIT, RES_TASK_SLOT, RES_VFS_CURSOR, RES_VMA_STABLE,
 };
 mod vfork_wait;
 mod vfork_table;

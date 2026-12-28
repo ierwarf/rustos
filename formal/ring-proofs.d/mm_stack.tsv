@@ -15,7 +15,6 @@ rule	mm_guard_table	let prev = self.epoch.fetch_add(1, Ordering::SeqCst);	let pr
 rule	mm_guard_table	pub(super) 	pub(crate)
 source	mmstk_protocol	lane_mmstk	0	kani,loom,shuttle	kernel/mm/src/memory/kernel_stack/protocol.rs	kernel stack slot metadata, chunk directory, vslot free list and leaf PTE words
 rule	mmstk_protocol	pub(super) const fn new() -> Self {	pub(crate) fn new() -> Self {
-rule	mmstk_protocol	[const { AtomicU64::new(0) }; N]	core::array::from_fn(|_| AtomicU64::new(0))
 rule	mmstk_protocol	pub(super) const fn vacant() -> Self {	pub(crate) fn vacant() -> Self {
 rule	mmstk_protocol	pub(super) const CHUNK_SIZE: usize = 256;	pub(super) const CHUNK_SIZE: usize = 2;
 rule	mmstk_protocol	pub(super) 	pub(crate)

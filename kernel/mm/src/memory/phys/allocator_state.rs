@@ -352,27 +352,40 @@ impl PhysAllocatorState {
         let mut available = 0_u64;
         let mut word_index = 0;
         let mut used_word = 0_u64;
+        let mut word_before = 0_u64;
+        let mut word_dirty = false;
         while filled < out.len() {
             if should_fail() {
+                if word_dirty {
+                    self.store_used_word(word_index, word_before, used_word);
+                    word_dirty = false;
+                }
                 crate::debug::warn!(memory, "fault injection: alloc.frame failed");
                 break;
             }
             if available == 0 {
+                if word_dirty {
+                    self.store_used_word(word_index, word_before, used_word);
+                    word_dirty = false;
+                }
                 let Some(word) = self.free_word_at_hint_locked(FrameScanKind::Independent) else {
                     break;
                 };
                 (word_index, used_word, available) = word;
+                word_before = used_word;
             }
             let bit = available.trailing_zeros() as usize;
             available &= available - 1;
-            let before = used_word;
             used_word |= 1_u64 << bit;
+            word_dirty = true;
             let frame = word_index * BITS_PER_WORD + bit;
-            self.store_used_word(word_index, before, used_word);
             self.free_frames -= 1;
             self.next_hint = frame + 1;
             out[filled] = self.global_phys(frame);
             filled += 1;
+        }
+        if word_dirty {
+            self.store_used_word(word_index, word_before, used_word);
         }
         filled
     }
@@ -732,11 +745,53 @@ impl PhysAllocatorState {
         );
     }
 
-    /// All returned frames are in one bitmap word and hence one huge block.
-    fn account_word_release(&mut self, first: usize, count: usize) {
+    /// Returns a batch of local frames to the central bitmap, updating the
+    /// `FreeRunIndex` and huge-block empty check once per touched `u64` word
+    /// while still clearing each `cached` bit immediately after its bitmap bit.
+    pub(super) fn return_batch_to_central_locked(&mut self, frames: impl Iterator<Item = usize>) {
+        let cached = self.geo.cached;
+        let mut dirty: Option<(usize, u64, u64, usize)> = None;
+        let flush = |this: &mut Self, d: &mut Option<(usize, u64, u64, usize)>| {
+            if let Some((word, before, after, min_frame)) = d.take()
+                && before != after
+            {
+                this.free_words
+                    .on_used_word_changed(this.geo.used, word, before, after);
+                if after == 0 {
+                    this.rewind_huge_hint_if_empty(min_frame);
+                }
+            }
+        };
+        for frame_index in frames {
+            let word_index = frame_index / BITS_PER_WORD;
+            let bit = 1_u64 << (frame_index % BITS_PER_WORD);
+            let flush_prev = dirty.is_some_and(|(w, _, _, _)| w != word_index);
+            if flush_prev {
+                flush(self, &mut dirty);
+            }
+            cache_custody::return_claim(
+                frame_index,
+                |frame| {
+                    let (before, after, min_frame) = match dirty {
+                        Some((_, before, cur, min_frame)) => (before, cur & !bit, min_frame.min(frame)),
+                        None => {
+                            let w = self.geo.used.load_word(word_index);
+                            (w, w & !bit, frame)
+                        }
+                    };
+                    self.geo.used.store_word(word_index, after);
+                    dirty = Some((word_index, before, after, min_frame));
+                    self.free_frames = self.free_frames.saturating_add(1);
+                    self.next_hint = self.next_hint.min(frame);
+                },
+                |frame| cached.clear(frame),
+            );
+        }
+        flush(self, &mut dirty);
+    }
+
+    fn rewind_huge_hint_if_empty(&mut self, first: usize) {
         const WORDS_PER_BLOCK: usize = ANON_HUGE_PAGE_COUNT / BITS_PER_WORD;
-        self.free_frames = self.free_frames.saturating_add(count);
-        self.next_hint = self.next_hint.min(first);
         let block = first / ANON_HUGE_PAGE_COUNT;
         let first_block = usize::from(self.frame_base == 0);
         if block >= first_block
@@ -749,6 +804,13 @@ impl PhysAllocatorState {
                 self.huge_next_block = block;
             }
         }
+    }
+
+    /// All returned frames are in one bitmap word and hence one huge block.
+    fn account_word_release(&mut self, first: usize, count: usize) {
+        self.free_frames = self.free_frames.saturating_add(count);
+        self.next_hint = self.next_hint.min(first);
+        self.rewind_huge_hint_if_empty(first);
     }
 
     fn try_free_word_run(&mut self, frames: &[PhysAddr]) -> bool {
@@ -798,16 +860,20 @@ impl PhysAllocatorState {
             else {
                 break;
             };
+            let mut batch = WordBatchedRefill {
+                state: self,
+                dirty: None,
+            };
             while filled < out.len() && available != 0 {
                 let bit = available.trailing_zeros() as usize;
                 available &= available - 1;
                 let Some((frame, after)) =
-                    refill_transition::refill_frame(self, word_index, used, bit)
+                    refill_transition::refill_frame(&mut batch, word_index, used, bit)
                 else {
                     return filled;
                 };
                 used = after;
-                out[filled] = self.frame_base + frame;
+                out[filled] = batch.state.frame_base + frame;
                 filled += 1;
             }
         }
@@ -841,17 +907,44 @@ impl PhysAllocatorState {
     }
 }
 
-impl refill_transition::RefillBackend for PhysAllocatorState {
+struct WordBatchedRefill<'a> {
+    state: &'a mut PhysAllocatorState,
+    dirty: Option<(usize, u64, u64)>,
+}
+
+impl refill_transition::RefillBackend for WordBatchedRefill<'_> {
     fn try_mark_cached(&mut self, frame: usize) -> bool {
-        !self.geo.cached.test_and_set(frame)
+        !self.state.geo.cached.test_and_set(frame)
     }
 
     fn mark_used(&mut self, word: usize, before: u64, after: u64) {
-        self.store_used_word(word, before, after);
+        self.state.geo.used.store_word(word, after);
+        if before != after {
+            match &mut self.dirty {
+                Some((w, _, cur_after)) if *w == word => *cur_after = after,
+                Some((w, old_before, old_after)) => {
+                    self.state
+                        .free_words
+                        .on_used_word_changed(self.state.geo.used, *w, *old_before, *old_after);
+                    self.dirty = Some((word, before, after));
+                }
+                None => self.dirty = Some((word, before, after)),
+            }
+        }
     }
 
     fn accounting(&mut self) -> (&mut usize, &mut usize) {
-        (&mut self.free_frames, &mut self.next_hint)
+        (&mut self.state.free_frames, &mut self.state.next_hint)
+    }
+}
+
+impl Drop for WordBatchedRefill<'_> {
+    fn drop(&mut self) {
+        if let Some((word, before, after)) = self.dirty.take() {
+            self.state
+                .free_words
+                .on_used_word_changed(self.state.geo.used, word, before, after);
+        }
     }
 }
 

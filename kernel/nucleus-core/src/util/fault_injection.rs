@@ -66,6 +66,7 @@ pub fn init_from_qemu_fw_cfg() -> FaultInitReport {
     }
 }
 
+#[inline(always)]
 pub fn should_fail(location: &str) -> bool {
     rustos_fault_injection::should_fail(location)
 }

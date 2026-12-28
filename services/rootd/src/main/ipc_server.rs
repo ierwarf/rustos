@@ -84,6 +84,7 @@ pub(super) fn serve_rootd_once_with_watch(
         return false;
     }
     let received = received as usize;
+    rustos_svc_runtime::kcov::reset_local();
     let mut expanded;
     let (request, compact) = if received == size_of::<CommercialMaxProtocolRequest>() {
         // SAFETY: A successful receive of the full length initialized all
@@ -169,6 +170,7 @@ pub(super) fn send_checkpoint_response(reply_cap: u64, response: &RootdCheckpoin
         debug_line(b"rootd: unbounded checkpoint reply dropped\n");
         return -22;
     };
+    rustos_svc_runtime::kcov::flush_to_kernel();
     syscall3(
         SYS_RUSTOS_IPC_REPLY,
         reply_cap,
@@ -184,6 +186,7 @@ pub(super) fn reply_commercial_max_error(reply_cap: u64, header: CommercialMaxPr
         ..CommercialMaxProtocolResponse::default()
     };
     response.header.version = COMMERCIAL_MAX_PROTOCOL_ABI_VERSION;
+    rustos_svc_runtime::kcov::flush_to_kernel();
     let _ = syscall3(
         SYS_RUSTOS_IPC_REPLY,
         reply_cap,
@@ -273,6 +276,7 @@ pub(super) fn reply_commercial_max_request(
         short.payload[..len].copy_from_slice(&response.payload[..len]);
         send_checkpoint_response(reply_cap, &short)
     } else {
+        rustos_svc_runtime::kcov::flush_to_kernel();
         syscall3(
             SYS_RUSTOS_IPC_REPLY,
             reply_cap,

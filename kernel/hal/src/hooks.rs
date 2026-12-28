@@ -73,6 +73,7 @@ pub const RES_FRAMES: u64 = 1 << 3;
 pub const RES_COW_MAPPINGS: u64 = 1 << 4;
 pub const RES_VMA_STABLE: u64 = 1 << 5;
 pub const RES_SIBLING_EXIT: u64 = 1 << 6;
+pub const RES_VFS_CURSOR: u64 = 1 << 7;
 
 pub type ResourceReturnNotifierHook = fn(u64);
 

@@ -78,7 +78,8 @@ pub(super) use notify::try_inotify_fionread;
 use notify::read_inotify_vfs;
 
 pub use open_close::{
-    ServiceHandleRef, acquire_cloned_service_handle_refs, acquire_service_handle_ref,
+    ServiceHandleRef, acquire_cloned_service_handle_refs,
+    acquire_cloned_service_handle_refs_table, acquire_service_handle_ref,
     purge_closed_console_handles, release_all_service_handle_refs, release_closed_handle_report,
     release_closed_handles, release_service_handle_refs, release_service_handle_refs_bounded,
     service_handle_ref_for_handle, syscall_linux_vfs_close, syscall_linux_vfs_close_range,

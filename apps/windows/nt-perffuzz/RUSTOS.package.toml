@@ -1,0 +1,18 @@
+id = "nt-perffuzz"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "mingw-c-exe"
+source = "main.c"
+extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-ladvapi32"]
+
+[install]
+path = "apps/windows/nt-perffuzz/nt-perffuzz.exe"
+partition = "data"
+
+[[desktop.entries]]
+display_name = "NT perffuzz"
+console_hosted = false
+weight_micros = 100

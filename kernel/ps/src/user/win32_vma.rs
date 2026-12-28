@@ -20,6 +20,9 @@ use super::process_state::Win32MappedView;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Win32VmaMap {
     runs: BTreeMap<u64, Win32MappedView>,
+    /// In-flight VA claims held across lock drops while publishing a pager VMA.
+    /// Excluded from `VirtualQuery`/`VirtualFree`, included in overlap checks.
+    pending: Vec<(u64, u64)>,
 }
 
 fn end_of(run: &Win32MappedView) -> u64 {
@@ -36,7 +39,7 @@ fn mergeable(a: &Win32MappedView, b: &Win32MappedView) -> bool {
 
 impl Win32VmaMap {
     pub const fn new() -> Self {
-        Self { runs: BTreeMap::new() }
+        Self { runs: BTreeMap::new(), pending: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -57,18 +60,51 @@ impl Win32VmaMap {
             .filter(|run| addr < end_of(run))
     }
 
-    /// The lowest recorded run intersecting `[start, end)`.
+    /// The lowest recorded run or pending reservation intersecting `[start, end)`.
     pub fn first_overlap(&self, start: u64, end: u64) -> Option<Range<u64>> {
-        if let Some((_, run)) = self.runs.range(..start).next_back() {
-            if end_of(run) > start {
-                return Some(run.base..end_of(run));
+        let mut best = self
+            .runs
+            .range(..start)
+            .next_back()
+            .map(|(_, run)| run)
+            .filter(|run| end_of(run) > start)
+            .map(|run| run.base..end_of(run))
+            .or_else(|| {
+                self.runs
+                    .range(start..end)
+                    .next()
+                    .map(|(_, run)| run.base..end_of(run))
+            });
+        for &(p_start, p_end) in &self.pending {
+            if p_start < end && p_end > start {
+                best = match best {
+                    Some(cur) if cur.start <= p_start => Some(cur),
+                    _ => Some(p_start..p_end),
+                };
             }
         }
-        self.runs.range(start..end).next().map(|(_, run)| run.base..end_of(run))
+        best
     }
 
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
         self.first_overlap(start, end).is_some()
+    }
+
+    /// Reserves `[start, end)` against concurrent VA pickers while the process
+    /// state lock is dropped to publish a pager VMA.
+    pub fn try_reserve_pending(&mut self, start: u64, end: u64) -> bool {
+        if start >= end || self.overlaps(start, end) {
+            return false;
+        }
+        self.pending.push((start, end));
+        true
+    }
+
+    /// Releases an exact pending reservation created by `try_reserve_pending`.
+    pub fn release_pending(&mut self, start: u64, end: u64) {
+        if let Some(pos) = self.pending.iter().position(|&r| r == (start, end)) {
+            self.pending.swap_remove(pos);
+        }
     }
 
     /// Makes `at` a run boundary when it falls strictly inside a run.
@@ -317,5 +353,17 @@ mod tests {
             runs(&map),
             [(0x70_0000, 2 * PAGE, COMMIT), (0x70_4000, 4 * PAGE, COMMIT)]
         );
+    }
+
+    #[test]
+    fn pending_reservations_block_overlap_queries_without_exposing_runs() {
+        let mut map = Win32VmaMap::new();
+        assert!(map.try_reserve_pending(0x90_0000, 0x90_4000));
+        assert!(!map.try_reserve_pending(0x90_2000, 0x90_6000));
+        assert_eq!(map.first_overlap(0x8f_f000, 0x90_1000), Some(0x90_0000..0x90_4000));
+        assert!(map.containing(0x90_0000).is_none());
+        assert!(!map.has_allocation(0x90_0000));
+        map.release_pending(0x90_0000, 0x90_4000);
+        assert!(!map.overlaps(0x90_0000, 0x90_4000));
     }
 }

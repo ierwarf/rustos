@@ -47,6 +47,12 @@ pub mod syscall {
         crate::user::syscall::linux::service_deferred_transfer_releases()
     }
 
+    /// Bounded teardown of closed render-node DVM contexts and devmgrd leases
+    /// off the foreground ioctl path.
+    pub fn service_deferred_render_contexts() -> usize {
+        crate::user::sysops::virtgpu_render::reap_dead_contexts_bounded(4)
+    }
+
     pub fn service_deferred_netd_refs() -> usize {
         crate::user::syscall::linux::service_deferred_netd_refs()
     }

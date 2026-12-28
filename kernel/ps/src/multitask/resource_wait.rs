@@ -24,11 +24,11 @@ use super::resource_wait_table::ResourceWaiters;
 
 pub use kernel_hal::api::{
     RES_COW_MAPPINGS, RES_FRAMES, RES_JOB_PROCESS, RES_PROCESS_SLOT, RES_SIBLING_EXIT,
-    RES_TASK_SLOT, RES_VMA_STABLE,
+    RES_TASK_SLOT, RES_VFS_CURSOR, RES_VMA_STABLE,
 };
 
 const CAPACITY: usize = 64;
-const KIND_COUNT: usize = 7;
+const KIND_COUNT: usize = 8;
 
 static WAITERS: ResourceWaiters<CAPACITY, KIND_COUNT> = ResourceWaiters::new();
 

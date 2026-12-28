@@ -41,7 +41,7 @@ const RTC_REG_YEAR: u8 = 0x09;
 const RTC_UPDATE_IN_PROGRESS: u8 = 1 << 7;
 const RTC_PERIODIC_INTERRUPT_ENABLE: u8 = 1 << 6;
 const RTC_TICKS_PER_SEC: u64 = 1024;
-const RTC_SLEEP_INITIAL_CAPACITY: usize = 256;
+const RTC_SLEEP_INITIAL_CAPACITY: usize = 16;
 const RTC_SLEEP_READY_BATCH: usize = 64;
 /// Re-delivery interval for an expired waiter whose task has not yet
 /// acknowledged: roughly the 8 ticks of the old 1024 Hz wheel.
@@ -1079,12 +1079,12 @@ fn register_sleep_waiter(task_id: u64, deadline: Deadline) -> bool {
                     // ORDERING: Release under shard lock; clockevent's Acquire sees this deadline.
                     shard.next_due.store(table.next_due, Ordering::Release);
                     shard.capacity_hint.store(table.slots.len(), Ordering::Relaxed);
-                    shard.count_hint.store(table.len, Ordering::Relaxed);
+                    shard.count_hint.store(table.len, Ordering::Release);
                     Ok(evicted)
                 }
                 Err(()) => {
                     shard.capacity_hint.store(table.slots.len(), Ordering::Relaxed);
-                    shard.count_hint.store(table.len, Ordering::Relaxed);
+                    shard.count_hint.store(table.len, Ordering::Release);
                     Err(())
                 }
             }
@@ -1144,6 +1144,11 @@ pub fn expedite_sleep_waiter(task_id: u64) -> bool {
 /// leave stale timer authority behind for a later reuse of the same task.
 pub fn disarm_sleep_waiter(task_id: u64) -> bool {
     let shard = sleep_shard(task_id);
+    // ORDERING: Acquire pairs with Release updates under the shard lock; an
+    // empty shard cannot contain `task_id`, avoiding lock/IRQ churn.
+    if shard.count_hint.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let disarm = || {
         let mut table = shard.waiters.lock();
         let removed = table.disarm_and_refresh(task_id);
@@ -1151,8 +1156,8 @@ pub fn disarm_sleep_waiter(task_id: u64) -> bool {
             // ORDERING: Release under the shard lock matches register/wake updates so
             // removed deadlines stop programming spurious clockevent edges.
             shard.next_due.store(table.next_due, Ordering::Release);
+            shard.count_hint.store(table.len, Ordering::Release);
         }
-        shard.count_hint.store(table.len, Ordering::Relaxed);
         removed
     };
     #[cfg(rustos_boot_image)]

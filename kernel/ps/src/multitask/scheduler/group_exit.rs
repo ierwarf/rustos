@@ -84,6 +84,17 @@ pub(in crate::multitask) fn service(scope: &DispatchPreemption<'_>) -> bool {
         for index in 0..census.members().len() {
             let member = census.members()[index];
             if (Some(member.0) == current) != current_pass || done(&census, member) { continue; }
+            if Some(member.0) != current
+                && nucleus_core::util::lockdep::task_holds_sleepable_lock(
+                    member.1.saturating_add(1),
+                )
+            {
+                // Let the sibling finish and drop its sleepable kernel lock(s)
+                // before retiring it; skipping Drop would permanently strand the lock.
+                request_member_owner(member.0);
+                census.suspend();
+                return false;
+            }
             let Some(loan) = MemberLoan::capture(&census, member.0, member.1) else {
                 if done(&census, member) { continue; }
                 census.suspend();
@@ -283,6 +294,24 @@ pub(in crate::multitask) fn quiesce_siblings_step(
         let logically_stopped = row_stopped || identity::terminal_retired_matches(slot, id);
         if !logically_stopped {
             if exclude.is_some() {
+                if nucleus_core::util::lockdep::task_holds_sleepable_lock(id.saturating_add(1)) {
+                    let (_, has_exec_owner, exec_count, frozen, deferred) =
+                        check_member_drained(slot);
+                    waiting = true;
+                    stats.record_wait(QuiesceWaitSnapshot {
+                        reason: "holding-sleepable-lock",
+                        slot,
+                        tid: id,
+                        row_stopped,
+                        retired: identity::lifecycle(slot).retired,
+                        has_exec_owner,
+                        exec_count,
+                        frozen,
+                        deferred,
+                    });
+                    request_member_owner(slot);
+                    continue;
+                }
                 let mut pin_none = false;
                 if let Some(pin) = identity::execution::pin_donation(slot, id) {
                     let producer =

@@ -48,9 +48,11 @@ use std::os::unix::net::UnixStream;
 use conn::{Close, Conn};
 use handlers::Ctx;
 
-const MAX_CONNS: usize = 1024;
+// Reserve one poll slot for the listener so `fds.len()` never exceeds
+// `MAX_POLL_FDS == WAITSET_MAX_INTERESTS` (which fails `poll` with EINVAL).
+const MAX_CONNS: usize = rustos_user_abi::syscall::WAITSET_MAX_INTERESTS - 1;
 const ACCEPTS_PER_TURN: usize = 16;
-const CLIENTS_PER_TURN: usize = 16;
+const CLIENTS_PER_TURN: usize = 64;
 const REQUESTS_PER_CLIENT_TURN: usize = 8;
 const SOCKET_CALLS_PER_CLIENT_TURN: usize = 4;
 const SOCKET_BYTES_PER_CLIENT_TURN: usize = 64 * 1024;
@@ -134,10 +136,11 @@ fn main() {
         // SAFETY: `fds` is a live array of `fds.len()` pollfd records.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            debug_line("winsrvd: poll failed");
+            debug_line(&format!("winsrvd: poll failed (nfds={}): {error}", fds.len()));
             std::process::exit(libc::EIO);
         }
         if fds[0].revents & libc::POLLIN != 0 {

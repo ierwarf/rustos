@@ -5,7 +5,7 @@ mirror	phys_cache_custody	kernel/mm/src/memory/phys/allocator_state.rs	cache_cus
 mirror	phys_cache_custody	kernel/mm/src/memory/phys/bitmap.rs	.fetch_or(bit, Ordering::AcqRel)
 mirror	phys_cache_custody	kernel/mm/src/memory/phys/bitmap.rs	.fetch_and(!(1_u64 << (frame % BITS_PER_WORD)), Ordering::Release)
 mirror	phys_cache_custody	kernel/mm/src/memory/phys/frame_cache.rs	super::cache_custody::claim_release(
-mirror	phys_cache_custody	kernel/mm/src/memory/phys/frame_cache.rs	while let Some(frame) = cache.pop() {\n            state.return_to_central_locked(frame);
+mirror	phys_cache_custody	kernel/mm/src/memory/phys/frame_cache.rs	state.return_batch_to_central_locked(frames.iter().copied());
 proof	phys-cache-bulk-vs-scalar	loom+shuttle	phys_cache_custody	bulk_return_and_scalar_release_have_disjoint_custody	overlapping scalar and multi-bit releases elect one owner without losing a neighbouring claim
 proof	phys-cache-duplicate-during-return	loom+shuttle	phys_cache_custody	duplicate_release_cannot_take_a_frame_during_cache_handback	duplicate release cannot claim as allocated during cache-to-central transfer or count the frame twice
 proof	phys-cache-duplicate-across-caches	loom+shuttle	phys_cache_custody	two_cache_releases_cannot_publish_the_same_frame	concurrent release to different CPU caches names exactly one free frame

@@ -256,20 +256,7 @@ fn spawn_vfork_child(
 fn acquire_cloned_service_handle_refs_from_table(
     handles: &multitask::HandleTable,
 ) -> Result<Vec<ServiceHandleRef>, i64> {
-    let refs: Vec<ServiceHandleRef> = handles
-        .entries_snapshot(false)
-        .into_iter()
-        .filter_map(|(_, entry)| service_handle_ref_for_handle(entry.handle()))
-        .collect();
-    let mut acquired = Vec::with_capacity(refs.len());
-    for handle_ref in refs {
-        if let Err(errno) = acquire_service_handle_ref(&handle_ref) {
-            release_service_handle_refs(&acquired);
-            return Err(errno);
-        }
-        acquired.push(handle_ref);
-    }
-    Ok(acquired)
+    service_ops::vfs_socket::acquire_cloned_service_handle_refs_table(handles)
 }
 
 /// Fork publishes an existing owned or borrowed process state. Its MM and

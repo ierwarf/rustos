@@ -216,7 +216,11 @@ pub fn transact_vfs_description(
                 job: None,
             });
             adjust_session_chain(&mut table, job, false);
-            table.release_dead_jobs();
+            // A live job cannot have a killing ancestor (job_kill marks the
+            // full subtree, and job_create_child rejects killing parents).
+            if table.jobs[job.index as usize].state == JobState::Killing {
+                table.release_dead_jobs();
+            }
         } else {
             let Some(row) = table.vfs_descriptions.slots[index].row.as_mut() else {
                 panic!(

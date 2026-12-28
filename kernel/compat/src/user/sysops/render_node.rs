@@ -96,7 +96,7 @@ pub(crate) fn admit(remote: &RemoteVfsHandle, flags: u64) -> Result<(), i64> {
 }
 
 pub(crate) fn reap_closed() {
-    virtgpu_render::reap_dead_contexts();
+    virtgpu_render::reap_dead_contexts_bounded(1);
     amdgpu_render::pump();
 }
 
@@ -127,7 +127,6 @@ impl RenderNode {
         request: u64,
         arg: u64,
     ) -> Result<u64, DeviceSysopError> {
-        reap_closed();
         match self {
             Self::Virtio(file) => virtgpu_render::ioctl(file, process_id, request, arg),
             Self::Amdgpu(file) => amdgpu_render::ioctl(file, process_id, request, arg),

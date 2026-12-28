@@ -12,6 +12,9 @@ points (rust backend only):
   services blocked output on writable readiness and reports clients needing
   input dispatch without reading their socket. `EPOLLOUT` is armed only while
   a flush is blocked; it cannot trigger an input dispatch by itself.
+- `common_poll.rs` tolerates a newly created object already removed from
+  `client.map` when a request/bind handler sends a destructor event on it
+  before returning its `ObjectData`.
 
 The patch touches `src/rs/server_impl/{client,common_poll,handle}.rs` and
 `src/server_api.rs`. Owner contract: `docs/ai/abi/wayland.md`. Remove this patch

@@ -317,6 +317,7 @@ pub extern "C" fn __rustos_rootd_start() -> ! {
             len: heap_len,
         });
     }
+    rustos_svc_runtime::kcov::init_tag("rootd");
     // A second copy of this binary is started into a limited job at boot to
     // prove the limit refuses pages; it must do that and nothing else.
     if jobs::is_limit_probe_child() {

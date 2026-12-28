@@ -453,11 +453,14 @@ impl ProcessTable {
         // first: repeating until nothing changes handles a chain in one call.
         loop {
             let mut dead = None;
+            let mut seen_killing = 0_u32;
             for index in 1..JOB_SLOTS {
                 let slot = &self.jobs[index];
-                if !(slot.in_use
-                    && slot.state == JobState::Killing
-                    && slot.subtree_sessions == 0
+                if !(slot.in_use && slot.state == JobState::Killing) {
+                    continue;
+                }
+                seen_killing += 1;
+                if !(slot.subtree_sessions == 0
                     // Pages of an already reaped process may still be draining
                     // out of a retiring address space; the slot is not reusable
                     // while any are charged to it.
@@ -468,6 +471,9 @@ impl ProcessTable {
                     // A reaped process's descriptor table may still be dropping.
                     && kernel_mm::api::kmem_charge::total_usage(index) == 0)
                 {
+                    if seen_killing >= self.killing_jobs {
+                        break;
+                    }
                     continue;
                 }
                 let (has_child, has_member) = topology.get_or_insert_with(|| {
@@ -1558,7 +1564,9 @@ pub fn job_release_client_session(job: JobId) -> Result<JobSessionInfo, JobError
     // A killing job is eligible for recycling once the last exact charge
     // and all its members/pages have drained.
     let info = session_info_locked(&table, job)?;
-    table.release_dead_jobs();
+    if table.jobs[job.index as usize].state == JobState::Killing {
+        table.release_dead_jobs();
+    }
     Ok(info)
 }
 

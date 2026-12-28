@@ -670,6 +670,24 @@ pub fn record_sleepable_acquire_on(_cpu: usize, owner: u64, class: u8) {
     let _ = validate_class(class);
 }
 
+/// Returns true when `owner` (`task_id + 1`) currently holds at least one
+/// registered sleepable kernel lock (`KernelWaitLock` or `ProcessStateLock`).
+///
+/// Sibling teardown paths must not forcibly retire a task while it holds a
+/// sleepable lock, or the guard's `Drop` never runs and strands the lock.
+#[inline]
+pub fn task_holds_sleepable_lock(owner: u64) -> bool {
+    #[cfg(rustos_boot_image)]
+    {
+        owner != 0 && find_task_stack(owner).is_some()
+    }
+    #[cfg(not(rustos_boot_image))]
+    {
+        let _ = owner;
+        false
+    }
+}
+
 #[inline]
 pub fn release_sleepable_lock(owner: u64, class: u8) {
     #[cfg(rustos_boot_image)]
@@ -885,6 +903,11 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
 
     #[track_caller]
     pub fn try_lock(&self) -> Option<TrackedSpinGuard<'_, T, CLASS>> {
+        // Peek unlocked before disabling preemption, recording lockdep state,
+        // or issuing an RFO `lock cmpxchg` under contention.
+        if self.inner.is_locked() {
+            return None;
+        }
         // The index is taken from the preemption disable itself. Reading it
         // first left a window in which the task could migrate before the
         // disable, and the failed-try-lock admissibility check below would

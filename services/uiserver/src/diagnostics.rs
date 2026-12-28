@@ -22,6 +22,7 @@ static POINTER_MOVED_LOGGED: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        crate::sys::debug_line(&format!("uiserver panic: {info}"));
         diag_line(format!("uiserver panic: {info}"));
     }));
 }

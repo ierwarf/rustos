@@ -883,7 +883,16 @@ impl StagedFrames {
                 return Err(MemfdError::NoMemory);
             }
             let mut batch = [0u64; STAGE_BATCH_FRAMES];
-            let got = alloc_backing_frames(&mut batch[..want]);
+            let prezeroed = if zero {
+                pop_zeroed_backing_frames(&mut batch[..want])
+            } else {
+                0
+            };
+            let got = prezeroed + if prezeroed < want {
+                alloc_backing_frames(&mut batch[prezeroed..want])
+            } else {
+                0
+            };
             refund_pages(group, want - got);
             // Recorded (and each charge now owned by `staged`) before the
             // frames are touched so a failure below cannot leak either.
@@ -892,11 +901,33 @@ impl StagedFrames {
                 return Err(MemfdError::NoMemory);
             }
             if zero {
-                for &frame_phys in &batch[..got] {
+                for &frame_phys in &batch[prezeroed..got] {
                     zero_frame(frame_phys);
                 }
             }
             remaining -= got;
+        }
+        Ok(staged)
+    }
+
+    /// Allocates `zeroed_count` pre-zeroed prefix frames followed by
+    /// `unzeroed_count` raw frames without holding any lock.
+    fn allocate_with_zeroed_prefix(
+        zeroed_count: usize,
+        unzeroed_count: usize,
+        group: Option<usize>,
+    ) -> Result<Self, MemfdError> {
+        if zeroed_count == 0 {
+            return Self::allocate(unzeroed_count, group, false);
+        }
+        let mut staged = Self::allocate(zeroed_count, group, true)?;
+        if unzeroed_count != 0 {
+            staged
+                .frames
+                .try_reserve_exact(unzeroed_count)
+                .map_err(|_| MemfdError::NoMemory)?;
+            let mut tail = Self::allocate(unzeroed_count, group, false)?;
+            staged.frames.extend(tail.frames.drain(..));
         }
         Ok(staged)
     }
@@ -921,6 +952,18 @@ fn refund_pages(group: Option<usize>, pages: usize) {
     {
         charge::uncharge(group, pages as u64);
     }
+}
+
+/// Pops up to `out.len()` already-zeroed user-class frames from the background pool.
+#[cfg(not(test))]
+fn pop_zeroed_backing_frames(out: &mut [u64]) -> usize {
+    let mut frames = [PhysAddr::new(0); STAGE_BATCH_FRAMES];
+    let frames = &mut frames[..out.len()];
+    let got = phys::try_pop_zeroed_frames_batch(frames);
+    for (slot, frame) in out.iter_mut().zip(&frames[..got]) {
+        *slot = frame.as_u64();
+    }
+    got
 }
 
 /// Fills `out` with user-class frames and returns how many were obtained; a
@@ -997,6 +1040,11 @@ std::thread_local! {
 #[cfg(test)]
 fn fake_page_layout() -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap()
+}
+
+#[cfg(test)]
+fn pop_zeroed_backing_frames(_out: &mut [u64]) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -1253,9 +1301,12 @@ fn write_with_source<E>(
             fill(0, &mut scratch[..existing_len]).map_err(MemfdWriteError::Source)?;
         }
         let missing = required_pages.saturating_sub(base_pages);
-        let mut staged = StagedFrames::allocate(missing, object.charge_group, false)
-            .map_err(MemfdWriteError::Memfd)?;
-        fill_staged_pages(&staged.frames, base_pages, offset, end, fill)
+        let hole_count = (offset / PAGE_SIZE).saturating_sub(base_pages).min(missing);
+        let covered_count = missing - hole_count;
+        let mut staged =
+            StagedFrames::allocate_with_zeroed_prefix(hole_count, covered_count, object.charge_group)
+                .map_err(MemfdWriteError::Memfd)?;
+        fill_staged_pages(&staged.frames, base_pages, hole_count, offset, end, fill)
             .map_err(MemfdWriteError::Source)?;
 
         let _reconcile = object.reconcile_lock.lock();
@@ -1325,6 +1376,7 @@ fn write_with_source<E>(
 fn fill_staged_pages<E>(
     frames: &[u64],
     base_pages: usize,
+    zeroed_prefix: usize,
     offset: usize,
     end: usize,
     fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), E>,
@@ -1337,6 +1389,11 @@ fn fill_staged_pages<E>(
         if lo < hi { (lo, hi) } else { (0, 0) }
     };
     for (index, &frame_phys) in frames.iter().enumerate() {
+        // Pure hole prefix frames were already popped pre-zeroed (or zeroed)
+        // by `StagedFrames::allocate_with_zeroed_prefix`.
+        if index < zeroed_prefix {
+            continue;
+        }
         let (lo, hi) = covered(index);
         if lo == hi {
             zero_frame_range(frame_phys, 0, PAGE_SIZE);

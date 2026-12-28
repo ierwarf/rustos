@@ -196,11 +196,20 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
         owner: usize,
         acquire_site: &'static Location<'static>,
     ) -> Option<u64> {
-        let acquired = wait_protocol::try_acquire(&self.state);
-        if acquired {
-            Some(self.record_acquire(owner, acquire_site))
-        } else {
-            None
+        // Mask interrupts across acquiring the lock word and registering the
+        // owner in lockdep's sleepable-lock table so a timer preemption cannot
+        // expose a held lock without an active owner record to group-exit.
+        #[cfg(all(rustos_boot_image, not(test)))]
+        {
+            interrupts::without_interrupts(|| {
+                wait_protocol::try_acquire(&self.state)
+                    .then(|| self.record_acquire(owner, acquire_site))
+            })
+        }
+        #[cfg(any(not(rustos_boot_image), test))]
+        {
+            wait_protocol::try_acquire(&self.state)
+                .then(|| self.record_acquire(owner, acquire_site))
         }
     }
 

@@ -1,0 +1,18 @@
+id = "wayfuzz"
+kind = "app"
+execution_domain = "user"
+startup = "none"
+
+[build]
+builder = "c-demo"
+source = "wayfuzz.c"
+
+[install]
+path = "apps/wayfuzz/wayfuzz.elf"
+partition = "data"
+
+[[desktop.entries]]
+display_name = "Wayland + GPU perffuzz"
+weight_micros = 100
+logical_admin = false
+console_hosted = false

@@ -334,10 +334,12 @@ void WINAPI RtlExitUserThread( ULONG status )
 
     NtQueryInformationThread( GetCurrentThread(), ThreadAmILastThread, &last, sizeof(last), NULL );
     if (last) RtlExitUserProcess( status );
+    LdrShutdownThread();
 #ifdef __RUSTOS__
+    /* Close winsrvd socket AFTER DLL_THREAD_DETACH callbacks finish, so a
+     * detach-time wine_server_call() cannot lazily reopen and leak it. */
     rustos_server_thread_exit();
 #endif
-    LdrShutdownThread();
     for (;;) NtTerminateThread( GetCurrentThread(), status );
 }
 

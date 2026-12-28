@@ -242,18 +242,26 @@ pub fn clear_runtime_rules() {
     drop(previous);
 }
 
+#[inline(always)]
 pub fn runtime_rules_enabled() -> bool {
-    RUNTIME_ENABLED.load(Ordering::Acquire)
+    RUNTIME_ENABLED.load(Ordering::Relaxed)
 }
 
 pub fn configured_runtime_rule_count() -> usize {
     RUNTIME_RULES.lock().len()
 }
 
+#[inline(always)]
 pub fn should_fail(location: &str) -> bool {
     if !runtime_rules_enabled() {
         return false;
     }
+    should_fail_slow(location)
+}
+
+#[cold]
+#[inline(never)]
+fn should_fail_slow(location: &str) -> bool {
     let mut rules = RUNTIME_RULES.lock();
     for rule in rules.iter_mut() {
         if rule.location == location {

@@ -332,10 +332,11 @@ impl<D> InnerBackend<D> {
                     match (created_id, ret) {
                         (Some(child_id), Some(child_data)) => {
                             if let Ok(client) = state.clients.get_client_mut(client_id.clone()) {
-                                client
+                                // A request handler may send a destructor event for (or destroy)
+                                // the newly created child before returning its data.
+                                let _ = client
                                     .map
-                                    .with(child_id.id, |obj| obj.data.user_data = child_data)
-                                    .unwrap();
+                                    .with(child_id.id, |obj| obj.data.user_data = child_data);
                             }
                         }
                         (None, None) => {}
@@ -373,7 +374,7 @@ impl<D> InnerBackend<D> {
                     // acquire the lock again and continue
                     state = self.state.lock().unwrap();
                     if let Ok(client) = state.clients.get_client_mut(client.clone()) {
-                        client.map.with(object.id, |obj| obj.data.user_data = child_data).unwrap();
+                        let _ = client.map.with(object.id, |obj| obj.data.user_data = child_data);
                     }
                 }
             }

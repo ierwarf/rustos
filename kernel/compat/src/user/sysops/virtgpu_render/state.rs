@@ -254,6 +254,8 @@ pub(in crate::user::sysops) fn queue_dead_context_with_ring(
             ctx_ring_slot,
         });
         DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
+        drop(queue);
+        crate::multitask::kick_service_cleanup();
     }
 }
 
@@ -340,19 +342,21 @@ impl Drop for Busy<'_> {
     }
 }
 
-/// Sends `CONTEXT_DESTROY` and notifies `devmgrd` for every closed render file.
-pub(crate) fn reap_dead_contexts() {
-    if DEAD_CONTEXT_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+/// Sends `CONTEXT_DESTROY` and notifies `devmgrd` for at most `max_items`
+/// closed render files, returning how many were drained.
+pub(crate) fn reap_dead_contexts_bounded(max_items: usize) -> usize {
+    if max_items == 0 || DEAD_CONTEXT_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
     }
-    loop {
+    let mut reaped = 0usize;
+    while reaped < max_items {
         let Some(dead) = ({
             let mut queue = DEAD_CONTEXTS.lock();
             let item = queue.pop();
             DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
             item
         }) else {
-            return;
+            return reaped;
         };
         if dead.context != 0 {
             // The worker lazily opened a render fd for this context; a failure
@@ -375,7 +379,9 @@ pub(crate) fn reap_dead_contexts() {
             dead.context,
             dead.faulted,
         );
+        reaped += 1;
     }
+    reaped
 }
 
 /// Handle the virtio UAPI for an already pinned, admitted render description.

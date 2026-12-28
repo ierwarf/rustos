@@ -55,11 +55,12 @@ pub(super) const USER_WORKLOAD_SCHEDULING_POLICY: RustosSchedulingContextPolicy 
     scheduling_policy(USER_WORKLOAD_DOMAIN, SCHEDULING_PERIOD_NS, 0);
 
 /// Background maintenance domain for `netd` (`netd-close-reap`,
-/// `netd-session-refund`, `netd-health`). Separate 4 ms / 10 ms criticality-1
-/// domain so maintenance cannot exhaust interactive `IPC_SERVICE_NETD` RPC
-/// budget on domain `IPC_SERVICE_NETD`.
+/// `netd-session-refund`, `netd-health`). Kept on a separate criticality-1
+/// domain from `IPC_SERVICE_NETD` RPCs so accounting stays isolated, using a
+/// work-conserving full-share budget so close/reap bursts never stall for 6 ms
+/// out of every 10 ms period.
 pub(super) const NETD_MAINT_SCHEDULING_POLICY: RustosSchedulingContextPolicy =
-    scheduling_policy(NETD_MAINT_DOMAIN, 4_000_000, 1);
+    scheduling_policy(NETD_MAINT_DOMAIN, SCHEDULING_PERIOD_NS, 1);
 
 #[derive(Clone, Copy)]
 pub(super) struct BootstrapServiceSpec {
@@ -80,7 +81,9 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 5] = [
         dependency_mask: 0,
         bootstrap_direct: true,
         restart_direct: false,
-        scheduling: scheduling_policy(IPC_SERVICE_LINUX_SYSCALLD, 4_000_000, 1),
+        // Work-conserving per-CPU share (matching USER_WORKLOAD_DOMAIN); a 4 ms
+        // cap parked syscalld/fork_executor threads for 6 ms of every 10 ms period.
+        scheduling: scheduling_policy(IPC_SERVICE_LINUX_SYSCALLD, SCHEDULING_PERIOD_NS, 1),
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_VFSD,
@@ -89,7 +92,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 5] = [
         dependency_mask: 0,
         bootstrap_direct: true,
         restart_direct: false,
-        scheduling: scheduling_policy(IPC_SERVICE_VFSD, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_VFSD, SCHEDULING_PERIOD_NS, 1),
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_LOADERD,
@@ -98,7 +101,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 5] = [
         dependency_mask: DEP_VFSD,
         bootstrap_direct: true,
         restart_direct: true,
-        scheduling: scheduling_policy(IPC_SERVICE_LOADERD, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_LOADERD, SCHEDULING_PERIOD_NS, 1),
     },
     BootstrapServiceSpec {
         service_id: IPC_SERVICE_PAGERD,
@@ -118,7 +121,7 @@ pub(super) const BOOTSTRAP_MANIFEST: [BootstrapServiceSpec; 5] = [
         dependency_mask: DEP_SYSCALLD | DEP_VFSD | DEP_LOADERD | DEP_PAGERD,
         bootstrap_direct: false,
         restart_direct: false,
-        scheduling: scheduling_policy(IPC_SERVICE_INITD, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_INITD, SCHEDULING_PERIOD_NS, 1),
     },
 ];
 
@@ -137,31 +140,31 @@ pub(super) const POST_INIT_MANIFEST: [PostInitServiceSpec; 6] = [
         service_id: IPC_SERVICE_NETD,
         exec_path: exec_nul::NETD,
         reporter_service_id: INITD_LEASE_ID,
-        scheduling: scheduling_policy(IPC_SERVICE_NETD, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_NETD, SCHEDULING_PERIOD_NS, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_DEVMGRD,
         exec_path: exec_nul::DEVMGRD,
         reporter_service_id: INITD_LEASE_ID,
-        scheduling: scheduling_policy(IPC_SERVICE_DEVMGRD, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_DEVMGRD, SCHEDULING_PERIOD_NS, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_INPUTD,
         exec_path: exec_nul::INPUTD,
         reporter_service_id: INITD_LEASE_ID,
-        scheduling: scheduling_policy(IPC_SERVICE_INPUTD, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_INPUTD, SCHEDULING_PERIOD_NS, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_STORAGED,
         exec_path: exec_nul::STORAGED,
         reporter_service_id: INITD_LEASE_ID,
-        scheduling: scheduling_policy(IPC_SERVICE_STORAGED, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_STORAGED, SCHEDULING_PERIOD_NS, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_SESSION_RUNTIME,
         exec_path: exec_nul::RUNTIMED,
         reporter_service_id: INITD_LEASE_ID,
-        scheduling: scheduling_policy(IPC_SERVICE_SESSION_RUNTIME, 4_000_000, 1),
+        scheduling: scheduling_policy(IPC_SERVICE_SESSION_RUNTIME, SCHEDULING_PERIOD_NS, 1),
     },
     PostInitServiceSpec {
         service_id: IPC_SERVICE_UISERVER,
