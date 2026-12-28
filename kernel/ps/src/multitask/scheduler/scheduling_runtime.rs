@@ -31,6 +31,7 @@ use super::super::current_identity::PagerChargeStamp;
 #[cfg(test)]
 use super::scheduling_context::BudgetSnapshot;
 use super::scheduling_context::MAX_SCHEDULING_DOMAINS;
+use nucleus_core::util::cache_padded::CachePadded;
 use super::scheduling_context::{
     BudgetCounterScope, BudgetState, ChargeOutcome, SchedulingContextPolicy,
 };
@@ -179,9 +180,8 @@ pub(super) fn runtime_snapshot(
 struct DomainBudgetRuntime {
     generation: u32,
     policy: Option<SchedulingContextPolicy>,
-    /// One bank per logical CPU; see the module comment.
-    banks: Option<[BudgetState; MAX_TRACKED_CPUS]>,
-    active_intervals: u32,
+    /// Tracks whether all per-CPU banks were installed for this generation.
+    banks_initialized: bool,
     // Captured cold grants and initialized context runtimes, not catalog reads.
     members: u32,
 }
@@ -191,58 +191,53 @@ impl DomainBudgetRuntime {
         Self {
             generation: 0,
             policy: None,
-            banks: None,
-            active_intervals: 0,
+            banks_initialized: false,
             members: 0,
         }
     }
+}
 
-    fn bank(&self, cpu: usize) -> Option<&BudgetState> {
-        self.banks.as_ref()?.get(cpu)
-    }
+/// CPU-local slice of a scheduling domain's runtime budget. Kept in its own
+/// cache-padded cell so hot tick/dispatch/pin/charge paths never share a lock
+/// line with other CPUs executing in the same domain.
+#[derive(Clone, Copy)]
+struct DomainCpuBank {
+    generation: u32,
+    policy: Option<SchedulingContextPolicy>,
+    budget: Option<BudgetState>,
+    active_intervals: u32,
+}
 
-    fn bank_mut(&mut self, cpu: usize) -> Option<&mut BudgetState> {
-        self.banks.as_mut()?.get_mut(cpu)
-    }
-
-    /// Whole-domain ledger: monotonic counters and credit summed over every
-    /// CPU bank, earliest pending refill across banks.
-    #[cfg(test)]
-    fn aggregate_snapshot(&self) -> Option<BudgetSnapshot> {
-        let mut total = BudgetSnapshot::default();
-        for bank in self.banks.as_ref()? {
-            let snapshot = bank.snapshot()?;
-            total.available_ns = total.available_ns.saturating_add(snapshot.available_ns);
-            total.pending_refill_ns =
-                total.pending_refill_ns.saturating_add(snapshot.pending_refill_ns);
-            if snapshot.next_eligible_ns != 0
-                && (total.next_eligible_ns == 0 || snapshot.next_eligible_ns < total.next_eligible_ns)
-            {
-                total.next_eligible_ns = snapshot.next_eligible_ns;
-            }
-            total.consumed_ns = total.consumed_ns.saturating_add(snapshot.consumed_ns);
-            total.exhaustion_count =
-                total.exhaustion_count.saturating_add(snapshot.exhaustion_count);
-            total.refill_count = total.refill_count.saturating_add(snapshot.refill_count);
-            total.overflow_merge_count =
-                total.overflow_merge_count.saturating_add(snapshot.overflow_merge_count);
-            total.timeout_fault_count =
-                total.timeout_fault_count.saturating_add(snapshot.timeout_fault_count);
+impl DomainCpuBank {
+    const fn empty() -> Self {
+        Self {
+            generation: 0,
+            policy: None,
+            budget: None,
+            active_intervals: 0,
         }
-        Some(total)
+    }
+
+    #[cfg(test)]
+    fn matches(&self, generation: u32, policy: SchedulingContextPolicy) -> bool {
+        self.generation == generation && self.policy == Some(policy)
     }
 }
 
-fn admitted_domain_banks(policy: SchedulingContextPolicy) -> Option<[BudgetState; MAX_TRACKED_CPUS]> {
-    let bank = BudgetState::admitted(policy, BudgetCounterScope::Domain)?;
-    Some([bank; MAX_TRACKED_CPUS])
+fn admitted_domain_bank(policy: SchedulingContextPolicy) -> Option<BudgetState> {
+    BudgetState::admitted(policy, BudgetCounterScope::Domain)
 }
 
 type DomainBudgetLock =
     IrqLeaf<DomainBudgetRuntime, { LockClass::SchedulerDomainBudget as u8 }>;
+type DomainBankLock =
+    CachePadded<IrqLeaf<DomainCpuBank, { LockClass::SchedulerDomainBudget as u8 }>>;
 
 static DOMAIN_BUDGETS: [DomainBudgetLock; MAX_SCHEDULING_DOMAINS] =
     [const { DomainBudgetLock::new(DomainBudgetRuntime::empty()) }; MAX_SCHEDULING_DOMAINS];
+static DOMAIN_BANKS: [[DomainBankLock; MAX_TRACKED_CPUS]; MAX_SCHEDULING_DOMAINS] =
+    [const { [const { CachePadded::new(IrqLeaf::new(DomainCpuBank::empty())) }; MAX_TRACKED_CPUS] };
+        MAX_SCHEDULING_DOMAINS];
 // This counter deliberately survives runtime release/replacement. A stale
 // snapshot must never become valid merely because the same domain policy was
 // admitted into the same fixed cell again.
@@ -269,13 +264,35 @@ pub(super) fn reset_for_test() {
             *cell.lock() = ContextBudgetRuntime::empty();
         }
     }
-    for cell in &DOMAIN_BUDGETS {
-        *cell.lock() = DomainBudgetRuntime::empty();
+    for slot in 0..MAX_SCHEDULING_DOMAINS {
+        *DOMAIN_BUDGETS[slot].lock() = DomainBudgetRuntime::empty();
+        for cpu in 0..MAX_TRACKED_CPUS {
+            *DOMAIN_BANKS[slot][cpu].lock() = DomainCpuBank::empty();
+        }
     }
 }
 
 fn domain_cell(slot: usize) -> Option<&'static DomainBudgetLock> {
     DOMAIN_BUDGETS.get(slot)
+}
+
+fn domain_bank_cell(slot: usize, cpu: usize) -> Option<&'static DomainBankLock> {
+    DOMAIN_BANKS.get(slot)?.get(cpu)
+}
+
+fn install_domain_banks(slot: usize, generation: u32, policy: SchedulingContextPolicy, bank: BudgetState) {
+    for cpu in 0..MAX_TRACKED_CPUS {
+        *DOMAIN_BANKS[slot][cpu].lock() = DomainCpuBank {
+            generation,
+            policy: Some(policy),
+            budget: Some(bank),
+            active_intervals: 0,
+        };
+    }
+}
+
+fn any_domain_bank_active(slot: usize) -> bool {
+    (0..MAX_TRACKED_CPUS).any(|cpu| DOMAIN_BANKS[slot][cpu].lock().active_intervals != 0)
 }
 
 fn next_domain_generation(slot: usize) -> Option<u32> {
@@ -304,19 +321,24 @@ pub(super) fn initialize_domain_owned(
     slot: usize,
     policy: SchedulingContextPolicy,
 ) -> Option<u32> {
-    let banks = admitted_domain_banks(policy)?;
-    let mut runtime = domain_cell(slot)?.lock();
-    if runtime.policy.is_some() {
-        return None;
-    }
-    let generation = next_domain_generation(slot)?;
-    *runtime = DomainBudgetRuntime {
-        generation,
-        policy: Some(policy),
-        banks: Some(banks),
-        active_intervals: 0,
-        members: 0,
+    let bank = admitted_domain_bank(policy)?;
+    let generation = {
+        let mut runtime = domain_cell(slot)?.lock();
+        if runtime.policy.is_some() {
+            return None;
+        }
+        let generation = next_domain_generation(slot)?;
+        *runtime = DomainBudgetRuntime {
+            generation,
+            policy: Some(policy),
+            banks_initialized: true,
+            members: 0,
+        };
+        generation
     };
+    // Safe outside `domain_cell`: `domain_admission` serializes installs, and
+    // no context can hold a member reference for `generation` yet.
+    install_domain_banks(slot, generation, policy, bank);
     Some(generation)
 }
 
@@ -338,23 +360,37 @@ pub(super) fn replace_domain_owned(
     expected_generation: u32,
     replacement: SchedulingContextPolicy,
 ) -> Option<u32> {
-    let banks = admitted_domain_banks(replacement)?;
-    let mut runtime = domain_cell(slot)?.lock();
-    if runtime.policy != Some(expected)
-        || runtime.generation != expected_generation
-        || runtime.active_intervals != 0
-        || runtime.members != 0
+    let bank = admitted_domain_bank(replacement)?;
     {
+        let runtime = domain_cell(slot)?.lock();
+        if runtime.policy != Some(expected)
+            || runtime.generation != expected_generation
+            || runtime.members != 0
+        {
+            return None;
+        }
+    }
+    if any_domain_bank_active(slot) {
         return None;
     }
-    let generation = next_domain_generation(slot)?;
-    *runtime = DomainBudgetRuntime {
-        generation,
-        policy: Some(replacement),
-        banks: Some(banks),
-        active_intervals: 0,
-        members: 0,
+    let generation = {
+        let mut runtime = domain_cell(slot)?.lock();
+        if runtime.policy != Some(expected)
+            || runtime.generation != expected_generation
+            || runtime.members != 0
+        {
+            return None;
+        }
+        let generation = next_domain_generation(slot)?;
+        *runtime = DomainBudgetRuntime {
+            generation,
+            policy: Some(replacement),
+            banks_initialized: true,
+            members: 0,
+        };
+        generation
     };
+    install_domain_banks(slot, generation, replacement, bank);
     Some(generation)
 }
 
@@ -367,7 +403,7 @@ pub(super) fn retain_domain_member(
     if generation == 0
         || domain.generation != generation
         || domain.policy != Some(policy)
-        || domain.banks.is_none()
+        || !domain.banks_initialized
     {
         return None;
     }
@@ -398,7 +434,7 @@ pub(super) fn domain_descriptor(
     let runtime = domain_cell(slot)?.lock();
     let policy = runtime.policy?;
     assert!(
-        runtime.generation != 0 && runtime.banks.is_some(),
+        runtime.generation != 0 && runtime.banks_initialized,
         "incomplete scheduling domain authority"
     );
     super::scheduling_context::SchedulingDomainState::admitted(policy, runtime.generation)
@@ -418,19 +454,20 @@ pub(super) fn domain_matches(
         .unwrap_or(false)
 }
 
-fn domain_budget_for(
+fn domain_bank_for(
     slot: usize,
     generation: u32,
     policy: SchedulingContextPolicy,
+    cpu: usize,
 ) -> Option<
     crate::multitask::irq_leaf::Guard<
         'static,
-        DomainBudgetRuntime,
+        DomainCpuBank,
         { LockClass::SchedulerDomainBudget as u8 },
     >,
 > {
-    let runtime = domain_cell(slot)?.lock();
-    (runtime.generation == generation && runtime.policy == Some(policy)).then_some(runtime)
+    let bank = domain_bank_cell(slot, cpu)?.lock();
+    (bank.generation == generation && bank.policy == Some(policy)).then_some(bank)
 }
 
 #[cfg(test)]
@@ -441,8 +478,8 @@ pub(super) fn domain_is_eligible(
     cpu: usize,
     now_ns: u64,
 ) -> bool {
-    domain_budget_for(slot, generation, policy)
-        .and_then(|runtime| runtime.bank(cpu).copied())
+    domain_bank_for(slot, generation, policy, cpu)
+        .and_then(|bank| bank.budget)
         .is_some_and(|budget| budget.is_eligible(now_ns))
 }
 
@@ -470,7 +507,7 @@ impl FundingPin {
     pub(super) fn test_admission_exclusion(&self) -> (bool, bool) {
         // Native observation of the ACTUAL cells, not lockdep/hardware proof.
         (cell(self.context_slot).unwrap().try_lock().is_none(),
-         domain_cell(self.domain_slot).unwrap().try_lock().is_none())
+         domain_bank_cell(self.domain_slot, self.cpu).unwrap().try_lock().is_none())
     }
 
     /// Borrow THIS original lifetime pin while joining credit/close admission
@@ -554,8 +591,11 @@ impl Drop for FundingPin {
                 panic!("scheduler::scheduling_runtime: funding context vanished (slot={})", self.context_slot);
             };
             let mut context = ctx_cell.lock();
-            let Some(dom_cell) = domain_cell(self.domain_slot) else {
-                panic!("scheduler::scheduling_runtime: funding domain vanished (slot={})", self.domain_slot);
+            let Some(dom_cell) = domain_bank_cell(self.domain_slot, self.cpu) else {
+                panic!(
+                    "scheduler::scheduling_runtime: funding domain bank vanished (slot={}, cpu={})",
+                    self.domain_slot, self.cpu
+                );
             };
             let mut domain = dom_cell.lock();
             let Some(identity) = context.live_identity else {
@@ -624,7 +664,7 @@ fn find_authorized_domain(
             && policy.criticality == target_criticality
             && policy.cpu_mask & cpu_bit != 0
             && runtime.generation != 0
-            && runtime.bank(cpu).is_some()
+            && runtime.banks_initialized
         {
             return Some((slot, runtime.generation, policy));
         }
@@ -752,22 +792,40 @@ fn rebind_to_authorized_domain(
             let mut new_domain = domain_cell(new_slot)?.lock();
             if new_domain.generation != new_generation
                 || new_domain.policy != Some(new_policy)
-                || new_domain.bank(cpu).is_none()
+                || !new_domain.banks_initialized
             {
                 return None;
             }
-            let members = new_domain.members.checked_add(1)?;
-            new_domain.active_intervals = new_domain.active_intervals.checked_add(runtime.active_intervals)?;
-            new_domain.members = members;
+            new_domain.members = new_domain.members.checked_add(1)?;
+        }
+        {
+            let Some(mut new_bank) = domain_bank_cell(new_slot, cpu).map(|cell| cell.lock()) else {
+                release_domain_member(new_slot, new_generation, new_policy);
+                return None;
+            };
+            if new_bank.generation != new_generation
+                || new_bank.policy != Some(new_policy)
+                || new_bank.budget.is_none()
+            {
+                drop(new_bank);
+                release_domain_member(new_slot, new_generation, new_policy);
+                return None;
+            }
+            let Some(active) = new_bank.active_intervals.checked_add(runtime.active_intervals) else {
+                drop(new_bank);
+                release_domain_member(new_slot, new_generation, new_policy);
+                return None;
+            };
+            new_bank.active_intervals = active;
         }
         if own.is_some() {
-            let Some(dom_cell) = domain_cell(old_slot) else {
-                panic!("scheduler::scheduling_runtime: lost pinned domain (slot={old_slot})");
+            let Some(dom_cell) = domain_bank_cell(old_slot, cpu) else {
+                panic!("scheduler::scheduling_runtime: lost pinned domain bank (slot={old_slot}, cpu={cpu})");
             };
             let mut old = dom_cell.lock();
             assert_eq!(old.generation, old_generation);
             let Some(active) = old.active_intervals.checked_sub(1) else {
-                panic!("scheduler::scheduling_runtime: lost domain pin (slot={old_slot})");
+                panic!("scheduler::scheduling_runtime: lost domain pin (slot={old_slot}, cpu={cpu})");
             };
             old.active_intervals = active;
         }
@@ -830,13 +888,13 @@ pub(super) fn pin_published_funding(
     {
         return None;
     }
-    let mut domain = domain_cell(domain_slot)?.lock();
+    let mut domain = domain_bank_cell(domain_slot, cpu)?.lock();
     if domain.generation != generation || domain.policy != Some(policy) {
         return None;
     }
     // Preparation and pin acquisition may be separated by another CPU's
     // debit. Authorize a grant only while both exact banks still have credit.
-    if !context.budget.as_ref()?.available() || !domain.bank(cpu)?.available() {
+    if !context.budget.as_ref()?.available() || !domain.budget.as_ref()?.available() {
         return None;
     }
     let Some(context_refs) = context.active_intervals.checked_add(1) else {
@@ -895,11 +953,11 @@ fn with_published_budget_pair<T>(
     {
         return None;
     }
-    let mut domain = domain_cell(usize::from(domain_slot))?.lock();
+    let mut domain = domain_bank_cell(usize::from(domain_slot), cpu)?.lock();
     if domain.generation != domain_generation || domain.policy != Some(policy) {
         return None;
     }
-    Some(use_pair(context.budget.as_mut()?, domain.bank_mut(cpu)?))
+    Some(use_pair(context.budget.as_mut()?, domain.budget.as_mut()?))
 }
 
 /// `None` means a stale stamp, unavailable cell or disallowed CPU, not a
@@ -976,8 +1034,8 @@ pub(super) fn charge_domain_runtime(
     now_ns: u64,
     elapsed_ns: u64,
 ) -> Option<ChargeOutcome> {
-    let mut runtime = domain_budget_for(slot, generation, policy)?;
-    runtime.bank_mut(cpu)?.charge(now_ns, elapsed_ns)
+    let mut runtime = domain_bank_for(slot, generation, policy, cpu)?;
+    runtime.budget.as_mut()?.charge(now_ns, elapsed_ns)
 }
 
 /// Charges a scheduling context and its shared domain as one transaction.
@@ -999,8 +1057,8 @@ pub(super) fn charge_pair(
 ) -> Option<(ChargeOutcome, ChargeOutcome)> {
     let mut context = budget_for(context_slot, identity, policy)?;
     let context_budget = context.budget.as_mut()?;
-    let mut domain = domain_budget_for(domain_slot, domain_generation, policy)?;
-    let domain_budget = domain.bank_mut(cpu)?;
+    let mut domain = domain_bank_for(domain_slot, domain_generation, policy, cpu)?;
+    let domain_budget = domain.budget.as_mut()?;
     if !context_budget.can_charge(now_ns, elapsed_ns)
         || !domain_budget.can_charge(now_ns, elapsed_ns)
     {
@@ -1065,12 +1123,12 @@ fn charge_published_stamp_pair_continuing(
     {
         return None;
     }
-    let mut domain = domain_cell(usize::from(domain_slot))?.lock();
+    let mut domain = domain_bank_cell(usize::from(domain_slot), cpu)?.lock();
     if domain.generation != domain_generation || domain.policy != Some(policy) {
         return None;
     }
     let context_budget = context.budget.as_mut()?;
-    let domain_budget = domain.bank_mut(cpu)?;
+    let domain_budget = domain.budget.as_mut()?;
     if !context_budget.can_charge(now_ns, elapsed_ns)
         || !domain_budget.can_charge(now_ns, elapsed_ns)
     {
@@ -1112,12 +1170,12 @@ pub(super) fn observe_current_funding(
         || policy.period_ns != stamp.period_ns {
         return None;
     }
-    let domain = domain_cell(domain_slot)?.lock();
+    let domain = domain_bank_cell(domain_slot, original.cpu())?.lock();
     if domain.active_intervals == 0 || domain.generation != generation || domain.policy != Some(policy) {
         return None;
     }
     let budget = context.budget.as_ref()?.snapshot()?;
-    let domain_budget = domain.bank(original.cpu())?.snapshot()?;
+    let domain_budget = domain.budget.as_ref()?.snapshot()?;
     Some(crate::multitask::SchedulingContextRuntimeSnapshot {
         executing_task_id, context_owner_task_id,
         context_identity_slot: identity.slot(), context_identity_generation: identity.generation(),
@@ -1151,7 +1209,31 @@ pub(super) fn domain_snapshot(
     generation: u32,
     policy: SchedulingContextPolicy,
 ) -> Option<BudgetSnapshot> {
-    domain_budget_for(slot, generation, policy)?.aggregate_snapshot()
+    let mut total = BudgetSnapshot::default();
+    for cpu in 0..MAX_TRACKED_CPUS {
+        let bank = domain_bank_cell(slot, cpu)?.lock();
+        if !bank.matches(generation, policy) {
+            return None;
+        }
+        let snapshot = bank.budget?.snapshot()?;
+        total.available_ns = total.available_ns.saturating_add(snapshot.available_ns);
+        total.pending_refill_ns =
+            total.pending_refill_ns.saturating_add(snapshot.pending_refill_ns);
+        if snapshot.next_eligible_ns != 0
+            && (total.next_eligible_ns == 0 || snapshot.next_eligible_ns < total.next_eligible_ns)
+        {
+            total.next_eligible_ns = snapshot.next_eligible_ns;
+        }
+        total.consumed_ns = total.consumed_ns.saturating_add(snapshot.consumed_ns);
+        total.exhaustion_count =
+            total.exhaustion_count.saturating_add(snapshot.exhaustion_count);
+        total.refill_count = total.refill_count.saturating_add(snapshot.refill_count);
+        total.overflow_merge_count =
+            total.overflow_merge_count.saturating_add(snapshot.overflow_merge_count);
+        total.timeout_fault_count =
+            total.timeout_fault_count.saturating_add(snapshot.timeout_fault_count);
+    }
+    Some(total)
 }
 
 pub(super) fn domain_dispatch_refusal(
@@ -1161,10 +1243,10 @@ pub(super) fn domain_dispatch_refusal(
     cpu: usize,
     now_ns: u64,
 ) -> super::scheduling_context::DomainRefusalCause {
-    let Some(runtime) = domain_budget_for(slot, generation, policy) else {
+    let Some(runtime) = domain_bank_for(slot, generation, policy, cpu) else {
         return super::scheduling_context::DomainRefusalCause::Policy;
     };
-    let Some(budget) = runtime.bank(cpu).copied() else {
+    let Some(budget) = runtime.budget else {
         return super::scheduling_context::DomainRefusalCause::ConservationRefused;
     };
     if budget.available() {

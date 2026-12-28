@@ -85,7 +85,7 @@ unsafe fn observe_inner(
     {
         return None;
     }
-    let task_id = current_identity::read_dispatch(slot)?.task_id?;
+    let task_id = current_identity::read_task_dispatch(slot)?.task_id?;
     // SAFETY: observe() retains own-CPU IRQ exclusion throughout this copy.
     let frame_reader = unsafe { frame_publication::read_for_identity(token, task_id, cpu) }?;
     if !same_observation(

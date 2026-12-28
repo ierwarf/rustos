@@ -51,6 +51,7 @@ const APIC_ICR_DELIVERY_STATUS: u32 = 1 << 12;
 const APIC_ICR_LEVEL_ASSERT: u32 = 1 << 14;
 const APIC_ICR_TRIGGER_LEVEL: u32 = 1 << 15;
 const APIC_DELIVERY_MODE_FIXED: u32 = 0b000 << 8;
+const APIC_DELIVERY_MODE_NMI: u32 = 0b100 << 8;
 const APIC_DELIVERY_MODE_INIT: u32 = 0b101 << 8;
 const APIC_DELIVERY_MODE_STARTUP: u32 = 0b110 << 8;
 const CPUID_FEATURE_APIC: u32 = 1 << 9;
@@ -486,6 +487,65 @@ pub fn send_timer_kick_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
 
 pub fn send_tlb_shootdown_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
     send_private_fixed_ipi(apic_id, super::idt::TLB_SHOOTDOWN_IPI_VECTOR)
+}
+
+/// Send a one-shot non-maskable interrupt to capture a wedged CPU's RIP/RFLAGS
+/// from the fatal TLB liveness watchdog. Never used on healthy runtime paths.
+pub fn send_nmi_ipi(apic_id: u32) -> Result<(), StartupIpiError> {
+    interrupts::without_interrupts(|| {
+        let logical_index = nucleus_core::util::lockdep::current_cpu_index();
+        if logical_index >= MAX_SUPPORTED_CPUS
+            || !LOCAL_APIC_READY[logical_index].load(Ordering::Acquire)
+        {
+            return Err(StartupIpiError::LocalApicUnavailable);
+        }
+        if apic_id > u32::from(u8::MAX) || apic_id == nucleus_core::util::lockdep::current_apic_id()
+        {
+            return Err(StartupIpiError::UnsupportedDestination);
+        }
+        write_icr(apic_id << 24, APIC_DELIVERY_MODE_NMI | APIC_ICR_LEVEL_ASSERT)
+    })
+}
+
+/// Lock-free snapshot of local APIC delivery registers (`id, tpr, ppr, svr, isr7, irr7, cr8`)
+/// for the NMI diagnostic path. Safe inside NMI: pure MSR/control-register reads.
+pub fn read_nmi_apic_snapshot() -> [u64; 7] {
+    let cr8: u64;
+    // SAFETY: reading CR8 has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, cr8", out(reg) cr8, options(nomem, nostack, preserves_flags));
+    }
+    if x2apic_mode() {
+        // SAFETY: x2APIC MSR reads are side-effect free once x2APIC mode is active.
+        unsafe {
+            [
+                Msr::new(X2APIC_MSR_ID).read(),
+                Msr::new(X2APIC_MSR_TPR).read(),
+                Msr::new(0x80a).read(), // PPR
+                Msr::new(X2APIC_MSR_SPURIOUS_VECTOR).read(),
+                Msr::new(0x817).read(), // ISR 255:224 (0xe0..=0xff)
+                Msr::new(0x827).read(), // IRR 255:224 (0xe0..=0xff)
+                cr8,
+            ]
+        }
+    } else {
+        let base = LOCAL_APIC_MMIO.virt();
+        if base == 0 {
+            return [0, 0, 0, 0, 0, 0, cr8];
+        }
+        // SAFETY: admitted xAPIC MMIO page.
+        unsafe {
+            [
+                u64::from(((base + 0x020) as *const u32).read_volatile()),
+                u64::from(((base + APIC_TPR_OFFSET) as *const u32).read_volatile()),
+                u64::from(((base + 0x0a0) as *const u32).read_volatile()),
+                u64::from(((base + 0x0f0) as *const u32).read_volatile()),
+                u64::from(((base + 0x170) as *const u32).read_volatile()),
+                u64::from(((base + 0x270) as *const u32).read_volatile()),
+                cr8,
+            ]
+        }
+    }
 }
 
 fn send_private_fixed_ipi(apic_id: u32, vector: u8) -> Result<(), StartupIpiError> {

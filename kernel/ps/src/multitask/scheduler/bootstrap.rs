@@ -244,7 +244,7 @@ impl Entry<'_> {
             "AP entry lost initial Running generation"
         );
         assert_eq!(
-            crate::multitask::current_identity::read_dispatch(self.slot())
+            crate::multitask::current_identity::read_task_dispatch(self.slot())
                 .and_then(|id| id.task_id),
             Some(self.image.cpus[self.cpu].id.load(Ordering::Relaxed)),
             "AP entry lost captured UID"
@@ -446,7 +446,7 @@ pub(in crate::multitask) fn enter_secondary() {
             panic!("scheduler::bootstrap: AP architecture lost original image/Current (cpu={index})");
         };
         arch.install();
-        let Some(id) = crate::multitask::current_identity::read_dispatch(entry.slot())
+        let Some(id) = crate::multitask::current_identity::read_task_dispatch(entry.slot())
             .and_then(|p| p.task_id)
         else {
             panic!("scheduler::bootstrap: AP entry lost original UID (cpu={index}, slot={})", entry.slot());

@@ -120,7 +120,12 @@ fn live_published_slot(task_id: u64) -> Option<(usize, current_identity::TaskIde
 /// The live slot holding `task_id`, or `None` when the guard must answer.
 #[cfg(test)]
 pub(super) fn live_slot(task_id: u64) -> Option<usize> {
-    live_published_slot(task_id).map(|(slot, _)| slot)
+    let slot = hint(task_id)?;
+    if runqueue::owner(slot).state.is_terminal() {
+        return None;
+    }
+    let (published_id, _) = current_identity::read_task_id(slot)?;
+    (published_id == Some(task_id)).then_some(slot)
 }
 
 /// Log identity for `task_id`, or `None` when the guard must answer.

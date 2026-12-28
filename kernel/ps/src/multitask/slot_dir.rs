@@ -21,7 +21,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut};
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// Elements per chunk.
 pub(crate) const SLOT_CHUNK: usize = 32;
@@ -42,11 +42,17 @@ fn build_chunk<T, const C: usize>(mut make: impl FnMut() -> T) -> Option<Box<[T]
 /// Lock-free, grow-only array of `T`, read with `get` from any context.
 pub(crate) struct AtomicDir<T, const C: usize = SLOT_CHUNK, const D: usize = SLOT_DIR> {
     chunks: [AtomicPtr<T>; D],
+    published_chunks: AtomicUsize,
+    high_chunk: AtomicUsize,
 }
 
 impl<T, const C: usize, const D: usize> AtomicDir<T, C, D> {
     pub(crate) const fn new() -> Self {
-        Self { chunks: [const { AtomicPtr::new(ptr::null_mut()) }; D] }
+        Self {
+            chunks: [const { AtomicPtr::new(ptr::null_mut()) }; D],
+            published_chunks: AtomicUsize::new(0),
+            high_chunk: AtomicUsize::new(0),
+        }
     }
 
     /// Builds a single chunk without touching the directory.
@@ -82,7 +88,14 @@ impl<T, const C: usize, const D: usize> AtomicDir<T, C, D> {
         let base = Box::into_raw(chunk).cast::<T>();
         // ORDERING: AcqRel publishes the initialized chunk to every `get`.
         match cell.compare_exchange(ptr::null_mut(), base, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // ORDERING: Release pairs with Acquire loads in `capacity` and
+                // `scan_limit` so callers see a published chunk (or skip holes
+                // via `get`).
+                self.high_chunk.fetch_max(chunk_index + 1, Ordering::Release);
+                self.published_chunks.fetch_add(1, Ordering::Release);
+                Ok(())
+            }
             Err(_) => {
                 // SAFETY: `base` came from `Box::into_raw` of a boxed slice of
                 // `C` elements and lost the CAS, so nothing else can reference it.
@@ -150,13 +163,16 @@ impl<T, const C: usize, const D: usize> AtomicDir<T, C, D> {
     }
 
     /// Slots covered by published chunks (a multiple of `C`).
+    #[inline]
     pub(crate) fn capacity(&self) -> usize {
-        self.chunks
-            .iter()
-            // ORDERING: Acquire, as in `get`.
-            .filter(|cell| !cell.load(Ordering::Acquire).is_null())
-            .count()
-            * C
+        self.published_chunks.load(Ordering::Acquire) * C
+    }
+
+    /// Exclusive upper slot bound covering every published chunk, including
+    /// across non-contiguous publishes. Readers must still use `get(index)`.
+    #[inline]
+    pub(crate) fn scan_limit(&self) -> usize {
+        self.high_chunk.load(Ordering::Acquire) * C
     }
 }
 

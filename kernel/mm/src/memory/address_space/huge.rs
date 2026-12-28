@@ -15,9 +15,11 @@
 //!   COW huge leaves, or missing shootdown before split-table mutation.
 //! - **Evidence:** `PageTableMapTransaction` and `kernel-mm` huge-leaf tests.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::pager_fault_mapping::{read_user_pt_entry_word, with_user_table_entry_atomic};
+use super::pager_fault_mapping::{
+    read_user_pt_entry_word, read_user_table_entry, with_user_table_entry_atomic,
+};
 use super::*;
 
 pub const ANON_HUGE_BYTES: u64 = 2 * 1024 * 1024;
@@ -284,6 +286,7 @@ pub(super) fn try_map_owned_anon_huge_block(
     space: &mut ProcessAddressSpace,
     start: VirtAddr,
     page_flags: PageTableFlags,
+    mutation: &mut Option<AddressSpaceMutationGuard>,
 ) -> Option<DirectHugeUnmap> {
     if !start.as_u64().is_multiple_of(ANON_HUGE_BYTES)
         || !huge_flags_eligible(page_flags)
@@ -297,10 +300,21 @@ pub(super) fn try_map_owned_anon_huge_block(
     if !phys::root_admits(root_phys, HUGE_PAGES as u64) {
         return None;
     }
-    let pdpt = ensure_next_table(root_phys, root, p4_index(start)).ok()?;
-    let pd = ensure_next_table(root_phys, pdpt, p3_index(start)).ok()?;
-    if read_user_pt_entry_word(pd, p2_index(start)) != 0 {
-        return None;
+    // Check if an entry already occupies `pd[p2]` before allocating a 2 MiB run;
+    // release the mutation guard before allocating and zeroing so unrelated
+    // address spaces sharing this stripe are not stalled during a 2 MiB zero.
+    let existing_pd = {
+        let _guard = mutation.get_or_insert_with(|| begin_address_space_mutation(root));
+        let pdpt = ensure_next_table(root_phys, root, p4_index(start)).ok()?;
+        let pd = ensure_next_table(root_phys, pdpt, p3_index(start)).ok()?;
+        if read_user_pt_entry_word(pd, p2_index(start)) != 0 {
+            return None;
+        }
+        pd
+    };
+    if let Some(guard) = mutation.take() {
+        // SAFETY: no PTE was modified; `ensure_next_table` only publishes absent directories.
+        unsafe { guard.finish_without_flush() };
     }
     let table_frame = phys::alloc_frame_user()?;
     let table = table_frame.as_u64();
@@ -337,8 +351,9 @@ pub(super) fn try_map_owned_anon_huge_block(
             ptr::write_bytes(higher_half_ptr(head), 0, ANON_HUGE_BYTES as usize);
         }
     }
+    let _guard = mutation.get_or_insert_with(|| begin_address_space_mutation(root));
     let desired = head.as_u64() | page_flags.bits() | PageTableFlags::HUGE_PAGE.bits();
-    let installed = with_user_table_entry_atomic(pd, p2_index(start), |entry| {
+    let installed = with_user_table_entry_atomic(existing_pd, p2_index(start), |entry| {
         // ORDERING: Release publishes zeroed backing and deposit identity;
         // Acquire on failure observes any competing entry.
         entry.compare_exchange(0, desired, Ordering::AcqRel, Ordering::Acquire)
@@ -352,7 +367,7 @@ pub(super) fn try_map_owned_anon_huge_block(
                 raw: desired,
                 head: head.as_u64(),
                 table,
-                pd,
+                pd: existing_pd,
             })
         }
         Err(_) => {
@@ -615,6 +630,49 @@ impl ProcessAddressSpace {
         }
     }
 
+    /// Split one already-observed huge PDE into its pre-deposited 4 KiB PT
+    /// while the caller holds an active `AddressSpaceMutationGuard` for `self`.
+    pub(super) fn demote_huge_pde_locked(
+        &self,
+        pd: PhysAddr,
+        index: usize,
+        cursor: u64,
+        pd_entries: &[AtomicU64],
+    ) -> Result<PhysAddr, AddressSpaceError> {
+        // Re-read under the protocol; only hardware A/D bits can change while
+        // the caller holds this VMA's writer/fork authority.
+        let raw = pd_entries[index].load(Ordering::Acquire);
+        let leaf = decode_huge_leaf(raw)?;
+        let table = phys::anon_huge_table(self.pml4_frame_phys, cursor, leaf.head)
+            .ok_or(AddressSpaceError::InvalidFrameOwnership)?;
+        // Preserve A/D conservatively: a CPU may still use the huge translation
+        // until the final shootdown, including a write racing the PDE
+        // replacement. Marking every child A/D avoids losing that hardware
+        // state without guessing a subpage.
+        // SAFETY: the exact head descriptor holds this root-owned deposited
+        // table, which has never been hardware-reachable.
+        let pt = unsafe { kernel_vm::phys_to_table_mut(PhysAddr::new(table)) };
+        prepare_split_table(pt, leaf);
+        let desired = table | (user_table_flags() | ROOT_OWNED_USER_TABLE).bits();
+        with_user_table_entry_atomic(pd, index, |entry| {
+            let mut current = raw;
+            loop {
+                assert_eq!(current & !AD_BITS, raw & !AD_BITS, "huge split lost VMA ownership");
+                // ORDERING: release publishes all 512 initialized PTEs;
+                // acquire refreshes hardware A/D updates on CAS retry.
+                match entry.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
+        });
+        assert_eq!(
+            phys::take_anon_huge_table(self.pml4_frame_phys, cursor, leaf.head),
+            Some(table)
+        );
+        Ok(PhysAddr::new(table))
+    }
+
     /// Restore ordinary PTE topology before a 4 KiB-granular mutation. The
     /// caller holds VMA writer/fork authority, excluding fault publication for
     /// these blocks. Deposits make the operation allocation-free even at OOM.
@@ -660,42 +718,27 @@ impl ProcessAddressSpace {
                 cursor = next;
                 continue;
             };
-            let index = p2_index(virt);
-            let raw = read_user_pt_entry_word(pd, index);
-            if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
-                if mutation.is_none() {
-                    mutation = Some(begin_address_space_mutation(root));
-                }
-                // Re-read under the protocol; only hardware A/D bits can
-                // change while the caller holds this VMA's writer authority.
-                let raw = read_user_pt_entry_word(pd, index);
-                let leaf = decode_huge_leaf(raw)?;
-                let table = phys::anon_huge_table(self.pml4_frame_phys, cursor, leaf.head)
-                    .ok_or(AddressSpaceError::InvalidFrameOwnership)?;
-                // Preserve A/D conservatively: a CPU may still use the huge
-                // translation until the final shootdown, including a write
-                // racing the PDE replacement. Marking every child A/D avoids
-                // losing that hardware state without guessing a subpage.
-                // SAFETY: the exact head descriptor holds this root-owned
-                // deposited table, which has never been hardware-reachable.
-                let pt = unsafe { kernel_vm::phys_to_table_mut(PhysAddr::new(table)) };
-                prepare_split_table(pt, leaf);
-                let desired = table | (user_table_flags() | ROOT_OWNED_USER_TABLE).bits();
-                with_user_table_entry_atomic(pd, index, |entry| {
-                    let mut current = raw;
-                    loop {
-                        assert_eq!(current & !AD_BITS, raw & !AD_BITS, "huge split lost VMA ownership");
-                        // ORDERING: release publishes all 512 initialized PTEs;
-                        // acquire refreshes hardware A/D updates on CAS retry.
-                        match entry.compare_exchange_weak(current, desired, Ordering::AcqRel, Ordering::Acquire) {
-                            Ok(_) => break,
-                            Err(observed) => current = observed,
-                        }
+            // SAFETY: `pd` came from a present, non-huge PDPT entry pinned by
+            // the caller's VMA writer/fork authority; entries are read atomically.
+            let pd_entries = unsafe {
+                core::slice::from_raw_parts(
+                    kernel_vm::higher_half_addr(pd.as_u64()) as *const AtomicU64,
+                    ENTRIES_PER_TABLE,
+                )
+            };
+            let mut index = p2_index(virt);
+            while index < ENTRIES_PER_TABLE && cursor < end {
+                // ORDERING: Acquire observes huge-leaf publication and A/D bits.
+                let raw = pd_entries[index].load(Ordering::Acquire);
+                if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
+                    if mutation.is_none() {
+                        mutation = Some(begin_address_space_mutation(root));
                     }
-                });
-                assert_eq!(phys::take_anon_huge_table(self.pml4_frame_phys, cursor, leaf.head), Some(table));
+                    let _ = self.demote_huge_pde_locked(pd, index, cursor, pd_entries)?;
+                }
+                cursor = huge_span_end(cursor).ok_or(AddressSpaceError::AddressOverflow)?;
+                index += 1;
             }
-            cursor = huge_span_end(cursor).ok_or(AddressSpaceError::AddressOverflow)?;
         }
         // Includes the entire old huge translation on every relevant CPU/PCID.
         // No caller may change a subpage or release a frame before this ends.

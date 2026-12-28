@@ -181,7 +181,7 @@ pub(super) fn validate_root_frame(
     let Some(token) = frame_publication::observed_frame_token(slot, cpu, true) else {
         panic!("scheduler::bootstrap::initial_tasks: initial root lost saved frame publication");
     };
-    let Some(id) = crate::multitask::current_identity::read_dispatch(slot)
+    let Some(id) = crate::multitask::current_identity::read_task_dispatch(slot)
         .and_then(|p| p.task_id)
     else {
         panic!("scheduler::bootstrap::initial_tasks: initial root lost UID");

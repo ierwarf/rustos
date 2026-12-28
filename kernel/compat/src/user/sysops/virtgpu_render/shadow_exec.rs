@@ -111,7 +111,7 @@ impl RenderFile {
         };
         // Ensure the verified window is installed and `WINDOW_QUIESCENT` is
         // published for the current provider generation before `BO_SHARE`.
-        amdgpu_render::pump();
+        amdgpu_render::pump_wait();
         let extents_capacity = (bytes / wire::DVM_GPU_POOL_PAGE_BYTES)
             .min(wire::DVM_GPU_POOL_MAX_EXTENTS as u64) as usize
             * wire::DVM_GPU_POOL_EXTENT_BYTES;
@@ -125,13 +125,34 @@ impl RenderFile {
         args[0] = u64::from(handle);
         args[1] = bytes;
         let mut reply = self.rpc(wire::DVM_GPU_RPC_OP_BO_SHARE, args, &[], &mut response);
-        if matches!(reply, Err(DeviceSysopError::Errno(code)) if code == EAGAIN) {
-            amdgpu_render::pump();
+        for retry in 0..3 {
+            if !matches!(reply, Err(DeviceSysopError::Errno(code)) if code == EAGAIN) {
+                break;
+            }
+            if retry > 0 {
+                gpu_rpc::pause();
+            }
+            amdgpu_render::pump_wait();
             reply = self.rpc(wire::DVM_GPU_RPC_OP_BO_SHARE, args, &[], &mut response);
         }
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
+                if matches!(error, DeviceSysopError::Errno(code) if code == EAGAIN) {
+                    static COUNT: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                        nucleus_core::debug::write_debugcon_only_line(
+                            alloc::format!(
+                                "fuzz-oracle: BO_SHARE EAGAIN stage=rpc pool_ready={} gen={:?} has_window={}",
+                                gpu_rpc::pool_ready(),
+                                gpu_rpc::generation(),
+                                pool_lease::pool().window().is_some(),
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
                 refund(self);
                 return Err(error);
             }

@@ -73,6 +73,11 @@ pub(super) struct Record {
     detach: bool,
     turn: Option<Credential>,
 }
+impl Record {
+    pub(super) fn claimable_origin(&self) -> Option<Origin> {
+        Origin::of(self.handoff.phase)
+    }
+}
 pub(in crate::multitask::scheduler) struct Producer {
     slot: usize,
     key: Key,
@@ -163,16 +168,13 @@ impl Producer {
         let record = {
             let mut row = try_cell(slot)?.state.lock();
             let record = row.producer?;
-            let origin = Origin::of(record.handoff.phase)?;
-            if row.reset_seal.is_some()
+            let origin = record.claimable_origin()?;
+            if !row.is_deferred_claimable()
                 || record.key.task_id != task_id
                 || row.task_id != task_id
                 || row.generation != record.key.generation
                 || row.producer_nonce != record.key.nonce
                 || row.deferred != Some(record.reason)
-                || row.producing
-                || row.cleanup != CleanupState::Vacant
-                || row.kernel != KernelState::Vacant
             {
                 return None;
             }

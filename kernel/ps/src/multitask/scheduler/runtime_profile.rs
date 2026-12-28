@@ -289,7 +289,7 @@ fn report_long_blocked_tasks() {
         if age < LONG_BLOCKED_REPORT_TICKS || reported == LONG_BLOCKED_REPORT_LIMIT {
             continue;
         }
-        let task_id = current_identity::read_dispatch(slot)
+        let task_id = current_identity::read_task_dispatch(slot)
             .and_then(|publication| publication.task_id)
             .unwrap_or(0);
         crate::debug::record_milestone(
@@ -352,7 +352,7 @@ fn report_endpoint_receivers(endpoint: u64) {
             continue;
         }
         let owner = super::runqueue::owner(slot);
-        let task_id = current_identity::read_dispatch(slot)
+        let task_id = current_identity::read_task_dispatch(slot)
             .and_then(|publication| publication.task_id)
             .unwrap_or(0);
         crate::debug::record_milestone(
@@ -377,7 +377,7 @@ fn report_budget_exhaustion_detail(
 ) {
     let mut matched = None;
     for slot in crate::multitask::task_table::active_slots() {
-        let task_id = current_identity::read_dispatch(slot)
+        let task_id = current_identity::read_task_dispatch(slot)
             .and_then(|publication| publication.task_id);
         if task_id == Some(owner_task_id) {
             matched = Some(slot);

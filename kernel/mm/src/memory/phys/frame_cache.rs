@@ -25,19 +25,21 @@ use nucleus_core::util::lockdep::{LockClass, MAX_TRACKED_CPUS, TrackedSpinLock};
 use spin::Once;
 use x86_64::PhysAddr;
 
+use super::bitmap::FrameScanProfile;
 use super::{FixedRangeClaimError, FreeFrameError, Geometry, PAGE_SIZE, PhysAllocatorState};
 
 /// Per-CPU frame cache slots; one per tracked CPU.
 pub(super) const FRAME_CACHE_SLOTS: usize = MAX_TRACKED_CPUS;
 /// Hard capacity of one magazine; `cache_high` never exceeds it.
-const FRAME_CACHE_CAPACITY: usize = 128;
+/// Sized to match `memfd::STAGE_BATCH_FRAMES` (64) × `FRAME_CACHE_HIGH_FACTOR` (4)
+/// so a full 256 KiB staging batch refills and drains in a single central hold.
+const FRAME_CACHE_CAPACITY: usize = 256;
 /// Refill/spill batch bounds. Linux sizes `pcp->batch` at roughly one 1024th
-/// of the zone, capped near 256 KiB (64 pages) and then quartered, and keeps
-/// `high` a small multiple of it; this is the same shape scaled to this
-/// allocator: a batch amortizes one central-lock hold over `batch` frames,
-/// while `high` bounds how much memory idles in caches.
+/// of the zone, capped near 256 KiB (64 pages) and keeps `high` a small
+/// multiple of it; capping `batch` at 64 lets each central-lock hold satisfy
+/// one full 256 KiB staging batch while bounding idle memory per active CPU.
 const FRAME_CACHE_MIN_BATCH: usize = 4;
-const FRAME_CACHE_MAX_BATCH: usize = 32;
+const FRAME_CACHE_MAX_BATCH: usize = 64;
 const FRAME_CACHE_BATCH_DIVISOR: usize = 4096;
 const FRAME_CACHE_HIGH_FACTOR: usize = 4;
 /// Whole-cache drains an allocation attempts before it reports exhaustion.
@@ -164,22 +166,58 @@ enum AllocPass {
     NeedDrain,
 }
 
-/// The physical allocator: a central bitmap behind one lock, fronted by one
-/// bounded frame cache per CPU.
-///
-/// Lock order is `cache slot -> central`, and a thread holds at most one slot,
-/// so no path nests two slots. `free_total` = `central_free` + the slot
-/// counts, and that sum is what the watermark, the OOM watchdog and the
-/// pressure reads see. A frame moves central <-> cache only with both locks
-/// held, so the sum changes only by real allocation and release.
-pub(super) struct PhysPool {
+/// Number of disjoint physical-frame range arenas behind the per-CPU magazines.
+/// Each shard covers a contiguous 16 MiB-aligned span so 64-frame bitmap words
+/// and 2 MiB huge blocks never straddle a shard boundary.
+pub(super) const MAX_PHYS_SHARDS: usize = 8;
+pub(super) const PHYS_SHARD_ALIGN_FRAMES: usize = 4096;
+
+/// One cache-line-aligned central arena owning a disjoint physical frame span.
+#[repr(align(64))]
+pub(super) struct PhysShard {
     pub(super) state: CentralLock,
-    /// Published once, after the state is installed.
+    free_frames: AtomicUsize,
+    start_frame: AtomicUsize,
+    end_frame: AtomicUsize,
+    min_free: AtomicUsize,
+}
+
+impl PhysShard {
+    const fn new() -> Self {
+        Self {
+            state: TrackedSpinLock::new(PhysAllocatorState::new()),
+            free_frames: AtomicUsize::new(0),
+            start_frame: AtomicUsize::new(0),
+            end_frame: AtomicUsize::new(0),
+            min_free: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_locked<R>(&self, f: impl FnOnce(&mut PhysAllocatorState) -> R) -> R {
+        let mut state = self.state.lock();
+        let result = f(&mut state);
+        // ORDERING: Relaxed; advisory mirror, exact value re-read under lock.
+        self.free_frames.store(state.free_frames, Ordering::Relaxed);
+        result
+    }
+}
+
+/// The physical allocator: up to [`MAX_PHYS_SHARDS`] disjoint bitmap arenas,
+/// fronted by one bounded frame cache per CPU.
+///
+/// Lock order is `cache slot -> one shard`, and a thread holds at most one slot
+/// and at most one shard at a time, so neither slots nor shards ever nest.
+/// `free_total` = sum of shard free counts + the slot counts.
+pub(super) struct PhysPool {
+    shards: [PhysShard; MAX_PHYS_SHARDS],
+    shard_count: AtomicUsize,
+    shard_step: AtomicUsize,
+    /// Published once, after all shards are installed.
     geo: Once<Geometry>,
-    /// Mirror of `state.free_frames`, stored under the central lock.
-    central_free: AtomicUsize,
-    /// Mirror of `state.min_free_frames`, stored when the state is installed.
+    /// Sum of `shard.min_free_frames`, stored once at install.
     pub(super) min_free: AtomicUsize,
+    /// Sum of `shard.usable_frames`, stored once at install.
+    usable_frames: AtomicUsize,
     slots: [CacheSlot; FRAME_CACHE_SLOTS],
     refills: AtomicU64,
     spills: AtomicU64,
@@ -189,15 +227,27 @@ pub(super) struct PhysPool {
 impl PhysPool {
     pub(super) const fn new() -> Self {
         Self {
-            state: TrackedSpinLock::new(PhysAllocatorState::new()),
+            shards: [const { PhysShard::new() }; MAX_PHYS_SHARDS],
+            shard_count: AtomicUsize::new(0),
+            shard_step: AtomicUsize::new(0),
             geo: Once::new(),
-            central_free: AtomicUsize::new(0),
             min_free: AtomicUsize::new(0),
+            usable_frames: AtomicUsize::new(0),
             slots: [const { CacheSlot::new() }; FRAME_CACHE_SLOTS],
             refills: AtomicU64::new(0),
             spills: AtomicU64::new(0),
             drains: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn init_lock(
+        &self,
+    ) -> nucleus_core::util::lockdep::TrackedSpinGuard<
+        '_,
+        PhysAllocatorState,
+        { LockClass::PhysicalAllocator as u8 },
+    > {
+        self.shards[0].state.lock()
     }
 
     fn geometry(&self) -> Option<&Geometry> {
@@ -208,31 +258,172 @@ impl PhysPool {
         &self.slots[index % FRAME_CACHE_SLOTS]
     }
 
-    /// Publishes a fully built state. Callers hold the central lock.
+    #[inline]
+    fn active_shards(&self) -> usize {
+        // ORDERING: Relaxed; immutable after `geo.call_once` Release.
+        self.shard_count.load(Ordering::Relaxed).max(1)
+    }
+
+    #[inline]
+    fn shard_index(&self, global_frame: usize) -> usize {
+        let count = self.active_shards();
+        if count <= 1 {
+            return 0;
+        }
+        // ORDERING: Relaxed; immutable after `geo.call_once` Release.
+        let step = self.shard_step.load(Ordering::Relaxed);
+        (global_frame / step).min(count - 1)
+    }
+
+    /// Publishes a single-shard state (used by host tests). Caller holds shard 0's lock.
+    #[cfg(test)]
     pub(super) fn install_locked(
         &self,
         guard: &mut PhysAllocatorState,
         new_state: PhysAllocatorState,
     ) {
+        let geo = new_state.geo;
+        let free = new_state.free_frames;
+        let min_free = new_state.min_free_frames;
+        let usable = new_state.usable_frames;
+        let frames = new_state.geo.frame_count;
         *guard = new_state;
-        let geo = guard.geo;
-        // ORDERING: Relaxed; `Once::call_once` below releases both mirrors to
-        // every reader that can observe an initialized geometry.
-        self.central_free
-            .store(guard.free_frames, Ordering::Relaxed);
-        self.min_free
-            .store(guard.min_free_frames, Ordering::Relaxed);
+        self.shards[0].start_frame.store(0, Ordering::Relaxed);
+        self.shards[0].end_frame.store(frames, Ordering::Relaxed);
+        self.shards[0].free_frames.store(free, Ordering::Relaxed);
+        self.shards[0].min_free.store(min_free, Ordering::Relaxed);
+        self.shard_step.store(frames.max(1), Ordering::Relaxed);
+        self.shard_count.store(1, Ordering::Relaxed);
+        self.min_free.store(min_free, Ordering::Relaxed);
+        self.usable_frames.store(usable, Ordering::Relaxed);
         self.geo.call_once(|| geo);
     }
 
-    /// Runs `f` under the central lock and republishes the free-count mirror.
-    fn with_central<R>(&self, f: impl FnOnce(&mut PhysAllocatorState) -> R) -> R {
-        let mut state = self.state.lock();
-        let result = f(&mut state);
-        // ORDERING: Relaxed; advisory mirror, exact value re-read under lock.
-        self.central_free
-            .store(state.free_frames, Ordering::Relaxed);
-        result
+    /// Publishes all disjoint arena shards built during single-CPU boot init.
+    /// Caller holds shard 0's lock.
+    pub(super) fn install_shards_locked(
+        &self,
+        shard0_guard: &mut PhysAllocatorState,
+        global_geo: Geometry,
+        shard_step: usize,
+        mut states: [PhysAllocatorState; MAX_PHYS_SHARDS],
+        count: usize,
+    ) {
+        assert!((1..=MAX_PHYS_SHARDS).contains(&count));
+        let mut total_min_free = 0_usize;
+        let mut total_usable = 0_usize;
+        for s in 0..count {
+            let st = core::mem::replace(&mut states[s], PhysAllocatorState::new());
+            let start = st.frame_base;
+            let end = start + st.geo.frame_count;
+            let free = st.free_frames;
+            let min_free = st.min_free_frames;
+            let usable = st.usable_frames;
+            if s == 0 {
+                *shard0_guard = st;
+            } else {
+                *self.shards[s].state.lock() = st;
+            }
+            self.shards[s].start_frame.store(start, Ordering::Relaxed);
+            self.shards[s].end_frame.store(end, Ordering::Relaxed);
+            self.shards[s].free_frames.store(free, Ordering::Relaxed);
+            self.shards[s].min_free.store(min_free, Ordering::Relaxed);
+            total_min_free = total_min_free.saturating_add(min_free);
+            total_usable = total_usable.saturating_add(usable);
+        }
+        self.shard_step.store(shard_step.max(1), Ordering::Relaxed);
+        self.shard_count.store(count, Ordering::Relaxed);
+        // ORDERING: Relaxed; `Once::call_once` below releases all mirrors to
+        // every reader that can observe an initialized geometry.
+        self.min_free.store(total_min_free, Ordering::Relaxed);
+        self.usable_frames.store(total_usable, Ordering::Relaxed);
+        self.geo.call_once(|| global_geo);
+    }
+
+    pub(super) fn range_is_withheld_from_allocation(&self, phys_start: u64, byte_len: u64) -> bool {
+        let Some(geo) = self.geometry() else {
+            return false;
+        };
+        let Ok(start_frame) = usize::try_from(phys_start / PAGE_SIZE) else {
+            return false;
+        };
+        let Ok(pages) = usize::try_from(byte_len / PAGE_SIZE) else {
+            return false;
+        };
+        let end_frame = start_frame.saturating_add(pages);
+        let count = self.active_shards();
+        (start_frame..end_frame).all(|frame| {
+            if frame >= geo.frame_count || !geo.is_boot_usable(frame) {
+                return true;
+            }
+            let s = self.shard_index(frame).min(count - 1);
+            let shard = &self.shards[s];
+            let base = shard.start_frame.load(Ordering::Relaxed);
+            let local = frame - base;
+            let state = shard.state.lock();
+            state.is_used(local) && !state.geo.cached.get_acquire(local)
+        })
+    }
+
+    pub(super) fn range_overlaps_boot_usable(&self, phys_start: u64, byte_len: u64) -> bool {
+        let Some(geo) = self.geometry() else {
+            return false;
+        };
+        if byte_len == 0
+            || !phys_start.is_multiple_of(PAGE_SIZE)
+            || !byte_len.is_multiple_of(PAGE_SIZE)
+        {
+            return false;
+        }
+        let Some(end_phys) = phys_start.checked_add(byte_len) else {
+            return false;
+        };
+        let start_frame = (phys_start / PAGE_SIZE) as usize;
+        let end_frame = (end_phys / PAGE_SIZE) as usize;
+        geo.overlaps_boot_usable(start_frame, end_frame.min(geo.frame_count))
+    }
+
+    pub(super) fn boot_ram_top(&self) -> Option<u64> {
+        self.geometry()
+            .map(|geo| geo.frame_count as u64 * PAGE_SIZE)
+    }
+
+    pub(super) fn usable_bytes(&self) -> u64 {
+        // ORDERING: Relaxed; immutable after install.
+        self.usable_frames.load(Ordering::Relaxed) as u64 * PAGE_SIZE
+    }
+
+    pub(super) fn drain_scan_profiles(&self) -> [FrameScanProfile; 3] {
+        let mut merged = [FrameScanProfile::EMPTY; 3];
+        let count = self.active_shards();
+        for s in 0..count {
+            let Some(mut state) = self.shards[s].state.try_lock() else {
+                continue;
+            };
+            let local = core::mem::replace(&mut state.scan_profiles, [FrameScanProfile::EMPTY; 3]);
+            for (dst, src) in merged.iter_mut().zip(local) {
+                dst.scans = dst.scans.saturating_add(src.scans);
+                dst.distance_sum = dst.distance_sum.saturating_add(src.distance_sum);
+                dst.bitmap_words = dst.bitmap_words.saturating_add(src.bitmap_words);
+                dst.index_words = dst.index_words.saturating_add(src.index_words);
+                if src.max_distance >= dst.max_distance {
+                    dst.max_distance = src.max_distance;
+                    dst.sample_pages = src.sample_pages;
+                    dst.sample_free = src.sample_free;
+                    dst.sample_bitmap_words = src.sample_bitmap_words;
+                    dst.sample_index_words = src.sample_index_words;
+                }
+            }
+        }
+        merged
+    }
+
+    fn central_free_total(&self) -> usize {
+        let count = self.active_shards();
+        // ORDERING: Relaxed; advisory per-shard mirrors.
+        (0..count)
+            .map(|s| self.shards[s].free_frames.load(Ordering::Relaxed))
+            .sum()
     }
 
     fn cached_elsewhere(&self, own_slot: usize) -> usize {
@@ -263,14 +454,11 @@ impl PhysPool {
     /// a concurrent central<->cache move can make it read high by at most one
     /// batch because the two mirrors are stored one after the other.
     pub(super) fn free_total(&self) -> usize {
-        // ORDERING: Relaxed; advisory mirror.
-        self.central_free.load(Ordering::Relaxed) + self.cached_total()
+        self.central_free_total() + self.cached_total()
     }
 
     pub(super) fn central_free_advisory(&self) -> usize {
-        // ORDERING: Relaxed; advisory mirror used to skip remote cache-count
-        // reads on steady-state single-frame frees when central RAM is ample.
-        self.central_free.load(Ordering::Relaxed)
+        self.central_free_total()
     }
 
     #[cfg(test)]
@@ -361,12 +549,8 @@ impl PhysPool {
         let slot = self.slot(slot_index);
         let mut cache = slot.cache.lock();
 
-        // Stage 1: serve from this CPU's cache without touching the central
-        // lock. A user request may use a cached frame only while the free
-        // memory it can see leaves the reserve intact even if every other CPU
-        // makes the same decision concurrently (`FRAME_CACHE_SLOTS * high`
-        // frames of slack); closer to the reserve the exact locked path below
-        // decides.
+        let count = self.active_shards();
+        let home = slot_index % count;
         if cache.len > 0 {
             let reserve = if user {
                 // ORDERING: Relaxed; immutable after install.
@@ -374,106 +558,155 @@ impl PhysPool {
             } else {
                 0
             };
-            // ORDERING: Relaxed; a stale mirror can only be conservative or
-            // off by a batch, which the slack above covers.
-            let central = self.central_free.load(Ordering::Relaxed);
-            while *filled < out.len() && cache.len > 0 && central + cache.len > reserve {
-                let injected = should_fail();
-                if injected {
-                    crate::debug::warn!(memory, "fault injection: alloc.frame failed");
-                    slot.publish_count(&cache);
+            // Check the local home shard first (single L1 read) before summing
+            // all shards when central RAM is tight.
+            let central_ok = !user || {
+                let home_free = self.shards[home].free_frames.load(Ordering::Relaxed);
+                home_free + cache.len > reserve || self.central_free_total() + cache.len > reserve
+            };
+            if central_ok {
+                while *filled < out.len() && cache.len > 0 {
+                    let injected = should_fail();
+                    if injected {
+                        crate::debug::warn!(memory, "fault injection: alloc.frame failed");
+                        slot.publish_count(&cache);
+                        return AllocPass::Done;
+                    }
+                    let Some(frame) = cache.pop() else { break };
+                    geo.cached.clear(frame);
+                    out[*filled] = PhysAddr::new(frame as u64 * PAGE_SIZE);
+                    *filled += 1;
+                }
+                slot.publish_count(&cache);
+                if *filled == out.len() {
                     return AllocPass::Done;
                 }
-                let Some(frame) = cache.pop() else { break };
-                geo.cached.clear(frame);
-                out[*filled] = PhysAddr::new(frame as u64 * PAGE_SIZE);
-                *filled += 1;
-            }
-            slot.publish_count(&cache);
-            if *filled == out.len() {
-                return AllocPass::Done;
             }
         }
 
-        // Stage 2: the central allocator, under slot -> central order.
-        let mut state = self.state.lock();
-        let need = out.len() - *filled;
-        // Most refills have ample central memory. Do not pull every CPU's
-        // cache-count line into this CPU merely to prove a request already
-        // fits without those frames. Only a tight user watermark needs the
-        // advisory remote counts; kernel allocations have no watermark.
-        let cached = if user
-            && state.free_frames.saturating_add(cache.len)
-                < state.min_free_frames.saturating_add(need)
-        {
-            cache.len + self.cached_elsewhere(slot_index)
-        } else {
-            cache.len
-        };
+        // Stage 2: walk shards starting at `home` (`slot -> one shard` order).
+        // Steady state satisfies and refills on `step == 0` with zero cross-CPU
+        // central-lock contention.
         let faulted = core::cell::Cell::new(false);
-        let mut gate = || {
-            let hit = should_fail();
-            if hit {
-                faulted.set(true);
+        let mut refilled = false;
+        let mut user_denied = false;
+        for step in 0..count {
+            let s = (home + step) % count;
+            let shard = &self.shards[s];
+            let mut state = shard.state.lock();
+            if *filled < out.len() && !faulted.get() {
+                let need = out.len() - *filled;
+                let cached_here = if count == 1 {
+                    if user
+                        && state.free_frames.saturating_add(cache.len)
+                            < state.min_free_frames.saturating_add(need)
+                    {
+                        cache.len + self.cached_elsewhere(slot_index)
+                    } else {
+                        cache.len
+                    }
+                } else {
+                    0
+                };
+                let range = *filled..out.len();
+                let mut gate = || {
+                    let hit = should_fail();
+                    if hit {
+                        faulted.set(true);
+                    }
+                    hit
+                };
+                let from_central = if user {
+                    state.alloc_user_frames_locked(
+                        &mut out[range],
+                        cached_here,
+                        &mut gate,
+                        || {
+                            if step + 1 == count {
+                                user_denied = true;
+                            }
+                        },
+                    )
+                } else {
+                    state.alloc_frames_locked_with_fault_gate(&mut out[range], &mut gate)
+                };
+                *filled += from_central;
             }
-            hit
-        };
-        let range = *filled..out.len();
-        let admissible = if user {
-            (state.free_frames + cached).saturating_sub(state.min_free_frames)
-        } else {
-            usize::MAX
-        };
-        let serve = need.min(admissible);
-        let from_central = if user {
-            state.alloc_user_frames_locked(&mut out[range.clone()], cached, &mut gate, || {
-                kind.record_user_denial(|| {
-                    super::USER_WATERMARK_DENIALS.fetch_add(1, Ordering::Relaxed);
-                });
-            })
-        } else {
-            state.alloc_frames_locked_with_fault_gate(&mut out[range.clone()], &mut gate)
-        };
-        *filled += from_central;
-        let mut served = from_central;
-        // The central set ran dry below the admissible count: this CPU's own
-        // cache still holds frames the watermark already admitted.
-        while !faulted.get() && served < serve && cache.len > 0 {
-            if gate() {
+            if *filled == out.len() && !faulted.get() && !refilled {
+                let room = geo.cache_high.saturating_sub(cache.len);
+                let want = geo.cache_batch.min(room);
+                if want == 0 {
+                    refilled = true;
+                } else if state.free_frames > state.min_free_frames + 2 * geo.cache_batch {
+                    let start = cache.len;
+                    let taken =
+                        state.take_frames_for_cache_locked(&mut cache.frames[start..start + want]);
+                    cache.len += taken;
+                    if taken != 0 {
+                        // ORDERING: Relaxed; diagnostics.
+                        self.refills.fetch_add(1, Ordering::Relaxed);
+                        refilled = true;
+                    }
+                }
+            }
+            // central -> cache: raise the cache count first, then lower the
+            // shard mirror, so the free total never reads low.
+            slot.publish_count(&cache);
+            // ORDERING: Relaxed; advisory mirror.
+            shard.free_frames.store(state.free_frames, Ordering::Relaxed);
+            drop(state);
+            if *filled == out.len() && (refilled || faulted.get()) {
+                break;
+            }
+        }
+        // Fallback: if central shards are right at their reserves, spend this
+        // CPU's own cached frames (already outside every shard's `free_frames`).
+        let mut drained_own_cache = false;
+        while !faulted.get() && *filled < out.len() && cache.len > 0 {
+            if user && self.central_free_total() + cache.len <= self.min_free.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            if should_fail() {
+                faulted.set(true);
                 break;
             }
             let Some(frame) = cache.pop() else { break };
             geo.cached.clear(frame);
             out[*filled] = PhysAddr::new(frame as u64 * PAGE_SIZE);
             *filled += 1;
-            served += 1;
+            drained_own_cache = true;
         }
-        let satisfied = *filled == out.len();
-        let short_on_cached_elsewhere = !faulted.get() && served < serve;
-        let need_zero_drain =
-            drain_zero && !faulted.get() && !satisfied && super::zero_pool_len() > 0;
-
-        // Refill, only when memory is comfortably above the reserve so the
-        // caches never hoard the last frames.
-        if satisfied && !faulted.get() {
-            let room = geo.cache_high.saturating_sub(cache.len);
-            let want = geo.cache_batch.min(room);
-            if want != 0 && state.free_frames > state.min_free_frames + 2 * geo.cache_batch {
-                let start = cache.len;
-                let taken = state.take_frames_for_cache_locked(&mut cache.frames[start..start + want]);
-                cache.len += taken;
-                if taken != 0 {
-                    // ORDERING: Relaxed; diagnostics.
-                    self.refills.fetch_add(1, Ordering::Relaxed);
-                }
+        if drained_own_cache {
+            slot.publish_count(&cache);
+        }
+        if *filled < out.len() && !faulted.get() && user_denied {
+            let need = out.len() - *filled;
+            let total_free = self.central_free_total() + cache.len + self.cached_elsewhere(slot_index);
+            let min_free = self.min_free.load(Ordering::Relaxed);
+            if total_free < min_free.saturating_add(need) {
+                kind.record_user_denial(|| {
+                    super::USER_WATERMARK_DENIALS.fetch_add(1, Ordering::Relaxed);
+                });
             }
         }
-        // central -> cache: raise the cache count first, then lower the
-        // central mirror, so the free total never reads low.
-        slot.publish_count(&cache);
-        // ORDERING: Relaxed; advisory mirror.
-        self.central_free
-            .store(state.free_frames, Ordering::Relaxed);
+        let satisfied = *filled == out.len();
+        let short_on_cached_elsewhere = if !faulted.get() && !satisfied {
+            if !user {
+                self.cached_elsewhere(slot_index) > 0
+            } else {
+                let need = out.len() - *filled;
+                let elsewhere = self.cached_elsewhere(slot_index);
+                let total_free = self.central_free_total() + cache.len + elsewhere;
+                elsewhere > 0 && total_free > self.min_free.load(Ordering::Relaxed)
+                    && (total_free.saturating_sub(self.min_free.load(Ordering::Relaxed)) > 0)
+                    && need > 0
+            }
+        } else {
+            false
+        };
+        let need_zero_drain =
+            drain_zero && !faulted.get() && !satisfied && super::zero_pool_len() > 0;
         if short_on_cached_elsewhere || need_zero_drain {
             AllocPass::NeedDrain
         } else {
@@ -481,7 +714,35 @@ impl PhysPool {
         }
     }
 
-    /// Moves a whole slot's cache back to the central bitmap.
+    fn return_frames_to_shards(&self, preferred_home: usize, frames: &[usize]) {
+        let count = self.active_shards();
+        if count == 1 {
+            let shard = &self.shards[0];
+            shard.with_locked(|state| {
+                for &frame in frames {
+                    state.return_to_central_locked(frame);
+                }
+            });
+            return;
+        }
+        for step in 0..count {
+            let s = (preferred_home + step) % count;
+            if !frames.iter().any(|&f| self.shard_index(f) == s) {
+                continue;
+            }
+            let shard = &self.shards[s];
+            let base = shard.start_frame.load(Ordering::Relaxed);
+            shard.with_locked(|state| {
+                for &frame in frames {
+                    if self.shard_index(frame) == s {
+                        state.return_to_central_locked(frame - base);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Moves a whole slot's cache back to the owning shard bitmaps.
     pub(super) fn drain_slot(&self, slot_index: usize) {
         if self.geometry().is_none() { return; }
         let slot = self.slot(slot_index);
@@ -493,20 +754,21 @@ impl PhysPool {
         if cache.len == 0 {
             return;
         }
-        let mut state = self.state.lock();
+        let mut popped = [0usize; FRAME_CACHE_CAPACITY];
+        let mut n = 0;
         while let Some(frame) = cache.pop() {
-            state.return_to_central_locked(frame);
+            popped[n] = frame;
+            n += 1;
         }
-        // cache -> central: raise the central mirror first.
-        // ORDERING: Relaxed; advisory mirror.
-        self.central_free
-            .store(state.free_frames, Ordering::Relaxed);
+        let home = slot_index % self.active_shards();
+        // cache -> central: raise shard mirrors before lowering cache count.
+        self.return_frames_to_shards(home, &popped[..n]);
         slot.publish_count(&cache);
         // ORDERING: Relaxed; diagnostics.
         self.drains.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Returns every cached frame to the central bitmap, one slot at a time.
+    /// Returns every cached frame to its owning shard bitmap, one slot at a time.
     pub(super) fn drain_all(&self) {
         for index in 0..FRAME_CACHE_SLOTS {
             self.drain_slot(index);
@@ -526,16 +788,33 @@ impl PhysPool {
             }
             return frames.len();
         };
-        // A bulk release (address-space teardown) is cheaper as one central
-        // hold than as a stream of cache spills.
+        // A bulk release (address-space teardown / large memfd) bypasses the
+        // per-CPU magazine and hits each owning shard directly in one lock hold.
         if frames.len() >= geo.cache_high {
-            return self.with_central(|state| state.free_frames_locked(frames, failures));
+            let max_frames = geo.frame_count;
+            let shard_of = |phys: PhysAddr| {
+                let frame = (phys.as_u64() / PAGE_SIZE) as usize;
+                if frame < max_frames {
+                    self.shard_index(frame)
+                } else {
+                    0
+                }
+            };
+            let mut failed = 0;
+            for run in frames.chunk_by(|&a, &b| shard_of(a) == shard_of(b)) {
+                let s = shard_of(run[0]);
+                let f = self.shards[s].with_locked(|state| {
+                    state.free_frames_locked(run, failures.get_mut(failed..).unwrap_or(&mut []))
+                });
+                failed += f;
+            }
+            return failed;
         }
         let slot = self.slot(slot_index);
         let mut cache = slot.cache.lock();
         let mut failed = 0;
         for &phys in frames {
-            if let Err(err) = self.release_to_cache(geo, slot, &mut cache, phys) {
+            if let Err(err) = self.release_to_cache(slot_index, geo, slot, &mut cache, phys) {
                 if let Some(entry) = failures.get_mut(failed) {
                     *entry = (phys, err);
                 }
@@ -548,6 +827,7 @@ impl PhysPool {
 
     fn release_to_cache(
         &self,
+        slot_index: usize,
         geo: &Geometry,
         slot: &CacheSlot,
         cache: &mut FrameCache,
@@ -564,45 +844,51 @@ impl PhysPool {
             return Err(FreeFrameError::AlreadyFree);
         }
         if cache.len >= geo.cache_high {
-            self.spill(geo, slot, cache);
+            self.spill(slot_index, geo, slot, cache);
         }
         cache.push(frame);
         Ok(())
     }
 
-    /// Returns the newest `batch` frames of a full cache to the central set.
-    fn spill(&self, geo: &Geometry, slot: &CacheSlot, cache: &mut FrameCache) {
-        let mut state = self.state.lock();
-        for _ in 0..geo.cache_batch {
+    /// Returns the newest `batch` frames of a full cache to their owning shards.
+    fn spill(&self, slot_index: usize, geo: &Geometry, slot: &CacheSlot, cache: &mut FrameCache) {
+        let mut popped = [0usize; FRAME_CACHE_MAX_BATCH];
+        let mut n = 0;
+        for _ in 0..geo.cache_batch.min(popped.len()) {
             let Some(frame) = cache.pop() else { break };
-            state.return_to_central_locked(frame);
+            popped[n] = frame;
+            n += 1;
         }
-        // ORDERING: Relaxed; advisory mirror (cache -> central: central first).
-        self.central_free
-            .store(state.free_frames, Ordering::Relaxed);
+        let home = slot_index % self.active_shards();
+        // cache -> central: shard mirrors update before lowering cache count.
+        self.return_frames_to_shards(home, &popped[..n]);
         slot.publish_count(cache);
         // ORDERING: Relaxed; diagnostics.
         self.spills.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn try_alloc_anon_folio(&self) -> Option<PhysAddr> {
-        let mut state = self.state.try_lock()?;
+    pub(super) fn try_alloc_anon_folio(&self, slot_index: usize) -> Option<PhysAddr> {
+        let s = slot_index % self.active_shards();
+        let shard = &self.shards[s];
+        let mut state = shard.state.try_lock()?;
         let head = state.try_alloc_anon_folio_locked()?;
         // ORDERING: Relaxed mirrors the exact count committed under the lock.
-        self.central_free.store(state.free_frames, Ordering::Relaxed);
+        shard.free_frames.store(state.free_frames, Ordering::Relaxed);
         Some(head)
     }
 
-    pub(super) fn try_alloc_anon_huge_frame(&self) -> Option<PhysAddr> {
-        let mut state = self.state.try_lock()?;
+    pub(super) fn try_alloc_anon_huge_frame(&self, slot_index: usize) -> Option<PhysAddr> {
+        let s = slot_index % self.active_shards();
+        let shard = &self.shards[s];
+        let mut state = shard.state.try_lock()?;
         let head = state.try_alloc_anon_huge_frame_locked()?;
         // ORDERING: Relaxed mirrors the exact count committed under the lock.
-        self.central_free.store(state.free_frames, Ordering::Relaxed);
+        shard.free_frames.store(state.free_frames, Ordering::Relaxed);
         Some(head)
     }
 
-    /// Returns a 2 MiB contiguous block directly to the central bitmap in one
-    /// lock hold, bypassing per-CPU magazines so contiguous runs stay intact.
+    /// Returns a 2 MiB contiguous block directly to its owning shard bitmap in
+    /// one lock hold, bypassing per-CPU magazines so contiguous runs stay intact.
     pub(super) fn release_huge_block(&self, head: PhysAddr) {
         assert!(
             self.geometry().is_some(),
@@ -615,7 +901,8 @@ impl PhysPool {
                     .is_multiple_of(super::ANON_HUGE_PAGE_COUNT as u64 * PAGE_SIZE),
             "misaligned 2 MiB block release"
         );
-        self.with_central(|state| {
+        let s = self.shard_index((head.as_u64() / PAGE_SIZE) as usize);
+        self.shards[s].with_locked(|state| {
             let mut batch = [PhysAddr::new(0); 32];
             let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 4];
             let mut done = 0;
@@ -640,11 +927,16 @@ impl PhysPool {
             let mut out = [PhysAddr::new(0)];
             return (self.alloc_frames(slot, &mut out, false, || false) == 1).then_some(out[0]);
         }
+        let count = self.active_shards();
+        let home = slot % count;
         for round in 0..=FRAME_CACHE_DRAIN_ROUNDS {
-            if let Some(found) =
-                self.with_central(|state| state.alloc_contiguous_locked(page_count))
-            {
-                return Some(found);
+            for step in 0..count {
+                let s = (home + step) % count;
+                if let Some(found) =
+                    self.shards[s].with_locked(|state| state.alloc_contiguous_locked(page_count))
+                {
+                    return Some(found);
+                }
             }
             // Cached and pre-zeroed frames fragment the central set and are
             // free memory a contiguous run may need.
@@ -664,17 +956,63 @@ impl PhysPool {
         phys_start: u64,
         byte_len: u64,
     ) -> Result<(), FixedRangeClaimError> {
+        let Some(geo) = self.geometry() else {
+            return Err(FixedRangeClaimError::NotInitialized);
+        };
+        if byte_len == 0
+            || !phys_start.is_multiple_of(PAGE_SIZE)
+            || !byte_len.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(FixedRangeClaimError::InvalidRange);
+        }
+        let Some(phys_end) = phys_start.checked_add(byte_len) else {
+            return Err(FixedRangeClaimError::InvalidRange);
+        };
+        let allocator_end = (geo.frame_count as u64).checked_mul(PAGE_SIZE);
+        if allocator_end.is_none_or(|end| phys_end > end) {
+            return Err(FixedRangeClaimError::OutsideUsableMemory);
+        }
+        let start_shard = self.shard_index((phys_start / PAGE_SIZE) as usize);
+        let end_shard = self.shard_index(((phys_end - PAGE_SIZE) / PAGE_SIZE) as usize);
         for round in 0..=FRAME_CACHE_DRAIN_ROUNDS {
-            let claimed =
-                self.with_central(|state| state.claim_fixed_range_locked(phys_start, byte_len));
-            if claimed != Err(FixedRangeClaimError::AlreadyOwned)
+            let mut claimed_slices = [(0usize, 0u64, 0u64); MAX_PHYS_SHARDS];
+            let mut claimed_count = 0usize;
+            let mut outcome = Ok(());
+            for s in start_shard..=end_shard {
+                let s_start = self.shards[s].start_frame.load(Ordering::Relaxed) as u64 * PAGE_SIZE;
+                let s_end = self.shards[s].end_frame.load(Ordering::Relaxed) as u64 * PAGE_SIZE;
+                let sub_start = phys_start.max(s_start);
+                let sub_end = phys_end.min(s_end);
+                if sub_end <= sub_start {
+                    continue;
+                }
+                let sub_len = sub_end - sub_start;
+                let res = self.shards[s]
+                    .with_locked(|state| state.claim_fixed_range_locked(sub_start, sub_len));
+                match res {
+                    Ok(()) => {
+                        claimed_slices[claimed_count] = (s, sub_start, sub_len);
+                        claimed_count += 1;
+                    }
+                    Err(err) => {
+                        outcome = Err(err);
+                        break;
+                    }
+                }
+            }
+            if outcome.is_ok() {
+                return Ok(());
+            }
+            for &(s, sub_start, sub_len) in &claimed_slices[..claimed_count] {
+                self.shards[s]
+                    .with_locked(|state| state.release_claimed_range_locked(sub_start, sub_len));
+            }
+            if outcome != Err(FixedRangeClaimError::AlreadyOwned)
                 || round == FRAME_CACHE_DRAIN_ROUNDS
                 || (self.cached_total() == 0 && super::zero_pool_len() == 0)
             {
-                return claimed;
+                return outcome;
             }
-            // Cached or pre-zeroed frames read as used; they are free, so
-            // release them and look again before declaring the range owned.
             self.drain_all();
             super::drain_zero_pool();
         }
@@ -696,6 +1034,7 @@ mod tests {
         let storage: &'static mut [u64] =
             alloc::boxed::Box::leak(alloc::vec![0_u64; words * 2].into_boxed_slice());
         let (used, cached) = storage.split_at_mut(words);
+        used.fill(u64::MAX);
         let cached_view = BitmapView::from_raw(cached.as_mut_ptr(), words);
         let mut state = test_state(used, frames, 0);
         state.geo.cached = cached_view;
@@ -704,7 +1043,7 @@ mod tests {
         state.min_free_frames = min_free;
         let pool: &'static PhysPool =
             alloc::boxed::Box::leak(alloc::boxed::Box::new(PhysPool::new()));
-        let mut guard = pool.state.lock();
+        let mut guard = pool.shards[0].state.lock();
         pool.install_locked(&mut guard, state);
         drop(guard);
         pool
@@ -729,12 +1068,102 @@ mod tests {
         pool.drain_all();
         assert_eq!(pool.cached_total(), 0);
         assert_eq!(pool.free_total(), frames);
-        let state = pool.state.lock();
+        let state = pool.shards[0].state.lock();
         assert_eq!(state.free_frames, frames);
         assert_index_matches_bitmap(&state);
         for frame in 0..frames {
             assert!(!state.is_used(frame), "frame {frame} leaked in used bitmap");
             assert!(!state.geo.cached.get(frame), "frame {frame} stuck cached");
+        }
+    }
+
+    #[test]
+    fn sharded_pool_allocates_spills_claims_and_releases_across_shards() {
+        const SHARDS: usize = 4;
+        const STEP: usize = PHYS_SHARD_ALIGN_FRAMES;
+        const TOTAL_FRAMES: usize = SHARDS * STEP;
+        let words = TOTAL_FRAMES / BITS_PER_WORD;
+        let storage: &'static mut [u64] =
+            alloc::boxed::Box::leak(alloc::vec![0_u64; words * 2].into_boxed_slice());
+        let (used, cached) = storage.split_at_mut(words);
+        used.fill(u64::MAX);
+        let mut global_geo = Geometry::new();
+        global_geo.frame_count = TOTAL_FRAMES;
+        global_geo.used = BitmapView::from_raw(used.as_mut_ptr(), words);
+        global_geo.cached = BitmapView::from_raw(cached.as_mut_ptr(), words);
+        global_geo.usable_range_count = 1;
+        global_geo.usable_ranges[0] = super::super::bitmap::UsableFrameRange {
+            start_frame: 0,
+            page_count: TOTAL_FRAMES,
+        };
+        global_geo.cache_batch = 16;
+        global_geo.cache_high = 64;
+
+        let mut states: [PhysAllocatorState; MAX_PHYS_SHARDS] =
+            [const { PhysAllocatorState::new() }; MAX_PHYS_SHARDS];
+        for s in 0..SHARDS {
+            let s_start = s * STEP;
+            let s_words = STEP / BITS_PER_WORD;
+            let st = &mut states[s];
+            st.frame_base = s_start;
+            st.geo.frame_count = STEP;
+            st.geo.used = BitmapView::from_raw(unsafe { used.as_mut_ptr().add(s_start / BITS_PER_WORD) }, s_words);
+            st.geo.cached = BitmapView::from_raw(unsafe { cached.as_mut_ptr().add(s_start / BITS_PER_WORD) }, s_words);
+            st.geo.usable_range_count = 1;
+            st.geo.usable_ranges[0] = super::super::bitmap::UsableFrameRange {
+                start_frame: 0,
+                page_count: STEP,
+            };
+            st.geo.cache_batch = 16;
+            st.geo.cache_high = 64;
+            let idx_words = super::super::free_word_index::FreeRunIndex::backing_words(s_words).unwrap();
+            let idx_buf = alloc::boxed::Box::leak(alloc::vec![0_u64; idx_words].into_boxed_slice());
+            st.free_words = unsafe { super::super::free_word_index::FreeRunIndex::from_raw(idx_buf.as_mut_ptr(), s_words) };
+            st.mark_range_free(0, STEP);
+            st.usable_frames = STEP;
+            st.free_frames = STEP;
+            st.min_free_frames = 32;
+            st.initialized = true;
+        }
+        let pool: &'static PhysPool =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(PhysPool::new()));
+        let mut guard = pool.init_lock();
+        pool.install_shards_locked(&mut guard, global_geo, STEP, states, SHARDS);
+        drop(guard);
+
+        // Concurrent-CPU home-shard allocation distributes frames across shards.
+        let mut a = [PhysAddr::new(0); 80];
+        let mut b = [PhysAddr::new(0); 80];
+        assert_eq!(pool.alloc_frames(0, &mut a, true, || false), 80);
+        assert_eq!(pool.alloc_frames(1, &mut b, true, || false), 80);
+        assert_eq!(pool.shard_index((a[0].as_u64() / PAGE_SIZE) as usize), 0);
+        assert_eq!(pool.shard_index((b[0].as_u64() / PAGE_SIZE) as usize), 1);
+
+        // Cross-shard fixed claim spanning shards 1 and 2 (disjoint from a/b)
+        // succeeds, and rollback on AlreadyOwned preserves free_total.
+        let cross_start = (2 * STEP - 4) as u64 * PAGE_SIZE;
+        let cross_len = 8 * PAGE_SIZE;
+        assert_eq!(pool.claim_fixed_range(cross_start, cross_len), Ok(()));
+        assert_eq!(
+            pool.claim_fixed_range(cross_start - 2 * PAGE_SIZE, cross_len),
+            Err(FixedRangeClaimError::AlreadyOwned)
+        );
+        // Release cross-shard frames via bulk bypass (>= cache_high).
+        let mut bulk: alloc::vec::Vec<PhysAddr> = a.into_iter().chain(b).collect();
+        for i in 0..8 {
+            bulk.push(PhysAddr::new(cross_start + i * PAGE_SIZE));
+        }
+        let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 4];
+        assert_eq!(pool.release_frames(2, &bulk, &mut failures), 0);
+        assert_eq!(pool.release_frames(3, &[bulk[0]], &mut failures), 1);
+        assert_eq!(failures[0].1, FreeFrameError::AlreadyFree);
+
+        pool.drain_all();
+        assert_eq!(pool.free_total(), TOTAL_FRAMES);
+        for s in 0..SHARDS {
+            let st = pool.shards[s].state.lock();
+            assert_eq!(st.free_frames, STEP);
+            assert_index_matches_bitmap(&st);
         }
     }
 
@@ -752,7 +1181,7 @@ mod tests {
         assert_eq!(pool.free_total(), 63);
         assert!(geo.used.get(1) && geo.cached.get(1));
         assert!(!geo.used.get(2) && geo.cached.get(2));
-        assert_index_matches_bitmap(&pool.state.lock());
+        assert_index_matches_bitmap(&pool.shards[0].state.lock());
 
         // Only the existing claim owner clears the bit. The deferred frame
         // remains available to ordinary allocation and the pool conserves it.
@@ -997,7 +1426,7 @@ mod tests {
             .expect("cached frames must be reclaimed");
         assert_ne!(run.as_u64(), held.as_u64());
         assert_eq!(pool.free_total(), 0);
-        assert_index_matches_bitmap(&pool.state.lock());
+        assert_index_matches_bitmap(&pool.shards[0].state.lock());
         for offset in 0..63 {
             free_one(pool, 0, PhysAddr::new(run.as_u64() + offset * PAGE_SIZE)).unwrap();
         }

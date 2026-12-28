@@ -169,14 +169,14 @@ impl ProcessAddressSpace {
                 Vec::new()
             }
         };
-        let leaves = scan_present_user_leaves_inner(
+        let leaves = scan_present_user_leaves_with_pt(
             self.root_phys(),
             start.as_u64(),
             range_end,
             page_count,
             &direct_huge,
             read_user_table_entry,
-            read_user_leaf_entry,
+            scan_pt_present_entries,
             |leaf, flags| {
                 validate_user_unmap_leaf(
                     leaf,
@@ -581,6 +581,56 @@ fn read_user_leaf_entry(pt_phys: PhysAddr, index: usize) -> PageTableEntry {
     pt[index].clone()
 }
 
+fn scan_pt_present_entries(
+    pt_phys: PhysAddr,
+    start_p1: usize,
+    end_p1: usize,
+    on_entry: &mut dyn FnMut(usize, PageTableEntry) -> Result<(), AddressSpaceError>,
+) -> Result<(), AddressSpaceError> {
+    const _: () = assert!(core::mem::size_of::<PageTableEntry>() == core::mem::size_of::<u64>());
+    const _: () = assert!(core::mem::align_of::<PageTableEntry>() == core::mem::align_of::<u64>());
+    // SAFETY: the scanner admitted a present non-huge user table, and the
+    // serialized owner keeps it alive throughout preflight.
+    let pt = unsafe { kernel_vm::phys_to_table_ref(pt_phys) };
+    // SAFETY: size and alignment of `PageTableEntry` match `AtomicU64` (8 B),
+    // and we only perform read-only relaxed loads across the 512-entry page.
+    let words = unsafe {
+        core::slice::from_raw_parts(
+            &pt[0] as *const PageTableEntry as *const AtomicU64,
+            ENTRIES_PER_TABLE,
+        )
+    };
+    let mut p1 = start_p1;
+    while p1 < end_p1 {
+        if p1 & 7 == 0 && p1 + 8 <= end_p1 {
+            let any = words[p1].load(Ordering::Relaxed)
+                | words[p1 + 1].load(Ordering::Relaxed)
+                | words[p1 + 2].load(Ordering::Relaxed)
+                | words[p1 + 3].load(Ordering::Relaxed)
+                | words[p1 + 4].load(Ordering::Relaxed)
+                | words[p1 + 5].load(Ordering::Relaxed)
+                | words[p1 + 6].load(Ordering::Relaxed)
+                | words[p1 + 7].load(Ordering::Relaxed);
+            if any == 0 {
+                p1 += 8;
+                continue;
+            }
+            for idx in p1..p1 + 8 {
+                if words[idx].load(Ordering::Relaxed) != 0 {
+                    on_entry(idx, pt[idx].clone())?;
+                }
+            }
+            p1 += 8;
+            continue;
+        }
+        if words[p1].load(Ordering::Relaxed) != 0 {
+            on_entry(p1, pt[p1].clone())?;
+        }
+        p1 += 1;
+    }
+    Ok(())
+}
+
 pub(super) fn scan_present_user_leaves_in_range(
     root_phys: PhysAddr,
     start: u64,
@@ -608,8 +658,43 @@ fn scan_present_user_leaves_inner(
     end: u64,
     maximum_count: usize,
     skip_huge: &[huge::DirectHugeUnmap],
-    mut read_table: impl FnMut(PhysAddr, usize) -> Result<Option<PhysAddr>, AddressSpaceError>,
+    read_table: impl FnMut(PhysAddr, usize) -> Result<Option<PhysAddr>, AddressSpaceError>,
     mut read_leaf: impl FnMut(PhysAddr, usize) -> PageTableEntry,
+    validate_leaf: impl FnMut(PagerFaultLeaf, PageTableFlags) -> Result<(), AddressSpaceError>,
+) -> Result<Vec<PagerFaultLeaf>, AddressSpaceError> {
+    scan_present_user_leaves_with_pt(
+        root_phys,
+        start,
+        end,
+        maximum_count,
+        skip_huge,
+        read_table,
+        |pt_phys, start_p1, end_p1, on_entry| {
+            for p1 in start_p1..end_p1 {
+                let entry = read_leaf(pt_phys, p1);
+                if !entry.is_unused() {
+                    on_entry(p1, entry)?;
+                }
+            }
+            Ok(())
+        },
+        validate_leaf,
+    )
+}
+
+fn scan_present_user_leaves_with_pt(
+    root_phys: PhysAddr,
+    start: u64,
+    end: u64,
+    maximum_count: usize,
+    skip_huge: &[huge::DirectHugeUnmap],
+    mut read_table: impl FnMut(PhysAddr, usize) -> Result<Option<PhysAddr>, AddressSpaceError>,
+    mut scan_pt: impl FnMut(
+        PhysAddr,
+        usize,
+        usize,
+        &mut dyn FnMut(usize, PageTableEntry) -> Result<(), AddressSpaceError>,
+    ) -> Result<(), AddressSpaceError>,
     mut validate_leaf: impl FnMut(PagerFaultLeaf, PageTableFlags) -> Result<(), AddressSpaceError>,
 ) -> Result<Vec<PagerFaultLeaf>, AddressSpaceError> {
     let mut leaves = Vec::new();
@@ -656,44 +741,40 @@ fn scan_present_user_leaves_inner(
             continue;
         };
         let pt_end = next_level_boundary(virtual_address, PD_SHIFT)?.min(end);
-        let mut leaf_va = virtual_address;
-        let mut p1 = p1_index(virt);
-        while leaf_va < pt_end {
-            let entry = read_leaf(pt_phys, p1);
-            if !entry.is_unused() {
-                let flags = entry.flags();
-                if !flags.contains(PageTableFlags::PRESENT) {
-                    return Err(AddressSpaceError::InvalidFrameOwnership);
-                }
-                let leaf = PagerFaultLeaf {
-                    virtual_address: leaf_va,
-                    physical_address: entry.addr().as_u64(),
-                };
-                validate_leaf(leaf, flags)?;
-                if leaves.len() == maximum_count {
-                    return Err(AddressSpaceError::InvalidFrameOwnership);
-                }
-                if leaves.capacity() == leaves.len() {
-                    let hint = if leaves.is_empty() {
-                        ((end - leaf_va) / PAGE_4KIB_U64)
-                            .min(maximum_count as u64)
-                            .min(4096) as usize
-                    } else {
-                        1
-                    };
-                    if hint <= 1 || leaves.try_reserve(hint).is_err() {
-                        leaves
-                            .try_reserve(1)
-                            .map_err(|_| AddressSpaceError::OutOfFrames)?;
-                    }
-                }
-                leaves.push(leaf);
+        let start_p1 = p1_index(virt);
+        let end_p1 = start_p1 + ((pt_end - virtual_address) / PAGE_4KIB_U64) as usize;
+        let pt_base_va = virtual_address & !((ENTRIES_PER_TABLE as u64 * PAGE_4KIB_U64) - 1);
+        scan_pt(pt_phys, start_p1, end_p1, &mut |p1, entry| {
+            let leaf_va = pt_base_va + (p1 as u64) * PAGE_4KIB_U64;
+            let flags = entry.flags();
+            if !flags.contains(PageTableFlags::PRESENT) {
+                return Err(AddressSpaceError::InvalidFrameOwnership);
             }
-            p1 += 1;
-            leaf_va = leaf_va
-                .checked_add(PAGE_4KIB_U64)
-                .ok_or(AddressSpaceError::AddressOverflow)?;
-        }
+            let leaf = PagerFaultLeaf {
+                virtual_address: leaf_va,
+                physical_address: entry.addr().as_u64(),
+            };
+            validate_leaf(leaf, flags)?;
+            if leaves.len() == maximum_count {
+                return Err(AddressSpaceError::InvalidFrameOwnership);
+            }
+            if leaves.capacity() == leaves.len() {
+                let hint = if leaves.is_empty() {
+                    ((end - leaf_va) / PAGE_4KIB_U64)
+                        .min(maximum_count as u64)
+                        .min(4096) as usize
+                } else {
+                    1
+                };
+                if hint <= 1 || leaves.try_reserve(hint).is_err() {
+                    leaves
+                        .try_reserve(1)
+                        .map_err(|_| AddressSpaceError::OutOfFrames)?;
+                }
+            }
+            leaves.push(leaf);
+            Ok(())
+        })?;
         virtual_address = pt_end;
     }
     Ok(leaves)

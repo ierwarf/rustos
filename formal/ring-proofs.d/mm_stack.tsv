@@ -13,7 +13,7 @@ rule	mm_guard_table	const SLOT_DIR: usize = 32;	const SLOT_DIR: usize = 2;
 rule	mm_guard_table	self.active_readers.fetch_add(1, Ordering::SeqCst);	self.active_readers.fetch_add(1, Ordering::SeqCst); core::sync::atomic::fence(Ordering::SeqCst);
 rule	mm_guard_table	let prev = self.epoch.fetch_add(1, Ordering::SeqCst);	let prev = self.epoch.fetch_add(1, Ordering::SeqCst); core::sync::atomic::fence(Ordering::SeqCst);
 rule	mm_guard_table	pub(super) 	pub(crate)
-source	mmstk_protocol	lane_mmstk	0	kani,loom,shuttle	kernel/mm/src/memory/kernel_stack/protocol.rs	kernel stack slot metadata, chunk directory, vslot free list, emergency frames and leaf PTE words
+source	mmstk_protocol	lane_mmstk	0	kani,loom,shuttle	kernel/mm/src/memory/kernel_stack/protocol.rs	kernel stack slot metadata, chunk directory, vslot free list and leaf PTE words
 rule	mmstk_protocol	pub(super) const fn new() -> Self {	pub(crate) fn new() -> Self {
 rule	mmstk_protocol	[const { AtomicU64::new(0) }; N]	core::array::from_fn(|_| AtomicU64::new(0))
 rule	mmstk_protocol	pub(super) const fn vacant() -> Self {	pub(crate) fn vacant() -> Self {
@@ -30,9 +30,7 @@ proof	guard-pages-model	exhaustive	mm_guard_table	guard_table_agrees_with_a_page
 proof	guard-pages-mask	kani	mm_guard_table	guard_page_mask_is_exactly_the_requested_bits	page_mask(first, cnt) has exactly bits [first, first+cnt) for every in-slot request and is all-ones for a full slot
 proof	guard-pages-chunk-step	kani	mm_guard_table	guard_chunk_step_tiles_a_range_without_overflow_or_gaps	every step stays in its 64-page chunk, advances by at least a page, clips to end, never wraps, and the slots a range can touch never exceed max_slots_touched
 proof	kstack-slot-publication	loom+shuttle	mmstk_protocol	kstack_slot_meta_publishes_binding_before_active	a #PF/#DF reader that sees SLOT_ACTIVE sees the task binding, usable length and precommit count of that incarnation
-proof	kstack-demand-commit	loom+shuttle	mmstk_protocol	kstack_demand_commit_installs_one_zeroed_frame	two CPUs demand-committing one stack page: exactly one CAS wins, a reader that sees the PTE sees the zeroed page, and the loser's frame goes back to the lock-free reserve
-proof	kstack-emergency-frames	loom+shuttle	mmstk_protocol	kstack_emergency_reserve_hands_each_frame_to_one_claimant	racing pops, a put-back and a replenish: every frame is claimed, parked or released exactly once and a popped frame is pre-zeroed
 proof	kstack-chunk-publication	loom+shuttle	mmstk_protocol	kstack_meta_chunk_race_publishes_one_chunk_and_frees_the_loser	racing ensure_chunk calls return one chunk with initialized contents and free only the losing candidate
 proof	kstack-vslot-model	exhaustive	mmstk_protocol	kstack_vslot_pool_agrees_with_a_free_list_model_on_every_short_history	every alloc/free history of depth 8 over 3 slots hands a slot to at most one owner, reissues freed slots LIFO and exhausts exactly at the bound
 proof	kstack-vslot-bounds	kani	mmstk_protocol	kstack_vslot_pool_stays_inside_its_bound	a fresh pool bumps 0..max then refuses, a freed slot is reissued before any bump and its link is taken exactly once
-proof	kstack-pte-words	kani	mmstk_protocol	kstack_pte_take_and_commit_follow_the_present_bit	take_pte returns the frame field exactly when PRESENT with a nonzero frame and clears the word; demand_commit succeeds only on an empty PTE
+proof	kstack-pte-words	kani	mmstk_protocol	kstack_pte_take_and_commit_follow_the_present_bit	take_pte returns the frame field exactly when PRESENT with a nonzero frame and clears the word

@@ -399,6 +399,7 @@ impl VfsStorage {
             self.read_maps_lru.clear();
             self.read_map_bytes = 0;
             self.write_maps.clear();
+            self.write_maps_lru.clear();
             for snapshot in core::mem::take(&mut self.executable_snapshot_cache).into_values() {
                 self.retire_snapshot_fd(snapshot.fd);
             }

@@ -983,6 +983,18 @@ fn vfs_writable_ipc_opcodes_are_distinct_and_version_unchanged() {
         assert_eq!(super::vfs_exact_control_reply_len(op, 0), Some(super::VFS_IPC_RESPONSE_HEADER_BYTES));
         assert_eq!(super::vfs_exact_control_reply_len(op, 1), None);
     }
+    let inotify_path = b"/anon_inode/inotify";
+    assert_eq!(
+        super::vfs_exact_control_reply_len(super::VFS_IPC_OP_INOTIFY_INIT, inotify_path.len() as u32),
+        Some(super::VFS_IPC_RESPONSE_HEADER_BYTES + inotify_path.len())
+    );
+    assert_eq!(
+        super::vfs_exact_control_reply_len(
+            super::VFS_IPC_OP_INOTIFY_INIT,
+            (super::VFS_IPC_PATH_CAPACITY + 1) as u32
+        ),
+        None
+    );
     assert_eq!(VFS_IPC_OP_SYMLINKAT, 32);
     assert_eq!(VFS_IPC_OP_SET_ATTRS, 33);
 }

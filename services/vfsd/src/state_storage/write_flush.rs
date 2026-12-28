@@ -173,6 +173,45 @@ impl VfsStorage {
         res.map(|()| true)
     }
 
+    /// Retires any writable Ring 0 clean-cache binding for `key`, drains all
+    /// remaining dirty pages for it to backing storage, and removes `key` from
+    /// `dirty_keys` so `MAP_SHARED` publishing never split-brains against a
+    /// live clean-cache write binding or loops on a drained-but-bound key.
+    pub(crate) fn retire_and_drain_dirty_key(
+        &mut self,
+        key: &CacheKey,
+        drain_held: bool,
+    ) -> Result<bool, i32> {
+        let Some(&(vol, obj)) = self.dirty_keys.get(key) else {
+            return Ok(true);
+        };
+        let _guard = if drain_held {
+            None
+        } else {
+            match storage_owner::try_lock_drain_gate() {
+                Some(guard) => Some(guard),
+                None => return Ok(false),
+            }
+        };
+        // Freeze `writable_len = 0` in Ring 0 before draining so concurrent
+        // Ring 0 writes cannot re-dirty pages after `drain_dirty` completes,
+        // while keeping `dirty_targets` intact for `flush_dirty_batch`.
+        let gen = self
+            .write_maps
+            .get(key)
+            .or_else(|| self.read_maps.get(key))
+            .map_or(0, |map| map.identity().generation);
+        clean_cache::retire_hook(vol, obj, gen);
+        let mut staging = core::mem::take(&mut self.dirty_drain_buf);
+        let res = clean_cache::drain_dirty(vol, obj, true, &mut staging, |descs, data| {
+            self.flush_dirty_batch(descs, data)
+        });
+        self.dirty_drain_buf = staging;
+        res?;
+        self.remove_write_map(key);
+        Ok(true)
+    }
+
     pub(crate) fn drain_dirty_all(&mut self, force: bool) -> Result<(), i32> {
         assert!(
             self.try_drain_dirty_all(force, false)?,
@@ -253,13 +292,11 @@ impl VfsStorage {
                         if let Ok(wmap) =
                             rms.plan_write_map(&rel_path, vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES)
                         {
-                            if self.write_maps.len() >= 64 {
-                                self.write_maps.clear();
-                            }
-                            self.write_maps.insert(key.clone(), alloc::sync::Arc::new(wmap));
+                            self.insert_write_map(key.clone(), alloc::sync::Arc::new(wmap));
                         }
                     }
                     if let Some(wmap) = self.write_maps.get(&key).cloned() {
+                        self.write_maps_lru.touch(&key);
                         match rms.write_mapped_at_drained(&wmap, offset, slice) {
                             Ok(bytes) => {
                                 vfsd::dirty_drain_exact_write(bytes, slice.len())?;
@@ -267,6 +304,7 @@ impl VfsStorage {
                             }
                             Err(storage_core::file_io::RangeError::Stale) => {
                                 self.write_maps.remove(&key);
+                                self.write_maps_lru.remove(&key);
                                 if let Ok(wmap2) = rms.plan_write_map(
                                     &rel_path,
                                     vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
@@ -275,11 +313,12 @@ impl VfsStorage {
                                         vfsd::dirty_drain_exact_write(bytes, slice.len())?;
                                         wrote = true;
                                     }
-                                    self.write_maps.insert(key.clone(), alloc::sync::Arc::new(wmap2));
+                                    self.insert_write_map(key.clone(), alloc::sync::Arc::new(wmap2));
                                 }
                             }
                             Err(storage_core::file_io::RangeError::Invalid) => {
                                 self.write_maps.remove(&key);
+                                self.write_maps_lru.remove(&key);
                             }
                             Err(err) => return Err(map_range_error(err)),
                         }
@@ -358,10 +397,7 @@ impl VfsStorage {
                             &resolved.rel_path,
                             vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
                         ) {
-                            if self.write_maps.len() >= 64 {
-                                self.write_maps.clear();
-                            }
-                            self.write_maps.insert(key.clone(), alloc::sync::Arc::new(wmap));
+                            self.insert_write_map(key.clone(), alloc::sync::Arc::new(wmap));
                         }
                     }
                     if let Some(wmap) = self.write_maps.get(key).cloned() {

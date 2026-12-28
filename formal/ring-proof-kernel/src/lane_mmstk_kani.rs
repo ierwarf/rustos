@@ -12,7 +12,7 @@ use crate::lane_mmstk::kv::mm_guard_table::{
     PAGE_SIZE, PAGES_PER_SLOT, SLOT_SPAN_BYTES, chunk_step, max_slots_touched, page_mask,
 };
 use crate::lane_mmstk::kv::mmstk_protocol::{
-    NO_FREE_SLOT, PTE_PHYS_MASK, PTE_PRESENT, VslotPool, demand_commit_pte, take_pte,
+    NO_FREE_SLOT, PTE_PHYS_MASK, PTE_PRESENT, VslotPool, take_pte,
 };
 
 /// `page_mask(first, cnt)` is exactly bits `[first, first + cnt)` for every request
@@ -107,8 +107,7 @@ fn kstack_vslot_pool_stays_inside_its_bound() {
 }
 
 /// `take_pte` returns the frame field exactly for a present PTE with a nonzero
-/// frame and always leaves the word empty; `demand_commit_pte` installs only into
-/// an empty PTE and then stores `frame | flags`.
+/// frame and always leaves the word empty.
 #[kani::proof]
 #[kani::stub(AtomicU64::compare_exchange, cas_u64)]
 fn kstack_pte_take_and_commit_follow_the_present_bit() {
@@ -122,23 +121,6 @@ fn kstack_pte_take_and_commit_follow_the_present_bit() {
         assert!(got.is_none());
     }
     assert!(cell.load(Ordering::Relaxed) == 0);
-
-    let current: u64 = kani::any();
-    let new_frame: u64 = kani::any();
-    let flags: u64 = kani::any();
-    kani::assume(new_frame & !PTE_PHYS_MASK == 0 && flags & PTE_PHYS_MASK == 0);
-    let pte = AtomicU64::new(current);
-    match demand_commit_pte(&pte, new_frame, flags) {
-        Ok(()) => {
-            assert!(current == 0);
-            assert!(pte.load(Ordering::Relaxed) == new_frame | flags);
-        }
-        Err(seen) => {
-            assert!(current != 0 && seen == current);
-            assert!(pte.load(Ordering::Relaxed) == current);
-        }
-    }
     kani::cover!(got.is_some());
     kani::cover!(raw & PTE_PRESENT != 0 && frame == 0);
-    kani::cover!(current == 0);
 }

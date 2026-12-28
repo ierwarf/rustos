@@ -20,6 +20,7 @@
 //! - **Forbidden:** Blocking, allocating, taking locks, or owning resource
 //!   state inside this table.
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use nucleus_core::util::cache_padded::CachePadded;
 
 struct Slot {
     task: AtomicU64,
@@ -36,16 +37,16 @@ impl Slot {
 }
 
 pub(super) struct ResourceWaiters<const N: usize, const K: usize> {
-    epochs: [AtomicU64; K],
-    waiting_count: AtomicUsize,
+    epochs: [CachePadded<AtomicU64>; K],
+    waiting_count: CachePadded<AtomicUsize>,
     slots: [Slot; N],
 }
 
 impl<const N: usize, const K: usize> ResourceWaiters<N, K> {
     pub(super) const fn new() -> Self {
         Self {
-            epochs: [const { AtomicU64::new(0) }; K],
-            waiting_count: AtomicUsize::new(0),
+            epochs: [const { CachePadded::new(AtomicU64::new(0)) }; K],
+            waiting_count: CachePadded::new(AtomicUsize::new(0)),
             slots: [const { Slot::new() }; N],
         }
     }

@@ -877,6 +877,28 @@ pub(super) fn read_user_abi(slot: usize) -> Option<Option<UserAbi>> {
     Some(if complete { decode_abi(flags) } else { None })
 }
 
+/// Reads `(task_id, user_mode)` from one stable publication commit without
+/// loading the remaining ten identity/pager fields.
+pub(super) fn read_task_id(slot: usize) -> Option<(Option<u64>, bool)> {
+    let cell = task_table::try_get(slot).map(|t| &*t.identity_pub)?;
+    // ORDERING: as in `read_state`; the flag and task_id loads sit between two
+    // version observations and are discarded unless both match.
+    let before = cell.version.load(Ordering::Acquire);
+    if before & 1 != 0 {
+        return None;
+    }
+    let flags = cell.flags.load(Ordering::Relaxed);
+    let task_id = cell.task_id.load(Ordering::Relaxed);
+    fence(Ordering::Acquire);
+    if cell.version.load(Ordering::Relaxed) != before || flags & FLAG_PUBLISHED == 0 {
+        return None;
+    }
+    Some((
+        (flags & FLAG_TASK_ID != 0).then_some(task_id),
+        flags & FLAG_USER_MODE != 0,
+    ))
+}
+
 /// Reads the immutable identity and lifecycle state from one stable commit.
 fn read_state(slot: usize) -> Option<(TaskIdentity, u32)> {
     let cell = task_table::try_get(slot).map(|t| &*t.identity_pub)?;
@@ -891,12 +913,24 @@ fn read_state(slot: usize) -> Option<(TaskIdentity, u32)> {
     let process = cell.process.load(Ordering::Relaxed);
     let process_id = cell.process_id.load(Ordering::Relaxed);
     let console = cell.console.load(Ordering::Relaxed);
-    let pager_context_slot = cell.pager_context_slot.load(Ordering::Relaxed);
-    let pager_context_generation = cell.pager_context_generation.load(Ordering::Relaxed);
-    let pager_scheduling_domain = cell.pager_scheduling_domain.load(Ordering::Relaxed);
-    let pager_domain_generation = cell.pager_domain_generation.load(Ordering::Relaxed);
-    let pager_policy_epoch = cell.pager_policy_epoch.load(Ordering::Relaxed);
-    let pager_period_ns = cell.pager_period_ns.load(Ordering::Relaxed);
+    let pager_charge = if flags & FLAG_PAGER_CHARGE != 0 {
+        let context_slot = cell.pager_context_slot.load(Ordering::Relaxed);
+        let context_generation = cell.pager_context_generation.load(Ordering::Relaxed);
+        let scheduling_domain = cell.pager_scheduling_domain.load(Ordering::Relaxed);
+        let domain_generation = cell.pager_domain_generation.load(Ordering::Relaxed);
+        let policy_epoch = cell.pager_policy_epoch.load(Ordering::Relaxed);
+        let period_ns = cell.pager_period_ns.load(Ordering::Relaxed);
+        Some(PagerChargeStamp {
+            context_slot,
+            context_generation,
+            scheduling_domain,
+            domain_generation,
+            policy_epoch,
+            period_ns,
+        })
+    } else {
+        None
+    };
     let dispatch_flags = cell.dispatch_flags.load(Ordering::Relaxed);
     // ORDERING: this fence keeps the field loads above from being reordered
     // after the version re-read that validates them.
@@ -912,14 +946,7 @@ fn read_state(slot: usize) -> Option<(TaskIdentity, u32)> {
             process_handle: decode_process(process, flags),
             process_id: (flags & FLAG_PROCESS_ID != 0).then_some(process_id),
             console_session: ConsoleSessionHandle::from_raw(console),
-            pager_charge: (flags & FLAG_PAGER_CHARGE != 0).then_some(PagerChargeStamp {
-                context_slot: pager_context_slot,
-                context_generation: pager_context_generation,
-                scheduling_domain: pager_scheduling_domain,
-                domain_generation: pager_domain_generation,
-                policy_epoch: pager_policy_epoch,
-                period_ns: pager_period_ns,
-            }),
+            pager_charge,
         },
         dispatch_flags,
     ))
@@ -944,6 +971,7 @@ pub(super) struct TaskDispatch {
     pub(super) task_id: Option<u64>,
     pub(super) dispatchable: bool,
     pub(super) retired: bool,
+    pub(super) suspended: bool,
 }
 
 /// Task id and lifecycle of `slot` from one stable commit, reading only the three
@@ -970,6 +998,7 @@ pub(super) fn read_task_dispatch(slot: usize) -> Option<TaskDispatch> {
         task_id: (flags & FLAG_TASK_ID != 0).then_some(task_id),
         dispatchable: dispatch_flags & DISPATCH_INELIGIBLE == 0,
         retired: dispatch_flags & DISPATCH_RETIRED != 0,
+        suspended: dispatch_flags & DISPATCH_SUSPENDED != 0,
     })
 }
 
@@ -1233,6 +1262,7 @@ mod tests {
                 task_id: p.task_id,
                 dispatchable: p.lifecycle_dispatchable(),
                 retired: p.retired(),
+                suspended: p.suspended(),
             });
             assert_eq!(read_task_dispatch(slot), full, "{identity:?}");
         }

@@ -6,11 +6,10 @@
 //! - **Boundary:** pure words and closures: no `x86_64`, `phys` or TLB types.
 //!   The caller supplies frame allocation (`alloc`/`release` closures) and owns
 //!   every lock; nothing here takes one.
-//! - **Concurrency:** `#PF`/`#DF` read `SlotMeta`, the chunk directory, the
-//!   emergency frames and leaf PTEs with no lock; `VslotPool` is only touched
-//!   under `STACK_VM_ALLOCATOR`.
+//! - **Concurrency:** `#PF`/`#DF` read `SlotMeta` and the chunk directory with
+//!   no lock; `VslotPool` is only touched under `STACK_VM_ALLOCATOR`.
 //! - **Forbidden:** allocating, locking or panicking in `SlotMeta::snapshot`,
-//!   `chunk`, `EmergencyFrames::pop` and the PTE helpers (exception context).
+//!   `chunk` and the PTE helpers (exception context).
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -75,7 +74,7 @@ impl SlotMeta {
         self.state.store(SLOT_ACTIVE, Ordering::Release);
     }
 
-    /// Closes the slot to demand-commit before its PTEs are torn down.
+    /// Marks the slot reclaiming before its PTEs are torn down.
     pub(super) fn begin_reclaim(&self) {
         // ORDERING: Release marks the slot reclaiming before tearing down PTEs.
         self.state.store(SLOT_RECLAIMING, Ordering::Release);
@@ -94,10 +93,6 @@ impl SlotMeta {
     pub(super) fn rebind(&self, task_id: u64, task_slot: u32) {
         self.task_id.store(task_id, Ordering::Relaxed);
         self.task_slot.store(task_slot, Ordering::Relaxed);
-    }
-
-    pub(super) fn count_commit(&self) {
-        self.committed_pages.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Lock-free read for fault diagnostics. Fields are those of the incarnation
@@ -201,91 +196,12 @@ impl VslotPool {
     }
 }
 
-/// Pre-zeroed frames kept for `#PF` handlers that cannot allocate (a spin lock is
-/// held or interrupts are off). `0` is an empty cell.
-pub(super) struct EmergencyFrames<const N: usize> {
-    cells: [AtomicU64; N],
-}
-
-impl<const N: usize> EmergencyFrames<N> {
-    pub(super) const fn new() -> Self {
-        Self { cells: [const { AtomicU64::new(0) }; N] }
-    }
-
-    /// Tops the reserve up to `target` frames. `alloc` must return an already
-    /// zeroed frame; a frame that finds no empty cell goes back through `release`.
-    pub(super) fn replenish(&self, target: usize, mut alloc: impl FnMut() -> Option<u64>, mut release: impl FnMut(u64)) {
-        let mut current = 0usize;
-        for cell in &self.cells {
-            if cell.load(Ordering::Relaxed) != 0 {
-                current += 1;
-            }
-        }
-        while current < target {
-            let Some(frame) = alloc() else {
-                break;
-            };
-            let mut stored = false;
-            for cell in &self.cells {
-                if cell.load(Ordering::Relaxed) == 0 {
-                    // ORDERING: AcqRel publishes zeroed page contents before any #PF pops it.
-                    if cell.compare_exchange(0, frame, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                        stored = true;
-                        current += 1;
-                        break;
-                    }
-                }
-            }
-            if !stored {
-                release(frame);
-                break;
-            }
-        }
-    }
-
-    /// Returns an unused, still zeroed frame to an empty cell without taking a lock.
-    /// `false` means every cell is full; the caller keeps the frame.
-    pub(super) fn try_put(&self, frame: u64) -> bool {
-        for cell in &self.cells {
-            if cell.load(Ordering::Relaxed) == 0 {
-                // ORDERING: AcqRel publishes the frame's zeroed contents to the next popper.
-                if cell.compare_exchange(0, frame, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Takes one frame, or `None` when the reserve is empty. Never allocates.
-    pub(super) fn pop(&self) -> Option<u64> {
-        for cell in &self.cells {
-            if cell.load(Ordering::Relaxed) != 0 {
-                // ORDERING: AcqRel claims unique ownership of the pre-zeroed frame.
-                let raw = cell.swap(0, Ordering::AcqRel);
-                if raw != 0 {
-                    return Some(raw);
-                }
-            }
-        }
-        None
-    }
-}
-
 /// Installs a pre-commit page (the slot is private to its allocator, so a plain
 /// release store suffices).
 #[inline]
 pub(super) fn install_precommit_pte(pte: &AtomicU64, frame: u64, flags: u64) {
     // ORDERING: Release ensures zeroed page contents are visible before PTE PRESENT.
     pte.store(frame | flags, Ordering::Release);
-}
-
-/// Demand-commit: installs `frame` only into an empty PTE. `Err` carries the
-/// raw PTE that won, and the caller keeps ownership of `frame`.
-#[inline]
-pub(super) fn demand_commit_pte(pte: &AtomicU64, frame: u64, flags: u64) -> Result<(), u64> {
-    // ORDERING: AcqRel publishes zeroed page contents before PTE becomes present.
-    pte.compare_exchange(0, frame | flags, Ordering::AcqRel, Ordering::Acquire).map(|_| ())
 }
 
 /// Unmaps one leaf PTE and returns the frame it held, if it was present. The

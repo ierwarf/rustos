@@ -6,6 +6,7 @@ use super::{StackPin, resource, try_resource};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
 
+#[repr(C, align(64))]
 struct CpuLeases {
     prepared: AtomicUsize,
     current: AtomicUsize,

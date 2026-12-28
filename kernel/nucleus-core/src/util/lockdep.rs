@@ -876,6 +876,13 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
         }
     }
 
+    /// Non-blocking unlocked peek for retry-backoff paths that want to avoid
+    /// bouncing an outer shared gate while the inner lock is visibly held.
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.inner.is_locked()
+    }
+
     #[track_caller]
     pub fn try_lock(&self) -> Option<TrackedSpinGuard<'_, T, CLASS>> {
         // The index is taken from the preemption disable itself. Reading it

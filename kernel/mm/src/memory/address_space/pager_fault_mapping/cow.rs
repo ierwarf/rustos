@@ -462,7 +462,10 @@ impl ProcessAddressSpace {
             phys::publish_shared_alias(ticket);
             installed += 1;
         }
-        drop(mutation);
+        // SAFETY: `user_range_is_unmapped` passed and `map_user_leaf_in_table`
+        // only CASes zero->present leaves; `ensure_next_table` only publishes
+        // absent directories. No existing translation changed.
+        unsafe { mutation.finish_without_flush() };
         Ok(())
     }
 
@@ -508,7 +511,10 @@ impl ProcessAddressSpace {
             return Err(error);
         }
         phys::publish_shared_alias(ticket);
-        drop(mutation);
+        // SAFETY: `map_user_leaf_in_table` only CASes zero->present leaves and
+        // `ensure_next_table` only publishes absent directories; no existing
+        // translation was modified or removed.
+        unsafe { mutation.finish_without_flush() };
         Ok(())
     }
 

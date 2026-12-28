@@ -918,14 +918,54 @@ fn cold_zero_credit_is_single_use_and_failed_scene_is_scrubbed() {
     let mut atlas = [0; 12];
     let mut worker_cleared_exact_slot = true;
     super::clear_atlas_for_rebuild(
-        &mut atlas, 12, core::mem::take(&mut worker_cleared_exact_slot),
+        &mut atlas, 12, core::mem::take(&mut worker_cleared_exact_slot), false,
     );
     // Simulate a scene that writes a high row and fails before submission.
     atlas[10] = 0xa3;
     super::clear_atlas_for_rebuild(
-        &mut atlas, 12, core::mem::take(&mut worker_cleared_exact_slot),
+        &mut atlas, 12, core::mem::take(&mut worker_cleared_exact_slot), true,
     );
     assert_eq!(atlas, [0; 12]);
+}
+
+#[test]
+fn diff_and_commit_full_rebuild_matches_diff_and_copy() {
+    let (width, height, stride) = (73_usize, 12_usize, 80_usize);
+    let initial: Vec<u32> = (0..stride * height).map(|i| i as u32).collect();
+    let mut scratch = initial.clone();
+    // Modify scattered rows spanning more than 32 pixels (exercises AVX2).
+    scratch[1 * stride + 5] ^= 0x10;
+    scratch[1 * stride + 70] ^= 0x20;
+    scratch[6 * stride + 3] ^= 0x40;
+    scratch[6 * stride + 40] ^= 0x80;
+    scratch[11 * stride + 72] ^= 0x100;
+
+    let mut expected_atlas = initial.clone();
+    let mut expected_damage = Vec::new();
+    difference_damage_into(
+        &expected_atlas,
+        &scratch,
+        width,
+        height,
+        stride,
+        &mut expected_damage,
+    )
+    .unwrap();
+    expected_atlas.copy_from_slice(&scratch);
+
+    let mut actual_atlas = initial;
+    let mut actual_damage = Vec::new();
+    super::diff_and_commit_full_rebuild(
+        &mut actual_atlas,
+        &scratch,
+        width,
+        height,
+        stride,
+        &mut actual_damage,
+    )
+    .unwrap();
+    assert_eq!(actual_damage, expected_damage);
+    assert_eq!(actual_atlas, expected_atlas);
 }
 
 #[test]

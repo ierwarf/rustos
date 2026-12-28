@@ -236,8 +236,8 @@ pub(super) fn ready_validation_due(cpu: usize, interval: u8) -> bool {
 // Production FIFO and admission policy belong to the destination CPU, not
 // to the lifecycle catalog. The host fixture keeps isolated policy arrays in
 // each Scheduler instance so its state-machine tests cannot share a static.
-static CPU_DISPATCH_POLICY: [CpuDispatchLock; MAX_TRACKED_CPUS] =
-    [const { CpuDispatchLock::new(CpuDispatchPolicy::new()) }; MAX_TRACKED_CPUS];
+static CPU_DISPATCH_POLICY: [nucleus_core::util::cache_padded::CachePadded<CpuDispatchLock>; MAX_TRACKED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(CpuDispatchLock::new(CpuDispatchPolicy::new())) }; MAX_TRACKED_CPUS];
 
 pub(super) fn lock(cpu: usize) -> PolicyGuard<'static> {
     PolicyGuard { inner: CPU_DISPATCH_POLICY[cpu].lock(), cpu }

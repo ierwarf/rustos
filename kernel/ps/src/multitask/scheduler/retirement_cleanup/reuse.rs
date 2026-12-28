@@ -18,14 +18,7 @@ pub(in crate::multitask::scheduler) fn begin(slot: usize, id: Option<u64>) -> Op
     let cell = try_cell(slot)?;
     let result = {
         let mut row = cell.state.lock();
-        if row.reset_seal.is_some()
-            || row.task_id != id
-            || row.producer.is_some()
-            || row.producing
-            || row.deferred.is_some()
-            || !matches!(row.cleanup, CleanupState::Vacant | CleanupState::Complete)
-            || !matches!(row.kernel, KernelState::Vacant | KernelState::Complete)
-        {
+        if row.reset_seal.is_some() || row.task_id != id || !row.is_custody_drained() {
             return None;
         }
         let nonce = row.reset_nonce.checked_add(1)?;
@@ -72,14 +65,7 @@ impl ResetSeal {
             row.generation, self.generation,
             "terminal reset lost exact generation"
         );
-        assert!(
-            row.producer.is_none()
-                && !row.producing
-                && row.deferred.is_none()
-                && matches!(row.cleanup, CleanupState::Vacant | CleanupState::Complete)
-                && matches!(row.kernel, KernelState::Vacant | KernelState::Complete),
-            "terminal reset acquired new custody"
-        );
+        assert!(row.is_custody_drained(), "terminal reset acquired new custody");
         row.cleanup = CleanupState::Vacant;
         row.kernel = KernelState::Vacant;
         row.task_id = None;

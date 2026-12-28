@@ -135,7 +135,7 @@ pub use crate::user::linux::{
 };
 pub use crate::user::eventfd::{EventFdError, EventFdHandle, EVENTFD_MAX_COUNTER};
 pub use crate::user::sync_file::{
-    FenceSource, FenceState, SyncFileHandle, has_dynamic_sync_files,
+    FenceSource, FenceState, SyncFileHandle, combine_fence_states, has_dynamic_sync_files,
 };
 pub use crate::user::timerfd::{TimerFdError, TimerFdHandle, TimerFdRead, TimerFdSpec};
 pub use crate::user::local_wait::{

@@ -29,41 +29,51 @@ fn tlb_activation_and_generation_bump_cannot_both_miss() {
     });
 }
 
-/// A global mutation's exclusive gate and a per-space mutation's shared slot
-/// never overlap: both transitions are read-modify-writes of one word.
+/// A global mutation's `GLOBAL_GATE` flag and a per-space mutation's per-CPU
+/// `SHARED_ACTIVE` slot never overlap: both execute a `SeqCst` Dekker pair.
 #[test]
 fn tlb_gate_excludes_global_from_shared_mutations() {
     loom::model(|| {
-        const EXCLUSIVE: usize = 1 << 20;
-        let gate = Arc::new(AtomicUsize::new(0));
+        let global_gate = Arc::new(AtomicUsize::new(0));
+        let shared_slot = Arc::new(AtomicUsize::new(0));
         let in_shared = Arc::new(AtomicUsize::new(0));
         let in_global = Arc::new(AtomicUsize::new(0));
         let mut workers = Vec::new();
-        for _ in 0..1 {
-            let (gate, in_shared, in_global) = (gate.clone(), in_shared.clone(), in_global.clone());
+        {
+            let (global_gate, shared_slot, in_shared, in_global) = (
+                global_gate.clone(),
+                shared_slot.clone(),
+                in_shared.clone(),
+                in_global.clone(),
+            );
             workers.push(thread::spawn(move || {
-                let observed = gate.load(Ordering::Acquire);
-                if observed & EXCLUSIVE == 0
-                    && gate
-                        .compare_exchange(observed, observed + 1, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    in_shared.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(in_global.load(Ordering::SeqCst), 0);
-                    in_shared.fetch_sub(1, Ordering::SeqCst);
-                    gate.fetch_sub(1, Ordering::Release);
+                if global_gate.load(Ordering::Acquire) == 0 {
+                    shared_slot.fetch_add(1, Ordering::SeqCst);
+                    loom::sync::atomic::fence(Ordering::SeqCst);
+                    if global_gate.load(Ordering::SeqCst) == 0 {
+                        in_shared.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(in_global.load(Ordering::SeqCst), 0);
+                        in_shared.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    shared_slot.fetch_sub(1, Ordering::Release);
                 }
             }));
         }
-        let (gate_g, in_shared_g, in_global_g) = (gate.clone(), in_shared.clone(), in_global.clone());
+        let (global_gate_g, shared_slot_g, in_shared_g, in_global_g) = (
+            global_gate.clone(),
+            shared_slot.clone(),
+            in_shared.clone(),
+            in_global.clone(),
+        );
         workers.push(thread::spawn(move || {
-            gate_g.fetch_or(EXCLUSIVE, Ordering::AcqRel);
-            if gate_g.load(Ordering::Acquire) == EXCLUSIVE {
+            global_gate_g.store(1, Ordering::SeqCst);
+            loom::sync::atomic::fence(Ordering::SeqCst);
+            if shared_slot_g.load(Ordering::SeqCst) == 0 {
                 in_global_g.store(1, Ordering::SeqCst);
                 assert_eq!(in_shared_g.load(Ordering::SeqCst), 0);
                 in_global_g.store(0, Ordering::SeqCst);
             }
-            gate_g.fetch_and(!EXCLUSIVE, Ordering::Release);
+            global_gate_g.store(0, Ordering::Release);
         }));
         for worker in workers {
             worker.join().unwrap();

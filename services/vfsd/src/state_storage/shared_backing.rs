@@ -113,7 +113,7 @@ pub(crate) enum SharedBackingCommit {
         storage_core::fs::FsSharedBacking,
         Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>,
     ),
-    Retry(Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>),
+    Retry(Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>, &'static str),
     Error(i32, Option<alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>>),
 }
 
@@ -126,6 +126,7 @@ pub(crate) fn shared_backing_path_unlocked(
     writable: bool,
 ) -> Result<storage_core::fs::FsSharedBacking, i32> {
     const MAX_ATTEMPTS: usize = 4;
+    let mut last_reason = "unknown";
     for _attempt in 0..MAX_ATTEMPTS {
         let plan = match storage_owner::run_with_drain_retry(|storage, drain_held| {
             storage.plan_shared_backing_path(abs_path, writable, drain_held)
@@ -179,8 +180,22 @@ pub(crate) fn shared_backing_path_unlocked(
         };
         let frames = match populate_res {
             Ok(frames) => frames,
-            Err(EBUSY) if plan.mapped.is_some() => continue,
-            Err(errno) => return Err(errno),
+            Err(EBUSY) if plan.mapped.is_some() => {
+                last_reason = "populate_stale";
+                continue;
+            }
+            Err(errno) => {
+                static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                    debug_line(&format!(
+                        "vfsd: shared_backing stage=populate errno={errno} writable={writable} mapped={} cached={} len={} path={abs_path}",
+                        plan.mapped.is_some(),
+                        plan.cached_bytes.is_some(),
+                        plan.meta.len
+                    ));
+                }
+                return Err(errno);
+            }
         };
 
         let commit = {
@@ -192,7 +207,8 @@ pub(crate) fn shared_backing_path_unlocked(
                 drop(unused);
                 return Ok(backing);
             }
-            SharedBackingCommit::Retry(unused) => {
+            SharedBackingCommit::Retry(unused, reason) => {
+                last_reason = reason;
                 drop(unused);
                 continue;
             }
@@ -201,6 +217,12 @@ pub(crate) fn shared_backing_path_unlocked(
                 return Err(errno);
             }
         }
+    }
+    static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        debug_line(&format!(
+            "vfsd: shared_backing stage=retry_exhausted reason={last_reason} attempts={MAX_ATTEMPTS} writable={writable} path={abs_path}"
+        ));
     }
     Err(EAGAIN)
 }
@@ -496,13 +518,11 @@ pub(crate) fn flush_dirty_batch_unlocked(
                 match delta {
                     DirtyWriteMapDelta::None => {}
                     DirtyWriteMapDelta::Insert(wmap) => {
-                        if !storage.write_maps.contains_key(&key) && storage.write_maps.len() >= 64 {
-                            storage.write_maps.clear();
-                        }
-                        storage.write_maps.insert(key.clone(), wmap);
+                        storage.insert_write_map(key.clone(), wmap);
                     }
                     DirtyWriteMapDelta::Remove => {
                         storage.write_maps.remove(&key);
+                        storage.write_maps_lru.remove(&key);
                     }
                 }
             }

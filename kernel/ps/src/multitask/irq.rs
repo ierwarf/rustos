@@ -65,8 +65,8 @@ static TARGET_RESCHEDULE_IPI_PENDING: [DeferredTargetMask;
     [const { DeferredTargetMask::new() }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 /// Monotonic instant at which this CPU first found a runnable peer waiting
 /// behind its running user task, or zero while no peer has been waiting.
-static FAIRNESS_WAIT_SINCE_NANOS: [AtomicU64; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
-    [const { AtomicU64::new(0) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
+static FAIRNESS_WAIT_SINCE_NANOS: [nucleus_core::util::cache_padded::CachePadded<AtomicU64>; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(AtomicU64::new(0)) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 // Explicit wake/block/handoff requests schedule immediately. A runnable peer
 // that merely needs fair CPU time is sampled at this bounded per-CPU cadence,
 // keeping the legacy global backend below its convoy knee until the per-CPU

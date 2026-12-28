@@ -74,7 +74,7 @@ fn local_candidate(slot: usize, cpu: usize, urgency: Urgency) -> Decision {
 /// repeated the answer; the frame token and the final claim still re-prove
 /// ownership and generation.
 fn admitted_local_candidate(slot: usize, cpu: usize, urgency: Urgency) -> Decision {
-    match current_identity::read_dispatch(slot).and_then(|p| p.task_id) {
+    match current_identity::read_task_dispatch(slot).and_then(|p| p.task_id) {
         Some(id) => selected_candidate(slot, cpu, id, runqueue::owner(slot).generation, FrameCustody::Local, urgency),
         None => Decision::Incomplete,
     }
@@ -102,7 +102,7 @@ fn first_turn(turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn
             }
             return Decision::Empty;
         };
-        let mut decision = if current_identity::read_dispatch(slot).is_some_and(|p| p.task_id != Some(task_id) || !p.lifecycle_dispatchable())
+        let mut decision = if current_identity::read_task_dispatch(slot).is_some_and(|p| p.task_id != Some(task_id) || !p.dispatchable)
             || first_turn_record_is_stale(slot, cpu) {
             Decision::Empty
         } else {
@@ -173,7 +173,7 @@ fn synchronous(cpu: usize) -> Decision {
     let record = sync_handoff::take_next_ready_with(cpu, || local_dispatch::local_fair_competitor_ready(cpu), |record| {
         selected = None; // discard an unconsumed original if the FIFO raced
         let slot = record.slot();
-        if !current_identity::read_dispatch(slot).is_some_and(|p| p.task_id == Some(record.task_id()) && p.lifecycle_dispatchable())
+        if !current_identity::read_task_dispatch(slot).is_some_and(|p| p.task_id == Some(record.task_id()) && p.dispatchable)
             || !record.has_current_dispatch_custody() {
             materialize(record, cpu);
             return false;
@@ -214,7 +214,7 @@ fn latency(cpu: usize) -> Decision {
             hint
         };
         let Some(hint) = hint else { continue; };
-        if !dispatch_policy::latency_hint_identity_matches(hint, current_identity::read_dispatch(hint.slot).and_then(|p| p.task_id))
+        if !dispatch_policy::latency_hint_identity_matches(hint, current_identity::read_task_dispatch(hint.slot).and_then(|p| p.task_id))
             || !local_dispatch::stable_user_hint_class(hint.slot) { continue; }
         match local_candidate(hint.slot, cpu, Urgency::Latency) {
             Decision::Empty => continue,
@@ -241,7 +241,7 @@ pub(super) fn test_hint_refuses_selection(cpu: usize, current: usize) -> bool {
 fn hint(cpu: usize, current: usize) -> Decision {
     if !dispatch_policy::next_pick_hint_present(cpu) { return Decision::Empty; }
     let Some(hint) = dispatch_policy::lock(cpu).next_pick_hint.take() else { return Decision::Empty; };
-    if !current_identity::read_dispatch(hint.slot).is_some_and(|p| p.task_id == Some(hint.task_id)) {
+    if !current_identity::read_task_dispatch(hint.slot).is_some_and(|p| p.task_id == Some(hint.task_id)) {
         return Decision::Empty;
     }
     let slot = hint.slot;
@@ -266,7 +266,7 @@ fn fair(cpu: usize, current: usize, voluntary: bool, runtime: u64, unresolved: &
         });
     match result {
         Ok((slot, generation)) => {
-            let id = current_identity::read_dispatch(slot).and_then(|p| p.task_id).ok_or(local_dispatch::LocalFallbackReason::CustodyUnavailable)?;
+            let id = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id).ok_or(local_dispatch::LocalFallbackReason::CustodyUnavailable)?;
             if let Some(candidate) = selected {
                 if candidate.slot != slot || candidate.generation != generation {
                     return Err(local_dispatch::LocalFallbackReason::CustodyUnavailable);
@@ -390,7 +390,7 @@ fn choose(turn: &crate::multitask::cpu_local::dispatch_turn::CpuDispatchTurn<'st
         runqueue::local_runnable_sequence(cpu), donation_ledger::class_publication_sequence(), unresolved));
     match overdue {
         Ok(Some((slot, generation))) => {
-            let Some(id) = current_identity::read_dispatch(slot).and_then(|p| p.task_id) else { return Decision::Incomplete; };
+            let Some(id) = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id) else { return Decision::Incomplete; };
             return selected_candidate(slot, cpu, id, generation, FrameCustody::Local, Urgency::Overdue);
         }
         Err(_) => return Decision::Incomplete,
@@ -416,7 +416,7 @@ fn prologue(outgoing: &mut CurrentReturn<'_>, rsp: usize, voluntary: bool) -> u6
     let _phase = super::runtime_profile::phase_scope(super::SchedulerPhase::Account);
     let slot = outgoing.slot();
     let runtime = outgoing.account(crate::arch::rtc::ticks(), voluntary);
-    let ready = current_identity::read_dispatch(slot).is_some_and(|p| p.lifecycle_dispatchable()) && !runqueue::wait::blocked(slot);
+    let ready = current_identity::read_task_dispatch(slot).is_some_and(|p| p.dispatchable) && !runqueue::wait::blocked(slot);
     if ready {
         if let Some(reason) = outgoing.validate(rsp) {
             outgoing.publish_frame(rsp, false);

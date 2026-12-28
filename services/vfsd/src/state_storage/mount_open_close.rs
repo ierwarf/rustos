@@ -409,11 +409,10 @@ impl VfsStorage {
                                     &resolved.rel_path,
                                     vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
                                 ) {
-                                    if self.write_maps.len() >= 64 {
-                                        self.write_maps.clear();
-                                    }
-                                    self.write_maps.insert(key.clone(), alloc::sync::Arc::new(wmap));
+                                    self.insert_write_map(key.clone(), alloc::sync::Arc::new(wmap));
                                 }
+                            } else {
+                                self.write_maps_lru.touch(key);
                             }
                             let bind_id = self
                                 .read_maps

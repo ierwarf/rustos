@@ -334,6 +334,44 @@ impl<K: Ord + Clone> Default for LruIndex<K> {
     }
 }
 
+/// Inserts `(key, value)` into `maps` while keeping every key present in
+/// `pinned_keys` immune to eviction and applying LRU eviction solely to
+/// unpinned entries once the unpinned entry count reaches `max_unpinned`.
+pub fn insert_pinned_clean_lru<K: Ord + Clone, V, D>(
+    maps: &mut BTreeMap<K, V>,
+    lru: &mut LruIndex<K>,
+    pinned_keys: &BTreeMap<K, D>,
+    key: K,
+    value: V,
+    max_unpinned: usize,
+) {
+    let replacing = maps.contains_key(&key);
+    let inserting_unpinned = !pinned_keys.contains_key(&key);
+    if !replacing && inserting_unpinned {
+        let mut clean_count = maps.keys().filter(|k| !pinned_keys.contains_key(*k)).count();
+        let mut skipped_pinned = alloc::vec::Vec::new();
+        while clean_count >= max_unpinned {
+            let Some(candidate) = lru.pop_lru() else {
+                break;
+            };
+            if !maps.contains_key(&candidate) {
+                continue;
+            }
+            if pinned_keys.contains_key(&candidate) {
+                skipped_pinned.push(candidate);
+                continue;
+            }
+            maps.remove(&candidate);
+            clean_count -= 1;
+        }
+        for pinned in skipped_pinned {
+            lru.touch(&pinned);
+        }
+    }
+    lru.touch(&key);
+    maps.insert(key, value);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +506,34 @@ mod tests {
         index.touch(&"x".to_string());
         index.clear();
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn clean_lru_evicts_oldest_clean_and_keeps_all_dirty_pinned() {
+        let mut maps: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut lru = LruIndex::new();
+        let mut dirty: BTreeMap<u32, ()> = BTreeMap::new();
+
+        for k in 0..5 {
+            dirty.insert(k, ());
+            insert_pinned_clean_lru(&mut maps, &mut lru, &dirty, k, k * 10, 3);
+        }
+        assert_eq!(maps.len(), 5);
+
+        for k in 10..13 {
+            insert_pinned_clean_lru(&mut maps, &mut lru, &dirty, k, k * 10, 3);
+        }
+        assert_eq!(maps.len(), 8);
+
+        lru.touch(&10);
+        insert_pinned_clean_lru(&mut maps, &mut lru, &dirty, 13, 130, 3);
+
+        for k in 0..5 {
+            assert!(maps.contains_key(&k), "dirty key {k} must stay pinned");
+        }
+        assert!(maps.contains_key(&10));
+        assert!(!maps.contains_key(&11));
+        assert!(maps.contains_key(&12));
+        assert!(maps.contains_key(&13));
     }
 }

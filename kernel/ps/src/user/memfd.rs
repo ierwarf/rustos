@@ -487,9 +487,7 @@ impl MemfdHandle {
             if let Some(frames) = reconcile_frames {
                 reconcile_memfd_mappings(object.object_id, &frames);
             }
-            for frame_phys in released {
-                free_backing_frame(frame_phys);
-            }
+            free_backing_frames(&released);
             refund_pages(object.charge_group, released_pages);
             return Ok(());
         }
@@ -813,9 +811,8 @@ impl Drop for MemfdObject {
     fn drop(&mut self) {
         let state = self.state.get_mut();
         let pages = state.frames.len();
-        for frame_phys in state.frames.drain(..) {
-            free_backing_frame(frame_phys);
-        }
+        free_backing_frames(&state.frames);
+        state.frames.clear();
         refund_pages(self.charge_group, pages);
         if let Some(group) = self.charge_group {
             kernel_mm::api::charge::release(group);
@@ -908,9 +905,8 @@ impl StagedFrames {
 impl Drop for StagedFrames {
     fn drop(&mut self) {
         let pages = self.frames.len();
-        for frame_phys in self.frames.drain(..) {
-            free_backing_frame(frame_phys);
-        }
+        free_backing_frames(&self.frames);
+        self.frames.clear();
         refund_pages(self.group, pages);
     }
 }
@@ -947,8 +943,15 @@ fn frame_ptr(frame_phys: u64) -> *mut u8 {
 }
 
 #[cfg(not(test))]
-fn free_backing_frame(frame_phys: u64) {
-    phys::free_frame(PhysAddr::new(frame_phys));
+fn free_backing_frames(frames: &[u64]) {
+    const FREE_BATCH_FRAMES: usize = 256;
+    let mut batch = [PhysAddr::new(0); FREE_BATCH_FRAMES];
+    for chunk in frames.chunks(FREE_BATCH_FRAMES) {
+        for (dst, &frame_phys) in batch[..chunk.len()].iter_mut().zip(chunk) {
+            *dst = PhysAddr::new(frame_phys);
+        }
+        phys::free_frames_batch(&batch[..chunk.len()]);
+    }
 }
 
 #[cfg(not(test))]
@@ -1023,10 +1026,12 @@ fn alloc_backing_frames(out: &mut [u64]) -> usize {
 }
 
 #[cfg(test)]
-fn free_backing_frame(frame_phys: u64) {
-    FAKE_FRAMES_LIVE.with(|live| live.set(live.get() - 1));
-    // SAFETY: allocated by `alloc_backing_frames` with the same layout.
-    unsafe { std::alloc::dealloc(frame_phys as *mut u8, fake_page_layout()) };
+fn free_backing_frames(frames: &[u64]) {
+    for &frame_phys in frames {
+        FAKE_FRAMES_LIVE.with(|live| live.set(live.get() - 1));
+        // SAFETY: allocated by `alloc_backing_frames` with the same layout.
+        unsafe { std::alloc::dealloc(frame_phys as *mut u8, fake_page_layout()) };
+    }
 }
 
 #[cfg(test)]

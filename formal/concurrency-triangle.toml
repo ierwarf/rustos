@@ -703,14 +703,15 @@ model = "tlb-shootdown-lifecycle/TlbShootdownLifecycle"
 source = "kernel/hal/src/arch/tlb_shootdown.rs"
 source_symbol = "acquire_global"
 source_anchors = [
-  "GATE.fetch_or(GATE_EXCLUSIVE, Ordering::AcqRel)",
-  "if GATE.load(Ordering::Acquire) == GATE_EXCLUSIVE",
-  "GATE.compare_exchange(gate, next, Ordering::AcqRel, Ordering::Acquire)",
+  "GLOBAL_GATE.store(true, Ordering::SeqCst);",
+  "if !any_shared_slot_active(&SHARED_ACTIVE)",
+  "SHARED_ACTIVE[slot].fetch_add(1, Ordering::SeqCst);",
+  "if GLOBAL_GATE.load(Ordering::SeqCst)",
 ]
-invariant = "a global or retirement mutation holds the gate exclusively: no per-space mutation is in flight or admitted while it runs"
+invariant = "a global or admission mutation raises GLOBAL_GATE and drains every per-CPU SHARED_ACTIVE slot before running, while inactive-root retirement holds the space stripe plus a shared slot without stalling unrelated spaces"
 loom_test = "tlb_gate_excludes_global_from_shared_mutations"
 shuttle_test = "tlb_gate_excludes_global_from_shared_mutations_pct"
-herd_not_applicable = "both transitions are read-modify-writes of a single word, whose total modification order is architectural rather than an ordering edge between distinct locations"
+herd_not_applicable = "distributed Dekker gate uses SeqCst store/fence/load between GLOBAL_GATE and per-CPU SHARED_ACTIVE; verified by Loom and Shuttle models (no litmus model added yet)"
 
 [[scenario]]
 id = "tlb-mailbox-request"

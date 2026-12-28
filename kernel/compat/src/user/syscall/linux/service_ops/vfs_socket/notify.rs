@@ -28,10 +28,30 @@ pub fn syscall_linux_inotify_init1(flags: u64) -> u64 {
         let mut request = new_vfs_request(VFS_IPC_OP_INOTIFY_INIT);
         request.arg0 = flags;
         request.arg3 = mint_service_object_id();
-        let (response, epoch) = call_remote_vfs_open_and_check(&request, request.arg3)?;
+        let (response, epoch) = call_remote_vfs_open_and_check(&request, request.arg3)
+            .inspect_err(|&errno| {
+                if errno == LINUX_EIO {
+                    log_unexpected_inotify_errno(flags, errno);
+                }
+            })?;
         let open_flags = linux_abi::O_RDONLY | (flags & (linux_abi::O_NONBLOCK | linux_abi::O_CLOEXEC));
         install_remote_vfs_response(response, request.arg3, open_flags, false, epoch)
+            .inspect_err(|&errno| {
+                if errno == LINUX_EIO {
+                    log_unexpected_inotify_errno(flags, errno);
+                }
+            })
     })())
+}
+
+fn log_unexpected_inotify_errno(flags: u64, errno: i64) {
+    static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        crate::debug::write_debugcon_only_line(
+            alloc::format!("fuzz-oracle: unexpected errno op=inotify_init1 flags={flags:#x} errno={errno}")
+                .as_bytes(),
+        );
+    }
 }
 
 fn current_inotify_handle(fd: u64) -> LinuxResult<multitask::RemoteVfsHandle> {

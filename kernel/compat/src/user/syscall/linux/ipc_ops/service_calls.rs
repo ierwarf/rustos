@@ -304,16 +304,26 @@ pub(in crate::user::syscall::linux) fn call_service_endpoint_at_epoch_with_autho
     authority: ReplyAuthority,
 ) -> Result<Vec<u8>, i64> {
     let index = service_index(service_id).ok_or(LINUX_EINVAL)?;
-    let endpoint = {
-        let _publication = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
-        // ORDERING: the writer lock serializes the epoch/endpoint pair;
-        // Acquire reads match their Release publication.
-        let published_epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-        let raw = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
-        if epoch == 0 || epoch != published_epoch || raw == 0 {
-            return Err(LINUX_ESTALE);
+    let endpoint = match service_publication_words(index)
+        .read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)
+    {
+        Some(raw) => {
+            if epoch == 0 || raw.epoch != epoch || raw.endpoint == 0 {
+                return Err(LINUX_ESTALE);
+            }
+            KernelEndpointHandle::from_raw(raw.endpoint)
         }
-        KernelEndpointHandle::from_raw(raw)
+        None => {
+            let _publication = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
+            // ORDERING: the writer lock serializes the epoch/endpoint pair;
+            // Acquire reads match their Release publication.
+            let published_epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
+            let raw = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
+            if epoch == 0 || epoch != published_epoch || raw == 0 {
+                return Err(LINUX_ESTALE);
+            }
+            KernelEndpointHandle::from_raw(raw)
+        }
     };
     call_bound_service_endpoint_with_timeout(
         service_id,

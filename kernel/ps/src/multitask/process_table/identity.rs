@@ -124,7 +124,7 @@ pub struct ProcessRef {
 /// What keeps a ProcessRef object reachable.
 enum ProcessRefPin {
     Counted(NonNull<ProcessStateLock<ProcessStateBundle>>),
-    OwnThread {
+    Pinned {
         state: NonNull<ProcessStateLock<ProcessStateBundle>>,
         _allocation: super::pin_owner::ProcessObjectPin,
     },
@@ -150,6 +150,11 @@ static MM_OWNER_IDENTITY: AtomicDir<AtomicU64> = AtomicDir::new();
 static MM_VMA_OWNER_HANDLE: AtomicDir<AtomicU64> = AtomicDir::new();
 /// Payload committed by the release store to PROCESS_IDENTITY.
 static PROCESS_ID: AtomicDir<AtomicU64> = AtomicDir::new();
+/// Pure direct-mapped PID -> `slot + 1` hint (0 = empty). Never authority:
+/// every lookup re-validates `PROCESS_IDENTITY` + `PROCESS_ID` seqlock style.
+const PID_SLOT_HINT_LEN: usize = 256;
+static PID_SLOT_HINT: [core::sync::atomic::AtomicUsize; PID_SLOT_HINT_LEN] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; PID_SLOT_HINT_LEN];
 /// Immutable membership payload, committed with the exact process generation.
 static PROCESS_JOB: AtomicDir<AtomicU64> = AtomicDir::new();
 /// Windows `KiUserExceptionDispatcher` user address committed with the slot (`0` = none).
@@ -273,6 +278,8 @@ pub(super) fn publish_slot_visibility(
         PROCESS_ID[index].store(process_id, Ordering::Relaxed);
         // ORDERING: publish MM-owner state before the process commit.
         MM_OWNER_IDENTITY[index].store(mm_owner_committed, Ordering::Release);
+        PID_SLOT_HINT[process_id as usize & (PID_SLOT_HINT_LEN - 1)]
+            .store(index + 1, Ordering::Relaxed);
     });
 }
 
@@ -395,6 +402,40 @@ pub(in crate::multitask) fn published_mm_vma_target(
     }
 }
 
+fn find_published_live_slot_by_pid(process_id: u64) -> Option<(usize, u64)> {
+    if process_id == 0 {
+        return None;
+    }
+    let check_slot = |index: usize| -> Option<u64> {
+        let identity_cell = PROCESS_IDENTITY.get(index)?;
+        let pid_cell = PROCESS_ID.get(index)?;
+        // ORDERING: Acquire observes the committing release store before the
+        // PID payload it commits; the re-read rejects a publication that was
+        // revoked or replaced between the two reads.
+        let before = identity_cell.load(Ordering::Acquire);
+        if before == 0 || pid_cell.load(Ordering::Relaxed) != process_id {
+            return None;
+        }
+        // ORDERING: Acquire revalidates the committed word after the PID read.
+        (identity_cell.load(Ordering::Acquire) == before).then_some(before)
+    };
+    let hint_bucket = process_id as usize & (PID_SLOT_HINT_LEN - 1);
+    let hinted = PID_SLOT_HINT[hint_bucket].load(Ordering::Relaxed);
+    if hinted != 0
+        && let Some(word) = check_slot(hinted - 1)
+    {
+        return Some((hinted - 1, word));
+    }
+    let limit = PROCESS_IDENTITY.scan_limit();
+    for index in 0..limit {
+        if let Some(word) = check_slot(index) {
+            PID_SLOT_HINT[hint_bucket].store(index + 1, Ordering::Relaxed);
+            return Some((index, word));
+        }
+    }
+    None
+}
+
 /// Whether some slot publishes `process_id` as live, without taking the table.
 ///
 /// A committed publication means `!exiting && !exec_in_progress &&
@@ -405,19 +446,23 @@ pub(in crate::multitask) fn published_mm_vma_target(
 /// lifecycle authority. That asymmetry is what lets this be a pure accelerator
 /// rather than a second authority.
 pub(super) fn published_process_is_live_by_pid(process_id: u64) -> bool {
-    if process_id == 0 {
-        return false;
-    }
-    (0..PROCESS_IDENTITY.capacity()).any(|index| {
-        // ORDERING: Acquire observes the committing release store before the
-        // PID payload it commits; the re-read rejects a publication that was
-        // revoked or replaced between the two payload reads.
-        let before = PROCESS_IDENTITY[index].load(Ordering::Acquire);
-        // ORDERING: Acquire revalidates the committed word around the PID read.
-        before != 0
-            && PROCESS_ID[index].load(Ordering::Relaxed) == process_id
-            && PROCESS_IDENTITY[index].load(Ordering::Acquire) == before
-    })
+    find_published_live_slot_by_pid(process_id).is_some()
+}
+
+pub(super) fn published_live_process_identity_by_pid(process_id: u64) -> Option<ProcessIdentity> {
+    let (_, word) = find_published_live_slot_by_pid(process_id)?;
+    Some(decode_identity(word, process_id))
+}
+
+pub(super) fn published_process_job_by_pid(process_id: u64) -> Option<JobId> {
+    let (index, word) = find_published_live_slot_by_pid(process_id)?;
+    let generation = (word >> 32) as u32;
+    identity_word::read_payload(
+        PROCESS_IDENTITY.get(index)?,
+        PROCESS_JOB.get(index)?,
+        generation,
+    )
+    .map(JobId::from_raw)
 }
 
 fn locked_live_process_identity(handle: ProcessHandle) -> Option<ProcessIdentity> {
@@ -466,6 +511,9 @@ pub(in crate::multitask) fn mm_owner_identity(handle: ProcessHandle) -> Option<P
 }
 
 pub fn live_process_identity_by_pid(process_id: u64) -> Option<ProcessIdentity> {
+    if let Some(identity) = published_live_process_identity_by_pid(process_id) {
+        return Some(identity);
+    }
     let table = PROCESS_TABLE.lock();
     let index = table.find_pid_slot(process_id, |object| {
         !object.exiting && !object.exec_in_progress && !object.exec_state_staged
@@ -553,10 +601,12 @@ impl ProcessRef {
 
     fn state(&self) -> Option<NonNull<ProcessStateLock<ProcessStateBundle>>> {
         match &self.pin {
-            ProcessRefPin::Counted(state) => {
+            ProcessRefPin::Counted(state) | ProcessRefPin::Pinned { state, .. } => {
+                // Always follow a republished state lock (e.g. a `vfork` child
+                // replacing its shared bundle on `exec`); the retained pin keeps
+                // the original allocation alive while publication is hidden.
                 Some(published_process_state(self.handle).unwrap_or(*state))
             }
-            ProcessRefPin::OwnThread { state, .. } => Some(*state),
         }
     }
 
@@ -725,7 +775,32 @@ impl Drop for ProcessRef {
     }
 }
 
+fn retain_pinned_process(
+    handle: ProcessHandle,
+    expected_pid: Option<u64>,
+) -> Option<ProcessRef> {
+    let allocation = super::pin_owner::pin(handle)?;
+    let state = published_process_state(handle)?;
+    // ORDERING: Acquire validates the published PID after taking exact object
+    // custody; the pin prevents generation and PID reuse until dropped.
+    let process_id = PROCESS_ID.get(handle.index())?.load(Ordering::Acquire);
+    if process_id == 0 || expected_pid.is_some_and(|expected| process_id != expected) {
+        return None;
+    }
+    Some(ProcessRef {
+        handle,
+        process_id,
+        pin: ProcessRefPin::Pinned {
+            state,
+            _allocation: allocation,
+        },
+    })
+}
+
 pub fn retain_process(handle: ProcessHandle) -> Option<ProcessRef> {
+    if let Some(retained) = retain_pinned_process(handle, None) {
+        return Some(retained);
+    }
     let mut table = PROCESS_TABLE.lock();
     let object = table.lookup_object_mut(handle)?;
     object.ref_count = object.ref_count.checked_add(1)?;
@@ -757,19 +832,16 @@ pub(in crate::multitask) fn own_process_ref(
     handle: ProcessHandle,
     process_id: u64,
 ) -> Option<ProcessRef> {
-    let allocation = pin_process_object(handle, process_id)?;
-    let state = published_process_state(handle)?;
-    Some(ProcessRef {
-        handle,
-        process_id,
-        pin: ProcessRefPin::OwnThread {
-            state,
-            _allocation: allocation,
-        },
-    })
+    retain_pinned_process(handle, Some(process_id))
 }
 
 pub fn retain_process_by_pid(process_id: u64) -> Option<ProcessRef> {
+    if let Some((index, word)) = find_published_live_slot_by_pid(process_id) {
+        let handle = ProcessHandle::new(index, (word >> 32) as u32);
+        if let Some(retained) = retain_pinned_process(handle, Some(process_id)) {
+            return Some(retained);
+        }
+    }
     let mut table = PROCESS_TABLE.lock();
     let index = table.find_pid_slot(process_id, |_| true)?;
     let slot = &mut table.slots[index];

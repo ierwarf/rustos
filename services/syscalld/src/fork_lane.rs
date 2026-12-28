@@ -23,12 +23,15 @@ const EINVAL: i32 = 22;
 const EACCES: i32 = 13;
 const ETIMEDOUT: i32 = 110;
 const SIGCHLD: u64 = 17;
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_VFORK: u64 = 0x0000_4000;
 // timing(expiry): skip inline nonblocking fork if fewer than 5 ms remain in the caller's deadline budget.
 const INLINE_FORK_MIN_REMAINING_NS: u64 = 5 * NANOS_PER_MILLI;
 const CLONE_NOT_PLANNED: i64 = -38;
 
 /// Simultaneous blocking `fork` calls running on transient executor threads.
-pub const FORK_EXECUTORS: usize = 4;
+/// Sized for the 8-vCPU SMP envelope (transient demand-committed stacks).
+pub const FORK_EXECUTORS: usize = 8;
 /// Stack size for one detached fork executor thread.
 pub const FORK_STACK_BYTES: usize = 128 * 1024;
 
@@ -98,8 +101,6 @@ impl Drop for ForkGuard {
 
 pub fn valid_process_fork_plan(request: &ProcdIpcRequest) -> bool {
     const CSIGNAL: u64 = 0xff;
-    const CLONE_VM: u64 = 0x0000_0100;
-    const CLONE_VFORK: u64 = 0x0000_4000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
@@ -207,7 +208,12 @@ pub fn dispatch_fork(
         response.status = ETIMEDOUT;
         return ForkDispatch::Reply(response);
     }
-    if LANE.in_flight() == 0
+    // Only keep `vfork` (`CLONE_VM | CLONE_VFORK`) inline on the receive loop:
+    // full CoW `fork` walks/clones the parent's page tables and must not stall
+    // unrelated `syscalld` requests behind one large process's fork.
+    let is_vfork = request.arg0 & (CLONE_VM | CLONE_VFORK) == (CLONE_VM | CLONE_VFORK);
+    if is_vfork
+        && LANE.in_flight() == 0
         && deadline
             .remaining_ns(now_ns)
             .is_some_and(|rem| rem >= INLINE_FORK_MIN_REMAINING_NS)

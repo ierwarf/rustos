@@ -111,6 +111,9 @@ pub fn syscall_linux_ioctl(fd: u64, request_number: u64, arg: u64) -> u64 {
     if let Some(multitask::KernelHandle::Kcov(kcov)) = current_kernel_handle(fd) {
         return super::super::kcov_ops::ioctl_kcov(&kcov, request_number, arg);
     }
+    if let Some(multitask::KernelHandle::VirtgpuPrime(prime)) = current_kernel_handle(fd) {
+        return super::super::sync_file::dma_buf_ioctl(&prime, request_number, arg);
+    }
     if request_number == linux_abi::FIONREAD
         && let Some(result) = super::super::vfs_socket::try_inotify_fionread(fd, arg)
     {

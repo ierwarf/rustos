@@ -24,14 +24,14 @@ use crate::memory::kernel_vm::{DIRECT_MAP_PHYS_LIMIT, higher_half_addr};
 
 use super::allocator_state::PhysAllocatorState;
 use super::bitmap::{BitmapView, MAX_USABLE_RANGES, UsableFrameRange, align_down, align_up};
-use super::frame_cache::{PHYS_POOL, frame_cache_params};
+use super::frame_cache::{MAX_PHYS_SHARDS, PHYS_POOL, PHYS_SHARD_ALIGN_FRAMES, frame_cache_params};
 use super::frame_descriptor_ledger::{CowMappingRecord, FRAME_DESCRIPTORS, FrameDescriptorRecord};
 use super::free_word_index::FreeRunIndex;
 use super::{BITS_PER_WORD, PAGE_SIZE, irq_safe, min_free_for};
 
 pub fn init(boot_info_ptr: *const BootInfo) {
     irq_safe(|| {
-        let mut state = PHYS_POOL.state.lock();
+        let mut state = PHYS_POOL.init_lock();
         if state.initialized {
             return;
         }
@@ -56,11 +56,33 @@ pub fn init(boot_info_ptr: *const BootInfo) {
         let Some(used_bitmap_bytes) = bitmap_words.checked_mul(core::mem::size_of::<u64>()) else {
             panic!("physical allocator bitmap size overflow: bitmap_words={bitmap_words}");
         };
-        let Some(free_index_words) = FreeRunIndex::backing_words(bitmap_words) else {
-            panic!(
-                "physical free-word index exceeds direct-map geometry: bitmap_words={bitmap_words}"
-            );
+        // Compute disjoint 16 MiB-aligned shard geometry so bitmap words and
+        // 2 MiB huge blocks never straddle a shard boundary.
+        let (shard_count, shard_step) = if frame_count >= 2 * PHYS_SHARD_ALIGN_FRAMES {
+            let max_by_align = (frame_count / PHYS_SHARD_ALIGN_FRAMES).min(MAX_PHYS_SHARDS);
+            let step = (frame_count.div_ceil(max_by_align))
+                .div_ceil(PHYS_SHARD_ALIGN_FRAMES)
+                * PHYS_SHARD_ALIGN_FRAMES;
+            let count = frame_count.div_ceil(step).max(1).min(MAX_PHYS_SHARDS);
+            (count, step)
+        } else {
+            (1, frame_count)
         };
+        let mut free_index_words = 0_usize;
+        for s in 0..shard_count {
+            let s_start = s * shard_step;
+            let s_end = (s_start + shard_step).min(frame_count);
+            let s_words = s_end.saturating_sub(s_start).div_ceil(BITS_PER_WORD);
+            let Some(words) = FreeRunIndex::backing_words(s_words) else {
+                panic!(
+                    "physical free-word index exceeds direct-map geometry: shard={s} bitmap_words={s_words}"
+                );
+            };
+            let Some(sum) = free_index_words.checked_add(words) else {
+                panic!("physical free-word index total size overflow");
+            };
+            free_index_words = sum;
+        }
         let Some(free_index_bytes) = free_index_words.checked_mul(core::mem::size_of::<u64>())
         else {
             panic!("physical free-word index size overflow: free_index_words={free_index_words}");
@@ -191,68 +213,131 @@ pub fn init(boot_info_ptr: *const BootInfo) {
             cow_mapping_count,
         );
 
-        let mut new_state = PhysAllocatorState::new();
-        new_state.geo.frame_count = frame_count;
-        new_state.geo.used = BitmapView::from_raw(bitmap_ptr, bitmap_words);
-        // SAFETY: the allocation spans both bitmaps and the index, all zeroed
-        // above except `used`, whose initially-full words describe no free frames.
-        new_state.geo.cached =
+        let mut global_geo = super::bitmap::Geometry::new();
+        global_geo.frame_count = frame_count;
+        global_geo.used = BitmapView::from_raw(bitmap_ptr, bitmap_words);
+        // SAFETY: the allocation spans both bitmaps and all shard indices,
+        // zeroed above except `used`, whose initially-full words mark no free frames.
+        global_geo.cached =
             BitmapView::from_raw(unsafe { bitmap_ptr.add(bitmap_words) }, bitmap_words);
-        new_state.free_words =
-            unsafe { FreeRunIndex::from_raw(bitmap_ptr.add(bitmap_words * 2), bitmap_words) };
-        new_state.geo.bitmap_phys_start = bitmap_phys;
-        new_state.geo.bitmap_page_count = bitmap_pages;
+        global_geo.bitmap_phys_start = bitmap_phys;
+        global_geo.bitmap_page_count = bitmap_pages;
 
         for (start_phys, page_count) in usable_region_spans(memory_map) {
             let start_frame = (start_phys / PAGE_SIZE) as usize;
-            if new_state.geo.usable_range_count >= MAX_USABLE_RANGES {
+            if global_geo.usable_range_count >= MAX_USABLE_RANGES {
                 panic!("boot memory map has too many usable ranges");
             }
-            new_state.geo.usable_ranges[new_state.geo.usable_range_count] = UsableFrameRange {
+            global_geo.usable_ranges[global_geo.usable_range_count] = UsableFrameRange {
                 start_frame,
                 page_count,
             };
-            new_state.geo.usable_range_count += 1;
+            global_geo.usable_range_count += 1;
         }
-        new_state.geo.sort_and_merge_usable_ranges();
-        for range_index in 0..new_state.geo.usable_range_count {
-            let range = new_state.geo.usable_ranges[range_index];
-            new_state.mark_range_free(range.start_frame, range.page_count);
-            let Some(usable_frames) = new_state.usable_frames.checked_add(range.page_count) else {
-                panic!(
-                    "usable frame count overflow: current={} add={}",
-                    new_state.usable_frames, range.page_count
-                );
+        global_geo.sort_and_merge_usable_ranges();
+
+        let mut total_usable = 0_usize;
+        let mut total_free_pre_reserve = 0_usize;
+        let mut shards: [PhysAllocatorState; MAX_PHYS_SHARDS] =
+            [const { PhysAllocatorState::new() }; MAX_PHYS_SHARDS];
+        let mut index_offset = bitmap_words * 2;
+        for s in 0..shard_count {
+            let s_start = s * shard_step;
+            let s_end = (s_start + shard_step).min(frame_count);
+            let s_frames = s_end - s_start;
+            let s_start_word = s_start / BITS_PER_WORD;
+            let s_words = s_frames.div_ceil(BITS_PER_WORD);
+            let st = &mut shards[s];
+            st.frame_base = s_start;
+            st.geo.frame_count = s_frames;
+            // SAFETY: shard spans are disjoint, word-aligned prefixes inside the
+            // reserved bitmap backing.
+            st.geo.used =
+                BitmapView::from_raw(unsafe { bitmap_ptr.add(s_start_word) }, s_words);
+            st.geo.cached = BitmapView::from_raw(
+                unsafe { bitmap_ptr.add(bitmap_words + s_start_word) },
+                s_words,
+            );
+            let s_idx_words = FreeRunIndex::backing_words(s_words).unwrap();
+            st.free_words =
+                unsafe { FreeRunIndex::from_raw(bitmap_ptr.add(index_offset), s_words) };
+            index_offset += s_idx_words;
+
+            // Clip the bitmap backing reservation into this shard's local coordinates.
+            let bmp_start_f = (bitmap_phys / PAGE_SIZE) as usize;
+            let bmp_end_f = bmp_start_f + bitmap_pages;
+            let ov_start = bmp_start_f.max(s_start);
+            let ov_end = bmp_end_f.min(s_end);
+            if ov_end > ov_start {
+                st.geo.bitmap_phys_start = (ov_start - s_start) as u64 * PAGE_SIZE;
+                st.geo.bitmap_page_count = ov_end - ov_start;
+            }
+
+            for range_index in 0..global_geo.usable_range_count {
+                let range = global_geo.usable_ranges[range_index];
+                let r_start = range.start_frame.max(s_start);
+                let r_end = range.end_frame().min(s_end);
+                if r_end <= r_start {
+                    continue;
+                }
+                let local_start = r_start - s_start;
+                let local_pages = r_end - r_start;
+                st.geo.usable_ranges[st.geo.usable_range_count] = UsableFrameRange {
+                    start_frame: local_start,
+                    page_count: local_pages,
+                };
+                st.geo.usable_range_count += 1;
+                st.mark_range_free(local_start, local_pages);
+                st.usable_frames = st
+                    .usable_frames
+                    .checked_add(local_pages)
+                    .expect("usable frame count overflow");
+                st.free_frames = st
+                    .free_frames
+                    .checked_add(local_pages)
+                    .expect("free frame count overflow");
+            }
+            st.reserve_phys_range(
+                boot_info.nucleus_image.phys_start,
+                boot_info.nucleus_image.size,
+            );
+            if early_system_start < early_system_end {
+                st.reserve_phys_range(early_system.ptr, early_system.len);
+            }
+            st.reserve_phys_range(bitmap_phys, bitmap_pages as u64 * PAGE_SIZE);
+            st.reserve_phys_range(
+                frame_descriptor_phys,
+                frame_descriptor_pages as u64 * PAGE_SIZE,
+            );
+            st.reserve_phys_range(cow_mapping_phys, cow_mapping_pages as u64 * PAGE_SIZE);
+            total_usable = total_usable
+                .checked_add(st.usable_frames)
+                .expect("global usable frame count overflow");
+            total_free_pre_reserve = total_free_pre_reserve
+                .checked_add(st.free_frames)
+                .expect("global free frame count overflow");
+        }
+        let global_min_free = min_free_for(total_free_pre_reserve);
+        (global_geo.cache_batch, global_geo.cache_high) = frame_cache_params(total_usable);
+        let mut assigned_min_free = 0_usize;
+        for s in 0..shard_count {
+            let st = &mut shards[s];
+            let share = if s + 1 == shard_count {
+                global_min_free.saturating_sub(assigned_min_free)
+            } else if total_free_pre_reserve == 0 {
+                0
+            } else {
+                ((st.free_frames as u128 * global_min_free as u128)
+                    / total_free_pre_reserve as u128) as usize
             };
-            new_state.usable_frames = usable_frames;
-            let Some(free_frames) = new_state.free_frames.checked_add(range.page_count) else {
-                panic!(
-                    "free frame count overflow: current={} add={}",
-                    new_state.free_frames, range.page_count
-                );
-            };
-            new_state.free_frames = free_frames;
+            st.min_free_frames = share.min(st.free_frames);
+            assigned_min_free = assigned_min_free.saturating_add(st.min_free_frames);
+            st.geo.cache_batch = global_geo.cache_batch;
+            st.geo.cache_high = global_geo.cache_high;
+            st.initialized = true;
         }
 
-        new_state.reserve_phys_range(
-            boot_info.nucleus_image.phys_start,
-            boot_info.nucleus_image.size,
-        );
-        if early_system_start < early_system_end {
-            new_state.reserve_phys_range(early_system.ptr, early_system.len);
-        }
-        new_state.reserve_phys_range(bitmap_phys, bitmap_pages as u64 * PAGE_SIZE);
-        new_state.reserve_phys_range(
-            frame_descriptor_phys,
-            frame_descriptor_pages as u64 * PAGE_SIZE,
-        );
-        new_state.reserve_phys_range(cow_mapping_phys, cow_mapping_pages as u64 * PAGE_SIZE);
-        new_state.min_free_frames = min_free_for(new_state.free_frames);
-        (new_state.geo.cache_batch, new_state.geo.cache_high) =
-            frame_cache_params(new_state.usable_frames);
-        new_state.initialized = true;
-
-        PHYS_POOL.install_locked(&mut state, new_state);
+        PHYS_POOL.install_shards_locked(&mut state, global_geo, shard_step, shards, shard_count);
     });
 }
 

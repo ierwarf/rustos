@@ -63,13 +63,45 @@ static RTC_LAST_INPUT_READ_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static RTC_LAST_LINUX_IRQ_LOCK_DEPTH: AtomicU64 = AtomicU64::new(0);
 static RTC_SLEEP_LOCK_MISSES: AtomicU64 = AtomicU64::new(0);
 type RtcSleepWaiterLock = TrackedSpinLock<SleepWaiterTable, { LockClass::RtcSleepWaiter as u8 }>;
-static RTC_SLEEP_WAITERS: RtcSleepWaiterLock = TrackedSpinLock::new(SleepWaiterTable::new());
-/// Lock-free mirror of `SleepWaiterTable::next_due`, written only while the
-/// table lock is held. The BSP clockevent compares against it and skips
-/// the table entirely while no deadline or renotification is due, instead of
-/// taking the lock that every bounded IPC wait arms and disarms and scanning
-/// all 256 slots on every edge. A stale (earlier) value only costs one scan.
-static RTC_SLEEP_NEXT_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+const SLEEP_SHARDS: usize = super::acpi::MAX_SUPPORTED_CPUS;
+const _: () = assert!(SLEEP_SHARDS.is_power_of_two());
+
+#[repr(C, align(64))]
+struct SleepWaiterShard {
+    waiters: RtcSleepWaiterLock,
+    /// Lock-free mirror of `waiters.next_due`, written only while `waiters` is
+    /// held. The BSP clockevent skips this shard while `now < next_due`.
+    next_due: AtomicU64,
+    /// Published mirrors of occupancy/capacity so `register_sleep_waiter`
+    /// preallocates backing before disabling interrupts.
+    capacity_hint: AtomicUsize,
+    count_hint: AtomicUsize,
+}
+
+impl SleepWaiterShard {
+    const fn new() -> Self {
+        Self {
+            waiters: TrackedSpinLock::new(SleepWaiterTable::new()),
+            next_due: AtomicU64::new(u64::MAX),
+            capacity_hint: AtomicUsize::new(0),
+            count_hint: AtomicUsize::new(0),
+        }
+    }
+}
+
+static RTC_SLEEP_WAITERS: [SleepWaiterShard; SLEEP_SHARDS] =
+    [const { SleepWaiterShard::new() }; SLEEP_SHARDS];
+
+#[inline]
+fn sleep_shard_index(task_id: u64) -> usize {
+    let shift = u64::BITS - SLEEP_SHARDS.ilog2();
+    (task_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize
+}
+
+#[inline]
+fn sleep_shard(task_id: u64) -> &'static SleepWaiterShard {
+    &RTC_SLEEP_WAITERS[sleep_shard_index(task_id)]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SleepWaiter {
@@ -84,11 +116,6 @@ struct SleepWakeNotification {
     task_id: u64,
     notification_count: u32,
 }
-
-/// Published mirror of `SleepWaiterTable` occupancy/capacity so
-/// `register_sleep_waiter` preallocates backing before disabling interrupts.
-static RTC_SLEEP_CAPACITY_HINT: AtomicUsize = AtomicUsize::new(0);
-static RTC_SLEEP_COUNT_HINT: AtomicUsize = AtomicUsize::new(0);
 
 struct SleepWaiterTable {
     slots: Vec<Option<SleepWaiter>>,
@@ -687,9 +714,13 @@ pub const fn ticks_per_second() -> u64 {
 /// (a deadline or a renotification), or `None` while nothing is armed. The
 /// BSP clockevent programs its one-shot edge from this instant.
 pub(crate) fn next_service_nanos() -> Option<u64> {
-    // ORDERING: Acquire pairs with the Release publication under the lock; a
-    // stale (earlier) value only costs the BSP one extra edge.
-    let due = RTC_SLEEP_NEXT_DUE.load(Ordering::Acquire);
+    // ORDERING: Acquire pairs with the Release publication under each shard lock;
+    // a stale (earlier) value only costs the BSP one extra edge.
+    let due = RTC_SLEEP_WAITERS
+        .iter()
+        .map(|shard| shard.next_due.load(Ordering::Acquire))
+        .min()
+        .unwrap_or(u64::MAX);
     (due != u64::MAX).then_some(due)
 }
 
@@ -1013,11 +1044,12 @@ fn register_sleep_waiter(task_id: u64, deadline: Deadline) -> bool {
         last_notify_nanos: RTC_SLEEP_UNNOTIFIED_NANOS,
         notification_count: 0,
     };
+    let shard = sleep_shard(task_id);
     let mut backing: Option<Vec<Option<SleepWaiter>>> = None;
     loop {
         // ORDERING: Relaxed capacity/count hints size the preallocation outside lock.
-        let cap = RTC_SLEEP_CAPACITY_HINT.load(Ordering::Relaxed);
-        let cnt = RTC_SLEEP_COUNT_HINT.load(Ordering::Relaxed);
+        let cap = shard.capacity_hint.load(Ordering::Relaxed);
+        let cnt = shard.count_hint.load(Ordering::Relaxed);
         let need_cap = if cap == 0 || (cnt + 1) * 4 >= cap * 3 {
             let mut next = cap.max(RTC_SLEEP_INITIAL_CAPACITY / 2);
             while (cnt + 1) * 4 >= next * 3 {
@@ -1041,18 +1073,18 @@ fn register_sleep_waiter(task_id: u64, deadline: Deadline) -> bool {
 
         #[allow(unused_mut)]
         let mut attempt = || {
-            let mut table = RTC_SLEEP_WAITERS.lock();
+            let mut table = shard.waiters.lock();
             match table.insert_with_backing(waiter, &mut backing) {
                 Ok(evicted) => {
-                    // ORDERING: Release under table lock; clockevent's Acquire sees this deadline.
-                    RTC_SLEEP_NEXT_DUE.store(table.next_due, Ordering::Release);
-                    RTC_SLEEP_CAPACITY_HINT.store(table.slots.len(), Ordering::Relaxed);
-                    RTC_SLEEP_COUNT_HINT.store(table.len, Ordering::Relaxed);
+                    // ORDERING: Release under shard lock; clockevent's Acquire sees this deadline.
+                    shard.next_due.store(table.next_due, Ordering::Release);
+                    shard.capacity_hint.store(table.slots.len(), Ordering::Relaxed);
+                    shard.count_hint.store(table.len, Ordering::Relaxed);
                     Ok(evicted)
                 }
                 Err(()) => {
-                    RTC_SLEEP_CAPACITY_HINT.store(table.slots.len(), Ordering::Relaxed);
-                    RTC_SLEEP_COUNT_HINT.store(table.len, Ordering::Relaxed);
+                    shard.capacity_hint.store(table.slots.len(), Ordering::Relaxed);
+                    shard.count_hint.store(table.len, Ordering::Relaxed);
                     Err(())
                 }
             }
@@ -1089,11 +1121,12 @@ pub fn arm_sleep_waiter_until(task_id: u64, deadline: Deadline) -> bool {
 /// one cost the whole deadline. Never creates a waiter.
 pub fn expedite_sleep_waiter(task_id: u64) -> bool {
     let now = Deadline::now().0;
+    let shard = sleep_shard(task_id);
     let expedite = || {
-        let mut table = RTC_SLEEP_WAITERS.lock();
+        let mut table = shard.waiters.lock();
         let expedited = table.expedite(task_id, now);
-        // ORDERING: Release under the table lock, as in registration.
-        RTC_SLEEP_NEXT_DUE.store(table.next_due, Ordering::Release);
+        // ORDERING: Release under the shard lock, as in registration.
+        shard.next_due.store(table.next_due, Ordering::Release);
         expedited
     };
     #[cfg(rustos_boot_image)]
@@ -1110,15 +1143,16 @@ pub fn expedite_sleep_waiter(task_id: u64) -> bool {
 /// one. A wait transaction can use the result to prove that completion did not
 /// leave stale timer authority behind for a later reuse of the same task.
 pub fn disarm_sleep_waiter(task_id: u64) -> bool {
+    let shard = sleep_shard(task_id);
     let disarm = || {
-        let mut table = RTC_SLEEP_WAITERS.lock();
+        let mut table = shard.waiters.lock();
         let removed = table.disarm_and_refresh(task_id);
         if removed {
-            // ORDERING: Release under the table lock matches register/wake updates so
+            // ORDERING: Release under the shard lock matches register/wake updates so
             // removed deadlines stop programming spurious clockevent edges.
-            RTC_SLEEP_NEXT_DUE.store(table.next_due, Ordering::Release);
+            shard.next_due.store(table.next_due, Ordering::Release);
         }
-        RTC_SLEEP_COUNT_HINT.store(table.len, Ordering::Relaxed);
+        shard.count_hint.store(table.len, Ordering::Relaxed);
         removed
     };
     #[cfg(rustos_boot_image)]
@@ -1136,21 +1170,23 @@ pub fn disarm_sleep_waiter(task_id: u64) -> bool {
 }
 
 fn wake_ready_sleepers(now: u64) {
-    // ORDERING: Acquire pairs with the Release publication under the lock.
-    if now < RTC_SLEEP_NEXT_DUE.load(Ordering::Acquire) {
-        return;
-    }
-    if !notify_ready_sleepers(&RTC_SLEEP_WAITERS, now, crate::hooks::wake_task) {
-        if RTC_SLEEP_LOCK_MISSES.fetch_add(1, Ordering::Relaxed) == 0 {
-            crate::debug::println!("rtc: sleep-waiter lock collision deferred");
+    for shard in &RTC_SLEEP_WAITERS {
+        // ORDERING: Acquire pairs with the Release publication under the shard lock.
+        if now < shard.next_due.load(Ordering::Acquire) {
+            continue;
         }
-        return;
-    }
-    // Publish the scan's recomputed due point. A collision leaves the old,
-    // earlier value, which only makes the next edge scan again.
-    if let Some(table) = RTC_SLEEP_WAITERS.try_lock() {
-        // ORDERING: Release under the table lock, as in registration.
-        RTC_SLEEP_NEXT_DUE.store(table.next_due, Ordering::Release);
+        if !notify_ready_sleepers(&shard.waiters, now, crate::hooks::wake_task) {
+            if RTC_SLEEP_LOCK_MISSES.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::debug::println!("rtc: sleep-waiter lock collision deferred");
+            }
+            continue;
+        }
+        // Publish the scan's recomputed due point. A collision leaves the old,
+        // earlier value, which only makes the next edge scan again.
+        if let Some(table) = shard.waiters.try_lock() {
+            // ORDERING: Release under the shard lock, as in registration.
+            shard.next_due.store(table.next_due, Ordering::Release);
+        }
     }
 }
 
@@ -1345,6 +1381,17 @@ mod tests {
         waiters.remove_task(41);
         waiters.remove_task(42);
         assert_eq!(waiters.snapshot_ready(u64::MAX, &mut ready), 0);
+    }
+
+    #[test]
+    fn sleep_waiter_shards_spread_sequential_task_ids() {
+        let mut counts = [0_usize; SLEEP_SHARDS];
+        for task_id in 1..=256_u64 {
+            let idx = sleep_shard_index(task_id);
+            assert!(idx < SLEEP_SHARDS);
+            counts[idx] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 0));
     }
 
     #[test]

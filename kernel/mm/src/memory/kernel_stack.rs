@@ -1,5 +1,5 @@
 //! Page-granular virtual kernel stacks with unmapped hardware guard zones and
-//! demand-committed physical pages.
+//! fully pre-committed usable physical pages.
 //!
 //! - **Owner:** `kernel-mm` owns virtual stack slots in `PML4[259]`, their
 //!   backing page tables (`stack_pdp`), physical frame commit/release, and
@@ -7,11 +7,15 @@
 //! - **Boundary:** Callers supply only desired usable bytes and task metadata;
 //!   guard geometry and PTE state remain private to `kernel-mm`.
 //! - **Lifecycle:** `alloc_kernel_stack` reserves a virtual slot, initializes
-//!   page tables up to the leaf PT, pre-commits the top `STACK_PRECOMMIT_BYTES`
-//!   zeroed pages, and leaves lower usable pages uncommitted (`!PRESENT`) and
-//!   the guard zone permanently unmapped. `#PF` demand-commits uncommitted
-//!   usable pages or diagnoses guard faults. `Drop` unmaps all committed leaf
-//!   PTEs, runs a global TLB shootdown, frees frames, and returns the virtual slot.
+//!   page tables up to the leaf PT, pre-commits every usable zeroed page
+//!   (`KERNEL_STACK_PRECOMMIT_BYTES == KERNEL_STACK_DEFAULT_USABLE_BYTES`), and
+//!   leaves the guard zone permanently unmapped. Never demand-commit ring-0
+//!   stack pages on `#PF`: KVM latches an injected APIC vector in `ISR` before
+//!   `VMRUN`, so an unintercepted guest `#PF` on `IST2` while pushing the
+//!   interrupt frame drops the vector and permanently wedges `ISR`/`PPR`.
+//!   `#PF` only diagnoses faults in `PML4[259]` and fails closed. `Drop` unmaps
+//!   all committed leaf PTEs, runs a global TLB shootdown, frees frames, and
+//!   returns the virtual slot.
 //! - **Concurrency:** `STACK_VM_LOCK` serializes only virtual slot reuse and
 //!   PDPT/PD/PT installation, never nested across `phys::alloc_frame`, `Box`,
 //!   or TLB shootdown. `#PF` and `#DF` inspect chunked `SlotMeta` and leaf PTEs
@@ -34,16 +38,14 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 mod protocol;
 #[cfg(rustos_boot_image)]
 use self::protocol::{
-    CHUNK_SIZE, EmergencyFrames, MetaChunk, NO_FREE_SLOT, SLOT_ACTIVE, SlotMeta, VslotPool, chunk,
-    demand_commit_pte, ensure_chunk, install_precommit_pte, take_pte,
+    CHUNK_SIZE, MetaChunk, NO_FREE_SLOT, SLOT_ACTIVE, SlotMeta, VslotPool, chunk, ensure_chunk,
+    install_precommit_pte, take_pte,
 };
 
 #[cfg(rustos_boot_image)]
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 #[cfg(rustos_boot_image)]
 use x86_64::PhysAddr;
-#[cfg(rustos_boot_image)]
-use x86_64::VirtAddr;
 #[cfg(rustos_boot_image)]
 use x86_64::structures::paging::PageTableFlags;
 
@@ -55,8 +57,10 @@ pub const KERNEL_STACK_DEFAULT_USABLE_BYTES: usize = 256 * 1024;
 /// Virtual slot stride (`512 KiB`, aligned cleanly to 4 slots per 2 MiB PT).
 pub const KERNEL_STACK_SLOT_STRIDE: usize =
     KERNEL_STACK_GUARD_BYTES + KERNEL_STACK_DEFAULT_USABLE_BYTES;
-/// Initial physical RAM committed at the top of each new kernel stack (`32 KiB`).
-pub const KERNEL_STACK_PRECOMMIT_BYTES: usize = 32 * 1024;
+/// Every usable page is pre-committed at allocation time (`256 KiB`).
+/// Keeping the full ring-0 stack backed prevents in-guest `#PF` during APIC
+/// interrupt-frame pushes, which otherwise strands KVM's `ISR` bit forever.
+pub const KERNEL_STACK_PRECOMMIT_BYTES: usize = KERNEL_STACK_DEFAULT_USABLE_BYTES;
 
 #[cfg(rustos_boot_image)]
 const MAX_USABLE_PAGES: usize = KERNEL_STACK_DEFAULT_USABLE_BYTES / KERNEL_STACK_PAGE_SIZE;
@@ -117,37 +121,12 @@ static STACK_VM_ALLOCATOR: TrackedSpinLock<VslotPool, { LockClass::KernelStackVm
     TrackedSpinLock::new(VslotPool::new());
 
 #[cfg(rustos_boot_image)]
-const EMERGENCY_RESERVE_SLOTS: usize = 64;
-#[cfg(rustos_boot_image)]
-const EMERGENCY_RESERVE_TARGET: usize = 24;
-#[cfg(rustos_boot_image)]
-static EMERGENCY_FRAMES: EmergencyFrames<EMERGENCY_RESERVE_SLOTS> = EmergencyFrames::new();
-
-#[cfg(rustos_boot_image)]
 fn zero_phys_page(phys: PhysAddr) {
     let ptr = crate::memory::kernel_vm::higher_half_addr(phys.as_u64()) as *mut u8;
     // SAFETY: `phys` is a freshly claimed 4 KiB frame accessible through the higher-half direct map.
     unsafe {
         ptr.write_bytes(0, KERNEL_STACK_PAGE_SIZE);
     }
-}
-
-#[cfg(rustos_boot_image)]
-fn replenish_emergency_frames() {
-    EMERGENCY_FRAMES.replenish(
-        EMERGENCY_RESERVE_TARGET,
-        || {
-            let phys = crate::memory::phys::alloc_frame()?;
-            zero_phys_page(phys);
-            Some(phys.as_u64())
-        },
-        |raw| crate::memory::phys::free_frame(PhysAddr::new(raw)),
-    );
-}
-
-#[cfg(rustos_boot_image)]
-fn pop_emergency_zeroed_frame() -> Option<PhysAddr> {
-    EMERGENCY_FRAMES.pop().map(PhysAddr::new)
 }
 
 #[cfg(rustos_boot_image)]
@@ -282,7 +261,6 @@ impl KernelStack {
         let usable_len = usable_bytes
             .next_multiple_of(KERNEL_STACK_PAGE_SIZE)
             .clamp(KERNEL_STACK_PRECOMMIT_BYTES, KERNEL_STACK_DEFAULT_USABLE_BYTES);
-        replenish_emergency_frames();
         let vslot = alloc_vslot()?;
         let Some(meta) = ensure_meta_chunk(vslot) else {
             free_vslot(vslot);
@@ -296,39 +274,58 @@ impl KernelStack {
         let slot_base = slot_base_addr(vslot);
         let usable_top = slot_base + KERNEL_STACK_SLOT_STRIDE as u64;
         let usable_base = usable_top - usable_len as u64;
-        let precommit_pages = KERNEL_STACK_PRECOMMIT_BYTES / KERNEL_STACK_PAGE_SIZE;
-        let precommit_base = usable_top - KERNEL_STACK_PRECOMMIT_BYTES as u64;
+        let precommit_pages = usable_len / KERNEL_STACK_PAGE_SIZE;
+        let precommit_base = usable_base;
         // Strictly higher-half stack leaves are reclaimed exclusively under
-        // `begin_global_mapping_mutation().flush_for_reclaim()`.
+        // `begin_kernel_global_reclaim().flush_for_reclaim()`.
         let leaf_flags = (PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_EXECUTE
             | PageTableFlags::GLOBAL)
             .bits();
 
-        let mut mapped_pages = 0usize;
-        for page_idx in 0..precommit_pages {
-            let Some(frame) = crate::memory::phys::alloc_frame() else {
-                // Roll back partially pre-committed frames before freeing vslot.
-                for rollback_idx in 0..mapped_pages {
-                    let page_va = precommit_base + (rollback_idx * KERNEL_STACK_PAGE_SIZE) as u64;
-                    // SAFETY: `pt_phys` is mapped and active for `vslot`.
-                    let pte = unsafe { leaf_pte_atomic(pt_phys, page_va) };
-                    if let Some(phys) = take_pte(pte) {
-                        x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
-                        crate::memory::phys::free_frame(PhysAddr::new(phys));
-                    }
-                }
-                free_vslot(vslot);
-                return None;
-            };
+        let mut frames = [PhysAddr::zero(); MAX_USABLE_PAGES];
+        let popped = crate::memory::phys::try_pop_zeroed_frames_batch(&mut frames[..precommit_pages]);
+        let filled = if popped < precommit_pages {
+            popped
+                + crate::memory::phys::alloc_frames_batch_kernel(
+                    &mut frames[popped..precommit_pages],
+                )
+        } else {
+            popped
+        };
+        if filled < precommit_pages {
+            if filled != 0 {
+                let mut failures = [(
+                    PhysAddr::zero(),
+                    crate::memory::phys::FreeFrameError::AlreadyFree,
+                ); MAX_USABLE_PAGES];
+                let failed = crate::memory::phys::try_free_frames_batch_rollback(
+                    &frames[..filled],
+                    &mut failures,
+                );
+                assert_eq!(
+                    failed,
+                    0,
+                    "kernel stack alloc rollback failed to free {failed} frame(s): {:?}",
+                    &failures[..failed.min(failures.len())]
+                );
+            }
+            free_vslot(vslot);
+            return None;
+        }
+        // Only frames that did not come from the pre-zeroed pool need zeroing.
+        for &frame in &frames[popped..precommit_pages] {
             zero_phys_page(frame);
+        }
+        // Installing `0 -> PRESENT` needs no `invlpg`: x86 never caches
+        // non-present entries, and `Drop` runs a global shootdown before
+        // returning `vslot` to the free list.
+        for (page_idx, &frame) in frames[..precommit_pages].iter().enumerate() {
             let page_va = precommit_base + (page_idx * KERNEL_STACK_PAGE_SIZE) as u64;
             // SAFETY: `pt_phys` is the PT frame covering `vslot` and no other owner holds `vslot`.
             let pte = unsafe { leaf_pte_atomic(pt_phys, page_va) };
             install_precommit_pte(pte, frame.as_u64(), leaf_flags);
-            x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
-            mapped_pages += 1;
         }
 
         meta.publish_active(task_id, task_slot, usable_len as u32, precommit_pages as u32);
@@ -464,7 +461,11 @@ impl Drop for KernelStack {
         let mut reclaimed_count = 0usize;
         let pages = (self.usable_len / KERNEL_STACK_PAGE_SIZE).min(MAX_USABLE_PAGES);
 
-        let mutation = kernel_hal::api::arch::tlb::begin_global_mapping_mutation();
+        // SAFETY: `Drop` clears only supervisor-only `PML4[259]` leaf PTEs
+        // belonging to this uniquely owned stack; `begin_kernel_global_reclaim`
+        // serializes global mutations and completes a full `GLOBAL_SCOPE`
+        // shootdown before frame reclaim without stalling user `SPACE_LOCKS`.
+        let mutation = unsafe { kernel_hal::api::arch::tlb::begin_kernel_global_reclaim() };
         for page_idx in 0..pages {
             let page_va = self.usable_base + (page_idx * KERNEL_STACK_PAGE_SIZE) as u64;
             // SAFETY: `pt_phys` is permanently valid and owned exclusively during drop.
@@ -567,109 +568,32 @@ pub fn describe_fault_address(addr: u64) -> Option<KernelStackFaultDiagnostic> {
     }
 }
 
-// Only not-present data faults can demand-commit a stack page. In particular,
-// a protection fault must not be converted into a commit if its PTE was revoked
-// after the CPU raised the exception.
-#[cfg(any(rustos_boot_image, test))]
-fn demand_commit_fault(error_code: Option<u64>) -> bool {
-    const INVALID: u64 = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 15);
-    !error_code.is_some_and(|error| error & INVALID != 0)
-}
-
 /// Handles supervisor `#PF` on `PML4[259]` kernel stack addresses.
-pub fn handle_page_fault(error_code: Option<u64>, cr2: u64) -> KernelStackFaultOutcome {
+/// Every usable page is pre-committed at allocation time, so any `#PF` inside
+/// a kernel-stack slot (guard zone, inactive slot, or unexpected usable-span
+/// fault) fails closed with diagnostics rather than demand-committing on `IST2`.
+pub fn handle_page_fault(_error_code: Option<u64>, cr2: u64) -> KernelStackFaultOutcome {
     #[cfg(rustos_boot_image)]
     {
         let Some((vslot, _)) = decode_stack_addr(cr2) else {
             return KernelStackFaultOutcome::NotKernelStack;
         };
-        let Some(diag) = describe_fault_address(cr2) else {
-            return KernelStackFaultOutcome::GuardOrInvalid(KernelStackFaultDiagnostic {
-                vslot: vslot as u32,
-                task_id: 0,
-                task_slot: 0,
-                guard_base: slot_base_addr(vslot),
-                usable_base: slot_base_addr(vslot) + KERNEL_STACK_GUARD_BYTES as u64,
-                usable_top: slot_base_addr(vslot) + KERNEL_STACK_SLOT_STRIDE as u64,
-                committed_pages: 0,
-                is_guard_page: false,
-                active: false,
-            });
-        };
-        if !diag.active || diag.is_guard_page || cr2 < diag.usable_base || cr2 >= diag.usable_top {
-            return KernelStackFaultOutcome::GuardOrInvalid(diag);
-        }
-        const PRESENT: u64 = 1 << 0;
-        if !demand_commit_fault(error_code) {
-            return KernelStackFaultOutcome::GuardOrInvalid(diag);
-        }
-
-        let Some(meta) = meta_for(vslot) else {
-            return KernelStackFaultOutcome::GuardOrInvalid(diag);
-        };
-        // ORDERING: Acquire observes `pt_phys` published at creation.
-        let pt_raw = meta.pt_phys.load(Ordering::Acquire);
-        if pt_raw == 0 {
-            return KernelStackFaultOutcome::GuardOrInvalid(diag);
-        }
-        let page_va = cr2 & !(KERNEL_STACK_PAGE_SIZE as u64 - 1);
-        // SAFETY: `pt_raw` points to the active PT frame for `vslot`.
-        let pte = unsafe { leaf_pte_atomic(PhysAddr::new(pt_raw), page_va) };
-        // ORDERING: Acquire checks whether another access already mapped `page_va`.
-        if pte.load(Ordering::Acquire) & PRESENT != 0 {
-            x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
-            return KernelStackFaultOutcome::Resumed;
-        }
-
-        let can_alloc_direct = nucleus_core::util::lockdep::held_spin_lock_depth() == 0
-            && nucleus_core::util::lockdep::irq_context_depth() == 0;
-        let frame = if can_alloc_direct {
-            match crate::memory::phys::alloc_frame() {
-                Some(phys) => {
-                    zero_phys_page(phys);
-                    Some(phys)
-                }
-                None => pop_emergency_zeroed_frame(),
-            }
-        } else {
-            pop_emergency_zeroed_frame().or_else(|| {
-                let phys = crate::memory::phys::alloc_frame()?;
-                zero_phys_page(phys);
-                Some(phys)
-            })
-        };
-        let Some(frame) = frame else {
-            return KernelStackFaultOutcome::GuardOrInvalid(diag);
-        };
-
-        // Strictly higher-half stack leaves are reclaimed exclusively under
-        // `begin_global_mapping_mutation().flush_for_reclaim()`.
-        let leaf_flags = (PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::NO_EXECUTE
-            | PageTableFlags::GLOBAL)
-            .bits();
-        match demand_commit_pte(pte, frame.as_u64(), leaf_flags) {
-            Ok(()) => {
-                meta.count_commit();
-                x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
-                KernelStackFaultOutcome::Resumed
-            }
-            Err(_) => {
-                // Lost the race: a frame taken for an exception context that cannot
-                // lock the allocator (spin lock held / IRQ) goes back to the
-                // lock-free reserve; only an unconstrained or overflowing frame is freed.
-                if can_alloc_direct || !EMERGENCY_FRAMES.try_put(frame.as_u64()) {
-                    crate::memory::phys::free_frame(frame);
-                }
-                x86_64::instructions::tlb::flush(VirtAddr::new(page_va));
-                KernelStackFaultOutcome::Resumed
-            }
-        }
+        let diag = describe_fault_address(cr2).unwrap_or(KernelStackFaultDiagnostic {
+            vslot: vslot as u32,
+            task_id: 0,
+            task_slot: 0,
+            guard_base: slot_base_addr(vslot),
+            usable_base: slot_base_addr(vslot) + KERNEL_STACK_GUARD_BYTES as u64,
+            usable_top: slot_base_addr(vslot) + KERNEL_STACK_SLOT_STRIDE as u64,
+            committed_pages: 0,
+            is_guard_page: false,
+            active: false,
+        });
+        KernelStackFaultOutcome::GuardOrInvalid(diag)
     }
     #[cfg(not(rustos_boot_image))]
     {
-        let _ = (error_code, cr2);
+        let _ = cr2;
         KernelStackFaultOutcome::NotKernelStack
     }
 }
@@ -691,14 +615,9 @@ mod tests {
     use core::sync::atomic::Ordering;
 
     #[test]
-    fn protection_fault_never_becomes_a_demand_commit_after_pte_revoke() {
-        assert!(demand_commit_fault(None));
-        assert!(demand_commit_fault(Some(0)));
-        assert!(demand_commit_fault(Some(1 << 1))); // not-present write
-        for bit in [0, 3, 4, 5, 6, 15] {
-            assert!(!demand_commit_fault(Some(1 << bit)));
-            assert!(!demand_commit_fault(Some((1 << bit) | (1 << 1))));
-        }
+    fn stack_precommits_full_usable_span_keeping_unmapped_guard_zone() {
+        assert_eq!(KERNEL_STACK_PRECOMMIT_BYTES, KERNEL_STACK_DEFAULT_USABLE_BYTES);
+        assert!(KERNEL_STACK_GUARD_BYTES >= KERNEL_STACK_PAGE_SIZE);
     }
 
     #[test]

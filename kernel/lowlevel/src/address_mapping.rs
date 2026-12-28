@@ -75,6 +75,7 @@ pub const fn try_kernel_image_addr_with(physical: u64, base: u64, size: u64) -> 
 
 /// Translates a physical/direct-map address into the higher-half direct-map
 /// window, returning `None` if adding `KERNEL_VIRT_OFFSET` would wrap.
+#[inline]
 pub const fn try_higher_half_addr(addr: u64) -> Option<u64> {
     if addr >= KERNEL_VIRT_OFFSET {
         Some(addr)
@@ -83,6 +84,7 @@ pub const fn try_higher_half_addr(addr: u64) -> Option<u64> {
     }
 }
 
+#[inline]
 pub const fn higher_half_addr(addr: u64) -> u64 {
     match try_higher_half_addr(addr) {
         Some(mapped) => mapped,

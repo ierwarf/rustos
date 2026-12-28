@@ -233,8 +233,13 @@ impl Task {
 pub(in crate::multitask) struct TaskChunk {
     tasks: [AtomicPtr<Task>; TASK_CHUNK_SIZE],
     active_mask: AtomicU64,
-    cleanup_busy_mask: AtomicU64,
-    pending_work_mask: AtomicU64,
+    // Isolate each hot row-summary bitmap onto its own cache line so updates
+    // to different classes or scanners do not false-share one word line.
+    cleanup_busy_mask: CachePadded<AtomicU64>,
+    cleanup_claimable_mask: CachePadded<AtomicU64>,
+    kernel_claimable_mask: CachePadded<AtomicU64>,
+    deferred_claimable_mask: CachePadded<AtomicU64>,
+    pending_work_mask: CachePadded<AtomicU64>,
 }
 
 impl TaskChunk {
@@ -418,18 +423,49 @@ pub(in crate::multitask) fn bootstrap_initial_slots() -> bool {
     LIVE_ACTIVE.set(&chunk.active_mask, bit, active);
 }
 
+/// Updates one slot's bit in a row-summary bitmap. Caller must hold that
+/// slot's exclusive leaf (the sole writer of that bit), so checking the bit
+/// with `Relaxed` observes the latest value and skips redundant RMW traffic.
+#[inline]
+fn set_row_mask_bit(mask: &AtomicU64, bit: u64, set: bool) {
+    if (mask.load(Ordering::Relaxed) & bit != 0) == set {
+        return;
+    }
+    if set {
+        // ORDERING: Release pairs with scanner Acquire snapshot.
+        mask.fetch_or(bit, Ordering::Release);
+    } else {
+        // ORDERING: Release clears bit after cell transition is visible.
+        mask.fetch_and(!bit, Ordering::Release);
+    }
+}
+
 pub(in crate::multitask) fn set_cleanup_busy(slot: usize, busy: bool) {
     let Some(chunk) = chunk_for(slot / TASK_CHUNK_SIZE) else {
         return;
     };
-    let bit = 1_u64 << (slot % TASK_CHUNK_SIZE);
-    if busy {
-        // ORDERING: Release pairs with scanner Acquire snapshot.
-        chunk.cleanup_busy_mask.fetch_or(bit, Ordering::Release);
-    } else {
-        // ORDERING: Release clears busy bit after cell transition is visible.
-        chunk.cleanup_busy_mask.fetch_and(!bit, Ordering::Release);
-    }
+    set_row_mask_bit(&chunk.cleanup_busy_mask, 1_u64 << (slot % TASK_CHUNK_SIZE), busy);
+}
+
+pub(in crate::multitask) fn set_cleanup_claimable(slot: usize, claimable: bool) {
+    let Some(chunk) = chunk_for(slot / TASK_CHUNK_SIZE) else {
+        return;
+    };
+    set_row_mask_bit(&chunk.cleanup_claimable_mask, 1_u64 << (slot % TASK_CHUNK_SIZE), claimable);
+}
+
+pub(in crate::multitask) fn set_kernel_claimable(slot: usize, claimable: bool) {
+    let Some(chunk) = chunk_for(slot / TASK_CHUNK_SIZE) else {
+        return;
+    };
+    set_row_mask_bit(&chunk.kernel_claimable_mask, 1_u64 << (slot % TASK_CHUNK_SIZE), claimable);
+}
+
+pub(in crate::multitask) fn set_deferred_claimable(slot: usize, claimable: bool) {
+    let Some(chunk) = chunk_for(slot / TASK_CHUNK_SIZE) else {
+        return;
+    };
+    set_row_mask_bit(&chunk.deferred_claimable_mask, 1_u64 << (slot % TASK_CHUNK_SIZE), claimable);
 }
 
 pub(in crate::multitask) fn set_pending_work(slot: usize, pending: bool) {
@@ -446,13 +482,12 @@ pub(in crate::multitask) fn set_pending_work(slot: usize, pending: bool) {
     }
 }
 
-pub(in crate::multitask) fn cleanup_busy_slots() -> impl Iterator<Item = usize> {
+fn mask_slots(pick: impl Fn(&TaskChunk) -> &AtomicU64 + Copy) -> impl Iterator<Item = usize> {
     // ORDERING: Acquire pairs with chunk publication in ensure_chunk.
     let chunks = PUBLISHED_CHUNK_BOUND.load(Ordering::Acquire);
-    (0..chunks).flat_map(|chunk_idx| {
-        // ORDERING: Acquire observes busy bit publication in set_cleanup_busy.
-        let mut bits = chunk_for(chunk_idx)
-            .map_or(0, |c| c.cleanup_busy_mask.load(Ordering::Acquire));
+    (0..chunks).flat_map(move |chunk_idx| {
+        // ORDERING: Acquire observes bit publication from Release updates.
+        let mut bits = chunk_for(chunk_idx).map_or(0, |c| pick(c).load(Ordering::Acquire));
         core::iter::from_fn(move || {
             if bits == 0 {
                 return None;
@@ -464,22 +499,24 @@ pub(in crate::multitask) fn cleanup_busy_slots() -> impl Iterator<Item = usize> 
     })
 }
 
+pub(in crate::multitask) fn cleanup_busy_slots() -> impl Iterator<Item = usize> {
+    mask_slots(|c| &c.cleanup_busy_mask)
+}
+
+pub(in crate::multitask) fn cleanup_claimable_slots() -> impl Iterator<Item = usize> {
+    mask_slots(|c| &c.cleanup_claimable_mask)
+}
+
+pub(in crate::multitask) fn kernel_claimable_slots() -> impl Iterator<Item = usize> {
+    mask_slots(|c| &c.kernel_claimable_mask)
+}
+
+pub(in crate::multitask) fn deferred_claimable_slots() -> impl Iterator<Item = usize> {
+    mask_slots(|c| &c.deferred_claimable_mask)
+}
+
 pub(in crate::multitask) fn pending_work_slots() -> impl Iterator<Item = usize> {
-    // ORDERING: Acquire pairs with chunk publication in ensure_chunk.
-    let chunks = PUBLISHED_CHUNK_BOUND.load(Ordering::Acquire);
-    (0..chunks).flat_map(|chunk_idx| {
-        // ORDERING: Acquire observes pending work publication in set_pending_work.
-        let mut bits = chunk_for(chunk_idx)
-            .map_or(0, |c| c.pending_work_mask.load(Ordering::Acquire));
-        core::iter::from_fn(move || {
-            if bits == 0 {
-                return None;
-            }
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            Some(chunk_idx * TASK_CHUNK_SIZE + bit)
-        })
-    })
+    mask_slots(|c| &c.pending_work_mask)
 }
 
 /// Iterates every currently active/live slot (`active_mask`), O(active tasks).

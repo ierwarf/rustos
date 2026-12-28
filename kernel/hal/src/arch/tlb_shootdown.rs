@@ -48,9 +48,9 @@
 #[cfg(rustos_boot_image)]
 use core::hint::spin_loop;
 #[cfg(rustos_boot_image)]
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 #[cfg(any(rustos_boot_image, test))]
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinGuard, TrackedSpinLock};
 use nucleus_core::util::cache_padded::CachePadded;
@@ -80,10 +80,19 @@ const PROTOCOL_ACQUIRE_TIMEOUT_NS: u64 = ACK_LIVENESS_TIMEOUT_NS;
 /// Address spaces hash onto this many mutation locks and generation counters.
 /// A collision only serializes two spaces and makes one of them flush once
 /// more; it can never skip a flush.
-const STRIPES: usize = 64;
-/// Exclusive bit of the mutation gate; the low bits count shared holders.
-#[cfg(any(rustos_boot_image, test))]
-const GATE_EXCLUSIVE: u64 = 1 << 63;
+const STRIPES: usize = 256;
+/// Exclusive gate for full global and CPU-admission mutations.
+/// Per-space mutations read this fast-path flag (which stays Shared in L1
+/// when no global mutation is active) and publish occupancy strictly in their
+/// own `SHARED_ACTIVE[cpu]` cache line (Dekker `SeqCst` pair).
+#[cfg(rustos_boot_image)]
+static GLOBAL_GATE: CachePadded<AtomicBool> = CachePadded::new(AtomicBool::new(false));
+/// Per-CPU count of in-flight shared mutations (per-space edits and inactive
+/// root retirements). Only the owning CPU modifies its slot while interrupts
+/// are disabled.
+#[cfg(rustos_boot_image)]
+static SHARED_ACTIVE: [CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS] =
+    [const { CachePadded::new(AtomicU64::new(0)) }; MAX_SUPPORTED_CPUS];
 
 type ProtocolLock = TrackedSpinLock<(), { LockClass::TlbShootdown as u8 }>;
 type ProtocolGuard = TrackedSpinGuard<'static, (), { LockClass::TlbShootdown as u8 }>;
@@ -95,9 +104,6 @@ static GLOBAL_LOCK: ProtocolLock = TrackedSpinLock::new(());
 /// an unrelated switch or allocation must not invalidate their neighbours.
 static SPACE_LOCKS: [CachePadded<ProtocolLock>; STRIPES] =
     [const { CachePadded::new(TrackedSpinLock::new(())) }; STRIPES];
-/// Per-space mutations hold this shared; a global mutation holds it exclusive.
-#[cfg(rustos_boot_image)]
-static GATE: AtomicU64 = AtomicU64::new(0);
 /// `tlb_gen` of each stripe: the number of mutations whose flush is owed.
 #[cfg(rustos_boot_image)]
 static SPACE_GEN: [CachePadded<AtomicU64>; STRIPES] =
@@ -224,11 +230,24 @@ enum MutationScope {
     Global,
 }
 
-/// What a mutation holds: its serialization lock and, for a global mutation,
-/// the exclusive gate (otherwise one shared gate slot).
+/// How a mutation hold participates in the global/shared mutation gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HoldKind {
+    /// Per-space mutation (or inactive-root retirement): holds `SHARED_ACTIVE[slot]`
+    /// plus a `SPACE_LOCKS` stripe.
+    SharedGate { slot: usize },
+    /// Full global/admission mutation: holds `GLOBAL_LOCK` plus `GLOBAL_GATE = true`.
+    ExclusiveGate,
+    /// Higher-half kernel-stack (`PML4[259]`) leaf reclaim: holds `GLOBAL_LOCK`
+    /// only, serializing against other global mutations without stalling
+    /// unrelated user `SPACE_LOCKS` mutations.
+    KernelGlobal,
+}
+
+/// What a mutation holds: its serialization lock and gate participation mode.
 struct Hold {
     guard: ProtocolGuard,
-    exclusive: bool,
+    kind: HoldKind,
 }
 
 pub struct AddressSpaceMutationGuard {
@@ -370,15 +389,35 @@ pub fn begin_global_mapping_mutation() -> AddressSpaceMutationGuard {
     }
 }
 
-/// Hold the global gate from the final inactive-root check through the
-/// global shootdown completed by the returned guard.
+/// Begin a global TLB shootdown strictly for supervisor-only `PML4[259]`
+/// kernel-stack leaf reclamation. Serializes against other global mutations
+/// via `GLOBAL_LOCK` and still flushes every eligible CPU with `GLOBAL_SCOPE`,
+/// but does not assert `GATE_EXCLUSIVE` so unrelated user address-space
+/// mutations (`SPACE_LOCKS`) proceed concurrently.
+///
+/// # Safety
+/// Caller must modify only higher-half kernel-stack (`PML4[259]`) leaf PTEs
+/// and must never touch user `PML4[0..256]`, admission, or root retirement state.
+pub unsafe fn begin_kernel_global_reclaim() -> AddressSpaceMutationGuard {
+    let (hold, restore_interrupts) = acquire_kernel_reclaim();
+    AddressSpaceMutationGuard {
+        scope: MutationScope::Global,
+        hold: Some(hold),
+        restore_interrupts,
+    }
+}
+
+/// Hold the space's stripe lock and a shared gate slot (excluding concurrent
+/// mutations of `root` as well as global/admission transitions) from the final
+/// inactive-root check through the global shootdown completed by the returned
+/// guard, without stalling mutations of unrelated address spaces.
 pub fn begin_address_space_retirement(root: PhysAddr) -> AddressSpaceMutationGuard {
     let root_raw = root.as_u64();
     assert!(
         root_raw != 0 && root_raw.is_multiple_of(PAGE_SIZE),
         "TLB invariant: retired address-space root is invalid"
     );
-    let (hold, restore_interrupts) = acquire_global();
+    let (hold, restore_interrupts) = acquire_space(root_raw);
     #[cfg(rustos_boot_image)]
     assert_address_space_inactive_locked(root_raw);
     AddressSpaceMutationGuard {
@@ -413,39 +452,50 @@ const fn stripe(root: u64) -> usize {
     // Roots are page aligned; mix the frame number so consecutive frames do
     // not walk the stripes in lockstep with allocation order.
     let frame = root >> 12;
-    ((frame ^ (frame >> 6) ^ (frame >> 12)) as usize) % STRIPES
+    ((frame ^ (frame >> 8) ^ (frame >> 16)) as usize) & (STRIPES - 1)
 }
 
-/// Gate transition for a per-space mutation entering shared mode.
+/// Check whether any per-CPU shared mutation slot is still active.
 #[cfg(any(rustos_boot_image, test))]
-const fn gate_enter_shared(gate: u64) -> Option<u64> {
-    if gate & GATE_EXCLUSIVE != 0 || gate == GATE_EXCLUSIVE - 1 {
-        None
-    } else {
-        Some(gate + 1)
-    }
+fn any_shared_slot_active(slots: &[CachePadded<AtomicU64>]) -> bool {
+    // ORDERING: SeqCst pairs with each entering CPU's SeqCst increment and
+    // fence in the Dekker exclusion protocol against `GLOBAL_GATE`.
+    slots.iter().any(|slot| slot.load(Ordering::SeqCst) != 0)
 }
 
-/// One non-blocking attempt at a per-space mutation: the shared gate, then the
-/// stripe lock. A failed stripe attempt gives the gate slot back.
+/// One non-blocking attempt at a per-space mutation: publish occupancy in this
+/// CPU's own cache line, re-check `GLOBAL_GATE` (`SeqCst` Dekker pair), then
+/// take the stripe lock. A failed check or stripe attempt releases the slot.
 fn try_space(root: u64) -> Option<Hold> {
     #[cfg(rustos_boot_image)]
     {
-        // ORDERING: Acquire observes a global mutation's exclusive release;
-        // the AcqRel CAS publishes this holder to a draining global mutation.
-        let gate = GATE.load(Ordering::Acquire);
-        let next = gate_enter_shared(gate)?;
-        GATE.compare_exchange(gate, next, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
+        // Fast path: keep `GLOBAL_GATE` in Shared state when no global writer
+        // is active, and avoid touching our own slot if the stripe is busy.
+        if GLOBAL_GATE.load(Ordering::Acquire) {
+            return None;
+        }
+        if SPACE_LOCKS[stripe(root)].is_locked() {
+            return None;
+        }
+        let slot = current_cpu_index();
+        // ORDERING: SeqCst `fetch_add` (full barrier) + SeqCst load of `GLOBAL_GATE`
+        // form the Dekker pair against `acquire_global`. Interrupts are masked
+        // for the whole guard lifetime so this CPU cannot migrate off `slot`.
+        SHARED_ACTIVE[slot].fetch_add(1, Ordering::SeqCst);
+        if GLOBAL_GATE.load(Ordering::SeqCst) {
+            // ORDERING: Release withdraws occupancy before returning None.
+            SHARED_ACTIVE[slot].fetch_sub(1, Ordering::Release);
+            return None;
+        }
         match SPACE_LOCKS[stripe(root)].try_lock() {
             Some(guard) => Some(Hold {
                 guard,
-                exclusive: false,
+                kind: HoldKind::SharedGate { slot },
             }),
             None => {
                 // ORDERING: Release returns the slot to a draining global
                 // mutation only after this attempt touched nothing.
-                GATE.fetch_sub(1, Ordering::Release);
+                SHARED_ACTIVE[slot].fetch_sub(1, Ordering::Release);
                 None
             }
         }
@@ -454,7 +504,7 @@ fn try_space(root: u64) -> Option<Hold> {
     {
         SPACE_LOCKS[stripe(root)].try_lock().map(|guard| Hold {
             guard,
-            exclusive: false,
+            kind: HoldKind::SharedGate { slot: 0 },
         })
     }
 }
@@ -506,7 +556,7 @@ fn acquire_space(root: u64) -> (Hold, bool) {
         (
             Hold {
                 guard: SPACE_LOCKS[stripe(root)].lock(),
-                exclusive: false,
+                kind: HoldKind::SharedGate { slot: 0 },
             },
             false,
         )
@@ -541,15 +591,16 @@ fn acquire_global() -> (Hold, bool) {
             }
             spin_loop();
         };
-        // Only this CPU holds `GLOBAL_LOCK`, so the exclusive bit is ours alone.
-        // ORDERING: AcqRel publishes the bit to entering per-space mutations.
-        GATE.fetch_or(GATE_EXCLUSIVE, Ordering::AcqRel);
-        // Drain in-flight per-space mutations. They may be waiting for this
-        // CPU's acknowledgement, so the drain keeps servicing requests and, when
-        // the caller permits, an interrupt window.
+        // Only this CPU holds `GLOBAL_LOCK`, so `GLOBAL_GATE` is ours alone.
+        // ORDERING: SeqCst store + fence precede scanning `SHARED_ACTIVE` in
+        // the Dekker pair against `try_space`.
+        GLOBAL_GATE.store(true, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Drain in-flight shared mutations across all CPU slots. They may be
+        // waiting for this CPU's acknowledgement, so the drain keeps servicing
+        // requests and, when the caller permits, an interrupt window.
         loop {
-            // ORDERING: Acquire pairs with each holder's Release decrement.
-            if GATE.load(Ordering::Acquire) == GATE_EXCLUSIVE {
+            if !any_shared_slot_active(&SHARED_ACTIVE) {
                 break;
             }
             if restore_interrupts {
@@ -566,7 +617,7 @@ fn acquire_global() -> (Hold, bool) {
         (
             Hold {
                 guard,
-                exclusive: true,
+                kind: HoldKind::ExclusiveGate,
             },
             restore_interrupts,
         )
@@ -576,7 +627,58 @@ fn acquire_global() -> (Hold, bool) {
         (
             Hold {
                 guard: GLOBAL_LOCK.lock(),
-                exclusive: true,
+                kind: HoldKind::ExclusiveGate,
+            },
+            false,
+        )
+    }
+}
+
+/// Acquire `GLOBAL_LOCK` without asserting `GATE_EXCLUSIVE` (see
+/// `begin_kernel_global_reclaim`). Still services incoming TLB requests while
+/// contending so concurrent senders cannot deadlock.
+fn acquire_kernel_reclaim() -> (Hold, bool) {
+    #[cfg(rustos_boot_image)]
+    {
+        assert_eq!(
+            nucleus_core::util::lockdep::irq_context_depth(),
+            0,
+            "TLB invariant: mutation protocol entered from IRQ context"
+        );
+        let restore_interrupts = interrupts::are_enabled();
+        let mut deadline = super::clock::SpinDeadline::start();
+        let guard = loop {
+            if restore_interrupts {
+                interrupts::disable();
+            }
+            if let Some(guard) = GLOBAL_LOCK.try_lock() {
+                break guard;
+            }
+            if restore_interrupts {
+                interrupts::enable();
+            }
+            if !restore_interrupts || PENDING[current_cpu_index()].load(Ordering::Relaxed) != 0 {
+                service_requests();
+            }
+            if deadline.elapsed_nanos() >= PROTOCOL_ACQUIRE_TIMEOUT_NS {
+                panic!("TLB invariant: protocol lock acquisition timed out");
+            }
+            spin_loop();
+        };
+        (
+            Hold {
+                guard,
+                kind: HoldKind::KernelGlobal,
+            },
+            restore_interrupts,
+        )
+    }
+    #[cfg(not(rustos_boot_image))]
+    {
+        (
+            Hold {
+                guard: GLOBAL_LOCK.lock(),
+                kind: HoldKind::KernelGlobal,
             },
             false,
         )
@@ -584,22 +686,28 @@ fn acquire_global() -> (Hold, bool) {
 }
 
 fn release(hold: Hold, restore_interrupts: bool) {
-    let Hold { guard, exclusive } = hold;
+    let Hold { guard, kind } = hold;
     #[cfg(rustos_boot_image)]
     {
-        if exclusive {
-            // Keep GLOBAL_LOCK until the exclusive bit is clear. Otherwise a
-            // succeeding global owner can set the same bit before this owner
-            // clears it, admitting shared mutations into its critical section.
-            // ORDERING: Release publishes the finished global mutation to every
-            // per-space mutation admitted after the bit clears.
-            GATE.fetch_and(!GATE_EXCLUSIVE, Ordering::Release);
-            drop(guard);
-        } else {
-            drop(guard);
-            // ORDERING: Release publishes this shared mutation before a global
-            // owner's gate drain observes the count reaching zero.
-            GATE.fetch_sub(1, Ordering::Release);
+        match kind {
+            HoldKind::ExclusiveGate => {
+                // Keep GLOBAL_LOCK until GLOBAL_GATE is clear. Otherwise a
+                // succeeding global owner can raise it before this owner clears
+                // it, admitting shared mutations into its critical section.
+                // ORDERING: Release publishes the finished global mutation to every
+                // per-space mutation admitted after the flag clears.
+                GLOBAL_GATE.store(false, Ordering::Release);
+                drop(guard);
+            }
+            HoldKind::KernelGlobal => {
+                drop(guard);
+            }
+            HoldKind::SharedGate { slot } => {
+                drop(guard);
+                // ORDERING: Release publishes this shared mutation before a global
+                // owner's gate drain observes every slot reaching zero.
+                SHARED_ACTIVE[slot].fetch_sub(1, Ordering::Release);
+            }
         }
         if restore_interrupts {
             // The matching acquisition disabled local interrupts only after
@@ -610,7 +718,7 @@ fn release(hold: Hold, restore_interrupts: bool) {
     #[cfg(not(rustos_boot_image))]
     {
         drop(guard);
-        let _ = (exclusive, restore_interrupts);
+        let _ = (kind, restore_interrupts);
     }
 }
 
@@ -1347,6 +1455,58 @@ fn write_raw_debugcon_line(bytes: &[u8]) {
 }
 
 #[cfg(rustos_boot_image)]
+static NMI_DIAG_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_TARGET_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_RIP: AtomicU64 = AtomicU64::new(0);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_RFLAGS: AtomicU64 = AtomicU64::new(0);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_RSP: AtomicU64 = AtomicU64::new(0);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_CS: AtomicU64 = AtomicU64::new(0);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_CR3: AtomicU64 = AtomicU64::new(0);
+#[cfg(rustos_boot_image)]
+static NMI_DIAG_APIC: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Lock-free NMI snapshot capture invoked only when the fatal TLB liveness
+/// watchdog arms an NMI to identify a non-acknowledging CPU.
+pub(super) fn capture_nmi_diagnostic(rip: u64, rflags: u64, rsp: u64, cs: u64) -> bool {
+    #[cfg(rustos_boot_image)]
+    {
+        if !NMI_DIAG_ARMED.load(Ordering::Acquire) {
+            return false;
+        }
+        let target = NMI_DIAG_TARGET_CPU.load(Ordering::Acquire);
+        if target != usize::MAX && current_cpu_index() == target {
+            let cr3: u64;
+            // SAFETY: reading CR3 has no side effects.
+            unsafe {
+                core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            }
+            NMI_DIAG_RIP.store(rip, Ordering::Relaxed);
+            NMI_DIAG_RFLAGS.store(rflags, Ordering::Relaxed);
+            NMI_DIAG_RSP.store(rsp, Ordering::Relaxed);
+            NMI_DIAG_CS.store(cs, Ordering::Relaxed);
+            NMI_DIAG_CR3.store(cr3, Ordering::Relaxed);
+            let apic = super::msi::read_nmi_apic_snapshot();
+            for (slot, val) in NMI_DIAG_APIC.iter().zip(apic) {
+                slot.store(val, Ordering::Relaxed);
+            }
+            NMI_DIAG_DONE.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    #[cfg(not(rustos_boot_image))]
+    let _ = (rip, rflags, rsp, cs);
+    false
+}
+
+#[cfg(rustos_boot_image)]
 #[cold]
 fn fail_ack_liveness_timeout(
     sender_cpu: usize,
@@ -1366,6 +1526,36 @@ fn fail_ack_liveness_timeout(
     let target_irq_depth = nucleus_core::util::lockdep::irq_context_depth_on(target);
     let sender_lock_class =
         nucleus_core::util::lockdep::first_held_spin_class_except(LockClass::TlbShootdown as u8);
+    // Capture the wedged CPU's live RIP/RFLAGS/RSP/CR3 via one-shot NMI using
+    // pure atomic stores (no locks or allocation in the NMI handler).
+    NMI_DIAG_DONE.store(false, Ordering::Relaxed);
+    NMI_DIAG_TARGET_CPU.store(target, Ordering::Release);
+    NMI_DIAG_ARMED.store(true, Ordering::Release);
+    let nmi_send = super::msi::send_nmi_ipi(apic_id);
+    let mut nmi_captured = false;
+    if nmi_send.is_ok() {
+        let mut wait = super::clock::SpinDeadline::start();
+        while wait.elapsed_nanos() < 200_000_000 {
+            if NMI_DIAG_DONE.load(Ordering::Acquire) {
+                nmi_captured = true;
+                break;
+            }
+            spin_loop();
+        }
+    }
+    let nmi_rip = NMI_DIAG_RIP.load(Ordering::Relaxed);
+    let nmi_rflags = NMI_DIAG_RFLAGS.load(Ordering::Relaxed);
+    let nmi_rsp = NMI_DIAG_RSP.load(Ordering::Relaxed);
+    let nmi_cs = NMI_DIAG_CS.load(Ordering::Relaxed);
+    let nmi_cr3 = NMI_DIAG_CR3.load(Ordering::Relaxed);
+    let nmi_if = u8::from(nmi_rflags & (1 << 9) != 0);
+    let apic_id_reg = NMI_DIAG_APIC[0].load(Ordering::Relaxed);
+    let apic_tpr = NMI_DIAG_APIC[1].load(Ordering::Relaxed);
+    let apic_ppr = NMI_DIAG_APIC[2].load(Ordering::Relaxed);
+    let apic_svr = NMI_DIAG_APIC[3].load(Ordering::Relaxed);
+    let apic_isr7 = NMI_DIAG_APIC[4].load(Ordering::Relaxed);
+    let apic_irr7 = NMI_DIAG_APIC[5].load(Ordering::Relaxed);
+    let apic_cr8 = NMI_DIAG_APIC[6].load(Ordering::Relaxed);
     // The panic text below is lost when another CPU, blocked behind the lock
     // this CPU still holds, panics concurrently and prints a nested panic. Emit
     // directly to port 0xE9 instead of `write_debugcon_only_line` so this fatal
@@ -1374,7 +1564,7 @@ fn fail_ack_liveness_timeout(
     let _ = core::fmt::write(
         &mut diag,
         format_args!(
-            "tlb-ack-liveness-timeout: sender={} target={} apic={:#x} gen={} mutation_root={:#x} active_root={:#x} pending={:#x} preempted={:#x} pv_flush={} target_lock_depth={} target_irq_depth={} sender_lock_class={:?}",
+            "tlb-ack-liveness-timeout: sender={} target={} apic={:#x} gen={} mutation_root={:#x} active_root={:#x} pending={:#x} preempted={:#x} pv_flush={} target_lock_depth={} target_irq_depth={} sender_lock_class={:?} nmi={} rip={:#x} rflags={:#x} if={} rsp={:#x} cs={:#x} cr3={:#x} aid={:#x} tpr={:#x} ppr={:#x} svr={:#x} isr7={:#x} irr7={:#x} cr8={:#x}",
             sender_cpu,
             target,
             apic_id,
@@ -1387,6 +1577,20 @@ fn fail_ack_liveness_timeout(
             target_lock_depth,
             target_irq_depth,
             sender_lock_class,
+            nmi_captured,
+            nmi_rip,
+            nmi_rflags,
+            nmi_if,
+            nmi_rsp,
+            nmi_cs,
+            nmi_cr3,
+            apic_id_reg,
+            apic_tpr,
+            apic_ppr,
+            apic_svr,
+            apic_isr7,
+            apic_irr7,
+            apic_cr8,
         ),
     );
     write_raw_debugcon_line(diag.as_bytes());
@@ -1515,21 +1719,31 @@ mod tests {
     use core::sync::atomic::{AtomicU8, Ordering};
 
     use super::{
-        ACK_RETRY_NS, CR3_NOFLUSH, GATE_EXCLUSIVE, KVM_VCPU_FLUSH_TLB, KVM_VCPU_PREEMPTED,
-        MutationScope, STRIPES, acknowledgements_complete, activation_requires_cr3_write,
-        advance_retry_deadline, binding_is_current, cr3_image, gate_enter_shared,
-        paravirtual_flush_claimed, paravirtual_skip_admissible, scope_root,
-        shootdown_target_is_required, stripe,
+        ACK_RETRY_NS, CR3_NOFLUSH, KVM_VCPU_FLUSH_TLB, KVM_VCPU_PREEMPTED, MutationScope,
+        STRIPES, acknowledgements_complete, activation_requires_cr3_write, advance_retry_deadline,
+        any_shared_slot_active, binding_is_current, cr3_image, paravirtual_flush_claimed,
+        paravirtual_skip_admissible, scope_root, shootdown_target_is_required, stripe,
     };
+    use core::sync::atomic::AtomicU64;
+    use nucleus_core::util::cache_padded::CachePadded;
 
     #[test]
     fn global_gate_is_cleared_before_releasing_its_owner_lock() {
         let source = include_str!("tlb_shootdown.rs");
         let release = source.split_once("fn release(hold: Hold").unwrap().1
             .split_once("// Activation.").unwrap().0;
-        let exclusive = release.split_once("if exclusive {").unwrap().1
-            .split_once("} else {").unwrap().0;
-        assert!(exclusive.find("GATE.fetch_and").unwrap() < exclusive.find("drop(guard)").unwrap());
+        let exclusive = release.split_once("HoldKind::ExclusiveGate => {").unwrap().1
+            .split_once("HoldKind::KernelGlobal => {").unwrap().0;
+        assert!(
+            exclusive.find("GLOBAL_GATE.store(false, Ordering::Release)").unwrap()
+                < exclusive.find("drop(guard)").unwrap()
+        );
+        let kernel_global = release.split_once("HoldKind::KernelGlobal => {").unwrap().1
+            .split_once("HoldKind::SharedGate { slot } => {").unwrap().0;
+        assert!(!kernel_global.contains("GLOBAL_GATE."));
+        assert!(!kernel_global.contains("SHARED_ACTIVE"));
+        let shared = release.split_once("HoldKind::SharedGate { slot } => {").unwrap().1;
+        assert!(shared.find("drop(guard)").unwrap() < shared.find("SHARED_ACTIVE[slot].fetch_sub").unwrap());
     }
 
     #[test]
@@ -1577,12 +1791,20 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_admits_shared_holders_until_a_global_mutation_takes_it() {
-        assert_eq!(gate_enter_shared(0), Some(1));
-        assert_eq!(gate_enter_shared(5), Some(6));
-        assert_eq!(gate_enter_shared(GATE_EXCLUSIVE), None);
-        assert_eq!(gate_enter_shared(GATE_EXCLUSIVE | 3), None);
-        assert_eq!(gate_enter_shared(GATE_EXCLUSIVE - 1), None);
+    fn global_drain_waits_for_every_per_cpu_shared_slot() {
+        let slots = [
+            CachePadded::new(AtomicU64::new(0)),
+            CachePadded::new(AtomicU64::new(0)),
+            CachePadded::new(AtomicU64::new(0)),
+        ];
+        assert!(!any_shared_slot_active(&slots));
+        slots[2].store(1, Ordering::Release);
+        assert!(any_shared_slot_active(&slots));
+        slots[0].store(2, Ordering::Release);
+        slots[2].store(0, Ordering::Release);
+        assert!(any_shared_slot_active(&slots));
+        slots[0].store(0, Ordering::Release);
+        assert!(!any_shared_slot_active(&slots));
     }
 
     #[test]

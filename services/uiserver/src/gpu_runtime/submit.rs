@@ -310,7 +310,7 @@ impl GpuCompositor {
                     .min(self.info.atlas_height as usize)
                     .saturating_mul(stride_pixels)
                     .min(scratch.len());
-                clear_atlas_for_rebuild(scratch, clear_len, skip_cold_clear);
+                clear_atlas_for_rebuild(scratch, clear_len, skip_cold_clear, cold_direct && direct);
                 // A rejected build can leave partially placed regions anywhere in
                 // the scratch atlas; only a completed build (below) knows the
                 // true extent, so assume the whole atlas is dirty until then.
@@ -430,22 +430,38 @@ impl GpuCompositor {
                     .max(next_used_height)
                     .min(self.info.atlas_height as usize);
                 if self.active && !self.force_full_snapshot {
-                    difference_damage_into(
-                        &*atlas,
-                        &*scratch,
-                        self.info.atlas_width as usize,
-                        scan_height,
-                        stride_pixels,
-                        &mut damage,
-                    )?;
+                    if !cold_direct && direct {
+                        diff_and_commit_full_rebuild(
+                            &mut *atlas,
+                            &*scratch,
+                            self.info.atlas_width as usize,
+                            scan_height,
+                            stride_pixels,
+                            &mut damage,
+                        )?;
+                        self.scratch_used_height = next_used_height;
+                    } else {
+                        difference_damage_into(
+                            &*atlas,
+                            &*scratch,
+                            self.info.atlas_width as usize,
+                            scan_height,
+                            stride_pixels,
+                            &mut damage,
+                        )?;
+                    }
                 } else {
                     full_atlas_damage(&mut damage, self.info.atlas_width, self.info.atlas_height);
                 }
                 if !cold_direct {
                     if direct {
-                        // The selected mapping itself cannot be swapped.
-                        atlas.copy_from_slice(scratch);
-                        self.scratch_used_height = next_used_height;
+                        if !self.active || self.force_full_snapshot {
+                            // Full damage is already recorded; stream scratch
+                            // into the direct mapping without RFO traffic.
+                            copy_row_to_atlas(atlas, scratch);
+                            finish_atlas_streaming_stores(!atlas.is_empty());
+                            self.scratch_used_height = next_used_height;
+                        }
                     } else {
                         swap_private_buffers = true;
                         self.scratch_used_height = self.atlas_used_height;

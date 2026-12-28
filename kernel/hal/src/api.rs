@@ -51,7 +51,8 @@ pub mod arch {
             AddressSpaceMutationGuard, FlushedAddressSpaceMutationGuard, activate_address_space,
             admit_current_cpu_online, begin_address_space_mutation,
             begin_address_space_retirement, begin_global_mapping_mutation,
-            enable_paravirtual_flush, try_begin_address_space_mutation_from_exception,
+            begin_kernel_global_reclaim, enable_paravirtual_flush,
+            try_begin_address_space_mutation_from_exception,
         };
     }
 

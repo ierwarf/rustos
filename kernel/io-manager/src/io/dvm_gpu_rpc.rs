@@ -64,6 +64,8 @@ const PEER_1_VECTOR_0: u32 = 1 << 16;
 
 const PENDING_ENTRIES: usize = DVM_GPU_RPC_TRANSPORT_RING_DEPTH as usize;
 const FENCE_ENTRIES: usize = 256;
+const FENCE_WORDS: usize = FENCE_ENTRIES / 64;
+const _: () = assert!(FENCE_ENTRIES.is_multiple_of(64));
 const ALL_SLOTS: u64 = (1u64 << DVM_GPU_RPC_TRANSPORT_SLOT_COUNT) - 1;
 /// Ordinary operations finish in microseconds to milliseconds; the bound only
 /// stops a dead worker from wedging an application thread forever.
@@ -199,6 +201,9 @@ struct Inner {
     next_ticket: u64,
     pending: [Pending; PENDING_ENTRIES],
     fences: [FenceEntry; FENCE_ENTRIES],
+    /// Occupied-slot bitmap mirroring `fences[i].state != FenceState::Free` so
+    /// reserve is O(1) and signal/retire/poll/context-release are O(active).
+    fence_used: [u64; FENCE_WORDS],
     active_fences: usize,
     dropped_completions: u64,
 }
@@ -235,6 +240,7 @@ impl Inner {
             pending: [Pending::FREE;
                 PENDING_ENTRIES],
             fences: [FenceEntry::FREE; FENCE_ENTRIES],
+            fence_used: [0; FENCE_WORDS],
             active_fences: 0,
             dropped_completions: 0,
         }
@@ -391,9 +397,29 @@ impl Inner {
         Ok(())
     }
 
+    #[inline]
+    fn set_fence_used(&mut self, slot: usize) {
+        self.fence_used[slot / 64] |= 1u64 << (slot % 64);
+    }
+
     fn accept(&mut self, completion: DvmGpuRpcCompletion, wake: &mut impl FnMut(usize)) {
         if completion.op == DVM_GPU_RPC_OP_FENCE_SIGNAL {
-            if !self.fences.iter_mut().any(|fence| fence.signal(completion.ticket, completion.context, completion.status)) {
+            let mut signaled = false;
+            if self.active_fences != 0 {
+                'words: for (word_idx, &word_val) in self.fence_used.iter().enumerate() {
+                    let mut bits = word_val;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let slot = word_idx * 64 + bit;
+                        if self.fences[slot].signal(completion.ticket, completion.context, completion.status) {
+                            signaled = true;
+                            break 'words;
+                        }
+                    }
+                }
+            }
+            if !signaled {
                 self.dropped_completions += 1;
             }
             return;
@@ -445,6 +471,7 @@ impl Inner {
                     } else {
                         if fence.state != FenceState::Free && fence.ticket == entry.ticket {
                             fence.retire_ticket(entry.ticket);
+                            self.fence_used[slot / 64] &= !(1u64 << (slot % 64));
                             self.active_fences = self.active_fences.saturating_sub(1);
                         }
                     }
@@ -460,8 +487,19 @@ impl Inner {
         if self.active_fences >= FENCE_ENTRIES {
             return Err(GpuRpcError::NoFenceCredit);
         }
-        let slot = self.fences.iter_mut().position(|fence| fence.reserve(ticket, context))
-            .ok_or(GpuRpcError::NoFenceCredit)?;
+        let mut slot = None;
+        for (word_idx, &word_val) in self.fence_used.iter().enumerate() {
+            if word_val != u64::MAX {
+                let bit = (!word_val).trailing_zeros() as usize;
+                slot = Some(word_idx * 64 + bit);
+                break;
+            }
+        }
+        let slot = slot.ok_or(GpuRpcError::NoFenceCredit)?;
+        if !self.fences[slot].reserve(ticket, context) {
+            return Err(GpuRpcError::NoFenceCredit);
+        }
+        self.set_fence_used(slot);
         self.active_fences += 1;
         Ok(slot)
     }
@@ -474,6 +512,7 @@ impl Inner {
             // fence. The distinct payload slot stays in custody for its reply.
             if self.fences[slot].state != FenceState::Free && self.fences[slot].ticket == entry.ticket {
                 self.fences[slot].retire_ticket(entry.ticket);
+                self.fence_used[slot / 64] &= !(1u64 << (slot % 64));
                 self.active_fences = self.active_fences.saturating_sub(1);
             }
         }
@@ -483,10 +522,21 @@ impl Inner {
         if self.active_fences == 0 {
             return;
         }
-        if let Some(fence) = self.fences.iter_mut().find(|fence| fence.ticket == ticket) {
-            if fence.state != FenceState::Free {
-                fence.retire_ticket(ticket);
-                self.active_fences = self.active_fences.saturating_sub(1);
+        for word_idx in 0..FENCE_WORDS {
+            let mut bits = self.fence_used[word_idx];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = word_idx * 64 + bit;
+                let fence = &mut self.fences[slot];
+                if fence.ticket == ticket && fence.state != FenceState::Free {
+                    fence.retire_ticket(ticket);
+                    if fence.state == FenceState::Free {
+                        self.fence_used[slot / 64] &= !(1u64 << (slot % 64));
+                        self.active_fences = self.active_fences.saturating_sub(1);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -1726,7 +1776,22 @@ impl Inner {
         if expected_generation == 0 || self.generation() != Some(expected_generation) {
             return Err(GpuRpcError::Unavailable);
         }
-        match self.fences.iter().find(|fence| fence.ticket == ticket).map(|fence| fence.state) {
+        let mut state = None;
+        if self.active_fences != 0 {
+            'words: for (word_idx, &word_val) in self.fence_used.iter().enumerate() {
+                let mut bits = word_val;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let fence = &self.fences[word_idx * 64 + bit];
+                    if fence.ticket == ticket {
+                        state = Some(fence.state);
+                        break 'words;
+                    }
+                }
+            }
+        }
+        match state {
             Some(FenceState::Signaled(status)) => Ok(Some(status)),
             Some(FenceState::Pending) => Ok(None),
             _ => Err(GpuRpcError::Protocol),
@@ -1878,11 +1943,22 @@ pub(crate) fn fence_release_context(context: u32) {
             return;
         }
         let mut active = 0usize;
-        for fence in &mut inner.fences {
-            fence.retire_context(context);
-            if fence.state != FenceState::Free {
-                active += 1;
+        for word_idx in 0..FENCE_WORDS {
+            let mut bits = inner.fence_used[word_idx];
+            let mut next_word = bits;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = word_idx * 64 + bit;
+                let fence = &mut inner.fences[slot];
+                fence.retire_context(context);
+                if fence.state != FenceState::Free {
+                    active += 1;
+                } else {
+                    next_word &= !(1u64 << bit);
+                }
             }
+            inner.fence_used[word_idx] = next_word;
         }
         inner.active_fences = active;
     }

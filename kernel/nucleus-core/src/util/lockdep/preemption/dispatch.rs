@@ -9,6 +9,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[repr(C, align(64))]
 struct Cell {
     live: AtomicBool,
 }

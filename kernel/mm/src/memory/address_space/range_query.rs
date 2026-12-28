@@ -34,13 +34,16 @@ pub(super) enum Slot<T> {
 
 /// First page in `[start, end)` whose residency equals `want_mapped`.
 ///
-/// `load(level, parent, index)` reads one slot; `level` is 4 (PML4, `parent`
-/// is `None`) down to 1 (PT, where `Table` is treated as a leaf).
-pub(super) fn first_page_with_residency<T: Copy>(
+/// `load(level, parent, index)` reads one slot at upper levels (`4..=2`, where
+/// `parent` is `None` for PML4). Once level 1 (PT) is reached, `scan_pt` scans
+/// up to `limit` contiguous entries starting at `start_index` and returns the
+/// offset of the first matching entry.
+pub(super) fn first_page_with_residency_batched<T: Copy>(
     start: u64,
     end: u64,
     want_mapped: bool,
     mut load: impl FnMut(u8, Option<T>, usize) -> Slot<T>,
+    mut scan_pt: impl FnMut(T, usize, usize, bool) -> Option<usize>,
 ) -> Option<u64> {
     const SHIFTS: [u32; 4] = [39, 30, 21, 12];
     let mut cursor = start;
@@ -68,18 +71,122 @@ pub(super) fn first_page_with_residency<T: Copy>(
             cursor = ((cursor >> shift) + 1) << shift;
             continue;
         }
-        // `parent` is the page table covering `cursor`; scan its entries.
-        let mut index = ((cursor >> 12) & 0x1ff) as usize;
-        while index < 512 && cursor < end {
-            let mapped = !matches!(load(1, parent, index), Slot::Absent);
-            if mapped == want_mapped {
-                return Some(cursor);
+        let pt = parent.expect("level-1 walk resolved a page table");
+        let index = ((cursor >> 12) & 0x1ff) as usize;
+        let remaining_pages = ((end - cursor) / PAGE_4KIB_U64) as usize;
+        let count = remaining_pages.min(512 - index);
+        if let Some(hit) = scan_pt(pt, index, count, want_mapped) {
+            return Some(cursor + hit as u64 * PAGE_4KIB_U64);
+        }
+        cursor += count as u64 * PAGE_4KIB_U64;
+    }
+    None
+}
+
+/// First offset in `words[start..start + count]` whose mapped state
+/// (`word != 0`) equals `want_mapped`, scanning four `AtomicU64` entries per
+/// branch so concurrent fault-time installers never cause a data race.
+#[inline]
+pub(super) fn first_pt_word_offset(
+    words: &[core::sync::atomic::AtomicU64; 512],
+    start: usize,
+    count: usize,
+    want_mapped: bool,
+) -> Option<usize> {
+    use core::sync::atomic::Ordering;
+    let end = start + count;
+    let mut i = start;
+    if want_mapped {
+        while i + 8 <= end {
+            let w0 = words[i].load(Ordering::Relaxed);
+            let w1 = words[i + 1].load(Ordering::Relaxed);
+            let w2 = words[i + 2].load(Ordering::Relaxed);
+            let w3 = words[i + 3].load(Ordering::Relaxed);
+            let w4 = words[i + 4].load(Ordering::Relaxed);
+            let w5 = words[i + 5].load(Ordering::Relaxed);
+            let w6 = words[i + 6].load(Ordering::Relaxed);
+            let w7 = words[i + 7].load(Ordering::Relaxed);
+            if (w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) != 0 {
+                let batch = [w0, w1, w2, w3, w4, w5, w6, w7];
+                for (off, &w) in batch.iter().enumerate() {
+                    if w != 0 {
+                        return Some(i + off - start);
+                    }
+                }
             }
-            index += 1;
-            cursor += PAGE_4KIB_U64;
+            i += 8;
+        }
+        while i < end {
+            if words[i].load(Ordering::Relaxed) != 0 {
+                return Some(i - start);
+            }
+            i += 1;
+        }
+    } else {
+        while i + 8 <= end {
+            let w0 = words[i].load(Ordering::Relaxed);
+            let w1 = words[i + 1].load(Ordering::Relaxed);
+            let w2 = words[i + 2].load(Ordering::Relaxed);
+            let w3 = words[i + 3].load(Ordering::Relaxed);
+            let w4 = words[i + 4].load(Ordering::Relaxed);
+            let w5 = words[i + 5].load(Ordering::Relaxed);
+            let w6 = words[i + 6].load(Ordering::Relaxed);
+            let w7 = words[i + 7].load(Ordering::Relaxed);
+            let all_mapped = (w0 != 0)
+                & (w1 != 0)
+                & (w2 != 0)
+                & (w3 != 0)
+                & (w4 != 0)
+                & (w5 != 0)
+                & (w6 != 0)
+                & (w7 != 0);
+            if !all_mapped {
+                let batch = [w0, w1, w2, w3, w4, w5, w6, w7];
+                for (off, &w) in batch.iter().enumerate() {
+                    if w == 0 {
+                        return Some(i + off - start);
+                    }
+                }
+            }
+            i += 8;
+        }
+        while i < end {
+            if words[i].load(Ordering::Relaxed) == 0 {
+                return Some(i - start);
+            }
+            i += 1;
         }
     }
     None
+}
+
+/// First page in `[start, end)` whose residency equals `want_mapped`.
+///
+/// `load(level, parent, index)` reads one slot; `level` is 4 (PML4, `parent`
+/// is `None`) down to 1 (PT, where `Table` is treated as a leaf).
+#[cfg(test)]
+pub(super) fn first_page_with_residency<T: Copy>(
+    start: u64,
+    end: u64,
+    want_mapped: bool,
+    load: impl FnMut(u8, Option<T>, usize) -> Slot<T>,
+) -> Option<u64> {
+    let load = core::cell::RefCell::new(load);
+    first_page_with_residency_batched(
+        start,
+        end,
+        want_mapped,
+        |level, parent, index| load.borrow_mut()(level, parent, index),
+        |pt, index, count, want| {
+            for offset in 0..count {
+                let mapped = !matches!(load.borrow_mut()(1, Some(pt), index + offset), Slot::Absent);
+                if mapped == want {
+                    return Some(offset);
+                }
+            }
+            None
+        },
+    )
 }
 
 /// Fill the vector in page-directory and page-table runs. The user range
@@ -171,9 +278,13 @@ impl ProcessAddressSpace {
                 }
             },
             |pt, index, out| {
+                let ptr = kernel_vm::higher_half_addr(pt.as_u64()) as *const core::sync::atomic::AtomicU64;
                 let mut all_resident = true;
                 for (offset, byte) in out.iter_mut().enumerate() {
-                    let resident = read_user_pt_entry_word(pt, index + offset) != 0;
+                    // SAFETY: `pt` is a live page-aligned table and `index + offset < 512`;
+                    // `fill_page_residency` clamps `out.len()` to `512 - index`.
+                    let entry = unsafe { (*ptr.add(index + offset)).load(core::sync::atomic::Ordering::Acquire) };
+                    let resident = entry != 0;
                     *byte = u8::from(resident);
                     all_resident &= resident;
                 }
@@ -209,7 +320,7 @@ impl ProcessAddressSpace {
         validate_user_page_range(start, page_count)?;
         let end = start.as_u64() + page_count as u64 * PAGE_4KIB_U64;
         let root = self.root_table_ref();
-        let found = first_page_with_residency(
+        let found = first_page_with_residency_batched(
             start.as_u64(),
             end,
             want_mapped,
@@ -224,11 +335,21 @@ impl ProcessAddressSpace {
                 let entry = &table[index];
                 if entry.is_unused() {
                     Slot::Absent
-                } else if level == 1 || entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                } else if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
                     Slot::Leaf
                 } else {
+                    let _ = level;
                     Slot::Table(entry.addr())
                 }
+            },
+            |pt, index, count, want| {
+                let ptr = kernel_vm::higher_half_addr(pt.as_u64())
+                    as *const [core::sync::atomic::AtomicU64; 512];
+                // SAFETY: `pt` is a live page-aligned level-1 page table kept
+                // stable by the caller; `AtomicU64` matches concurrent fault
+                // installers that publish absent->present entries atomically.
+                let words = unsafe { &*ptr };
+                first_pt_word_offset(words, index, count, want)
             },
         );
         Ok(found.map(VirtAddr::new))
@@ -312,6 +433,29 @@ mod tests {
         fake.pages.insert(start + 300 * PAGE);
         assert_eq!(query(&mut fake, start, start + 256 * PAGE, true), None);
         assert!(fake.loads <= 3 + 256, "walk loads: {}", fake.loads);
+    }
+
+    #[test]
+    fn pt_word_scanner_matches_exact_offsets_across_chunk_boundaries() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        let empty: [AtomicU64; 512] = core::array::from_fn(|_| AtomicU64::new(0));
+        assert_eq!(first_pt_word_offset(&empty, 3, 17, true), None);
+        assert_eq!(first_pt_word_offset(&empty, 3, 17, false), Some(0));
+        for target in [3_usize, 4, 6, 7, 18, 19, 511] {
+            empty[target].store(0x1007, Ordering::Relaxed);
+            let count = (512 - 3).min(target + 1);
+            assert_eq!(first_pt_word_offset(&empty, 3, count, true), Some(target - 3));
+            empty[target].store(0, Ordering::Relaxed);
+        }
+        let full: [AtomicU64; 512] = core::array::from_fn(|_| AtomicU64::new(0x1007));
+        assert_eq!(first_pt_word_offset(&full, 5, 19, false), None);
+        assert_eq!(first_pt_word_offset(&full, 5, 19, true), Some(0));
+        for target in [5_usize, 6, 8, 9, 21, 23, 511] {
+            full[target].store(0, Ordering::Relaxed);
+            let count = (512 - 5).min(target + 1);
+            assert_eq!(first_pt_word_offset(&full, 5, count, false), Some(target - 5));
+            full[target].store(0x1007, Ordering::Relaxed);
+        }
     }
 
     #[test]

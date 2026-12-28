@@ -267,8 +267,10 @@ pub(super) unsafe fn drain_guarded(eligible_cpus: &dyn Fn(usize) -> u64) {
         0,
         "deferred task retirement drained from interrupt context"
     );
-    // Only a non-idle retirement row can hold a deferred producer to claim.
-    for slot in super::retirement_cleanup::busy_slots() {
+    // Only a row with a claimable deferred producer can succeed in `claim`.
+    for slot in crate::multitask::task_table::deferred_claimable_slots()
+        .filter(|&slot| slot >= super::FIRST_DYNAMIC_TASK_SLOT)
+    {
         let id = stack_resources::task_start::read(slot).map(|s| s.id);
         let Some(owner) = terminal_quarantine::claim(slot, id) else {
             continue;

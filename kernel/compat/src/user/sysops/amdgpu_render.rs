@@ -1012,6 +1012,14 @@ pub(super) fn map_buffer_object(
 static PUMP_BUSY: AtomicBool = AtomicBool::new(false);
 static VERIFY_TRIED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+struct PumpBusyGuard;
+
+impl Drop for PumpBusyGuard {
+    fn drop(&mut self) {
+        PUMP_BUSY.store(false, Ordering::Release);
+    }
+}
+
 /// Lease housekeeping: adopt the verified window, revoke and force-unmap
 /// leases of an ended provider generation, open the barrier, hand finished
 /// shares back to the DVM. Non-blocking; concurrent callers skip.
@@ -1019,8 +1027,30 @@ pub(crate) fn pump() {
     if PUMP_BUSY.swap(true, Ordering::Acquire) {
         return;
     }
+    let _guard = PumpBusyGuard;
     pump_once();
-    PUMP_BUSY.store(false, Ordering::Release);
+}
+
+/// Like [`pump`], but waits boundedly for an in-flight pump on another CPU
+/// before running one pass itself. Callers hold no render-file or pool locks.
+pub(crate) fn pump_wait() {
+    const MAX_SPINS: usize = 64;
+    const MAX_PAUSES: usize = 16;
+    let mut spins = 0usize;
+    let mut pauses = 0usize;
+    while PUMP_BUSY.swap(true, Ordering::Acquire) {
+        if spins < MAX_SPINS {
+            core::hint::spin_loop();
+            spins += 1;
+        } else if pauses < MAX_PAUSES {
+            gpu_rpc::pause();
+            pauses += 1;
+        } else {
+            return;
+        }
+    }
+    let _guard = PumpBusyGuard;
+    pump_once();
 }
 
 fn pump_once() {
@@ -1030,6 +1060,7 @@ fn pump_once() {
     }
     if generation != 0
         && pool_lease::pool().window().is_none()
+        && gpu_rpc::has_pool_window()
         && VERIFY_TRIED_GENERATION.swap(generation, Ordering::AcqRel) != generation
         && let Some(window) = gpu_rpc::verified_pool_window()
     {

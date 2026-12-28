@@ -459,8 +459,8 @@ impl SyncHandoffState {
     }
 }
 
-static SYNC_HANDOFFS: [SyncHandoffLock; MAX_TRACKED_CPUS] =
-    [const { SyncHandoffLock::new(SyncHandoffState::new()) }; MAX_TRACKED_CPUS];
+static SYNC_HANDOFFS: [nucleus_core::util::cache_padded::CachePadded<SyncHandoffLock>; MAX_TRACKED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(SyncHandoffLock::new(SyncHandoffState::new())) }; MAX_TRACKED_CPUS];
 
 fn state_for_cpu(cpu: usize) -> &'static SyncHandoffLock {
     let Some(slot) = SYNC_HANDOFFS.get(cpu) else {

@@ -222,15 +222,19 @@ pub fn current_task_id() -> Option<u64> {
     }
     #[cfg(not(test))]
     if !interrupts::are_enabled() {
-        if let Some(identity) = published_current_identity() {
-            return identity.task_id;
+        if let Some((task_id, _)) =
+            cpu_local::current_cpu_task_slot().and_then(super::current_identity::read_task_id)
+        {
+            return task_id;
         }
         return super::scheduler::stack_resources::context::current_task_start()
             .map(|start| start.id);
     }
     interrupts::without_interrupts(|| {
-        if let Some(identity) = published_current_identity() {
-            return identity.task_id;
+        if let Some((task_id, _)) =
+            cpu_local::current_cpu_task_slot().and_then(super::current_identity::read_task_id)
+        {
+            return task_id;
         }
         super::scheduler::stack_resources::context::current_task_start().map(|start| start.id)
     })

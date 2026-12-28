@@ -71,9 +71,9 @@ mod refill_transition;
 mod zero_pool;
 mod zero_pool_ops;
 
-use allocator_state::{PhysAllocatorState, frame_is_boot_usable};
+use allocator_state::PhysAllocatorState;
 pub use bitmap::{FixedRangeClaimError, FreeFrameError};
-use bitmap::{BitmapView, FrameScanKind, FrameScanProfile, Geometry, PHYS_ALLOC_SCAN_MILESTONE_FRAMES};
+use bitmap::{BitmapView, FrameScanKind, Geometry, PHYS_ALLOC_SCAN_MILESTONE_FRAMES};
 #[cfg(test)]
 use bitmap::{FrameScanWork, MAX_USABLE_RANGES, UsableFrameRange};
 pub use boot_init::init;
@@ -134,23 +134,7 @@ pub fn range_is_withheld_from_allocation(phys_start: u64, byte_len: u64) -> bool
     {
         return false;
     }
-    irq_safe(|| {
-        let state = PHYS_POOL.state.lock();
-        if !state.initialized {
-            return false;
-        }
-        let Ok(start_frame) = usize::try_from(phys_start / PAGE_SIZE) else {
-            return false;
-        };
-        let Ok(pages) = usize::try_from(byte_len / PAGE_SIZE) else {
-            return false;
-        };
-        (start_frame..start_frame.saturating_add(pages)).all(|frame| {
-            frame >= state.geo.frame_count
-                || !frame_is_boot_usable(&state, frame)
-                || (state.is_used(frame) && !state.geo.cached.get_acquire(frame))
-        })
-    })
+    irq_safe(|| PHYS_POOL.range_is_withheld_from_allocation(phys_start, byte_len))
 }
 
 /// Atomically remove one exact page-aligned boot-usable range from the general
@@ -162,23 +146,16 @@ pub fn claim_fixed_range(phys_start: u64, byte_len: u64) -> Result<(), FixedRang
 /// True when any frame of the page-aligned range is boot-usable RAM that the
 /// allocator may hand out.
 pub fn range_overlaps_boot_usable(phys_start: u64, byte_len: u64) -> bool {
-    irq_safe(|| {
-        let state = PHYS_POOL.state.lock();
-        range_overlaps_boot_usable_locked(&state, phys_start, byte_len)
-    })
+    PHYS_POOL.range_overlaps_boot_usable(phys_start, byte_len)
 }
 
 /// End of the highest boot-usable RAM frame, `None` before the allocator is
 /// initialised.
 pub fn boot_ram_top() -> Option<u64> {
-    irq_safe(|| {
-        let state = PHYS_POOL.state.lock();
-        state
-            .initialized
-            .then(|| state.geo.frame_count as u64 * PAGE_SIZE)
-    })
+    PHYS_POOL.boot_ram_top()
 }
 
+#[cfg(test)]
 fn range_overlaps_boot_usable_locked(
     state: &PhysAllocatorState,
     phys_start: u64,
@@ -286,7 +263,7 @@ pub(crate) fn try_alloc_anon_folio() -> Option<PhysAddr> {
     if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
         return None;
     }
-    irq_safe(|| PHYS_POOL.try_alloc_anon_folio())
+    irq_safe(|| PHYS_POOL.try_alloc_anon_folio(current_cache_slot()))
 }
 
 /// Tries one naturally aligned, user-class 2 MiB span without waiting on the
@@ -295,7 +272,7 @@ pub(crate) fn try_alloc_anon_huge_frame() -> Option<PhysAddr> {
     if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
         return None;
     }
-    irq_safe(|| PHYS_POOL.try_alloc_anon_huge_frame())
+    irq_safe(|| PHYS_POOL.try_alloc_anon_huge_frame(current_cache_slot()))
 }
 
 /// Fills `out` with independent (not necessarily adjacent) user-class frames,
@@ -303,6 +280,18 @@ pub(crate) fn try_alloc_anon_huge_frame() -> Option<PhysAddr> {
 pub fn alloc_frames_batch_user(out: &mut [PhysAddr]) -> usize {
     let filled = irq_safe(|| {
         PHYS_POOL.alloc_frames(current_cache_slot(), out, true, || {
+            nucleus_core::util::fault_injection::should_fail("alloc.frame")
+        })
+    });
+    frame_batch_profile::record_allocation(out.len(), filled);
+    filled
+}
+
+/// Fills `out` with independent kernel-class frames (may draw below `min_free`).
+#[cfg(rustos_boot_image)]
+pub(super) fn alloc_frames_batch_kernel(out: &mut [PhysAddr]) -> usize {
+    let filled = irq_safe(|| {
+        PHYS_POOL.alloc_frames(current_cache_slot(), out, false, || {
             nucleus_core::util::fault_injection::should_fail("alloc.frame")
         })
     });
@@ -369,15 +358,7 @@ pub fn drain_frame_batch_profile(now_tick: u64, window_ticks: u64) -> usize {
 
 /// Normal-context companion to the batch profile.
 fn drain_frame_scan_profile() -> usize {
-    let Some(profiles) = irq_safe(|| {
-        let mut state = PHYS_POOL.state.try_lock()?;
-        Some(core::mem::replace(
-            &mut state.scan_profiles,
-            [FrameScanProfile::EMPTY; 3],
-        ))
-    }) else {
-        return 0;
-    };
+    let profiles = irq_safe(|| PHYS_POOL.drain_scan_profiles());
     let classes = [
         (
             FrameScanKind::Independent,
@@ -435,32 +416,50 @@ fn drain_frame_scan_profile() -> usize {
 
 pub fn free_frame(phys: PhysAddr) {
     if let Err(err) = try_free_frame(phys) {
-        let phys_addr = phys.as_u64();
-        match err {
-            FreeFrameError::NonPageAligned => {
-                panic!("attempted to free non-page-aligned frame: {:#x}", phys_addr)
-            }
-            FreeFrameError::OutsideAllocatorRange => {
-                panic!(
-                    "attempted to free frame outside allocator range: {:#x}",
-                    phys_addr
-                )
-            }
-            FreeFrameError::Reserved => {
-                panic!("attempted to free reserved frame: {:#x}", phys_addr)
-            }
-            FreeFrameError::BitmapBacking => {
-                panic!("attempted to free physical allocator bitmap backing")
-            }
-            FreeFrameError::AlreadyFree => {
-                panic!("attempted to free already-free frame: {:#x}", phys_addr)
-            }
+        panic_on_free_frame_error(phys, err);
+    }
+}
+
+/// Frees every frame in `frames` as one batched cache/central release,
+/// panicking on any rejected frame just like [`free_frame`].
+pub fn free_frames_batch(frames: &[PhysAddr]) {
+    if frames.is_empty() {
+        return;
+    }
+    let mut failures = [(PhysAddr::new(0), FreeFrameError::AlreadyFree); 1];
+    let failed = try_free_frames_batch(frames, &mut failures);
+    if failed != 0 {
+        panic_on_free_frame_error(failures[0].0, failures[0].1);
+    }
+}
+
+#[cold]
+fn panic_on_free_frame_error(phys: PhysAddr, err: FreeFrameError) -> ! {
+    let phys_addr = phys.as_u64();
+    match err {
+        FreeFrameError::NonPageAligned => {
+            panic!("attempted to free non-page-aligned frame: {:#x}", phys_addr)
+        }
+        FreeFrameError::OutsideAllocatorRange => {
+            panic!(
+                "attempted to free frame outside allocator range: {:#x}",
+                phys_addr
+            )
+        }
+        FreeFrameError::Reserved => {
+            panic!("attempted to free reserved frame: {:#x}", phys_addr)
+        }
+        FreeFrameError::BitmapBacking => {
+            panic!("attempted to free physical allocator bitmap backing")
+        }
+        FreeFrameError::AlreadyFree => {
+            panic!("attempted to free already-free frame: {:#x}", phys_addr)
         }
     }
 }
 
 pub fn usable_bytes() -> u64 {
-    irq_safe(|| PHYS_POOL.state.lock().usable_frames as u64 * PAGE_SIZE)
+    PHYS_POOL.usable_bytes()
 }
 
 // DIAGNOSTIC: Release kernels omit the physical-memory status printer.

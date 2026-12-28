@@ -146,10 +146,11 @@ RUSTOS_USER_EXTABLE:
 RUSTOS_USER_EXTABLE_END:
 
     .text
-    // Vector 14 (#PF, running on IST2 so faults on uncommitted/guard stack
-    // pages never escalate to #DF while vectoring).
+    // Vector 14 (#PF, running on IST2 so guard-zone faults never escalate to #DF
+    // while vectoring).
     // 1) Kernel-mode direct user-copy faults resume at their fixups immediately.
-    // 2) Kernel-mode demand-committed stack faults commit on IST2 and `iretq`.
+    // 2) Kernel-stack faults in `PML4[259]` fail closed with diagnostics (usable
+    //    stack pages are fully pre-committed at allocation time).
     // 3) User faults and all other kernel faults pivot off IST2 onto `TSS.RSP0`
     //    or `(old_rsp & -16) - 48` before entering `{original}` so IST2 stays
     //    free across blocking user page faults.
@@ -256,9 +257,9 @@ rustos_page_fault_entry:
     priv_stack_top = sym rustos_hal_pf_privilege_stack_top,
 );
 
-/// Handles kernel-stack demand commit or guard diagnostics directly on IST2.
-/// Returns `1` if the page fault was resolved by demand commit (resume via `iretq`),
-/// or `0` after ensuring the target pivot frame on `old_rsp` is backed.
+/// Runs kernel-stack guard diagnostics directly on IST2. Usable ring-0 stack
+/// pages are fully pre-committed, so this returns `1` only if the hook ever
+/// reports a resumed fault; otherwise returns `0` to pivot to the panic path.
 #[cfg(rustos_boot_image)]
 extern "C" fn rustos_try_kernel_stack_page_fault(
     error_code: u64,
@@ -266,12 +267,7 @@ extern "C" fn rustos_try_kernel_stack_page_fault(
     rip: u64,
     old_rsp: u64,
 ) -> u64 {
-    if crate::hooks::try_handle_kernel_page_fault(Some(error_code), cr2, rip, old_rsp) {
-        return 1;
-    }
-    let target_low = (old_rsp & !0xf).wrapping_sub(48);
-    let _ = crate::hooks::try_handle_kernel_page_fault(None, target_low, rip, old_rsp);
-    0
+    u64::from(crate::hooks::try_handle_kernel_page_fault(Some(error_code), cr2, rip, old_rsp))
 }
 
 #[cfg(rustos_boot_image)]

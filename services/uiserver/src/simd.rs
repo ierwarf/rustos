@@ -34,6 +34,178 @@ pub(crate) fn copy_u32s(src: &[u32], dst: &mut [u32]) {
 }
 
 #[inline]
+pub(crate) fn set_opaque_alpha_u32(pixels: &mut [u32]) {
+    if pixels.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if ENABLE_UI_SIMD_FAST_PATHS && pixels.len() >= COPY_U32_AVX2_THRESHOLD && avx2_enabled() {
+            unsafe {
+                set_opaque_alpha_u32_avx2(pixels.as_mut_ptr(), pixels.len());
+            }
+            return;
+        }
+        set_opaque_alpha_u32_sse2(pixels);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    set_opaque_alpha_u32_scalar(pixels);
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn set_opaque_alpha_u32_scalar(pixels: &mut [u32]) {
+    for pixel in pixels {
+        *pixel |= 0xff00_0000;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn set_opaque_alpha_u32_sse2(pixels: &mut [u32]) {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128};
+
+    let opaque = unsafe { _mm_set1_epi32(0xff00_0000_u32 as i32) };
+    let mut index = 0;
+    while index + 4 <= pixels.len() {
+        unsafe {
+            let ptr = pixels.as_mut_ptr().add(index).cast::<__m128i>();
+            _mm_storeu_si128(ptr, _mm_or_si128(_mm_loadu_si128(ptr), opaque));
+        }
+        index += 4;
+    }
+    for pixel in &mut pixels[index..] {
+        *pixel |= 0xff00_0000;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn set_opaque_alpha_u32_avx2(pixels: *mut u32, len: usize) {
+    use core::arch::x86_64::*;
+
+    let opaque = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    let mut i = 0usize;
+    unsafe {
+        while i + 32 <= len {
+            let ptr = pixels.add(i).cast::<__m256i>();
+            let v0 = _mm256_or_si256(_mm256_loadu_si256(ptr), opaque);
+            let v1 = _mm256_or_si256(_mm256_loadu_si256(ptr.add(1)), opaque);
+            let v2 = _mm256_or_si256(_mm256_loadu_si256(ptr.add(2)), opaque);
+            let v3 = _mm256_or_si256(_mm256_loadu_si256(ptr.add(3)), opaque);
+            _mm256_storeu_si256(ptr, v0);
+            _mm256_storeu_si256(ptr.add(1), v1);
+            _mm256_storeu_si256(ptr.add(2), v2);
+            _mm256_storeu_si256(ptr.add(3), v3);
+            i += 32;
+        }
+        while i + 8 <= len {
+            let ptr = pixels.add(i).cast::<__m256i>();
+            _mm256_storeu_si256(ptr, _mm256_or_si256(_mm256_loadu_si256(ptr), opaque));
+            i += 8;
+        }
+        _mm256_zeroupper();
+        for j in i..len {
+            *pixels.add(j) |= 0xff00_0000;
+        }
+    }
+}
+
+/// Copy little-endian XRGB/BGRA bytes into uninitialized `u32` pixels while
+/// forcing alpha to `0xff` in a single pass. Caller guarantees
+/// `dst.len() * 4 == src.len()`.
+#[inline]
+pub(crate) fn copy_xrgb_opaque_bytes_to_uninit_u32(
+    src: &[u8],
+    dst: &mut [core::mem::MaybeUninit<u32>],
+) -> bool {
+    let Some(byte_len) = dst.len().checked_mul(4) else {
+        return false;
+    };
+    if byte_len != src.len() {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if ENABLE_UI_SIMD_FAST_PATHS && dst.len() >= COPY_U32_AVX2_THRESHOLD && avx2_enabled() {
+            unsafe {
+                copy_xrgb_opaque_bytes_to_uninit_u32_avx2(src.as_ptr(), dst.as_mut_ptr().cast::<u32>(), dst.len());
+            }
+            return true;
+        }
+        unsafe {
+            copy_xrgb_opaque_bytes_to_uninit_u32_sse2(src.as_ptr(), dst.as_mut_ptr().cast::<u32>(), dst.len());
+        }
+        return true;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (bytes, pixel) in src.chunks_exact(4).zip(dst.iter_mut()) {
+            pixel.write(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0xff00_0000);
+        }
+        true
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn copy_xrgb_opaque_bytes_to_uninit_u32_sse2(src: *const u8, dst: *mut u32, len: usize) {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128};
+
+    // SAFETY: Caller checked `len * 4` bytes are readable in `src` and writable
+    // in `dst`. Unaligned loads/stores handle arbitrary source byte alignment.
+    unsafe {
+        let opaque = _mm_set1_epi32(0xff00_0000_u32 as i32);
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let v = _mm_loadu_si128(src.add(i * 4).cast::<__m128i>());
+            _mm_storeu_si128(dst.add(i).cast::<__m128i>(), _mm_or_si128(v, opaque));
+            i += 4;
+        }
+        while i < len {
+            let b = core::ptr::read_unaligned(src.add(i * 4).cast::<u32>());
+            dst.add(i).write(u32::from_le(b) | 0xff00_0000);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_xrgb_opaque_bytes_to_uninit_u32_avx2(src: *const u8, dst: *mut u32, len: usize) {
+    use core::arch::x86_64::*;
+
+    // SAFETY: AVX2 is active; caller checked `len * 4` bytes are readable in
+    // `src` and writable in `dst`. Unaligned vector ops handle any alignment.
+    unsafe {
+        let opaque = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let s = src.add(i * 4).cast::<__m256i>();
+            let d = dst.add(i).cast::<__m256i>();
+            let v0 = _mm256_or_si256(_mm256_loadu_si256(s), opaque);
+            let v1 = _mm256_or_si256(_mm256_loadu_si256(s.add(1)), opaque);
+            let v2 = _mm256_or_si256(_mm256_loadu_si256(s.add(2)), opaque);
+            let v3 = _mm256_or_si256(_mm256_loadu_si256(s.add(3)), opaque);
+            _mm256_storeu_si256(d, v0);
+            _mm256_storeu_si256(d.add(1), v1);
+            _mm256_storeu_si256(d.add(2), v2);
+            _mm256_storeu_si256(d.add(3), v3);
+            i += 32;
+        }
+        while i + 8 <= len {
+            let v = _mm256_loadu_si256(src.add(i * 4).cast::<__m256i>());
+            _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), _mm256_or_si256(v, opaque));
+            i += 8;
+        }
+        _mm256_zeroupper();
+        while i < len {
+            let b = core::ptr::read_unaligned(src.add(i * 4).cast::<u32>());
+            dst.add(i).write(u32::from_le(b) | 0xff00_0000);
+            i += 1;
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn copy_xrgb_opaque_row_u32(src: &[u32], dst: &mut [u32]) {
     let len = src.len().min(dst.len());
     debug_assert_eq!(src.len(), dst.len());
@@ -964,6 +1136,30 @@ mod tests {
             copy_xrgb_opaque_row_u32(&src, &mut actual);
             copy_xrgb_opaque_row_u32_scalar(&src, &mut expected);
             assert_eq!(actual, expected, "len={len}");
+        }
+    }
+
+    #[test]
+    fn set_opaque_alpha_and_bytes_copy_match_scalar_across_lengths_and_alignment() {
+        for len in [0_usize, 1, 3, 4, 7, 8, 31, 32, 33, 63, 64, 99, 131] {
+            let base: Vec<u32> = (0..len as u32)
+                .map(|i| (i.wrapping_mul(0x0103_070b)) & 0x7fff_ffff)
+                .collect();
+            let mut in_place = base.clone();
+            let mut scalar = base.clone();
+            set_opaque_alpha_u32(&mut in_place);
+            set_opaque_alpha_u32_scalar(&mut scalar);
+            assert_eq!(in_place, scalar, "set_opaque_alpha len={len}");
+
+            let mut bytes = vec![0xaa_u8; 1 + len * 4];
+            for (i, &word) in base.iter().enumerate() {
+                bytes[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let mut dst: Vec<core::mem::MaybeUninit<u32>> =
+                vec![core::mem::MaybeUninit::uninit(); len];
+            assert!(copy_xrgb_opaque_bytes_to_uninit_u32(&bytes[1..], &mut dst));
+            let actual: Vec<u32> = dst.into_iter().map(|p| unsafe { p.assume_init() }).collect();
+            assert_eq!(actual, scalar, "bytes_to_uninit len={len}");
         }
     }
 

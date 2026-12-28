@@ -290,7 +290,7 @@ impl Geometry {
         if !self.is_boot_usable(frame_index) {
             return Err(FreeFrameError::Reserved);
         }
-        if self.bitmap_phys_start != 0 {
+        if self.bitmap_page_count != 0 {
             let bitmap_start = self.bitmap_phys_start;
             let bitmap_end = bitmap_start + self.bitmap_page_count as u64 * PAGE_SIZE;
             if (bitmap_start..bitmap_end).contains(&phys_addr) {

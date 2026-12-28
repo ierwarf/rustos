@@ -143,7 +143,7 @@ pub const fn vfs_metadata_allows_exact_reply(op: u16) -> bool {
 pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<usize> {
     let len = payload_len as usize;
     let valid = match op {
-        VFS_IPC_OP_OPENAT => len <= VFS_IPC_PATH_CAPACITY,
+        VFS_IPC_OP_OPENAT | VFS_IPC_OP_INOTIFY_INIT => len <= VFS_IPC_PATH_CAPACITY,
         VFS_IPC_OP_GETDENTS64
         | VFS_IPC_OP_READLINKAT
         | VFS_IPC_OP_WIN32_DIR_NOTIFY_POLL
@@ -181,7 +181,6 @@ pub const fn vfs_exact_control_reply_len(op: u16, payload_len: u32) -> Option<us
         | VFS_IPC_OP_CHOWN
         | VFS_IPC_OP_FCHOWN
         | VFS_IPC_OP_LINKAT
-        | VFS_IPC_OP_INOTIFY_INIT
         | VFS_IPC_OP_INOTIFY_ADD_WATCH
         | VFS_IPC_OP_INOTIFY_RM_WATCH
         | VFS_IPC_OP_UNIX_SOCKET_LOOKUP

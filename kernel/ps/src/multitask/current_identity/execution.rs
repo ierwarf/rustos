@@ -76,9 +76,9 @@ impl BindingPin {
     /// read from their lock-free publications and refuse identically.
     pub(in crate::multitask) fn duplicate_donation(&self) -> Option<BindingPin> {
         let slot = self.slot();
-        let published = super::read_dispatch(slot)?;
+        let published = super::read_task_dispatch(slot)?;
         if published.task_id != Some(self.id)
-            || published.retired()
+            || published.retired
             || super::exec_intent::busy(slot)
         {
             return None;
@@ -196,8 +196,8 @@ pub(in crate::multitask) unsafe fn pin_current(cpu: usize, slot: usize, id: u64)
     // loans, through its one cleanup leaf; the identity and resource leaves a
     // fresh wake needs prove nothing further for a task this CPU is running.
     crate::multitask::scheduler::retirement_cleanup::with_wake_binding(slot, || {
-        let published = super::read_dispatch(slot)?;
-        if published.task_id != Some(id) || published.retired() || published.suspended() {
+        let published = super::read_task_dispatch(slot)?;
+        if published.task_id != Some(id) || published.retired || published.suspended {
             return None;
         }
         acquire(slot).map(|permit| BindingPin { permit, id })

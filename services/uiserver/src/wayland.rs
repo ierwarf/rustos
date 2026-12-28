@@ -955,9 +955,7 @@ fn copy_wayland_bgra_row_uninit(
             std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
         }
     } else {
-        for (bytes, pixel) in src.chunks_exact(4).zip(dst.iter_mut()) {
-            pixel.write(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0xff00_0000);
-        }
+        return crate::simd::copy_xrgb_opaque_bytes_to_uninit_u32(src, dst);
     }
     true
 }

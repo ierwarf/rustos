@@ -9,6 +9,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use super::MAX_TRACKED_CPUS;
+use crate::util::cache_padded::CachePadded;
 
 const JOURNAL_SLOTS: usize = 2;
 const WITNESS_COUNT: usize = MAX_TRACKED_CPUS * JOURNAL_SLOTS;
@@ -25,6 +26,7 @@ pub struct SchedulerDispatchWitness {
     pub atomic_activation_handoff: bool,
 }
 
+#[repr(C, align(64))]
 struct AtomicDispatchWitness {
     from_task: AtomicU64,
     to_task: AtomicU64,
@@ -49,8 +51,8 @@ impl AtomicDispatchWitness {
     }
 }
 
-static DISPATCH_SEQUENCES: [AtomicU64; MAX_TRACKED_CPUS] =
-    [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
+static DISPATCH_SEQUENCES: [CachePadded<AtomicU64>; MAX_TRACKED_CPUS] =
+    [const { CachePadded::new(AtomicU64::new(0)) }; MAX_TRACKED_CPUS];
 static DISPATCH_WITNESSES: [AtomicDispatchWitness; WITNESS_COUNT] =
     [const { AtomicDispatchWitness::new() }; WITNESS_COUNT];
 
@@ -101,6 +103,7 @@ pub struct SchedulerObservationWitness {
     pub observation: SchedulerObservation,
 }
 
+#[repr(C, align(64))]
 struct AtomicObservationWitness {
     kind: AtomicU8,
     subject_task: AtomicU64,
@@ -133,8 +136,8 @@ impl AtomicObservationWitness {
     }
 }
 
-static OBSERVATION_SEQUENCES: [AtomicU64; MAX_TRACKED_CPUS] =
-    [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
+static OBSERVATION_SEQUENCES: [CachePadded<AtomicU64>; MAX_TRACKED_CPUS] =
+    [const { CachePadded::new(AtomicU64::new(0)) }; MAX_TRACKED_CPUS];
 static OBSERVATION_WITNESSES: [AtomicObservationWitness; WITNESS_COUNT] =
     [const { AtomicObservationWitness::new() }; WITNESS_COUNT];
 

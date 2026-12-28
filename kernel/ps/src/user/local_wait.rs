@@ -242,7 +242,11 @@ impl LocalDescription {
 // is two objects; this bounds registry memory (256 KiB of `.bss`) independently
 // of the per-process fd cap.
 const REGISTRY_CAPACITY: usize = 8192;
+const REGISTRY_SHARDS: usize = 16;
+const SHARD_CAPACITY: usize = REGISTRY_CAPACITY / REGISTRY_SHARDS;
 const _: () = assert!(REGISTRY_CAPACITY.is_power_of_two());
+const _: () = assert!(REGISTRY_SHARDS.is_power_of_two());
+const _: () = assert!(SHARD_CAPACITY.is_power_of_two());
 
 enum Slot {
     Empty,
@@ -253,32 +257,42 @@ enum Slot {
 }
 
 struct Registry {
-    slots: [Slot; REGISTRY_CAPACITY],
+    slots: [Slot; SHARD_CAPACITY],
     live: usize,
 }
 
 impl Registry {
     const fn new() -> Self {
         Self {
-            slots: [const { Slot::Empty }; REGISTRY_CAPACITY],
+            slots: [const { Slot::Empty }; SHARD_CAPACITY],
             live: 0,
         }
     }
 
-    fn probe_start(token: u64) -> usize {
+    #[inline]
+    fn mix(token: u64) -> u64 {
         let mut value = token;
         value ^= value >> 33;
         value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
         value ^= value >> 33;
         value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        value ^= value >> 33;
-        value as usize & (REGISTRY_CAPACITY - 1)
+        value ^ (value >> 33)
+    }
+
+    #[inline]
+    fn shard_index(token: u64) -> usize {
+        (Self::mix(token) as usize) & (REGISTRY_SHARDS - 1)
+    }
+
+    #[inline]
+    fn probe_start(token: u64) -> usize {
+        ((Self::mix(token) >> 16) as usize) & (SHARD_CAPACITY - 1)
     }
 
     fn find(&self, token: u64) -> Option<usize> {
         let start = Self::probe_start(token);
-        for offset in 0..REGISTRY_CAPACITY {
-            let index = (start + offset) & (REGISTRY_CAPACITY - 1);
+        for offset in 0..SHARD_CAPACITY {
+            let index = (start + offset) & (SHARD_CAPACITY - 1);
             match &self.slots[index] {
                 Slot::Empty => return None,
                 Slot::Live { token: held, .. } if *held == token => return Some(index),
@@ -291,12 +305,12 @@ impl Registry {
     /// Installs `object`; on refusal hands it back so the caller drops it
     /// outside the guard.
     fn insert(&mut self, token: u64, object: Weak<dyn LocalWaitable>) -> Result<(), Weak<dyn LocalWaitable>> {
-        if self.live == REGISTRY_CAPACITY {
+        if self.live == SHARD_CAPACITY {
             return Err(object);
         }
         let start = Self::probe_start(token);
-        for offset in 0..REGISTRY_CAPACITY {
-            let index = (start + offset) & (REGISTRY_CAPACITY - 1);
+        for offset in 0..SHARD_CAPACITY {
+            let index = (start + offset) & (SHARD_CAPACITY - 1);
             match &self.slots[index] {
                 Slot::Empty => {
                     self.slots[index] = Slot::Live { token, object };
@@ -318,7 +332,7 @@ impl Registry {
         };
         self.live -= 1;
         // Backward-shift subsequent cluster entries so no tombstones accumulate.
-        let mask = REGISTRY_CAPACITY - 1;
+        let mask = SHARD_CAPACITY - 1;
         let mut cur = (hole + 1) & mask;
         while let Slot::Live { token: cur_token, .. } = &self.slots[cur] {
             let desired = Self::probe_start(*cur_token);
@@ -332,19 +346,28 @@ impl Registry {
     }
 }
 
-static REGISTRY: TrackedSpinLock<Registry, { LockClass::LocalFdObject as u8 }> =
-    TrackedSpinLock::new(Registry::new());
+type RegistryShardLock = nucleus_core::util::cache_padded::CachePadded<
+    TrackedSpinLock<Registry, { LockClass::LocalFdObject as u8 }>,
+>;
 
-/// Publishes `object` under `token`. False when the registry is full.
+static REGISTRY: [RegistryShardLock; REGISTRY_SHARDS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(TrackedSpinLock::new(Registry::new())) }; REGISTRY_SHARDS];
+
+#[inline]
+fn registry_shard(token: u64) -> &'static RegistryShardLock {
+    &REGISTRY[Registry::shard_index(token)]
+}
+
+/// Publishes `object` under `token`. False when the shard is full.
 pub fn register(token: u64, object: Weak<dyn LocalWaitable>) -> bool {
-    let refused = REGISTRY.lock().insert(token, object);
+    let refused = registry_shard(token).lock().insert(token, object);
     // The refused `Weak` (if any) is released here, outside the guard.
     refused.is_ok()
 }
 
 /// Removes `token`. Idempotent.
 pub fn unregister(token: u64) {
-    let removed = REGISTRY.lock().remove(token);
+    let removed = registry_shard(token).lock().remove(token);
     drop(removed);
 }
 
@@ -352,7 +375,7 @@ pub fn unregister(token: u64) {
 /// is a transient snapshot: it does not count as a descriptor reference.
 pub fn lookup(token: u64) -> Option<Arc<dyn LocalWaitable>> {
     let upgraded = {
-        let registry = REGISTRY.lock();
+        let registry = registry_shard(token).lock();
         let index = registry.find(token)?;
         match &registry.slots[index] {
             Slot::Live { object, .. } => object.upgrade(),

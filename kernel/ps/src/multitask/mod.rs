@@ -244,8 +244,8 @@ const MAX_THREAD_WEIGHT_MICROS: u64 = 10_000;
 pub const DEFAULT_USER_TASK_WEIGHT_MICROS: u64 = 100;
 const USER_TASK_EXEC_PATH_CAPACITY: usize = 192;
 
-static USER_RETURN_RESCHEDULE_ARMED: [AtomicU64; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
-    [const { AtomicU64::new(0) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
+static USER_RETURN_RESCHEDULE_ARMED: [nucleus_core::util::cache_padded::CachePadded<AtomicU64>; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(AtomicU64::new(0)) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 
 pub fn is_initialized() -> bool {
     scheduler_initialized()

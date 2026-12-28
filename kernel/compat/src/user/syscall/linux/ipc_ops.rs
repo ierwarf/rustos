@@ -633,15 +633,7 @@ fn withdraw_frame_source_owner(service_id: u64, epoch: u64) {
 }
 
 pub(crate) fn service_endpoint_epoch(service_id: u64) -> Option<u64> {
-    let index = service_index(service_id)?;
-    let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
-    // ORDERING: lock held, so no publish/revoke interleaves; Acquire pairs with
-    // the Release publication stores (epoch, caps, owner, endpoint last).
-    let endpoint = SERVICE_ENDPOINTS[index].load(Ordering::Acquire);
-    let owner = SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire);
-    let epoch = SERVICE_ENDPOINT_EPOCHS[index].load(Ordering::Acquire);
-    (endpoint != 0 && owner != 0 && epoch != 0 && !multitask::is_user_process_exiting(owner))
-        .then_some(epoch)
+    live_service_endpoint_owner_and_epoch(service_id).map(|(_, epoch)| epoch)
 }
 
 /// Return the exact live service endpoint owner and epoch as one serialized
@@ -661,6 +653,13 @@ pub(crate) fn published_service_endpoint_owner_and_epoch(service_id: u64) -> Opt
 }
 
 fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
+    let index = service_index(service_id)?;
+    if let Some(raw) = service_publication_words(index)
+        .read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)
+    {
+        return (raw.endpoint != 0 && raw.owner != 0 && raw.epoch != 0)
+            .then_some((raw.endpoint, raw.owner, raw.epoch));
+    }
     with_service_publication(service_id, |current| current)
 }
 

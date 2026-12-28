@@ -55,14 +55,14 @@ use super::{LockClass, MAX_LOCK_CLASSES, MAX_TRACKED_CPUS, current_cpu_index};
 /// Per-CPU, per-class acquisition counts. Host/profile builds are free-running;
 /// shipping builds charge only while a registered budget is live. A scope
 /// reads the delta across its own lifetime, so wrapping is harmless.
-static ACQUIRES: [[AtomicU32; MAX_LOCK_CLASSES]; MAX_TRACKED_CPUS] =
-    [const { [const { AtomicU32::new(0) }; MAX_LOCK_CLASSES] }; MAX_TRACKED_CPUS];
+static ACQUIRES: [crate::util::cache_padded::CachePadded<[AtomicU32; MAX_LOCK_CLASSES]>; MAX_TRACKED_CPUS] =
+    [const { crate::util::cache_padded::CachePadded::new([const { AtomicU32::new(0) }; MAX_LOCK_CLASSES]) }; MAX_TRACKED_CPUS];
 
 /// Per-CPU, per-class count of live cost-budget scopes. Shipping builds only
 /// charge the free-running census while a scope can observe it; diagnostic
 /// lock-profile builds keep the complete workload census.
-static ACTIVE_BUDGET_DEPTHS: [[AtomicU32; MAX_LOCK_CLASSES]; MAX_TRACKED_CPUS] =
-    [const { [const { AtomicU32::new(0) }; MAX_LOCK_CLASSES] }; MAX_TRACKED_CPUS];
+static ACTIVE_BUDGET_DEPTHS: [crate::util::cache_padded::CachePadded<[AtomicU32; MAX_LOCK_CLASSES]>; MAX_TRACKED_CPUS] =
+    [const { crate::util::cache_padded::CachePadded::new([const { AtomicU32::new(0) }; MAX_LOCK_CLASSES]) }; MAX_TRACKED_CPUS];
 
 /// Shipping budget registration. Adding a new `declare` class requires adding
 /// it here; `declare` fails closed if the call site and this mask diverge.
@@ -264,8 +264,8 @@ static IDENTITY_DERIVATIONS: [crate::util::cache_padded::CachePadded<AtomicU32>;
 /// ceiling below reports that a scope derived once too often and leaves the
 /// reader to find which of its callees did it; the first time it fired, that
 /// search was the whole cost of the diagnostic.
-static LAST_IDENTITY_SITE: [AtomicUsize; MAX_TRACKED_CPUS] =
-    [const { AtomicUsize::new(0) }; MAX_TRACKED_CPUS];
+static LAST_IDENTITY_SITE: [crate::util::cache_padded::CachePadded<AtomicUsize>; MAX_TRACKED_CPUS] =
+    [const { crate::util::cache_padded::CachePadded::new(AtomicUsize::new(0)) }; MAX_TRACKED_CPUS];
 
 /// Records one derivation of this CPU's logical index.
 ///

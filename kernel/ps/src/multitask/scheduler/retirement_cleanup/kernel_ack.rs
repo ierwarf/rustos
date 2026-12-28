@@ -8,8 +8,12 @@ pub(super) enum KernelState<E> {
 }
 
 impl<E: Copy + Eq> KernelState<E> {
+    pub(super) fn is_claimable(&self, producer_present: bool) -> bool {
+        !producer_present && matches!(self, Self::Pending(_))
+    }
+
     pub(super) fn claim(&mut self, generation: u64, producer_present: bool) -> Option<(u64, E)> {
-        if producer_present { return None; }
+        if !self.is_claimable(producer_present) { return None; }
         let Self::Pending(effects) = *self else { return None; };
         *self = Self::Claimed(effects);
         Some((generation, effects))

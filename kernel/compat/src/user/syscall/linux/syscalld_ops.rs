@@ -539,7 +539,13 @@ pub(super) fn syscall_linux_syscalld_getrandom(user_ptr: u64, user_len: u64, fla
     if len == 0 {
         return 0;
     }
-    let mut chunk = [0_u8; 256];
+    // Validate the full destination range before spending ChaCha20 cycles so
+    // an invalid large buffer fails with EFAULT in microseconds instead of
+    // generating megabytes of randomness first.
+    if let Err(err) = usermem::validate_current_user_write_buffer(user_ptr, len) {
+        return linux_errno(user_pointer_error_to_linux_errno(err));
+    }
+    let mut chunk = [0_u8; 4096];
     let mut rng = nucleus_core::util::random::Random::new();
     let mut copied = 0usize;
     while copied < len {

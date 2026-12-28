@@ -434,8 +434,13 @@ impl ProcessAddressSpace {
         Ok(())
     }
 
-    /// Lists every leaf-bearing page-table page that holds a root-owned leaf.
-    pub(super) fn owned_leaf_table_pages(
+    /// Walks the parent's `PML4[USER_PML4_INDEX] -> PDPT -> PD` hierarchy once
+    /// for COW fork: lazily demotes any 2 MiB huge leaf under a temporary
+    /// mutation guard (released on return before child immutable-alias locking)
+    /// and records every present leaf-table page without pre-scanning its 512
+    /// PTEs. Pass 1 of `clone_user_space_cow_after_demote` is the sole PT scan
+    /// and lazily ensures each child PT only if an owned leaf is present.
+    pub(super) fn prepare_fork_leaf_table_pages(
         &self,
     ) -> Result<Vec<LeafTablePage>, AddressSpaceError> {
         let mut pages = Vec::new();
@@ -447,53 +452,55 @@ impl ProcessAddressSpace {
         let Some(pdpt_phys) = tagged_child_of(&root[USER_PML4_INDEX], &mut ignore)? else {
             return Ok(pages);
         };
-        // SAFETY: the caller holds this address space's fork/mutation authority,
-        // so the hierarchy is stable and its tables outlive this `&self`.
+        let mut demote_mutation: Option<AddressSpaceMutationGuard> = None;
+        const HUGE_BIT: u64 = PageTableFlags::HUGE_PAGE.bits();
+        const PRESENT_BIT: u64 = PageTableFlags::PRESENT.bits();
+        // SAFETY: the caller holds this address space's fork authority, so the
+        // hierarchy is stable and its tables outlive this `&self`.
         let pdpt = unsafe { kernel_vm::phys_to_table_ref(pdpt_phys) };
         for p3 in 0..ENTRIES_PER_TABLE {
             let Some(pd_phys) = tagged_child_of(&pdpt[p3], &mut ignore)? else {
                 continue;
             };
-            // SAFETY: as above for the next present non-huge table.
-            let pd = unsafe { kernel_vm::phys_to_table_ref(pd_phys) };
+            // SAFETY: as above for the next present non-huge directory.
+            let pd_entries = unsafe {
+                core::slice::from_raw_parts(
+                    kernel_vm::higher_half_addr(pd_phys.as_u64()) as *const AtomicU64,
+                    ENTRIES_PER_TABLE,
+                )
+            };
             for p2 in 0..ENTRIES_PER_TABLE {
-                let Some(pt_phys) = tagged_child_of(&pd[p2], &mut ignore)? else {
-                    continue;
-                };
-                // SAFETY: as above for the leaf-bearing table.
-                let pt = unsafe {
-                    core::slice::from_raw_parts(
-                        kernel_vm::higher_half_addr(pt_phys.as_u64()) as *const u64,
-                        ENTRIES_PER_TABLE,
-                    )
-                };
-                const OWNED_BIT: u64 = ROOT_OWNED_USER_LEAF.bits();
-                const PRESENT_BIT: u64 = PageTableFlags::PRESENT.bits();
-                let mut has_owned_leaf = false;
-                for &raw in pt {
-                    if raw == 0 || raw & OWNED_BIT == 0 {
-                        continue;
-                    }
-                    if raw & PRESENT_BIT == 0 {
-                        return Err(AddressSpaceError::InvalidFrameOwnership);
-                    }
-                    has_owned_leaf = true;
-                }
-                if !has_owned_leaf {
+                // ORDERING: Acquire observes table/huge-leaf publication and A/D bits.
+                let raw = pd_entries[p2].load(Ordering::Acquire);
+                if raw == 0 {
                     continue;
                 }
+                let base_virtual_address = ((USER_PML4_INDEX as u64) << PML4_SHIFT)
+                    | ((p3 as u64) << PDPT_SHIFT)
+                    | ((p2 as u64) << PD_SHIFT);
+                let pt_phys = if raw & HUGE_BIT != 0 {
+                    if demote_mutation.is_none() {
+                        demote_mutation = Some(begin_address_space_mutation(self.root_phys()));
+                    }
+                    self.demote_huge_pde_locked(pd_phys, p2, base_virtual_address, pd_entries)?
+                } else if raw & PRESENT_BIT == 0 {
+                    return Err(AddressSpaceError::InvalidFrameOwnership);
+                } else {
+                    PhysAddr::new(raw & TABLE_ENTRY_ADDR_MASK)
+                };
                 pages
                     .try_reserve(1)
                     .map_err(|_| AddressSpaceError::ForkMetadataAllocation)?;
                 pages.push(LeafTablePage {
-                    base_virtual_address: ((USER_PML4_INDEX as u64) << PML4_SHIFT)
-                        | ((p3 as u64) << PDPT_SHIFT)
-                        | ((p2 as u64) << PD_SHIFT),
+                    base_virtual_address,
                     table_phys: pt_phys,
                     child_table: None,
                 });
             }
         }
+        // Complete any huge-page shootdown before `clone_immutable_mappings_into`
+        // acquires the child mutation stripe.
+        drop(demote_mutation);
         Ok(pages)
     }
 

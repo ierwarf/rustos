@@ -408,6 +408,11 @@ pub mod gpu_rpc {
         crate::io::dvm_gpu_rpc::pool_sim()
     }
 
+    /// True once the worker descriptor advertises a non-empty pool window.
+    pub fn has_pool_window() -> bool {
+        crate::io::dvm_gpu_rpc::pool_descriptor().and_then(|d| d.window()).is_some()
+    }
+
     /// The worker's published pool, only when its range is a verified
     /// virtio-pmem window disjoint from the display apertures.
     pub fn verified_pool_window() -> Option<driver_domain_protocol::GpuPoolWindow> {

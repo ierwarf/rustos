@@ -340,28 +340,43 @@ impl<D: BlockDevice> FatVolume<D> {
         // Hold `fs` across extent discovery and `admit_into` so neither a
         // concurrent `plan_read` (advancing `next_generation`) nor a mutation
         // can invalidate `generation` or the discovered extents before admission.
-        let (map, identity, hook, evicted) = {
-            let fs = self.lock_fs();
-            let (map, physical, entry_offset, geometry) =
-                self.build_extent_map(&fs, path, metadata_budget, false)?;
-            if self.read_only {
-                return Ok(map);
+        // A mismatched live entry is evicted by `admit_into` with `Stale` so we
+        // fire its retire hook outside locks and replan once cleanly.
+        for attempt in 0..2 {
+            let (result, identity, hook, evicted) = {
+                let fs = self.lock_fs();
+                let (map, physical, entry_offset, geometry) =
+                    self.build_extent_map(&fs, path, metadata_budget, false)?;
+                if self.read_only {
+                    return Ok(map);
+                }
+                let object = map.identity().object;
+                let generation = map.identity().generation;
+                let deps = geometry.dependencies(&physical, entry_offset)?;
+                let mut dev = self.device.lock();
+                let hook = dev.clean_cache_retire;
+                let mut evicted = Vec::new();
+                let admitted = dev.maps.admit_into(
+                    object,
+                    generation,
+                    deps,
+                    hook.is_some().then_some(&mut evicted),
+                );
+                let result = admitted.map(|()| map);
+                (result, dev.identity, hook, evicted)
+            };
+            if let Some(hook) = hook {
+                for (ev_obj, ev_gen) in evicted {
+                    hook(identity, ev_obj, ev_gen);
+                }
             }
-            let object = map.identity().object;
-            let generation = map.identity().generation;
-            let deps = geometry.dependencies(&physical, entry_offset)?;
-            let mut dev = self.device.lock();
-            let hook = dev.clean_cache_retire;
-            let mut evicted = Vec::new();
-            dev.maps.admit_into(object, generation, deps, hook.is_some().then_some(&mut evicted))?;
-            (map, dev.identity, hook, evicted)
-        };
-        if let Some(hook) = hook {
-            for (ev_obj, ev_gen) in evicted {
-                hook(identity, ev_obj, ev_gen);
+            match result {
+                Ok(map) => return Ok(map),
+                Err(RangeError::Stale) if attempt == 0 => continue,
+                Err(err) => return Err(err),
             }
         }
-        Ok(map)
+        Err(RangeError::Stale)
     }
 
     pub fn plan_write_map(&self, path: &str, metadata_budget: usize) -> Result<FileReadMap, RangeError> {

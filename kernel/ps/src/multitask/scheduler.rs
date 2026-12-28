@@ -267,8 +267,8 @@ const NO_IDLE_CPU: u8 = u8::MAX;
 
 // Kernel worker threads run fairly deep Rust call chains during process/module
 // bring-up; per-task kernel stacks live in virtual memory (`PML4[259]`) with an
-// unmapped 256 KiB hardware guard zone below and demand-committed physical pages
-// above the pre-committed top 32 KiB.
+// unmapped 256 KiB hardware guard zone below and fully pre-committed usable
+// physical pages (`KERNEL_STACK_PRECOMMIT_BYTES == KERNEL_STACK_DEFAULT_USABLE_BYTES`).
 // Ring3 (`loaderd`) does not restate this size: it observes it as
 // `kernel_stack_bytes` through `SYS_RUSTOS_TASK_CAPACITY` and bills Job thread
 // budgets from the observed value, so this is the only definition.

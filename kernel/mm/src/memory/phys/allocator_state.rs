@@ -29,10 +29,15 @@ use super::{ANON_FOLIO_PAGES, ANON_HUGE_PAGE_COUNT, BITS_PER_WORD, PAGE_SIZE};
 
 pub(super) struct PhysAllocatorState {
     pub(super) initialized: bool,
+    /// Global frame index corresponding to local frame 0 of this shard.
+    /// Zero for the single-shard layout and shard 0; always aligned to 4096
+    /// frames (16 MiB) for sharded arenas so bitmap words and 2 MiB huge blocks
+    /// never straddle a shard boundary.
+    pub(super) frame_base: usize,
     pub(super) geo: Geometry,
     pub(super) usable_frames: usize,
-    /// Frames free in the central bitmap. Frames parked in a per-CPU cache are
-    /// *not* counted here; see [`PhysPool::free_total`].
+    /// Frames free in this shard's central bitmap. Frames parked in a per-CPU
+    /// cache are *not* counted here; see [`PhysPool::free_total`].
     pub(super) free_frames: usize,
     /// Frames only kernel-class allocation may consume. See [`super::min_free_for`].
     pub(super) min_free_frames: usize,
@@ -40,7 +45,7 @@ pub(super) struct PhysAllocatorState {
     /// Independent scan cursor so a failed huge-page probe does not repeatedly
     /// rescan the same fragmented prefix or move the ordinary-frame cursor.
     pub(super) huge_next_block: usize,
-    /// Exact multi-order free-run hierarchy, mutated only with the central bitmap.
+    /// Exact multi-order free-run hierarchy, mutated only with the shard lock.
     pub(super) free_words: FreeRunIndex,
     /// Diagnostic-only windows, copied by housekeeping without rendering under
     /// the allocator lock. One row per FrameScanKind; no hot-path sink calls.
@@ -56,6 +61,7 @@ impl PhysAllocatorState {
     pub(super) const fn new() -> Self {
         Self {
             initialized: false,
+            frame_base: 0,
             geo: Geometry::new(),
             usable_frames: 0,
             free_frames: 0,
@@ -133,6 +139,17 @@ impl PhysAllocatorState {
         self.update_range_words(frame_start, page_count, false);
     }
 
+    #[inline]
+    fn global_phys(&self, local_frame: usize) -> PhysAddr {
+        PhysAddr::new((self.frame_base + local_frame) as u64 * PAGE_SIZE)
+    }
+
+    #[inline]
+    fn local_phys(&self, global_phys: PhysAddr) -> Option<PhysAddr> {
+        let base_bytes = (self.frame_base as u64).checked_mul(PAGE_SIZE)?;
+        global_phys.as_u64().checked_sub(base_bytes).map(PhysAddr::new)
+    }
+
     pub(super) fn reserve_phys_range(&mut self, phys_start: u64, byte_len: u64) -> usize {
         if byte_len == 0 {
             return 0;
@@ -149,8 +166,15 @@ impl PhysAllocatorState {
             return 0;
         }
 
-        let start_frame = (start / PAGE_SIZE) as usize;
-        let end_frame = ((end / PAGE_SIZE) as usize).min(self.geo.frame_count);
+        let shard_start = self.frame_base;
+        let shard_end = self.frame_base.saturating_add(self.geo.frame_count);
+        let req_start = (start / PAGE_SIZE) as usize;
+        let req_end = (end / PAGE_SIZE) as usize;
+        let start_frame = req_start.max(shard_start).saturating_sub(shard_start);
+        let end_frame = req_end.min(shard_end).saturating_sub(shard_start);
+        if end_frame <= start_frame {
+            return 0;
+        }
         let mut reserved = 0usize;
         for frame_index in start_frame..end_frame {
             if frame_is_boot_usable(self, frame_index) && !self.is_used(frame_index) {
@@ -176,6 +200,10 @@ impl PhysAllocatorState {
         {
             return Err(FixedRangeClaimError::InvalidRange);
         }
+        let phys_start = self
+            .local_phys(PhysAddr::new(phys_start))
+            .ok_or(FixedRangeClaimError::OutsideUsableMemory)?
+            .as_u64();
         let end = phys_start
             .checked_add(byte_len)
             .ok_or(FixedRangeClaimError::InvalidRange)?;
@@ -211,10 +239,24 @@ impl PhysAllocatorState {
         Ok(())
     }
 
+    /// Releases a range previously acquired by `claim_fixed_range_locked`
+    /// while rolling back a multi-shard claim.
+    pub(super) fn release_claimed_range_locked(&mut self, phys_start: u64, byte_len: u64) {
+        let local_start = self
+            .local_phys(PhysAddr::new(phys_start))
+            .expect("rollback start outside shard")
+            .as_u64();
+        let start_frame = (local_start / PAGE_SIZE) as usize;
+        let page_count = (byte_len / PAGE_SIZE) as usize;
+        self.mark_range_free(start_frame, page_count);
+        self.free_frames = self.free_frames.saturating_add(page_count);
+        self.next_hint = self.next_hint.min(start_frame);
+    }
+
     pub(super) fn alloc_contiguous_locked(&mut self, page_count: usize) -> Option<PhysAddr> {
         let start_frame = self.find_alloc_start_locked(page_count, FrameScanKind::Contiguous)?;
         self.commit_alloc_locked(start_frame, page_count);
-        Some(PhysAddr::new(start_frame as u64 * PAGE_SIZE))
+        Some(self.global_phys(start_frame))
     }
 
     /// Speculative 64 KiB allocation: inspect a bounded number of bitmap words
@@ -232,13 +274,13 @@ impl PhysAllocatorState {
             let used = self.geo.used.load_word(word_index);
             for bit in (0..BITS_PER_WORD).step_by(pages) {
                 let frame = word_index * BITS_PER_WORD + bit;
-                if frame == 0 || frame + pages > self.geo.frame_count {
+                if (self.frame_base == 0 && frame == 0) || frame + pages > self.geo.frame_count {
                     continue;
                 }
                 let mask = ((1_u64 << pages) - 1) << bit;
                 if used & mask == 0 {
                     self.commit_alloc_locked(frame, pages);
-                    return Some(PhysAddr::new(frame as u64 * PAGE_SIZE));
+                    return Some(self.global_phys(frame));
                 }
             }
         }
@@ -256,20 +298,21 @@ impl PhysAllocatorState {
             return None;
         }
         let blocks = self.geo.frame_count / ANON_HUGE_PAGE_COUNT;
-        if blocks <= 1 {
+        let first_block = usize::from(self.frame_base == 0);
+        if blocks <= first_block {
             return None;
         }
-        let first = self.huge_next_block.clamp(1, blocks - 1);
+        let first = self.huge_next_block.clamp(first_block, blocks - 1);
         let mut block = first;
-        for _ in 0..(blocks - 1).min(SEARCH_BLOCKS) {
-            self.huge_next_block = if block + 1 == blocks { 1 } else { block + 1 };
+        for _ in 0..(blocks - first_block).min(SEARCH_BLOCKS) {
+            self.huge_next_block = if block + 1 == blocks { first_block } else { block + 1 };
             let first_word = block * WORDS_PER_BLOCK;
             if (first_word..first_word + WORDS_PER_BLOCK)
                 .all(|word| self.geo.used.load_word(word) == 0)
             {
                 let frame = block * ANON_HUGE_PAGE_COUNT;
                 self.commit_alloc_locked(frame, ANON_HUGE_PAGE_COUNT);
-                return Some(PhysAddr::new(frame as u64 * PAGE_SIZE));
+                return Some(self.global_phys(frame));
             }
             block = self.huge_next_block;
         }
@@ -328,7 +371,7 @@ impl PhysAllocatorState {
             self.store_used_word(word_index, before, used_word);
             self.free_frames -= 1;
             self.next_hint = frame + 1;
-            out[filled] = PhysAddr::new(frame as u64 * PAGE_SIZE);
+            out[filled] = self.global_phys(frame);
             filled += 1;
         }
         filled
@@ -660,7 +703,10 @@ impl PhysAllocatorState {
     }
 
     pub(super) fn free_frame_locked(&mut self, phys: PhysAddr) -> Result<(), FreeFrameError> {
-        let frame_index = self.geo.validate_release(phys)?;
+        let local_phys = self
+            .local_phys(phys)
+            .ok_or(FreeFrameError::OutsideAllocatorRange)?;
+        let frame_index = self.geo.validate_release(local_phys)?;
         if !cache_custody::claim_release(
             || self.geo.cached.test_and_set(frame_index),
             || self.is_used(frame_index),
@@ -672,7 +718,8 @@ impl PhysAllocatorState {
         Ok(())
     }
 
-    /// Marks a used (allocated or cached) frame free in the central bitmap.
+    /// Marks a used (allocated or cached) local frame free in this shard's
+    /// central bitmap.
     pub(super) fn return_to_central_locked(&mut self, frame_index: usize) {
         let cached = self.geo.cached;
         cache_custody::return_claim(
@@ -691,7 +738,8 @@ impl PhysAllocatorState {
         self.free_frames = self.free_frames.saturating_add(count);
         self.next_hint = self.next_hint.min(first);
         let block = first / ANON_HUGE_PAGE_COUNT;
-        if block >= 1
+        let first_block = usize::from(self.frame_base == 0);
+        if block >= first_block
             && block < self.huge_next_block
             && block < self.geo.frame_count / ANON_HUGE_PAGE_COUNT
             && self.geo.used.load_word(first / BITS_PER_WORD) == 0
@@ -707,16 +755,24 @@ impl PhysAllocatorState {
         if frames.len() < 2 || self.geo.cached.is_empty() {
             return false;
         }
-        let Ok(first) = self.geo.validate_release(frames[0]) else {
+        let Some(local_first_phys) = self.local_phys(frames[0]) else {
+            return false;
+        };
+        let Ok(first) = self.geo.validate_release(local_first_phys) else {
             return false;
         };
         let end = first + frames.len();
         if end > self.geo.frame_count || !self.geo.contains_boot_usable_range(first, end) {
             return false;
         }
-        let bitmap = self.geo.bitmap_phys_start;
-        if frames[0].as_u64() < bitmap && end as u64 * PAGE_SIZE > bitmap {
-            return false;
+        if self.geo.bitmap_page_count != 0 {
+            let bitmap = self.geo.bitmap_phys_start;
+            let bitmap_end = bitmap + self.geo.bitmap_page_count as u64 * PAGE_SIZE;
+            let run_start = local_first_phys.as_u64();
+            let run_end = end as u64 * PAGE_SIZE;
+            if run_start < bitmap_end && run_end > bitmap {
+                return false;
+            }
         }
         let word = first / BITS_PER_WORD;
         let mask = (u64::MAX >> (BITS_PER_WORD - frames.len())) << (first % BITS_PER_WORD);
@@ -732,7 +788,8 @@ impl PhysAllocatorState {
         })
     }
 
-    /// Refills a CPU cache one bitmap word at a time.
+    /// Refills a CPU cache one bitmap word at a time, storing global frame
+    /// indexes into `out`.
     pub(super) fn take_frames_for_cache_locked(&mut self, out: &mut [usize]) -> usize {
         let mut filled = 0;
         while filled < out.len() {
@@ -750,7 +807,7 @@ impl PhysAllocatorState {
                     return filled;
                 };
                 used = after;
-                out[filled] = frame;
+                out[filled] = self.frame_base + frame;
                 filled += 1;
             }
         }

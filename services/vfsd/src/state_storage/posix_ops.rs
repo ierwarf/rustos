@@ -437,7 +437,7 @@ impl VfsStorage {
         if self.is_pending_unlink_key(&key) {
             return Err(ENOENT);
         }
-        if !self.try_drain_dirty_key(&key, drain_held)? {
+        if !self.retire_and_drain_dirty_key(&key, drain_held)? {
             return Ok(None);
         }
         let meta = vfsd::tmpfs::validate_shared_path_access(&*volume, &rel_path, writable)
@@ -466,7 +466,17 @@ impl VfsStorage {
                     // A bounded cache-plan budget is not a reason to deny
                     // the already supported mapping of a fragmented file.
                     Err(ENOMEM) => None,
-                    Err(errno) => return Err(errno),
+                    Err(errno) => {
+                        static LOGGED: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                            debug_line(&format!(
+                                "vfsd: shared_backing stage=ensure_read_map errno={errno} writable={writable} len={} path={abs_path}",
+                                meta.len
+                            ));
+                        }
+                        return Err(errno);
+                    }
                 }
             } else {
                 None
@@ -493,16 +503,17 @@ impl VfsStorage {
         frames: alloc::boxed::Box<dyn vfsd::tmpfs::SharedFrames>,
         writable: bool,
     ) -> SharedBackingCommit {
-        if self.mount_generation != plan.mount_generation
-            || self.dvm_storage_epoch != plan.dvm_storage_epoch
-        {
-            return SharedBackingCommit::Retry(Some(frames));
+        if self.mount_generation != plan.mount_generation {
+            return SharedBackingCommit::Retry(Some(frames), "mount_gen");
+        }
+        if self.dvm_storage_epoch != plan.dvm_storage_epoch {
+            return SharedBackingCommit::Retry(Some(frames), "dvm_epoch");
         }
         if self.is_pending_unlink_key(&plan.key) {
             return SharedBackingCommit::Error(ENOENT, Some(frames));
         }
         if self.dirty_keys.contains_key(&plan.key) {
-            return SharedBackingCommit::Retry(Some(frames));
+            return SharedBackingCommit::Retry(Some(frames), "dirty_key");
         }
         let meta_after = match vfsd::tmpfs::validate_shared_path_access(
             &*plan.volume,
@@ -524,18 +535,23 @@ impl VfsStorage {
         }
         // Revalidate currency before publishing so a concurrent write/truncate/
         // rename never exposes stale bytes.
-        let still_current = if let Some((rms, map)) = &plan.mapped {
-            rms.read_map_is_current(map)
+        let retry_reason = if let Some((rms, map)) = &plan.mapped {
+            (!rms.read_map_is_current(map)).then_some("map_stale")
+        } else if NON_MAPPED_WRITE_SEQ.load(core::sync::atomic::Ordering::Acquire) != plan.write_seq
+        {
+            Some("write_seq")
+        } else if meta_after.kind != storage_core::fs::FsNodeKind::File
+            || meta_after.len != plan.meta.len
+            || meta_after.node_id != plan.meta.node_id
+            || meta_after.mtime != plan.meta.mtime
+            || meta_after.ctime != plan.meta.ctime
+        {
+            Some("meta_changed")
         } else {
-            NON_MAPPED_WRITE_SEQ.load(core::sync::atomic::Ordering::Acquire) == plan.write_seq
-                && meta_after.kind == storage_core::fs::FsNodeKind::File
-                && meta_after.len == plan.meta.len
-                && meta_after.node_id == plan.meta.node_id
-                && meta_after.mtime == plan.meta.mtime
-                && meta_after.ctime == plan.meta.ctime
+            None
         };
-        if !still_current {
-            return SharedBackingCommit::Retry(Some(frames));
+        if let Some(reason) = retry_reason {
+            return SharedBackingCommit::Retry(Some(frames), reason);
         }
         if let Some(map) = self.read_maps.get(&plan.key) {
             let id = map.identity();

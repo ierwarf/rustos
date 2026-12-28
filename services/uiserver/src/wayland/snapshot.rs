@@ -287,9 +287,7 @@ impl SnapshotSpec {
                 pixels.set_len(count);
             }
             if !has_alpha {
-                for pixel in &mut pixels {
-                    *pixel |= 0xff00_0000;
-                }
+                crate::simd::set_opaque_alpha_u32(&mut pixels);
             }
         } else {
             timed_read(|| {

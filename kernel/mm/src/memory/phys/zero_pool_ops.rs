@@ -153,7 +153,7 @@ pub fn zero_huge_pool_scrub_step(max_blocks: usize) -> usize {
                 if nucleus_core::util::fault_injection::should_fail("alloc.frame") {
                     break;
                 }
-                let Some(head) = irq_safe(|| PHYS_POOL.try_alloc_anon_huge_frame()) else {
+                let Some(head) = irq_safe(|| PHYS_POOL.try_alloc_anon_huge_frame(current_cache_slot())) else {
                     break;
                 };
                 *slot = head;

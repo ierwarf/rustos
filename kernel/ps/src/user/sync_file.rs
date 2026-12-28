@@ -28,6 +28,23 @@ pub enum FenceState {
     Failed { errno: i32 },
 }
 
+/// Combines two fence states so failure dominates pending and signaled takes
+/// the latest completion timestamp.
+pub fn combine_fence_states(first: FenceState, second: FenceState) -> FenceState {
+    match (first, second) {
+        (FenceState::Failed { errno }, _) | (_, FenceState::Failed { errno }) => {
+            FenceState::Failed { errno }
+        }
+        (FenceState::Pending, _) | (_, FenceState::Pending) => FenceState::Pending,
+        (
+            FenceState::Signaled { timestamp_ns: a },
+            FenceState::Signaled { timestamp_ns: b },
+        ) => FenceState::Signaled {
+            timestamp_ns: a.max(b),
+        },
+    }
+}
+
 /// Provider backing for a pending `sync_file` descriptor.
 pub trait FenceSource: Send + Sync {
     fn poll_state(&self) -> FenceState;

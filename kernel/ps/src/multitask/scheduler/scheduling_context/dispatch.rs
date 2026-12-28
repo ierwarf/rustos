@@ -72,8 +72,13 @@ pub(in crate::multitask::scheduler) fn prepare_grant(slot: usize, cpu: usize) ->
     let Some(own_now) = current_identity::read_dispatch(slot) else {
         return None;
     };
-    let Some(owner_now) = current_identity::read_dispatch(owner_slot) else {
-        return None;
+    let owner_now = if owner_slot == slot {
+        own_now
+    } else {
+        let Some(owner_now) = current_identity::read_dispatch(owner_slot) else {
+            return None;
+        };
+        owner_now
     };
     if donation_ledger::borrowed_context_charge_token(slot) != token
         || own_now.task_id != publication.task_id

@@ -54,13 +54,13 @@ impl FrameSelection {
         if !rustos_scheduler_frame_gate::selected_local_frame_identity(
             generation, token.owner_generation, rsp, token.saved_rsp,
         ) { return Err(Stale); }
-        let id = current_identity::read_dispatch(slot).and_then(|p| p.task_id).ok_or(Stale)?;
+        let id = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id).ok_or(Stale)?;
         if id != expected_id { return Err(Stale); }
         // SAFETY: the caller retains the original masked CPU scope.
         let reader = unsafe { frame_publication::read_for_identity(token, id, cpu) }.ok_or(Stale)?;
         let (validation, return_to_user) = validate_held_frame(slot, rsp, token.view, &reader);
         if !DispatchFrame::token_current(token, cpu, custody)
-            || !current_identity::read_dispatch(slot).is_some_and(|p| p.task_id == Some(id)) {
+            || !current_identity::read_task_dispatch(slot).is_some_and(|p| p.task_id == Some(id)) {
             return Err(Stale);
         }
         validation.map_err(Invalid)?;
@@ -83,7 +83,7 @@ impl FrameSelection {
     ) -> Result<Self, stack_resources::frame_readers::PinnedFrameReader> {
         let custody = FrameCustody::Direct;
         if now.saved_rsp != saved_rsp || !DispatchFrame::token_current(now, cpu, custody)
-            || !current_identity::read_dispatch(now.slot).is_some_and(|p| p.task_id == Some(id)) {
+            || !current_identity::read_task_dispatch(now.slot).is_some_and(|p| p.task_id == Some(id)) {
             return Err(reader);
         }
         Ok(Self { cpu, id, token: now, custody, return_to_user, reader })
@@ -203,7 +203,7 @@ impl<'a> DispatchFrame<'a> {
         if cpu != selection.cpu
             || (matches!(selection.custody, FrameCustody::Current) && selection.slot() != original)
             || !Self::token_current(selection.token, cpu, selection.custody)
-            || !current_identity::read_dispatch(selection.slot()).is_some_and(|p| p.task_id == Some(selection.id)) {
+            || !current_identity::read_task_dispatch(selection.slot()).is_some_and(|p| p.task_id == Some(selection.id)) {
             return FrameCapture::Stale;
         }
         let FrameSelection { cpu, id, token, custody, return_to_user, reader } = selection;
@@ -230,7 +230,7 @@ impl<'a> DispatchFrame<'a> {
             cpu == self.cpu
                 && (!matches!(self.custody, FrameCustody::Current) || original == self.token.slot)
         }) && Self::token_current(self.token, self.cpu, self.custody)
-            && current_identity::read_dispatch(self.token.slot)
+            && current_identity::read_task_dispatch(self.token.slot)
                 .is_some_and(|p| p.task_id == Some(self.id))
     }
 
@@ -329,7 +329,7 @@ pub(super) fn claim_fallback(turn: &CpuDispatchTurn<'static>, idle_slot: usize, 
         if let FrameCapture::Ready(frame) = DispatchFrame::capture_selected(
             turn,
             original,
-            match current_identity::read_dispatch(original).and_then(|p| p.task_id) {
+            match current_identity::read_task_dispatch(original).and_then(|p| p.task_id) {
                 Some(id) => id,
                 None => panic!("scheduler::dispatch_claim: current fallback lost identity (slot={original})"),
             },
@@ -357,7 +357,7 @@ pub(super) fn claim_fallback(turn: &CpuDispatchTurn<'static>, idle_slot: usize, 
     let FrameCapture::Ready(frame) = DispatchFrame::capture(
         turn,
         idle_slot,
-        match current_identity::read_dispatch(idle_slot).and_then(|p| p.task_id) {
+        match current_identity::read_task_dispatch(idle_slot).and_then(|p| p.task_id) {
             Some(id) => id,
             None => panic!("scheduler::dispatch_claim: idle fallback lost identity (idle={idle_slot})"),
         },

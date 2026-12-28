@@ -59,13 +59,13 @@ fn registry_wait_nanos(due: u64, now: u64, serviced: bool) -> u64 {
 }
 
 /// TSC value at which each CPU's current scheduler quantum ends.
-static QUANTUM_END: [AtomicU64; MAX_SUPPORTED_CPUS] =
-    [const { AtomicU64::new(0) }; MAX_SUPPORTED_CPUS];
+static QUANTUM_END: [nucleus_core::util::cache_padded::CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(AtomicU64::new(0)) }; MAX_SUPPORTED_CPUS];
 
 /// Optional earlier edge, written and cleared only by the owning CPU while
 /// interrupts are masked. Registry reprogramming also observes this instant.
-static DEVICE_WAKE_EDGE: [AtomicU64; MAX_SUPPORTED_CPUS] =
-    [const { AtomicU64::new(0) }; MAX_SUPPORTED_CPUS];
+static DEVICE_WAKE_EDGE: [nucleus_core::util::cache_padded::CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(AtomicU64::new(0)) }; MAX_SUPPORTED_CPUS];
 
 /// Monotonic-nanosecond instant of the BSP's programmed edge, or zero while
 /// the BSP clockevent is not running. A registry deadline later than this

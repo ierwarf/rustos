@@ -287,16 +287,6 @@ impl ProcessTable {
         if subtree { sub } else { own }
     }
 
-    /// Any process object still naming `job`, exiting or not. A slot may be
-    /// recycled only when this is false, because an exiting process that has not
-    /// been reaped still carries its job index.
-    fn has_any_member_object(&self, job: u32) -> bool {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.object.as_deref())
-            .any(|object| object.job.index == job)
-    }
-
     /// This job's own limit in a dimension. The root's process limit is the
     /// system-wide admitted slot count, so there is one source of truth for it.
     fn own_limit(&self, index: u32, threads: bool) -> u64 {
@@ -448,12 +438,24 @@ impl ProcessTable {
         if self.killing_jobs == 0 {
             return;
         }
+        const JOB_WORDS: usize = JOB_SLOTS.div_ceil(64);
+        let mark = |bits: &mut [u64; JOB_WORDS], idx: usize| {
+            bits[idx / 64] |= 1_u64 << (idx % 64);
+        };
+        let is_marked = |bits: &[u64; JOB_WORDS], idx: usize| {
+            (bits[idx / 64] & (1_u64 << (idx % 64))) != 0
+        };
+        let clear = |bits: &mut [u64; JOB_WORDS], idx: usize| {
+            bits[idx / 64] &= !(1_u64 << (idx % 64));
+        };
+        let mut topology: Option<([u64; JOB_WORDS], [u64; JOB_WORDS])> = None;
         // A killing job with no member and no child is dead. Release leaves
         // first: repeating until nothing changes handles a chain in one call.
         loop {
-            let dead = (1..JOB_SLOTS).find(|&index| {
+            let mut dead = None;
+            for index in 1..JOB_SLOTS {
                 let slot = &self.jobs[index];
-                slot.in_use
+                if !(slot.in_use
                     && slot.state == JobState::Killing
                     && slot.subtree_sessions == 0
                     // Pages of an already reaped process may still be draining
@@ -464,11 +466,36 @@ impl ProcessTable {
                     // the job and later grow against its slot.
                     && kernel_mm::api::charge::retainers(index) == 0
                     // A reaped process's descriptor table may still be dropping.
-                    && kernel_mm::api::kmem_charge::total_usage(index) == 0
-                    && self.child_count(index as u32) == 0
-                    && !self.has_any_member_object(index as u32)
-            });
+                    && kernel_mm::api::kmem_charge::total_usage(index) == 0)
+                {
+                    continue;
+                }
+                let (has_child, has_member) = topology.get_or_insert_with(|| {
+                    let mut children = [0_u64; JOB_WORDS];
+                    let mut members = [0_u64; JOB_WORDS];
+                    for (ci, child) in self.jobs.iter().enumerate() {
+                        if child.in_use && child.parent != NO_PARENT && child.parent as usize != ci
+                            && (child.parent as usize) < JOB_SLOTS
+                        {
+                            mark(&mut children, child.parent as usize);
+                        }
+                    }
+                    for object in self.slots.iter().filter_map(|s| s.object.as_deref()) {
+                        let j = object.job.index as usize;
+                        if j < JOB_SLOTS {
+                            mark(&mut members, j);
+                        }
+                    }
+                    (children, members)
+                });
+                if is_marked(has_child, index) || is_marked(has_member, index) {
+                    continue;
+                }
+                dead = Some(index);
+                break;
+            }
             let Some(index) = dead else { return };
+            let parent = self.jobs[index].parent;
             policy::invalidate_job(index);
             let slot = &mut self.jobs[index];
             slot.in_use = false;
@@ -491,6 +518,14 @@ impl ProcessTable {
             // Generation exhaustion retires the slot permanently, exactly like
             // a process slot: reusing generation one would alias a stale id.
             slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            if topology.is_some()
+                && parent != NO_PARENT
+                && (parent as usize) < JOB_SLOTS
+                && self.child_count(parent) == 0
+                && let Some((has_child, _)) = topology.as_mut()
+            {
+                clear(has_child, parent as usize);
+            }
         }
     }
 }
@@ -699,6 +734,9 @@ pub fn job_collect_members(id: JobId, out: &mut [u64]) -> usize {
 
 /// The job `process_id` belongs to, while that process is live.
 pub fn process_job(process_id: u64) -> Option<JobId> {
+    if let Some(job) = super::identity::published_process_job_by_pid(process_id) {
+        return Some(job);
+    }
     let table = PROCESS_TABLE.lock();
     let index = table.find_pid_slot(process_id, |_| true)?;
     table.slots[index].object.as_deref().map(|object| object.job)

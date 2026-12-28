@@ -51,6 +51,7 @@ static INTERVALS: [IrqLeaf<IntervalCell, { LockClass::CpuExecutionInterval as u8
 /// interrupt handler can observe or interleave with it, so the cell needs no lock.
 /// (Native fixtures model CPUs as threads and keep the ranked leaf above.)
 #[cfg(not(test))]
+#[repr(C, align(64))]
 struct CpuCell(core::cell::UnsafeCell<IntervalCell>);
 // SAFETY: element `cpu` is accessed only by `cpu` with IRQs masked; see `with_interval`.
 #[cfg(not(test))]
@@ -430,7 +431,7 @@ pub(super) fn original_initial_is_active(
 ) -> bool {
     let Some((cpu, slot)) = turn.original_current() else { return false; };
     if turn.claimed_return().is_some() { return false; }
-    let Some(id) = current_identity::read_dispatch(slot).and_then(|p| p.task_id) else {
+    let Some(id) = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id) else {
         return false;
     };
     let owner = runqueue::owner(slot);
@@ -457,7 +458,7 @@ pub(super) fn begin_bootstrap(image: &super::bootstrap::InitialCpu<'_>, start_ti
         panic!("scheduler::execution_interval: bootstrap interval lacks CPU custody (slot={slot})");
     };
     assert_eq!(cpu, image.cpu(), "initial interval moved to another CPU");
-    assert_eq!(current_identity::read_dispatch(slot).and_then(|identity| identity.task_id),
+    assert_eq!(current_identity::read_task_dispatch(slot).and_then(|identity| identity.task_id),
         Some(task_id), "initial interval lost original image UID");
     let Some(initial_funding) = capture_funding(slot, cpu) else {
         panic!("scheduler::execution_interval: bootstrap funding is incomplete (cpu={cpu}, slot={slot})");
@@ -487,7 +488,7 @@ pub(super) fn consume(cpu: usize, slot: usize, task_id: u64) -> ConsumedInterval
 pub(super) fn test_open_captured(slot: usize, start_ticks: u64) {
     let owner = runqueue::owner(slot);
     let cpu = owner.cpu.expect("modeled selection lacks CPU");
-    let id = current_identity::read_dispatch(slot).unwrap().task_id.unwrap();
+    let id = current_identity::read_task_dispatch(slot).unwrap().task_id.unwrap();
     let funding = capture_funding(slot, cpu).expect("actual root funding capture refused");
     install(cpu, ExecutionInterval {
         slot, task_id: id, running_generation: owner.generation,

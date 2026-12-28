@@ -351,11 +351,15 @@ unsafe fn first_nonzero(ptr: *const u8, len: usize) -> Option<usize> {
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
     // SAFETY: reinterpreting initialised bytes as `u64` words is always valid.
     let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
-    if head.iter().all(|&b| b == 0)
-        && words.iter().all(|&w| w == 0)
-        && tail.iter().all(|&b| b == 0)
-    {
-        return None;
+    if head.iter().all(|&b| b == 0) {
+        let mut chunks = words.chunks_exact(4);
+        let all_quads_zero = chunks.all(|c| (c[0] | c[1] | c[2] | c[3]) == 0);
+        if all_quads_zero
+            && chunks.remainder().iter().all(|&w| w == 0)
+            && tail.iter().all(|&b| b == 0)
+        {
+            return None;
+        }
     }
     bytes.iter().position(|&b| b != 0)
 }

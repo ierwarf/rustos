@@ -480,13 +480,42 @@ impl VfsStorage {
         ))
     }
 
+    /// Inserts `wmap` into `write_maps` while pinning all keys present in
+    /// `dirty_keys` and capping only clean (non-dirty) cached maps with LRU
+    /// eviction at `MAX_CLEAN_WRITE_MAPS`.
+    pub(crate) fn insert_write_map(
+        &mut self,
+        key: CacheKey,
+        wmap: alloc::sync::Arc<storage_core::file_io::FileReadMap>,
+    ) {
+        const MAX_CLEAN_WRITE_MAPS: usize = 64;
+        vfsd::lru::insert_pinned_clean_lru(
+            &mut self.write_maps,
+            &mut self.write_maps_lru,
+            &self.dirty_keys,
+            key,
+            wmap,
+            MAX_CLEAN_WRITE_MAPS,
+        );
+    }
+
     pub(crate) fn remove_write_map(&mut self, key: &CacheKey) {
+        let mut retired = false;
+        self.write_maps_lru.remove(key);
         if let Some(wmap) = self.write_maps.remove(key) {
             let id = wmap.identity();
             clean_cache::retire_hook(id.volume, id.object, id.generation);
+            retired = true;
         }
-        if let Some(id_pair) = self.dirty_keys.remove(key) {
-            self.dirty_targets.remove(&id_pair);
+        if let Some((vol, obj)) = self.dirty_keys.remove(key) {
+            if !retired {
+                let fallback_gen = self
+                    .read_maps
+                    .get(key)
+                    .map_or(0, |map| map.identity().generation);
+                clean_cache::retire_hook(vol, obj, fallback_gen);
+            }
+            self.dirty_targets.remove(&(vol, obj));
             super::note_dirty_key_removed();
         }
     }
@@ -596,6 +625,7 @@ impl VfsStorage {
         if !self.write_maps.is_empty() {
             for k in descendants.keys(&self.write_maps) {
                 self.write_maps.remove(&k);
+                self.write_maps_lru.remove(&k);
             }
         }
         if !self.executable_snapshot_cache.is_empty() {

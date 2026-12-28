@@ -285,6 +285,46 @@ pub(super) fn diff_and_commit_incremental_rebuild(
     Ok(())
 }
 
+/// Diff a full non-incremental rebuild directly into `atlas` while recording
+/// disjoint damage bands in the same cache-warm pass, avoiding a separate
+/// full-atlas `copy_from_slice` over direct DVM-shared memory.
+pub(super) fn diff_and_commit_full_rebuild(
+    atlas: &mut [u32],
+    scratch: &[u32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    damage: &mut Vec<DvmGpuAtlasDamage>,
+) -> Result<(), i32> {
+    damage.clear();
+    if atlas.len() != scratch.len()
+        || width == 0
+        || height == 0
+        || stride < width
+        || u32::try_from(width).is_err()
+        || u32::try_from(height).is_err()
+        || (height - 1)
+            .checked_mul(stride)
+            .and_then(|row| row.checked_add(width))
+            .is_none_or(|required| required > atlas.len())
+    {
+        return Err(EINVAL);
+    }
+    let mut bounds = Rect::empty();
+    let mut collapsed = false;
+    crate::simd::diff_and_commit_rect_u32(
+        atlas,
+        scratch,
+        0,
+        0,
+        width,
+        height,
+        stride,
+        |y, first, last| push_damage_span(damage, &mut bounds, &mut collapsed, y, first, last),
+    );
+    Ok(())
+}
+
 /// Compare owned atlases without turning distant changed rows into one large
 /// upload. Equal horizontal spans merge only across adjacent changed rows;
 /// each resulting band has a disjoint Y range. If fragmentation exceeds the

@@ -132,6 +132,10 @@ pub mod phys {
         crate::memory::phys::free_frame(phys);
     }
 
+    pub fn free_frames_batch(frames: &[PhysAddr]) {
+        crate::memory::phys::free_frames_batch(frames);
+    }
+
     pub fn try_pop_zeroed_frame() -> Option<PhysAddr> {
         crate::memory::phys::try_pop_zeroed_frame()
     }

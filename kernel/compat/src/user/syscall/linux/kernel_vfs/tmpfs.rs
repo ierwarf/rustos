@@ -189,10 +189,128 @@ impl TmpInode {
     }
 }
 
+/// Compact open-addressed inode table (`8 B` per bucket vs `152 B` per
+/// `BTreeMap` entry) with backward-shift deletion so tombstones never build up.
+struct InodeMap {
+    slots: Vec<Option<Box<TmpInode>>>,
+    len: usize,
+}
+
+impl InodeMap {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn bucket(ino: u64, mask: usize) -> usize {
+        (ino.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut next: Vec<Option<Box<TmpInode>>> = (0..new_cap).map(|_| None).collect();
+        for node in self.slots.drain(..).flatten() {
+            let mut idx = Self::bucket(node.ino, mask);
+            while next[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = Some(node);
+        }
+        self.slots = next;
+    }
+
+    fn find_slot(&self, ino: u64) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::bucket(ino, mask);
+        loop {
+            match self.slots[idx].as_deref() {
+                Some(node) if node.ino == ino => return Some(idx),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    fn get(&self, ino: &u64) -> Option<&TmpInode> {
+        let idx = self.find_slot(*ino)?;
+        self.slots[idx].as_deref()
+    }
+
+    fn get_mut(&mut self, ino: &u64) -> Option<&mut TmpInode> {
+        let idx = self.find_slot(*ino)?;
+        self.slots[idx].as_deref_mut()
+    }
+
+    fn insert(&mut self, ino: u64, node: TmpInode) -> Option<TmpInode> {
+        debug_assert_eq!(node.ino, ino);
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::bucket(ino, mask);
+        loop {
+            match self.slots[idx].as_mut() {
+                Some(existing) if existing.ino == ino => {
+                    return Some(core::mem::replace(existing.as_mut(), node));
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.slots[idx] = Some(Box::new(node));
+                    self.len += 1;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, ino: &u64) -> Option<TmpInode> {
+        let mut hole = self.find_slot(*ino)?;
+        let removed = self.slots[hole].take().map(|node| *node)?;
+        self.len -= 1;
+        let mask = self.slots.len() - 1;
+        let mut cursor = (hole + 1) & mask;
+        while let Some(node) = self.slots[cursor].as_deref() {
+            let home = Self::bucket(node.ino, mask);
+            let dist_cursor = cursor.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cursor {
+                self.slots[hole] = self.slots[cursor].take();
+                hole = cursor;
+            }
+            cursor = (cursor + 1) & mask;
+        }
+        Some(removed)
+    }
+}
+
+impl core::ops::Index<&u64> for InodeMap {
+    type Output = TmpInode;
+
+    fn index(&self, ino: &u64) -> &Self::Output {
+        self.get(ino).expect("tmpfs inode missing")
+    }
+}
+
 struct TmpFsState {
     next_ino: u64,
     used_bytes: u64,
-    inodes: BTreeMap<u64, TmpInode>,
+    inodes: InodeMap,
 }
 
 pub struct TmpFs {
@@ -241,7 +359,7 @@ impl TmpFs {
         root_mode: u32,
     ) -> Self {
         let now = VfsTimestamp::now();
-        let mut inodes = BTreeMap::new();
+        let mut inodes = InodeMap::new();
         inodes.insert(
             ROOT_INO,
             TmpInode {
@@ -1800,5 +1918,50 @@ mod tests {
         assert_eq!(fs.snapshot_exec_memfd("priv/bin", &other, 4096).unwrap_err(), LINUX_EACCES);
         // Owner passes all permission/kind/size checks; host harness has no physical frame pool.
         assert_ne!(fs.snapshot_exec_memfd("priv/bin", &owner, 4096).err(), Some(LINUX_EACCES));
+    }
+
+    #[test]
+    fn inode_map_preserves_entries_across_resize_and_backward_shift_remove() {
+        let now = VfsTimestamp::now();
+        let make = |ino: u64, mode: u32| TmpInode {
+            ino,
+            kind: VfsNodeKind::Fifo,
+            mode,
+            nlink: 1,
+            open_refs: 0,
+            uid: 0,
+            gid: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            payload: TmpNodePayload::Special,
+        };
+        let mut map = InodeMap::new();
+        for ino in 1..=200_u64 {
+            assert!(map.insert(ino, make(ino, (ino & 0o777) as u32)).is_none());
+        }
+        assert_eq!(map.len(), 200);
+        // Overwrite preserves count and returns previous node.
+        let prev = map.insert(42, make(42, 0o755)).expect("replaced inode 42");
+        assert_eq!(prev.mode, 42);
+        assert_eq!(map.len(), 200);
+        assert_eq!(map.get(&42).unwrap().mode, 0o755);
+        // Delete every odd inode (exercises backward-shift chains) and re-check all evens.
+        for ino in (1..=200_u64).step_by(2) {
+            assert_eq!(map.remove(&ino).unwrap().ino, ino);
+            assert!(map.remove(&ino).is_none());
+        }
+        assert_eq!(map.len(), 100);
+        for ino in (2..=200_u64).step_by(2) {
+            let expected_mode = if ino == 42 { 0o755 } else { (ino & 0o777) as u32 };
+            assert_eq!(map[&ino].mode, expected_mode);
+        }
+        // Re-insert removed keys and confirm full lookup integrity.
+        for ino in (1..=200_u64).step_by(2) {
+            assert!(map.insert(ino, make(ino, 0o600)).is_none());
+        }
+        assert_eq!(map.len(), 200);
+        assert_eq!(map.get(&1).unwrap().mode, 0o600);
+        assert_eq!(map.get(&199).unwrap().mode, 0o600);
     }
 }

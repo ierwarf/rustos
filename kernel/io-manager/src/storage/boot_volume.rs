@@ -300,6 +300,22 @@ fn cached_early_system_payload(
     bytes: &'static [u8],
     path: &str,
 ) -> Result<Option<&'static [u8]>, BootstrapImageError> {
+    let cached_catalog = {
+        let guard = CATALOG_CACHE.lock();
+        guard
+            .as_ref()
+            .filter(|cat| cat.image_ptr == bytes.as_ptr() as usize && cat.image_len == bytes.len())
+            .cloned()
+    };
+    if let Some(catalog) = cached_catalog {
+        let Some(norm) = normalized_bootstrap_path(path) else {
+            return Ok(None);
+        };
+        let Some(index) = catalog.find_index(norm) else {
+            return Ok(None);
+        };
+        return catalog.verified_payload(index).map(Some);
+    }
     let Some((payload, expected_digest, payload_offset)) =
         early_system_payload_candidate(bytes, path)?
     else {

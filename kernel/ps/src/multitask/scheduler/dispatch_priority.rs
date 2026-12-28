@@ -19,11 +19,22 @@ const PUBLISHING: u8 = 2;
 const POISONED: u8 = 3;
 static PHASES: [Phase; MAX_TRACKED_CPUS] = [const { Phase::new() }; MAX_TRACKED_CPUS];
 
+#[repr(C, align(64))]
 struct Phase(AtomicU8);
 impl Phase {
     const fn new() -> Self { Self(AtomicU8::new(VACANT)) }
     fn admit(&self, desired: u8) {
         loop {
+            // Spin on a read before issuing the atomic RMW so waiters do not
+            // bounce the owning CPU's cache line with RFO traffic.
+            let observed = self.0.load(Ordering::Relaxed);
+            if observed == POISONED {
+                panic!("priority publication reached an abandoned CPU choice");
+            }
+            if observed != VACANT {
+                core::hint::spin_loop();
+                continue;
+            }
             // ORDERING: acquire the preceding publication's release before
             // observation; failed admission never grants priority custody.
             match self.0.compare_exchange(VACANT, desired, Ordering::Acquire, Ordering::Acquire) {

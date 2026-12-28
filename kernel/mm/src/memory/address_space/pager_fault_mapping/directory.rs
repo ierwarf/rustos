@@ -46,6 +46,7 @@ pub(super) const PD_SHIFT: u32 = 21;
 
 /// Calls `f` with the atomic representation of one intermediate user directory
 /// entry.
+#[inline]
 pub(in crate::memory::address_space) fn with_user_table_entry_atomic<R>(
     parent_phys: PhysAddr,
     index: usize,
@@ -90,6 +91,7 @@ pub(crate) fn read_user_table_entry(
     classify_user_table_entry(observed).map(Some)
 }
 
+#[inline]
 pub(in crate::memory::address_space) fn read_user_pt_entry_word(
     parent_phys: PhysAddr,
     index: usize,
@@ -123,6 +125,7 @@ pub(crate) fn publish_user_table_entry(
 
 /// Resolves one intermediate entry during the retirement walk, recording the
 /// child frame when the entry says the fault path published it.
+#[inline]
 pub(super) fn tagged_child_of(
     entry: &PageTableEntry,
     on_table: &mut impl FnMut(u64),

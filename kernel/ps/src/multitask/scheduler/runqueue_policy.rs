@@ -260,8 +260,9 @@ type CpuCounters = [nucleus_core::util::cache_padded::CachePadded<core::sync::at
 static FALLBACK_IDLE_DISPATCHES: CpuCounters =
     [const { nucleus_core::util::cache_padded::CachePadded::new(core::sync::atomic::AtomicU64::new(0)) };
         nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
-static FALLBACK_IDLE_DRAINED: [core::sync::atomic::AtomicU64; nucleus_core::util::lockdep::MAX_TRACKED_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
+static FALLBACK_IDLE_DRAINED: CpuCounters =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(core::sync::atomic::AtomicU64::new(0)) };
+        nucleus_core::util::lockdep::MAX_TRACKED_CPUS];
 
 pub(super) fn latch_fallback_idle_dispatch(cpu: usize) {
     if let Some(count) = FALLBACK_IDLE_DISPATCHES.get(cpu) {

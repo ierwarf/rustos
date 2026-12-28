@@ -204,9 +204,51 @@ pub(super) enum GpuProviderAdmission {
     Invalid,
 }
 
-pub(super) fn clear_atlas_for_rebuild(atlas: &mut [u32], clear_len: usize, already_zero: bool) {
-    if !already_zero {
-        atlas[..clear_len].fill(0);
+pub(super) fn clear_atlas_for_rebuild(atlas: &mut [u32], clear_len: usize, already_zero: bool, direct: bool) {
+    if already_zero || clear_len == 0 {
+        return;
+    }
+    let slice = &mut atlas[..clear_len];
+    #[cfg(target_arch = "x86_64")]
+    if direct && slice.len() >= 256 && crate::simd::avx2_enabled() {
+        // SAFETY: Runtime probe verified AVX2 + OS XSAVE support. Streaming
+        // zero stores avoid read-for-ownership traffic across a large direct
+        // atlas mapping before the scene builder populates it.
+        unsafe { zero_wc_avx2(slice) };
+        finish_atlas_streaming_stores(true);
+        return;
+    }
+    let _ = direct;
+    slice.fill(0);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn zero_wc_avx2(destination: &mut [u32]) {
+    use core::arch::x86_64::{__m256i, _mm256_setzero_si256, _mm256_stream_si256};
+
+    let prefix = (((32 - (destination.as_mut_ptr() as usize & 31)) & 31)
+        / size_of::<u32>())
+    .min(destination.len());
+    destination[..prefix].fill(0);
+    // SAFETY: AVX2 is active; prefix aligns `destination.as_mut_ptr().add(i)`
+    // to 32 bytes and every unrolled write stays within `destination.len()`.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let mut i = prefix;
+        while i + 32 <= destination.len() {
+            let to = destination.as_mut_ptr().add(i).cast::<__m256i>();
+            _mm256_stream_si256(to, zero);
+            _mm256_stream_si256(to.add(1), zero);
+            _mm256_stream_si256(to.add(2), zero);
+            _mm256_stream_si256(to.add(3), zero);
+            i += 32;
+        }
+        while i + 8 <= destination.len() {
+            _mm256_stream_si256(destination.as_mut_ptr().add(i).cast::<__m256i>(), zero);
+            i += 8;
+        }
+        destination[i..].fill(0);
     }
 }
 

@@ -34,7 +34,7 @@ use super::uapi::{
     DRM_IOCTL_VIRTGPU_EXECBUFFER, DRM_IOCTL_VIRTGPU_GETPARAM, DRM_IOCTL_VIRTGPU_GET_CAPS,
     DRM_IOCTL_VIRTGPU_MAP, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, DRM_IOCTL_VIRTGPU_RESOURCE_INFO,
     DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST, DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,
-    DRM_IOCTL_VIRTGPU_WAIT, EAGAIN, EINVAL, EIO, ENOMEM, ENOTTY, NANOS_PER_SECOND, PAGE,
+    DRM_IOCTL_VIRTGPU_WAIT, EAGAIN, EBUSY, EINVAL, EIO, ENOMEM, ENOTTY, NANOS_PER_SECOND, PAGE,
     backing_errno, errno, ioctl_get_cap, ioctl_version, now_ns, round_up_page,
 };
 use super::super::amdgpu_render::pool_errno;
@@ -115,19 +115,31 @@ impl Inner {
         self.next_map_offset = offset
             .checked_add(PAGE)
             .filter(|next| *next <= i64::MAX as u64)
-            .ok_or(errno(ENOMEM))?;
+            .ok_or_else(|| {
+                log_quota_refusal("map_offset", offset, i64::MAX as u64, PAGE);
+                errno(ENOMEM)
+            })?;
         Ok(offset)
     }
 
     pub(super) fn admit_resource(&mut self, bytes: u64) -> Result<(), DeviceSysopError> {
         if self.objects.len() >= self.grant.max_buffer_objects {
+            log_quota_refusal(
+                "objects",
+                self.objects.len() as u64,
+                self.grant.max_buffer_objects as u64,
+                1,
+            );
             return Err(errno(ENOMEM));
         }
         let next = self
             .gpu_bytes
             .checked_add(bytes)
             .filter(|total| *total <= self.grant.max_gpu_bytes)
-            .ok_or(errno(ENOMEM))?;
+            .ok_or_else(|| {
+                log_quota_refusal("gpu_bytes", self.gpu_bytes, self.grant.max_gpu_bytes, bytes);
+                errno(ENOMEM)
+            })?;
         self.gpu_bytes = next;
         Ok(())
     }
@@ -141,7 +153,15 @@ impl Inner {
             .visible_bytes
             .checked_add(bytes)
             .filter(|total| *total <= self.grant.max_visible_bytes)
-            .ok_or(errno(ENOMEM))?;
+            .ok_or_else(|| {
+                log_quota_refusal(
+                    "visible_bytes",
+                    self.visible_bytes,
+                    self.grant.max_visible_bytes,
+                    bytes,
+                );
+                errno(ENOMEM)
+            })?;
         self.visible_bytes = next;
         Ok(())
     }
@@ -193,6 +213,18 @@ static DEAD_CONTEXT_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 static NEXT_CONTEXT: AtomicU32 = AtomicU32::new(1);
 static RENDER_IOCTL_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
+static RENDER_QUOTA_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn log_quota_refusal(kind: &str, current: u64, limit: u64, requested: u64) {
+    if RENDER_QUOTA_ERROR_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
+        nucleus_core::debug::write_debugcon_only_line(
+            alloc::format!(
+                "virtgpu-render: quota refused kind={kind} current={current} limit={limit} requested={requested}"
+            )
+            .as_bytes(),
+        );
+    }
+}
 
 /// Queue a closed render file of another backend for `CONTEXT_DESTROY` and
 /// the Ring3 lease/strike accounting [`reap_dead_contexts`] performs.
@@ -412,19 +444,25 @@ pub(in crate::user::sysops) fn ioctl(
         nucleus_core::debug::write_debugcon_only_line(line.as_bytes());
     }
     if let Err(err) = result {
+        // Routine non-blocking fence polls (`VIRTGPU_WAIT_NOWAIT`) return EBUSY;
+        // do not let them exhaust the diagnostic cap and hide real failures.
+        let expected_wait_busy =
+            request == DRM_IOCTL_VIRTGPU_WAIT && matches!(err, DeviceSysopError::Errno(EBUSY));
         // Keep capability probes from crowding out actual frame failures.
-        if matches!(
-            request,
-            DRM_IOCTL_VIRTGPU_RESOURCE_CREATE
-                | DRM_IOCTL_VIRTGPU_RESOURCE_INFO
-                | DRM_IOCTL_VIRTGPU_MAP
-                | DRM_IOCTL_VIRTGPU_EXECBUFFER
-                | DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST
-                | DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST
-                | DRM_IOCTL_VIRTGPU_WAIT
-                | DRM_IOCTL_PRIME_HANDLE_TO_FD
-                | DRM_IOCTL_PRIME_FD_TO_HANDLE
-        ) && RENDER_IOCTL_ERROR_LOGS.fetch_add(1, Ordering::Relaxed) < 24
+        if !expected_wait_busy
+            && matches!(
+                request,
+                DRM_IOCTL_VIRTGPU_RESOURCE_CREATE
+                    | DRM_IOCTL_VIRTGPU_RESOURCE_INFO
+                    | DRM_IOCTL_VIRTGPU_MAP
+                    | DRM_IOCTL_VIRTGPU_EXECBUFFER
+                    | DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST
+                    | DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST
+                    | DRM_IOCTL_VIRTGPU_WAIT
+                    | DRM_IOCTL_PRIME_HANDLE_TO_FD
+                    | DRM_IOCTL_PRIME_FD_TO_HANDLE
+            )
+            && RENDER_IOCTL_ERROR_LOGS.fetch_add(1, Ordering::Relaxed) < 24
         {
             nucleus_core::debug::write_debugcon_only_line(
                 alloc::format!(

@@ -170,6 +170,7 @@ pub(crate) struct VfsStorage {
     pub(crate) read_maps_lru: LruIndex<CacheKey>,
     pub(crate) read_map_bytes: usize,
     pub(crate) write_maps: BTreeMap<CacheKey, alloc::sync::Arc<storage_core::file_io::FileReadMap>>,
+    pub(crate) write_maps_lru: LruIndex<CacheKey>,
     /// Terminally sealed executable images owned by the current mount
     /// generation. Handle transfer duplicates the descriptor into loaderd;
     /// keeping one vfsd reference lets common interpreters/DLLs be reused
@@ -220,6 +221,7 @@ impl VfsStorage {
             read_maps_lru: LruIndex::new(),
             read_map_bytes: 0,
             write_maps: BTreeMap::new(),
+            write_maps_lru: LruIndex::new(),
             executable_snapshot_cache: BTreeMap::new(),
             executable_snapshot_cache_bytes: 0,
             executable_snapshot_cache_seq: 0,

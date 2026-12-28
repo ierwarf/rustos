@@ -50,9 +50,9 @@ fn incomplete_domain_budget_cannot_be_projected_as_reusable_absence() {
     let _serial = test_serial_guard();
     reset_for_test();
     initialize_domain(SLOT, policy(3)).unwrap();
-    let banks = domain_cell(SLOT).unwrap().lock().banks.take();
+    domain_cell(SLOT).unwrap().lock().banks_initialized = false;
     assert!(std::panic::catch_unwind(|| domain_descriptor(SLOT)).is_err());
-    domain_cell(SLOT).unwrap().lock().banks = banks;
+    domain_cell(SLOT).unwrap().lock().banks_initialized = true;
     assert!(domain_descriptor(SLOT).is_some());
     reset_for_test();
 }
@@ -66,16 +66,17 @@ fn captured_interval_without_member_or_catalog_still_refuses_domain_replacement(
     // Fault witness: normally context membership dominates this check. An
     // orphaned/incomplete owner is not absence and must fail closed separately.
     {
-        let mut domain = domain_cell(63).unwrap().lock();
+        let domain = domain_cell(63).unwrap().lock();
         assert_eq!(domain.members, 0);
-        domain.active_intervals = 1;
+        drop(domain);
+        domain_bank_cell(63, 0).unwrap().lock().active_intervals = 1;
     }
     let next = policy(4);
     assert!(super::super::domain_admission::admit(next).is_none());
     assert_eq!(domain_descriptor(63).unwrap().generation(), generation);
     assert_eq!(domain_descriptor(63).unwrap().policy(), old);
     // Native fault recovery, not a production settlement or hardware ACK.
-    domain_cell(63).unwrap().lock().active_intervals = 0;
+    domain_bank_cell(63, 0).unwrap().lock().active_intervals = 0;
     let replacement = super::super::domain_admission::admit(next).unwrap();
     assert_ne!(replacement.generation(), generation);
     drop(replacement);

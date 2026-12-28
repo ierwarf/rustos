@@ -35,6 +35,7 @@ pub(in crate::multitask) enum Outcome {
 /// Architecture state of the CPU's Current task and of the task it replaced,
 /// kept by every install so a lane switch never recomputes it under a lock.
 /// Only that CPU's masked trap and RSP-commit callback touch its element.
+#[repr(C, align(64))]
 struct CpuArch(UnsafeCell<[Option<(usize, ArchitectureState)>; 2]>);
 // SAFETY: element `cpu` is accessed only by `cpu` with IRQs masked.
 unsafe impl Sync for CpuArch {}

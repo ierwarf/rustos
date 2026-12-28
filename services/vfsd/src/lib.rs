@@ -262,7 +262,7 @@ const _: () = assert!(core::mem::size_of::<OpenDescriptionCheckpointWire>() == 6
 impl OpenDescriptionCheckpointWire {
     pub fn valid(&self, path_capacity: usize) -> bool {
         matches!(self.version, VFSD_OPEN_CHECKPOINT_LEGACY_VERSION | VFSD_OPEN_CHECKPOINT_READ_SIZE_VERSION | VFSD_OPEN_CHECKPOINT_VERSION)
-            && matches!(self.kind, 1..=3)
+            && matches!(self.kind, 1..=4)
             && matches!(
                 self.last_mutation,
                 VFSD_OPEN_MUTATION_STAGING
@@ -1096,6 +1096,8 @@ mod tests {
             last_result: 0,
         };
         assert!(wire.valid(256));
+        assert!(OpenDescriptionCheckpointWire { kind: 4, ..wire }.valid(256));
+        assert!(!OpenDescriptionCheckpointWire { kind: 5, ..wire }.valid(256));
         assert!(OpenDescriptionCheckpointWire { version: VFSD_OPEN_CHECKPOINT_LEGACY_VERSION, ..wire }.valid(256));
         assert!(OpenDescriptionCheckpointWire { version: VFSD_OPEN_CHECKPOINT_READ_SIZE_VERSION, ..wire }.valid(256));
         assert!(!OpenDescriptionCheckpointWire { version: 4, ..wire }.valid(256));

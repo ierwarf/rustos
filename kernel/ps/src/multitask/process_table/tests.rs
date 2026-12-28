@@ -197,26 +197,25 @@ fn process_table_acquisitions_during<R>(body: impl FnOnce() -> R) -> (R, u64) {
     (value, census[class])
 }
 
-/// The hot path's whole reason to exist. A running thread already pins its
-/// own process object, so binding it must not enter the one global table
-/// that every process shares; a counted retain enters it twice, once to
-/// take the count and once to give it back.
+/// A live published process is retained through its lock-free generation pin,
+/// so `retain_process` and `own_process_ref` both enter the global table zero
+/// times; only a hidden/exiting process falls back to the counted lock path.
 #[test]
 fn an_own_thread_pin_enters_the_global_process_table_zero_times() {
     let _isolation = isolate_process_table();
     let handle = create_process(0x9101, new_state()).expect("test process");
     attach_task(handle).expect("test thread");
 
-    let (counted, counted_acquisitions) = process_table_acquisitions_during(|| {
-        let reference = retain_process(handle).expect("counted retain");
+    let (live_retain, live_acquisitions) = process_table_acquisitions_during(|| {
+        let reference = retain_process(handle).expect("pinned retain");
         let process_id = reference.process_id();
         drop(reference);
         process_id
     });
-    assert_eq!(counted, 0x9101);
+    assert_eq!(live_retain, 0x9101);
     assert_eq!(
-        counted_acquisitions, 2,
-        "a counted retain is exactly the retain and its release"
+        live_acquisitions, 0,
+        "a live published retain must not enter the global process table"
     );
 
     let (pinned, pinned_acquisitions) = process_table_acquisitions_during(|| {
@@ -228,7 +227,20 @@ fn an_own_thread_pin_enters_the_global_process_table_zero_times() {
     assert_eq!(pinned, 0x9101);
     assert_eq!(
         pinned_acquisitions, 0,
-        "the own-thread pin must not enter the global process table"
+        "an own-thread pin must not enter the global process table"
+    );
+
+    assert_eq!(mark_process_exiting(0x9101), Some(()));
+    let (exiting_retain, exiting_acquisitions) = process_table_acquisitions_during(|| {
+        let reference = retain_process(handle).expect("counted fallback retain");
+        let process_id = reference.process_id();
+        drop(reference);
+        process_id
+    });
+    assert_eq!(exiting_retain, 0x9101);
+    assert_eq!(
+        exiting_acquisitions, 2,
+        "a hidden/exiting retain falls back to the locked count and release"
     );
 }
 

@@ -44,7 +44,7 @@ pub(super) fn ready_floor(cpu: usize, system: Option<bool>) -> u64 {
         let Some(token) = token else {
             continue;
         };
-        let Some(id) = current_identity::read_dispatch(slot).and_then(|p| p.task_id) else {
+        let Some(id) = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id) else {
             continue;
         };
         let Some(pin) = frame_publication::pin_for_identity(token, id) else {

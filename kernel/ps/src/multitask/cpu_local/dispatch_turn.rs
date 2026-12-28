@@ -16,6 +16,7 @@ use nucleus_core::util::lockdep::DispatchPreemption;
 #[cfg(rustos_boot_image)]
 use nucleus_core::util::lockdep::LockClass;
 
+#[repr(C, align(64))]
 struct TurnCell {
     /// Phase word and the claim announcement (`claim_announced`), readable from any CPU.
     phase: TurnPhase,

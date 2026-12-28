@@ -41,6 +41,19 @@ struct SlotState {
     producer_nonce: u64,
 }
 
+/// Single source of truth for every row-summary bitmap published by
+/// `busy::StateGuard::drop`. Claimants call the exact same predicates on
+/// `SlotState` under the row leaf so a guard edit cannot silently drift from
+/// the scanner bitmaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowSummary {
+    busy: bool,
+    cleanup_claimable: bool,
+    kernel_claimable: bool,
+    deferred_claimable: bool,
+    reap_candidate: bool,
+}
+
 impl SlotState {
     const fn new() -> Self {
         Self {
@@ -56,6 +69,62 @@ impl SlotState {
             reset_nonce: 0,
             producer: None,
             producer_nonce: 0,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.reset_seal.is_none()
+            && self.producer.is_none()
+            && !self.producing
+            && self.deferred.is_none()
+            && self.reason.is_none()
+            && self.cleanup == CleanupState::Vacant
+            && self.kernel == KernelState::Vacant
+    }
+
+    fn is_cleanup_claimable(&self) -> bool {
+        self.producer.is_none() && matches!(self.cleanup, CleanupState::Pending(_))
+    }
+
+    fn is_kernel_claimable(&self) -> bool {
+        self.kernel.is_claimable(self.producer.is_some())
+    }
+
+    fn is_deferred_claimable(&self) -> bool {
+        self.reset_seal.is_none()
+            && self
+                .producer
+                .is_some_and(|record| record.claimable_origin().is_some())
+            && self.deferred.is_some()
+            && !self.producing
+            && self.cleanup == CleanupState::Vacant
+            && self.kernel == KernelState::Vacant
+    }
+
+    /// Row-level custody checks shared by `reap_candidate`, `reuse::begin`,
+    /// and `ResetSeal::reset` (excludes `reset_seal`, checked separately).
+    fn is_custody_drained(&self) -> bool {
+        self.producer.is_none()
+            && !self.producing
+            && self.deferred.is_none()
+            && matches!(self.cleanup, CleanupState::Vacant | CleanupState::Complete)
+            && matches!(self.kernel, KernelState::Vacant | KernelState::Complete)
+    }
+
+    fn is_reap_candidate(&self, slot: usize) -> bool {
+        slot >= FIRST_DYNAMIC_TASK_SLOT
+            && self.reset_seal.is_none()
+            && self.task_id.is_some()
+            && self.is_custody_drained()
+    }
+
+    fn summary(&self, slot: usize) -> RowSummary {
+        RowSummary {
+            busy: !self.is_idle(),
+            cleanup_claimable: self.is_cleanup_claimable(),
+            kernel_claimable: self.is_kernel_claimable(),
+            deferred_claimable: self.is_deferred_claimable(),
+            reap_candidate: self.is_reap_candidate(slot),
         }
     }
 }
@@ -96,14 +165,7 @@ pub(in crate::multitask) fn with_wake_binding<R>(
     capture: impl FnOnce() -> R,
 ) -> Option<R> {
     let row = try_cell(slot)?.state.lock();
-    if row.reset_seal.is_some()
-        || row.producer.is_some()
-        || row.producing
-        || row.deferred.is_some()
-        || row.reason.is_some()
-        || row.cleanup != CleanupState::Vacant
-        || row.kernel != KernelState::Vacant
-    {
+    if !row.is_idle() {
         return None;
     }
     Some(capture())
@@ -242,7 +304,7 @@ impl CleanupCell {
 
     fn claim(&self) -> Option<RetiredTaskCleanup> {
         let mut slot = self.state.lock();
-        if slot.producer.is_some() {
+        if !slot.is_cleanup_claimable() {
             return None;
         }
         let state = &mut slot.cleanup;
@@ -390,7 +452,9 @@ pub(super) fn test_cleanup_payload(slot: usize) -> Option<RetiredTaskCleanup> {
 }
 
 pub(in crate::multitask) fn claim_next() -> Option<RetiredTaskCleanup> {
-    busy_slots().find_map(|slot| cell(slot).claim())
+    crate::multitask::task_table::cleanup_claimable_slots()
+        .filter(|&slot| slot >= FIRST_DYNAMIC_TASK_SLOT)
+        .find_map(|slot| cell(slot).claim())
 }
 
 #[cfg(test)]
@@ -461,7 +525,9 @@ pub(in crate::multitask) fn claim_next_kernel(
     executor: &executor::Executor,
 ) -> Option<KernelClaim<'_>> {
     executor.assert_current();
-    busy_slots().find_map(|slot| {
+    crate::multitask::task_table::kernel_claimable_slots()
+        .filter(|&slot| slot >= FIRST_DYNAMIC_TASK_SLOT)
+        .find_map(|slot| {
         cell(slot)
             .claim_kernel()
             .map(|(generation, effects)| KernelClaim {

@@ -293,11 +293,18 @@ pub(super) fn handle_unhandled_user_page_fault(
     );
 }
 
-pub extern "x86-interrupt" fn non_maskable_interrupt_handler(_stack_frame: InterruptStackFrame) {
+pub extern "x86-interrupt" fn non_maskable_interrupt_handler(stack_frame: InterruptStackFrame) {
     // NMI can interrupt the owner of every kernel lock. Keep this leaf free of
     // formatted logging, hook-registry access, process-state access,
-    // allocation, and tracked locks. Rich diagnostics must be collected from
-    // ordinary task/IRQ context after a future lock-free snapshot handoff.
+    // allocation, and tracked locks.
+    if crate::arch::tlb_shootdown::capture_nmi_diagnostic(
+        stack_frame.instruction_pointer.as_u64(),
+        stack_frame.cpu_flags.bits(),
+        stack_frame.stack_pointer.as_u64(),
+        stack_frame.code_segment.0 as u64,
+    ) {
+        return;
+    }
     emergency_exception_marker(2);
 }
 

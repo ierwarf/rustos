@@ -29,7 +29,7 @@ pub(in crate::multitask::scheduler) fn admit_initial(
     let cpu = image.cpu();
     validate_cpu(cpu);
     assert_eq!(
-        super::super::current_identity::read_dispatch(slot).and_then(|p| p.task_id),
+        super::super::current_identity::read_task_dispatch(slot).and_then(|p| p.task_id),
         Some(image.id()),
         "initial Running admission lost original UID"
     );

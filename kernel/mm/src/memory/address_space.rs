@@ -381,15 +381,6 @@ impl ProcessAddressSpace {
     ) -> Result<Self, AddressSpaceError> {
         #[cfg(rustos_lifecycle_trace)]
         let started = kernel_hal::api::arch::clock::monotonic_nanos();
-        // Shared descriptors and COW permissions remain 4 KiB granular. A
-        // deposited PT makes this split allocation-free, and the complete
-        // huge-translation shootdown precedes sharing any constituent frame.
-        self.demote_user_huge_pages(
-            VirtAddr::new(USER_SPACE_BASE),
-            ((USER_SPACE_END_EXCLUSIVE - USER_SPACE_BASE) / PAGE_4KIB_U64) as usize,
-        )?;
-        #[cfg(rustos_lifecycle_trace)]
-        let demoted = kernel_hal::api::arch::clock::monotonic_nanos();
         let cloned = Self::new()?;
         self.clone_user_space_cow_after_demote(
             cloned,
@@ -397,8 +388,6 @@ impl ProcessAddressSpace {
             eager_private_ranges,
             #[cfg(rustos_lifecycle_trace)]
             started,
-            #[cfg(rustos_lifecycle_trace)]
-            demoted,
         )
     }
 
@@ -414,20 +403,12 @@ impl ProcessAddressSpace {
     ) -> Result<Self, AddressSpaceError> {
         #[cfg(rustos_lifecycle_trace)]
         let started = kernel_hal::api::arch::clock::monotonic_nanos();
-        self.demote_user_huge_pages(
-            VirtAddr::new(USER_SPACE_BASE),
-            ((USER_SPACE_END_EXCLUSIVE - USER_SPACE_BASE) / PAGE_4KIB_U64) as usize,
-        )?;
-        #[cfg(rustos_lifecycle_trace)]
-        let demoted = kernel_hal::api::arch::clock::monotonic_nanos();
         self.clone_user_space_cow_after_demote(
             cloned,
             cow_ranges,
             eager_private_ranges,
             #[cfg(rustos_lifecycle_trace)]
             started,
-            #[cfg(rustos_lifecycle_trace)]
-            demoted,
         )
     }
 
@@ -437,7 +418,6 @@ impl ProcessAddressSpace {
         cow_ranges: &[UserRegion],
         eager_private_ranges: &[UserRegion],
         #[cfg(rustos_lifecycle_trace)] started: u64,
-        #[cfg(rustos_lifecycle_trace)] demoted: u64,
     ) -> Result<Self, AddressSpaceError> {
         assert!(
             cloned.exec_memory_policy.is_none()
@@ -454,16 +434,18 @@ impl ProcessAddressSpace {
         );
         cloned.exec_memory_policy = self.exec_memory_policy;
         cloned.next_user_addr = self.next_user_addr;
-        // Only page-table pages are recorded here; the leaves themselves are
-        // read straight from each 512-entry page below, so the walk neither
-        // allocates per leaf nor re-translates an address it already holds.
-        let mut leaf_pages = self.owned_leaf_table_pages()?;
+        // Single directory walk lazily demotes any 2 MiB huge leaves (dropping
+        // its mutation guard before child immutable-alias locking) and records
+        // present leaf-table pages without pre-scanning their 512 entries.
+        let mut leaf_pages = self.prepare_fork_leaf_table_pages()?;
+        #[cfg(rustos_lifecycle_trace)]
+        let demoted = kernel_hal::api::arch::clock::monotonic_nanos();
         let mut cloned_leaves = ForkJournal { blocks: Vec::new(), len: 0 };
         // The child mapper acquires its own mutation stripe. Clone immutable
         // aliases before taking the parent stripe to avoid nested class-38
         // locks; the caller's fork hold still excludes parent VMA mutation.
         #[cfg(rustos_lifecycle_trace)]
-        let scanned = kernel_hal::api::arch::clock::monotonic_nanos();
+        let scanned = demoted;
         self.clone_immutable_mappings_into(&mut cloned)?;
         #[cfg(rustos_lifecycle_trace)]
         let aliased = kernel_hal::api::arch::clock::monotonic_nanos();
@@ -573,14 +555,7 @@ impl ProcessAddressSpace {
         let eager_empty = eager_private_ranges.is_empty();
         for page_index in 0..leaf_pages.len() {
             let page = leaf_pages[page_index];
-            // One directory walk per page-table page for the child (reusing
-            // cached PML4/PDPT/PD across ascending 2 MiB blocks); the parent
-            // page is addressed directly through the direct map.
-            let child_table = match child_dir_cache.ensure(&mut cloned, page.base_virtual_address) {
-                Ok(table) => table,
-                Err(error) => fail!(error),
-            };
-            leaf_pages[page_index].child_table = Some(child_table);
+            let mut child_table: Option<PhysAddr> = None;
             let page_all_cow =
                 cow_cursor.covers_span(page.base_virtual_address, page.base_virtual_address + ANON_HUGE_BYTES);
             // SAFETY: `page.table_phys` is a present, non-huge parent PT
@@ -597,125 +572,146 @@ impl ProcessAddressSpace {
             const PRESENT_BIT: u64 = PageTableFlags::PRESENT.bits();
             const OWNED_BIT: u64 = ROOT_OWNED_USER_LEAF.bits();
             const COW_BIT: u64 = COW_USER_LEAF.bits();
-            for (slot, &raw) in parent_entries.iter().enumerate() {
-                if raw == 0 || raw & OWNED_BIT == 0 {
+            for (chunk_idx, chunk) in parent_entries.chunks_exact(4).enumerate() {
+                if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) & OWNED_BIT == 0 {
                     continue;
                 }
-                if raw & PRESENT_BIT == 0 {
-                    fail!(AddressSpaceError::InvalidFrameOwnership);
-                }
-                let src_phys = PhysAddr::new(raw & 0x000f_ffff_ffff_f000);
-                let flags = PageTableFlags::from_bits_truncate(raw);
-                let virt_address = page.base_virtual_address | ((slot as u64) << 12);
-                let virt = VirtAddr::new(virt_address);
-
-                let eager_private = !eager_empty && eager_cursor.contains(virt_address);
-                let shared_mode = if eager_private {
-                    None
-                } else if raw & COW_BIT != 0 {
-                    Some(phys::SharedAliasMode::InheritShared)
-                } else if page_all_cow || cow_cursor.contains(virt_address) {
-                    Some(phys::SharedAliasMode::AnonymousFork)
-                } else {
-                    None
+                // Lazily allocate/lookup the child PT only when this parent PT
+                // actually contains at least one root-owned leaf.
+                let child_table = match child_table {
+                    Some(table) => table,
+                    None => match child_dir_cache.ensure(&mut cloned, page.base_virtual_address) {
+                        Ok(table) => {
+                            child_table = Some(table);
+                            leaf_pages[page_index].child_table = Some(table);
+                            table
+                        }
+                        Err(error) => fail!(error),
+                    },
                 };
-
-                if shared_mode.is_some() {
-                    shared_leaves += 1;
-                } else if !eager_private {
-                    eager_leaves += 1;
-                }
-                if let Some(mode) = shared_mode {
-                    let child_flags = match shared_flags_memo {
-                        Some((input, output)) if input == flags => output,
-                        _ => match cloned.normalize_owned_user_page_flags(flags) {
-                            Ok(normalized) => {
-                                let output = normalized
-                                    .difference(PageTableFlags::WRITABLE)
-                                    .union(ROOT_OWNED_USER_LEAF | COW_USER_LEAF);
-                                shared_flags_memo = Some((flags, output));
-                                output
-                            }
-                            Err(error) => fail!(error),
-                        },
-                    };
-                    pending_leaves[pending_len] = PendingSharedLeaf {
-                        slot: slot as u16,
-                        parent_flags: flags,
-                        child_flags,
-                    };
-                    pending_requests[pending_len] = phys::SharedAliasRequest {
-                        owner_va: virt_address,
-                        new_va: virt_address,
-                        frame_phys: src_phys.as_u64(),
-                        mode,
-                    };
-                    pending_len += 1;
-                    if pending_len == phys::SHARED_ALIAS_RUN_MAX {
-                        flush_shared_run!(child_table);
+                for (offset, &raw) in chunk.iter().enumerate() {
+                    let slot = chunk_idx * 4 + offset;
+                    if raw == 0 || raw & OWNED_BIT == 0 {
+                        continue;
                     }
-                    continue;
-                }
+                    if raw & PRESENT_BIT == 0 {
+                        fail!(AddressSpaceError::InvalidFrameOwnership);
+                    }
+                    let src_phys = PhysAddr::new(raw & 0x000f_ffff_ffff_f000);
+                    let flags = PageTableFlags::from_bits_truncate(raw);
+                    let virt_address = page.base_virtual_address | ((slot as u64) << 12);
+                    let virt = VirtAddr::new(virt_address);
 
-                flush_shared_run!(child_table);
-                if flags.contains(COW_USER_LEAF)
-                    && phys::data_leaf_cow_identity(parent_root, virt_address, src_phys.as_u64())
-                        .is_none()
-                {
-                    fail!(AddressSpaceError::InvalidFrameOwnership);
-                }
-
-                if !phys::data_leaf_is_owned(parent_root, virt_address, src_phys.as_u64()) {
-                    fail!(AddressSpaceError::InvalidFrameOwnership);
-                }
-                let Some(dst_phys) = phys::alloc_frame_user() else {
-                    fail!(AddressSpaceError::OutOfFrames);
-                };
-                let claim = phys::claim_data_leaf(child_root, virt_address, dst_phys.as_u64());
-                if claim != phys::DataClaim::Claimed {
-                    phys::free_frame(dst_phys);
-                    fail!(if claim == phys::DataClaim::Quota {
-                        AddressSpaceError::ForkRootQuota
+                    let eager_private = !eager_empty && eager_cursor.contains(virt_address);
+                    let shared_mode = if eager_private {
+                        None
+                    } else if raw & COW_BIT != 0 {
+                        Some(phys::SharedAliasMode::InheritShared)
+                    } else if page_all_cow || cow_cursor.contains(virt_address) {
+                        Some(phys::SharedAliasMode::AnonymousFork)
                     } else {
-                        AddressSpaceError::InvalidFrameOwnership
-                    });
-                }
-                // SAFETY: `src_phys` is the parent's leaf, read from its PTE
-                // under the mutation stripe and ownership-checked above;
-                // `dst_phys` is a fresh exclusive frame from `alloc_frame_user`.
-                // Both are direct-mapped, 4 KiB, and distinct frames, so the
-                // two PAGE_4KIB ranges cannot overlap.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        higher_half_ptr(src_phys),
-                        higher_half_ptr(dst_phys),
-                        PAGE_4KIB,
-                    );
-                }
-                let inherited_flags = without_root_owned_user_leaf_tag(flags);
-                let child_source_flags = if eager_private {
-                    inherited_flags
-                        .difference(COW_USER_LEAF)
-                        .union(PageTableFlags::WRITABLE)
-                } else {
-                    inherited_flags
-                };
-                let child_flags = match cloned.normalize_owned_user_page_flags(child_source_flags) {
-                    Ok(flags) => flags | ROOT_OWNED_USER_LEAF,
-                    Err(error) => {
+                        None
+                    };
+
+                    if shared_mode.is_some() {
+                        shared_leaves += 1;
+                    } else if !eager_private {
+                        eager_leaves += 1;
+                    }
+                    if let Some(mode) = shared_mode {
+                        let child_flags = match shared_flags_memo {
+                            Some((input, output)) if input == flags => output,
+                            _ => match cloned.normalize_owned_user_page_flags(flags) {
+                                Ok(normalized) => {
+                                    let output = normalized
+                                        .difference(PageTableFlags::WRITABLE)
+                                        .union(ROOT_OWNED_USER_LEAF | COW_USER_LEAF);
+                                    shared_flags_memo = Some((flags, output));
+                                    output
+                                }
+                                Err(error) => fail!(error),
+                            },
+                        };
+                        pending_leaves[pending_len] = PendingSharedLeaf {
+                            slot: slot as u16,
+                            parent_flags: flags,
+                            child_flags,
+                        };
+                        pending_requests[pending_len] = phys::SharedAliasRequest {
+                            owner_va: virt_address,
+                            new_va: virt_address,
+                            frame_phys: src_phys.as_u64(),
+                            mode,
+                        };
+                        pending_len += 1;
+                        if pending_len == phys::SHARED_ALIAS_RUN_MAX {
+                            flush_shared_run!(child_table);
+                        }
+                        continue;
+                    }
+
+                    flush_shared_run!(child_table);
+                    if flags.contains(COW_USER_LEAF)
+                        && phys::data_leaf_cow_identity(parent_root, virt_address, src_phys.as_u64())
+                            .is_none()
+                    {
+                        fail!(AddressSpaceError::InvalidFrameOwnership);
+                    }
+
+                    if !phys::data_leaf_is_owned(parent_root, virt_address, src_phys.as_u64()) {
+                        fail!(AddressSpaceError::InvalidFrameOwnership);
+                    }
+                    let Some(dst_phys) = phys::alloc_frame_user() else {
+                        fail!(AddressSpaceError::OutOfFrames);
+                    };
+                    let claim = phys::claim_data_leaf(child_root, virt_address, dst_phys.as_u64());
+                    if claim != phys::DataClaim::Claimed {
+                        phys::free_frame(dst_phys);
+                        fail!(if claim == phys::DataClaim::Quota {
+                            AddressSpaceError::ForkRootQuota
+                        } else {
+                            AddressSpaceError::InvalidFrameOwnership
+                        });
+                    }
+                    // SAFETY: `src_phys` is the parent's leaf, read from its PTE
+                    // under the mutation stripe and ownership-checked above;
+                    // `dst_phys` is a fresh exclusive frame from `alloc_frame_user`.
+                    // Both are direct-mapped, 4 KiB, and distinct frames, so the
+                    // two PAGE_4KIB ranges cannot overlap.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            higher_half_ptr(src_phys),
+                            higher_half_ptr(dst_phys),
+                            PAGE_4KIB,
+                        );
+                    }
+                    let inherited_flags = without_root_owned_user_leaf_tag(flags);
+                    let child_source_flags = if eager_private {
+                        inherited_flags
+                            .difference(COW_USER_LEAF)
+                            .union(PageTableFlags::WRITABLE)
+                    } else {
+                        inherited_flags
+                    };
+                    let child_flags = match cloned.normalize_owned_user_page_flags(child_source_flags) {
+                        Ok(flags) => flags | ROOT_OWNED_USER_LEAF,
+                        Err(error) => {
+                            phys::cancel_data_leaf(child_root, virt_address, dst_phys.as_u64());
+                            phys::free_frame(dst_phys);
+                            fail!(error);
+                        }
+                    };
+                    if let Err(error) = map_user_leaf_in_table(child_table, virt, dst_phys, child_flags) {
                         phys::cancel_data_leaf(child_root, virt_address, dst_phys.as_u64());
                         phys::free_frame(dst_phys);
                         fail!(error);
                     }
-                };
-                if let Err(error) = map_user_leaf_in_table(child_table, virt, dst_phys, child_flags) {
-                    phys::cancel_data_leaf(child_root, virt_address, dst_phys.as_u64());
-                    phys::free_frame(dst_phys);
-                    fail!(error);
+                    phys::publish_data_leaf(child_root, virt_address, dst_phys.as_u64());
                 }
-                phys::publish_data_leaf(child_root, virt_address, dst_phys.as_u64());
             }
-            flush_shared_run!(child_table);
+            if let Some(child_table) = child_table {
+                flush_shared_run!(child_table);
+            }
         }
 
         #[cfg(rustos_lifecycle_trace)]
@@ -895,12 +891,11 @@ impl ProcessAddressSpace {
 
         let page_flags = self.normalize_owned_user_page_flags(flags)? | ROOT_OWNED_USER_LEAF;
         let mut mapped = huge::ZeroedMapLog::with_page_capacity(page_count)?;
-        let mutation = begin_address_space_mutation(self.root_phys());
+        let mut mutation: Option<AddressSpaceMutationGuard> = None;
 
         let mut frame_buffer = [PhysAddr::new(0); FRAME_BATCH_CHUNK];
         let mut frame_buffer_len = 0usize;
         let mut frame_buffer_pos = 0usize;
-        let mut frame_buffer_prezeroed = false;
         let mut leaf_table: Option<(u64, PhysAddr)> = None;
         let huge_eligible = huge::huge_flags_eligible(page_flags);
 
@@ -913,7 +908,9 @@ impl ProcessAddressSpace {
                 && page_count - page_index >= huge::HUGE_PAGES
                 && mapped.huge.try_reserve(1).is_ok()
             {
-                if let Some(block) = huge::try_map_owned_anon_huge_block(self, virt, page_flags) {
+                if let Some(block) =
+                    huge::try_map_owned_anon_huge_block(self, virt, page_flags, &mut mutation)
+                {
                     mapped.huge.push(block);
                     leaf_table = None;
                     page_index += huge::HUGE_PAGES;
@@ -921,66 +918,92 @@ impl ProcessAddressSpace {
                 }
             }
             let block = virt.as_u64() / ANON_HUGE_BYTES;
+            if mutation.is_none() {
+                mutation = Some(begin_address_space_mutation(self.root_phys()));
+            }
             let pt_phys = match leaf_table {
                 Some((previous, table)) if previous == block => table,
                 _ => match self.ensure_leaf_table(virt.as_u64()) {
-                    Ok(table) => { leaf_table = Some((block, table)); table }
+                    Ok(table) => {
+                        leaf_table = Some((block, table));
+                        table
+                    }
                     Err(error) => {
                         free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                        mapped.rollback(self, mutation);
+                        let guard = mutation.take().unwrap_or_else(|| {
+                            begin_address_space_mutation(self.root_phys())
+                        });
+                        mapped.rollback(self, guard);
                         return Err(if error == AddressSpaceError::HugePageConflict {
                             AddressSpaceError::AlreadyMapped
-                        } else { error });
+                        } else {
+                            error
+                        });
                     }
                 },
             };
             if pager_fault_mapping::read_user_pt_entry_word(pt_phys, p1_index(virt)) != 0 {
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                mapped.rollback(self, mutation);
+                let guard = mutation
+                    .take()
+                    .unwrap_or_else(|| begin_address_space_mutation(self.root_phys()));
+                mapped.rollback(self, guard);
                 return Err(AddressSpaceError::AlreadyMapped);
             }
 
             if frame_buffer_pos == frame_buffer_len {
+                // Release the stripe guard while allocating and zeroing this
+                // batch so unrelated address spaces sharing the stripe proceed.
+                if let Some(guard) = mutation.take() {
+                    // SAFETY: only absent directories and zero->present leaves were installed.
+                    unsafe { guard.finish_without_flush() };
+                }
                 let want = (page_count - page_index).min(FRAME_BATCH_CHUNK);
                 // Admit the whole batch before drawing frames: a refusal then
                 // costs no allocation and unwinds like any out-of-frames case.
                 if !phys::root_admits(self.pml4_frame_phys, want as u64) {
-                    mapped.rollback(self, mutation);
+                    let guard = begin_address_space_mutation(self.root_phys());
+                    mapped.rollback(self, guard);
                     return Err(AddressSpaceError::OutOfFrames);
                 }
                 let n = phys::try_pop_zeroed_frames_batch(&mut frame_buffer[..want]);
-                frame_buffer_prezeroed = n > 0;
+                let prezeroed = n > 0;
                 frame_buffer_len = if n > 0 { n } else { phys::alloc_frames_batch_user(&mut frame_buffer[..want]) };
                 frame_buffer_pos = 0;
                 if frame_buffer_len == 0 {
-                    mapped.rollback(self, mutation);
+                    let guard = begin_address_space_mutation(self.root_phys());
+                    mapped.rollback(self, guard);
                     return Err(AddressSpaceError::OutOfFrames);
                 }
+                if !prezeroed {
+                    for &frame in &frame_buffer[..frame_buffer_len] {
+                        // SAFETY: exclusively owned batch frame not yet claimed or mapped.
+                        unsafe {
+                            ptr::write_bytes(higher_half_ptr(frame), 0, PAGE_4KIB);
+                        }
+                    }
+                }
+            }
+            if mutation.is_none() {
+                mutation = Some(begin_address_space_mutation(self.root_phys()));
             }
             let frame_phys = frame_buffer[frame_buffer_pos];
             frame_buffer_pos += 1;
-
-            if !frame_buffer_prezeroed {
-                // SAFETY: `frame_phys` was just taken from the batch allocator, so it is an
-                // exclusively owned, direct-mapped 4 KiB frame not yet claimed or mapped;
-                // zeroing it before `map_user_page` publishes it leaks nothing to userspace.
-                unsafe {
-                    ptr::write_bytes(higher_half_ptr(frame_phys), 0, PAGE_4KIB);
-                }
-            }
 
             let virtual_address = virt.as_u64();
             if let Err(error) = data_claim_result(phys::claim_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys.as_u64())) {
                 phys::free_frame(frame_phys);
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                mapped.rollback(self, mutation);
+                let guard = mutation.take().unwrap_or_else(|| begin_address_space_mutation(self.root_phys()));
+                mapped.rollback(self, guard);
                 return Err(error);
             }
             if let Err(err) = map_user_leaf_in_table(pt_phys, virt, frame_phys, page_flags) {
                 phys::cancel_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys.as_u64());
                 phys::free_frame(frame_phys);
                 free_frame_buffer_tail(&frame_buffer[frame_buffer_pos..frame_buffer_len]);
-                mapped.rollback(self, mutation);
+                let guard = mutation.take().unwrap_or_else(|| begin_address_space_mutation(self.root_phys()));
+                mapped.rollback(self, guard);
                 return Err(err);
             }
             phys::publish_data_leaf(self.pml4_frame_phys, virtual_address, frame_phys.as_u64());
@@ -990,7 +1013,9 @@ impl ProcessAddressSpace {
 
         // SAFETY: this successful transaction only installed zero-to-present
         // leaves and directories. Rollback paths retain the reclaim barrier.
-        unsafe { mutation.finish_without_flush(); }
+        if let Some(guard) = mutation.take() {
+            unsafe { guard.finish_without_flush(); }
+        }
         Ok(UserRegion { start, page_count })
     }
 

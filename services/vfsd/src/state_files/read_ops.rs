@@ -551,6 +551,14 @@ impl VfsState {
             writable,
             supports_shared,
         ) {
+            if !(errno == ENODEV && !writable) {
+                static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                    debug_line(&format!(
+                        "vfsd: shared_backing refused stage=admit errno={errno} writable={writable} node={node} path={path}"
+                    ));
+                }
+            }
             response.status = errno;
             return;
         }
@@ -566,7 +574,15 @@ impl VfsState {
                 response.value = backing.token;
                 response.aux = backing.object;
             }
-            Err(errno) => response.status = errno,
+            Err(errno) => {
+                static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                    debug_line(&format!(
+                        "vfsd: shared_backing failed errno={errno} writable={writable} node={node} path={path}"
+                    ));
+                }
+                response.status = errno;
+            }
         }
     }
 

@@ -97,8 +97,8 @@ where
         // scan only on miss or collision.
         let matches_user = |slot: usize| {
             slot >= super::FIRST_DYNAMIC_TASK_SLOT
-                && crate::multitask::current_identity::read(slot)
-                    .is_some_and(|v| v.user_mode && v.task_id == Some(id))
+                && crate::multitask::current_identity::read_task_id(slot)
+                    .is_some_and(|(task_id, user_mode)| user_mode && task_id == Some(id))
         };
         let slot = match super::task_directory::hint(id).filter(|&slot| matches_user(slot)) {
             Some(slot) => slot,

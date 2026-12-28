@@ -70,7 +70,7 @@ pub(super) struct StableFrameToken {
 /// token cannot borrow an image replaced between observation and pinning.
 #[cfg(test)]
 pub(super) fn pin_allocation(token: StableFrameToken) -> Option<super::stack_resources::StackPin> {
-    let task_id = super::current_identity::read_dispatch(token.slot)?.task_id?;
+    let task_id = super::current_identity::read_task_dispatch(token.slot)?.task_id?;
     pin_for_identity(token, task_id)
 }
 
@@ -102,7 +102,7 @@ pub(super) unsafe fn read_allocation(
     token: StableFrameToken,
     cpu: usize,
 ) -> Option<super::stack_resources::frame_readers::PinnedFrameReader> {
-    let task_id = super::current_identity::read_dispatch(token.slot)?.task_id?;
+    let task_id = super::current_identity::read_task_dispatch(token.slot)?.task_id?;
     // SAFETY: forwarded from caller's masked own-CPU dispatch exclusion.
     unsafe { read_for_identity(token, task_id, cpu) }
 }
@@ -303,16 +303,21 @@ fn frame_token_for_state(
     state: RunOwnerState,
 ) -> Option<StableFrameToken> {
     let owner = runqueue::owner(slot);
-    if !frame_custody_matches(owner.generation, owner, state, cpu, slot) {
+    // Reject mismatched state/CPU/runnable before scanning every CPU for an
+    // execution owner.
+    if owner.state != state || owner.cpu != Some(cpu) || !owner.runnable {
         return None;
     }
     let token = read(slot)?;
-    if !frame_custody_matches(token.owner_generation, owner, state, cpu, slot) {
+    if token.owner_generation != owner.generation {
         return None;
     }
     // Close the race with a claim, migration, or CPU switch after the payload
-    // snapshot. A new owner generation always requires a new token.
-    if runqueue::owner(slot) != owner || cpu_local::task_execution_owner(slot).is_some() {
+    // snapshot with a single cross-CPU execution-owner scan.
+    if runqueue::owner(slot) != owner {
+        return None;
+    }
+    if !frame_custody_matches(token.owner_generation, owner, state, cpu, slot) {
         return None;
     }
     Some(token)

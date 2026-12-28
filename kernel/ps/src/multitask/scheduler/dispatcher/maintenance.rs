@@ -28,7 +28,7 @@ impl MigrationFrame<'_> {
     pub(in crate::multitask::scheduler) fn is_current(&self) -> bool {
         self.turn.original_current().is_some()
             && frame_publication::token_is_current(self.token, self.source)
-            && current_identity::read_dispatch(self.token.slot).is_some_and(|p| p.task_id == Some(self.id) && p.lifecycle_dispatchable())
+            && current_identity::read_task_dispatch(self.token.slot).is_some_and(|p| p.task_id == Some(self.id) && p.dispatchable)
     }
 }
 
@@ -44,7 +44,7 @@ fn mobile(slot: usize, source: usize) -> bool {
         && !crate::multitask::task_slot_is_running(slot)
         && runqueue::is_local_dispatchable(slot, source)
         && runqueue::weight::observe(slot).is_some()
-        && current_identity::read_dispatch(slot).is_some_and(|p| p.task_id.is_some() && p.lifecycle_dispatchable())
+        && current_identity::read_task_dispatch(slot).is_some_and(|p| p.task_id.is_some() && p.dispatchable)
 }
 fn candidate_at(slot: usize, source: usize, target: usize, now_ns: u64) -> Option<(u8, u64, usize, usize)> {
     if !mobile(slot, source)
@@ -91,7 +91,7 @@ fn busiest_source_cpu(mut candidates_mask: u64) -> Option<usize> {
 }
 fn transfer(turn: &CpuDispatchTurn<'static>, slot: usize, source: usize, target: usize) -> bool {
     let Some(token) = frame_publication::local_frame_token(slot, source) else { return false; };
-    let Some(id) = current_identity::read_dispatch(slot).and_then(|p| p.task_id) else { return false; };
+    let Some(id) = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id) else { return false; };
     let Some(pin) = frame_publication::pin_for_identity(token, id) else { return false; };
     let Some((cpu, _)) = turn.original_current() else { return false; };
     // SAFETY: original masked CPU and original allocation precede byte access.
@@ -200,7 +200,7 @@ pub(super) fn service(turn: &CpuDispatchTurn<'static>, cpu: usize, current: usiz
         for slot in runqueue::local_runnable_slots(cpu) {
             if slot == current || slot == ROOT_TASK_SLOT || crate::multitask::task_slot_is_running(slot) { continue; }
             let Some(token) = frame_publication::local_frame_token(slot, cpu) else { continue; };
-            let Some(id) = current_identity::read_dispatch(slot).and_then(|p| p.task_id) else { continue; };
+            let Some(id) = current_identity::read_task_dispatch(slot).and_then(|p| p.task_id) else { continue; };
             let Some(pin) = frame_publication::pin_for_identity(token, id) else { continue; };
             // SAFETY: exact allocation and original masked CPU; no leaf across read.
             let Some(reader) = (unsafe { stack_resources::frame_readers::acquire(&pin, cpu) }) else { continue; };

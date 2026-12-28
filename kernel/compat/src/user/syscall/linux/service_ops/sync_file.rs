@@ -3,7 +3,8 @@
 
 use alloc::sync::Arc;
 use core::mem::size_of;
-use kernel_ps::api::{FenceSource, FenceState, SyncFileHandle};
+use kernel_ps::api::{FenceSource, FenceState, SyncFileHandle, combine_fence_states};
+use kernel_ps::api::handles::VirtgpuPrimeCapability;
 use rustos_user_abi::ioctl::{iow, iowr};
 
 use super::local_fd::{LocalFd, current_local_fd};
@@ -13,6 +14,36 @@ const LINUX_ENFILE: i64 = 23;
 const SYNC_IOC_MERGE: u64 = iowr::<SyncMergeData>(b'>', 3);
 const SYNC_IOC_FILE_INFO: u64 = iowr::<SyncFileInfo>(b'>', 4);
 const SYNC_IOC_SET_DEADLINE: u64 = iow::<SyncSetDeadline>(b'>', 5);
+
+const DMA_BUF_SYNC_READ: u32 = 1 << 0;
+const DMA_BUF_SYNC_WRITE: u32 = 1 << 1;
+const DMA_BUF_SYNC_RW: u32 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+const DMA_BUF_SYNC_VALID_FLAGS_MASK: u64 = (DMA_BUF_SYNC_RW as u64) | DMA_BUF_SYNC_END;
+const DMA_BUF_IOCTL_SYNC: u64 = iow::<DmaBufSync>(b'b', 0);
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = iowr::<DmaBufSyncFile>(b'b', 2);
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = iow::<DmaBufSyncFile>(b'b', 3);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DmaBufSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+rustos_user_abi::user_wire!(DmaBufSync { flags: u64 });
+rustos_user_abi::user_wire!(DmaBufSyncFile { flags: u32, fd: i32 });
+
+const _: () = {
+    assert!(size_of::<DmaBufSync>() == 8);
+    assert!(size_of::<DmaBufSyncFile>() == 8);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -191,21 +222,6 @@ struct MergedFence {
     second: SyncFileHandle,
 }
 
-fn combine_fence_states(first: FenceState, second: FenceState) -> FenceState {
-    match (first, second) {
-        (FenceState::Failed { errno }, _) | (_, FenceState::Failed { errno }) => {
-            FenceState::Failed { errno }
-        }
-        (FenceState::Pending, _) | (_, FenceState::Pending) => FenceState::Pending,
-        (
-            FenceState::Signaled { timestamp_ns: a },
-            FenceState::Signaled { timestamp_ns: b },
-        ) => FenceState::Signaled {
-            timestamp_ns: a.max(b),
-        },
-    }
-}
-
 impl FenceSource for MergedFence {
     fn poll_state(&self) -> FenceState {
         combine_fence_states(self.first.poll_state(), self.second.poll_state())
@@ -239,6 +255,92 @@ fn describe(
     info.status = status;
     info.num_fences = 1;
     Ok((info, detail))
+}
+
+fn log_unexpected_dmabuf_errno(request: u64, errno: i64) {
+    if matches!(errno, LINUX_ENOSYS | LINUX_EIO) {
+        static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::debug::write_debugcon_only_line(
+                alloc::format!("fuzz-oracle: unexpected errno op=dma_buf_ioctl req={request:#x} errno={errno}")
+                    .as_bytes(),
+            );
+        }
+    }
+}
+
+pub(super) fn dma_buf_ioctl(
+    prime: &VirtgpuPrimeCapability,
+    request: u64,
+    arg: u64,
+) -> u64 {
+    let result = match request {
+        DMA_BUF_IOCTL_SYNC => (|| {
+            let sync = read_user_struct::<DmaBufSync>(arg)?;
+            if sync.flags & !DMA_BUF_SYNC_VALID_FLAGS_MASK != 0 {
+                return Err(LINUX_EINVAL);
+            }
+            if sync.flags & DMA_BUF_SYNC_END == 0 {
+                let write = (sync.flags & u64::from(DMA_BUF_SYNC_WRITE)) != 0;
+                prime
+                    .wait_sync_fences(write)
+                    .map_err(|errno| i64::from(errno).saturating_abs().max(1))?;
+            }
+            Ok(())
+        })(),
+        DMA_BUF_IOCTL_EXPORT_SYNC_FILE => (|| {
+            let mut export = read_user_struct::<DmaBufSyncFile>(arg)?;
+            if export.flags == 0 || (export.flags & !DMA_BUF_SYNC_RW) != 0 {
+                return Err(LINUX_EINVAL);
+            }
+            let include_readers = (export.flags & DMA_BUF_SYNC_WRITE) != 0;
+            let fence = prime
+                .export_sync_file(
+                    include_readers,
+                    wire_name(b"rustos-dmabuf"),
+                    multitask::current_user_job_charge_group(),
+                )
+                .ok_or(LINUX_ENFILE)?;
+            install_handle(fence, |fd| {
+                export.fd = fd;
+                write_user_struct(arg, &export)
+            })
+            .map(|_| ())
+        })(),
+        DMA_BUF_IOCTL_IMPORT_SYNC_FILE => (|| {
+            let import = read_user_struct::<DmaBufSyncFile>(arg)?;
+            if import.flags == 0 || (import.flags & !DMA_BUF_SYNC_RW) != 0 {
+                return Err(LINUX_EINVAL);
+            }
+            let raw_fd = u64::try_from(import.fd).map_err(|_| LINUX_EBADF)?;
+            let Some(local) = current_local_fd(raw_fd) else {
+                let exists = multitask::with_current_user_process_state(|_, _, state| {
+                    state.handles().get_entry(raw_fd).is_some()
+                })
+                .unwrap_or(false);
+                return Err(if exists { LINUX_EINVAL } else { LINUX_EBADF });
+            };
+            let LocalFd::SyncFile(ref fence) = local else {
+                return Err(LINUX_EINVAL);
+            };
+            let read = (import.flags & DMA_BUF_SYNC_READ) != 0;
+            let write = (import.flags & DMA_BUF_SYNC_WRITE) != 0;
+            if !prime.import_sync_file(read, write, fence.clone()) {
+                return Err(LINUX_ENOMEM);
+            }
+            Ok(())
+        })(),
+        _ => Err(LINUX_ENOTTY),
+    };
+    if let Err(errno) = result {
+        if matches!(
+            request,
+            DMA_BUF_IOCTL_SYNC | DMA_BUF_IOCTL_EXPORT_SYNC_FILE | DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+        ) {
+            log_unexpected_dmabuf_errno(request, errno);
+        }
+    }
+    linux_unit_result(result)
 }
 
 pub(super) fn ioctl(fence: &SyncFileHandle, request: u64, arg: u64) -> LinuxResult<()> {
@@ -330,5 +432,12 @@ mod tests {
             describe(&fence, SyncFileInfo { pad: 1, ..probe }),
             Err(LINUX_EINVAL)
         ));
+    }
+
+    #[test]
+    fn linux_dma_buf_sync_file_ioctl_numbers_match_uapi() {
+        assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+        assert_eq!(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 0xc008_6202);
+        assert_eq!(DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 0x4008_6203);
     }
 }
