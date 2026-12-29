@@ -33,10 +33,6 @@
 #include <sys/uio.h>
 #endif
 
-#if defined(__x86_64__)
-#include <smmintrin.h>
-#endif
-
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "RustOS DVM block ABI v2 requires a little-endian relay"
 #endif
@@ -109,6 +105,16 @@ _Static_assert((DVM_BLOCK_APERTURE_BYTES &
 #define REQUEST_CONSUMER_OFFSET 80U
 #define COMPLETION_PRODUCER_OFFSET 88U
 #define COMPLETION_CONSUMER_OFFSET 96U
+/* Advisory wakeup-suppression hints outside the signed header (0..192) and
+ * signed disk table (0x100..0x480). Exact value 1 suppresses; any other rings. */
+#define REQ_DOORBELL_SUPPRESSED_OFFSET 0x4c0U
+#define CMP_DOORBELL_SUPPRESSED_OFFSET 0x500U
+/* BAR2 is mapped WB on both sides (rustos_dvm_block_uio clears PAT cache bits
+ * and S11rustos-dvm-aperture releases any overlapping firmware UC MTRR). A
+ * 40 us / 64-pause idle window outperformed 150 us / 4-pause on diskbench
+ * cold_ns, write_ns, fsync_ns, small-copy, and pread_us by avoiding busy-spin
+ * contention with the single RustOS vCPU and host virtio-blk I/O thread. */
+#define BLOCK_IDLE_POLL_NS 40000ULL
 #define UIO_NAME "rustos-dvm-block"
 #ifndef READY_DIR
 #define READY_DIR "/run/rustos-dvm"
@@ -1308,56 +1314,57 @@ static int pwrite_full(int fd, const volatile uint8_t *buffer, size_t bytes,
     return 0;
 }
 
+/* Historical name retained because source-conformance and concurrency-triangle
+ * anchors match `wc_store_fence();`. BAR2 is mapped WB on both sides now, so a
+ * C11 release fence orders prior slot/record stores before cursor publication
+ * without paying an x86 sfence. */
 static inline void wc_store_fence(void)
 {
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ __volatile__("sfence" ::: "memory");
-#else
     atomic_thread_fence(memory_order_release);
-#endif
 }
 
-static uint8_t read_bounce[DVM_BLOCK_DATA_SLOT_BYTES]
-    __attribute__((aligned(4096)));
-static uint8_t write_bounce[DVM_BLOCK_DATA_SLOT_BYTES]
-    __attribute__((aligned(4096)));
-
-#if defined(__x86_64__)
-/* Load a complete WC line in order. Ordinary memcpy may fetch the same WC
- * line separately for each scalar/vector load. Keep SSE4.1 local to this
- * function so the appliance still runs on x86-64 CPUs without that feature. */
-__attribute__((target("sse4.1"), noinline))
-static void copy_wc_lines_sse41(uint8_t *dst, const volatile uint8_t *src,
-                                size_t bytes)
+static inline void wc_full_fence(void)
 {
-    /* The shared producer publishes with release ordering. WC streaming
-     * loads require a hardware fence as well; do not let them cross the
-     * observed publication or a subsequent slot hand-back. */
-    _mm_mfence();
-    for (size_t i = 0; i < bytes; i += 64U) {
-        __m128i x0 = _mm_stream_load_si128((__m128i *)(src + i));
-        __m128i x1 = _mm_stream_load_si128((__m128i *)(src + i + 16U));
-        __m128i x2 = _mm_stream_load_si128((__m128i *)(src + i + 32U));
-        __m128i x3 = _mm_stream_load_si128((__m128i *)(src + i + 48U));
-        _mm_storeu_si128((__m128i *)(dst + i), x0);
-        _mm_storeu_si128((__m128i *)(dst + i + 16U), x1);
-        _mm_storeu_si128((__m128i *)(dst + i + 32U), x2);
-        _mm_storeu_si128((__m128i *)(dst + i + 48U), x3);
-    }
-    _mm_mfence();
-}
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("mfence" ::: "memory");
+#else
+    atomic_thread_fence(memory_order_seq_cst);
 #endif
+}
 
-static void copy_from_wc(uint8_t *dst, const volatile uint8_t *src, size_t bytes)
+static inline void block_cpu_relax(void)
 {
-#if defined(__x86_64__)
-    if ((((uintptr_t)src | bytes) & 63U) == 0U && __builtin_cpu_supports("sse4.1")) {
-        copy_wc_lines_sse41(dst, src, bytes);
-        return;
-    }
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
 #endif
-    memcpy(dst, (const void *)src, bytes);
 }
+
+static inline void store_suppress_word(volatile uint8_t *base, size_t offset,
+                                       uint32_t value)
+{
+    volatile uint32_t *word = (volatile uint32_t *)(void *)(base + offset);
+
+    __atomic_store_n(word, value, __ATOMIC_RELEASE);
+}
+
+static int notify_completion_if_needed(const struct transport *transport)
+{
+    const volatile uint32_t *suppressed =
+        (const volatile uint32_t *)(const void *)(transport->base +
+                                                  CMP_DOORBELL_SUPPRESSED_OFFSET);
+
+    /* ORDERING: completion record and Release cursor are already published;
+     * mfence orders that store ahead of the suppression load against RustOS's
+     * store(0, Release) + SeqCst + recheck in arm_cmp_sleep(). */
+    wc_full_fence();
+    if (__atomic_load_n(suppressed, __ATOMIC_ACQUIRE) == 1U)
+        return 0;
+    return notify_host(transport);
+}
+
+/* BAR2 is mapped WB on both sides and block devices are opened buffered
+ * (O_RDONLY/O_RDWR without O_DIRECT), so pread/pwrite transfer directly
+ * against the 64-KiB-aligned aperture data slot without bounce copies. */
 
 static int execute_request(struct relay_state *state,
                            const struct block_request *request,
@@ -1386,25 +1393,22 @@ static int execute_request(struct relay_state *state,
     if (result == 0) {
         switch (request->operation) {
         case DVM_BLOCK_OP_READ:
-            if (request->data_len > sizeof(read_bounce)) {
+            if (request->data_len > DVM_BLOCK_DATA_SLOT_BYTES) {
                 errno = EINVAL;
                 result = -1;
             } else {
-                result = pread_full(fd, read_bounce,
+                result = pread_full(fd, (uint8_t *)slot,
                                     request->data_len, offset);
-                if (result == 0) {
-                    memcpy((void *)slot, read_bounce, request->data_len);
+                if (result == 0)
                     wc_store_fence();
-                }
             }
             break;
         case DVM_BLOCK_OP_WRITE:
-            if (request->data_len > sizeof(write_bounce)) {
+            if (request->data_len > DVM_BLOCK_DATA_SLOT_BYTES) {
                 errno = EINVAL;
                 result = -1;
             } else {
-                copy_from_wc(write_bounce, slot, request->data_len);
-                result = pwrite_full(fd, write_bounce,
+                result = pwrite_full(fd, (const uint8_t *)slot,
                                      request->data_len, offset);
             }
             if (result == 0 &&
@@ -3145,6 +3149,10 @@ static void supervise_worker(struct relay_state *state, int event_fd, pid_t work
                 break;
             }
             event_count = (size_t)count / sizeof(batch[0]);
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                cause = "clock-error";
+                break;
+            }
             for (size_t event_idx = 0U; event_idx < event_count; event_idx++) {
                 const struct watchdog_event *event = &batch[event_idx];
 
@@ -3182,12 +3190,7 @@ static void supervise_worker(struct relay_state *state, int event_fd, pid_t work
                                      event->request_consumer + 1U,
                                      __ATOMIC_RELEASE);
                     }
-                    if (clock_gettime(CLOCK_MONOTONIC,
-                                      &active[slot].deadline) != 0) {
-                        cause = "clock-error";
-                        failed = true;
-                        break;
-                    }
+                    active[slot].deadline = now;
                     active[slot].deadline.tv_sec += timeout_ms / 1000U;
                     active[slot].deadline.tv_nsec +=
                         (long)(timeout_ms % 1000U) * 1000000L;
@@ -3207,8 +3210,7 @@ static void supervise_worker(struct relay_state *state, int event_fd, pid_t work
                         failed = true;
                         break;
                     }
-                    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
-                        now.tv_sec > active[slot].deadline.tv_sec ||
+                    if (now.tv_sec > active[slot].deadline.tv_sec ||
                         (now.tv_sec == active[slot].deadline.tv_sec &&
                          now.tv_nsec >= active[slot].deadline.tv_nsec)) {
                         failed_request_id = active[slot].request_id;
@@ -3228,7 +3230,7 @@ static void supervise_worker(struct relay_state *state, int event_fd, pid_t work
                      * is still running instead of only at its end. */
                     if (event->begin == 0U) {
                         unnotified = 0U;
-                        if (notify_host(&state->transport) != 0 ||
+                        if (notify_completion_if_needed(&state->transport) != 0 ||
                             send(event_fd, &ack, 1, MSG_NOSIGNAL) != 1) {
                             cause = "completion-publication";
                             failed = true;
@@ -3236,7 +3238,7 @@ static void supervise_worker(struct relay_state *state, int event_fd, pid_t work
                         }
                     } else if (++unnotified >= COMPLETION_NOTIFY_EVERY) {
                         unnotified = 0U;
-                        if (notify_host(&state->transport) != 0) {
+                        if (notify_completion_if_needed(&state->transport) != 0) {
                             cause = "completion-publication";
                             failed = true;
                             break;
@@ -3344,26 +3346,84 @@ static int serve(void)
     state.watchdog_fd = events[1];
     {
         bool ready_confirmed = false;
+        bool req_suppressed = false;
+        uint64_t poll_until_ns = 0ULL;
+        uint64_t cached_req_consumer = load_cursor(state.transport.base,
+                                                   REQUEST_CONSUMER_OFFSET,
+                                                   __ATOMIC_ACQUIRE);
+        unsigned idle_spin_iter = 0U;
         for (;;) {
+            uint64_t req_producer;
             uint32_t event_count;
             ssize_t count;
 
             if (stop_requested)
                 break;
-            if (drain_requests(&state) != 0)
+            if (!req_suppressed) {
+                store_suppress_word(state.transport.base,
+                                    REQ_DOORBELL_SUPPRESSED_OFFSET, 1U);
+                req_suppressed = true;
+                wc_full_fence();
+            }
+            /* Only poll the producer cursor while idle; after
+             * drain_requests() finishes every batch is ACKed, so consumer
+             * stays fixed until RustOS advances producer. */
+            req_producer = load_cursor(state.transport.base,
+                                       REQUEST_PRODUCER_OFFSET,
+                                       __ATOMIC_ACQUIRE);
+            if (!valid_cursor_pair(req_producer, cached_req_consumer)) {
+                errno = EPROTO;
                 goto out;
-            if (!ready_confirmed && state.last_request_id != 0U) {
-                ready_confirmed = true;
-                relay_log(
-                    "rustos-dvm-block: ready abi=2 generation=%" PRIu64
-                    " controller=%s device=%s sectors=%" PRIu64
-                    " logical=%u physical=%u features=0x%" PRIx64
-                    " disks=%u event=ivshmem-msix-uio\n",
-                    state.header.generation, state.devices[0].controller_driver,
-                    state.devices[0].name, state.devices[0].capacity_sectors,
-                    state.devices[0].logical_block_size,
-                    state.devices[0].physical_block_size, state.header.features,
-                    state.header.extra_disks + 1U);
+            }
+            if (cached_req_consumer != req_producer) {
+                if (drain_requests(&state) != 0)
+                    goto out;
+                cached_req_consumer = load_cursor(state.transport.base,
+                                                  REQUEST_CONSUMER_OFFSET,
+                                                  __ATOMIC_ACQUIRE);
+                if (!ready_confirmed && state.last_request_id != 0U) {
+                    ready_confirmed = true;
+                    relay_log(
+                        "rustos-dvm-block: ready abi=2 generation=%" PRIu64
+                        " controller=%s device=%s sectors=%" PRIu64
+                        " logical=%u physical=%u features=0x%" PRIx64
+                        " disks=%u event=ivshmem-msix-uio\n",
+                        state.header.generation,
+                        state.devices[0].controller_driver,
+                        state.devices[0].name,
+                        state.devices[0].capacity_sectors,
+                        state.devices[0].logical_block_size,
+                        state.devices[0].physical_block_size,
+                        state.header.features,
+                        state.header.extra_disks + 1U);
+                }
+                poll_until_ns = monotonic_ns() + BLOCK_IDLE_POLL_NS;
+                idle_spin_iter = 0U;
+                continue;
+            }
+            if (poll_until_ns != 0ULL &&
+                ((++idle_spin_iter & 3U) != 0U ||
+                 monotonic_ns() < poll_until_ns)) {
+                for (unsigned i = 0U; i < 64U; ++i)
+                    block_cpu_relax();
+                continue;
+            }
+            poll_until_ns = 0ULL;
+            idle_spin_iter = 0U;
+            store_suppress_word(state.transport.base,
+                                REQ_DOORBELL_SUPPRESSED_OFFSET, 0U);
+            req_suppressed = false;
+            wc_full_fence();
+            req_producer = load_cursor(state.transport.base,
+                                       REQUEST_PRODUCER_OFFSET,
+                                       __ATOMIC_ACQUIRE);
+            if (!valid_cursor_pair(req_producer, cached_req_consumer)) {
+                errno = EPROTO;
+                goto out;
+            }
+            if (cached_req_consumer != req_producer) {
+                poll_until_ns = monotonic_ns() + BLOCK_IDLE_POLL_NS;
+                continue;
             }
             do {
                 count = read(state.transport.uio_fd, &event_count,
@@ -3819,18 +3879,6 @@ static int selftest_geometry_and_read_only(void)
 
 static int selftest_write_fast_paths(void)
 {
-    _Alignas(64) uint8_t src[128];
-    uint8_t dst[130];
-    for (size_t i = 0; i < sizeof(src); ++i)
-        src[i] = (uint8_t)(17U * i);
-    memset(dst, 0xa5, sizeof(dst));
-    copy_from_wc(dst + 1, src, sizeof(src));
-    if (memcmp(dst + 1, src, sizeof(src)) != 0 || dst[0] != 0xa5 || dst[129] != 0xa5)
-        return -1;
-    memset(dst, 0xa5, sizeof(dst));
-    copy_from_wc(dst + 1, src + 1, sizeof(src) - 1);
-    if (memcmp(dst + 1, src + 1, sizeof(src) - 1) != 0 || dst[0] != 0xa5 || dst[128] != 0xa5)
-        return -1;
     if (extended_write_snapshot(7, 8, 12, 10) != 10 ||
         extended_write_snapshot(7, 8, 9, 10) != 9 ||
         extended_write_snapshot(7, 8, 72, 10) != 8 ||

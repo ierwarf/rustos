@@ -28,3 +28,10 @@ path = "fuzz_targets/job_and_wire_admission.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gpu_rpc_admission"
+path = "fuzz_targets/gpu_rpc_admission.rs"
+test = false
+doc = false
+bench = false

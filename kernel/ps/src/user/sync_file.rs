@@ -93,7 +93,7 @@ impl LocalWaitable for SyncFileObject {
             return None;
         }
         let readiness = match self.poll_state() {
-            FenceState::Pending => LocalReadiness::uniform(0, 1),
+            FenceState::Pending => LocalReadiness::uniform(0, 1).with_pending_fence(),
             FenceState::Signaled { .. } => LocalReadiness::uniform(linux_abi::EPOLLIN, 2),
             FenceState::Failed { .. } => {
                 LocalReadiness::uniform(linux_abi::EPOLLIN | linux_abi::EPOLLERR, 2)
@@ -260,10 +260,46 @@ mod tests {
                 .events,
             linux_abi::EPOLLIN
         );
+        assert!(!local_wait::readiness_of(duplicate.token_id()).unwrap().pending_fence);
         assert_eq!(duplicate.timestamp_ns(), 17);
         assert_eq!(duplicate.name()[31], 0);
         assert!(duplicate.release_descriptor_reference().last);
         assert!(local_wait::readiness_of(duplicate.token_id()).is_none());
         assert!(!duplicate.try_acquire_descriptor_reference());
+    }
+
+    #[test]
+    fn dynamic_sync_file_reports_pending_fence_only_while_pending() {
+        struct ToggleFence(core::sync::atomic::AtomicU8);
+        impl FenceSource for ToggleFence {
+            fn poll_state(&self) -> FenceState {
+                match self.0.load(Ordering::Acquire) {
+                    0 => FenceState::Pending,
+                    1 => FenceState::Signaled { timestamp_ns: 99 },
+                    _ => FenceState::Failed { errno: 5 },
+                }
+            }
+            fn wait_state(&self) -> FenceState {
+                self.poll_state()
+            }
+        }
+
+        let source = Arc::new(ToggleFence(core::sync::atomic::AtomicU8::new(0)));
+        let fence = SyncFileHandle::pending([b'd'; 32], source.clone(), None).unwrap();
+        let pending = local_wait::readiness_of(fence.token_id()).unwrap();
+        assert_eq!(pending.events, 0);
+        assert!(pending.pending_fence);
+
+        source.0.store(1, Ordering::Release);
+        let signaled = local_wait::readiness_of(fence.token_id()).unwrap();
+        assert_eq!(signaled.events, linux_abi::EPOLLIN);
+        assert!(!signaled.pending_fence);
+
+        source.0.store(2, Ordering::Release);
+        let failed = local_wait::readiness_of(fence.token_id()).unwrap();
+        assert_eq!(failed.events, linux_abi::EPOLLIN | linux_abi::EPOLLERR);
+        assert!(!failed.pending_fence);
+
+        assert!(fence.release_descriptor_reference().last);
     }
 }

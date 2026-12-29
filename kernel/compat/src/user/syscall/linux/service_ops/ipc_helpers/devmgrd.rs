@@ -115,6 +115,8 @@ pub fn authorize_render_open_via_devmgrd(
     }
     let devmgrd_epoch =
         ipc_ops::service_endpoint_epoch(IPC_SERVICE_DEVMGRD).ok_or(LINUX_ENOSYS)?;
+    let pool_bytes = kernel_io_manager::api::gpu_rpc::verified_pool_window()
+        .map_or(0, |window| window.bytes);
     let request = rustos_user_abi::syscall::DevmgrdRenderPolicyRequest {
         version: rustos_user_abi::syscall::DEVMGRD_RENDER_POLICY_ABI_VERSION,
         op: rustos_user_abi::syscall::DEVMGRD_RENDER_OP_OPEN_ADMIT,
@@ -125,7 +127,7 @@ pub fn authorize_render_open_via_devmgrd(
         lease_token: 0,
         context_id,
         had_fault: 0,
-        reserved0: 0,
+        pool_bytes,
     };
     let response_bytes = ipc_ops::call_service_endpoint_at_epoch_with_authority(
         IPC_SERVICE_DEVMGRD,
@@ -183,7 +185,7 @@ pub(crate) fn release_render_lease_via_devmgrd(
         lease_token,
         context_id,
         had_fault: u32::from(had_fault),
-        reserved0: 0,
+        pool_bytes: 0,
     };
     let _ = ipc_ops::call_service_endpoint_at_epoch_with_authority(
         IPC_SERVICE_DEVMGRD,

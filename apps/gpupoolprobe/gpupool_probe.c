@@ -1520,6 +1520,141 @@ static int phase_p8(int *fdp, char *detail, size_t detail_len) {
         } \
     } while (0)
 
+static int pool_bench_cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t pool_bench_ns(struct timespec a, struct timespec b) {
+    return (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ULL + (uint64_t)(b.tv_nsec - a.tv_nsec);
+}
+
+static void pool_bench_report(const char *op, uint64_t *samples, unsigned n, uint64_t sum) {
+    qsort(samples, n, sizeof(uint64_t), pool_bench_cmp_u64);
+    say("gpupool-bench: op=%s n=%u min_ns=%llu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu avg_ns=%llu",
+        op, n, (unsigned long long)samples[0], (unsigned long long)samples[n / 2],
+        (unsigned long long)samples[(n * 95) / 100], (unsigned long long)samples[(n * 99) / 100],
+        (unsigned long long)samples[n - 1], (unsigned long long)(sum / n));
+}
+
+static void run_pool_rpc_bench(void) {
+    enum { N_BURST = 2000, N_WARM = 200, N_GAP = 100, N_CTX = 500, N_SYNC = 200, N_GEM = 200, N_OPEN = 50 };
+    static uint64_t samples[N_BURST];
+    struct timespec t0, t1;
+    uint64_t sum = 0;
+    int fd = open_node();
+    if (fd < 0) { say("gpupool-bench: open failed errno=%d", errno); return; }
+
+    uint32_t working = 0;
+    struct amdgpu_info_req info = { .return_pointer = (uintptr_t)&working, .return_size = sizeof(working), .query = AMDGPU_INFO_ACCEL_WORKING };
+    for (unsigned i = 0; i < N_WARM; ++i)
+        if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) != 0) { close(fd); say("gpupool-bench: info warmup fail"); return; }
+    for (unsigned i = 0; i < N_BURST; ++i) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) != 0) { close(fd); say("gpupool-bench: info burst fail"); return; }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        samples[i] = pool_bench_ns(t0, t1);
+        sum += samples[i];
+    }
+    pool_bench_report("info_ctx_ring", samples, N_BURST, sum);
+
+    sum = 0;
+    for (unsigned i = 0; i < 10; ++i) { usleep(1000U); (void)ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info); }
+    for (unsigned i = 0; i < N_GAP; ++i) {
+        usleep(1000U);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) != 0) { close(fd); say("gpupool-bench: info gap fail"); return; }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        samples[i] = pool_bench_ns(t0, t1);
+        sum += samples[i];
+    }
+    pool_bench_report("info_ctx_gap1ms", samples, N_GAP, sum);
+
+    sum = 0;
+    for (unsigned i = 0; i < 50; ++i) {
+        struct amdgpu_ctx_req c = { .op = 1 };
+        if (ioctl_retry(fd, IOCTL_AMDGPU_CTX, &c) == 0) {
+            struct amdgpu_ctx_req f = { .op = 2, .ctx_id = c.op };
+            (void)ioctl_retry(fd, IOCTL_AMDGPU_CTX, &f);
+        }
+    }
+    for (unsigned i = 0; i < N_CTX; ++i) {
+        struct amdgpu_ctx_req c = { .op = 1 };
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (ioctl_retry(fd, IOCTL_AMDGPU_CTX, &c) != 0) { close(fd); say("gpupool-bench: ctx alloc fail"); return; }
+        struct amdgpu_ctx_req f = { .op = 2, .ctx_id = c.op };
+        if (ioctl_retry(fd, IOCTL_AMDGPU_CTX, &f) != 0) { close(fd); say("gpupool-bench: ctx free fail"); return; }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        samples[i] = pool_bench_ns(t0, t1);
+        sum += samples[i];
+    }
+    pool_bench_report("ctx_alloc_free", samples, N_CTX, sum);
+
+    sum = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+        struct syncobj_create_req sc = { 0 };
+        if (ioctl_retry(fd, IOCTL_SYNCOBJ_CREATE, &sc) == 0) {
+            uint32_t sh = sc.handle;
+            struct syncobj_array_req sa = { .handles = (uintptr_t)&sh, .count_handles = 1 };
+            struct syncobj_wait_req sw = { .handles = (uintptr_t)&sh, .count_handles = 1 };
+            struct syncobj_destroy_req sd = { .handle = sh };
+            (void)ioctl_retry(fd, IOCTL_SYNCOBJ_SIGNAL, &sa);
+            (void)ioctl_retry(fd, IOCTL_SYNCOBJ_WAIT, &sw);
+            (void)ioctl_retry(fd, IOCTL_SYNCOBJ_DESTROY, &sd);
+        }
+    }
+    for (unsigned i = 0; i < N_SYNC; ++i) {
+        struct syncobj_create_req sc = { 0 };
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (ioctl_retry(fd, IOCTL_SYNCOBJ_CREATE, &sc) != 0) { close(fd); say("gpupool-bench: sync create fail"); return; }
+        uint32_t sh = sc.handle;
+        struct syncobj_array_req sa = { .handles = (uintptr_t)&sh, .count_handles = 1 };
+        struct syncobj_wait_req sw = { .handles = (uintptr_t)&sh, .count_handles = 1 };
+        struct syncobj_destroy_req sd = { .handle = sh };
+        if (ioctl_retry(fd, IOCTL_SYNCOBJ_SIGNAL, &sa) != 0 ||
+            ioctl_retry(fd, IOCTL_SYNCOBJ_WAIT, &sw) != 0 ||
+            ioctl_retry(fd, IOCTL_SYNCOBJ_DESTROY, &sd) != 0) {
+            close(fd); say("gpupool-bench: sync cycle fail"); return;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        samples[i] = pool_bench_ns(t0, t1);
+        sum += samples[i];
+    }
+    pool_bench_report("syncobj_cycle", samples, N_SYNC, sum);
+
+    sum = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+        uint32_t h = 0;
+        if (gem_create(fd, PAGE, &h) == 0) (void)gem_close(fd, h);
+    }
+    for (unsigned i = 0; i < N_GEM; ++i) {
+        uint32_t h = 0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (gem_create(fd, PAGE, &h) != 0 || gem_close(fd, h) != 0) { close(fd); say("gpupool-bench: gem fail"); return; }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        samples[i] = pool_bench_ns(t0, t1);
+        sum += samples[i];
+    }
+    pool_bench_report("gem_create_close", samples, N_GEM, sum);
+    close(fd);
+
+    sum = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        int cfd = open_node();
+        if (cfd >= 0) { (void)ioctl_retry(cfd, IOCTL_AMDGPU_INFO, &info); close(cfd); }
+    }
+    for (unsigned i = 0; i < N_OPEN; ++i) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int cfd = open_node();
+        if (cfd < 0 || ioctl_retry(cfd, IOCTL_AMDGPU_INFO, &info) != 0) { if (cfd >= 0) close(cfd); say("gpupool-bench: open fail"); return; }
+        close(cfd);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        samples[i] = pool_bench_ns(t0, t1);
+        sum += samples[i];
+    }
+    pool_bench_report("open_info_close", samples, N_OPEN, sum);
+}
+
 int main(void) {
     uint64_t pool = read_contract();
     if (pool == 0) {
@@ -1542,6 +1677,7 @@ int main(void) {
     RUN_PHASE("P6", phase_p6(pool, &fd, detail, sizeof(detail)));
     RUN_PHASE("P7", phase_p7(&fd, detail, sizeof(detail)));
     RUN_PHASE("P8", phase_p8(&fd, detail, sizeof(detail)));
+    run_pool_rpc_bench();
 
     say("GPUPOOL_PROBE done phases=8 ok=%d failures=%d", phases_ok, phases_failed);
     return phases_failed == 0 ? 0 : 1;

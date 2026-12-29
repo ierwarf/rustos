@@ -66,6 +66,7 @@ class LaneSpec:
     pool_mode: str | None = None
     dvm_out: str | None = None
     fault_rules: tuple[str, ...] = ()
+    fsck_oracle: bool = False
 
 
 DEFAULT_LANES: dict[str, LaneSpec] = {
@@ -75,6 +76,7 @@ DEFAULT_LANES: dict[str, LaneSpec] = {
         fault_rules=(
             "handle.reserve=rate:1;waitset.register=rate:6",
             "ipc.endpoint.enqueue=rate:2;ipc.endpoint.reply=rate:1",
+            "display.present=drop-every:50;alloc.frame=rate:1",
         ),
     ),
     "amdgpu-pool": LaneSpec(
@@ -85,6 +87,7 @@ DEFAULT_LANES: dict[str, LaneSpec] = {
         fault_rules=(
             "handle.reserve=rate:1;handle.commit=rate:1",
             "waitset.register=rate:6;ipc.endpoint.reply=rate:1",
+            "alloc.frame=rate:1;display.present=drop-every:50",
         ),
     ),
     "net-epoll": LaneSpec(
@@ -98,6 +101,7 @@ DEFAULT_LANES: dict[str, LaneSpec] = {
     "fat-rw": LaneSpec(
         name="fat-rw",
         config_path=SYZ_ROOT / "round55-fat-rw.cfg",
+        fsck_oracle=True,
         fault_rules=(
             "block.read=drop-every:200;block.write=drop-every:200;block.flush=drop-every:100",
             "handle.reserve=rate:1;block.write=rate:4",
@@ -106,6 +110,7 @@ DEFAULT_LANES: dict[str, LaneSpec] = {
     "linux-ext": LaneSpec(
         name="linux-ext",
         config_path=SYZ_ROOT / "round58-linux-extended.cfg",
+        fsck_oracle=True,
         fault_rules=(
             "handle.reserve=rate:1;waitset.register=rate:6;process.spawn=rate:4",
             "ipc.endpoint.enqueue=rate:2;ipc.endpoint.reply=rate:1",
@@ -116,7 +121,7 @@ DEFAULT_LANES: dict[str, LaneSpec] = {
         config_path=SYZ_ROOT / "round59-brokers.cfg",
         fault_rules=(
             "handle.reserve=rate:1;handle.commit=rate:1;ipc.endpoint.reply=rate:1",
-            "waitset.register=rate:6;process.spawn=rate:4",
+            "waitset.register=rate:6;process.spawn=rate:4;rootd.memory.census=rate:10",
         ),
     ),
     "ext-syscalls": LaneSpec(
@@ -127,12 +132,41 @@ DEFAULT_LANES: dict[str, LaneSpec] = {
             "ipc.endpoint.enqueue=rate:2;ipc.endpoint.reply=rate:1",
         ),
     ),
+    "inet-netlink": LaneSpec(
+        name="inet-netlink",
+        config_path=SYZ_ROOT / "round61-inet-netlink.cfg",
+        fault_rules=(
+            "ipc.endpoint.enqueue=rate:1;ipc.endpoint.reply=rate:1;waitset.register=rate:4",
+            "handle.reserve=rate:1;process.spawn=rate:4",
+        ),
+    ),
+    "unrestricted": LaneSpec(
+        name="unrestricted",
+        config_path=SYZ_ROOT / "round62-unrestricted.cfg",
+        fsck_oracle=True,
+        fault_rules=(
+            "handle.reserve=rate:1;waitset.register=rate:6;process.spawn=rate:4",
+            "ipc.endpoint.enqueue=rate:2;ipc.endpoint.reply=rate:1;alloc.frame=rate:1",
+        ),
+    ),
+    "threads-signals": LaneSpec(
+        name="threads-signals",
+        config_path=SYZ_ROOT / "round63-threads-signals.cfg",
+        fault_rules=(
+            "process.spawn=rate:4;handle.reserve=rate:1;waitset.register=rate:4",
+            "alloc.frame=rate:1;ipc.endpoint.reply=rate:1;rootd.memory.census=rate:10",
+        ),
+    ),
 }
 
 CRITICAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("kernel_panic", re.compile(r"(?i)\bkernel panic\b|\bpanicked at\b|!PANIC\b")),
     ("heap_corruption", re.compile(r"(?i)heap corruption|WriteAfterFree|TailCanaryOverwritten|SlackOverwritten")),
     ("debug_oracle_assert", re.compile(r"(?i)debug-oracle:.*(?:>|panic|fail|mismatch)")),
+    ("quiesce_or_group_exit_timeout", re.compile(r"sibling-quiesce-timeout|process-teardown-skipped-quiesce-timeout|group exit timed out")),
+    ("tlb_ack_liveness_timeout", re.compile(r"tlb-ack-liveness-timeout")),
+    ("lockdep_invariant", re.compile(r"lockdep invariant|lock order inversion|spin_budget")),
+    ("deadlock_or_hang", re.compile(r"(?i)deadlock detected|soft lockup|hung task")),
     ("oops_or_bug", re.compile(r"\bOops:|\bBUG:")),
     ("double_or_triple_fault", re.compile(r"(?i)\b(double|triple) fault\b")),
     ("uiserver_panic", re.compile(r"(?i)uiserver.*panic")),
@@ -144,6 +178,7 @@ WARN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("virtio_gpu_error", re.compile(r"virtio_gpu.*\*ERROR\*|response 0x1203")),
     ("storaged_bulk_unknown", re.compile(r"bulk write outcome unknown")),
     ("cpu_exception", re.compile(r"!EX:")),
+    ("syzfail", re.compile(r"SYZFAIL:")),
     ("ntfuzz_error", re.compile(r"ntfuzz-err")),
 )
 
@@ -372,12 +407,65 @@ def parse_debug_oracle_deltas(guest_log: str) -> dict[str, Any]:
     return {"snapshots": len(snaps), "first": first, "last": last, "deltas": deltas}
 
 
+def procs_for_vcpus(max_procs: int, vcpus: int | None) -> int:
+    """Scale syzkaller executor procs to vCPUs so small guests don't trip fork limits."""
+    if vcpus is None:
+        return max_procs
+    return min(max_procs, max(2, vcpus * 2))
+
+
+def detect_exec_stall(syz_log_text: str, min_stuck_ticks: int = 4) -> dict[str, str] | None:
+    """Report a stalled syz-manager run when `exec total` freezes for multiple 10s ticks."""
+    counts = [int(m.group(1)) for line in syz_log_text.splitlines() if (m := EXEC_LINE_RE.search(line))]
+    if len(counts) < min_stuck_ticks:
+        return None
+    tail = counts[-min_stuck_ticks:]
+    if len(set(tail)) == 1 and tail[0] > 0:
+        stuck = 0
+        for value in reversed(counts):
+            if value == tail[0]:
+                stuck += 1
+            else:
+                break
+        return {
+            "severity": "warn",
+            "kind": "syz_exec_stall",
+            "source": "syz",
+            "sample": f"exec total stuck at {tail[0]} for {stuck} consecutive manager ticks",
+        }
+    return None
+
+
+def parse_vcpus_list(spec: str) -> tuple[int, ...]:
+    values: list[int] = []
+    for raw in spec.split(","):
+        text = raw.strip()
+        if not text:
+            continue
+        if not text.isdigit():
+            raise ValueError(f"invalid vCPU count: {text!r}")
+        count = int(text)
+        if not (1 <= count <= 64):
+            raise ValueError(f"vCPU count must be in 1..=64: {count}")
+        values.append(count)
+    if not values:
+        raise ValueError("vcpus list is empty")
+    return tuple(values)
+
+
+def select_vcpus(vcpus_list: tuple[int, ...], lane_epoch_idx: int, fault_every: int) -> int:
+    """Rotate vCPU counts across epochs without aliasing clean/fault runs."""
+    stride = fault_every if fault_every > 1 else 1
+    return vcpus_list[(lane_epoch_idx // stride) % len(vcpus_list)]
+
+
 def build_kvm_command(
     os_disk: Path,
     epoch_seconds: int,
     timeout_seconds: int,
+    vcpus: int | None = None,
 ) -> list[str]:
-    return [
+    cmd = [
         "cargo",
         "xtask",
         "kvm-smoke",
@@ -395,6 +483,9 @@ def build_kvm_command(
         "--timeout",
         str(timeout_seconds),
     ]
+    if vcpus is not None:
+        cmd.extend(["--rustos-vcpus", str(vcpus)])
+    return cmd
 
 
 def parse_syz_metrics(syz_log_text: str) -> dict[str, int]:
@@ -527,8 +618,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="virtgpu-exec,amdgpu-pool,net-epoll,fat-rw",
         help="Comma-separated lane names to rotate across",
     )
-    parser.add_argument("--epochs", type=int, default=4, help="Total epochs to run (0 = run until --duration-minutes)")
+    parser.add_argument("--epochs", type=int, default=4, help="Total epochs to run (0 = run until --duration-minutes or --continuous)")
     parser.add_argument("--duration-minutes", type=float, default=0.0, help="Stop launching new epochs after this many minutes (0 = ignore)")
+    parser.add_argument("--continuous", action="store_true", help="Run indefinitely until signal or --stop-on-critical")
+    parser.add_argument("--vcpus-list", default="8", help="Comma-separated RustOS vCPU counts to rotate per lane (e.g. 1,2,4,8)")
     parser.add_argument("--epoch-seconds", type=int, default=120, help="Hold seconds per guest epoch")
     parser.add_argument("--timeout-margin", type=int, default=60, help="Extra seconds above epoch-seconds before kvm-smoke times out")
     parser.add_argument("--fault-every", type=int, default=2, help="Enable RUSTOS_FAULTS on every Nth epoch per lane (0 = disable)")
@@ -611,8 +704,9 @@ def main(argv: list[str]) -> int:
         for rule in spec.fault_rules:
             validate_fault_spec(rule)
 
-    if args.epochs <= 0 and args.duration_minutes <= 0:
-        raise SystemExit("specify --epochs > 0 or --duration-minutes > 0")
+    vcpus_list = parse_vcpus_list(args.vcpus_list)
+    if args.epochs <= 0 and args.duration_minutes <= 0 and not args.continuous:
+        raise SystemExit("specify --epochs > 0, --duration-minutes > 0, or --continuous")
     if args.epoch_seconds < 10:
         raise SystemExit("--epoch-seconds must be >= 10")
     if not args.dry_run:
@@ -655,6 +749,8 @@ def main(argv: list[str]) -> int:
         lane_epoch_idx = lane_counts[lane.name]
         lane_counts[lane.name] += 1
         fault_rules = select_fault_rules(lane, lane_epoch_idx, args.fault_every, custom_faults)
+        vcpus = select_vcpus(vcpus_list, lane_epoch_idx, args.fault_every)
+        procs = procs_for_vcpus(args.procs, vcpus)
 
         lane_dir = campaign_dir / lane.name
         workdir = lane_dir / "workdir"
@@ -676,7 +772,7 @@ def main(argv: list[str]) -> int:
             workdir=workdir,
             http_port=args.http_port,
             rpc_port=args.rpc_port,
-            procs=args.procs,
+            procs=procs,
         )
         cfg_path = lane_dir / "manager.cfg"
         cfg_path.write_text(json.dumps(run_cfg, indent=2) + "\n")
@@ -687,14 +783,14 @@ def main(argv: list[str]) -> int:
                 f"kvm-smoke timeout must be in 1..=180s, got {timeout_seconds}s "
                 f"(epoch_seconds={args.epoch_seconds}, timeout_margin={args.timeout_margin})"
             )
-        kvm_cmd = build_kvm_command(args.os_disk.resolve(), args.epoch_seconds, timeout_seconds)
+        kvm_cmd = build_kvm_command(args.os_disk.resolve(), args.epoch_seconds, timeout_seconds, vcpus=vcpus)
         kvm_run_dir = args.run_dir.resolve() if args.run_dir else None
         kvm_env = build_kvm_env(
             os.environ, lane, args.memory_mib, args.profile, fault_rules, run_dir=kvm_run_dir
         )
         replay_cmd = format_replay_command(kvm_env, lane, kvm_cmd, fault_rules)
 
-        tag = f"ep{epoch:04d}-{lane.name}-{'fault' if fault_rules else 'clean'}"
+        tag = f"ep{epoch:04d}-{lane.name}-v{vcpus}-{'fault' if fault_rules else 'clean'}"
         if args.dry_run:
             print(f"[dry-run] {tag} workdir={workdir} faults={fault_rules or 'none'}")
             print(f"[dry-run]   syz: {SYZ_MANAGER} -config {cfg_path}")
@@ -711,7 +807,7 @@ def main(argv: list[str]) -> int:
         started_at = datetime.now(timezone.utc).isoformat()
         kvm_start_ns = time.time_ns()
         t0 = time.monotonic()
-        print(f"=== START {tag} secs={args.epoch_seconds} faults={fault_rules or 'none'} ===", flush=True)
+        print(f"=== START {tag} secs={args.epoch_seconds} procs={procs} faults={fault_rules or 'none'} ===", flush=True)
 
         syz_log_file = syz_log_path.open("w")
         syz_proc = subprocess.Popen(
@@ -773,8 +869,10 @@ def main(argv: list[str]) -> int:
         new_crashes = sorted(list_crash_entries(workdir) - prior_crashes)
         metrics = parse_syz_metrics(syz_text)
         findings = scan_logs_for_findings(guest_text, dvm_text, syz_text, rc, new_crashes)
+        if stall := detect_exec_stall(syz_text):
+            findings.append(stall)
         # Full-debug-only (Tier 3 / fuzz) FAT32 fsck oracle on writable FS lanes.
-        if (args.fsck_oracle or args.profile == "fuzz") and lane.name in ("fat-rw", "linux-ext"):
+        if (args.fsck_oracle or args.profile == "fuzz") and lane.fsck_oracle:
             findings.extend(run_fat32_fsck_oracle(args.os_disk.resolve(), campaign_dir))
         oracle_summary = parse_debug_oracle_deltas(guest_text) if args.profile == "fuzz" else {}
 
@@ -795,6 +893,8 @@ def main(argv: list[str]) -> int:
             meta = {
                 "tag": tag,
                 "lane": lane.name,
+                "vcpus": vcpus,
+                "procs": procs,
                 "rc": rc,
                 "fault_rules": fault_rules,
                 "findings": findings,
@@ -809,6 +909,8 @@ def main(argv: list[str]) -> int:
             "epoch": epoch,
             "tag": tag,
             "lane": lane.name,
+            "vcpus": vcpus,
+            "procs": procs,
             "started_at": started_at,
             "elapsed_s": elapsed_s,
             "rc": rc,

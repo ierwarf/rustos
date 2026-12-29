@@ -191,8 +191,9 @@ options:
                        with the other GPU probes, --launch-desktop, physical
                        hardware or --recovery-probe. Virtual lane: proves
                        neither GPU coherence nor IOMMU isolation
-  --gpu-pool-mib <n>   pool size for --gpu-pool-probe: an even number in
-                       16..=1024 (default 256)
+  --gpu-pool-mib <n>   override pool size (even MiB in 16..=4096; default:
+                       50% of min(RustOS, DVM) RAM clamped to 512..=2048 MiB,
+                       DVM 3 GiB display ceiling, and half of free tmpfs)
   --chrome-gpu-launch-probe
                        test Chrome without --disable-gpu on an offline VM. Needs
                        --os-disk PATH whose C: already holds /partitions/C/apps/chrome

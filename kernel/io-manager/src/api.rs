@@ -158,6 +158,37 @@ pub mod block {
             .map_err(map_dvm_error)
     }
 
+    pub fn submit_dvm_write_with<E>(
+        disk: u32,
+        expected_generation: u64,
+        sector: u64,
+        data_len: usize,
+        fua: bool,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Result<DvmBlockTicket, DvmBlockError>, E> {
+        crate::io::dvm_block::submit_write_with(disk, expected_generation, sector, data_len, fua, fill)
+            .map(|result| result.map(map_dvm_ticket).map_err(map_dvm_error))
+    }
+
+    pub fn collect_dvm_with<E>(
+        ticket: DvmBlockTicket,
+        expected_len: usize,
+        consume: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<Result<DvmBlockPoll, DvmBlockError>, E> {
+        crate::io::dvm_block::collect_with(unmap_dvm_ticket(ticket), expected_len, consume).map(
+            |result| {
+                result
+                    .map(|poll| match poll {
+                        crate::io::dvm_block::DvmBlockPoll::Pending => DvmBlockPoll::Pending,
+                        crate::io::dvm_block::DvmBlockPoll::Completed(bytes) => {
+                            DvmBlockPoll::Completed(bytes)
+                        }
+                    })
+                    .map_err(map_dvm_error)
+            },
+        )
+    }
+
     pub fn submit_dvm_flush(disk: u32, expected_generation: u64) -> Result<DvmBlockTicket, DvmBlockError> {
         crate::io::dvm_block::submit_flush(disk, expected_generation)
             .map(map_dvm_ticket)
@@ -219,6 +250,28 @@ pub mod block {
 
     pub fn disarm_dvm_waiter(task_id: u64) -> bool {
         crate::io::dvm_block::disarm_waiter(task_id)
+    }
+
+    pub struct DvmCmpSleepGuard(#[allow(dead_code)] crate::io::dvm_block::CmpSleepGuard);
+
+    pub fn arm_dvm_cmp_sleep() -> DvmCmpSleepGuard {
+        DvmCmpSleepGuard(crate::io::dvm_block::arm_cmp_sleep())
+    }
+
+    pub fn dvm_completion_producer_hint() -> Option<u64> {
+        crate::io::dvm_block::completion_producer_hint()
+    }
+
+    pub fn dvm_poll_budget_ns() -> u64 {
+        crate::io::dvm_block::poll_budget_ns()
+    }
+
+    pub fn record_dvm_poll_hit(elapsed_ns: u64) {
+        crate::io::dvm_block::record_poll_hit(elapsed_ns);
+    }
+
+    pub fn record_dvm_poll_miss() {
+        crate::io::dvm_block::record_poll_miss();
     }
 
     fn map_dvm_ticket(ticket: crate::io::dvm_block::DvmBlockTicket) -> DvmBlockTicket {
@@ -379,6 +432,10 @@ pub mod gpu_rpc {
 
     pub fn has_pending_pool_releases() -> bool {
         crate::io::dvm_gpu_rpc::has_pending_pool_releases()
+    }
+
+    pub fn has_pending_prime_releases() -> bool {
+        crate::io::dvm_gpu_rpc::has_pending_prime_releases()
     }
 
     pub fn ready() -> bool {
@@ -590,6 +647,11 @@ pub mod gpu_rpc {
     /// Non-blocking DVM PRIME export release safe for descriptor `Drop`.
     pub fn enqueue_prime_release(provider_generation: u64, export_id: u64) {
         crate::io::dvm_gpu_rpc::enqueue_prime_release(provider_generation, export_id);
+    }
+
+    /// Retry queued PRIME releases that could not enter the ring during `Drop`.
+    pub fn flush_prime_releases() {
+        crate::io::dvm_gpu_rpc::flush_prime_releases();
     }
 }
 

@@ -178,7 +178,14 @@ fn epoll_wait_until(
         } else {
             super::super::super::kernel_vfs::inotify::WaiterGuard::empty()
         };
-        let (gpu_fence_waiter, gpu_fence_saturated) = if gpu_fence_dynamic {
+        // Only arm the global 64-slot GPU fence IRQ table when this epoll set
+        // actually observed a still-pending dynamic `sync_file`. Unrelated
+        // waiters must neither exhaust `FENCE_WAITERS` (which pushes direct
+        // fence waits onto the fallback timer) nor pin `CMP_DOORBELL_SUPPRESSED`
+        // to 0. `gpu_fence_epoch_before` was sampled before `first`, so even a
+        // `false -> true` transition of `has_dynamic_sync_files()` forces a
+        // harmless rescan if any GPU RPC IRQ fired in between.
+        let (gpu_fence_waiter, gpu_fence_saturated) = if first.has_pending_fence {
             kernel_io_manager::api::gpu_rpc::arm_fence_waiter(task_id)
         } else {
             (kernel_io_manager::api::gpu_rpc::FenceWaitGuard::empty(), false)
@@ -303,6 +310,7 @@ fn epoll_wait_until(
 pub(super) struct EpollReadinessState {
     pub(super) ready: Vec<(u32, u64)>,
     pub(super) observations: Vec<ProviderObservation>,
+    pub(super) has_pending_fence: bool,
 }
 
 /// Whether a scan consumes edge-triggered and one-shot reports.
@@ -465,6 +473,7 @@ pub(super) fn collect_epoll_readiness(
     let revoke_events = linux_abi::EPOLLERR | linux_abi::EPOLLHUP;
     let mut scans = Vec::with_capacity(entries.len());
     let mut console = ConsoleReadinessScan::default();
+    let mut has_pending_fence = false;
     let mut netd_slots = Vec::new();
     let mut netd_queries = Vec::new();
     let mut vfs_keyed_slots = Vec::new();
@@ -577,6 +586,7 @@ pub(super) fn collect_epoll_readiness(
                     record.key.object_id,
                 ) {
                     Some(readiness) => {
+                        has_pending_fence |= readiness.pending_fence;
                         observe(ProviderObservation {
                             provider: WAITSET_PROVIDER_KERNEL,
                             object_id: record.key.object_id,
@@ -782,6 +792,7 @@ pub(super) fn collect_epoll_readiness(
     Ok(EpollReadinessState {
         ready,
         observations,
+        has_pending_fence,
     })
 }
 

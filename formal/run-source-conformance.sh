@@ -893,8 +893,8 @@ if ! grep -Fq '!is_io && prefetchable && size == DVM_BLOCK_APERTURE_BYTES' <<<"$
     || ! grep -Fq 'crate::driver::mmio::map_shared_write_back(resource.start, resource_len).cast::<u8>();' <<<"$dvm_network_cache_source" \
     || ! grep -Fq 'PhysicalMappingCacheMode::WriteBack => PageTableFlags::empty(),' kernel/mm/src/memory/kernel_vm.rs \
     || ! grep -Fq '!(shared->flags & IORESOURCE_PREFETCH)' driver-domains/linux/package/rustos-dvm-block/src/rustos_dvm_block_uio.c \
-    || ! grep -Fq 'mapped = ioremap_wc(shared->start, sizeof(bytes));' driver-domains/linux/package/rustos-dvm-block/src/rustos_dvm_block_uio.c \
-    || ! grep -Fq 'pgprot_writecombine(vma->vm_page_prot)' driver-domains/linux/package/rustos-dvm-block/src/rustos_dvm_block_uio.c \
+    || ! grep -Fq 'mapped = ioremap_cache(shared->start, sizeof(bytes));' driver-domains/linux/package/rustos-dvm-block/src/rustos_dvm_block_uio.c \
+    || ! grep -Fq '~_PAGE_CACHE_MASK' driver-domains/linux/package/rustos-dvm-block/src/rustos_dvm_block_uio.c \
     || ! grep -Fq 'remap_pfn_range' driver-domains/linux/package/rustos-dvm-block/src/rustos_dvm_block_uio.c \
     || ! grep -Fq 'wc_store_fence();' driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c \
     || ! grep -Fq '!(shared->flags & IORESOURCE_PREFETCH)' driver-domains/linux/package/rustos-dvm-net/src/rustos_dvm_net_uio.c \

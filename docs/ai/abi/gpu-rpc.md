@@ -44,13 +44,20 @@ The C copies of every constant are checked against the crate by
   mapped write-back on both sides. Header 4 KiB, request ring and completion ring
   of 64 x 128-byte records, then 48 x 1 MiB heap slots at 64 KiB.
 * RustOS writes the request ring, its producer cursor, the completion consumer
-  cursor and `RUSTOS_READY`. The DVM writes the completion ring, its producer
-  cursor, the request consumer cursor, the capset mask, the 16-byte PCI identity
-  block (header offset 64, `DvmGpuRpcIdentity`) and `DVM_READY`. The flags word
-  is shared; both sides use atomic OR/AND. The worker publishes capset mask and
-  identity before `DVM_READY`; a header whose `DVM_READY` is set without a
-  valid identity is invalid, and Ring0 reads the identity only after observing
-  readiness.
+  cursor, `CMP_DOORBELL_SUPPRESSED` (header offset `0x2c0`, `u32`), and
+  `RUSTOS_READY`. The DVM writes the completion ring, its producer cursor, the
+  request consumer cursor, `REQ_DOORBELL_SUPPRESSED` (header offset `0x280`,
+  `u32`), the capset mask, the 16-byte PCI identity block (header offset 64,
+  `DvmGpuRpcIdentity`) and `DVM_READY`. Both suppression words are advisory
+  cache-line-separated Dekker hints where only exact value `1` suppresses the
+  peer doorbell (`0` or any other value rings); the control ring uses the same
+  `SeqCst` publish-then-check / clear-then-recheck handshake as per-context
+  SPSC rings (`CMP_DOORBELL_SUPPRESSED` stays `0` while any waiter sleeps or
+  holds a `FenceWaitGuard`, bumping `IRQ_COUNT` on the `1 -> 0` transition so
+  `epoll_wait` re-scans once). The flags word is shared; both sides use atomic
+  OR/AND. The worker publishes capset mask and identity before `DVM_READY`; a
+  header whose `DVM_READY` is set without a valid identity is invalid, and Ring0
+  reads the identity only after observing readiness.
 * A record carries no pointer. Payload and response bytes live in a heap slot
   chosen by index; the requester owns the slot until the completion arrives.
 * Admission and request-cursor publication are under the same state lock.
@@ -110,8 +117,11 @@ Per-operation words are in the module documentation of `gpu_rpc.rs`.
 * Route: `vfsd` classifies `/dev/dri/renderD128` (rdev 226,128) as
   `VFS_DEVICE_ACCESS_DRM_RENDER` (unchanged value `0x0105`). The common compat
   `render_node` owner authorizes every open through `devmgrd`
-  (`DEVMGRD_RENDER_OP_OPEN_ADMIT`, failing closed on quarantine/cap or reopen
-  handoff) and passes the admitted grant (`max_buffer_objects`,
+  (`DEVMGRD_RENDER_OP_OPEN_ADMIT`, carrying the kernel-attested
+  `verified_pool_window().bytes` in `pool_bytes` so `devmgrd` clamps
+  `max_gpu_bytes`/`max_visible_bytes` to the usable pool capacity after
+  headroom reservation, failing closed on quarantine/cap or reopen handoff) and
+  passes the admitted grant (`max_buffer_objects`,
   `max_gpu_bytes`, `max_visible_bytes`, `max_submits_per_sec`, `lease_token`) to
   `virtgpu_render`. Closing the final fd sends `CONTEXT_DESTROY` and
   `DEVMGRD_RENDER_OP_CLOSE_RELEASE` (recording a fault strike if the context was

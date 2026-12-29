@@ -233,8 +233,8 @@ pub(super) fn dvm_block_read_only_media_driver_closure_is_explicit() {
     assert!(relay.contains("ioctl(device->fd, BLKROGET, &read_only)"));
     assert!(relay.contains("(header_read_only ? O_RDONLY : O_RDWR)"));
     assert!(uio.contains("!(shared->flags & IORESOURCE_PREFETCH)"));
-    assert!(uio.contains("mapped = ioremap_wc(shared->start, sizeof(bytes));"));
-    assert!(uio.contains("pgprot_writecombine(vma->vm_page_prot)"));
+    assert!(uio.contains("mapped = ioremap_cache(shared->start, sizeof(bytes));"));
+    assert!(uio.contains("~_PAGE_CACHE_MASK"));
     assert!(relay.contains("wc_store_fence();"));
 }
 

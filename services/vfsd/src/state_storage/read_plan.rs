@@ -272,6 +272,7 @@ pub(crate) fn plan_open_path_read(
     sequential: bool,
     start: u64,
     mut dest: Option<&mut [u8]>,
+    allow_dirty_drain: bool,
 ) -> Result<Option<PreadPlan>, i32> {
     if mount_id == 0 && !on_admitted_data_drive(path) {
         let is_proc = vfsd::proc_fs::lookup(path, pid)
@@ -350,7 +351,10 @@ pub(crate) fn plan_open_path_read(
         if want == 0 {
             return Ok(Some(PreadPlan::Immediate(0)));
         }
-        if clean_cache::has_writable_bound() && storage.dirty_keys.contains_key(&resolved.key) {
+        if allow_dirty_drain
+            && clean_cache::has_writable_bound()
+            && storage.dirty_keys.contains_key(&resolved.key)
+        {
             return Ok(Some(PreadPlan::NeedsDrain));
         }
         if let Some(bytes) = storage.file_bytes_cache.get(&resolved.key) {
@@ -482,6 +486,7 @@ pub(crate) fn plan_pread_offload_target(
         sequential,
         start,
         None,
+        false,
     )?
     else {
         return Ok(None);
@@ -672,6 +677,7 @@ pub(crate) fn read_open_path_unlocked(
     readahead_buf: &mut Vec<u8>,
 ) -> Result<usize, i32> {
     let mut drain_buf = Vec::new();
+    let mut drained_dirty = false;
     for _attempt in 0..4 {
         let plan = plan_open_path_read(
             mount_id,
@@ -683,10 +689,15 @@ pub(crate) fn read_open_path_unlocked(
             sequential,
             start,
             Some(&mut *dest),
+            !drained_dirty,
         )?
         .ok_or(EAGAIN)?;
         if matches!(plan, PreadPlan::NeedsDrain) {
+            // `dirty_keys` stays populated while a writable Ring 0 binding is
+            // retained, so drain once and then proceed to read without looping
+            // on `NeedsDrain` until retries exhaust into `EAGAIN`.
             drain_dirty_all_unlocked(&mut drain_buf)?;
+            drained_dirty = true;
             continue;
         }
         if let Some(read) = execute_pread_plan_once(plan, dest, readahead_buf)? {

@@ -1,0 +1,21 @@
+# Shared DVM doorbell_suppressed handshake and nested completion-sleeper count.
+# SeqCst store-buffering proofs run under Shuttle only because Loom 0.7 models
+# SeqCst as acquire/release (see docs/ai/ring-proofs.md).
+source	dvm_doorbell	lane_dvm_doorbell	0	loom,shuttle	kernel/io-manager/src/io/dvm_doorbell.rs	Dekker doorbell_suppressed handshake and nested completion-sleeper refcount
+rule	dvm_doorbell	pub(super)	pub
+proof	dvm-doorbell-exact-one	loom+shuttle	dvm_doorbell	dvm_doorbell_exact_one_only_suppresses	only exact value 1 suppresses a doorbell; 0 and malformed values ring fail-closed
+proof	dvm-doorbell-nested-sleep	loom+shuttle	dvm_doorbell	dvm_doorbell_nested_cmp_sleep_transitions_only_at_zero	nested completion sleepers keep doorbells enabled and bump IRQ epoch only on 0->1, re-suppressing only on 1->0
+proof	dvm-doorbell-cmp-no-lost-wake	shuttle	dvm_doorbell	dvm_doorbell_cmp_arm_vs_completion_no_lost_wake	completion publication racing enter_cmp_sleep cannot both skip the doorbell and miss the completion
+proof	dvm-doorbell-cmp-rearm-no-lost-wake	shuttle	dvm_doorbell	dvm_doorbell_cmp_exit_rearm_vs_completion_no_lost_wake	a peer reading 1 from an exiting waiter cannot hide a completion from the immediately following enter_cmp_sleep
+proof	dvm-doorbell-req-no-lost-wake	shuttle	dvm_doorbell	dvm_doorbell_req_suppress_vs_submit_no_lost_wake	request submission racing peer set-suppressed + SeqCst + recheck cannot both skip the doorbell and miss the request
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_gpu_rpc.rs	super::dvm_doorbell::should_ring_after_publish(
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_gpu_rpc.rs	super::dvm_doorbell::enter_cmp_sleep(
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_gpu_rpc.rs	super::dvm_doorbell::exit_cmp_sleep(
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_gpu_rpc/ctx_ring.rs	super::super::dvm_doorbell::should_ring_after_publish(
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_block.rs	super::dvm_doorbell::should_ring_after_publish(
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_block.rs	super::dvm_doorbell::enter_cmp_sleep(
+mirror	dvm_doorbell	kernel/io-manager/src/io/dvm_block.rs	super::dvm_doorbell::exit_cmp_sleep(
+mirror	dvm_doorbell	driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c	__atomic_thread_fence(__ATOMIC_SEQ_CST);\n    if (__atomic_load_n((uint32_t *)(void *)(base + OFF_CMP_DOORBELL_SUPPRESSED),\n                        __ATOMIC_ACQUIRE) == 1U)
+mirror	dvm_doorbell	driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c	set_req_doorbell_suppressed(&req_suppressed, 0U);
+mirror	dvm_doorbell	driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c	wc_full_fence();\n    if (__atomic_load_n(suppressed, __ATOMIC_ACQUIRE) == 1U)
+mirror	dvm_doorbell	driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c	store_suppress_word(state.transport.base,\n                                REQ_DOORBELL_SUPPRESSED_OFFSET, 0U);

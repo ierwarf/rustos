@@ -25,6 +25,31 @@ const RENDER_MAX_VISIBLE_BYTES: u64 = 512 * 1024 * 1024;
 const RENDER_MAX_INFLIGHT: u32 = 64;
 const RENDER_MAX_SUBMITS_PER_SEC: u32 = 4096;
 const RENDER_STRIKE_LIMIT: u32 = 3;
+const MIB: u64 = 1024 * 1024;
+const PAGE_BYTES: u64 = 4096;
+/// Headroom reserved for Linux NUMA node-1 metadata/slab (measured ~22-30 MiB
+/// on a 256 MiB zone). Capped at 256 MiB on large pools.
+const POOL_RESERVE_MAX_BYTES: u64 = 256 * MIB;
+
+fn usable_pool_bytes(pool_bytes: u64) -> u64 {
+    let reserve = (pool_bytes / 8).min(POOL_RESERVE_MAX_BYTES);
+    pool_bytes.saturating_sub(reserve) & !(PAGE_BYTES - 1)
+}
+
+/// Bind per-context GPU and CPU-visible byte quotas to the attested pool window
+/// when one is active, so quota refusal precedes a DVM node-1 `-ENOMEM`.
+fn effective_quotas(base: JobGrant, pool_bytes: u64) -> (u64, u64) {
+    if pool_bytes == 0 {
+        return (base.max_gpu_bytes, base.max_visible_bytes);
+    }
+    let usable = usable_pool_bytes(pool_bytes);
+    if usable == 0 {
+        return (0, 0);
+    }
+    let max_gpu = base.max_gpu_bytes.min(usable);
+    let max_visible = usable.min(max_gpu);
+    (max_gpu, max_visible)
+}
 
 #[derive(Clone, Copy)]
 struct OwnerState {
@@ -118,7 +143,13 @@ impl RenderPolicyManager {
                     pid: request.pid,
                     generation: request.owner_generation,
                 };
-                self.admit_open(owner, request.context_id, render_rights, &mut response);
+                self.admit_open(
+                    owner,
+                    request.context_id,
+                    render_rights,
+                    request.pool_bytes,
+                    &mut response,
+                );
             }
             DEVMGRD_RENDER_OP_CLOSE_RELEASE => {
                 if request.lease_token == 0 {
@@ -140,6 +171,7 @@ impl RenderPolicyManager {
         owner: Owner,
         context_id: u32,
         render_rights: u64,
+        pool_bytes: u64,
         response: &mut DevmgrdRenderPolicyResponse,
     ) {
         let mut state = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -153,6 +185,11 @@ impl RenderPolicyManager {
             .or_insert_with(OwnerState::shared_default);
         if owner_state.quarantined || owner_state.grant.tier != Tier::Shared {
             response.status = libc::EACCES;
+            return;
+        }
+        let (max_gpu_bytes, max_visible_bytes) = effective_quotas(owner_state.grant, pool_bytes);
+        if max_gpu_bytes == 0 || max_visible_bytes == 0 {
+            response.status = libc::EINVAL;
             return;
         }
         if owner_state.active_contexts >= owner_state.grant.max_contexts {
@@ -171,8 +208,8 @@ impl RenderPolicyManager {
         response.max_buffer_objects = RENDER_MAX_BUFFER_OBJECTS;
         response.max_inflight = owner_state.grant.max_inflight;
         response.max_submits_per_sec = owner_state.grant.max_submits_per_sec;
-        response.max_gpu_bytes = owner_state.grant.max_gpu_bytes;
-        response.max_visible_bytes = owner_state.grant.max_visible_bytes;
+        response.max_gpu_bytes = max_gpu_bytes;
+        response.max_visible_bytes = max_visible_bytes;
     }
 
     fn release_lease(&self, lease_token: u64, context_id: u32, had_fault: bool) -> i32 {
@@ -233,7 +270,7 @@ mod tests {
             lease_token: 0,
             context_id,
             had_fault: 0,
-            reserved0: 0,
+            pool_bytes: 0,
         }
     }
 
@@ -248,8 +285,40 @@ mod tests {
             lease_token,
             context_id,
             had_fault: u32::from(had_fault),
-            reserved0: 0,
+            pool_bytes: 0,
         }
+    }
+
+    #[test]
+    fn quotas_scale_with_attested_pool_window_and_stay_clamped() {
+        let mgr = RenderPolicyManager::new();
+        for (pool_mib, expected_mib) in [
+            (16, 14),
+            (64, 56),
+            (256, 224),
+            (512, 448),
+            (1024, 896),
+            (4096, 2048),
+        ] {
+            let mut req = open_req(30 + pool_mib, 1, pool_mib as u32);
+            req.pool_bytes = pool_mib * MIB;
+            let reply = mgr.handle(&req, 30 + pool_mib, 130 + pool_mib, 0x17);
+            assert_eq!(reply.status, 0, "pool_mib={pool_mib}");
+            assert_eq!(reply.max_gpu_bytes, expected_mib * MIB, "pool_mib={pool_mib}");
+            assert_eq!(reply.max_visible_bytes, expected_mib * MIB, "pool_mib={pool_mib}");
+        }
+        // Spoofed/huge pool sizes never exceed the default GPU ceiling.
+        let mut huge = open_req(90, 1, 90);
+        huge.pool_bytes = u64::MAX;
+        let reply = mgr.handle(&huge, 90, 190, 0x17);
+        assert_eq!(reply.status, 0);
+        assert_eq!(reply.max_gpu_bytes, RENDER_MAX_GPU_BYTES);
+        assert_eq!(reply.max_visible_bytes, RENDER_MAX_GPU_BYTES);
+
+        // Sub-page non-zero pool sizes fail closed.
+        let mut tiny = open_req(91, 1, 91);
+        tiny.pool_bytes = 1024;
+        assert_eq!(mgr.handle(&tiny, 91, 191, 0x17).status, libc::EINVAL);
     }
 
     #[test]

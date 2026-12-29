@@ -512,6 +512,8 @@ mod pager_completion_custody_concurrency;
 #[cfg(test)]
 mod dvm_block_ticket_concurrency;
 #[cfg(test)]
+mod dvm_doorbell_concurrency;
+#[cfg(test)]
 mod dvm_gpu_rpc_concurrency;
 #[cfg(test)]
 mod phys_refill_concurrency;

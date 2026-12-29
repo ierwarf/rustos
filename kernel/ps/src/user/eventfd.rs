@@ -95,6 +95,7 @@ impl LocalWaitable for EventFdObject {
             generation: state.generation,
             in_generation: state.in_generation,
             out_generation: state.out_generation,
+            pending_fence: false,
         })
     }
 }

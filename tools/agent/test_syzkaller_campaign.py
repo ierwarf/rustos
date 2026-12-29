@@ -101,6 +101,41 @@ class SyzkallerCampaignTests(unittest.TestCase):
         self.assertIn(("warn", "virtio_gpu_error"), kinds)
         self.assertIn(("warn", "storaged_bulk_unknown"), kinds)
 
+    def test_vcpus_rotation_and_hang_patterns(self):
+        self.assertEqual(mod.parse_vcpus_list("1, 2, 4, 8"), (1, 2, 4, 8))
+        for bad in ("", "0", "65", "abc"):
+            with self.assertRaises(ValueError, msg=bad):
+                mod.parse_vcpus_list(bad)
+        seq = [mod.select_vcpus((1, 4, 8), i, 2) for i in range(6)]
+        self.assertEqual(seq, [1, 1, 4, 4, 8, 8])
+        cmd = mod.build_kvm_command(Path("/tmp/syz.img"), 60, 120, vcpus=1)
+        self.assertIn("--rustos-vcpus", cmd)
+        self.assertEqual(cmd[cmd.index("--rustos-vcpus") + 1], "1")
+        findings = mod.scan_logs_for_findings(
+            guest_log="name=sibling-quiesce-timeout pid=10\n",
+            dvm_log="",
+            syz_log="",
+            rc=0,
+            new_crashes=[],
+        )
+        self.assertTrue(
+            any(f["severity"] == "critical" and f["kind"] == "quiesce_or_group_exit_timeout" for f in findings)
+        )
+
+        self.assertEqual(mod.procs_for_vcpus(16, 1), 2)
+        self.assertEqual(mod.procs_for_vcpus(16, 2), 4)
+        self.assertEqual(mod.procs_for_vcpus(16, 4), 8)
+        self.assertEqual(mod.procs_for_vcpus(16, 8), 16)
+        self.assertEqual(mod.procs_for_vcpus(16, None), 16)
+        stalled_log = "\n".join(
+            f"2026/12/29 13:3{i}:00 exec total={v}" for i, v in enumerate((100, 260, 260, 260, 260))
+        )
+        stall = mod.detect_exec_stall(stalled_log)
+        self.assertIsNotNone(stall)
+        self.assertEqual(stall["kind"], "syz_exec_stall")
+        self.assertIn("260", stall["sample"])
+        self.assertIsNone(mod.detect_exec_stall("exec total=10\nexec total=20\nexec total=30\nexec total=40\n"))
+
     def test_validate_os_disk_rejects_user_disk(self):
         with self.assertRaises(ValueError):
             mod.validate_os_disk(mod.USER_OS_DISK)

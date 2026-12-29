@@ -56,7 +56,10 @@ _Static_assert(sizeof(struct gpu_command) == GPU_COMMAND_BYTES, "decoded command
 #define GPU_PIXEL_FORMAT_RGBA8888 3U
 #define GPU_PIXEL_FORMAT_RGBX8888 4U
 #define GPU_EXT_CACHE_CAP 32U
+#define GPU_EXT_CACHE_STALE_BATCHES 16U
 #define GPU_PRIME_SOCKET_PATH "/run/rustos-dvm/gpu-rpc-prime.sock"
+/* Must match PRIME_REQ_FLAG_CHECK_ALIVE in rustos-dvm-gpu-rpc.c. */
+#define GPU_PRIME_REQ_FLAG_CHECK_ALIVE (1ULL << 63)
 #define GPU_NO_SOURCE UINT32_MAX
 #define GPU_BLEND_REPLACE 1U
 #define GPU_BLEND_SOURCE_OVER 2U
@@ -99,6 +102,7 @@ struct gpu_ext_texture {
     EGLImageKHR image;
     GLuint texture;
     uint64_t last_used;
+    uint64_t last_batch_seq;
 };
 
 struct gpu_framebuffer_cache {
@@ -135,6 +139,8 @@ struct rustos_gpu_runtime {
     int dmabuf_sources_ready;
     int prime_sock_fd;
     uint64_t ext_use_tick;
+    uint64_t ext_batch_seq;
+    uint32_t ext_prune_logs;
     bool logged_virgl_draw;
     struct gpu_ext_texture ext_cache[GPU_EXT_CACHE_CAP];
     GLuint vertex_buffer;
@@ -535,12 +541,13 @@ static int prime_connect(struct rustos_gpu_runtime *runtime) {
     return fd;
 }
 
-static int prime_fetch_dmabuf_fd(struct rustos_gpu_runtime *runtime,
-                                 uint64_t generation, uint64_t export_id,
-                                 uint64_t *size_bytes_out) {
+static int prime_rpc(struct rustos_gpu_runtime *runtime, uint64_t req0, uint64_t req1,
+                     bool expect_fd, uint64_t *size_bytes_out, int *fd_out) {
+    if (fd_out != NULL)
+        *fd_out = -1;
     for (int attempt = 0; attempt < 2; attempt++) {
         int sock = prime_connect(runtime);
-        uint64_t req[2] = {generation, export_id};
+        uint64_t req[2] = {req0, req1};
         struct {
             int32_t status;
             uint32_t reserved;
@@ -585,16 +592,89 @@ static int prime_fetch_dmabuf_fd(struct rustos_gpu_runtime *runtime,
                 break;
             }
         }
-        if (resp.status != 0 || dmabuf_fd < 0) {
+        if (resp.status != 0 || (expect_fd && dmabuf_fd < 0)) {
             if (dmabuf_fd >= 0)
                 close(dmabuf_fd);
             errno = resp.status < 0 ? -resp.status : EPROTO;
             return -1;
         }
-        *size_bytes_out = resp.size_bytes;
-        return dmabuf_fd;
+        if (!expect_fd && dmabuf_fd >= 0) {
+            close(dmabuf_fd);
+            dmabuf_fd = -1;
+        }
+        if (size_bytes_out != NULL)
+            *size_bytes_out = resp.size_bytes;
+        if (fd_out != NULL)
+            *fd_out = dmabuf_fd;
+        return 0;
     }
+    errno = ECONNRESET;
     return -1;
+}
+
+static int prime_fetch_dmabuf_fd(struct rustos_gpu_runtime *runtime,
+                                 uint64_t generation, uint64_t export_id,
+                                 uint64_t *size_bytes_out) {
+    int dmabuf_fd = -1;
+    if (prime_rpc(runtime, generation, export_id, true, size_bytes_out, &dmabuf_fd) != 0)
+        return -1;
+    return dmabuf_fd;
+}
+
+/* Returns true only when rustos-dvm-gpu-rpc authoritatively reports the export
+ * released (-ENOENT) or its provider generation ended (-ESTALE). */
+static bool prime_export_is_dead(struct rustos_gpu_runtime *runtime,
+                                 uint64_t generation, uint64_t export_id) {
+    errno = 0;
+    if (prime_rpc(runtime, generation | GPU_PRIME_REQ_FLAG_CHECK_ALIVE, export_id,
+                  false, NULL, NULL) == 0)
+        return false;
+    return errno == ENOENT || errno == ESTALE;
+}
+
+static void ext_cache_drop(struct rustos_gpu_runtime *runtime, uint32_t index) {
+    if (runtime->ext_cache[index].texture != 0U)
+        glDeleteTextures(1, &runtime->ext_cache[index].texture);
+    if (runtime->ext_cache[index].image != EGL_NO_IMAGE_KHR &&
+        runtime->destroy_image != NULL)
+        (void)runtime->destroy_image(runtime->egl_display,
+                                     runtime->ext_cache[index].image);
+    memset(&runtime->ext_cache[index], 0, sizeof(runtime->ext_cache[index]));
+}
+
+/* Release cached EGLImage/texture imports whose PRIME export is already dead
+ * (or unused past GPU_EXT_CACHE_STALE_BATCHES) so they do not keep pinning
+ * GPU pool pages after a client closes or crashes. */
+static void prune_ext_cache(struct rustos_gpu_runtime *runtime, uint64_t batch_seq) {
+    uint32_t dropped_dead = 0U;
+    uint32_t dropped_stale = 0U;
+    uint32_t used_after = 0U;
+
+    for (uint32_t i = 0U; i < GPU_EXT_CACHE_CAP; i++) {
+        struct gpu_ext_texture *entry = &runtime->ext_cache[i];
+        if (!entry->used)
+            continue;
+        if (entry->last_batch_seq == batch_seq) {
+            used_after++;
+            continue;
+        }
+        const uint64_t idle = batch_seq - entry->last_batch_seq;
+        if (idle >= GPU_EXT_CACHE_STALE_BATCHES) {
+            ext_cache_drop(runtime, i);
+            dropped_stale++;
+        } else if (prime_export_is_dead(runtime, entry->generation, entry->export_id)) {
+            ext_cache_drop(runtime, i);
+            dropped_dead++;
+        } else {
+            used_after++;
+        }
+    }
+    if ((dropped_dead != 0U || dropped_stale != 0U) && runtime->ext_prune_logs < 16U) {
+        runtime->ext_prune_logs++;
+        fprintf(stderr,
+                "rustos-dvm-display: ext-cache pruned dead=%u stale=%u used=%u\n",
+                dropped_dead, dropped_stale, used_after);
+    }
 }
 
 static int load_dmabuf_image_functions(struct rustos_gpu_runtime *runtime) {
@@ -624,6 +704,7 @@ static int load_dmabuf_image_functions(struct rustos_gpu_runtime *runtime) {
 
 static int acquire_external_source_texture(struct rustos_gpu_runtime *runtime,
                                            const struct gpu_source *src,
+                                           uint64_t batch_seq,
                                            GLuint *texture_out) {
     uint32_t fourcc;
     uint64_t size_bytes = 0U;
@@ -646,13 +727,15 @@ static int acquire_external_source_texture(struct rustos_gpu_runtime *runtime,
             entry->export_id == src->token && entry->width == src->width &&
             entry->height == src->height && entry->pixel_format == src->pixel_format) {
             entry->last_used = ++runtime->ext_use_tick;
+            entry->last_batch_seq = batch_seq;
             *texture_out = entry->texture;
             return 0;
         }
         if (!entry->used) {
             slot_index = i;
             oldest_tick = 0U;
-        } else if (oldest_tick > 0U && entry->last_used < oldest_tick) {
+        } else if (oldest_tick > 0U && entry->last_batch_seq != batch_seq &&
+                   entry->last_used < oldest_tick) {
             oldest_tick = entry->last_used;
             slot_index = i;
         }
@@ -703,13 +786,8 @@ static int acquire_external_source_texture(struct rustos_gpu_runtime *runtime,
         errno = EIO;
         return -1;
     }
-    if (runtime->ext_cache[slot_index].used) {
-        if (runtime->ext_cache[slot_index].texture != 0U)
-            glDeleteTextures(1, &runtime->ext_cache[slot_index].texture);
-        if (runtime->ext_cache[slot_index].image != EGL_NO_IMAGE_KHR)
-            (void)runtime->destroy_image(runtime->egl_display,
-                                         runtime->ext_cache[slot_index].image);
-    }
+    if (runtime->ext_cache[slot_index].used)
+        ext_cache_drop(runtime, slot_index);
     runtime->ext_cache[slot_index] = (struct gpu_ext_texture){
         .used = true,
         .generation = src->generation,
@@ -720,6 +798,7 @@ static int acquire_external_source_texture(struct rustos_gpu_runtime *runtime,
         .image = image,
         .texture = tex,
         .last_used = ++runtime->ext_use_tick,
+        .last_batch_seq = batch_seq,
     };
     *texture_out = tex;
     return 0;
@@ -1503,9 +1582,11 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
                    frame->operation_deadline_ns, memory_order_acq_rel, memory_order_acquire))
             ;
     }
+    const uint64_t batch_seq = ++runtime->ext_batch_seq;
     bound_textures[0] = runtime->dmabuf_source_textures[binding_slot];
     for (index = 1U; index < header.source_count; index++) {
-        if (acquire_external_source_texture(runtime, &sources[index], &bound_textures[index]) != 0)
+        if (acquire_external_source_texture(runtime, &sources[index], batch_seq,
+                                            &bound_textures[index]) != 0)
             return reject_source_acquire_fence(source_acquire_fence_fd, errno);
     }
     runtime->stage = "gpu-batch-dmabuf-acquire";
@@ -1643,6 +1724,7 @@ int rustos_gpu_runtime_render_batch(struct rustos_gpu_runtime *runtime,
     }
     if (finish_frame(runtime, frame) != 0)
         return -1;
+    prune_ext_cache(runtime, batch_seq);
     if (external_source_drawn && !runtime->logged_virgl_draw) {
         fprintf(stderr, "rustos-dvm-display: virgl-dmabuf draw submitted sequence=%llu\n",
                 (unsigned long long)sequence);
@@ -1695,14 +1777,8 @@ void rustos_gpu_runtime_close(struct rustos_gpu_runtime *runtime) {
                                          runtime->dmabuf_source_images[index]);
     }
     for (index = 0U; index < GPU_EXT_CACHE_CAP; index++) {
-        if (runtime->ext_cache[index].used) {
-            if (runtime->ext_cache[index].texture != 0U)
-                glDeleteTextures(1, &runtime->ext_cache[index].texture);
-            if (runtime->ext_cache[index].image != EGL_NO_IMAGE_KHR &&
-                runtime->destroy_image != NULL)
-                (void)runtime->destroy_image(runtime->egl_display,
-                                             runtime->ext_cache[index].image);
-        }
+        if (runtime->ext_cache[index].used)
+            ext_cache_drop(runtime, index);
     }
     if (runtime->prime_sock_fd >= 0)
         close(runtime->prime_sock_fd);

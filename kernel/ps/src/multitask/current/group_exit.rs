@@ -241,8 +241,10 @@ pub(super) fn quiesce_process_siblings_off_cpu(process_id: u64) -> SiblingQuiesc
             }
             Ok(false) => {}
             Err(needed) => {
-                members.reserve(needed.saturating_sub(members.capacity()));
-                continue;
+                if now < deadline {
+                    grow_members_buffer(&mut members, needed);
+                    continue;
+                }
             }
         }
         if now >= deadline {
@@ -355,7 +357,40 @@ pub(super) fn exit_current() -> ! {
     super::halt_current_retired_task()
 }
 
+/// Ensures `members.capacity() >= needed`. `Vec::reserve` takes an additional
+/// count relative to `len()`, not `capacity()`, so clearing before reserving
+/// avoids a silent no-op (and infinite livelock) whenever `len() < capacity()`.
+fn grow_members_buffer(members: &mut alloc::vec::Vec<((usize, u64), bool)>, needed: usize) {
+    members.clear();
+    members.reserve(needed);
+}
+
 const GROUP_EXIT_DEADLOCK_NS: u64 = 30_000_000_000;
+
+#[cfg(test)]
+mod tests {
+    use super::grow_members_buffer;
+
+    #[test]
+    fn grow_members_buffer_exceeds_existing_capacity_when_empty() {
+        let mut members = alloc::vec::Vec::with_capacity(16);
+        assert_eq!(members.len(), 0);
+        assert_eq!(members.capacity(), 16);
+        grow_members_buffer(&mut members, 17);
+        assert!(members.capacity() >= 17);
+        grow_members_buffer(&mut members, 33);
+        assert!(members.capacity() >= 33);
+    }
+
+    #[test]
+    fn grow_members_buffer_exceeds_existing_capacity_when_partially_filled() {
+        let mut members = alloc::vec::Vec::with_capacity(16);
+        members.push(((1, 1), false));
+        grow_members_buffer(&mut members, 17);
+        assert_eq!(members.len(), 0);
+        assert!(members.capacity() >= 17);
+    }
+}
 
 fn wait(receipt: Receipt) {
     let start = crate::arch::clock::monotonic_nanos();

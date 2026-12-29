@@ -137,6 +137,7 @@ impl LocalWaitable for TimerFdObject {
             generation: state.generation,
             in_generation: state.in_generation,
             out_generation: 1,
+            pending_fence: false,
         })
     }
 

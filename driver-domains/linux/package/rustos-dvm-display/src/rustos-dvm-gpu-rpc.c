@@ -88,6 +88,8 @@
 #define OFF_POOL 128U
 #define OFF_QUIESCENT 0x200U
 #define OFF_EPOCH 0x240U
+#define OFF_REQ_DOORBELL_SUPPRESSED 0x280U
+#define OFF_CMP_DOORBELL_SUPPRESSED 0x2c0U
 #define FLAG_RUSTOS_READY 1U
 #define FLAG_DVM_READY 2U
 #define FLAG_POOL_READY 4U
@@ -128,6 +130,9 @@
 #define MAX_PRIME_CLIENTS 16U
 #define PRIME_SOCKET_DIR "/run/rustos-dvm"
 #define PRIME_SOCKET_PATH "/run/rustos-dvm/gpu-rpc-prime.sock"
+/* High bit in req[0] requests a liveness probe without duping an fd; must
+ * match GPU_PRIME_REQ_FLAG_CHECK_ALIVE in rustos-dvm-gpu-runtime.c. */
+#define PRIME_REQ_FLAG_CHECK_ALIVE (1ULL << 63)
 #define MAX_FENCES 256U
 #define JOB_QUEUE 128U
 #define WORKERS 8U
@@ -232,6 +237,8 @@ static uint8_t render_identity[IDENTITY_BYTES];
 static pthread_mutex_t completion_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t context_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct context contexts[MAX_CONTEXTS];
+static unsigned active_ctx_rings;
+static uint64_t active_ctx_ring_mask;
 
 struct job {
     struct request req;
@@ -325,6 +332,12 @@ static inline void store64(uint32_t offset, uint64_t value)
     __atomic_store_n((uint64_t *)(void *)(base + offset), value, __ATOMIC_RELEASE);
 }
 
+static inline void store64_wb(uint32_t offset, uint64_t value)
+{
+    /* BAR2 is write-back on both sides; Release orders prior ring writes. */
+    __atomic_store_n((uint64_t *)(void *)(base + offset), value, __ATOMIC_RELEASE);
+}
+
 static inline uint16_t get16(const uint8_t *bytes, size_t at)
 {
     uint16_t value;
@@ -366,6 +379,27 @@ static void ring_doorbell(void)
     } while (count < 0 && errno == EINTR);
 }
 
+static inline void ring_completion_doorbell_if_needed(void)
+{
+    /* ORDERING: completion record and Release cursor are published before
+     * this SeqCst fence, matching RustOS's store(0, Release) + SeqCst +
+     * recheck in arm_cmp_sleep(). Only exact value 1 suppresses. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n((uint32_t *)(void *)(base + OFF_CMP_DOORBELL_SUPPRESSED),
+                        __ATOMIC_ACQUIRE) == 1U)
+        return;
+    ring_doorbell();
+}
+
+static inline void set_req_doorbell_suppressed(bool *state, uint32_t value)
+{
+    if ((*state ? 1U : 0U) == value)
+        return;
+    __atomic_store_n((uint32_t *)(void *)(base + OFF_REQ_DOORBELL_SUPPRESSED),
+                     value, __ATOMIC_RELEASE);
+    *state = (value != 0U);
+}
+
 static int checked_ioctl(int fd, unsigned long request, void *argument)
 {
     int result;
@@ -381,7 +415,7 @@ static int checked_ioctl(int fd, unsigned long request, void *argument)
 static int post_completion(const struct completion *completion)
 {
     uint8_t record[RECORD_BYTES];
-    uint64_t deadline = now_ms() + COMPLETION_WAIT_MS;
+    uint64_t deadline = 0ULL;
     int result = 0;
 
     memset(record, 0, sizeof(record));
@@ -404,9 +438,11 @@ static int post_completion(const struct completion *completion)
         if (producer - consumer < RING_DEPTH) {
             memcpy(base + COMPLETION_RING_OFFSET + (producer % RING_DEPTH) * RECORD_BYTES, record,
                    sizeof(record));
-            store64(OFF_CMP_PRODUCER, producer + 1U);
+            store64_wb(OFF_CMP_PRODUCER, producer + 1U);
             break;
         }
+        if (deadline == 0ULL)
+            deadline = now_ms() + COMPLETION_WAIT_MS;
         if (now_ms() >= deadline || stop_requested) {
             result = -ETIMEDOUT;
             break;
@@ -417,7 +453,7 @@ static int post_completion(const struct completion *completion)
     }
     pthread_mutex_unlock(&completion_lock);
     if (result == 0)
-        ring_doorbell();
+        ring_completion_doorbell_if_needed();
     else
         fprintf(stderr, TAG ": completion ring unusable (%d) op=%u ticket=%llu\n", result, completion->op,
                 (unsigned long long)completion->ticket);
@@ -485,15 +521,98 @@ static void resource_forget_map(struct context_resource *item)
     item->map_len = 0U;
 }
 
+struct pool_config {
+    uint64_t gpa;     /* RustOS physical address of the window */
+    uint64_t bytes;
+    uint64_t dvm_gpa; /* DVM physical address of the same bytes */
+    uint32_t node;
+};
+
+static bool pool_virtio;
+static bool pool_sim;
+static int share_fd = -1;
+static struct pool_config pool;
+static uint64_t last_epoch;
+static _Atomic uint32_t pool_enomem_logs;
+
+static unsigned prime_used_count(void);
+
+static uint64_t read_pool_node_free_kib(uint32_t node)
+{
+    char path[96];
+    char line[160];
+    FILE *file;
+    uint64_t free_kib = 0ULL;
+
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/meminfo", node);
+    file = fopen(path, "re");
+    if (file == NULL)
+        return 0ULL;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        unsigned long long val = 0ULL;
+
+        if (sscanf(line, "Node %*u MemFree: %llu kB", &val) == 1) {
+            free_kib = (uint64_t)val;
+            break;
+        }
+    }
+    fclose(file);
+    return free_kib;
+}
+
+static void log_pool_state(const char *tag, uint32_t context_id, int status, uint64_t req_bytes)
+{
+    struct rustos_gpu_share_stats stats;
+    unsigned prime_used = 0U;
+    uint64_t free_kib = 0ULL;
+
+    if (!pool_virtio)
+        return;
+    memset(&stats, 0, sizeof(stats));
+    if (share_fd >= 0)
+        (void)checked_ioctl(share_fd, RUSTOS_GPU_SHARE_IOC_STATS, &stats);
+    prime_used = prime_used_count();
+    free_kib = read_pool_node_free_kib(pool.node);
+    fprintf(stderr,
+            TAG ": pool-diag reason=%s ctx=%u status=%d req=%llu share_live=%llu share_pages=%llu "
+                "share_att=%llu share_rel=%llu share_ref=%llu outside=%llu prime_used=%u n%u_free_kib=%llu\n",
+            tag, context_id, status, (unsigned long long)req_bytes,
+            (unsigned long long)stats.live_shares, (unsigned long long)stats.live_pages,
+            (unsigned long long)stats.attaches, (unsigned long long)stats.releases,
+            (unsigned long long)stats.refused_attaches, (unsigned long long)stats.pages_outside_window,
+            prime_used, pool.node, (unsigned long long)free_kib);
+}
+
 static void context_close_locked(struct context *context)
 {
-    fprintf(stderr, TAG ": context %u closed execbuffers=%llu resources=%llu\n", context->id,
-            (unsigned long long)context->execbuffers, (unsigned long long)context->resources);
+    if (pool_virtio && context->resources > 0ULL) {
+        struct rustos_gpu_share_stats stats;
+
+        memset(&stats, 0, sizeof(stats));
+        if (share_fd >= 0)
+            (void)checked_ioctl(share_fd, RUSTOS_GPU_SHARE_IOC_STATS, &stats);
+        fprintf(stderr,
+                TAG ": context %u closed execbuffers=%llu resources=%llu "
+                    "share_live=%llu share_pages=%llu prime_used=%u n%u_free_kib=%llu\n",
+                context->id, (unsigned long long)context->execbuffers,
+                (unsigned long long)context->resources,
+                (unsigned long long)stats.live_shares, (unsigned long long)stats.live_pages,
+                prime_used_count(), pool.node, (unsigned long long)read_pool_node_free_kib(pool.node));
+    } else {
+        fprintf(stderr, TAG ": context %u closed execbuffers=%llu resources=%llu\n", context->id,
+                (unsigned long long)context->execbuffers, (unsigned long long)context->resources);
+    }
     for (size_t i = 0; i < context->res_count; ++i)
         resource_forget_map(&context->res_table[i]);
     if (context->ctx_ring_base != NULL) {
+        const unsigned idx = (unsigned)(context - contexts);
         __atomic_store_n((uint32_t *)(void *)(context->ctx_ring_base + RUSTOS_GPU_RPC_CTX_HDR_STATE),
                          RUSTOS_GPU_RPC_CTX_RING_STATE_REVOKED, __ATOMIC_RELEASE);
+        context->ctx_ring_base = NULL;
+        if (idx < MAX_CONTEXTS)
+            __atomic_fetch_and(&active_ctx_ring_mask, ~(1ULL << idx), __ATOMIC_RELEASE);
+        if (active_ctx_rings > 0U)
+            __atomic_fetch_sub(&active_ctx_rings, 1U, __ATOMIC_RELEASE);
     }
     free(context->share_extents);
     close(context->fd);
@@ -614,6 +733,37 @@ static int prime_release_id(uint64_t export_id, uint64_t expected_generation)
     }
     pthread_mutex_unlock(&prime_lock);
     return 0;
+}
+
+static int prime_check_alive(uint64_t export_id, uint64_t expected_generation)
+{
+    int result = -ENOENT;
+
+    pthread_mutex_lock(&prime_lock);
+    if (expected_generation != current_generation) {
+        pthread_mutex_unlock(&prime_lock);
+        return -ESTALE;
+    }
+    for (unsigned i = 0; i < MAX_PRIME_EXPORTS; ++i) {
+        if (prime_exports[i].used && prime_exports[i].export_id == export_id) {
+            result = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&prime_lock);
+    return result;
+}
+
+static unsigned prime_used_count(void)
+{
+    unsigned used = 0U;
+
+    pthread_mutex_lock(&prime_lock);
+    for (unsigned i = 0; i < MAX_PRIME_EXPORTS; ++i)
+        if (prime_exports[i].used)
+            used++;
+    pthread_mutex_unlock(&prime_lock);
+    return used;
 }
 
 static int prime_dup_fd(uint64_t export_id, uint64_t expected_generation, struct prime_export *meta_out, int *fd_out)
@@ -764,7 +914,11 @@ static void *prime_server_thread(void *argument)
             }
             struct prime_export meta = { 0 };
             int dup_fd = -1;
-            const int status = prime_dup_fd(req[1], req[0], &meta, &dup_fd);
+            const bool check_alive = (req[0] & PRIME_REQ_FLAG_CHECK_ALIVE) != 0ULL;
+            const uint64_t req_gen = req[0] & ~PRIME_REQ_FLAG_CHECK_ALIVE;
+            const int status = check_alive
+                                   ? prime_check_alive(req[1], req_gen)
+                                   : prime_dup_fd(req[1], req_gen, &meta, &dup_fd);
             const int send_ok = prime_send_reply(clients[i], status, meta.size_bytes, dup_fd);
 
             if (dup_fd >= 0)
@@ -1264,13 +1418,6 @@ _Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_SIM_NR_CACHE_INFO, st
                "CACHE_INFO request code");
 _Static_assert(sizeof(struct rustos_gpu_share_extent) == RUSTOS_GPU_POOL_EXTENT_BYTES, "extent record");
 
-struct pool_config {
-    uint64_t gpa;     /* RustOS physical address of the window */
-    uint64_t bytes;
-    uint64_t dvm_gpa; /* DVM physical address of the same bytes */
-    uint32_t node;
-};
-
 #define POOL_CMDLINE_KEY "rustos_gpu_pool_window="
 #define POOL_VIRTIO_CMDLINE_KEY "rustos_gpu_pool_virtio=1"
 #ifndef MPOL_DEFAULT
@@ -1287,11 +1434,6 @@ struct pool_config {
 #define SIM_IDENTITY_DEVICE 0x1ff0U
 
 static bool pool_mode;
-static bool pool_virtio;
-static bool pool_sim;
-static int share_fd = -1;
-static struct pool_config pool;
-static uint64_t last_epoch;
 
 static bool pool_active(void)
 {
@@ -2240,6 +2382,12 @@ static int op_ctx_ring_attach(struct context *context, const struct request *req
                      RUSTOS_GPU_RPC_CTX_RING_STATE_ACTIVE, __ATOMIC_RELEASE);
     context->ctx_ring_slot = (uint32_t)slot;
     context->ctx_ring_base = ring_base;
+    {
+        const unsigned idx = (unsigned)(context - contexts);
+        if (idx < MAX_CONTEXTS)
+            __atomic_fetch_or(&active_ctx_ring_mask, (1ULL << idx), __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_add(&active_ctx_rings, 1U, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&context->cmp_lock);
     pthread_mutex_unlock(&context_lock);
     results[0] = offset;
@@ -2254,10 +2402,15 @@ static int op_ctx_ring_detach(struct context *context, const struct request *req
     pthread_mutex_lock(&context_lock);
     pthread_mutex_lock(&context->cmp_lock);
     if (context->ctx_ring_base != NULL && context->ctx_ring_slot == (uint32_t)request->args[0]) {
+        const unsigned idx = (unsigned)(context - contexts);
         __atomic_store_n((uint32_t *)(void *)(context->ctx_ring_base + RUSTOS_GPU_RPC_CTX_HDR_STATE),
                          RUSTOS_GPU_RPC_CTX_RING_STATE_REVOKED, __ATOMIC_RELEASE);
         context->ctx_ring_base = NULL;
         context->ctx_ring_slot = 0U;
+        if (idx < MAX_CONTEXTS)
+            __atomic_fetch_and(&active_ctx_ring_mask, ~(1ULL << idx), __ATOMIC_RELEASE);
+        if (active_ctx_rings > 0U)
+            __atomic_fetch_sub(&active_ctx_rings, 1U, __ATOMIC_RELEASE);
         status = 0;
     }
     pthread_mutex_unlock(&context->cmp_lock);
@@ -2439,7 +2592,7 @@ static void execute(const struct request *request, bool parallel_copy)
         memcpy(rsp + 16, &cmp_status, sizeof(cmp_status));
         put32(rsp, 20, result == 0 ? out_len : 0U);
         if (ctx_ring_post_completion(context, NULL, rsp))
-            ring_doorbell();
+            ring_completion_doorbell_if_needed();
         context_release(context);
         return;
     }
@@ -2540,6 +2693,8 @@ static void execute(const struct request *request, bool parallel_copy)
                 } else {
                     result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create);
                     (void)set_thread_pool_mempolicy(false);
+                    if (result == -ENOMEM && atomic_fetch_add(&pool_enomem_logs, 1U) < 8U)
+                        log_pool_state("resource-create-enomem", context->id, result, create.size);
                 }
             } else {
                 result = checked_ioctl(context->fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, &create);
@@ -2913,6 +3068,7 @@ static struct job take_job_locked(unsigned queue_offset)
 }
 
 static unsigned job_count_hint;
+static unsigned workers_active;
 
 static void enqueue(const struct request *request)
 {
@@ -2956,6 +3112,10 @@ static void *worker_thread(void *argument)
             for (unsigned i = 0; i < job_count; ++i) {
                 if (job_runnable_locked(i)) {
                     picked = take_job_locked(i);
+                    /* Publish workers_active BEFORE lowering job_count_hint so
+                     * main's lock-free inline fast check never misses an active
+                     * worker on the same context. */
+                    __atomic_store_n(&workers_active, workers_active + 1U, __ATOMIC_RELEASE);
                     __atomic_store_n(&job_count_hint, job_count, __ATOMIC_RELEASE);
                     active_jobs[worker_slot] = (struct active_job){
                         .used = true,
@@ -2976,13 +3136,20 @@ static void *worker_thread(void *argument)
             if (worker_slot == 0U && job_count == 0U && spin_until_ns != 0ULL &&
                 now_ns() < spin_until_ns && !stop_requested) {
                 pthread_mutex_unlock(&job_lock);
-                while (now_ns() < spin_until_ns && !__atomic_load_n(&stop_requested, __ATOMIC_ACQUIRE) &&
+                unsigned spin_iter = 0U;
+                uint64_t t_now = 0ULL;
+                while (!__atomic_load_n(&stop_requested, __ATOMIC_ACQUIRE) &&
                        __atomic_load_n(&job_count_hint, __ATOMIC_ACQUIRE) == 0U) {
-                    for (unsigned k = 0; k < 32U; ++k)
+                    for (unsigned k = 0; k < 4U; ++k)
                         cpu_relax();
+                    if ((++spin_iter & 7U) == 0U) {
+                        t_now = now_ns();
+                        if (t_now >= spin_until_ns)
+                            break;
+                    }
                 }
                 pthread_mutex_lock(&job_lock);
-                if (job_count == 0U && now_ns() >= spin_until_ns)
+                if (job_count == 0U && (t_now >= spin_until_ns || now_ns() >= spin_until_ns))
                     spin_until_ns = 0ULL;
                 continue;
             }
@@ -2999,6 +3166,7 @@ static void *worker_thread(void *argument)
 
         pthread_mutex_lock(&job_lock);
         active_jobs[worker_slot].used = false;
+        __atomic_store_n(&workers_active, workers_active - 1U, __ATOMIC_RELEASE);
         /* Only wake peers when multiple jobs remain; a single waiting job is
          * inspected directly at the top of this loop with zero futex wake. */
         if (job_count > 1U)
@@ -3059,6 +3227,15 @@ static bool try_execute_inline(const struct request *request)
     if (!inline_can_run_op(request))
         return false;
 
+    /* Main thread is the sole caller of enqueue() and try_execute_inline():
+     * if no job is queued and no worker is active, no worker can touch any
+     * context until this function returns. */
+    if (__atomic_load_n(&job_count_hint, __ATOMIC_ACQUIRE) == 0U &&
+        __atomic_load_n(&workers_active, __ATOMIC_ACQUIRE) == 0U) {
+        execute(request, false);
+        return true;
+    }
+
     const uint32_t ctx = request->context;
     bool busy = false;
 
@@ -3103,9 +3280,9 @@ static bool try_execute_inline(const struct request *request)
 }
 
 /* Returns false on a protocol violation that makes the ring untrustworthy. */
-static bool drain_requests(unsigned *drained_out)
+static bool drain_requests(uint64_t *consumer_cache, unsigned *drained_out)
 {
-    uint64_t consumer = load64(OFF_REQ_CONSUMER);
+    uint64_t consumer = *consumer_cache;
     const uint64_t producer = load64(OFF_REQ_PRODUCER);
     unsigned drained = 0U;
 
@@ -3122,7 +3299,7 @@ static bool drain_requests(unsigned *drained_out)
             else {
                 consumer++;
                 drained++;
-                store64(OFF_REQ_CONSUMER, consumer);
+                store64_wb(OFF_REQ_CONSUMER, consumer);
                 continue;
             }
         } else {
@@ -3136,10 +3313,11 @@ static bool drain_requests(unsigned *drained_out)
         consumer++;
         drained++;
         if ((drained & 15U) == 0U)
-            store64(OFF_REQ_CONSUMER, consumer);
+            store64_wb(OFF_REQ_CONSUMER, consumer);
     }
     if (drained != 0U && (drained & 15U) != 0U)
-        store64(OFF_REQ_CONSUMER, consumer);
+        store64_wb(OFF_REQ_CONSUMER, consumer);
+    *consumer_cache = consumer;
     if (drained_out != NULL)
         *drained_out = drained;
     return true;
@@ -3147,6 +3325,10 @@ static bool drain_requests(unsigned *drained_out)
 
 static bool ctx_has_nonwait_job(uint32_t ctx)
 {
+    if (__atomic_load_n(&job_count_hint, __ATOMIC_ACQUIRE) == 0U &&
+        __atomic_load_n(&workers_active, __ATOMIC_ACQUIRE) == 0U)
+        return false;
+
     bool busy = false;
 
     pthread_mutex_lock(&job_lock);
@@ -3191,12 +3373,15 @@ static bool ctx_cmd_needs_worker(uint32_t cmd)
 static unsigned drain_ctx_rings(bool set_suppressed)
 {
     unsigned total = 0U;
+    uint64_t mask = __atomic_load_n(&active_ctx_ring_mask, __ATOMIC_ACQUIRE);
 
-    for (unsigned i = 0; i < MAX_CONTEXTS; ++i) {
+    while (mask != 0ULL) {
+        const unsigned i = (unsigned)__builtin_ctzll(mask);
         struct context *ctx = NULL;
         uint8_t *ring_base = NULL;
         uint32_t ctx_id = 0U;
 
+        mask &= mask - 1ULL;
         pthread_mutex_lock(&context_lock);
         if (contexts[i].used && !contexts[i].dying && contexts[i].ctx_ring_base != NULL) {
             ctx = &contexts[i];
@@ -3208,10 +3393,14 @@ static unsigned drain_ctx_rings(bool set_suppressed)
         if (ctx == NULL)
             continue;
 
-        if (set_suppressed)
-            __atomic_store_n((uint32_t *)(void *)(ring_base + RUSTOS_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED),
-                             1U, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (set_suppressed) {
+            if (__atomic_load_n((uint32_t *)(void *)(ring_base + RUSTOS_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED),
+                                __ATOMIC_RELAXED) != 1U) {
+                __atomic_store_n((uint32_t *)(void *)(ring_base + RUSTOS_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED),
+                                 1U, __ATOMIC_RELEASE);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            }
+        }
 
         uint64_t req_consumer = __atomic_load_n(
             (uint64_t *)(void *)(ring_base + RUSTOS_GPU_RPC_CTX_HDR_REQ_CONSUMER), __ATOMIC_ACQUIRE);
@@ -3225,6 +3414,9 @@ static unsigned drain_ctx_rings(bool set_suppressed)
                                  RUSTOS_GPU_RPC_CTX_RING_STATE_REVOKED, __ATOMIC_RELEASE);
                 ctx->ctx_ring_base = NULL;
                 ctx->ctx_ring_slot = 0U;
+                __atomic_fetch_and(&active_ctx_ring_mask, ~(1ULL << i), __ATOMIC_RELEASE);
+                if (active_ctx_rings > 0U)
+                    __atomic_fetch_sub(&active_ctx_rings, 1U, __ATOMIC_RELEASE);
             }
             pthread_mutex_unlock(&ctx->cmp_lock);
             pthread_mutex_unlock(&context_lock);
@@ -3299,11 +3491,10 @@ static unsigned drain_ctx_rings(bool set_suppressed)
                 posted++;
         }
         if (drained != 0U) {
-            store_fence();
             __atomic_store_n((uint64_t *)(void *)(ring_base + RUSTOS_GPU_RPC_CTX_HDR_REQ_CONSUMER),
                              req_consumer, __ATOMIC_RELEASE);
             if (posted != 0U)
-                ring_doorbell();
+                ring_completion_doorbell_if_needed();
             total += drained;
         }
         context_release(ctx);
@@ -3313,8 +3504,15 @@ static unsigned drain_ctx_rings(bool set_suppressed)
 
 static void set_all_ctx_ring_suppressed(uint32_t value)
 {
+    uint64_t mask = __atomic_load_n(&active_ctx_ring_mask, __ATOMIC_ACQUIRE);
+
+    if (mask == 0ULL)
+        return;
     pthread_mutex_lock(&context_lock);
-    for (unsigned i = 0; i < MAX_CONTEXTS; ++i) {
+    mask = active_ctx_ring_mask;
+    while (mask != 0ULL) {
+        const unsigned i = (unsigned)__builtin_ctzll(mask);
+        mask &= mask - 1ULL;
         if (contexts[i].used && !contexts[i].dying && contexts[i].ctx_ring_base != NULL)
             __atomic_store_n(
                 (uint32_t *)(void *)(contexts[i].ctx_ring_base + RUSTOS_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED),
@@ -3554,6 +3752,9 @@ int main(void)
      * burning CPU while idle. */
     const uint64_t idle_poll_ns = 150000ULL;
     uint64_t poll_until_ns = 0ULL;
+    uint64_t req_consumer_cache = load64(OFF_REQ_CONSUMER);
+    unsigned idle_spin_iter = 0U;
+    bool req_suppressed = false;
 
     while (!stop_requested) {
         struct pollfd poll_fd = { .fd = uio_fd, .events = POLLIN };
@@ -3571,29 +3772,43 @@ int main(void)
         if (restart_requested)
             break;
 #endif
-        if (!drain_requests(&drained)) {
+        if (!req_suppressed) {
+            set_req_doorbell_suppressed(&req_suppressed, 1U);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        if (!drain_requests(&req_consumer_cache, &drained)) {
             fprintf(stderr, TAG ": request ring cursors violate the protocol; stopping\n");
             break;
         }
-        if (pool_mode)
-            drained += drain_ctx_rings(poll_until_ns != 0U);
+        if (pool_mode && __atomic_load_n(&active_ctx_ring_mask, __ATOMIC_ACQUIRE) != 0ULL)
+            drained += drain_ctx_rings(true);
+        if (drained > 0U) {
+            poll_until_ns = now_ns() + idle_poll_ns;
+            idle_spin_iter = 0U;
+            continue;
+        }
+        if (poll_until_ns != 0U) {
+            if ((++idle_spin_iter & 7U) != 0U || now_ns() < poll_until_ns) {
+                for (unsigned i = 0; i < 4U; ++i)
+                    cpu_relax();
+                continue;
+            }
+        }
+        poll_until_ns = 0U;
+        idle_spin_iter = 0U;
+        set_req_doorbell_suppressed(&req_suppressed, 0U);
+        if (pool_mode && __atomic_load_n(&active_ctx_ring_mask, __ATOMIC_ACQUIRE) != 0ULL)
+            set_all_ctx_ring_suppressed(0U);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!drain_requests(&req_consumer_cache, &drained)) {
+            fprintf(stderr, TAG ": request ring cursors violate the protocol; stopping\n");
+            break;
+        }
+        if (pool_mode && __atomic_load_n(&active_ctx_ring_mask, __ATOMIC_ACQUIRE) != 0ULL)
+            drained += drain_ctx_rings(false);
         if (drained > 0U) {
             poll_until_ns = now_ns() + idle_poll_ns;
             continue;
-        }
-        if (poll_until_ns != 0U && now_ns() < poll_until_ns) {
-            for (unsigned i = 0; i < 64U; ++i)
-                cpu_relax();
-            continue;
-        }
-        poll_until_ns = 0U;
-        if (pool_mode) {
-            set_all_ctx_ring_suppressed(0U);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            if (drain_ctx_rings(false) > 0U) {
-                poll_until_ns = now_ns() + idle_poll_ns;
-                continue;
-            }
         }
         /* A coalesced or lost doorbell must only add latency, never wedge. */
         if (poll(&poll_fd, 1, 50) > 0 && (poll_fd.revents & POLLIN)) {

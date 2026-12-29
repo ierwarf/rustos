@@ -119,6 +119,17 @@ fn fork_failure_detail(error: u64, free_bytes: u64) -> u64 {
     (error & 0xff) | ((free_bytes / rustos_user_abi::pager::PAGER_PAGE_BYTES) << 8)
 }
 
+/// Upper bounds for an inline `PROC_FORK_FLAG_NONBLOCKING` fork on `syscalld`'s
+/// receive loop. Larger address spaces immediately return `WOULD_BLOCK` so the
+/// caller offloads them to a detached executor thread without stalling IPC.
+const INLINE_NONBLOCKING_MAX_REGIONS: usize = 64;
+const INLINE_NONBLOCKING_MAX_COW_PAGES: usize = 1024;
+
+fn inline_nonblocking_fork_allowed(region_count: usize, cow_pages: usize) -> bool {
+    region_count <= INLINE_NONBLOCKING_MAX_REGIONS
+        && cow_pages <= INLINE_NONBLOCKING_MAX_COW_PAGES
+}
+
 pub(super) fn syscall_linux_rustos_proc_fork_broker(args_ptr: u64) -> u64 {
     if !current_process_can_policy() {
         return linux_errno(LINUX_EPERM);
@@ -411,6 +422,7 @@ fn spawn_cow_fork_child(
                         crate::memory::paging::AddressSpaceError::ForkMetadataAllocation
                     })?;
                 let mut cow_ranges_sorted = true;
+                let mut total_cow_pages = 0_usize;
                 for region in regions {
                     if fork_shares_region_copy_on_write(region) {
                         let bytes = region
@@ -422,6 +434,7 @@ fn spawn_cow_fork_child(
                                 .map_err(|_| {
                                     crate::memory::paging::AddressSpaceError::AddressOverflow
                                 })?;
+                        total_cow_pages = total_cow_pages.saturating_add(page_count);
                         if let Some(prev) = cow_ranges.last()
                             && prev.start.as_u64() > region.start
                         {
@@ -432,6 +445,9 @@ fn spawn_cow_fork_child(
                             page_count,
                         });
                     }
+                }
+                if nonblocking && !inline_nonblocking_fork_allowed(regions.len(), total_cow_pages) {
+                    return Ok(None);
                 }
                 if !cow_ranges_sorted {
                     cow_ranges.sort_unstable_by_key(|region| region.start.as_u64());
@@ -456,24 +472,31 @@ fn spawn_cow_fork_child(
                     })?;
                 inherited_regions.extend_from_slice(regions);
                 let pins = multitask::FileVmaPins::capture(regions.iter());
-                Ok::<_, crate::memory::paging::AddressSpaceError>((
+                Ok::<_, crate::memory::paging::AddressSpaceError>(Some((
                     address_space,
                     inherited_regions,
                     pins,
-                ))
+                )))
             },
             |parent, snapshot| {
-                let (address_space, inherited_regions, pins) = snapshot?;
+                let Some((address_space, inherited_regions, pins)) = snapshot? else {
+                    return Ok(None);
+                };
                 let mut child_state = parent.fork_clone(address_space, None);
                 child_state.inherit_linux_posix_group_from_parent(args.source_pid);
                 parent.begin_fork_handle_pin();
-                Ok::<_, crate::memory::paging::AddressSpaceError>((
+                Ok::<_, crate::memory::paging::AddressSpaceError>(Some((
                     child_state,
                     inherited_regions,
                     pins,
-                ))
+                )))
             },
         );
+        if matches!(&attempt, Ok(Ok(None))) {
+            drop(preallocated_space);
+            let _ = multitask::cancel_process_spawn(spawn_reservation);
+            return Err(fork_would_block());
+        }
         // No fork locks or reference to the failed child are held here.
         // Replenish alias metadata separately from physical frames; neither a
         // kernel heap failure nor a hard charge refusal benefits from blind retry.
@@ -537,8 +560,17 @@ fn spawn_cow_fork_child(
         break attempt;
     };
     drop(preallocated_space);
+    let unpacked = match forked {
+        Ok(Ok(Some(value))) => Ok(Ok(value)),
+        Ok(Ok(None)) => {
+            let _ = multitask::cancel_process_spawn(spawn_reservation);
+            return Err(fork_would_block());
+        }
+        Ok(Err(err)) => Ok(Err(err)),
+        Err(err) => Err(err),
+    };
     let (child_state, inherited_regions, _file_pins) =
-        unpack_fork_parent_result(forked, spawn_reservation)?;
+        unpack_fork_parent_result(unpacked, spawn_reservation)?;
     let fork_pin = ForkHandlePinGuard::new(args.source_pid);
     #[cfg(rustos_lifecycle_trace)]
     {
@@ -1075,4 +1107,29 @@ fn fork_stage_failed(stage: u64, errno: i64, detail: u64) -> u64 {
         );
     }
     linux_errno(errno)
+}
+
+#[cfg(test)]
+mod inline_fork_tests {
+    use super::{
+        inline_nonblocking_fork_allowed, INLINE_NONBLOCKING_MAX_COW_PAGES,
+        INLINE_NONBLOCKING_MAX_REGIONS,
+    };
+
+    #[test]
+    fn inline_nonblocking_fork_bounds_regions_and_cow_pages() {
+        assert!(inline_nonblocking_fork_allowed(0, 0));
+        assert!(inline_nonblocking_fork_allowed(
+            INLINE_NONBLOCKING_MAX_REGIONS,
+            INLINE_NONBLOCKING_MAX_COW_PAGES,
+        ));
+        assert!(!inline_nonblocking_fork_allowed(
+            INLINE_NONBLOCKING_MAX_REGIONS + 1,
+            INLINE_NONBLOCKING_MAX_COW_PAGES,
+        ));
+        assert!(!inline_nonblocking_fork_allowed(
+            INLINE_NONBLOCKING_MAX_REGIONS,
+            INLINE_NONBLOCKING_MAX_COW_PAGES + 1,
+        ));
+    }
 }

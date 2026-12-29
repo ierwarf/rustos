@@ -39,7 +39,7 @@
 //!   `WB`/`WC` cache attribute into `pool_lease` and `kernel-mm`.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc::{self, CtxInlineIoctl, CtxRing, GpuRpcError};
@@ -145,6 +145,10 @@ pub(crate) struct RenderFile {
         RingState,
         { nucleus_core::util::lockdep::LockClass::CompatGpuRenderProfile as u8 },
     >,
+    /// Lock-free completion-producer pointer and drain sequence so polling
+    /// spins avoid `self.ring.lock()` until a completion actually arrives.
+    cmp_prod_ptr: AtomicPtr<u64>,
+    ctx_drain_seq: AtomicU64,
 }
 
 impl RenderFile {
@@ -166,6 +170,8 @@ impl RenderFile {
                 ring: None,
                 replies: BTreeMap::new(),
             }),
+            cmp_prod_ptr: AtomicPtr::new(core::ptr::null_mut()),
+            ctx_drain_seq: AtomicU64::new(0),
         }
     }
 }
@@ -397,10 +403,12 @@ impl RenderFile {
                         reply.results[1],
                     )
                 {
+                    let ptr = ctx_ring.cmp_producer_ptr().cast_mut();
                     let mut ring_state = self.ring.lock();
                     ring_state.replies.clear();
                     ring_state.ring = Some(ctx_ring);
-                } else if reply.results[0] == 0 {
+                    self.cmp_prod_ptr.store(ptr, Ordering::Release);
+                } else {
                     gpu_rpc::release_ctx_ring_slot(slot);
                 }
             }
@@ -434,7 +442,12 @@ impl RenderFile {
             }
         });
         match drained {
-            Ok(_) => Ok(found),
+            Ok(n) => {
+                if n != 0 {
+                    self.ctx_drain_seq.fetch_add(1, Ordering::Release);
+                }
+                Ok(found)
+            }
             Err(error) => {
                 drop(ring_state);
                 match error {
@@ -512,25 +525,40 @@ impl RenderFile {
         let poll_start = crate::arch::rtc::monotonic_nanos();
         let deadline_ns = poll_start.saturating_add(30_000_000_000);
         let poll_deadline_ns = poll_start.saturating_add(gpu_rpc::rpc_poll_budget_ns());
+        let cmp_ptr = self.cmp_prod_ptr.load(Ordering::Acquire);
+        let load_cmp_prod = || -> Option<u64> {
+            (!cmp_ptr.is_null()).then(|| {
+                // SAFETY: permanent aperture mapping; cursor is 8-aligned.
+                unsafe { core::sync::atomic::AtomicU64::from_ptr(cmp_ptr).load(Ordering::Acquire) }
+            })
+        };
+        let mut last_prod = load_cmp_prod();
+        let mut last_drain = self.ctx_drain_seq.load(Ordering::Acquire);
         let reply = {
             let mut got = self.take_reply_from_ctx_ring(ticket)?;
             if got.is_none() {
                 let mut spin_iter = 0u32;
                 let mut now_ns = poll_start;
                 while now_ns < poll_deadline_ns {
-                    for _ in 0..16 {
+                    for _ in 0..4 {
                         core::hint::spin_loop();
                     }
-                    got = self.take_reply_from_ctx_ring(ticket)?;
                     spin_iter = spin_iter.wrapping_add(1);
-                    if got.is_some() {
-                        if spin_iter & 7 != 0 {
-                            now_ns = crate::arch::rtc::monotonic_nanos();
+                    let cur_prod = load_cmp_prod();
+                    let cur_drain = self.ctx_drain_seq.load(Ordering::Acquire);
+                    if cur_prod != last_prod || cur_drain != last_drain || cur_prod.is_none() {
+                        got = self.take_reply_from_ctx_ring(ticket)?;
+                        if got.is_some() {
+                            if spin_iter & 3 != 0 {
+                                now_ns = crate::arch::rtc::monotonic_nanos();
+                            }
+                            gpu_rpc::record_rpc_poll_hit(now_ns.saturating_sub(poll_start));
+                            break;
                         }
-                        gpu_rpc::record_rpc_poll_hit(now_ns.saturating_sub(poll_start));
-                        break;
+                        last_prod = cur_prod;
+                        last_drain = self.ctx_drain_seq.load(Ordering::Acquire);
                     }
-                    if spin_iter & 7 == 0 {
+                    if spin_iter & 3 == 0 {
                         now_ns = crate::arch::rtc::monotonic_nanos();
                     }
                 }
@@ -1055,7 +1083,10 @@ pub(crate) fn pump_wait() {
 
 fn pump_once() {
     let generation = if gpu_rpc::pool_ready() { gpu_rpc::generation().unwrap_or(0) } else { 0 };
-    if generation == 0 && !gpu_rpc::has_pending_pool_releases() {
+    if generation == 0
+        && !gpu_rpc::has_pending_pool_releases()
+        && !gpu_rpc::has_pending_prime_releases()
+    {
         return;
     }
     if generation != 0
@@ -1101,6 +1132,7 @@ fn pump_once() {
         }
     }
     gpu_rpc::flush_pool_releases();
+    gpu_rpc::flush_prime_releases();
 }
 
 #[cfg(test)]

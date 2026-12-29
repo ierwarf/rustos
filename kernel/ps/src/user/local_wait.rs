@@ -37,6 +37,9 @@ pub struct LocalReadiness {
     pub in_generation: u64,
     /// Edge generation for `EPOLLOUT` watchers.
     pub out_generation: u64,
+    /// True only while a dynamic `sync_file` fence is still pending, telling
+    /// `poll`/`epoll_wait` to arm a GPU RPC fence IRQ waiter.
+    pub pending_fence: bool,
 }
 
 impl LocalReadiness {
@@ -47,7 +50,14 @@ impl LocalReadiness {
             generation,
             in_generation: generation,
             out_generation: generation,
+            pending_fence: false,
         }
+    }
+
+    /// Marks this readiness snapshot as backed by a still-pending dynamic fence.
+    pub const fn with_pending_fence(mut self) -> Self {
+        self.pending_fence = true;
+        self
     }
 
     /// The generation an interest in `wanted` provider bits compares for edge

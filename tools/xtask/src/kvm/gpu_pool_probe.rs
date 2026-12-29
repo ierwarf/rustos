@@ -23,12 +23,15 @@ const GPU_POOL_PROBE_CONTRACT_HEAD: &str = "contract=rustos-gpupool-probe-v1\n";
 const GPU_POOL_PROBE_TAG: &str = "GPUPOOL_PROBE ";
 const GPU_POOL_PROBE_PHASES: [&str; 8] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8"];
 
-/// Pool geometry of the lane. The default follows the design (256 MiB). The
-/// minimum keeps the probe's own scaling meaningful (its large cases are
-/// fractions of the pool); the maximum bounds host tmpfs use.
-const GPU_POOL_DEFAULT_MIB: u64 = 256;
+/// Pool sizing bounds. Default sizing follows a commercial iGPU heuristic
+/// (50% of `min(RustOS RAM, DVM RAM)`, clamped to `512..=2048 MiB` and bounded
+/// by the DVM 3 GiB low-RAM ceiling when the fixed 4 GiB display aperture is
+/// active plus half of free host tmpfs space). Explicit `--gpu-pool-mib` accepts
+/// 2 MiB multiples up to 4 GiB.
 const GPU_POOL_MIN_MIB: u64 = 16;
-const GPU_POOL_MAX_MIB: u64 = 1024;
+const GPU_POOL_MAX_MIB: u64 = 4096;
+const GPU_POOL_AUTO_MIN_MIB: u64 = 512;
+const GPU_POOL_AUTO_MAX_MIB: u64 = 2048;
 /// The DVM NUMA node the pool memory zone becomes. Node 0 is the DVM's RAM.
 const GPU_POOL_DVM_NODE: u32 = 1;
 /// The DVM's sole NUMA node 0 memory zone and the pool zone, as Cloud
@@ -61,6 +64,70 @@ fn gpu_pool_gpa_for(rustos_ram_mib: u64) -> Result<u64> {
 
 fn gpu_pool_probe_contract(pool_bytes: u64) -> Vec<u8> {
     format!("{GPU_POOL_PROBE_CONTRACT_HEAD}pool_bytes={pool_bytes}\n").into_bytes()
+}
+
+fn align_down_2mib(mib: u64) -> u64 {
+    mib & !1
+}
+
+fn available_fs_mib(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let free_bytes = (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)?;
+    Some(free_bytes / GPU_POOL_MIB_BYTES)
+}
+
+fn default_gpu_pool_mib(
+    rustos_ram_mib: u64,
+    dvm_ram_mib: u64,
+    display_enabled: bool,
+    host_tmpfs_free_mib: Option<u64>,
+) -> Result<u64> {
+    let mut target = (rustos_ram_mib.min(dvm_ram_mib) / 2)
+        .clamp(GPU_POOL_AUTO_MIN_MIB, GPU_POOL_AUTO_MAX_MIB);
+    if display_enabled {
+        let ceiling = DVM_DISPLAY_MAX_RAM_MIB.saturating_sub(dvm_ram_mib);
+        target = target.min(ceiling);
+    }
+    if let Some(free_mib) = host_tmpfs_free_mib {
+        target = target.min(free_mib / 2);
+    }
+    target = align_down_2mib(target).min(GPU_POOL_MAX_MIB);
+    if target < GPU_POOL_MIN_MIB {
+        bail!(
+            "insufficient headroom for a GPU pool (rustos={rustos_ram_mib} MiB dvm={dvm_ram_mib} MiB display={display_enabled} tmpfs_free={host_tmpfs_free_mib:?} MiB)"
+        );
+    }
+    Ok(target)
+}
+
+fn resolve_gpu_pool_mib(
+    explicit: Option<u64>,
+    rustos_ram_mib: u64,
+    dvm_ram_mib: u64,
+    display_enabled: bool,
+    host_tmpfs_free_mib: Option<u64>,
+) -> Result<u64> {
+    match explicit {
+        Some(mib) => {
+            let mib = validate_gpu_pool_mib(mib)?;
+            if display_enabled {
+                let ceiling = DVM_DISPLAY_MAX_RAM_MIB.saturating_sub(dvm_ram_mib);
+                if mib > ceiling {
+                    bail!(
+                        "--gpu-pool-mib {mib} exceeds the DVM display low-RAM headroom of {ceiling} MiB (dvm_ram={dvm_ram_mib} MiB, limit={DVM_DISPLAY_MAX_RAM_MIB} MiB)"
+                    );
+                }
+            }
+            Ok(mib)
+        }
+        None => default_gpu_pool_mib(rustos_ram_mib, dvm_ram_mib, display_enabled, host_tmpfs_free_mib),
+    }
 }
 
 fn validate_gpu_pool_mib(mib: u64) -> Result<u64> {
@@ -739,9 +806,18 @@ mod gpu_pool_probe_tests {
     #[test]
     fn pool_geometry_and_vmm_arguments() {
         assert_eq!(validate_gpu_pool_mib(256).unwrap(), 256);
-        for bad in [0, 2, 14, 17, 255, 1026, 4096] {
+        assert_eq!(validate_gpu_pool_mib(4096).unwrap(), 4096);
+        for bad in [0, 2, 14, 17, 255, 4098, 8192] {
             assert!(validate_gpu_pool_mib(bad).is_err(), "{bad}");
         }
+        assert_eq!(default_gpu_pool_mib(2048, 2048, true, Some(15_000)).unwrap(), 1024);
+        assert_eq!(default_gpu_pool_mib(4096, 2048, true, Some(15_000)).unwrap(), 1024);
+        assert_eq!(default_gpu_pool_mib(2048, 1024, true, Some(15_000)).unwrap(), 512);
+        assert_eq!(default_gpu_pool_mib(4096, 4096, false, Some(15_000)).unwrap(), 2048);
+        assert_eq!(default_gpu_pool_mib(2048, 2048, true, Some(512)).unwrap(), 256);
+        assert!(default_gpu_pool_mib(4096, 3072, true, Some(15_000)).is_err());
+        assert!(resolve_gpu_pool_mib(Some(2048), 2048, 2048, true, None).is_err());
+        assert_eq!(resolve_gpu_pool_mib(Some(512), 2048, 2048, true, None).unwrap(), 512);
         // The window continues the pmem region after both existing apertures.
         for ram in [2048, 4096] {
             let gpa = gpu_pool_gpa_for(ram).unwrap();
@@ -854,7 +930,7 @@ mod gpu_pool_probe_tests {
     fn option_admission() {
         let options = parse(&["--gpu-pool-probe"]).unwrap();
         assert!(options.gpu_pool_probe);
-        assert_eq!(options.gpu_pool_mib, Some(GPU_POOL_DEFAULT_MIB));
+        assert_eq!(options.gpu_pool_mib, None);
         // The pool lane rides the gpu-rpc channel and the GUI-DVM topology but
         // is not the virtio-gpu render probe.
         assert!(options.dvm_gpu_rpc && options.gui_dvm_surfaces && options.dvm_block_shmem);
@@ -867,7 +943,7 @@ mod gpu_pool_probe_tests {
         assert_eq!(sized.gpu_pool_mib, Some(64));
         // The size flag is meaningless without the lane, and bounded with it.
         assert!(parse(&["--gpu-pool-mib", "64"]).is_err());
-        for bad in ["8", "15", "2048", "x", ""] {
+        for bad in ["8", "15", "8192", "x", ""] {
             assert!(parse(&["--gpu-pool-probe", "--gpu-pool-mib", bad]).is_err(), "{bad}");
         }
         assert!(parse(&["--gpu-pool-probe", "--gpu-pool-mib"]).is_err());

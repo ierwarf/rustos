@@ -85,7 +85,51 @@ fn read_range(device: PciDevice) -> Option<(u64, u64)> {
     Some((start, bytes))
 }
 
+const MAX_CACHED_PMEM_RANGES: usize = 4;
+
+struct CachedPmemRanges {
+    ranges: [(u64, u64); MAX_CACHED_PMEM_RANGES],
+    len: usize,
+    overflowed: bool,
+}
+
+static CACHED_PMEM_RANGES: spin::Once<CachedPmemRanges> = spin::Once::new();
+
+fn scan_pmem_ranges() -> CachedPmemRanges {
+    let mut cached = CachedPmemRanges {
+        ranges: [(0, 0); MAX_CACHED_PMEM_RANGES],
+        len: 0,
+        overflowed: false,
+    };
+    crate::arch::pci::visit_devices(|device| {
+        if let Some(range) = read_range(device) {
+            if cached.len < MAX_CACHED_PMEM_RANGES {
+                cached.ranges[cached.len] = range;
+                cached.len += 1;
+            } else {
+                cached.overflowed = true;
+            }
+        }
+        false
+    });
+    cached
+}
+
+fn has_exact_range_in(cached: &[(u64, u64)], start: u64, bytes: u64) -> bool {
+    cached.contains(&(start, bytes))
+}
+
 pub(super) fn has_exact_range(start: u64, bytes: u64) -> bool {
+    // virtio-pmem ranges are immutable for the lifetime of the installed device;
+    // cache them once so frequent callers (e.g. render-node open) never remap
+    // BARs and trigger global TLB shootdowns.
+    let cached = CACHED_PMEM_RANGES.call_once(scan_pmem_ranges);
+    if has_exact_range_in(&cached.ranges[..cached.len], start, bytes) {
+        return true;
+    }
+    if !cached.overflowed {
+        return false;
+    }
     let mut found = false;
     crate::arch::pci::visit_devices(|device| {
         found = read_range(device) == Some((start, bytes));
@@ -116,6 +160,8 @@ mod tests {
     #[test]
     fn parses_bounded_aligned_device_config() {
         assert_eq!(parse(&config_space()), Some(ConfigWindow { bar: 4, offset: 0x2000, length: 16 }));
+        assert!(has_exact_range_in(&[(0x2_0000_0000, 0x4000_0000)], 0x2_0000_0000, 0x4000_0000));
+        assert!(!has_exact_range_in(&[(0x2_0000_0000, 0x4000_0000)], 0x2_0000_0000, 0x2000_0000));
     }
 
     #[test]

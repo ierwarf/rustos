@@ -1320,10 +1320,8 @@ pub fn service_deferred_work() -> usize {
     group_exit + materialized_thread + completed_side_effect + reaped_slot + reaped_processes
 }
 
-/// A retired task cannot safely hold a heap allocation across `yield_now()`
-/// because the scheduler never switches back to a retired slot (leaking the
-/// `Fence` `Vec` on every exit). Wake housekeeping and yield with no owned
-/// heap state on the dying stack.
+/// Wakes kernel housekeeping and yields without waiting on the dying stack,
+/// avoiding the `StackFence` wait loop and timer fallback during exit.
 pub(super) fn handoff_retired_task_to_housekeeping() {
     super::kick_housekeeping_executor();
     super::yield_now();

@@ -243,13 +243,14 @@ fn broker_dvm_submit(args: &RustosBlockBrokerArgs, write: bool) -> Result<u64, i
     let (sector, byte_len) =
         checked_dvm_range(args, info.logical_block_size, info.capacity_sectors)?;
     let ticket = if write {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(byte_len)
-            .map_err(|_| LINUX_ENOMEM)?;
-        bytes.resize(byte_len, 0);
-        read_user_bytes_as(args.buffer_ptr, &mut bytes)?;
-        block_api::submit_dvm_write(args.disk, args.expected_generation, sector, &bytes, args.flags & BLOCK_BROKER_FLAG_FUA != 0)
+        block_api::submit_dvm_write_with(
+            args.disk,
+            args.expected_generation,
+            sector,
+            byte_len,
+            args.flags & BLOCK_BROKER_FLAG_FUA != 0,
+            |slot| read_user_bytes_as(args.buffer_ptr, slot),
+        )?
     } else {
         block_api::submit_dvm_read(args.disk, args.expected_generation, sector, u32::try_from(byte_len).map_err(|_| LINUX_EINVAL)?)
     }
@@ -306,42 +307,15 @@ fn broker_dvm_collect(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
             );
         })?;
     }
-    let ready = match block_api::poll_dvm_ready(ticket, byte_len) {
+    let poll = block_api::collect_dvm_with(ticket, byte_len, |filled| {
+        if filled.is_empty() {
+            return Ok(());
+        }
+        write_user_bytes_as(args.buffer_ptr, filled)
+    })?;
+    let poll = match poll {
         Ok(poll) => poll,
         Err(error @ (DvmBlockError::DeviceFault | DvmBlockError::Unsupported)) => {
-            let _ = block_api::finish_dvm(ticket);
-            return Err(dvm_error_to_linux_errno(error));
-        }
-        Err(error) => {
-            nucleus_core::debug::write_debugcon_only_line(
-                b"dvm-block: collect rejected stage=poll",
-            );
-            return Err(dvm_error_to_linux_errno(error));
-        }
-    };
-    match ready {
-        DvmBlockPoll::Pending => return Err(LINUX_EAGAIN),
-        DvmBlockPoll::Completed(0) => {
-            block_api::finish_dvm(ticket)
-                .map_err(dvm_error_to_linux_errno)
-                .inspect_err(|_| {
-                    nucleus_core::debug::write_debugcon_only_line(
-                        b"dvm-block: collect rejected stage=finish",
-                    );
-                })?;
-            return Ok(0);
-        }
-        DvmBlockPoll::Completed(_) => {}
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(byte_len)
-        .map_err(|_| LINUX_ENOMEM)?;
-    bytes.resize(byte_len, 0);
-    let poll = match block_api::poll_dvm(ticket, &mut bytes) {
-        Ok(poll) => poll,
-        Err(error @ (DvmBlockError::DeviceFault | DvmBlockError::Unsupported)) => {
-            let _ = block_api::finish_dvm(ticket);
             return Err(dvm_error_to_linux_errno(error));
         }
         Err(error) => {
@@ -353,25 +327,7 @@ fn broker_dvm_collect(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
     };
     match poll {
         DvmBlockPoll::Pending => Err(LINUX_EAGAIN),
-        DvmBlockPoll::Completed(completed) => {
-            if completed != 0 {
-                // The transport reports the byte count; never let a count
-                // larger than the staging buffer become a ring0 slice panic.
-                let Some(filled) = bytes.get(..completed) else {
-                    let _ = block_api::finish_dvm(ticket);
-                    return Err(LINUX_EIO);
-                };
-                write_user_bytes_as(args.buffer_ptr, filled)?;
-            }
-            block_api::finish_dvm(ticket)
-                .map_err(dvm_error_to_linux_errno)
-                .inspect_err(|_| {
-                    nucleus_core::debug::write_debugcon_only_line(
-                        b"dvm-block: collect rejected stage=finish",
-                    );
-                })?;
-            Ok(completed as u64)
-        }
+        DvmBlockPoll::Completed(completed) => Ok(completed as u64),
     }
 }
 
@@ -473,6 +429,49 @@ fn broker_dvm_wait(args: &RustosBlockBrokerArgs) -> Result<u64, i64> {
         }
     };
     let deadline = crate::arch::rtc::Deadline::after_millis(args.timeout_ms);
+    if ready()? {
+        return Ok(0);
+    }
+    if args.op != BLOCK_BROKER_OP_DVM_WAIT_READY
+        && read_cursor.is_none()
+        && kernel_hal::api::cpu::online_mask().count_ones() > 1
+    {
+        if let Some(mut last_prod) = block_api::dvm_completion_producer_hint() {
+            let poll_start = crate::arch::rtc::monotonic_nanos();
+            let poll_deadline_ns = poll_start.saturating_add(block_api::dvm_poll_budget_ns());
+            let mut now_ns = poll_start;
+            let mut spin_iter = 0u32;
+            let mut hit = false;
+            while now_ns < poll_deadline_ns && !deadline.reached() {
+                for _ in 0..4 {
+                    core::hint::spin_loop();
+                }
+                spin_iter = spin_iter.wrapping_add(1);
+                let Some(prod) = block_api::dvm_completion_producer_hint() else {
+                    break;
+                };
+                if prod != last_prod {
+                    if ready()? {
+                        if spin_iter & 3 != 0 {
+                            now_ns = crate::arch::rtc::monotonic_nanos();
+                        }
+                        block_api::record_dvm_poll_hit(now_ns.saturating_sub(poll_start));
+                        hit = true;
+                        break;
+                    }
+                    last_prod = prod;
+                }
+                if spin_iter & 3 == 0 {
+                    now_ns = crate::arch::rtc::monotonic_nanos();
+                }
+            }
+            if hit {
+                return Ok(0);
+            }
+            block_api::record_dvm_poll_miss();
+        }
+    }
+    let _cmp_armed = block_api::arm_dvm_cmp_sleep();
     loop {
         if ready()? {
             return Ok(0);

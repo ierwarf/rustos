@@ -25,7 +25,7 @@
 use alloc::collections::VecDeque;
 #[cfg(not(test))]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use driver_domain_protocol::{
     DVM_GPU_RPC_CTX_RING_COUNT, DVM_GPU_RPC_CTX_RING_DEPTH, DVM_GPU_RPC_FLAG_CTX_RINGS,
@@ -36,10 +36,12 @@ use driver_domain_protocol::{
     DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET, DvmGpuPoolDescriptor, DVM_GPU_RPC_NO_SLOT,
     DVM_GPU_RPC_OP_EXECBUFFER, DVM_GPU_RPC_OP_FENCE_SIGNAL, DVM_GPU_RPC_OP_PRIME_EXPORT,
     DVM_GPU_RPC_OP_PRIME_RELEASE, DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES,
-    DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET, DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET,
+    DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET, DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET,
+    DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET,
     DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET,
     DVM_GPU_RPC_TRANSPORT_COMPLETION_RING_OFFSET, DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET,
     DVM_GPU_RPC_TRANSPORT_HEADER_BYTES, DVM_GPU_RPC_TRANSPORT_RECORD_BYTES,
+    DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET,
     DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET, DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET,
     DVM_GPU_RPC_TRANSPORT_REQUEST_RING_OFFSET, DVM_GPU_RPC_TRANSPORT_RING_DEPTH,
     DVM_GPU_RPC_TRANSPORT_SLOT_BYTES, DVM_GPU_RPC_TRANSPORT_SLOT_COUNT, DvmGpuRpcCompletion,
@@ -77,7 +79,7 @@ pub(crate) const CALL_TIMEOUT_NANOS: u64 = 30_000_000_000;
 /// Fast RPCs and short fences avoid scheduler block/RTC/HLT round-trips and
 /// 4 ms quantum reschedule tails, while slow waits decay back to `min_ns` and
 /// park immediately.
-const POLL_PAUSE_ITERS: usize = 16;
+const POLL_PAUSE_ITERS: usize = 4;
 const ADAPTIVE_POLL_MIN_NANOS: u64 = 16_000;
 const ADAPTIVE_POLL_INITIAL_NANOS: u64 = 64_000;
 const RPC_POLL_MAX_NANOS: u64 = 180_000;
@@ -186,10 +188,12 @@ struct Doorbell {
 unsafe impl Send for Doorbell {}
 
 impl Doorbell {
-    fn ring(&self) {
-        // ORDERING: the request record and its Release cursor are published
-        // before this posted write; SeqCst orders them ahead of the MMIO.
-        fence(Ordering::SeqCst);
+    fn ring_if_needed(&self, aperture: &Aperture) {
+        if !super::dvm_doorbell::should_ring_after_publish(
+            aperture.word32(DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET),
+        ) {
+            return;
+        }
         // SAFETY: fixed aligned peer/vector register inside the mapped BAR0.
         unsafe { self.registers.add(DOORBELL_REGISTER).cast::<u32>().write_volatile(PEER_1_VECTOR_0.to_le()) };
     }
@@ -240,6 +244,87 @@ static DRAIN_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
 static ACTIVE_FENCES: AtomicUsize = AtomicUsize::new(0);
 static FENCE_WAITERS: FenceWaiters<64> = FenceWaiters::new();
+static FENCE_WAITERS_SATURATED: AtomicU64 = AtomicU64::new(0);
+
+fn record_fence_waiter_saturated() {
+    let total = FENCE_WAITERS_SATURATED.fetch_add(1, Ordering::Relaxed) + 1;
+    if total == 1 || (total.is_power_of_two() && total <= 1024) {
+        nucleus_core::debug::write_debugcon_only_line(
+            alloc::format!("dvm-gpu-rpc: fence waiters saturated total={total}").as_bytes(),
+        );
+    }
+}
+
+const WAIT_SLICE_NANOS: u64 = 20_000_000;
+const SATURATED_WAIT_SLICE_NANOS: u64 = 250_000;
+
+#[inline]
+const fn fence_wait_slice_nanos(armed: bool) -> u64 {
+    if armed {
+        WAIT_SLICE_NANOS
+    } else {
+        SATURATED_WAIT_SLICE_NANOS
+    }
+}
+/// Count of tasks parked in `sleep_slice()` or holding a `FenceWaitGuard`
+/// awaiting a GPU RPC MSI-X interrupt. While zero, RustOS publishes `1` to
+/// `CMP_DOORBELL_SUPPRESSED_OFFSET` so the DVM skips `write(uio_fd)` doorbells
+/// for both control-ring and per-context-ring completions.
+static CMP_SLEEPERS: TrackedSpinLock<u32, { LockClass::DvmGpuRpcCmpSuppress as u8 }> =
+    TrackedSpinLock::new(0);
+
+#[inline]
+fn cmp_suppress_word<'a>() -> Option<&'a AtomicU32> {
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return None;
+    }
+    // SAFETY: permanent aperture mapping; offset is 4-aligned inside header.
+    Some(unsafe {
+        &*base
+            .add(DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET)
+            .cast::<AtomicU32>()
+    })
+}
+
+#[inline]
+fn write_cmp_doorbell_suppressed(value: u32) {
+    if let Some(word) = cmp_suppress_word() {
+        word.store(value, Ordering::Release);
+    }
+}
+
+struct CmpSleepGuard {
+    armed: bool,
+}
+
+impl CmpSleepGuard {
+    const fn empty() -> Self {
+        Self { armed: false }
+    }
+}
+
+fn arm_cmp_sleep() -> CmpSleepGuard {
+    let mut sleepers = CMP_SLEEPERS.lock();
+    super::dvm_doorbell::enter_cmp_sleep(
+        &mut sleepers,
+        cmp_suppress_word(),
+        &IRQ_COUNT,
+        "dvm-gpu-rpc: cmp sleeper overflow",
+    );
+    drop(sleepers);
+    CmpSleepGuard { armed: true }
+}
+
+impl Drop for CmpSleepGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut sleepers = CMP_SLEEPERS.lock();
+        super::dvm_doorbell::exit_cmp_sleep(&mut sleepers, cmp_suppress_word());
+    }
+}
 
 const fn fixed_shared_bar_shape(is_io: bool, prefetchable: bool, size: u64) -> bool {
     !is_io && prefetchable && size == DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES
@@ -380,7 +465,7 @@ impl Inner {
         // cursor the DVM Acquire-loads.
         publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);
         if let Some(doorbell) = &self.doorbell {
-            doorbell.ring();
+            doorbell.ring_if_needed(&self.aperture);
         }
     }
 
@@ -409,7 +494,6 @@ impl Inner {
             };
             self.completion_consumer += 1;
             consumed = true;
-            publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);
             let Some(completion) = DvmGpuRpcCompletion::decode(&record) else {
                 self.dropped_completions += 1;
                 continue;
@@ -417,6 +501,7 @@ impl Inner {
             self.accept(completion, &mut wake);
         }
         if consumed {
+            publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);
             COMPLETION_CONSUMER.store(self.completion_consumer, Ordering::Release);
             DRAIN_SEQ.fetch_add(1, Ordering::Release);
         }
@@ -466,12 +551,26 @@ impl Inner {
             }
         }
         let Some(index) = matched else {
-            if !matches!(
+            if matches!(
                 completion.op,
                 DVM_GPU_RPC_OP_PRIME_RELEASE
                     | DVM_GPU_RPC_OP_BO_UNSHARE
                     | DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION
             ) {
+                if completion.status != 0
+                    && RELEASE_ERROR_LOGS.fetch_add(1, Ordering::Relaxed) < 16
+                {
+                    nucleus_core::debug::write_debugcon_only_line(
+                        alloc::format!(
+                            "dvm-gpu-rpc: release op failed op={} status={} ticket={}",
+                            completion.op,
+                            completion.status,
+                            completion.ticket
+                        )
+                        .as_bytes(),
+                    );
+                }
+            } else {
                 self.dropped_completions += 1;
             }
             return;
@@ -593,6 +692,9 @@ impl Inner {
 
 #[inline]
 fn set_waiter(index: usize, task: u64) {
+    if WAITERS[index].load(Ordering::Relaxed) == task {
+        return;
+    }
     WAITERS[index].store(task, Ordering::Release);
     if task != 0 {
         WAITERS_MASK.fetch_or(1u64 << index, Ordering::Release);
@@ -603,6 +705,9 @@ fn set_waiter(index: usize, task: u64) {
 
 #[inline]
 fn clear_waiter(index: usize) {
+    if WAITERS[index].load(Ordering::Relaxed) == 0 {
+        return;
+    }
     WAITERS[index].store(0, Ordering::Release);
     WAITERS_MASK.fetch_and(!(1u64 << index), Ordering::Release);
 }
@@ -730,6 +835,10 @@ pub(crate) fn try_install() -> bool {
     APERTURE_BASE.store(inner.aperture.base, Ordering::Release);
     COMPLETION_CONSUMER.store(inner.completion_consumer, Ordering::Release);
     DRAIN_SEQ.store(0, Ordering::Release);
+    {
+        let sleepers = CMP_SLEEPERS.lock();
+        write_cmp_doorbell_suppressed(if *sleepers == 0 { 1 } else { 0 });
+    }
     if let Some(doorbell) = &inner.doorbell {
         DOORBELL_REGS.store(doorbell.registers, Ordering::Release);
     }
@@ -880,14 +989,19 @@ fn completion_poll_snapshot() -> (u64, u64) {
 }
 
 #[inline]
-fn completion_poll_changed(expected_generation: u64, last_prod: u64, last_drain: u64) -> bool {
-    if generation() != Some(expected_generation) {
-        return true;
-    }
+fn completion_poll_changed(
+    expected_generation: u64,
+    last_prod: u64,
+    last_drain: u64,
+    check_gen: bool,
+) -> bool {
     if DRAIN_SEQ.load(Ordering::Acquire) != last_drain {
         return true;
     }
-    completion_producer_lockfree().is_none_or(|prod| prod != last_prod)
+    if completion_producer_lockfree().is_none_or(|prod| prod != last_prod) {
+        return true;
+    }
+    check_gen && generation() != Some(expected_generation)
 }
 
 /// Active DVM provider generation once `DVM_READY` is published (`None` when unavailable).
@@ -1076,10 +1190,19 @@ pub(crate) fn detach_ctx_ring(ring: CtxRing) {
 
 /// Short adaptive sleep for per-context SPSC ring waiters with IRQ arm/recheck.
 /// Registers in `FENCE_WAITERS` so `gpu_rpc_interrupt()` wakes immediately when
-/// the DVM posts a completion doorbell instead of sleeping the full 20 ms slice.
+/// the DVM posts a completion doorbell; falls back to a short timer slice when
+/// the 64-slot table is saturated instead of sleeping the full 20 ms slice.
 pub(crate) fn wait_ctx_ring_slice(ready: impl Fn() -> bool) {
-    let _armed = FENCE_WAITERS.arm(crate::multitask::current_task_id().unwrap_or(0));
-    sleep_slice(ready);
+    let task_id = crate::multitask::current_task_id().unwrap_or(0);
+    match FENCE_WAITERS.arm(task_id) {
+        Some(_armed) => sleep_slice(ready),
+        None => {
+            if task_id != 0 {
+                record_fence_waiter_saturated();
+            }
+            sleep_slice_with_timeout(ready, SATURATED_WAIT_SLICE_NANOS);
+        }
+    }
 }
 
 pub(crate) fn pool_descriptor() -> Option<DvmGpuPoolDescriptor> {
@@ -1101,9 +1224,13 @@ fn deadline_after(nanos: u64) -> crate::arch::rtc::Deadline {
 }
 
 fn sleep_slice(ready: impl Fn() -> bool) {
-    const WAIT_SLICE_NANOS: u64 = 20_000_000;
+    sleep_slice_with_timeout(ready, WAIT_SLICE_NANOS);
+}
+
+fn sleep_slice_with_timeout(ready: impl Fn() -> bool, slice_nanos: u64) {
+    let _cmp_armed = arm_cmp_sleep();
     with_irq_recheck(&IRQ_COUNT, ready, |abort, post_arm_abort| {
-        crate::arch::rtc::sleep_nanos_unless_with_post_arm(WAIT_SLICE_NANOS, abort, post_arm_abort);
+        crate::arch::rtc::sleep_nanos_unless_with_post_arm(slice_nanos, abort, post_arm_abort);
     });
 }
 
@@ -1138,8 +1265,15 @@ static PENDING_PRIME_RELEASES: TrackedSpinLock<VecDeque<(u64, u64)>, { LockClass
 /// release queue spinlock when no cross-context PRIME exports await release.
 static PENDING_PRIME_RELEASE_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+static DROPPED_PRIME_RELEASES: AtomicU64 = AtomicU64::new(0);
+static RELEASE_ERROR_LOGS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
-fn flush_prime_releases() {
+pub(crate) fn has_pending_prime_releases() -> bool {
+    PENDING_PRIME_RELEASE_COUNT.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn flush_prime_releases() {
     if PENDING_PRIME_RELEASE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -1217,10 +1351,21 @@ fn enqueue_prime_release_into(
 
 fn queue_prime_release(provider_generation: u64, export_id: u64) {
     let mut queue = PENDING_PRIME_RELEASES.lock();
-    if queue.len() < MAX_PENDING_PRIME_RELEASES {
-        queue.push_back((provider_generation, export_id));
-        PENDING_PRIME_RELEASE_COUNT.store(queue.len(), Ordering::Release);
+    if queue.len() >= MAX_PENDING_PRIME_RELEASES {
+        let dropped = DROPPED_PRIME_RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
+        drop(queue);
+        if dropped <= 16 {
+            nucleus_core::debug::write_debugcon_only_line(
+                alloc::format!(
+                    "dvm-gpu-rpc: dropped PRIME_RELEASE gen={provider_generation} export={export_id} total={dropped}"
+                )
+                .as_bytes(),
+            );
+        }
+        return;
     }
+    queue.push_back((provider_generation, export_id));
+    PENDING_PRIME_RELEASE_COUNT.store(queue.len(), Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1339,7 +1484,13 @@ pub(crate) fn enqueue_pool_release(release: PoolRelease) {
     {
         let mut queue = PENDING_POOL_RELEASES.lock();
         if queue.len() >= MAX_PENDING_POOL_RELEASES {
-            DROPPED_POOL_RELEASES.fetch_add(1, Ordering::Relaxed);
+            let dropped = DROPPED_POOL_RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
+            drop(queue);
+            if dropped <= 16 {
+                nucleus_core::debug::write_debugcon_only_line(
+                    alloc::format!("dvm-gpu-rpc: dropped pool release total={dropped}").as_bytes(),
+                );
+            }
             return;
         }
         queue.push_back(release);
@@ -1561,7 +1712,6 @@ fn submit_with_fill_policy<E>(
         return Err(GpuRpcClosureError::Rpc(GpuRpcError::Invalid));
     }
     let needs_slot = payload_bytes != 0 || response_capacity != 0;
-    let task = crate::multitask::current_task_id().unwrap_or(0);
     let deadline = deadline_after(CALL_TIMEOUT_NANOS);
 
     // Phase 1: reserve pending entry, slot, ticket (and fence credit) under
@@ -1617,7 +1767,6 @@ fn submit_with_fill_policy<E>(
                         fence,
                         completion: None,
                     });
-                    set_waiter(index, task);
                     inner.publish_request(&record);
                     break (index, ticket, slot, active_generation, record, core::ptr::null_mut(), true);
                 } else {
@@ -1677,7 +1826,6 @@ fn submit_with_fill_policy<E>(
                 inner.drain_completions(wake_waiter).map_err(GpuRpcClosureError::Rpc)?;
                 if inner.ring_space() {
                     inner.pending[index].state = PendingState::Waiting;
-                    set_waiter(index, task);
                     inner.publish_request(&record);
                     staging.armed = false;
                     break;
@@ -1780,7 +1928,7 @@ fn try_take_settled<E>(
         .completion
         .take()
         .ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Protocol))?;
-    WAITERS[index].store(0, Ordering::Release);
+    clear_waiter(index);
     if completion.status == 0 && completion.payload_bytes != 0 {
         let bytes = completion.payload_bytes as usize;
         if slot == DVM_GPU_RPC_NO_SLOT || bytes > response_capacity as usize {
@@ -1828,31 +1976,40 @@ pub(crate) fn wait_with_consume_for_generation<E>(
     } else {
         // Bounded adaptive poll before yielding the CPU to `sleep_slice`.
         let poll_start = crate::arch::rtc::monotonic_nanos();
-        let poll_deadline = deadline_after(RPC_POLL.budget_ns());
+        let poll_deadline_ns = poll_start.saturating_add(RPC_POLL.budget_ns());
+        let mut now_ns = poll_start;
+        let mut spin_iter = 0u32;
         let mut polled = None;
-        while !poll_deadline.reached() && !deadline.reached() {
+        while now_ns < poll_deadline_ns && !deadline.reached() {
             for _ in 0..POLL_PAUSE_ITERS {
                 core::hint::spin_loop();
             }
-            if !completion_poll_changed(active_generation, last_prod, last_drain) {
-                continue;
-            }
-            if let Some(mut guard) = STATE.try_lock() {
+            spin_iter = spin_iter.wrapping_add(1);
+            if completion_poll_changed(active_generation, last_prod, last_drain, spin_iter & 15 == 0)
+                && let Some(mut guard) = STATE.try_lock()
+            {
                 let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
                 if let Some(done) =
                     try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
                 {
-                    RPC_POLL.record_hit(crate::arch::rtc::monotonic_nanos().saturating_sub(poll_start));
+                    if spin_iter & 3 != 0 {
+                        now_ns = crate::arch::rtc::monotonic_nanos();
+                    }
+                    RPC_POLL.record_hit(now_ns.saturating_sub(poll_start));
                     polled = Some(done);
                     break;
                 }
                 (last_prod, last_drain) = completion_poll_snapshot();
+            }
+            if spin_iter & 3 == 0 {
+                now_ns = crate::arch::rtc::monotonic_nanos();
             }
         }
         if let Some(done) = polled {
             done
         } else {
             RPC_POLL.record_miss();
+            let task = crate::multitask::current_task_id().unwrap_or(0);
             let result_cell: core::cell::Cell<Option<Result<SettledReply, GpuRpcClosureError<E>>>> =
                 core::cell::Cell::new(None);
             loop {
@@ -1864,6 +2021,7 @@ pub(crate) fn wait_with_consume_for_generation<E>(
                     {
                         break done;
                     }
+                    set_waiter(index, task);
                 }
                 sleep_slice(|| {
                     if let Some(done) = result_cell.take() {
@@ -2029,11 +2187,12 @@ pub(crate) fn fence_irq_epoch() -> u64 {
 /// RAII registration of `task_id` for wakeups on GPU RPC doorbell interrupts.
 pub struct FenceWaitGuard {
     inner: Option<wait::FenceWait<'static, 64>>,
+    _cmp_armed: CmpSleepGuard,
 }
 
 impl FenceWaitGuard {
     pub const fn empty() -> Self {
-        Self { inner: None }
+        Self { inner: None, _cmp_armed: CmpSleepGuard::empty() }
     }
 
     /// True if armed (or empty) and no GPU RPC interrupt arrived since `seen_epoch`.
@@ -2047,8 +2206,13 @@ impl FenceWaitGuard {
 
 pub(crate) fn arm_fence_waiter(task_id: u64) -> (FenceWaitGuard, bool) {
     match FENCE_WAITERS.arm(task_id) {
-        Some(wait) => (FenceWaitGuard { inner: Some(wait) }, false),
-        None => (FenceWaitGuard::empty(), true),
+        Some(wait) => (FenceWaitGuard { inner: Some(wait), _cmp_armed: arm_cmp_sleep() }, false),
+        None => {
+            if task_id != 0 {
+                record_fence_waiter_saturated();
+            }
+            (FenceWaitGuard::empty(), true)
+        }
     }
 }
 
@@ -2065,34 +2229,51 @@ fn fence_wait_inner(
     }
     // Bounded adaptive poll before parking in `sleep_slice`.
     let poll_start = crate::arch::rtc::monotonic_nanos();
-    let poll_deadline = deadline_after(FENCE_POLL.budget_ns());
-    while !poll_deadline.reached() && !deadline.reached() {
+    let poll_deadline_ns = poll_start.saturating_add(FENCE_POLL.budget_ns());
+    let mut now_ns = poll_start;
+    let mut spin_iter = 0u32;
+    while now_ns < poll_deadline_ns && !deadline.reached() {
         for _ in 0..POLL_PAUSE_ITERS {
             core::hint::spin_loop();
         }
-        if !completion_poll_changed(expected_generation, last_prod, last_drain) {
-            continue;
-        }
-        match try_fence_status(expected_generation, ticket, retire) {
-            None => continue,
-            Some(Ok(Some(status))) => {
-                FENCE_POLL.record_hit(crate::arch::rtc::monotonic_nanos().saturating_sub(poll_start));
-                return Ok(status);
+        spin_iter = spin_iter.wrapping_add(1);
+        if completion_poll_changed(expected_generation, last_prod, last_drain, spin_iter & 15 == 0) {
+            match try_fence_status(expected_generation, ticket, retire) {
+                None => {}
+                Some(Ok(Some(status))) => {
+                    if spin_iter & 3 != 0 {
+                        now_ns = crate::arch::rtc::monotonic_nanos();
+                    }
+                    FENCE_POLL.record_hit(now_ns.saturating_sub(poll_start));
+                    return Ok(status);
+                }
+                Some(Ok(None)) => (last_prod, last_drain) = completion_poll_snapshot(),
+                Some(Err(err)) => return Err(err),
             }
-            Some(Ok(None)) => (last_prod, last_drain) = completion_poll_snapshot(),
-            Some(Err(err)) => return Err(err),
+        }
+        if spin_iter & 3 == 0 {
+            now_ns = crate::arch::rtc::monotonic_nanos();
         }
     }
     FENCE_POLL.record_miss();
-    // A saturated IRQ waiter table still gets the bounded recheck interval.
-    // Do not displace earlier registrations or reject an already issued job.
-    let _armed = FENCE_WAITERS.arm(crate::multitask::current_task_id().unwrap_or(0));
+    // A saturated IRQ waiter table falls back to `SATURATED_WAIT_SLICE_NANOS`
+    // and retries registration each iteration so an already-issued job never
+    // stalls for a full 20 ms slice.
+    let task_id = crate::multitask::current_task_id().unwrap_or(0);
+    let mut armed = FENCE_WAITERS.arm(task_id);
+    if armed.is_none() && task_id != 0 {
+        record_fence_waiter_saturated();
+    }
     let terminal: core::cell::Cell<Option<Result<i32, GpuRpcError>>> = core::cell::Cell::new(None);
     loop {
         if deadline.reached() {
             return Err(GpuRpcError::Timeout);
         }
-        sleep_slice(|| {
+        if armed.is_none() {
+            armed = FENCE_WAITERS.arm(task_id);
+        }
+        let slice_nanos = fence_wait_slice_nanos(armed.is_some());
+        sleep_slice_with_timeout(|| {
             if let Some(done) = terminal.take() {
                 terminal.set(Some(done));
                 return true;
@@ -2108,7 +2289,7 @@ fn fence_wait_inner(
                     true
                 }
             }
-        });
+        }, slice_nanos);
         if let Some(result) = terminal.take() {
             return result;
         }
@@ -2714,5 +2895,72 @@ mod tests {
             .word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET)
             .store(0, Ordering::Release);
         let _ = inner.drain_completions(|_| {});
+    }
+
+    #[test]
+    fn req_doorbell_suppressed_only_skips_for_exact_one() {
+        let (mut harness, _inner) = Harness::new();
+        let mut regs = vec![0u32; REGISTER_BYTES / 4];
+        let doorbell = Doorbell { registers: regs.as_mut_ptr().cast::<u8>() };
+        let aperture = harness.base();
+
+        doorbell.ring_if_needed(&aperture);
+        assert_eq!(regs[DOORBELL_REGISTER / 4], PEER_1_VECTOR_0.to_le());
+
+        regs[DOORBELL_REGISTER / 4] = 0;
+        aperture
+            .word32(DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET)
+            .store(1, Ordering::Release);
+        doorbell.ring_if_needed(&aperture);
+        assert_eq!(regs[DOORBELL_REGISTER / 4], 0);
+
+        aperture
+            .word32(DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET)
+            .store(2, Ordering::Release);
+        doorbell.ring_if_needed(&aperture);
+        assert_eq!(regs[DOORBELL_REGISTER / 4], PEER_1_VECTOR_0.to_le());
+    }
+
+    #[test]
+    fn cmp_sleep_guard_tracks_nested_waiters() {
+        let (mut harness, _inner) = Harness::new();
+        let prev_base = APERTURE_BASE.swap(harness.base().base, Ordering::AcqRel);
+        let irq_before = IRQ_COUNT.load(Ordering::Acquire);
+        write_cmp_doorbell_suppressed(1);
+        let g1 = arm_cmp_sleep();
+        assert_eq!(
+            harness
+                .base()
+                .word32(DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET)
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(IRQ_COUNT.load(Ordering::Acquire), irq_before + 1);
+        let g2 = arm_cmp_sleep();
+        assert_eq!(IRQ_COUNT.load(Ordering::Acquire), irq_before + 1);
+        drop(g1);
+        assert_eq!(
+            harness
+                .base()
+                .word32(DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET)
+                .load(Ordering::Acquire),
+            0
+        );
+        drop(g2);
+        assert_eq!(
+            harness
+                .base()
+                .word32(DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET)
+                .load(Ordering::Acquire),
+            1
+        );
+        APERTURE_BASE.store(prev_base, Ordering::Release);
+    }
+
+    #[test]
+    fn saturated_fence_wait_uses_short_fallback_slice() {
+        assert_eq!(fence_wait_slice_nanos(true), WAIT_SLICE_NANOS);
+        assert_eq!(fence_wait_slice_nanos(false), SATURATED_WAIT_SLICE_NANOS);
+        assert_eq!(SATURATED_WAIT_SLICE_NANOS, 250_000);
     }
 }

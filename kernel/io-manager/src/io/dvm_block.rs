@@ -21,14 +21,16 @@
 // policy, retry, timeout, and recovery remain in storaged/hostd.
 #[cfg(test)]
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use driver_domain_protocol::{
-    DVM_BLOCK_APERTURE_BYTES, DVM_BLOCK_COMPLETION_RING_OFFSET, DVM_BLOCK_DATA_OFFSET,
+    DVM_BLOCK_APERTURE_BYTES, DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET,
+    DVM_BLOCK_COMPLETION_RING_OFFSET, DVM_BLOCK_DATA_OFFSET,
     DVM_BLOCK_DISK_RECORD_BYTES, DVM_BLOCK_DISK_TABLE_OFFSET, DVM_BLOCK_MAX_EXTRA_DISKS,
     DVM_BLOCK_FLAG_DVM_READY, DVM_BLOCK_FLAG_RUSTOS_READY, DVM_BLOCK_HEADER_BYTES,
     DVM_BLOCK_HEADER_RECORD_BYTES, DVM_BLOCK_KNOWN_FLAGS, DVM_BLOCK_MAGIC, DVM_BLOCK_QUEUE_DEPTH,
-    DVM_BLOCK_RECORD_BYTES, DVM_BLOCK_REQUEST_FLAG_FUA, DVM_BLOCK_REQUEST_RING_OFFSET,
+    DVM_BLOCK_RECORD_BYTES, DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET,
+    DVM_BLOCK_REQUEST_FLAG_FUA, DVM_BLOCK_REQUEST_RING_OFFSET,
     DVM_BLOCK_VERSION, DvmBlockCompletion, DvmBlockCompletionStatus, DvmBlockHeader,
     DvmBlockDisk, DvmBlockOperation, DvmBlockRequest,
 };
@@ -77,6 +79,93 @@ static IRQ_PENDING: AtomicBool = AtomicBool::new(false);
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static IRQ_VECTOR: AtomicU8 = AtomicU8::new(0);
 static FIRST_COMPLETION_REPORTED: AtomicBool = AtomicBool::new(false);
+static APERTURE_BASE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+static CMP_SLEEPERS: nucleus_core::util::lockdep::TrackedSpinLock<
+    u32,
+    { nucleus_core::util::lockdep::LockClass::DvmBlockCmpSuppress as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new(0);
+const BLOCK_POLL_MIN_NANOS: u64 = 16_000;
+const BLOCK_POLL_INITIAL_NANOS: u64 = 64_000;
+const BLOCK_POLL_MAX_NANOS: u64 = 180_000;
+static BLOCK_POLL_BUDGET_NS: AtomicU64 = AtomicU64::new(BLOCK_POLL_INITIAL_NANOS);
+
+pub(crate) struct CmpSleepGuard {
+    armed: bool,
+}
+
+#[inline]
+fn cmp_suppress_word<'a>() -> Option<&'a AtomicU32> {
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return None;
+    }
+    // SAFETY: permanent aperture mapping; offset is 64-byte aligned inside header page.
+    Some(unsafe {
+        AtomicU32::from_ptr(base.add(DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET).cast::<u32>())
+    })
+}
+
+#[inline]
+fn write_cmp_doorbell_suppressed(value: u32) {
+    if let Some(word) = cmp_suppress_word() {
+        word.store(value, Ordering::Release);
+    }
+}
+
+pub(crate) fn arm_cmp_sleep() -> CmpSleepGuard {
+    let mut sleepers = CMP_SLEEPERS.lock();
+    super::dvm_doorbell::enter_cmp_sleep(
+        &mut sleepers,
+        cmp_suppress_word(),
+        &IRQ_COUNT,
+        "dvm-block: cmp sleeper overflow",
+    );
+    drop(sleepers);
+    CmpSleepGuard { armed: true }
+}
+
+impl Drop for CmpSleepGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut sleepers = CMP_SLEEPERS.lock();
+        super::dvm_doorbell::exit_cmp_sleep(&mut sleepers, cmp_suppress_word());
+    }
+}
+
+pub(crate) fn completion_producer_hint() -> Option<u64> {
+    let base = APERTURE_BASE.load(Ordering::Acquire);
+    if base.is_null() {
+        return None;
+    }
+    Some(load_u64(base, COMPLETION_PRODUCER_OFFSET, Ordering::Acquire))
+}
+
+pub(crate) fn poll_budget_ns() -> u64 {
+    BLOCK_POLL_BUDGET_NS
+        .load(Ordering::Relaxed)
+        .clamp(BLOCK_POLL_MIN_NANOS, BLOCK_POLL_MAX_NANOS)
+}
+
+pub(crate) fn record_poll_hit(elapsed_ns: u64) {
+    let current = poll_budget_ns();
+    let target = elapsed_ns.saturating_add(16_000);
+    let next = if target >= current {
+        target
+    } else {
+        (current.saturating_mul(3).saturating_add(target)) / 4
+    };
+    BLOCK_POLL_BUDGET_NS.store(
+        next.clamp(BLOCK_POLL_MIN_NANOS, BLOCK_POLL_MAX_NANOS),
+        Ordering::Relaxed,
+    );
+}
+
+pub(crate) fn record_poll_miss() {
+    let next = (poll_budget_ns() / 2).clamp(BLOCK_POLL_MIN_NANOS, BLOCK_POLL_MAX_NANOS);
+    BLOCK_POLL_BUDGET_NS.store(next, Ordering::Relaxed);
+}
 #[path = "dvm_block/ticket.rs"]
 mod ticket;
 mod waiters;
@@ -169,6 +258,13 @@ struct DvmBlockState {
     next_request_id: u64,
     next_operation_id: u64,
     pending: [Option<PendingRequest>; QUEUE_DEPTH],
+    /// Slots whose data buffer is currently borrowed outside `STATE` by a
+    /// zero-copy read copy-out (`collect_with`). `cancel`, `finish`, and
+    /// `try_rebind_signed_epoch_with_key` must wait until clear.
+    borrowing_mask: u64,
+    /// Slots reserved outside `STATE` by a zero-copy write copy-in
+    /// (`submit_write_with`). `pending[slot]` stays `None` until commit.
+    staging_mask: u64,
     revoked: bool,
     ready_observed: bool,
 }
@@ -188,6 +284,8 @@ impl DvmBlockState {
             next_request_id: 1,
             next_operation_id: 1,
             pending: [None; QUEUE_DEPTH],
+            borrowing_mask: 0,
+            staging_mask: 0,
             revoked: false,
             ready_observed: header.flags & DVM_BLOCK_FLAG_DVM_READY != 0,
         }
@@ -326,7 +424,10 @@ impl DvmBlockState {
             return Err(DvmBlockError::Busy);
         }
         let slot = (self.request_producer % u64::from(DVM_BLOCK_QUEUE_DEPTH)) as usize;
-        if self.pending[slot].is_some() {
+        if self.staging_mask != 0
+            || self.pending[slot].is_some()
+            || (self.borrowing_mask & (1u64 << slot)) != 0
+        {
             return Err(DvmBlockError::Busy);
         }
         let request_id = self.next_request_id;
@@ -457,6 +558,10 @@ impl DvmBlockState {
             None::<(DvmBlockRequest, usize, bool)>
         }; QUEUE_DEPTH];
 
+        if self.staging_mask != 0 {
+            return Err(DvmBlockError::Busy);
+        }
+
         // Validate every entry and reserve capacity logically before mutating
         // IDs, slots, ring records, cursors, or the doorbell.
         for (idx, item) in requests.iter().enumerate() {
@@ -471,7 +576,9 @@ impl DvmBlockState {
                 return Err(DvmBlockError::Busy);
             }
             let slot = (next_producer % u64::from(DVM_BLOCK_QUEUE_DEPTH)) as usize;
-            if self.pending[slot].is_some() {
+            if self.pending[slot].is_some()
+                || (self.borrowing_mask | self.staging_mask) & (1u64 << slot) != 0
+            {
                 return Err(DvmBlockError::Busy);
             }
             let request_id = next_request_id;
@@ -571,8 +678,24 @@ impl DvmBlockState {
 
     fn signal_request(&self) {
         debug_assert!(!self.doorbell.is_null());
-        // ORDERING: SeqCst fence orders the producer-cursor store ahead of the doorbell MMIO write that wakes the DVM.
-        core::sync::atomic::fence(Ordering::SeqCst);
+        // SAFETY: permanent aperture mapping; offset is 64-byte aligned inside header page.
+        let suppressed = unsafe {
+            AtomicU32::from_ptr(self.base.add(DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET).cast::<u32>())
+        };
+        if !super::dvm_doorbell::should_ring_after_publish(suppressed) {
+            return;
+        }
+        self.write_doorbell();
+    }
+
+    fn signal_request_always(&self) {
+        debug_assert!(!self.doorbell.is_null());
+        // ORDERING: SeqCst orders readiness publication ahead of the doorbell write.
+        fence(Ordering::SeqCst);
+        self.write_doorbell();
+    }
+
+    fn write_doorbell(&self) {
         let value =
             ivshmem_doorbell_value(BLOCK_DVM_PEER_ID, BLOCK_DVM_REQUEST_VECTOR_INDEX).to_le();
         // SAFETY: `doorbell` is the uncached BAR0 register mapping admitted at install (registers.size covers the 4-byte
@@ -967,8 +1090,13 @@ pub(crate) fn try_install() -> bool {
         release_state_mappings(&state);
         return false;
     }
+    APERTURE_BASE.store(state.base, Ordering::Release);
+    {
+        let sleepers = CMP_SLEEPERS.lock();
+        write_cmp_doorbell_suppressed(if *sleepers == 0 { 1 } else { 0 });
+    }
     state.geometry.flags |= DVM_BLOCK_FLAG_RUSTOS_READY;
-    state.signal_request();
+    state.signal_request_always();
     nucleus_core::debug::write_debugcon_only_line(
         alloc::format!(
             "dvm-block: transport installed generation={} disks={} sectors={} logical={} physical={} shared_start={:#x} shared_size={:#x} shared_prefetchable={} shared_64={} cache=wb",
@@ -1016,6 +1144,9 @@ fn try_rebind_signed_epoch(state: &mut DvmBlockState) -> bool {
 }
 
 fn try_rebind_signed_epoch_with_key(state: &mut DvmBlockState, key_bytes: [u8; 32]) -> bool {
+    if state.borrowing_mask != 0 || state.staging_mask != 0 {
+        return false;
+    }
     let Some(header) = read_header(state.base) else {
         return false;
     };
@@ -1042,7 +1173,7 @@ fn try_rebind_signed_epoch_with_key(state: &mut DvmBlockState, key_bytes: [u8; 3
     replacement.geometry.flags |= DVM_BLOCK_FLAG_RUSTOS_READY;
     // ORDERING: Release clears the stale interrupt hint of the previous epoch before the new epoch is signalled.
     IRQ_PENDING.store(false, Ordering::Release);
-    replacement.signal_request();
+    replacement.signal_request_always();
     #[cfg(not(test))]
     nucleus_core::debug::write_debugcon_only_line(
         alloc::format!(
@@ -1296,12 +1427,311 @@ pub(crate) fn poll(ticket: DvmBlockTicket, out: &mut [u8]) -> Result<DvmBlockPol
         .poll(ticket, out)
 }
 
+pub(crate) fn submit_write_with<E>(
+    disk: u32,
+    expected_generation: u64,
+    sector: u64,
+    data_len: usize,
+    fua: bool,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<Result<DvmBlockTicket, DvmBlockError>, E> {
+    if !try_install() {
+        return Ok(Err(DvmBlockError::Unavailable));
+    }
+    let Ok(data_len_u32) = u32::try_from(data_len) else {
+        return Ok(Err(DvmBlockError::Invalid));
+    };
+    let (slot, ptr, generation) = {
+        let mut guard = STATE.lock();
+        let Some(state) = guard.as_mut() else {
+            return Ok(Err(DvmBlockError::Unavailable));
+        };
+        let header = match state.disk_header(disk) {
+            Ok(header) => header,
+            Err(err) => return Ok(Err(err)),
+        };
+        if expected_generation == 0 || expected_generation != header.generation {
+            return Ok(Err(DvmBlockError::Revoked));
+        }
+        let probe = DvmBlockRequest {
+            generation: header.generation,
+            request_id: 1,
+            operation_id: 1,
+            operation: DvmBlockOperation::Write,
+            flags: if fua { DVM_BLOCK_REQUEST_FLAG_FUA } else { 0 },
+            data_slot: 0,
+            disk,
+            sector,
+            data_len: data_len_u32,
+        };
+        if data_len == 0 || !probe.is_valid_for(header) {
+            return Ok(Err(DvmBlockError::Invalid));
+        }
+        let consumer = load_u64(state.base, REQUEST_CONSUMER_OFFSET, Ordering::Acquire);
+        if state.staging_mask != 0
+            || !ring_has_space_u64(state.request_producer, consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH))
+        {
+            return Ok(Err(DvmBlockError::Busy));
+        }
+        // DVM `valid_request()` requires `request->data_slot == sequence % QUEUE_DEPTH`.
+        // Reserve that exact producer slot via `staging_mask`, which blocks other
+        // submissions from advancing `request_producer` until this stage ends.
+        let slot = (state.request_producer % u64::from(DVM_BLOCK_QUEUE_DEPTH)) as usize;
+        if state.pending[slot].is_some() || (state.borrowing_mask & (1u64 << slot)) != 0 {
+            return Ok(Err(DvmBlockError::Busy));
+        }
+        let Some(ptr) = data_slot(state, slot) else {
+            return Ok(Err(DvmBlockError::Protocol));
+        };
+        state.staging_mask |= 1u64 << slot;
+        (slot, ptr, header.generation)
+    };
+
+    struct WriteStageGuard {
+        slot: usize,
+        armed: bool,
+    }
+    impl Drop for WriteStageGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Some(state) = STATE.lock().as_mut() {
+                    state.staging_mask &= !(1u64 << self.slot);
+                }
+            }
+        }
+    }
+
+    let mut stage = WriteStageGuard { slot, armed: true };
+    // SAFETY: `slot` is exclusively reserved by `staging_mask` (neither
+    // `submit`, `submit_batch`, nor `try_rebind_signed_epoch_with_key` can
+    // touch it) and `data_len <= data_slot_bytes`. `STATE` is not held, so
+    // `fill` may safely copy from user memory.
+    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, data_len) };
+    if let Err(err) = fill(slice) {
+        return Err(err);
+    }
+    stage.armed = false;
+
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else {
+        return Ok(Err(DvmBlockError::Unavailable));
+    };
+    state.staging_mask &= !(1u64 << slot);
+    let header = match state.disk_header(disk) {
+        Ok(header) => header,
+        Err(err) => return Ok(Err(err)),
+    };
+    if generation != header.generation {
+        return Ok(Err(DvmBlockError::Revoked));
+    }
+    if nucleus_core::util::fault_injection::should_fail(fault_point_for_operation(
+        DvmBlockOperation::Write,
+    )) {
+        return Ok(Err(DvmBlockError::DeviceFault));
+    }
+    let consumer = load_u64(state.base, REQUEST_CONSUMER_OFFSET, Ordering::Acquire);
+    if !ring_has_space_u64(state.request_producer, consumer, u64::from(DVM_BLOCK_QUEUE_DEPTH))
+        || slot != (state.request_producer % u64::from(DVM_BLOCK_QUEUE_DEPTH)) as usize
+        || state.pending[slot].is_some()
+        || (state.borrowing_mask & (1u64 << slot)) != 0
+    {
+        return Ok(Err(DvmBlockError::Busy));
+    }
+    let request_id = state.next_request_id;
+    let Some(next_request_id) = request_id.checked_add(1) else {
+        return Ok(Err(DvmBlockError::Revoked));
+    };
+    let operation_id = state.next_operation_id;
+    let Some(next_operation_id) = operation_id.checked_add(1) else {
+        return Ok(Err(DvmBlockError::Revoked));
+    };
+    let request = DvmBlockRequest {
+        generation: header.generation,
+        request_id,
+        operation_id,
+        operation: DvmBlockOperation::Write,
+        flags: if fua { DVM_BLOCK_REQUEST_FLAG_FUA } else { 0 },
+        data_slot: slot as u32,
+        disk,
+        sector,
+        data_len: data_len_u32,
+    };
+    if !request.is_valid_for(header) {
+        return Ok(Err(DvmBlockError::Invalid));
+    }
+    let Some(request_destination) = request_record(state, state.request_producer) else {
+        return Ok(Err(DvmBlockError::Protocol));
+    };
+    state.next_request_id = next_request_id;
+    state.next_operation_id = next_operation_id;
+    state.pending[slot] = Some(PendingRequest {
+        request,
+        completion: None,
+        cancelled: false,
+        inject_device_fault: false,
+    });
+    let record = request.encode();
+    write_record(request_destination, &record);
+    state.request_producer += 1;
+    store_u64(
+        state.base,
+        REQUEST_PRODUCER_OFFSET,
+        state.request_producer,
+        // ORDERING: Release publishes data-slot bytes (written during staging)
+        // and request record ahead of the DVM's Acquire load of producer.
+        Ordering::Release,
+    );
+    state.signal_request();
+    Ok(Ok(DvmBlockTicket {
+        generation: header.generation,
+        request_id,
+        data_slot: slot as u32,
+    }))
+}
+
+/// Drain completions once, borrow the completed data slot outside `STATE` so
+/// the caller can copy directly to userspace with no staging `Vec` or zero-fill,
+/// and release the slot on success. On `DeviceFault`/`Unsupported`/`Completed(0)`
+/// the slot is finished inside the single initial lock trip.
+pub(crate) fn collect_with<E>(
+    ticket: DvmBlockTicket,
+    expected_len: usize,
+    consume: impl FnOnce(&[u8]) -> Result<(), E>,
+) -> Result<Result<DvmBlockPoll, DvmBlockError>, E> {
+    enum Plan {
+        CompletedZero,
+        CopyRead { slot: usize, ptr: *const u8, len: usize },
+    }
+    let plan = {
+        let mut guard = STATE.lock();
+        let Some(state) = guard.as_mut() else {
+            return Ok(Err(DvmBlockError::Unavailable));
+        };
+        if ticket.generation != state.geometry.generation
+            || ticket.data_slot >= DVM_BLOCK_QUEUE_DEPTH
+        {
+            return Ok(Err(DvmBlockError::Revoked));
+        }
+        if let Err(err) = state.drain_completions() {
+            return Ok(Err(err));
+        }
+        let slot = ticket.data_slot as usize;
+        let Some(pending) = state.pending[slot] else {
+            return Ok(Err(DvmBlockError::Revoked));
+        };
+        if pending.request.request_id != ticket.request_id {
+            return Ok(Err(DvmBlockError::Revoked));
+        }
+        if pending.cancelled {
+            return Ok(Err(DvmBlockError::Cancelled));
+        }
+        if (state.borrowing_mask & (1u64 << slot)) != 0 {
+            return Ok(Err(DvmBlockError::Busy));
+        }
+        let Some(completion) = pending.completion else {
+            return Ok(Ok(DvmBlockPoll::Pending));
+        };
+        match completion.status {
+            DvmBlockCompletionStatus::IoError => {
+                state.pending[slot] = None;
+                drop(guard);
+                wake_waiters();
+                return Ok(Err(DvmBlockError::DeviceFault));
+            }
+            DvmBlockCompletionStatus::Unsupported => {
+                state.pending[slot] = None;
+                drop(guard);
+                wake_waiters();
+                return Ok(Err(DvmBlockError::Unsupported));
+            }
+            DvmBlockCompletionStatus::Success => {
+                if matches!(pending.request.operation, DvmBlockOperation::Read) {
+                    let len = pending.request.data_len as usize;
+                    if expected_len != len {
+                        return Ok(Err(DvmBlockError::Invalid));
+                    }
+                    let Some(ptr) = data_slot(state, slot) else {
+                        return Ok(Err(DvmBlockError::Protocol));
+                    };
+                    state.borrowing_mask |= 1u64 << slot;
+                    Plan::CopyRead { slot, ptr: ptr.cast_const(), len }
+                } else if expected_len == 0 {
+                    state.pending[slot] = None;
+                    Plan::CompletedZero
+                } else {
+                    return Ok(Err(DvmBlockError::Invalid));
+                }
+            }
+        }
+    };
+
+    match plan {
+        Plan::CompletedZero => {
+            wake_waiters();
+            Ok(Ok(DvmBlockPoll::Completed(0)))
+        }
+        Plan::CopyRead { slot, ptr, len } => {
+            struct CollectBorrowGuard {
+                slot: usize,
+                armed: bool,
+            }
+            impl Drop for CollectBorrowGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        if let Some(state) = STATE.lock().as_mut() {
+                            state.borrowing_mask &= !(1u64 << self.slot);
+                        }
+                    }
+                }
+            }
+            let mut borrow = CollectBorrowGuard { slot, armed: true };
+            // SAFETY: `slot` is pinned by `borrowing_mask` (`cancel`, `finish`,
+            // and `try_rebind_signed_epoch_with_key` refuse to drop/reuse it),
+            // and `len == pending.request.data_len <= data_slot_bytes`.
+            let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+            if let Err(err) = consume(slice) {
+                return Err(err);
+            }
+            borrow.armed = false;
+            let released = {
+                let mut guard = STATE.lock();
+                if let Some(state) = guard.as_mut() {
+                    state.borrowing_mask &= !(1u64 << slot);
+                    if let Some(pending) = state.pending[slot]
+                        && state.geometry.generation == ticket.generation
+                        && pending.request.request_id == ticket.request_id
+                    {
+                        state.pending[slot] = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if released {
+                wake_waiters();
+            }
+            Ok(Ok(DvmBlockPoll::Completed(len)))
+        }
+    }
+}
+
 pub(crate) fn cancel(ticket: DvmBlockTicket) -> Result<(), DvmBlockError> {
-    let result = STATE
-        .lock()
-        .as_mut()
-        .ok_or(DvmBlockError::Unavailable)?
-        .cancel(ticket);
+    let result = {
+        let mut guard = STATE.lock();
+        let state = guard.as_mut().ok_or(DvmBlockError::Unavailable)?;
+        if ticket.generation == state.geometry.generation
+            && ticket.data_slot < DVM_BLOCK_QUEUE_DEPTH
+            && state.borrowing_mask & (1u64 << ticket.data_slot) != 0
+            && state.pending[ticket.data_slot as usize]
+                .is_some_and(|pending| pending.request.request_id == ticket.request_id)
+        {
+            return Err(DvmBlockError::Busy);
+        }
+        state.cancel(ticket)
+    };
     if result.is_ok() {
         wake_waiters();
     }
@@ -1322,11 +1752,19 @@ pub(crate) fn ticket_pending(ticket: DvmBlockTicket) -> Result<bool, DvmBlockErr
 }
 
 pub(crate) fn finish(ticket: DvmBlockTicket) -> Result<(), DvmBlockError> {
-    let result = STATE
-        .lock()
-        .as_mut()
-        .ok_or(DvmBlockError::Unavailable)?
-        .finish(ticket);
+    let result = {
+        let mut guard = STATE.lock();
+        let state = guard.as_mut().ok_or(DvmBlockError::Unavailable)?;
+        if ticket.generation == state.geometry.generation
+            && ticket.data_slot < DVM_BLOCK_QUEUE_DEPTH
+            && state.borrowing_mask & (1u64 << ticket.data_slot) != 0
+            && state.pending[ticket.data_slot as usize]
+                .is_some_and(|pending| pending.request.request_id == ticket.request_id)
+        {
+            return Err(DvmBlockError::Busy);
+        }
+        state.finish(ticket)
+    };
     if result.is_ok() {
         wake_waiters();
     }
@@ -1601,6 +2039,82 @@ mod batch_tests {
     }
 
     #[test]
+    fn zero_copy_stage_and_borrow_guard_slot_lifetime() {
+        let (_aperture, _registers, mut state) = batch_test_state();
+        state.staging_mask |= 1u64 << 0;
+        // Staged slot cannot be claimed by submit/submit_batch or rebound.
+        assert_eq!(
+            state.submit(0, 7, DvmBlockOperation::Read, 0, &[], 4096, false),
+            Err(DvmBlockError::Busy)
+        );
+        assert!(!try_rebind_signed_epoch_with_key(&mut state, [0u8; 32]));
+        state.staging_mask = 0;
+
+        // Read completion pinned in borrowing_mask blocks cancel/finish/rebind.
+        let ticket = state
+            .submit(0, 7, DvmBlockOperation::Read, 0, &[], 4096, false)
+            .unwrap();
+        let completion = DvmBlockCompletion {
+            generation: 7,
+            request_id: ticket.request_id,
+            operation_id: 0,
+            status: DvmBlockCompletionStatus::Success,
+            data_slot: ticket.data_slot,
+            completed_bytes: 4096,
+            durable_through_operation_id: 0,
+        };
+        let slot = ticket.data_slot as usize;
+        assert!(!ticket::accept_completion(state.pending[slot].as_mut().unwrap(), completion));
+        state.borrowing_mask |= 1u64 << slot;
+        assert!(!try_rebind_signed_epoch_with_key(&mut state, [0u8; 32]));
+        let prev = STATE.lock().replace(state);
+        assert_eq!(cancel(ticket), Err(DvmBlockError::Busy));
+        assert_eq!(finish(ticket), Err(DvmBlockError::Busy));
+        assert_eq!(
+            collect_with::<()>(ticket, 4096, |_| Ok(())),
+            Ok(Err(DvmBlockError::Busy))
+        );
+        // Clearing borrowing_mask lets a failed consume keep pending intact,
+        // and a subsequent successful consume releases the slot.
+        STATE.lock().as_mut().unwrap().borrowing_mask = 0;
+        assert_eq!(collect_with(ticket, 4096, |_| Err(42i32)), Err(42));
+        assert_eq!(STATE.lock().as_ref().unwrap().borrowing_mask, 0);
+        assert!(STATE.lock().as_ref().unwrap().pending[slot].is_some());
+        assert_eq!(
+            collect_with::<()>(ticket, 4096, |bytes| {
+                assert_eq!(bytes.len(), 4096);
+                Ok(())
+            }),
+            Ok(Ok(DvmBlockPoll::Completed(4096)))
+        );
+        assert!(STATE.lock().as_ref().unwrap().pending[slot].is_none());
+        // Verify write staging pins the exact producer slot and refuses busy slots
+        // instead of allocating an out-of-sequence `data_slot` (which DVM rejects).
+        STATE.lock().as_mut().unwrap().pending[1] = Some(PendingRequest {
+            request: DvmBlockRequest {
+                generation: 7,
+                request_id: 99,
+                operation_id: 0,
+                operation: DvmBlockOperation::Read,
+                flags: 0,
+                data_slot: 1,
+                disk: 0,
+                sector: 0,
+                data_len: 4096,
+            },
+            completion: None,
+            cancelled: false,
+            inject_device_fault: false,
+        });
+        assert_eq!(
+            submit_write_with::<()>(0, 7, 0, 4096, false, |_| Ok(())),
+            Ok(Err(DvmBlockError::Busy))
+        );
+        STATE.lock().as_mut().unwrap().pending[1] = None;
+        *STATE.lock() = prev;
+    }
+
+    #[test]
     fn submit_batch_publishes_mixed_ops_with_one_producer_advance_and_doorbell() {
         let (_aperture, registers, mut state) = batch_test_state();
         let payload = [0xab_u8; 4096];
@@ -1731,6 +2245,57 @@ mod batch_tests {
         assert_eq!(state.submit_batch(&big_reqs, &mut big_tickets), Err(DvmBlockError::Busy));
         assert_eq!(state.request_producer, 2);
         assert_eq!(state.next_request_id, 3);
+    }
+
+    #[test]
+    fn req_doorbell_suppressed_only_skips_for_exact_one() {
+        let (_aperture, mut registers, state) = batch_test_state();
+        state.signal_request();
+        assert_eq!(
+            registers[IVSHMEM_DOORBELL_OFFSET / 4],
+            ivshmem_doorbell_value(BLOCK_DVM_PEER_ID, BLOCK_DVM_REQUEST_VECTOR_INDEX).to_le()
+        );
+        registers[IVSHMEM_DOORBELL_OFFSET / 4] = 0;
+        unsafe {
+            AtomicU32::from_ptr(
+                state.base.add(DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET).cast::<u32>(),
+            )
+            .store(1, Ordering::Release);
+        }
+        state.signal_request();
+        assert_eq!(registers[IVSHMEM_DOORBELL_OFFSET / 4], 0);
+        unsafe {
+            AtomicU32::from_ptr(
+                state.base.add(DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET).cast::<u32>(),
+            )
+            .store(2, Ordering::Release);
+        }
+        state.signal_request();
+        assert_eq!(
+            registers[IVSHMEM_DOORBELL_OFFSET / 4],
+            ivshmem_doorbell_value(BLOCK_DVM_PEER_ID, BLOCK_DVM_REQUEST_VECTOR_INDEX).to_le()
+        );
+        registers[IVSHMEM_DOORBELL_OFFSET / 4] = 0;
+        state.signal_request_always();
+        assert_eq!(
+            registers[IVSHMEM_DOORBELL_OFFSET / 4],
+            ivshmem_doorbell_value(BLOCK_DVM_PEER_ID, BLOCK_DVM_REQUEST_VECTOR_INDEX).to_le()
+        );
+    }
+
+    #[test]
+    fn cmp_sleep_guard_tracks_nested_waiters() {
+        let (_aperture, _registers, state) = batch_test_state();
+        let prev = APERTURE_BASE.swap(state.base, Ordering::AcqRel);
+        write_cmp_doorbell_suppressed(1);
+        let g1 = arm_cmp_sleep();
+        assert_eq!(load_u32(state.base, DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET, Ordering::Acquire), 0);
+        let g2 = arm_cmp_sleep();
+        drop(g1);
+        assert_eq!(load_u32(state.base, DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET, Ordering::Acquire), 0);
+        drop(g2);
+        assert_eq!(load_u32(state.base, DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET, Ordering::Acquire), 1);
+        APERTURE_BASE.store(prev, Ordering::Release);
     }
 }
 // RING3-MIGRATION-REFERENCE END: storage-DVM block transport substrate.

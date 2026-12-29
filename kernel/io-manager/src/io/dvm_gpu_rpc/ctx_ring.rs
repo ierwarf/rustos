@@ -17,7 +17,7 @@
 //!   `req_producer`; before sleeping sets `doorbell_suppressed = 0`,
 //!   `fence(SeqCst)`, rechecks `req_producer`.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use driver_domain_protocol::{
     DVM_GPU_RPC_CTX_HDR_CMP_CONSUMER, DVM_GPU_RPC_CTX_HDR_CMP_PRODUCER,
@@ -110,6 +110,13 @@ impl CtxRing {
         let offset = dvm_gpu_rpc_ctx_entry_offset(DVM_GPU_RPC_CTX_RING_CMP_OFFSET, cursor);
         // SAFETY: offset stays within the 128 KiB context ring slot.
         unsafe { self.base.add(offset as usize) }
+    }
+
+    /// Lock-free pointer to the permanent `cmp_producer` cursor word so
+    /// callers can spin without taking their per-context ring lock.
+    pub fn cmp_producer_ptr(&self) -> *const u64 {
+        // SAFETY: offset is 8-aligned inside the 4 KiB header.
+        unsafe { self.base.add(DVM_GPU_RPC_CTX_HDR_CMP_PRODUCER).cast::<u64>() }
     }
 
     /// True if the peer still reports this ring active for the attached
@@ -205,10 +212,9 @@ impl CtxRing {
         // ORDERING: Release publishes every record in the batch before the
         // peer Acquire-loads `req_producer`.
         publish_cursor(self.word64(DVM_GPU_RPC_CTX_HDR_REQ_PRODUCER), cursor);
-        // ORDERING: SeqCst matches DVM's set-suppressed + SeqCst + recheck so
-        // a wakeup is never lost when the DVM is about to sleep.
-        fence(Ordering::SeqCst);
-        if self.word32(DVM_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED).load(Ordering::Acquire) == 0 {
+        if super::super::dvm_doorbell::should_ring_after_publish(
+            self.word32(DVM_GPU_RPC_CTX_HDR_DOORBELL_SUPPRESSED),
+        ) {
             ring_doorbell();
         }
         Ok(count)

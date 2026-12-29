@@ -45,11 +45,23 @@ pub const DVM_BLOCK_DISK_TABLE_OFFSET: usize = 256;
 pub const DVM_BLOCK_DISK_RECORD_BYTES: usize = 128;
 pub const DVM_BLOCK_DISK_SIGNING_BYTES: usize = 72;
 pub const DVM_BLOCK_DISK_MAGIC: [u8; 8] = *b"RSDVMDSK";
+/// Advisory request-doorbell suppression hint (DVM worker writes `1` while
+/// polling, `0` before sleeping). Lives outside the signed header (`0..192`)
+/// and signed disk table (`0x100..0x480`). Only exact value `1` suppresses.
+pub const DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET: usize = 0x4c0;
+/// Advisory completion-doorbell suppression hint (RustOS writes `1` when zero
+/// waiters are parked on the block IRQ, `0` while any waiter sleeps). Only
+/// exact value `1` suppresses.
+pub const DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET: usize = 0x500;
 const _: () = assert!(
     DVM_BLOCK_DISK_TABLE_OFFSET >= DVM_BLOCK_HEADER_RECORD_BYTES
         && DVM_BLOCK_DISK_TABLE_OFFSET
             + DVM_BLOCK_MAX_EXTRA_DISKS as usize * DVM_BLOCK_DISK_RECORD_BYTES
-            <= DVM_BLOCK_HEADER_BYTES as usize
+            <= DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET
+        && DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET % 64 == 0
+        && DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET % 64 == 0
+        && DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET != DVM_BLOCK_REQ_DOORBELL_SUPPRESSED_OFFSET
+        && DVM_BLOCK_CMP_DOORBELL_SUPPRESSED_OFFSET + 4 <= DVM_BLOCK_HEADER_BYTES as usize
 );
 
 pub const DVM_BLOCK_FEATURE_FLUSH: u64 = 1 << 0;

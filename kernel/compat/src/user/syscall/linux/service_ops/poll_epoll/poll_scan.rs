@@ -220,7 +220,9 @@ pub(super) fn wait_until_poll_ready(
         } else {
             super::super::super::kernel_vfs::inotify::WaiterGuard::empty()
         };
-        let (gpu_fence_waiter, gpu_fence_saturated) = if kernel_ps::api::has_dynamic_sync_files() {
+        // Only arm the global 64-slot GPU fence IRQ table when `first` saw a
+        // still-pending dynamic `sync_file` (directly or via a nested epoll).
+        let (gpu_fence_waiter, gpu_fence_saturated) = if first.has_pending_fence {
             kernel_io_manager::api::gpu_rpc::arm_fence_waiter(task_id)
         } else {
             (kernel_io_manager::api::gpu_rpc::FenceWaitGuard::empty(), false)
@@ -324,6 +326,7 @@ pub(super) struct PollReadinessState {
     pub(super) provider_timed_out: bool,
     pub(super) observations: Option<WaitObservations>,
     pub(super) console: ConsoleReadinessScan,
+    pub(super) has_pending_fence: bool,
 }
 
 /// Where one `pollfd` gets its readiness from. Provider-backed descriptors are
@@ -463,6 +466,7 @@ pub(in crate::user::syscall::linux::service_ops) fn wait_input_readable(
             ready: u64::from(ready),
             provider_timed_out: false,
             console: ConsoleReadinessScan::default(),
+            has_pending_fence: false,
             observations: Some(WaitObservations {
                 entries: alloc::vec![ProviderObservation {
                     provider: WAITSET_PROVIDER_INPUTD,
@@ -510,6 +514,7 @@ fn kernel_local_poll_events(token: u64, events: u32, state: &mut PollReadinessSt
     let Some(readiness) = kernel_ps::api::local_fd_readiness_of(token) else {
         return linux_abi::POLLNVAL as u32;
     };
+    state.has_pending_fence |= readiness.pending_fence;
     note_poll_observation(state, WAITSET_PROVIDER_KERNEL, token, readiness.generation);
     epoll_report_events(readiness.events, events)
 }
@@ -526,6 +531,7 @@ pub(super) fn collect_poll_readiness(
         provider_timed_out: false,
         observations: can_wait.then(|| WaitObservations::new(nfds)),
         console: ConsoleReadinessScan::default(),
+        has_pending_fence: false,
     };
     scan.clear();
     for batch in input.chunks(LOCAL_POLL_BATCH * POLLFD_SIZE) {
@@ -778,6 +784,7 @@ fn route_one_poll_fd(
             for observation in nested.observations {
                 note_poll_observation_for_provider(state, observation);
             }
+            state.has_pending_fence |= nested.has_pending_fence;
             Ok(PollRoute::Done(if nested.ready.is_empty() {
                 0
             } else {

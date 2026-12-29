@@ -49,6 +49,7 @@ fn object_observations_are_deduplicated_and_keep_the_newest_generation() {
         provider_timed_out: false,
         console: super::ConsoleReadinessScan::default(),
         observations: Some(WaitObservations::new(0)),
+        has_pending_fence: false,
     };
     note_poll_observation(&mut state, WAITSET_PROVIDER_NETD, 41, 7);
     note_poll_observation(&mut state, WAITSET_PROVIDER_INPUTD, 1, 11);

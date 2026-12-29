@@ -1157,7 +1157,7 @@ requests 24 processes and 144 threads as reasoned headroom (see
 
 - **Phase A — default application budgets and retiring-job visibility (`loaderd`):**
   separated the system process-budget ratio (`PROCESS_BUDGET_PER_THREAD_DIVISOR = 4`)
-  from per-app default shares (`DEFAULT_THREAD_SHARE_DIVISOR = 8`,
+  from per-app default shares (`DEFAULT_THREAD_SHARE_DIVISOR = 16`,
   `DEFAULT_PROCESS_SHARE_DIVISOR = 16`), allowing up to eight unsigned default
   applications to coexist without exhausting `application-process-budget`.
   `ApplicationJobs::Child` tracks `retiring_polls` and logs bounded

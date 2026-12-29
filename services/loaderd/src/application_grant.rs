@@ -18,8 +18,8 @@
 //!   + kernel_stack_bytes`) is bounded at half of physical RAM (`ram_bytes / 2`)
 //!   and capped below the directory ceiling; application process budget is a
 //!   quarter of that thread budget (`max_process_slots` upper-bounded); default
-//!   thread/process shares take `1/8` and `1/16` of those budgets (via
-//!   `PROCESS_BUDGET_PER_THREAD_DIVISOR = 4`, `DEFAULT_THREAD_SHARE_DIVISOR = 8`,
+//!   thread/process shares both take `1/16` of those budgets (via
+//!   `PROCESS_BUDGET_PER_THREAD_DIVISOR = 4`, `DEFAULT_THREAD_SHARE_DIVISOR = 16`,
 //!   `DEFAULT_PROCESS_SHARE_DIVISOR = 16`) and `1/2` of physical RAM per process. No artificial 512-thread per-process ceiling exists.
 //! - **Sum-of-grants invariant:** committed threads across live application
 //!   Jobs never exceed `application_thread_budget()`, nor `reservable_slots()`
@@ -48,8 +48,9 @@ const EIO: i32 = 5;
 /// process budget (`application_thread_budget / 4`, capped at `max_process_slots`).
 pub const PROCESS_BUDGET_PER_THREAD_DIVISOR: u64 = 4;
 /// An application that declares no thread need gets this fraction of the
-/// application thread budget (one eighth, so up to eight default apps fit).
-pub const DEFAULT_THREAD_SHARE_DIVISOR: u64 = 8;
+/// application thread budget (one sixteenth, matching the process share so up
+/// to sixteen concurrent default apps fit without transient boot EAGAIN).
+pub const DEFAULT_THREAD_SHARE_DIVISOR: u64 = 16;
 /// An application that declares no process need gets this fraction of the
 /// application process budget (one sixteenth, e.g. ~184 processes on 6 GiB RAM
 /// instead of locking 738 for a single browser/chat app).
@@ -495,17 +496,17 @@ mod tests {
     #[test]
     fn defaults_derive_from_ring3_policy_and_observed_ram() {
         // 128 MiB -> thread budget 256, process budget 64.
-        // Defaults are 1/8 threads (32) and 1/16 processes (4).
+        // Defaults are 1/16 threads (16) and 1/16 processes (4).
         let narrow = grant(&machine(16384, 0, 128), &NOTHING, &ApplicationRequest::NONE).unwrap();
         assert_eq!(
             narrow,
-            Grant { processes: 4, threads: 32, memory_pages_per_process: 64 * MIB / PAGE_BYTES }
+            Grant { processes: 4, threads: 16, memory_pages_per_process: 64 * MIB / PAGE_BYTES }
         );
-        // 512 MiB -> thread budget 1024, process budget 256 -> defaults 16 processes, 128 threads.
+        // 512 MiB -> thread budget 1024, process budget 256 -> defaults 16 processes, 64 threads.
         let wide = grant(&machine(16384, 0, 512), &NOTHING, &ApplicationRequest::NONE).unwrap();
         assert_eq!(
             wide,
-            Grant { processes: 16, threads: 128, memory_pages_per_process: 256 * MIB / PAGE_BYTES }
+            Grant { processes: 16, threads: 64, memory_pages_per_process: 256 * MIB / PAGE_BYTES }
         );
         // Tiny machine still yields usable non-zero defaults.
         let tiny = grant(&machine(8, 0, 4), &NOTHING, &ApplicationRequest::NONE).unwrap();
@@ -532,7 +533,7 @@ mod tests {
         let only_threads = grant(&m, &NOTHING, &req(0, 96, 0)).unwrap();
         assert_eq!((only_threads.processes, only_threads.threads), (16, 96));
         let only_processes = grant(&m, &NOTHING, &req(30, 0, 0)).unwrap();
-        assert_eq!((only_processes.processes, only_processes.threads), (30, 128));
+        assert_eq!((only_processes.processes, only_processes.threads), (30, 64));
         // A single process may exceed the retired 512 per-process ceiling.
         let single_proc_many = grant(&m, &NOTHING, &req(1, 768, 4096)).unwrap();
         assert_eq!(single_proc_many, Grant { processes: 1, threads: 768, memory_pages_per_process: 4096 });
@@ -589,11 +590,11 @@ mod tests {
         assert_eq!((error.errno, error.limit, error.available),
             (EAGAIN, Limit::ApplicationProcessBudget, 54));
         assert!(grant(&m, &held, &req(54, 54, 0)).is_ok());
-        // The default (32 threads) is refused, never shrunk.
-        let nearly = Committed { processes: 0, threads: 240, unused_threads: 0 };
+        // The default (16 threads) is refused, never shrunk.
+        let nearly = Committed { processes: 0, threads: 248, unused_threads: 0 };
         let error = grant(&m, &nearly, &ApplicationRequest::NONE).unwrap_err();
         assert_eq!((error.errno, error.limit, error.requested, error.available),
-            (EAGAIN, Limit::ApplicationThreadBudget, 32, 16));
+            (EAGAIN, Limit::ApplicationThreadBudget, 16, 8));
     }
 
     #[test]

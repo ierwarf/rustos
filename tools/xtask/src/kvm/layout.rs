@@ -148,7 +148,18 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
         let directory = display_backing_dir
             .as_ref()
             .context("GPU pool lost its tmpfs backing directory")?;
-        let mib = options.gpu_pool_mib.unwrap_or(GPU_POOL_DEFAULT_MIB);
+        let rustos_ram_mib = rustos_guest_memory_mib(options)?;
+        let mib = resolve_gpu_pool_mib(
+            options.gpu_pool_mib,
+            rustos_ram_mib,
+            dvm_ram_mib,
+            options.gui_dvm_surfaces,
+            available_fs_mib(directory.path()),
+        )?;
+        println!(
+            "xtask: GPU pool size={mib} MiB (source={})",
+            if options.gpu_pool_mib.is_some() { "explicit" } else { "auto" }
+        );
         let bytes = mib * GPU_POOL_MIB_BYTES;
         let file = directory.path().join("gpu-pool.pmem");
         create_gpu_pool_backing(&file, bytes)?;

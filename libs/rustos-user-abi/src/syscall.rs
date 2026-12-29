@@ -242,7 +242,9 @@ pub struct DevmgrdRenderPolicyRequest {
     pub lease_token: u64,
     pub context_id: u32,
     pub had_fault: u32,
-    pub reserved0: u64,
+    /// Kernel-attested verified GPU pool window bytes (`0` when no pool window
+    /// is active). Preserves the 64-byte ABI slot previously named `reserved0`.
+    pub pool_bytes: u64,
 }
 
 /// Ring3 policy grant / release reply from `devmgrd`. `status` is 0 on

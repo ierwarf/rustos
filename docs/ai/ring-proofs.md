@@ -163,6 +163,12 @@ native reply-drain tests distinguish request abandonment from fence-credit
 retirement and reject stale-generation results. The dual wait-table
 witnesses cover reuse, saturation and the IRQ-epoch/post-arm handshake;
 `gpu-rpc-fence-irq-arm` requires a missed wake in the weakened control.
+`dvm_doorbell.tsv` runs the shared `kernel/io-manager/src/io/dvm_doorbell.rs`
+handshake used by GPU RPC (control and `ctx_ring`) and `dvm_block`:
+Loom and Shuttle cover exact-`1` suppression and nested sleeper transitions,
+and Shuttle covers the three `SeqCst` store-buffering pairs (completion arm,
+exit/re-arm, and request suppress vs submit) because Loom 0.7 models `SeqCst`
+as acquire/release. Mirror rows anchor both Rust and C sides.
 State-lock serialization, the peer and park commit are modeled; these
 checks do not execute PCI doorbells, Linux ioctl/fence internals, GPU DMA,
 renderer recovery or app-facing pending `sync_file`s.
@@ -312,7 +318,7 @@ remain distinct integration/proof work.
 | --- | --- | --- |
 | Resident ordinary ACK | Source-bound capture/clear/settle (Loom and Shuttle), including a forced later block between clear and settlement. Both rejected moving capture after clear in an isolated source copy. | Real stack/pins, remote dispatch and bank reaping in one model |
 | Endpoint notification | Actual latch/enrol methods with model slot guard and non-spurious modeled wake; no fallback timeout | Syscall, scheduler arm/commit implementation in composition, stale endpoint handles |
-| DVM block | Both schedules check exact cancellation/slot reuse across disk views with distinct WRITEBACK policy. RC11 checks four cursor handoffs plus fresh waiter-chunk publication | Worker/supervisor socket handoff, WC and MMIO, full drain-to-rebind, per-disk durability under in-flight FUA/flush |
+| DVM block | Both schedules check exact cancellation/slot reuse across disk views with distinct WRITEBACK policy. `dvm_doorbell.tsv` checks exact-`1` suppression, nested sleepers, and `SeqCst` arm/submit handshakes. RC11 checks four cursor handoffs plus fresh waiter-chunk publication | Worker/supervisor socket handoff, WB/MMIO delivery (BAR2 now mapped WB via `rustos_dvm_block_uio` + `S11rustos-dvm-aperture`), full drain-to-rebind, per-disk durability under in-flight FUA/flush |
 | winsrvd/Wine | Production writer covered by Loom/Shuttle; independent x86 object and entry read-order litmus pairs. Generations never wrap into wildcard values | Real ABI/compiler/mappings, object sequence exhaustion, cached reader lifetimes and cross-process integration |
 | Weak-memory edges | RC11 for transport claim/drain, GPU revoke/reset, MSI dispatch/drain, ProcessStateLock and teardown epoch; x86 for TLB activation, pager waiter and DVM network/input wake | Exact lifecycle actions remain those of the ring, triangle or runtime witnesses; no hardware delivery claim |
 

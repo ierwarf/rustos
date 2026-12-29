@@ -1150,7 +1150,7 @@ herd_mutant = "formal/litmus/rc11/gpu_rpc_completion_credit.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.completion_entry(self.completion_consumer),\n                    record.as_mut_ptr(),", "self.completion_consumer += 1;\n            consumed = true;\n            publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.completion_entry(self.completion_consumer),\n                    record.as_mut_ptr(),", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);"] },
   { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t consumer = load64(OFF_CMP_CONSUMER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "store64(OFF_CMP_PRODUCER, producer + 1U);"] },
 ]
 

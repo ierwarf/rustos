@@ -3,6 +3,7 @@ pub mod device;
 pub(crate) mod dvm_block;
 pub(crate) mod dvm_cursor;
 pub(crate) mod dvm_display;
+mod dvm_doorbell;
 pub(crate) mod dvm_gpu_rpc;
 pub(crate) mod dvm_network;
 mod doorbell_arm;

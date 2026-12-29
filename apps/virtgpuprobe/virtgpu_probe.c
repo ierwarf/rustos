@@ -1571,6 +1571,106 @@ int main(int argc, char **argv) {
     pass("gem-close");
     if (many_shadow_maps(fd) != 0)
         return 1;
+    {
+        /* Focused RustOS<->DVM control-ring RPC latency microbenchmark. */
+        enum { N_BURST = 2000, N_WARM = 200, N_GAP = 100, N_WAIT = 500, N_RES = 200 };
+        static uint64_t samples[N_BURST];
+        uint64_t val = 0;
+        struct virtgpu_getparam p = { .param = PARAM_3D_FEATURES, .value = (uintptr_t)&val };
+        struct timespec t0, t1;
+        uint64_t sum = 0;
+
+        for (unsigned i = 0; i < N_WARM; ++i)
+            if (ioctl(fd, IOCTL_GETPARAM, &p) != 0) return fail("rpcbench", "getparam warmup failed");
+        for (unsigned i = 0; i < N_BURST; ++i) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (ioctl(fd, IOCTL_GETPARAM, &p) != 0) return fail("rpcbench", "getparam burst failed");
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            samples[i] = gpu_elapsed_ns(t0, t1);
+            sum += samples[i];
+        }
+        qsort(samples, N_BURST, sizeof(uint64_t), compare_ns);
+        say("virtgpu: rpcbench op=getparam_burst n=%u min_ns=%llu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu avg_ns=%llu",
+            N_BURST, (unsigned long long)samples[0], (unsigned long long)samples[N_BURST / 2],
+            (unsigned long long)samples[(N_BURST * 95) / 100], (unsigned long long)samples[(N_BURST * 99) / 100],
+            (unsigned long long)samples[N_BURST - 1], (unsigned long long)(sum / N_BURST));
+
+        sum = 0;
+        for (unsigned i = 0; i < 10; ++i) { usleep(1000U); (void)ioctl(fd, IOCTL_GETPARAM, &p); }
+        for (unsigned i = 0; i < N_GAP; ++i) {
+            usleep(1000U);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (ioctl(fd, IOCTL_GETPARAM, &p) != 0) return fail("rpcbench", "getparam gap failed");
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            samples[i] = gpu_elapsed_ns(t0, t1);
+            sum += samples[i];
+        }
+        qsort(samples, N_GAP, sizeof(uint64_t), compare_ns);
+        say("virtgpu: rpcbench op=getparam_gap1ms n=%u min_ns=%llu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu avg_ns=%llu",
+            N_GAP, (unsigned long long)samples[0], (unsigned long long)samples[N_GAP / 2],
+            (unsigned long long)samples[(N_GAP * 95) / 100], (unsigned long long)samples[(N_GAP * 99) / 100],
+            (unsigned long long)samples[N_GAP - 1], (unsigned long long)(sum / N_GAP));
+
+        struct virtgpu_resource_create rc_bo = {
+            .target = PIPE_TEXTURE_2D, .format = VIRGL_FORMAT_B8G8R8A8_UNORM,
+            .bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+            .width = 32, .height = 32, .depth = 1, .array_size = 1,
+            .size = 4096, .stride = 128,
+        };
+        if (ioctl(fd, IOCTL_RESOURCE_CREATE, &rc_bo) == 0) {
+            struct virtgpu_wait wb = { .handle = rc_bo.bo_handle };
+            sum = 0;
+            for (unsigned i = 0; i < 50; ++i) (void)ioctl(fd, IOCTL_WAIT, &wb);
+            for (unsigned i = 0; i < N_WAIT; ++i) {
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                if (ioctl(fd, IOCTL_WAIT, &wb) != 0) return fail("rpcbench", "wait burst failed");
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                samples[i] = gpu_elapsed_ns(t0, t1);
+                sum += samples[i];
+            }
+            qsort(samples, N_WAIT, sizeof(uint64_t), compare_ns);
+            say("virtgpu: rpcbench op=wait_burst n=%u min_ns=%llu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu avg_ns=%llu",
+                N_WAIT, (unsigned long long)samples[0], (unsigned long long)samples[N_WAIT / 2],
+                (unsigned long long)samples[(N_WAIT * 95) / 100], (unsigned long long)samples[(N_WAIT * 99) / 100],
+                (unsigned long long)samples[N_WAIT - 1], (unsigned long long)(sum / N_WAIT));
+            struct drm_gem_close_req cl = { .handle = rc_bo.bo_handle };
+            (void)ioctl(fd, IOCTL_GEM_CLOSE, &cl);
+        }
+
+        sum = 0;
+        for (unsigned i = 0; i < 20; ++i) {
+            struct virtgpu_resource_create tmp = {
+                .target = PIPE_TEXTURE_2D, .format = VIRGL_FORMAT_B8G8R8A8_UNORM,
+                .bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+                .width = 32, .height = 32, .depth = 1, .array_size = 1,
+                .size = 4096, .stride = 128,
+            };
+            if (ioctl(fd, IOCTL_RESOURCE_CREATE, &tmp) == 0) {
+                struct drm_gem_close_req cl = { .handle = tmp.bo_handle };
+                (void)ioctl(fd, IOCTL_GEM_CLOSE, &cl);
+            }
+        }
+        for (unsigned i = 0; i < N_RES; ++i) {
+            struct virtgpu_resource_create tmp = {
+                .target = PIPE_TEXTURE_2D, .format = VIRGL_FORMAT_B8G8R8A8_UNORM,
+                .bind = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+                .width = 32, .height = 32, .depth = 1, .array_size = 1,
+                .size = 4096, .stride = 128,
+            };
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (ioctl(fd, IOCTL_RESOURCE_CREATE, &tmp) != 0) return fail("rpcbench", "resource create failed");
+            struct drm_gem_close_req cl = { .handle = tmp.bo_handle };
+            if (ioctl(fd, IOCTL_GEM_CLOSE, &cl) != 0) return fail("rpcbench", "resource close failed");
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            samples[i] = gpu_elapsed_ns(t0, t1);
+            sum += samples[i];
+        }
+        qsort(samples, N_RES, sizeof(uint64_t), compare_ns);
+        say("virtgpu: rpcbench op=resource_cycle n=%u min_ns=%llu p50_ns=%llu p95_ns=%llu p99_ns=%llu max_ns=%llu avg_ns=%llu",
+            N_RES, (unsigned long long)samples[0], (unsigned long long)samples[N_RES / 2],
+            (unsigned long long)samples[(N_RES * 95) / 100], (unsigned long long)samples[(N_RES * 99) / 100],
+            (unsigned long long)samples[N_RES - 1], (unsigned long long)(sum / N_RES));
+    }
     close(fd);
 
     if (mode == 2 && mesa_cases() != 0) {

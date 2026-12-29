@@ -218,6 +218,7 @@ impl UnixChannel {
             generation: me.generation,
             in_generation: me.in_generation,
             out_generation: me.out_generation,
+            pending_fence: false,
         }
     }
 
@@ -376,6 +377,7 @@ impl LocalWaitable for UnixSocketEndpoint {
                         generation: *generation,
                         in_generation: *in_generation,
                         out_generation: 1,
+                        pending_fence: false,
                     });
                 }
                 EndpointRole::Unbound => {
@@ -409,6 +411,7 @@ impl LocalWaitable for UnixSocketEndpoint {
                         generation: *generation,
                         in_generation: *in_generation,
                         out_generation: *out_generation,
+                        pending_fence: false,
                     });
                 }
             }

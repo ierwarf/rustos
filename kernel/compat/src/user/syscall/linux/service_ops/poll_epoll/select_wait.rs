@@ -301,6 +301,7 @@ pub(super) fn collect_select_readiness(
         provider_timed_out: false,
         observations: can_wait.then(|| WaitObservations::new(requests.len().min(WAITSET_MAX_INTERESTS))),
         console: ConsoleReadinessScan::default(),
+        has_pending_fence: false,
     };
     scan.clear();
     for req in requests {

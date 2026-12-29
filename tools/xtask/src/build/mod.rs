@@ -409,6 +409,14 @@ fn validate_dvm_gpu_rpc_contract(source_root: &Path) -> Result<()> {
         format!("#define OFF_REQ_CONSUMER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET),
         format!("#define OFF_CMP_PRODUCER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET),
         format!("#define OFF_CMP_CONSUMER {:#x}U", p::DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET),
+        format!(
+            "#define OFF_REQ_DOORBELL_SUPPRESSED {:#x}U",
+            p::DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET
+        ),
+        format!(
+            "#define OFF_CMP_DOORBELL_SUPPRESSED {:#x}U",
+            p::DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET
+        ),
         format!("#define FLAG_RUSTOS_READY {}U", p::DVM_GPU_RPC_FLAG_RUSTOS_READY),
         format!("#define FLAG_DVM_READY {}U", p::DVM_GPU_RPC_FLAG_DVM_READY),
         format!("#define OP_GETPARAM {}U", p::DVM_GPU_RPC_OP_GETPARAM),

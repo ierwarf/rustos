@@ -446,11 +446,18 @@ impl BootBlockDevice {
                 out,
                 operation_end_ns,
             ) {
-                result.map_err(|errno| storage_error_from_linux_status(-(errno as i64)))?;
-                if !super::SNAPSHOT_WORKER_DEMOTED.load(Ordering::Relaxed) {
-                    self.account_bulk_progress(out.len());
+                match result {
+                    Ok(()) => {
+                        if !super::SNAPSHOT_WORKER_DEMOTED.load(Ordering::Relaxed) {
+                            self.account_bulk_progress(out.len());
+                        }
+                        return Ok(());
+                    }
+                    // Staged read is an optimization; transient busy/generation
+                    // churn falls back to bulk read's bounded EAGAIN retry loop.
+                    Err(EAGAIN) => {}
+                    Err(errno) => return Err(storage_error_from_linux_status(-(errno as i64))),
                 }
-                return Ok(());
             }
         }
         // A large range keeps several storaged calls in flight; a small one, or

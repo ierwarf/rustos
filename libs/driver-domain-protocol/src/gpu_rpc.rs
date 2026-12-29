@@ -102,6 +102,22 @@ pub const DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET: usize = 0x100;
 pub const DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET: usize = 0x140;
 pub const DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET: usize = 0x180;
 pub const DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET: usize = 0x1c0;
+/// Advisory request-doorbell suppression hint (DVM writes `1` while polling/
+/// draining the control ring, `0` before sleeping). Any value other than `1`
+/// rings the doorbell.
+pub const DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET: usize = 0x280;
+/// Advisory completion-doorbell suppression hint (RustOS writes `1` when zero
+/// waiters are parked on the GPU RPC IRQ, `0` while any waiter sleeps). Any
+/// value other than `1` rings the doorbell.
+pub const DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET: usize = 0x2c0;
+const _: () = assert!(
+    DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET % 64 == 0
+        && DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET % 64 == 0
+        && DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET
+            != DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET
+        && DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET + 4
+            <= DVM_GPU_RPC_TRANSPORT_HEADER_BYTES as usize
+);
 
 pub const DVM_GPU_RPC_FLAG_RUSTOS_READY: u32 = 1 << 0;
 pub const DVM_GPU_RPC_FLAG_DVM_READY: u32 = 1 << 1;
@@ -363,7 +379,8 @@ impl DvmGpuRpcRequest {
                     && copy_ok
             }
             DVM_GPU_RPC_OP_CONTEXT_CREATE => {
-                self.args[0] == DVM_GPU_RPC_CONTEXT_NATIVE
+                (self.args[0] == DVM_GPU_RPC_CONTEXT_NATIVE
+                    && self.args[1] <= u64::from(DVM_GPU_RPC_CTX_RING_COUNT))
                     || (self.args[0] < 64 && (1u64 << self.args[0]) & DVM_GPU_RPC_ADMITTED_CAPSET_MASK != 0)
             }
             DVM_GPU_RPC_OP_PRIME_EXPORT => {
@@ -592,6 +609,10 @@ pub struct DvmGpuRpcTransportHeader {
     pub window_quiescent: u64,
     /// RustOS-written: names one RustOS boot.
     pub rustos_epoch: u64,
+    /// DVM-written advisory request-doorbell suppression hint (`0` or `1`).
+    pub req_doorbell_suppressed: u32,
+    /// RustOS-written advisory completion-doorbell suppression hint (`0` or `1`).
+    pub cmp_doorbell_suppressed: u32,
     pub request_producer: u64,
     pub request_consumer: u64,
     pub completion_producer: u64,
@@ -618,6 +639,8 @@ impl DvmGpuRpcTransportHeader {
             pool: crate::gpu_pool::DvmGpuPoolDescriptor { gpa: 0, bytes: 0, dvm_gpa: 0, node: 0 },
             window_quiescent: 0,
             rustos_epoch: 0,
+            req_doorbell_suppressed: 0,
+            cmp_doorbell_suppressed: 0,
             request_producer: 0,
             request_consumer: 0,
             completion_producer: 0,
@@ -648,6 +671,8 @@ impl DvmGpuRpcTransportHeader {
             && (self.flags & DVM_GPU_RPC_FLAG_DVM_READY == 0
                 || ((self.capset_mask != 0 || self.flags & DVM_GPU_RPC_FLAG_POOL_READY != 0)
                     && self.identity.is_valid()))
+            && self.req_doorbell_suppressed <= 1
+            && self.cmp_doorbell_suppressed <= 1
             && self.cursors_valid()
     }
 
@@ -677,6 +702,8 @@ impl DvmGpuRpcTransportHeader {
         }
         put_u64(&mut bytes, crate::gpu_pool::DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET, self.window_quiescent);
         put_u64(&mut bytes, crate::gpu_pool::DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET, self.rustos_epoch);
+        put_u32(&mut bytes, DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET, self.req_doorbell_suppressed);
+        put_u32(&mut bytes, DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET, self.cmp_doorbell_suppressed);
         put_u64(&mut bytes, DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET, self.request_producer);
         put_u64(&mut bytes, DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET, self.request_consumer);
         put_u64(&mut bytes, DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET, self.completion_producer);
@@ -719,6 +746,8 @@ impl DvmGpuRpcTransportHeader {
             },
             window_quiescent: get_u64(bytes, crate::gpu_pool::DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET)?,
             rustos_epoch: get_u64(bytes, crate::gpu_pool::DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET)?,
+            req_doorbell_suppressed: get_u32(bytes, DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET)?,
+            cmp_doorbell_suppressed: get_u32(bytes, DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET)?,
             request_producer: get_u64(bytes, DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET)?,
             request_consumer: get_u64(bytes, DVM_GPU_RPC_TRANSPORT_REQUEST_CONSUMER_OFFSET)?,
             completion_producer: get_u64(bytes, DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET)?,
@@ -1095,11 +1124,17 @@ mod tests {
             dirty[index] ^= 0x80;
             assert_eq!(DvmGpuRpcTransportHeader::decode(&dirty), None, "header byte {index}");
         }
-        for index in [80, 100, 0x0ff, 0x108, 0x13f, 0x148, 0x1c8, 0x208, 0x248, 4095] {
+        for index in [80, 100, 0x0ff, 0x108, 0x13f, 0x148, 0x1c8, 0x208, 0x248, 0x284, 0x2c4, 4095] {
             let mut dirty = bytes;
             dirty[index] = 1;
             assert_eq!(DvmGpuRpcTransportHeader::decode(&dirty), None, "unlisted byte {index}");
         }
+        header.req_doorbell_suppressed = 1;
+        header.cmp_doorbell_suppressed = 1;
+        assert_eq!(DvmGpuRpcTransportHeader::decode(&header.encode().unwrap()), Some(header));
+        let mut bad_suppress = header.encode().unwrap();
+        bad_suppress[DVM_GPU_RPC_TRANSPORT_REQ_DOORBELL_SUPPRESSED_OFFSET] = 2;
+        assert_eq!(DvmGpuRpcTransportHeader::decode(&bad_suppress), None);
     }
 
     #[test]

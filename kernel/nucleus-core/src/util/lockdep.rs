@@ -248,6 +248,10 @@ pub enum LockClass {
     BootVolumeWaiters = 101,
     /// Per-open-description library binding leaf inside kernel-VFS.
     CompatKernelVfsLibBinding = 102,
+    /// DVM GPU RPC completion-doorbell suppression sleeper counter leaf.
+    DvmGpuRpcCmpSuppress = 103,
+    /// DVM block completion-doorbell suppression sleeper counter leaf.
+    DvmBlockCmpSuppress = 104,
 }
 #[cfg(rustos_boot_image)]
 #[derive(Clone, Copy)]

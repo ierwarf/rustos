@@ -725,7 +725,6 @@ where
         if let Some(other) = conflict {
             bail!("--gpu-pool-probe boots the pool-simulator test image and cannot combine with {other}");
         }
-        options.gpu_pool_mib.get_or_insert(GPU_POOL_DEFAULT_MIB);
         options.dvm_gpu_rpc = true;
     }
     if options.dvm_gpu_rpc {
