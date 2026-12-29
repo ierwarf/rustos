@@ -160,7 +160,7 @@ ordered(choose, ['local_dispatch::user_reservation_due(cpu)',
 ordered(body(dispatch, 'fair'), ['local_dispatch::choose_local_next_with(',
     'runqueue::local_runnable_sequence(cpu)', 'donation_ledger::class_publication_sequence()',
     'admitted_local_candidate(slot, cpu, Urgency::Fair)', 'selected = Some(candidate)',
-    'Ok((slot, generation))', 'current_identity::read_dispatch(slot)',
+    'Ok((slot, generation))', 'current_identity::read_task_dispatch(slot)',
     'candidate.slot != slot || candidate.generation != generation',
     'Ok(Some(candidate))'], 'fair winner retains its exact original physical loan')
 ordered(body(dispatch, 'retry_fair'), ['local_dispatch::retry_incomplete_policy(|unresolved| fair('],
@@ -251,7 +251,7 @@ ordered(body(claim, 'claim_fallback'), ['let Some((cpu, original)) = turn', '.or
 # FIFO Direct observations carry their consumed owner generation, never a new
 # relookup grant. Refused claim materializes only that exact generation to fair.
 ordered(body(dispatch, 'materialize'), ['record.claim_generation()',
-    'materialize_direct_handoff_with_generation(record.slot()', 'Some(generation)'],
+    'materialize_direct_handoff_with_generation(', 'record.slot()', 'Some(generation)'],
     'consumed Direct refusal')
 ordered(body(dispatch, 'synchronous'), ['record.has_current_dispatch_custody()',
     'local_dispatch::published_candidate_admission(',
@@ -264,7 +264,7 @@ ordered(body(dispatch, 'synchronous'), ['record.has_current_dispatch_custody()',
 ordered(body(dispatch, 'claim'), ['candidate.frame.saved_rsp()',
     'DispatchFrame::from_selection(outgoing.original_turn(), candidate.frame, class_sequence)',
     'FrameCapture::Ready(frame) => frame.prepare().is_some_and(|funded| funded.claim())',
-    'materialize_direct_handoff_with_generation(candidate.slot', 'Some(candidate.generation)'],
+    'materialize_direct_handoff_with_generation(', 'candidate.slot', 'Some(candidate.generation)'],
     'exact Direct original physical claim')
 sync = (base / 'sync_handoff.rs').read_text()
 sync_consumer = body(sync[sync.index("/// Consumes this CPU's FIFO"):], 'take_next_ready_with')
@@ -346,7 +346,7 @@ maintenance = (base / 'dispatcher/maintenance.rs').read_text()
 ordered(body(maintenance, 'mobile'), ['slot != ROOT_TASK_SLOT',
     '!runqueue::is_idle_slot(slot)', '!crate::multitask::task_slot_is_running(slot)',
     'runqueue::is_local_dispatchable(slot, source)',
-    'runqueue::weight::observe(slot).is_some()', 'p.lifecycle_dispatchable()'],
+    'runqueue::weight::observe(slot).is_some()', 'p.dispatchable'],
     'migration excludes every published execution owner')
 ordered(body(dispatch, 'choose'), ['runqueue::drain_remote_wakes(cpu)',
     'class_sequence & 1 != 0', 'dispatch_policy::atomic_activation_pending(cpu)',
@@ -1055,8 +1055,8 @@ ordered(body((base / 'execution_interval.rs').read_text(), 'runtime_snapshot'), 
     'self.check()'], 'same original interval and funding; interval leaf ends before budget pair')
 ordered(body((base / 'scheduling_runtime.rs').read_text(), 'observe_current_funding'), [
     'original.metadata()', 'cell(slot)?.lock()', 'context.active_intervals == 0',
-    'domain_cell(domain_slot)?.lock()', 'domain.active_intervals == 0',
-    'context.budget.as_ref()?.snapshot()', 'domain.bank(original.cpu())?.snapshot()'],
+    'domain_bank_cell(domain_slot, original.cpu())?.lock()', 'domain.active_intervals == 0',
+    'context.budget.as_ref()?.snapshot()', 'domain.budget.as_ref()?.snapshot()'],
     'original paired read preserves Context before Domain order without raw interval leaf')
 ordering = (base / 'ordering_publication.rs').read_text()
 legacy_files = {name: (base / name).read_text() for name in ('handoffs.rs', 'ipc_donation.rs', 'activation.rs', 'thread_slots.rs',
@@ -1194,7 +1194,7 @@ ordered(body(ordering, 'process_in'), ['Binding::capture(slot, id)',
 ordered(body(wake, 'wake_user_in'), ['ipc_publication::scoped(scope)',
     'task_directory::candidates(id)', 'Binding::capture(slot, id)',
     '!binding.context().user_mode', 'guarded_owned(binding, eligible)'], 'same original user-qualified wake binding')
-ordered(body(dispatch, 'hint'), ['next_pick_hint.take()', 'current_identity::read_dispatch(hint.slot)',
+ordered(body(dispatch, 'hint'), ['next_pick_hint.take()', 'current_identity::read_task_dispatch(hint.slot)',
     'p.task_id == Some(hint.task_id)', 'local_dispatch::user_hint_blocked_by_system(',
     'local_candidate(slot, cpu, Urgency::Hint)'], 'generic hint UID before candidate admission')
 # The full cross-MM/reply/kernel return witness reaches both of these paths.
@@ -1383,7 +1383,7 @@ hecs_archive = (base.parents[4] / 'tools/xtask/src/kvm/evidence.rs').read_text()
 ordered(body(hecs_archive, 'write_kvm_success_summary'), ['hecs::evidence(&rustos_log, options.rustos_vcpus)',
     'hardware_execution,', 'publish_success_summary('], 'archived exact-image evidence retains HECS observations')
 rtc = Path('kernel/hal/src/arch/rtc.rs').read_text()
-ordered(body(rtc, 'wake_ready_sleepers'), ['notify_ready_sleepers(&RTC_SLEEP_WAITERS, now, crate::hooks::wake_task)',
+ordered(body(rtc, 'wake_ready_sleepers'), ['notify_ready_sleepers(&shard.waiters, now, crate::hooks::wake_task)',
     'RTC_SLEEP_LOCK_MISSES.fetch_add'], 'exact task deadline notification with nonblocking clockevent retry')
 notify = body(rtc, 'notify_ready_sleepers')
 ordered(notify, ['try_snapshot_ready_sleep_waiters(waiters, now, &mut ready_tasks)',

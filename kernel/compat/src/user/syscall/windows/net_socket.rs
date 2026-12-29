@@ -510,7 +510,9 @@ fn afd_accept(
         return STATUS_SUCCESS;
     }
 
-    if out_buf != 0 && out_len >= 8 {
+    // Wine's `ws2_32/socket.c` passes `ULONG accept_handle` (4 bytes), while
+    // 64-bit callers may pass an 8-byte `SOCKET`/`HANDLE` buffer.
+    if out_buf != 0 && out_len >= 4 {
         let new_h = multitask::with_current_user_process_state_mut(|_, _, st| {
             let objs = st.win32_objects_mut();
             let h = WIN32_AFD_HANDLE_BASE + objs.next_afd_seq + 1;
@@ -529,11 +531,25 @@ fn afd_accept(
             });
             h
         });
-        if let Some(h) = new_h
-            && write_user_u64(out_buf, h) == STATUS_SUCCESS
-        {
-            write_io_status(io_status_ptr, STATUS_SUCCESS, 8);
-            return STATUS_SUCCESS;
+        if let Some(h) = new_h {
+            let write_res = if out_len >= 8 {
+                let st = write_user_u64(out_buf, h);
+                (st, 8_u64)
+            } else if let Ok(h32) = u32::try_from(h) {
+                let st = write_user_u32_checked(out_buf, h32);
+                (st, 4_u64)
+            } else {
+                (STATUS_NO_MEMORY, 0_u64)
+            };
+            if write_res.0 == STATUS_SUCCESS {
+                write_io_status(io_status_ptr, STATUS_SUCCESS, write_res.1);
+                return STATUS_SUCCESS;
+            }
+            let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+                st.win32_objects_mut().afd_sockets.retain(|s| s.handle != h);
+            });
+            let _ = vfs_socket::syscall_linux_vfs_close(new_fd);
+            return write_res.0;
         }
     }
     let _ = vfs_socket::syscall_linux_vfs_close(new_fd);
@@ -780,19 +796,25 @@ fn afd_poll(
     let Some(reply_bytes) = afd_args::poll_bytes(count, in_len, out_len) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let timeout_ms: u64 = if timeout_100ns == 0 {
-        0
+    let timeout_ms: Option<u64> = if timeout_100ns == 0 {
+        Some(0)
     } else if timeout_100ns < 0 {
-        (timeout_100ns.unsigned_abs() / 10_000).clamp(1, 200)
+        Some(timeout_100ns.unsigned_abs().div_ceil(10_000).max(1))
+    } else if timeout_100ns == i64::MAX {
+        None
     } else {
-        16
+        Some(16)
     };
 
     let mut out_entries = vec![0_u8; reply_bytes];
     out_entries[0..16].copy_from_slice(&hdr);
 
+    let mut handles = Vec::with_capacity(count);
+    let mut req_flags_list = Vec::with_capacity(count);
+    let mut poll_queries = Vec::with_capacity(count);
+    let mut poll_slots = Vec::with_capacity(count);
+
     for i in 0..count {
-        let off = afd_args::POLL_HEADER_BYTES + i * afd_args::RECORD_BYTES;
         let mut ent = [0_u8; 16];
         let Some(record) = afd_args::record_ptr(in_buf, afd_args::POLL_HEADER_BYTES, i) else {
             return STATUS_INVALID_PARAMETER;
@@ -812,29 +834,55 @@ fn afd_poll(
         if (req_flags & (AFD_POLL_WRITE | AFD_POLL_CONNECT)) != 0 {
             events |= linux_abi::POLLOUT as u32;
         }
-        let mut out_flags = 0_i32;
+        handles.push(sock_handle);
+        req_flags_list.push(req_flags);
         if let Some(sock) = afd_socket_fd(sock_handle)
             && let Some(fd) = sock.fd
-            && let Ok(rev) = vfs_meta::kernel_netd_poll_fd(fd, events, timeout_ms)
+            && let Ok(fd_i32) = i32::try_from(fd)
         {
-            if (rev & linux_abi::POLLIN as u32) != 0 {
-                out_flags |= req_flags & (AFD_POLL_READ | AFD_POLL_ACCEPT);
-            }
-            if (rev & linux_abi::POLLPRI as u32) != 0 {
-                out_flags |= AFD_POLL_OOB;
-            }
-            if (rev & linux_abi::POLLOUT as u32) != 0 {
-                out_flags |= req_flags & (AFD_POLL_WRITE | AFD_POLL_CONNECT);
-            }
-            if (rev & linux_abi::POLLHUP as u32) != 0 {
-                out_flags |= AFD_POLL_HUP;
-            }
-            if (rev & linux_abi::POLLERR as u32) != 0 {
-                out_flags |= AFD_POLL_RESET;
-            }
+            poll_queries.push((fd_i32, events));
+            poll_slots.push(i);
         }
-        out_entries[off..off + 8].copy_from_slice(&sock_handle.to_le_bytes());
-        out_entries[off + 8..off + 12].copy_from_slice(&out_flags.to_le_bytes());
+    }
+
+    // Reuse the waitset-backed batched poll path so `timeout_ms > 0` actually
+    // waits for `WAITSET_PROVIDER_NETD` readiness instead of returning on the
+    // first non-blocking snapshot.
+    let mut out_flags_list = vec![0_i32; count];
+    if !poll_queries.is_empty() {
+        if let Err(errno) = super::super::linux::service_ops::poll_kernel_fds_each(
+            &poll_queries,
+            timeout_ms,
+            |idx, rev| {
+                let slot = poll_slots[idx];
+                let req_flags = req_flags_list[slot];
+                let mut out_flags = 0_i32;
+                if (rev & linux_abi::POLLIN as u32) != 0 {
+                    out_flags |= req_flags & (AFD_POLL_READ | AFD_POLL_ACCEPT);
+                }
+                if (rev & linux_abi::POLLPRI as u32) != 0 {
+                    out_flags |= AFD_POLL_OOB;
+                }
+                if (rev & linux_abi::POLLOUT as u32) != 0 {
+                    out_flags |= req_flags & (AFD_POLL_WRITE | AFD_POLL_CONNECT);
+                }
+                if (rev & linux_abi::POLLHUP as u32) != 0 {
+                    out_flags |= AFD_POLL_HUP;
+                }
+                if (rev & linux_abi::POLLERR as u32) != 0 {
+                    out_flags |= AFD_POLL_RESET;
+                }
+                out_flags_list[slot] = out_flags;
+            },
+        ) {
+            return netd_errno_to_ntstatus(errno);
+        }
+    }
+
+    for i in 0..count {
+        let off = afd_args::POLL_HEADER_BYTES + i * afd_args::RECORD_BYTES;
+        out_entries[off..off + 8].copy_from_slice(&handles[i].to_le_bytes());
+        out_entries[off + 8..off + 12].copy_from_slice(&out_flags_list[i].to_le_bytes());
         out_entries[off + 12..off + 16].copy_from_slice(&0_i32.to_le_bytes());
     }
     if usermem::write_current_user_bytes(out_buf, &out_entries).is_err() {

@@ -54,6 +54,7 @@ pub(crate) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
 /// object itself. Called from the common process-termination funnel.
 pub(crate) fn forget_process(pid: u64) {
     nt_dispatch::forget_delete_on_close_process(pid);
+    fs_object::forget_process(pid);
     dir_notify::forget_process(pid);
     let dropped_jobs = crate::multitask::with_process_state_for_teardown_mut(pid, |st| {
         let jobs = &mut st.win32_objects_mut().jobs;

@@ -41,8 +41,8 @@ pub(super) fn resolve_descriptor(owner: u64, descriptor: u64) -> Result<multitas
     let job = multitask::with_process_state_by_pid(owner, |state| {
         state.handles().get_entry(descriptor).ok_or(LINUX_EBADF).and_then(job_from_entry)
     }).ok_or(LINUX_ESRCH)??;
-    let info = multitask::job_info(job).map_err(|_| LINUX_ESRCH)?;
-    if info.state != multitask::JobState::Live {
+    let state = multitask::job_state(job).map_err(|_| LINUX_ESRCH)?;
+    if state != multitask::JobState::Live {
         return Err(LINUX_EAGAIN);
     }
     Ok(job)
@@ -81,7 +81,7 @@ mod tests {
         // evidence in addition to the bounded placement/lifecycle models.
         let placement = include_str!("job_placement.rs").split("#[cfg(test)]").next().unwrap();
         assert!(placement.contains("explicit.or_else(|| multitask::process_job(requester))"));
-        assert!(placement.contains("info.state != multitask::JobState::Live"));
+        assert!(placement.contains("state != multitask::JobState::Live"));
         let broker = include_str!("../proc_broker_ops.rs");
         let commit = broker.split_once("pub(super) fn syscall_linux_rustos_proc_commit_broker(").unwrap().1;
         let select = commit.find("job_placement::spawn_job(state.job, args.requester_pid)").unwrap();

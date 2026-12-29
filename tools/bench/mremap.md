@@ -22,8 +22,8 @@ frame ownership or its TLB reclamation barrier.
 
 Use `python3 tools/bench/summarize-mremap.py OUT` after a complete
 `3 8` Cloud Hypervisor run. This checks every expected exit, guest receipt
-and all 12 ordered cases, not just the first pair. See the [paired results](../../docs/benchmarks/cow-2026-12-20.md)
-for the current mover and the distinction between in-place and resident moves.
+and all 12 ordered cases, not just the first pair. The earlier paired snapshot (`docs/benchmarks/cow-2026-12-20.md`)
+was removed 2026-12-29 (see git history); keep the distinction between in-place and resident moves.
 The following experiments predate this implementation.
 
 ## Three paired boots: table-walk cache experiment

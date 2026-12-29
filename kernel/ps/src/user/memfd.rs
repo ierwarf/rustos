@@ -356,7 +356,7 @@ impl MemfdHandle {
         }
         let state = object.state.lock();
         let end = offset.checked_add(src.len()).ok_or(MemfdError::InvalidArgument)?;
-        if end > state.len {
+        if end > state.len || end > state.frames.len().saturating_mul(PAGE_SIZE) {
             return Err(MemfdError::InvalidArgument);
         }
         check_write_seals(&state, end)?;
@@ -467,13 +467,18 @@ impl MemfdHandle {
                 return Err(MemfdError::PermissionDenied);
             }
             let keep_pages = len.div_ceil(PAGE_SIZE);
-            let released = state.frames.split_off(keep_pages);
+            let released = if keep_pages < state.frames.len() {
+                state.frames.split_off(keep_pages)
+            } else {
+                Vec::new()
+            };
             let released_pages = released.len();
             // The last kept page still holds the old bytes past the new end.
             // A later grow (or a write after a seek beyond EOF) must observe
             // zeros there, as ftruncate(2) specifies, not the stale contents.
             let tail = len % PAGE_SIZE;
             if tail != 0
+                && state.frames.len() == keep_pages
                 && let Some(&last_frame) = state.frames.last()
             {
                 zero_frame_tail(last_frame, tail);
@@ -492,8 +497,25 @@ impl MemfdHandle {
             return Ok(());
         }
 
-        let old_pages = state.frames.len();
-        drop(state);
+        if len > state.len && state.seals & linux_abi::F_SEAL_GROW as u32 != 0 {
+            return Err(MemfdError::PermissionDenied);
+        }
+        // POSIX sparse growth: advance logical EOF without allocating or zeroing
+        // backing frames until a write, mapping, or explicit `ensure_backed`
+        // actually requires them. Reads past `state.frames.len()` synthesize
+        // zeros, and EOF-guard leaves stay guards until frames are installed.
+        state.len = len;
+        Ok(())
+    }
+
+    /// Ensures the first `len` bytes are backed by physical frames (and advances
+    /// logical length to at least `len` unless `F_SEAL_GROW` forbids it). Use
+    /// only for kernel consumers that require direct-map pointers for the full
+    /// range immediately; ordinary `ftruncate` stays sparse.
+    pub fn ensure_backed(&self, len: usize) -> Result<(), MemfdError> {
+        let object = self.object();
+        let _reconcile = object.reconcile_lock.lock();
+        let old_pages = object.state.lock().frames.len();
         grow_then(
             &object,
             len,
@@ -618,25 +640,71 @@ impl MemfdHandle {
         }
         let page_count = len.div_ceil(PAGE_SIZE);
         let start_page = offset / PAGE_SIZE;
-        let mut state = object.state.lock();
-        if writable
-            && state.seals & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32 != 0
-        {
-            return Err(MemfdError::PermissionDenied);
+        let end_page = start_page.saturating_add(page_count);
+        let mut grew_any = false;
+        let (frames, reconcile_frames) = 'acquire: {
+            for _ in 0..GROW_ATTEMPTS {
+                let missing = {
+                    let mut state = object.state.lock();
+                    if writable
+                        && state.seals
+                            & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32
+                            != 0
+                    {
+                        return Err(MemfdError::PermissionDenied);
+                    }
+                    let target_pages = state.len.div_ceil(PAGE_SIZE).min(end_page);
+                    if start_page >= target_pages || state.frames.len() >= target_pages {
+                        let available_end = state.frames.len().min(end_page);
+                        let mut frames = Vec::new();
+                        if start_page < available_end {
+                            frames
+                                .try_reserve_exact(available_end - start_page)
+                                .map_err(|_| MemfdError::NoMemory)?;
+                            frames.extend_from_slice(&state.frames[start_page..available_end]);
+                        }
+                        let (mapping_count, writable_mapping_count) = next_mapping_counts(
+                            state.mapping_count,
+                            state.writable_mapping_count,
+                            writable,
+                        )?;
+                        let reconcile_frames = (grew_any && state.mapping_count != 0)
+                            .then(|| state.frames.clone());
+                        state.mapping_count = mapping_count;
+                        state.writable_mapping_count = writable_mapping_count;
+                        break 'acquire (frames, reconcile_frames);
+                    }
+                    target_pages - state.frames.len()
+                };
+                let mut staged = StagedFrames::allocate(missing, object.charge_group, true)?;
+                let mut state = object.state.lock();
+                if writable
+                    && state.seals
+                        & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32
+                        != 0
+                {
+                    return Err(MemfdError::PermissionDenied);
+                }
+                let target_pages = state.len.div_ceil(PAGE_SIZE).min(end_page);
+                let still_missing = target_pages.saturating_sub(state.frames.len());
+                let take = still_missing.min(staged.frames.len());
+                state
+                    .frames
+                    .try_reserve(take)
+                    .map_err(|_| MemfdError::NoMemory)?;
+                let keep = staged.frames.len() - take;
+                if take != 0 {
+                    state.frames.extend(staged.frames.drain(keep..));
+                    grew_any = true;
+                }
+                drop(state);
+                drop(staged);
+            }
+            return Err(MemfdError::Busy);
+        };
+        if let Some(all_frames) = reconcile_frames {
+            reconcile_memfd_mappings(object.object_id, &all_frames);
         }
-        let available_end = state.frames.len().min(start_page.saturating_add(page_count));
-        let mut frames = Vec::new();
-        if start_page < available_end {
-            frames
-                .try_reserve_exact(available_end - start_page)
-                .map_err(|_| MemfdError::NoMemory)?;
-            frames.extend_from_slice(&state.frames[start_page..available_end]);
-        }
-        let (mapping_count, writable_mapping_count) =
-            next_mapping_counts(state.mapping_count, state.writable_mapping_count, writable)?;
-        state.mapping_count = mapping_count;
-        state.writable_mapping_count = writable_mapping_count;
-        drop(state);
 
         Ok((
             frames,
@@ -666,29 +734,68 @@ impl MemfdHandle {
         if object.proc_snapshot.is_some() {
             return Err(MemfdError::InvalidArgument);
         }
-        let mut state = object.state.lock();
         let end = offset.checked_add(len).ok_or(MemfdError::InvalidArgument)?;
-        let mapped_len = align_up_len(state.len).ok_or(MemfdError::InvalidArgument)?;
-        if offset >= mapped_len || end > mapped_len {
-            return Err(MemfdError::InvalidArgument);
-        }
-        if writable
-            && state.seals & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32 != 0
-        {
-            return Err(MemfdError::PermissionDenied);
-        }
-
         let start_page = offset / PAGE_SIZE;
         let end_page = end.div_ceil(PAGE_SIZE);
-        let mut frames = Vec::new();
-        frames.try_reserve_exact(end_page - start_page)
-            .map_err(|_| MemfdError::NoMemory)?;
-        frames.extend_from_slice(&state.frames[start_page..end_page]);
-        let (mapping_count, writable_mapping_count) =
-            next_mapping_counts(state.mapping_count, state.writable_mapping_count, writable)?;
-        state.mapping_count = mapping_count;
-        state.writable_mapping_count = writable_mapping_count;
-        drop(state);
+        let frames = 'acquire: {
+            for _ in 0..GROW_ATTEMPTS {
+                let missing = {
+                    let mut state = object.state.lock();
+                    let mapped_len =
+                        align_up_len(state.len).ok_or(MemfdError::InvalidArgument)?;
+                    if offset >= mapped_len || end > mapped_len {
+                        return Err(MemfdError::InvalidArgument);
+                    }
+                    if writable
+                        && state.seals
+                            & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32
+                            != 0
+                    {
+                        return Err(MemfdError::PermissionDenied);
+                    }
+                    if state.frames.len() >= end_page {
+                        let mut frames = Vec::new();
+                        frames
+                            .try_reserve_exact(end_page - start_page)
+                            .map_err(|_| MemfdError::NoMemory)?;
+                        frames.extend_from_slice(&state.frames[start_page..end_page]);
+                        let (mapping_count, writable_mapping_count) = next_mapping_counts(
+                            state.mapping_count,
+                            state.writable_mapping_count,
+                            writable,
+                        )?;
+                        state.mapping_count = mapping_count;
+                        state.writable_mapping_count = writable_mapping_count;
+                        break 'acquire frames;
+                    }
+                    end_page - state.frames.len()
+                };
+                let mut staged = StagedFrames::allocate(missing, object.charge_group, true)?;
+                let mut state = object.state.lock();
+                let mapped_len = align_up_len(state.len).ok_or(MemfdError::InvalidArgument)?;
+                if offset >= mapped_len || end > mapped_len {
+                    return Err(MemfdError::InvalidArgument);
+                }
+                if writable
+                    && state.seals
+                        & (linux_abi::F_SEAL_WRITE | linux_abi::F_SEAL_FUTURE_WRITE) as u32
+                        != 0
+                {
+                    return Err(MemfdError::PermissionDenied);
+                }
+                let still_missing = end_page.saturating_sub(state.frames.len());
+                let take = still_missing.min(staged.frames.len());
+                state
+                    .frames
+                    .try_reserve(take)
+                    .map_err(|_| MemfdError::NoMemory)?;
+                let keep = staged.frames.len() - take;
+                state.frames.extend(staged.frames.drain(keep..));
+                drop(state);
+                drop(staged);
+            }
+            return Err(MemfdError::Busy);
+        };
 
         Ok((
             frames,
@@ -1185,11 +1292,28 @@ fn read_at_locked(frames: &[u64], len: usize, offset: usize, dest: &mut [u8]) ->
         return 0;
     }
     let read_len = dest.len().min(len - offset);
-    // SAFETY: `frames` are retained by the locked object snapshot and cover
-    // `offset..offset + read_len` (`read_len` is clamped to `len`); `dest` owns
-    // at least `read_len` writable bytes.
-    unsafe {
-        copy_frame_span(frames, offset, dest.as_mut_ptr(), read_len, SpanDirection::FromFrames);
+    let backed_bytes = frames.len().saturating_mul(PAGE_SIZE);
+    let copy_len = if offset < backed_bytes {
+        read_len.min(backed_bytes - offset)
+    } else {
+        0
+    };
+    if copy_len != 0 {
+        // SAFETY: `frames` are retained by the locked object snapshot and cover
+        // `offset..offset + copy_len` (`copy_len` is clamped to `backed_bytes`);
+        // `dest` owns at least `read_len >= copy_len` writable bytes.
+        unsafe {
+            copy_frame_span(
+                frames,
+                offset,
+                dest.as_mut_ptr(),
+                copy_len,
+                SpanDirection::FromFrames,
+            );
+        }
+    }
+    if copy_len < read_len {
+        dest[copy_len..read_len].fill(0);
     }
     read_len
 }
@@ -1543,7 +1667,47 @@ mod tests {
 
     fn grown(group: usize, pages: usize) -> Result<MemfdHandle, MemfdError> {
         let handle = MemfdHandle::new(String::from("charged"), true, Some(group));
-        handle.truncate(pages * PAGE_SIZE).map(|()| handle)
+        handle.ensure_backed(pages * PAGE_SIZE).map(|()| handle)
+    }
+
+    #[test]
+    fn sparse_truncate_allocates_no_frames_and_reads_zeros() {
+        fake_reset(usize::MAX);
+        let handle = MemfdHandle::new(String::from("sparse-trunc"), true, None);
+        let two_gib = 2usize * 1024 * 1024 * 1024;
+        assert_eq!(handle.truncate(two_gib), Ok(()));
+        assert_eq!(handle.len(), two_gib);
+        assert_eq!(fake_live(), 0, "truncate grow must stay sparse");
+
+        let mut buf = [0xCCu8; 16];
+        assert_eq!(handle.read_at(0, &mut buf), 16);
+        assert!(buf.iter().all(|&b| b == 0));
+        buf.fill(0xCC);
+        assert_eq!(handle.read_at(two_gib - 8, &mut buf), 8);
+        assert!(buf[..8].iter().all(|&b| b == 0));
+        assert_eq!(handle.write_exact_at(0, b"hi"), Err(MemfdError::InvalidArgument));
+
+        // Write a single byte at offset 0: only 1 page allocated, logical EOF stays 2 GiB.
+        assert_eq!(handle.write_at(0, b"ok"), Ok(2));
+        assert_eq!(handle.len(), two_gib);
+        assert_eq!(fake_live(), 1);
+        let mut head = [0xEEu8; 6];
+        assert_eq!(handle.read_at(PAGE_SIZE - 2, &mut head), 6);
+        assert!(head.iter().all(|&b| b == 0));
+
+        // Shrink strictly above backed page count keeps page 0 untouched.
+        assert_eq!(handle.truncate(3 * PAGE_SIZE + 7), Ok(()));
+        assert_eq!(fake_live(), 1);
+        assert_eq!(handle.read_at(0, &mut head[..2]), 2);
+        assert_eq!(&head[..2], b"ok");
+
+        // F_SEAL_GROW still blocks growing logical EOF.
+        assert_eq!(handle.add_seals(linux_abi::F_SEAL_GROW as u32), Ok(()));
+        assert_eq!(handle.truncate(4 * PAGE_SIZE), Err(MemfdError::PermissionDenied));
+        assert_eq!(handle.truncate(PAGE_SIZE), Ok(()));
+        assert_eq!(fake_live(), 1);
+        assert_eq!(handle.truncate(0), Ok(()));
+        assert_eq!(fake_live(), 0);
     }
 
     #[test]
@@ -1552,13 +1716,13 @@ mod tests {
         charge::set_limit(50, 3);
         fake_reset(usize::MAX);
         let handle = MemfdHandle::new(String::from("limited"), true, Some(50));
-        assert_eq!(handle.truncate(5 * PAGE_SIZE), Err(MemfdError::NoMemory));
+        assert_eq!(handle.ensure_backed(5 * PAGE_SIZE), Err(MemfdError::NoMemory));
         assert_eq!(charge::usage(50), 0, "the staged charge is refunded");
         assert_eq!(fake_live(), 0, "the staged frames are freed");
         assert_eq!(handle.len(), 0);
-        assert_eq!(handle.truncate(3 * PAGE_SIZE), Ok(()));
+        assert_eq!(handle.ensure_backed(3 * PAGE_SIZE), Ok(()));
         assert_eq!(charge::usage(50), 3);
-        assert_eq!(handle.truncate(4 * PAGE_SIZE), Err(MemfdError::NoMemory));
+        assert_eq!(handle.ensure_backed(4 * PAGE_SIZE), Err(MemfdError::NoMemory));
         assert_eq!(charge::usage(50), 3, "a refused grow keeps the old charge");
         assert_eq!(handle.len(), 3 * PAGE_SIZE);
         drop(handle);
@@ -1571,7 +1735,7 @@ mod tests {
         charge::init_group(51, None);
         fake_reset(2);
         let handle = MemfdHandle::new(String::from("oom"), true, Some(51));
-        assert_eq!(handle.truncate(4 * PAGE_SIZE), Err(MemfdError::NoMemory));
+        assert_eq!(handle.ensure_backed(4 * PAGE_SIZE), Err(MemfdError::NoMemory));
         assert_eq!(charge::usage(51), 0);
         assert_eq!(fake_live(), 0);
         fake_reset(usize::MAX);
@@ -1588,7 +1752,7 @@ mod tests {
         assert_eq!(fake_live(), 3);
         assert_eq!(handle.truncate(0), Ok(()));
         assert_eq!(charge::usage(52), 0);
-        assert_eq!(handle.truncate(2 * PAGE_SIZE), Ok(()));
+        assert_eq!(handle.ensure_backed(2 * PAGE_SIZE), Ok(()));
         let clone = handle.clone();
         assert_eq!(charge::usage(52), 2);
         drop(handle);
@@ -1603,7 +1767,9 @@ mod tests {
         fake_reset(usize::MAX);
         let handle = MemfdHandle::new(String::from("mapped"), true, None);
         handle.truncate(3 * PAGE_SIZE).unwrap();
+        assert_eq!(fake_live(), 0);
         let (_frames, hold) = handle.acquire_mapping(0, 3 * PAGE_SIZE, true).unwrap();
+        assert_eq!(fake_live(), 3, "mapping materializes the mapped range");
         // Shrinking past a page boundary reconciles mappings and releases page 3.
         assert_eq!(handle.truncate(2 * PAGE_SIZE), Ok(()));
         assert_eq!(handle.len(), 2 * PAGE_SIZE);
@@ -1612,8 +1778,10 @@ mod tests {
         assert_eq!(handle.truncate(PAGE_SIZE + 1), Ok(()));
         assert_eq!(handle.len(), PAGE_SIZE + 1);
         assert_eq!(fake_live(), 2);
-        // Growing back allocates the new frame.
+        // Growing back stays sparse until materialized.
         assert_eq!(handle.truncate(3 * PAGE_SIZE), Ok(()));
+        assert_eq!(fake_live(), 2);
+        assert_eq!(handle.ensure_backed(3 * PAGE_SIZE), Ok(()));
         assert_eq!(fake_live(), 3);
         drop(hold);
         assert_eq!(handle.truncate(PAGE_SIZE), Ok(()));
@@ -1645,12 +1813,12 @@ mod tests {
         charge::init_group(53, None);
         fake_reset(usize::MAX);
         let handle = MemfdHandle::new(String::from("w"), true, Some(53));
-        assert_eq!(handle.truncate(PAGE_SIZE), Ok(()));
+        assert_eq!(handle.ensure_backed(PAGE_SIZE), Ok(()));
         assert_eq!(charge::usage(53), 1);
         drop(handle);
         assert_eq!(charge::usage(53), 0);
         let free = MemfdHandle::new(String::from("free"), true, None);
-        assert_eq!(free.truncate(2 * PAGE_SIZE), Ok(()));
+        assert_eq!(free.ensure_backed(2 * PAGE_SIZE), Ok(()));
         assert_eq!(charge::usage(53), 0);
     }
 
@@ -1658,7 +1826,7 @@ mod tests {
     fn exact_kernel_write_crosses_pages_without_growing_or_touching_neighbors() {
         fake_reset(usize::MAX);
         let handle = MemfdHandle::new(String::from("resident"), true, None);
-        handle.truncate(2 * PAGE_SIZE).unwrap();
+        handle.ensure_backed(2 * PAGE_SIZE).unwrap();
         let offset = PAGE_SIZE - 1;
         assert_eq!(handle.write_exact_at(offset, &[7, 8, 9]), Ok(()));
         let mut bytes = [1; 5];

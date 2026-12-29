@@ -114,6 +114,7 @@ pub(super) const STATUS_FREE_VM_NOT_AT_BASE: u64 = 0xc000_009f;
 pub(super) const STATUS_MEMORY_NOT_ALLOCATED: u64 = 0xc000_00a0;
 pub(super) const WIN32_ALLOCATION_GRANULARITY: u64 = 64 * 1024;
 pub(super) const SEC_IMAGE: u64 = 0x0100_0000;
+pub(super) const SEC_RESERVE: u64 = 0x0400_0000;
 pub(super) const LIBRARY_MAP_CHUNK_PAGES: u64 = 16_384;
 // Cross the bulk transport threshold without increasing the amount of work
 // under the address-space lock (including page protection and TLB work).

@@ -44,7 +44,10 @@ struct EndpointQuota {
 }
 
 pub(super) struct EndpointQuotaTable {
+    // Dense prefix `entries[..active_len]` holds every live owner so reserve
+    // and release avoid scanning all MAX_ENDPOINT_OBJECTS slots.
     entries: [Option<EndpointQuota>; MAX_ENDPOINT_OBJECTS],
+    active_len: usize,
     owned_total: usize,
     kernel_notify_total: usize,
 }
@@ -53,6 +56,7 @@ impl EndpointQuotaTable {
     const fn new() -> Self {
         Self {
             entries: [None; MAX_ENDPOINT_OBJECTS],
+            active_len: 0,
             owned_total: 0,
             kernel_notify_total: 0,
         }
@@ -72,8 +76,7 @@ impl EndpointQuotaTable {
             EndpointOwner::Process(_) => MAX_ENDPOINTS_PER_PROCESS,
             EndpointOwner::KernelNotify { .. } => MAX_KERNEL_NOTIFY_ENDPOINTS_PER_PROCESS,
         };
-        if let Some(entry) = self
-            .entries
+        if let Some(entry) = self.entries[..self.active_len]
             .iter_mut()
             .flatten()
             .find(|entry| entry.owner == owner)
@@ -89,10 +92,11 @@ impl EndpointQuotaTable {
             }
             return Ok(());
         }
-        let Some(slot) = self.entries.iter_mut().find(|entry| entry.is_none()) else {
+        if self.active_len >= self.entries.len() {
             return Err(IpcError::NoMemory);
-        };
-        *slot = Some(EndpointQuota { owner, count: 1 });
+        }
+        self.entries[self.active_len] = Some(EndpointQuota { owner, count: 1 });
+        self.active_len += 1;
         if is_kernel_notify {
             self.kernel_notify_total += 1;
         } else {
@@ -103,8 +107,8 @@ impl EndpointQuotaTable {
 
     fn release(&mut self, owner: EndpointOwner) {
         let is_kernel_notify = matches!(owner, EndpointOwner::KernelNotify { .. });
-        for slot in &mut self.entries {
-            let clear = if let Some(entry) = slot.as_mut()
+        for idx in 0..self.active_len {
+            let clear = if let Some(entry) = self.entries[idx].as_mut()
                 && entry.owner == owner
             {
                 let total = if is_kernel_notify {
@@ -122,7 +126,12 @@ impl EndpointQuotaTable {
                 continue;
             };
             if clear {
-                *slot = None;
+                let last = self.active_len - 1;
+                let moved = self.entries[last].take();
+                if idx != last {
+                    self.entries[idx] = moved;
+                }
+                self.active_len = last;
             }
             return;
         }
@@ -131,7 +140,8 @@ impl EndpointQuotaTable {
 
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
-        self.entries = [None; MAX_ENDPOINT_OBJECTS];
+        self.entries[..self.active_len].fill(None);
+        self.active_len = 0;
         self.owned_total = 0;
         self.kernel_notify_total = 0;
     }

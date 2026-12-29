@@ -6,7 +6,7 @@ mirror	ui_wake	services/uiserver/src/ui_wait.rs	self.generation.signal(|| self.t
 mirror	ui_wake	services/uiserver/src/wayland.rs	let dispatch_permit = self.readiness.as_ref().and_then(|ready| ready.edge.claim());
 mirror	ui_wake	services/uiserver/src/wayland.rs	permit.acknowledge(|| ready.rearm_sender.try_send(()))
 mirror	ui_input_level	kernel/compat/src/user/syscall/linux/ipc_ops.rs	registry_mutation.activate(epoch);
-mirror	ui_input_level	kernel/compat/src/user/syscall/linux/ipc_ops.rs	Ok(levels.publish(epoch, index, generation, ready))
+mirror	ui_input_level	kernel/compat/src/user/syscall/linux/ipc_ops.rs	let result = levels.publish(epoch, index, generation, ready);\n    if result.is_some() {\n        publish_input_readiness_snapshot(&levels, epoch);\n    }\n    Ok(result)
 mirror	ui_wake	services/uiserver/src/ui_wait.rs	soft::kick()
 mirror	ui_wake	services/uiserver/src/ui_wait.rs	arm.arm();
 mirror	ui_wake	services/uiserver/src/ui_wait.rs	if arm.should_signal()

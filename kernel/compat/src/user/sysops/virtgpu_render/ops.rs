@@ -18,7 +18,6 @@
 //! - **Evidence:** Resource admission, PRIME sizing, and ioctl dispatch are
 //!   covered by `virtgpu_render/tests.rs`.
 
-use alloc::vec::Vec;
 use core::mem::size_of;
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc;
@@ -27,7 +26,7 @@ use kernel_ps::api::pool_lease;
 
 use super::state::{BufferObject, ObjectBacking, RenderFile};
 use super::uapi::{
-    DrmGemClose, DrmPrimeHandle, EBUSY, EEXIST, EINVAL, EIO, EMFILE, ENODEV, ENOMEM, ESTALE,
+    DrmGemClose, DrmPrimeHandle, EBUSY, EEXIST, EINVAL, EIO, EMFILE, ENODEV, ESTALE,
     MAX_CONTEXT_PARAMS, VIRTGPU_CONTEXT_PARAM_CAPSET_ID, VIRTGPU_CONTEXT_PARAM_DEBUG_NAME,
     VIRTGPU_WAIT_NOWAIT, VirtgpuContextInit, VirtgpuContextParam, VirtgpuGetCaps, VirtgpuGetparam,
     VirtgpuMap, VirtgpuResourceCreate, VirtgpuResourceInfo, VirtgpuWait, errno, round_up_page,
@@ -58,15 +57,14 @@ impl RenderFile {
         if want == 0 {
             return Err(errno(EINVAL));
         }
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(want).map_err(|_| errno(ENOMEM))?;
-        buffer.resize(want, 0);
         let mut args = [0; 12];
         args[0] = u64::from(caps.cap_set_id);
         args[1] = u64::from(caps.cap_set_ver);
-        let reply = self.rpc(wire::DVM_GPU_RPC_OP_GET_CAPS, args, &[], &mut buffer)?;
-        let produced = reply.payload_bytes.min(want);
-        usermem::write_current_user_bytes(caps.addr, &buffer[..produced]).map_err(user_error)?;
+        let pending = self.rpc_submit(wire::DVM_GPU_RPC_OP_GET_CAPS, args, &[], want)?;
+        self.rpc_finish_consume(wire::DVM_GPU_RPC_OP_GET_CAPS, pending, |bytes| {
+            let produced = bytes.len().min(want);
+            usermem::write_current_user_bytes(caps.addr, &bytes[..produced]).map_err(user_error)
+        })?;
         Ok(0)
     }
 

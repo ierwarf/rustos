@@ -237,8 +237,8 @@ priority, wait for reclamation or permission to bypass the queue. Transport
 correctness is independent of this snapshot. Other service transfers keep
 ordinary wake. A blanket direct switch traded creation p50 for unstable
 lifecycle p99. The shared publisher fixes ambiguous backpressure but does
-not establish a full-pressure latency win. See the [paired results and failed
-boots](../../benchmarks/perf-wave-2026-12-20.md#shared-publication--final-comparison).
+not establish a full-pressure latency win. See the pruned
+`docs/benchmarks/perf-wave-2026-12-20.md` (`#shared-publication--final-comparison`).
 Next attribution must correlate receipt → first receiver run, cleanup claim
 and replay settlement on the same operation, including host descheduling.
 

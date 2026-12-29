@@ -6,7 +6,8 @@ use super::{
     DVM_BLOCK_HEADER_RECORD_BYTES, DVM_BLOCK_READY_MARKER, DvmBlockHeader, RUSTOS_BOOT_MILESTONE,
     RUSTOS_DVM_BLOCK_MARKER, RUSTOS_INIT_IDENTITY_MILESTONE, acquire_kvm_launch_lock,
     copy_sparse_file, create_dvm_block_aperture, dvm_block_header_matches_ready_generation,
-    dvm_storage_header_geometry_matches, guest_cid_for_process, read_runtime_log_if_present,
+    dvm_storage_header_geometry_matches, guest_cid_for_process, kvm_run_dir,
+    read_runtime_log_if_present,
     stop_guest, sync_private_dvm_block_snapshot, verify_dvm_artifacts,
 };
 use crate::{Result, config::Config, formal_contracts::verified_milestones_in_order};
@@ -30,7 +31,7 @@ pub(crate) fn cloud_hypervisor_smoke(
     // Serialize with F5 and existing KVM launches for the entire snapshot
     // and guest lifetime. Standalone build commands are not covered by this
     // lock; the operator must not replace the signed image during a launch.
-    let _launch_lock = acquire_kvm_launch_lock(&config.build_dir.join("kvm"))?;
+    let _launch_lock = acquire_kvm_launch_lock(&kvm_run_dir(config))?;
     let vmm = canonical_file(vmm)?;
     let firmware = canonical_file(firmware)?;
     let image = canonical_file(&config.system_disk_image)?;
@@ -98,7 +99,7 @@ pub(crate) fn cloud_hypervisor_smoke(
             "--console",
             "off",
             "--cmdline",
-            "console=ttyS0 preempt=full",
+            "console=ttyS0 preempt=full printk.devkmsg=on",
         ])
         .arg("--kernel")
         .arg(dvm.kernel)

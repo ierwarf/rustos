@@ -162,8 +162,17 @@ fn first_turn_record_is_stale(slot: usize, cpu: usize) -> bool {
 
 fn materialize(record: sync_handoff::SyncHandoffRecord, cpu: usize) {
     if let Some(generation) = record.claim_generation() {
-        let _ = runqueue::materialize_direct_handoff_with_generation(record.slot(), cpu,
-            runqueue::weight::value(record.slot()), Some(generation));
+        // First-turn records are ordering metadata and can outlive terminal
+        // withdrawal and `release_retired`, which clears weight to 0.
+        let Some(weight) = runqueue::weight::observe(record.slot()) else {
+            return;
+        };
+        let _ = runqueue::materialize_direct_handoff_with_generation(
+            record.slot(),
+            cpu,
+            weight,
+            Some(generation),
+        );
     }
 }
 fn synchronous(cpu: usize) -> Decision {
@@ -466,8 +475,14 @@ fn claim(outgoing: &CurrentReturn<'_>, candidate: Candidate, class_sequence: u64
     };
     if !success { turn.retract_claim(); }
     if !success && matches!(candidate.custody, FrameCustody::Direct) {
-        let _ = runqueue::materialize_direct_handoff_with_generation(candidate.slot, cpu,
-            runqueue::weight::value(candidate.slot), Some(candidate.generation));
+        if let Some(weight) = runqueue::weight::observe(candidate.slot) {
+            let _ = runqueue::materialize_direct_handoff_with_generation(
+                candidate.slot,
+                cpu,
+                weight,
+                Some(candidate.generation),
+            );
+        }
     }
     success
 }

@@ -9,7 +9,9 @@ macro_rules! lease_test {
         mod $name {
             use super::{loom_run, shuttle_run};
             use crate::lane_gpu_pool_lease::$src::gpu_pool_lease::*;
-            use driver_domain_protocol::{GpuPoolExtent, GpuPoolWindow, DVM_GPU_POOL_PAGE_BYTES};
+            use driver_domain_protocol::{
+                GpuPoolExtent, GpuPoolWindow, DVM_GPU_POOL_CACHE_WB, DVM_GPU_POOL_PAGE_BYTES,
+            };
             use $tool::sync::atomic::{AtomicUsize, Ordering};
             use $tool::sync::{Arc, Mutex};
             use $tool::thread;
@@ -26,7 +28,9 @@ macro_rules! lease_test {
                 pool.install_window(WINDOW).unwrap();
                 pool.observe_provider(GEN);
                 assert_eq!(pool.try_finish_barrier(), Some(GEN));
-                let id = pool.claim(GEN, 1, 2 * DVM_GPU_POOL_PAGE_BYTES, &extent()).unwrap();
+                let id = pool
+                    .claim(GEN, 1, 2 * DVM_GPU_POOL_PAGE_BYTES, DVM_GPU_POOL_CACHE_WB, &extent())
+                    .unwrap();
                 (pool, id)
             }
             /// Admit one mapping under the lock; mark the ghost before unlocking.
@@ -87,7 +91,15 @@ macro_rules! lease_test {
                             assert_eq!(pool.claimed_pages(), 0);
                             assert_eq!(pool.admit_mapping(id, 0, 4096, 4, 1, 1).map(|_| ()), Err(PoolError::Stale));
                             // the freed pages are claimable again
-                            assert!(pool.claim(GEN, 2, 2 * DVM_GPU_POOL_PAGE_BYTES, &extent()).is_ok());
+                            assert!(pool
+                                .claim(
+                                    GEN,
+                                    2,
+                                    2 * DVM_GPU_POOL_PAGE_BYTES,
+                                    DVM_GPU_POOL_CACHE_WB,
+                                    &extent()
+                                )
+                                .is_ok());
                         }
                         reclaimed
                     });

@@ -641,6 +641,7 @@ impl ProcessAddressSpace {
     ) -> Result<PhysAddr, AddressSpaceError> {
         // Re-read under the protocol; only hardware A/D bits can change while
         // the caller holds this VMA's writer/fork authority.
+        // ORDERING: Acquire re-reads the entry under the protocol; only hardware A/D bits change.
         let raw = pd_entries[index].load(Ordering::Acquire);
         let leaf = decode_huge_leaf(raw)?;
         let table = phys::anon_huge_table(self.pml4_frame_phys, cursor, leaf.head)
@@ -729,7 +730,8 @@ impl ProcessAddressSpace {
             let mut index = p2_index(virt);
             while index < ENTRIES_PER_TABLE && cursor < end {
                 // ORDERING: Acquire observes huge-leaf publication and A/D bits.
-                let raw = pd_entries[index].load(Ordering::Acquire);
+                // ORDERING: Acquire re-reads the entry under the protocol; only hardware A/D bits change.
+        let raw = pd_entries[index].load(Ordering::Acquire);
                 if raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
                     if mutation.is_none() {
                         mutation = Some(begin_address_space_mutation(root));

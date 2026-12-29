@@ -6,10 +6,23 @@
 # when its closure performs another atomic operation (see lane_lf_concurrency.rs).
 source	lf_charge	lane_lf	0	loom	kernel/mm/src/memory/charge.rs	kernel-mm resident-page charge groups under racing admission, rollback and slot reuse
 source	lf_kmem_charge	lane_lf	0	loom	kernel/mm/src/memory/kmem_charge.rs	hierarchical kernel-object byte charge under racing admission and rollback
+rule	lf_charge	use nucleus_core::util::lockdep::{MAX_TRACKED_CPUS, current_cpu_index};	const MAX_TRACKED_CPUS: usize = 1; fn current_cpu_index() -> usize { 0 }
 rule	lf_charge	pub const CHARGE_GROUPS: usize = 256;	pub const CHARGE_GROUPS: usize = 3;
+rule	lf_charge	struct ConfigGen(AtomicU64);	pub struct ConfigGen(pub AtomicU64);
+rule	lf_charge	static STOCK_CONFIG_GEN: ConfigGen = ConfigGen(AtomicU64::new(0));	pub static STOCK_CONFIG_GEN: crate::ProofTable<ConfigGen> = crate::ProofTable::new(); pub fn fresh_config_gen() -> ConfigGen { ConfigGen(AtomicU64::new(0)) }
+rule	lf_charge	STOCK_CONFIG_GEN.0.	STOCK_CONFIG_GEN.table().0.
+rule	lf_charge	struct LeafStock {	pub struct LeafStock {
+rule	lf_charge	static LEAF_STOCK: [LeafStock; MAX_TRACKED_CPUS] =	pub static LEAF_STOCK: crate::ProofTable<[LeafStock; MAX_TRACKED_CPUS]> = crate::ProofTable::new(); pub fn fresh_leaf_stock() -> [LeafStock; MAX_TRACKED_CPUS] { core::array::from_fn(|_| LeafStock::new()) } #[cfg(any())] static _UNUSED_LEAF: [LeafStock; MAX_TRACKED_CPUS] =
+rule	lf_charge	&LEAF_STOCK[	&LEAF_STOCK.table()[
+rule	lf_charge	for slot in &LEAF_STOCK {	for slot in LEAF_STOCK.table().iter() {
+rule	lf_charge	    LEAF_STOCK	    LEAF_STOCK.table()
+rule	lf_charge	struct DrainState {	pub struct DrainState {
+rule	lf_charge	static STOCK_DRAIN: DrainState = DrainState {	pub static STOCK_DRAIN: crate::ProofTable<DrainState> = crate::ProofTable::new(); pub fn fresh_stock_drain() -> DrainState { DrainState { active: AtomicU64::new(0), seq: AtomicU64::new(0) } } #[cfg(any())] static _UNUSED_DRAIN: DrainState = DrainState {
+rule	lf_charge	STOCK_DRAIN.	STOCK_DRAIN.table().
 rule	lf_charge	struct Group {	pub struct Group {
 rule	lf_charge	static GROUPS: [Group; CHARGE_GROUPS] = [const { Group::new() }; CHARGE_GROUPS];	pub static GROUPS: crate::ProofTable<[Group; CHARGE_GROUPS]> = crate::ProofTable::new(); pub fn fresh_groups() -> [Group; CHARGE_GROUPS] { core::array::from_fn(|_| Group::new()) }
 rule	lf_charge	GROUPS.get(	GROUPS.table().get(
+rule	lf_charge	GROUPS[	GROUPS.table()[
 rule	lf_kmem_charge	use super::charge::{CHARGE_GROUPS, UNLIMITED};	use super::lf_charge::{CHARGE_GROUPS, UNLIMITED};
 rule	lf_kmem_charge	struct Group {	pub struct Group {
 rule	lf_kmem_charge	static GROUPS: [[Group; CHARGE_GROUPS]; CLASSES] =	pub static GROUPS: crate::ProofTable<[[Group; CHARGE_GROUPS]; CLASSES]> = crate::ProofTable::new(); pub fn fresh_groups() -> [[Group; CHARGE_GROUPS]; CLASSES] { core::array::from_fn(|_| core::array::from_fn(|_| Group::new())) } const _UNUSED: () =

@@ -160,6 +160,13 @@ enum {
     OP_WL_SHM_SETUP,
     OP_WL_COMMIT,
     OP_WL_RESIZE,
+    OP_WL_STATE,
+    OP_WL_DATADEV,
+    OP_WL_SEAT,
+    OP_WL_SUBSURF,
+    OP_WL_DND,
+    OP_WL_BUF_EARLY,
+    OP_WL_MULTI_FOCUS,
     OP_WL_BAD_WIRE,
     OP_GPU_CTX,
     OP_GPU_RES_CREATE,
@@ -171,7 +178,9 @@ enum {
 };
 
 static const char *const OP_NAMES[OP_COUNT] = {
-    "wl_connect", "wl_shm_setup", "wl_commit", "wl_resize", "wl_bad_wire",
+    "wl_connect", "wl_shm_setup", "wl_commit", "wl_resize", "wl_state",
+    "wl_datadev", "wl_seat", "wl_subsurf", "wl_dnd", "wl_buf_early", "wl_multi_focus",
+    "wl_bad_wire",
     "gpu_ctx", "gpu_res_create", "gpu_exec_clear", "gpu_transfer", "gpu_sync", "gpu_prime"
 };
 
@@ -253,6 +262,10 @@ struct wl_globals {
     uint32_t xdg_name, xdg_ver;
     uint32_t viewporter_name, viewporter_ver;
     uint32_t seat_name, seat_ver;
+    uint32_t data_dev_mgr_name, data_dev_mgr_ver;
+    uint32_t subcomp_name, subcomp_ver;
+    uint32_t deco_name, deco_ver;
+    uint32_t output_name, output_ver;
 };
 
 static int wl_connect(void) {
@@ -303,6 +316,10 @@ static int wl_drain_events(int fd, uint32_t reg_id, uint32_t xdg_id, uint32_t xs
                     else if (strcmp(iface, "xdg_wm_base") == 0) { g->xdg_name = name; g->xdg_ver = ver; }
                     else if (strcmp(iface, "wp_viewporter") == 0) { g->viewporter_name = name; g->viewporter_ver = ver; }
                     else if (strcmp(iface, "wl_seat") == 0) { g->seat_name = name; g->seat_ver = ver; }
+                    else if (strcmp(iface, "wl_data_device_manager") == 0) { g->data_dev_mgr_name = name; g->data_dev_mgr_ver = ver; }
+                    else if (strcmp(iface, "wl_subcompositor") == 0) { g->subcomp_name = name; g->subcomp_ver = ver; }
+                    else if (strcmp(iface, "zxdg_decoration_manager_v1") == 0) { g->deco_name = name; g->deco_ver = ver; }
+                    else if (strcmp(iface, "wl_output") == 0) { g->output_name = name; g->output_ver = ver; }
                 }
             } else if (xdg_id && id == xdg_id && op == 0 && sz >= 12) {
                 /* xdg_wm_base.ping -> pong */
@@ -355,7 +372,8 @@ static void run_wayland_client(int worker_id, uint64_t deadline_ns, int bad_wire
         wl_drain_events(fd, reg_id, 0, 0, &g, NULL, 100);
 
         if (bad_wire) {
-            /* Deliberately send invalid opcodes, bad object ids, huge/negative damage, truncated msg */
+            /* Deliberately send invalid opcodes, bad object ids, huge/negative damage,
+             * truncated messages, and SCM_RIGHTS memfd bursts to exercise parser bounds. */
             for (int i = 0; i < 64 && mono_ns() < deadline_ns; i++) {
                 uint64_t b0 = rdtsc_now();
                 uint64_t r = xorshift(&seed);
@@ -364,10 +382,50 @@ static void run_wayland_client(int worker_id, uint64_t deadline_ns, int bad_wire
                 uint32_t words = 2 + (uint32_t)(r % 5);
                 pkt[1] = (words * 4U << 16) | ((uint32_t)(r >> 16) & 0x1fU);
                 for (uint32_t k = 2; k < words; k++) pkt[k] = (uint32_t)xorshift(&seed);
-                int rc = wl_send_msg(fd, pkt, words * 4U, -1);
+                int attach_fd = -1;
+                if ((i & 7) == 3) {
+                    attach_fd = memfd_create("wayfuzz-badfd", MFD_CLOEXEC);
+                    if (attach_fd >= 0) (void)ftruncate(attach_fd, (off_t)(4096U * (1U + (r & 3U))));
+                }
+                int rc = wl_send_msg(fd, pkt, words * 4U, attach_fd);
+                if (attach_fd >= 0) close(attach_fd);
                 record_op(OP_WL_BAD_WIRE, b0, rc != 0, worker_id, 2000);
                 if (rc != 0) break;
                 if ((i & 7) == 0) wl_drain_events(fd, reg_id, 0, 0, NULL, NULL, 2);
+            }
+            if (g.compositor_name && g.viewporter_name) {
+                /* Exercise wp_viewport edge/negative coords (BadValue) right before disconnect. */
+                uint32_t bc = next_id++;
+                w = wl_hdr(m, reg_id, 0, 2);
+                w = wl_put_u32(m, w, g.compositor_name);
+                w = wl_put_str(m, w, "wl_compositor");
+                w = wl_put_u32(m, w, g.compositor_ver < 4 ? g.compositor_ver : 4);
+                w = wl_put_u32(m, w, bc);
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+
+                uint32_t bvp = next_id++;
+                w = wl_hdr(m, reg_id, 0, 2);
+                w = wl_put_u32(m, w, g.viewporter_name);
+                w = wl_put_str(m, w, "wp_viewporter");
+                w = wl_put_u32(m, w, 1);
+                w = wl_put_u32(m, w, bvp);
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+
+                uint32_t bsurf = next_id++;
+                w = wl_hdr(m, bc, 0, 3); m[w++] = bsurf;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                uint32_t bobj = next_id++;
+                w = wl_hdr(m, bvp, 1, 4); m[w++] = bobj; m[w++] = bsurf;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                /* Negative/overflow source rect and invalid destination size. */
+                w = wl_hdr(m, bobj, 1, 6);
+                m[w++] = (uint32_t)(-256); m[w++] = 0; m[w++] = 0x7fffffffU; m[w++] = (uint32_t)(-256);
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, bobj, 2, 4);
+                m[w++] = (uint32_t)(-1); m[w++] = 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
             }
             close(fd);
             continue;
@@ -416,6 +474,67 @@ static void run_wayland_client(int worker_id, uint64_t deadline_ns, int bad_wire
             w = wl_put_str(m, w, "wp_viewporter");
             w = wl_put_u32(m, w, 1);
             w = wl_put_u32(m, w, vp_id);
+            m[1] = ((uint32_t)w * 4U << 16) | 0;
+            (void)wl_send_msg(fd, m, w * 4, -1);
+        }
+
+        uint32_t seat_id = 0, ptr_id = 0, kbd_id = 0;
+        if (g.seat_name) {
+            uint64_t seat0 = rdtsc_now();
+            seat_id = next_id++;
+            w = wl_hdr(m, reg_id, 0, 2);
+            w = wl_put_u32(m, w, g.seat_name);
+            w = wl_put_str(m, w, "wl_seat");
+            w = wl_put_u32(m, w, g.seat_ver < 7 ? g.seat_ver : 7);
+            w = wl_put_u32(m, w, seat_id);
+            m[1] = ((uint32_t)w * 4U << 16) | 0;
+            int serr = wl_send_msg(fd, m, w * 4, -1);
+            ptr_id = next_id++;
+            w = wl_hdr(m, seat_id, 0, 3); m[w++] = ptr_id; /* wl_seat.get_pointer */
+            serr |= wl_send_msg(fd, m, w * 4, -1);
+            kbd_id = next_id++;
+            w = wl_hdr(m, seat_id, 1, 3); m[w++] = kbd_id; /* wl_seat.get_keyboard */
+            serr |= wl_send_msg(fd, m, w * 4, -1);
+            record_op(OP_WL_SEAT, seat0, serr, worker_id, 5000);
+        }
+
+        uint32_t ddm_id = 0, ddev_id = 0;
+        if (g.data_dev_mgr_name && seat_id) {
+            uint64_t d0 = rdtsc_now();
+            ddm_id = next_id++;
+            w = wl_hdr(m, reg_id, 0, 2);
+            w = wl_put_u32(m, w, g.data_dev_mgr_name);
+            w = wl_put_str(m, w, "wl_data_device_manager");
+            w = wl_put_u32(m, w, g.data_dev_mgr_ver < 3 ? g.data_dev_mgr_ver : 3);
+            w = wl_put_u32(m, w, ddm_id);
+            m[1] = ((uint32_t)w * 4U << 16) | 0;
+            int derr = wl_send_msg(fd, m, w * 4, -1);
+            ddev_id = next_id++;
+            w = wl_hdr(m, ddm_id, 1, 4); m[w++] = ddev_id; m[w++] = seat_id; /* get_data_device */
+            derr |= wl_send_msg(fd, m, w * 4, -1);
+            record_op(OP_WL_DATADEV, d0, derr, worker_id, 5000);
+        }
+
+        uint32_t deco_mgr_id = 0;
+        if (g.deco_name) {
+            deco_mgr_id = next_id++;
+            w = wl_hdr(m, reg_id, 0, 2);
+            w = wl_put_u32(m, w, g.deco_name);
+            w = wl_put_str(m, w, "zxdg_decoration_manager_v1");
+            w = wl_put_u32(m, w, 1);
+            w = wl_put_u32(m, w, deco_mgr_id);
+            m[1] = ((uint32_t)w * 4U << 16) | 0;
+            (void)wl_send_msg(fd, m, w * 4, -1);
+        }
+
+        uint32_t subcomp_id = 0;
+        if (g.subcomp_name) {
+            subcomp_id = next_id++;
+            w = wl_hdr(m, reg_id, 0, 2);
+            w = wl_put_u32(m, w, g.subcomp_name);
+            w = wl_put_str(m, w, "wl_subcompositor");
+            w = wl_put_u32(m, w, 1);
+            w = wl_put_u32(m, w, subcomp_id);
             m[1] = ((uint32_t)w * 4U << 16) | 0;
             (void)wl_send_msg(fd, m, w * 4, -1);
         }
@@ -473,6 +592,40 @@ static void run_wayland_client(int worker_id, uint64_t deadline_ns, int bad_wire
         record_op(OP_WL_SHM_SETUP, s0, shm_err, worker_id, 10000);
         if (shm_err) {
             if (pixels) munmap(pixels, pool_sz);
+            if (g.compositor_name && g.viewporter_name) {
+                /* Exercise wp_viewport edge/negative coords (BadValue) right before disconnect. */
+                uint32_t bc = next_id++;
+                w = wl_hdr(m, reg_id, 0, 2);
+                w = wl_put_u32(m, w, g.compositor_name);
+                w = wl_put_str(m, w, "wl_compositor");
+                w = wl_put_u32(m, w, g.compositor_ver < 4 ? g.compositor_ver : 4);
+                w = wl_put_u32(m, w, bc);
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+
+                uint32_t bvp = next_id++;
+                w = wl_hdr(m, reg_id, 0, 2);
+                w = wl_put_u32(m, w, g.viewporter_name);
+                w = wl_put_str(m, w, "wp_viewporter");
+                w = wl_put_u32(m, w, 1);
+                w = wl_put_u32(m, w, bvp);
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+
+                uint32_t bsurf = next_id++;
+                w = wl_hdr(m, bc, 0, 3); m[w++] = bsurf;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                uint32_t bobj = next_id++;
+                w = wl_hdr(m, bvp, 1, 4); m[w++] = bobj; m[w++] = bsurf;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                /* Negative/overflow source rect and invalid destination size. */
+                w = wl_hdr(m, bobj, 1, 6);
+                m[w++] = (uint32_t)(-256); m[w++] = 0; m[w++] = 0x7fffffffU; m[w++] = (uint32_t)(-256);
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, bobj, 2, 4);
+                m[w++] = (uint32_t)(-1); m[w++] = 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+            }
             close(fd);
             continue;
         }
@@ -486,6 +639,40 @@ static void run_wayland_client(int worker_id, uint64_t deadline_ns, int bad_wire
         }
         if (!configured) {
             munmap(pixels, pool_sz);
+            if (g.compositor_name && g.viewporter_name) {
+                /* Exercise wp_viewport edge/negative coords (BadValue) right before disconnect. */
+                uint32_t bc = next_id++;
+                w = wl_hdr(m, reg_id, 0, 2);
+                w = wl_put_u32(m, w, g.compositor_name);
+                w = wl_put_str(m, w, "wl_compositor");
+                w = wl_put_u32(m, w, g.compositor_ver < 4 ? g.compositor_ver : 4);
+                w = wl_put_u32(m, w, bc);
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+
+                uint32_t bvp = next_id++;
+                w = wl_hdr(m, reg_id, 0, 2);
+                w = wl_put_u32(m, w, g.viewporter_name);
+                w = wl_put_str(m, w, "wp_viewporter");
+                w = wl_put_u32(m, w, 1);
+                w = wl_put_u32(m, w, bvp);
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+
+                uint32_t bsurf = next_id++;
+                w = wl_hdr(m, bc, 0, 3); m[w++] = bsurf;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                uint32_t bobj = next_id++;
+                w = wl_hdr(m, bvp, 1, 4); m[w++] = bobj; m[w++] = bsurf;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                /* Negative/overflow source rect and invalid destination size. */
+                w = wl_hdr(m, bobj, 1, 6);
+                m[w++] = (uint32_t)(-256); m[w++] = 0; m[w++] = 0x7fffffffU; m[w++] = (uint32_t)(-256);
+                (void)wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, bobj, 2, 4);
+                m[w++] = (uint32_t)(-1); m[w++] = 0;
+                (void)wl_send_msg(fd, m, w * 4, -1);
+            }
             close(fd);
             continue;
         }
@@ -516,7 +703,176 @@ static void run_wayland_client(int worker_id, uint64_t deadline_ns, int bad_wire
                 m[w++] = 96 + (uint32_t)(r % 160);
                 m[w++] = 96 + (uint32_t)((r >> 8) % 160);
                 int verr = wl_send_msg(fd, m, w * 4, -1);
+                if (!verr && (f & 7) == 0) {
+                    /* wp_viewport.set_source (op=1) in wl_fixed (24.8) */
+                    w = wl_hdr(m, viewport_id, 1, 6);
+                    m[w++] = 0; m[w++] = 0;
+                    m[w++] = (64U + (uint32_t)(r % 64U)) << 8;
+                    m[w++] = (64U + (uint32_t)((r >> 8) % 64U)) << 8;
+                    verr = wl_send_msg(fd, m, w * 4, -1);
+                }
                 record_op(OP_WL_RESIZE, v0, verr, worker_id, 5000);
+            }
+            if (!err && (f & 7) == 1) {
+                /* xdg_toplevel state machine: title, min/max size, max/full/min, region */
+                uint64_t st0 = rdtsc_now();
+                int st_err = 0;
+                uint32_t act = (uint32_t)((r >> 16) % 7U);
+                if (act == 0) {
+                    w = wl_hdr(m, top_id, 2, 2); /* set_title */
+                    w = wl_put_str(m, w, (r & 1) ? "wayfuzz-title" : "wf");
+                    m[1] = ((uint32_t)w * 4U << 16) | 2;
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                } else if (act == 1) {
+                    w = wl_hdr(m, top_id, 8, 4); /* set_min_size */
+                    m[w++] = 32U + (uint32_t)(r % 128U);
+                    m[w++] = 32U + (uint32_t)((r >> 8) % 128U);
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                    w = wl_hdr(m, top_id, 7, 4); /* set_max_size */
+                    m[w++] = 160U + (uint32_t)(r % 256U);
+                    m[w++] = 160U + (uint32_t)((r >> 8) % 256U);
+                    st_err |= wl_send_msg(fd, m, w * 4, -1);
+                } else if (act == 2) {
+                    w = wl_hdr(m, top_id, (r & 1) ? 9 : 10, 2); /* set/unset_maximized */
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                } else if (act == 3) {
+                    w = wl_hdr(m, top_id, (r & 1) ? 11 : 12, (r & 1) ? 3 : 2); /* fullscreen */
+                    if (r & 1) m[w++] = 0;
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                } else if (act == 4) {
+                    w = wl_hdr(m, top_id, 13, 2); /* set_minimized */
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                } else if (act == 5) {
+                    uint32_t reg = next_id++;
+                    w = wl_hdr(m, comp_id, 1, 3); m[w++] = reg; /* create_region */
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                    w = wl_hdr(m, reg, 1, 6); /* region.add */
+                    m[w++] = 0; m[w++] = 0; m[w++] = 128; m[w++] = 128;
+                    st_err |= wl_send_msg(fd, m, w * 4, -1);
+                    w = wl_hdr(m, surf_id, 4, 3); m[w++] = reg; /* set_opaque_region */
+                    st_err |= wl_send_msg(fd, m, w * 4, -1);
+                    w = wl_hdr(m, reg, 0, 2); /* region.destroy */
+                    st_err |= wl_send_msg(fd, m, w * 4, -1);
+                } else if (deco_mgr_id) {
+                    uint32_t deco = next_id++;
+                    w = wl_hdr(m, deco_mgr_id, 1, 4); /* get_toplevel_decoration */
+                    m[w++] = deco; m[w++] = top_id;
+                    st_err = wl_send_msg(fd, m, w * 4, -1);
+                    w = wl_hdr(m, deco, 1, 3); m[w++] = (r & 1) ? 1 : 2; /* set_mode */
+                    st_err |= wl_send_msg(fd, m, w * 4, -1);
+                    w = wl_hdr(m, deco, 0, 2); /* destroy */
+                    st_err |= wl_send_msg(fd, m, w * 4, -1);
+                }
+                record_op(OP_WL_STATE, st0, st_err, worker_id, 5000);
+            }
+            if (!err && (f & 15) == 5 && ddm_id && ddev_id) {
+                /* Clipboard data_source -> offer -> set_selection -> destroy race */
+                uint64_t dd0 = rdtsc_now();
+                uint32_t src_id = next_id++;
+                w = wl_hdr(m, ddm_id, 0, 3); m[w++] = src_id;
+                int derr = wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, src_id, 0, 2);
+                w = wl_put_str(m, w, "text/plain");
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                derr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, ddev_id, 1, 4); /* set_selection(source, serial) */
+                m[w++] = src_id; m[w++] = (uint32_t)f;
+                derr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, src_id, 1, 2); /* wl_data_source.destroy */
+                derr |= wl_send_msg(fd, m, w * 4, -1);
+                record_op(OP_WL_DATADEV, dd0, derr, worker_id, 5000);
+            }
+            if (!err && (f & 31) == 12 && ptr_id) {
+                /* Pointer set_cursor with bogus serial + self-surface role check */
+                uint64_t p0 = rdtsc_now();
+                w = wl_hdr(m, ptr_id, 0, 6);
+                m[w++] = (uint32_t)f; m[w++] = 0; m[w++] = 0; m[w++] = 0;
+                int perr = wl_send_msg(fd, m, w * 4, -1);
+                record_op(OP_WL_SEAT, p0, perr, worker_id, 5000);
+            }
+            if (!err && (f & 15) == 3 && subcomp_id) {
+                /* wl_subcompositor subsurface create, extreme clamp pos, restack, sync/desync, teardown. */
+                uint64_t sb0 = rdtsc_now();
+                uint32_t csurf = next_id++;
+                w = wl_hdr(m, comp_id, 0, 3); m[w++] = csurf;
+                int sberr = wl_send_msg(fd, m, w * 4, -1);
+                uint32_t sub = next_id++;
+                w = wl_hdr(m, subcomp_id, 1, 5); /* get_subsurface */
+                m[w++] = sub; m[w++] = csurf; m[w++] = surf_id;
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, sub, 1, 4); /* set_position */
+                m[w++] = (r & 1) ? (uint32_t)(-100000) : (uint32_t)(r % 128U);
+                m[w++] = (r & 2) ? 100000U : (uint32_t)((r >> 8) % 128U);
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, sub, (r & 4) ? 2 : 3, 3); /* place_above / place_below */
+                m[w++] = surf_id;
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, sub, (r & 8) ? 4 : 5, 2); /* set_sync / set_desync */
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, csurf, 1, 5); m[w++] = buf_ids[bi]; m[w++] = 0; m[w++] = 0;
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, csurf, 6, 2); /* commit child */
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, sub, 0, 2); /* wl_subsurface.destroy */
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, csurf, 0, 2); /* wl_surface.destroy */
+                sberr |= wl_send_msg(fd, m, w * 4, -1);
+                record_op(OP_WL_SUBSURF, sb0, sberr, worker_id, 5000);
+            }
+            if (!err && (f & 31) == 19 && ddm_id && ddev_id) {
+                /* DnD start_drag with bogus serial + immediate source destroy. */
+                uint64_t dg0 = rdtsc_now();
+                uint32_t dsrc = next_id++;
+                w = wl_hdr(m, ddm_id, 0, 3); m[w++] = dsrc;
+                int dgerr = wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, dsrc, 0, 2);
+                w = wl_put_str(m, w, "text/uri-list");
+                m[1] = ((uint32_t)w * 4U << 16) | 0;
+                dgerr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, ddev_id, 0, 6); /* start_drag(source, origin, icon=0, serial) */
+                m[w++] = dsrc; m[w++] = surf_id; m[w++] = 0; m[w++] = (uint32_t)(f ^ 0x55aaU);
+                dgerr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, dsrc, 1, 2); /* wl_data_source.destroy */
+                dgerr |= wl_send_msg(fd, m, w * 4, -1);
+                record_op(OP_WL_DND, dg0, dgerr, worker_id, 5000);
+            }
+            if (!err && (f & 15) == 9) {
+                /* wl_buffer destroy-before-release after attach + commit. */
+                uint64_t bf0 = rdtsc_now();
+                uint32_t tmp_buf = next_id++;
+                w = wl_hdr(m, pool_id, 0, 8);
+                m[w++] = tmp_buf; m[w++] = 0;
+                m[w++] = 64; m[w++] = 64; m[w++] = 64 * 4U; m[w++] = 0;
+                int bferr = wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, surf_id, 1, 5); m[w++] = tmp_buf; m[w++] = 0; m[w++] = 0;
+                bferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, surf_id, 6, 2);
+                bferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, tmp_buf, 0, 2); /* wl_buffer.destroy before release */
+                bferr |= wl_send_msg(fd, m, w * 4, -1);
+                record_op(OP_WL_BUF_EARLY, bf0, bferr, worker_id, 5000);
+            }
+            if (!err && (f & 31) == 25) {
+                /* Multi-surface focus-switch and rapid xdg teardown race. */
+                uint64_t mf0 = rdtsc_now();
+                uint32_t s2 = next_id++, xs2 = next_id++, t2 = next_id++;
+                w = wl_hdr(m, comp_id, 0, 3); m[w++] = s2;
+                int mferr = wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, xdg_id, 2, 4); m[w++] = xs2; m[w++] = s2;
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, xs2, 1, 3); m[w++] = t2;
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, s2, 6, 2);
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, t2, (r & 1) ? 9 : 13, 2); /* set_maximized / set_minimized */
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, t2, 0, 2); /* xdg_toplevel.destroy */
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, xs2, 0, 2); /* xdg_surface.destroy */
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                w = wl_hdr(m, s2, 0, 2); /* wl_surface.destroy */
+                mferr |= wl_send_msg(fd, m, w * 4, -1);
+                record_op(OP_WL_MULTI_FOCUS, mf0, mferr, worker_id, 5000);
             }
             if (!err && (f & 1) == 0) {
                 uint32_t cb_id = next_id++;
@@ -617,20 +973,37 @@ static void run_gpu_virgl_worker(int worker_id, uint64_t deadline_ns) {
 
             if (fence1 >= 0) {
                 uint64_t s0 = rdtsc_now();
-                struct sync_fence_info sfi;
-                memset(&sfi, 0, sizeof(sfi));
+                struct sync_fence_info sfi[4];
+                memset(sfi, 0, sizeof(sfi));
                 struct sync_file_info info;
                 memset(&info, 0, sizeof(info));
                 info.num_fences = 1;
-                info.sync_fence_info = (uint64_t)&sfi;
+                info.sync_fence_info = (uint64_t)sfi;
                 int src = ioctl(fence1, IOCTL_SYNC_FILE_INFO, &info);
-                struct sync_merge_data md;
-                memset(&md, 0, sizeof(md));
-                strcpy(md.name, "wfz");
-                md.fd2 = fence1;
-                md.fence = -1;
-                if (ioctl(fence1, IOCTL_SYNC_MERGE, &md) == 0 && md.fence >= 0) {
-                    close(md.fence);
+                struct sync_merge_data md1, md2;
+                memset(&md1, 0, sizeof(md1));
+                strcpy(md1.name, "wfz1");
+                md1.fd2 = fence1;
+                md1.fence = -1;
+                if (ioctl(fence1, IOCTL_SYNC_MERGE, &md1) == 0 && md1.fence >= 0) {
+                    /* Merge chain: merged2 = merge(merged1, fence1), query count=0 then count=4, poll. */
+                    memset(&md2, 0, sizeof(md2));
+                    strcpy(md2.name, "wfz2");
+                    md2.fd2 = fence1;
+                    md2.fence = -1;
+                    if (ioctl(md1.fence, IOCTL_SYNC_MERGE, &md2) == 0 && md2.fence >= 0) {
+                        struct sync_file_info qinfo;
+                        memset(&qinfo, 0, sizeof(qinfo));
+                        (void)ioctl(md2.fence, IOCTL_SYNC_FILE_INFO, &qinfo);
+                        memset(&qinfo, 0, sizeof(qinfo));
+                        qinfo.num_fences = 4;
+                        qinfo.sync_fence_info = (uint64_t)sfi;
+                        (void)ioctl(md2.fence, IOCTL_SYNC_FILE_INFO, &qinfo);
+                        struct pollfd pfd = { .fd = md2.fence, .events = POLLIN };
+                        (void)poll(&pfd, 1, 0);
+                        close(md2.fence);
+                    }
+                    close(md1.fence);
                 }
                 record_op(OP_GPU_SYNC, s0, src != 0, worker_id, 10000);
                 close(fence1);

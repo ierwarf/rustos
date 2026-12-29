@@ -36,6 +36,18 @@ fn ambiguous_write_is_never_submitted_to_a_replacement() {
     cache.store(5, Ordering::Relaxed);
     assert_eq!(submit_storage_mutation_once(&cache, 5, || -110), Err(110));
     assert_eq!(cache.load(Ordering::Relaxed), 0);
+    for transient in [28, 11] {
+        cache.store(5, Ordering::Relaxed);
+        assert_eq!(
+            submit_storage_mutation_once(&cache, 5, || -i64::from(transient)),
+            Err(transient)
+        );
+        assert_eq!(
+            cache.load(Ordering::Relaxed),
+            5,
+            "transient IPC admission error {transient} must keep cached endpoint"
+        );
+    }
 }
 
 #[test]
@@ -102,12 +114,7 @@ fn bulk_read_eagain_backoff_is_bounded_and_respects_wait_end() {
 #[test]
 fn read_stage_slots_are_disjoint_and_exclusive() {
     let mut backing = alloc::vec![0_u8; STORAGED_READ_STAGE_BYTES];
-    let stage = alloc::sync::Arc::new(ReadStage {
-        fd: -1,
-        base: backing.as_mut_ptr(),
-        generation: 7,
-        slot_busy: [const { AtomicBool::new(false) }; STORAGED_READ_STAGE_SLOTS],
-    });
+    let stage = alloc::sync::Arc::new(ReadStage::new_for_test(backing.as_mut_ptr(), 7));
     let mut claimed = alloc::vec::Vec::with_capacity(STORAGED_READ_STAGE_SLOTS);
     for index in 0..STORAGED_READ_STAGE_SLOTS {
         let slot = stage.try_claim_slot().expect("stage slot");
@@ -123,5 +130,5 @@ fn read_stage_slots_are_disjoint_and_exclusive() {
     drop(claimed);
     // Prevent Drop from unmapping the Vec-backed test slice.
     let mut owned = alloc::sync::Arc::try_unwrap(stage).ok().expect("unique");
-    owned.base = core::ptr::null_mut();
+    owned.clear_base_for_test();
 }

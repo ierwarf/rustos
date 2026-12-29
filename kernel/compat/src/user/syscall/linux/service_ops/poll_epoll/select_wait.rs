@@ -310,7 +310,7 @@ pub(super) fn collect_select_readiness(
         }
     }
     scan.resolve(deadline_at, &mut state)?;
-    for ((req, entry), out_rev) in requests.iter().zip(&scan.entries).zip(last_revents.iter_mut()) {
+    for ((req, entry), out_rev) in requests.iter().zip(scan.entries.iter()).zip(last_revents.iter_mut()) {
         if entry.revents & (linux_abi::POLLNVAL as u32) != 0 {
             return Err(LINUX_EBADF);
         }

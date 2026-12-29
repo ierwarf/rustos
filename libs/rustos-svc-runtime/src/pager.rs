@@ -16,10 +16,14 @@ pub unsafe fn fault_wait(dispatch_out: &mut PagerFaultDispatchWire) -> i64 {
         reserved0: 0,
         dispatch_out: (dispatch_out as *mut PagerFaultDispatchWire) as u64,
     };
-    syscall1(
+    let ret = syscall1(
         SYS_RUSTOS_PAGER_FAULT_WAIT,
         (&args as *const RustosPagerFaultWaitArgs) as u64,
-    )
+    );
+    if ret == 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 /// Return pagerd's exact response for a dispatch previously received by this
@@ -32,6 +36,7 @@ pub unsafe fn fault_reply(reply: PagerFaultReplyWire) -> i64 {
         reserved0: 0,
         reply,
     };
+    crate::kcov::flush_to_kernel();
     syscall1(
         SYS_RUSTOS_PAGER_FAULT_REPLY,
         (&args as *const RustosPagerFaultReplyArgs) as u64,

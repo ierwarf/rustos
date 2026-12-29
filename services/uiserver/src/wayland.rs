@@ -185,7 +185,21 @@ fn note_first_configure(surface: u32, serial: u32, ack: bool) {
 }
 
 fn transient_wayland_readiness_error(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::BrokenPipe | ErrorKind::TimedOut)
+    matches!(
+        kind,
+        ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::OutOfMemory
+    )
+}
+
+fn transient_wayland_readiness_io_error(err: &std::io::Error) -> bool {
+    transient_wayland_readiness_error(err.kind())
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EBUSY | libc::EAGAIN | libc::ENOMEM)
+        )
 }
 
 /// Every global this compositor advertises, in one place so tests exercise the
@@ -571,7 +585,7 @@ impl WaylandCompositor {
                     Ok(false) => continue,
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) => {
-                        if transient_wayland_readiness_error(err.kind())
+                        if transient_wayland_readiness_io_error(&err)
                             && consecutive_transient_failures
                                 < WAYLAND_READINESS_TRANSIENT_FAILURE_LIMIT
                         {

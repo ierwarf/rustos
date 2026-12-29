@@ -185,7 +185,7 @@ impl KcovHandle {
             return Err(KcovError::Invalid);
         }
         let memfd = MemfdHandle::new(String::from("kcov"), true, charge_group);
-        memfd.truncate(byte_len)?;
+        memfd.ensure_backed(byte_len)?;
         memfd.add_seals(
             (linux_abi::F_SEAL_SEAL | linux_abi::F_SEAL_SHRINK | linux_abi::F_SEAL_GROW) as u32,
         )?;
@@ -266,6 +266,9 @@ impl KcovHandle {
                 reg.push((tid, Arc::downgrade(&self.inner)));
             }
             kcov::note_enabled();
+            if mode == KCOV_TRACE_CMP {
+                kcov::note_cmp_enabled();
+            }
             #[cfg(not(test))]
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let cpu = nucleus_core::util::lockdep::current_cpu_index();
@@ -319,17 +322,19 @@ impl KcovHandle {
     fn detach_for_slot(&self, slot: usize) -> bool {
         #[cfg(rustos_kcov)]
         {
-            let view_ptr = {
+            let (view_ptr, is_cmp) = {
                 let mut state = self.inner.state.lock();
                 if state.attached_slot != Some(slot) {
                     return false;
                 }
                 self.inner.active.store(false, Ordering::Release);
                 state.attached_slot = None;
-                state
-                    .buffer
-                    .as_ref()
-                    .map_or(ptr::null_mut(), KcovBuffer::view_ptr)
+                state.buffer.as_ref().map_or((ptr::null_mut(), false), |buf| {
+                    (
+                        buf.view_ptr(),
+                        buf.view.mode.load(Ordering::Acquire) == KCOV_TRACE_CMP,
+                    )
+                })
             };
             unregister_active_inner(&self.inner);
             let mut released_owner = ptr::null_mut();
@@ -350,6 +355,9 @@ impl KcovHandle {
             kcov::deactivate_view(view_ptr);
             if cleared_view {
                 kcov::note_disabled();
+                if is_cmp {
+                    kcov::note_cmp_disabled();
+                }
             }
             if !released_owner.is_null() {
                 debug_assert_eq!(released_owner as usize & 1, 0);
@@ -414,17 +422,19 @@ pub(crate) fn detach_task_slot(slot: usize) {
         drop(inner);
         return;
     }
-    let view_ptr = {
+    let (view_ptr, is_cmp) = {
         let mut state = inner.state.lock();
         if state.attached_slot != Some(slot) {
             return;
         }
         inner.active.store(false, Ordering::Release);
         state.attached_slot = None;
-        state
-            .buffer
-            .as_ref()
-            .map_or(ptr::null_mut(), KcovBuffer::view_ptr)
+        state.buffer.as_ref().map_or((ptr::null_mut(), false), |buf| {
+            (
+                buf.view_ptr(),
+                buf.view.mode.load(Ordering::Acquire) == KCOV_TRACE_CMP,
+            )
+        })
     };
     unregister_active_inner(&inner);
     let cleared_view = kcov_view
@@ -438,6 +448,9 @@ pub(crate) fn detach_task_slot(slot: usize) {
     kcov::deactivate_view(view_ptr);
     if cleared_view {
         kcov::note_disabled();
+        if is_cmp {
+            kcov::note_cmp_disabled();
+        }
     }
 }
 
@@ -569,13 +582,30 @@ pub fn detach_proxy_current_task() {
     }
 }
 
-/// Appends Ring 3 tagged PCs from a static-PIE service into the calling task's
-/// currently attached `KCOV` buffer (proxy or primary). Returns the number of
-/// PCs appended.
-pub fn submit_user_trace(mode: u64, pcs: &[u64]) -> usize {
+/// Returns `true` when at least one task currently has `KCOV_TRACE_CMP` enabled.
+#[inline]
+pub fn has_active_cmp() -> bool {
     #[cfg(rustos_kcov)]
     {
-        if !kcov::is_globally_enabled() || mode != KCOV_TRACE_PC || pcs.is_empty() {
+        kcov::has_active_cmp()
+    }
+    #[cfg(not(rustos_kcov))]
+    {
+        false
+    }
+}
+
+/// Appends Ring 3 tagged trace entries (`TRACE_PC` PCs or 4-word `TRACE_CMP`
+/// records) from a static-PIE service into the calling task's currently
+/// attached `KCOV` buffer (proxy or primary). Returns the number of entries
+/// appended (PCs for `KCOV_TRACE_PC`, comparison records for `KCOV_TRACE_CMP`).
+pub fn submit_user_trace(mode: u64, words: &[u64]) -> usize {
+    #[cfg(rustos_kcov)]
+    {
+        if !kcov::is_globally_enabled()
+            || words.is_empty()
+            || (mode != KCOV_TRACE_PC && mode != KCOV_TRACE_CMP)
+        {
             return 0;
         }
         let Some(slot) = crate::multitask::current_cpu_task_slot() else {
@@ -595,16 +625,20 @@ pub fn submit_user_trace(mode: u64, pcs: &[u64]) -> usize {
         let owner_ptr = (raw_owner as usize & !KCOV_PROXY_TAG) as *const KcovInner;
         // SAFETY: `kcov_owner` stays pinned on this executing task across the
         // non-yielding syscall body, so `inner` and its `KcovBuffer` remain
-        // alive for the full `append_ring3_pc_batch` call.
+        // alive for the full `append_ring3_*_batch` call.
         let inner = unsafe { &*owner_ptr };
         if !inner.active.load(Ordering::Acquire) {
             return 0;
         }
-        unsafe { kcov::append_ring3_pc_batch(view_ptr, pcs) }
+        if mode == KCOV_TRACE_PC {
+            unsafe { kcov::append_ring3_pc_batch(view_ptr, words) }
+        } else {
+            unsafe { kcov::append_ring3_cmp_batch(view_ptr, words) }
+        }
     }
     #[cfg(not(rustos_kcov))]
     {
-        let _ = (mode, pcs);
+        let _ = (mode, words);
         0
     }
 }

@@ -439,12 +439,12 @@ fn spawn_dvm_guest(
     let mut dvm_command = Command::new(&bins.vmm);
     let mut dvm_append = if options.exercise_input {
         format!(
-            "console=ttyS0 preempt=full rustos.dvm.input-selftest=1 rustos.dvm.display-width={} rustos.dvm.display-height={}",
+            "console=ttyS0 preempt=full printk.devkmsg=on rustos.dvm.input-selftest=1 rustos.dvm.display-width={} rustos.dvm.display-height={}",
             layout.display_geometry.width, layout.display_geometry.height
         )
     } else {
         format!(
-            "console=ttyS0 preempt=full rustos.dvm.display-width={} rustos.dvm.display-height={}",
+            "console=ttyS0 preempt=full printk.devkmsg=on rustos.dvm.display-width={} rustos.dvm.display-height={}",
             layout.display_geometry.width, layout.display_geometry.height
         )
     };
@@ -790,7 +790,7 @@ fn append_fault_injection(config: &Config, layout: &KvmLayout, command: &mut Com
             std::fs::Permissions::from_mode(0o600),
         )?;
         command.arg("--fw-cfg-config").arg(format!(
-            "items=[name=opt/rustos/fault-injection,file={}]",
+            "e820=off,kernel=off,cmdline=off,initramfs=off,acpi_table=off,items=[name=opt/rustos/fault-injection,file={}]",
             ch_option_path(&layout.rustos_fault_injection_file)?
         ));
     }

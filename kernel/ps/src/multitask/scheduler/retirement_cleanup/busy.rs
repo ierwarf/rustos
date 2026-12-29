@@ -37,6 +37,19 @@ impl<const CLASS: u8> DerefMut for StateGuard<'_, CLASS> {
     }
 }
 
+/// Read-only view of a row leaf whose drop performs no state write and
+/// therefore skips summary-bit recomputation and publication.
+pub(super) struct ReadGuard<'a, const CLASS: u8> {
+    guard: Guard<'a, SlotState, CLASS>,
+}
+
+impl<const CLASS: u8> Deref for ReadGuard<'_, CLASS> {
+    type Target = SlotState;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
 /// A row leaf whose release republishes the row's busy bit. The owner names
 /// the lock class; this wrapper only adds the release-time publication.
 pub(in crate::multitask) struct StateLeaf<const CLASS: u8> {
@@ -55,6 +68,10 @@ impl<const CLASS: u8> StateLeaf<CLASS> {
     #[track_caller]
     pub(super) fn lock(&self) -> StateGuard<'_, CLASS> {
         StateGuard { slot: self.slot.map(|s| s as usize), guard: self.leaf.lock() }
+    }
+    #[track_caller]
+    pub(super) fn lock_read(&self) -> ReadGuard<'_, CLASS> {
+        ReadGuard { guard: self.leaf.lock() }
     }
 }
 

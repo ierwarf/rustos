@@ -842,6 +842,16 @@ mod tests {
         set_limit(43, UNLIMITED);
         assert!(would_admit(44, 100));
         assert!(!would_admit(44, 101), "the child's own limit still binds");
+        // Exercise the exact fallback when cached leaf stock inflates `current.usage`.
+        set_limit(43, 100);
+        assert!(try_charge(44, 1));
+        assert_eq!(usage(44), 1);
+        assert!(would_admit(44, 99));
+        assert!(!would_admit(44, 100));
+        uncharge(44, 1);
+        drain_all_leaf_stock();
+        set_limit(43, UNLIMITED);
+        set_limit(44, UNLIMITED);
     }
 
     #[test]

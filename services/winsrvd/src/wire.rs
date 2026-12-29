@@ -203,4 +203,36 @@ mod tests {
         assert_eq!(out.len(), REPLY_MAX_SIZE + 4);
         assert_eq!(&out[4..8], &4u32.to_le_bytes());
     }
+
+    #[test]
+    fn fuzz_wire_decoders_never_panic_on_corrupt_frames() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut hello = [0u8; HELLO_LEN];
+        let mut frame = vec![0u8; REQUEST_MAX_SIZE + 512];
+        for _ in 0..1024 {
+            for b in &mut hello {
+                *b = next() as u8;
+            }
+            let _ = parse_hello(&hello);
+            let len = (next() as usize) % (frame.len() + 1);
+            for b in &mut frame[..len] {
+                *b = next() as u8;
+            }
+            match frame_request(&frame[..len]) {
+                Frame::Complete(n) => {
+                    assert!(n >= REQUEST_MAX_SIZE && n <= len);
+                    assert!(decode_request(&frame[..n]).is_some());
+                }
+                Frame::Incomplete | Frame::Invalid => {
+                    let _ = decode_request(&frame[..len]);
+                }
+            }
+        }
+    }
 }

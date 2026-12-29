@@ -510,6 +510,18 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
 
     let cur_pid = current_win32_pid();
     let cur_tid = multitask::current_user_thread_id().unwrap_or(0);
+    // On Windows NT, synchronous vs asynchronous directory notification is
+    // governed by `FILE_SYNCHRONOUS_IO_{ALERT,NONALERT}` on the directory
+    // handle, NOT by whether Event/ApcRoutine were supplied. Wine's
+    // `FindFirstChangeNotificationW` / `FindNextChangeNotification` also open
+    // the directory synchronously and call `NtNotifyChangeDirectoryFile` with
+    // `Event=NULL`, `ApcRoutine=NULL`, and `Buffer=NULL` expecting immediate
+    // arming (`STATUS_PENDING`) so the caller can wait on the directory handle.
+    let is_sync_dir = multitask::with_current_user_process_state(|_, _, st| {
+        st.win32_objects().sync_dir_fds.contains(&fd)
+    })
+    .unwrap_or(false);
+    let is_async = !is_sync_dir || event_obj.is_some() || apc_routine != 0 || buffer == 0;
     let max_payload = if buffer == 0 {
         0
     } else {
@@ -560,7 +572,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 );
                 return iosb_status;
             }
-            if event_obj.is_some() || apc_routine != 0 {
+            if is_async {
                 let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
                 state.pending.push(PendingDirNotify {
                     pid: cur_pid,
@@ -583,7 +595,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 return STATUS_PENDING;
             }
             loop {
-                if !multitask::is_user_task_alive(cur_pid) {
+                if cur_tid == 0 || !multitask::is_user_task_alive(cur_tid) {
                     return STATUS_CANCELLED;
                 }
                 let ready = {
@@ -644,7 +656,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
         return iosb_status;
     }
 
-    if event_obj.is_some() || apc_routine != 0 {
+    if is_async {
         {
             let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
             state.pending.push(PendingDirNotify {

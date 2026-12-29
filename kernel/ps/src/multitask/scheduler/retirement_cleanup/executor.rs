@@ -21,7 +21,7 @@ pub(in crate::multitask) fn capture_current() -> Option<Executor> {
 }
 
 pub(in crate::multitask::scheduler) fn capture_binding(slot: usize, id: u64) -> Option<Executor> {
-    let row = try_cell(slot)?.state.lock();
+    let row = try_cell(slot)?.state.lock_read();
     if row
         .producer
         .is_some_and(|r| !producer::Producer::waiting_executor(r))
@@ -33,6 +33,44 @@ pub(in crate::multitask::scheduler) fn capture_binding(slot: usize, id: u64) -> 
     // Hold the actual producer-reservation leaf until the kernel stop exclusion
     // is installed. A producer admitted just before this scope cannot be bypassed.
     Executor::capture_binding(slot, id, row.deferred.is_some())
+}
+
+/// Allocation-free bounded batch fence stored on the caller's stack.
+pub(in crate::multitask) struct StackFence<const N: usize> {
+    generations: [(usize, u64); N],
+    len: usize,
+}
+
+impl<const N: usize> StackFence<N> {
+    pub(in crate::multitask) const fn new() -> Self {
+        Self { generations: [(0, 0); N], len: 0 }
+    }
+
+    /// Captures up to `N` pending/claimed kernel rows without allocating.
+    /// Returns `true` if more pending/claimed rows existed beyond `N`.
+    pub(in crate::multitask) fn fill_batch(&mut self) -> bool {
+        self.len = 0;
+        for slot in busy_slots() {
+            let row = cell(slot).state.lock_read();
+            if matches!(
+                row.kernel,
+                KernelState::Pending(_) | KernelState::Claimed(_)
+            ) {
+                if self.len == N {
+                    return true;
+                }
+                self.generations[self.len] = (slot, row.generation);
+                self.len += 1;
+            }
+        }
+        false
+    }
+
+    pub(in crate::multitask) fn complete(&self) -> bool {
+        self.generations[..self.len].iter().all(|&(slot, generation)| {
+            generation == 0 || cell(slot).state.lock_read().kernel_done_generation >= generation
+        })
+    }
 }
 
 /// Kernel rows that were pending or claimed when the fence was captured, with
@@ -61,7 +99,7 @@ impl Fence {
         // A Pending/Claimed kernel row is never idle, so the busy index covers it;
         // a publisher holding its leaf now is ordered after this capture.
         for slot in busy_slots() {
-            let row = cell(slot).state.lock();
+            let row = cell(slot).state.lock_read();
             if matches!(
                 row.kernel,
                 KernelState::Pending(_) | KernelState::Claimed(_)
@@ -72,7 +110,7 @@ impl Fence {
     }
     pub(in crate::multitask) fn complete(&self) -> bool {
         self.generations.iter().all(|&(slot, generation)| {
-            generation == 0 || cell(slot).state.lock().kernel_done_generation >= generation
+            generation == 0 || cell(slot).state.lock_read().kernel_done_generation >= generation
         })
     }
 }

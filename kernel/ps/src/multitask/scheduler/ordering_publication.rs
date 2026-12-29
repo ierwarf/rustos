@@ -126,8 +126,8 @@ fn process_in(scope: &DispatchPreemption<'_>, pid: u64) -> Option<u64> {
     // binding pins the task, and doing that for every slot on every call
     // with no parked receiver cost ~150k cycles. The captured binding's exact
     // process id below remains the authority.
-    let published = |slot: usize| super::super::current_identity::read_dispatch(slot)
-        .is_some_and(|publication| publication.process_id == Some(pid));
+    let published = |slot: usize| super::super::current_identity::read_process_id(slot)
+        .is_some_and(|published| published == Some(pid));
     let capture = |slot: usize| {
         let id = stack_resources::task_start::read(slot)?.id;
         let target = Target::from_binding(wake_publication::Binding::capture(slot, id)?)?;

@@ -468,6 +468,23 @@ impl PipeShared {
         self.state.lock().len
     }
 
+    /// Copies up to `dest.len()` buffered bytes without consuming them.
+    /// Returns `(total_available, copied)`.
+    pub fn peek_bytes(&self, dest: &mut [u8]) -> (usize, usize) {
+        let state = self.state.lock();
+        let total = state.len;
+        let mut copied = 0;
+        for page in &state.pages {
+            if copied == dest.len() {
+                break;
+            }
+            let take = (page.end - page.start).min(dest.len() - copied);
+            dest[copied..copied + take].copy_from_slice(&page.data[page.start..page.start + take]);
+            copied += take;
+        }
+        (total, copied)
+    }
+
     pub fn capacity(&self) -> usize {
         self.state.lock().capacity
     }
@@ -661,6 +678,12 @@ impl PipeHandle {
 
     pub fn token_id(&self) -> u64 {
         self.end.description.token()
+    }
+
+    /// Copies up to `dest.len()` buffered bytes without consuming them
+    /// (`FSCTL_PIPE_PEEK` / `PeekNamedPipe`). Returns `(total_available, copied)`.
+    pub fn peek_bytes(&self, dest: &mut [u8]) -> (usize, usize) {
+        self.end.shared.peek_bytes(dest)
     }
 
     /// Inode number reported by `fstat`: stable per pipe, shared by both ends.
@@ -1049,5 +1072,20 @@ mod tests {
         assert!(local_wait::readiness_of(w.token_id()).is_some());
         assert!(w.release_descriptor_reference().last);
         assert!(local_wait::readiness_of(w.token_id()).is_none());
+    }
+
+    #[test]
+    fn peek_bytes_preserves_buffered_data() {
+        let (r, w) = pair();
+        assert_eq!(w.shared().try_write(b"abcdef").unwrap().bytes, 6);
+        let mut head = [0_u8; 4];
+        assert_eq!(r.peek_bytes(&mut head), (6, 4));
+        assert_eq!(&head, b"abcd");
+        assert_eq!(r.shared().bytes_available(), 6);
+        let mut empty = [];
+        assert_eq!(r.peek_bytes(&mut empty), (6, 0));
+        let mut out = [0_u8; 8];
+        assert_eq!(r.shared().try_read(&mut out).unwrap().bytes, 6);
+        assert_eq!(&out[..6], b"abcdef");
     }
 }

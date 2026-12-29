@@ -103,6 +103,10 @@ impl ServiceCallGrant {
             endpoint_epoch: 0,
         }
     }
+
+    pub(in crate::user::syscall::linux) const fn is_empty(&self) -> bool {
+        self.process_id == 0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -169,13 +173,19 @@ pub(in crate::user::syscall::linux) fn has_service_call_grant(
         })
 }
 
-pub(in crate::user::syscall::linux) fn clear_service_call_grants(grants: &mut [ServiceCallGrant], process_id: u64) {
+pub(in crate::user::syscall::linux) fn clear_service_call_grants(
+    grants: &mut [ServiceCallGrant],
+    process_id: u64,
+) -> usize {
+    let mut cleared = 0usize;
     for grant in grants
         .iter_mut()
         .filter(|grant| grant.process_id == process_id)
     {
         *grant = ServiceCallGrant::empty();
+        cleared += 1;
     }
+    cleared
 }
 
 pub(in crate::user::syscall::linux) fn rootd_authorization_epoch_matches(
@@ -252,7 +262,7 @@ pub(in crate::user::syscall::linux) fn grant_current_process_service_call(
     }
     {
         let mut grants = SERVICE_CALL_GRANTS.lock();
-        record_service_call_grant(grants.as_mut_slice(), process_id, service_id, epoch)?;
+        grants.record(process_id, service_id, epoch)?;
     }
     cache_service_grant(index, process_id, epoch);
     Ok(endpoint)
@@ -270,7 +280,7 @@ pub(in crate::user::syscall::linux) fn current_process_granted_service_endpoint(
     }
     let granted = {
         let grants = SERVICE_CALL_GRANTS.lock();
-        has_service_call_grant(grants.as_slice(), process_id, service_id, publication.epoch)
+        grants.contains(process_id, service_id, publication.epoch)
     };
     if !granted {
         return Ok(None);
@@ -316,12 +326,7 @@ pub(in crate::user::syscall::linux) fn authorize_ipc_call_for_process(endpoint: 
         }
         let granted = {
             let grants = SERVICE_CALL_GRANTS.lock();
-            has_service_call_grant(
-                grants.as_slice(),
-                process_id,
-                index as u64,
-                publication.epoch,
-            )
+            grants.contains(process_id, index as u64, publication.epoch)
         };
         if !granted {
             return Err(LINUX_EACCES);
@@ -368,13 +373,12 @@ pub(in crate::user::syscall::linux) fn cache_service_grant(index: usize, process
     }
 }
 
-/// Called with the registry mutation lock held on process exit.
+/// Called on terminal process exit; cache words are self-contained packed
+/// `(epoch, pid)` tuples with no dependent data, and Release clearing makes
+/// later Acquire hits in `service_grant_cached` miss.
 pub(in crate::user::syscall::linux) fn forget_cached_service_grants(process_id: u64) {
     for row in &SERVICE_GRANT_CACHE {
         for way in row.iter() {
-            // ORDERING: runs under the registry lock on process exit. A cache word is a
-            // self-contained packed (epoch, pid) tuple with no dependent data; Release
-            // clearing makes later Acquire hits in service_grant_cached miss.
             if way.load(Ordering::Acquire) & u64::from(u32::MAX) == process_id {
                 way.store(0, Ordering::Release);
             }

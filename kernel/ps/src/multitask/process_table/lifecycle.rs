@@ -129,6 +129,11 @@ pub(super) fn reclaim_slot(table: &mut ProcessTable, index: usize) -> Option<Box
         object
     };
     table.mark_occupied(index, false);
+    table.note_job_member_removed(
+        object.job.index(),
+        object.exiting,
+        object.thread_count as u64,
+    );
     // The pid index entry dies with the object, in the same locked section.
     table.pid_index_unlink(index, object.process_id);
     publish_slot_visibility(index, &table.slots[index]);
@@ -191,19 +196,23 @@ pub fn attach_task(handle: ProcessHandle) -> Result<(), super::super::SpawnTaskE
     ) {
         return Err(Refusal::JobThreadMemory);
     }
+    let job_index = object.job.index();
     object.thread_kmem += THREAD_KMEM_BYTES;
     object.ref_count = ref_count;
     object.thread_count = thread_count;
+    table.note_job_member_threads(job_index, 1);
     Ok(())
 }
 
 pub fn detach_task(handle: ProcessHandle) -> Option<()> {
     let mut table = PROCESS_TABLE.lock();
-    let (should_queue, exited_pid, exit_marker) = {
+    let (should_queue, exited_pid, exit_marker, detached_job, became_exiting) = {
         let object = table.lookup_object_mut(handle)?;
         if object.thread_count == 0 || object.ref_count == 0 {
             return Some(());
         }
+        let was_exiting = object.exiting;
+        let job_index = object.job.index();
         let final_thread_starts_exit = object.thread_count == 1 && !object.exiting;
         if final_thread_starts_exit {
             object.lifecycle_transaction_id = allocate_lifecycle_transaction_id()?;
@@ -221,6 +230,7 @@ pub fn detach_task(handle: ProcessHandle) -> Option<()> {
         if object.thread_count == 0 {
             object.exiting = true;
         }
+        let became_exiting = !was_exiting && object.exiting;
         let exited_pid = (object.thread_count == 0).then_some(object.process_id);
         let should_queue =
             object.thread_count == 0 && object.ref_count == 0 && !object.queued_for_reap;
@@ -232,8 +242,14 @@ pub fn detach_task(handle: ProcessHandle) -> Option<()> {
             exited_pid,
             final_thread_starts_exit
                 .then_some((object.mm_generation, object.lifecycle_transaction_id)),
+            job_index,
+            became_exiting,
         )
     };
+    table.note_job_member_threads(detached_job, -1);
+    if became_exiting {
+        table.note_job_member_exiting(detached_job);
+    }
     publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
     if should_queue {
         table.push_reap_handle(handle);

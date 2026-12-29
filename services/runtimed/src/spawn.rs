@@ -832,7 +832,7 @@ fn parse_kvm_acceptance_contract(contents: &str) -> Option<KvmAcceptanceContract
     let mut net_bench = None;
     let mut dvm_tcp_peer = None;
     let mut ui_pixel_probe = None;
-    for line in contents.lines() {
+    for line in contents.split_terminator('\n') {
         match line {
             "contract=rustos-kvm-acceptance-v1" if !contract => contract = true,
             "ui_profile=0" if ui_profile.is_none() => ui_profile = Some(false),
@@ -847,7 +847,9 @@ fn parse_kvm_acceptance_contract(contents: &str) -> Option<KvmAcceptanceContract
             "ui_pixel_probe=1" if ui_pixel_probe.is_none() => ui_pixel_probe = Some(true),
             line if dvm_tcp_peer.is_none() && line.starts_with("dvm_tcp_peer=") => {
                 let (port, cookie) = line.strip_prefix("dvm_tcp_peer=")?.split_once(':')?;
-                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit())
+                if port.is_empty()
+                    || (port.len() > 1 && port.starts_with('0'))
+                    || !port.bytes().all(|b| b.is_ascii_digit())
                     || cookie.len() != 16 || !cookie.bytes().all(|b| b.is_ascii_hexdigit())
                 {
                     return None;

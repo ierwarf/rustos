@@ -349,7 +349,12 @@ mod tests {
         object.mm_generation += 1;
         process_table::publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
         assert_eq!(process_table::published_process_job(handle), Some(job));
-        table.slots[handle.index()].object.as_mut().unwrap().exiting = true;
+        let exiting_job = {
+            let obj = table.slots[handle.index()].object.as_mut().unwrap();
+            obj.exiting = true;
+            obj.job.index()
+        };
+        table.note_job_member_exiting(exiting_job);
         process_table::publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
         assert_eq!(process_table::published_process_job(handle), None);
     }

@@ -321,7 +321,8 @@ fn service_call_grants_are_exact_epoch_bounded_and_revocable() {
         record_service_call_grant(&mut grants, 43, 5, 10),
         Err(LINUX_ENOSPC)
     );
-    clear_service_call_grants(&mut grants, 41);
+    assert_eq!(clear_service_call_grants(&mut grants, 41), 1);
+    assert_eq!(clear_service_call_grants(&mut grants, 99), 0);
     assert!(!has_service_call_grant(&grants, 41, 3, 8));
     assert!(has_service_call_grant(&grants, 42, 4, 9));
 }

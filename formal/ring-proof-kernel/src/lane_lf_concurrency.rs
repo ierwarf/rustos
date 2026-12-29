@@ -14,6 +14,9 @@ macro_rules! lf_charge_concurrency {
 
             /// Root (limit 1) with one child. Two children race for the last page.
             fn pages_hierarchy() {
+                pages::STOCK_CONFIG_GEN.install(pages::fresh_config_gen());
+                pages::LEAF_STOCK.install(pages::fresh_leaf_stock());
+                pages::STOCK_DRAIN.install(pages::fresh_stock_drain());
                 pages::GROUPS.install(pages::fresh_groups());
                 pages::init_group(0, None);
                 pages::init_group(1, Some(0));

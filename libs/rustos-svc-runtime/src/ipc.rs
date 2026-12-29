@@ -352,7 +352,7 @@ pub unsafe fn try_recv_with_sender(
     sender_pid_out: *mut u64,
     sender_tid_out: *mut u64,
 ) -> i64 {
-    syscall6(
+    let ret = syscall6(
         SYS_RUSTOS_IPC_TRY_RECV_WITH_SENDER,
         endpoint,
         request_buf as u64,
@@ -360,7 +360,11 @@ pub unsafe fn try_recv_with_sender(
         reply_cap_out as u64,
         sender_pid_out as u64,
         sender_tid_out as u64,
-    )
+    );
+    if ret >= 0 {
+        crate::kcov::reset_local();
+    }
+    ret
 }
 
 /// Send a reply to the caller identified by `reply_cap`.

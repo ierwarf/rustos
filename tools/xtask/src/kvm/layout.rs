@@ -23,6 +23,13 @@ mod input_completion_bench_tests {
     }
 }
 
+fn kvm_run_dir(config: &Config) -> PathBuf {
+    std::env::var_os("KVM_RUN_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.build_dir.join("kvm"))
+}
+
 fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<(u16, u64)>) -> Result<KvmLayout> {
     let dvm_ram_mib = dvm_guest_memory_mib(options)?;
     for (what, image) in [
@@ -43,7 +50,7 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
         );
     }
 
-    let run_dir = config.build_dir.join("kvm");
+    let run_dir = kvm_run_dir(config);
     // Every Cloud Hypervisor option below embeds paths under these roots;
     // option delimiters would split the option value and inject properties.
     for path in [

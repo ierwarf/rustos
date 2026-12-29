@@ -171,6 +171,7 @@ impl CpuSwitchPublication {
         // Idle class after the slot itself. Periodic interrupt leaves may use
         // this one bit only to retain an idle continuation when every local
         // and foreign runqueue publication is empty.
+        // ORDERING: Release publishes the derived Idle bit after the current slot word.
         CURRENT_TASK_IDLE[self.cpu].store(self.to_idle, Ordering::Release);
     }
 }
@@ -427,6 +428,7 @@ pub(in crate::multitask) fn lane_idle(cpu: usize) -> bool {
     // the current-slot publication, so a vacant observation is a settled CPU.
     dispatch_turn::lane_vacant(cpu)
         && !TRANSITION_ACTIVE[cpu].load(Ordering::Acquire)
+        // ORDERING: Acquire pairs with initial current-slot admission Release store.
         && CURRENT_TASK_ACTIVE[cpu].load(Ordering::Acquire)
         // ORDERING: Relaxed; only this CPU's masked trap and commit callback touch it.
         && LANE_ACK_FROM[cpu].load(Ordering::Relaxed) == usize::MAX
@@ -612,6 +614,7 @@ fn slot_has_owner_in(
         if !active[index].load(Ordering::Acquire) {
             continue;
         }
+        // ORDERING: Acquire reads slot/transition words after observing `active[index]`.
         if slots[index].load(Ordering::Acquire) == slot
             || (transition_active[index].load(Ordering::Acquire)
                 && transition_slots[index].load(Ordering::Acquire) == slot)
@@ -678,6 +681,7 @@ fn scan_task_execution_owner(
         if !active[logical_index].load(Ordering::Acquire) {
             continue;
         }
+        // ORDERING: Acquire pairs with the Release store publishing this CPU's current slot.
         let owns_current = slots[logical_index].load(Ordering::Acquire) == slot;
         // ORDERING: Acquire of the transition flag observes its outgoing slot
         // publication and retains that stack across the assembly switch.
@@ -819,6 +823,7 @@ mod tests {
         // current slot, exactly as the original CPU turn's publication does.
         transition_slots[1].store(17, Ordering::Release);
         transition_active[1].store(true, Ordering::Release);
+        // ORDERING: Release matches the test's publication order after transition state.
         slots[1].store(23, Ordering::Release);
         assert!(slot_is_running_in(
             &slots,

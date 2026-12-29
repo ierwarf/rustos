@@ -34,9 +34,13 @@ pub fn note_process_exit_status(process_id: u64, status: i32) -> Option<bool> {
     object.exit_status_published = true;
     object.pending_exit_status = None;
     object.child_state_change = None;
+    let was_exiting = object.exiting;
     object.exiting = true;
     let parent = object.parent_process_id;
     let job = object.job;
+    if !was_exiting {
+        table.note_job_member_exiting(job.index());
+    }
     publish_slot_visibility(index, &table.slots[index]);
     let job_notify = super::jobs::job_on_process_exit_locked(&mut table, job, process_id);
     drop(table);
@@ -153,12 +157,14 @@ fn try_claim_process_termination_inner(
     let Some(tx) = allocate_lifecycle_transaction_id() else {
         return ProcessTerminationClaim::Missing;
     };
+    let job_index = object.job.index();
     object.lifecycle_transaction_id = tx;
     object.exiting = true;
     if object.pending_exit_status.is_none() {
         object.pending_exit_status = wait_status;
     }
     let marker = (object.mm_generation, tx);
+    table.note_job_member_exiting(job_index);
     publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
     drop(table);
     super::super::vfork_wait::complete_vfork(process_id);
@@ -318,6 +324,7 @@ pub(in crate::multitask) fn mark_process_aborted_for_handle(
     let Some(transaction_id) = allocate_lifecycle_transaction_id() else {
         return false;
     };
+    let job_index = object.job.index();
     object.lifecycle_transaction_id = transaction_id;
     object.exiting = true;
     object.aborted = true;
@@ -326,6 +333,7 @@ pub(in crate::multitask) fn mark_process_aborted_for_handle(
     object.exit_status = None;
     object.pending_exit_status = None;
     let mm_generation = object.mm_generation;
+    table.note_job_member_exiting(job_index);
     publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
     drop(table);
     super::super::vfork_wait::complete_vfork(process_id);
@@ -414,10 +422,12 @@ pub(in crate::multitask) fn seal_fault_termination(
     let Some(transaction_id) = allocate_lifecycle_transaction_id() else {
         return FaultSeal::Unavailable;
     };
+    let job_index = object.job.index();
     object.lifecycle_transaction_id = transaction_id;
     object.exiting = true;
     object.fault_termination = Some((task_id, vector));
     let marker = (object.mm_generation, transaction_id);
+    table.note_job_member_exiting(job_index);
     publish_slot_visibility(handle.index(), &table.slots[handle.index()]);
     drop(table);
     record_lifecycle_marker("lifecycle-exit-seal", handle, marker.0, marker.1);

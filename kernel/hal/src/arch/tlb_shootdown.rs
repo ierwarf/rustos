@@ -471,6 +471,7 @@ fn try_space(root: u64) -> Option<Hold> {
     {
         // Fast path: keep `GLOBAL_GATE` in Shared state when no global writer
         // is active, and avoid touching our own slot if the stripe is busy.
+        // ORDERING: Acquire pairs with exclusive gate Release so fast-path readers observe no stale global mutation.
         if GLOBAL_GATE.load(Ordering::Acquire) {
             return None;
         }
@@ -482,6 +483,7 @@ fn try_space(root: u64) -> Option<Hold> {
         // form the Dekker pair against `acquire_global`. Interrupts are masked
         // for the whole guard lifetime so this CPU cannot migrate off `slot`.
         SHARED_ACTIVE[slot].fetch_add(1, Ordering::SeqCst);
+        // ORDERING: SeqCst completes the Dekker pair against `acquire_global`'s scan of `SHARED_ACTIVE`.
         if GLOBAL_GATE.load(Ordering::SeqCst) {
             // ORDERING: Release withdraws occupancy before returning None.
             SHARED_ACTIVE[slot].fetch_sub(1, Ordering::Release);
@@ -779,6 +781,7 @@ pub fn activate_address_space(root: PhysAddr) {
         // the same frame. A sender's Acquire may use this value for exact-root
         // target selection only because every changed untagged activation
         // flushes via CR3 before this publication.
+        // ORDERING: Release pairs with sender Acquire reads for exact-root target selection.
         ACTIVE_ROOT[logical_index].store(root_raw, Ordering::Release);
     });
 }
@@ -789,6 +792,7 @@ fn activate_tagged(logical_index: usize, root_raw: u64) {
     // precede the generation read in the single total order a sender's
     // generation bump and root sampling also participate in.
     ACTIVE_ROOT[logical_index].store(root_raw, Ordering::SeqCst);
+    // ORDERING: SeqCst orders the root store ahead of reading `SPACE_GEN`.
     core::sync::atomic::fence(Ordering::SeqCst);
     // ORDERING: SeqCst; read after the root publication above.
     let generation = SPACE_GEN[stripe(root_raw)].load(Ordering::SeqCst);
@@ -984,8 +988,9 @@ pub fn admit_current_cpu_online() {
             enable_global_pages();
         }
         super::fsgsbase::enable_for_cpu(logical_index);
-        // ORDERING: Release publishes eligibility only after the admission
-        // reload discarded every translation acquired while parked.
+        // ORDERING: Release/AcqRel publishes eligibility only after the admission
+        // reload discarded every translation acquired while parked; failure
+        // Acquire reads the current state.
         assert!(
             SHOOTDOWN_ELIGIBLE[logical_index]
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1480,9 +1485,11 @@ static NMI_DIAG_APIC: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(super) fn capture_nmi_diagnostic(rip: u64, rflags: u64, rsp: u64, cs: u64) -> bool {
     #[cfg(rustos_boot_image)]
     {
+        // ORDERING: Acquire pairs with the Release store arming the one-shot NMI diagnostic.
         if !NMI_DIAG_ARMED.load(Ordering::Acquire) {
             return false;
         }
+        // ORDERING: Acquire pairs with the Release store publishing the target CPU index.
         let target = NMI_DIAG_TARGET_CPU.load(Ordering::Acquire);
         if target != usize::MAX && current_cpu_index() == target {
             let cr3: u64;
@@ -1499,6 +1506,7 @@ pub(super) fn capture_nmi_diagnostic(rip: u64, rflags: u64, rsp: u64, cs: u64) -
             for (slot, val) in NMI_DIAG_APIC.iter().zip(apic) {
                 slot.store(val, Ordering::Relaxed);
             }
+            // ORDERING: Release publishes the captured Relaxed snapshot words before signaling completion.
             NMI_DIAG_DONE.store(true, Ordering::Release);
             return true;
         }
@@ -1531,13 +1539,16 @@ fn fail_ack_liveness_timeout(
     // Capture the wedged CPU's live RIP/RFLAGS/RSP/CR3 via one-shot NMI using
     // pure atomic stores (no locks or allocation in the NMI handler).
     NMI_DIAG_DONE.store(false, Ordering::Relaxed);
+    // ORDERING: Release publishes target CPU before arming the one-shot NMI handler.
     NMI_DIAG_TARGET_CPU.store(target, Ordering::Release);
+    // ORDERING: Release publishes the armed flag after `NMI_DIAG_TARGET_CPU` and `NMI_DIAG_DONE`.
     NMI_DIAG_ARMED.store(true, Ordering::Release);
     let nmi_send = super::msi::send_nmi_ipi(apic_id);
     let mut nmi_captured = false;
     if nmi_send.is_ok() {
         let mut wait = super::clock::SpinDeadline::start();
         while wait.elapsed_nanos() < 200_000_000 {
+            // ORDERING: Acquire pairs with the NMI handler's Release store so snapshot words are visible.
             if NMI_DIAG_DONE.load(Ordering::Acquire) {
                 nmi_captured = true;
                 break;

@@ -25,7 +25,19 @@ pub(super) fn nt_open_or_create_file(frame: &SyscallFrame, is_create: bool) -> u
     if raw_name.eq_ignore_ascii_case("\\??\\nsi") || raw_name.eq_ignore_ascii_case("\\device\\nsi") {
         return net_socket::open_nsi_device(file_handle_ptr, io_status_ptr);
     }
+    if root_dir == 0
+        && let Some(pipe_key) = fs_object::normalize_pipe_path(&raw_name)
+    {
+        let cur_pid = multitask::current_user_process_id().unwrap_or(0);
+        if let Some(status) =
+            fs_object::open_pending_named_pipe(cur_pid, &pipe_key, file_handle_ptr, io_status_ptr)
+        {
+            return status;
+        }
+    }
     const FILE_DIRECTORY_FILE: u64 = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_ALERT: u64 = 0x0000_0010;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u64 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u64 = 0x0000_0040;
     let (create_disposition, create_options) = if is_create {
         (
@@ -123,16 +135,25 @@ pub(super) fn nt_open_or_create_file(frame: &SyscallFrame, is_create: bool) -> u
                 return status;
             }
             if is_dir {
+                let is_sync_dir = (create_options
+                    & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))
+                    != 0;
                 let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
-                    let paths = &mut st.win32_objects_mut().dir_paths;
-                    paths.retain(|(f, _)| *f != fd);
-                    paths.push((fd, String::from(used_path)));
+                    let objs = st.win32_objects_mut();
+                    objs.dir_paths.retain(|(f, _)| *f != fd);
+                    objs.dir_paths.push((fd, String::from(used_path)));
+                    objs.sync_dir_fds.retain(|f| *f != fd);
+                    if is_sync_dir {
+                        objs.sync_dir_fds.push(fd);
+                    }
                 });
             }
             let win_handle = WIN32_FD_HANDLE_BASE + fd;
             if write_user_u64(file_handle_ptr, win_handle) != STATUS_SUCCESS {
                 let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
-                    st.win32_objects_mut().dir_paths.retain(|(f, _)| *f != fd);
+                    let objs = st.win32_objects_mut();
+                    objs.dir_paths.retain(|(f, _)| *f != fd);
+                    objs.sync_dir_fds.retain(|f| *f != fd);
                 });
                 let _ = vfs_socket::syscall_linux_vfs_close(fd);
                 return STATUS_INVALID_PARAMETER;
@@ -603,6 +624,7 @@ pub(super) fn nt_close(handle: u64) -> u64 {
             let objs = st.win32_objects_mut();
             objs.dir_cursors.retain(|c| c.fd != fd);
             objs.dir_paths.retain(|(f, _)| *f != fd);
+            objs.sync_dir_fds.retain(|f| *f != fd);
         });
         return if vfs_socket::kernel_vfs_result(vfs_socket::syscall_linux_vfs_close(fd)).is_ok() {
             if let Some((path, is_dir)) = delete_target {
@@ -621,15 +643,37 @@ pub(super) fn nt_close(handle: u64) -> u64 {
     STATUS_INVALID_HANDLE
 }
 
+const DUPLICATE_CLOSE_SOURCE: u64 = 0x1;
+
 pub(super) fn nt_duplicate_object(frame: &SyscallFrame) -> u64 {
     let (src_proc, src_handle, dst_proc, dst_handle_ptr) =
         (frame.r10, frame.rdx, frame.r8, frame.r9);
-    if src_proc != HANDLE_CURRENT_PROCESS || dst_proc != HANDLE_CURRENT_PROCESS {
+    let options = read_stack_arg(frame, 6).unwrap_or(0);
+    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
+    if src_proc != HANDLE_CURRENT_PROCESS {
         return STATUS_INVALID_HANDLE;
     }
     if dst_handle_ptr == 0 {
-        return STATUS_INVALID_PARAMETER;
+        return if close_source {
+            nt_close(src_handle)
+        } else {
+            STATUS_INVALID_PARAMETER
+        };
     }
+    if dst_proc != HANDLE_CURRENT_PROCESS {
+        if close_source {
+            let _ = nt_close(src_handle);
+        }
+        return STATUS_INVALID_HANDLE;
+    }
+    let status = duplicate_object_same_process(src_handle, dst_handle_ptr);
+    if close_source {
+        let _ = nt_close(src_handle);
+    }
+    status
+}
+
+fn duplicate_object_same_process(src_handle: u64, dst_handle_ptr: u64) -> u64 {
     if matches!(
         src_handle,
         HANDLE_CURRENT_PROCESS

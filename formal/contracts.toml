@@ -992,6 +992,11 @@ reason = "Bulk copies and metadata operations must pin exact descriptions, enfor
 path = "kernel/compat/src/user/syscall/linux/service_ops/file_ops.rs"
 models = ["vfs-open-description-recovery/VfsOpenDescriptionRecovery", "service-mutation-recovery/ServiceMutationRecovery"]
 
+# Fuzz-only (`cfg(rustos_kcov)`) /sys/kernel/debug/kcov and SYS_RUSTOS_KCOV_SUBMIT adapter.
+[[source_mappings]]
+path = "kernel/compat/src/user/syscall/linux/service_ops/kcov_ops.rs"
+models = ["service-call-authority/ServiceCallAuthority"]
+
 [[risk_surfaces]]
 path = "kernel/compat/src/user/syscall/linux/mm_broker_ops.rs"
 severity = "critical"

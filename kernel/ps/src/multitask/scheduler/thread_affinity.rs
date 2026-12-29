@@ -44,7 +44,7 @@ impl Grant {
         } else {
             // Copies discover a candidate only. The exact physical cohort below
             // joins descriptor UID/resource binding before any context/mask use.
-            crate::multitask::task_table::active_slots()
+            super::task_directory::candidates(id)
                 .find(|&slot| {
                     stack_resources::task_start::read(slot).is_some_and(|start| start.id == id)
                         && stack_resources::context::read(slot)

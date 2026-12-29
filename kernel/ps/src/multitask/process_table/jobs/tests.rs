@@ -929,3 +929,45 @@ fn job_policy_shadow_counts_divergences_without_changing_legacy_decision() {
     assert!(!job_policy_check_shadow(job, 7, false));
     assert_eq!(job_policy_shadow_divergences(), before + 1);
 }
+
+#[test]
+fn cached_job_counters_match_full_scan_across_lifecycle() {
+    let _isolation = isolate_process_table();
+    let assert_all = |jobs: &[JobId]| {
+        let table = PROCESS_TABLE.lock();
+        for &job in jobs {
+            assert_eq!(
+                table.subtree_stats(job.index),
+                table.scan_subtree_stats_for_test(job.index),
+                "job {:?} cached counters drifted",
+                job
+            );
+            assert_eq!(
+                table.child_count(job.index),
+                table.scan_child_count_for_test(job.index),
+                "job {:?} cached child_count drifted",
+                job
+            );
+        }
+    };
+    let parent = job_create_child(ROOT_JOB).unwrap();
+    let child = job_create_child(parent).unwrap();
+    let all = [ROOT_JOB, parent, child];
+    assert_all(&all);
+    let p1 = spawn_in(501, None, Some(parent)).unwrap();
+    let c1 = spawn_in(502, Some(501), Some(child)).unwrap();
+    assert_all(&all);
+    attach_task(c1).unwrap();
+    attach_task(p1).unwrap();
+    assert_all(&all);
+    detach_task(c1).unwrap();
+    assert_all(&all);
+    note_process_exit_status(502, 0).unwrap();
+    assert_all(&all);
+    detach_task(c1).unwrap();
+    assert_all(&all);
+    note_process_exit_status(501, 0).unwrap();
+    detach_task(p1).unwrap();
+    detach_task(p1).unwrap();
+    assert_all(&all);
+}

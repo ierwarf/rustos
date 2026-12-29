@@ -120,8 +120,10 @@ pub fn exec_current_user_process(
             "exec-finalized pending exit lost scheduler ownership"
         );
         super::super::request_user_return_reschedule();
+        super::super::kick_housekeeping_executor();
+    } else {
+        complete_retirement_side_effects();
     }
-    complete_retirement_side_effects();
     Some(closed)
 }
 

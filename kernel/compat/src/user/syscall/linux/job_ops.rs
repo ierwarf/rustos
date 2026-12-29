@@ -223,9 +223,11 @@ fn run_job_op(args: &mut RustosJobArgs, caller: u64) -> Result<Option<PendingJob
             .and_then(|entry| job_authority_from_entry(entry, args.op))
     }).ok_or(LINUX_ESRCH)??;
     // The descriptor retains a complete generation, not a job lifetime pin.
-    let info = multitask::job_info(job).map_err(job_error_errno)?;
+    // Validate liveness without walking the subtree on non-inspection ops.
+    let _ = multitask::job_state(job).map_err(job_error_errno)?;
     match args.op {
         JOB_OP_GET_INFO => {
+            let info = multitask::job_info(job).map_err(job_error_errno)?;
             args.job = job.to_raw();
             args.parent_job = info.parent.map_or(0, multitask::JobId::to_raw);
             args.state = job_state_code(info.state);

@@ -535,3 +535,82 @@
         drop(claim);
         assert!(stage.claim(pid, gen).is_ok());
     }
+
+    #[test]
+    fn ordered_group_and_staged_parsers_reject_malformed_and_overflow_inputs() {
+        use rustos_user_abi::syscall::storage_write_batch;
+        let info = block::BlockInfo {
+            disk: 0,
+            disk_count: 1,
+            generation: 8,
+            capacity_sectors: 64,
+            logical_block_size: 512,
+            physical_block_size: 512,
+            features: 0,
+            flags: 0,
+        };
+        let mut req = StoragedBulkWriteRequest::default();
+        req.generation = 8;
+        req.flags = storage_write_batch::FLAG;
+        req.block_count = 2;
+        for bad_count in [0, 1, storage_write_batch::MAX_RUNS as u64 + 1, u64::MAX] {
+            req.block_count = bad_count;
+            assert!(parse_ordered_group(&req, info, &[]).is_err());
+        }
+        req.block_count = 2;
+        let bad_block_info = block::BlockInfo { logical_block_size: 1000, ..info };
+        assert!(parse_ordered_group(&req, bad_block_info, &[]).is_err());
+
+        // Overflowing lba + blocks, blocks == 0, unsorted runs, and huge stage offsets.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&storage_write_batch::header(u64::MAX - 1, 2));
+        frame.extend_from_slice(&[0_u8; 512]);
+        frame.extend_from_slice(&storage_write_batch::header(0, 1));
+        frame.extend_from_slice(&[0_u8; 512]);
+        assert!(parse_ordered_group(&req, info, &frame).is_err());
+
+        let mut zero_blocks = Vec::new();
+        zero_blocks.extend_from_slice(&storage_write_batch::header(1, 0));
+        zero_blocks.extend_from_slice(&storage_write_batch::header(2, 1));
+        zero_blocks.extend_from_slice(&[0_u8; 512]);
+        assert!(parse_ordered_group(&req, info, &zero_blocks).is_err());
+
+        let mut unsorted = Vec::new();
+        unsorted.extend_from_slice(&storage_write_batch::header(10, 1));
+        unsorted.extend_from_slice(&[0_u8; 512]);
+        unsorted.extend_from_slice(&storage_write_batch::header(5, 1));
+        unsorted.extend_from_slice(&[0_u8; 512]);
+        assert!(parse_ordered_group(&req, info, &unsorted).is_err());
+
+        let stage = vec![0_u8; 4096];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..512 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let count = (seed % 4) + 1;
+            let mut descs = Vec::with_capacity(count as usize * storage_write_batch::STAGED_RUN_BYTES);
+            for _ in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let lba = seed % 128;
+                let blocks = ((seed >> 8) % 16).saturating_sub(1);
+                let off = (seed >> 16) % 8192;
+                descs.extend_from_slice(&storage_write_batch::staged_header(lba, blocks, off));
+            }
+            if let Some(runs) = storage_write_batch::parse_staged(&descs, &stage, count, 512, 64) {
+                let mut prev_end = 0;
+                for run in runs {
+                    assert!(run.blocks > 0);
+                    assert!(run.lba >= prev_end);
+                    prev_end = run.lba.checked_add(run.blocks).unwrap();
+                    assert!(prev_end <= 64);
+                    assert_eq!(run.bytes.len(), run.blocks as usize * 512);
+                }
+            };
+        }
+        let mut max_off = Vec::new();
+        max_off.extend_from_slice(&storage_write_batch::staged_header(0, 1, u64::MAX));
+        assert!(storage_write_batch::parse_staged(&max_off, &stage, 1, 512, 64).is_none());
+    }

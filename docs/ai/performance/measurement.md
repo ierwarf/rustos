@@ -80,7 +80,7 @@ This does not extend the ordinary IPC timeout or turn diagnostic profiles into
 shipping evidence. Alternate buffer/register probes from the same frozen tree;
 retain all samples and compare CPUID anchors within 3%. No subtraction of stamp
 costs, outliers or anchor normalization is an optimization claim.
-The [P0/P1 register-IPC report](ipc-register-p1.md) retains the measured cohorts,
+The former P0/P1 register-IPC snapshot (`ipc-register-p1.md`, removed 2026-12-29; see git history) retained the measured cohorts,
 failed/incomplete comparisons and their provenance.
 
 ## IPC worst-case evidence

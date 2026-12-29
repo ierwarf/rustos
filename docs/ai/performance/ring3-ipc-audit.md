@@ -119,8 +119,7 @@ neither is evidence of lower desktop latency.
 
 ## Integrated follow-up
 
-For a per-service replacement plan and the later interactive Chrome evidence,
-see the [structure audit](ring3-structure-audit.md).
+For a per-service replacement plan, see the redesign plan (`ring3-redesign-plan.md`); the earlier `a225cf8a` structure audit (`ring3-structure-audit.md`) was removed 2026-12-29 (see git history).
 
 See the [service concurrency contract](../service-concurrency-contract.md) for
 current class limits and the [errno audit](../abi/ipc-errno-audit.md) for the

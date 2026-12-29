@@ -43,6 +43,7 @@ use epoll_wait::{
 };
 
 pub use poll_scan::{syscall_linux_poll, syscall_linux_ppoll};
+pub(in crate::user::syscall) use poll_scan::poll_kernel_fds_each;
 pub(super) use poll_scan::wait_input_readable;
 use poll_scan::{
     PollReadinessState, PollScan, require_completed_provider_scan, wait_until_poll_ready,

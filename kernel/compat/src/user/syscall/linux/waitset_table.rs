@@ -42,6 +42,9 @@ pub(super) struct WaiterTable {
     pub(super) task_heads: [u32; WAITSET_INDEX_BUCKETS],
     task_prev: alloc::vec::Vec<u32>,
     pub(super) task_next: alloc::vec::Vec<u32>,
+    proc_heads: [u32; WAITSET_INDEX_BUCKETS],
+    proc_prev: alloc::vec::Vec<u32>,
+    proc_next: alloc::vec::Vec<u32>,
 }
 
 impl WaiterTable {
@@ -61,6 +64,9 @@ impl WaiterTable {
             task_heads: [WAITSET_NO_SLOT; WAITSET_INDEX_BUCKETS],
             task_prev: alloc::vec::Vec::with_capacity(capacity),
             task_next: alloc::vec::Vec::with_capacity(capacity),
+            proc_heads: [WAITSET_NO_SLOT; WAITSET_INDEX_BUCKETS],
+            proc_prev: alloc::vec::Vec::with_capacity(capacity),
+            proc_next: alloc::vec::Vec::with_capacity(capacity),
         })
     }
 
@@ -94,6 +100,8 @@ impl WaiterTable {
             self.object_next.push(WAITSET_NO_SLOT);
             self.task_prev.push(WAITSET_NO_SLOT);
             self.task_next.push(WAITSET_NO_SLOT);
+            self.proc_prev.push(WAITSET_NO_SLOT);
+            self.proc_next.push(WAITSET_NO_SLOT);
             idx
         };
         debug_assert!(self.slots[idx].is_none());
@@ -120,6 +128,15 @@ impl WaiterTable {
             self.task_prev[old_tb as usize] = idx as u32;
         }
         self.task_heads[tb] = idx as u32;
+
+        let pb = task_bucket(waiter.process_id);
+        let old_pb = self.proc_heads[pb];
+        self.proc_prev[idx] = WAITSET_NO_SLOT;
+        self.proc_next[idx] = old_pb;
+        if old_pb != WAITSET_NO_SLOT {
+            self.proc_prev[old_pb as usize] = idx as u32;
+        }
+        self.proc_heads[pb] = idx as u32;
         // ORDERING: publish occupancy only after linking the slot by task.
         TASK_WAITER_COUNTS[tb].fetch_add(1, Ordering::Release);
         idx as u32
@@ -161,6 +178,20 @@ impl WaiterTable {
         }
         self.task_prev[idx] = WAITSET_NO_SLOT;
         self.task_next[idx] = WAITSET_NO_SLOT;
+
+        let pb = task_bucket(waiter.process_id);
+        let pp = self.proc_prev[idx];
+        let pn = self.proc_next[idx];
+        if pp != WAITSET_NO_SLOT {
+            self.proc_next[pp as usize] = pn;
+        } else {
+            self.proc_heads[pb] = pn;
+        }
+        if pn != WAITSET_NO_SLOT {
+            self.proc_prev[pn as usize] = pp;
+        }
+        self.proc_prev[idx] = WAITSET_NO_SLOT;
+        self.proc_next[idx] = WAITSET_NO_SLOT;
         // ORDERING: publish reduced occupancy after removing the task link.
         TASK_WAITER_COUNTS[tb].fetch_sub(1, Ordering::Release);
 
@@ -184,10 +215,17 @@ impl WaiterTable {
     }
 
     pub(super) fn remove_for_process(&mut self, process_id: u64) {
-        for idx in 0..self.slots.len() {
+        if self.active_count == 0 {
+            return;
+        }
+        let mut cur = self.proc_heads[task_bucket(process_id)];
+        while cur != WAITSET_NO_SLOT {
+            let idx = cur as usize;
+            let next = self.proc_next[idx];
             if self.slots[idx].is_some_and(|waiter| waiter.process_id == process_id) {
                 self.remove_slot(idx);
             }
+            cur = next;
         }
     }
     /// Whole-arm identity. Every removal route retires all observations
@@ -231,6 +269,9 @@ impl WaiterTable {
         generation: Option<u64>,
         batch: &mut [u64],
     ) -> (usize, bool) {
+        if self.active_count == 0 {
+            return (0, false);
+        }
         let mut count = 0;
         let mut has_more = false;
         if let Some(object) = object_id {

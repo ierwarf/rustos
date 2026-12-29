@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn a_full_table_records_nothing_and_frees_on_drop() {
-        let guards: Vec<Guard> = (0..SLOTS as u64)
+        let guards: alloc::vec::Vec<Guard> = (0..SLOTS as u64)
             .map(|i| enter(10_000 + i, 1).expect("slot"))
             .collect();
         assert!(enter(20_000, 1).is_none());

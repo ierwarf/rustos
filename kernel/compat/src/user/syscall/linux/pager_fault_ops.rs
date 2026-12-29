@@ -89,6 +89,8 @@ fn write_dispatch(
         let _ = crate::pager::reject_rendezvous_dispatch(reservation, pager_task_id);
         return linux_errno(LINUX_EBUSY);
     }
+    #[cfg(rustos_kcov)]
+    ps_api::attach_proxy_kcov_for_ipc(donor_task_id, pager_task_id);
     0
 }
 
@@ -149,6 +151,8 @@ fn wait_for_dispatch(
 /// a bounded atomic table only after its scheduler wait is armed; exception
 /// ingress can therefore wake or hand off to it without generic IPC state.
 pub(super) fn syscall_linux_rustos_pager_fault_wait(args_ptr: u64) -> u64 {
+    #[cfg(rustos_kcov)]
+    ps_api::detach_proxy_kcov_current_task();
     linux_result((|| {
         let args: RustosPagerFaultWaitArgs =
             require_capability_and_read_args(ServiceCapability::PagerPolicy, args_ptr)?;
@@ -169,6 +173,8 @@ pub(super) fn syscall_linux_rustos_pager_fault_wait(args_ptr: u64) -> u64 {
 /// kernel's opaque-frame primitive, while VMA and access policy have already
 /// been decided by pagerd when it formed this reply.
 pub(super) fn syscall_linux_rustos_pager_fault_reply(args_ptr: u64) -> u64 {
+    #[cfg(rustos_kcov)]
+    ps_api::detach_proxy_kcov_current_task();
     linux_unit_result((|| {
         let args: RustosPagerFaultReplyArgs =
             require_capability_and_read_args(ServiceCapability::PagerPolicy, args_ptr)?;

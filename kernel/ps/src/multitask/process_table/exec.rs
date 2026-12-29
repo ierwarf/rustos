@@ -403,9 +403,15 @@ pub(in crate::multitask) fn finalize_exec_state(
                     staged.reservation.handle, staged.process_id
                 );
             };
+            let was_exiting = object.exiting;
+            let job_index = object.job.index();
             object.lifecycle_transaction_id = exit_tx;
             object.exiting = true;
-            object.pending_exit_status
+            let pending = object.pending_exit_status;
+            if !was_exiting {
+                table.note_job_member_exiting(job_index);
+            }
+            pending
         } else {
             None
         };
@@ -543,23 +549,27 @@ pub(in crate::multitask) fn cancel_exec_owned(
     object.exec_in_progress = false;
     object.exec_commit_authorized = false;
     object.exec_state_staged = false;
-    let (exit_transaction, pending_exit_status) = if core::mem::take(&mut object.exit_pending) {
+    let (exit_transaction, pending_exit_status, exiting_job) = if core::mem::take(&mut object.exit_pending) {
         let Some(transaction_id) = object.pending_exit_transaction_id.take() else {
             panic!(
                 "process_table::exec: cancellation lost pending exit transaction identity (handle={:?}, tx={})",
                 reservation.handle, reservation.transaction_id
             );
         };
+        let was_exiting = object.exiting;
+        let job_index = object.job.index();
         object.lifecycle_transaction_id = transaction_id;
         object.exiting = true;
-        (
-            Some((object.mm_generation, transaction_id)),
-            object.pending_exit_status,
-        )
+        let pending = object.pending_exit_status;
+        let mm_gen = object.mm_generation;
+        (Some((mm_gen, transaction_id)), pending, (!was_exiting).then_some(job_index))
     } else {
-        (None, None)
+        (None, None, None)
     };
     let terminal = object.exiting;
+    if let Some(job_index) = exiting_job {
+        table.note_job_member_exiting(job_index);
+    }
     publish_slot_visibility(
         reservation.handle.index(),
         &table.slots[reservation.handle.index()],

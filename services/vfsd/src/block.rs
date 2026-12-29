@@ -45,6 +45,8 @@ pub(crate) use stage::{call_storaged_read_staged, ReadStage, ReadStageSlotGuard}
 use stage::{try_read_staged, StagedCallError};
 pub(crate) use transfer::call_storaged_bulk;
 use transfer::{account_bulk_progress_raw, flush_disk_barrier, submit_write_batch, write_transfer_blocks_raw, DeviceWriteBatchHooks, SharedWriteBatchHooks};
+#[cfg(test)]
+use transfer::{bulk_read_eagain_backoff_ms, submit_storage_mutation_once, BULK_READ_EAGAIN_MAX_RETRIES};
 
 const BULK_COOPERATIVE_YIELD_BYTES: usize = 256 * 1024;
 // A detached old mount and a newly admitted mount can overlap. Response

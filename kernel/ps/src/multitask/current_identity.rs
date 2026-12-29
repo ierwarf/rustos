@@ -225,7 +225,7 @@ impl DispatchLifecycle {
 }
 
 fn with_writer<R>(slot: usize, f: impl FnOnce(&mut IdentityWriter) -> R) -> Option<R> {
-    let cell = task_table::try_get(slot).map(|task| &task.identity_writer)?;
+    let cell = task_table::try_get(slot).map(|task| &*task.identity_writer)?;
     #[cfg(not(test))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
@@ -578,10 +578,16 @@ fn commit_writer(slot: usize, writer: &mut IdentityWriter) {
     }
 }
 
+#[repr(C)]
 pub(in crate::multitask) struct PublishedIdentity {
     /// Even when stable, odd while a writer is between the two halves of an
     /// update. Readers that observe an odd or changed value take the lock.
+    /// Hot syscall/dispatch fields live together in the first 48 bytes so
+    /// fast-path readers (`read_user_abi`, `read_task_id`, `read_user_binding`,
+    /// `read_task_dispatch`) touch a single cache line.
     version: AtomicU64,
+    flags: AtomicU32,
+    dispatch_flags: AtomicU32,
     task_id: AtomicU64,
     /// `index << 32 | generation`, meaningful only under `FLAG_PROCESS`.
     process: AtomicU64,
@@ -594,8 +600,6 @@ pub(in crate::multitask) struct PublishedIdentity {
     pager_domain_generation: AtomicU64,
     pager_policy_epoch: AtomicU64,
     pager_period_ns: AtomicU64,
-    flags: AtomicU32,
-    dispatch_flags: AtomicU32,
 }
 
 impl PublishedIdentity {
@@ -897,6 +901,57 @@ pub(super) fn read_task_id(slot: usize) -> Option<(Option<u64>, bool)> {
         (flags & FLAG_TASK_ID != 0).then_some(task_id),
         flags & FLAG_USER_MODE != 0,
     ))
+}
+
+/// Reads `(task_id, process_handle)` for a complete user binding from cache
+/// line 0 without loading `process_id`, `console`, or the six `pager_*` words.
+/// Outer `None` means unpublished or mid-update (same fallback contract as `read(slot)`).
+#[inline]
+pub(super) fn read_user_binding(slot: usize) -> Option<Option<(u64, ProcessHandle)>> {
+    let cell = task_table::try_get(slot).map(|t| &*t.identity_pub)?;
+    // ORDERING: as in `read_state`; the loads sit between two version
+    // observations and are discarded unless both name the same stable commit.
+    let before = cell.version.load(Ordering::Acquire);
+    if before & 1 != 0 {
+        return None;
+    }
+    let flags = cell.flags.load(Ordering::Relaxed);
+    let task_id = cell.task_id.load(Ordering::Relaxed);
+    let process = cell.process.load(Ordering::Relaxed);
+    fence(Ordering::Acquire);
+    if cell.version.load(Ordering::Relaxed) != before || flags & FLAG_PUBLISHED == 0 {
+        return None;
+    }
+    let binding = if flags & FLAG_USER_MODE != 0
+        && flags & FLAG_TASK_ID != 0
+        && decode_abi(flags).is_some()
+    {
+        decode_process(process, flags).map(|handle| (task_id, handle))
+    } else {
+        None
+    };
+    Some(binding)
+}
+
+/// Reads only `process_id` from cache line 0 for advisory active-slot scans
+/// (`wake_publication`, `ordering_publication`) without building the full
+/// `DispatchPublication`.
+#[inline]
+pub(super) fn read_process_id(slot: usize) -> Option<Option<u64>> {
+    let cell = task_table::try_get(slot).map(|t| &*t.identity_pub)?;
+    // ORDERING: as in `read_state`; the loads sit between two version
+    // observations and are discarded unless both name the same stable commit.
+    let before = cell.version.load(Ordering::Acquire);
+    if before & 1 != 0 {
+        return None;
+    }
+    let flags = cell.flags.load(Ordering::Relaxed);
+    let process_id = cell.process_id.load(Ordering::Relaxed);
+    fence(Ordering::Acquire);
+    if cell.version.load(Ordering::Relaxed) != before || flags & FLAG_PUBLISHED == 0 {
+        return None;
+    }
+    Some((flags & FLAG_PROCESS_ID != 0).then_some(process_id))
 }
 
 /// Reads the immutable identity and lifecycle state from one stable commit.

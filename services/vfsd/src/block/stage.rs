@@ -142,6 +142,21 @@ static READ_STAGE: storage_fat::ParkMutex<Option<alloc::sync::Arc<ReadStage>>, s
     storage_fat::ParkMutex::new(None, super::super::futex_park::FAT_LOCK_PARK);
 
 impl ReadStage {
+    #[cfg(test)]
+    pub(super) fn new_for_test(base: *mut u8, generation: u64) -> Self {
+        Self {
+            fd: -1,
+            base,
+            generation,
+            slot_busy: [const { AtomicBool::new(false) }; STORAGED_READ_STAGE_SLOTS],
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_base_for_test(&mut self) {
+        self.base = core::ptr::null_mut();
+    }
+
     fn create_and_register() -> Result<alloc::sync::Arc<Self>, i32> {
         const NAME: &[u8] = b"vfsd-read-stage\0";
         // SAFETY: NUL-terminated static buffer; returns a fresh private memfd.

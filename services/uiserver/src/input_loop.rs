@@ -24,6 +24,9 @@ const INPUT_READER_QUEUE_CAPACITY: usize = INPUT_EVENT_BATCH * 64;
 const INPUT_READER_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
 const INPUT_READER_PANIC_THRESHOLD_MS: u64 = 3_000;
 const MAX_INITIAL_INPUT_DROP_LOGS: u64 = 8;
+const INPUT_WAIT_TRANSIENT_FAILURE_LIMIT: u32 = 64;
+// timing(backoff): short pause before retrying transient epoll_wait failures.
+const INPUT_WAIT_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 pub(crate) struct InputReader {
     receiver: Receiver<InputEvent>,
@@ -260,6 +263,7 @@ pub(crate) fn start_input_reader(
                 .store(reader_stats.elapsed_ms(), Ordering::Release);
             reader_stats.wait_active.store(true, Ordering::Release);
             reader_stats.wait_attempts.fetch_add(1, Ordering::Relaxed);
+            let mut transient_wait_failures = 0_u32;
             let ready = loop {
                 let ready = unsafe {
                     libc::epoll_wait(
@@ -275,12 +279,26 @@ pub(crate) fn start_input_reader(
                 let errno = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EIO);
-                if errno != libc::EINTR {
-                    diag_line(format!(
-                        "uiserver input watchdog panic: readiness wait failed errno={errno}"
-                    ));
-                    std::process::exit(134);
+                if errno == libc::EINTR {
+                    continue;
                 }
+                if matches!(errno, libc::EBUSY | libc::EAGAIN | libc::ENOMEM)
+                    && transient_wait_failures < INPUT_WAIT_TRANSIENT_FAILURE_LIMIT
+                {
+                    transient_wait_failures += 1;
+                    if transient_wait_failures == 1 {
+                        diag_line(format!(
+                            "uiserver: input readiness transient wait failure errno={errno}"
+                        ));
+                    }
+                    // timing(backoff): bounded retry against transient waitset failure, then exit.
+                    thread::sleep(INPUT_WAIT_RETRY_DELAY);
+                    continue;
+                }
+                diag_line(format!(
+                    "uiserver input watchdog panic: readiness wait failed errno={errno}"
+                ));
+                std::process::exit(134);
             };
             let ready_at = (crate::acceptance_profile::input_completion_enabled()
                 && reader_stats.handoff.needs_samples(next_sequence)).then(Instant::now);

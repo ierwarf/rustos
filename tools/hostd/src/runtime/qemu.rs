@@ -75,7 +75,7 @@ pub(super) fn spawn_qemu_gated(inputs: QemuLaunchInputs<'_>) -> Result<(Child, U
         .arg(&artifacts.rootfs)
         .args([
             "-append",
-            "console=ttyS0 preempt=full",
+            "console=ttyS0 preempt=full printk.devkmsg=on",
             "-display",
             "none",
             "-vga",
@@ -207,7 +207,7 @@ pub(super) fn spawn_storage_qemu_gated(
         .arg(&artifacts.rootfs)
         .args([
             "-append",
-            "console=ttyS0 preempt=full",
+            "console=ttyS0 preempt=full printk.devkmsg=on",
             "-display",
             "none",
             "-vga",

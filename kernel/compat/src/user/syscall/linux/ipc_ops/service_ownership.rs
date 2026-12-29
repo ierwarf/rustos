@@ -64,6 +64,25 @@ pub(crate) fn process_owns_service_endpoint(process_id: u64) -> bool {
     if process_id == 0 {
         return false;
     }
+    for _ in 0..SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS {
+        let Some(seq) = SERVICE_PUBLICATION_SEQ.read_begin() else {
+            core::hint::spin_loop();
+            continue;
+        };
+        let mut found = false;
+        for index in 0..MAX_SERVICE_ENDPOINTS {
+            if SERVICE_ENDPOINTS[index].load(Ordering::Acquire) != 0
+                && SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire) == process_id
+            {
+                found = true;
+                break;
+            }
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        if SERVICE_PUBLICATION_SEQ.read_validate(seq) {
+            return found;
+        }
+    }
     let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     SERVICE_ENDPOINTS
         .iter()
@@ -146,9 +165,19 @@ pub(in crate::user::syscall::linux) fn service_index(service_id: u64) -> Option<
 }
 
 pub(crate) fn process_owns_live_service_endpoint(process_id: u64, service_id: u64) -> bool {
+    if process_id == 0 {
+        return false;
+    }
     let Some(index) = service_index(service_id) else {
         return false;
     };
+    if let Some(raw) = service_publication_words(index)
+        .read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)
+    {
+        return raw.endpoint != 0
+            && raw.owner == process_id
+            && !multitask::is_user_process_exiting(process_id);
+    }
     let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     SERVICE_ENDPOINTS[index].load(Ordering::Acquire) != 0
         && SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire) == process_id

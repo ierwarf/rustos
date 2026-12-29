@@ -351,7 +351,7 @@ pub(super) fn exit_current() -> ! {
     wait(receipt);
     // Preserve existing eager kernel-side revocation before the terminal halt.
     // This consumer still belongs to the separate cleanup ownership cutover.
-    super::complete_retirement_side_effects();
+    super::handoff_retired_task_to_housekeeping();
     super::halt_current_retired_task()
 }
 

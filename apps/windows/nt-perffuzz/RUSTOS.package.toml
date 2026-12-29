@@ -6,7 +6,7 @@ startup = "none"
 [build]
 builder = "mingw-c-exe"
 source = "main.c"
-extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-ladvapi32"]
+extra_args = ["-DRUSTOS_UI_TEST", "-municode", "-mwindows", "-ladvapi32", "-lws2_32"]
 
 [install]
 path = "apps/windows/nt-perffuzz/nt-perffuzz.exe"

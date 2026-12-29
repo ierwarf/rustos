@@ -342,26 +342,37 @@ impl Corruption {
     }
 }
 
+/// Offset of the first byte in `len` bytes at `ptr` that differs from `fill`.
+///
+/// # Safety
+/// `ptr..ptr + len` is readable memory this allocator owns.
+unsafe fn first_not_byte(ptr: *const u8, len: usize, fill: u8) -> Option<usize> {
+    // SAFETY: the caller's contract.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    // SAFETY: reinterpreting initialised bytes as `u64` words is always valid.
+    let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
+    let expected = u64::from_ne_bytes([fill; 8]);
+    if head.iter().all(|&b| b == fill) {
+        let mut chunks = words.chunks_exact(4);
+        let all_quads_match = chunks
+            .all(|c| ((c[0] ^ expected) | (c[1] ^ expected) | (c[2] ^ expected) | (c[3] ^ expected)) == 0);
+        if all_quads_match
+            && chunks.remainder().iter().all(|&w| w == expected)
+            && tail.iter().all(|&b| b == fill)
+        {
+            return None;
+        }
+    }
+    bytes.iter().position(|&b| b != fill)
+}
+
 /// Offset of the first non-zero byte in `len` bytes at `ptr`, if any.
 ///
 /// # Safety
 /// `ptr..ptr + len` is readable memory this allocator owns.
 unsafe fn first_nonzero(ptr: *const u8, len: usize) -> Option<usize> {
-    // SAFETY: the caller's contract.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    // SAFETY: reinterpreting initialised bytes as `u64` words is always valid.
-    let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
-    if head.iter().all(|&b| b == 0) {
-        let mut chunks = words.chunks_exact(4);
-        let all_quads_zero = chunks.all(|c| (c[0] | c[1] | c[2] | c[3]) == 0);
-        if all_quads_zero
-            && chunks.remainder().iter().all(|&w| w == 0)
-            && tail.iter().all(|&b| b == 0)
-        {
-            return None;
-        }
-    }
-    bytes.iter().position(|&b| b != 0)
+    // SAFETY: identical contract forwarded to `first_not_byte`.
+    unsafe { first_not_byte(ptr, len, 0) }
 }
 
 /// Stops the kernel on a damaged heap block. The panic path is allocation-free
@@ -413,6 +424,8 @@ struct HeapCore<B: BlockBackend> {
     caches: [Mutex<CpuCache>; HEAP_CACHE_SLOTS],
     /// Per-boot secret mixed with a span's address into its tail canary.
     canary_secret: core::sync::atomic::AtomicU64,
+    #[cfg(debug_assertions)]
+    debug_quarantine: Mutex<DebugBuddyQuarantine>,
 }
 
 impl<B: BlockBackend> HeapCore<B> {
@@ -422,6 +435,8 @@ impl<B: BlockBackend> HeapCore<B> {
             shards: [const { Mutex::new(AllocationTracker::new()) }; TRACKER_SHARDS],
             caches: [const { Mutex::new(CpuCache::new()) }; HEAP_CACHE_SLOTS],
             canary_secret: core::sync::atomic::AtomicU64::new(0x5EC0_DE5E_C0DE_5EC0),
+            #[cfg(debug_assertions)]
+            debug_quarantine: Mutex::new(DebugBuddyQuarantine::new()),
         }
     }
 
@@ -442,6 +457,23 @@ impl<B: BlockBackend> HeapCore<B> {
         if let Some(slot) = self.tail_canary_slot(ptr, layout) {
             // SAFETY: the slot lies inside the span's slack, which this span owns.
             unsafe { slot.write_unaligned(self.tail_canary(ptr)) };
+            // Full-debug (Tier 3 / fuzz) redzone: fill the remainder of the
+            // buddy slack past the 8-byte canary to catch strided OOB writes.
+            #[cfg(debug_assertions)]
+            {
+                let usable = self.backend.usable_size(layout);
+                let tail_start = layout.size().saturating_add(TAIL_CANARY_BYTES);
+                if usable > tail_start {
+                    // SAFETY: `tail_start..usable` is exclusively owned slack.
+                    unsafe {
+                        ptr::write_bytes(
+                            ptr.wrapping_add(tail_start),
+                            0x5A,
+                            usable - tail_start,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -458,6 +490,26 @@ impl<B: BlockBackend> HeapCore<B> {
                 self.backend.usable_size(layout),
                 layout.size(),
             );
+        }
+        #[cfg(debug_assertions)]
+        {
+            let usable = self.backend.usable_size(layout);
+            let tail_start = layout.size().saturating_add(TAIL_CANARY_BYTES);
+            if usable > tail_start {
+                // SAFETY: `tail_start..usable` lies inside the span we own.
+                let tail = unsafe {
+                    core::slice::from_raw_parts(ptr.wrapping_add(tail_start), usable - tail_start)
+                };
+                if let Some(off) = tail.iter().position(|&b| b != 0x5A) {
+                    heap_corruption(
+                        Corruption::TailCanaryOverwritten,
+                        ptr as usize,
+                        layout.size(),
+                        usable,
+                        tail_start + off,
+                    );
+                }
+            }
         }
     }
 
@@ -476,6 +528,13 @@ impl<B: BlockBackend> HeapCore<B> {
             return ptr;
         }
         if size_class(layout).is_none() {
+            // Full-debug (Tier 3 / fuzz) uninit poison for fresh buddy spans.
+            // `alloc_zeroed` clears `[0..size]` immediately after `alloc()`.
+            #[cfg(debug_assertions)]
+            // SAFETY: `ptr` is a freshly allocated, exclusively owned buddy span of `layout.size()` bytes.
+            unsafe {
+                ptr::write_bytes(ptr, 0xAA, layout.size());
+            }
             self.plant_tail_canary(ptr, layout);
         }
         // The block is unreachable by any other CPU until it is returned, so
@@ -483,6 +542,9 @@ impl<B: BlockBackend> HeapCore<B> {
         let shard = tracker_shard(ptr as usize);
         let mut tracker = self.shards[shard].lock();
         if tracker.record_alloc(ptr as usize, layout) {
+            #[cfg(debug_assertions)]
+            DEBUG_SIZE_BUCKETS[debug_size_bucket(layout.size())]
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let crowded = tracker.wants_growth();
             drop(tracker);
             if crowded {
@@ -494,6 +556,9 @@ impl<B: BlockBackend> HeapCore<B> {
         // A full table is a capacity problem, not a reason to fail the caller:
         // grow it once and retry before refusing.
         if self.grow_tracker(shard) && self.shards[shard].lock().record_alloc(ptr as usize, layout) {
+            #[cfg(debug_assertions)]
+            DEBUG_SIZE_BUCKETS[debug_size_bucket(layout.size())]
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return ptr;
         }
         let occupancy = self.shards[shard].lock().occupancy();
@@ -662,6 +727,9 @@ impl<B: BlockBackend> HeapCore<B> {
         let mut tracker = self.shards[tracker_shard(ptr as usize)].lock();
         match tracker.begin_dealloc(ptr as usize, layout) {
             Ok(()) => {
+                #[cfg(debug_assertions)]
+                DEBUG_SIZE_BUCKETS[debug_size_bucket(layout.size())]
+                    .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                 drop(tracker);
                 self.release_block(cpu, ptr, layout);
                 Ok(())
@@ -680,6 +748,25 @@ impl<B: BlockBackend> HeapCore<B> {
     fn release_block(&self, cpu: usize, ptr: *mut u8, layout: Layout) {
         let Some((class, bytes)) = size_class(layout) else {
             self.check_tail_canary(ptr, layout);
+            // Full-debug (Tier 3 / fuzz): quarantine small-to-medium buddy
+            // spans poisoned with `0xDD` and verify untouched on eviction to
+            // catch use-after-free writes; larger spans poison before release.
+            #[cfg(debug_assertions)]
+            {
+                // SAFETY: `ptr` is exclusively owned for `layout.size()` bytes.
+                unsafe { ptr::write_bytes(ptr, 0xDD, layout.size()) };
+                if layout.size() <= DEBUG_BUDDY_QUARANTINE_MAX_BYTES {
+                    let evict = if let Some(mut ring) = self.debug_quarantine.try_lock() {
+                        ring.push(ptr as usize, layout)
+                    } else {
+                        Some((ptr as usize, layout))
+                    };
+                    if let Some((evict_ptr, evict_layout)) = evict {
+                        self.verify_and_release_quarantined(evict_ptr, evict_layout);
+                    }
+                    return;
+                }
+            }
             // SAFETY: the span was validated (or never recorded) and is no
             // longer reachable; `layout` is the one it was allocated with.
             unsafe { self.backend.dealloc(ptr, layout) };
@@ -733,6 +820,90 @@ impl<B: BlockBackend> HeapCore<B> {
                 magazine.len = 0;
             }
         }
+        #[cfg(debug_assertions)]
+        self.drain_debug_quarantine();
+    }
+
+    #[cfg(debug_assertions)]
+    fn verify_and_release_quarantined(&self, evict_ptr: usize, evict_layout: Layout) {
+        // SAFETY: evicted span was poisoned with `0xDD` on free and never reused.
+        if let Some(off) =
+            unsafe { first_not_byte(evict_ptr as *const u8, evict_layout.size(), 0xDD) }
+        {
+            heap_corruption(
+                Corruption::WriteAfterFree,
+                evict_ptr,
+                evict_layout.size(),
+                self.backend.usable_size(evict_layout),
+                off,
+            );
+        }
+        // SAFETY: validated original `(ptr, layout)` pair owned by quarantine.
+        unsafe { self.backend.dealloc(evict_ptr as *mut u8, evict_layout) };
+    }
+
+    #[cfg(debug_assertions)]
+    fn drain_debug_quarantine(&self) {
+        let Some(mut ring) = self.debug_quarantine.try_lock() else {
+            return;
+        };
+        let mut items = [(0usize, Layout::new::<u8>()); DEBUG_BUDDY_QUARANTINE_SLOTS];
+        let count = ring.drain_into(&mut items);
+        drop(ring);
+        for &(ptr, layout) in &items[..count] {
+            self.verify_and_release_quarantined(ptr, layout);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+const DEBUG_BUDDY_QUARANTINE_SLOTS: usize = 64;
+#[cfg(debug_assertions)]
+const DEBUG_BUDDY_QUARANTINE_MAX_BYTES: usize = 64 * 1024;
+
+#[cfg(debug_assertions)]
+struct DebugBuddyQuarantine {
+    slots: [(usize, Layout); DEBUG_BUDDY_QUARANTINE_SLOTS],
+    cursor: usize,
+    filled: usize,
+}
+
+#[cfg(debug_assertions)]
+impl DebugBuddyQuarantine {
+    const fn new() -> Self {
+        Self {
+            slots: [(0, Layout::new::<u8>()); DEBUG_BUDDY_QUARANTINE_SLOTS],
+            cursor: 0,
+            filled: 0,
+        }
+    }
+
+    fn push(&mut self, ptr: usize, layout: Layout) -> Option<(usize, Layout)> {
+        let idx = self.cursor;
+        self.cursor = (idx + 1) % DEBUG_BUDDY_QUARANTINE_SLOTS;
+        if self.filled < DEBUG_BUDDY_QUARANTINE_SLOTS {
+            self.slots[idx] = (ptr, layout);
+            self.filled += 1;
+            None
+        } else {
+            let evicted = self.slots[idx];
+            self.slots[idx] = (ptr, layout);
+            Some(evicted)
+        }
+    }
+
+    fn drain_into(&mut self, out: &mut [(usize, Layout); DEBUG_BUDDY_QUARANTINE_SLOTS]) -> usize {
+        let mut count = 0;
+        for slot in &mut self.slots {
+            if slot.0 != 0 {
+                out[count] = *slot;
+                count += 1;
+                *slot = (0, Layout::new::<u8>());
+            }
+        }
+        self.cursor = 0;
+        self.filled = 0;
+        count
     }
 }
 
@@ -989,6 +1160,36 @@ pub fn tracked_allocations() -> (usize, usize) {
 #[cfg(test)]
 pub fn tracked_allocations() -> (usize, usize) {
     (0, 0)
+}
+
+#[cfg(debug_assertions)]
+/// Live allocation counts per size bucket (full-debug leak triage only).
+/// Buckets: `<=32, 64, 128, 256, 512, 1K, 2K, 4K, 8K, 16K, 32K, 64K, 128K, 256K, 512K, >512K`.
+static DEBUG_SIZE_BUCKETS: [core::sync::atomic::AtomicUsize; 16] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 16];
+
+#[cfg(debug_assertions)]
+#[inline]
+fn debug_size_bucket(size: usize) -> usize {
+    if size <= 32 {
+        0
+    } else {
+        let bits = usize::BITS - (size - 1).leading_zeros();
+        (bits as usize).saturating_sub(5).min(15)
+    }
+}
+
+/// Live allocation counts across the 16 power-of-two size buckets
+/// (`<=32B` .. `>512KiB`) in full-debug builds.
+pub fn debug_size_buckets() -> [usize; 16] {
+    #[cfg(debug_assertions)]
+    {
+        core::array::from_fn(|i| DEBUG_SIZE_BUCKETS[i].load(core::sync::atomic::Ordering::Relaxed))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        [0; 16]
+    }
 }
 
 #[cfg(not(test))]
@@ -1581,6 +1782,15 @@ mod tests {
             assert_eq!(unsafe { first_nonzero(bytes.as_ptr().add(3), 41) }.map(|o| o + 3), Some(offset.max(3)));
             bytes[offset] = 0;
         }
+        bytes.fill(0xDD);
+        // SAFETY: offset 3 plus 41 bytes stays inside the 64-byte buffer.
+        assert_eq!(unsafe { first_not_byte(bytes.as_ptr().add(3), 41, 0xDD) }, None);
+        for offset in [3usize, 9, 20, 41] {
+            bytes[offset] = 0xDE;
+            // SAFETY: offset 3 plus 41 bytes stays inside the 64-byte buffer.
+            assert_eq!(unsafe { first_not_byte(bytes.as_ptr().add(3), 41, 0xDD) }.map(|o| o + 3), Some(offset));
+            bytes[offset] = 0xDD;
+        }
     }
 
     #[test]
@@ -1750,7 +1960,26 @@ mod tests {
         let block = core.alloc(1, large);
         assert!(!block.is_null(), "unlocked cache must be reclaimed");
         free(core, 1, block, large);
+        #[cfg(debug_assertions)]
+        core.drain_debug_quarantine();
         assert_eq!(core.backend.outstanding.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "heap corruption: write-after-free")]
+    fn full_debug_quarantine_catches_buddy_use_after_free() {
+        let core = core_with_limit(usize::MAX);
+        let large = Layout::from_size_align(4096, 8).unwrap();
+        let block = core.alloc(0, large);
+        assert!(!block.is_null());
+        // SAFETY: freshly allocated buddy span is initialized to 0xAA in full debug.
+        assert_eq!(unsafe { *block }, 0xAA);
+        free(core, 0, block, large);
+        // Simulate a stale pointer writing after free while quarantined.
+        // SAFETY: `block` is a live quarantined buddy allocation of at least 129 bytes in this test.
+        unsafe { *block.add(128) = 0x42 };
+        core.drain_debug_quarantine();
     }
 
     #[test]

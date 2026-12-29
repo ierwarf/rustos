@@ -2301,10 +2301,49 @@ static int pool_dispatch(struct context *context, const struct request *request,
 static int validate_resource_create(const struct drm_virtgpu_resource_create *c)
 {
     static const uint64_t max_texels = 16384ULL * 16384ULL;
+    static const uint32_t max_texture_3d_dim = 2048U;
+    /* Keep parity with kernel/compat/src/user/sysops/virtgpu_render/uapi.rs. */
+    static const uint32_t virgl_bind_depth_stencil = 1U << 0;
+    static const uint32_t virgl_bind_render_target = 1U << 1;
+    static const uint32_t virgl_bind_sampler_view = 1U << 3;
+    static const uint32_t virgl_bind_vertex_buffer = 1U << 4;
+    static const uint32_t virgl_bind_index_buffer = 1U << 5;
+    static const uint32_t virgl_bind_constant_buffer = 1U << 6;
+    static const uint32_t virgl_bind_command_args = 1U << 8;
+    static const uint32_t virgl_bind_stream_output = 1U << 11;
+    static const uint32_t virgl_bind_shader_buffer = 1U << 14;
+    static const uint32_t virgl_bind_query_buffer = 1U << 15;
+    static const uint32_t virgl_bind_cursor = 1U << 16;
+    static const uint32_t virgl_bind_custom = 1U << 17;
+    static const uint32_t virgl_bind_staging = 1U << 19;
+    static const uint32_t virgl_bind_shared = 1U << 20;
+    static const uint32_t virgl_bind_linear = 1U << 22;
+    static const uint32_t virgl_bind_buffer_only =
+        virgl_bind_vertex_buffer | virgl_bind_index_buffer | virgl_bind_constant_buffer |
+        virgl_bind_command_args | virgl_bind_stream_output | virgl_bind_shader_buffer |
+        virgl_bind_query_buffer | virgl_bind_custom | virgl_bind_staging;
+    static const uint32_t virgl_bind_texture_any =
+        virgl_bind_sampler_view | virgl_bind_depth_stencil | virgl_bind_render_target |
+        virgl_bind_cursor | virgl_bind_shared | virgl_bind_linear;
+    const bool buffer_bind_ok =
+        c->bind == 0U || c->bind == virgl_bind_custom || c->bind == virgl_bind_staging ||
+        c->bind == virgl_bind_index_buffer || c->bind == virgl_bind_stream_output ||
+        c->bind == virgl_bind_vertex_buffer || c->bind == virgl_bind_constant_buffer ||
+        c->bind == virgl_bind_query_buffer || c->bind == virgl_bind_command_args ||
+        c->bind == virgl_bind_shader_buffer || (c->bind & virgl_bind_sampler_view) != 0U;
+    const bool bind_ok = c->target == 0U
+        ? buffer_bind_ok
+        : (c->bind != 0U && (c->bind & virgl_bind_buffer_only) == 0U &&
+           (c->bind & virgl_bind_texture_any) != 0U);
+    const bool y0_top_ok = (c->flags & 1U) == 0U || c->target == 2U || c->target == 5U;
+    const bool packed_rgb_texture = c->target != 0U &&
+        (c->format == 66U || c->format == 71U || c->format == 76U ||
+         c->format == 84U || c->format == 97U);
 
-    if (c->size == 0U || c->target > 8U || c->format == 0U || c->format > 330U ||
-        c->width == 0U || c->height == 0U || c->depth == 0U || c->array_size == 0U ||
-        (c->flags & ~1U) != 0U)
+    if (c->bo_handle != 0U || c->size == 0U || c->target > 8U || c->format == 0U ||
+        c->format > 330U || c->width == 0U || c->height == 0U || c->depth == 0U ||
+        c->array_size == 0U || (c->flags & ~1U) != 0U || !y0_top_ok || !bind_ok ||
+        packed_rgb_texture)
         return -EINVAL;
     if (c->nr_samples > 1U &&
         (c->nr_samples > 16U || (c->nr_samples & (c->nr_samples - 1U)) != 0U))
@@ -2330,7 +2369,9 @@ static int validate_resource_create(const struct drm_virtgpu_resource_create *c)
         ok = c->depth == 1U && c->array_size == 1U && (c->nr_samples <= 1U || c->last_level == 0U);
         break;
     case 3U: /* PIPE_TEXTURE_3D */
-        ok = c->array_size == 1U && c->nr_samples <= 1U;
+        ok = c->array_size == 1U && c->nr_samples <= 1U &&
+             c->width <= max_texture_3d_dim && c->height <= max_texture_3d_dim &&
+             c->depth <= max_texture_3d_dim;
         break;
     case 4U: /* PIPE_TEXTURE_CUBE */
         ok = c->depth == 1U && c->array_size == 6U && c->width == c->height && c->nr_samples <= 1U;
@@ -3385,6 +3426,17 @@ static int find_render_node(uint64_t *capsets)
     }
 }
 
+static void gpu_rpc_log_line(const char *line, size_t len)
+{
+    /* Write acceptance markers through /dev/kmsg so kernel printk lines cannot
+     * interleave mid-line on ttyS0. */
+    static int kmsg_fd = -1;
+    if (kmsg_fd < 0)
+        kmsg_fd = open("/dev/kmsg", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    int fd = kmsg_fd >= 0 ? kmsg_fd : STDERR_FILENO;
+    (void)write(fd, line, len);
+}
+
 int main(void)
 {
     struct sigaction action = { .sa_handler = on_signal };
@@ -3470,14 +3522,31 @@ int main(void)
     }
     (void)__atomic_fetch_or((uint32_t *)(void *)(base + OFF_FLAGS), ready_flags, __ATOMIC_SEQ_CST);
     ring_doorbell();
-    fprintf(stderr, TAG ": ready render=%s capsets=%#llx workers=%u generation=%llu pci=%04x:%04x%s\n", render_path,
-            (unsigned long long)capsets, started, (unsigned long long)generation,
+    {
+        char line[256];
+        int n = snprintf(
+            line, sizeof(line),
+            TAG ": ready render=%s capsets=%#llx workers=%u generation=%llu pci=%04x:%04x%s\n",
+            render_path, (unsigned long long)capsets, started, (unsigned long long)generation,
             get16(render_identity, 0), get16(render_identity, 2),
             pool_mode ? (pool_sim ? " pool=sim" : " pool=native") : (pool_virtio ? " pool=virtio" : ""));
-    if (pool_active())
-        fprintf(stderr, TAG ": pool rustos_gpa=%#llx dvm_gpa=%#llx bytes=%#llx node=%u\n",
-                (unsigned long long)pool.gpa, (unsigned long long)pool.dvm_gpa, (unsigned long long)pool.bytes,
-                pool.node);
+        if (n > 0) {
+            size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1U;
+            gpu_rpc_log_line(line, len);
+        }
+    }
+    if (pool_active()) {
+        char line[256];
+        int n = snprintf(
+            line, sizeof(line),
+            TAG ": pool rustos_gpa=%#llx dvm_gpa=%#llx bytes=%#llx node=%u\n",
+            (unsigned long long)pool.gpa, (unsigned long long)pool.dvm_gpa,
+            (unsigned long long)pool.bytes, pool.node);
+        if (n > 0) {
+            size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1U;
+            gpu_rpc_log_line(line, len);
+        }
+    }
 
     bool peer_logged = false;
     /* Short bounded poll window after draining a request avoids cold uio IRQ
@@ -3493,7 +3562,8 @@ int main(void)
         if (!peer_logged &&
             (__atomic_load_n((uint32_t *)(void *)(base + OFF_FLAGS), __ATOMIC_ACQUIRE) & FLAG_RUSTOS_READY) != 0U) {
             peer_logged = true;
-            fprintf(stderr, TAG ": peer ready (RustOS published RUSTOS_READY)\n");
+            static const char msg[] = TAG ": peer ready (RustOS published RUSTOS_READY)\n";
+            gpu_rpc_log_line(msg, sizeof(msg) - 1U);
         }
 
         pool_check_epoch();

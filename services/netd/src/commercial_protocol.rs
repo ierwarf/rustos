@@ -211,4 +211,25 @@ mod tests {
         assert_eq!(response.descriptor_count, 1);
         assert_eq!(response.descriptors[0].op, SYSCALL_OFFLOAD_OP_LINUX_ACCEPT);
     }
+
+    #[test]
+    fn fuzz_commercial_netd_requests_fail_closed() {
+        let mut rng = 0xa24b_aed4_963e_e407u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..1024 {
+            let mut req = CommercialMaxProtocolRequest::default();
+            req.header.protocol = (next() % 4) as u16;
+            req.header.op = next() as u16;
+            req.arg0 = next();
+            req.arg1 = next();
+            req.arg2 = next();
+            let mut resp = CommercialMaxProtocolResponse::default();
+            let _ = dispatch_commercial_request(&req, &mut resp);
+        }
+    }
 }

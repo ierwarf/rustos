@@ -247,7 +247,9 @@ impl InetStack {
                 self.device.flush_tx();
             }
         }
-        self.sockets.remove(handle);
+        if let smoltcp::socket::Socket::Tcp(sock) = self.sockets.remove(handle) {
+            tcp_stock::recycle_closed_and_put(sock);
+        }
         inet_tcp::forget_tcp_termination_in(terminations, handle);
         if let Some(pk) = port_key {
             retired_ports.push(pk);
@@ -309,7 +311,9 @@ impl InetStack {
             if generation != closing.generation || socket.remote_endpoint().is_none()
                 || (now >= closing.deadline && (closing.reset_pending || socket.state() == tcp::State::TimeWait))
             {
-                sockets.remove(closing.handle);
+                if let smoltcp::socket::Socket::Tcp(sock) = sockets.remove(closing.handle) {
+                    tcp_stock::recycle_closed_and_put(sock);
+                }
                 inet_tcp::forget_tcp_termination_in(terminations, closing.handle);
                 if let Some(pk) = closing.port_key.take() {
                     retired_ports.push(pk);

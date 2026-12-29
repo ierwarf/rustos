@@ -28,7 +28,7 @@ blocking/wakeup, transfer 처리량 또는 Linux 대비 성능을 증명하지 �
 
 ## 2026-10-22 안정화 continuation (진행 중)
 
-정적 목록은 [core-paths-gaps](../ai/performance/core-paths-gaps.md)가 소유한다.
+정적 목록(`docs/ai/performance/core-paths-gaps.md`)은 2026-12-29 정리 시 삭제됐다(이전 git 이력 참조).
 wait4의 소비 후 EINTR 유실, pin이 남은 종료 상태 재소비, WNOHANG/ECHILD 및
 경쟁 waiter 통지를 보완했다. remote activation의 reschedule 요청은 cohort,
 frame readers/pins와 외부 authority 해제 후에만 발행한다. coalesced mailbox도
@@ -329,7 +329,7 @@ Nested CPU 수치는 비교 참고값이고, 데스크톱 합성 내용·refresh
 ## lifecycle 안정화 후 수집 (고정 소스, 2026-10-22)
 
 `core_lifecycle` 1 vCPU의 모든 프로브가 수집된다(이전에는 fork 15회 뒤 EAGAIN, exec 실패).
-원인과 수정은 [미구현·부실 목록](../ai/performance/core-paths-gaps.md)의 A4/B1~B10.
+원인과 수정은 삭제된 `core-paths-gaps.md`(2026-10-22 정적 감사)의 A4/B1~B10(git 이력 참조).
 1 vCPU p50 ticks: fork_exit_wait 35.5M, fork_exec_exit_wait 141M, thread_clone_exit_join 1.58M,
 exec_replace_single_thread 98.1M, spawn_activation_to_first_turn 17.7M, exit_retire_to_reap 14.9M,
 fork_cow_private_write 34.7M. 수집 성공이며 지연 목표 달성이 아니다(fork+wait는 여전히 9 ms,

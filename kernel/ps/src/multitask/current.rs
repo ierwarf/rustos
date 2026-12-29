@@ -188,9 +188,9 @@ pub fn current_user_ipc_entry() -> Option<(u64, process_table::ProcessIdentity, 
     interrupts::without_interrupts(|| {
         let slot = cpu_local::current_cpu_task_slot()?;
         let may_have_signal = super::current_identity::signal_pending(slot);
-        let (task_id, _, handle, _) = match super::current_identity::read(slot) {
-            Some(identity) => identity.user_binding(),
-            None => owned_current_user_binding(),
+        let (task_id, handle) = match super::current_identity::read_user_binding(slot) {
+            Some(binding) => binding,
+            None => owned_current_user_binding().map(|(tid, _, handle, _)| (tid, handle)),
         }?;
         ipc_identity_for_binding(task_id, handle).map(|(task, identity)| (task, identity, may_have_signal))
     })
@@ -1237,7 +1237,7 @@ pub fn halt_current_retired_task() -> ! {
 
 pub(crate) fn exit_current_task() -> ! {
     super::scheduler::current_terminal::exit();
-    complete_retirement_side_effects();
+    handoff_retired_task_to_housekeeping();
     halt_current_retired_task()
 }
 
@@ -1247,7 +1247,7 @@ pub fn exit_current_user_task() -> ! {
 
 pub fn exit_current_user_task_with_status(wait_status: i32) -> ! {
     super::scheduler::current_terminal::exit_with_status(wait_status);
-    complete_retirement_side_effects();
+    handoff_retired_task_to_housekeeping();
     halt_current_retired_task()
 }
 
@@ -1320,6 +1320,15 @@ pub fn service_deferred_work() -> usize {
     group_exit + materialized_thread + completed_side_effect + reaped_slot + reaped_processes
 }
 
+/// A retired task cannot safely hold a heap allocation across `yield_now()`
+/// because the scheduler never switches back to a retired slot (leaking the
+/// `Fence` `Vec` on every exit). Wake housekeeping and yield with no owned
+/// heap state on the dying stack.
+pub(super) fn handoff_retired_task_to_housekeeping() {
+    super::kick_housekeeping_executor();
+    super::yield_now();
+}
+
 fn complete_retirement_side_effects() {
     use super::scheduler::retirement_cleanup::{self, executor};
     if let Some(executor) = executor::capture_current() {
@@ -1334,26 +1343,29 @@ fn complete_retirement_side_effects() {
             });
         }
     }
-    // A retired user caller may never resume. It carries only observations,
-    // while the independent kernel executor owns every external effect loan.
-    let mut fence = executor::Fence::with_room();
-    interrupts::without_interrupts(|| fence.fill());
+    // Live user callers (e.g. `exec`) wait for already-published kernel
+    // revocations using a stack-only fence batch so neither `exec` latency nor
+    // an asynchronous kill can allocate or leak a heap `Vec`.
     let mut yield_turn = true;
-    while !interrupts::without_interrupts(|| fence.complete()) {
-        // Yield once after a light executor kick so fast exit-to-wait4 callers
-        // avoid a forced latency preemption; prioritize only if a fence needs
-        // a retry after that turn.
-        if yield_turn {
-            super::kick_housekeeping_executor();
-            yield_turn = false;
-            super::yield_now();
-        } else {
-            super::prioritize_housekeeping();
-            crate::arch::rtc::sleep_nanos_unless_with_post_arm(
-                1_000_000,
-                || interrupts::without_interrupts(|| fence.complete()),
-                || interrupts::without_interrupts(|| fence.complete()),
-            );
+    loop {
+        let mut fence = executor::StackFence::<32>::new();
+        let more = interrupts::without_interrupts(|| fence.fill_batch());
+        while !interrupts::without_interrupts(|| fence.complete()) {
+            if yield_turn {
+                super::kick_housekeeping_executor();
+                yield_turn = false;
+                super::yield_now();
+            } else {
+                super::prioritize_housekeeping();
+                crate::arch::rtc::sleep_nanos_unless_with_post_arm(
+                    1_000_000,
+                    || interrupts::without_interrupts(|| fence.complete()),
+                    || interrupts::without_interrupts(|| fence.complete()),
+                );
+            }
+        }
+        if !more {
+            return;
         }
     }
 }

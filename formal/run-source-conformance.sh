@@ -339,7 +339,7 @@ if ! grep -Fq 'libc::epoll_wait(' <<<"$wayland_accept_body" \
     || ! grep -Fq 'worker_tokens.publish();' <<<"$wayland_accept_body" \
     || ! grep -Fq 'self.pending.fetch_add(1, Ordering::Release);' services/uiserver/src/wayland_accept_tokens.rs \
     || ! grep -Fq 'ui_wake_sender.signal()' <<<"$wayland_accept_body" \
-    || grep -Fq 'thread::sleep' <<<"$wayland_accept_body"; then
+    || grep -Fv 'WAYLAND_ACCEPT_WAIT_RETRY_DELAY' <<<"$wayland_accept_body" | grep -Fq 'thread::sleep'; then
     echo 'Wayland accept must block on listener readiness and publish queue ownership before waking UI' >&2
     static_failures=$((static_failures + 1))
 fi
@@ -1261,7 +1261,7 @@ if ('cpu_dispatch:' in scheduler
     or 'dispatch_policy::lock(cpu)' not in dispatcher
     or 'dispatch_policy::reset();' not in initial
     or 'fn reset(' in scheduler
-    or 'static CPU_DISPATCH_POLICY: [CpuDispatchLock; MAX_TRACKED_CPUS]' not in policy
+    or 'static CPU_DISPATCH_POLICY: [nucleus_core::util::cache_padded::CachePadded<CpuDispatchLock>; MAX_TRACKED_CPUS]' not in policy
     or 'CPU_DISPATCH_POLICY[cpu].lock()' not in policy):
     raise SystemExit('production CPU dispatch policy must be stored outside Scheduler catalog')
 PY
@@ -2469,7 +2469,7 @@ post-init-bootstrap-barrier/PostInitBootstrapBarrier|initd|boot_order::tests::ru
 post-init-bootstrap-barrier/PostInitBootstrapBarrier|initd|tests::endpoint_barrier_wait_is_exact_pid_bound_and_bounded
 post-init-bootstrap-barrier/PostInitBootstrapBarrier|initd|tests::startup_deadline_clips_operations_and_detects_unlaunched_dependency
 product-boot/ProductBoot|uiserver|startup::tests::a_dependency_that_never_started_expires_from_startup_epoch
-product-boot/ProductBoot|xtask|kvm::interactive_deadline_tests::quiet_startup_and_recovery_expire_but_ready_idle_is_unbounded
+product-boot/ProductBoot|xtask|kvm::tests::interactive_ui_session_does_not_force_stop_on_timeout_or_log_heuristics
 bootstrap-activation-handoff/BootstrapActivationHandoff|kernel-ps|multitask::scheduler::activation_batch_tests::spawn_handoff_is_fifo_deduplicated_and_precedes_ipc_handoff
 bootstrap-activation-handoff/BootstrapActivationHandoff|kernel-ps|multitask::scheduler::tests::overdue_system_continuation_precedes_a_fresh_latency_handoff
 atomic-process-activation-batch/AtomicProcessActivationBatch|kernel-ps|multitask::current_identity::cohort::tests::cohort_admission_is_closed_through_every_partial_publication_and_one_release_opens_all

@@ -119,19 +119,22 @@ struct SharedRegionQuota {
 }
 
 pub(super) struct SharedRegionQuotaTable {
+    // Dense prefix `entries[..active_len]` holds every live owner so reserve
+    // and release avoid scanning all MAX_PROCESS_RESOURCE_OWNERS slots.
     entries: [Option<SharedRegionQuota>; MAX_PROCESS_RESOURCE_OWNERS],
+    active_len: usize,
 }
 
 impl SharedRegionQuotaTable {
     const fn new() -> Self {
         Self {
             entries: [None; MAX_PROCESS_RESOURCE_OWNERS],
+            active_len: 0,
         }
     }
 
     fn reserve(&mut self, process_id: u64, byte_len: usize) -> Result<(), IpcError> {
-        if let Some(entry) = self
-            .entries
+        if let Some(entry) = self.entries[..self.active_len]
             .iter_mut()
             .flatten()
             .find(|entry| entry.process_id == process_id)
@@ -151,20 +154,21 @@ impl SharedRegionQuotaTable {
         if byte_len > MAX_SHARED_REGION_BYTES_PER_PROCESS {
             return Err(IpcError::NoMemory);
         }
-        let Some(slot) = self.entries.iter_mut().find(|entry| entry.is_none()) else {
+        if self.active_len >= self.entries.len() {
             return Err(IpcError::NoMemory);
-        };
-        *slot = Some(SharedRegionQuota {
+        }
+        self.entries[self.active_len] = Some(SharedRegionQuota {
             process_id,
             object_count: 1,
             byte_count: byte_len,
         });
+        self.active_len += 1;
         Ok(())
     }
 
     fn release(&mut self, process_id: u64, byte_len: usize) {
-        for slot in &mut self.entries {
-            let clear = if let Some(entry) = slot.as_mut()
+        for idx in 0..self.active_len {
+            let clear = if let Some(entry) = self.entries[idx].as_mut()
                 && entry.process_id == process_id
             {
                 if entry.object_count == 0 || entry.byte_count < byte_len {
@@ -187,7 +191,12 @@ impl SharedRegionQuotaTable {
                 continue;
             };
             if clear {
-                *slot = None;
+                let last = self.active_len - 1;
+                let moved = self.entries[last].take();
+                if idx != last {
+                    self.entries[idx] = moved;
+                }
+                self.active_len = last;
             }
             return;
         }
@@ -196,7 +205,8 @@ impl SharedRegionQuotaTable {
 
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
-        self.entries = [None; MAX_PROCESS_RESOURCE_OWNERS];
+        self.entries[..self.active_len].fill(None);
+        self.active_len = 0;
     }
 }
 

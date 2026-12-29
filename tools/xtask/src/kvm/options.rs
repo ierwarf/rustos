@@ -358,7 +358,7 @@ where
     if options.kernel_stack_guard_fault_probe {
         require_kernel_stack_guard_fault(config)?;
     }
-    let _launch_lock = acquire_kvm_launch_lock(&config.build_dir.join("kvm"))?;
+    let _launch_lock = acquire_kvm_launch_lock(&kvm_run_dir(config))?;
     // A stale boot image is the most expensive mistake available here: the run
     // boots the previous build, and every conclusion drawn from it describes
     // code that is no longer in the tree. Whole sessions have been spent
@@ -425,7 +425,7 @@ fn repeat_smoke(
     options: &SmokeOptions,
     runtime_trace_deadlines: Option<bool>,
 ) -> Result<()> {
-    let history = config.build_dir.join("kvm/debugcon-history");
+    let history = kvm_run_dir(config).join("debugcon-history");
     let runs = options.repeat;
     let mut failures: Vec<(usize, String)> = Vec::new();
     for index in 1..=runs {
@@ -476,7 +476,7 @@ fn run_one_smoke(
     runtime_trace_deadlines: Option<bool>,
 ) -> Result<()> {
     let result = run_one_smoke_unarchived(config, options, runtime_trace_deadlines);
-    let log = config.build_dir.join("kvm/rustos-debugcon.log");
+    let log = kvm_run_dir(config).join("rustos-debugcon.log");
     if let Err(error) = archive_run_log(&log) {
         eprintln!("xtask: could not archive {}: {error:#}", log.display());
     }
@@ -1046,7 +1046,7 @@ pub(crate) fn kvm_run_command(
             bail!("--os-disk {} exists but is not a regular file", path.display());
         }
     }
-    let _launch_lock = acquire_kvm_launch_lock(&config.build_dir.join("kvm"))?;
+    let _launch_lock = acquire_kvm_launch_lock(&kvm_run_dir(config))?;
     if build_image {
         crate::build::build(config, false)?;
     }

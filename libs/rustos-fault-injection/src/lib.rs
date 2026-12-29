@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use spin::Mutex;
 
 /// Closed set of fault boundaries implemented by the current RustOS source.
@@ -173,15 +173,109 @@ fn parse_u64(value: &str) -> Result<u64, ParseFaultRuleError> {
         .map_err(|_| ParseFaultRuleError::InvalidNumber)
 }
 
-struct RuntimeFaultRule {
-    location: String,
-    action: FaultAction,
-    hits: u64,
-    rng: u64,
+const ACTION_NONE: u8 = 0;
+const ACTION_FAIL: u8 = 1;
+const ACTION_OFF: u8 = 2;
+const ACTION_DROP_EVERY: u8 = 3;
+const ACTION_FAIL_AFTER: u8 = 4;
+const ACTION_RATE_PERMILLE: u8 = 5;
+
+#[repr(C, align(64))]
+struct FaultSlot {
+    action: AtomicU8,
+    param: AtomicU64,
+    hits: AtomicU64,
+    rng: AtomicU64,
+}
+
+impl FaultSlot {
+    const fn empty() -> Self {
+        Self {
+            action: AtomicU8::new(ACTION_NONE),
+            param: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            rng: AtomicU64::new(1),
+        }
+    }
+
+    fn clear(&self) {
+        self.action.store(ACTION_NONE, Ordering::Release);
+    }
+
+    fn install(&self, action: &FaultAction, seed: u64) {
+        let (tag, param) = match *action {
+            FaultAction::Fail => (ACTION_FAIL, 0),
+            FaultAction::Off => (ACTION_OFF, 0),
+            FaultAction::DropEvery(interval) => (ACTION_DROP_EVERY, u64::from(interval)),
+            FaultAction::FailAfter(hits) => (ACTION_FAIL_AFTER, hits),
+            FaultAction::RatePermille(rate) => (ACTION_RATE_PERMILLE, u64::from(rate)),
+        };
+        // Quiesce before updating parameters so lock-free readers never observe
+        // a new tag paired with a previous campaign's param/hits/rng.
+        self.action.store(ACTION_NONE, Ordering::Release);
+        self.param.store(param, Ordering::Relaxed);
+        self.hits.store(0, Ordering::Relaxed);
+        self.rng.store(seed | 1, Ordering::Relaxed);
+        self.action.store(tag, Ordering::Release);
+    }
+
+    fn next_should_fail(&self) -> bool {
+        let tag = self.action.load(Ordering::Acquire);
+        if tag == ACTION_NONE || tag == ACTION_OFF {
+            return false;
+        }
+        let param = self.param.load(Ordering::Relaxed);
+        let hits = self.hits.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        // Re-check tag after counting so a concurrent clear/replace suppresses
+        // evaluating a stale parameter.
+        if self.action.load(Ordering::Acquire) != tag {
+            return false;
+        }
+        match tag {
+            ACTION_FAIL => true,
+            ACTION_DROP_EVERY => param != 0 && hits.is_multiple_of(param),
+            ACTION_FAIL_AFTER => hits > param,
+            ACTION_RATE_PERMILLE => {
+                if param == 0 {
+                    return false;
+                }
+                if param >= 1000 {
+                    return true;
+                }
+                let sample = self.next_rng_lock_free();
+                sample % 1000 < param
+            }
+            _ => false,
+        }
+    }
+
+    fn next_rng_lock_free(&self) -> u64 {
+        let mut cur = self.rng.load(Ordering::Relaxed);
+        loop {
+            let mut next = cur | 1;
+            next = next_rng(&mut next);
+            match self
+                .rng
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return next,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
+fn fault_point_index(location: &str) -> Option<usize> {
+    REGISTERED_FAULT_POINTS.binary_search(&location).ok()
 }
 
 static RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
-static RUNTIME_RULES: Mutex<Vec<RuntimeFaultRule>> = Mutex::new(Vec::new());
+// Serializes install/clear writers only; `should_fail_slow` is completely
+// lock-free so preempted or IF=0 callers (including TLB shootdown ACK paths)
+// can never deadlock on fault injection.
+static RUNTIME_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static RUNTIME_SLOTS: [FaultSlot; REGISTERED_FAULT_POINTS.len()] =
+    [const { FaultSlot::empty() }; REGISTERED_FAULT_POINTS.len()];
 
 /// Atomically replaces the process-local development fault campaign.
 ///
@@ -191,12 +285,16 @@ static RUNTIME_RULES: Mutex<Vec<RuntimeFaultRule>> = Mutex::new(Vec::new());
 /// rules leave the previous campaign untouched.
 pub fn install_runtime_rules(spec: &str) -> Result<usize, InstallFaultRulesError> {
     let parsed = parse_rules(spec).map_err(InstallFaultRulesError::Parse)?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(parsed.len())
+        .map_err(|_| InstallFaultRulesError::OutOfMemory)?;
     for (index, rule) in parsed.iter().enumerate() {
-        if !is_registered_fault_point(rule.location.as_str()) {
+        let Some(slot_index) = fault_point_index(rule.location.as_str()) else {
             return Err(InstallFaultRulesError::UnknownLocation(
                 rule.location.clone(),
             ));
-        }
+        };
         if parsed[..index]
             .iter()
             .any(|prior| prior.location == rule.location)
@@ -205,41 +303,28 @@ pub fn install_runtime_rules(spec: &str) -> Result<usize, InstallFaultRulesError
                 rule.location.clone(),
             ));
         }
+        indices.push(slot_index);
     }
-    let mut replacement = Vec::new();
-    replacement
-        .try_reserve_exact(parsed.len())
-        .map_err(|_| InstallFaultRulesError::OutOfMemory)?;
-    for rule in parsed {
-        replacement.push(RuntimeFaultRule {
-            rng: seed_for_location(rule.location.as_bytes()),
-            location: rule.location,
-            action: rule.action,
-            hits: 0,
-        });
+    let count = parsed.len();
+    let _write = RUNTIME_WRITE_LOCK.lock();
+    for (slot_index, slot) in RUNTIME_SLOTS.iter().enumerate() {
+        if !indices.contains(&slot_index) {
+            slot.clear();
+        }
     }
-    let count = replacement.len();
-    // Swap under the lock but free the old campaign after releasing it: the
-    // deallocation may re-enter an allocator path that consults `should_fail`,
-    // which would self-deadlock on this non-reentrant spin lock.
-    // The enabled flag is published under the same lock as the rule table so a
-    // concurrent install/clear cannot leave the flag disagreeing with the rules.
-    let previous = {
-        let mut rules = RUNTIME_RULES.lock();
-        RUNTIME_ENABLED.store(count != 0, Ordering::Release);
-        core::mem::replace(&mut *rules, replacement)
-    };
-    drop(previous);
+    for (slot_index, rule) in indices.into_iter().zip(parsed.iter()) {
+        RUNTIME_SLOTS[slot_index].install(&rule.action, seed_for_location(rule.location.as_bytes()));
+    }
+    RUNTIME_ENABLED.store(count != 0, Ordering::Release);
     Ok(count)
 }
 
 pub fn clear_runtime_rules() {
-    let previous = {
-        let mut rules = RUNTIME_RULES.lock();
-        RUNTIME_ENABLED.store(false, Ordering::Release);
-        core::mem::take(&mut *rules)
-    };
-    drop(previous);
+    let _write = RUNTIME_WRITE_LOCK.lock();
+    RUNTIME_ENABLED.store(false, Ordering::Release);
+    for slot in &RUNTIME_SLOTS {
+        slot.clear();
+    }
 }
 
 #[inline(always)]
@@ -248,7 +333,10 @@ pub fn runtime_rules_enabled() -> bool {
 }
 
 pub fn configured_runtime_rule_count() -> usize {
-    RUNTIME_RULES.lock().len()
+    RUNTIME_SLOTS
+        .iter()
+        .filter(|slot| slot.action.load(Ordering::Acquire) != ACTION_NONE)
+        .count()
 }
 
 #[inline(always)]
@@ -262,36 +350,10 @@ pub fn should_fail(location: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn should_fail_slow(location: &str) -> bool {
-    let mut rules = RUNTIME_RULES.lock();
-    for rule in rules.iter_mut() {
-        if rule.location == location {
-            return rule.next_should_fail();
-        }
-    }
-    false
-}
-
-impl RuntimeFaultRule {
-    fn next_should_fail(&mut self) -> bool {
-        self.hits = self.hits.saturating_add(1);
-        match self.action {
-            FaultAction::Fail => true,
-            FaultAction::Off => false,
-            FaultAction::DropEvery(interval) => {
-                interval != 0 && self.hits.is_multiple_of(u64::from(interval))
-            }
-            FaultAction::FailAfter(hits) => self.hits > hits,
-            FaultAction::RatePermille(rate) => {
-                if rate == 0 {
-                    return false;
-                }
-                if rate >= 1000 {
-                    return true;
-                }
-                next_rng(&mut self.rng) % 1000 < u64::from(rate)
-            }
-        }
-    }
+    let Some(index) = fault_point_index(location) else {
+        return false;
+    };
+    RUNTIME_SLOTS[index].next_should_fail()
 }
 
 fn seed_for_location(location: &[u8]) -> u64 {

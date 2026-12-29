@@ -52,11 +52,12 @@ use net_fastpath::{
 };
 
 pub(super) use net_wire::{
-    SocketSnapshot, UserCopyMode, consume_netd_release_payload_header, iovec_payload_total_len,
-    missing_socket_snapshot_errno, read_current_iovecs_payload, read_current_iovecs_with_mode,
-    read_iovec_prefix_with_mode, snapshot_socket, write_current_sockaddr_payload,
-    write_iovec_payload_with_mode, write_msghdr_name, write_sockaddr_payload_with_mode,
-    write_sockopt_payload,
+    SocketSnapshot, UserCopyMode, consume_netd_release_payload_header,
+    copy_iovec_prefix_with_mode, iovec_payload_total_len, missing_socket_snapshot_errno,
+    read_current_iovecs_inline_with_mode, read_current_iovecs_payload,
+    read_current_iovecs_with_mode, read_iovec_prefix_with_mode, snapshot_socket,
+    write_current_sockaddr_payload, write_iovec_payload_with_mode, write_msghdr_name,
+    write_sockaddr_payload_with_mode, write_sockopt_payload,
 };
 use net_wire::{
     consume_netd_response_payload, populate_netd_request_payload, populate_netd_socket_token,

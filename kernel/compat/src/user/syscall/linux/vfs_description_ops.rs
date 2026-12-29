@@ -76,10 +76,9 @@ fn valid(args: &RustosVfsDescriptionArgs) -> bool {
 pub(super) fn syscall_linux_rustos_vfs_description(ptr: u64) -> u64 {
     linux_result((|| {
         let pid = multitask::current_user_process_id().ok_or(LINUX_EPERM)?;
-        let expected = ipc_ops::with_service_publication(IPC_SERVICE_VFSD, |publication| {
-            publication.filter(|&(_, owner, _)| owner == pid)
-        })
-        .ok_or(LINUX_EPERM)?;
+        let expected = ipc_ops::service_publication(IPC_SERVICE_VFSD)
+            .filter(|&(_, owner, _)| owner == pid)
+            .ok_or(LINUX_EPERM)?;
         let mut args: RustosVfsDescriptionArgs = read_user_struct_as(ptr)?;
         if !valid(&args) {
             return Err(LINUX_EINVAL);

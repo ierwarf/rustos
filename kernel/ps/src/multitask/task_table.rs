@@ -100,13 +100,16 @@ pub(in crate::multitask) struct Task {
     pub(super) profile_history: AtomicU64,
     pub(super) long_blocked_gen: AtomicU64,
     pub(super) long_blocked_since: AtomicU64,
-    pub(super) identity_writer: current_identity::IdentityWriterCell,
+    pub(super) identity_writer: CachePadded<current_identity::IdentityWriterCell>,
     pub(super) resources: scheduler::stack_resources::ResourceCell,
     pub(super) resident: CachePadded<scheduler::resident::Cell>,
-    pub(super) retirement: scheduler::retirement_cleanup::CleanupCell,
+    pub(super) retirement: CachePadded<scheduler::retirement_cleanup::CleanupCell>,
     pub(super) linux_thread_state: scheduler::linux_thread_state::LinuxThreadStateLock,
-    pub(super) context_budget: scheduler::scheduling_runtime::ContextBudgetLock,
-    pub(super) creation_work: scheduler::thread_creation::work::CreationRowLeaf,
+    pub(super) context_budget: CachePadded<scheduler::scheduling_runtime::ContextBudgetLock>,
+    /// Mirrors `context_budget.policy.cpu_mask` (0 = unbudgeted) so placement
+    /// reads never acquire `ContextBudget48`.
+    pub(super) context_cpu_mask: AtomicU64,
+    pub(super) creation_work: CachePadded<scheduler::thread_creation::work::CreationRowLeaf>,
     pub(super) simd: scheduler::runqueue::simd_tls::SlotSimdState,
     pub(super) win32_stop: scheduler::thread_stop_protocol::ThreadStopWord,
     pub(super) win32_override_rax_valid: AtomicBool,
@@ -195,18 +198,22 @@ impl Task {
             addr_of_mut!((*raw).long_blocked_gen).write(AtomicU64::new(0));
             addr_of_mut!((*raw).long_blocked_since).write(AtomicU64::new(0));
             addr_of_mut!((*raw).identity_writer)
-                .write(current_identity::new_identity_writer_cell());
+                .write(CachePadded::new(current_identity::new_identity_writer_cell()));
             addr_of_mut!((*raw).resources).write(scheduler::stack_resources::ResourceCell::new());
             addr_of_mut!((*raw).resident)
                 .write(CachePadded::new(scheduler::resident::Cell::new()));
-            addr_of_mut!((*raw).retirement)
-                .write(scheduler::retirement_cleanup::CleanupCell::new_for_slot(slot));
+            addr_of_mut!((*raw).retirement).write(CachePadded::new(
+                scheduler::retirement_cleanup::CleanupCell::new_for_slot(slot),
+            ));
             addr_of_mut!((*raw).linux_thread_state)
                 .write(scheduler::linux_thread_state::empty_linux_thread_state_lock());
-            addr_of_mut!((*raw).context_budget)
-                .write(scheduler::scheduling_runtime::new_context_budget_lock());
-            addr_of_mut!((*raw).creation_work)
-                .write(scheduler::thread_creation::work::new_creation_row_leaf());
+            addr_of_mut!((*raw).context_budget).write(CachePadded::new(
+                scheduler::scheduling_runtime::new_context_budget_lock(),
+            ));
+            addr_of_mut!((*raw).context_cpu_mask).write(AtomicU64::new(0));
+            addr_of_mut!((*raw).creation_work).write(CachePadded::new(
+                scheduler::thread_creation::work::new_creation_row_leaf(),
+            ));
             scheduler::runqueue::simd_tls::SlotSimdState::init_in_place(addr_of_mut!((*raw).simd));
             addr_of_mut!((*raw).win32_stop)
                 .write(scheduler::thread_stop_protocol::ThreadStopWord::new_running());
@@ -302,7 +309,7 @@ pub(in crate::multitask) fn allocated_slot_bound() -> usize {
 }
 
 #[inline]
-pub(in crate::multitask) fn active_task_count() -> usize {
+pub fn active_task_count() -> usize {
     LIVE_ACTIVE.count()
 }
 

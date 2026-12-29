@@ -93,8 +93,12 @@ pub(super) const PIPE_BUFFER: u32 = 0;
 pub(super) fn validate_resource_create(c: &VirtgpuResourceCreate) -> Result<(), DeviceSysopError> {
     const VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP: u32 = 1;
     const MAX_TEXELS: u64 = 16_384 * 16_384;
-    // Matches `virgl_hw.h`: buffer-only bind flags are rejected by
-    // virglrenderer for any non-PIPE_BUFFER target.
+    const MAX_TEXTURE_3D_DIM: u32 = 2_048;
+    // Matches `virgl_hw.h` and `virglrenderer` `check_resource_valid()` /
+    // `vrend_resource_alloc_buffer()`.
+    const VIRGL_BIND_DEPTH_STENCIL: u32 = 1 << 0;
+    const VIRGL_BIND_RENDER_TARGET: u32 = 1 << 1;
+    const VIRGL_BIND_SAMPLER_VIEW: u32 = 1 << 3;
     const VIRGL_BIND_VERTEX_BUFFER: u32 = 1 << 4;
     const VIRGL_BIND_INDEX_BUFFER: u32 = 1 << 5;
     const VIRGL_BIND_CONSTANT_BUFFER: u32 = 1 << 6;
@@ -102,13 +106,47 @@ pub(super) fn validate_resource_create(c: &VirtgpuResourceCreate) -> Result<(), 
     const VIRGL_BIND_STREAM_OUTPUT: u32 = 1 << 11;
     const VIRGL_BIND_SHADER_BUFFER: u32 = 1 << 14;
     const VIRGL_BIND_QUERY_BUFFER: u32 = 1 << 15;
+    const VIRGL_BIND_CURSOR: u32 = 1 << 16;
+    const VIRGL_BIND_CUSTOM: u32 = 1 << 17;
+    const VIRGL_BIND_STAGING: u32 = 1 << 19;
+    const VIRGL_BIND_SHARED: u32 = 1 << 20;
+    const VIRGL_BIND_LINEAR: u32 = 1 << 22;
     const VIRGL_BIND_BUFFER_ONLY: u32 = VIRGL_BIND_VERTEX_BUFFER
         | VIRGL_BIND_INDEX_BUFFER
         | VIRGL_BIND_CONSTANT_BUFFER
         | VIRGL_BIND_COMMAND_ARGS
         | VIRGL_BIND_STREAM_OUTPUT
         | VIRGL_BIND_SHADER_BUFFER
-        | VIRGL_BIND_QUERY_BUFFER;
+        | VIRGL_BIND_QUERY_BUFFER
+        | VIRGL_BIND_CUSTOM
+        | VIRGL_BIND_STAGING;
+    const VIRGL_BIND_TEXTURE_ANY: u32 = VIRGL_BIND_SAMPLER_VIEW
+        | VIRGL_BIND_DEPTH_STENCIL
+        | VIRGL_BIND_RENDER_TARGET
+        | VIRGL_BIND_CURSOR
+        | VIRGL_BIND_SHARED
+        | VIRGL_BIND_LINEAR;
+    let buffer_bind_ok = matches!(
+        c.bind,
+        0 | VIRGL_BIND_CUSTOM
+            | VIRGL_BIND_STAGING
+            | VIRGL_BIND_INDEX_BUFFER
+            | VIRGL_BIND_STREAM_OUTPUT
+            | VIRGL_BIND_VERTEX_BUFFER
+            | VIRGL_BIND_CONSTANT_BUFFER
+            | VIRGL_BIND_QUERY_BUFFER
+            | VIRGL_BIND_COMMAND_ARGS
+            | VIRGL_BIND_SHADER_BUFFER
+    ) || (c.bind & VIRGL_BIND_SAMPLER_VIEW) != 0;
+    let bind_ok = if c.target == PIPE_BUFFER {
+        buffer_bind_ok
+    } else {
+        c.bind != 0
+            && (c.bind & VIRGL_BIND_BUFFER_ONLY) == 0
+            && (c.bind & VIRGL_BIND_TEXTURE_ANY) != 0
+    };
+    let y0_top_ok = (c.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP) == 0
+        || matches!(c.target, 2 /* PIPE_TEXTURE_2D */ | 5 /* PIPE_TEXTURE_RECT */);
 
     // Matches `virgl_hw.h`: 24-bit packed RGB formats are not valid
     // renderable/sampled texture formats in virglrenderer and fail with
@@ -125,7 +163,8 @@ pub(super) fn validate_resource_create(c: &VirtgpuResourceCreate) -> Result<(), 
         || c.depth == 0
         || c.array_size == 0
         || (c.flags & !VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP) != 0
-        || (c.target != PIPE_BUFFER && (c.bind & VIRGL_BIND_BUFFER_ONLY) != 0)
+        || !y0_top_ok
+        || !bind_ok
         || packed_rgb_texture
     {
         return Err(errno(EINVAL));
@@ -148,7 +187,13 @@ pub(super) fn validate_resource_create(c: &VirtgpuResourceCreate) -> Result<(), 
         2 /* PIPE_TEXTURE_2D */ => {
             c.depth == 1 && c.array_size == 1 && (c.nr_samples <= 1 || c.last_level == 0)
         }
-        3 /* PIPE_TEXTURE_3D */ => c.array_size == 1 && c.nr_samples <= 1,
+        3 /* PIPE_TEXTURE_3D */ => {
+            c.array_size == 1
+                && c.nr_samples <= 1
+                && c.width <= MAX_TEXTURE_3D_DIM
+                && c.height <= MAX_TEXTURE_3D_DIM
+                && c.depth <= MAX_TEXTURE_3D_DIM
+        }
         4 /* PIPE_TEXTURE_CUBE */ => {
             c.depth == 1 && c.array_size == 6 && c.width == c.height && c.nr_samples <= 1
         }
@@ -486,7 +531,7 @@ mod tests {
         };
         assert!(validate_resource_create(&base_2d).is_ok());
 
-        for bit in [4u32, 5, 6, 8, 11, 14, 15] {
+        for bit in [4u32, 5, 6, 8, 11, 14, 15, 17, 19] {
             let mut bad = base_2d;
             bad.bind |= 1 << bit;
             assert!(
@@ -503,6 +548,26 @@ mod tests {
                 "expected buffer bind bit {bit} to be allowed on PIPE_BUFFER",
             );
         }
+        let mut zero_tex = base_2d;
+        zero_tex.bind = 0;
+        assert!(matches!(validate_resource_create(&zero_tex), Err(DeviceSysopError::Errno(code)) if code == EINVAL));
+        let mut scanout_only_tex = base_2d;
+        scanout_only_tex.bind = 1 << 18;
+        assert!(matches!(validate_resource_create(&scanout_only_tex), Err(DeviceSysopError::Errno(code)) if code == EINVAL));
+        let mut bad_buf = base_2d;
+        bad_buf.target = PIPE_BUFFER;
+        bad_buf.height = 1;
+        bad_buf.bind = 1 << 1;
+        assert!(matches!(validate_resource_create(&bad_buf), Err(DeviceSysopError::Errno(code)) if code == EINVAL));
+        let mut bad_y0 = base_2d;
+        bad_y0.target = 3;
+        bad_y0.flags = 1;
+        assert!(matches!(validate_resource_create(&bad_y0), Err(DeviceSysopError::Errno(code)) if code == EINVAL));
+        let mut big_3d = base_2d;
+        big_3d.target = 3;
+        big_3d.width = 4096;
+        big_3d.height = 1;
+        assert!(matches!(validate_resource_create(&big_3d), Err(DeviceSysopError::Errno(code)) if code == EINVAL));
         for format in [66u32, 71, 76, 84, 97] {
             let mut bad = base_2d;
             bad.format = format;

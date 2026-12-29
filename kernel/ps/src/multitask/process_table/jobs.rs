@@ -8,8 +8,9 @@
 //! - **Lifecycle:** `Live -> Killing -> (slot recycled)`. The root job is created
 //!   at boot, is never killed, and is never recycled.
 //! - **Concurrency:** one process belongs to one job for life; exec and fork keep
-//!   it. Membership counts are derived by scanning the process slots, so there is
-//!   no counter that can drift from the processes themselves.
+//!   it. Exact live/object/thread counters are maintained per job under the
+//!   process-table lock via `note_job_member_*` so `subtree_stats` and `admits`
+//!   run in O(1) without scanning all process slots.
 //! - **Failure:** a stale id, a `Killing` job, a full slab, and excess depth all
 //!   refuse; none partially applies.
 //! - **Forbidden:** moving a process between jobs, killing the root job, or
@@ -178,6 +179,16 @@ pub(super) struct JobSlot {
     limits: JobLimits,
     policy: JobPolicy,
     exec_memory_policy: ExecMemoryPolicy,
+    /// Exact live/object/thread membership counters for this job and its
+    /// subtree, updated only under the process-table lock via
+    /// `note_job_member_*` so `subtree_stats` and `admits` run in O(1).
+    own_live: u64,
+    subtree_live: u64,
+    subtree_objects: u64,
+    subtree_threads: u64,
+    /// Direct live child jobs; maintained under the process-table lock so
+    /// `child_count` and `job_info` run in O(1).
+    children: u32,
     /// Direct + descendants; changed only under the process-table lock.
     /// The Ring3 supervisor retains exact session tokens and owns refunds.
     subtree_sessions: u64,
@@ -209,6 +220,11 @@ impl JobSlot {
             limits: JobLimits::UNSET,
             policy: JobPolicy::ALL,
             exec_memory_policy: ExecMemoryPolicy::StrictWx,
+            own_live: 0,
+            subtree_live: 0,
+            subtree_objects: 0,
+            subtree_threads: 0,
+            children: 0,
             subtree_sessions: 0,
             session_limit: LIMIT_UNSET,
             kmem_process_limit_bytes: LIMIT_UNSET,
@@ -264,21 +280,111 @@ impl ProcessTable {
         false
     }
 
-    fn live_member_counts(&self, job: u32) -> (u64, u64) {
-        let mut own = 0_u64;
-        let mut subtree = 0_u64;
-        for object in self.slots.iter().filter_map(|slot| slot.object.as_deref()) {
-            if object.exiting {
-                continue;
-            }
-            let member = object.job.index;
-            if member == job {
-                own += 1;
-                subtree += 1;
-            } else if self.job_contains(job, member) {
-                subtree += 1;
+    /// Walk only occupied process slots using `self.occupied_mask` instead of
+    /// scanning the full sparse slot array.
+    pub(super) fn for_each_occupied_object(&self, mut f: impl FnMut(&ProcessObject)) {
+        for (word_idx, &word) in self.occupied_mask.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (word_idx << 6) | bit;
+                if let Some(object) = self.slots.get(idx).and_then(|s| s.object.as_deref()) {
+                    f(object);
+                }
             }
         }
+    }
+
+    fn adjust_job_chain(
+        &mut self,
+        job: u32,
+        live_delta: i64,
+        objects_delta: i64,
+        threads_delta: i64,
+    ) {
+        let apply = |counter: &mut u64, delta: i64| {
+            if delta >= 0 {
+                *counter = counter.saturating_add(delta as u64);
+            } else {
+                *counter = counter.saturating_sub(delta.unsigned_abs());
+            }
+        };
+        if (job as usize) < JOB_SLOTS {
+            apply(&mut self.jobs[job as usize].own_live, live_delta);
+        }
+        let mut cursor = job;
+        for _ in 0..=usize::from(JOB_MAX_DEPTH) {
+            let Some(slot) = self.jobs.get_mut(cursor as usize) else {
+                break;
+            };
+            apply(&mut slot.subtree_live, live_delta);
+            apply(&mut slot.subtree_objects, objects_delta);
+            apply(&mut slot.subtree_threads, threads_delta);
+            let parent = slot.parent;
+            if parent == NO_PARENT {
+                break;
+            }
+            cursor = parent;
+        }
+    }
+
+    pub(super) fn note_job_member_added(&mut self, job: u32, exiting: bool, threads: u64) {
+        let live_delta = i64::from(!exiting);
+        let threads_delta = i64::try_from(threads).unwrap_or(i64::MAX);
+        self.adjust_job_chain(job, live_delta, 1, threads_delta);
+    }
+
+    pub(super) fn note_job_member_removed(&mut self, job: u32, was_exiting: bool, threads: u64) {
+        let live_delta = -i64::from(!was_exiting);
+        let threads_delta = -i64::try_from(threads).unwrap_or(i64::MAX);
+        self.adjust_job_chain(job, live_delta, -1, threads_delta);
+    }
+
+    pub(super) fn note_job_member_exiting(&mut self, job: u32) {
+        self.adjust_job_chain(job, -1, 0, 0);
+    }
+
+    pub(super) fn note_job_member_threads(&mut self, job: u32, delta: i64) {
+        self.adjust_job_chain(job, 0, 0, delta);
+    }
+
+    #[inline]
+    fn subtree_stats(&self, job: u32) -> (u64, u64, u64, u64) {
+        let slot = &self.jobs[job as usize];
+        (
+            slot.own_live,
+            slot.subtree_live,
+            slot.subtree_objects,
+            slot.subtree_threads,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn scan_subtree_stats_for_test(&self, job: u32) -> (u64, u64, u64, u64) {
+        let mut own_live = 0_u64;
+        let mut subtree_live = 0_u64;
+        let mut subtree_objects = 0_u64;
+        let mut subtree_threads = 0_u64;
+        self.for_each_occupied_object(|object| {
+            let member = object.job.index;
+            let is_own = member == job;
+            if is_own || self.job_contains(job, member) {
+                subtree_objects += 1;
+                subtree_threads += object.thread_count as u64;
+                if !object.exiting {
+                    subtree_live += 1;
+                    if is_own {
+                        own_live += 1;
+                    }
+                }
+            }
+        });
+        (own_live, subtree_live, subtree_objects, subtree_threads)
+    }
+
+    fn live_member_counts(&self, job: u32) -> (u64, u64) {
+        let (own, subtree, _, _) = self.subtree_stats(job);
         (own, subtree)
     }
 
@@ -315,12 +421,9 @@ impl ProcessTable {
 
     /// Unreaped process objects in `job`'s subtree, exiting ones included: they
     /// still hold a slot, an address space and their threads until reaped.
+    #[inline]
     fn subtree_objects(&self, job: u32) -> u64 {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.object.as_deref())
-            .filter(|object| self.job_contains(job, object.job.index))
-            .count() as u64
+        self.jobs[job as usize].subtree_objects
     }
 
     /// For a refused publication: how many process objects the job's subtree
@@ -329,22 +432,13 @@ impl ProcessTable {
     pub(super) fn refusal_census(&self, job: u32) -> (u64, u64) {
         let mut all = 0;
         let mut pending_free = 0;
-        for object in self.slots.iter().filter_map(|slot| slot.object.as_deref()) {
+        self.for_each_occupied_object(|object| {
             if self.job_contains(job, object.job.index) {
                 all += 1;
                 pending_free += u64::from(object.queued_for_reap);
             }
-        }
+        });
         (all, pending_free)
-    }
-
-    fn subtree_threads(&self, job: u32) -> u64 {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.object.as_deref())
-            .filter(|object| self.job_contains(job, object.job.index))
-            .map(|object| object.thread_count as u64)
-            .sum()
     }
 
     /// Whether one more process, or `extra_threads` more threads, fits under
@@ -354,34 +448,35 @@ impl ProcessTable {
         let mut cursor = index;
         for _ in 0..=usize::from(JOB_MAX_DEPTH) {
             let processes = self.own_limit(cursor, false);
-            if new_processes != 0
-                && processes != LIMIT_UNSET
-                && self.subtree_objects(cursor).saturating_add(new_processes) > processes
-            {
-                return false;
-            }
-            if new_processes != 0 {
-                let limit_bytes = self.jobs[cursor as usize].kmem_process_limit_bytes;
-                if limit_bytes != LIMIT_UNSET {
+            let limit_bytes = self.jobs[cursor as usize].kmem_process_limit_bytes;
+            let threads = self.own_limit(cursor, true);
+            let need_objects = new_processes != 0
+                && (processes != LIMIT_UNSET || limit_bytes != LIMIT_UNSET);
+            let need_threads = new_threads != 0 && threads != LIMIT_UNSET;
+            if need_objects || need_threads {
+                let (_, _, objects, thread_count) = self.subtree_stats(cursor);
+                if new_processes != 0
+                    && processes != LIMIT_UNSET
+                    && objects.saturating_add(new_processes) > processes
+                {
+                    return false;
+                }
+                if new_processes != 0 && limit_bytes != LIMIT_UNSET {
                     // The process object has an exact-sized Box allocation.
                     // The publication gate rechecks under the Job table lock
                     // after reservations; no second concurrent publication can
                     // exceed this admitted object-budget dimension.
                     let object_bytes = core::mem::size_of::<ProcessObject>() as u64;
-                    let needed = self.subtree_objects(cursor)
+                    let needed = objects
                         .saturating_add(new_processes)
                         .saturating_mul(object_bytes);
                     if needed > limit_bytes {
                         return false;
                     }
                 }
-            }
-            let threads = self.own_limit(cursor, true);
-            if new_threads != 0
-                && threads != LIMIT_UNSET
-                && self.subtree_threads(cursor).saturating_add(new_threads) > threads
-            {
-                return false;
+                if need_threads && thread_count.saturating_add(new_threads) > threads {
+                    return false;
+                }
             }
             let parent = self.jobs[cursor as usize].parent;
             if parent == NO_PARENT {
@@ -390,6 +485,11 @@ impl ProcessTable {
             cursor = parent;
         }
         true
+    }
+
+    pub(super) fn slot_is_live(&self, job: JobId) -> bool {
+        self.job_slot(job)
+            .is_some_and(|slot| slot.state == JobState::Live)
     }
 
     /// A new process (with its first thread) fits in `job`.
@@ -402,7 +502,13 @@ impl ProcessTable {
         self.admits(index, 0, 1)
     }
 
+    #[inline]
     fn child_count(&self, job: u32) -> u64 {
+        u64::from(self.jobs[job as usize].children)
+    }
+
+    #[cfg(test)]
+    fn scan_child_count_for_test(&self, job: u32) -> u64 {
         self.jobs
             .iter()
             .enumerate()
@@ -486,12 +592,12 @@ impl ProcessTable {
                             mark(&mut children, child.parent as usize);
                         }
                     }
-                    for object in self.slots.iter().filter_map(|s| s.object.as_deref()) {
+                    self.for_each_occupied_object(|object| {
                         let j = object.job.index as usize;
                         if j < JOB_SLOTS {
                             mark(&mut members, j);
                         }
-                    }
+                    });
                     (children, members)
                 });
                 if is_marked(has_child, index) || is_marked(has_member, index) {
@@ -514,6 +620,11 @@ impl ProcessTable {
             slot.exec_memory_policy = ExecMemoryPolicy::StrictWx;
             slot.session_limit = LIMIT_UNSET;
             slot.kmem_process_limit_bytes = LIMIT_UNSET;
+            slot.own_live = 0;
+            slot.subtree_live = 0;
+            slot.subtree_objects = 0;
+            slot.subtree_threads = 0;
+            slot.children = 0;
             slot.subtree_sessions = 0;
             slot.critical_pid = 0;
             slot.event_seq = 0;
@@ -524,6 +635,10 @@ impl ProcessTable {
             // Generation exhaustion retires the slot permanently, exactly like
             // a process slot: reusing generation one would alias a stale id.
             slot.generation = slot.generation.checked_add(1).unwrap_or(0);
+            if parent != NO_PARENT && (parent as usize) < JOB_SLOTS && parent as usize != index {
+                self.jobs[parent as usize].children =
+                    self.jobs[parent as usize].children.saturating_sub(1);
+            }
             if topology.is_some()
                 && parent != NO_PARENT
                 && (parent as usize) < JOB_SLOTS
@@ -579,6 +694,11 @@ fn job_create_child_inner(parent: JobId, requested: Option<ExecMemoryPolicy>) ->
     slot.limits = JobLimits::UNSET;
     slot.policy = JobPolicy::ALL;
     slot.exec_memory_policy = requested.unwrap_or(parent_slot.exec_memory_policy);
+    slot.own_live = 0;
+    slot.subtree_live = 0;
+    slot.subtree_objects = 0;
+    slot.subtree_threads = 0;
+    slot.children = 0;
     slot.subtree_sessions = 0;
     slot.session_limit = LIMIT_UNSET;
     slot.kmem_process_limit_bytes = LIMIT_UNSET;
@@ -588,6 +708,8 @@ fn job_create_child_inner(parent: JobId, requested: Option<ExecMemoryPolicy>) ->
     slot.event_process_exits = 0;
     slot.event_empty = 0;
     slot.event_critical_exits = 0;
+    table.jobs[parent.index as usize].children =
+        table.jobs[parent.index as usize].children.saturating_add(1);
     kernel_mm::api::charge::init_group(index, Some(parent.index as usize));
     kernel_mm::api::kmem_charge::init_group(index, Some(parent.index as usize));
     let job = table.job_id_of(index as u32);
@@ -595,10 +717,17 @@ fn job_create_child_inner(parent: JobId, requested: Option<ExecMemoryPolicy>) ->
     Ok(job)
 }
 
+/// O(1) lifecycle state lookup without scanning member objects or memory charges.
+pub fn job_state(id: JobId) -> Result<JobState, JobError> {
+    let table = PROCESS_TABLE.lock();
+    Ok(table.job_slot(id).ok_or(JobError::Stale)?.state)
+}
+
 pub fn job_info(id: JobId) -> Result<JobInfo, JobError> {
     let table = PROCESS_TABLE.lock();
     let slot = *table.job_slot(id).ok_or(JobError::Stale)?;
-    let (processes, subtree_processes) = table.live_member_counts(id.index);
+    let (processes, subtree_processes, usage_processes, usage_threads) =
+        table.subtree_stats(id.index);
     Ok(JobInfo {
         id,
         parent: (slot.parent != NO_PARENT).then(|| table.job_id_of(slot.parent)),
@@ -618,8 +747,8 @@ pub fn job_info(id: JobId) -> Result<JobInfo, JobError> {
             threads: table.effective_limit(id.index, true),
             memory_pages: kernel_mm::api::charge::effective_limit(id.index as usize),
         },
-        usage_processes: table.subtree_objects(id.index),
-        usage_threads: table.subtree_threads(id.index),
+        usage_processes,
+        usage_threads,
         usage_memory_pages: kernel_mm::api::charge::usage(id.index as usize),
     })
 }
@@ -723,16 +852,12 @@ pub fn job_collect_members(id: JobId, out: &mut [u64]) -> usize {
     let mut table = PROCESS_TABLE.lock();
     let mut len = 0;
     if table.job_slot(id).is_some() {
-        for slot in table.slots.iter() {
-            if len == out.len() {
-                break;
-            }
-            let Some(object) = slot.object.as_deref() else { continue };
-            if !object.exiting && table.job_contains(id.index, object.job.index) {
+        table.for_each_occupied_object(|object| {
+            if len < out.len() && !object.exiting && table.job_contains(id.index, object.job.index) {
                 out[len] = object.process_id;
                 len += 1;
             }
-        }
+        });
     }
     table.release_dead_jobs();
     len

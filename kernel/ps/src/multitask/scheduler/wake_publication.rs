@@ -363,8 +363,8 @@ pub(super) fn pager_service_with(
         // Advisory pre-filter: pinning a binding for every slot just to read
         // its process id dominated this search. The captured binding's exact
         // process id below remains the authority.
-        if !super::super::current_identity::read_dispatch(slot)
-            .is_some_and(|publication| publication.process_id == Some(process_id))
+        if !super::super::current_identity::read_process_id(slot)
+            .is_some_and(|published| published == Some(process_id))
         {
             continue;
         }

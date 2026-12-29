@@ -164,7 +164,7 @@ pub(in crate::multitask) fn with_wake_binding<R>(
     slot: usize,
     capture: impl FnOnce() -> R,
 ) -> Option<R> {
-    let row = try_cell(slot)?.state.lock();
+    let row = try_cell(slot)?.state.lock_read();
     if !row.is_idle() {
         return None;
     }
@@ -352,13 +352,13 @@ impl CleanupCell {
 
     fn pending(&self) -> bool {
         matches!(
-            self.state.lock().cleanup,
+            self.state.lock_read().cleanup,
             CleanupState::Pending(_) | CleanupState::Claimed(_)
         )
     }
 
     fn kernel_pending(&self) -> bool {
-        let state = self.state.lock();
+        let state = self.state.lock_read();
         state.producer.is_some()
             || state.producing
             || state.deferred.is_some()
@@ -398,12 +398,12 @@ impl CleanupCell {
 
 #[inline]
 pub(super) fn cell(slot: usize) -> &'static CleanupCell {
-    &crate::multitask::task_table::get(slot).retirement
+    &*crate::multitask::task_table::get(slot).retirement
 }
 
 #[inline]
 pub(super) fn try_cell(slot: usize) -> Option<&'static CleanupCell> {
-    crate::multitask::task_table::try_get(slot).map(|task| &task.retirement)
+    crate::multitask::task_table::try_get(slot).map(|task| &*task.retirement)
 }
 
 static REAP_PENDING: AtomicBool = AtomicBool::new(false);
@@ -426,18 +426,18 @@ pub(super) fn publish_terminal(
 
 
 pub(super) fn deferred(slot: usize) -> Option<TaskRetireReason> {
-    cell(slot).state.lock().deferred
+    cell(slot).state.lock_read().deferred
 }
 
 
 
 pub(super) fn reason(slot: usize) -> Option<TaskRetireReason> {
-    cell(slot).state.lock().reason
+    cell(slot).state.lock_read().reason
 }
 
 #[cfg(test)]
 pub(super) fn test_kernel_detach_payload(slot: usize) -> Option<Option<super::ProcessHandle>> {
-    match cell(slot).state.lock().kernel {
+    match cell(slot).state.lock_read().kernel {
         KernelState::Pending(payload) | KernelState::Claimed(payload) => Some(payload.test_detach_payload()),
         _ => None,
     }
@@ -445,7 +445,7 @@ pub(super) fn test_kernel_detach_payload(slot: usize) -> Option<Option<super::Pr
 
 #[cfg(test)]
 pub(super) fn test_cleanup_payload(slot: usize) -> Option<RetiredTaskCleanup> {
-    match cell(slot).state.lock().cleanup {
+    match cell(slot).state.lock_read().cleanup {
         CleanupState::Pending(payload) | CleanupState::Claimed(payload) => Some(payload),
         _ => None,
     }
@@ -565,7 +565,7 @@ pub(in crate::multitask) fn mark_reap_pending() {
 /// Read-only actual publication diagnostics, never a consumer claim or ACK.
 #[cfg(test)]
 pub(super) fn test_consumer_publication(slot: usize) -> (bool, bool) {
-    let row = cell(slot).state.lock();
+    let row = cell(slot).state.lock_read();
     (
         matches!(row.cleanup, CleanupState::Pending(_) | CleanupState::Claimed(_)),
         matches!(row.kernel, KernelState::Pending(_) | KernelState::Claimed(_)),

@@ -69,7 +69,7 @@ pub(in crate::multitask) const fn new_context_budget_lock() -> ContextBudgetLock
 }
 
 fn cell(slot: usize) -> Option<&'static ContextBudgetLock> {
-    task_table::try_get(slot).map(|task| &task.context_budget)
+    task_table::try_get(slot).map(|task| &*task.context_budget)
 }
 
 pub(super) fn initialize(
@@ -102,6 +102,10 @@ pub(super) fn initialize(
             active_intervals: 0,
             closing: false,
         };
+        if let Some(task) = task_table::try_get(slot) {
+            // ORDERING: Release publishes the context CPU mask after storing the runtime policy.
+            task.context_cpu_mask.store(policy.cpu_mask, Ordering::Release);
+        }
         true
     })
 }
@@ -133,6 +137,10 @@ pub(super) fn release(slot: usize, identity: ObjectIdentity) {
             },
         );
         *runtime = ContextBudgetRuntime::empty();
+        if let Some(task) = task_table::try_get(slot) {
+            // ORDERING: Release clears the published mask after resetting the runtime state.
+            task.context_cpu_mask.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -142,9 +150,11 @@ pub(super) fn release(slot: usize, identity: ObjectIdentity) {
 /// observation, so a task placed there never runs. Self-demotion cannot narrow
 /// this mask; the caller's binding pin names the live context.
 pub(super) fn context_cpu_mask(slot: usize) -> Option<u64> {
-    let runtime = cell(slot)?.lock();
-    runtime.live_identity?;
-    runtime.policy.map(|policy| policy.cpu_mask)
+    // ORDERING: Acquire pairs with the Release stores publishing or clearing the context CPU mask.
+    let mask = task_table::try_get(slot)?
+        .context_cpu_mask
+        .load(Ordering::Acquire);
+    (mask != 0).then_some(mask)
 }
 
 #[cfg(test)]
@@ -262,6 +272,10 @@ pub(super) fn reset_for_test() {
     for slot in task_table::allocated_slots() {
         if let Some(cell) = cell(slot) {
             *cell.lock() = ContextBudgetRuntime::empty();
+        }
+        if let Some(task) = task_table::try_get(slot) {
+            // ORDERING: Release clears the published mask after resetting the runtime state in tests.
+            task.context_cpu_mask.store(0, Ordering::Release);
         }
     }
     for slot in 0..MAX_SCHEDULING_DOMAINS {

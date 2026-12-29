@@ -275,6 +275,9 @@ pub struct Win32ProcessObjects {
     pub symlinks: Vec<Win32SymlinkHandleObject>,
     pub dir_cursors: Vec<Win32DirEnumCursor>,
     pub dir_paths: Vec<(u64, String)>,
+    /// Directory fds opened with `FILE_SYNCHRONOUS_IO_ALERT` or
+    /// `FILE_SYNCHRONOUS_IO_NONALERT` (for `NtNotifyChangeDirectoryFile`).
+    pub sync_dir_fds: Vec<u64>,
     pub afd_sockets: Vec<Win32AfdSocketObject>,
     pub nsi_handles: Vec<Win32NsiHandleObject>,
     pub write_watch_regions: Vec<(u64, u64)>,

@@ -202,9 +202,12 @@ const INET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// data queued (Linux `tcp_retries2` default, about 15 minutes).
 const INET_ESTABLISHED_TIMEOUT: Duration = Duration::from_secs(924);
 /// Bound on how long a closed-by-owner connection may linger to finish its FIN
-/// exchange, and on how many may do so at once (each pins 32 KiB of buffers).
+/// exchange, and on how many may do so at once per shard. Each closing TCP
+/// socket holds 1.5 MiB (`512 KiB RX + 1 MiB TX`), and `rustos-svc-runtime`
+/// retains heap high-water marks for the lifetime of `netd`, so 64/shard could
+/// pin 768 MiB across 8 shards; 8/shard bounds peak closing memory to 96 MiB.
 const INET_CLOSE_LINGER: Duration = Duration::from_secs(5);
-const INET_CLOSING_CAPACITY: usize = 64;
+const INET_CLOSING_CAPACITY: usize = 8;
 
 // A mapped aperture can appear before the L0-authenticated control relay has
 // delivered SESSION_START. Delay only that explicitly transitional state so a

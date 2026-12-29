@@ -310,6 +310,7 @@ pub(in crate::user::syscall::linux) fn try_fast_ipc_call_bytes<const N: usize>(
     fast_mark = charge_phase(IpcCallPhase::FastRuntime, fast_mark);
     note_fast_ipc(IpcFastCounter::ReservationPublished);
 
+    let mut handed_off = true;
     if !multitask::arm_block_current_task_on_reply(reply.raw()) {
         match rollback_fast_call(endpoint, reply, task_id, receiver_task_id, &mut request)? {
             // Nothing was published: the slow path re-arms with its own
@@ -320,25 +321,44 @@ pub(in crate::user::syscall::linux) fn try_fast_ipc_call_bytes<const N: usize>(
                 return Ok(None);
             }
             FastRollback::ReceiverOwnsRequest => {
-                // The server is executing the request; nobody can wait for its
-                // answer, so cancel it exactly as the slow path does.
+                // The receiver already claimed the request, so cancelling on a
+                // transient refused reply arm (e.g. a prior wake settling)
+                // turns a live IPC into spurious EINVAL ("outcome unknown").
+                // Retry with the same bounded helper as `reply_wait.rs`.
                 bind_or_cancel_receiver_owned_reservation(reply, task_id, receiver_task_id);
-                cancel_reply_wait(reply, task_id, ReplyCancelReason::InvalidArm);
+                handed_off = false;
+                loop {
+                    if let Err(errno) = reply_wait::retry_refused_reply_arm(task_id, deadline_at) {
+                        let reason = if errno == LINUX_ETIMEDOUT {
+                            ReplyCancelReason::DeadlineBeforeArm
+                        } else {
+                            ReplyCancelReason::InvalidArm
+                        };
+                        cancel_reply_wait(reply, task_id, reason);
+                        return Err(errno);
+                    }
+                    if multitask::arm_block_current_task_on_reply(reply.raw()) {
+                        break;
+                    }
+                }
             }
         }
-        return Err(LINUX_EINVAL);
     }
     let handed_off = if !arm_reply_deadline_waiter(task_id, deadline_at) {
         let _ = multitask::cancel_block_current_task();
-        if rollback_fast_call(endpoint, reply, task_id, receiver_task_id, &mut request)?
-            == FastRollback::RolledBack
-        {
-            note_fast_ipc(IpcFastCounter::FallbackDeadlineArm);
-            return Ok(None);
+        if handed_off {
+            if rollback_fast_call(endpoint, reply, task_id, receiver_task_id, &mut request)?
+                == FastRollback::RolledBack
+            {
+                note_fast_ipc(IpcFastCounter::FallbackDeadlineArm);
+                return Ok(None);
+            }
+            // A receiver already took the request: falling back to the slow path
+            // would send it a second time. Wait for this request's response.
+            bind_or_cancel_receiver_owned_reservation(reply, task_id, receiver_task_id);
         }
-        // A receiver already took the request: falling back to the slow path
-        // would send it a second time. Wait for this request's response.
-        bind_or_cancel_receiver_owned_reservation(reply, task_id, receiver_task_id);
+        false
+    } else if !handed_off {
         false
     } else {
         fast_mark = charge_phase(IpcCallPhase::FastArm, fast_mark);

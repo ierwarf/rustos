@@ -149,6 +149,26 @@ pub(crate) fn recycle_unused_listener(socket: &mut tcp::Socket<'static>) {
     socket.set_timeout(None);
 }
 
+/// Resets a detached TCP socket whose remote tuple is already gone and returns
+/// it to the stock when its ring capacities match the default pool.
+pub(crate) fn recycle_closed_and_put(mut socket: tcp::Socket<'static>) {
+    if socket.remote_endpoint().is_some()
+        || socket.recv_queue() != 0
+        || socket.send_queue() != 0
+        || socket.recv_capacity() != INET_TCP_RX_BUFFER_CAPACITY
+        || socket.send_capacity() != INET_TCP_TX_BUFFER_CAPACITY
+    {
+        return;
+    }
+    socket.abort();
+    socket.set_nagle_enabled(true);
+    socket.set_keep_alive(None);
+    socket.set_hop_limit(None);
+    socket.set_ack_delay(None);
+    socket.set_timeout(None);
+    put_closed(socket);
+}
+
 /// Returns a freshly reset, default-sized `Closed` socket to the stock.
 pub(in crate) fn put_closed(socket: tcp::Socket<'static>) {
     if socket.state() != tcp::State::Closed

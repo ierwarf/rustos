@@ -14,10 +14,14 @@
 use super::*;
 use kernel_ps::api::{
     KCOV_DISABLE, KCOV_ENABLE, KCOV_INIT_TRACE64, KCOV_RESET_TRACE, KcovError, KcovHandle,
-    detach_current_kcov, submit_user_kcov_trace,
+    detach_current_kcov, has_active_kcov_cmp, submit_user_kcov_trace,
 };
 
 const KCOV_SUBMIT_MAX_ENTRIES: u64 = 512;
+/// Bit 62 in `SYS_RUSTOS_KCOV_SUBMIT`'s return value signals whether any task
+/// currently has `KCOV_TRACE_CMP` enabled. Keeps return values non-negative so
+/// they stay disjoint from negated Linux errnos.
+const KCOV_SUBMIT_CMP_HINT: u64 = 1u64 << 62;
 
 /// Handles `SYS_RUSTOS_KCOV_SUBMIT(mode, ptr, count)` for static-PIE Ring 3
 /// services compiled with `RUSTOS_KCOV=1`.
@@ -29,8 +33,13 @@ pub fn syscall_rustos_kcov_submit(mode: u64, ptr: u64, count: u64) -> u64 {
     }
     #[cfg(rustos_kcov)]
     {
+        let cmp_hint = if has_active_kcov_cmp() {
+            KCOV_SUBMIT_CMP_HINT
+        } else {
+            0
+        };
         if count == 0 {
-            return 0;
+            return cmp_hint;
         }
         if count > KCOV_SUBMIT_MAX_ENTRIES || ptr == 0 {
             return linux_errno(LINUX_EINVAL);
@@ -46,7 +55,7 @@ pub fn syscall_rustos_kcov_submit(mode: u64, ptr: u64, count: u64) -> u64 {
         if usermem::copy_from_current_user_exact(ptr, raw).is_err() {
             return linux_errno(LINUX_EFAULT);
         }
-        submit_user_kcov_trace(mode, &pcs[..n]) as u64
+        (submit_user_kcov_trace(mode, &pcs[..n]) as u64) | cmp_hint
     }
 }
 

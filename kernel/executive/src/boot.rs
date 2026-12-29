@@ -221,16 +221,6 @@ pub(crate) unsafe fn initialize_kernel(boot_info_ptr: *const BootInfo) {
     );
     mm_api::alloc::init_heap();
     boot_log!(debug::LogLevel::Info, 105, 0, "heap initialized");
-    let fault_report = fault_injection::init_from_qemu_fw_cfg();
-    boot_log!(
-        debug::LogLevel::Info,
-        119,
-        fault_report.rule_count as u64,
-        "fault injection status={:?} rules={} spec_len={}",
-        fault_report.status,
-        fault_report.rule_count,
-        fault_report.spec_len,
-    );
     hal_api::init_simd();
     boot_log!(
         debug::LogLevel::Info,
@@ -904,6 +894,21 @@ pub(crate) fn bootstrap_init_process() {
         ROOTD_BOOTSTRAP_PERIOD_NS,
         1,
     );
+    // Arm runtime fault-injection rules only after kernel boot self-tests
+    // (paging smoke, immutable private-mapping smoke, SMP bringup) finish so
+    // `alloc.frame=rate:P` fuzzes live execution instead of panicking deterministic
+    // boot assertions. Userspace probes (`rootd.memory.census`,
+    // `kernel.stack.guard_fault`, `display.present`) still run after `rootd`.
+    let fault_report = fault_injection::init_from_qemu_fw_cfg();
+    boot_log!(
+        debug::LogLevel::Info,
+        119,
+        fault_report.rule_count as u64,
+        "fault injection status={:?} rules={} spec_len={}",
+        fault_report.status,
+        fault_report.rule_count,
+        fault_report.spec_len,
+    );
     match console_host::spawn_program_in_session(io_services::system_console_session_raw(), program)
     {
         Ok(_spawned) => {}
@@ -971,6 +976,13 @@ pub(crate) fn housekeeping_once() -> usize {
         hal_api::arch::rtc::ticks(),
         hal_api::arch::rtc::ticks_per_second(),
     );
+    #[cfg(debug_assertions)]
+    {
+        work += drain_debug_leak_oracle(
+            hal_api::arch::rtc::ticks(),
+            hal_api::arch::rtc::ticks_per_second(),
+        );
+    }
 
     trace_service_phase("heartbeat");
     // Emit the once-per-second wall-clock heartbeat outside IRQ context. The
@@ -980,6 +992,76 @@ pub(crate) fn housekeeping_once() -> usize {
     work += hal_api::arch::rtc::drain_pending_heartbeat();
 
     work
+}
+
+/// Full-debug (Tier 3 / fuzz) periodic leak-census and conservation oracle.
+/// Disabled in `release` and normal `debug` profiles (`debug_assertions = false`).
+#[cfg(debug_assertions)]
+fn drain_debug_leak_oracle(now_ticks: u64, ticks_per_sec: u64) -> usize {
+    use core::sync::atomic::AtomicU64;
+    use mm_api::kmem_charge::{self, Class};
+
+    static NEXT_ORACLE_TICK: AtomicU64 = AtomicU64::new(0);
+    if ticks_per_sec == 0 {
+        return 0;
+    }
+    let interval = ticks_per_sec.saturating_mul(30);
+    let due = NEXT_ORACLE_TICK.load(Ordering::Relaxed);
+    if due != 0 && now_ticks < due {
+        return 0;
+    }
+    if NEXT_ORACLE_TICK
+        .compare_exchange(
+            due,
+            now_ticks.saturating_add(interval),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return 0;
+    }
+
+    let phys_usable = mm_api::phys::usable_bytes();
+    let phys_free = mm_api::phys::free_bytes();
+    assert!(
+        phys_free <= phys_usable,
+        "debug-oracle: phys_free ({phys_free}) > phys_usable ({phys_usable})"
+    );
+    let (heap_live, heap_slots) = mm_api::heap::tracked_allocations();
+    let (heap_total, heap_used) = mm_api::heap::usage_bytes().unwrap_or((0, 0));
+    if heap_total != 0 {
+        assert!(
+            heap_used <= heap_total,
+            "debug-oracle: heap_used ({heap_used}) > heap_total ({heap_total})"
+        );
+    }
+    let tasks = ps_api::active_task_count();
+    let procs = ps_api::live_process_count();
+    let b = mm_api::heap::debug_size_buckets();
+    let line = alloc::format!(
+        "debug-oracle: heap_live={} heap_slots={} heap_used={} heap_total={} phys_free={} phys_usable={} tasks={} procs={} kmem_ht={} kmem_ep={} kmem_pt={} kmem_th={} kmem_vm={} kmem_msg={} kmem_db={} kmem_lo={} hsz={},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        heap_live,
+        heap_slots,
+        heap_used,
+        heap_total,
+        phys_free,
+        phys_usable,
+        tasks,
+        procs,
+        kmem_charge::class_total_usage(Class::HandleTable),
+        kmem_charge::class_total_usage(Class::IpcEndpoint),
+        kmem_charge::class_total_usage(Class::PageTable),
+        kmem_charge::class_total_usage(Class::Thread),
+        kmem_charge::class_total_usage(Class::Vma),
+        kmem_charge::class_total_usage(Class::IpcMessage),
+        kmem_charge::class_total_usage(Class::DeviceBuffer),
+        kmem_charge::class_total_usage(Class::LibraryObject),
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    );
+    debug::write_debugcon_only_line(line.as_bytes());
+    1
 }
 
 /// Dedicated Ring3 service cleanup and deferred reconciliation pass.

@@ -20,6 +20,10 @@ use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 use crate::{errno, win32_compat};
 
 const WIN32_COMPAT_EXECUTORS: usize = 4;
+/// Bounded total in-flight + queued jobs so bursts from multi-threaded Windows
+/// apps queue cleanly behind the 4 workers instead of returning bogus
+/// `STATUS_NO_MEMORY` (`ERROR_NOT_ENOUGH_MEMORY = 8`) on the 5th concurrent op.
+const WIN32_COMPAT_QUEUE_LIMIT: usize = 32;
 const WIN32_COMPAT_STACK_BYTES: usize = 128 * 1024;
 
 pub static LANE: Win32BulkLane = Win32BulkLane::new();
@@ -156,7 +160,7 @@ extern "C" fn worker_entry() -> ! {
 impl Win32BulkLane {
     const fn new() -> Self {
         Self {
-            class: ClassLimit::named("syscalld.win32_bulk", WIN32_COMPAT_EXECUTORS as u32),
+            class: ClassLimit::named("syscalld.win32_bulk", WIN32_COMPAT_QUEUE_LIMIT as u32),
             residents: Mutex::new(0),
             pending: Mutex::new(VecDeque::new()),
             nonempty: AtomicU32::new(0),
@@ -189,7 +193,8 @@ impl Win32BulkLane {
             return refuse(&header);
         };
         let mut residents = self.residents.lock();
-        if *residents < self.class.in_flight() as usize {
+        let want_workers = (self.class.in_flight() as usize).min(WIN32_COMPAT_EXECUTORS);
+        if *residents < want_workers {
             match spawn(*residents) {
                 Ok(()) => *residents += 1,
                 // worker::spawn converts the raw clone error to positive errno.
@@ -409,13 +414,14 @@ mod tests {
     #[test]
     fn permits_cover_queued_and_running_jobs_but_do_not_block_short_work() {
         let lane = lane();
-        for slot in 0..WIN32_COMPAT_EXECUTORS {
+        for slot in 0..WIN32_COMPAT_QUEUE_LIMIT {
             let result = lane.dispatch_with(
                 &heavy(),
                 PID,
                 TID,
                 slot as u64 + 1,
                 |index| {
+                    assert!(index < WIN32_COMPAT_EXECUTORS);
                     assert_eq!(index, slot);
                     Ok(())
                 },
@@ -423,27 +429,28 @@ mod tests {
             );
             assert!(matches!(result, Dispatch::Detached));
         }
+        assert_eq!(*lane.residents.lock(), WIN32_COMPAT_EXECUTORS);
         let running = lane.wait_for_job();
         let tiny_query = frame(header(WIN32_COMPAT_OP_REG_QUERY_VALUE, 0), &[]);
-        let refused = inline(lane.dispatch_with(&tiny_query, PID, TID, 10, no_spawn, no_wake));
+        let refused = inline(lane.dispatch_with(&tiny_query, PID, TID, 100, no_spawn, no_wake));
         assert_eq!(
             (refused.op, refused.ntstatus),
             (WIN32_COMPAT_OP_REG_QUERY_VALUE, STATUS_NO_MEMORY)
         );
         assert_eq!(lane.class.occupancy().refused, 1);
         let cheap = frame(header(WIN32_COMPAT_OP_ENCODE_DEVICE_MAP, 0), &[]);
-        let reply = inline(lane.dispatch_with(&cheap, PID, TID, 11, no_spawn, no_wake));
+        let reply = inline(lane.dispatch_with(&cheap, PID, TID, 101, no_spawn, no_wake));
         assert_eq!(reply.ntstatus, STATUS_SUCCESS);
-        assert_eq!(lane.class.in_flight(), WIN32_COMPAT_EXECUTORS as u32);
+        assert_eq!(lane.class.in_flight(), WIN32_COMPAT_QUEUE_LIMIT as u32);
         running.execute_with(|cap, _| {
             assert_eq!(cap, 1);
             ipc::ReplyOutcome::CallerGone
         });
         assert!(matches!(
-            lane.dispatch_with(&heavy(), PID, TID, 12, no_spawn, |_| 0),
+            lane.dispatch_with(&heavy(), PID, TID, 102, no_spawn, |_| 0),
             Dispatch::Detached
         ));
-        for expected in [2, 3, 4, 12] {
+        for expected in (2..=WIN32_COMPAT_QUEUE_LIMIT as u64).chain(core::iter::once(102)) {
             lane.wait_for_job().execute_with(|cap, _| {
                 assert_eq!(cap, expected);
                 ipc::ReplyOutcome::Delivered

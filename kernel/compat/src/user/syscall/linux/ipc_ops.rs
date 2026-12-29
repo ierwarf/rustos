@@ -253,10 +253,59 @@ fn service_publication_words(index: usize) -> PublicationWords<'static> {
         epoch: &SERVICE_ENDPOINT_EPOCHS[index],
     }
 }
+struct ServiceCallGrantTable {
+    slots: [ServiceCallGrant; MAX_SERVICE_CALL_GRANTS],
+    active_bound: usize,
+}
+
+impl ServiceCallGrantTable {
+    const fn new() -> Self {
+        Self {
+            slots: [ServiceCallGrant::empty(); MAX_SERVICE_CALL_GRANTS],
+            active_bound: 0,
+        }
+    }
+
+    fn record(&mut self, process_id: u64, service_id: u64, endpoint_epoch: u64) -> Result<(), i64> {
+        service_grants::record_service_call_grant(
+            &mut self.slots,
+            process_id,
+            service_id,
+            endpoint_epoch,
+        )?;
+        // `record_service_call_grant` always fills the lowest empty slot, so
+        // `active_bound` advances by at most one and stays exact.
+        if self.active_bound < MAX_SERVICE_CALL_GRANTS
+            && !self.slots[self.active_bound].is_empty()
+        {
+            self.active_bound += 1;
+        }
+        debug_assert!(self.slots[self.active_bound..].iter().all(ServiceCallGrant::is_empty));
+        Ok(())
+    }
+
+    fn contains(&self, process_id: u64, service_id: u64, endpoint_epoch: u64) -> bool {
+        service_grants::has_service_call_grant(
+            &self.slots[..self.active_bound],
+            process_id,
+            service_id,
+            endpoint_epoch,
+        )
+    }
+
+    fn clear_process(&mut self, process_id: u64) -> usize {
+        let cleared = clear_service_call_grants(&mut self.slots[..self.active_bound], process_id);
+        while self.active_bound > 0 && self.slots[self.active_bound - 1].is_empty() {
+            self.active_bound -= 1;
+        }
+        cleared
+    }
+}
+
 static SERVICE_CALL_GRANTS: TrackedSpinLock<
-    [ServiceCallGrant; MAX_SERVICE_CALL_GRANTS],
+    ServiceCallGrantTable,
     { LockClass::ServiceCallGrant as u8 },
-> = TrackedSpinLock::new([ServiceCallGrant::empty(); MAX_SERVICE_CALL_GRANTS]);
+> = TrackedSpinLock::new(ServiceCallGrantTable::new());
 // RING3-MIGRATION-REFERENCE END: rootd-owned service endpoint registry state.
 
 
@@ -458,18 +507,50 @@ pub(super) fn service_registered(service_id: u64) -> bool {
 /// stale endpoint가 남아 있으면 이후 호출자가 finite reply deadline을
 /// 소모할 때까지 실패가 지연되므로 반드시 프로세스 종료 경로에서 호출해야 한다.
 pub(crate) fn cleanup_service_endpoints_for_process(process_id: u64) {
+    // Ordinary processes hold no service endpoint; clear their call grants
+    // outside `SERVICE_ENDPOINT_REGISTRY_MUTATION` and avoid toggling
+    // `SERVICE_PUBLICATION_SEQ` odd on every child exit (which would force
+    // concurrent lock-free capability checks onto the global lock).
+    let cleared_grants = SERVICE_CALL_GRANTS.lock().clear_process(process_id);
+    if cleared_grants != 0 {
+        forget_cached_service_grants(process_id);
+    }
+
+    let mut needs_lock = true;
+    for _ in 0..SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS {
+        let Some(seq) = SERVICE_PUBLICATION_SEQ.read_begin() else {
+            core::hint::spin_loop();
+            continue;
+        };
+        let owns_any = SERVICE_ENDPOINT_OWNERS
+            .iter()
+            .any(|owner| owner.load(Ordering::Acquire) == process_id);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if SERVICE_PUBLICATION_SEQ.read_validate(seq) {
+            if !owns_any {
+                needs_lock = false;
+            }
+            break;
+        }
+    }
+    if !needs_lock {
+        return;
+    }
+
     let mut revoked_services = [0_u64; MAX_SERVICE_ENDPOINTS];
     let mut revoked_epochs = [0_u64; MAX_SERVICE_ENDPOINTS];
     let mut revoked_count = 0usize;
     let registry_mutation = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
-    let pub_seq_guard = SERVICE_PUBLICATION_SEQ.begin();
-    {
-        let mut grants = SERVICE_CALL_GRANTS.lock();
-        clear_service_call_grants(grants.as_mut_slice(), process_id);
-    }
-    forget_cached_service_grants(process_id);
     // ORDERING: the registry mutation lock serializes writers; Acquire pairs with
-    // the Release owner store made at registration.
+    // the Release owner store made at registration. Only open the seqlock write
+    // window when this process actually owns a slot.
+    let owns_any = SERVICE_ENDPOINT_OWNERS
+        .iter()
+        .any(|owner| owner.load(Ordering::Acquire) == process_id);
+    if !owns_any {
+        return;
+    }
+    let pub_seq_guard = SERVICE_PUBLICATION_SEQ.begin();
     if SERVICE_ENDPOINT_OWNERS[linux_abi::IPC_SERVICE_LINUX_SYSCALLD as usize]
         .load(Ordering::Acquire)
         == process_id
@@ -573,6 +654,26 @@ fn service_exit_requires_input_policy_withdrawal(service_id: u64) -> bool {
 
 pub(super) fn current_process_service_capability_snapshot() -> Option<(u64, u64)> {
     let process_id = multitask::current_user_process_id()?;
+    for _ in 0..SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS {
+        let Some(seq) = SERVICE_PUBLICATION_SEQ.read_begin() else {
+            core::hint::spin_loop();
+            continue;
+        };
+        let mut capabilities = 0_u64;
+        for index in 0..MAX_SERVICE_ENDPOINTS {
+            // ORDERING: Acquire pairs with Release stores in PublicationWords::{commit,clear};
+            // PublicationSeq::read_validate rejects any interleaved publish/revoke.
+            if SERVICE_ENDPOINTS[index].load(Ordering::Acquire) != 0
+                && SERVICE_ENDPOINT_OWNERS[index].load(Ordering::Acquire) == process_id
+            {
+                capabilities |= SERVICE_ENDPOINT_CAPS[index].load(Ordering::Acquire);
+            }
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        if SERVICE_PUBLICATION_SEQ.read_validate(seq) {
+            return Some((process_id, capabilities));
+        }
+    }
     let _registry = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     let capabilities = SERVICE_ENDPOINTS
         .iter()
@@ -652,7 +753,7 @@ pub(crate) fn published_service_endpoint_owner_and_epoch(service_id: u64) -> Opt
     service_publication(service_id).map(|(_, owner, epoch)| (owner, epoch))
 }
 
-fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
+pub(super) fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
     let index = service_index(service_id)?;
     if let Some(raw) = service_publication_words(index)
         .read_stable(SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS)
@@ -663,9 +764,61 @@ fn service_publication(service_id: u64) -> Option<(u64, u64, u64)> {
     with_service_publication(service_id, |current| current)
 }
 
+static INPUT_READINESS_SEQ: AtomicU64 = AtomicU64::new(0);
+static INPUT_READINESS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static INPUT_READINESS_REV: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static INPUT_READINESS_READY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn publish_input_readiness_snapshot(levels: &input_readiness::InputReadiness, epoch: u64) {
+    let seq = INPUT_READINESS_SEQ.load(Ordering::Relaxed);
+    INPUT_READINESS_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    INPUT_READINESS_EPOCH.store(epoch, Ordering::Relaxed);
+    for index in 0..2 {
+        let (ready, revision) = levels
+            .level(epoch, index)
+            .map_or((0, 0), |lvl| (u64::from(lvl.ready), lvl.revision));
+        INPUT_READINESS_READY[index].store(ready, Ordering::Relaxed);
+        INPUT_READINESS_REV[index].store(revision, Ordering::Relaxed);
+    }
+    INPUT_READINESS_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+}
+
 /// Read the level and its broker revision from the same publication as the
-/// endpoint epoch. A live provider starts empty; an absent one is revoked.
+/// endpoint epoch. Uses the seqlock snapshot so polling never contends with
+/// the global service registry mutation lock.
 pub(super) fn input_readiness_level(index: usize, expected_epoch: Option<u64>) -> LinuxResult<(bool, u64)> {
+    if index < 2 {
+        let inputd = linux_abi::IPC_SERVICE_INPUTD as usize;
+        for _ in 0..SERVICE_ENDPOINT_STABLE_READ_ATTEMPTS {
+            let Some(pub_seq) = SERVICE_PUBLICATION_SEQ.read_begin() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            let before = INPUT_READINESS_SEQ.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let snap_epoch = INPUT_READINESS_EPOCH.load(Ordering::Relaxed);
+            let ready = INPUT_READINESS_READY[index].load(Ordering::Relaxed);
+            let revision = INPUT_READINESS_REV[index].load(Ordering::Relaxed);
+            let endpoint = SERVICE_ENDPOINTS[inputd].load(Ordering::Acquire);
+            let live_epoch = SERVICE_ENDPOINT_EPOCHS[inputd].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if INPUT_READINESS_SEQ.load(Ordering::Relaxed) != before
+                || !SERVICE_PUBLICATION_SEQ.read_validate(pub_seq)
+            {
+                continue;
+            }
+            if endpoint == 0 || expected_epoch.is_some_and(|expected| expected != live_epoch) {
+                return Err(LINUX_ENODEV);
+            }
+            if snap_epoch == 0 || snap_epoch != live_epoch || revision == 0 {
+                return Err(LINUX_EIO);
+            }
+            return Ok((ready != 0, revision));
+        }
+    }
     let levels = SERVICE_ENDPOINT_REGISTRY_MUTATION.lock();
     let inputd = linux_abi::IPC_SERVICE_INPUTD as usize;
     let epoch = SERVICE_ENDPOINT_EPOCHS[inputd].load(Ordering::Relaxed);
@@ -694,7 +847,11 @@ pub(super) fn publish_input_readiness(
         return Err(LINUX_EPERM);
     }
     let epoch = SERVICE_ENDPOINT_EPOCHS[inputd].load(Ordering::Relaxed);
-    Ok(levels.publish(epoch, index, generation, ready))
+    let result = levels.publish(epoch, index, generation, ready);
+    if result.is_some() {
+        publish_input_readiness_snapshot(&levels, epoch);
+    }
+    Ok(result)
 }
 
 /// Lets a bounded, non-sleeping transport leaf commit against the exact
@@ -900,6 +1057,7 @@ pub(super) fn register_service_endpoint_publication(service_id: u64, endpoint: u
     let epoch = advance_service_endpoint_epoch(index)?;
     if service_id == linux_abi::IPC_SERVICE_INPUTD {
         registry_mutation.activate(epoch);
+        publish_input_readiness_snapshot(&registry_mutation, epoch);
     }
     if service_id == linux_abi::IPC_SERVICE_ROOTD && sealed_rootd_owner == 0 {
         // ORDERING: Release seals the rootd identity; later Acquire loads see it.

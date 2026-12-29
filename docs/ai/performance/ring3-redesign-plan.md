@@ -2,8 +2,7 @@
 
 Status: **Phase 0 (inventory part), Phase 1 and the vfsd→storaged part of Phase 2
 are implemented; the rest of Phase 0 and 2 and Phases K, 3 to 8 and R are proposal.** See [Phase 0 and 1 status](#phase-0-and-1-status). Static reading of
-the tree at `a225cf8a` plus its uncommitted changes, and public design references. It
-extends [the structure audit](ring3-structure-audit.md) (per-service defects)
+the tree at `a225cf8a` plus its uncommitted changes, and public design references. It extends the earlier `a225cf8a` structure audit (`ring3-structure-audit.md`, removed 2026-12-29; see git history)
 and [the IPC audit](ring3-ipc-audit.md) (what is connected). Owner rules stay in
 the [service concurrency contract](../service-concurrency-contract.md) and
 [timeout recovery](../timeout-recovery.md); this file only says how to make the

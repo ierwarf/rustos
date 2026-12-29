@@ -39,7 +39,8 @@ use super::super::kernel_vfs::{self, AT_FDCWD, MetaLookupOutcome, MknodOutcome};
 use kernel_vfs::types::{VfsIdentity, VfsMeta, VfsNodeKind, W_OK, makedev};
 use super::local_fd::wait_local_wouldblock;
 use super::vfs_meta::{
-    UserCopyMode, iovec_payload_total_len, read_current_iovecs_with_mode,
+    UserCopyMode, copy_iovec_prefix_with_mode, iovec_payload_total_len,
+    read_current_iovecs_inline_with_mode,
     read_iovec_prefix_with_mode, write_iovec_payload_with_mode, write_msghdr_name,
     write_sockaddr_payload_with_mode, write_sockopt_payload,
 };
@@ -1446,6 +1447,30 @@ pub(in crate::user::syscall::linux) fn try_recvfrom(
     })()))
 }
 
+fn with_iovec_send_slice<R>(
+    iovs: &[linux_abi::LinuxIovec],
+    total_len: usize,
+    f: impl FnOnce(&[u8]) -> Result<R, i64>,
+) -> Result<R, i64> {
+    const SMALL: usize = 256;
+    const STACK: usize = 4096;
+    if total_len == 0 {
+        return f(&[]);
+    }
+    if total_len <= SMALL {
+        let mut small = [0_u8; SMALL];
+        copy_iovec_prefix_with_mode(iovs, &mut small[..total_len], UserCopyMode::Pointer)?;
+        return f(&small[..total_len]);
+    }
+    if total_len <= STACK {
+        let mut stack = [0_u8; STACK];
+        copy_iovec_prefix_with_mode(iovs, &mut stack[..total_len], UserCopyMode::Pointer)?;
+        return f(&stack[..total_len]);
+    }
+    let payload = read_iovec_prefix_with_mode(iovs, total_len, UserCopyMode::Pointer)?;
+    f(&payload)
+}
+
 pub(in crate::user::syscall::linux) fn try_sendmsg(
     fd: u64,
     msg_ptr: u64,
@@ -1454,33 +1479,37 @@ pub(in crate::user::syscall::linux) fn try_sendmsg(
     let sock = pin_unix_socket(fd)?;
     Some(linux_result((|| {
         let hdr: linux_abi::LinuxMsghdr = read_user_struct(msg_ptr)?;
-        let iovs =
-            read_current_iovecs_with_mode(hdr.msg_iov, hdr.msg_iovlen, UserCopyMode::Pointer)?;
+        let iovs = read_current_iovecs_inline_with_mode(
+            hdr.msg_iov,
+            hdr.msg_iovlen,
+            UserCopyMode::Pointer,
+        )?;
         let total_len = iovec_payload_total_len(&iovs)?;
         if total_len > MAX_UNIX_IO_BYTES {
             return Err(LINUX_EMSGSIZE);
         }
-        let payload = read_iovec_prefix_with_mode(&iovs, total_len, UserCopyMode::Pointer)?;
-        let control_len = usize::try_from(hdr.msg_controllen).map_err(|_| LINUX_EINVAL)?;
-        let caller_creds = current_credentials();
-        let (rights, creds) = parse_send_control(hdr.msg_control, control_len, caller_creds)?;
-        let mut rights = PassedHandlesGuard(rights);
-        let target_key = if hdr.msg_name != 0 && hdr.msg_namelen != 0 {
-            Some(resolve_target_key(
-                hdr.msg_name,
-                u64::from(hdr.msg_namelen),
-            )?)
-        } else {
-            None
-        };
-        let sent = send_core_bytes(
-            &sock.0,
-            &payload,
-            rights.take(),
-            creds,
-            flags,
-            target_key.as_ref(),
-        )?;
+        let sent = with_iovec_send_slice(&iovs, total_len, |payload| {
+            let control_len = usize::try_from(hdr.msg_controllen).map_err(|_| LINUX_EINVAL)?;
+            let caller_creds = current_credentials();
+            let (rights, creds) = parse_send_control(hdr.msg_control, control_len, caller_creds)?;
+            let mut rights = PassedHandlesGuard(rights);
+            let target_key = if hdr.msg_name != 0 && hdr.msg_namelen != 0 {
+                Some(resolve_target_key(
+                    hdr.msg_name,
+                    u64::from(hdr.msg_namelen),
+                )?)
+            } else {
+                None
+            };
+            send_core_bytes(
+                &sock.0,
+                payload,
+                rights.take(),
+                creds,
+                flags,
+                target_key.as_ref(),
+            )
+        })?;
         Ok(sent as u64)
     })()))
 }
@@ -1503,8 +1532,11 @@ pub(in crate::user::syscall::linux) fn try_recvmsg_until(
     Some(linux_result((|| {
         let mut hdr: linux_abi::LinuxMsghdr = read_user_struct(msg_ptr)?;
         validate_user_write_struct::<linux_abi::LinuxMsghdr>(msg_ptr)?;
-        let iovs =
-            read_current_iovecs_with_mode(hdr.msg_iov, hdr.msg_iovlen, UserCopyMode::Pointer)?;
+        let iovs = read_current_iovecs_inline_with_mode(
+            hdr.msg_iov,
+            hdr.msg_iovlen,
+            UserCopyMode::Pointer,
+        )?;
         let total_cap = iovec_payload_total_len(&iovs)?.min(MAX_UNIX_IO_BYTES);
         let control_cap = usize::try_from(hdr.msg_controllen).map_err(|_| LINUX_EINVAL)?;
 

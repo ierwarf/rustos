@@ -80,6 +80,8 @@ const _: () = assert!(core::mem::offset_of!(KcovBufferView, mode) == 16);
 #[unsafe(no_mangle)]
 pub static KCOV_GLOBAL_ENABLED: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
+pub static KCOV_ACTIVE_CMP_COUNT: AtomicU32 = AtomicU32::new(0);
+#[unsafe(no_mangle)]
 pub static KCOV_CPU_TOKEN_READY: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
 pub static KCOV_TEXT_SLIDE: AtomicU64 = AtomicU64::new(0);
@@ -531,6 +533,24 @@ pub fn note_disabled() {
     KCOV_GLOBAL_ENABLED.fetch_sub(1, Ordering::Release);
 }
 
+#[inline]
+pub fn note_cmp_enabled() {
+    // ORDERING: Release publishes active `KCOV_TRACE_CMP` count after view publication.
+    KCOV_ACTIVE_CMP_COUNT.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub fn note_cmp_disabled() {
+    // ORDERING: Release updates active `KCOV_TRACE_CMP` count after view deactivation.
+    KCOV_ACTIVE_CMP_COUNT.fetch_sub(1, Ordering::Release);
+}
+
+#[inline]
+pub fn has_active_cmp() -> bool {
+    // ORDERING: Relaxed hint surfaced to Ring 3 services on `SYS_RUSTOS_KCOV_SUBMIT`.
+    KCOV_ACTIVE_CMP_COUNT.load(Ordering::Relaxed) != 0
+}
+
 /// Removes `view` from every CPU slot and waits until no CPU is currently
 /// executing inside `__sanitizer_cov_trace_pc` for that slot.
 ///
@@ -627,4 +647,166 @@ unsafe fn append_ring3_pc_batch_masked(view: *mut KcovBufferView, pcs: &[u64]) -
         unsafe { core::ptr::write_volatile(page0, count) };
     }
     written
+}
+
+/// Appends a bounded batch of Ring 3 comparison records (`[type, arg1, arg2, pc]`)
+/// into `view` (must be in `KCOV_MODE_TRACE_CMP`). Bit 31 is forced on every PC
+/// so Ring 3 services can never spoof Ring 0 kernel PCs. Returns the number of
+/// 4-word comparison records appended.
+///
+/// # Safety
+/// Caller must keep `view` and its backing `MemfdHandle` frames alive and
+/// pinned for the duration of this call.
+pub unsafe fn append_ring3_cmp_batch(view: *mut KcovBufferView, words: &[u64]) -> usize {
+    if view.is_null() || words.len() < 4 {
+        return 0;
+    }
+    #[cfg(not(test))]
+    let _guard = x86_64::instructions::interrupts::without_interrupts(|| {
+        // SAFETY: caller pins `view` and interrupts are masked on this CPU.
+        unsafe { append_ring3_cmp_batch_masked(view, words) }
+    });
+    #[cfg(test)]
+    let _guard = unsafe { append_ring3_cmp_batch_masked(view, words) };
+    _guard
+}
+
+unsafe fn append_ring3_cmp_batch_masked(view: *mut KcovBufferView, words: &[u64]) -> usize {
+    let view_ref = unsafe { &*view };
+    if view_ref.mode.load(Ordering::Acquire) != KCOV_MODE_TRACE_CMP {
+        return 0;
+    }
+    let pages_ptr = view_ref.pages_ptr;
+    let max_entries = view_ref.max_entries;
+    if pages_ptr.is_null() || max_entries < 5 {
+        return 0;
+    }
+    let max_comps = (max_entries - 1) >> 2;
+    let page0 = unsafe { *pages_ptr } as *mut u64;
+    if page0.is_null() {
+        return 0;
+    }
+    let mut written = 0usize;
+    let mut count = unsafe { core::ptr::read_volatile(page0) };
+    for rec in words.chunks_exact(4) {
+        if count >= max_comps {
+            break;
+        }
+        let cmp_type = rec[0];
+        if cmp_type > 7 {
+            continue;
+        }
+        let Some(base) = count.checked_mul(4).and_then(|v| v.checked_add(1)) else {
+            break;
+        };
+        let Some(last) = base.checked_add(3) else {
+            break;
+        };
+        if last >= max_entries {
+            break;
+        }
+        let p0 = unsafe { *pages_ptr.add((base >> 9) as usize) } as *mut u64;
+        let p3 = unsafe { *pages_ptr.add((last >> 9) as usize) } as *mut u64;
+        if p0.is_null() || p3.is_null() {
+            break;
+        }
+        // Force bit 31 so Ring 3 PCs stay strictly disjoint from Ring 0 text.
+        let record = [cmp_type, rec[1], rec[2], rec[3] | 0x8000_0000];
+        let mut all_written = true;
+        for (offset, value) in record.into_iter().enumerate() {
+            let idx = base + offset as u64;
+            let page = unsafe { *pages_ptr.add((idx >> 9) as usize) } as *mut u64;
+            if page.is_null() {
+                all_written = false;
+                break;
+            }
+            unsafe { core::ptr::write_volatile(page.add((idx & 511) as usize), value) };
+        }
+        if !all_written {
+            break;
+        }
+        count += 1;
+        written += 1;
+    }
+    if written != 0 {
+        unsafe { core::ptr::write_volatile(page0, count) };
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn ring3_pc_batch_forces_bit31_and_crosses_pages() {
+        let mut p0 = vec![0u64; 512];
+        let mut p1 = vec![0u64; 512];
+        // Pre-fill near the end of page 0 so the batch spans page 0 -> page 1.
+        p0[0] = 510;
+        let pages = [p0.as_mut_ptr() as u64, p1.as_mut_ptr() as u64];
+        let mut view = KcovBufferView {
+            pages_ptr: pages.as_ptr(),
+            max_entries: 1024,
+            mode: AtomicU64::new(KCOV_MODE_TRACE_PC),
+        };
+        let pcs = [0x1234, 0x8100_0050, 0x2000];
+        let written = unsafe { append_ring3_pc_batch(&mut view, &pcs) };
+        assert_eq!(written, 3);
+        assert_eq!(p0[0], 513);
+        assert_eq!(p0[511], 0x8000_1234);
+        assert_eq!(p1[0], 0x8100_0050);
+        assert_eq!(p1[1], 0x8000_2000);
+    }
+
+    #[test]
+    fn ring3_cmp_batch_validates_mode_types_bounds_and_forces_bit31() {
+        let mut p0 = vec![0u64; 512];
+        let mut p1 = vec![0u64; 512];
+        // Record 127 occupies slots 509..=512 (spanning page 0 -> page 1).
+        p0[0] = 127;
+        let pages = [p0.as_mut_ptr() as u64, p1.as_mut_ptr() as u64];
+        let mut view = KcovBufferView {
+            pages_ptr: pages.as_ptr(),
+            max_entries: 1024,
+            mode: AtomicU64::new(KCOV_MODE_TRACE_PC),
+        };
+        let words = [
+            5, 0xdead, 0xbeef, 0x0100_0040, // valid const_cmp4, crosses page boundary
+            9, 1, 2, 0x0100_0044, // invalid cmp_type (> 7), skipped
+            6, 11, 22, 0x8200_0088, // valid cmp8, bit 31 already set
+            7, 33, // truncated tail (< 4 words), ignored
+        ];
+        // Wrong mode rejects all writes.
+        assert_eq!(unsafe { append_ring3_cmp_batch(&mut view, &words) }, 0);
+        assert_eq!(p0[0], 127);
+
+        view.mode.store(KCOV_MODE_TRACE_CMP, Ordering::Release);
+        let written = unsafe { append_ring3_cmp_batch(&mut view, &words) };
+        assert_eq!(written, 2);
+        assert_eq!(p0[0], 129);
+        assert_eq!(p0[509], 5);
+        assert_eq!(p0[510], 0xdead);
+        assert_eq!(p0[511], 0xbeef);
+        assert_eq!(p1[0], 0x8100_0040);
+        assert_eq!(p1[1], 6);
+        assert_eq!(p1[2], 11);
+        assert_eq!(p1[3], 22);
+        assert_eq!(p1[4], 0x8200_0088);
+
+        // Corrupt/overflowing user count in page 0 must stop safely.
+        p0[0] = u64::MAX;
+        assert_eq!(unsafe { append_ring3_cmp_batch(&mut view, &words[..4]) }, 0);
+    }
+
+    #[test]
+    fn cmp_active_counter_tracks_enable_and_disable() {
+        let before = KCOV_ACTIVE_CMP_COUNT.load(Ordering::Acquire);
+        note_cmp_enabled();
+        assert!(has_active_cmp());
+        assert_eq!(KCOV_ACTIVE_CMP_COUNT.load(Ordering::Acquire), before + 1);
+        note_cmp_disabled();
+        assert_eq!(KCOV_ACTIVE_CMP_COUNT.load(Ordering::Acquire), before);
+    }
 }

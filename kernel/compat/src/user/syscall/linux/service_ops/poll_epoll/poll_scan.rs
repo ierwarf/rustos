@@ -40,6 +40,47 @@ pub fn syscall_linux_poll(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> u64 {
     linux_result(poll_fds_timeout(fds_ptr, nfds, timeout_ms == 0, deadline_at))
 }
 
+/// Evaluates/waits on kernel file descriptors using the exact same batched
+/// waitset/readiness machinery as Linux `poll(2)`. Returns one `revents` mask
+/// per input entry (all zeroes on timeout).
+pub(in crate::user::syscall) fn poll_kernel_fds_each(
+    queries: &[(i32, u32)],
+    timeout_ms: Option<u64>,
+    mut on_ready: impl FnMut(usize, u32),
+) -> LinuxResult<()> {
+    if queries.len() > MAX_POLL_FDS {
+        return Err(LINUX_EINVAL);
+    }
+    if queries.is_empty() {
+        return Ok(());
+    }
+    let mut input = alloc::vec![0_u8; queries.len() * POLLFD_SIZE];
+    for (idx, &(fd, events)) in queries.iter().enumerate() {
+        let base = idx * POLLFD_SIZE;
+        input[base..base + 4].copy_from_slice(&fd.to_le_bytes());
+        input[base + 4..base + 6].copy_from_slice(&(events as u16).to_le_bytes());
+    }
+    let immediate = timeout_ms == Some(0);
+    let deadline_at = timeout_ms.map(deadline_from_ms);
+    let mut scan = PollScan::default();
+    scan.reserve_entries(queries.len())?;
+    let ready = wait_until_poll_ready(immediate, deadline_at, || {
+        collect_poll_readiness(&input, deadline_at, !immediate, &mut scan)
+    });
+    match ready {
+        Ok(0) => Ok(()),
+        Ok(_) => {
+            for (idx, entry) in scan.entries.iter().enumerate() {
+                if entry.revents != 0 {
+                    on_ready(idx, entry.revents);
+                }
+            }
+            Ok(())
+        }
+        Err(errno) => Err(errno),
+    }
+}
+
 fn poll_fds_timeout(
     fds_ptr: u64, nfds: u64, immediate: bool, deadline_at: Option<Deadline>,
 ) -> LinuxResult<u64> {
@@ -295,17 +336,97 @@ enum PollRoute {
     VfsKeyed { remote_id: u64 },
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PollEntry {
     pub(super) fd: i32,
     pub(super) events: u32,
     pub(super) revents: u32,
 }
 
+const INLINE_POLL_ENTRIES: usize = 32;
+
+pub(super) enum PollEntries {
+    Inline {
+        items: [PollEntry; INLINE_POLL_ENTRIES],
+        len: usize,
+    },
+    Heap(Vec<PollEntry>),
+}
+
+impl Default for PollEntries {
+    fn default() -> Self {
+        Self::Inline {
+            items: [PollEntry { fd: 0, events: 0, revents: 0 }; INLINE_POLL_ENTRIES],
+            len: 0,
+        }
+    }
+}
+
+impl core::ops::Deref for PollEntries {
+    type Target = [PollEntry];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+}
+
+impl core::ops::DerefMut for PollEntries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Inline { items, len } => &mut items[..*len],
+            Self::Heap(items) => items.as_mut_slice(),
+        }
+    }
+}
+
+impl PollEntries {
+    fn reserve_exact(&mut self, count: usize) -> LinuxResult<()> {
+        if count <= INLINE_POLL_ENTRIES {
+            return Ok(());
+        }
+        match self {
+            Self::Inline { .. } => {
+                let mut vec = Vec::new();
+                vec.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)?;
+                *self = Self::Heap(vec);
+                Ok(())
+            }
+            Self::Heap(vec) => vec.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(vec) => vec.clear(),
+        }
+    }
+
+    fn push(&mut self, entry: PollEntry) {
+        match self {
+            Self::Inline { items, len } if *len < INLINE_POLL_ENTRIES => {
+                items[*len] = entry;
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut vec = Vec::with_capacity((*len + 1).max(INLINE_POLL_ENTRIES * 2));
+                vec.extend_from_slice(&items[..*len]);
+                vec.push(entry);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(entry),
+        }
+    }
+}
+
 /// Per-syscall scratch; clearing the scan drops previous routing, while the
 /// allocations and the independently frozen request can be reused on wake.
 #[derive(Default)]
 pub(super) struct PollScan {
-    pub(super) entries: Vec<PollEntry>,
+    pub(super) entries: PollEntries,
     netd_slots: Vec<usize>,
     netd_queries: Vec<(u64, u32)>,
     vfs_slots: Vec<usize>,
@@ -315,7 +436,7 @@ pub(super) struct PollScan {
 
 impl PollScan {
     pub(super) fn reserve_entries(&mut self, count: usize) -> LinuxResult<()> {
-        self.entries.try_reserve_exact(count).map_err(|_| LINUX_ENOMEM)
+        self.entries.reserve_exact(count)
     }
 
     pub(super) fn clear(&mut self) {

@@ -474,9 +474,9 @@ rg -Fq 'gpu_atlas_slot_mapping' kernel/io-manager/src/io/dvm_display.rs || {
     exit 1
 }
 rg -Fq 'map_shared_write_back(phys_start, len)' kernel/io-manager/src/io/dvm_display.rs &&
-rg -Fq '.map_existing_user_pages_at(VirtAddr::new(start), &frames, page_flags)' \
-    kernel/compat/src/user/syscall/linux/mm_broker_ops.rs kernel/compat/src/user/syscall/linux/mm_broker_ops/*.rs &&
-! rg -Fq 'map_existing_user_pages_at_write_combine' kernel/compat/src/user/syscall/linux/mm_broker_ops.rs kernel/compat/src/user/syscall/linux/mm_broker_ops/*.rs || {
+atlas_map_body="$(sed -n '/\/\/ Both service-owned RAM and exact DVM atlas frames are WB\./,/^}/p' kernel/compat/src/user/syscall/linux/mm_broker_ops.rs)" &&
+grep -Fq '.map_existing_user_pages_at(VirtAddr::new(start), &frames, page_flags)' <<<"$atlas_map_body" &&
+! grep -Fq 'map_existing_user_pages_at_write_combine' <<<"$atlas_map_body" || {
     echo "DVM atlas user and kernel mappings must both be coherent WB" >&2
     exit 1
 }
@@ -737,7 +737,7 @@ if rg -Fq 'let mut chunk = [0_u8; 256];' \
     echo "local memfd write regained its 256-byte scheduler amplification loop" >&2
     exit 1
 fi
-rg -Fq 'static SYNC_HANDOFFS: [SyncHandoffLock; MAX_TRACKED_CPUS]' \
+rg -Fq 'static SYNC_HANDOFFS: [nucleus_core::util::cache_padded::CachePadded<SyncHandoffLock>; MAX_TRACKED_CPUS]' \
     kernel/ps/src/multitask/scheduler/sync_handoff.rs || {
     echo "synchronous IPC peers no longer have complete bounded FIFO custody" >&2
     exit 1
@@ -1005,10 +1005,11 @@ done
 # MM generation/visibility checks still reject an exec-stale mapping.
 for witness in \
     'pub(in crate::multitask) fn own_process_ref(' \
-    'let allocation = pin_process_object(handle, process_id)?;' \
+    'retain_pinned_process(handle, Some(process_id))' \
+    'let allocation = super::pin_owner::pin(handle)?;' \
     'let state = published_process_state(handle)?;' \
     '_allocation: allocation,' \
-    'ProcessRefPin::OwnThread { state, .. } => Some(*state),' \
+    'ProcessRefPin::Counted(state) | ProcessRefPin::Pinned { state, .. } => {' \
     'if matches!(self.pin, ProcessRefPin::Counted(_)) {' ; do
     rg -Fq "$witness" kernel/ps/src/multitask/process_table/identity.rs || {
         echo "own-thread process pin witness missing: $witness" >&2

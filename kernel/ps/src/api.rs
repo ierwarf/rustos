@@ -148,6 +148,7 @@ pub use crate::user::kcov::{
     attach_proxy_for_ipc as attach_proxy_kcov_for_ipc,
     detach_current_task as detach_current_kcov,
     detach_proxy_current_task as detach_proxy_kcov_current_task,
+    has_active_cmp as has_active_kcov_cmp,
     submit_user_trace as submit_user_kcov_trace,
 };
 pub use crate::user::memfd::{MemfdError, MemfdHandle, MemfdMappingHold, ProcSnapshotInfo};
@@ -217,7 +218,7 @@ pub use crate::multitask::{
 pub use crate::multitask::{
     job_admits_process, job_collect_members, job_create_child, job_create_application_realm,
     job_create_strict_child,
-    job_exec_memory_policy, job_info, job_is_within,
+    job_exec_memory_policy, job_info, job_is_within, job_state,
     job_kill_begin, job_set_limits, JobLimits, LimitMask, LIMIT_UNSET,
     job_drain_killing_pids, job_events_info, job_set_critical, job_wait_events, JobEventsInfo,
     job_session_info, job_set_session_limit, job_charge_client_session,
@@ -573,6 +574,7 @@ pub mod wait {
     }
 }
 
+pub use crate::multitask::active_task_count;
 pub use crate::user::sysops::{drain_user_copy_profile, force_drain_user_copy_profile};
 
 pub use boot::{is_initialized, service_deferred_work, start, start_secondary_cpu};

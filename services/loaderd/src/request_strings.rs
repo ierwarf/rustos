@@ -135,4 +135,27 @@ mod tests {
         assert_eq!(raw.iter().next().unwrap().to_bytes(), b"\xff");
         assert_eq!(raw.utf8(), Err(EINVAL));
     }
+
+    #[test]
+    fn fuzz_request_strings_never_panics_on_corrupt_inputs() {
+        let mut rng = 0xd1b5_4a32_d192_ed03u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut buf = [0u8; 64];
+        for _ in 0..2048 {
+            for b in &mut buf {
+                *b = if next() % 5 == 0 { 0 } else { next() as u8 };
+            }
+            let len = (next() as usize) % (buf.len() + 8);
+            let count = (next() as usize) % 12;
+            if let Ok(parsed) = RequestStrings::parse(&buf, len, count) {
+                assert_eq!(parsed.iter().count(), count);
+                let _ = parsed.utf8();
+            }
+        }
+    }
 }

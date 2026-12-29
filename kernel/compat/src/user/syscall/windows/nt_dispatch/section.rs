@@ -71,6 +71,13 @@ pub(super) fn nt_create_section(frame: &SyscallFrame) -> u64 {
             Ok(d) => Some(d),
             Err(errno) => return linux_errno_to_ntstatus(errno),
         }
+    } else if (alloc_attrs & SEC_RESERVE) == 0 && !is_image {
+        // Back unnamed committed pagefile sections with a real memfd so
+        // multiple views (and duplicated handles) alias the same pages.
+        match fs_object::create_anonymous_section_memfd(size) {
+            Ok(fd) => Some(fd),
+            Err(status) => return status,
+        }
     } else {
         None
     };

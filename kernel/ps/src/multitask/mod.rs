@@ -46,6 +46,7 @@ pub use process_state_lock::{SleepGuard, SleepLock};
 mod process_state_wait;
 mod process_state_word;
 mod process_table;
+pub use task_table::active_task_count;
 mod reschedule_observation;
 mod request_word;
 mod retirement;
@@ -169,7 +170,7 @@ pub use self::process_table::{
 pub use self::process_table::jobs::{
     job_admits_process, job_collect_members, job_create_child, job_create_application_realm,
     job_create_strict_child,
-    job_exec_memory_policy, job_info, job_is_within,
+    job_exec_memory_policy, job_info, job_is_within, job_state,
     job_kill_begin, job_set_limits, JobLimits, LimitMask, LIMIT_UNSET,
     job_drain_killing_pids, job_events_info, job_set_critical, job_wait_events, JobEventsInfo,
     job_policy_allows, job_policy_check_shadow, job_policy_info, job_policy_info_for_process,

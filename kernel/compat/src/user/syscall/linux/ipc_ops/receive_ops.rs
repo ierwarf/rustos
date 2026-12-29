@@ -382,6 +382,9 @@ pub(in crate::user::syscall::linux) fn recv_with_sender_blocking_prepared_inner<
         deferred_fast_reply = Some(fast_reply::DeferredFastReply::new(reply, completion));
     }
 
+    #[cfg(rustos_kcov)]
+    kernel_ps::api::detach_proxy_kcov_current_task();
+
     let mut yielded = false;
     let take_mark = server_phase_mark();
     loop {
@@ -427,13 +430,16 @@ pub(in crate::user::syscall::linux) fn recv_with_sender_blocking_prepared_inner<
         match received {
             Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Fast(received)) => {
                 note_fast_ipc(IpcFastCounter::ReceiverTaken);
-                #[cfg(rustos_kcov)]
-                kernel_ps::api::attach_proxy_kcov_for_ipc(received.caller_task_id, task_id);
+                let caller_task_id = received.caller_task_id;
                 let write_mark = charge_server_phase(IpcServerPhase::RecvTake, take_mark);
                 let result = destination
                     .write_fast(received)
                     .map_err(|errno| (errno, yielded));
                 let _ = charge_server_phase(IpcServerPhase::RecvWrite, write_mark);
+                if result.is_ok() {
+                    #[cfg(rustos_kcov)]
+                    kernel_ps::api::attach_proxy_kcov_for_ipc(caller_task_id, task_id);
+                }
                 return result.map(|received| (received, yielded));
             }
             Ok(kernel_ipc_runtime::api::endpoint::EndpointReceivePayload::Queued((
@@ -448,6 +454,8 @@ pub(in crate::user::syscall::linux) fn recv_with_sender_blocking_prepared_inner<
                     return Err((errno, yielded));
                 }
                 let _ = charge_server_phase(IpcServerPhase::RecvWrite, write_mark);
+                #[cfg(rustos_kcov)]
+                kernel_ps::api::attach_proxy_kcov_for_ipc(caller_task_id, task_id);
                 let _ = multitask::inherit_ipc_priority(reply.raw(), caller_task_id, task_id);
                 return Ok((request.len(), yielded));
             }
@@ -795,18 +803,24 @@ fn recv_endpoint_once_inner(
         sender,
         None,
     );
+    #[cfg(rustos_kcov)]
+    kernel_ps::api::detach_proxy_kcov_current_task();
     match kernel_ipc_runtime::api::endpoint::receive_or_wait_inline::<
         { kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES },
     >(endpoint, receiver_task_id, request_capacity, 0, false)
     {
         Ok(EndpointReceive::Fast(received)) => {
             note_fast_ipc(IpcFastCounter::ReceiverTaken);
+            let caller_task_id = received.caller_task_id;
+            let len = outputs.write_fast(received)?;
             #[cfg(rustos_kcov)]
-            kernel_ps::api::attach_proxy_kcov_for_ipc(received.caller_task_id, receiver_task_id);
-            outputs.write_fast(received)
+            kernel_ps::api::attach_proxy_kcov_for_ipc(caller_task_id, receiver_task_id);
+            Ok(len)
         }
         Ok(EndpointReceive::Queued((reply, request, _handles, caller_task_id))) => {
             let len = outputs.write_queued(reply, &request, &[], caller_task_id)?;
+            #[cfg(rustos_kcov)]
+            kernel_ps::api::attach_proxy_kcov_for_ipc(caller_task_id, receiver_task_id);
             let _ = multitask::inherit_ipc_priority(reply.raw(), caller_task_id, receiver_task_id);
             Ok(len)
         }

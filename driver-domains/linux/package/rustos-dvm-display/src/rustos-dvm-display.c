@@ -266,8 +266,13 @@ static void relay_log(const char *format, ...) {
     }
     saved_errno = errno;
     if (relay_log_fd == -2) {
-        relay_log_fd = open("/proc/self/fd/2",
-                            O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_APPEND);
+        /* Prefer /dev/kmsg so kernel printk lines cannot interleave mid-line
+         * with userspace readiness markers on /dev/ttyS0. */
+        relay_log_fd = open("/dev/kmsg", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        if (relay_log_fd < 0) {
+            relay_log_fd = open("/proc/self/fd/2",
+                                O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_APPEND);
+        }
     }
     if (relay_log_fd < 0) {
         (void)write(STDERR_FILENO, line, (size_t)length);

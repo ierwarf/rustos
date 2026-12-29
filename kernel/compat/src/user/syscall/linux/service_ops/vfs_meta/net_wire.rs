@@ -497,6 +497,64 @@ pub(super) fn read_current_iovec_payload(iov_ptr: u64, iov_len: u64) -> Result<V
     read_iovec_prefix(&iovecs, total)
 }
 
+const INLINE_IOVEC_COUNT: usize = 16;
+
+pub(in crate::user::syscall::linux::service_ops) enum IovecList {
+    Inline {
+        items: [linux_abi::LinuxIovec; INLINE_IOVEC_COUNT],
+        len: usize,
+    },
+    Heap(Vec<linux_abi::LinuxIovec>),
+}
+
+impl core::ops::Deref for IovecList {
+    type Target = [linux_abi::LinuxIovec];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
+    }
+}
+
+fn decode_iovec_chunk(chunk: &[u8]) -> Result<linux_abi::LinuxIovec, i64> {
+    let iov_base = chunk
+        .get(0..8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(LINUX_EINVAL)?;
+    let iov_len = chunk
+        .get(8..16)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(LINUX_EINVAL)?;
+    Ok(linux_abi::LinuxIovec {
+        iov_base: u64::from_ne_bytes(iov_base),
+        iov_len: u64::from_ne_bytes(iov_len),
+    })
+}
+
+pub(in crate::user::syscall::linux::service_ops) fn copy_iovec_prefix_with_mode(
+    iovecs: &[linux_abi::LinuxIovec],
+    dest: &mut [u8],
+    mode: UserCopyMode,
+) -> Result<(), i64> {
+    let mut written = 0usize;
+    for iov in iovecs {
+        if written == dest.len() {
+            break;
+        }
+        let len = usize::try_from(iov.iov_len)
+            .map_err(|_| LINUX_EINVAL)?
+            .min(dest.len() - written);
+        if len == 0 {
+            continue;
+        }
+        mode.read_bytes(iov.iov_base, &mut dest[written..written + len])?;
+        written += len;
+    }
+    Ok(())
+}
+
 pub(in crate::user::syscall::linux::service_ops) fn read_iovec_prefix_with_mode(
     iovecs: &[linux_abi::LinuxIovec],
     total: usize,
@@ -505,20 +563,8 @@ pub(in crate::user::syscall::linux::service_ops) fn read_iovec_prefix_with_mode(
     let mut bytes = Vec::new();
     if total > 0 {
         bytes.try_reserve_exact(total).map_err(|_| LINUX_ENOMEM)?;
-    }
-    for iov in iovecs {
-        if bytes.len() == total {
-            break;
-        }
-        let len = usize::try_from(iov.iov_len)
-            .map_err(|_| LINUX_EINVAL)?
-            .min(total - bytes.len());
-        if len == 0 {
-            continue;
-        }
-        let start = bytes.len();
-        bytes.resize(start + len, 0);
-        mode.read_bytes(iov.iov_base, &mut bytes[start..])?;
+        bytes.resize(total, 0);
+        copy_iovec_prefix_with_mode(iovecs, &mut bytes, mode)?;
     }
     Ok(bytes)
 }
@@ -527,14 +573,17 @@ fn read_iovec_prefix(iovecs: &[linux_abi::LinuxIovec], total: usize) -> Result<V
     read_iovec_prefix_with_mode(iovecs, total, UserCopyMode::AddressSpace)
 }
 
-pub(in crate::user::syscall::linux::service_ops) fn read_current_iovecs_with_mode(
+pub(in crate::user::syscall::linux::service_ops) fn read_current_iovecs_inline_with_mode(
     iov_ptr: u64,
     iov_len: u64,
     mode: UserCopyMode,
-) -> Result<Vec<linux_abi::LinuxIovec>, i64> {
+) -> Result<IovecList, i64> {
     let iov_len = usize::try_from(iov_len).map_err(|_| LINUX_EINVAL)?;
     if iov_len == 0 {
-        return Ok(Vec::new());
+        return Ok(IovecList::Inline {
+            items: [linux_abi::LinuxIovec { iov_base: 0, iov_len: 0 }; INLINE_IOVEC_COUNT],
+            len: 0,
+        });
     }
     if iov_len > NETD_MAX_IOVEC_COUNT {
         return Err(LINUX_EINVAL);
@@ -545,24 +594,36 @@ pub(in crate::user::syscall::linux::service_ops) fn read_current_iovecs_with_mod
     let byte_len = iov_len
         .checked_mul(size_of::<linux_abi::LinuxIovec>())
         .ok_or(LINUX_EINVAL)?;
+    if iov_len <= INLINE_IOVEC_COUNT {
+        let mut raw = [0_u8; INLINE_IOVEC_COUNT * size_of::<linux_abi::LinuxIovec>()];
+        mode.read_bytes(iov_ptr, &mut raw[..byte_len])?;
+        let mut items = [linux_abi::LinuxIovec { iov_base: 0, iov_len: 0 }; INLINE_IOVEC_COUNT];
+        for (dst, chunk) in items[..iov_len]
+            .iter_mut()
+            .zip(raw[..byte_len].chunks_exact(size_of::<linux_abi::LinuxIovec>()))
+        {
+            *dst = decode_iovec_chunk(chunk)?;
+        }
+        return Ok(IovecList::Inline { items, len: iov_len });
+    }
     let mut raw = alloc::vec![0_u8; byte_len];
     mode.read_bytes(iov_ptr, &mut raw)?;
     let mut iovecs = Vec::with_capacity(iov_len);
     for chunk in raw.chunks_exact(size_of::<linux_abi::LinuxIovec>()) {
-        let iov_base = chunk
-            .get(0..8)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(LINUX_EINVAL)?;
-        let iov_len = chunk
-            .get(8..16)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(LINUX_EINVAL)?;
-        iovecs.push(linux_abi::LinuxIovec {
-            iov_base: u64::from_ne_bytes(iov_base),
-            iov_len: u64::from_ne_bytes(iov_len),
-        });
+        iovecs.push(decode_iovec_chunk(chunk)?);
     }
-    Ok(iovecs)
+    Ok(IovecList::Heap(iovecs))
+}
+
+pub(in crate::user::syscall::linux::service_ops) fn read_current_iovecs_with_mode(
+    iov_ptr: u64,
+    iov_len: u64,
+    mode: UserCopyMode,
+) -> Result<Vec<linux_abi::LinuxIovec>, i64> {
+    match read_current_iovecs_inline_with_mode(iov_ptr, iov_len, mode)? {
+        IovecList::Inline { items, len } => Ok(items[..len].to_vec()),
+        IovecList::Heap(items) => Ok(items),
+    }
 }
 
 pub(in crate::user::syscall::linux::service_ops) fn read_current_iovecs_payload(

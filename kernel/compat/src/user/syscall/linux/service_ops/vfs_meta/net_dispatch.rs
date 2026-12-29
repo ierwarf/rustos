@@ -309,7 +309,7 @@ pub(in crate::user::syscall::linux::service_ops) fn netd_socket_write_bytes(
         super::super::ipc_helpers::deadline::netd_timeout_class(SYSCALL_OFFLOAD_OP_LINUX_SENDTO)
     });
     let mut operation = [0_u8; 16];
-    nucleus_core::util::random::Random::new().fill_bytes(&mut operation);
+    nucleus_core::util::random::fill_bytes(&mut operation);
     let mut request: NetdStagedRequest<512> = new_netd_staged_request(SYSCALL_OFFLOAD_OP_LINUX_SENDTO);
     request.socket_token = snapshot.token();
     request.deadline_ns = netd_deadline_after_class(class, timeout);

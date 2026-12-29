@@ -715,6 +715,9 @@ impl PhysPool {
     }
 
     fn return_frames_to_shards(&self, preferred_home: usize, frames: &[usize]) {
+        if frames.is_empty() {
+            return;
+        }
         let count = self.active_shards();
         if count == 1 {
             let shard = &self.shards[0];
@@ -726,6 +729,15 @@ impl PhysPool {
         let mut mask = 0_u8;
         for &f in frames {
             mask |= 1_u8 << self.shard_index(f);
+        }
+        if mask.is_power_of_two() {
+            let s = mask.trailing_zeros() as usize;
+            let shard = &self.shards[s];
+            let base = shard.start_frame.load(Ordering::Relaxed);
+            shard.with_locked(|state| {
+                state.return_batch_to_central_locked(frames.iter().copied().map(|frame| frame - base));
+            });
+            return;
         }
         for step in 0..count {
             let s = (preferred_home + step) % count;
@@ -1111,6 +1123,7 @@ mod tests {
             let st = &mut states[s];
             st.frame_base = s_start;
             st.geo.frame_count = STEP;
+            // SAFETY: test owns disjoint slices of `used` and `cached` for the test lifetime.
             st.geo.used = BitmapView::from_raw(unsafe { used.as_mut_ptr().add(s_start / BITS_PER_WORD) }, s_words);
             st.geo.cached = BitmapView::from_raw(unsafe { cached.as_mut_ptr().add(s_start / BITS_PER_WORD) }, s_words);
             st.geo.usable_range_count = 1;
@@ -1122,6 +1135,7 @@ mod tests {
             st.geo.cache_high = 64;
             let idx_words = super::super::free_word_index::FreeRunIndex::backing_words(s_words).unwrap();
             let idx_buf = alloc::boxed::Box::leak(alloc::vec![0_u64; idx_words].into_boxed_slice());
+            // SAFETY: leaked zeroed `idx_buf` provides exclusive backing for `s_words` words.
             st.free_words = unsafe { super::super::free_word_index::FreeRunIndex::from_raw(idx_buf.as_mut_ptr(), s_words) };
             st.mark_range_free(0, STEP);
             st.usable_frames = STEP;

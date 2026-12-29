@@ -98,6 +98,14 @@ fn install_memfd_handle(memfd: multitask::MemfdHandle) -> Result<u64, u64> {
     }
 }
 
+pub(super) fn create_anonymous_section_memfd(size: u64) -> Result<u64, u64> {
+    let target_size = usize::try_from(size.max(PAGE_SIZE)).map_err(|_| STATUS_NO_MEMORY)?;
+    let charge_group = multitask::current_user_job_charge_group();
+    let memfd = multitask::MemfdHandle::new(String::from("win32-anon-section"), false, charge_group);
+    memfd.truncate(target_size).map_err(|_| STATUS_NO_MEMORY)?;
+    install_memfd_handle(memfd)
+}
+
 pub(super) fn register_or_open_named_section(
     raw_name: &str,
     size: u64,
@@ -174,6 +182,12 @@ pub(super) fn nt_open_section(frame: &SyscallFrame) -> u64 {
     match handle {
         Some(h) => {
             if write_user_u64(handle_ptr, h) != STATUS_SUCCESS {
+                let _ = multitask::with_current_user_process_state_mut(|_, _, st| {
+                    let secs = &mut st.win32_objects_mut().sections;
+                    if let Some(pos) = secs.iter().position(|s| s.handle == h) {
+                        secs.remove(pos);
+                    }
+                });
                 let _ = vfs_socket::syscall_linux_vfs_close(fd);
                 return STATUS_INVALID_PARAMETER;
             }
@@ -186,27 +200,172 @@ pub(super) fn nt_open_section(frame: &SyscallFrame) -> u64 {
     }
 }
 
+struct NamedPipeEntry {
+    pid: u64,
+    name: String,
+    peer: multitask::PipeHandle,
+}
+
+const MAX_WIN32_NAMED_PIPES: usize = 256;
+
+static WIN32_NAMED_PIPES: TrackedSpinLock<
+    Vec<NamedPipeEntry>,
+    { LockClass::CompatWaitset as u8 },
+> = TrackedSpinLock::new(Vec::new());
+
+const STATUS_OBJECT_NAME_COLLISION: u64 = 0xc000_0035;
+
+pub(super) fn normalize_pipe_path(raw_name: &str) -> Option<String> {
+    let s = raw_name.replace('\\', "/");
+    let lower = s.to_ascii_lowercase();
+    let tail = lower
+        .strip_prefix("/??/pipe/")
+        .or_else(|| lower.strip_prefix("/dosdevices/pipe/"))
+        .or_else(|| lower.strip_prefix("/device/namedpipe/"))
+        .or_else(|| lower.strip_prefix("/pipe/"))?;
+    if tail.is_empty() || tail.len() > 240 {
+        return None;
+    }
+    let mut out = String::with_capacity(6 + tail.len());
+    out.push_str("/pipe/");
+    out.push_str(tail);
+    Some(out)
+}
+
+pub(super) fn forget_process(pid: u64) {
+    let dropped: Vec<multitask::PipeHandle> = {
+        let mut reg = WIN32_NAMED_PIPES.lock();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < reg.len() {
+            if reg[i].pid == pid {
+                out.push(reg.swap_remove(i).peer);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    };
+    for peer in dropped {
+        local_fd::release_pipe(&peer, true);
+    }
+}
+
+pub(super) fn open_pending_named_pipe(
+    pid: u64,
+    pipe_key: &str,
+    handle_ptr: u64,
+    io_status_ptr: u64,
+) -> Option<u64> {
+    let peer = {
+        let mut reg = WIN32_NAMED_PIPES.lock();
+        let idx = reg
+            .iter()
+            .position(|entry| entry.pid == pid && entry.name == pipe_key)?;
+        reg.swap_remove(idx).peer
+    };
+    let fd = match local_fd::kernel_install_pipe_handle(peer, false) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            let status = linux_errno_to_ntstatus(errno);
+            write_io_status(io_status_ptr, status, 0);
+            return Some(status);
+        }
+    };
+    let win_handle = WIN32_FD_HANDLE_BASE + fd;
+    if write_user_u64(handle_ptr, win_handle) != STATUS_SUCCESS {
+        let _ = vfs_socket::syscall_linux_vfs_close(fd);
+        return Some(STATUS_INVALID_PARAMETER);
+    }
+    write_io_status(io_status_ptr, STATUS_SUCCESS, 1);
+    Some(STATUS_SUCCESS)
+}
+
 pub(super) fn nt_create_named_pipe_file(frame: &SyscallFrame) -> u64 {
     let (handle_ptr, desired_access, oa_ptr, io_status_ptr) =
         (frame.r10, frame.rdx as u32, frame.r8, frame.r9);
     if handle_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let _ = oa_ptr;
+    let pipe_key = if oa_ptr != 0 {
+        read_object_attributes_unicode(oa_ptr)
+            .ok()
+            .and_then(|(_, raw_name)| normalize_pipe_path(&raw_name))
+    } else {
+        None
+    };
+    let cur_pid = multitask::current_user_process_id().unwrap_or(0);
     let nonblocking = (desired_access & 0x0010_0000) == 0;
-    let Ok((read_fd, write_fd)) = local_fd::kernel_create_pipe_pair(nonblocking, false) else {
+    let Ok((read_pipe, write_pipe)) = local_fd::kernel_create_pipe_pair_handles(nonblocking) else {
         return STATUS_NO_MEMORY;
     };
     // For Wine's anonymous CreatePipe / named pipe server bootstrap: expose read end by default,
     // or write end if caller requested strictly GENERIC_WRITE without GENERIC_READ.
     let wants_read = (desired_access & 0x8000_0001) != 0 || (desired_access & 0x4000_0002) == 0;
-    let primary_fd = if wants_read { read_fd } else { write_fd };
-    let extra_fd = if wants_read { write_fd } else { read_fd };
-    let _ = vfs_socket::syscall_linux_vfs_close(extra_fd);
+    let (primary_pipe, peer_pipe) = if wants_read {
+        (read_pipe, write_pipe)
+    } else {
+        (write_pipe, read_pipe)
+    };
+
+    let registered_key = if let Some(key) = pipe_key {
+        let mut reg = WIN32_NAMED_PIPES.lock();
+        if reg.iter().any(|e| e.pid == cur_pid && e.name == key) {
+            drop(reg);
+            local_fd::release_pipe(&primary_pipe, true);
+            local_fd::release_pipe(&peer_pipe, true);
+            write_io_status(io_status_ptr, STATUS_OBJECT_NAME_COLLISION, 0);
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        if reg.len() >= MAX_WIN32_NAMED_PIPES {
+            drop(reg);
+            local_fd::release_pipe(&primary_pipe, true);
+            local_fd::release_pipe(&peer_pipe, true);
+            return STATUS_NO_MEMORY;
+        }
+        reg.push(NamedPipeEntry {
+            pid: cur_pid,
+            name: key.clone(),
+            peer: peer_pipe,
+        });
+        Some(key)
+    } else {
+        local_fd::release_pipe(&peer_pipe, true);
+        None
+    };
+
+    let primary_fd = match local_fd::kernel_install_pipe_handle(primary_pipe, false) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            if let Some(key) = registered_key.as_deref() {
+                let stale = {
+                    let mut reg = WIN32_NAMED_PIPES.lock();
+                    reg.iter()
+                        .position(|e| e.pid == cur_pid && e.name == key)
+                        .map(|idx| reg.swap_remove(idx).peer)
+                };
+                if let Some(peer) = stale {
+                    local_fd::release_pipe(&peer, true);
+                }
+            }
+            return linux_errno_to_ntstatus(errno);
+        }
+    };
 
     let win_handle = WIN32_FD_HANDLE_BASE + primary_fd;
     if write_user_u64(handle_ptr, win_handle) != STATUS_SUCCESS {
         let _ = vfs_socket::syscall_linux_vfs_close(primary_fd);
+        if let Some(key) = registered_key.as_deref() {
+            let stale = {
+                let mut reg = WIN32_NAMED_PIPES.lock();
+                reg.iter()
+                    .position(|e| e.pid == cur_pid && e.name == key)
+                    .map(|idx| reg.swap_remove(idx).peer)
+            };
+            if let Some(peer) = stale {
+                local_fd::release_pipe(&peer, true);
+            }
+        }
         return STATUS_INVALID_PARAMETER;
     }
     write_io_status(io_status_ptr, STATUS_SUCCESS, 1);
@@ -222,6 +381,7 @@ const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
 const FSCTL_PIPE_DISCONNECT: u32 = 0x0011_0004;
 const FSCTL_PIPE_LISTEN: u32 = 0x0011_0008;
 const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+const FSCTL_PIPE_PEEK: u32 = 0x0011_400c;
 /// `NtFsControlFile` on a VFS file or pipe. A file reached through the Linux VFS
 /// is never a Windows reparse point, so `FSCTL_GET_REPARSE_POINT` reports
 /// `STATUS_NOT_A_REPARSE_POINT`; unknown codes are `STATUS_INVALID_DEVICE_REQUEST`.
@@ -231,12 +391,48 @@ pub(super) fn nt_fs_control_file(frame: &SyscallFrame) -> u64 {
     let fsctl_code = read_stack_arg(frame, 5).unwrap_or(0) as u32;
     let out_ptr = read_stack_arg(frame, 8).unwrap_or(0);
     let out_len = read_stack_arg(frame, 9).unwrap_or(0) as u32;
-    let Some(_fd) = map_win32_file_handle(handle) else {
+    let Some(fd) = map_win32_file_handle(handle) else {
         return STATUS_INVALID_HANDLE;
     };
     let (status, information) = match fsctl_code {
         FSCTL_PIPE_LISTEN | FSCTL_PIPE_DISCONNECT | FSCTL_PIPE_WAIT | FSCTL_IS_VOLUME_MOUNTED => {
             (STATUS_SUCCESS, 0)
+        }
+        FSCTL_PIPE_PEEK => {
+            let out_len = out_len as usize;
+            if out_len < 16 || out_ptr == 0 {
+                (STATUS_BUFFER_TOO_SMALL, 0)
+            } else {
+                let pipe_opt = multitask::with_current_user_process_state(|_, _, st| {
+                    match st.handles().get_entry(fd)?.handle() {
+                        multitask::KernelHandle::Pipe(pipe) => Some(pipe.clone()),
+                        _ => None,
+                    }
+                })
+                .flatten();
+                let Some(pipe) = pipe_opt else {
+                    write_io_status(io_status_ptr, STATUS_INVALID_DEVICE_REQUEST, 0);
+                    return STATUS_INVALID_DEVICE_REQUEST;
+                };
+                let peek_cap = (out_len - 16).min(4096);
+                let mut buf = vec![0_u8; 16 + peek_cap];
+                let (avail, copied) = pipe.peek_bytes(&mut buf[16..]);
+                let avail_u32 = avail.min(u32::MAX as usize) as u32;
+                buf[0..4].copy_from_slice(&3_u32.to_le_bytes()); // FILE_PIPE_CONNECTED_STATE
+                buf[4..8].copy_from_slice(&avail_u32.to_le_bytes());
+                buf[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // byte stream
+                buf[12..16].copy_from_slice(&avail_u32.to_le_bytes());
+                if usermem::write_current_user_bytes(out_ptr, &buf[..16 + copied]).is_err() {
+                    (STATUS_INVALID_PARAMETER, 0)
+                } else {
+                    let st = if out_len > 16 && avail > peek_cap {
+                        STATUS_BUFFER_OVERFLOW
+                    } else {
+                        STATUS_SUCCESS
+                    };
+                    (st, (16 + copied) as u64)
+                }
+            }
         }
         // Sparseness is a property the Linux filesystems already provide on demand.
         FSCTL_SET_SPARSE => (STATUS_SUCCESS, 0),
@@ -584,5 +780,23 @@ mod tests {
         assert!(wildcard_match_ci("*.EXE", "userdemo2.exe"));
         assert!(wildcard_match_ci("userdemo?.exe", "userdemo2.exe"));
         assert!(!wildcard_match_ci("*.dll", "userdemo2.exe"));
+    }
+
+    #[test]
+    fn normalize_pipe_path_handles_nt_prefixes_and_rejects_empty() {
+        assert_eq!(
+            normalize_pipe_path(r"\??\pipe\Win32.Pipes.00000183.00000001").as_deref(),
+            Some("/pipe/win32.pipes.00000183.00000001")
+        );
+        assert_eq!(
+            normalize_pipe_path(r"\Device\NamedPipe\TestPipe").as_deref(),
+            Some("/pipe/testpipe")
+        );
+        assert_eq!(
+            normalize_pipe_path("/pipe/MyPipe").as_deref(),
+            Some("/pipe/mypipe")
+        );
+        assert_eq!(normalize_pipe_path(r"\??\pipe\"), None);
+        assert_eq!(normalize_pipe_path(r"C:\windows\system32\ntdll.dll"), None);
     }
 }

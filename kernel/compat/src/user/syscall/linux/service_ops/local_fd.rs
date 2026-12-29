@@ -153,7 +153,7 @@ fn publish(wake: Option<kernel_ps::api::LocalWake>) {
 
 /// Settles the descriptor reference of a pipe end that left a descriptor
 /// table: wakes the peer on a final close and drops any epoll interest.
-pub(super) fn release_pipe(pipe: &PipeHandle, _bounded: bool) {
+pub(in crate::user::syscall) fn release_pipe(pipe: &PipeHandle, _bounded: bool) {
     let drained = settle_release_effects(pipe.release_descriptor_reference_effects());
     debug_assert!(drained.is_empty(), "pipe release must not drain passed handles");
 }
@@ -346,6 +346,39 @@ fn install_pair(read: PipeHandle, write: PipeHandle, fd_flags: u32) -> Result<(u
         Some(Some(fds)) => Ok(fds),
         Some(None) => Err(LINUX_EMFILE),
         None => Err(LINUX_ENOSYS),
+    }
+}
+
+pub(in crate::user::syscall) fn kernel_create_pipe_pair_handles(
+    nonblocking: bool,
+) -> Result<(PipeHandle, PipeHandle), i64> {
+    PipeHandle::new_pair(multitask::current_user_job_charge_group(), nonblocking)
+        .map_err(pipe_error_errno)
+}
+
+pub(in crate::user::syscall) fn kernel_install_pipe_handle(
+    pipe: PipeHandle,
+    cloexec: bool,
+) -> Result<u64, i64> {
+    let fd_flags = if cloexec { multitask::FD_CLOEXEC } else { 0 };
+    let entry = multitask::HandleEntry::new(
+        multitask::KernelHandle::Pipe(pipe.clone()),
+        fd_flags,
+        pipe.status_flags(),
+    );
+    let installed = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+        process_state.handles_mut().install_entry(entry)
+    });
+    match installed {
+        Some(Some(fd)) => Ok(fd),
+        Some(None) => {
+            release_pipe(&pipe, true);
+            Err(LINUX_EMFILE)
+        }
+        None => {
+            release_pipe(&pipe, true);
+            Err(LINUX_ENOSYS)
+        }
     }
 }
 

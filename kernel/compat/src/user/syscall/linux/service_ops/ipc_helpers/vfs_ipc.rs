@@ -28,7 +28,7 @@ pub fn new_vfs_request(op: u16) -> alloc::boxed::Box<VfsIpcRequest> {
         request.arg3 = VFS_METADATA_REPLY_EXACT;
     }
     let mut operation = [0_u8; 16];
-    nucleus_core::util::random::Random::new().fill_bytes(&mut operation);
+    nucleus_core::util::random::fill_bytes(&mut operation);
     request.operation_hi = u64::from_le_bytes([
         operation[0], operation[1], operation[2], operation[3],
         operation[4], operation[5], operation[6], operation[7],
@@ -46,7 +46,7 @@ pub fn new_vfs_request(op: u16) -> alloc::boxed::Box<VfsIpcRequest> {
 
 pub fn mint_service_object_id() -> u64 {
     let mut bytes = [0_u8; 8];
-    nucleus_core::util::random::Random::new().fill_bytes(&mut bytes);
+    nucleus_core::util::random::fill_bytes(&mut bytes);
     u64::from_le_bytes(bytes).max(1)
 }
 

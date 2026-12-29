@@ -132,8 +132,9 @@ fn parse_contract(contents: &str) -> Result<DesktopRequest, ()> {
         Some(CHROME_GPU_PROFILE) if id == "chrome.desktop" => {
             let video_threads = lines.next().map(|line| {
                 let value = line.strip_prefix("video_threads=").ok_or(())?;
+                let canonical = value.len() == 1 || !value.starts_with('0');
                 let count = value.parse::<u8>().map_err(|_| ())?;
-                (value.as_bytes().iter().all(u8::is_ascii_digit) && (1..=16).contains(&count))
+                (canonical && value.as_bytes().iter().all(u8::is_ascii_digit) && (1..=16).contains(&count))
                     .then_some(count).ok_or(())
             }).transpose()?;
             Profile::ChromeGpuDiagnostic { video_threads }
@@ -513,10 +514,39 @@ mod tests {
         assert_eq!(parse_contract(&valid).unwrap().profile, Profile::ChromeGpuDiagnostic { video_threads: None });
         assert_eq!(parse_contract(&format!("{valid}video_threads=8\n")).unwrap().profile, Profile::ChromeGpuDiagnostic { video_threads: Some(8) });
         assert!(parse_contract(&valid.replace("chrome.desktop", "other.desktop")).is_err());
-        for suffix in ["arg=--flag\n", "video_threads=0\n", "video_threads=17\n", "video_threads=8\nvideo_threads=4\n"] {
-            assert!(parse_contract(&format!("{valid}{suffix}")).is_err());
+        for suffix in [
+            "arg=--flag\n",
+            "video_threads=0\n",
+            "video_threads=08\n",
+            "video_threads=+8\n",
+            "video_threads=17\n",
+            "video_threads=8\nvideo_threads=4\n",
+        ] {
+            assert!(parse_contract(&format!("{valid}{suffix}")).is_err(), "{suffix:?}");
         }
         assert!(parse_contract(&format!("{GOOD}video_threads=8\n")).is_err());
+    }
+
+    #[test]
+    fn deterministic_malformed_fuzz_never_panics_or_accepts_garbage() {
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789=_-.:/\r\n ";
+        for _ in 0..2048 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = (seed as usize) % 96;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                s.push(alphabet[(seed as usize) % alphabet.len()] as char);
+            }
+            if let Ok(req) = parse_contract(&s) {
+                assert!(valid_desktop_id(&req.id));
+            }
+        }
     }
 
     #[test]

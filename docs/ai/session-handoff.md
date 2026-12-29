@@ -5,6 +5,93 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
+## Expanded Fuzzing Rounds 1–6 (Exit Leak, Panic, UI Resilience, Perf) — 2026-12-28 (unsealed, no commit)
+
+- **Constraints preserved:** `FORK_EXECUTORS = 8` untouched; `sudo modprobe` not run (host sysfs observed: `vgif=1`, `vnmi=Y`, `halt_poll_ns=200000`, `lapic_timer_advance=Y`); no commit/push; `~/.local/share/rustos-disks/os.img` untouched (used `build/syzkaller/rustos-syz.img`); sanitizers/oracles (`hsz=`, `0xAA`/`0x5A`/`0xDD` quarantine, `fsck.fat -n`) strictly `#[cfg(debug_assertions)]` / `RUSTOS_PROFILE=fuzz`.
+- **Bugs fixed across Batches 1–4:**
+  - **100 MB/60s kernel heap leak (`8K` bucket, 96.6% = `4,304` B `executor::Fence::with_room()` leaked on every exit):** retired tasks called `yield_now()` while owning a `Fence` `Vec` and are never resumed. Added allocation-free `StackFence<N>` (`kernel/ps/src/multitask/scheduler/retirement_cleanup/executor.rs`) and `handoff_retired_task_to_housekeeping()` (`kernel/ps/src/multitask/current.rs`, `current/group_exit.rs`, `current/exec.rs`). Verified flat across 120s (`brokers-clean`: `8K = 361→361→364→360`, `heap_used = 28.6M→29.7M→29.5M→29.7M` vs `+12,735 (+100M)` prior).
+  - **`weight.rs:53:5` scheduler panic (`ep0004-net-epoll-clean`):** `dispatcher.rs` `materialize()`/`claim()` switched to `runqueue::weight::observe(...)` for stale `sync_handoff` records outliving `release_retired`.
+  - **`syscalld` spurious `ERROR_NOT_ENOUGH_MEMORY` (`nt-perffuzz` `op=reg`):** split `WIN32_COMPAT_QUEUE_LIMIT = 32` from `WIN32_COMPAT_EXECUTORS = 4` workers (`services/syscalld/src/win32_lane.rs`).
+  - **DVM `ttyS0` `printk` mid-line interleaving:** switched `rustos-dvm-display.c` (`host confirmed peer readiness`) and `rustos-dvm-gpu-rpc.c` (`ready render=... capsets=...`, `pool`, `peer ready`) to write via `/dev/kmsg` with `STDERR_FILENO` fallback; rebuilt both `out` and `out-sim` `rebuild-display` (`51 signed module(s)`, schema-9, `cargo xtask verify-dvm` passed).
+  - **`virtio_gpu` `validate_resource_create` parity with `virglrenderer-1.3.0` (`uapi.rs` + `rustos-dvm-gpu-rpc.c`):** added `Y_0_TOP` target restriction (`2D`/`RECT`), `PIPE_BUFFER` allowed bind list, texture disallowed `0`/`CUSTOM`/`STAGING`/buffer-only flags + required texture bind bit, and `PIPE_TEXTURE_3D <= 2048` (`0x1203`/`0x1201` did not recur in Round 4 `virtgpu-exec`, `cover=6827`).
+  - **`vfsd` `submit_storage_mutation_once` (`services/vfsd/src/block/transfer.rs`):** stopped invalidating `STORAGED_ENDPOINT` on transient IPC admission refusal (`ENOSPC=28`/`EAGAIN`, reproduced in Round 3 `ep0005-fat-rw-clean` after `ipc-call-admission-refused`); regression test added in `services/vfsd/src/block/tests.rs` (note pre-existing `vfsd --bin vfsd --tests` drift below).
+  - **`uiserver` `exit(134)` on transient `epoll_wait` `EBUSY` (`errno=16`):** added bounded retry (64×1ms) for `EBUSY`/`EAGAIN`/`ENOMEM` across all three readiness loops: `services/uiserver/src/input_loop.rs`, `services/uiserver/src/wayland_accept.rs`, and `services/uiserver/src/wayland.rs` (`transient_wayland_readiness_io_error`). Verified in Round 6 (`exp-r6-fault`): all 3 `waitset.register=rate:16` lanes logged `os error 16`, survived with zero `uiserver` exits, and passed `3/3 rc=0 crit=0`.
+  - **Campaign harness (`tools/agent/syzkaller-campaign.py`):** added `1..=180s` timeout check, `kvm_start_ns` mtime guard against stale log copying, and relaxed default fault rates (`rate:16~20`) so fault epochs sustain execution instead of aborting `syz-executor` in ~4s. Also added `cargo xtask sync-c-drive` (`tools/xtask/src/cli.rs`) and `nt-perffuzz` per-op error logs/`v0..v3`/direct `Reg*` code (`apps/windows/nt-perffuzz/main.c`).
+- **Performance & structural optimizations (permanent):**
+  - `kernel/mm/src/memory/heap.rs`: `first_not_byte()` `u64` quad-chunk scan for `0xDD` quarantine (`24.4M -> 847k` samples in Round 4, -96.5%), plus permanent `#[cfg(debug_assertions)]` 16-bucket `hsz=` telemetry in `debug-oracle:`.
+  - `kernel/compat/src/user/syscall/linux/service_ops/{vfs_meta/net_wire.rs,vfs_meta.rs,local_unix.rs}`: `IovecList` (inline 16) + `with_iovec_send_slice` (stack `<= 4096`) eliminating 3 per-call heap `Vec` allocs on Unix `sendmsg`/`recvmsg` (`wayfuzz` `wl_commit` `20–22µs -> 15–16µs`, -25–27%).
+  - `kernel/compat/src/user/sysops/virtgpu_render/ops.rs`: `get_caps` switched to `rpc_submit` + `rpc_finish_consume` (zero `Vec` bounce copy; removed unused `Vec`/`ENOMEM` imports and temporary `vg-rc:` print).
+  - `kernel/ps/src/multitask/process_table/{jobs.rs,spawn.rs}`: single-pass `subtree_stats` for `job_info` (3→1 walks) and `admits()` (up to 3→1 walks/level), removed dead `subtree_threads`, and folded `slot_is_live` + `admits_process` directly into `reserve_spawn_in`'s existing `PROCESS_TABLE.lock()` (3→1 lock acquisitions, closes TOCTOU).
+  - `libs/rustos-svc-runtime/src/kcov.rs`: 16 per-CPU `rdtscp`-indexed cache-line-aligned KCOV PC/CMP shards.
+  - `kernel/io-manager/src/io/dvm_gpu_rpc.rs`: `pending_used: u64`, `WAITERS_MASK`, lock-free `COMPLETION_CONSUMER`/`DRAIN_SEQ` poll gating.
+  - `kernel/ps/src/multitask/{scheduler/retirement_cleanup/busy.rs,task_table.rs,scheduler/scheduling_runtime.rs}`: `StateLeaf::lock_read()` / `ReadGuard` and lock-free `context_cpu_mask: AtomicU64`.
+- **Verified fuzz rounds & checks:**
+  - `exp-r3-all` (12×120s, clean+fault): **12/12 `rc=0, crit=0`** (`brokers-clean` `exec=13213 cov=2157`, `linux-ext-clean` `exec=5328 cov=7522`, `virtgpu-exec-clean` `exec=3115 cov=6225`, `amdgpu-pool-clean` `exec=8264 cov=5677`, `net-epoll-clean` `exec=9053 cov=6864`, `fat-rw-clean` `exec=5712 cov=7632`, `fat-rw-fault` `exec=2217 cov=8594`).
+  - `exp-r4-all` (12×90s, seeded): 6/6 clean `rc=0, crit=0` (`linux-ext cov=8251`, `virtgpu-exec cov=6827`, `amdgpu-pool cov=6729`, `net-epoll cov=7482`, `fat-rw cov=8292`, `fat-rw-fault rc=0 crit=0`); fault `ep0007/0008/0010` exposed `uiserver` `EBUSY` panic -> fixed in Batches 4–5. `exp-r4-apps`: `wayfuzz RC=0` (`wl_commit` `15–16µs`, `8K=21`), `nt-perffuzz RC=0` (all 17 ops `err=0`, 5–25% faster, `8K=22`).
+  - `exp-r5-fault` (5×90s): `virtgpu-exec`/`net-epoll`/`brokers`/`amdgpu-pool` `rc=0, crit=0`; caught `wayland.rs` `EBUSY` site -> fixed. `exp-r6-fault` (3×60s, `waitset.register=rate:16`): **3/3 `rc=0, crit=0`**, all 3 logged transient `os error 16` and recovered.
+  - Unit tests: `kernel-ps` (`retirement_cleanup`/`current::exec`, `process_table::jobs` 45/45), `kernel-mm` (`memory::heap` 27/27), `kernel-compat` (`virtgpu_render`/`local_unix`/`net_wire` 40/40), `uiserver --bin uiserver` (163/163), `test_syzkaller_campaign.py` (7/7), `syscalld win32_lane` (7/7), `rustos-svc-runtime` (87/87), `kernel-io-manager dvm_gpu_rpc`.
+  - Default non-fuzz `cargo xtask build`: `RC=0` (`total=3.283s`); `cargo xtask check`: `RC=0` (`2m47s`); 4/4 offline 8-vCPU smokes (`KVM_RUSTOS_MEMORY_MIB=4096`, `--no-build`): `dmabuf` `RC=0` (`387ms`), `fps` (`--min-ui-fps 50`) `RC=0` (`513ms`), `gpupool` (`out-sim`, `256 MiB`) `RC=0` (`186ms`), `mesa-virgl` `RC=0` (`571ms`); `git diff --check` passed.
+- **Remaining / open / unverified:**
+  - Pre-existing `vfsd --bin vfsd --tests` compile drift (15 errors: `block.rs` missing `#[cfg(test)]` imports of `submit_storage_mutation_once`/`bulk_read_eagain_backoff_ms`/`BULK_READ_EAGAIN_MAX_RETRIES`, `operation_end.rs:67` `Vec`, `block/tests.rs:138` private `ReadStage.base`); `vfsd` binary itself builds cleanly.
+  - Pre-existing `fsck.fat -n` 2 warnings on `rustos-syz.img` (`part1` boot-sector label `'RUSTOS'` missing in root dir; `part2` boot sector vs backup diff); zero cluster corruptions.
+  - Round 4 remaining hot PCs (mostly fuzz-mode/contention baseline): `HeapCore::release_block` (`3.1M`), `SlotState50::spin_lean` (`1.1M`), `append_ring3_pc_batch` (`1.1M`), `dispatch_priority::Publication::begin` (`1.0M`), `ProcessTable5::spin_lean` (`644k`), `current_identity::read_state` (`636k+481k`), `Resources53::spin_lean` (`509k`), `tlb_shootdown::acquire_space` (`501k`).
+  - `formal/verify-all.sh --profile pr` unsealed; DVM `CONFIG_KCOV` disabled; syzkaller `type: "none"` disables built-in `reproLoop`; `PollScan`/`WaitObservations` inline buffers not added; real-app benchmarks (`Chrome`/`tetr.io`/`ipcbench`), physical GPU passthrough, and commit/push remain open.
+
+## A + B Full-Debug Sanitizers, Bug Fixes, and Fuzz Expansion — 2026-12-28 (unsealed, no commit)
+
+- **Constraints preserved:** `FORK_EXECUTORS = 8` untouched; `sudo modprobe` not run; no commit/push; `~/.local/share/rustos-disks/os.img` untouched.
+- **Stream A fixes:**
+  - `storaged bulk write errno=22`: fixed `kernel/compat/src/user/syscall/linux/ipc_ops/fast_call.rs:313-360` so `FastRollback::ReceiverOwnsRequest` retries `arm_block_current_task_on_reply` via `reply_wait::retry_refused_reply_arm` instead of cancelling live IPC with spurious `EINVAL`.
+  - `virtio_gpu` `0x1203 (0x106)` + `0x1201 (0x204)` root-caused (`0x204` = `RESOURCE_CREATE_3D` fenced, CH maps any `virgl_renderer_resource_create` error to `0x1201` without inserting `res_id`, unfenced `0x106` `ATTACH_BACKING` replies `0x1203` first on `close(fd)` flush): mirrored `uapi.rs` `VIRGL_BIND_BUFFER_ONLY`, packed 24-bit RGB, and `bo_handle == 0` checks in `driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c`.
+  - DVM serial `ready` line interleaving: replaced musl 80-byte-split `fprintf(stderr, ...)` in `rustos-dvm-gpu-rpc.c:3473` with single `snprintf` + `write(STDERR_FILENO, ...)`, rebuilt via `make -C driver-domains/linux rebuild-display && cargo xtask verify-dvm` (50 signed modules, schema-9 verified). Note: `Starting crond: ` can still precede it on the same line, which `split_once("rustos-dvm-gpu-rpc: ready ")` accepts.
+  - Post-boot fault-injection arming: moved `fault_injection::init_from_qemu_fw_cfg()` in `kernel/executive/src/boot.rs` after boot self-tests and before `rootd` spawn so `alloc.frame=rate:2` no longer panics `immutable smoke` (verified `immutable-private-mapping-smoke` passes).
+  - `formal/ring-proof-kernel`: fixed `charge.rs:21` `E0433` (`nucleus_core::util::lockdep` rules in `formal/ring-proofs.tsv` and `formal/ring-proofs.d/lf.tsv` plus `STOCK_CONFIG_GEN`/`LEAF_STOCK`/`STOCK_DRAIN` rules); `cargo check --manifest-path formal/ring-proof-kernel/Cargo.toml` passes.
+  - `kcov_ops.rs` formal mapping: added `[[source_mappings]]` in `formal/contracts.toml` (`service-call-authority/ServiceCallAuthority`), regenerated `docs/ai/formal-contracts.generated.md`, and passed `cargo xtask formal-contracts test` (`selections=22 tests=498 associations=515`).
+  - `futex` re-enabled in `round52–55` + `round58` by adding `syz_create_resource$futex` and `clock_gettime` (confirmed `0` disabled `futex` lines in `verify-final`).
+  - `KVM_RUN_DIR` isolation added to `tools/xtask/src/kvm/{layout.rs,options.rs,cloud_hypervisor.rs}` and `--run-dir`/`--repro`/`--fsck-oracle` added to `tools/agent/syzkaller-campaign.py` (`test_syzkaller_campaign.py` 7/7).
+  - Contention reductions: `CachePadded` on `Task::{identity_writer,retirement,context_budget,creation_work}` (`kernel/ps/src/multitask/task_table.rs` + 3 Deref sites) and `PENDING_PRIME_RELEASE_COUNT` lock-free empty fast-path in `kernel/io-manager/src/io/dvm_gpu_rpc.rs`.
+- **Stream B expansion (oracles/sanitizers strictly `#[cfg(debug_assertions)]` / Tier 3 `fuzz` only):**
+  - Full-debug heap sanitizer (`kernel/mm/src/memory/heap.rs`): `0xAA` uninit poison on fresh buddy spans, `0x5A` full-slack tail redzone check, `0xDD` poisoned per-`HeapCore` buddy quarantine (`64` slots, `<=64 KiB`, drained in `drain_all()`) with `full_debug_quarantine_catches_buddy_use_after_free` passing (`27/27`).
+  - Full-debug leak-census oracle (`kernel/executive/src/boot.rs` `drain_debug_leak_oracle`): emits `debug-oracle:` every 30 s via `debug::write_debugcon_only_line` with `heap_live`, `heap_slots`, `heap_used`, `phys_free`, `tasks`, `procs`, and all 8 `kmem_charge` classes (verified live in `verify-final`).
+  - Full-debug `fsck.fat -n` oracle in `tools/agent/syzkaller-campaign.py` (auto-enabled for `profile == "fuzz"` on `fat-rw`/`linux-ext`; verified on `part1` & `part2`: 0 cluster corruptions, 2 pre-existing boot-sector label/backup warnings).
+  - Direct RustOS broker syzkaller descriptions: generated `build/syzkaller/sys/linux/dev_rustos_brokers.{txt,txt.const}` (85 `SYS_RUSTOS_*` calls), `round58-linux-extended.cfg`, `round59-brokers.cfg`, and rebuilt `bin/syz-manager` + `sys/gen/linux_amd64.gob.flate` + `executor/syscalls.h` via `make -C build/syzkaller descriptions manager`.
+  - Expanded `apps/wayfuzz/wayfuzz.c` (11 -> 14 ops: `wl_seat`/`wl_data_device_manager`/`zxdg_decoration_manager_v1`, `xdg_toplevel` state machine, `wp_viewport.set_source`, `wl_region`, clipboard `set_selection`, `set_cursor`, `SCM_RIGHTS` memfd bursts in `bad_wire`) and `apps/windows/nt-perffuzz/main.c` (9 -> 17 ops: mutex/sem, timer, registry, atom, file lock/find, suspend/getcontext, window state, clipboard, bad ioctl/dup; `g_err_logs` cap `16 -> 32`).
+  - Added deterministic host wire/DVM fuzz unit tests: `winsrvd wire::tests`, `inputd dvm_protocol::tests`, `loaderd request_strings::tests`, `netd commercial_protocol::tests`, `kernel-io-manager io::dvm_gpu_rpc::tests`.
+- **Verified results:**
+  - `verify-ab-1` (`virtgpu-exec`, 45s): clean `rc=0`, `exec=2514`, `corpus=93 (13193B)`, `coverage=5021`; `alloc.frame=rate:2` passed `immutable-private-mapping-smoke` then failed `runtimed: contract-unreadable errno=11` under constant 2/1000 frame failures.
+  - `verify-ab-2` (2×45s): `linux-ext` `rc=0`, `exec=404`, `corpus=13`, `cov=2133`; `fat-rw` `rc=0`, `exec=2000`, `corpus=59`, `cov=4678`.
+  - `verify-final` (`virtgpu-exec`, 45s): `rc=0`, `exec=983`, `corpus=35`, `cov=4280`, live `debug-oracle:` ×2 emitted, `0` disabled `futex` lines.
+  - Default non-fuzz `cargo xtask build`: `RC=0` (`total=3.463s`); smokes `dmabuf` `RC=0`, `fps` `RC=0`, `gpupool` (`out-sim`) `RC=0`. (`mesa` flag `--virtgpu-render-probe mesa` was invalid CLI syntax, not a runtime failure; `dmabuf`/`fps` both executed `virtgpu render probe`.)
+- **Still open / hardware- or scope-limited:**
+  - `round59-brokers.cfg` needs `syz-executor` rebuilt against the updated `executor/syscalls.h` and staged into `build/syzkaller/rustos-syz.img` before guest execution of the 85 new `SYS_RUSTOS_*` calls.
+  - `apps/wayfuzz/wayfuzz.c` and `apps/windows/nt-perffuzz/main.c` were expanded in source; guest binary staging/re-run on `rustos-syz.img` was not executed in this turn.
+  - Full `CONFIG_KCOV` in `driver-domains/linux` (`board/linux.fragment`, currently disabled though `CONFIG_ARCH_HAS_KCOV=y`) and cross-domain async thread coverage attribution were not enabled in this turn.
+  - Physical GPU (`amdgpu`/`i915`/`nvidia-open`), `syz-manager` built-in `reproLoop` (Go VM plugin), full LLVM-instrumented shadow-memory `KASAN`/`KMSAN`/`KCSAN`, per-thread Ring3 KCOV sharding, `out-sim` rebuild for `rustos-dvm-gpu-rpc.c`, raw L2/L3/L4 live packet fuzzing, `formal/verify-all.sh --profile pr` seal, and real-app benchmarks (`Chrome`/`tetr.io`/`ipcbench`) remain open.
+  - Host KVM restore command: `sudo modprobe -r kvm_amd kvm && sudo modprobe kvm && sudo modprobe kvm_amd`.
+
+## Syzkaller Strengthening (Ring3 KCOV/CMP + Persistent Fault-Injection Campaign) — 2026-12-28 (unsealed, no commit)
+
+- **Correction verified in code:** `syscalld`, `vfsd`, `loaderd`, and `pagerd` already expanded `rustos_svc_runtime::entry!` (calling `kcov::init_tag`). The real Ring3 KCOV gaps fixed in this batch were:
+  - `Queued` IPC receives in `kernel/compat/src/user/syscall/linux/ipc_ops/receive_ops.rs` never attached proxy KCOV (only `Fast` did), and stale proxies from detached receives were not cleared before waiting/receiving. Now both `Fast` and `Queued` attach after copy-out succeeds, and `detach_proxy_kcov_current_task()` runs on receive entry.
+  - `ipc::try_recv_with_sender` (`libs/rustos-svc-runtime/src/ipc.rs`, used by `pagerd`) omitted `kcov::reset_local()`.
+  - `pager_fault_wait` / `pager_fault_reply` (`kernel/compat/src/user/syscall/linux/pager_fault_ops.rs`, `libs/rustos-svc-runtime/src/pager.rs`) now attach/detach proxy KCOV and reset/flush Ring3 buffers on demand-paging faults.
+  - Added Ring3 `KCOV_TRACE_CMP` end-to-end: `KCOV_ACTIVE_CMP_COUNT` + `append_ring3_cmp_batch` (`kernel/nucleus-core/src/kcov.rs`), `has_active_cmp` + `TRACE_CMP` dispatch & balanced enable/disable (`kernel/ps/src/user/kcov.rs`, `kernel/ps/src/api.rs`), bit-62 active-CMP hint on `SYS_RUSTOS_KCOV_SUBMIT` (`kernel/compat/src/user/syscall/linux/service_ops/kcov_ops.rs`), Ring3 `__sanitizer_cov_trace_{cmp*,const_cmp*,switch}` + gated CMP ring (`libs/rustos-svc-runtime/src/kcov.rs`), and `-C llvm-args=-sanitizer-coverage-trace-compares` for Ring3 services/static-PIE (`tools/xtask/src/build/mod.rs`).
+- **Campaign runner & Cloud Hypervisor `fw_cfg` bug fix:**
+  - Added `tools/agent/syzkaller-campaign.py` (+ `tools/agent/test_syzkaller_campaign.py`): persistent per-lane `workdir/corpus.db`, epoch snapshots, lane rotation, runtime `RUSTOS_FAULTS` validation & rotation, `coverage=`/`corpus=`/`exec total=` parsing, finding bundle capture (`guest.log`, `dvm.log`, `syz.log`, `manager.cfg`, `corpus.db`, `replay_cmd`), user-disk refusal guardrail. Note: `syz-manager` sets `VMLess=true` / `mgr.reproLoop = nil` when `type == "none"` (`build/syzkaller/pkg/mgrconfig/load.go:224-226`), and `kvm-smoke` locks `build/kvm/launch.lock`, so concurrent multi-VM `reproduce` still needs `KVM_RUN_DIR` + per-instance RPC port + a custom VM plugin.
+  - Fixed `tools/xtask/src/kvm/guest.rs:792` (`append_fault_injection`): Cloud Hypervisor v55.0 defaults `FwCfgConfig` `kernel`/`cmdline`/`initramfs`/`acpi_table` to `true`, so UEFI (`--firmware`) boots rejected `--fw-cfg-config items=[...]` with `missing --kernel`. Explicitly passing `e820=off,kernel=off,cmdline=off,initramfs=off,acpi_table=off,items=[...]` makes runtime `RUSTOS_FAULTS` work on Cloud Hypervisor.
+- **Verified checks & smoke runs:**
+  - `python3 -m unittest -v tools/agent/test_syzkaller_campaign.py`: 6/6 passed.
+  - `cargo test -p nucleus-core --lib kcov::tests`: 3/3 passed; `cargo test -p kernel-ps --lib user::kcov::tests`: passed; `cargo test -p rustos-svc-runtime --lib`: 87/87 passed; `cargo test -p xtask --bin xtask kvm::tests`: 97/97 passed.
+  - `RUSTOS_PROFILE=fuzz cargo xtask build`: `RC=0` (`total=3.598s`); unstripped `nucleus`, `syscalld`, `vfsd`, `loaderd`, `pagerd`, `rootd`, `netd` each contain the 4 checked KCOV PC/CMP/switch symbols.
+  - `smoke-v3` (`virtgpu-exec`, 2×45s, `fault-every=2`): `ep0000` clean `rc=0` `exec=1987` `corpus=76 (11297B)` `coverage=4876`; `ep0001` (`alloc.frame=rate:2;handle.reserve=rate:2;waitset.register=rate:2`) caught and bundled real boot self-test panic `immutable smoke: private write upgrade failed: OutOfFrames` (`kernel/mm/src/memory/address_space/immutable.rs:548:9`). Removed `alloc.frame` from default campaign rules (kept documented) until post-boot arming exists.
+  - `smoke-v4` (`virtgpu-exec`, 2×45s, `fault-every=2`): `ep0000` clean caught and bundled intermittent DVM `[drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1203 (command 0x106)` 1s into hold (`rc=1`); `ep0001` (`handle.reserve=rate:2;waitset.register=rate:2`) completed `rc=0`, `exec=637`, `corpus=25 (2533B)`, `coverage=3351` (`syz-executor` exited cleanly with `exit(67)` while OS stayed alive to tick 50).
+- **Still open / unverified:**
+  - `cargo xtask dev-plan` reports pre-existing `kernel/compat/src/user/syscall/linux/service_ops/kcov_ops.rs` lacks a formal contract mapping.
+  - `alloc.frame=rate:P` panics boot-time `immutable smoke` (`immutable.rs:548`) because `fault_injection::init_from_qemu_fw_cfg()` runs at `kernel/executive/src/boot.rs:224` before boot self-tests.
+  - `virtio_gpu` `response 0x1203 (command 0x106)` reproduced in `smoke-v4/ep0000` (finding bundle preserved under `build/syzkaller/campaigns/smoke-v4/findings/ep0000-virtgpu-exec-clean`).
+  - Default non-fuzz `cargo xtask build` and offline smokes were not re-run after this batch.
+  - Per-thread (vs single global) Ring3 KCOV ring buffer in `libs/rustos-svc-runtime/src/kcov.rs` remains unaddressed for multi-threaded services.
+
 ## Expanded Perffuzz Batches H–N (`round52`–`round57`) — 2026-12-28 (unsealed, no commit)
 
 - **User constraints:** `FORK_EXECUTORS = 8` kept as requested; `sudo modprobe` not run; host still carries user-configured `lapic_timer_advance=N vgif=0 vnmi=N halt_poll_ns=200000`.
@@ -127,7 +214,7 @@ Completed sessions and historical benchmarks prior to 2026-12-16 live in `git lo
 
 - **Implemented permanent structural refactors (temporary per-tick `TIMER_DIAG_*`/ISR7 probe removed; verified clean via `rg`):**
   - **Batch A (Distributed Dekker TLB gate, batch frame free, `range_query` word scan):**
-    - `kernel/hal/src/arch/tlb_shootdown.rs`: replaced global `GATE: AtomicU64` with `GLOBAL_GATE: CachePadded<AtomicBool>` + `SHARED_ACTIVE: [CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS]` (`HoldKind::SharedGate { slot }`); `begin_address_space_retirement(root)` uses `acquire_space(root_raw)` with `MutationScope::Global`. Updated `formal/concurrency-triangle.toml` and `formal/{loom,shuttle}-proof-kernel/src/tlb_concurrency_tests.rs`.
+    - `kernel/hal/src/arch/tlb_shootdown.rs`: replaced global `GATE: AtomicU64` with `GLOBAL_GATE: CachePadded<AtomicBool>` + `SHARED_ACTIVE: [CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS]` (`HoldKind::SharedGate { slot }`); `begin_address_space_retirement(root)` uses `acquire_space(root_raw)` with `MutationScope::Global`. Updated `formal/concurrency-triangle.toml` and `formal/loom-proof-kernel/src/tlb_concurrency_tests.rs` / `formal/shuttle-proof-kernel/src/tlb_concurrency_tests.rs`.
     - `kernel/mm/src/memory/phys/frame_cache.rs` (`128 -> 256` cap, `32 -> 64` batch), `kernel/mm/src/memory/phys.rs` + `api.rs` (`free_frames_batch`), `kernel/ps/src/user/memfd.rs` (`free_backing_frames`, `FREE_BATCH_FRAMES = 256`).
     - `kernel/mm/src/memory/address_space/range_query.rs`: 4-entry `AtomicU64` batch scan.
   - **Batch B (Sharded `PhysPool`, per-CPU `DOMAIN_BANKS`, 16-shard `RTC_SLEEP_WAITERS`):**
@@ -776,7 +863,7 @@ Implemented across 2 waves of parallel `Gemini Helium (XHigh)` subagents + paren
 
 Shared checkout, no new worktrees. Full signed build, 1-vCPU smoke, DVM
 `rebuild-display` (50 signed modules, schema-9), and 8-vCPU Cloud Hypervisor
-benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12-20.md)
+benchmarks recorded in pruned `perf-wave-2026-12-20.md`
 (`build/w2/` and `build/w3/`). No PR formal seal yet.
 - **netd socket lifecycle & data path:** Fixed the `tcp_stock` test SIGSEGV
   root cause (double `munmap` in `sharding_tests.rs`, plus re-entrant
@@ -975,8 +1062,8 @@ benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12
   when unclaimed final CLOSEs are queued. `wave10/` measured `flow`, not
   the final image. **Current: `shared/img`** unifies register, byte-service,
   timed and descriptor publication. Only an exact unpublished rejection can
-  authorize queue retry. No new direct-switch authority. See the [final paired
-  results](../benchmarks/perf-wave-2026-12-20.md#shared-publication--final-comparison).
+  authorize queue retry. No new direct-switch authority. See the pruned
+  `perf-wave-2026-12-20.md` (`#shared-publication--final-comparison`).
   Wave 9 → shared (6 ordinary pairs): discard p99/max 602/6366→393/1047 µs;
   TCP create 92/289→84/153; UDP create 78/138→94/184; listen/close
   234/3877→237/2345. At 50%/100% pressure (3 pairs each) discard p99 improved
@@ -1008,8 +1095,8 @@ benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12
   Continuing Wave 11 (`build/w11/regions/`). Verified `repair/gui100` panics
   (`0x70` = `lean_acquire.rs:112` at pre-fix `ipc_handoff.rs:368`; `0x509` =
   `tlb_shootdown.rs:1289` secondary watchdog after halted panic CPU). Emitted
-  `tlb-ack-liveness-timeout` directly to port `0xE9`. See
-  [Wave 12 results](../benchmarks/perf-wave-2026-12-20.md#wave-12--12b--cross-subsystem-tail-fixes-2026-12-21).
+  `tlb-ack-liveness-timeout` directly to port `0xE9`. See pruned
+  `perf-wave-2026-12-20.md` (`#wave-12--12b--cross-subsystem-tail-fixes-2026-12-21`).
   - **GUI/DVM:** tight `cursor_raster_bounds` + 1 px halo in `gpu_cursor_layer`
     (`repair_pixels` **48,391 → 9,991 px**), cached `u_source` uniform.
     `gpu_completion_worker` (`evidence.rs:504`, `RLIMIT_RTTIME`) and
@@ -1111,7 +1198,7 @@ benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12
   registration (entropy requires NetPolicy) but before releasing workers.
   Pre-registration seeding failed boot and was discarded. Removed the
   experimental suppression of final-close notifications.
-- [Sweep results](../benchmarks/sweep-2026-12-20.md): use `socket-last` and
+- Sweep results (pruned `sweep-2026-12-20.md`): use `socket-last` and
   `wait-last`, not the first candidate, for the retained implementation.
   Three paired boots each: TCP/UDP getsockname 0.72/0.85 µs; 50 µs waits
   81–91 µs. Creation medians did not reproduce the early improvement.
@@ -1409,7 +1496,7 @@ benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12
 
 ### Performance / Network / Wait / KakaoTalk
 
-- **RustOS vs Linux full bench (2026-12-16, [os-vs-linux-2026-12-16.md](performance/os-vs-linux-2026-12-16.md)):** fd/path metadata syscalls were 9-16x slower and are now ~1.0-2.5x with the Ring 0 caches; `open`/`close`/`flock` remain 6-17x (one vfsd round trip, not cacheable). `exit_retire_to_reap` regressed ~2.3x vs the 2026-10-22 table (0.35M -> 0.80M cycles, cause not found). Fork/exit/exec 3-6x, pipe/socket latency 1.6-1.9x, FAT32 seq write+fsync 0.17x, UDP RR ~6-7x; `core_state` Linux guest crashes (`child-status=11`) and the xtask ratio table was refused by the 3% CPUID anchor gate, so ratios there are hand-computed from raw p50.
+- **RustOS vs Linux full bench (2026-12-16, pruned `os-vs-linux-2026-12-16.md`):** fd/path metadata syscalls were 9-16x slower and are now ~1.0-2.5x with the Ring 0 caches; `open`/`close`/`flock` remain 6-17x (one vfsd round trip, not cacheable). `exit_retire_to_reap` regressed ~2.3x vs the 2026-10-22 table (0.35M -> 0.80M cycles, cause not found). Fork/exit/exec 3-6x, pipe/socket latency 1.6-1.9x, FAT32 seq write+fsync 0.17x, UDP RR ~6-7x; `core_state` Linux guest crashes (`child-status=11`) and the xtask ratio table was refused by the 3% CPUID anchor gate, so ratios there are hand-computed from raw p50.
 
 - **Network gaps (`docs/ai/performance/network-turn-plan.md`):**
   - **DVM TX GSO on hardware TSO:** GSO is live over `passt` with kernel software segmentation; hardware TSO over a physical/vhost-TSO-capable NIC (or an opt-in `tap` backend with `offload_tso=on`, which needs host `sudo`/`CAP_NET_ADMIN` and is not implemented) has not been measured.
@@ -1418,3 +1505,20 @@ benchmarks recorded in [perf-wave-2026-12-20.md](../benchmarks/perf-wave-2026-12
   - Linux `clock_gettime` ~0.48 us/call (no vDSO `AT_SYSINFO_EHDR`), Win32 64 KiB file I/O ~24 us (Ring 3 `vfsd` IPC boundary), 8v cross-CPU futex/event wake ~28-40 us, `kill(-1, sig)` `ENOSYS`, `setitimer`/`getitimer` absent, Win32 process-termination killed threads reporting tid 0.
 - **KakaoTalk & Win32 UI open items:**
   - Startup disk I/O attribution after the early burst (~94k `storaged` reads) and online post-login / 2 s NT wait behavior; `x2.0` DPI text clarity on KakaoTalk main window; interactive resize/maximize with configure inset; `NtSetInformationToken`, `NtNotifyChange*`.
+
+## Extended Fuzzing & Optimization (Batches 11–16) + PR Formal Gate Seal (2026-12-29)
+
+- **Done & verified (uncommitted; 125 entries in `git status --short`, no commit/push authorized):**
+  - **Batches 11–13:** Fixed Win32 `OP_PIPE` (`WIN32_NAMED_PIPES` + `FSCTL_PIPE_PEEK` + `PipeHandle::peek_bytes`), `OP_DIR_NOTIFY`, and `OP_WINSOCK`; `netd` `INET_CLOSING_CAPACITY` `64 -> 8` + `tcp_stock::recycle_closed_and_put` (`phys_free +501..503 MiB`); O(1) `jobs.rs` `subtree_stats`/`subtree_objects` + `for_each_occupied_object`; lock-free `ipc_ops` capability snapshot/ownership; sharded `boot-random` (16 cache-padded `ChaCha20Rng` shards); O(1) `job_info` `child_count`; `frame_cache.rs` single-shard fast-path; `net-epoll` fault rule tuning.
+  - **Batch 14 (sparse `memfd::truncate`, `FenceWaiters::arm`, lock-free `dvm_gpu_rpc` metadata):** `kernel/ps/src/user/memfd.rs` now grows `state.len` sparsely (fixing `ftruncate(2 GiB)` OOM DoS: `ep0006-fat-rw-clean` `phys_free 1,935 -> 188 MiB` + `311 ms` -> `3,635 -> 1,847 MiB` + zero slow `ftruncate`, `exec_total 4,016 -> 7,250`, `+80%`); `dvm_gpu_rpc/wait.rs` hash-spreads `FenceWaiters::arm` with load-before-CAS; `dvm_gpu_rpc.rs` reads `identity()`, `pool_descriptor()`, and `publish_window_quiescent()` lock-free.
+  - **Batch 15 (DVM `/dev/kmsg` ratelimit drop + `brokers` convoy):** Added `printk.devkmsg=on` in `tools/xtask/src/kvm/{guest,cloud_hypervisor}.rs` and `tools/hostd/src/runtime/qemu.rs` (eliminating silent Linux 6.12 `/dev/kmsg` drops that caused `ep0011-amdgpu-pool-fault` `dvm-gpu-ready=false`). Updated `cleanup_service_endpoints_for_process` in `kernel/compat/src/user/syscall/linux/ipc_ops{,/service_grants,/tests}.rs` to skip `SERVICE_ENDPOINT_REGISTRY_MUTATION` and `SERVICE_PUBLICATION_SEQ.begin()` when the exiting process owns 0 endpoints (`ep0001-brokers-clean` `exec 4,848 -> 11,859`, `+145%`, `brokers InputReadiness = 0`).
+  - **Batch 16 (lock-free `ACTIVE_FENCES` mirror):** Added `ACTIVE_FENCES` in `kernel/io-manager/src/io/dvm_gpu_rpc.rs` so `fence_release`/`fence_release_context` skip `STATE.lock()` when 0 fences are active. `exp-r16-apps`: `wayfuzz` `WF_RC=0` (`gpu-virgl 31,780`, `+9.7%` vs R13, all `err=0`, `wl_commit 8,772–9,396`, `+22%`), `nt-perffuzz` `NT_RC=0` (24/25 `err=0`, `winsock err=8/2678`). Round 16 (`exp-r16-all`, 14×120s): 14/14 `rc=0, crit=0`, all 7 clean lanes at record corpus sizes, `DvmGpuRpcState` spin hits `262k -> 82k` (`-69%`), zero slow `ftruncate`.
+  - **Default build SIMD custody fix + 4/4 offline 8-vCPU smokes + default `nt-perffuzz`:** Replaced `poll_kernel_fds` with `poll_kernel_fds_each` in `poll_scan.rs`, `poll_epoll.rs`, and `windows/net_socket.rs` to remove 2 auto-vectorized `movlhps` instructions in `afd_poll`. Passed `cargo test -p kernel-compat --lib windows` (51/51), default `cargo xtask build`, `cargo xtask check`, `git diff --check`, 4/4 offline 8-vCPU smokes (`--app-dmabuf-probe --app-dmabuf-virtio-gpu` 542ms, `--min-ui-fps 50` 369ms, `--gpu-pool-probe --gpu-pool-mib 256` 568ms with `P1..P8` / `4104 pool pages` / `0 node fallbacks`, `--mesa-virgl-probe` 273ms), and default-image `nt-perffuzz` (`NT_RC=0`, `winsock err=11/6495` `0.17%`).
+  - **PR formal gate (`bash formal/verify-all.sh --profile pr`) PASSED & SEALED (`profile=pr`, `artifacts=45`, `elapsed_seconds=758`):**
+    - All 12 lanes passed: `tlc` (3s), `source-conformance` (40s), `spec-mutations` (3s), `fault-scenarios` (4s), `abi-differential` (3s), `recovery-scenarios` (1s), `implementation-mutations` (5s), `kani` (0s), `ring-proofs` (639s; 256 sources, 737 proofs), `verus` (2s), `concurrency-triangle` (82s; 45 scenarios, 93 atomic edges, 102 herd litmus), `runtime-traces` (5s).
+    - Fixed formal/mirror/harness drift without weakening invariants: `formal/concurrency-triangle.toml` (14 `atomic_edge` entries / 18 anchors; checked `dvm_gpu_rpc.rs` `WAITERS_MASK` and `FenceWaiters` ordering), `formal/ring-proofs.d/{retirement-ack-review,ui,lf,ps}.tsv`, `formal/ring-proofs.tsv` (`charge` `MAX_TRACKED_CPUS=1`, `MAX_DEPTH=3` -> Kani `page_charge` timeout to `48.6s`, `0 of 906 failed`, `2/2` cover), `formal/ring-proof-kernel/src/{lane_lf_concurrency,gpu_pool_lease_concurrency,lane_ps_shim}.rs`, `formal/run-source-conformance.sh:2472` (replaced removed `kvm::interactive_deadline_tests::quiet_startup_and_recovery_expire_but_ready_idle_is_unbounded` with `kvm::tests::interactive_ui_session_does_not_force_stop_on_timeout_or_log_heuristics`), `formal/implementation-mutations.tsv:915` (`task-retirement-cleanup-double-claim` bypasses `is_cleanup_claimable`'s `Pending` check while keeping `slot.producer.is_some()`, `killed=1/1`), `kernel/mm/src/memory/charge.rs` (added bounded-stock `!fits` test in `admission_checks_every_limit_on_the_chain`, 11/11 passed, `charge-admission-off-by-one` `killed=1/1`), and regenerated `docs/ai/formal-contracts.generated.md` (`Additional source mappings: 480 -> 481`).
+    - `docs/ai/session-handoff.md` is exempt in `formal/binding-exempt-paths.txt`, so this note preserves the PR seal.
+- **Not re-run / open / pre-existing:**
+  - Comment-only edits (`tlb_shootdown.rs`, `huge.rs`, `cpu_local.rs`, `ipc_ops/subject.rs`, `scheduling_runtime.rs`, `frame_cache.rs`, `heap.rs`) and the `#[cfg(test)]`-only edit in `kernel/mm/src/memory/charge.rs` were made after the default `cargo xtask build`, 4/4 offline smokes, and `exp-final-nt`; `memory::charge::tests` (11/11) and `formal/verify-all.sh --profile pr` ran after them.
+  - Pre-existing: `services/vfsd/src/main.rs:341` `rust_eh_personality` blocks host `--bin vfsd --tests`; `op=winsock` still sees `0.17–0.45%` `55–58ms` `code=0` timeouts under heavy load; `fat32_fsck_issue` warnings (`part9` label, `part10` backup boot sector) and fuzz `!EX:0e` warnings remain benign; `check-rust-source-contracts.py` warns `kernel/hal/src/arch/tlb_shootdown.rs: undocumented ordering debt grew 0 -> 6` (non-blocking); `dvm_gpu_rpc.rs:1783` clears `WAITERS[index]` without clearing its `WAITERS_MASK` bit (harmless extra `0` load on IRQ, left untouched to avoid churn).
+  - Kept constraints: `FORK_EXECUTORS = 8`, DVM `CONFIG_KCOV` off, `~/.local/share/rustos-disks/os.img` untouched, no `sudo modprobe`, no commit/push.

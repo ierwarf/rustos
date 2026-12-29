@@ -118,7 +118,8 @@ model = "job-lifecycle/JobLifecycle"
 source = "kernel/ps/src/multitask/process_table/jobs.rs"
 source_symbol = "release_dead_jobs"
 source_anchors = [
-  "&& !self.has_any_member_object(index as u32)",
+  "if is_marked(has_child, index) || is_marked(has_member, index) {",
+  "self.for_each_occupied_object(|object| {",
   "slot.generation = slot.generation.checked_add(1).unwrap_or(0);",
 ]
 invariant = "an exiting member still pins the job generation until object reap; only a later release pass permits reuse"
@@ -301,9 +302,9 @@ source_symbol = "with_published_budget_pair"
 source_anchors = [
   "let mut context = cell(context_slot)?.lock();",
   "rustos_scheduler_frame_gate::published_budget_identity_custody(",
-  "let mut domain = domain_cell(usize::from(domain_slot))?.lock();",
+  "let mut domain = domain_bank_cell(usize::from(domain_slot), cpu)?.lock();",
   "if domain.generation != domain_generation || domain.policy != Some(policy) {",
-  "Some(use_pair(context.budget.as_mut()?, domain.bank_mut(cpu)?))",
+  "Some(use_pair(context.budget.as_mut()?, domain.budget.as_mut()?))",
 ]
 invariant = "one exact published context/domain generation and CPU policy must own both runtime cells before dispatch preparation; the bounded cell-race model excludes live donor token changes, policy content and final claim"
 loom_test = "published_budget_prepare_never_touches_a_recycled_runtime_cell"
@@ -319,7 +320,7 @@ source = "kernel/ps/src/multitask/scheduler/scheduling_runtime.rs"
 source_symbol = "charge_published_stamp_pair"
 source_anchors = [
   "rustos_scheduler_frame_gate::published_budget_identity_custody(",
-  "let mut domain = domain_cell(usize::from(domain_slot))?.lock();",
+  "let mut domain = domain_bank_cell(usize::from(domain_slot), cpu)?.lock();",
   "if domain.generation != domain_generation || domain.policy != Some(policy) {",
   "!context_budget.can_charge(now_ns, elapsed_ns)",
   "!domain_budget.can_charge(now_ns, elapsed_ns)",
@@ -393,7 +394,7 @@ source_anchors = [
   "if let Some(generation) = record.claim_generation()",
   "runqueue::materialize_direct_handoff_with_generation(",
   "Some(generation)",
-  "current_identity::read_dispatch(slot).is_some_and(|p| p.task_id == Some(record.task_id()) && p.lifecycle_dispatchable())",
+  "current_identity::read_task_dispatch(slot).is_some_and(|p| p.task_id == Some(record.task_id()) && p.dispatchable)",
   "!record.has_current_dispatch_custody()",
   "materialize(record, cpu);",
 ]
@@ -431,8 +432,8 @@ source_symbol = "local_frame_token"
 source_anchors = [
   "let owner = runqueue::owner(slot);",
   "let token = read(slot)?;",
-  "token.owner_generation,",
-  "if runqueue::owner(slot) != owner || cpu_local::task_execution_owner(slot).is_some() {",
+  "if runqueue::owner(slot) != owner {",
+  "if !frame_custody_matches(token.owner_generation, owner, state, cpu, slot) {",
 ]
 invariant = "the bounded reader must reject a stale frame generation or transition owner before the exact owner claim; neither model proves the entire local picker"
 loom_test = "local_frame_claim_never_uses_stale_owner_generation"
@@ -828,7 +829,7 @@ herd_test = "formal/litmus/rc11/charge_retainer_release_usage.litmus"
 herd_mutant = "formal/litmus/rc11/charge_retainer_release_usage.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/charge.rs", text = ["cell.retainers.fetch_sub(1, Ordering::AcqRel);", "group(index).map_or(0, |cell| cell.retainers.load(Ordering::Acquire))", "group(index).map_or(0, |cell| cell.usage.load(Ordering::Relaxed))"] },
+  { source = "kernel/mm/src/memory/charge.rs", text = ["cell.retainers.fetch_sub(1, Ordering::AcqRel);", "group(index).map_or(0, |cell| cell.retainers.load(Ordering::Acquire))", "let total = cell.usage.load(Ordering::Acquire);"] },
 ]
 
 [[atomic_edge]]
@@ -881,7 +882,7 @@ herd_test = "formal/litmus/rc11/dvm_block_completion_consumer.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_block_completion_consumer.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["completion_record(self, self.completion_consumer).ok_or(DvmBlockError::Protocol)?;\n            let record = read_record(source);", "COMPLETION_CONSUMER_OFFSET, self.completion_consumer, Ordering::Release,"] },
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["completion_record(self, self.completion_consumer).ok_or(DvmBlockError::Protocol)?;\n            let record = read_record(source);", "COMPLETION_CONSUMER_OFFSET,\n                self.completion_consumer,\n                // ORDERING: Release publishes that all consumed completion records were read, so the DVM may reuse those ring slots;\n                // each data slot remains reserved by `pending` until finish.\n                Ordering::Release,"] },
   { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["COMPLETION_CONSUMER_OFFSET,\n                            __ATOMIC_ACQUIRE);", "completion_producer - completion_consumer >=\n                    DVM_BLOCK_QUEUE_DEPTH"] },
 ]
 
@@ -914,7 +915,7 @@ herd_test = "formal/litmus/rc11/dvm_block_request_producer.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_block_request_producer.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["write_record(request_destination, &record);\n        self.request_producer += 1;", "REQUEST_PRODUCER_OFFSET, self.request_producer, Ordering::Release,"] },
+  { source = "kernel/io-manager/src/io/dvm_block.rs", text = ["write_record(request_destination, &record);\n        self.request_producer += 1;", "REQUEST_PRODUCER_OFFSET,\n            self.request_producer,\n            // ORDERING: Release publishes the data slot bytes and request record written above to the DVM's Acquire load of\n            // the request producer cursor; the single producer (this STATE holder) writes it.\n            Ordering::Release,"] },
   { source = "driver-domains/linux/package/rustos-dvm-block/src/rustos-dvm-block.c", text = ["load_cursor(state->transport.base, REQUEST_PRODUCER_OFFSET,\n                        __ATOMIC_ACQUIRE);", "while (request_consumer < request_producer) {", "decode_request(request_record, &request)"] },
 ]
 
@@ -946,7 +947,7 @@ herd_test = "formal/litmus/rc11/dvm_display_gpu_slot_publish.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_display_gpu_slot_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(capability.generation, Ordering::Release);", "self.submit_value.store(capability.submit_value, Ordering::Release);", ".compare_exchange(WRITING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire,)", ".compare_exchange(SUBMITTED, WRITING, Ordering::AcqRel, Ordering::Acquire,)"] },
+  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(capability.generation, Ordering::Release);", "self.submit_value.store(capability.submit_value, Ordering::Release);", ".compare_exchange(\n                WRITING,\n                SUBMITTED,\n                // ORDERING: AcqRel publishes SUBMITTED after the staged Release stores;\n                // failure Acquire observes a slot that was freed underneath the claim.\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            )", ".compare_exchange(\n            SUBMITTED,\n            WRITING,\n            // ORDERING: AcqRel pairs with the publication CAS so the staged words are visible\n            // to the retirer; failure Acquire classifies FREE versus busy.\n            Ordering::AcqRel,\n            Ordering::Acquire,\n        )"] },
   { source = "kernel/io-manager/src/io/dvm_display.rs", text = ["|| !GPU_SLOTS[slot].publish_submitted()", "match GPU_SLOTS[slot].claim_retire() {", "let staged = GPU_SLOTS[slot].capability();"] },
 ]
 
@@ -957,7 +958,7 @@ herd_test = "formal/litmus/rc11/dvm_display_gpu_slot_release.litmus"
 herd_mutant = "formal/litmus/rc11/dvm_display_gpu_slot_release.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(0, Ordering::Release);", "self.submit_value.store(0, Ordering::Release);", "self.state.store(FREE, Ordering::Release);", ".compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Acquire,)"] },
+  { source = "kernel/io-manager/src/io/dvm_display/gpu_slot.rs", text = ["self.generation.store(0, Ordering::Release);", "self.submit_value.store(0, Ordering::Release);", "self.state.store(FREE, Ordering::Release);", ".compare_exchange(\n                FREE,\n                WRITING,\n                // ORDERING: the AcqRel CAS claims the slot; Acquire pairs with the Release\n                // FREE stores (abandon, retirement, reset) so the prior owner's clears\n                // happen-before this submitter's writes. Failure Acquire only reports busy.\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            )"] },
   { source = "kernel/io-manager/src/io/dvm_display.rs", text = ["GPU_SLOTS[slot].clear_capability();", "GPU_SLOTS[slot].release();", "if !GPU_SLOTS[slot].claim_write() {"] },
 ]
 
@@ -1004,7 +1005,7 @@ herd_mutant = "formal/litmus/rc11/dvm_gpu_rpc_ready_metadata.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["store64(OFF_CAPSET_MASK, capsets);", "store_fence();", "store64(OFF_POOL + i * 8U, descriptor[i]);", "(void)__atomic_fetch_or((uint32_t *)(void *)(base + OFF_FLAGS), ready_flags, __ATOMIC_SEQ_CST);"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).load(Ordering::Acquire)", "self.aperture.word64(DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET).load(Ordering::Acquire)", "self.aperture.word64(DVM_GPU_RPC_TRANSPORT_POOL_OFFSET + index * 8).load(Ordering::Acquire)"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).load(Ordering::Acquire)", "self.aperture.word64(DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET).load(Ordering::Acquire)", "aperture\n            .word64(DVM_GPU_RPC_TRANSPORT_POOL_OFFSET + index * 8)\n            .load(Ordering::Acquire)"] },
 ]
 
 [[atomic_edge]]
@@ -1074,7 +1075,7 @@ herd_test = "formal/litmus/rc11/fdl_anon_huge_table_deposit.litmus"
 herd_mutant = "formal/litmus/rc11/fdl_anon_huge_table_deposit.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.shared_backing_identity.compare_exchange(0, table_phys, DESCRIPTOR_RELEASE, DESCRIPTOR_ACQUIRE,)", "let table = frame.shared_backing_identity.load(DESCRIPTOR_ACQUIRE);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.shared_backing_identity.compare_exchange(\n            0, table_phys, DESCRIPTOR_RELEASE, DESCRIPTOR_ACQUIRE,\n        )", "let table = frame.shared_backing_identity.load(DESCRIPTOR_ACQUIRE);"] },
   { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["table.role.load(DESCRIPTOR_ACQUIRE) == ROLE_LAZY_TABLE", "table.owner_or_table_head.load(Ordering::Relaxed) == root_phys"] },
 ]
 
@@ -1085,7 +1086,7 @@ herd_test = "formal/litmus/rc11/fdl_anon_run_publish.litmus"
 herd_mutant = "formal/litmus/rc11/fdl_anon_run_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.owner_or_table_head.store(root_phys, Ordering::Relaxed);", "frame.next_or_virtual_address.store(va + index as u64 * PAGE_SIZE, Ordering::Relaxed);", "frame.role.compare_exchange(ROLE_EXCLUSIVE_DATA_CLAIMED, ROLE_EXCLUSIVE_DATA_LIVE, DESCRIPTOR_RELEASE, DESCRIPTOR_ACQUIRE,)", "matches!(frame.role.load(DESCRIPTOR_ACQUIRE), ROLE_EXCLUSIVE_DATA_CLAIMED | ROLE_EXCLUSIVE_DATA_LIVE)"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/anon_run.rs", text = ["frame.owner_or_table_head.store(root_phys, Ordering::Relaxed);", "frame.next_or_virtual_address.store(va + index as u64 * PAGE_SIZE, Ordering::Relaxed);", "frame.role.compare_exchange(\n                ROLE_EXCLUSIVE_DATA_CLAIMED,\n                ROLE_EXCLUSIVE_DATA_LIVE,\n                DESCRIPTOR_RELEASE,\n                DESCRIPTOR_ACQUIRE,\n            )", "matches!(frame.role.load(DESCRIPTOR_ACQUIRE), ROLE_EXCLUSIVE_DATA_CLAIMED | ROLE_EXCLUSIVE_DATA_LIVE)"] },
 ]
 
 [[atomic_edge]]
@@ -1117,7 +1118,7 @@ herd_test = "formal/litmus/rc11/frame_descriptor_table_publish.litmus"
 herd_mutant = "formal/litmus/rc11/frame_descriptor_table_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["table.next_or_virtual_address.store(head_phys, Ordering::Relaxed);", "root.owner_or_table_head.compare_exchange_weak(packed, pack_table_head(next_count, table_pfn), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "let packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);", "let next = table.next_or_virtual_address.load(Ordering::Relaxed);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["table\n                .next_or_virtual_address\n                .store(head_phys, Ordering::Relaxed);", "root.owner_or_table_head.compare_exchange_weak(\n                packed,\n                pack_table_head(next_count, table_pfn),\n                DESCRIPTOR_ACQ_REL,\n                DESCRIPTOR_ACQUIRE,\n            )", "let packed = root.owner_or_table_head.load(DESCRIPTOR_ACQUIRE);", "let next = table.next_or_virtual_address.load(Ordering::Relaxed);"] },
 ]
 
 [[atomic_edge]]
@@ -1127,7 +1128,7 @@ herd_test = "formal/litmus/rc11/frame_descriptor_table_unlink.litmus"
 herd_mutant = "formal/litmus/rc11/frame_descriptor_table_unlink.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["prev.next_or_virtual_address.store(after, DESCRIPTOR_RELEASE);", "root.owner_or_table_head.compare_exchange_weak(count_packed, pack_table_head(count - 1, cur_head), DESCRIPTOR_ACQ_REL, DESCRIPTOR_ACQUIRE,)", "table.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);"] },
+  { source = "kernel/mm/src/memory/phys/frame_descriptor_ledger/tables.rs", text = ["prev.next_or_virtual_address\n                        .store(after, DESCRIPTOR_RELEASE);", "root.owner_or_table_head.compare_exchange_weak(\n                            count_packed,\n                            pack_table_head(count - 1, cur_head),\n                            DESCRIPTOR_ACQ_REL,\n                            DESCRIPTOR_ACQUIRE,\n                        )", "table.role.store(ROLE_FREE, DESCRIPTOR_RELEASE);"] },
 ]
 
 [[atomic_edge]]
@@ -1149,7 +1150,7 @@ herd_mutant = "formal/litmus/rc11/gpu_rpc_completion_credit.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.completion_entry(self.completion_consumer),\n                    record.as_mut_ptr(),", "self.completion_consumer += 1;\n            publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.completion_entry(self.completion_consumer),\n                    record.as_mut_ptr(),", "self.completion_consumer += 1;\n            consumed = true;\n            publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);"] },
   { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t consumer = load64(OFF_CMP_CONSUMER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "store64(OFF_CMP_PRODUCER, producer + 1U);"] },
 ]
 
@@ -1161,7 +1162,7 @@ herd_mutant = "formal/litmus/rc11/gpu_rpc_fence_irq_arm.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/wait.rs", text = ["epoch.fetch_add(1, Ordering::Release);", "fence(Ordering::SeqCst);\n    epoch.load(Ordering::Acquire) != seen", "self.active.fetch_or(1 << slot, Ordering::Release);", "let mut active = self.active.load(Ordering::Acquire);", "&|| epoch.load(Ordering::Acquire) != seen || ready()", "&|| irq_after_arm(epoch, seen)"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["publish_irq(&IRQ_COUNT);\n    for index", "FENCE_WAITERS.wake(|task|", "with_irq_recheck(&IRQ_COUNT, ready, |abort, post_arm_abort|"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["publish_irq(&IRQ_COUNT);\n    let mut mask = WAITERS_MASK.load(Ordering::Acquire);", "FENCE_WAITERS.wake(|task|", "with_irq_recheck(&IRQ_COUNT, ready, |abort, post_arm_abort|"] },
 ]
 
 [[atomic_edge]]
@@ -1172,7 +1173,7 @@ herd_mutant = "formal/litmus/rc11/gpu_rpc_request_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["state: PendingState::Staging,", "fill(slot_slice).map_err(GpuRpcClosureError::Caller)?;", "inner.pending[index].state = PendingState::Waiting;\n                    WAITERS[index].store(task, Ordering::Release);\n                    inner.publish_request(&record);\n                    staging.armed = false;", "core::ptr::copy_nonoverlapping(record.as_ptr(), entry, record.len())", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["state: PendingState::Staging,", "fill(slot_slice).map_err(GpuRpcClosureError::Caller)?;", "inner.pending[index].state = PendingState::Waiting;\n                    set_waiter(index, task);\n                    inner.publish_request(&record);\n                    staging.armed = false;", "WAITERS[index].store(task, Ordering::Release);\n    if task != 0 {\n        WAITERS_MASK.fetch_or(1u64 << index, Ordering::Release);", "core::ptr::copy_nonoverlapping(record.as_ptr(), entry, record.len())", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
   { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t producer = load64(OFF_REQ_PRODUCER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "enqueue(&request);"] },
 ]
 
@@ -1487,7 +1488,7 @@ herd_test = "formal/litmus/rc11/vfs_bulk_lanes_slot_publish.litmus"
 herd_mutant = "formal/litmus/rc11/vfs_bulk_lanes_slot_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "services/vfsd/src/bulk_lanes_slot.rs", text = ["self.job.store(core::ptr::from_ref(job).cast_mut(), Ordering::Relaxed);", "self.state.fetch_or(PUBLISHED, Ordering::Release);", "self.state.compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)", "self.job.load(Ordering::Acquire)"] },
+  { source = "services/vfsd/src/bulk_lanes_slot.rs", text = ["self.job\n            .store(core::ptr::from_ref(job).cast_mut(), Ordering::Relaxed);", "self.state.fetch_or(PUBLISHED, Ordering::Release);", "self.state\n                .compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)", "self.job.load(Ordering::Acquire)"] },
 ]
 
 [[atomic_edge]]
@@ -1507,7 +1508,7 @@ herd_test = "formal/litmus/rc11/vfs_end_table_clear.litmus"
 herd_mutant = "formal/litmus/rc11/vfs_end_table_clear.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "services/vfsd/src/end_table.rs", text = ["slot.tid.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)", "slot.end_ns.store(0, Ordering::Release);", "slot.tid.store(0, Ordering::Release);"] },
+  { source = "services/vfsd/src/end_table.rs", text = ["slot\n            .tid\n            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)", "slot.end_ns.store(0, Ordering::Release);", "slot.tid.store(0, Ordering::Release);"] },
 ]
 
 [[atomic_edge]]
@@ -1529,7 +1530,7 @@ herd_test = "formal/litmus/rc11/vfs_stage_slot_publish.litmus"
 herd_mutant = "formal/litmus/rc11/vfs_stage_slot_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "services/vfsd/src/stage_slot.rs", text = ["stage.store(STAGE_READY, Ordering::Release);", "stage.compare_exchange(STAGE_READY, STAGE_RUNNING, Ordering::AcqRel, Ordering::Acquire)"] },
+  { source = "services/vfsd/src/stage_slot.rs", text = ["stage.store(STAGE_READY, Ordering::Release);", "stage\n        .compare_exchange(STAGE_READY, STAGE_RUNNING, Ordering::AcqRel, Ordering::Acquire)"] },
 ]
 
 [[atomic_edge]]

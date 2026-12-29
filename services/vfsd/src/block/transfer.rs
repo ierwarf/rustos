@@ -563,10 +563,15 @@ pub(crate) fn submit_storage_mutation_once(
 ) -> Result<usize, i32> {
     let received = send();
     if received < 0 {
-        // ORDERING: this is a hint, not authority; keep a replacement cached by
-        // another worker while this call was in flight.
-        let _ = cache.compare_exchange(endpoint, 0, Ordering::Relaxed, Ordering::Relaxed);
-        return Err((-received) as i32);
+        let errno = (-received) as i32;
+        // Transient IPC admission refusal (`ENOSPC`/`EAGAIN`) is backpressure,
+        // not a dead provider endpoint: never invalidate the cached endpoint.
+        if !is_transient_ipc_admission_error(errno) {
+            // ORDERING: this is a hint, not authority; keep a replacement cached by
+            // another worker while this call was in flight.
+            let _ = cache.compare_exchange(endpoint, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        return Err(errno);
     }
     Ok(received as usize)
 }

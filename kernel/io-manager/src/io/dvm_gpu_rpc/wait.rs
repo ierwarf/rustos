@@ -43,10 +43,18 @@ impl<const N: usize> FenceWaiters<N> {
     }
 
     pub(super) fn arm(&self, task: u64) -> Option<FenceWait<'_, N>> {
-        if task == 0 {
+        if task == 0 || N == 0 {
             return None;
         }
-        for (slot, entry) in self.tasks.iter().enumerate() {
+        // Spread concurrent waiters across slots and test before CAS so busy
+        // poll loops stop bouncing cache lines on slot 0.
+        let start = ((task.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize % N;
+        for offset in 0..N {
+            let slot = (start + offset) % N;
+            let entry = &self.tasks[slot];
+            if entry.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
             if entry.compare_exchange(0, task, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                 self.active.fetch_or(1 << slot, Ordering::Release);
                 return Some(FenceWait { waiters: self, slot });
@@ -138,6 +146,27 @@ mod tests {
             poll.record_miss();
         }
         assert_eq!(poll.budget_ns(), 16_000);
+    }
+
+    #[test]
+    fn fence_waiters_hash_spread_fill_wake_and_release() {
+        let waiters: FenceWaiters<4> = FenceWaiters::new();
+        assert!(waiters.arm(0).is_none());
+        let g1 = waiters.arm(1).unwrap();
+        let g2 = waiters.arm(2).unwrap();
+        let g3 = waiters.arm(3).unwrap();
+        let g4 = waiters.arm(4).unwrap();
+        assert!(waiters.arm(5).is_none(), "full table rejects extra waiter");
+        let mut woken = [false; 5];
+        waiters.wake(|tid| woken[tid as usize] = true);
+        assert_eq!(woken, [false, true, true, true, true]);
+        drop(g2);
+        let g5 = waiters.arm(5).unwrap();
+        assert!(g5.slot < 4);
+        drop((g1, g3, g4, g5));
+        let mut count = 0;
+        waiters.wake(|_| count += 1);
+        assert_eq!(count, 0);
     }
 
     #[test]

@@ -61,6 +61,7 @@ source	ps_process_state_word	lane_ps	0	loom,shuttle	kernel/ps/src/multitask/proc
 rule	ps_process_state_word	pub(super)	pub(crate)
 proof	ps-state-lock-lost-wake	shuttle	ps_process_state_word	state_lock_blocker_is_never_stranded_by_a_racing_unlock	a blocker that registered, published and failed its CAS is woken by a racing release (SeqCst store-buffering pair); the acquire/release version deadlocks under loom
 source	ps_resource_wait_table	lane_ps	0	shuttle	kernel/ps/src/multitask/resource_wait_table.rs	lock-free kernel resource waiter and epoch table (SeqCst Dekker lost-wake pair)
+rule	ps_resource_wait_table	use nucleus_core::util::cache_padded::CachePadded;	use super::CachePadded;
 rule	ps_resource_wait_table	[const { CachePadded::new(AtomicU64::new(0)) }; K]	core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0)))
 rule	ps_resource_wait_table	[const { Slot::new() }; N]	core::array::from_fn(|_| Slot::new())
 rule	ps_resource_wait_table	pub(super) const fn new() -> Self {	pub(crate) fn new() -> Self {

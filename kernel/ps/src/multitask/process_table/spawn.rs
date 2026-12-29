@@ -57,16 +57,14 @@ pub fn reserve_spawn() -> Option<SpawnReservation> {
 /// being killed refuses here, before any address-space work, and is checked
 /// again at publication because a kill may start in between.
 pub fn reserve_spawn_in(job: Option<jobs::JobId>) -> Option<SpawnReservation> {
-    if let Some(job) = job {
-        if jobs::job_info(job).ok()?.state != jobs::JobState::Live
-            || !jobs::job_admits_process(job)
-        {
-            return None;
-        }
-    }
     let limit = process_limit();
     let (handle, transaction_id) = loop {
         let mut table = PROCESS_TABLE.lock();
+        if let Some(job) = job
+            && (!table.slot_is_live(job) || !table.admits_process(job))
+        {
+            return None;
+        }
         let free = table
             .slots
             .iter_mut()
@@ -394,11 +392,15 @@ fn publish_inner(
         return publish_refused(6, 0, 0, super::super::SpawnTaskError::MemoryQuota);
     }
     object.thread_kmem = super::THREAD_KMEM_BYTES;
+    let job_index = object.job.index();
+    let was_exiting = object.exiting;
+    let initial_threads = object.thread_count as u64;
     slot.object = Some(object);
     slot.spawn_transaction_id = None;
     slot.root_spawn = None;
     let index = reservation.handle.index();
     table.mark_occupied(index, true);
+    table.note_job_member_added(job_index, was_exiting, initial_threads);
     // Acquire actual backing BEFORE the release that admits live PID lookup;
     // no capture-after-publication gap and no Class55 leaf spans this Class54.
     let pin = root.map(|_| {
@@ -507,11 +509,15 @@ fn publish_vfork_inner(
     // Last fallible step passed: the borrower count taken above is now owned by
     // the object and released by its `Drop`.
     object.mm_owner = Some(owner_handle);
+    let job_index = object.job.index();
+    let was_exiting = object.exiting;
+    let initial_threads = object.thread_count as u64;
     let index = reservation.handle.index();
     slot.object = Some(object);
     slot.spawn_transaction_id = None;
     slot.root_spawn = None;
     table.mark_occupied(index, true);
+    table.note_job_member_added(job_index, was_exiting, initial_threads);
     let pin = root.map(|_| {
         pin_owner::bind(index, reservation.handle.generation());
         let Some(pin) = pin_owner::pin(reservation.handle) else {

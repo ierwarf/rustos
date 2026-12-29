@@ -24,6 +24,9 @@ use crate::sys::{diag_line, spawn_ui_thread, UiThreadRole};
 const WAYLAND_ACCEPT_QUEUE_CAPACITY: usize = 16;
 const WAYLAND_ACCEPT_WAIT_TIMEOUT_MS: i32 = -1;
 const WAYLAND_ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(10);
+const WAYLAND_ACCEPT_TRANSIENT_FAILURE_LIMIT: u32 = 64;
+// timing(backoff): short pause before retrying transient epoll_wait failures.
+const WAYLAND_ACCEPT_WAIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Error/flood-only pause. The acceptor stays readiness-driven while idle (it
 /// blocks in `epoll_wait` with no timeout); this runs only after a queue-full
@@ -152,6 +155,7 @@ pub(crate) fn start_wayland_acceptor(
         // Uiserver owns this listener for its process lifetime. Service
         // retirement terminates all threads together; there is no
         // in-process compositor detach that could orphan this wait.
+        let mut transient_wait_failures = 0_u32;
         loop {
             let mut event = libc::epoll_event { events: 0, u64: 0 };
             // SAFETY: The epoll fd is live in this worker and `event` is a
@@ -166,7 +170,21 @@ pub(crate) fn start_wayland_acceptor(
             };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error().unwrap_or(libc::EIO);
                 if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                if matches!(raw, libc::EBUSY | libc::EAGAIN | libc::ENOMEM)
+                    && transient_wait_failures < WAYLAND_ACCEPT_TRANSIENT_FAILURE_LIMIT
+                {
+                    transient_wait_failures += 1;
+                    if transient_wait_failures == 1 {
+                        diag_line(format!(
+                            "uiserver: Wayland accept readiness transient wait failure: {err}"
+                        ));
+                    }
+                    // timing(backoff): bounded retry against transient waitset failure, then exit.
+                    std::thread::sleep(WAYLAND_ACCEPT_WAIT_RETRY_DELAY);
                     continue;
                 }
                 diag_line(format!(
@@ -174,6 +192,7 @@ pub(crate) fn start_wayland_acceptor(
                 ));
                 std::process::exit(134);
             }
+            transient_wait_failures = 0;
             if ready == 0 {
                 continue;
             }

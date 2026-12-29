@@ -277,6 +277,14 @@ enum XtaskCommand {
         corpus: Option<PathBuf>,
     },
     Stage,
+    /// Sync files from a staging directory onto a disk image's `C:` partition.
+    #[command(name = "sync-c-drive")]
+    SyncCDrive {
+        #[arg(long)]
+        disk: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+    },
     #[command(name = "build-kernel")]
     BuildKernel,
     #[command(name = "build-user")]
@@ -373,7 +381,7 @@ pub(crate) fn run() -> Result<()> {
     // pass or fail: a failed KVM run leaves the largest images behind.
     let produces_artifacts = !matches!(
         cli.command,
-        Some(XtaskCommand::Clean { .. } | XtaskCommand::Config { .. })
+        Some(XtaskCommand::Clean { .. } | XtaskCommand::Config { .. } | XtaskCommand::SyncCDrive { .. })
     );
     if produces_artifacts {
         build::reclaim_before(&config);
@@ -478,6 +486,9 @@ pub(crate) fn run() -> Result<()> {
             corpus,
         }) => testinfra::fuzz_host(&config, &target, iterations, corpus.as_deref()),
         Some(XtaskCommand::Stage) => stage::stage(&config),
+        Some(XtaskCommand::SyncCDrive { disk, dir }) => {
+            crate::disk_image::sync_c_drive_dir(&disk, &dir)
+        }
         Some(XtaskCommand::BuildKernel) => build::build_nucleus(&config),
         Some(XtaskCommand::BuildUser) => build::build_user(&config),
         Some(XtaskCommand::BuildDvm) => kvm::build_dvm_command(&config),

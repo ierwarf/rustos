@@ -404,4 +404,35 @@ mod tests {
         let outcome = decoder.consume(&next);
         assert_eq!(outcome, end_barrier(11));
     }
+
+    #[test]
+    fn fuzz_corrupt_dvm_input_records_never_panic() {
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut decoder = DvmDecoder::default();
+        for i in 0..2048u64 {
+            let mut wire = InputDvmRecordWire {
+                transport_generation: (next() % 4) + 1,
+                len: ((next() as usize) % (INPUTD_DVM_RECORD_BYTES + 16)) as u16,
+                ..InputDvmRecordWire::default()
+            };
+            for b in &mut wire.bytes {
+                *b = next() as u8;
+            }
+            if i % 4 == 0 {
+                wire.bytes[..4].copy_from_slice(&MAGIC);
+                wire.bytes[4] = VERSION;
+                wire.bytes[5] = (next() % 8) as u8;
+                wire.len = INPUTD_DVM_RECORD_BYTES as u16;
+                let checksum = crc32(&wire.bytes[..28]).to_be_bytes();
+                wire.bytes[28..32].copy_from_slice(&checksum);
+            }
+            let _ = decoder.consume(&wire);
+        }
+    }
 }

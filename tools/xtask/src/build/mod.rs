@@ -1422,7 +1422,7 @@ fn build_cargo_kernel_binary_dynamic(config: &Config, manifest: &PackageManifest
         && config.project.kernel.build.kcov
     {
         rustflags.push_str(
-            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
+            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc -C llvm-args=-sanitizer-coverage-trace-compares",
         );
     }
     apply_owned_target_rustflags(&mut command, &rustflags);
@@ -1464,7 +1464,7 @@ fn build_cargo_kernel_binary_static_pie(config: &Config, manifest: &PackageManif
     ));
     if config.project.kernel.build.kcov {
         rustflags.push_str(
-            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc",
+            " --cfg rustos_kcov -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=3 -C llvm-args=-sanitizer-coverage-trace-pc -C llvm-args=-sanitizer-coverage-trace-compares",
         );
     }
 
