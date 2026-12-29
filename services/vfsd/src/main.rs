@@ -1003,26 +1003,69 @@ fn pull_proc_facts_bounded(op: u16, pid: u64, tid: u64, capacity: usize) -> Opti
     Some(out)
 }
 
-static PROC_SNAPSHOTS: rustos_svc_runtime::park_mutex::ParkMutex<BTreeMap<u64, Vec<u8>>> =
-    rustos_svc_runtime::park_mutex::ParkMutex::new(BTreeMap::new());
+const MAX_PROC_SNAPSHOT_ENTRIES: usize = 2048;
+const MAX_PROC_SNAPSHOT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+struct ProcSnapshotStore {
+    entries: BTreeMap<u64, Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl ProcSnapshotStore {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+static PROC_SNAPSHOTS: rustos_svc_runtime::park_mutex::ParkMutex<ProcSnapshotStore> =
+    rustos_svc_runtime::park_mutex::ParkMutex::new(ProcSnapshotStore::new());
 
 pub(crate) fn insert_proc_snapshot(id: u64, bytes: Vec<u8>) {
-    let evicted = { PROC_SNAPSHOTS.lock().insert(id, bytes) };
+    let incoming_len = bytes.len();
+    let mut evicted: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut store = PROC_SNAPSHOTS.lock();
+        if let Some(old) = store.entries.remove(&id) {
+            store.total_bytes = store.total_bytes.saturating_sub(old.len());
+            evicted.push(old);
+        }
+        while store.entries.len() >= MAX_PROC_SNAPSHOT_ENTRIES
+            || store.total_bytes.saturating_add(incoming_len) > MAX_PROC_SNAPSHOT_TOTAL_BYTES
+        {
+            let Some((_, old)) = store.entries.pop_first() else {
+                break;
+            };
+            store.total_bytes = store.total_bytes.saturating_sub(old.len());
+            evicted.push(old);
+        }
+        store.total_bytes = store.total_bytes.saturating_add(incoming_len);
+        store.entries.insert(id, bytes);
+    }
     drop(evicted);
 }
 
 pub(crate) fn read_proc_snapshot_range(id: u64, start: u64, dest: &mut [u8]) -> Option<usize> {
     let guard = PROC_SNAPSHOTS.lock();
-    let bytes = guard.get(&id)?;
+    let bytes = guard.entries.get(&id)?;
     Some(copy_file_cache_range(bytes, start, dest))
 }
 
 pub(crate) fn has_proc_snapshot(id: u64) -> bool {
-    PROC_SNAPSHOTS.lock().contains_key(&id)
+    PROC_SNAPSHOTS.lock().entries.contains_key(&id)
 }
 
 pub(crate) fn remove_proc_snapshot(id: u64) {
-    let removed = { PROC_SNAPSHOTS.lock().remove(&id) };
+    let removed = {
+        let mut store = PROC_SNAPSHOTS.lock();
+        let removed = store.entries.remove(&id);
+        if let Some(ref bytes) = removed {
+            store.total_bytes = store.total_bytes.saturating_sub(bytes.len());
+        }
+        removed
+    };
     drop(removed);
 }
 

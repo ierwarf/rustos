@@ -117,10 +117,9 @@ impl VfsState {
         };
         let mut event_path: Option<String> = None;
         let mut is_dir = false;
-        let mut storage = lock_vfs_storage();
         let metadata = match target {
-            AttrTarget::Node(mount, node) => storage.node_metadata(mount, node),
-            AttrTarget::Path(path) => storage.metadata(path),
+            AttrTarget::Node(mount, node) => lock_vfs_storage().node_metadata(mount, node),
+            AttrTarget::Path(path) => super::super::state_storage::path_metadata(path),
         };
         match metadata {
             Ok(metadata) if mask != 0 && {
@@ -136,7 +135,7 @@ impl VfsState {
                 response.status = if both_now { EACCES } else { EPERM };
             }
             Ok(meta) => {
-                response.status = storage.set_attrs_path(
+                response.status = super::super::storage_owner::VfsStorage::set_attrs_path_unlocked(
                     target,
                     request.arg0,
                     request.arg1 as i64,
@@ -153,7 +152,6 @@ impl VfsState {
             }
             Err(errno) => response.status = errno,
         }
-        drop(storage);
         if let Some(ep) = event_path {
             self.emit_inotify(ep.as_str(), linux_abi::IN_ATTRIB, is_dir);
         }
@@ -294,15 +292,14 @@ impl VfsState {
                 return;
             }
         };
-        response.status = lock_vfs_storage().chown_target(
+        response.status = super::super::storage_owner::VfsStorage::chown_target_unlocked(
             AttrTarget::Path(path.as_str()),
             Self::owner_credentials(request),
             uid,
             gid,
         );
         if response.status == 0 {
-            let is_dir = lock_vfs_storage()
-                .metadata(path.as_str())
+            let is_dir = super::super::state_storage::path_metadata(path.as_str())
                 .is_ok_and(|m| m.kind == RemoteKind::Directory);
             self.emit_inotify(path.as_str(), linux_abi::IN_ATTRIB, is_dir);
         }
@@ -323,14 +320,22 @@ impl VfsState {
         let cred = Self::owner_credentials(request);
         if handle.node != 0 {
             let (mount_id, node) = (handle.mount_id, handle.node);
-            response.status =
-                lock_vfs_storage().chown_target(AttrTarget::Node(mount_id, node), cred, uid, gid);
+            response.status = super::super::storage_owner::VfsStorage::chown_target_unlocked(
+                AttrTarget::Node(mount_id, node),
+                cred,
+                uid,
+                gid,
+            );
         } else if handle.kind == RemoteKind::Device || handle.kind == RemoteKind::Inotify {
             response.status = EINVAL;
         } else {
             let path = handle.path.clone();
-            response.status =
-                lock_vfs_storage().chown_target(AttrTarget::Path(path.as_str()), cred, uid, gid);
+            response.status = super::super::storage_owner::VfsStorage::chown_target_unlocked(
+                AttrTarget::Path(path.as_str()),
+                cred,
+                uid,
+                gid,
+            );
         }
         if response.status == 0 {
             self.emit_inotify(event_path.as_str(), linux_abi::IN_ATTRIB, is_dir);

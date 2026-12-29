@@ -5,7 +5,7 @@ Completed sessions and historical benchmarks prior to 2026-12-29 live in `git lo
 (e.g. `git show HEAD:docs/ai/session-handoff.md`). Resume from
 `git status --short`, `git log -1`, and [task router](task-router.md).
 
-## Pre-Release Stabilization Batches 1–3 (Lock Contracts, Raw-Lock Hygiene, Ring 3 Decoupling, 1–8 vCPU Matrix) — 2026-12-29 (unsealed, no commit)
+## Pre-Release Stabilization Batches 1–4 (Lock Contracts, Hardening, Ring 3 Decoupling, 1–8 vCPU Matrix) — 2026-12-29 (unsealed, no commit after `350967e0`)
 
 - **Constraints preserved:** No commit/push; `~/.local/share/rustos-disks/os.img` untouched; `sudo modprobe` not run; no feature additions or weakened contracts; microkernel Ring 0 mechanism / Ring 3 policy split preserved.
 - **Completed in Batch 1 (Ring 0 & Ring 3 lock-contract audit + fixes):**
@@ -59,16 +59,29 @@ Completed sessions and historical benchmarks prior to 2026-12-29 live in `git lo
     - `services/vfsd/src/storage_owner.rs` & `docs/ai/service-concurrency-contract.md`: documented lock order `DRAIN_GATE -> { VFS_STORAGE (short in-memory table/cache), per-mount FsVolume (ParkMutex / storaged IPC) }`, never holding `VFS_STORAGE` across decoupled media calls.
     - Read/metadata paths decoupled outside `VFS_STORAGE`: `path_metadata` (`state_storage.rs`, `metadata_dir.rs`), `render_getdents_payload` (`metadata_dir.rs`), `resolve_path_follow` & `resolve_path_with_base` (`resolve.rs`), `statfs_path_unlocked` & `readlink_path_unlocked` (`posix_ops.rs`, `write_ops.rs`, `path_lookup.rs`).
     - Mutating mount paths decoupled outside `VFS_STORAGE` with pre/post `cache_generation` bump & invalidation: `write_at_path_unlocked` & `truncate_path_unlocked` (`write_flush.rs`, `write_ops.rs`), `mkdir_path_unlocked` (`namespace_ops.rs`, `write_ops.rs`), `symlink_path_unlocked`/`mknod_path_unlocked`/`chmod_path_unlocked` (`posix_ops.rs`, `attr_ops.rs`), and `open_on_mount_unlocked` (`mount_open_close.rs`, `open_publish.rs`).
-- **Verified evidence (Batches 1–3):**
-  - Static & build: `git diff --check` clean; `check-kernel-lock-nesting.py` (771 files, 0 findings) & `check-ring3-concurrency.py` (494 files, 0 findings) passed; `cargo xtask check` (`RC=0`); `cargo xtask formal-contracts check` (`models=162 flows=86 transitions=1051 witnesses=1629`); `cargo xtask build` (`RC=0`, `stage: total=3.670s`).
-  - Unit & ring proofs: Batch 3 focused (`kernel-ps` epoll 19/19, `kernel-compat` `vfs_clean_cache`/`inotify`/`windows` 65/65, `vfsd --lib` 365/365); Batch 1–2 (`kernel-ps` 65/65, `kernel-compat` 25/25 + `futex_thread`, `kernel-ipc-runtime` 131/131, `storage-fat` 84/84, `rootd --features host-test` 209/209, `netd` 216/216, `formal/ring-proof-kernel` Loom+Shuttle `pagerd_worker_gate`/`storage_gate`/`allocator_upper`).
+- **Completed in Batch 4 (Win32/Ring 3 DoS & Leak Hardening + Final `vfsd` Mount Op Decoupling — uncommitted atop `350967e0`):**
+  - **Ring 0 Win32 object-table hardening & leak prevention:**
+    - `kernel/ps/src/user/memfd.rs`, `kernel/ps/src/api.rs`, `kernel/compat/src/user/syscall/windows/fs_object.rs`: added `MemfdObjectRef`/`WeakMemfdObject`; `WIN32_NAMED_SECTIONS` now uses `Weak` backing for ordinary user named sections (`Pinned` reserved for `\KernelObjects\*`) so frames/Job quota free immediately on last close/unmap, enforces `MAX_WIN32_NAMED_SECTIONS = 256` with outside-lock dead-entry reaping, upgrades without `Arc::new` under spinlock, and checks `memfd.truncate` errors instead of ignoring them.
+    - `kernel/compat/src/user/syscall/windows/job.rs`: added `MAX_WIN32_JOBS = 256` and `MAX_PIDS_PER_WIN32_JOB = 1024`.
+    - `kernel/compat/src/user/syscall/windows/dir_notify.rs`: added `MAX_WIN32_DIR_WATCHES = 256` and `MAX_WIN32_PENDING_DIR_NOTIFIES = 256`.
+    - `kernel/compat/src/user/syscall/windows/sync/objects.rs`: added `MAX_WIN32_NAMED_SYNC = 1024` with on-ceiling dead `Weak` key reaping dropped outside `WIN32_NAMED_SYNC.lock()`.
+  - **Ring 3 service table bounds:**
+    - `services/syscalld/src/win32_compat.rs`: bounded `FILE_RANGE_LOCKS` (`MAX_FILE_RANGE_LOCK_PATHS = 1024`, `MAX_FILE_RANGE_LOCKS_PER_PATH = 256`, `MAX_FILE_RANGE_LOCKS_TOTAL = 4096`).
+    - `services/vfsd/src/main.rs`: wrapped `PROC_SNAPSHOTS` in `ProcSnapshotStore` bounded to `MAX_PROC_SNAPSHOT_ENTRIES = 2048` and `MAX_PROC_SNAPSHOT_TOTAL_BYTES = 16 MiB` with outside-lock eviction.
+  - **Ring 3 `vfsd` Phase 4 completion:**
+    - `services/vfsd/src/state_storage/posix_ops.rs`, `services/vfsd/src/state_files/attr_ops.rs`: decoupled `chown_target_unlocked` and `set_attrs_path_unlocked` (`utimensat`) outside `VFS_STORAGE`.
+    - `services/vfsd/src/state_storage/namespace_ops.rs`, `services/vfsd/src/state_files/write_ops.rs`: decoupled `unlink_path_unlocked` (`unlink`/`rmdir`/orphan-park) and `rename_paths_unlocked` (normal + open-file FAT orphan rename) outside `VFS_STORAGE`.
+    - `services/vfsd/src/lookup_lane.rs` & `docs/ai/service-concurrency-contract.md`: raised `LOOKUP_LANE` `SLOTS` `8 -> 32`.
+- **Verified evidence (Batches 1–4):**
+  - Static & build: `git diff --check` clean; `check-kernel-lock-nesting.py` (771 files, 0 findings) & `check-ring3-concurrency.py` (494 files, 0 findings) passed; `cargo xtask check` (`RC=0`); `cargo xtask formal-contracts check` (`models=162 flows=86 transitions=1051 witnesses=1629`); `cargo xtask build` (`RC=0`, `stage: total=3.830s`).
+  - Unit & ring proofs: Batch 4 (`kernel-ps` memfd 25/25, `kernel-compat` windows 51/51, `syscalld` `win32_compat` 5/5, `vfsd --lib` 365/365); Batch 1–3 (`kernel-ps` 65+19, `kernel-compat` 25+65 + `futex_thread`, `kernel-ipc-runtime` 131/131, `storage-fat` 84/84, `rootd --features host-test` 209/209, `netd` 216/216, `formal/ring-proof-kernel` Loom+Shuttle `pagerd_worker_gate`/`storage_gate`/`allocator_upper`).
   - Batch 1 8-vCPU syzkaller (`RUSTOS_PROFILE=fuzz`): `net-epoll` 60s clean (`rc=0, exec=2034, cover=5493, crit=0, warn=0`), `fat-rw` clean+fault (`crit=0`), `linux-ext` clean+fault (`crit=0`), `brokers` clean+fault (`crit=0`), `virtgpu-exec` clean (`crit=0`).
   - Batch 2 9-cohort KVM smoke matrix (`KVM_RUSTOS_MEMORY_MIB=4096`, `--no-build`, logs in `build/stabilization-matrix/`): `1/2/4/8 vCPU` `--min-ui-fps 50` (`568/535/327/563 ms`), `8 vCPU` `--app-dmabuf-probe --app-dmabuf-virtio-gpu` (`199 ms`), `--mesa-virgl-probe` (`193 ms`), `out-sim --gpu-pool-mib 256 --gpu-pool-probe` (`289 ms`, `P1..P8` passed), `--host-cpu-pressure 50` (`625 ms`) & `100` (`2415 ms`) — **9/9 RC=0**.
-  - Batch 3 post-decoupling KVM smoke verification (`KVM_RUSTOS_MEMORY_MIB=4096`, `--no-build`, logs in `build/stabilization-matrix-b3/`):
-    - `1 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --min-ui-fps 50`: **RC=0**, `terminal_ms=741` (idle host)
-    - `8 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --min-ui-fps 50`: **RC=0**, `terminal_ms=561` (idle host)
-    - `8 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --host-cpu-pressure 50`: **RC=0**, `timing profile host-cpu-pressure=50% workers=8 of 16`, `terminal_ms=414`
-    - `8 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --host-cpu-pressure 100`: **RC=0**, `timing profile host-cpu-pressure=100% workers=16 of 16`, `terminal_ms=2278`
+  - Batch 4 KVM smoke verification (`KVM_RUSTOS_MEMORY_MIB=4096`, `--no-build`, logs in `build/stabilization-matrix-b4/`):
+    - `8 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --min-ui-fps 50`: **RC=0**, `terminal_ms=563` (idle host)
+    - `8 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --host-cpu-pressure 50`: **RC=0**, `timing profile host-cpu-pressure=50% workers=8 of 16`, `terminal_ms=424`
+    - `8 vCPU` `--gui-dvm-surfaces --dvm-gpu-rpc --host-cpu-pressure 100`: **RC=0**, `timing profile host-cpu-pressure=100% workers=16 of 16`, `terminal_ms=1928`
+    - `8 vCPU` `--storage-dvm-only`: **RC=0**, `scenario=storage-boot events=2 terminal_ms=95`
 
 ## Remaining Pre-Release Stabilization Checklist (Open / Unverified)
 
@@ -77,8 +90,8 @@ Completed sessions and historical benchmarks prior to 2026-12-29 live in `git lo
    - Re-run `formal/ring-proof-kernel` Loom+Shuttle after any further concurrency edits.
 2. **Remaining Compiler Warning Cleanup (minor residual debt):**
    - `services/vfsd` bin (`state_storage/*.rs`, `state_files/*.rs` unused imports), `services/netd` (8 unused test-only imports in `inet_datagram.rs`, `inet_stack.rs`, `inet_tcp.rs`), `kernel/ps` (6 unused imports + 4 `private_interfaces` warnings), `kernel/nucleus-core` (4 warnings), `kernel/compat` unused variables.
-3. **Recovery & Storage Stability Verification (`3-2`):**
-   - Run `cargo xtask kvm-smoke --no-build --rustos-vcpus 8 --recovery-probe all` and `--storage-dvm-only`.
+3. **Recovery & Storage Stability Verification (`3-2`, `--storage-dvm-only` passed in Batch 4):**
+   - Run `cargo xtask kvm-smoke --no-build --rustos-vcpus 8 --recovery-probe all`.
    - Investigate/fix the 2 pre-existing `fsck.fat -n` boot-sector warnings on `build/syzkaller/rustos-syz.img` (`part1` boot-sector label `'RUSTOS'` missing in root dir; `part2` boot sector vs backup diff; zero cluster corruptions).
 4. **Long-Duration Soak, Fuzzing & Performance Baseline (`4`):**
    - Run multi-hour 8-vCPU soak (`--soak-seconds 600+` or `tools/agent/syzkaller-campaign.py` multi-epoch across `net-epoll`, `fat-rw`, `linux-ext`, `brokers`, `virtgpu-exec`, `amdgpu-pool`) verifying flat `debug-oracle:` `8K`/heap/phys_free/tasks/procs and zero lockdep/DVM warnings.

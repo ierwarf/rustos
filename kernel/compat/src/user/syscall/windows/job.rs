@@ -49,6 +49,8 @@ const INFO_GROUP_INFORMATION: u64 = 11;
 const INFO_CPU_RATE_CONTROL: u64 = 14;
 
 const MAX_EXIT_STATUS_CACHE: usize = 512;
+const MAX_WIN32_JOBS: usize = 256;
+const MAX_PIDS_PER_WIN32_JOB: usize = 1024;
 
 static NEXT_WIN32_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -391,6 +393,10 @@ pub(super) fn nt_create_job_object(frame: &SyscallFrame) -> u64 {
         {
             existing.handle_refs = existing.handle_refs.saturating_add(1);
             (existing.id, true)
+        } else if jobs.len() >= MAX_WIN32_JOBS {
+            drop(jobs);
+            drop(candidate);
+            return STATUS_NO_MEMORY;
         } else {
             let job = candidate.take().expect("candidate job");
             let id = job.id;
@@ -451,6 +457,8 @@ pub(super) fn assign_pid_to_job_id(job_id: u64, target_pid: u64) -> u64 {
                 && job.pids.len() >= job.active_process_limit as usize
             {
                 (Err(STATUS_ACCESS_DENIED), None, 0)
+            } else if job.pids.len() >= MAX_PIDS_PER_WIN32_JOB {
+                (Err(STATUS_NO_MEMORY), None, 0)
             } else {
                 job.pids.push(target_pid);
                 job.total_processes = job.total_processes.saturating_add(1);

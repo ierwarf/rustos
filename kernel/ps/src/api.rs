@@ -151,7 +151,9 @@ pub use crate::user::kcov::{
     has_active_cmp as has_active_kcov_cmp,
     submit_user_trace as submit_user_kcov_trace,
 };
-pub use crate::user::memfd::{MemfdError, MemfdHandle, MemfdMappingHold, ProcSnapshotInfo};
+pub use crate::user::memfd::{
+    MemfdError, MemfdHandle, MemfdMappingHold, MemfdObjectRef, ProcSnapshotInfo, WeakMemfdObject,
+};
 pub use crate::user::pipe::{
     PipeCapacityError, PipeError, PipeHandle, PipeReadError, PipeProgress, PipeRole, PIPE_BUF,
     PIPE_MAX_CAPACITY,

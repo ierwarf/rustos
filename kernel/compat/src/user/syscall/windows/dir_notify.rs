@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use rustos_user_abi::windows::{
-    STATUS_CANCELLED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOTIFY_ENUM_DIR,
-    STATUS_PENDING, STATUS_SUCCESS,
+    STATUS_CANCELLED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
+    STATUS_NOTIFY_ENUM_DIR, STATUS_PENDING, STATUS_SUCCESS,
 };
 
 use super::super::SyscallFrame;
@@ -30,6 +30,8 @@ use crate::user::process_state::Win32SyncObject;
 use crate::user::sysops::usermem;
 
 const FILE_NOTIFY_VALID_MASK: u32 = 0x0000_01ff;
+const MAX_WIN32_DIR_WATCHES: usize = 256;
+const MAX_WIN32_PENDING_DIR_NOTIFIES: usize = 256;
 
 struct PendingDirNotify {
     pid: u64,
@@ -616,6 +618,12 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                         None
                     }
                 } else {
+                    if state.local_watches.len() >= MAX_WIN32_DIR_WATCHES {
+                        drop(state);
+                        drop(old_dir_path);
+                        drop(new_watch);
+                        return STATUS_NO_MEMORY;
+                    }
                     if let Some(fresh) = new_watch.take() {
                         state.local_watches.push(fresh);
                     }
@@ -641,8 +649,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 return iosb_status;
             }
             if is_async {
-                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
-                state.pending.push(PendingDirNotify {
+                let pending_entry = PendingDirNotify {
                     pid: cur_pid,
                     tid: cur_tid,
                     fd,
@@ -658,7 +665,14 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                     apc_routine,
                     apc_ctx,
                     ready: false,
-                });
+                };
+                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                if state.pending.len() >= MAX_WIN32_PENDING_DIR_NOTIFIES {
+                    drop(state);
+                    drop(pending_entry);
+                    return STATUS_NO_MEMORY;
+                }
+                state.pending.push(pending_entry);
                 sync_counts(&state);
                 return STATUS_PENDING;
             }
@@ -727,25 +741,31 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
     }
 
     if is_async {
+        let pending_entry = PendingDirNotify {
+            pid: cur_pid,
+            tid: cur_tid,
+            fd,
+            remote_id: initial.remote_id,
+            local_dir_path: None,
+            file_handle,
+            filter,
+            watch_tree,
+            buffer,
+            buffer_size,
+            io_status_ptr,
+            event_obj: event_obj.clone(),
+            apc_routine,
+            apc_ctx,
+            ready: false,
+        };
         {
             let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
-            state.pending.push(PendingDirNotify {
-                pid: cur_pid,
-                tid: cur_tid,
-                fd,
-                remote_id: initial.remote_id,
-                local_dir_path: None,
-                file_handle,
-                filter,
-                watch_tree,
-                buffer,
-                buffer_size,
-                io_status_ptr,
-                event_obj: event_obj.clone(),
-                apc_routine,
-                apc_ctx,
-                ready: false,
-            });
+            if state.pending.len() >= MAX_WIN32_PENDING_DIR_NOTIFIES {
+                drop(state);
+                drop(pending_entry);
+                return STATUS_NO_MEMORY;
+            }
+            state.pending.push(pending_entry);
             sync_counts(&state);
         }
         // Re-poll after registration so events arriving concurrently are never missed.

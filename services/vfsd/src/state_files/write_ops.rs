@@ -120,54 +120,68 @@ impl VfsState {
         } else {
             None
         };
-        let outcome = match storage.unlink_path_with_drain(path.as_str(), remove_dir, false) {
-            Some(outcome) => outcome,
-            None => {
-                drop(storage);
-                let _drain = storage_owner::lock_drain_gate();
-                if remove_dir {
-                    let mut staging = Vec::new();
-                    if let Err(errno) =
-                        super::super::state_storage::drain_dirty_all_with_gate_held(&mut staging)
-                    {
-                        response.status = errno;
-                        return;
-                    }
-                }
-                storage = lock_vfs_storage();
-                // Dropping storage invalidated the parent/sticky check, the
-                // socket rollback identity check, and the inotify context.
-                // Recheck them under the drain gate before unlinking.
-                let perm = if storage.can_skip_parent_perm_check(&path) {
-                    Ok(())
-                } else {
-                    check_parent(&mut storage, &path, request, true)
-                };
-                match perm.and_then(|()| {
-                    if rollback {
-                        check_rollback(&mut storage)
-                    } else {
-                        Ok(())
-                    }
-                }) {
-                    Err(e) => state_storage::UnlinkOutcome {
-                        status: e,
-                        retarget: None,
-                    },
-                    Ok(()) => {
-                        if pre_ctx.is_some() {
-                            pre_ctx = Some(storage.inotify_path_context_locked(path.as_str()));
+        let (outcome, mut storage) =
+            match VfsStorage::unlink_path_unlocked(path.as_str(), remove_dir, false, storage) {
+                Some(pair) => pair,
+                None => {
+                    let _drain = storage_owner::lock_drain_gate();
+                    if remove_dir {
+                        let mut staging = Vec::new();
+                        if let Err(errno) =
+                            super::super::state_storage::drain_dirty_all_with_gate_held(
+                                &mut staging,
+                            )
+                        {
+                            response.status = errno;
+                            return;
                         }
-                        storage
-                            .unlink_path_with_drain(path.as_str(), remove_dir, true)
-                            .unwrap_or(state_storage::UnlinkOutcome {
-                                status: EIO,
+                    }
+                    let mut storage = lock_vfs_storage();
+                    // Dropping storage invalidated the parent/sticky check, the
+                    // socket rollback identity check, and the inotify context.
+                    // Recheck them under the drain gate before unlinking.
+                    let perm = if storage.can_skip_parent_perm_check(&path) {
+                        Ok(())
+                    } else {
+                        check_parent(&mut storage, &path, request, true)
+                    };
+                    match perm.and_then(|()| {
+                        if rollback {
+                            check_rollback(&mut storage)
+                        } else {
+                            Ok(())
+                        }
+                    }) {
+                        Err(e) => (
+                            state_storage::UnlinkOutcome {
+                                status: e,
                                 retarget: None,
+                            },
+                            storage,
+                        ),
+                        Ok(()) => {
+                            if pre_ctx.is_some() {
+                                pre_ctx = Some(storage.inotify_path_context_locked(path.as_str()));
+                            }
+                            VfsStorage::unlink_path_unlocked(
+                                path.as_str(),
+                                remove_dir,
+                                true,
+                                storage,
+                            )
+                            .unwrap_or_else(|| {
+                                (
+                                    state_storage::UnlinkOutcome {
+                                        status: EIO,
+                                        retarget: None,
+                                    },
+                                    lock_vfs_storage(),
+                                )
                             })
+                        }
                     }
                 }
-            }
-        };
+            };
         if let Some(retarget) = outcome.retarget.as_ref() {
             self.retarget_renamed_handles(&mut storage, retarget);
         }
@@ -536,12 +550,16 @@ impl VfsState {
             None
         };
         let check = check_rename_permissions(&mut storage, &old_path, &new_path, request);
-        let outcome = match check {
-            Ok(()) => match storage.rename_paths_with_drain_detailed(&old_path, &new_path, no_replace, false)
-            {
-                Some(outcome) => outcome,
+        let (outcome, mut storage) = match check {
+            Ok(()) => match VfsStorage::rename_paths_unlocked(
+                &old_path,
+                &new_path,
+                no_replace,
+                false,
+                storage,
+            ) {
+                Some(pair) => pair,
                 None => {
-                    drop(storage);
                     let _drain = storage_owner::lock_drain_gate();
                     let mut staging = Vec::new();
                     if let Err(errno) =
@@ -550,32 +568,48 @@ impl VfsState {
                         response.status = errno;
                         return;
                     }
-                    storage = lock_vfs_storage();
+                    let mut storage = lock_vfs_storage();
                     // Dropping storage invalidated the permission check and
                     // the observed victim. Recheck under the mutation gate.
                     match check_rename_permissions(&mut storage, &old_path, &new_path, request) {
-                        Err(errno) => state_storage::RenameOutcome {
-                            status: errno,
-                            retarget: None,
-                        },
+                        Err(errno) => (
+                            state_storage::RenameOutcome {
+                                status: errno,
+                                retarget: None,
+                            },
+                            storage,
+                        ),
                         Ok(()) => {
                             if pre_old_ctx.is_some() {
                                 pre_old_ctx = Some(storage.inotify_path_context_locked(&old_path));
                             }
-                            storage
-                                .rename_paths_with_drain_detailed(&old_path, &new_path, no_replace, true)
-                                .unwrap_or(state_storage::RenameOutcome {
-                                    status: EIO,
-                                    retarget: None,
-                                })
+                            VfsStorage::rename_paths_unlocked(
+                                &old_path,
+                                &new_path,
+                                no_replace,
+                                true,
+                                storage,
+                            )
+                            .unwrap_or_else(|| {
+                                (
+                                    state_storage::RenameOutcome {
+                                        status: EIO,
+                                        retarget: None,
+                                    },
+                                    lock_vfs_storage(),
+                                )
+                            })
                         }
                     }
                 }
             },
-            Err(e) => state_storage::RenameOutcome {
-                status: e,
-                retarget: None,
-            },
+            Err(e) => (
+                state_storage::RenameOutcome {
+                    status: e,
+                    retarget: None,
+                },
+                storage,
+            ),
         };
         if let Some(retarget) = outcome.retarget.as_ref() {
             self.retarget_renamed_handles(&mut storage, retarget);

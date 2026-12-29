@@ -65,6 +65,8 @@ fn kind_of(object: &Win32SyncObject) -> SyncKind {
     }
 }
 
+const MAX_WIN32_NAMED_SYNC: usize = 1024;
+
 static WIN32_NAMED_SYNC: TrackedSpinLock<
     BTreeMap<String, Weak<Win32SyncObject>>,
     { LockClass::CompatWaitset as u8 },
@@ -93,6 +95,7 @@ pub(super) fn create_object(
     // Built before the registry lock so allocation of the object stays outside
     // it; discarded below when an existing object wins.
     let fresh = make(Some(key.clone()));
+    let mut reaped_entries: Vec<(String, Weak<Win32SyncObject>)> = Vec::new();
     let mut named = WIN32_NAMED_SYNC.lock();
     if let Some(existing) = named.get(&key).and_then(Weak::upgrade) {
         drop(named);
@@ -102,8 +105,29 @@ pub(super) fn create_object(
             Err(STATUS_INVALID_HANDLE)
         };
     }
+    if !named.contains_key(&key) && named.len() >= MAX_WIN32_NAMED_SYNC {
+        // Reap dead `Weak` keys only when the ceiling is reached, moving
+        // removed keys out to drop outside the spinlock.
+        let mut dead_keys: Vec<String> = Vec::new();
+        for (name_key, weak) in named.iter() {
+            if weak.strong_count() == 0 {
+                dead_keys.push(name_key.clone());
+            }
+        }
+        for dead in dead_keys {
+            if let Some(entry) = named.remove_entry(&dead) {
+                reaped_entries.push(entry);
+            }
+        }
+        if named.len() >= MAX_WIN32_NAMED_SYNC {
+            drop(named);
+            drop(reaped_entries);
+            return Err(STATUS_NO_MEMORY);
+        }
+    }
     let old = named.insert(key, Arc::downgrade(&fresh));
     drop(named);
+    drop(reaped_entries);
     drop(old);
     Ok(fresh)
 }

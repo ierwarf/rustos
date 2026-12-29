@@ -21,7 +21,7 @@ use super::lane_threads::LaneThreads;
 use super::storage_owner::{lock_vfs_storage, VfsStorage};
 use super::{control_profile, early_system, futex_park, snapshot_worker, VfsRecvBuffer, VfsState};
 
-const SLOTS: usize = 8;
+const SLOTS: usize = 32;
 static THREADS: LaneThreads<2> = LaneThreads::new();
 // A successful clone alone does not prove that any worker survived demotion.
 static RUNNING: AtomicBool = AtomicBool::new(false);

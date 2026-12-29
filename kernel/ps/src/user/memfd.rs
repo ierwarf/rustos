@@ -29,7 +29,7 @@
 // admission. Ring0 keeps fd-local cursor, seal enforcement, physical frame
 // backing, and page-table-visible shared mapping substrate.
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 #[cfg(not(test))]
 use core::ptr;
@@ -144,6 +144,30 @@ struct MemfdOpenState {
 #[derive(Clone, Debug)]
 pub struct MemfdHandle {
     inner: Arc<MemfdOpenLock>,
+}
+
+/// Strong reference to the underlying memfd object without holding an open
+/// cursor lock; can be upgraded into a fresh [`MemfdHandle`] outside spinlocks.
+#[derive(Clone, Debug)]
+pub struct MemfdObjectRef {
+    object: Arc<MemfdObject>,
+}
+
+/// Non-owning reference to a memfd object so global name registries never keep
+/// user-created sections alive after the last handle and mapping close.
+#[derive(Clone, Debug)]
+pub struct WeakMemfdObject {
+    object: Weak<MemfdObject>,
+}
+
+impl WeakMemfdObject {
+    pub fn upgrade(&self) -> Option<MemfdObjectRef> {
+        self.object.upgrade().map(|object| MemfdObjectRef { object })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.object.strong_count() > 0
+    }
 }
 
 #[derive(Debug)]
@@ -285,6 +309,31 @@ impl MemfdHandle {
         let object = self.object();
         Self {
             inner: Arc::new(TrackedSpinLock::new(MemfdOpenState { object, cursor: 0 })),
+        }
+    }
+
+    /// Returns a strong handle to the shared object without allocating a new
+    /// open-description wrapper.
+    pub fn clone_object_ref(&self) -> MemfdObjectRef {
+        MemfdObjectRef {
+            object: self.object(),
+        }
+    }
+
+    /// Returns a non-owning weak handle to the shared object.
+    pub fn downgrade_object(&self) -> WeakMemfdObject {
+        WeakMemfdObject {
+            object: Arc::downgrade(&self.object()),
+        }
+    }
+
+    /// Wraps an already-held [`MemfdObjectRef`] into a fresh open description.
+    pub fn from_object_ref(obj: MemfdObjectRef) -> Self {
+        Self {
+            inner: Arc::new(TrackedSpinLock::new(MemfdOpenState {
+                object: obj.object,
+                cursor: 0,
+            })),
         }
     }
 

@@ -225,46 +225,83 @@ impl VfsStorage {
         }
     }
 
-    /// `chown(2)` of a resolved path or a pinned node. One storage hold judges
-    /// the credentials and applies the change.
-    ///
-    /// A volume that stores POSIX owners records the ids. One that cannot (FAT)
-    /// reports owner 0 / group 0 for every node, so the call succeeds as a
-    /// no-op when it asks for exactly that and is `EPERM` otherwise, which is
-    /// what Linux vfat does for a request that differs from the mount's own
-    /// owner. Read-only mounts and virtual trees are `EROFS`.
-    pub(crate) fn chown_target(
-        &mut self,
+    /// `chown(2)` of a resolved path or a pinned node without holding
+    /// `VFS_STORAGE` across per-mount `FsVolume` metadata/chown media calls.
+    pub(crate) fn chown_target_unlocked(
         target: AttrTarget<'_>,
         cred: vfsd::permissions::OwnerCredentials,
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> i32 {
-        let (volume, posix, owner, key) = match target {
-            AttrTarget::Node(mount_id, node) => {
-                let volume = match self.node_volume(mount_id) {
-                    Ok(volume) => volume,
-                    Err(errno) => return errno,
-                };
+        enum ChownPlan {
+            Node {
+                node: u64,
+                volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+            },
+            Path {
+                mount_generation: u64,
+                rel_path: String,
+                key: vfsd::mount_table::CacheKey,
+                parent_key: Option<vfsd::mount_table::CacheKey>,
+                posix: bool,
+                volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+            },
+        }
+        let plan = {
+            let mut storage = lock_vfs_storage();
+            match target {
+                AttrTarget::Node(mount_id, node) => {
+                    let volume = match storage.node_volume(mount_id) {
+                        Ok(volume) => volume,
+                        Err(errno) => return errno,
+                    };
+                    ChownPlan::Node { node, volume }
+                }
+                AttrTarget::Path(abs_path) => {
+                    if storage.is_virtual_path(abs_path) {
+                        return EROFS;
+                    }
+                    let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
+                        match storage.resolve_mount(abs_path) {
+                            Ok(r) => r,
+                            Err(e) => return e,
+                        };
+                    if caps.read_only {
+                        return EROFS;
+                    }
+                    ChownPlan::Path {
+                        mount_generation: storage.mount_generation,
+                        rel_path,
+                        key,
+                        parent_key,
+                        posix: caps.posix_nodes(),
+                        volume,
+                    }
+                }
+            }
+        };
+        match plan {
+            ChownPlan::Node { node, volume } => {
                 let meta = match volume.metadata_node(node) {
                     Ok(meta) => meta,
                     Err(err) => return vfsd::map_fs_error(err),
                 };
-                (volume, true, (meta.uid, meta.gid), None)
+                if !vfsd::permissions::chown_allowed(meta.uid, meta.gid, cred, uid, gid) {
+                    return EPERM;
+                }
+                match volume.chown_node(node, uid, gid) {
+                    Ok(()) => 0,
+                    Err(err) => vfsd::map_fs_error(err),
+                }
             }
-            AttrTarget::Path(abs_path) => {
-                if self.is_virtual_path(abs_path) {
-                    return EROFS;
-                }
-                let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
-                    match self.resolve_mount(abs_path) {
-                        Ok(r) => r,
-                        Err(e) => return e,
-                    };
-                if caps.read_only {
-                    return EROFS;
-                }
-                let posix = caps.posix_nodes();
+            ChownPlan::Path {
+                mount_generation,
+                rel_path,
+                key,
+                parent_key,
+                posix,
+                volume,
+            } => {
                 let owner = if posix {
                     match volume.metadata(&rel_path) {
                         Ok(meta) => (meta.uid, meta.gid),
@@ -276,29 +313,33 @@ impl VfsStorage {
                         Err(err) => return vfsd::map_fs_error(err),
                     }
                 };
-                (volume, posix, owner, Some((key, parent_key, rel_path)))
-            }
-        };
-        if !vfsd::permissions::chown_allowed(owner.0, owner.1, cred, uid, gid) {
-            return EPERM;
-        }
-        if !posix {
-            let unchanged = |id: Option<u32>| id.is_none_or(|id| id == 0);
-            return if unchanged(uid) && unchanged(gid) { 0 } else { EPERM };
-        }
-        let result = match (target, &key) {
-            (AttrTarget::Node(_, node), _) => volume.chown_node(node, uid, gid),
-            (AttrTarget::Path(_), Some((_, _, rel_path))) => volume.chown(rel_path, uid, gid),
-            (AttrTarget::Path(_), None) => return EINVAL,
-        };
-        match result {
-            Ok(()) => {
-                if let Some((key, parent_key, _)) = key {
-                    self.invalidate_path_caches(&key, parent_key.as_ref());
+                if !vfsd::permissions::chown_allowed(owner.0, owner.1, cred, uid, gid) {
+                    return EPERM;
                 }
-                0
+                if !posix {
+                    let unchanged = |id: Option<u32>| id.is_none_or(|id| id == 0);
+                    return if unchanged(uid) && unchanged(gid) { 0 } else { EPERM };
+                }
+                {
+                    let mut storage = lock_vfs_storage();
+                    if storage.mount_generation == mount_generation {
+                        storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                        storage.invalidate_path_caches(&key, parent_key.as_ref());
+                    }
+                }
+                match volume.chown(&rel_path, uid, gid) {
+                    Ok(()) => {
+                        let mut storage = lock_vfs_storage();
+                        if storage.mount_generation == mount_generation {
+                            storage.cache_generation =
+                                storage.cache_generation.wrapping_add(1).max(1);
+                            storage.invalidate_path_caches(&key, parent_key.as_ref());
+                        }
+                        0
+                    }
+                    Err(err) => vfsd::map_fs_error(err),
+                }
             }
-            Err(err) => vfsd::map_fs_error(err),
         }
     }
 
@@ -574,9 +615,10 @@ impl VfsStorage {
             .map_err(vfsd::map_fs_error)
     }
 
+    /// Updates timestamps/DOS attributes without holding `VFS_STORAGE` across
+    /// per-mount `FsVolume::set_times` / `set_dos_attrs` media calls.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn set_attrs_path(
-        &mut self,
+    pub(crate) fn set_attrs_path_unlocked(
         target: AttrTarget<'_>,
         mask: u64,
         atime_secs: i64,
@@ -597,13 +639,13 @@ impl VfsStorage {
         let dos_attrs = packed as u32;
         match target {
             AttrTarget::Node(mount_id, node) => {
-                let volume = match self.node_volume(mount_id) {
-                    Ok(volume) => volume,
-                    Err(errno) => return errno,
-                };
                 if mask & (4 | 8) != 0 {
                     return EOPNOTSUPP;
                 }
+                let volume = match lock_vfs_storage().node_volume(mount_id) {
+                    Ok(volume) => volume,
+                    Err(errno) => return errno,
+                };
                 if mask & 7 != 0 {
                     if let Err(err) = volume.set_times_node(node, atime, mtime) {
                         return vfsd::map_fs_error(err);
@@ -612,17 +654,24 @@ impl VfsStorage {
                 0
             }
             AttrTarget::Path(abs_path) => {
-                if self.is_virtual_path(abs_path) {
-                    return EROFS;
-                }
-                let (_mid, rel_path, key, _parent_key, caps, _imm, volume, _rms) =
-                    match self.resolve_mount(abs_path) {
-                        Ok(r) => r,
-                        Err(e) => return e,
-                    };
-                if caps.read_only {
-                    return EROFS;
-                }
+                let (mount_generation, rel_path, key, volume) = {
+                    let mut storage = lock_vfs_storage();
+                    if storage.is_virtual_path(abs_path) {
+                        return EROFS;
+                    }
+                    let (_mid, rel_path, key, _parent_key, caps, _imm, volume, _rms) =
+                        match storage.resolve_mount(abs_path) {
+                            Ok(r) => r,
+                            Err(e) => return e,
+                        };
+                    if caps.read_only {
+                        return EROFS;
+                    }
+                    let mount_generation = storage.mount_generation;
+                    storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                    storage.invalidate_path_caches(&key, None);
+                    (mount_generation, rel_path, key, volume)
+                };
                 if mask & 7 != 0 {
                     if let Err(err) = volume.set_times(&rel_path, atime, mtime, crtime) {
                         return vfsd::map_fs_error(err);
@@ -633,7 +682,11 @@ impl VfsStorage {
                         return vfsd::map_fs_error(err);
                     }
                 }
-                self.invalidate_path_caches(&key, None);
+                let mut storage = lock_vfs_storage();
+                if storage.mount_generation == mount_generation {
+                    storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                    storage.invalidate_path_caches(&key, None);
+                }
                 0
             }
         }

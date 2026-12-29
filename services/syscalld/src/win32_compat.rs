@@ -268,6 +268,10 @@ struct Win32FileRangeLock {
     exclusive: bool,
 }
 
+const MAX_FILE_RANGE_LOCK_PATHS: usize = 1024;
+const MAX_FILE_RANGE_LOCKS_PER_PATH: usize = 256;
+const MAX_FILE_RANGE_LOCKS_TOTAL: usize = 4096;
+
 static FILE_RANGE_LOCKS: Mutex<BTreeMap<String, Vec<Win32FileRangeLock>>> =
     Mutex::new(BTreeMap::new());
 static FILE_RANGE_LOCK_COUNT: core::sync::atomic::AtomicUsize =
@@ -296,6 +300,31 @@ fn acquire_file_range_lock(
         exclusive,
     };
     let mut guard = FILE_RANGE_LOCKS.lock();
+    let is_new_path = !guard.contains_key(&key);
+    if is_new_path && guard.len() >= MAX_FILE_RANGE_LOCK_PATHS {
+        drop(guard);
+        return Err(STATUS_NO_MEMORY);
+    }
+    let existing_same = guard.get(&key).is_some_and(|bucket| {
+        bucket
+            .iter()
+            .any(|lock| lock.pid == pid && lock.fd == fd && lock.start == start && lock.end == end)
+    });
+    if !existing_same {
+        if FILE_RANGE_LOCK_COUNT.load(core::sync::atomic::Ordering::Acquire)
+            >= MAX_FILE_RANGE_LOCKS_TOTAL
+        {
+            drop(guard);
+            return Err(STATUS_NO_MEMORY);
+        }
+        if guard
+            .get(&key)
+            .is_some_and(|bucket| bucket.len() >= MAX_FILE_RANGE_LOCKS_PER_PATH)
+        {
+            drop(guard);
+            return Err(STATUS_NO_MEMORY);
+        }
+    }
     let bucket = guard.entry(key).or_default();
     let conflict = bucket.iter().any(|lock| {
         (lock.pid != pid || lock.fd != fd)

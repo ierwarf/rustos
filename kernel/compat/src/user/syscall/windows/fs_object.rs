@@ -34,10 +34,42 @@ use crate::user::sysops::usermem;
 
 const FILE_EPOCH_BIAS_100NS: i64 = 116_444_736_000_000_000;
 
+/// Hard ceiling on live non-reserved user named sections so untrusted Win32
+/// processes cannot exhaust kernel memory via name registration.
+const MAX_WIN32_NAMED_SECTIONS: usize = 256;
+
 #[derive(Clone)]
+enum SectionBacking {
+    /// Permanent server-published `\KernelObjects\*` section.
+    Pinned(multitask::MemfdObjectRef),
+    /// Ordinary user named section: dies automatically when the last handle
+    /// and mapping close, never leaking physical frames or Job memory quota.
+    Weak(multitask::WeakMemfdObject),
+}
+
+impl SectionBacking {
+    fn upgrade(&self) -> Option<multitask::MemfdObjectRef> {
+        match self {
+            Self::Pinned(obj) => Some(obj.clone()),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Pinned(_) => true,
+            Self::Weak(weak) => weak.is_alive(),
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned(_))
+    }
+}
+
 struct NamedSectionEntry {
     name: String,
-    memfd: multitask::MemfdHandle,
+    backing: SectionBacking,
     size: u64,
     protect: u64,
 }
@@ -66,17 +98,24 @@ pub(super) fn publish_reserved_section(
     protect: u64,
 ) {
     let key = normalize_name(raw_name);
+    let pinned = SectionBacking::Pinned(memfd.clone_object_ref());
+    drop(memfd);
     let old = {
         let mut reg = WIN32_NAMED_SECTIONS.lock();
         match reg.iter_mut().find(|entry| entry.name == key) {
             Some(entry) => {
-                let old = core::mem::replace(&mut entry.memfd, memfd);
+                let old = core::mem::replace(&mut entry.backing, pinned);
                 entry.size = size;
                 entry.protect = protect;
                 Some(old)
             }
             None => {
-                reg.push(NamedSectionEntry { name: key, memfd, size, protect });
+                reg.push(NamedSectionEntry {
+                    name: key,
+                    backing: pinned,
+                    size,
+                    protect,
+                });
                 None
             }
         }
@@ -117,9 +156,10 @@ pub(super) fn register_or_open_named_section(
         let reg = WIN32_NAMED_SECTIONS.lock();
         reg.iter()
             .find(|s| s.name == key)
-            .map(|s| (s.memfd.reopen(), s.size, s.protect))
+            .and_then(|s| s.backing.upgrade().map(|obj| (obj, s.size, s.protect)))
     };
-    if let Some((memfd, size, protect)) = existing {
+    if let Some((obj, size, protect)) = existing {
+        let memfd = multitask::MemfdHandle::from_object_ref(obj);
         let fd = install_memfd_handle(memfd)?;
         return Ok((fd, size, protect));
     }
@@ -129,28 +169,74 @@ pub(super) fn register_or_open_named_section(
     if is_reserved_section_name(raw_name) {
         return Err(STATUS_ACCESS_DENIED);
     }
+    let target_size = size.max(PAGE_SIZE);
+    let target_usize = usize::try_from(target_size).map_err(|_| STATUS_NO_MEMORY)?;
     let charge_group = multitask::current_user_job_charge_group();
     let memfd = multitask::MemfdHandle::new(key.clone(), false, charge_group);
-    let target_size = size.max(PAGE_SIZE);
-    let _ = memfd.truncate(target_size as usize);
-    let (chosen, chosen_size, chosen_protect, dropped_memfd) = {
+    memfd.truncate(target_usize).map_err(|_| STATUS_NO_MEMORY)?;
+    let weak_backing = SectionBacking::Weak(memfd.downgrade_object());
+    let mut new_entry = Some(NamedSectionEntry {
+        name: key,
+        backing: weak_backing,
+        size: target_size,
+        protect,
+    });
+    let mut reaped: Vec<NamedSectionEntry> = Vec::new();
+    let mut replaced_backing: Option<SectionBacking> = None;
+    let outcome = {
         let mut reg = WIN32_NAMED_SECTIONS.lock();
-        if let Some(existing) = reg.iter().find(|s| s.name == key) {
-            (existing.memfd.reopen(), existing.size, existing.protect, Some(memfd))
+        let lookup_name = new_entry.as_ref().expect("entry").name.as_str();
+        if let Some(pos) = reg.iter().position(|s| s.name == lookup_name) {
+            if let Some(obj) = reg[pos].backing.upgrade() {
+                Ok((Some(obj), reg[pos].size, reg[pos].protect))
+            } else {
+                // Dead weak entry with the same name: replace in place.
+                let fresh = new_entry.take().expect("entry");
+                replaced_backing = Some(core::mem::replace(&mut reg[pos].backing, fresh.backing));
+                reg[pos].size = fresh.size;
+                reg[pos].protect = fresh.protect;
+                Ok((None, target_size, protect))
+            }
         } else {
-            let reopened = memfd.reopen();
-            reg.push(NamedSectionEntry {
-                name: key,
-                memfd,
-                size: target_size,
-                protect,
-            });
-            (reopened, target_size, protect, None)
+            let mut user_count = reg.iter().filter(|s| !s.backing.is_pinned()).count();
+            if user_count >= MAX_WIN32_NAMED_SECTIONS {
+                let mut i = 0;
+                while i < reg.len() {
+                    if !reg[i].backing.is_alive() {
+                        reaped.push(reg.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                user_count = reg.iter().filter(|s| !s.backing.is_pinned()).count();
+            }
+            if user_count >= MAX_WIN32_NAMED_SECTIONS {
+                Err(STATUS_NO_MEMORY)
+            } else {
+                reg.push(new_entry.take().expect("entry"));
+                Ok((None, target_size, protect))
+            }
         }
     };
-    drop(dropped_memfd);
-    let fd = install_memfd_handle(chosen)?;
-    Ok((fd, chosen_size, chosen_protect))
+    drop(reaped);
+    drop(replaced_backing);
+    drop(new_entry);
+    match outcome {
+        Err(status) => {
+            drop(memfd);
+            Err(status)
+        }
+        Ok((Some(existing_obj), chosen_size, chosen_protect)) => {
+            drop(memfd);
+            let chosen = multitask::MemfdHandle::from_object_ref(existing_obj);
+            let fd = install_memfd_handle(chosen)?;
+            Ok((fd, chosen_size, chosen_protect))
+        }
+        Ok((None, chosen_size, chosen_protect)) => {
+            let fd = install_memfd_handle(memfd)?;
+            Ok((fd, chosen_size, chosen_protect))
+        }
+    }
 }
 
 pub(super) fn nt_open_section(frame: &SyscallFrame) -> u64 {
