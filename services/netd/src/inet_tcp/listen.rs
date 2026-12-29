@@ -696,7 +696,7 @@ pub(crate) fn pop_ready_tcp_accept_in_cluster(
 
     // Step 4: Install on target_shard under Directory -> PortRegistry -> target_shard.
     let mut unused_stream = None;
-    let res = cluster.directory.with_write(|dir| {
+    let res = cluster.directory.with_write_for(accepted_token, |dir| {
         if !dir.inet_capacity_available() {
             return Err(libc::ENFILE);
         }

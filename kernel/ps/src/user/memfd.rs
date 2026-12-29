@@ -85,7 +85,6 @@ impl MemfdWriteError<core::convert::Infallible> {
 
 #[derive(Debug)]
 struct MemfdState {
-    name: String,
     len: usize,
     frames: Vec<u64>,
     seals: u32,
@@ -125,6 +124,8 @@ pub struct ProcSnapshotInfo {
 #[derive(Debug)]
 struct MemfdObject {
     object_id: u64,
+    /// Immutable memfd display name; kept outside `state` so `path()` needs no spinlock.
+    name: String,
     /// Resident-page charge group of the creating Job; immutable for life.
     charge_group: Option<usize>,
     proc_snapshot: Option<ProcSnapshotTag>,
@@ -173,11 +174,11 @@ impl MemfdHandle {
         };
         let object = Arc::new(MemfdObject {
             object_id: allocate_memfd_object_id(),
+            name,
             charge_group,
             proc_snapshot: None,
             reconcile_lock: MemfdReconcileLock::new(()),
             state: TrackedSpinLock::new(MemfdState {
-                name,
                 len: 0,
                 frames: Vec::new(),
                 seals: initial_seals,
@@ -208,11 +209,11 @@ impl MemfdHandle {
         }
         let object = Arc::new(MemfdObject {
             object_id: allocate_memfd_object_id(),
+            name: String::from("proc"),
             charge_group,
             proc_snapshot: Some(ProcSnapshotTag { link, directory, ino, node, number }),
             reconcile_lock: MemfdReconcileLock::new(()),
             state: TrackedSpinLock::new(MemfdState {
-                name: String::from("proc"),
                 len: 0,
                 frames: Vec::new(),
                 seals: 0,
@@ -292,8 +293,7 @@ impl MemfdHandle {
         if let Some(tag) = object.proc_snapshot.as_ref() {
             return tag.link.clone();
         }
-        let state = object.state.lock();
-        alloc::format!("anon_inode:[memfd:{}]", state.name)
+        alloc::format!("anon_inode:[memfd:{}]", object.name)
     }
 
     pub fn len(&self) -> usize {
@@ -641,6 +641,10 @@ impl MemfdHandle {
         let page_count = len.div_ceil(PAGE_SIZE);
         let start_page = offset / PAGE_SIZE;
         let end_page = start_page.saturating_add(page_count);
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemfdError::NoMemory)?;
         let mut grew_any = false;
         let (frames, reconcile_frames) = 'acquire: {
             for _ in 0..GROW_ATTEMPTS {
@@ -656,11 +660,8 @@ impl MemfdHandle {
                     let target_pages = state.len.div_ceil(PAGE_SIZE).min(end_page);
                     if start_page >= target_pages || state.frames.len() >= target_pages {
                         let available_end = state.frames.len().min(end_page);
-                        let mut frames = Vec::new();
+                        frames.clear();
                         if start_page < available_end {
-                            frames
-                                .try_reserve_exact(available_end - start_page)
-                                .map_err(|_| MemfdError::NoMemory)?;
                             frames.extend_from_slice(&state.frames[start_page..available_end]);
                         }
                         let (mapping_count, writable_mapping_count) = next_mapping_counts(
@@ -865,6 +866,7 @@ impl MemfdMappingHold {
             next_mapping_counts(state.mapping_count, state.writable_mapping_count, true)?;
         state.mapping_count = mapping_count;
         state.writable_mapping_count = writable_mapping_count;
+        drop(state);
         Ok(MemfdMappingHold {
             token: Arc::new(MemfdMappingToken {
                 object: self.token.object.clone(),
@@ -875,8 +877,7 @@ impl MemfdMappingHold {
     }
 
     pub fn path(&self) -> String {
-        let state = self.token.object.state.lock();
-        alloc::format!("anon_inode:[memfd:{}]", state.name)
+        alloc::format!("anon_inode:[memfd:{}]", self.token.object.name)
     }
 
     pub fn with_reconcile_and_frames<R>(&self, f: impl FnOnce(u64, &[u64]) -> R) -> R {
@@ -1576,11 +1577,11 @@ mod tests {
     fn empty_object(seals: u32) -> MemfdObject {
         MemfdObject {
             object_id: 1,
+            name: String::from("test"),
             charge_group: None,
             proc_snapshot: None,
             reconcile_lock: MemfdReconcileLock::new(()),
             state: TrackedSpinLock::new(MemfdState {
-                name: String::from("test"),
                 len: 0,
                 frames: Vec::new(),
                 seals,
@@ -1614,7 +1615,6 @@ mod tests {
     #[test]
     fn memfd_seals_reject_growth_and_mapping_counter_overflow() {
         let state = MemfdState {
-            name: String::from("test"),
             len: PAGE_SIZE,
             frames: Vec::new(),
             seals: linux_abi::F_SEAL_GROW as u32,

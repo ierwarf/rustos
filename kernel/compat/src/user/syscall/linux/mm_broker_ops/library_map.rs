@@ -737,10 +737,20 @@ fn create_demand_object(
         Ok(object) => Some(object),
         // Another mapper of the same file won the race.
         Err(crate::library_cache::LibraryError::Exists) => {
-            let mut registry = REGISTRY.lock();
-            let handle = registry.find(file).map(|view| view.handle)?;
-            registry.set_locator(handle, alloc::string::String::from(locator));
-            Some(handle)
+            let mut owned_locator = Some(alloc::string::String::from(locator));
+            let handle = {
+                let mut registry = REGISTRY.lock();
+                if let Some(handle) = registry.find(file).map(|view| view.handle) {
+                    if let Some(loc) = owned_locator.take() {
+                        registry.set_locator(handle, loc);
+                    }
+                    Some(handle)
+                } else {
+                    None
+                }
+            };
+            drop(owned_locator);
+            handle
         }
         Err(error) => {
             demand_decline(3, library_error_detail(error));

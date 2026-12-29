@@ -252,6 +252,8 @@ pub enum LockClass {
     DvmGpuRpcCmpSuppress = 103,
     /// DVM block completion-doorbell suppression sleeper counter leaf.
     DvmBlockCmpSuppress = 104,
+    /// Second (higher-index) futex waiter shard during cross-bucket requeue.
+    FutexWaiterPeer = 105,
 }
 #[cfg(rustos_boot_image)]
 #[derive(Clone, Copy)]
@@ -316,6 +318,21 @@ static TASK_HELD_STACKS: [TaskHeldStack; MAX_TRACKED_TASK_LOCK_STACKS] =
 #[cfg(rustos_boot_image)]
 static TASK_STACK_OCCUPANCY: [AtomicU64; TASK_STACK_OCCUPANCY_WORDS] =
     [const { AtomicU64::new(0) }; TASK_STACK_OCCUPANCY_WORDS];
+/// Lock-free O(1) hold-count buckets for shipping fast-path sleepable locks
+/// (`SleepLock`, `TmpDirCursor`). A false-positive hash collision merely defers
+/// sibling teardown for one turn; a false negative is impossible while a guard
+/// is live because `begin_sleepable_hold` executes before the lock word CAS.
+#[cfg(rustos_boot_image)]
+const FAST_SLEEPABLE_BUCKETS: usize = 1024;
+#[cfg(rustos_boot_image)]
+static FAST_SLEEPABLE_HOLD_COUNTS: [AtomicU32; FAST_SLEEPABLE_BUCKETS] =
+    [const { AtomicU32::new(0) }; FAST_SLEEPABLE_BUCKETS];
+
+#[cfg(rustos_boot_image)]
+#[inline]
+fn fast_sleepable_bucket(owner: u64) -> usize {
+    ((owner.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 54) as usize
+}
 // The per-CPU statics contract in `formal/smp-source-contracts.toml` pins these
 // declarations to this file; `preemption` reads them through `super`.
 /// Context switches this CPU has published, for a work budget to notice one.
@@ -369,6 +386,7 @@ struct PendingAcquire {
 /// guard is CPU-affine: releasing it after task migration is an immediate
 /// invariant failure. Locks shared with an IRQ leaf must additionally use the
 /// local `without_interrupts` wrapper at process-context call sites.
+#[repr(transparent)]
 pub struct TrackedSpinLock<T: ?Sized, const CLASS: u8> {
     inner: Mutex<T>,
 }
@@ -674,8 +692,41 @@ pub fn record_sleepable_acquire_on(_cpu: usize, owner: u64, class: u8) {
     let _ = validate_class(class);
 }
 
+/// Marks `owner` (`task_id + 1`) as holding a sleepable kernel lock on the
+/// shipping fast path so `task_holds_sleepable_lock` stays exact without
+/// walking `TASK_HELD_STACKS` or `DEPENDENCIES`. Call before taking the lock
+/// word and pair with [`end_sleepable_hold`] on unlock or failed try-acquire.
+#[inline]
+pub fn begin_sleepable_hold(owner: u64) {
+    #[cfg(rustos_boot_image)]
+    if owner != 0 {
+        // ORDERING: AcqRel publishes hold entry before the caller takes the
+        // lock word so sibling teardown cannot observe zero while held.
+        FAST_SLEEPABLE_HOLD_COUNTS[fast_sleepable_bucket(owner)].fetch_add(1, Ordering::AcqRel);
+    }
+    #[cfg(not(rustos_boot_image))]
+    let _ = owner;
+}
+
+/// Pairs with [`begin_sleepable_hold`] after releasing the sleepable lock word
+/// (or after a speculative try-acquire fails).
+#[inline]
+pub fn end_sleepable_hold(owner: u64) {
+    #[cfg(rustos_boot_image)]
+    if owner != 0 {
+        // ORDERING: Release publishes lock-word release before clearing the
+        // hold count observed by `task_holds_sleepable_lock`.
+        let prev = FAST_SLEEPABLE_HOLD_COUNTS[fast_sleepable_bucket(owner)]
+            .fetch_sub(1, Ordering::Release);
+        debug_assert!(prev != 0, "fast sleepable hold count underflow");
+    }
+    #[cfg(not(rustos_boot_image))]
+    let _ = owner;
+}
+
 /// Returns true when `owner` (`task_id + 1`) currently holds at least one
-/// registered sleepable kernel lock (`KernelWaitLock` or `ProcessStateLock`).
+/// registered sleepable kernel lock (`KernelWaitLock`, `SleepLock`, or
+/// `TmpDirCursor`).
 ///
 /// Sibling teardown paths must not forcibly retire a task while it holds a
 /// sleepable lock, or the guard's `Drop` never runs and strands the lock.
@@ -683,7 +734,10 @@ pub fn record_sleepable_acquire_on(_cpu: usize, owner: u64, class: u8) {
 pub fn task_holds_sleepable_lock(owner: u64) -> bool {
     #[cfg(rustos_boot_image)]
     {
-        owner != 0 && find_task_stack(owner).is_some()
+        owner != 0
+            && (FAST_SLEEPABLE_HOLD_COUNTS[fast_sleepable_bucket(owner)].load(Ordering::Acquire)
+                != 0
+                || find_task_stack(owner).is_some())
     }
     #[cfg(not(rustos_boot_image))]
     {
@@ -755,6 +809,40 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.inner.get_mut()
+    }
+
+    /// Acquires two distinct locks of the same class in a caller-established
+    /// strict total order (e.g., ascending shard index), tracking the second
+    /// lock under `PEER_CLASS` so lockdep enforces `CLASS -> PEER_CLASS`
+    /// without false recursion.
+    ///
+    /// # Panics
+    /// Panics if `first` and `second` alias or `PEER_CLASS == CLASS`.
+    #[track_caller]
+    pub fn lock_ordered_pair<'a, const PEER_CLASS: u8>(
+        first: &'a Self,
+        second: &'a Self,
+    ) -> (TrackedSpinGuard<'a, T, CLASS>, TrackedSpinGuard<'a, T, PEER_CLASS>)
+    where
+        T: Sized,
+    {
+        assert!(
+            !core::ptr::eq(first, second),
+            "lock_ordered_pair requires two distinct lock instances"
+        );
+        assert!(
+            PEER_CLASS != CLASS,
+            "lock_ordered_pair requires a distinct peer lock class"
+        );
+        let first_guard = first.lock();
+        // SAFETY: `TrackedSpinLock<T, C>` is `#[repr(transparent)]` over
+        // `spin::Mutex<T>`, so reinterpreting the const-generic lock class tag
+        // preserves layout, alignment, and aliasing for the exact same mutex.
+        let second_peer = unsafe {
+            &*(core::ptr::from_ref(second).cast::<TrackedSpinLock<T, PEER_CLASS>>())
+        };
+        let second_guard = second_peer.lock();
+        (first_guard, second_guard)
     }
 
     #[track_caller]
@@ -912,6 +1000,10 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
         if self.inner.is_locked() {
             return None;
         }
+        #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
+        return self.try_lock_lean();
+        #[cfg(any(not(rustos_boot_image), rustos_lock_phase_profile))]
+        {
         // The index is taken from the preemption disable itself. Reading it
         // first left a window in which the task could migrate before the
         // disable, and the failed-try-lock admissibility check below would
@@ -983,6 +1075,7 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinLock<T, CLASS> {
                 cancel_pending_acquire_and_enable(CLASS);
             }
             None
+        }
         }
     }
 }

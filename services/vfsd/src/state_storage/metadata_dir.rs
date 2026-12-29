@@ -16,82 +16,93 @@
 //! - **Evidence:** `vfsd::tests`, `w13_vfsd_dirty_keys`, `fsync_decoupling_tests`,
 //!   and `executable_snapshot_marker_binds_source_and_mount_identity`.
 
-use super::super::state_checkpoint::VfsCheckpointMirror;
-use super::super::storage_owner;
 use super::super::{
-    block, call_rootd_charge_and_checkpoint_batch, checkpoint_handle_key, checkpoint_handle_record,
-    checkpoint_suboperation, clean_cache, close_fd, debug_line, devmgrd, duplicate_snapshot_fd,
-    early_system, format_kernel_proc_snapshot, insert_proc_snapshot, is_input_device_node,
-    online_cpu_mask, read_proc_snapshot_range, shared_frames, tmpfs_clock, volume_watch,
-    AttrTarget, DirEntry, ExecutableSnapshot, Metadata, RemoteHandle, RemoteKind,
-    RootdCheckpointTransport, VfsState, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR,
-    ELOOP, ENODEV, ENOENT, ENOEXEC, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EROFS,
-    ESTALE, EXDEV, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES, O_DIRECTORY,
+    devmgrd,
+    early_system, DirEntry, Metadata, RemoteHandle, RemoteKind, VfsState, EINVAL, EIO, ENOENT, ENOTDIR,
+    ESTALE,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use super::super::block::BootBlockDevice;
 use core::str;
 use super::super::devmgrd::devmgrd_dir_entries;
-use rustos_svc_runtime::ipc;
-use rustos_user_abi::linux as linux_abi;
-use rustos_user_abi::syscall::{
-    VfsExecutableSnapshotRequest, VfsFileIdentityWire, VfsIpcRequest, VfsStatFsWire,
-    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
-    VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-    VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_FCNTL, VFS_IPC_OP_INOTIFY_INIT,
-    VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64, VFS_IPC_PATH_CAPACITY,
-};
-use super::super::snapshot_output::ExecutableSnapshotOpen;
-use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
 use super::super::storage_owner::{
-    lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
-    ExecutableSnapshotPlan, ImmutableFatReadLease, ReadResolveEntry, VfsStorage,
+    lock_vfs_storage, VfsStorage,
 };
-use super::super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
-use vfsd::checkpoint_wire::copy_file_cache_range;
+use super::super::util::{encode_dirent_into, path_inode};
 use vfsd::mount_table::{
-    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, OpenNodeState,
-    SharedBlockDevice,
+    cache_key_for_mount, CacheKey,
 };
-use vfsd::{
-    cacheable_metadata_errno, executable_snapshot_marker, executable_snapshot_resolution_base,
-    should_materialize_file_cache, ExecutableSnapshotBacking, FILE_BYTES_CACHE_BUDGET_BYTES,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_OPEN,
-};
-
-use rustos_user_abi::syscall::{
-    ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
-    VFS_PREAD_HINT_SEQUENTIAL,
-};
-use vfsd::read_ahead::ReadAheadWindow;
+use vfsd::cacheable_metadata_errno;
 
 
-use super::{
-    check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    check_sticky_victim, credentials, dirty_drain_might_have_pages, has_pending_orphan_reclaims,
-    next_pending_orphan_reclaim_wait_ms, on_admitted_data_drive, open_metadata_errno_is_routine,
-    parent_for_permission, path_metadata, reclaim_diag_due, record_dirty_drain_verified,
-    shared_path_files_has_key, sync_pending_orphan_reclaim_atomics, with_active_shared_path_files,
-    writable_parent, OpenInotifyContext, OpenMountResult, OpenRenameRetarget, OpenResult,
-    PendingOrphanReclaimItem, RenameOutcome, UnlinkOutcome, DATA_FAT_MOUNTED,
-    NON_MAPPED_WRITE_SEQ, PENDING_ORPHAN_RECLAIMS_COUNT, PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS,
-    RECLAIM_DIAG_COUNT, SHARED_BACKING_CACHE_CLONE_MAX_BYTES, SHARED_PATH_FILES, SHARED_PATH_FILES_ACTIVE, UNPIN_DIAG_COUNT,
-};
-use super::mount_open_close::{finish_pending_orphan_reclaim_unlocked, service_pending_orphan_reclaims};
-use super::read_plan::{
-    execute_pread_plan_once, plan_open_path_read, plan_pread_offload_target, read_open_path_unlocked,
-    sys_virtual_file_bytes_unlocked, try_stateless_proc_virtual_file_bytes,
-    try_stateless_proc_virtual_file_len, PreadPlan,
-};
-use super::shared_backing::{
-    drain_dirty_all_unlocked, drain_dirty_all_with_gate_held, flush_dirty_batch_unlocked,
-    flush_shared_entry_data_for_key, flush_shared_entry_for_key, map_range_error,
-    shared_backing_path_unlocked, sync_shared_backing_by_object_unlocked, DirtyWriteMapDelta,
-    SharedBackingCommit, SharedBackingPlan, SharedBackingPopulatePlan,
-};
+
+use super::with_active_shared_path_files;
+use super::read_plan::try_stateless_proc_virtual_file_len;
+
+pub(super) struct MetadataProbePlan {
+    pub(super) mount_id: u64,
+    pub(super) mount_generation: u64,
+    pub(super) cache_generation: u64,
+    pub(super) key: Option<CacheKey>,
+    pub(super) path: String,
+    pub(super) rel_path: String,
+    pub(super) case_policy: storage_core::fs::CasePolicy,
+    pub(super) is_immutable: bool,
+    pub(super) posix_nodes: bool,
+    pub(super) shared_len: Option<u64>,
+    pub(super) volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+}
+
+impl MetadataProbePlan {
+    pub(super) fn execute(&self) -> Result<Metadata, i32> {
+        if self.posix_nodes {
+            return self
+                .volume
+                .metadata(&self.rel_path)
+                .map(|meta| VfsStorage::posix_metadata(self.mount_id, meta))
+                .map_err(vfsd::map_fs_error);
+        }
+        match self.volume.metadata(&self.rel_path) {
+            Ok(meta) => Ok(Metadata::mounted(
+                RemoteKind::from_fs(meta.kind),
+                self.shared_len.unwrap_or(meta.len),
+                vfsd::path::path_inode_for_policy(self.path.as_bytes(), self.case_policy),
+                self.is_immutable,
+                meta.mtime,
+            )),
+            Err(err) => Err(vfsd::map_fs_error(err)),
+        }
+    }
+}
+
+pub(super) enum MetadataLookupPlan {
+    Ready(Metadata),
+    Probe(MetadataProbePlan),
+}
+
+enum DirReadPlan {
+    Done((usize, u64, bool)),
+    ReadPosixNode {
+        mount_point: String,
+        node: u64,
+        case_policy: storage_core::fs::CasePolicy,
+        volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    },
+    ReadPosixPath {
+        rel_path: String,
+        case_policy: storage_core::fs::CasePolicy,
+        overlay: Vec<(u64, DirEntry)>,
+        volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    },
+    ReadMediaPath {
+        mount_generation: u64,
+        cache_generation: u64,
+        key: CacheKey,
+        rel_path: String,
+        volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+    },
+}
 
 impl VfsState {
     pub(crate) fn render_getdents_payload(
@@ -115,11 +126,307 @@ impl VfsState {
             None
         };
         let limit = user_len.min(payload.len());
-        lock_vfs_storage().visit_directory(handle, virtual_entries, cursor, &mut payload[..limit])
+        let plan = lock_vfs_storage().plan_visit_directory(
+            handle,
+            virtual_entries,
+            cursor,
+            &mut payload[..limit],
+        )?;
+        match plan {
+            DirReadPlan::Done(result) => Ok(result),
+            DirReadPlan::ReadPosixNode {
+                mount_point,
+                node,
+                case_policy,
+                volume,
+            } => {
+                let path = match volume.directory_path_node(node) {
+                    Ok(rel) if rel.is_empty() => Some(mount_point),
+                    Ok(rel) if mount_point == "/" => Some(format!("/{rel}")),
+                    Ok(rel) => Some(format!("{mount_point}/{rel}")),
+                    Err(storage_core::FsError::NotFound) => None,
+                    Err(err) => return Err(vfsd::map_fs_error(err)),
+                };
+                let entries: Vec<_> = volume
+                    .read_dir_node(node)
+                    .map_err(vfsd::map_fs_error)?
+                    .into_iter()
+                    .map(DirEntry::from_fs)
+                    .collect();
+                let overlay = lock_vfs_storage().directory_overlay(path.as_deref());
+                let (written, end) = visit_directory_entries(
+                    cursor,
+                    &overlay,
+                    case_policy,
+                    entries.iter().map(|entry| (entry.cookie, entry)),
+                    &mut payload[..limit],
+                )?;
+                Ok((written, end, false))
+            }
+            DirReadPlan::ReadPosixPath {
+                rel_path,
+                case_policy,
+                overlay,
+                volume,
+            } => {
+                let entries: Vec<_> = volume
+                    .read_dir(&rel_path)
+                    .map_err(vfsd::map_fs_error)?
+                    .into_iter()
+                    .map(DirEntry::from_fs)
+                    .collect();
+                let (written, end) = visit_directory_entries(
+                    cursor,
+                    &overlay,
+                    case_policy,
+                    entries.iter().map(|entry| (entry.cookie, entry)),
+                    &mut payload[..limit],
+                )?;
+                Ok((written, end, false))
+            }
+            DirReadPlan::ReadMediaPath {
+                mount_generation,
+                cache_generation,
+                key,
+                rel_path,
+                volume,
+            } => {
+                let raw_entries = volume.read_dir(&rel_path).map_err(vfsd::map_fs_error)?;
+                if !raw_entries
+                    .windows(2)
+                    .all(|pair| pair[0].cookie < pair[1].cookie)
+                {
+                    return Err(EIO);
+                }
+                let entries: Vec<DirEntry> = raw_entries.into_iter().map(DirEntry::from_fs).collect();
+                let mut storage = lock_vfs_storage();
+                if storage.mount_generation == mount_generation
+                    && storage.cache_generation == cache_generation
+                {
+                    storage.insert_dir_entries_cache(key, entries);
+                    storage.visit_directory(handle, None, cursor, &mut payload[..limit])
+                } else {
+                    // Generation advanced while reading media: render directly
+                    // without polluting the newer generation's cache.
+                    let resolved = storage.resolve_mount_for_read(&handle.path)?;
+                    let overlay = storage.directory_overlay(Some(&handle.path));
+                    let (written, end) = visit_directory_entries(
+                        cursor,
+                        &overlay,
+                        resolved.caps.case_policy,
+                        entries.iter().map(|entry| (entry.cookie, entry)),
+                        &mut payload[..limit],
+                    )?;
+                    Ok((written, end, false))
+                }
+            }
+        }
     }
 }
 
 impl VfsStorage {
+    /// Plans a metadata lookup without performing blocking media I/O while
+    /// holding `VFS_STORAGE`. Cache hits and virtual paths return `Ready`;
+    /// volume misses return a `Probe` to execute outside `VFS_STORAGE`.
+    pub(super) fn plan_metadata_lookup(&mut self, path: &str) -> Result<MetadataLookupPlan, i32> {
+        let owned = self.tmpfs_owns(path);
+        if !owned && (path == "/" || path == "/proc") {
+            return Ok(MetadataLookupPlan::Ready(Metadata::plain(
+                RemoteKind::Directory,
+                0,
+                path_inode(path.as_bytes()),
+            )));
+        }
+        if !owned && vfsd::proc_fs::proc_sys_dir_children(path).is_some() {
+            return Ok(MetadataLookupPlan::Ready(Metadata::plain(
+                RemoteKind::Directory,
+                0,
+                path_inode(path.as_bytes()),
+            )));
+        }
+        if !owned {
+            if let Some(Ok(node)) = vfsd::proc_fs::lookup(path, 0) {
+                if vfsd::proc_fs::is_virtual_file(node) {
+                    let len = match try_stateless_proc_virtual_file_len(node) {
+                        Some(res) => res?,
+                        None => self.proc_virtual_file_bytes(node)?.len() as u64,
+                    };
+                    return Ok(MetadataLookupPlan::Ready(Metadata::plain(
+                        RemoteKind::File,
+                        len,
+                        path_inode(path.as_bytes()),
+                    )));
+                }
+            }
+        }
+        if owned {
+            if let Some(errno) = self.mounts.data_mount_error(path) {
+                return Err(errno);
+            }
+            let (mount, rel_path) = self.mounts.resolve(path).ok_or(ENOENT)?;
+            return Ok(MetadataLookupPlan::Probe(MetadataProbePlan {
+                mount_id: mount.id,
+                mount_generation: self.mount_generation,
+                cache_generation: self.cache_generation,
+                key: None,
+                path: path.to_string(),
+                rel_path: rel_path.to_string(),
+                case_policy: mount.volume.capabilities().case_policy,
+                is_immutable: mount.volume.is_immutable(),
+                posix_nodes: true,
+                shared_len: None,
+                volume: mount.volume.clone(),
+            }));
+        }
+        if path == "/sys" || path.starts_with("/sys/") {
+            if let Some(file) = vfsd::proc_fs::sys_virtual_file(path) {
+                let len = self.sys_virtual_file_bytes(file, path)?.len() as u64;
+                return Ok(MetadataLookupPlan::Ready(Metadata::plain(
+                    RemoteKind::File,
+                    len,
+                    path_inode(path.as_bytes()),
+                )));
+            }
+            if vfsd::proc_fs::sys_dir_children(path).is_some() {
+                return Ok(MetadataLookupPlan::Ready(Metadata::plain(
+                    RemoteKind::Directory,
+                    0,
+                    path_inode(path.as_bytes()),
+                )));
+            }
+            return match vfsd::sys_render::lookup(path, crate::render_identity().as_ref()) {
+                Some(vfsd::sys_render::SysNode::Dir(_)) => Ok(MetadataLookupPlan::Ready(
+                    Metadata::plain(RemoteKind::Directory, 0, path_inode(path.as_bytes())),
+                )),
+                Some(vfsd::sys_render::SysNode::Symlink(target)) => Ok(MetadataLookupPlan::Ready(
+                    Metadata::plain(
+                        RemoteKind::Symlink,
+                        target.len() as u64,
+                        path_inode(path.as_bytes()),
+                    ),
+                )),
+                _ => Err(ENOENT),
+            };
+        }
+        self.invalidate_caches_if_remounted();
+        if let Some(len) = early_system::file_len(path)? {
+            return Ok(MetadataLookupPlan::Ready(Metadata::plain(
+                RemoteKind::File,
+                len,
+                path_inode(path.as_bytes()),
+            )));
+        }
+        self.prepare_mount_lookup(path)?;
+        let (mount, rel_path) = self.mounts.resolve(path).ok_or(ENOENT)?;
+        let case_policy = mount.volume.capabilities().case_policy;
+        let key = cache_key_for_mount(mount.id, case_policy, rel_path);
+        if self.is_pending_unlink_key(&key) {
+            return Err(ENOENT);
+        }
+        let shared_len =
+            with_active_shared_path_files(self.mount_generation, |shared| shared.len_of(&key))
+                .flatten();
+        if let Some(entry) = self.metadata_cache.get(&key).copied() {
+            self.metadata_cache_lru.touch(&key);
+            return match (entry, shared_len) {
+                (Ok(mut meta), Some(len)) => {
+                    meta.len = len;
+                    Ok(MetadataLookupPlan::Ready(meta))
+                }
+                (Ok(meta), None) => Ok(MetadataLookupPlan::Ready(meta)),
+                (Err(errno), _) => Err(errno),
+            };
+        }
+        Ok(MetadataLookupPlan::Probe(MetadataProbePlan {
+            mount_id: mount.id,
+            mount_generation: self.mount_generation,
+            cache_generation: self.cache_generation,
+            key: Some(key),
+            path: path.to_string(),
+            rel_path: rel_path.to_string(),
+            case_policy,
+            is_immutable: mount.volume.is_immutable(),
+            posix_nodes: false,
+            shared_len,
+            volume: mount.volume.clone(),
+        }))
+    }
+
+    pub(super) fn commit_metadata_probe(
+        &mut self,
+        probe: MetadataProbePlan,
+        result: Result<Metadata, i32>,
+    ) {
+        let Some(key) = probe.key else {
+            return;
+        };
+        if self.mount_generation != probe.mount_generation
+            || self.cache_generation != probe.cache_generation
+            || self.is_pending_unlink_key(&key)
+        {
+            return;
+        }
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|errno| cacheable_metadata_errno(*errno))
+        {
+            self.insert_metadata_cache(key, result);
+        }
+    }
+
+    fn plan_visit_directory(
+        &mut self,
+        handle: &RemoteHandle,
+        virtual_entries: Option<Vec<DirEntry>>,
+        cursor: u64,
+        payload: &mut [u8],
+    ) -> Result<DirReadPlan, i32> {
+        use storage_core::fs::CasePolicy;
+        self.ensure_tmpfs_mounts();
+        if let Some(entries) = virtual_entries {
+            let (written, end) = visit_directory_entries(
+                cursor,
+                &self.directory_overlay(Some(&handle.path)),
+                CasePolicy::Exact,
+                entries.iter().enumerate().map(|(i, entry)| (i as u64 + 1, entry)),
+                payload,
+            )?;
+            return Ok(DirReadPlan::Done((written, end, false)));
+        }
+        if handle.node != 0 {
+            let mount = self.mounts.by_id(handle.mount_id).ok_or(ESTALE)?;
+            return Ok(DirReadPlan::ReadPosixNode {
+                mount_point: mount.mount_point.clone(),
+                node: handle.node,
+                case_policy: mount.volume.capabilities().case_policy,
+                volume: mount.volume.clone(),
+            });
+        }
+        let resolved = self.resolve_mount_for_read(&handle.path)?;
+        let caps = resolved.caps;
+        if caps.posix_nodes() {
+            let overlay = self.directory_overlay(Some(&handle.path));
+            return Ok(DirReadPlan::ReadPosixPath {
+                rel_path: resolved.rel_path.clone(),
+                case_policy: caps.case_policy,
+                overlay,
+                volume: resolved.volume.clone(),
+            });
+        }
+        if !self.dir_entries_cache.contains_key(&resolved.key) {
+            return Ok(DirReadPlan::ReadMediaPath {
+                mount_generation: self.mount_generation,
+                cache_generation: self.cache_generation,
+                key: resolved.key.clone(),
+                rel_path: resolved.rel_path.clone(),
+                volume: resolved.volume.clone(),
+            });
+        }
+        self.visit_directory(handle, None, cursor, payload)
+            .map(DirReadPlan::Done)
+    }
+
     pub(crate) fn metadata(&mut self, path: &str) -> Result<Metadata, i32> {
         let owned = self.tmpfs_owns(path);
         if !owned && (path == "/" || path == "/proc") {

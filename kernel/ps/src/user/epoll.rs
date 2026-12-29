@@ -168,27 +168,44 @@ impl NotifiedInterests {
         *stamp = next;
     }
 
-    fn snapshot(
+    fn snapshot_into(
         &mut self,
         interests: &BTreeMap<EpollInterestKey, EpollInterestRecord>,
-    ) -> Option<EpollProbeBatch> {
+        buf: &mut Vec<EpollReadyProbe>,
+    ) -> Result<Option<EpollProbeBatch>, usize> {
         if self.exhausted || self.stamps.len() != interests.len() {
-            return None;
+            return Ok(None);
         }
         let lookup = |key: &EpollInterestKey| EpollReadyProbe {
             record: interests[key],
             stamp: self.stamps[key],
         };
-        Some(match self.candidates.len() {
+        let count = self.candidates.len();
+        if count > 1 && buf.capacity() < count {
+            return Err(count);
+        }
+        Ok(Some(match count {
             0 => EpollProbeBatch::Empty,
             1 => EpollProbeBatch::One(lookup(&self.candidates[0])),
             _ => {
-                let probes = self.candidates.iter().map(lookup).collect();
+                buf.clear();
+                for key in &self.candidates {
+                    buf.push(lookup(key));
+                }
                 // Keep persistent LT entries fair when the ABI output fills.
                 self.candidates.rotate_left(1);
-                EpollProbeBatch::Many(probes)
+                EpollProbeBatch::Many(core::mem::take(buf))
             }
-        })
+        }))
+    }
+
+    #[cfg(test)]
+    fn snapshot(
+        &mut self,
+        interests: &BTreeMap<EpollInterestKey, EpollInterestRecord>,
+    ) -> Option<EpollProbeBatch> {
+        let mut buf = Vec::with_capacity(self.candidates.len());
+        self.snapshot_into(interests, &mut buf).ok().flatten()
     }
 
     fn clear_stale(&mut self, negative: &[EpollReadyProbe]) {
@@ -271,7 +288,11 @@ impl EpollRegistry {
         );
     }
 
-    fn remove_object_interest(&mut self, token: u64, key: EpollInterestKey) {
+    fn remove_object_interest(
+        &mut self,
+        token: u64,
+        key: EpollInterestKey,
+    ) -> Option<BTreeSet<(u64, EpollInterestKey)>> {
         let object = Self::object_key(key);
         let remove_bucket = {
             let Some(members) = self.object_interests.get_mut(&object) else {
@@ -287,7 +308,9 @@ impl EpollRegistry {
             members.is_empty()
         };
         if remove_bucket {
-            self.object_interests.remove(&object);
+            self.object_interests.remove(&object)
+        } else {
+            None
         }
     }
 
@@ -331,9 +354,25 @@ impl EpollRegistry {
         record: EpollInterestRecord,
         notified: bool,
     ) -> Result<u64, EpollError> {
+        self.ctl_with_notifications_detached(token, op, record, notified).0
+    }
+
+    fn ctl_with_notifications_detached(
+        &mut self,
+        token: u64,
+        op: u64,
+        record: EpollInterestRecord,
+        notified: bool,
+    ) -> (
+        Result<u64, EpollError>,
+        Option<VecDeque<EpollInterestKey>>,
+        Option<BTreeSet<(u64, EpollInterestKey)>>,
+    ) {
         debug_assert!(!notified || record.key.provider == WAITSET_PROVIDER_KERNEL);
-        match op {
-            linux_abi::EPOLL_CTL_ADD => {
+        let mut dropped_candidates = None;
+        let mut dropped_members = None;
+        let result = match op {
+            linux_abi::EPOLL_CTL_ADD => (|| {
                 let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
                 if !epoll_event_mask_valid(record.events) {
                     return Err(EpollError::InvalidArgument);
@@ -350,10 +389,10 @@ impl EpollRegistry {
                         return Err(EpollError::Capacity);
                     }
                     // Growing by one interest needs at most one page. The
-                    // optional FIFO owns at least that much. Drop it before
-                    // converting its charge; ADD advances the snapshot generation.
+                    // optional FIFO owns at least that much. Detach its buffer
+                    // to drop outside the registry spinlock; ADD advances generation.
                     let old = &mut epoll.notified;
-                    old.candidates = VecDeque::new();
+                    dropped_candidates = Some(core::mem::take(&mut old.candidates));
                     old.stamps.clear();
                     assert!(epoll.lease.resize(epoll_pages(count)));
                 }
@@ -365,8 +404,8 @@ impl EpollRegistry {
                 let generation = epoll.generation;
                 self.insert_object_interest(token, record.key);
                 Ok(generation)
-            }
-            linux_abi::EPOLL_CTL_MOD => {
+            })(),
+            linux_abi::EPOLL_CTL_MOD => (|| {
                 let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
                 let Some(existing) = epoll.interests.get(&record.key) else {
                     return Err(EpollError::NotFound);
@@ -397,8 +436,8 @@ impl EpollRegistry {
                 epoll.interests.insert(record.key, record);
                 epoll.generation = epoll.generation.saturating_add(1);
                 Ok(epoll.generation)
-            }
-            linux_abi::EPOLL_CTL_DEL => {
+            })(),
+            linux_abi::EPOLL_CTL_DEL => (|| {
                 let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
                 let interest = epoll
                     .interests
@@ -417,11 +456,12 @@ impl EpollRegistry {
                 }
                 epoll.generation = epoll.generation.saturating_add(1);
                 let generation = epoll.generation;
-                self.remove_object_interest(token, interest.key);
+                dropped_members = self.remove_object_interest(token, interest.key);
                 Ok(generation)
-            }
+            })(),
             _ => Err(EpollError::InvalidArgument),
-        }
+        };
+        (result, dropped_candidates, dropped_members)
     }
 
     /// Only reverse-index members of this exact local object are dirtied. No
@@ -439,6 +479,23 @@ impl EpollRegistry {
         }
     }
 
+    fn ready_snapshot_into(
+        &mut self,
+        token: u64,
+        buf: &mut Vec<EpollReadyProbe>,
+    ) -> Result<Result<Option<EpollReadySnapshot>, usize>, EpollError> {
+        let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
+        match epoll.notified.snapshot_into(&epoll.interests, buf) {
+            Ok(Some(probes)) => Ok(Ok(Some(EpollReadySnapshot {
+                generation: epoll.generation,
+                probes,
+            }))),
+            Ok(None) => Ok(Ok(None)),
+            Err(needed) => Ok(Err(needed)),
+        }
+    }
+
+    #[cfg(test)]
     pub fn ready_snapshot(
         &mut self,
         token: u64,
@@ -464,15 +521,20 @@ impl EpollRegistry {
         Ok(true)
     }
 
-    pub fn snapshot(
+    fn snapshot_into(
         &mut self,
         token: u64,
         maxevents: usize,
-    ) -> Result<(u64, Vec<(EpollInterestRecord, EpollReportState)>), EpollError> {
+        entries: &mut Vec<(EpollInterestRecord, EpollReportState)>,
+    ) -> Result<Result<u64, usize>, EpollError> {
         let epoll = self.epolls.get_mut(&token).ok_or(EpollError::NotFound)?;
         let count = epoll.interests.len();
+        let needed = count.min(maxevents);
+        if entries.capacity() < needed {
+            return Ok(Err(needed));
+        }
+        entries.clear();
         let start = epoll.cursor.min(count.saturating_sub(1));
-        let mut entries = Vec::with_capacity(count.min(maxevents));
         let notified = &mut epoll.notified;
         let shared = !notified.exhausted && notified.stamps.len() == count
             && !notified.candidates.is_empty();
@@ -497,7 +559,22 @@ impl EpollRegistry {
         if count != 0 {
             epoll.cursor = (start + 1) % count;
         }
-        Ok((epoll.generation, entries))
+        Ok(Ok(epoll.generation))
+    }
+
+    #[cfg(test)]
+    pub fn snapshot(
+        &mut self,
+        token: u64,
+        maxevents: usize,
+    ) -> Result<(u64, Vec<(EpollInterestRecord, EpollReportState)>), EpollError> {
+        let mut entries = Vec::with_capacity(maxevents.min(WAITSET_MAX_INTERESTS));
+        loop {
+            match self.snapshot_into(token, maxevents, &mut entries)? {
+                Ok(generation) => return Ok((generation, entries)),
+                Err(needed) => entries.reserve(needed - entries.len()),
+            }
+        }
     }
 
     /// Consumes one report for an edge-triggered or one-shot interest.
@@ -536,27 +613,49 @@ impl EpollRegistry {
         Ok(true)
     }
 
-    pub fn retire(&mut self, token: u64) -> Option<u64> {
+    /// Detaches an epoll instance from `EPOLL_REGISTRY` and returns it alongside
+    /// the next generation so the caller drops `EpollInstance` (and its
+    /// `BTreeMap`s / `PageLease`) AFTER releasing the raw spinlock.
+    fn detach_for_retire(&mut self, token: u64) -> Option<(u64, EpollInstance)> {
         let epoll = self.epolls.remove(&token)?;
-        for interest in epoll.interests.into_values() {
+        for interest in epoll.interests.values() {
             self.remove_object_interest(token, interest.key);
         }
-        Some(epoll.generation.saturating_add(1))
+        let next_gen = epoll.generation.saturating_add(1);
+        Some((next_gen, epoll))
+    }
+
+    #[cfg(test)]
+    pub fn retire(&mut self, token: u64) -> Option<u64> {
+        self.detach_for_retire(token).map(|(next_gen, _)| next_gen)
     }
 
     /// Removes exactly one provider object from every live epoll instance via
-    /// the reverse index and returns `(epoll_token, new_generation)` pairs to
-    /// wake after releasing the registry lock.
-    pub fn purge_object(&mut self, provider: u16, object_id: u64) -> Vec<(u64, u64)> {
-        let Some(members) = self.object_interests.remove(&(provider, object_id)) else {
-            return Vec::new();
+    /// the reverse index into caller-preallocated `wakes`, returning
+    /// `Ok(removed_members)` or `Err(needed_wakes_cap)` so neither allocation
+    /// nor deallocation occurs under `EPOLL_REGISTRY.lock()`.
+    fn purge_object_into(
+        &mut self,
+        provider: u16,
+        object_id: u64,
+        wakes: &mut Vec<(u64, u64)>,
+    ) -> Result<Option<BTreeSet<(u64, EpollInterestKey)>>, usize> {
+        let Some(members_ref) = self.object_interests.get(&(provider, object_id)) else {
+            return Ok(None);
         };
+        let member_count = members_ref.len();
         assert!(
-            members.len() <= WAITSET_MAX_GLOBAL_INTERESTS,
+            member_count <= WAITSET_MAX_GLOBAL_INTERESTS,
             "epoll purge exceeded global interest capacity"
         );
-        let mut wakes: Vec<(u64, u64)> = Vec::new();
-        for (epoll_token, key) in members {
+        if wakes.capacity() < member_count {
+            return Err(member_count);
+        }
+        let Some(members) = self.object_interests.remove(&(provider, object_id)) else {
+            return Ok(None);
+        };
+        wakes.clear();
+        for &(epoll_token, key) in &members {
             let Some(epoll) = self.epolls.get_mut(&epoll_token) else {
                 panic!(
                     "user::epoll: reverse index references retired epoll token {epoll_token}"
@@ -589,7 +688,18 @@ impl EpollRegistry {
                 wakes.push((epoll_token, new_generation));
             }
         }
-        wakes
+        Ok(Some(members))
+    }
+
+    #[cfg(test)]
+    pub fn purge_object(&mut self, provider: u16, object_id: u64) -> Vec<(u64, u64)> {
+        let mut wakes = Vec::new();
+        loop {
+            match self.purge_object_into(provider, object_id, &mut wakes) {
+                Ok(_members) => return wakes,
+                Err(needed) => wakes.reserve(needed - wakes.len()),
+            }
+        }
     }
 }
 
@@ -605,7 +715,7 @@ pub fn epoll_ctl(
     op: u64,
     record: EpollInterestRecord,
 ) -> Result<u64, EpollError> {
-    EPOLL_REGISTRY.lock().ctl(token, op, record)
+    epoll_ctl_with_notifications(token, op, record, false)
 }
 
 pub fn epoll_ctl_with_notifications(
@@ -614,7 +724,11 @@ pub fn epoll_ctl_with_notifications(
     record: EpollInterestRecord,
     notified: bool,
 ) -> Result<u64, EpollError> {
-    EPOLL_REGISTRY.lock().ctl_with_notifications(token, op, record, notified)
+    let (res, dropped_candidates, dropped_members) =
+        EPOLL_REGISTRY.lock().ctl_with_notifications_detached(token, op, record, notified);
+    drop(dropped_candidates);
+    drop(dropped_members);
+    res
 }
 
 pub fn epoll_notify_local_object(object_id: u64) {
@@ -622,7 +736,14 @@ pub fn epoll_notify_local_object(object_id: u64) {
 }
 
 pub fn epoll_ready_snapshot(token: u64) -> Result<Option<EpollReadySnapshot>, EpollError> {
-    EPOLL_REGISTRY.lock().ready_snapshot(token)
+    let mut buf = Vec::new();
+    loop {
+        let step = EPOLL_REGISTRY.lock().ready_snapshot_into(token, &mut buf)?;
+        match step {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(needed) => buf.reserve(needed - buf.len()),
+        }
+    }
 }
 
 pub fn epoll_validate_ready_snapshot(
@@ -637,7 +758,14 @@ pub fn epoll_snapshot(
     token: u64,
     maxevents: usize,
 ) -> Result<(u64, Vec<(EpollInterestRecord, EpollReportState)>), EpollError> {
-    EPOLL_REGISTRY.lock().snapshot(token, maxevents)
+    let mut entries = Vec::with_capacity(maxevents.min(64));
+    loop {
+        let step = EPOLL_REGISTRY.lock().snapshot_into(token, maxevents, &mut entries)?;
+        match step {
+            Ok(generation) => return Ok((generation, entries)),
+            Err(needed) => entries.reserve(needed - entries.len()),
+        }
+    }
 }
 
 pub fn epoll_claim(
@@ -650,11 +778,24 @@ pub fn epoll_claim(
 }
 
 pub fn epoll_retire(token: u64) -> Option<u64> {
-    EPOLL_REGISTRY.lock().retire(token)
+    let detached = EPOLL_REGISTRY.lock().detach_for_retire(token);
+    let (next_gen, epoll) = detached?;
+    drop(epoll);
+    Some(next_gen)
 }
 
 pub fn epoll_purge_object(provider: u16, object_id: u64) -> Vec<(u64, u64)> {
-    EPOLL_REGISTRY.lock().purge_object(provider, object_id)
+    let mut wakes = Vec::with_capacity(8);
+    loop {
+        let step = EPOLL_REGISTRY.lock().purge_object_into(provider, object_id, &mut wakes);
+        match step {
+            Ok(members) => {
+                drop(members);
+                return wakes;
+            }
+            Err(needed) => wakes.reserve(needed - wakes.len()),
+        }
+    }
 }
 
 #[derive(Debug)]

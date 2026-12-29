@@ -19,7 +19,7 @@ use super::storage_owner::FsyncTarget;
 const WORKERS: usize = 2;
 /// Barriers admitted (running or waiting) before the receive owner serves one
 /// inline.
-const SLOTS: usize = 8;
+const SLOTS: usize = 32;
 
 struct Barrier {
     reply_cap: u64,

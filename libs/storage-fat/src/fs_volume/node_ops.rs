@@ -1,24 +1,19 @@
 //! Low-level `FatVolume` node open, metadata, directory, symlink, and orphan operations.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::min;
 
-use fatfs::{FileAttributes, Read, Seek, SeekFrom, Write};
-use storage_core::fs::{
-    dos_attrs, FsCreateAttrs, FsError, FsMetadata, FsNodeKind, FsOpenOptions, FsTimestamp,
-};
+use fatfs::{FileAttributes, Seek, SeekFrom, Write};
+use storage_core::fs::{FsError, FsMetadata, FsNodeKind, FsOpenOptions, FsTimestamp};
 use storage_core::BlockDevice;
 
 use super::{
-    append_canonical, datetime_to_timestamp, entry_to_metadata, is_orphan_file_name,
-    map_fat_error, node_id_for_canonical, read_symlink_target_from_entry, root_metadata,
-    timestamp_to_date, timestamp_to_datetime, validate_fat_symlink_target, FatOpenOutcome,
-    FAT_MAX_NAME_LEN, FAT_SYMLINK_MAGIC, ORPHAN_DIR_NAME, ZERO_FILL_CHUNK,
+    append_canonical, entry_to_metadata, is_orphan_file_name, map_fat_error,
+    node_id_for_canonical, root_metadata, FatOpenOutcome, ORPHAN_DIR_NAME, ZERO_FILL_CHUNK,
 };
 use crate::{
-    check_dir_walk, normalize_fat_path_cow, split_parent_child, FatDisk, FatFs, FatVolume,
-    InnerDir, WarmDirLookup, FILE_READ_CHUNK_CAP,
+    check_dir_walk, normalize_fat_path_cow, split_parent_child, FatFs, FatVolume, InnerDir,
 };
 use storage_core::StorageError;
 

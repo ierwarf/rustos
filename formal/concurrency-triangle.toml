@@ -1291,8 +1291,8 @@ herd_test = "formal/litmus/rc11/pagerd_worker_lock.litmus"
 herd_mutant = "formal/litmus/rc11/pagerd_worker_lock.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "services/pagerd/src/worker_gate.rs", text = [".compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)", "self.locked.store(false, Ordering::Release);"] },
-  { source = "services/pagerd/src/main.rs", text = ["PAGER_LOCK.with_lock(|| {"] },
+  { source = "services/pagerd/src/worker_gate.rs", text = [".compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)", "self.state.swap(UNLOCKED, Ordering::Release)"] },
+  { source = "services/pagerd/src/main.rs", text = ["PAGER_LOCK.with_lock_parked("] },
 ]
 
 # `procd-executor-park-sb` and `procd-executor-retire` were retired with `services/procd/`.

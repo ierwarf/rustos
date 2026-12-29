@@ -15,28 +15,24 @@
 //! - **Evidence:** `mount_table::tests`, `mount_table::letter_book_tests`, and
 //!   `w13_kani_neg_ancestor`.
 
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use storage_core::fs::{dos_attrs, FsError, FsOpenOptions, FsVolume};
+use storage_core::fs::{dos_attrs, FsError, FsOpenOptions};
 use storage_core::{
     detect_partitions, fat_volume_id_from_boot_sector, BlockDevice, BlockSlice, PartitionInfo,
 };
-use storage_fat::{FatVolume, FnPark};
+use storage_fat::FatVolume;
 
 use super::device::{slice_write_batch, SharedBlockDevice};
-use super::{
-    map_fat_err_to_errno, read_volume_file_to_vec, DataMountStatus, MountEntry, MountTable,
-};
+use super::{map_fat_err_to_errno, DataMountStatus, MountTable};
 use crate::drive_letters::{
-    drive_mount_point, is_drive_c_path, LetterBook, VolumeKey, DRIVES_ROOT, DRIVE_C_MOUNT,
-    LETTER_BOOK_DIR, LETTER_BOOK_MAX_BYTES, LETTER_BOOK_PATH, LETTER_BOOK_TEMP_PATH,
+    drive_mount_point, LetterBook, VolumeKey, DRIVE_C_MOUNT, LETTER_BOOK_DIR,
+    LETTER_BOOK_MAX_BYTES, LETTER_BOOK_PATH, LETTER_BOOK_TEMP_PATH,
 };
-use crate::{map_storage_error, EIO};
+use crate::map_storage_error;
 
 impl MountTable {
     /// Mounts the FAT boot disk into this table, keeping every mount already

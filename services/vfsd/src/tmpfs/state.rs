@@ -25,8 +25,8 @@ use storage_core::fs::{
 
 use super::volume::{shared_fallocate, shared_truncate, shared_write};
 use super::{
-    check_name, pages, Body, DirLink, Node, PathComponents, SharedFramesFactory, State, CHUNK,
-    ROOT_NODE, TMPFS_BLOCK_SIZE, TMPFS_MAX_FILE_SIZE, TMPFS_SYMLINK_MAX, BOGO_DIRENT_SIZE,
+    pages, Body, DirLink, Node, PathComponents, SharedFramesFactory, State, CHUNK, ROOT_NODE,
+    TMPFS_MAX_FILE_SIZE, BOGO_DIRENT_SIZE,
 };
 use crate::tmpfs_span;
 

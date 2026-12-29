@@ -94,7 +94,6 @@ pub(super) fn create_object(
     // it; discarded below when an existing object wins.
     let fresh = make(Some(key.clone()));
     let mut named = WIN32_NAMED_SYNC.lock();
-    named.retain(|_, object| object.strong_count() > 0);
     if let Some(existing) = named.get(&key).and_then(Weak::upgrade) {
         drop(named);
         return if kind_of(&existing) == kind {
@@ -103,8 +102,9 @@ pub(super) fn create_object(
             Err(STATUS_INVALID_HANDLE)
         };
     }
-    named.insert(key, Arc::downgrade(&fresh));
+    let old = named.insert(key, Arc::downgrade(&fresh));
     drop(named);
+    drop(old);
     Ok(fresh)
 }
 
@@ -112,8 +112,7 @@ pub(super) fn open_object(name: Option<String>, kind: SyncKind) -> Result<Arc<Wi
     let Some(key) = name else {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     };
-    let mut named = WIN32_NAMED_SYNC.lock();
-    named.retain(|_, object| object.strong_count() > 0);
+    let named = WIN32_NAMED_SYNC.lock();
     named
         .get(&key)
         .and_then(Weak::upgrade)

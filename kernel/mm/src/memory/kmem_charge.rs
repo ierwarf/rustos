@@ -250,11 +250,10 @@ impl SharedMeter {
     pub fn set_total_forced(&self, total: u64) { self.0.lock().set_total_forced(total) }
     pub fn would_admit(&self, total: u64) -> bool { self.0.lock().would_admit(total) }
     pub fn try_peer(&self, total: u64) -> Option<Self> {
-        self.0.lock().try_peer(total).map(|peer| {
-            Self(alloc::sync::Arc::new(
-                nucleus_core::util::lockdep::TrackedSpinLock::new(peer),
-            ))
-        })
+        let peer = self.0.lock().try_peer(total)?;
+        Some(Self(alloc::sync::Arc::new(
+            nucleus_core::util::lockdep::TrackedSpinLock::new(peer),
+        )))
     }
 }
 

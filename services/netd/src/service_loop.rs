@@ -187,7 +187,10 @@ fn readiness_wait(
 pub(super) fn run_readiness_turn_in(
     cluster: &ShardCluster,
 ) -> (BudgetOutcome, Option<Duration>, bool, StdInstant) {
-    let routes_guard = (cluster.shard_count() > 1).then(|| cluster.read_flow_routes());
+    // Snapshot the flow-route map in O(1) and release the RwLock BEFORE
+    // acquiring Shard 0 so concurrent data shards can insert/remove routes
+    // without blocking behind a full 256-frame packet turn.
+    let routes_snapshot = (cluster.shard_count() > 1).then(|| cluster.snapshot_flow_routes());
     let mut state = cluster.lock_shard_quiet(0);
     // Deferred FINs exist even in builds without an application stream ring.
     let (_, more_tx_pre) = state.drain_stream_tx();
@@ -296,7 +299,7 @@ pub(super) fn run_readiness_turn_in(
             terminations,
             retired_ports,
             retired_flows,
-            routes_guard.as_deref(),
+            routes_snapshot.as_deref(),
             routed_tx,
             arp_broadcast,
             routed_errors,
@@ -359,9 +362,7 @@ pub(super) fn run_readiness_turn_in(
             }
         }
     }
-    // Release flow_routes read guard BEFORE ShardStateGuard drops so
-    // PostUnlockWork::finish can update flow_routes without self-deadlock.
-    drop(routes_guard);
+    drop(routes_snapshot);
     drop(state);
     if !deferred_arms.is_empty() {
         let mut prepared = smallvec::SmallVec::<[(u64, tcp::Socket<'static>); 4]>::new();

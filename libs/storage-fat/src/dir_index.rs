@@ -9,7 +9,7 @@ use storage_core::{BlockDevice, StorageError};
 
 use crate::{
     check_dir_walk, entry_matches, find_entry_case_insensitive, normalize_fat_path_cow,
-    split_parent_child, FatDisk, FatError, FatFile, FatFs, FatVolume, InnerDir, InnerFile,
+    split_parent_child, FatDisk, FatError, FatFile, FatFs, FatVolume, InnerDir,
 };
 
 pub(crate) const MAX_DIR_INDEX_DIRS: usize = 128;
@@ -798,7 +798,6 @@ impl<D: BlockDevice> FatVolume<D> {
         let mut component = first;
         loop {
             let next = components.next();
-            let want_dir = next.is_some();
             let entry = find_entry_case_insensitive(&dir, component, limit)?;
             if let Some(next_component) = next {
                 if !entry.is_dir() {

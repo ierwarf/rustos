@@ -6,7 +6,6 @@
 //! post IOCP notifications, and terminate assigned processes on
 //! `NtTerminateJobObject` or last-handle close (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -119,12 +118,59 @@ impl JobObject {
     }
 }
 
+/// Fixed-capacity inline ring of `(pid, exit_status)` pairs so recording or
+/// querying exit statuses never allocates or frees heap memory under the
+/// `CompatWaitset` spinlock.
+struct ExitStatusRing {
+    entries: [(u64, u32); MAX_EXIT_STATUS_CACHE],
+    head: usize,
+    len: usize,
+}
+
+impl ExitStatusRing {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); MAX_EXIT_STATUS_CACHE],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn record(&mut self, pid: u64, status: u32) {
+        for offset in 0..self.len {
+            let idx = (self.head + offset) % MAX_EXIT_STATUS_CACHE;
+            if self.entries[idx].0 == pid {
+                self.entries[idx].1 = status;
+                return;
+            }
+        }
+        if self.len < MAX_EXIT_STATUS_CACHE {
+            let tail = (self.head + self.len) % MAX_EXIT_STATUS_CACHE;
+            self.entries[tail] = (pid, status);
+            self.len += 1;
+        } else {
+            self.entries[self.head] = (pid, status);
+            self.head = (self.head + 1) % MAX_EXIT_STATUS_CACHE;
+        }
+    }
+
+    fn lookup(&self, pid: u64) -> Option<u32> {
+        for offset in 0..self.len {
+            let idx = (self.head + offset) % MAX_EXIT_STATUS_CACHE;
+            if self.entries[idx].0 == pid {
+                return Some(self.entries[idx].1);
+            }
+        }
+        None
+    }
+}
+
 static WIN32_JOBS: TrackedSpinLock<Vec<JobObject>, { LockClass::CompatWaitset as u8 }> =
     TrackedSpinLock::new(Vec::new());
 static WIN32_JOB_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-static WIN32_EXIT_STATUSES: TrackedSpinLock<VecDeque<(u64, u32)>, { LockClass::CompatWaitset as u8 }> =
-    TrackedSpinLock::new(VecDeque::new());
+static WIN32_EXIT_STATUSES: TrackedSpinLock<ExitStatusRing, { LockClass::CompatWaitset as u8 }> =
+    TrackedSpinLock::new(ExitStatusRing::new());
 
 fn normalize_job_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
@@ -144,23 +190,11 @@ fn read_job_name(oa_ptr: u64) -> Result<Option<String>, u64> {
 }
 
 pub(super) fn record_process_exit_status(pid: u64, status: u32) {
-    let mut cache = WIN32_EXIT_STATUSES.lock();
-    if let Some((_, existing)) = cache.iter_mut().find(|(p, _)| *p == pid) {
-        *existing = status;
-        return;
-    }
-    if cache.len() >= MAX_EXIT_STATUS_CACHE {
-        cache.pop_front();
-    }
-    cache.push_back((pid, status));
+    WIN32_EXIT_STATUSES.lock().record(pid, status);
 }
 
 pub(super) fn lookup_process_exit_status(pid: u64) -> Option<u32> {
-    WIN32_EXIT_STATUSES
-        .lock()
-        .iter()
-        .find(|(p, _)| *p == pid)
-        .map(|(_, s)| *s)
+    WIN32_EXIT_STATUSES.lock().lookup(pid)
 }
 
 pub(super) fn resolve_job_id(handle: u64) -> Option<u64> {
@@ -195,7 +229,7 @@ pub(super) fn retain_job_handle_ref(job_id: u64) -> bool {
 }
 
 pub(super) fn release_job_handle_ref(job_id: u64) {
-    let kill_targets = {
+    let (kill_targets, removed_job) = {
         let mut jobs = WIN32_JOBS.lock();
         let Some(pos) = jobs.iter().position(|j| j.id == job_id) else {
             return;
@@ -210,12 +244,16 @@ pub(super) fn release_job_handle_ref(job_id: u64) {
             targets = core::mem::take(&mut jobs[pos].pids);
             iocp_info = jobs[pos].iocp.clone();
         }
-        if refs == 0 && jobs[pos].pids.is_empty() {
-            jobs.remove(pos);
+        let removed = if refs == 0 && jobs[pos].pids.is_empty() {
+            let job = jobs.remove(pos);
             WIN32_JOB_COUNT.store(jobs.len(), Ordering::Release);
-        }
-        (targets, iocp_info)
+            Some(job)
+        } else {
+            None
+        };
+        ((targets, iocp_info), removed)
     };
+    drop(removed_job);
 
     if !kill_targets.0.is_empty() || kill_targets.1.is_some() {
         sync::wake_job_waiters(job_id);
@@ -260,7 +298,8 @@ pub(super) fn on_process_exit(pid: u64, dropped_job_ids: &[u64]) {
         }
         return;
     }
-    let mut iocp_events: Vec<(Weak<Win32SyncObject>, u64, u32, u64)> = Vec::new();
+    let mut iocp_events: Vec<(Weak<Win32SyncObject>, u64, u32, u64)> = Vec::with_capacity(4);
+    let mut removed_jobs: Vec<JobObject> = Vec::with_capacity(4);
     let exit_code = lookup_process_exit_status(pid).unwrap_or(0);
     let exit_msg = if exit_code == 0 {
         JOB_OBJECT_MSG_EXIT_PROCESS
@@ -283,13 +322,14 @@ pub(super) fn on_process_exit(pid: u64, dropped_job_ids: &[u64]) {
                 }
             }
             if jobs[idx].handle_refs == 0 && jobs[idx].pids.is_empty() {
-                jobs.remove(idx);
+                removed_jobs.push(jobs.remove(idx));
                 WIN32_JOB_COUNT.store(jobs.len(), Ordering::Release);
             } else {
                 idx += 1;
             }
         }
     }
+    drop(removed_jobs);
 
     for (weak_iocp, key, msg, assoc_pid) in iocp_events {
         if let Some(port) = weak_iocp.upgrade() {
@@ -337,22 +377,29 @@ pub(super) fn nt_create_job_object(frame: &SyscallFrame) -> u64 {
         Err(status) => return status,
     };
 
+    let mut candidate = Some(JobObject::new(
+        NEXT_WIN32_JOB_ID.fetch_add(1, Ordering::Relaxed),
+        name,
+    ));
+
     let (job_id, existed) = {
         let mut jobs = WIN32_JOBS.lock();
-        if let Some(ref target_name) = name
+        if let Some(ref target_name) = candidate.as_ref().and_then(|c| c.name.as_ref())
             && let Some(existing) = jobs
                 .iter_mut()
-                .find(|j| j.name.as_ref() == Some(target_name))
+                .find(|j| j.name.as_ref() == Some(*target_name))
         {
             existing.handle_refs = existing.handle_refs.saturating_add(1);
             (existing.id, true)
         } else {
-            let id = NEXT_WIN32_JOB_ID.fetch_add(1, Ordering::Relaxed);
-            jobs.push(JobObject::new(id, name));
+            let job = candidate.take().expect("candidate job");
+            let id = job.id;
+            jobs.push(job);
             WIN32_JOB_COUNT.store(jobs.len(), Ordering::Release);
             (id, false)
         }
     };
+    drop(candidate);
 
     let status = install_job_handle(handle_ptr, job_id);
     if status == STATUS_SUCCESS && existed {
@@ -519,7 +566,56 @@ pub(super) fn nt_terminate_job_object(frame: &SyscallFrame) -> u64 {
     STATUS_SUCCESS
 }
 
-fn fill_basic_limit_bytes(job: &JobObject, buf: &mut [u8]) {
+#[derive(Clone, Copy)]
+struct JobScalarSnapshot {
+    kernel_job: Option<multitask::JobId>,
+    kernel_job_mixed: bool,
+    total_processes: u32,
+    terminated_processes: u32,
+    limit_flags: u32,
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    minimum_working_set_size: u64,
+    maximum_working_set_size: u64,
+    active_process_limit: u32,
+    affinity: u64,
+    priority_class: u32,
+    scheduling_class: u32,
+    process_memory_limit: u64,
+    job_memory_limit: u64,
+    peak_process_memory_used: u64,
+    peak_job_memory_used: u64,
+    ui_restrictions: u32,
+    end_of_job_time_action: u32,
+}
+
+impl JobScalarSnapshot {
+    fn from_job(job: &JobObject) -> Self {
+        Self {
+            kernel_job: job.kernel_job,
+            kernel_job_mixed: job.kernel_job_mixed,
+            total_processes: job.total_processes,
+            terminated_processes: job.terminated_processes,
+            limit_flags: job.limit_flags,
+            per_process_user_time_limit: job.per_process_user_time_limit,
+            per_job_user_time_limit: job.per_job_user_time_limit,
+            minimum_working_set_size: job.minimum_working_set_size,
+            maximum_working_set_size: job.maximum_working_set_size,
+            active_process_limit: job.active_process_limit,
+            affinity: job.affinity,
+            priority_class: job.priority_class,
+            scheduling_class: job.scheduling_class,
+            process_memory_limit: job.process_memory_limit,
+            job_memory_limit: job.job_memory_limit,
+            peak_process_memory_used: job.peak_process_memory_used,
+            peak_job_memory_used: job.peak_job_memory_used,
+            ui_restrictions: job.ui_restrictions,
+            end_of_job_time_action: job.end_of_job_time_action,
+        }
+    }
+}
+
+fn fill_basic_limit_bytes(job: &JobScalarSnapshot, buf: &mut [u8]) {
     buf[0..8].copy_from_slice(&job.per_process_user_time_limit.to_le_bytes());
     buf[8..16].copy_from_slice(&job.per_job_user_time_limit.to_le_bytes());
     buf[16..20].copy_from_slice(&job.limit_flags.to_le_bytes());
@@ -551,24 +647,44 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
         (frame.r9 as u32) as usize,
     );
     let ret_len_ptr = read_stack_arg(frame, 4).unwrap_or(0);
-    let job_snapshot = if job_handle == 0 {
-        let cur_pid = current_win32_pid();
-        WIN32_JOBS
-            .lock()
-            .iter()
-            .find(|j| j.pids.contains(&cur_pid))
-            .cloned()
+    let lookup_id = if job_handle == 0 {
+        None
     } else {
         let Some(job_id) = resolve_job_id(job_handle) else {
             return STATUS_INVALID_HANDLE;
         };
-        WIN32_JOBS.lock().iter().find(|j| j.id == job_id).cloned()
+        Some(job_id)
     };
-    let Some(mut job) = job_snapshot else {
-        return STATUS_INVALID_HANDLE;
+    let cur_pid = if lookup_id.is_none() {
+        current_win32_pid()
+    } else {
+        0
     };
-    job.pids
-        .retain(|&p| multitask::user_target_abi_if_alive(p, 0).is_some());
+    let mut job_pids: Vec<u64> = Vec::with_capacity(16);
+    let job = loop {
+        let step = {
+            let jobs = WIN32_JOBS.lock();
+            let found = match lookup_id {
+                Some(job_id) => jobs.iter().find(|j| j.id == job_id),
+                None => jobs.iter().find(|j| j.pids.contains(&cur_pid)),
+            };
+            match found {
+                None => Ok(None),
+                Some(j) if job_pids.capacity() < j.pids.len() => Err(j.pids.len()),
+                Some(j) => {
+                    job_pids.clear();
+                    job_pids.extend_from_slice(&j.pids);
+                    Ok(Some(JobScalarSnapshot::from_job(j)))
+                }
+            }
+        };
+        match step {
+            Ok(Some(snap)) => break snap,
+            Ok(None) => return STATUS_INVALID_HANDLE,
+            Err(needed) => job_pids.reserve(needed - job_pids.len()),
+        }
+    };
+    job_pids.retain(|&p| multitask::user_target_abi_if_alive(p, 0).is_some());
 
     match info_class {
         INFO_BASIC_ACCOUNTING => {
@@ -581,7 +697,7 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
             }
             let mut out = [0_u8; NEED];
             out[36..40].copy_from_slice(&job.total_processes.to_le_bytes());
-            out[40..44].copy_from_slice(&(job.pids.len() as u32).to_le_bytes());
+            out[40..44].copy_from_slice(&(job_pids.len() as u32).to_le_bytes());
             out[44..48].copy_from_slice(&job.terminated_processes.to_le_bytes());
             if usermem::write_current_user_bytes(info_ptr, &out).is_err() {
                 return STATUS_INVALID_PARAMETER;
@@ -598,7 +714,7 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
             }
             let mut out = [0_u8; NEED];
             out[36..40].copy_from_slice(&job.total_processes.to_le_bytes());
-            out[40..44].copy_from_slice(&(job.pids.len() as u32).to_le_bytes());
+            out[40..44].copy_from_slice(&(job_pids.len() as u32).to_le_bytes());
             out[44..48].copy_from_slice(&job.terminated_processes.to_le_bytes());
             if usermem::write_current_user_bytes(info_ptr, &out).is_err() {
                 return STATUS_INVALID_PARAMETER;
@@ -631,7 +747,7 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
             let mut peak_job_memory_used = job.peak_job_memory_used;
             if let Some(kjob) = job.kernel_job
                 && let Ok(kinfo) = multitask::job_info(kjob)
-                && kinfo.subtree_processes == job.pids.len() as u64
+                && kinfo.subtree_processes == job_pids.len() as u64
             {
                 let live_bytes = kinfo.usage_memory_pages.saturating_mul(4096);
                 if live_bytes > peak_job_memory_used {
@@ -642,7 +758,7 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
                 // Job usages instead of falling back to a stale peak.
                 let mut seen: Vec<multitask::JobId> = Vec::new();
                 let mut total_pages = 0_u64;
-                for &pid in &job.pids {
+                for &pid in &job_pids {
                     if let Some(kjob) = multitask::process_job(pid)
                         && !seen.contains(&kjob)
                     {
@@ -671,26 +787,26 @@ pub(super) fn nt_query_information_job_object(frame: &SyscallFrame) -> u64 {
         INFO_BASIC_PROCESS_ID_LIST => {
             if length < 16 || info_ptr == 0 {
                 if ret_len_ptr != 0 {
-                    let _ = write_user_u32_checked(ret_len_ptr, (16 + job.pids.len() * 8) as u32);
+                    let _ = write_user_u32_checked(ret_len_ptr, (16 + job_pids.len() * 8) as u32);
                 }
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let max_ids = (length - 16) / 8;
-            let count = job.pids.len().min(max_ids);
+            let count = job_pids.len().min(max_ids);
             let need = 16 + count * 8;
             if ret_len_ptr != 0 {
                 let _ = write_user_u32_checked(ret_len_ptr, need as u32);
             }
             let mut out = alloc::vec![0_u8; need];
-            out[0..4].copy_from_slice(&(job.pids.len() as u32).to_le_bytes());
+            out[0..4].copy_from_slice(&(job_pids.len() as u32).to_le_bytes());
             out[4..8].copy_from_slice(&(count as u32).to_le_bytes());
-            for (idx, &pid) in job.pids.iter().take(count).enumerate() {
+            for (idx, &pid) in job_pids.iter().take(count).enumerate() {
                 out[16 + idx * 8..24 + idx * 8].copy_from_slice(&pid.to_le_bytes());
             }
             if usermem::write_current_user_bytes(info_ptr, &out).is_err() {
                 return STATUS_INVALID_PARAMETER;
             }
-            if count < job.pids.len() {
+            if count < job_pids.len() {
                 rustos_user_abi::windows::STATUS_BUFFER_OVERFLOW
             } else {
                 STATUS_SUCCESS
@@ -753,13 +869,26 @@ pub(super) fn nt_set_information_job_object(frame: &SyscallFrame) -> u64 {
             if usermem::copy_from_current_user_exact(info_ptr, &mut buf).is_err() {
                 return STATUS_INVALID_PARAMETER;
             }
-            let (pids, affinity) = {
-                let mut jobs = WIN32_JOBS.lock();
-                let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
-                    return STATUS_INVALID_HANDLE;
+            let mut pids = Vec::with_capacity(16);
+            let affinity = loop {
+                let step = {
+                    let mut jobs = WIN32_JOBS.lock();
+                    let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
+                        return STATUS_INVALID_HANDLE;
+                    };
+                    if pids.capacity() < job.pids.len() {
+                        Err(job.pids.len())
+                    } else {
+                        parse_basic_limit_bytes(job, &buf);
+                        pids.clear();
+                        pids.extend_from_slice(&job.pids);
+                        Ok(job.affinity)
+                    }
                 };
-                parse_basic_limit_bytes(job, &buf);
-                (job.pids.clone(), job.affinity)
+                match step {
+                    Ok(affinity) => break affinity,
+                    Err(needed) => pids.reserve(needed - pids.len()),
+                }
             };
             if affinity != 0 {
                 for pid in pids {
@@ -776,17 +905,30 @@ pub(super) fn nt_set_information_job_object(frame: &SyscallFrame) -> u64 {
             if usermem::copy_from_current_user_exact(info_ptr, &mut buf).is_err() {
                 return STATUS_INVALID_PARAMETER;
             }
-            let (pids, affinity) = {
-                let mut jobs = WIN32_JOBS.lock();
-                let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
-                    return STATUS_INVALID_HANDLE;
+            let mut pids = Vec::with_capacity(16);
+            let affinity = loop {
+                let step = {
+                    let mut jobs = WIN32_JOBS.lock();
+                    let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
+                        return STATUS_INVALID_HANDLE;
+                    };
+                    if pids.capacity() < job.pids.len() {
+                        Err(job.pids.len())
+                    } else {
+                        parse_basic_limit_bytes(job, &buf[..64]);
+                        job.process_memory_limit =
+                            u64::from_le_bytes(buf[112..120].try_into().unwrap_or([0; 8]));
+                        job.job_memory_limit =
+                            u64::from_le_bytes(buf[120..128].try_into().unwrap_or([0; 8]));
+                        pids.clear();
+                        pids.extend_from_slice(&job.pids);
+                        Ok(job.affinity)
+                    }
                 };
-                parse_basic_limit_bytes(job, &buf[..64]);
-                job.process_memory_limit =
-                    u64::from_le_bytes(buf[112..120].try_into().unwrap_or([0; 8]));
-                job.job_memory_limit =
-                    u64::from_le_bytes(buf[120..128].try_into().unwrap_or([0; 8]));
-                (job.pids.clone(), job.affinity)
+                match step {
+                    Ok(affinity) => break affinity,
+                    Err(needed) => pids.reserve(needed - pids.len()),
+                }
             };
             if affinity != 0 {
                 for pid in pids {

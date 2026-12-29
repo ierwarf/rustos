@@ -17,12 +17,9 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec;
-use alloc::vec::Vec;
 
 use storage_core::file_io::{FileReadMap, RangeError, ReadAt};
-use storage_core::fs::{FsCreateAttrs, FsError, FsOpenOptions};
-use storage_core::{BlockDevice, BlockSlice, BlockWrite, IoResult, WriteBatchError};
+use storage_core::{BlockDevice, BlockWrite, IoResult, WriteBatchError};
 use storage_fat::{FatVolume, FnPark, MappedReadOutcome, ParkMutex};
 
 /// Shareable `BlockDevice` wrapper so GPT-partitioned disks can expose multiple

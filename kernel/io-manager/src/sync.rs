@@ -29,12 +29,24 @@ std::thread_local! {
 
 pub(crate) struct KernelWaitLock<T: ?Sized, const CLASS: u8> {
     state: AtomicUsize,
+    /// Number of tasks inside `block_until_woken_or_acquired`; lets uncontended
+    /// unlocks skip masking IRQs and taking `self.waiters`.
+    waiter_count: AtomicUsize,
     owner: AtomicUsize,
     owner_depth: AtomicUsize,
     owner_acquire_site: AtomicPtr<Location<'static>>,
     owner_acquire_tsc: AtomicU64,
     waiters: RawSpinMutex<WaitQueue>,
     value: UnsafeCell<T>,
+}
+
+struct WaiterCountGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterCountGuard<'_> {
+    fn drop(&mut self) {
+        // ORDERING: Release pairs with unlock's SeqCst observation.
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 pub(crate) struct KernelWaitGuard<'a, T: ?Sized, const CLASS: u8> {
@@ -54,6 +66,7 @@ impl<T, const CLASS: u8> KernelWaitLock<T, CLASS> {
     pub(crate) const fn new(value: T) -> Self {
         Self {
             state: AtomicUsize::new(UNLOCKED),
+            waiter_count: AtomicUsize::new(0),
             owner: AtomicUsize::new(0),
             owner_depth: AtomicUsize::new(0),
             owner_acquire_site: AtomicPtr::new(core::ptr::null_mut()),
@@ -161,20 +174,27 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
     #[track_caller]
     pub(crate) fn try_lock(&self) -> Option<KernelWaitGuard<'_, T, CLASS>> {
         let acquire_site = Location::caller();
-        let raw_context = nucleus_core::util::lockdep::irq_context_depth() != 0
-            || nucleus_core::util::lockdep::held_spin_lock_depth() != 0;
-        if raw_context {
+        let in_irq = nucleus_core::util::lockdep::irq_context_depth() != 0;
+        let holds_raw = nucleus_core::util::lockdep::held_spin_lock_depth() != 0;
+        if in_irq || holds_raw {
             let acquire_tsc = self
                 .state
                 .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
                 .ok()
                 .map(|_| read_tsc())?;
-            let external_raw = nucleus_core::util::lockdep::record_external_raw_lock(CLASS);
+            // Do not register a sleepable `CLASS` as IRQ-safe when `try_lock`
+            // runs in IRQ context: normal `lock()` marks `CLASS` IRQ-unsafe,
+            // and a non-blocking `try_lock` cannot deadlock with an interrupted holder.
+            let external_raw = if in_irq {
+                None
+            } else {
+                Some(nucleus_core::util::lockdep::record_external_raw_lock(CLASS))
+            };
             self.record_owner_metadata(0, acquire_site, acquire_tsc);
             return Some(KernelWaitGuard {
                 lock: self,
                 owner: 0,
-                external_raw: Some(external_raw),
+                external_raw,
                 acquire_site,
                 acquire_tsc,
             });
@@ -222,6 +242,10 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
         // Preallocate the waiter node in preemptible context so the IRQ-masked
         // wait-queue insertion never invokes the heap allocator.
         let preallocated = Box::new(WaitNode::new(task_id));
+        // ORDERING: SeqCst increment before `prepare`'s `try_acquire` pairs with
+        // `unlock`'s SeqCst fence + `waiter_count` load (Dekker protocol).
+        self.waiter_count.fetch_add(1, Ordering::SeqCst);
+        let _waiting = WaiterCountGuard(&self.waiter_count);
 
         struct Preparation<'a, T: ?Sized, const CLASS: u8> {
             lock: &'a KernelWaitLock<T, CLASS>,
@@ -294,9 +318,14 @@ impl<T: ?Sized, const CLASS: u8> KernelWaitLock<T, CLASS> {
         None
     }
 
-    fn unlock(&self) {
+    fn unlock(&self) -> bool {
         self.clear_owner();
         wait_protocol::unlock(&self.state);
+        // ORDERING: SeqCst fence ensures `state = UNLOCKED` is globally visible
+        // before observing `waiter_count` (pairs with `waiter_count.fetch_add(SeqCst)`
+        // before `try_acquire` in `block_until_woken_or_acquired`).
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.waiter_count.load(Ordering::SeqCst) != 0
     }
 
     fn wake_waiter(&self) {
@@ -414,13 +443,15 @@ impl<T: ?Sized, const CLASS: u8> DerefMut for KernelWaitGuard<'_, T, CLASS> {
 
 impl<T: ?Sized, const CLASS: u8> Drop for KernelWaitGuard<'_, T, CLASS> {
     fn drop(&mut self) {
-        self.lock.unlock();
+        let has_waiters = self.lock.unlock();
         if let Some(external_raw) = self.external_raw.take() {
             drop(external_raw);
-        } else {
+        } else if self.owner != 0 {
             nucleus_core::util::lockdep::release_sleepable_lock(self.owner as u64, CLASS);
         }
-        self.lock.wake_waiter();
+        if has_waiters {
+            self.lock.wake_waiter();
+        }
         maybe_report_lock_hold(
             "KernelWaitLock",
             core::any::type_name::<T>(),

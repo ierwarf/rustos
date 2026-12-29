@@ -4,10 +4,9 @@ use alloc::format;
 use rustos_user_abi::syscall::{DvmBlockInfoWire, EARLY_SYSTEM_BROKER_MAX_IO_BYTES};
 use storage_core::{IoResult, StorageError};
 
-use crate::{
-    admit_dvm_block_geometry, EAGAIN, EINVAL, EIO, ENODEV, ENOENT, ENOSYS, ENOTDIR, EOPNOTSUPP,
-    ETIMEDOUT,
-};
+#[cfg(test)]
+use crate::{admit_dvm_block_geometry, ENOSYS, EOPNOTSUPP, ETIMEDOUT};
+use crate::{EAGAIN, EINVAL, EIO, ENODEV, ENOENT, ENOTDIR};
 
 pub fn cursor_after_write(previous: u64, start: u64, requested: usize, written: usize) -> Option<u64> {
     if requested == 0 || written == 0 { return Some(previous); }

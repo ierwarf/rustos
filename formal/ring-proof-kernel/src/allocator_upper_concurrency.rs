@@ -9,8 +9,12 @@ macro_rules! variant {
             use $cell as Cell;
             pub struct BootstrapHeap { pub base: usize, pub len: usize }
             pub mod syscall {
+                #[repr(C)]
+                pub struct KTimespec { pub tv_sec: i64, pub tv_nsec: i64 }
                 pub unsafe fn futex_wait_private(_: *const u32, _: u32) -> i64 { super::thread::yield_now(); 0 }
+                pub unsafe fn futex_wait_private_timeout(_: *const u32, _: u32, _: *const KTimespec) -> i64 { super::thread::yield_now(); 0 }
                 pub unsafe fn futex_wake_private(_: *const u32, _: u32) -> i64 { 0 }
+                pub fn sleep_millis(_: u64) { super::thread::yield_now(); }
                 pub unsafe fn mmap_anonymous(_: usize) -> i64 { 0 }
             }
             pub struct TrackedBacking(Cell<[u64; 128]>);

@@ -39,6 +39,19 @@ SLEEPABLE_CALL_RE = re.compile(
     r")\s*\("
 )
 
+# Explicit heap allocation/formatting calls forbidden under raw Ring 0 spinlocks.
+RAW_ALLOC_RE = re.compile(
+    r"\b(?:"
+    r"alloc::format!|"
+    r"format!|"
+    r"Arc::new|"
+    r"Box::new|"
+    r"Vec::with_capacity|"
+    r"String::from|"
+    r"String::with_capacity"
+    r")\s*\("
+)
+
 # Known non-raw (sleepable) lock type declarations in kernel/.
 SLEEPABLE_DECL_RE = re.compile(
     r"(?:static\s+(?P<static_name>[A-Z0-9_]+)|(?P<field_name>[a-z_][a-z0-9_]*))\s*:\s*"
@@ -209,16 +222,23 @@ def scan_source(rel_path: str, raw_src: str) -> list[str]:
             gname = dm.group("guard")
             active_guards = [g for g in active_guards if g[0] != gname]
 
-        # Check sleepable calls while any raw guard is live.
+        # Check sleepable calls and heap allocations while any raw guard is live.
         if active_guards:
+            gname, _, gline = active_guards[-1]
             # Skip `return Err(...)` lines that only construct a value.
             cm = SLEEPABLE_CALL_RE.search(line)
             if cm:
-                gname, _, gline = active_guards[-1]
                 # Allow `drop(g)` on same line before call.
                 if not re.search(rf"\bdrop\s*\(\s*{re.escape(gname)}\s*\).*{re.escape(cm.group(0))}", line):
                     findings.append(
                         f"{rel_path}:{line_no}: sleepable call `{cm.group(0).strip()}` "
+                        f"while raw guard `{gname}` (from line {gline}) is live"
+                    )
+            am = RAW_ALLOC_RE.search(line)
+            if am:
+                if not re.search(rf"\bdrop\s*\(\s*{re.escape(gname)}\s*\).*{re.escape(am.group(0))}", line):
+                    findings.append(
+                        f"{rel_path}:{line_no}: heap allocation `{am.group(0).strip()}` "
                         f"while raw guard `{gname}` (from line {gline}) is live"
                     )
 
@@ -262,7 +282,15 @@ def self_test() -> int:
         let _ = crate::driver::mmio::map_shared_write_back(val as u64, 4096);
     }
     """
+    bad_alloc = """
+    static STATE: TrackedSpinLock<u32, 1> = TrackedSpinLock::new(0);
+    fn bad_alloc_fn() {
+        let _guard = STATE.lock();
+        let _s = alloc::format!("x");
+    }
+    """
     assert scan_source("bad.rs", bad), "expected violation for raw lock -> mmio::map"
+    assert scan_source("bad_alloc.rs", bad_alloc), "expected violation for raw lock -> alloc::format!"
     assert not scan_source("good_sleep.rs", good_sleep), "SleepLock should be allowed"
     assert not scan_source("good_drop.rs", good_dropped), "dropped guard should be allowed"
     print("check-kernel-lock-nesting: self-test passed")

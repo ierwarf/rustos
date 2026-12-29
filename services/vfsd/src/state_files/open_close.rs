@@ -15,46 +15,32 @@
 //!   after dropping the storage gate, or holding locks across IPC waits.
 //! - **Evidence:** `vfsd::tests`, `vfs-open-description-recovery`, and `fsync_decoupling_tests`.
 
-use super::super::state_storage::{
-    self, check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    credentials, map_range_error, path_metadata, shared_path_files_has_key,
-};
+use super::super::state_storage::check_metadata_permission;
 use super::super::{
-    block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
-    checkpoint_handle_key, checkpoint_handle_tombstone, checkpoint_suboperation, clean_cache,
-    control_profile, cursor_mutation_prepared, debug_line, device_access_for_path, early_system,
-    has_proc_snapshot, operation_end, remove_proc_snapshot, snapshot_cache, storage_owner, util,
-    AttrTarget, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES, EAGAIN,
-    EBADF, EBUSY, EINVAL, EIO, EISDIR, EMFILE, ENODEV, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENXIO,
-    EOPNOTSUPP, EOVERFLOW, EPERM, EPROTO, ESPIPE, ESTALE, ETIMEDOUT,
+    call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
+    checkpoint_handle_key, checkpoint_handle_tombstone, checkpoint_suboperation, clean_cache, cursor_mutation_prepared, debug_line, device_access_for_path,
+    has_proc_snapshot, remove_proc_snapshot, RemoteHandle, RemoteKind, VfsState, EACCES,
+    EBADF, EBUSY, EINVAL, EIO, ENOENT, ENOMEM,
+    EOPNOTSUPP, EPROTO, ESTALE,
 };
 use alloc::format;
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::str;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    decode_two_path_payload, ServiceCheckpointRecordWire, VfsFileIdentityWire, VfsIpcRequest,
-    VfsIpcResponse, IPC_SERVICE_PAGERD, LINUX_STATX_SIZE, LINUX_STAT_SIZE,
-    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY, VFS_BULK_READ_MAX_BYTES,
-    VFS_CURSOR_SETTLE_CANCEL, VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_CLOSE, VFS_IPC_OP_STATX,
-    VFS_IPC_PAYLOAD_CAPACITY, VFS_LIBRARY_READ_MAX_BYTES,
+    ServiceCheckpointRecordWire, VfsIpcRequest,
+    VfsIpcResponse,
+    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY,
+    VFS_CURSOR_SETTLE_CANCEL, VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC, VFS_IPC_OP_CLOSE,
 };
-use storage_core::fs::FsCreateAttrs;
-use super::super::storage_owner::{lock_vfs_storage, VfsStorage};
+use super::super::storage_owner::lock_vfs_storage;
 use super::super::util::{
-    build_linux_stat, build_linux_statx, device_rdev_for_path, handle_kind_u16, is_at_fdcwd,
-    normalize_absolute_path, path_inode, vfs_request_path, write_vfs_payload_bytes,
+    handle_kind_u16, vfs_request_path, write_vfs_payload_bytes,
 };
-use vfsd::linux_types::validate_vfs_request;
 use vfsd::{
-    checked_seek_position, SeekPositionError, VFSD_CHECKPOINT_HANDLE_TAG,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS,
-    VFSD_OPEN_MUTATION_LSEEK, VFSD_OPEN_MUTATION_STABLE,
+    VFSD_CHECKPOINT_HANDLE_TAG, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_STABLE,
 };
 
-use super::{finish_fsync_target, mark_path_reply_cacheable, path_has_dynamic_metadata, path_reply_cacheable, volume_flush_status, FsyncPlan};
 
 impl VfsState {
     pub(crate) fn vfs_openat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {

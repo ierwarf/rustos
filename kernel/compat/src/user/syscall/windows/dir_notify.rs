@@ -55,7 +55,9 @@ struct LocalDirWatch {
     dir_path: String,
     filter: u32,
     watch_tree: bool,
-    events: VecDeque<(u32, String)>,
+    /// `(action, backslash_normalized_full_path, rel_start_offset)` so
+    /// `notify_local_dir_change` allocates once outside the spinlock.
+    events: VecDeque<(u32, Arc<str>, usize)>,
     overflowed: bool,
 }
 
@@ -92,7 +94,7 @@ fn sync_counts(state: &DirNotifyState) {
     );
 }
 
-fn local_rel_path(dir_path: &str, changed_path: &str, watch_tree: bool) -> Option<String> {
+fn local_rel_offset(dir_path: &str, changed_path: &str, watch_tree: bool) -> Option<usize> {
     let dir = dir_path.trim_end_matches('/');
     let rest = if dir.is_empty() {
         changed_path.strip_prefix('/')?
@@ -102,28 +104,57 @@ fn local_rel_path(dir_path: &str, changed_path: &str, watch_tree: bool) -> Optio
     if rest.is_empty() || (!watch_tree && rest.contains('/')) {
         return None;
     }
-    Some(rest.replace('/', "\\"))
+    Some(changed_path.len() - rest.len())
 }
 
-fn serialize_local_events(watch: &mut LocalDirWatch, max_payload: usize) -> Win32DirNotifyPollResult {
-    let mut payload = Vec::new();
+/// Drains events fitting in `max_payload` into caller-preallocated `out`
+/// under `WIN32_PENDING_DIR_NOTIFIES.lock()`, returning `overflowed`.
+/// Serialization and `Arc<str>` drops happen outside the spinlock.
+fn take_local_events_locked(
+    watch: &mut LocalDirWatch,
+    max_payload: usize,
+    out: &mut Vec<(u32, Arc<str>, usize)>,
+) -> bool {
     let mut overflowed = watch.overflowed;
-    while let Some((action, rel)) = watch.events.front() {
+    let mut payload_len = 0usize;
+    while let Some((_, full, rel_start)) = watch.events.front() {
+        let name_len = full.len().saturating_sub(*rel_start);
+        let rec_len = 6usize.saturating_add(name_len);
+        if payload_len.saturating_add(rec_len) > max_payload {
+            if payload_len == 0 {
+                overflowed = true;
+                if let Some(ev) = watch.events.pop_front() {
+                    out.push(ev);
+                }
+            }
+            break;
+        }
+        payload_len = payload_len.saturating_add(rec_len);
+        if let Some(ev) = watch.events.pop_front() {
+            out.push(ev);
+        }
+    }
+    watch.overflowed = false;
+    overflowed
+}
+
+fn serialize_taken_local_events(
+    taken: Vec<(u32, Arc<str>, usize)>,
+    max_payload: usize,
+    overflowed: bool,
+) -> Win32DirNotifyPollResult {
+    let mut payload = Vec::new();
+    for (action, full, rel_start) in taken {
+        let rel = &full[rel_start..];
         let name_bytes = rel.as_bytes();
         let rec_len = 6usize.saturating_add(name_bytes.len());
         if payload.len().saturating_add(rec_len) > max_payload {
-            if payload.is_empty() {
-                overflowed = true;
-                watch.events.pop_front();
-            }
             break;
         }
         payload.extend_from_slice(&action.to_le_bytes());
         payload.extend_from_slice(&(name_bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
         payload.extend_from_slice(name_bytes);
-        watch.events.pop_front();
     }
-    watch.overflowed = false;
     Win32DirNotifyPollResult {
         remote_id: 0,
         ready: true,
@@ -220,9 +251,9 @@ pub(super) fn notify_vfs_dir_change(remote_id: u64) {
     if PENDING_NOTIFY_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let mut handle_wakes: Vec<(u64, u64)> = Vec::new();
-    let mut alert_tids: Vec<u64> = Vec::new();
-    let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::new();
+    let mut handle_wakes: Vec<(u64, u64)> = Vec::with_capacity(8);
+    let mut alert_tids: Vec<u64> = Vec::with_capacity(8);
+    let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::with_capacity(8);
     {
         let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
         for entry in state.pending.iter_mut() {
@@ -253,19 +284,21 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
     if LOCAL_WATCH_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let mut handle_wakes: Vec<(u64, u64)> = Vec::new();
-    let mut alert_tids: Vec<u64> = Vec::new();
-    let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::new();
+    // Replacing ASCII `/` with ASCII `\` preserves every UTF-8 byte offset.
+    let win_path: Arc<str> = Arc::from(path.replace('/', "\\"));
+    let mut handle_wakes: Vec<(u64, u64)> = Vec::with_capacity(8);
+    let mut alert_tids: Vec<u64> = Vec::with_capacity(8);
+    let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::with_capacity(8);
+    let mut matched: Vec<(u64, u64)> = Vec::with_capacity(8);
     {
         let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
-        let mut matched: Vec<(u64, u64)> = Vec::new();
         for watch in state.local_watches.iter_mut() {
             if (watch.filter & filter) == 0 {
                 continue;
             }
-            if let Some(rel) = local_rel_path(&watch.dir_path, path, watch.watch_tree) {
+            if let Some(rel_start) = local_rel_offset(&watch.dir_path, path, watch.watch_tree) {
                 if watch.events.len() < 256 {
-                    watch.events.push_back((action, rel));
+                    watch.events.push_back((action, win_path.clone(), rel_start));
                 } else {
                     watch.overflowed = true;
                 }
@@ -290,6 +323,7 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
             }
         }
     }
+    drop(win_path);
     for ev in events_to_signal {
         let _ = sync::modify_event_object(&ev, true, false);
     }
@@ -357,7 +391,8 @@ pub(super) fn flush_ready_for_current_process() {
             entry.buffer_size.min(4096)
         };
         if entry.local_dir_path.is_some() {
-            let local_res = {
+            let mut taken = Vec::with_capacity(16);
+            let local_overflowed = {
                 let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
                 if let Some(watch) = state
                     .local_watches
@@ -365,11 +400,13 @@ pub(super) fn flush_ready_for_current_process() {
                     .find(|w| w.pid == entry.pid && w.fd == entry.fd)
                     && (!watch.events.is_empty() || watch.overflowed)
                 {
-                    Some(serialize_local_events(watch, max_payload))
+                    Some(take_local_events_locked(watch, max_payload, &mut taken))
                 } else {
                     None
                 }
             };
+            let local_res = local_overflowed
+                .map(|ov| serialize_taken_local_events(taken, max_payload, ov));
             if let Some(res) = local_res {
                 deliver_poll_result_to_current_user(
                     &res,
@@ -474,10 +511,30 @@ pub(super) fn forget_process(pid: u64) {
     {
         return;
     }
-    let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
-    state.pending.retain(|entry| entry.pid != pid);
-    state.local_watches.retain(|watch| watch.pid != pid);
-    sync_counts(&state);
+    let mut dropped_pending = Vec::with_capacity(8);
+    let mut dropped_watches = Vec::with_capacity(8);
+    {
+        let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+        let mut i = 0;
+        while i < state.pending.len() {
+            if state.pending[i].pid == pid {
+                dropped_pending.push(state.pending.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < state.local_watches.len() {
+            if state.local_watches[j].pid == pid {
+                dropped_watches.push(state.local_watches.swap_remove(j));
+            } else {
+                j += 1;
+            }
+        }
+        sync_counts(&state);
+    }
+    drop(dropped_pending);
+    drop(dropped_watches);
 }
 
 pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
@@ -530,35 +587,46 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
 
     match vfs_socket::kernel_vfs_local_dir_path(fd) {
         Ok(Some(local_path)) => {
-            let immediate = {
+            let mut taken = Vec::with_capacity(16);
+            let mut new_watch = Some(LocalDirWatch {
+                pid: cur_pid,
+                fd,
+                dir_path: local_path.clone(),
+                filter,
+                watch_tree,
+                events: VecDeque::new(),
+                overflowed: false,
+            });
+            let mut old_dir_path = None;
+            let immediate_overflowed = {
                 let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
                 if let Some(watch) = state
                     .local_watches
                     .iter_mut()
                     .find(|w| w.pid == cur_pid && w.fd == fd)
                 {
-                    watch.dir_path = local_path.clone();
+                    if let Some(mut fresh) = new_watch.take() {
+                        old_dir_path = Some(core::mem::replace(&mut watch.dir_path, core::mem::take(&mut fresh.dir_path)));
+                    }
                     watch.filter = filter;
                     watch.watch_tree = watch_tree;
                     if !watch.events.is_empty() || watch.overflowed {
-                        Some(serialize_local_events(watch, max_payload))
+                        Some(take_local_events_locked(watch, max_payload, &mut taken))
                     } else {
                         None
                     }
                 } else {
-                    state.local_watches.push(LocalDirWatch {
-                        pid: cur_pid,
-                        fd,
-                        dir_path: local_path.clone(),
-                        filter,
-                        watch_tree,
-                        events: VecDeque::new(),
-                        overflowed: false,
-                    });
+                    if let Some(fresh) = new_watch.take() {
+                        state.local_watches.push(fresh);
+                    }
                     sync_counts(&state);
                     None
                 }
             };
+            drop(old_dir_path);
+            drop(new_watch);
+            let immediate = immediate_overflowed
+                .map(|ov| serialize_taken_local_events(taken, max_payload, ov));
             if let Some(res) = immediate {
                 let (iosb_status, _) = deliver_poll_result_to_current_user(
                     &res,
@@ -598,7 +666,8 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 if cur_tid == 0 || !multitask::is_user_task_alive(cur_tid) {
                     return STATUS_CANCELLED;
                 }
-                let ready = {
+                let mut taken = Vec::with_capacity(16);
+                let ready_overflowed = {
                     let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
                     if let Some(watch) = state
                         .local_watches
@@ -606,12 +675,13 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                         .find(|w| w.pid == cur_pid && w.fd == fd)
                         && (!watch.events.is_empty() || watch.overflowed)
                     {
-                        Some(serialize_local_events(watch, max_payload))
+                        Some(take_local_events_locked(watch, max_payload, &mut taken))
                     } else {
                         None
                     }
                 };
-                if let Some(res) = ready {
+                if let Some(ov) = ready_overflowed {
+                    let res = serialize_taken_local_events(taken, max_payload, ov);
                     let (iosb_status, _) = deliver_poll_result_to_current_user(
                         &res,
                         buffer,
@@ -710,17 +780,26 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
             }
             Ok(_) => STATUS_PENDING,
             Err(errno) => {
-                let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
-                state.pending.retain(|e| {
-                    !(e.pid == cur_pid && e.fd == fd && e.io_status_ptr == io_status_ptr)
-                });
-                sync_counts(&state);
+                let mut dropped = Vec::with_capacity(2);
+                {
+                    let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                    let mut i = 0;
+                    while i < state.pending.len() {
+                        let e = &state.pending[i];
+                        if e.pid == cur_pid && e.fd == fd && e.io_status_ptr == io_status_ptr {
+                            dropped.push(state.pending.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    sync_counts(&state);
+                }
+                drop(dropped);
                 linux_errno_to_ntstatus(errno)
             }
         }
     } else {
         // Synchronous call with neither Event nor ApcRoutine: wait for the next directory change.
-        let _unused = String::new();
         match vfs_socket::kernel_vfs_win32_dir_notify_wait(fd, filter, watch_tree, max_payload) {
             Ok(res) => {
                 let (iosb_status, _) = deliver_poll_result_to_current_user(

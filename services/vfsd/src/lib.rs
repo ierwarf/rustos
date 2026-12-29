@@ -50,15 +50,20 @@ pub use snapshot_lease::ExecutableSnapshotLease;
 pub use snapshot_signal::{SnapshotWorkerAdmission, SnapshotWorkerSignal};
 
 use alloc::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use alloc::format;
 use alloc::vec::Vec;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::performance::{WAITSET_MAX_EPOLL_OBJECTS, WAITSET_MAX_GLOBAL_INTERESTS};
+#[cfg(test)]
+use rustos_user_abi::syscall::EARLY_SYSTEM_BROKER_MAX_IO_BYTES;
 use rustos_user_abi::syscall::{
-    DvmBlockInfoWire, ServiceCheckpointRecordWire, EARLY_SYSTEM_BROKER_MAX_IO_BYTES,
-    SERVICE_CHECKPOINT_ABI_VERSION, SERVICE_CHECKPOINT_FLAG_TOMBSTONE, WAITSET_MAX_INTERESTS,
+    DvmBlockInfoWire, ServiceCheckpointRecordWire, SERVICE_CHECKPOINT_ABI_VERSION,
+    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, WAITSET_MAX_INTERESTS,
 };
-use storage_core::{IoResult, StorageError};
+#[cfg(test)]
+use storage_core::IoResult;
+use storage_core::StorageError;
 
 pub const ENOENT: i32 = 2;
 pub const ENOTDIR: i32 = 20;

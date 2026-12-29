@@ -1,22 +1,35 @@
-//! The single mount-generation storage owner.
+//! The mount-generation namespace/cache table and per-mount I/O coordination.
 //!
-//! - **Owner:** this module owns the FAT volume and every cache derived from
-//!   it. `VfsState` owns namespace, descriptor, and checkpoint state and never
-//!   holds storage.
-//! - **Boundary:** the endpoint receive owner and the snapshot worker are
-//!   threads of one address space; both reach storage only through
-//!   [`lock_vfs_storage`].
+//! - **Owner:** this module owns the mount table and every cache derived from
+//!   mounted volumes. `VfsState` owns namespace, descriptor, and checkpoint
+//!   state and never holds storage. Each `MountEntry` owns its own `Send + Sync`
+//!   `Arc<dyn FsVolume>` (which carries its own internal per-volume `ParkMutex`).
+//! - **Boundary:** the endpoint receive owner, `lookup_lane`, `read_lane`,
+//!   `library_read`, `fsync_lane`, `bulk_read_worker`, `snapshot_worker`, and
+//!   `volume_watch` are threads of one address space; they access the shared
+//!   mount/cache tables through [`lock_vfs_storage`] and execute blocking media
+//!   I/O on per-mount `Arc<dyn FsVolume>` handles outside [`VFS_STORAGE`].
+//! - **Lock order (Phase 4 per-mount decoupling):**
+//!   1. `DRAIN_GATE` (outermost dirty-writeback serializer)
+//!   2. Either `VFS_STORAGE` (short in-memory mount table & cache operations)
+//!      **or** a per-mount `FsVolume` / `ReadMapSupport` lock (`storaged` IPC).
+//!   A thread holding a per-mount `FsVolume` lock MUST NEVER acquire
+//!   `VFS_STORAGE` or `DRAIN_GATE`, and blocking media I/O (`metadata`,
+//!   `readlink`, `read_dir`, `statfs`, `open_prepare`, `write_at`, `truncate`,
+//!   `mkdir`, `symlink`, `chmod`, `mknod`, `flush`, mapped reads) releases
+//!   `VFS_STORAGE` first and rechecks `(mount_generation, cache_generation)` on
+//!   commit.
 //! - **Lifecycle:** a snapshot is planned while storage is held, read in
 //!   bounded chunks while it is not, and committed under a fresh acquisition.
-//! - **Concurrency:** no holder ever retains storage across a bulk read, so
-//!   the longest wait is one chunk. That hold discipline, not the waiter, is
-//!   what bounds contention; a waiter parks on a futex word and the release
-//!   wakes it, and this service must not use yield or a timed poll as a
-//!   progress mechanism.
+//! - **Concurrency:** no holder ever retains `VFS_STORAGE` across a bulk read
+//!   or decoupled media call. Waiters park on a futex word and releases wake
+//!   one waiter; this service must not use yield or a timed poll as a progress
+//!   mechanism.
 //! - **Failure:** a short or over-long chunk read fails the snapshot rather
 //!   than sealing a partial image.
-//! - **Forbidden:** no second `FatVolume` over the same device, no storage
-//!   held across a bulk read, and no re-entrant acquisition.
+//! - **Forbidden:** no second `FatVolume` over the same device, no `VFS_STORAGE`
+//!   held across a bulk read or decoupled media IPC, and no re-entrant
+//!   acquisition.
 //! - **Evidence:** `vfs-open-description` and the vfsd recovery scenarios.
 
 use super::*;
@@ -283,7 +296,7 @@ fn park_on(word: &AtomicU32, expected: u32, timeout_ns: u64) {
     };
     // SAFETY: `word` is static shared process memory and `timeout` stays live
     // for the synchronous futex wait, which only reads both.
-    unsafe {
+    let status = unsafe {
         rustos_svc_runtime::syscall::syscall6(
             linux_abi::SYS_FUTEX,
             word.as_ptr() as u64,
@@ -292,7 +305,11 @@ fn park_on(word: &AtomicU32, expected: u32, timeout_ns: u64) {
             (&timeout as *const linux_abi::LinuxTimespec) as u64,
             0,
             0,
-        );
+        )
+    };
+    if !matches!(status, 0 | -11 | -4 | -110) {
+        // timing(backoff): refused futex wait must not degenerate into a busy spin.
+        rustos_svc_runtime::syscall::sleep_millis(1);
     }
 }
 

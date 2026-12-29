@@ -18,10 +18,17 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SERVICES_DIR = ROOT / "services"
+SCAN_DIRS = (
+    ROOT / "services",
+    ROOT / "libs" / "rustos-svc-runtime" / "src",
+    ROOT / "libs" / "storage-fat" / "src",
+)
 
 STATIC_MUT_RE = re.compile(r"\bstatic\s+mut\b")
-SPIN_MUTEX_RE = re.compile(r"\bspin\s*::\s*(?:Mutex|MutexGuard)\b|\buse\s+spin\s*::[^;]*\bMutex\b")
+SPIN_MUTEX_RE = re.compile(
+    r"\bspin\s*::\s*(?:Mutex|MutexGuard|RwLock|RwLockReadGuard|RwLockWriteGuard)\b"
+    r"|\buse\s+spin\s*::[^;]*\b(?:Mutex|RwLock)\b"
+)
 RAW_UNSAFE_CELL_STATIC_RE = re.compile(
     r"\bstatic\s+[A-Z0-9_]+\s*:[^=;]*\bUnsafeCell\b|\bstruct\s+[A-Za-z0-9_]*IpcCell\b"
 )
@@ -80,7 +87,7 @@ def scan_source(rel: str, text: str) -> list[str]:
     findings: list[str] = []
     for label, pattern in (
         ("static mut", STATIC_MUT_RE),
-        ("spin::Mutex", SPIN_MUTEX_RE),
+        ("spin::Mutex/RwLock", SPIN_MUTEX_RE),
         ("raw UnsafeCell static", RAW_UNSAFE_CELL_STATIC_RE),
     ):
         for match in pattern.finditer(clean):
@@ -93,6 +100,7 @@ def self_test() -> int:
     assert not scan_source("ok.rs", "// static mut X: u8 = 0;\nlet s = \"spin::Mutex\";\n")
     assert scan_source("bad1.rs", "static mut BUF: [u8; 4] = [0; 4];")
     assert scan_source("bad2.rs", "use spin::Mutex;\nstatic LOCK: Mutex<u8> = Mutex::new(0);")
+    assert scan_source("bad2b.rs", "use spin::RwLock;\nstatic LOCK: RwLock<u8> = RwLock::new(0);")
     assert scan_source("bad3.rs", "static CELL: UnsafeCell<u8> = UnsafeCell::new(0);")
     assert scan_source("bad4.rs", "struct FooIpcCell<T>(UnsafeCell<T>);")
     print("check-ring3-concurrency self-test passed")
@@ -104,12 +112,15 @@ def main() -> int:
         return self_test()
     findings: list[str] = []
     files = 0
-    for path in sorted(SERVICES_DIR.rglob("*.rs")):
-        if "target" in path.parts or "tests" in path.parts or path.name == "tests.rs":
+    for scan_dir in SCAN_DIRS:
+        if not scan_dir.is_dir():
             continue
-        files += 1
-        rel = path.relative_to(ROOT).as_posix()
-        findings.extend(scan_source(rel, path.read_text(encoding="utf-8")))
+        for path in sorted(scan_dir.rglob("*.rs")):
+            if "target" in path.parts or "tests" in path.parts or path.name == "tests.rs":
+                continue
+            files += 1
+            rel = path.relative_to(ROOT).as_posix()
+            findings.extend(scan_source(rel, path.read_text(encoding="utf-8")))
     if findings:
         for item in findings:
             print(item, file=sys.stderr)

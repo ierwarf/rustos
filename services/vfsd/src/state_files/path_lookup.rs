@@ -16,45 +16,26 @@
 //! - **Evidence:** `vfsd::tests`, `vfs-open-description-recovery`, and `fsync_decoupling_tests`.
 
 use super::super::state_storage::{
-    self, check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    credentials, map_range_error, path_metadata, shared_path_files_has_key,
+    check_metadata_permission, path_metadata,
 };
 use super::super::{
-    block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
-    checkpoint_handle_key, checkpoint_handle_tombstone, checkpoint_suboperation, clean_cache,
-    control_profile, cursor_mutation_prepared, debug_line, device_access_for_path, early_system,
-    has_proc_snapshot, operation_end, remove_proc_snapshot, snapshot_cache, storage_owner, util,
-    AttrTarget, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES, EAGAIN,
-    EBADF, EBUSY, EINVAL, EIO, EISDIR, EMFILE, ENODEV, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENXIO,
-    EOPNOTSUPP, EOVERFLOW, EPERM, EPROTO, ESPIPE, ESTALE, ETIMEDOUT,
+    Metadata, RemoteKind, VfsState,
+    EBADF, EINVAL, EIO, ENOENT, ENOTDIR,
 };
-use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::str;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    decode_two_path_payload, ServiceCheckpointRecordWire, VfsFileIdentityWire, VfsIpcRequest,
-    VfsIpcResponse, IPC_SERVICE_PAGERD, LINUX_STATX_SIZE, LINUX_STAT_SIZE,
-    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY, VFS_BULK_READ_MAX_BYTES,
-    VFS_CURSOR_SETTLE_CANCEL, VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_CLOSE, VFS_IPC_OP_STATX,
-    VFS_IPC_PAYLOAD_CAPACITY, VFS_LIBRARY_READ_MAX_BYTES,
+    VfsIpcRequest,
+    VfsIpcResponse, LINUX_STATX_SIZE, LINUX_STAT_SIZE, VFS_IPC_OP_STATX,
 };
-use storage_core::fs::FsCreateAttrs;
-use super::super::storage_owner::{lock_vfs_storage, VfsStorage};
+use super::super::storage_owner::lock_vfs_storage;
 use super::super::util::{
-    build_linux_stat, build_linux_statx, device_rdev_for_path, handle_kind_u16, is_at_fdcwd,
-    normalize_absolute_path, path_inode, vfs_request_path, write_vfs_payload_bytes,
-};
-use vfsd::linux_types::validate_vfs_request;
-use vfsd::{
-    checked_seek_position, SeekPositionError, VFSD_CHECKPOINT_HANDLE_TAG,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS,
-    VFSD_OPEN_MUTATION_LSEEK, VFSD_OPEN_MUTATION_STABLE,
+    build_linux_stat, build_linux_statx, is_at_fdcwd,
+    normalize_absolute_path, vfs_request_path, write_vfs_payload_bytes,
 };
 
-use super::{finish_fsync_target, mark_path_reply_cacheable, path_has_dynamic_metadata, path_reply_cacheable, volume_flush_status, FsyncPlan};
+use super::{mark_path_reply_cacheable, path_has_dynamic_metadata, path_reply_cacheable};
 
 impl VfsState {
     pub(crate) fn vfs_path_stat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
@@ -368,9 +349,9 @@ impl VfsState {
                 let cacheable = vfs_request_path(request)
                     .is_some_and(|raw| path_reply_cacheable(raw))
                     && !path_has_dynamic_metadata(&path);
-                let mut storage = lock_vfs_storage();
-                if storage.tmpfs_owns(path.as_str()) {
-                    match storage.readlink_path(path.as_str()) {
+                let tmpfs_owned = lock_vfs_storage().tmpfs_owns(path.as_str());
+                if tmpfs_owned {
+                    match super::super::storage_owner::VfsStorage::readlink_path_unlocked(path.as_str()) {
                         Ok(target) => write_vfs_payload_bytes(response, target.as_bytes()),
                         Err(errno) => response.status = errno,
                     }
@@ -378,7 +359,6 @@ impl VfsState {
                     return;
                 }
                 if path.starts_with("/sys/") {
-                    drop(storage);
                     match vfsd::sys_render::lookup(path.as_str(), crate::render_identity().as_ref()) {
                         Some(vfsd::sys_render::SysNode::Symlink(target)) => {
                             write_vfs_payload_bytes(response, target.as_bytes());
@@ -390,9 +370,8 @@ impl VfsState {
                         }
                         None => {}
                     }
-                    storage = lock_vfs_storage();
                 }
-                match storage.readlink_path(path.as_str()) {
+                match super::super::storage_owner::VfsStorage::readlink_path_unlocked(path.as_str()) {
                     Ok(target) => write_vfs_payload_bytes(response, target.as_bytes()),
                     Err(errno) => response.status = errno,
                 }

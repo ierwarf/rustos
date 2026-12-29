@@ -1,6 +1,6 @@
 //! Cross-process proxy shape, shared-backing admission, and early-system identity rules.
 
-use crate::{EINVAL, EROFS};
+use crate::EINVAL;
 
 /// boot, so its epoch and mount generation are constants; the object is the
 /// first 8 bytes of SHA-256 over the exact image-relative path (never zero),

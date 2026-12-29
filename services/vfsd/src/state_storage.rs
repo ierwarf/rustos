@@ -1,56 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-use super::state_checkpoint::VfsCheckpointMirror;
-use super::storage_owner;
 use super::{
-    block, call_rootd_charge_and_checkpoint_batch, checkpoint_handle_key, checkpoint_handle_record,
-    checkpoint_suboperation, clean_cache, close_fd, debug_line, devmgrd, duplicate_snapshot_fd,
-    early_system, format_kernel_proc_snapshot, insert_proc_snapshot, is_input_device_node,
-    online_cpu_mask, read_proc_snapshot_range, shared_frames, tmpfs_clock, volume_watch,
-    AttrTarget, DirEntry, ExecutableSnapshot, Metadata, RemoteHandle, RemoteKind,
-    RootdCheckpointTransport, VfsState, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR,
-    ELOOP, ENODEV, ENOENT, ENOEXEC, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EROFS,
-    ESTALE, EXDEV, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES, O_DIRECTORY,
+    block, clean_cache, devmgrd, Metadata, RemoteKind, EACCES, EEXIST, ENOENT, ENOTDIR, EPERM,
 };
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use super::block::BootBlockDevice;
+use alloc::string::String;
 use core::str;
-use super::devmgrd::devmgrd_dir_entries;
-use rustos_svc_runtime::ipc;
-use rustos_user_abi::linux as linux_abi;
-use rustos_user_abi::syscall::{
-    VfsExecutableSnapshotRequest, VfsFileIdentityWire, VfsIpcRequest, VfsStatFsWire,
-    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
-    VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-    VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_FCNTL, VFS_IPC_OP_INOTIFY_INIT,
-    VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64, VFS_IPC_PATH_CAPACITY,
-};
-use super::snapshot_output::ExecutableSnapshotOpen;
-use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
+use rustos_user_abi::syscall::VfsIpcRequest;
 use super::storage_owner::{
-    lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
-    ExecutableSnapshotPlan, ImmutableFatReadLease, ReadResolveEntry, VfsStorage,
+    lock_vfs_storage, ReadResolveEntry, VfsStorage,
 };
-use super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
-use vfsd::checkpoint_wire::copy_file_cache_range;
-use vfsd::mount_table::{
-    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, OpenNodeState,
-    SharedBlockDevice,
-};
-use vfsd::{
-    cacheable_metadata_errno, executable_snapshot_marker, executable_snapshot_resolution_base,
-    should_materialize_file_cache, ExecutableSnapshotBacking, FILE_BYTES_CACHE_BUDGET_BYTES,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_OPEN,
-};
+use vfsd::mount_table::CacheKey;
 
-use rustos_user_abi::syscall::{
-    ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
-    VFS_PREAD_HINT_SEQUENTIAL,
-};
-use vfsd::read_ahead::ReadAheadWindow;
 
 pub(super) static DATA_FAT_MOUNTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -360,16 +320,31 @@ pub(super) struct OpenMountResult {
     pub(super) created_override: Option<bool>,
 }
 
-/// Metadata-only callers can classify a delegated `/dev` path while holding
-/// storage, then release the gate before waiting for devmgrd. The tmpfs
-/// overlay (e.g. `/dev/shm`) keeps precedence and is observed under that gate.
+/// Metadata-only callers classify `/dev`, virtual trees, and cache hits while
+/// holding `VFS_STORAGE` briefly, then release `VFS_STORAGE` before any
+/// `devmgrd` IPC or per-mount `FsVolume::metadata` media call, and finally
+/// commit cacheable results only if `(mount_generation, cache_generation)` are
+/// unchanged.
 pub(super) fn path_metadata(path: &str) -> Result<Metadata, i32> {
-    let mut storage = lock_vfs_storage();
-    if devmgrd::owns_virtual_path(path) && !storage.tmpfs_owns(path) {
-        drop(storage);
-        return devmgrd::metadata(path);
+    let plan = {
+        let mut storage = lock_vfs_storage();
+        if devmgrd::owns_virtual_path(path) && !storage.tmpfs_owns(path) {
+            drop(storage);
+            return devmgrd::metadata(path);
+        }
+        storage.plan_metadata_lookup(path)?
+    };
+    match plan {
+        metadata_dir::MetadataLookupPlan::Ready(meta) => Ok(meta),
+        metadata_dir::MetadataLookupPlan::Probe(probe) => {
+            let result = probe.execute();
+            if !probe.posix_nodes {
+                let mut storage = lock_vfs_storage();
+                storage.commit_metadata_probe(probe, result);
+            }
+            result
+        }
     }
-    storage.metadata(path)
 }
 
 /// Handle path retargets produced by a cross-path rename or open-file unlink
@@ -412,11 +387,9 @@ pub(crate) use mount_open_close::{
 };
 pub(crate) use read_plan::{
     execute_pread_plan_once, plan_pread_offload_target, read_open_path_unlocked,
-    sys_virtual_file_bytes_unlocked, try_stateless_proc_virtual_file_bytes,
     try_stateless_proc_virtual_file_len, PreadPlan,
 };
 pub(crate) use shared_backing::{
-    drain_dirty_all_unlocked, drain_dirty_all_with_gate_held, flush_shared_entry_data_for_key,
-    flush_shared_entry_for_key, map_range_error, shared_backing_path_unlocked,
+    drain_dirty_all_unlocked, drain_dirty_all_with_gate_held, flush_shared_entry_data_for_key, map_range_error, shared_backing_path_unlocked,
     sync_shared_backing_by_object_unlocked,
 };

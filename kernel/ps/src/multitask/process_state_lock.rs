@@ -20,11 +20,13 @@ use x86_64::instructions::interrupts;
 
 use nucleus_core::util::lockdep::{self, LockClass};
 
-/// Guard owner token of a shipping fast-path acquisition (no recorded owner).
+/// Tag bit on `SleepGuard::owner` indicating a shipping fast-path acquisition
+/// tracked via `lockdep::begin_sleepable_hold` rather than `TASK_HELD_STACKS`.
 #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
-const FAST_OWNER: usize = 0;
+const FAST_OWNER_BIT: usize = 1usize << (usize::BITS - 1);
 const PRE_BLOCK_SPINS: usize = 256;
 const IRQ_OFF_SPIN_LIMIT: usize = 100_000;
+const SCHED_SPIN_LIMIT: usize = 1_000_000;
 use crate::multitask::irq_pool::{SlabPool, SlabQueue};
 
 static WAIT_POOL: SlabPool<u64> = SlabPool::new();
@@ -150,14 +152,25 @@ impl<T: ?Sized, const CLASS: u8> SleepLock<T, CLASS> {
         &self,
         acquire_site: &'static Location<'static>,
     ) -> SleepGuard<'_, T, CLASS> {
-        // Shipping images take the word with one CAS: ownership metadata,
-        // recursion proof, context assertions and the sleepable-class registry
-        // are validation and live in host, test and phase-profile builds.
-        #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
-        if self.word.try_acquire() {
-            return SleepGuard { lock: self, owner: FAST_OWNER };
-        }
         let owner = current_owner_token();
+        // Shipping images avoid the full `TASK_HELD_STACKS` / `DEPENDENCIES`
+        // walk on uncontended acquires, but MUST still publish both the
+        // O(1) sleepable-hold counter (so sibling teardown in `group_exit`/
+        // `exec` never retires a holder and strands the lock) and `self.owner`
+        // (so recursive acquires still panic instead of self-deadlocking).
+        #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
+        {
+            lockdep::begin_sleepable_hold(owner as u64);
+            if self.word.try_acquire() {
+                // ORDERING: Release publishes ownership for recursive-acquire detection.
+                self.owner.store(owner, Ordering::Release);
+                return SleepGuard {
+                    lock: self,
+                    owner: owner | FAST_OWNER_BIT,
+                };
+            }
+            lockdep::end_sleepable_hold(owner as u64);
+        }
         self.assert_not_recursive(owner, acquire_site);
         let mut spins = 0usize;
 
@@ -175,10 +188,15 @@ impl<T: ?Sized, const CLASS: u8> SleepLock<T, CLASS> {
                 continue;
             }
 
-            if !interrupts::are_enabled() && spins >= IRQ_OFF_SPIN_LIMIT {
+            let spin_limit = if interrupts::are_enabled() {
+                SCHED_SPIN_LIMIT
+            } else {
+                IRQ_OFF_SPIN_LIMIT
+            };
+            if spins >= spin_limit {
                 let (owner_file, owner_line) = self.owner_acquire_site();
                 panic!(
-                    "ProcessStateLock contention cannot block: waiter={} current_owner={} owner_acquire={}:{} wait_at={}:{} spins={} irq_enabled={} current_task={:?}",
+                    "ProcessStateLock contention cannot block: waiter={} current_owner={} owner_acquire={}:{} wait_at={}:{} spins={} limit={} irq_enabled={} current_task={:?}",
                     owner,
                     self.owner.load(Ordering::Acquire),
                     owner_file,
@@ -186,6 +204,7 @@ impl<T: ?Sized, const CLASS: u8> SleepLock<T, CLASS> {
                     acquire_site.file(),
                     acquire_site.line(),
                     spins,
+                    spin_limit,
                     interrupts::are_enabled(),
                     super::current_task_id(),
                 );
@@ -198,10 +217,19 @@ impl<T: ?Sized, const CLASS: u8> SleepLock<T, CLASS> {
     #[cfg(test)]
     pub(super) fn try_lock(&self) -> Option<SleepGuard<'_, T, CLASS>> {
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
-        return self
-            .word
-            .try_acquire()
-            .then_some(SleepGuard { lock: self, owner: FAST_OWNER });
+        {
+            let owner = current_owner_token();
+            lockdep::begin_sleepable_hold(owner as u64);
+            if self.word.try_acquire() {
+                self.owner.store(owner, Ordering::Release);
+                return Some(SleepGuard {
+                    lock: self,
+                    owner: owner | FAST_OWNER_BIT,
+                });
+            }
+            lockdep::end_sleepable_hold(owner as u64);
+            return None;
+        }
         #[allow(unreachable_code)]
         let acquire_site = Location::caller();
         let owner = current_owner_token();
@@ -276,10 +304,16 @@ impl<T: ?Sized, const CLASS: u8> SleepLock<T, CLASS> {
 
     fn unlock(&self, owner: usize) {
         #[cfg(all(rustos_boot_image, not(rustos_lock_phase_profile)))]
-        if owner == FAST_OWNER {
+        if owner & FAST_OWNER_BIT != 0 {
+            let raw_owner = owner & !FAST_OWNER_BIT;
+            // ORDERING: Clear owner before releasing the lock word so a
+            // concurrent acquirer does not observe stale ownership.
+            self.owner.store(0, Ordering::Release);
             // Either a blocker's CAS sees UNLOCKED or this release sees its
             // `waiting` increment (see `process_state_word.rs`).
-            if self.word.release() {
+            let wake_waiter = self.word.release();
+            lockdep::end_sleepable_hold(raw_owner as u64);
+            if wake_waiter {
                 wake_first_live_waiter(&self.waiters);
             }
             return;
@@ -413,7 +447,9 @@ fn assert_process_state_wait_context(cpu: usize, acquire_site: &'static Location
 
 fn wake_first_live_waiter(waiters: &RawSpinMutex<WaitQueue>) {
     loop {
-        let Some(task_id) = waiters.lock().pop_front() else {
+        // Mask local interrupts while holding the raw waiter-queue spinlock so
+        // timer preemption cannot strand an IRQ-masked contender on the same CPU.
+        let Some(task_id) = with_interrupts_masked(|| waiters.lock().pop_front()) else {
             return;
         };
         if super::wake_task(task_id) {

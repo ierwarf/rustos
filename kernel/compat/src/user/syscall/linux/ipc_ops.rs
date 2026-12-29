@@ -112,6 +112,7 @@ pub(super) use service_calls::{
     call_service_endpoint_with_received_entries_until,
     call_service_endpoint_with_received_entries_until_with_authority,
     call_service_endpoint_with_received_entries_with_timeout, try_netd_compact_call,
+    user_service_call_admits_rendezvous,
 };
 #[cfg(test)]
 pub(super) use service_calls::{
@@ -180,9 +181,9 @@ pub(super) use super::ipc_server_profile::{
 
 const IPC_TRACE_VERBOSE: bool = false;
 const MAX_SERVICE_ENDPOINTS: usize = 16;
-// The process table admits at most 32 live process objects. One exact grant per
-// process/service pair therefore bounds the complete service-call grant set.
-const MAX_SERVICE_CALL_GRANTS: usize = 32 * MAX_SERVICE_ENDPOINTS;
+// Scale grant capacity beyond the legacy 32-process cap so concurrent client
+// workloads do not exhaust the service-call grant table with ENOSPC.
+const MAX_SERVICE_CALL_GRANTS: usize = 256 * MAX_SERVICE_ENDPOINTS;
 // Admission is per task, not per process. Every task waiting on service
 // registration allocates its waiter entry on registration, with no fixed global cap.
 const SLOW_IPC_THRESHOLD_MS: u64 = 10;
@@ -214,7 +215,7 @@ static SERVICE_ENDPOINT_EPOCHS: [AtomicU64; MAX_SERVICE_ENDPOINTS] =
 // writer-side broadcast. Several ways per service keep the common path off the
 // global grant table lock and its 512-entry scan when more than one client
 // process calls the same service; one slot thrashed between any two of them.
-const SERVICE_GRANT_CACHE_WAYS: usize = 4;
+const SERVICE_GRANT_CACHE_WAYS: usize = 16;
 static SERVICE_GRANT_CACHE: [nucleus_core::util::cache_padded::CachePadded<
     [AtomicU64; SERVICE_GRANT_CACHE_WAYS],
 >; MAX_SERVICE_ENDPOINTS] = [const {

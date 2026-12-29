@@ -22,7 +22,7 @@ const HELD_CONTENDED: u32 = 2;
 
 /// Attempts before a waiter parks; short holds resolve inside this.
 // timing(park): spin count (not a time) before a waiter parks on the gate word
-pub const SPINS_BEFORE_PARK: u32 = 4_096;
+pub const SPINS_BEFORE_PARK: u32 = 64;
 
 /// The holder did not release within the allowed time.
 #[derive(Debug, Eq, PartialEq)]
@@ -59,7 +59,8 @@ impl Gate {
         mut park: impl FnMut(&AtomicU32, u32, u64),
     ) -> Result<(), Overheld> {
         for _ in 0..SPINS_BEFORE_PARK {
-            if self.try_lock() {
+            // ORDERING: Relaxed TTAS read avoids RFO storms while held.
+            if self.state.load(Ordering::Relaxed) == FREE && self.try_lock() {
                 return Ok(());
             }
             core::hint::spin_loop();

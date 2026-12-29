@@ -17,7 +17,8 @@ use rustos_user_abi::windows::{
     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
 };
-use spin::RwLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rustos_svc_runtime::park_mutex::ParkMutex;
 
 const USER_ROOTS: [&str; 2] = [
     "\\Registry\\User\\.Default",
@@ -291,13 +292,16 @@ impl RegistryStore {
     }
 }
 
-static WIN32_REGISTRY: RwLock<RegistryStore> = RwLock::new(RegistryStore::new());
+static WIN32_REGISTRY: ParkMutex<RegistryStore> = ParkMutex::new(RegistryStore::new());
+static WIN32_REGISTRY_SEEDED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_registry_seeded() {
-    if WIN32_REGISTRY.read().initialized {
+    // ORDERING: Acquire pairs with the Release store after `ensure_seeded`.
+    if WIN32_REGISTRY_SEEDED.load(Ordering::Acquire) {
         return;
     }
-    WIN32_REGISTRY.write().ensure_seeded();
+    WIN32_REGISTRY.lock().ensure_seeded();
+    WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
 }
 
 fn parent_norm_of(norm: &str) -> Option<&str> {
@@ -501,8 +505,9 @@ pub fn apply_platform_bytes(bytes: &[u8]) -> u64 {
     let Ok(platform) = WindowsPlatform::decode(bytes) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let mut reg = WIN32_REGISTRY.write();
+    let mut reg = WIN32_REGISTRY.lock();
     reg.ensure_seeded();
+    WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
     reg.apply_platform(&platform);
     STATUS_SUCCESS
 }
@@ -517,7 +522,7 @@ pub fn open_or_create_key(
     let path = normalize_registry_path(raw_path);
     let norm = path.to_ascii_lowercase();
     if !is_create {
-        let reg = WIN32_REGISTRY.read();
+        let reg = WIN32_REGISTRY.lock();
         let Some(existing) = reg.keys.get(&norm) else {
             return (STATUS_OBJECT_NAME_NOT_FOUND, 0, Vec::new());
         };
@@ -531,7 +536,7 @@ pub fn open_or_create_key(
         };
         return (STATUS_SUCCESS, 0, canonical.into_bytes());
     }
-    let mut reg = WIN32_REGISTRY.write();
+    let mut reg = WIN32_REGISTRY.lock();
     if let Some(existing) = reg.keys.get(&norm) {
         let canonical = if !open_link {
             match reg.resolve_symlink_chain(&existing.canonical_path) {
@@ -561,8 +566,9 @@ pub fn set_value(kind: u32, payload: &[u8]) -> u64 {
     let Ok((name, data)) = split_prefixed_pair(rest) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let mut reg = WIN32_REGISTRY.write();
+    let mut reg = WIN32_REGISTRY.lock();
     reg.ensure_seeded();
+    WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
     reg.set_raw(path, name, kind, data.to_vec());
     STATUS_SUCCESS
 }
@@ -577,7 +583,7 @@ pub fn query_value(info_class: u64, payload: &[u8]) -> (u64, u64, Vec<u8>) {
         return (STATUS_INVALID_PARAMETER, 0, Vec::new());
     };
     ensure_registry_seeded();
-    let reg = WIN32_REGISTRY.read();
+    let reg = WIN32_REGISTRY.lock();
     let Some(k) = reg.keys.get(&path.to_ascii_lowercase()) else {
         return (STATUS_OBJECT_NAME_NOT_FOUND, 0, Vec::new());
     };
@@ -592,7 +598,7 @@ pub fn query_value(info_class: u64, payload: &[u8]) -> (u64, u64, Vec<u8>) {
 
 pub fn enum_value(index: usize, info_class: u64, path: &str) -> (u64, u64, Vec<u8>) {
     ensure_registry_seeded();
-    let reg = WIN32_REGISTRY.read();
+    let reg = WIN32_REGISTRY.lock();
     let Some(k) = reg.keys.get(&path.to_ascii_lowercase()) else {
         return (STATUS_OBJECT_NAME_NOT_FOUND, 0, Vec::new());
     };
@@ -607,7 +613,7 @@ pub fn enum_value(index: usize, info_class: u64, path: &str) -> (u64, u64, Vec<u
 
 pub fn enum_key(index: usize, info_class: u64, path: &str) -> (u64, Vec<u8>) {
     ensure_registry_seeded();
-    let reg = WIN32_REGISTRY.read();
+    let reg = WIN32_REGISTRY.lock();
     let norm = path.to_ascii_lowercase();
     let Some(parent) = reg.keys.get(&norm) else {
         return (STATUS_NO_MORE_ENTRIES, Vec::new());
@@ -628,7 +634,7 @@ pub fn enum_key(index: usize, info_class: u64, path: &str) -> (u64, Vec<u8>) {
 
 pub fn query_key(info_class: u64, path: &str) -> (u64, Vec<u8>) {
     ensure_registry_seeded();
-    let reg = WIN32_REGISTRY.read();
+    let reg = WIN32_REGISTRY.lock();
     let norm = path.to_ascii_lowercase();
     let Some(k) = reg.keys.get(&norm) else {
         return (STATUS_OBJECT_NAME_NOT_FOUND, Vec::new());
@@ -642,8 +648,9 @@ pub fn query_key(info_class: u64, path: &str) -> (u64, Vec<u8>) {
 }
 
 pub fn delete_key(path: &str) -> u64 {
-    let mut reg = WIN32_REGISTRY.write();
+    let mut reg = WIN32_REGISTRY.lock();
     reg.ensure_seeded();
+    WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
     let norm = path.to_ascii_lowercase();
     if reg.keys.remove(&norm).is_some() {
         if let Some(parent_norm) = parent_norm_of(&norm) {
@@ -664,8 +671,9 @@ pub fn delete_value(payload: &[u8]) -> u64 {
     let Ok(name) = core::str::from_utf8(name_bytes) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let mut reg = WIN32_REGISTRY.write();
+    let mut reg = WIN32_REGISTRY.lock();
     reg.ensure_seeded();
+    WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
     let Some(key) = reg.keys.get_mut(&path.to_ascii_lowercase()) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
@@ -694,7 +702,7 @@ pub fn query_object_dir(start_idx: usize, drives: u32, dir_path: &str) -> (u64, 
 pub fn open_symlink(raw_name: &str, drives: u32) -> (u64, Vec<u8>) {
     ensure_registry_seeded();
     let lower = raw_name.to_ascii_lowercase();
-    let entry = WIN32_REGISTRY.read().symlinks.get(&lower).cloned();
+    let entry = WIN32_REGISTRY.lock().symlinks.get(&lower).cloned();
     let entry = entry.or_else(|| {
         let bytes = raw_name.as_bytes();
         let letter = if bytes.len() == 6

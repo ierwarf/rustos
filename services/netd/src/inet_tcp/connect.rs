@@ -172,7 +172,7 @@ pub(crate) fn begin_inet_connect_in(cluster: &ShardCluster, request: &NetdIpcReq
     if let Some((inet_sock, mut tcp_sock, concrete_local, remote_ep, target_shard, flow_key)) = migrated {
         // Materialize outside directory, port, and shard locks.
         materialize_tcp_socket(&mut tcp_sock, inet_sock.options);
-        let (status, need_pool) = cluster.directory.with_write(|dir| {
+        let (status, need_pool) = cluster.directory.with_write_for(token, |dir| {
             // Insert route before locking the shard and roll back after
             // dropping the shard guard on failure.
             cluster.with_flow_route_and_shard(flow_key, target_shard, |state| {

@@ -16,45 +16,28 @@
 //! - **Evidence:** `vfsd::tests`, `vfs-open-description-recovery`, and `fsync_decoupling_tests`.
 
 use super::super::state_storage::{
-    self, check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    credentials, map_range_error, path_metadata, shared_path_files_has_key,
+    self, check_parent, check_rename_permissions,
 };
 use super::super::{
-    block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
-    checkpoint_handle_key, checkpoint_handle_tombstone, checkpoint_suboperation, clean_cache,
-    control_profile, cursor_mutation_prepared, debug_line, device_access_for_path, early_system,
-    has_proc_snapshot, operation_end, remove_proc_snapshot, snapshot_cache, storage_owner, util,
-    AttrTarget, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES, EAGAIN,
-    EBADF, EBUSY, EINVAL, EIO, EISDIR, EMFILE, ENODEV, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENXIO,
-    EOPNOTSUPP, EOVERFLOW, EPERM, EPROTO, ESPIPE, ESTALE, ETIMEDOUT,
+    checkpoint_handle_key, cursor_mutation_prepared, storage_owner, RemoteKind, VfsState,
+    EBADF, EBUSY, EINVAL, EIO, EISDIR, ENOSPC,
+    EOPNOTSUPP, EOVERFLOW, ESTALE,
 };
-use alloc::format;
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::str;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    decode_two_path_payload, ServiceCheckpointRecordWire, VfsFileIdentityWire, VfsIpcRequest,
-    VfsIpcResponse, IPC_SERVICE_PAGERD, LINUX_STATX_SIZE, LINUX_STAT_SIZE,
-    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY, VFS_BULK_READ_MAX_BYTES,
-    VFS_CURSOR_SETTLE_CANCEL, VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_CLOSE, VFS_IPC_OP_STATX,
-    VFS_IPC_PAYLOAD_CAPACITY, VFS_LIBRARY_READ_MAX_BYTES,
+    decode_two_path_payload, VfsIpcRequest,
+    VfsIpcResponse,
 };
 use storage_core::fs::FsCreateAttrs;
 use super::super::storage_owner::{lock_vfs_storage, VfsStorage};
 use super::super::util::{
-    build_linux_stat, build_linux_statx, device_rdev_for_path, handle_kind_u16, is_at_fdcwd,
-    normalize_absolute_path, path_inode, vfs_request_path, write_vfs_payload_bytes,
+    is_at_fdcwd, vfs_request_path,
 };
-use vfsd::linux_types::validate_vfs_request;
-use vfsd::{
-    checked_seek_position, SeekPositionError, VFSD_CHECKPOINT_HANDLE_TAG,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS,
-    VFSD_OPEN_MUTATION_LSEEK, VFSD_OPEN_MUTATION_STABLE,
-};
+use vfsd::VFSD_OPEN_MUTATION_STABLE;
 
-use super::{finish_fsync_target, mark_path_reply_cacheable, path_has_dynamic_metadata, path_reply_cacheable, volume_flush_status, FsyncPlan};
+use super::{finish_fsync_target, mark_path_reply_cacheable, path_has_dynamic_metadata, path_reply_cacheable, FsyncPlan};
 
 impl VfsState {
     pub(crate) fn vfs_mkdir(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
@@ -70,9 +53,7 @@ impl VfsState {
             }
         };
         let attrs = FsCreateAttrs::new(request.arg0 as u32, request.euid, request.egid);
-        let mut storage = lock_vfs_storage();
-        response.status = storage.mkdir_path(&path, attrs, request);
-        drop(storage);
+        response.status = VfsStorage::mkdir_path_unlocked(&path, attrs, request);
         if response.status == 0 {
             self.emit_inotify(&path, linux_abi::IN_CREATE | linux_abi::IN_ISDIR, true);
         }
@@ -324,25 +305,13 @@ impl VfsState {
                 } else {
                     base_cursor
                 };
+                drop(storage);
                 if vfsd::cursor_after_write(base_cursor, start, len, len).is_none() {
                     response.status = EOVERFLOW;
                     return;
                 }
-                match storage.write_at_path_with_drain(handle.path.as_str(), start, data, false) {
-                    Ok(Some((written, new_len))) => (start, written, new_len),
-                    Ok(None) => {
-                        drop(storage);
-                        let _drain = storage_owner::lock_drain_gate();
-                        let mut storage = lock_vfs_storage();
-                        match storage.write_at_path_with_drain(handle.path.as_str(), start, data, true) {
-                            Ok(Some((written, new_len))) => (start, written, new_len),
-                            Ok(None) => unreachable!("drain_held=true must finish write"),
-                            Err(errno) => {
-                                response.status = errno;
-                                return;
-                            }
-                        }
-                    }
+                match VfsStorage::write_at_path_unlocked(handle.path.as_str(), start, data) {
+                    Ok((written, new_len)) => (start, written, new_len),
                     Err(errno) => {
                         response.status = errno;
                         return;
@@ -445,14 +414,7 @@ impl VfsState {
                 .write_node(handle.mount_id, handle.node, Some(request.arg0), data)
                 .map(|(_, written, new_len)| (written, new_len))
         } else {
-            storage_owner::run_with_drain_retry(|storage, drain_held| {
-                storage.write_at_path_with_drain(
-                    handle.path.as_str(),
-                    request.arg0,
-                    data,
-                    drain_held,
-                )
-            })
+            VfsStorage::write_at_path_unlocked(handle.path.as_str(), request.arg0, data)
         };
         match result {
             Ok((written, new_len)) => {
@@ -488,9 +450,7 @@ impl VfsState {
         let result = if handle.node != 0 {
             lock_vfs_storage().truncate_node(handle.mount_id, handle.node, request.arg0)
         } else {
-            storage_owner::run_with_drain_retry(|storage, drain_held| {
-                storage.truncate_path_with_drain(handle.path.as_str(), request.arg0, drain_held)
-            })
+            VfsStorage::truncate_path_unlocked(handle.path.as_str(), request.arg0)
         };
         match result {
             Ok(actual_len) => {
@@ -712,7 +672,7 @@ impl VfsState {
                 path_reply_cacheable(raw) && !path_has_dynamic_metadata(&path),
             );
         }
-        match lock_vfs_storage().statfs_path(path.as_str()) {
+        match VfsStorage::statfs_path_unlocked(path.as_str()) {
             Ok(wire) => {
                 let bytes = wire.to_bytes();
                 response.payload[..bytes.len()].copy_from_slice(&bytes);

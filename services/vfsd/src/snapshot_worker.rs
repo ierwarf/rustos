@@ -319,7 +319,8 @@ fn reap_expired_sessions() {
 }
 
 fn wake_snapshot_workers(word: &AtomicU32) {
-    super::futex_park::futex_wake(word, SNAPSHOT_WORKERS);
+    // Wake one parked worker per submitted job instead of thundering-herding all workers.
+    super::futex_park::futex_wake(word, 1);
 }
 
 #[cfg(not(test))]

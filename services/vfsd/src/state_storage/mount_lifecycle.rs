@@ -16,82 +16,29 @@
 //! - **Evidence:** `vfsd::tests`, `w13_vfsd_dirty_keys`, `fsync_decoupling_tests`,
 //!   and `executable_snapshot_marker_binds_source_and_mount_identity`.
 
-use super::super::state_checkpoint::VfsCheckpointMirror;
-use super::super::storage_owner;
 use super::super::{
-    block, call_rootd_charge_and_checkpoint_batch, checkpoint_handle_key, checkpoint_handle_record,
-    checkpoint_suboperation, clean_cache, close_fd, debug_line, devmgrd, duplicate_snapshot_fd,
-    early_system, format_kernel_proc_snapshot, insert_proc_snapshot, is_input_device_node,
-    online_cpu_mask, read_proc_snapshot_range, shared_frames, tmpfs_clock, volume_watch,
-    AttrTarget, DirEntry, ExecutableSnapshot, Metadata, RemoteHandle, RemoteKind,
-    RootdCheckpointTransport, VfsState, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR,
-    ELOOP, ENODEV, ENOENT, ENOEXEC, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EROFS,
-    ESTALE, EXDEV, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES, O_DIRECTORY,
+    block, clean_cache, debug_line,
+    early_system, shared_frames, tmpfs_clock, volume_watch, Metadata, RemoteHandle, RemoteKind, ENOENT,
+    ESTALE,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use super::super::block::BootBlockDevice;
 use core::str;
-use super::super::devmgrd::devmgrd_dir_entries;
-use rustos_svc_runtime::ipc;
-use rustos_user_abi::linux as linux_abi;
-use rustos_user_abi::syscall::{
-    VfsExecutableSnapshotRequest, VfsFileIdentityWire, VfsIpcRequest, VfsStatFsWire,
-    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
-    VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-    VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_FCNTL, VFS_IPC_OP_INOTIFY_INIT,
-    VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64, VFS_IPC_PATH_CAPACITY,
-};
-use super::super::snapshot_output::ExecutableSnapshotOpen;
-use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
-use super::super::storage_owner::{
-    lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
-    ExecutableSnapshotPlan, ImmutableFatReadLease, ReadResolveEntry, VfsStorage,
-};
-use super::super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
-use vfsd::checkpoint_wire::copy_file_cache_range;
+use storage_core::fs::FsTimestamp;
+use super::super::storage_owner::VfsStorage;
+use super::super::util::path_inode;
 use vfsd::mount_table::{
-    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, OpenNodeState,
+    cache_key_for_mount, parent_rel_path, CacheKey,
     SharedBlockDevice,
 };
-use vfsd::{
-    cacheable_metadata_errno, executable_snapshot_marker, executable_snapshot_resolution_base,
-    should_materialize_file_cache, ExecutableSnapshotBacking, FILE_BYTES_CACHE_BUDGET_BYTES,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_OPEN,
-};
 
-use rustos_user_abi::syscall::{
-    ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
-    VFS_PREAD_HINT_SEQUENTIAL,
-};
-use vfsd::read_ahead::ReadAheadWindow;
 
 
 use super::{
-    check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    check_sticky_victim, credentials, dirty_drain_might_have_pages, has_pending_orphan_reclaims,
-    next_pending_orphan_reclaim_wait_ms, on_admitted_data_drive, open_metadata_errno_is_routine,
-    parent_for_permission, path_metadata, reclaim_diag_due, record_dirty_drain_verified,
-    shared_path_files_has_key, sync_pending_orphan_reclaim_atomics, with_active_shared_path_files,
-    writable_parent, OpenInotifyContext, OpenMountResult, OpenRenameRetarget, OpenResult,
-    PendingOrphanReclaimItem, RenameOutcome, UnlinkOutcome, DATA_FAT_MOUNTED,
-    NON_MAPPED_WRITE_SEQ, PENDING_ORPHAN_RECLAIMS_COUNT, PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS,
-    RECLAIM_DIAG_COUNT, SHARED_BACKING_CACHE_CLONE_MAX_BYTES, SHARED_PATH_FILES, SHARED_PATH_FILES_ACTIVE, UNPIN_DIAG_COUNT,
-};
-use super::mount_open_close::{finish_pending_orphan_reclaim_unlocked, service_pending_orphan_reclaims};
-use super::metadata_dir::{visit_directory_entries, virtual_dir_entries};
-use super::read_plan::{
-    execute_pread_plan_once, plan_open_path_read, plan_pread_offload_target, read_open_path_unlocked,
-    sys_virtual_file_bytes_unlocked, try_stateless_proc_virtual_file_bytes,
-    try_stateless_proc_virtual_file_len, PreadPlan,
-};
-use super::shared_backing::{
-    drain_dirty_all_unlocked, drain_dirty_all_with_gate_held, flush_dirty_batch_unlocked,
-    flush_shared_entry_data_for_key, flush_shared_entry_for_key, map_range_error,
-    shared_backing_path_unlocked, sync_shared_backing_by_object_unlocked, DirtyWriteMapDelta,
-    SharedBackingCommit, SharedBackingPlan, SharedBackingPopulatePlan,
+    sync_pending_orphan_reclaim_atomics, DATA_FAT_MOUNTED,
+    NON_MAPPED_WRITE_SEQ, UNPIN_DIAG_COUNT,
 };
 
 impl VfsStorage {
@@ -239,14 +186,25 @@ impl VfsStorage {
     }
 
     pub(crate) fn ensure_mounted(&mut self) -> Result<(), i32> {
+        self.ensure_mounted_with_devices(None, Vec::new())
+    }
+
+    pub(crate) fn ensure_mounted_with_devices(
+        &mut self,
+        preopened: Option<BootBlockDevice>,
+        mut preopened_extra: Vec<(u32, Result<BootBlockDevice, i32>)>,
+    ) -> Result<(), i32> {
         if !self.mounts.has_root() {
-            let device = BootBlockDevice::open_disk(0).inspect_err(|&errno| {
-                if !block::is_transient_storage_not_ready(errno) {
-                    debug_line(&format!(
-                        "vfsd: volume unavailable stage=block-info errno={errno}"
-                    ));
-                }
-            })?;
+            let device = match preopened {
+                Some(dev) => dev,
+                None => BootBlockDevice::open_disk(0).inspect_err(|&errno| {
+                    if !block::is_transient_storage_not_ready(errno) {
+                        debug_line(&format!(
+                            "vfsd: volume unavailable stage=block-info errno={errno}"
+                        ));
+                    }
+                })?,
+            };
             let storage_epoch = device.generation;
             let disk_count = device.disk_count;
             let cache_proof = device.mount_cache_proof;
@@ -299,7 +257,12 @@ impl VfsStorage {
             // the letter book. They use no Ring0 clean cache: its proof covers
             // the OS disk only.
             for disk in 1..disk_count {
-                match BootBlockDevice::open_disk(disk) {
+                let opened = preopened_extra
+                    .iter()
+                    .position(|(idx, _)| *idx == disk)
+                    .map(|pos| preopened_extra.swap_remove(pos).1)
+                    .unwrap_or_else(|| BootBlockDevice::open_disk(disk));
+                match opened {
                     Ok(extra) if extra.generation == storage_epoch => {
                         let extra_read_only = extra.read_only;
                         // The kernel clean-cache proof covers the storage

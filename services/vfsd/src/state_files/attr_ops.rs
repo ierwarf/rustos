@@ -16,45 +16,26 @@
 //! - **Evidence:** `vfsd::tests`, `vfs-open-description-recovery`, and `fsync_decoupling_tests`.
 
 use super::super::state_storage::{
-    self, check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    credentials, map_range_error, path_metadata, shared_path_files_has_key,
+    check_owner, check_parent,
+    credentials,
 };
 use super::super::{
-    block, bulk_read_worker, call_rootd_checkpoint_mutate_and_release, call_rootd_compact_batch,
-    checkpoint_handle_key, checkpoint_handle_tombstone, checkpoint_suboperation, clean_cache,
-    control_profile, cursor_mutation_prepared, debug_line, device_access_for_path, early_system,
-    has_proc_snapshot, operation_end, remove_proc_snapshot, snapshot_cache, storage_owner, util,
-    AttrTarget, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES, EAGAIN,
-    EBADF, EBUSY, EINVAL, EIO, EISDIR, EMFILE, ENODEV, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENXIO,
-    EOPNOTSUPP, EOVERFLOW, EPERM, EPROTO, ESPIPE, ESTALE, ETIMEDOUT,
+    util,
+    AttrTarget, RemoteKind, VfsState, EACCES,
+    EBADF, EINVAL, ENODEV, ENOENT,
+    EOPNOTSUPP, EPERM,
 };
-use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use core::str;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    decode_two_path_payload, ServiceCheckpointRecordWire, VfsFileIdentityWire, VfsIpcRequest,
-    VfsIpcResponse, IPC_SERVICE_PAGERD, LINUX_STATX_SIZE, LINUX_STAT_SIZE,
-    SERVICE_CHECKPOINT_FLAG_TOMBSTONE, SERVICE_CHECKPOINT_VALUE_CAPACITY, VFS_BULK_READ_MAX_BYTES,
-    VFS_CURSOR_SETTLE_CANCEL, VFS_CURSOR_SETTLE_COMMIT, VFS_CURSOR_SETTLE_SYNC,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_CLOSE, VFS_IPC_OP_STATX,
-    VFS_IPC_PAYLOAD_CAPACITY, VFS_LIBRARY_READ_MAX_BYTES,
+    decode_two_path_payload, VfsIpcRequest,
+    VfsIpcResponse,
 };
 use storage_core::fs::FsCreateAttrs;
-use super::super::storage_owner::{lock_vfs_storage, VfsStorage};
-use super::super::util::{
-    build_linux_stat, build_linux_statx, device_rdev_for_path, handle_kind_u16, is_at_fdcwd,
-    normalize_absolute_path, path_inode, vfs_request_path, write_vfs_payload_bytes,
-};
-use vfsd::linux_types::validate_vfs_request;
-use vfsd::{
-    checked_seek_position, SeekPositionError, VFSD_CHECKPOINT_HANDLE_TAG,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_FCNTL, VFSD_OPEN_MUTATION_GETDENTS,
-    VFSD_OPEN_MUTATION_LSEEK, VFSD_OPEN_MUTATION_STABLE,
-};
+use super::super::storage_owner::lock_vfs_storage;
+use super::super::util::vfs_request_path;
 
-use super::{finish_fsync_target, mark_path_reply_cacheable, path_has_dynamic_metadata, path_reply_cacheable, volume_flush_status, FsyncPlan};
 
 impl VfsState {
     pub(crate) fn vfs_symlinkat(&mut self, request: &VfsIpcRequest, response: &mut VfsIpcResponse) {
@@ -75,9 +56,12 @@ impl VfsState {
             }
         };
         let attrs = FsCreateAttrs::new(0o777, request.euid, request.egid);
-        let mut storage = lock_vfs_storage();
-        response.status = match check_parent(&mut storage, &link_path, request, false) { Ok(()) => storage.symlink_path(target, &link_path, attrs), Err(e) => e };
-        drop(storage);
+        response.status = super::super::storage_owner::VfsStorage::symlink_path_unlocked(
+            target,
+            &link_path,
+            attrs,
+            request,
+        );
         if response.status == 0 {
             self.emit_inotify(&link_path, linux_abi::IN_CREATE, false);
         }
@@ -189,15 +173,16 @@ impl VfsState {
             }
         };
         let attrs = FsCreateAttrs::new(request.arg0 as u32, request.euid, request.egid);
-        let mut storage = lock_vfs_storage();
-        match check_parent(&mut storage, &path, request, false)
-            .and_then(|()| storage.mknod_path(&path, request.arg0, attrs))
-        {
+        match super::super::storage_owner::VfsStorage::mknod_path_unlocked(
+            &path,
+            request.arg0,
+            attrs,
+            request,
+        ) {
             Ok(Some((mount, node))) => { response.value = mount; response.aux = node; }
             Ok(None) => {}
             Err(errno) => response.status = errno,
         }
-        drop(storage);
         if response.status == 0 {
             self.emit_inotify(&path, linux_abi::IN_CREATE, false);
         }
@@ -216,14 +201,16 @@ impl VfsState {
                 return;
             }
         };
-        let mut storage = lock_vfs_storage();
-        let is_dir = match storage.metadata(path.as_str()) {
+        let is_dir = match super::super::state_storage::path_metadata(path.as_str()) {
             Ok(metadata) if check_owner(metadata, request).is_err() => {
                 response.status = EPERM;
                 false
             }
             Ok(metadata) => {
-                response.status = storage.chmod_path(path.as_str(), request.arg0 as u32);
+                response.status = super::super::storage_owner::VfsStorage::chmod_path_unlocked(
+                    path.as_str(),
+                    request.arg0 as u32,
+                );
                 metadata.kind == RemoteKind::Directory
             }
             Err(errno) => {
@@ -231,7 +218,6 @@ impl VfsState {
                 false
             }
         };
-        drop(storage);
         if response.status == 0 {
             self.emit_inotify(path.as_str(), linux_abi::IN_ATTRIB, is_dir);
         }
@@ -257,9 +243,14 @@ impl VfsState {
             response.status = EINVAL;
         } else {
             let path = handle.path.clone();
-            let mut storage = lock_vfs_storage();
-            response.status = match storage.metadata(&path).and_then(|m| check_owner(m, request)) {
-                Ok(()) => storage.chmod_path(&path, request.arg0 as u32), Err(e) => e,
+            response.status = match super::super::state_storage::path_metadata(&path)
+                .and_then(|m| check_owner(m, request))
+            {
+                Ok(()) => super::super::storage_owner::VfsStorage::chmod_path_unlocked(
+                    &path,
+                    request.arg0 as u32,
+                ),
+                Err(e) => e,
             };
         }
         if response.status == 0 {

@@ -227,10 +227,11 @@ fn futex_waiter_table_covers_every_scheduler_task_and_never_reports_ebusy() {
         uaddr: 0x3000,
     };
     let bitset = linux_abi::FUTEX_BITSET_MATCH_ANY;
-    let slots = dynamic.slots.len();
+    let slots = dynamic.shard_slots_len(key);
     dynamic.insert(FutexWaiter { key, task_id: 2, bitset }).unwrap();
+    assert_eq!(dynamic.shard_slots_len(key), slots, "reuses a free slot without growing");
     dynamic.insert(FutexWaiter { key: replacement, task_id: 2, bitset }).unwrap();
-    assert_eq!(dynamic.slots.len(), slots, "replace reuses a free slot without growing");
+    assert_eq!(dynamic.shard_slots_len(key), slots, "replace frees old shard slot without growing");
     let mut selected = [0_u64; 4];
     assert_eq!(dynamic.select_requeue(key, key, 4, 0, bitset, &mut selected), (0, 0));
     assert_eq!(dynamic.select_requeue(replacement, replacement, 4, 0, bitset, &mut selected), (1, 0));

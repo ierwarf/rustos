@@ -42,7 +42,6 @@ use rustos_user_abi::syscall::{
 };
 use storage_core::file_io::FileReadMap;
 
-use super::storage_owner;
 use super::{
     clean_cache, close_fd, early_system, lock_vfs_storage, map_range_error, snapshot_cache,
     EAGAIN, EINVAL, EIO, ENOMEM, EOVERFLOW,

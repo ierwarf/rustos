@@ -3,29 +3,19 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, DvmBlockInfoWire,
-    IpcCallWithHandlesArgs, StoragedBulkReadResponse, StoragedBulkWriteRequest,
-    StoragedBulkWriteResponse, BLOCK_BROKER_INFO_FLAG_READ_ONLY, BLOCK_BROKER_MAX_IO_BYTES,
+    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, DvmBlockInfoWire, StoragedBulkReadResponse, StoragedBulkWriteRequest, BLOCK_BROKER_INFO_FLAG_READ_ONLY,
     COMMERCIAL_MAX_PROTOCOL_ABI_VERSION, COMMERCIAL_MAX_PROTOCOL_STORAGED,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_INFO,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
-    COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE,
-    COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE, IPC_SERVICE_STORAGED,
-    STORAGED_BULK_READ_PAYLOAD_CAPACITY, STORAGED_BULK_READ_RESPONSE_HEADER_BYTES,
-    STORAGED_BULK_WRITE_PAYLOAD_CAPACITY, STORAGED_READ_STAGE_BYTES, STORAGED_READ_STAGE_SLOTS,
-    STORAGED_READ_STAGE_SLOT_BYTES, STORAGED_WRITE_STAGE_BYTES,
-    SYS_RUSTOS_IPC_CALL,
-    SYS_RUSTOS_IPC_CALL_WITH_HANDLES, SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK, IPC_SERVICE_STORAGED,
+    STORAGED_BULK_READ_PAYLOAD_CAPACITY, STORAGED_WRITE_STAGE_BYTES,
+    SYS_RUSTOS_IPC_CALL, SYS_RUSTOS_IPC_LOOKUP_SERVICE_ENDPOINT,
 };
-use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError, WriteBatchError, validate_write_batch};
+use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError, WriteBatchError};
 
 use super::{EAGAIN, EINVAL, EIO, ENODEV, ENOMEM, ENOSYS, ETIMEDOUT};
 use vfsd::{
-    admit_dvm_block_geometry_with_allowed_flags, cooperative_bulk_yield_state,
+    admit_dvm_block_geometry_with_allowed_flags,
     storage_error_from_linux_status, storage_service_lookup_errno, validate_dvm_block_range,
 };
 
@@ -42,7 +32,7 @@ const IPC_BLOCK_PAYLOAD_BYTES: usize =
 mod stage;
 mod transfer;
 pub(crate) use stage::{call_storaged_read_staged, ReadStage, ReadStageSlotGuard};
-use stage::{try_read_staged, StagedCallError};
+use stage::try_read_staged;
 pub(crate) use transfer::call_storaged_bulk;
 use transfer::{account_bulk_progress_raw, flush_disk_barrier, submit_write_batch, write_transfer_blocks_raw, DeviceWriteBatchHooks, SharedWriteBatchHooks};
 #[cfg(test)]

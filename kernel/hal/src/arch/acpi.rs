@@ -13,7 +13,7 @@
 //! - **Evidence:** `acpi-firmware-admission`, `cpu-topology-admission`, and
 //!   `monotonic-deadline-lifecycle`.
 use boot_protocol::BootInfo;
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 const RSDP_V1_LEN: usize = 20;
 const RSDP_V2_LEN: usize = 36;
@@ -37,7 +37,8 @@ const _: () = assert!(MAX_SUPPORTED_CPUS == nucleus_core::util::lockdep::MAX_TRA
 const PCI_ECAM_BUS_BYTES: u64 = 1 << 20;
 const IDENTITY_MAPPED_PHYS_LIMIT: u64 = 512 * 1024 * 1024 * 1024;
 
-static ACPI_STATE: Mutex<AcpiState> = Mutex::new(AcpiState::new());
+static ACPI_STATE: TrackedSpinLock<AcpiState, { LockClass::HalFirmware as u8 }> =
+    TrackedSpinLock::new(AcpiState::new());
 
 /// What the root-table walk actually found.
 ///

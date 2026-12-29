@@ -16,83 +16,24 @@
 //! - **Evidence:** `vfsd::tests`, `w13_vfsd_dirty_keys`, `fsync_decoupling_tests`,
 //!   and `executable_snapshot_marker_binds_source_and_mount_identity`.
 
-use super::super::state_checkpoint::VfsCheckpointMirror;
-use super::super::storage_owner;
+use super::super::storage_owner::{self, lock_vfs_storage, VfsStorage};
 use super::super::{
-    block, call_rootd_charge_and_checkpoint_batch, checkpoint_handle_key, checkpoint_handle_record,
-    checkpoint_suboperation, clean_cache, close_fd, debug_line, devmgrd, duplicate_snapshot_fd,
-    early_system, format_kernel_proc_snapshot, insert_proc_snapshot, is_input_device_node,
-    online_cpu_mask, read_proc_snapshot_range, shared_frames, tmpfs_clock, volume_watch,
-    AttrTarget, DirEntry, ExecutableSnapshot, Metadata, RemoteHandle, RemoteKind,
-    RootdCheckpointTransport, VfsState, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR,
-    ELOOP, ENODEV, ENOENT, ENOEXEC, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EROFS,
-    ESTALE, EXDEV, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES, O_DIRECTORY,
+    clean_cache,
+    early_system, EINVAL, EROFS,
+    ESTALE,
 };
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use super::super::block::BootBlockDevice;
+use alloc::string::String;
 use core::str;
-use super::super::devmgrd::devmgrd_dir_entries;
-use rustos_svc_runtime::ipc;
-use rustos_user_abi::linux as linux_abi;
-use rustos_user_abi::syscall::{
-    VfsExecutableSnapshotRequest, VfsFileIdentityWire, VfsIpcRequest, VfsStatFsWire,
-    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
-    VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-    VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_FCNTL, VFS_IPC_OP_INOTIFY_INIT,
-    VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64, VFS_IPC_PATH_CAPACITY,
-};
-use super::super::snapshot_output::ExecutableSnapshotOpen;
-use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
-use super::super::storage_owner::{
-    lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
-    ExecutableSnapshotPlan, ImmutableFatReadLease, ReadResolveEntry, VfsStorage,
-};
-use super::super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
-use vfsd::checkpoint_wire::copy_file_cache_range;
-use vfsd::mount_table::{
-    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, OpenNodeState,
-    SharedBlockDevice,
-};
-use vfsd::{
-    cacheable_metadata_errno, executable_snapshot_marker, executable_snapshot_resolution_base,
-    should_materialize_file_cache, ExecutableSnapshotBacking, FILE_BYTES_CACHE_BUDGET_BYTES,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_OPEN,
-};
+use super::super::util::path_inode;
+use vfsd::mount_table::CacheKey;
 
-use rustos_user_abi::syscall::{
-    ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
-    VFS_PREAD_HINT_SEQUENTIAL,
-};
-use vfsd::read_ahead::ReadAheadWindow;
 
 
 use super::{
-    check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    check_sticky_victim, credentials, dirty_drain_might_have_pages, has_pending_orphan_reclaims,
-    next_pending_orphan_reclaim_wait_ms, on_admitted_data_drive, open_metadata_errno_is_routine,
-    parent_for_permission, path_metadata, reclaim_diag_due, record_dirty_drain_verified,
-    shared_path_files_has_key, sync_pending_orphan_reclaim_atomics, with_active_shared_path_files,
-    writable_parent, OpenInotifyContext, OpenMountResult, OpenRenameRetarget, OpenResult,
-    PendingOrphanReclaimItem, RenameOutcome, UnlinkOutcome, DATA_FAT_MOUNTED,
-    NON_MAPPED_WRITE_SEQ, PENDING_ORPHAN_RECLAIMS_COUNT, PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS,
-    RECLAIM_DIAG_COUNT, SHARED_BACKING_CACHE_CLONE_MAX_BYTES, SHARED_PATH_FILES, SHARED_PATH_FILES_ACTIVE, UNPIN_DIAG_COUNT,
+    dirty_drain_might_have_pages, record_dirty_drain_verified, with_active_shared_path_files,
+    NON_MAPPED_WRITE_SEQ,
 };
-use super::mount_open_close::{finish_pending_orphan_reclaim_unlocked, service_pending_orphan_reclaims};
-use super::metadata_dir::{visit_directory_entries, virtual_dir_entries};
-use super::read_plan::{
-    execute_pread_plan_once, plan_open_path_read, plan_pread_offload_target, read_open_path_unlocked,
-    sys_virtual_file_bytes_unlocked, try_stateless_proc_virtual_file_bytes,
-    try_stateless_proc_virtual_file_len, PreadPlan,
-};
-use super::shared_backing::{
-    drain_dirty_all_unlocked, drain_dirty_all_with_gate_held, flush_dirty_batch_unlocked,
-    flush_shared_entry_data_for_key, flush_shared_entry_for_key, map_range_error,
-    shared_backing_path_unlocked, sync_shared_backing_by_object_unlocked, DirtyWriteMapDelta,
-    SharedBackingCommit, SharedBackingPlan, SharedBackingPopulatePlan,
-};
+use super::shared_backing::map_range_error;
 
 impl VfsStorage {
     pub(crate) fn live_len_for_path(&mut self, abs_path: &str, fallback: u64) -> u64 {
@@ -363,108 +304,239 @@ impl VfsStorage {
         }
     }
 
-    /// Writes through the mount's volume (or the live shared mapping of the
-    /// path). Admission is per mount: a read-only mount is `EROFS`, a writable
-    /// FAT volume mutates in place. FAT has no journal, so durability is only
-    /// what [`drain_dirty_all_unlocked`] + [`flush_shared_entry_data_for_key`]
-    /// plus the volume flush (device barrier) of `fsync` establishes.
-    pub(crate) fn write_at_path_with_drain(
-        &mut self,
+    /// Writes through the mount's volume (or live shared mapping) without
+    /// holding `VFS_STORAGE` across `storaged` media IPC.
+    ///
+    /// Lock order: `DRAIN_GATE` (when dirty pages exist) -> `VFS_STORAGE`
+    /// (prepare/invalidate) -> release `VFS_STORAGE` -> per-mount `FsVolume` /
+    /// `ReadMapSupport` write -> brief `VFS_STORAGE` (commit `live_len` +
+    /// second invalidation). Bumping `cache_generation` before and after
+    /// guarantees concurrent readers cannot publish stale cache entries across
+    /// the unlocked write window.
+    pub(crate) fn write_at_path_unlocked(
         abs_path: &str,
         offset: u64,
         data: &[u8],
-        drain_held: bool,
-    ) -> Result<Option<(usize, u64)>, i32> {
-        let resolved = self.resolve_mount_for_read(abs_path)?;
-        if resolved.caps.read_only {
-            return Err(EROFS);
+    ) -> Result<(usize, u64), i32> {
+        enum WritePlan {
+            SharedDone((usize, u64)),
+            RetryUnderDrain,
+            MediaWrite {
+                mount_generation: u64,
+                key: CacheKey,
+                rel_path: String,
+                is_immutable: bool,
+                live_len: u64,
+                volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+                rms: Option<alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>>,
+                wmap: Option<alloc::sync::Arc<storage_core::file_io::FileReadMap>>,
+            },
         }
-        let key = &resolved.key;
-        let key_owned = key.clone();
-        if !self.try_drain_dirty_key(&key_owned, drain_held)? {
-            return Ok(None);
-        }
-        let shared_res = with_active_shared_path_files(self.mount_generation, |shared| {
-            shared.write_at(key, offset, data)
-        })
-        .flatten();
-        if shared_res.is_none() && !resolved.is_immutable {
-            if let Some(rms) = &resolved.read_map_source {
-                let live_len = self.open_nodes.get(key).map_or(0, |node| node.live_len);
-                if live_len >= 4096 && offset.saturating_add(data.len() as u64) <= live_len {
-                    if !self.write_maps.contains_key(key) {
-                        if let Ok(wmap) = rms.plan_write_map(
-                            &resolved.rel_path,
-                            vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
-                        ) {
-                            self.insert_write_map(key.clone(), alloc::sync::Arc::new(wmap));
+
+        for drain_held in [false, true] {
+            let _drain = drain_held.then(storage_owner::lock_drain_gate);
+            let plan = {
+                let mut storage = lock_vfs_storage();
+                let resolved = storage.resolve_mount_for_read(abs_path)?;
+                if resolved.caps.read_only {
+                    return Err(EROFS);
+                }
+                let key = resolved.key.clone();
+                if !storage.try_drain_dirty_key(&key, drain_held)? {
+                    WritePlan::RetryUnderDrain
+                } else {
+                    let shared_res =
+                        with_active_shared_path_files(storage.mount_generation, |shared| {
+                            shared.write_at(&key, offset, data)
+                        })
+                        .flatten();
+                    if let Some(res) = shared_res {
+                        let (written, new_len) = res.map_err(vfsd::map_fs_error)?;
+                        if let Some(node) = storage.open_nodes.get_mut(&key) {
+                            node.live_len = new_len;
                         }
-                    }
-                    if let Some(wmap) = self.write_maps.get(key).cloned() {
-                        if wmap.len() == live_len {
-                            match rms.write_mapped_at(&wmap, offset, data) {
-                                Ok(written) => {
-                                    let key_owned = key.clone();
-                                    self.invalidate_write_data_caches(&key_owned);
-                                    return Ok(Some((written, live_len)));
-                                }
-                                Err(storage_core::file_io::RangeError::Stale)
-                                | Err(storage_core::file_io::RangeError::Invalid) => {
-                                    self.remove_write_map(key);
-                                }
-                                Err(err) => return Err(map_range_error(err)),
-                            }
-                        } else {
-                            self.remove_write_map(key);
+                        storage.invalidate_path_caches(&key, None);
+                        WritePlan::SharedDone((written, new_len))
+                    } else {
+                        let live_len = storage.open_nodes.get(&key).map_or(0, |node| node.live_len);
+                        let wmap = storage.write_maps.get(&key).cloned();
+                        let mount_generation = storage.mount_generation;
+                        storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                        storage.invalidate_write_data_caches(&key);
+                        WritePlan::MediaWrite {
+                            mount_generation,
+                            key,
+                            rel_path: resolved.rel_path.clone(),
+                            is_immutable: resolved.is_immutable,
+                            live_len,
+                            volume: resolved.volume.clone(),
+                            rms: resolved.read_map_source.clone(),
+                            wmap,
                         }
                     }
                 }
+            };
+            match plan {
+                WritePlan::SharedDone(res) => return Ok(res),
+                WritePlan::RetryUnderDrain => continue,
+                WritePlan::MediaWrite {
+                    mount_generation,
+                    key,
+                    rel_path,
+                    is_immutable,
+                    live_len,
+                    volume,
+                    rms,
+                    wmap,
+                } => {
+                    let mut remove_wmap = false;
+                    let mut planned_wmap: Option<alloc::sync::Arc<storage_core::file_io::FileReadMap>> =
+                        None;
+                    if !is_immutable
+                        && live_len >= 4096
+                        && offset.saturating_add(data.len() as u64) <= live_len
+                    {
+                        if let Some(rms) = rms.as_ref() {
+                            let active_wmap = if let Some(existing) = wmap {
+                                Some(existing)
+                            } else if let Ok(fresh) = rms.plan_write_map(
+                                &rel_path,
+                                vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES,
+                            ) {
+                                let arc = alloc::sync::Arc::new(fresh);
+                                planned_wmap = Some(arc.clone());
+                                Some(arc)
+                            } else {
+                                None
+                            };
+                            if let Some(active_wmap) = active_wmap {
+                                if active_wmap.len() == live_len {
+                                    match rms.write_mapped_at(&active_wmap, offset, data) {
+                                        Ok(written) => {
+                                            let mut storage = lock_vfs_storage();
+                                            if storage.mount_generation == mount_generation {
+                                                if let Some(fresh) = planned_wmap {
+                                                    storage.insert_write_map(key.clone(), fresh);
+                                                }
+                                                storage.cache_generation =
+                                                    storage.cache_generation.wrapping_add(1).max(1);
+                                                storage.invalidate_write_data_caches(&key);
+                                            }
+                                            return Ok((written, live_len));
+                                        }
+                                        Err(storage_core::file_io::RangeError::Stale)
+                                        | Err(storage_core::file_io::RangeError::Invalid) => {
+                                            remove_wmap = true;
+                                        }
+                                        Err(err) => return Err(map_range_error(err)),
+                                    }
+                                } else {
+                                    remove_wmap = true;
+                                }
+                            }
+                        }
+                    }
+                    let res = volume
+                        .write_at(&rel_path, offset, data)
+                        .map_err(vfsd::map_fs_error);
+                    let mut storage = lock_vfs_storage();
+                    if storage.mount_generation == mount_generation {
+                        if remove_wmap {
+                            storage.remove_write_map(&key);
+                        }
+                        if let Ok((_, new_len)) = res {
+                            if let Some(node) = storage.open_nodes.get_mut(&key) {
+                                node.live_len = new_len;
+                            }
+                        }
+                        storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                        storage.invalidate_path_caches(&key, None);
+                    }
+                    return res;
+                }
             }
         }
-        let (written, new_len) = match shared_res {
-            Some(res) => res.map_err(vfsd::map_fs_error)?,
-            None => resolved
-                .volume
-                .write_at(&resolved.rel_path, offset, data)
-                .map_err(vfsd::map_fs_error)?,
-        };
-        if let Some(node) = self.open_nodes.get_mut(key) {
-            node.live_len = new_len;
-        }
-        let key_owned = key.clone();
-        self.invalidate_path_caches(&key_owned, None);
-        Ok(Some((written, new_len)))
+        unreachable!("drain_held=true must finish write")
     }
 
-    pub(crate) fn truncate_path_with_drain(
-        &mut self,
-        abs_path: &str,
-        new_len: u64,
-        drain_held: bool,
-    ) -> Result<Option<u64>, i32> {
-        let (_mid, rel_path, key, _parent_key, caps, _imm, volume, _rms) =
-            self.resolve_mount(abs_path)?;
-        if caps.read_only {
-            return Err(EROFS);
+    /// Truncates through the mount's volume (or live shared mapping) without
+    /// holding `VFS_STORAGE` across `storaged` media IPC.
+    pub(crate) fn truncate_path_unlocked(abs_path: &str, new_len: u64) -> Result<u64, i32> {
+        enum TruncatePlan {
+            SharedDone(u64),
+            RetryUnderDrain,
+            MediaTruncate {
+                mount_generation: u64,
+                key: CacheKey,
+                rel_path: String,
+                volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+            },
         }
-        if !self.try_drain_dirty_key(&key, drain_held)? {
-            return Ok(None);
+
+        for drain_held in [false, true] {
+            let _drain = drain_held.then(storage_owner::lock_drain_gate);
+            let plan = {
+                let mut storage = lock_vfs_storage();
+                let (_mid, rel_path, key, _parent_key, caps, _imm, volume, _rms) =
+                    storage.resolve_mount(abs_path)?;
+                if caps.read_only {
+                    return Err(EROFS);
+                }
+                if !storage.try_drain_dirty_key(&key, drain_held)? {
+                    TruncatePlan::RetryUnderDrain
+                } else {
+                    let shared_res =
+                        with_active_shared_path_files(storage.mount_generation, |shared| {
+                            shared.truncate(&key, new_len)
+                        })
+                        .flatten();
+                    if let Some(res) = shared_res {
+                        let actual_len = res.map_err(vfsd::map_fs_error)?;
+                        if let Some(node) = storage.open_nodes.get_mut(&key) {
+                            node.live_len = actual_len;
+                        }
+                        storage.invalidate_path_caches(&key, None);
+                        TruncatePlan::SharedDone(actual_len)
+                    } else {
+                        let mount_generation = storage.mount_generation;
+                        storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                        storage.invalidate_path_caches(&key, None);
+                        TruncatePlan::MediaTruncate {
+                            mount_generation,
+                            key,
+                            rel_path,
+                            volume,
+                        }
+                    }
+                }
+            };
+            match plan {
+                TruncatePlan::SharedDone(actual_len) => return Ok(actual_len),
+                TruncatePlan::RetryUnderDrain => continue,
+                TruncatePlan::MediaTruncate {
+                    mount_generation,
+                    key,
+                    rel_path,
+                    volume,
+                } => {
+                    let res = volume
+                        .truncate(&rel_path, new_len)
+                        .map_err(vfsd::map_fs_error);
+                    let mut storage = lock_vfs_storage();
+                    if storage.mount_generation == mount_generation {
+                        if let Ok(actual_len) = res {
+                            if let Some(node) = storage.open_nodes.get_mut(&key) {
+                                node.live_len = actual_len;
+                            }
+                        }
+                        storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                        storage.invalidate_path_caches(&key, None);
+                    }
+                    return res;
+                }
+            }
         }
-        let shared_res = with_active_shared_path_files(self.mount_generation, |shared| {
-            shared.truncate(&key, new_len)
-        })
-        .flatten();
-        let actual_len = match shared_res {
-            Some(res) => res.map_err(vfsd::map_fs_error)?,
-            None => volume
-                .truncate(&rel_path, new_len)
-                .map_err(vfsd::map_fs_error)?,
-        };
-        if let Some(node) = self.open_nodes.get_mut(&key) {
-            node.live_len = actual_len;
-        }
-        self.invalidate_path_caches(&key, None);
-        Ok(Some(actual_len))
+        unreachable!("drain_held=true must finish truncate")
     }
 
     /// Captures the exact volume, path key, and mount generation needed to

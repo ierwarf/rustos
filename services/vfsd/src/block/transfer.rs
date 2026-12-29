@@ -16,15 +16,11 @@
 
 use alloc::format;
 use core::mem::size_of;
-use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, StoragedBulkReadResponse,
-    StoragedBulkWriteRequest, StoragedBulkWriteResponse, BLOCK_BROKER_MAX_IO_BYTES,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_BULK,
-    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK, STORAGED_BULK_READ_PAYLOAD_CAPACITY,
+    CommercialMaxProtocolRequest, StoragedBulkReadResponse, BLOCK_BROKER_MAX_IO_BYTES,
+    COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_FLUSH, STORAGED_BULK_READ_PAYLOAD_CAPACITY,
     STORAGED_BULK_READ_RESPONSE_HEADER_BYTES, STORAGED_BULK_WRITE_PAYLOAD_CAPACITY,
     STORAGED_WRITE_STAGE_BYTES,
 };
@@ -32,13 +28,12 @@ use storage_core::{validate_write_batch, BlockWrite, IoResult, StorageError, Wri
 
 use super::stage::{call_storaged_bulk_write, execute_staged_write_batch, StagedCallError};
 use super::{
-    bulk_read_round_trip, call_storaged, call_storaged_at, note_storage_ready,
+    bulk_read_round_trip, call_storaged, note_storage_ready,
     quarantine_uncertain_write_shared, record_page_invalidations, retry_with_fresh_endpoint,
     should_log_storage_failure, stamped_end_ns, storage_request, storaged_endpoint,
-    uses_write_stage, PageInvalidations, BULK_COOPERATIVE_YIELD_BYTES, BULK_READ_CALLS,
-    BULK_READ_MAX_NS, BULK_READ_NS, STORAGED_ENDPOINT, TIMING_SAMPLE_PERIOD,
+    uses_write_stage, PageInvalidations, BULK_COOPERATIVE_YIELD_BYTES, STORAGED_ENDPOINT,
 };
-use super::super::{EAGAIN, EINVAL, EIO, ENOSPC, ENOSYS, ETIMEDOUT};
+use super::super::{EAGAIN, EINVAL, EIO, ENOSPC, ETIMEDOUT};
 use vfsd::{
     cooperative_bulk_yield_state, storage_error_from_linux_status, validate_dvm_block_range,
 };

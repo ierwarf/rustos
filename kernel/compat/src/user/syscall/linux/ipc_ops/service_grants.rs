@@ -49,20 +49,47 @@ impl ServiceEndpointWaiterTable {
         Self { slots: Vec::new() }
     }
 
-    pub(in crate::user::syscall::linux) fn register(&mut self, waiter: ServiceEndpointWaiter) -> bool {
+    /// Registers `waiter` without allocating inside `SERVICE_ENDPOINT_WAITERS`.
+    /// Returns `Ok(())` on success, or `Err(needed_cap)` when `spare` must be
+    /// grown outside the spinlock.
+    pub(in crate::user::syscall::linux) fn register_with_spare(
+        &mut self,
+        waiter: ServiceEndpointWaiter,
+        spare: &mut Vec<ServiceEndpointWaiter>,
+    ) -> Result<(), usize> {
         if let Some(slot) = self
             .slots
             .iter_mut()
             .find(|current| current.task_id == waiter.task_id)
         {
             *slot = waiter;
-            return true;
+            return Ok(());
         }
-        if self.slots.try_reserve(1).is_err() {
-            return false;
+        if self.slots.len() == self.slots.capacity() {
+            if spare.capacity() <= self.slots.len() {
+                return Err(self.slots.len().saturating_mul(2).max(16));
+            }
+            spare.clear();
+            spare.extend_from_slice(self.slots.as_slice());
+            core::mem::swap(&mut self.slots, spare);
         }
         self.slots.push(waiter);
-        true
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::user::syscall::linux) fn register(&mut self, waiter: ServiceEndpointWaiter) -> bool {
+        let mut spare = Vec::new();
+        loop {
+            match self.register_with_spare(waiter, &mut spare) {
+                Ok(()) => return true,
+                Err(needed) => {
+                    if spare.try_reserve_exact(needed).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     fn remove_task(&mut self, task_id: u64) -> usize {
@@ -71,18 +98,39 @@ impl ServiceEndpointWaiterTable {
         before - self.slots.len()
     }
 
+    /// Drains up to `out.len()` matching waiters without allocating under the
+    /// raw spinlock. Callers loop until this returns 0.
+    pub(in crate::user::syscall::linux) fn take_matching_into(
+        &mut self,
+        out: &mut [u64],
+        mut predicate: impl FnMut(ServiceEndpointWaiter) -> bool,
+    ) -> usize {
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx < self.slots.len() && count < out.len() {
+            if predicate(self.slots[idx]) {
+                out[count] = self.slots.swap_remove(idx).task_id;
+                count += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        count
+    }
+
+    #[cfg(test)]
     pub(in crate::user::syscall::linux) fn take_matching(
         &mut self,
         mut predicate: impl FnMut(ServiceEndpointWaiter) -> bool,
     ) -> Vec<u64> {
         let mut tasks = Vec::new();
-        let mut idx = 0usize;
-        while idx < self.slots.len() {
-            if predicate(self.slots[idx]) {
-                tasks.push(self.slots.swap_remove(idx).task_id);
-            } else {
-                idx += 1;
+        let mut batch = [0_u64; 32];
+        loop {
+            let count = self.take_matching_into(&mut batch, &mut predicate);
+            if count == 0 {
+                break;
             }
+            tasks.extend_from_slice(&batch[..count]);
         }
         tasks
     }
@@ -398,7 +446,20 @@ pub(in crate::user::syscall::linux) fn advance_service_endpoint_epoch(index: usi
 }
 
 pub(in crate::user::syscall::linux) fn register_service_endpoint_waiter(waiter: ServiceEndpointWaiter) -> bool {
-    SERVICE_ENDPOINT_WAITERS.lock().register(waiter)
+    let mut spare = Vec::new();
+    loop {
+        match SERVICE_ENDPOINT_WAITERS
+            .lock()
+            .register_with_spare(waiter, &mut spare)
+        {
+            Ok(()) => return true,
+            Err(needed) => {
+                if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 pub(in crate::user::syscall::linux) fn remove_service_endpoint_waiter(task_id: u64) -> usize {
@@ -410,25 +471,37 @@ pub(in crate::user::syscall::linux) fn service_endpoint_waiter_matches(waiter: S
 }
 
 pub(in crate::user::syscall::linux) fn wake_registered_service_endpoint_waiters(service_id: u64, owner_pid: u64) {
-    let tasks = SERVICE_ENDPOINT_WAITERS.lock().take_matching(|waiter| {
-        service_endpoint_waiter_matches(waiter, service_id, owner_pid)
-    });
-    for task_id in tasks {
-        if multitask::wake_task(task_id) {
-            multitask::set_next_pick_hint(task_id);
+    let mut batch = [0_u64; 32];
+    loop {
+        let count = SERVICE_ENDPOINT_WAITERS.lock().take_matching_into(&mut batch, |waiter| {
+            service_endpoint_waiter_matches(waiter, service_id, owner_pid)
+        });
+        if count == 0 {
+            break;
+        }
+        for task_id in batch.iter().copied().take(count) {
+            if multitask::wake_task(task_id) {
+                multitask::set_next_pick_hint(task_id);
+            }
         }
     }
 }
 
 pub(in crate::user::syscall::linux) fn wake_exited_service_endpoint_waiters(process_id: u64) {
-    let tasks = SERVICE_ENDPOINT_WAITERS
-        .lock()
-        .take_matching(|waiter| waiter.expected_pid == process_id);
+    let mut batch = [0_u64; 32];
     let mut woke = false;
-    for task_id in tasks {
-        if multitask::wake_task(task_id) {
-            multitask::set_next_pick_hint(task_id);
-            woke = true;
+    loop {
+        let count = SERVICE_ENDPOINT_WAITERS
+            .lock()
+            .take_matching_into(&mut batch, |waiter| waiter.expected_pid == process_id);
+        if count == 0 {
+            break;
+        }
+        for task_id in batch.iter().copied().take(count) {
+            if multitask::wake_task(task_id) {
+                multitask::set_next_pick_hint(task_id);
+                woke = true;
+            }
         }
     }
     if woke {

@@ -1,5 +1,6 @@
 //! Multi-mount table and filesystem-neutral volume helpers for `vfsd`.
 
+#[cfg(test)]
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -8,19 +9,28 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(test)]
 use storage_core::file_io::{FileReadMap, RangeError, ReadAt};
 use storage_core::fs::{CasePolicy, FsCreateAttrs, FsError, FsTimestamp, FsVolume};
+#[cfg(test)]
 use storage_core::fs::{dos_attrs, FsOpenOptions};
+#[cfg(test)]
 use storage_core::{
-    detect_partitions, fat_volume_id_from_boot_sector, BlockDevice, BlockSlice, BlockWrite, IoResult,
-    PartitionInfo, WriteBatchError,
+    detect_partitions, fat_volume_id_from_boot_sector, BlockDevice, BlockSlice, BlockWrite,
+    IoResult, PartitionInfo, WriteBatchError,
 };
-use storage_fat::{FatError, FatVolume, FnPark, MappedReadOutcome, ParkMutex};
+use storage_fat::FatError;
+#[cfg(test)]
+use storage_fat::{FatVolume, FnPark, MappedReadOutcome, ParkMutex};
 
 use crate::drive_letters::{
-    drive_mount_point, is_drive_c_path, LetterBook, VolumeKey, DRIVES_ROOT, DRIVE_C_MOUNT,
-    DRIVE_C_RAM_MAX_INODES, DRIVE_C_RAM_QUOTA_BYTES, LETTER_BOOK_DIR, LETTER_BOOK_MAX_BYTES,
-    LETTER_BOOK_PATH, LETTER_BOOK_TEMP_PATH,
+    is_drive_c_path, LetterBook, DRIVES_ROOT, DRIVE_C_MOUNT, DRIVE_C_RAM_MAX_INODES,
+    DRIVE_C_RAM_QUOTA_BYTES,
+};
+#[cfg(test)]
+use crate::drive_letters::{
+    drive_mount_point, VolumeKey, LETTER_BOOK_DIR, LETTER_BOOK_MAX_BYTES, LETTER_BOOK_PATH,
+    LETTER_BOOK_TEMP_PATH,
 };
 use crate::tmpfs::{
     SharedFramesFactory, TmpFs, TmpFsConfig, DEV_SHM_MAX_INODES, DEV_SHM_QUOTA_BYTES, RUN_MAX_INODES,

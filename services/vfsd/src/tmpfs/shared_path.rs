@@ -17,12 +17,11 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use storage_core::fs::{FsError, FsMetadata, FsNodeKind, FsSharedBacking, FsVolume};
 
-use super::{SharedFrames, SharedFramesFactory, SharedFramesReader, CHUNK, TMPFS_MAX_FILE_SIZE};
+use super::{SharedFrames, SharedFramesFactory, SharedFramesReader, CHUNK};
 
 /// Transfer buffer size for materializing and flushing `MAP_SHARED` path
 /// backings. `TMPFS_BLOCK_SIZE` (4 KiB) forces thousands of synchronous
@@ -30,7 +29,6 @@ use super::{SharedFrames, SharedFramesFactory, SharedFramesReader, CHUNK, TMPFS_
 /// 256 KiB cuts those round-trips by 64x while staying inside
 /// `LOCAL_MEMFD_WRITE_CHUNK_BYTES` (1 MiB).
 const SHARED_PATH_IO_CHUNK_BYTES: usize = 256 * 1024;
-const ROOT_NODE: u64 = 1;
 
 fn alloc_shared_path_io_buf(len: u64) -> Option<Vec<u8>> {
     let want = usize::try_from(len.min(SHARED_PATH_IO_CHUNK_BYTES as u64))

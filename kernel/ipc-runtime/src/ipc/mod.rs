@@ -45,9 +45,7 @@ mod virtual_slot_table;
 
 pub use endpoint_enqueue::{
     add_endpoint_receiver_waiter_with_capacity, authorize_endpoint_receiver_for_process,
-    enqueue_endpoint_call, enqueue_endpoint_call_with_handles,
-    enqueue_endpoint_call_with_handles_and_priority,
-    enqueue_endpoint_call_with_handles_priority_and_custody,
+    enqueue_endpoint_call, enqueue_endpoint_call_with_handles_priority_and_custody,
     enqueue_endpoint_call_with_handles_priority_custody_in_group,
     enqueue_endpoint_call_with_handles_priority_custody_owned, endpoint_pending_queue_full,
     endpoint_queue_full_hits, recv_endpoint_with_sender_and_limits,
@@ -55,8 +53,9 @@ pub use endpoint_enqueue::{
 };
 #[cfg(test)]
 pub use endpoint_enqueue::{
-    add_endpoint_receiver_waiter, authorize_endpoint_receiver, recv_endpoint,
-    recv_endpoint_with_limits, recv_endpoint_with_limits_and_handles,
+    add_endpoint_receiver_waiter, authorize_endpoint_receiver,
+    enqueue_endpoint_call_with_handles, enqueue_endpoint_call_with_handles_and_priority,
+    recv_endpoint, recv_endpoint_with_limits, recv_endpoint_with_limits_and_handles,
 };
 #[cfg(test)]
 use endpoint_enqueue::{
@@ -108,14 +107,13 @@ pub use endpoint_reply::{
 #[cfg(test)]
 pub use fast_call::{
     reserve_fast_endpoint_call, reserve_fast_endpoint_call_with_response_capacity,
-    take_fast_endpoint_response,
+    take_fast_endpoint_request_within, take_fast_endpoint_response,
 };
 pub use fast_call::{
     complete_fast_endpoint_reply_for_task, complete_fast_endpoint_reply_moving,
     fast_endpoint_request_owned_by_receiver, reserve_fast_call, rollback_fast_endpoint_call,
     take_fast_endpoint_request, take_fast_endpoint_request_inline,
-    take_fast_endpoint_request_within, take_fast_endpoint_response_inline,
-    take_fast_endpoint_response_with_handles,
+    take_fast_endpoint_response_inline, take_fast_endpoint_response_with_handles,
 };
 pub use payload_pool::{PooledPayload, PooledPayloadWriter};
 pub use receiver_reservation::ReceiverReservation;

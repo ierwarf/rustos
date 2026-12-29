@@ -44,6 +44,7 @@ use buddy_system_allocator::LockedHeap;
 use core::alloc::GlobalAlloc;
 use core::alloc::Layout;
 use core::ptr;
+use nucleus_core::util::cache_padded::CachePadded;
 use nucleus_core::util::lockdep::MAX_TRACKED_CPUS;
 use spin::Mutex;
 #[cfg(not(test))]
@@ -420,8 +421,8 @@ const fn magazine_capacity(class_bytes: usize) -> usize {
 /// in front of a [`BlockBackend`].
 struct HeapCore<B: BlockBackend> {
     backend: B,
-    shards: [Mutex<AllocationTracker>; TRACKER_SHARDS],
-    caches: [Mutex<CpuCache>; HEAP_CACHE_SLOTS],
+    shards: [CachePadded<Mutex<AllocationTracker>>; TRACKER_SHARDS],
+    caches: [CachePadded<Mutex<CpuCache>>; HEAP_CACHE_SLOTS],
     /// Per-boot secret mixed with a span's address into its tail canary.
     canary_secret: core::sync::atomic::AtomicU64,
     #[cfg(debug_assertions)]
@@ -432,8 +433,8 @@ impl<B: BlockBackend> HeapCore<B> {
     const fn new(backend: B) -> Self {
         Self {
             backend,
-            shards: [const { Mutex::new(AllocationTracker::new()) }; TRACKER_SHARDS],
-            caches: [const { Mutex::new(CpuCache::new()) }; HEAP_CACHE_SLOTS],
+            shards: [const { CachePadded::new(Mutex::new(AllocationTracker::new())) }; TRACKER_SHARDS],
+            caches: [const { CachePadded::new(Mutex::new(CpuCache::new())) }; HEAP_CACHE_SLOTS],
             canary_secret: core::sync::atomic::AtomicU64::new(0x5EC0_DE5E_C0DE_5EC0),
             #[cfg(debug_assertions)]
             debug_quarantine: Mutex::new(DebugBuddyQuarantine::new()),

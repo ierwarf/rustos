@@ -151,7 +151,7 @@ pub(super) fn handle_socket_in(
         }
         let initial_token = (request.arg2 != libc::IPPROTO_ICMP as u64
             && option_env!("RUSTOS_NETD_SEEDED_SOCKET_PUBLICATION") != Some("0")).then_some(token);
-        let (result, initial_generation) = cluster.install_unpublished_inet(initial_token, |step| {
+        let (result, initial_generation) = cluster.install_unpublished_inet_for(token, initial_token, |step| {
             socket_trace::stamp(["dir_wait", "shard_wait", "install", "settle", "dir_release", "signals"][step]);
         }, |dir, state| {
             if !dir.inet_capacity_available() {
@@ -223,7 +223,7 @@ pub(super) fn handle_socket_in(
     if let Err(errno) = provider_accounting::charge_before_publish(token, request.pid, request.deadline_ns) {
         return errno;
     }
-    let result = cluster.directory.with_write(|dir| {
+    let result = cluster.directory.with_write_for(token, |dir| {
         let mut state = cluster.lock_shard(0);
         if !dir.netlink_capacity_available() {
             return Err(libc::ENFILE);
@@ -335,9 +335,29 @@ pub(super) fn close_token_in(
     };
     match loc {
         SocketLocation::Inet(shard_id) => {
+            // Fast path: non-final close (`refs > 1`) only decrements the
+            // shard-local refcount and needs neither directory write nor port lock.
+            if let Some(new_refs) = {
+                let mut state = cluster.lock_shard(shard_id);
+                let decremented = state.inet_sockets.get_mut(&token).and_then(|socket| {
+                    if socket.refs > 1 {
+                        socket.refs -= 1;
+                        Some(socket.refs as u64)
+                    } else {
+                        None
+                    }
+                });
+                if decremented.is_some() {
+                    state.suppress_local_work_wake();
+                }
+                decremented
+            } {
+                *remaining = new_refs;
+                return Ok(0);
+            }
             let mut recycled = smallvec::SmallVec::<[tcp::Socket<'static>; 16]>::new();
             let mut detached_udp = None;
-            let close_result = cluster.directory.with_write(|dir| {
+            let close_result = cluster.directory.with_write_for(token, |dir| {
                 cluster.ports.with_lock(|ports| {
                     let mut state = cluster.lock_shard(shard_id);
                     // A directory lookup can precede a cross-shard handoff.
@@ -558,7 +578,7 @@ pub(super) fn close_token_in(
             }
             retire_netlink_socket(&mut state, token);
             drop(state);
-            cluster.directory.with_write(|dir| {
+            cluster.directory.with_write_for(token, |dir| {
                 dir.remove(token);
                 cluster.pending_retires.mark_in_flight(token);
             });
@@ -717,7 +737,7 @@ pub(super) fn handle_connect_in(cluster: &ShardCluster, request: &NetdIpcRequest
 }
 
 fn cleanup_rejected_accept(cluster: &ShardCluster, accepted_token: u64, target_shard: usize) {
-    let drained_flows = cluster.directory.with_write(|dir| {
+    let drained_flows = cluster.directory.with_write_for(accepted_token, |dir| {
         cluster.ports.with_lock(|ports| {
             let mut state = cluster.lock_shard(target_shard);
             if let Some(removed) = state.inet_sockets.remove(&accepted_token) {

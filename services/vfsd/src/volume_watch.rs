@@ -205,19 +205,52 @@ fn fan_out() {
 // TEST-HARNESS: reachable only from the non-test watcher entry thread.
 #[cfg_attr(test, allow(dead_code))]
 fn reconcile(generation: u64, first: bool, proof: Option<u64>) -> bool {
+    // Check adoption briefly under `VFS_STORAGE`, then probe `BootBlockDevice::open_disk(0)`
+    // (`storaged` INFO IPC) OUTSIDE `VFS_STORAGE` so the single vfsd receive thread
+    // and detached workers never park behind block-info IPC during volume transitions.
+    let adopt = {
+        let storage = lock_vfs_storage();
+        first
+            && generation != 0
+            && storage.dvm_storage_epoch == generation
+            && storage.dvm_cache_proof == proof
+            && storage.mounts.has_root()
+    };
+    let (preopened, preopened_extra) = if !adopt && generation != 0 {
+        match crate::block::BootBlockDevice::open_disk(0) {
+            Ok(dev) if dev.generation == generation && dev.mount_cache_proof == proof => {
+                let mut extras = alloc::vec::Vec::new();
+                for disk in 1..dev.disk_count {
+                    extras.push((disk, crate::block::BootBlockDevice::open_disk(disk)));
+                }
+                (Some(dev), extras)
+            }
+            Ok(_) => return false,
+            Err(errno) => {
+                if !crate::block::is_transient_storage_not_ready(errno) {
+                    debug_line(&format!(
+                        "vfsd: volume unavailable stage=block-info errno={errno}"
+                    ));
+                }
+                return false;
+            }
+        }
+    } else {
+        (None, alloc::vec::Vec::new())
+    };
     let (ok, changed, published) = {
         let mut storage = lock_vfs_storage();
-        let adopt = first
+        let adopt_now = first
             && generation != 0
             && storage.dvm_storage_epoch == generation
             && storage.dvm_cache_proof == proof
             && storage.mounts.has_root();
-        if !adopt {
+        if !adopt_now {
             storage.invalidate_volume_mounts();
         }
         let mut ok = true;
         if generation != 0 {
-            match storage.ensure_mounted() {
+            match storage.ensure_mounted_with_devices(preopened, preopened_extra) {
                 Ok(()) if storage.dvm_storage_epoch == generation && storage.dvm_cache_proof == proof => {}
                 Ok(()) => {
                     // The mount landed on a newer provider than the proof this

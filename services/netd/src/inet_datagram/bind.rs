@@ -389,7 +389,7 @@ fn bind_cluster_loop<'a>(
             flow_key,
             local,
         } => {
-            let migrated = cluster.directory.with_write(|dir| {
+            let migrated = cluster.directory.with_write_for(token, |dir| {
                 // Insert route before locking the shard and roll back after
                 // dropping the shard guard if the stack is unavailable.
                 cluster.with_flow_route_and_shard(flow_key, target_shard, |target| {

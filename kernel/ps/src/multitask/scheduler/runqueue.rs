@@ -663,8 +663,10 @@ static RUN_QUEUES: [PerCpuRunQueue; MAX_TRACKED_CPUS] = const {
     }
     queues
 };
-static REMOTE_WAKE_MAILBOXES: [IrqLeaf<RemoteWakeMailbox, { LockClass::SchedulerMailbox as u8 }>;
-    MAX_TRACKED_CPUS] = [const { IrqLeaf::new(RemoteWakeMailbox::new()) }; MAX_TRACKED_CPUS];
+static REMOTE_WAKE_MAILBOXES: [CachePadded<
+    IrqLeaf<RemoteWakeMailbox, { LockClass::SchedulerMailbox as u8 }>,
+>; MAX_TRACKED_CPUS] =
+    [const { CachePadded::new(IrqLeaf::new(RemoteWakeMailbox::new())) }; MAX_TRACKED_CPUS];
 static MAILBOX_PENDING: [CachePadded<AtomicU64>; MAX_TRACKED_CPUS] =
     [const { CachePadded::new(AtomicU64::new(0)) }; MAX_TRACKED_CPUS];
 static MAILBOX_COUNTS: [CachePadded<AtomicUsize>; MAX_TRACKED_CPUS] =

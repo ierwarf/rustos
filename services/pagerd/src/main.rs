@@ -520,8 +520,33 @@ mod library_workers {
     static SHARED_PAGER: rustos_svc_runtime::static_storage::LockedCell<super::PagerState> =
         rustos_svc_runtime::static_storage::LockedCell::new(super::PagerState::new(0));
 
+    fn park_pager_lock(word: &core::sync::atomic::AtomicU32, expected: u32) {
+        // timing(park): bounded 1 s futex backstop matching `ParkMutex`.
+        let timeout = rustos_svc_runtime::syscall::KTimespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        // SAFETY: `word` is static process memory and `timeout` lives across `SYS_FUTEX`.
+        let status = unsafe {
+            rustos_svc_runtime::syscall::futex_wait_private_timeout(
+                word.as_ptr(),
+                expected,
+                &timeout,
+            )
+        };
+        if !matches!(status, 0 | -11 | -4 | -110) {
+            // timing(backoff): refused futex wait must not degenerate into a busy spin.
+            rustos_svc_runtime::syscall::sleep_millis(1);
+        }
+    }
+
+    fn wake_pager_lock(word: &core::sync::atomic::AtomicU32) {
+        // SAFETY: `word` is static process memory aligned for private futex wake.
+        let _ = unsafe { rustos_svc_runtime::syscall::futex_wake_private(word.as_ptr(), 1) };
+    }
+
     pub(super) fn init_shared(endpoint: u64, epoch: u64) {
-        PAGER_LOCK.with_lock(|| {
+        PAGER_LOCK.with_lock_parked(park_pager_lock, wake_pager_lock, || {
             // SAFETY: serialized by `PAGER_LOCK`.
             unsafe {
                 SHARED_PAGER.with_mut(|state| *state = super::PagerState::new(epoch));
@@ -531,7 +556,7 @@ mod library_workers {
     }
 
     pub(super) fn with_pager_state<R>(f: impl FnOnce(&mut super::PagerState) -> R) -> R {
-        PAGER_LOCK.with_lock(|| {
+        PAGER_LOCK.with_lock_parked(park_pager_lock, wake_pager_lock, || {
             // SAFETY: serialized by `PAGER_LOCK`.
             unsafe { SHARED_PAGER.with_mut(f) }
         })
@@ -1056,6 +1081,39 @@ mod library_workers {
         reply
     }
 
+    /// Cap concurrent cold VFS fault reads to at most half of the 4-worker pool
+    /// so control operations (`BACKING_OBJECT`/`RELEASE_OBJECT`/`PROTECT_OBJECT`)
+    /// and anonymous first-touch faults always retain dedicated worker capacity.
+    const COLD_VFS_MAX_CONCURRENT: usize = 2;
+    static COLD_VFS_IN_FLIGHT: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    struct ColdVfsPermit;
+
+    impl ColdVfsPermit {
+        fn try_acquire() -> Option<Self> {
+            let mut cur = COLD_VFS_IN_FLIGHT.load(Ordering::Acquire);
+            while cur < COLD_VFS_MAX_CONCURRENT {
+                match COLD_VFS_IN_FLIGHT.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(Self),
+                    Err(observed) => cur = observed,
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for ColdVfsPermit {
+        fn drop(&mut self) {
+            COLD_VFS_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        }
+    }
+
     fn file_source(r: rustos_user_abi::pager::PagerFaultRequestWire, run: u32, worker_slot: usize) -> Result<u64, i64> {
         use rustos_user_abi::syscall::{LibraryFaultReadWire, VFS_IPC_PATH_CAPACITY, IPC_SERVICE_VFSD};
         if rustos_svc_runtime::syscall::monotonic_nanos() >= r.deadline_ns {
@@ -1065,6 +1123,7 @@ mod library_workers {
         let mut plan = LibraryFaultReadWire { file: Default::default(), path_len: 0, path: [0; VFS_IPC_PATH_CAPACITY] };
         let hit = pager_rendezvous::library_fault_query(r.fault_token, &mut plan)?;
         if hit != 0 { return Ok(hit); }
+        let _cold_vfs_permit = ColdVfsPermit::try_acquire().ok_or(-16_i64)?;
         let path = core::str::from_utf8(plan.path.get(..plan.path_len as usize).ok_or(-22_i64)?).map_err(|_| -22_i64)?;
         let want = (plan.file.len.checked_sub(r.object_offset).ok_or(-22_i64)?).min(u64::from(run) * 4096) as usize;
         if want == 0 || !plan.file.allows_demand_map() { return Err(-22); }

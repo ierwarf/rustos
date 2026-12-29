@@ -398,6 +398,7 @@ const fn pointer_hash(ptr: usize) -> u64 {
     ((ptr >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) const fn home_slot(ptr: usize) -> usize {
     home_slot_from_hash(pointer_hash(ptr))
@@ -414,6 +415,7 @@ pub(super) const fn tracker_shard(ptr: usize) -> usize {
     tracker_shard_from_hash(pointer_hash(ptr))
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) const fn home_slot_from_hash(hash: u64) -> usize {
     ((hash << TRACKER_SHARD_BITS) >> (64 - ACTIVE_ALLOCATION_INDEX_BITS)) as usize

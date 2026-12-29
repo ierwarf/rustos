@@ -33,18 +33,23 @@
 //!   shrink-then-grow (the tail of the last chunk is zeroed on shrink).
 
 use alloc::boxed::Box;
+#[cfg(test)]
 use alloc::collections::btree_map::Entry;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+#[cfg(test)]
 use alloc::vec;
+#[cfg(test)]
 use alloc::vec::Vec;
 use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
 use crate::tmpfs_span;
 
+use storage_core::fs::{FsError, FsTimestamp};
+#[cfg(test)]
 use storage_core::fs::{
-    CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsError, FsMetadata, FsNodeKind,
-    FsOpenOptions, FsSharedBacking, FsStatFs, FsTimestamp, FsVolume,
+    CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsMetadata, FsNodeKind, FsOpenOptions,
+    FsSharedBacking, FsStatFs, FsVolume,
 };
 
 /// `statfs.f_type` of tmpfs (`TMPFS_MAGIC`).

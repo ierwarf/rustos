@@ -245,16 +245,43 @@ pub(in crate::user::sysops) fn queue_dead_context_with_ring(
     ctx_ring_slot: Option<u32>,
 ) {
     if context != 0 || lease_token != 0 || ctx_ring_slot.is_some() {
-        let mut queue = DEAD_CONTEXTS.lock();
-        queue.push(DeadRenderContext {
+        let item = DeadRenderContext {
             context,
             lease_token,
             devmgrd_epoch,
             faulted,
             ctx_ring_slot,
-        });
-        DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
-        drop(queue);
+        };
+        let mut spare: Vec<DeadRenderContext> = Vec::new();
+        let mut item = Some(item);
+        loop {
+            let needed = {
+                let mut queue = DEAD_CONTEXTS.lock();
+                if queue.len() == queue.capacity() {
+                    if spare.capacity() <= queue.len() {
+                        queue.len().saturating_mul(2).max(16)
+                    } else {
+                        spare.clear();
+                        spare.append(&mut queue);
+                        core::mem::swap(&mut spare, &mut queue);
+                        queue.push(item.take().expect("dead context item"));
+                        DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
+                        0
+                    }
+                } else {
+                    queue.push(item.take().expect("dead context item"));
+                    DEAD_CONTEXT_COUNT.store(queue.len(), Ordering::Release);
+                    0
+                }
+            };
+            if needed == 0 {
+                break;
+            }
+            if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+                break;
+            }
+        }
+        drop(spare);
         crate::multitask::kick_service_cleanup();
     }
 }

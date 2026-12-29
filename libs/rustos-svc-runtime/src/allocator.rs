@@ -261,9 +261,20 @@ impl ReclaimingAllocator {
     #[inline]
     unsafe fn lock(&self) -> *mut AllocatorState {
         self.lock.lock(LOCK_SPINS, |word| {
-            // SAFETY: `word` is the live process-private lock `AtomicU32`; the
-            // kernel only reads it, and spurious wakeups re-run the swap.
-            unsafe { syscall::futex_wait_private(word.as_ptr(), CONTENDED) };
+            // timing(park): bounded 1 s futex backstop matching `ParkMutex`.
+            let timeout = syscall::KTimespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            // SAFETY: `word` is the live process-private lock `AtomicU32` and
+            // `timeout` remains live across `SYS_FUTEX`; spurious wakeups re-run the swap.
+            let status = unsafe {
+                syscall::futex_wait_private_timeout(word.as_ptr(), CONTENDED, &timeout)
+            };
+            if !matches!(status, 0 | -11 | -4 | -110) {
+                // timing(backoff): refused futex wait must not degenerate into a busy spin.
+                syscall::sleep_millis(1);
+            }
         });
         self.state.get()
     }

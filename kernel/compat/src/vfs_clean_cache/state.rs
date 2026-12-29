@@ -181,9 +181,11 @@ impl CacheState {
         }
     }
 
-    pub(super) fn install_buckets(&mut self, mut new_buckets: Vec<u32>) {
+    /// Installs `new_buckets` and returns the displaced bucket table so the
+    /// caller drops the old heap buffer outside `CACHE.lock()`.
+    pub(super) fn install_buckets(&mut self, mut new_buckets: Vec<u32>) -> Option<Vec<u32>> {
         if !new_buckets.len().is_power_of_two() || new_buckets.len() <= self.buckets.len() {
-            return;
+            return Some(new_buckets);
         }
         let mut count = 0usize;
         for (idx, slot) in self.slots.iter().enumerate() {
@@ -192,8 +194,9 @@ impl CacheState {
                 count += 1;
             }
         }
-        self.buckets = new_buckets;
+        let old = core::mem::replace(&mut self.buckets, new_buckets);
         self.indexed_count = count;
+        (!old.is_empty()).then_some(old)
     }
 
     pub(super) fn alloc_write_seq(&mut self) -> u64 {
@@ -212,22 +215,18 @@ impl CacheState {
                 self.last_vfsd_epoch = vfsd_epoch;
                 self.bindings.clear();
                 self.tombstones.clear();
-                let resident_slots: Vec<u32> = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| (s.state == SlotState::Resident).then_some(i as u32))
-                    .collect();
-                for idx in resident_slots {
-                    self.detach_slot(idx, false);
+                for idx in 0..self.slots.len() {
+                    if self.slots[idx].state == SlotState::Resident {
+                        self.detach_slot(idx as u32, false);
+                    }
                 }
-                let dirty_keys: Vec<(u64, u64)> = self
-                    .dirty_index
-                    .keys()
-                    .map(|&(v, o, _)| (v, o))
-                    .collect();
-                self.files.retain(|key, meta| {
-                    if dirty_keys.binary_search(key).is_ok() {
+                let dirty_index = &self.dirty_index;
+                self.files.retain(|&(vol, obj), meta| {
+                    let has_dirty = dirty_index
+                        .range((vol, obj, 0)..=(vol, obj, u64::MAX))
+                        .next()
+                        .is_some();
+                    if has_dirty {
                         meta.vfsd_epoch = vfsd_epoch;
                         meta.writable_len = 0;
                         true

@@ -446,7 +446,10 @@ fn call(
         service, request, SERVICE_IPC_TIMEOUT_MS,
     );
     let _ = charge_phase(IpcCallPhase::FastAuthority, auth_mark);
-    if let Some(response) = try_fast_ipc_call_bytes::<IPC_REGISTER_BYTES>(
+    let admits_rendezvous =
+        service.is_none_or(|service_id| user_service_call_admits_rendezvous(service_id, request));
+    if admits_rendezvous
+        && let Some(response) = try_fast_ipc_call_bytes::<IPC_REGISTER_BYTES>(
         endpoint,
         identity.process_id(),
         task_id,

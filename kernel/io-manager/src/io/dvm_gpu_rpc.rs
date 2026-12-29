@@ -560,15 +560,32 @@ impl Inner {
                 if completion.status != 0
                     && RELEASE_ERROR_LOGS.fetch_add(1, Ordering::Relaxed) < 16
                 {
-                    nucleus_core::debug::write_debugcon_only_line(
-                        alloc::format!(
+                    // Format on the stack so `STATE` never invokes the kernel
+                    // heap allocator while held.
+                    struct StackBuf {
+                        buf: [u8; 96],
+                        len: usize,
+                    }
+                    impl core::fmt::Write for StackBuf {
+                        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                            let bytes = s.as_bytes();
+                            let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
+                            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                            self.len += take;
+                            Ok(())
+                        }
+                    }
+                    let mut out = StackBuf { buf: [0u8; 96], len: 0 };
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!(
                             "dvm-gpu-rpc: release op failed op={} status={} ticket={}",
                             completion.op,
                             completion.status,
                             completion.ticket
-                        )
-                        .as_bytes(),
+                        ),
                     );
+                    nucleus_core::debug::write_debugcon_only_line(&out.buf[..out.len]);
                 }
             } else {
                 self.dropped_completions += 1;
@@ -710,6 +727,34 @@ fn clear_waiter(index: usize) {
     }
     WAITERS[index].store(0, Ordering::Release);
     WAITERS_MASK.fetch_and(!(1u64 << index), Ordering::Release);
+}
+
+/// Deferred wake bitmask declared BEFORE `STATE.lock()` so LIFO drop order
+/// guarantees `STATE` is released before any scheduler `wake_task` runs.
+struct DeferredWakeBatch(u64);
+
+impl DeferredWakeBatch {
+    const fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn record(&mut self, index: usize) {
+        if index < 64 {
+            self.0 |= 1u64 << index;
+        }
+    }
+}
+
+impl Drop for DeferredWakeBatch {
+    fn drop(&mut self) {
+        let mut mask = self.0;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            wake_waiter(index);
+        }
+    }
 }
 
 fn wake_waiter(index: usize) {
@@ -1291,19 +1336,22 @@ pub(crate) fn flush_prime_releases() {
             break;
         };
         let mut requeue = false;
-        if let Some(mut guard) = STATE.try_lock()
-            && let Some(inner) = guard.as_mut()
-            && let Some(active_generation) = inner.generation()
         {
-            if inner.drain_completions(wake_waiter).is_err() {
-                requeue = true;
-            } else if active_generation == expected_generation
-                && !enqueue_prime_release_into(inner, expected_generation, export_id)
+            let mut wakes = DeferredWakeBatch::new();
+            if let Some(mut guard) = STATE.try_lock()
+                && let Some(inner) = guard.as_mut()
+                && let Some(active_generation) = inner.generation()
             {
+                if inner.drain_completions(|idx| wakes.record(idx)).is_err() {
+                    requeue = true;
+                } else if active_generation == expected_generation
+                    && !enqueue_prime_release_into(inner, expected_generation, export_id)
+                {
+                    requeue = true;
+                }
+            } else {
                 requeue = true;
             }
-        } else {
-            requeue = true;
         }
         if requeue {
             let mut queue = PENDING_PRIME_RELEASES.lock();
@@ -1436,10 +1484,13 @@ pub(crate) fn flush_pool_releases() {
     }
     // Always reclaim already-finished completions (including prior fire-and-
     // forget releases) even when no new release is queued.
-    if let Some(mut guard) = STATE.try_lock()
-        && let Some(inner) = guard.as_mut()
     {
-        let _ = inner.drain_completions(wake_waiter);
+        let mut wakes = DeferredWakeBatch::new();
+        if let Some(mut guard) = STATE.try_lock()
+            && let Some(inner) = guard.as_mut()
+        {
+            let _ = inner.drain_completions(|idx| wakes.record(idx));
+        }
     }
     for _ in 0..16 {
         let Some(release) = ({
@@ -1449,25 +1500,28 @@ pub(crate) fn flush_pool_releases() {
             item
         }) else { break };
         let mut requeue = false;
-        if let Some(mut guard) = STATE.try_lock()
-            && let Some(inner) = guard.as_mut()
         {
-            if inner.drain_completions(wake_waiter).is_err() {
-                requeue = true;
-            } else {
-                match (inner.generation(), release) {
-                    (Some(active), PoolRelease::Share { generation, .. }) if active == generation => {
-                        requeue = !enqueue_pool_release_into(inner, release);
+            let mut wakes = DeferredWakeBatch::new();
+            if let Some(mut guard) = STATE.try_lock()
+                && let Some(inner) = guard.as_mut()
+            {
+                if inner.drain_completions(|idx| wakes.record(idx)).is_err() {
+                    requeue = true;
+                } else {
+                    match (inner.generation(), release) {
+                        (Some(active), PoolRelease::Share { generation, .. }) if active == generation => {
+                            requeue = !enqueue_pool_release_into(inner, release);
+                        }
+                        (Some(active), PoolRelease::Generation { old_generation }) if active != old_generation => {
+                            requeue = !enqueue_pool_release_into(inner, release);
+                        }
+                        (None, PoolRelease::Generation { .. }) => requeue = true,
+                        _ => {}
                     }
-                    (Some(active), PoolRelease::Generation { old_generation }) if active != old_generation => {
-                        requeue = !enqueue_pool_release_into(inner, release);
-                    }
-                    (None, PoolRelease::Generation { .. }) => requeue = true,
-                    _ => {}
                 }
+            } else {
+                requeue = true;
             }
-        } else {
-            requeue = true;
         }
         if requeue {
             let mut queue = PENDING_POOL_RELEASES.lock();
@@ -1719,13 +1773,14 @@ fn submit_with_fill_policy<E>(
     // section to avoid a second lock acquisition.
     let (index, ticket, slot, active_generation, record, slot_ptr, published) = loop {
         {
+            let mut wakes = DeferredWakeBatch::new();
             let mut guard = STATE.lock();
             let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
             let active_generation = inner.generation().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
             if expected_generation != 0 && active_generation != expected_generation {
                 return Err(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable));
             }
-            inner.drain_completions(wake_waiter).map_err(GpuRpcClosureError::Rpc)?;
+            inner.drain_completions(|idx| wakes.record(idx)).map_err(GpuRpcClosureError::Rpc)?;
             if inner.ring_space()
                 && let Some(index) = inner.free_pending()
                 && (!needs_slot || inner.free_slots != 0)
@@ -1791,6 +1846,7 @@ fn submit_with_fill_policy<E>(
             return Err(GpuRpcClosureError::Rpc(GpuRpcError::Timeout));
         }
         sleep_slice(|| {
+            let mut wakes = DeferredWakeBatch::new();
             let mut guard = STATE.lock();
             let Some(inner) = guard.as_mut() else {
                 return true;
@@ -1798,7 +1854,7 @@ fn submit_with_fill_policy<E>(
             if expected_generation != 0 && inner.generation() != Some(expected_generation) {
                 return true;
             }
-            if inner.drain_completions(wake_waiter).is_err() {
+            if inner.drain_completions(|idx| wakes.record(idx)).is_err() {
                 return true;
             }
             inner.ring_space()
@@ -1818,12 +1874,13 @@ fn submit_with_fill_policy<E>(
         // Phase 2: re-check generation and ring space, then publish.
         loop {
             {
+                let mut wakes = DeferredWakeBatch::new();
                 let mut guard = STATE.lock();
                 let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
                 if inner.generation() != Some(active_generation) {
                     return Err(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable));
                 }
-                inner.drain_completions(wake_waiter).map_err(GpuRpcClosureError::Rpc)?;
+                inner.drain_completions(|idx| wakes.record(idx)).map_err(GpuRpcClosureError::Rpc)?;
                 if inner.ring_space() {
                     inner.pending[index].state = PendingState::Waiting;
                     inner.publish_request(&record);
@@ -1838,6 +1895,7 @@ fn submit_with_fill_policy<E>(
                 return Err(GpuRpcClosureError::Rpc(GpuRpcError::Timeout));
             }
             sleep_slice(|| {
+                let mut wakes = DeferredWakeBatch::new();
                 let mut guard = STATE.lock();
                 let Some(inner) = guard.as_mut() else {
                     return true;
@@ -1845,7 +1903,7 @@ fn submit_with_fill_policy<E>(
                 if inner.generation() != Some(active_generation) {
                     return true;
                 }
-                if inner.drain_completions(wake_waiter).is_err() {
+                if inner.drain_completions(|idx| wakes.record(idx)).is_err() {
                     return true;
                 }
                 inner.ring_space()
@@ -1890,6 +1948,7 @@ enum SettledReply {
 #[allow(clippy::too_many_arguments)]
 fn try_take_settled<E>(
     inner: &mut Inner,
+    wakes: &mut DeferredWakeBatch,
     index: usize,
     ticket: u64,
     slot: u32,
@@ -1898,7 +1957,7 @@ fn try_take_settled<E>(
     active_generation: u64,
     deadline: crate::arch::rtc::Deadline,
 ) -> Result<Option<SettledReply>, GpuRpcClosureError<E>> {
-    if let Err(error) = inner.drain_completions(wake_waiter) {
+    if let Err(error) = inner.drain_completions(|idx| wakes.record(idx)) {
         inner.abandon(index);
         clear_waiter(index);
         return Err(GpuRpcClosureError::Rpc(error));
@@ -1967,9 +2026,10 @@ pub(crate) fn wait_with_consume_for_generation<E>(
     let (mut last_prod, mut last_drain) = completion_poll_snapshot();
     // Fast path: check immediately once before polling or parking.
     let initial = {
+        let mut wakes = DeferredWakeBatch::new();
         let mut guard = STATE.lock();
         let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
-        try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
+        try_take_settled(inner, &mut wakes, index, ticket, slot, op, response_capacity, active_generation, deadline)?
     };
     let settled = if let Some(done) = initial {
         done
@@ -1986,20 +2046,22 @@ pub(crate) fn wait_with_consume_for_generation<E>(
             }
             spin_iter = spin_iter.wrapping_add(1);
             if completion_poll_changed(active_generation, last_prod, last_drain, spin_iter & 15 == 0)
-                && let Some(mut guard) = STATE.try_lock()
             {
-                let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
-                if let Some(done) =
-                    try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
-                {
-                    if spin_iter & 3 != 0 {
-                        now_ns = crate::arch::rtc::monotonic_nanos();
+                let mut wakes = DeferredWakeBatch::new();
+                if let Some(mut guard) = STATE.try_lock() {
+                    let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
+                    if let Some(done) =
+                        try_take_settled(inner, &mut wakes, index, ticket, slot, op, response_capacity, active_generation, deadline)?
+                    {
+                        if spin_iter & 3 != 0 {
+                            now_ns = crate::arch::rtc::monotonic_nanos();
+                        }
+                        RPC_POLL.record_hit(now_ns.saturating_sub(poll_start));
+                        polled = Some(done);
+                        break;
                     }
-                    RPC_POLL.record_hit(now_ns.saturating_sub(poll_start));
-                    polled = Some(done);
-                    break;
+                    (last_prod, last_drain) = completion_poll_snapshot();
                 }
-                (last_prod, last_drain) = completion_poll_snapshot();
             }
             if spin_iter & 3 == 0 {
                 now_ns = crate::arch::rtc::monotonic_nanos();
@@ -2014,10 +2076,11 @@ pub(crate) fn wait_with_consume_for_generation<E>(
                 core::cell::Cell::new(None);
             loop {
                 {
+                    let mut wakes = DeferredWakeBatch::new();
                     let mut guard = STATE.lock();
                     let inner = guard.as_mut().ok_or(GpuRpcClosureError::Rpc(GpuRpcError::Unavailable))?;
                     if let Some(done) =
-                        try_take_settled(inner, index, ticket, slot, op, response_capacity, active_generation, deadline)?
+                        try_take_settled(inner, &mut wakes, index, ticket, slot, op, response_capacity, active_generation, deadline)?
                     {
                         break done;
                     }
@@ -2028,10 +2091,11 @@ pub(crate) fn wait_with_consume_for_generation<E>(
                         result_cell.set(Some(done));
                         return true;
                     }
+                    let mut wakes = DeferredWakeBatch::new();
                     let mut guard = STATE.lock();
                     match guard.as_mut() {
                         Some(inner) => match try_take_settled(
-                            inner, index, ticket, slot, op, response_capacity, active_generation, deadline,
+                            inner, &mut wakes, index, ticket, slot, op, response_capacity, active_generation, deadline,
                         ) {
                             Ok(Some(done)) => {
                                 result_cell.set(Some(Ok(done)));
@@ -2082,9 +2146,10 @@ pub(crate) fn wait_with_consume_for_generation<E>(
 /// and a withdrawn provider are errors, not pending work. When `retire` is
 /// true, a signaled fence is retired atomically under the same lock.
 fn fence_status(expected_generation: u64, ticket: u64, retire: bool) -> Result<Option<i32>, GpuRpcError> {
+    let mut wakes = DeferredWakeBatch::new();
     let mut guard = STATE.lock();
     let inner = guard.as_mut().ok_or(GpuRpcError::Unavailable)?;
-    inner.drain_completions(wake_waiter)?;
+    inner.drain_completions(|idx| wakes.record(idx))?;
     let result = inner.fence_result(expected_generation, ticket)?;
     if retire && result.is_some() {
         inner.retire_fence(ticket);
@@ -2093,11 +2158,12 @@ fn fence_status(expected_generation: u64, ticket: u64, retire: bool) -> Result<O
 }
 
 fn try_fence_status(expected_generation: u64, ticket: u64, retire: bool) -> Option<Result<Option<i32>, GpuRpcError>> {
+    let mut wakes = DeferredWakeBatch::new();
     let mut guard = STATE.try_lock()?;
     let Some(inner) = guard.as_mut() else {
         return Some(Err(GpuRpcError::Unavailable));
     };
-    if let Err(err) = inner.drain_completions(wake_waiter) {
+    if let Err(err) = inner.drain_completions(|idx| wakes.record(idx)) {
         return Some(Err(err));
     }
     let result = match inner.fence_result(expected_generation, ticket) {

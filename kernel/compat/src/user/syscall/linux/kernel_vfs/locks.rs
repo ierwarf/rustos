@@ -62,6 +62,55 @@ struct FlockRecord {
 struct NodeLockState {
     posix_and_ofd: Vec<FileLockRecord>,
     flocks: Vec<FlockRecord>,
+    /// Tasks parked waiting for a conflicting lock on this node to release.
+    waiters: Vec<u64>,
+}
+
+fn wake_tasks(waiters: &[u64]) {
+    for &task_id in waiters {
+        let _ = multitask::wake_task(task_id);
+    }
+}
+
+fn drain_node_waiters(state: &mut NodeLockState, out: &mut [u64; 32]) -> usize {
+    let mut n = 0usize;
+    while n < out.len() {
+        let Some(task_id) = state.waiters.pop() else {
+            break;
+        };
+        out[n] = task_id;
+        n += 1;
+    }
+    n
+}
+
+fn wake_all_node_waiters(mount_id: u64, node_id: u64) {
+    let mut batch = [0_u64; 32];
+    loop {
+        let (count, retired) = {
+            let mut table = LOCK_TABLE.lock();
+            let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) else {
+                break;
+            };
+            let count = drain_node_waiters(state, &mut batch);
+            let retired = if state.posix_and_ofd.is_empty()
+                && state.flocks.is_empty()
+                && state.waiters.is_empty()
+            {
+                let old = table.nodes.remove(&(mount_id, node_id));
+                sync_active_nodes(&table);
+                old
+            } else {
+                None
+            };
+            (count, retired)
+        };
+        drop(retired);
+        if count == 0 {
+            break;
+        }
+        wake_tasks(&batch[..count]);
+    }
 }
 
 #[derive(Default)]
@@ -113,22 +162,38 @@ pub fn get_lock(
 }
 
 fn try_set_lock_once(mount_id: u64, node_id: u64, req: FileLockRecord) -> Result<(), i64> {
-    let mut table = LOCK_TABLE.lock();
     if req.lock_type == F_UNLCK {
-        if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
-            remove_owner_range(&mut state.posix_and_ofd, req.owner, req.start, req.end_inclusive);
-            if state.posix_and_ofd.is_empty() && state.flocks.is_empty() {
-                table.nodes.remove(&(mount_id, node_id));
-                sync_active_nodes(&table);
+        let (removed_any, retired) = {
+            let mut table = LOCK_TABLE.lock();
+            if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
+                let before = state.posix_and_ofd.len();
+                remove_owner_range(&mut state.posix_and_ofd, req.owner, req.start, req.end_inclusive);
+                let removed = state.posix_and_ofd.len() != before || before != 0;
+                let retired = if state.posix_and_ofd.is_empty()
+                    && state.flocks.is_empty()
+                    && state.waiters.is_empty()
+                {
+                    let old = table.nodes.remove(&(mount_id, node_id));
+                    sync_active_nodes(&table);
+                    old
+                } else {
+                    None
+                };
+                (removed, retired)
+            } else {
+                (false, None)
             }
+        };
+        drop(retired);
+        if removed_any {
+            wake_all_node_waiters(mount_id, node_id);
         }
         return Ok(());
     }
 
+    let mut table = LOCK_TABLE.lock();
     let state = table.nodes.entry((mount_id, node_id)).or_default();
     if let Some(blocker) = state.posix_and_ofd.iter().find(|r| r.conflicts(&req)) {
-        // Simple self-deadlock check is moot because same owner never conflicts;
-        // if another PID holds our wait or conflict persists, report EAGAIN to wait loop.
         let _ = blocker;
         sync_active_nodes(&table);
         return Err(LINUX_EAGAIN);
@@ -151,15 +216,72 @@ pub fn set_lock(
     }
     let _ = LINUX_EDEADLK;
     loop {
-        match try_set_lock_once(mount_id, node_id, req) {
-            Ok(()) => return Ok(()),
-            Err(LINUX_EAGAIN) => {
-                if super::super::support::current_wait_interrupted() {
-                    return Err(LINUX_EINTR);
+        if super::super::support::current_wait_interrupted() {
+            return Err(LINUX_EINTR);
+        }
+        #[cfg(test)]
+        {
+            match try_set_lock_once(mount_id, node_id, req) {
+                Ok(()) => return Ok(()),
+                Err(LINUX_EAGAIN) => {
+                    multitask::yield_now();
+                    continue;
                 }
-                multitask::yield_now();
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        }
+        #[cfg(not(test))]
+        {
+            let task = multitask::current_task_id().ok_or(LINUX_EINTR)?;
+            if !multitask::arm_block_current_task() {
+                return Err(LINUX_EINTR);
+            }
+            let acquired = {
+                let mut table = LOCK_TABLE.lock();
+                let state = table.nodes.entry((mount_id, node_id)).or_default();
+                if state.posix_and_ofd.iter().any(|r| r.conflicts(&req)) {
+                    if !state.waiters.contains(&task) {
+                        state.waiters.push(task);
+                    }
+                    sync_active_nodes(&table);
+                    false
+                } else {
+                    state.waiters.retain(|&id| id != task);
+                    remove_owner_range(&mut state.posix_and_ofd, req.owner, req.start, req.end_inclusive);
+                    state.posix_and_ofd.push(req);
+                    coalesce_owner_locks(&mut state.posix_and_ofd, req.owner);
+                    sync_active_nodes(&table);
+                    true
+                }
+            };
+            if acquired {
+                let _ = multitask::cancel_block_current_task();
+                return Ok(());
+            }
+            let res = multitask::commit_block_current_task_and_yield();
+            let retired = {
+                let mut table = LOCK_TABLE.lock();
+                if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
+                    state.waiters.retain(|&id| id != task);
+                    if state.posix_and_ofd.is_empty()
+                        && state.flocks.is_empty()
+                        && state.waiters.is_empty()
+                    {
+                        let old = table.nodes.remove(&(mount_id, node_id));
+                        sync_active_nodes(&table);
+                        old
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(retired);
+            if res.is_none() || super::super::support::current_wait_interrupted() {
+                let _ = multitask::cancel_block_current_task();
+                return Err(LINUX_EINTR);
+            }
         }
     }
 }
@@ -171,13 +293,30 @@ pub fn flock_op(mount_id: u64, node_id: u64, token: u64, operation: u32) -> Resu
         LOCK_SH => false,
         LOCK_EX => true,
         LOCK_UN => {
-            let mut table = LOCK_TABLE.lock();
-            if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
-                state.flocks.retain(|f| f.token != token);
-                if state.posix_and_ofd.is_empty() && state.flocks.is_empty() {
-                    table.nodes.remove(&(mount_id, node_id));
-                    sync_active_nodes(&table);
+            let (removed, retired) = {
+                let mut table = LOCK_TABLE.lock();
+                if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
+                    let before = state.flocks.len();
+                    state.flocks.retain(|f| f.token != token);
+                    let removed = state.flocks.len() != before;
+                    let retired = if state.posix_and_ofd.is_empty()
+                        && state.flocks.is_empty()
+                        && state.waiters.is_empty()
+                    {
+                        let old = table.nodes.remove(&(mount_id, node_id));
+                        sync_active_nodes(&table);
+                        old
+                    } else {
+                        None
+                    };
+                    (removed, retired)
+                } else {
+                    (false, None)
                 }
+            };
+            drop(retired);
+            if removed {
+                wake_all_node_waiters(mount_id, node_id);
             }
             return Ok(());
         }
@@ -185,7 +324,7 @@ pub fn flock_op(mount_id: u64, node_id: u64, token: u64, operation: u32) -> Resu
     };
 
     loop {
-        {
+        if nonblock {
             let mut table = LOCK_TABLE.lock();
             let state = table.nodes.entry((mount_id, node_id)).or_default();
             let conflict = state.flocks.iter().any(|f| {
@@ -201,14 +340,95 @@ pub fn flock_op(mount_id: u64, node_id: u64, token: u64, operation: u32) -> Resu
                 return Ok(());
             }
             sync_active_nodes(&table);
-        }
-        if nonblock {
             return Err(LINUX_EAGAIN);
         }
         if super::super::support::current_wait_interrupted() {
             return Err(LINUX_EINTR);
         }
-        multitask::yield_now();
+        #[cfg(test)]
+        {
+            let acquired = {
+                let mut table = LOCK_TABLE.lock();
+                let state = table.nodes.entry((mount_id, node_id)).or_default();
+                let conflict = state.flocks.iter().any(|f| {
+                    f.token != token && (exclusive || f.exclusive)
+                });
+                if !conflict {
+                    if let Some(existing) = state.flocks.iter_mut().find(|f| f.token == token) {
+                        existing.exclusive = exclusive;
+                    } else {
+                        state.flocks.push(FlockRecord { token, exclusive });
+                    }
+                    sync_active_nodes(&table);
+                    true
+                } else {
+                    sync_active_nodes(&table);
+                    false
+                }
+            };
+            if acquired {
+                return Ok(());
+            }
+            multitask::yield_now();
+        }
+        #[cfg(not(test))]
+        {
+            let task = multitask::current_task_id().ok_or(LINUX_EINTR)?;
+            if !multitask::arm_block_current_task() {
+                return Err(LINUX_EINTR);
+            }
+            let acquired = {
+                let mut table = LOCK_TABLE.lock();
+                let state = table.nodes.entry((mount_id, node_id)).or_default();
+                let conflict = state.flocks.iter().any(|f| {
+                    f.token != token && (exclusive || f.exclusive)
+                });
+                if conflict {
+                    if !state.waiters.contains(&task) {
+                        state.waiters.push(task);
+                    }
+                    sync_active_nodes(&table);
+                    false
+                } else {
+                    state.waiters.retain(|&id| id != task);
+                    if let Some(existing) = state.flocks.iter_mut().find(|f| f.token == token) {
+                        existing.exclusive = exclusive;
+                    } else {
+                        state.flocks.push(FlockRecord { token, exclusive });
+                    }
+                    sync_active_nodes(&table);
+                    true
+                }
+            };
+            if acquired {
+                let _ = multitask::cancel_block_current_task();
+                return Ok(());
+            }
+            let res = multitask::commit_block_current_task_and_yield();
+            let retired = {
+                let mut table = LOCK_TABLE.lock();
+                if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
+                    state.waiters.retain(|&id| id != task);
+                    if state.posix_and_ofd.is_empty()
+                        && state.flocks.is_empty()
+                        && state.waiters.is_empty()
+                    {
+                        let old = table.nodes.remove(&(mount_id, node_id));
+                        sync_active_nodes(&table);
+                        old
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(retired);
+            if res.is_none() || super::super::support::current_wait_interrupted() {
+                let _ = multitask::cancel_block_current_task();
+                return Err(LINUX_EINTR);
+            }
+        }
     }
 }
 
@@ -218,15 +438,32 @@ pub fn release_posix_locks_for_pid_node(pid: u64, mount_id: u64, node_id: u64) {
     if ACTIVE_LOCK_NODES.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut table = LOCK_TABLE.lock();
-    if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
-        state
-            .posix_and_ofd
-            .retain(|r| r.owner != LockOwner::Posix { pid });
-        if state.posix_and_ofd.is_empty() && state.flocks.is_empty() {
-            table.nodes.remove(&(mount_id, node_id));
-            sync_active_nodes(&table);
+    let (removed, retired) = {
+        let mut table = LOCK_TABLE.lock();
+        if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
+            let before = state.posix_and_ofd.len();
+            state
+                .posix_and_ofd
+                .retain(|r| r.owner != LockOwner::Posix { pid });
+            let removed = state.posix_and_ofd.len() != before;
+            let retired = if state.posix_and_ofd.is_empty()
+                && state.flocks.is_empty()
+                && state.waiters.is_empty()
+            {
+                let old = table.nodes.remove(&(mount_id, node_id));
+                sync_active_nodes(&table);
+                old
+            } else {
+                None
+            };
+            (removed, retired)
+        } else {
+            (false, None)
         }
+    };
+    drop(retired);
+    if removed {
+        wake_all_node_waiters(mount_id, node_id);
     }
 }
 
@@ -236,16 +473,34 @@ pub fn release_description_locks(token: u64, mount_id: u64, node_id: u64) {
     if ACTIVE_LOCK_NODES.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut table = LOCK_TABLE.lock();
-    if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
-        state
-            .posix_and_ofd
-            .retain(|r| r.owner != LockOwner::Ofd { token });
-        state.flocks.retain(|f| f.token != token);
-        if state.posix_and_ofd.is_empty() && state.flocks.is_empty() {
-            table.nodes.remove(&(mount_id, node_id));
-            sync_active_nodes(&table);
+    let (removed, retired) = {
+        let mut table = LOCK_TABLE.lock();
+        if let Some(state) = table.nodes.get_mut(&(mount_id, node_id)) {
+            let before_p = state.posix_and_ofd.len();
+            let before_f = state.flocks.len();
+            state
+                .posix_and_ofd
+                .retain(|r| r.owner != LockOwner::Ofd { token });
+            state.flocks.retain(|f| f.token != token);
+            let removed = state.posix_and_ofd.len() != before_p || state.flocks.len() != before_f;
+            let retired = if state.posix_and_ofd.is_empty()
+                && state.flocks.is_empty()
+                && state.waiters.is_empty()
+            {
+                let old = table.nodes.remove(&(mount_id, node_id));
+                sync_active_nodes(&table);
+                old
+            } else {
+                None
+            };
+            (removed, retired)
+        } else {
+            (false, None)
         }
+    };
+    drop(retired);
+    if removed {
+        wake_all_node_waiters(mount_id, node_id);
     }
 }
 

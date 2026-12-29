@@ -118,10 +118,10 @@ static SENDER_GEN: [CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS] =
 static PENDING: [CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS] =
     [const { CachePadded::new(AtomicU64::new(0)) }; MAX_SUPPORTED_CPUS];
 #[cfg(rustos_boot_image)]
-type Mailbox = [[AtomicU64; MAX_SUPPORTED_CPUS]; MAX_SUPPORTED_CPUS];
+type Mailbox = [[CachePadded<AtomicU64>; MAX_SUPPORTED_CPUS]; MAX_SUPPORTED_CPUS];
 #[cfg(rustos_boot_image)]
 const fn mailbox() -> Mailbox {
-    [const { [const { AtomicU64::new(0) }; MAX_SUPPORTED_CPUS] }; MAX_SUPPORTED_CPUS]
+    [const { [const { CachePadded::new(AtomicU64::new(0)) }; MAX_SUPPORTED_CPUS] }; MAX_SUPPORTED_CPUS]
 }
 /// `[sender][target]` request payload. A request is valid once its generation
 /// is published; the sender owns the slot until the target acknowledges it.
@@ -579,6 +579,7 @@ fn acquire_global() -> (Hold, bool) {
         );
         let restore_interrupts = interrupts::are_enabled();
         let mut deadline = super::clock::SpinDeadline::start();
+        let mut backoff = 1usize;
         let guard = loop {
             if restore_interrupts {
                 interrupts::disable();
@@ -593,7 +594,10 @@ fn acquire_global() -> (Hold, bool) {
             if deadline.elapsed_nanos() >= PROTOCOL_ACQUIRE_TIMEOUT_NS {
                 panic!("TLB invariant: protocol lock acquisition timed out");
             }
-            spin_loop();
+            for _ in 0..backoff {
+                spin_loop();
+            }
+            backoff = (backoff << 1).min(16);
         };
         // Only this CPU holds `GLOBAL_LOCK`, so `GLOBAL_GATE` is ours alone.
         // ORDERING: SeqCst store + fence precede scanning `SHARED_ACTIVE` in
@@ -651,6 +655,7 @@ fn acquire_kernel_reclaim() -> (Hold, bool) {
         );
         let restore_interrupts = interrupts::are_enabled();
         let mut deadline = super::clock::SpinDeadline::start();
+        let mut backoff = 1usize;
         let guard = loop {
             if restore_interrupts {
                 interrupts::disable();
@@ -667,7 +672,10 @@ fn acquire_kernel_reclaim() -> (Hold, bool) {
             if deadline.elapsed_nanos() >= PROTOCOL_ACQUIRE_TIMEOUT_NS {
                 panic!("TLB invariant: protocol lock acquisition timed out");
             }
-            spin_loop();
+            for _ in 0..backoff {
+                spin_loop();
+            }
+            backoff = (backoff << 1).min(16);
         };
         (
             Hold {

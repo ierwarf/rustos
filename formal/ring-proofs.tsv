@@ -33,7 +33,7 @@ rule	charge	pub const CHARGE_GROUPS: usize = 256;	pub const CHARGE_GROUPS: usize
 rule	charge	const MAX_DEPTH: usize = 9;	const MAX_DEPTH: usize = 3;
 rule	kmem_charge	pub struct SharedMeter(	#[cfg(any())] pub struct SharedMeter(
 rule	kmem_charge	impl SharedMeter {	#[cfg(any())] impl SharedMeter {
-rule	storage_gate	pub const SPINS_BEFORE_PARK: u32 = 4_096;	pub const SPINS_BEFORE_PARK: u32 = 2;
+rule	storage_gate	pub const SPINS_BEFORE_PARK: u32 = 64;	pub const SPINS_BEFORE_PARK: u32 = 2;
 # mirror <id> <file> <text>: text the crate copies by hand (a constant or a
 # type a registered file reaches through `super::`); the build fails if the
 # production file stops containing it.

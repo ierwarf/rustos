@@ -258,21 +258,28 @@ impl VirtgpuPrimeCapability {
     }
 
     fn snapshot_fences(&self, read: bool, write: bool) -> Vec<(bool, u64, SyncFileHandle)> {
-        let fences = self.inner.fences.lock();
-        let mut out = Vec::with_capacity(
-            if read { fences.read.len() } else { 0 } + if write { fences.write.len() } else { 0 },
-        );
-        if write {
-            for (seq, fence) in &fences.write {
-                out.push((false, *seq, fence.clone()));
+        let mut out = Vec::new();
+        loop {
+            let fences = self.inner.fences.lock();
+            let needed = if read { fences.read.len() } else { 0 }
+                + if write { fences.write.len() } else { 0 };
+            if out.capacity() < needed {
+                drop(fences);
+                out.reserve(needed - out.len());
+                continue;
             }
-        }
-        if read {
-            for (seq, fence) in &fences.read {
-                out.push((true, *seq, fence.clone()));
+            if write {
+                for (seq, fence) in &fences.write {
+                    out.push((false, *seq, fence.clone()));
+                }
             }
+            if read {
+                for (seq, fence) in &fences.read {
+                    out.push((true, *seq, fence.clone()));
+                }
+            }
+            return out;
         }
-        out
     }
 
     fn remove_seqs(&self, seqs: &[(bool, u64)]) {

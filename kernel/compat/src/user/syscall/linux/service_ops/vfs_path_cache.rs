@@ -10,6 +10,7 @@
 //! - **Shape:** 16 sharded, 16-set, 2-way associative table (512 entries);
 //!   each shard has its own leaf lock, never held across IPC or user copy.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
@@ -37,7 +38,7 @@ pub(crate) enum CachedReply {
         value: u64,
         bytes: [u8; INLINE_REPLY_BYTES],
     },
-    Heap(Vec<u8>),
+    Heap(Arc<[u8]>),
 }
 
 impl CachedReply {
@@ -71,7 +72,7 @@ impl CachedReply {
                 bytes,
             });
         }
-        Some(Self::Heap(response.payload.raw().to_vec()))
+        Some(Self::Heap(Arc::from(response.payload.raw())))
     }
 }
 
@@ -80,7 +81,7 @@ impl CachedReply {
 pub(crate) enum LookupHit {
     Errno(i32),
     Inline { len: u16, aux: u64, value: u64 },
-    Heap(Vec<u8>),
+    Heap(Arc<[u8]>),
 }
 
 /// Every request field a cacheable reply may depend on. Sender PID/TID,
@@ -264,7 +265,7 @@ pub(crate) fn lookup_into(
                     out[..n].copy_from_slice(&bytes[..n]);
                     LookupHit::Inline { len: n as u16, aux: *aux, value: *value }
                 }
-                CachedReply::Heap(raw) => LookupHit::Heap(raw.clone()),
+                CachedReply::Heap(raw) => LookupHit::Heap(Arc::clone(raw)),
             });
         }
     }
@@ -353,7 +354,7 @@ mod tests {
         req.path[..4].copy_from_slice(b"/big");
         req.path_len = 4;
         let borrowed = KeyRef::from_request(&req);
-        store(stamp(5), borrowed.to_vec(), CachedReply::Heap(alloc::vec![0; MAX_REPLY_BYTES + 1]));
+        store(stamp(5), borrowed.to_vec(), CachedReply::Heap(Arc::from(alloc::vec![0; MAX_REPLY_BYTES + 1])));
         let mut buf = [0_u8; INLINE_REPLY_BYTES];
         assert!(lookup_into(stamp(5), borrowed, &mut buf).is_none());
     }

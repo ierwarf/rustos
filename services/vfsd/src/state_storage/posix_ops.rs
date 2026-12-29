@@ -16,97 +16,45 @@
 //! - **Evidence:** `vfsd::tests`, `w13_vfsd_dirty_keys`, `fsync_decoupling_tests`,
 //!   and `executable_snapshot_marker_binds_source_and_mount_identity`.
 
-use super::super::state_checkpoint::VfsCheckpointMirror;
-use super::super::storage_owner;
 use super::super::{
-    block, call_rootd_charge_and_checkpoint_batch, checkpoint_handle_key, checkpoint_handle_record,
-    checkpoint_suboperation, clean_cache, close_fd, debug_line, devmgrd, duplicate_snapshot_fd,
-    early_system, format_kernel_proc_snapshot, insert_proc_snapshot, is_input_device_node,
-    online_cpu_mask, read_proc_snapshot_range, shared_frames, tmpfs_clock, volume_watch,
-    AttrTarget, DirEntry, ExecutableSnapshot, Metadata, RemoteHandle, RemoteKind,
-    RootdCheckpointTransport, VfsState, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR,
-    ELOOP, ENODEV, ENOENT, ENOEXEC, ENOMEM, ENOTDIR, ENXIO, EOPNOTSUPP, EOVERFLOW, EPERM, EROFS,
-    ESTALE, EXDEV, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES, O_DIRECTORY,
+    block, clean_cache, debug_line,
+    early_system, tmpfs_clock,
+    AttrTarget, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, EPERM, EROFS, EXDEV,
 };
 use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-use super::super::block::BootBlockDevice;
+use alloc::string::String;
 use core::str;
-use super::super::devmgrd::devmgrd_dir_entries;
-use rustos_svc_runtime::ipc;
-use rustos_user_abi::linux as linux_abi;
-use rustos_user_abi::syscall::{
-    VfsExecutableSnapshotRequest, VfsFileIdentityWire, VfsIpcRequest, VfsStatFsWire,
-    PRODUCT_MILESTONE_BOOTSTRAP_EXECUTABLE_SNAPSHOT_SEALED, SERVICE_CHECKPOINT_VALUE_CAPACITY,
-    VFS_EXECUTABLE_SNAPSHOT_ABI_VERSION, VFS_EXECUTABLE_SNAPSHOT_MAX_FILE_BYTES,
-    VFS_EXECUTABLE_SNAPSHOT_OP_OPEN, VFS_FILE_IDENTITY_FLAG_IMMUTABLE_VOLUME,
-    VFS_FILE_IDENTITY_FLAG_MUTABLE_VOLUME, VFS_IPC_OP_FCNTL, VFS_IPC_OP_INOTIFY_INIT,
-    VFS_IPC_OP_OPENAT, VFS_IPC_OP_PREAD64, VFS_IPC_PATH_CAPACITY,
-};
-use super::super::snapshot_output::ExecutableSnapshotOpen;
-use storage_core::fs::{FsCreateAttrs, FsNodeKind, FsOpenOptions, FsTimestamp};
-use super::super::storage_owner::{
-    lock_vfs_storage, next_executable_snapshot_request_id, ExecutableSnapshotAdmission,
-    ExecutableSnapshotPlan, ImmutableFatReadLease, ReadResolveEntry, VfsStorage,
-};
-use super::super::util::{encode_dirent_into, is_at_fdcwd, map_fat_error, normalize_absolute_path, path_inode};
-use vfsd::checkpoint_wire::copy_file_cache_range;
-use vfsd::mount_table::{
-    cache_key_for_mount, parent_rel_path, read_volume_file_to_vec, CacheKey, OpenNodeState,
-    SharedBlockDevice,
-};
-use vfsd::{
-    cacheable_metadata_errno, executable_snapshot_marker, executable_snapshot_resolution_base,
-    should_materialize_file_cache, ExecutableSnapshotBacking, FILE_BYTES_CACHE_BUDGET_BYTES,
-    VFSD_OPEN_CHECKPOINT_VERSION, VFSD_OPEN_MUTATION_OPEN,
-};
+use rustos_user_abi::syscall::VfsStatFsWire;
+use storage_core::fs::{FsCreateAttrs, FsOpenOptions, FsTimestamp};
+use super::super::storage_owner::{lock_vfs_storage, VfsStorage};
 
-use rustos_user_abi::syscall::{
-    ProductExecutableSnapshotEvidence, VFS_EXECUTABLE_SNAPSHOT_DIRFD_ROOT,
-    VFS_PREAD_HINT_SEQUENTIAL,
-};
-use vfsd::read_ahead::ReadAheadWindow;
 
 
 use super::{
-    check_metadata_permission, check_owner, check_parent, check_rename_permissions,
-    check_sticky_victim, credentials, dirty_drain_might_have_pages, has_pending_orphan_reclaims,
-    next_pending_orphan_reclaim_wait_ms, on_admitted_data_drive, open_metadata_errno_is_routine,
-    parent_for_permission, path_metadata, reclaim_diag_due, record_dirty_drain_verified,
-    shared_path_files_has_key, sync_pending_orphan_reclaim_atomics, with_active_shared_path_files,
-    writable_parent, OpenInotifyContext, OpenMountResult, OpenRenameRetarget, OpenResult,
-    PendingOrphanReclaimItem, RenameOutcome, UnlinkOutcome, DATA_FAT_MOUNTED,
-    NON_MAPPED_WRITE_SEQ, PENDING_ORPHAN_RECLAIMS_COUNT, PENDING_ORPHAN_RECLAIMS_NEXT_DUE_NS,
-    RECLAIM_DIAG_COUNT, SHARED_BACKING_CACHE_CLONE_MAX_BYTES, SHARED_PATH_FILES, SHARED_PATH_FILES_ACTIVE, UNPIN_DIAG_COUNT,
-};
-use super::mount_open_close::{finish_pending_orphan_reclaim_unlocked, service_pending_orphan_reclaims};
-use super::metadata_dir::{visit_directory_entries, virtual_dir_entries};
-use super::read_plan::{
-    execute_pread_plan_once, plan_open_path_read, plan_pread_offload_target, read_open_path_unlocked,
-    sys_virtual_file_bytes_unlocked, try_stateless_proc_virtual_file_bytes,
-    try_stateless_proc_virtual_file_len, PreadPlan,
+    with_active_shared_path_files,
+    NON_MAPPED_WRITE_SEQ, SHARED_BACKING_CACHE_CLONE_MAX_BYTES, SHARED_PATH_FILES, SHARED_PATH_FILES_ACTIVE,
 };
 use super::shared_backing::{
-    drain_dirty_all_unlocked, drain_dirty_all_with_gate_held, flush_dirty_batch_unlocked,
-    flush_shared_entry_data_for_key, flush_shared_entry_for_key, map_range_error,
-    shared_backing_path_unlocked, sync_shared_backing_by_object_unlocked, DirtyWriteMapDelta,
     SharedBackingCommit, SharedBackingPlan, SharedBackingPopulatePlan,
 };
 
 impl VfsStorage {
-    pub(crate) fn statfs_path(&mut self, abs_path: &str) -> Result<VfsStatFsWire, i32> {
-        if self.is_virtual_path(abs_path) {
-            return Ok(VfsStatFsWire {
-                f_type: 0x0102_1994,
-                f_bsize: 4096,
-                f_namelen: 255,
-                f_frsize: 4096,
-                ..VfsStatFsWire::default()
-            });
-        }
-        let (mid, _rel, _key, _pk, _caps, is_immutable, volume, _rms) =
-            self.resolve_mount(abs_path)?;
+    pub(crate) fn statfs_path_unlocked(abs_path: &str) -> Result<VfsStatFsWire, i32> {
+        let (mid, is_immutable, volume) = {
+            let mut storage = lock_vfs_storage();
+            if storage.is_virtual_path(abs_path) {
+                return Ok(VfsStatFsWire {
+                    f_type: 0x0102_1994,
+                    f_bsize: 4096,
+                    f_namelen: 255,
+                    f_frsize: 4096,
+                    ..VfsStatFsWire::default()
+                });
+            }
+            let (mid, _rel, _key, _pk, _caps, is_immutable, volume, _rms) =
+                storage.resolve_mount(abs_path)?;
+            (mid, is_immutable, volume)
+        };
         let st = volume.statfs().map_err(vfsd::map_fs_error)?;
         Ok(VfsStatFsWire {
             f_type: st.fs_type_magic as i64,
@@ -124,31 +72,14 @@ impl VfsStorage {
         })
     }
 
-    pub(crate) fn symlink_path(&mut self, target: &str, link_abs: &str, attrs: FsCreateAttrs) -> i32 {
-        if self.is_virtual_path(link_abs) {
-            return EROFS;
-        }
-        let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
-            match self.resolve_mount(link_abs) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-        if caps.read_only {
-            return EROFS;
-        }
-        match volume.symlink_with(target, &rel_path, attrs) {
-            Ok(()) => {
-                self.invalidate_path_caches(&key, parent_key.as_ref());
-                0
-            }
-            Err(err) => vfsd::map_fs_error(err),
-        }
-    }
-
-    pub(crate) fn readlink_path(&mut self, abs_path: &str) -> Result<String, i32> {
-        let (_mid, rel_path, _key, _pk, caps, _imm, volume, _rms) = self.resolve_mount(abs_path)?;
-        if !caps.supports_symlinks {
-            // Existing non-link nodes are EINVAL, missing ones ENOENT.
+    pub(crate) fn readlink_path_unlocked(abs_path: &str) -> Result<String, i32> {
+        let (rel_path, supports_symlinks, volume) = {
+            let mut storage = lock_vfs_storage();
+            let (_mid, rel_path, _key, _pk, caps, _imm, volume, _rms) =
+                storage.resolve_mount(abs_path)?;
+            (rel_path, caps.supports_symlinks, volume)
+        };
+        if !supports_symlinks {
             return Err(match volume.metadata(&rel_path) {
                 Ok(_) => EINVAL,
                 Err(err) => vfsd::map_fs_error(err),
@@ -157,27 +88,77 @@ impl VfsStorage {
         volume.readlink(&rel_path).map_err(vfsd::map_fs_error)
     }
 
-    pub(crate) fn mknod_path(
-        &mut self,
+    pub(crate) fn symlink_path_unlocked(
+        target: &str,
+        link_abs: &str,
+        attrs: FsCreateAttrs,
+        request: &rustos_user_abi::syscall::VfsIpcRequest,
+    ) -> i32 {
+        let plan = {
+            let mut storage = lock_vfs_storage();
+            if let Err(errno) = super::check_parent(&mut storage, link_abs, request, false) {
+                return errno;
+            }
+            if storage.is_virtual_path(link_abs) {
+                return EROFS;
+            }
+            let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
+                match storage.resolve_mount(link_abs) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+            if caps.read_only {
+                return EROFS;
+            }
+            let mount_generation = storage.mount_generation;
+            storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+            storage.invalidate_path_caches(&key, parent_key.as_ref());
+            (mount_generation, rel_path, key, parent_key, volume)
+        };
+        let (mount_generation, rel_path, key, parent_key, volume) = plan;
+        match volume.symlink_with(target, &rel_path, attrs) {
+            Ok(()) => {
+                let mut storage = lock_vfs_storage();
+                if storage.mount_generation == mount_generation {
+                    storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                    storage.invalidate_path_caches(&key, parent_key.as_ref());
+                }
+                0
+            }
+            Err(err) => vfsd::map_fs_error(err),
+        }
+    }
+
+    pub(crate) fn mknod_path_unlocked(
         abs_path: &str,
         mode: u64,
         attrs: FsCreateAttrs,
+        request: &rustos_user_abi::syscall::VfsIpcRequest,
     ) -> Result<Option<(u64, u64)>, i32> {
         use rustos_user_abi::syscall::{vfs_mknod_kind, VfsMknodKind};
         let kind = vfs_mknod_kind(mode).ok_or(EINVAL)?;
         if kind == VfsMknodKind::Device {
             return Err(EPERM);
         }
-        if self.is_virtual_path(abs_path) {
-            return Err(EROFS);
-        }
-        let (mount, rel_path, key, parent_key, caps, _imm, volume, _rms) =
-            self.resolve_mount(abs_path)?;
-        if caps.read_only {
-            return Err(EROFS);
-        }
+        let (mount_generation, mount, rel_path, key, parent_key, volume) = {
+            let mut storage = lock_vfs_storage();
+            super::check_parent(&mut storage, abs_path, request, false)?;
+            if storage.is_virtual_path(abs_path) {
+                return Err(EROFS);
+            }
+            let (mount, rel_path, key, parent_key, caps, _imm, volume, _rms) =
+                storage.resolve_mount(abs_path)?;
+            if caps.read_only {
+                return Err(EROFS);
+            }
+            let mount_generation = storage.mount_generation;
+            storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+            storage.invalidate_path_caches(&key, parent_key.as_ref());
+            (mount_generation, mount, rel_path, key, parent_key, volume)
+        };
         let result = match kind {
-            VfsMknodKind::Socket => volume.mknod_socket(&rel_path, attrs)
+            VfsMknodKind::Socket => volume
+                .mknod_socket(&rel_path, attrs)
                 .map(|node| Some((mount, node))),
             VfsMknodKind::Fifo => volume.mknod_fifo(&rel_path, attrs).map(|_| None),
             VfsMknodKind::Regular => volume
@@ -194,25 +175,40 @@ impl VfsStorage {
             VfsMknodKind::Device => unreachable!(),
         };
         let socket = result.map_err(vfsd::map_fs_error)?;
-        self.invalidate_path_caches(&key, parent_key.as_ref());
+        let mut storage = lock_vfs_storage();
+        if storage.mount_generation == mount_generation {
+            storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+            storage.invalidate_path_caches(&key, parent_key.as_ref());
+        }
         Ok(socket)
     }
 
-    pub(crate) fn chmod_path(&mut self, abs_path: &str, mode: u32) -> i32 {
-        if self.is_virtual_path(abs_path) {
-            return EROFS;
-        }
-        let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
-            match self.resolve_mount(abs_path) {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-        if caps.read_only {
-            return EROFS;
-        }
+    pub(crate) fn chmod_path_unlocked(abs_path: &str, mode: u32) -> i32 {
+        let (mount_generation, rel_path, key, parent_key, volume) = {
+            let mut storage = lock_vfs_storage();
+            if storage.is_virtual_path(abs_path) {
+                return EROFS;
+            }
+            let (_mid, rel_path, key, parent_key, caps, _imm, volume, _rms) =
+                match storage.resolve_mount(abs_path) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+            if caps.read_only {
+                return EROFS;
+            }
+            let mount_generation = storage.mount_generation;
+            storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+            storage.invalidate_path_caches(&key, parent_key.as_ref());
+            (mount_generation, rel_path, key, parent_key, volume)
+        };
         match volume.chmod(&rel_path, mode) {
             Ok(()) => {
-                self.invalidate_path_caches(&key, parent_key.as_ref());
+                let mut storage = lock_vfs_storage();
+                if storage.mount_generation == mount_generation {
+                    storage.cache_generation = storage.cache_generation.wrapping_add(1).max(1);
+                    storage.invalidate_path_caches(&key, parent_key.as_ref());
+                }
                 0
             }
             Err(err) => vfsd::map_fs_error(err),

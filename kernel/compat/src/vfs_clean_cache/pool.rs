@@ -252,9 +252,12 @@ pub(super) fn ensure_pool_frames(
                     return true;
                 }
                 new_buckets.resize(new_len, EMPTY_BUCKET);
-                let mut cache = CACHE.lock();
-                cache.sync_epoch(vfsd_epoch);
-                cache.install_buckets(new_buckets);
+                let old_buckets = {
+                    let mut cache = CACHE.lock();
+                    cache.sync_epoch(vfsd_epoch);
+                    cache.install_buckets(new_buckets)
+                };
+                drop(old_buckets);
             }
             Step::AllocFrames(need_alloc) => {
                 let mut batch = Vec::new();

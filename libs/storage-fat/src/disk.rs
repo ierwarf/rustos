@@ -9,7 +9,7 @@ use core::cmp::min;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use fatfs::{IoBase, Read, Seek, SeekFrom, Write};
-use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError, WriteBatchError};
+use storage_core::{BlockDevice, BlockWrite, IoResult, StorageError};
 
 use crate::{
     dirty_cache, file_pages, map_registry, read_map, BarrierFn, CachedDirIndex, FnPark, ParkGuard,

@@ -1054,11 +1054,40 @@ pub(in crate::user::syscall::windows) fn current_win32_pid() -> u64 {
 
 pub(super) fn set_delete_on_close_fd(fd: u64, delete: bool) {
     let pid = current_win32_pid();
-    let mut guard = DELETE_ON_CLOSE_FDS.lock();
-    guard.retain(|&(p, f)| !(p == pid && f == fd));
-    if delete {
-        guard.push((pid, fd));
+    if !delete {
+        DELETE_ON_CLOSE_FDS
+            .lock()
+            .retain(|&(p, f)| !(p == pid && f == fd));
+        return;
     }
+    let mut spare: Vec<(u64, u64)> = Vec::new();
+    loop {
+        let needed = {
+            let mut guard = DELETE_ON_CLOSE_FDS.lock();
+            guard.retain(|&(p, f)| !(p == pid && f == fd));
+            if guard.len() == guard.capacity() {
+                if spare.capacity() <= guard.len() {
+                    guard.len().saturating_mul(2).max(16)
+                } else {
+                    spare.clear();
+                    spare.extend_from_slice(guard.as_slice());
+                    core::mem::swap(&mut spare, &mut guard);
+                    guard.push((pid, fd));
+                    0
+                }
+            } else {
+                guard.push((pid, fd));
+                0
+            }
+        };
+        if needed == 0 {
+            break;
+        }
+        if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+            break;
+        }
+    }
+    drop(spare);
 }
 
 // Win32 byte-range lock table lives in Ring 3 `syscalld::win32_compat`.

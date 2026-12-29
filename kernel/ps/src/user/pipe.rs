@@ -316,8 +316,9 @@ pub struct PipeShared {
 impl Drop for PipeShared {
     fn drop(&mut self) {
         // Free all PipePages (and refund their page charges) before releasing
-        // the job charge-group slot hold.
-        self.state.lock().pages.clear();
+        // the job charge-group slot hold. Exclusive `&mut self` needs no raw
+        // spinlock, keeping deallocation outside `LocalFdObject`.
+        self.state.get_mut().pages.clear();
         if let Some(group) = self.charge_group {
             charge::release(group);
         }

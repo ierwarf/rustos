@@ -1,17 +1,24 @@
 use alloc::string::{String, ToString};
+#[cfg(test)]
 use alloc::vec::Vec;
+#[cfg(test)]
 use core::cmp::min;
 
-use fatfs::{Date, DateTime, FileAttributes, Read, Seek, SeekFrom, Time, Write};
+use fatfs::{Date, DateTime, FileAttributes, Read, Time};
+#[cfg(test)]
+use fatfs::{Seek, SeekFrom, Write};
+use storage_core::fs::{dos_attrs, FsError, FsMetadata, FsNodeKind, FsTimestamp};
+#[cfg(test)]
 use storage_core::fs::{
-    dos_attrs, CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsError, FsMetadata,
-    FsNodeKind, FsOpenOptions, FsStatFs, FsTimestamp, FsVolume,
+    CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsOpenOptions, FsStatFs, FsVolume,
 };
 use storage_core::{BlockDevice, StorageError};
 
+use crate::FatError;
+#[cfg(test)]
 use crate::{
-    check_dir_walk, normalize_fat_path_cow, split_parent_child,
-    FatError, FatFs, FatVolume, InnerDir, FILE_READ_CHUNK_CAP,
+    check_dir_walk, normalize_fat_path_cow, split_parent_child, FatFs, FatVolume, InnerDir,
+    FILE_READ_CHUNK_CAP,
 };
 
 pub(super) const MSDOS_SUPER_MAGIC: u64 = 0x4d44;

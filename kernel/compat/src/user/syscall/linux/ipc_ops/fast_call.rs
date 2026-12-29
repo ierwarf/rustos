@@ -195,11 +195,12 @@ fn try_fast_ipc_call(
     };
     let _ = charge_phase(IpcCallPhase::CopyRequest, copy_mark);
     let request = bytes.as_slice();
-    // A detached library read is completed by a VFS worker, not by
-    // its receive thread. Never publish it as a task-owned rendezvous.
+    // Never publish a request to a service that detaches replies to worker
+    // threads (`LINUX_SYSCALLD`, `NETD`, `DEVMGRD`, `SESSIOND`, or detachable
+    // `VFSD` ops such as `FSYNC`/`PREAD64`/detached library reads) as a
+    // receiver-task-pinned fast rendezvous frame.
     let detached = authorized_service_id
-        .and_then(|service| vfs_detached_library_deadline_ns(service, request))
-        .is_some();
+        .is_some_and(|service| !user_service_call_admits_rendezvous(service, request));
     let deadline = service_reply_deadline_for_authorized_service(
         authorized_service_id, request, timeout_ms,
     ).min(call_deadline);

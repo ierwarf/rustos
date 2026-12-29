@@ -14,6 +14,7 @@
 //!   instance are strictly bounded; queue overflow emits `IN_Q_OVERFLOW`.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -55,15 +56,20 @@ struct QueuedEvent {
     wd: i32,
     mask: u32,
     cookie: u32,
-    name: Vec<u8>,
+    name: Option<Arc<[u8]>>,
 }
 
 impl QueuedEvent {
+    fn name_bytes(&self) -> &[u8] {
+        self.name.as_deref().unwrap_or(&[])
+    }
+
     fn padded_name_len(&self) -> usize {
-        if self.name.is_empty() {
+        let len = self.name_bytes().len();
+        if len == 0 {
             0
         } else {
-            (self.name.len() + 1).div_ceil(EVENT_ALIGN) * EVENT_ALIGN
+            (len + 1).div_ceil(EVENT_ALIGN) * EVENT_ALIGN
         }
     }
 
@@ -73,6 +79,7 @@ impl QueuedEvent {
 
     fn write_to(&self, out: &mut [u8]) -> usize {
         let padded = self.padded_name_len();
+        let name = self.name_bytes();
         let header = linux_abi::LinuxInotifyEventHeader {
             wd: self.wd,
             mask: self.mask,
@@ -86,8 +93,8 @@ impl QueuedEvent {
         out[12..16].copy_from_slice(&header.len.to_ne_bytes());
         debug_assert_eq!(hbytes, 16);
         if padded != 0 {
-            out[16..16 + self.name.len()].copy_from_slice(&self.name);
-            out[16 + self.name.len()..16 + padded].fill(0);
+            out[16..16 + name.len()].copy_from_slice(name);
+            out[16 + name.len()..16 + padded].fill(0);
         }
         hbytes + padded
     }
@@ -133,17 +140,34 @@ impl Instance {
         }
     }
 
-    fn enqueue(&mut self, wd: i32, mask: u32, cookie: u32, name: &[u8]) {
+    fn enqueue(
+        &mut self,
+        wd: i32,
+        mask: u32,
+        cookie: u32,
+        name: Option<Arc<[u8]>>,
+        evicted: &mut Vec<QueuedEvent>,
+    ) {
         self.bump_gen();
         if self.events.len() >= MAX_QUEUED_EVENTS {
             if !self.overflowed {
                 self.overflowed = true;
-                let _ = self.events.pop_back();
+                if let Some(old) = self.events.pop_back() {
+                    evicted.push(old);
+                }
                 self.events.push_back(QueuedEvent {
                     wd: -1,
                     mask: linux_abi::IN_Q_OVERFLOW,
                     cookie: 0,
-                    name: Vec::new(),
+                    name: None,
+                });
+            }
+            if let Some(unused) = name {
+                evicted.push(QueuedEvent {
+                    wd,
+                    mask,
+                    cookie,
+                    name: Some(unused),
                 });
             }
             return;
@@ -152,7 +176,7 @@ impl Instance {
             wd,
             mask,
             cookie,
-            name: name.to_vec(),
+            name,
         });
     }
 }
@@ -262,7 +286,8 @@ pub fn add_watch(
 
 pub fn rm_watch(epoch: u64, remote_id: u64, wd: i32) -> Result<(), i64> {
     let key = InstanceKey { epoch, remote_id };
-    let mut to_wake = Vec::new();
+    let mut to_wake = Vec::with_capacity(8);
+    let mut evicted = Vec::with_capacity(2);
     {
         let mut guard = TABLE.lock();
         let Some(table) = guard.as_mut() else {
@@ -276,10 +301,11 @@ pub fn rm_watch(epoch: u64, remote_id: u64, wd: i32) -> Result<(), i64> {
         };
         inst.watches.swap_remove(idx);
         WATCH_COUNT.fetch_sub(1, Ordering::AcqRel);
-        inst.enqueue(wd, linux_abi::IN_IGNORED, 0, &[]);
+        inst.enqueue(wd, linux_abi::IN_IGNORED, 0, None, &mut evicted);
         inst.take_waiters(&mut to_wake);
         EVENT_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
+    drop(evicted);
     wake_tasks(&to_wake);
     Ok(())
 }
@@ -298,7 +324,9 @@ pub fn emit_dir_event(
     if !has_watches() {
         return;
     }
-    let mut to_wake = Vec::new();
+    let shared_name: Option<Arc<[u8]>> = (!name.is_empty()).then(|| Arc::from(name.as_bytes()));
+    let mut to_wake = Vec::with_capacity(16);
+    let mut evicted = Vec::with_capacity(8);
     let mut any_enqueued = false;
     {
         let mut guard = TABLE.lock();
@@ -326,7 +354,13 @@ pub fn emit_dir_event(
                 }
                 let mut drop_watch = false;
                 if w_ino == parent_ino && (w_mask & event_mask) != 0 {
-                    inst.enqueue(wd, event_mask | isdir_flag, cookie, name.as_bytes());
+                    inst.enqueue(
+                        wd,
+                        event_mask | isdir_flag,
+                        cookie,
+                        shared_name.clone(),
+                        &mut evicted,
+                    );
                     inst_changed = true;
                     if (w_mask & linux_abi::IN_ONESHOT) != 0 {
                         drop_watch = true;
@@ -334,7 +368,7 @@ pub fn emit_dir_event(
                 } else if child_ino != 0 && w_ino == child_ino {
                     let self_hit = (w_mask & self_mask) != 0;
                     if self_hit {
-                        inst.enqueue(wd, self_mask | isdir_flag, cookie, &[]);
+                        inst.enqueue(wd, self_mask | isdir_flag, cookie, None, &mut evicted);
                         inst_changed = true;
                         if (w_mask & linux_abi::IN_ONESHOT) != 0 {
                             drop_watch = true;
@@ -347,7 +381,7 @@ pub fn emit_dir_event(
                 if drop_watch {
                     inst.watches.swap_remove(idx);
                     removed_total += 1;
-                    inst.enqueue(wd, linux_abi::IN_IGNORED, 0, &[]);
+                    inst.enqueue(wd, linux_abi::IN_IGNORED, 0, None, &mut evicted);
                     inst_changed = true;
                 } else {
                     idx += 1;
@@ -365,6 +399,8 @@ pub fn emit_dir_event(
             EVENT_EPOCH.fetch_add(1, Ordering::SeqCst);
         }
     }
+    drop(evicted);
+    drop(shared_name);
     if !to_wake.is_empty() {
         wake_tasks(&to_wake);
     }
@@ -411,23 +447,27 @@ impl WaiterGuard {
         if !has_instances() || epoch == 0 || task_id == 0 {
             return Self::empty();
         }
-        let mut arms = Vec::new();
-        let mut guard = TABLE.lock();
-        let Some(table) = guard.as_mut() else {
+        let ids: Vec<u64> = remote_ids.into_iter().filter(|&id| id != 0).collect();
+        if ids.is_empty() {
             return Self::empty();
-        };
-        for remote_id in remote_ids {
-            if remote_id == 0 {
-                continue;
+        }
+        let mut arms = Vec::with_capacity(ids.len());
+        {
+            let mut guard = TABLE.lock();
+            if let Some(table) = guard.as_mut() {
+                for remote_id in ids {
+                    let key = InstanceKey { epoch, remote_id };
+                    let Some(inst) = table.instances.get_mut(&key) else {
+                        continue;
+                    };
+                    if !inst.waiters.contains(&task_id)
+                        && inst.waiters.len() < MAX_WAITERS_PER_INSTANCE
+                    {
+                        inst.waiters.push(task_id);
+                    }
+                    arms.push((epoch, remote_id, inst.event_gen));
+                }
             }
-            let key = InstanceKey { epoch, remote_id };
-            let Some(inst) = table.instances.get_mut(&key) else {
-                continue;
-            };
-            if !inst.waiters.contains(&task_id) && inst.waiters.len() < MAX_WAITERS_PER_INSTANCE {
-                inst.waiters.push(task_id);
-            }
-            arms.push((epoch, remote_id, inst.event_gen));
         }
         if arms.is_empty() {
             Self::empty()
@@ -482,48 +522,61 @@ pub fn drain_events(epoch: u64, remote_id: u64, out: &mut [u8]) -> Result<Option
         return Ok(None);
     }
     let key = InstanceKey { epoch, remote_id };
-    let mut guard = TABLE.lock();
-    let Some(table) = guard.as_mut() else {
-        return Ok(None);
-    };
-    let Some(inst) = table.instances.get_mut(&key) else {
-        return Ok(None);
-    };
-    let Some(first) = inst.events.front() else {
-        let removed = if inst.watches.is_empty() {
-            let inst = table.instances.remove(&key);
-            INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
-            inst
+    let mut drained_names: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(16);
+    let mut removed_inst = None;
+    let res = {
+        let mut guard = TABLE.lock();
+        let Some(table) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(inst) = table.instances.get_mut(&key) else {
+            return Ok(None);
+        };
+        let Some(first) = inst.events.front() else {
+            if inst.watches.is_empty() {
+                removed_inst = table.instances.remove(&key);
+                INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+            drop(guard);
+            drop(removed_inst);
+            return Ok(None);
+        };
+        let first_len = first.wire_len();
+        if out.len() < first_len {
+            Err(LINUX_EINVAL)
         } else {
-            None
-        };
-        drop(guard);
-        drop(removed);
-        return Ok(None);
+            let mut written = 0usize;
+            while let Some(front) = inst.events.front() {
+                let len = front.wire_len();
+                if written + len > out.len() {
+                    break;
+                }
+                let Some(mut ev) = inst.events.pop_front() else {
+                    break;
+                };
+                written += ev.write_to(&mut out[written..written + len]);
+                if let Some(name) = ev.name.take() {
+                    if drained_names.len() < drained_names.capacity() {
+                        drained_names.push(Some(name));
+                    } else {
+                        // Bounded fallback only if >16 events drained at once.
+                        drained_names.push(Some(name));
+                    }
+                }
+            }
+            if inst.events.is_empty() {
+                inst.overflowed = false;
+                if inst.watches.is_empty() {
+                    removed_inst = table.instances.remove(&key);
+                    INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            Ok(Some(written))
+        }
     };
-    let first_len = first.wire_len();
-    if out.len() < first_len {
-        return Err(LINUX_EINVAL);
-    }
-    let mut written = 0usize;
-    while let Some(front) = inst.events.front() {
-        let len = front.wire_len();
-        if written + len > out.len() {
-            break;
-        }
-        let Some(ev) = inst.events.pop_front() else {
-            break;
-        };
-        written += ev.write_to(&mut out[written..written + len]);
-    }
-    if inst.events.is_empty() {
-        inst.overflowed = false;
-        if inst.watches.is_empty() {
-            table.instances.remove(&key);
-            INSTANCE_COUNT.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    Ok(Some(written))
+    drop(removed_inst);
+    drop(drained_names);
+    res
 }
 
 pub fn remove_instance(epoch: u64, remote_id: u64) {
@@ -531,8 +584,8 @@ pub fn remove_instance(epoch: u64, remote_id: u64) {
         return;
     }
     let key = InstanceKey { epoch, remote_id };
-    let mut to_wake = Vec::new();
-    {
+    let mut to_wake = Vec::with_capacity(8);
+    let removed_inst = {
         let mut guard = TABLE.lock();
         let Some(table) = guard.as_mut() else {
             return;
@@ -544,8 +597,12 @@ pub fn remove_instance(epoch: u64, remote_id: u64) {
             }
             inst.take_waiters(&mut to_wake);
             EVENT_EPOCH.fetch_add(1, Ordering::SeqCst);
+            Some(inst)
+        } else {
+            None
         }
-    }
+    };
+    drop(removed_inst);
     if !to_wake.is_empty() {
         wake_tasks(&to_wake);
     }

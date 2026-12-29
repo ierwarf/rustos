@@ -55,22 +55,31 @@ impl SocketLocation {
     }
 }
 
+const DIRECTORY_SHARDS: usize = 16;
+
 #[derive(Clone, Copy, Debug)]
 struct DirectoryEntry {
     loc: SocketLocation,
     is_datagram: Option<bool>,
 }
 
+/// Sharded by `(token as usize) & (DIRECTORY_SHARDS - 1)` so a writer waiting
+/// on Shard 0's packet turn only blocks lookups in 1/16 of the token space.
 pub(super) struct SocketDirectory {
-    entries: RwLock<HashMap<u64, DirectoryEntry>>,
+    entries: [RwLock<HashMap<u64, DirectoryEntry>>; DIRECTORY_SHARDS],
     inet_count: AtomicUsize,
     netlink_count: AtomicUsize,
 }
 
 impl SocketDirectory {
+    #[inline]
+    fn shard_index(token: u64) -> usize {
+        (token as usize) & (DIRECTORY_SHARDS - 1)
+    }
+
     pub(super) fn new() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: core::array::from_fn(|_| RwLock::new(HashMap::new())),
             inet_count: AtomicUsize::new(0),
             netlink_count: AtomicUsize::new(0),
         }
@@ -78,20 +87,24 @@ impl SocketDirectory {
 
     #[cfg(test)]
     pub(super) fn writer_is_unlocked(&self) -> bool {
-        self.entries.try_read().is_ok()
+        self.entries.iter().all(|shard| shard.try_read().is_ok())
     }
 
     pub(super) fn lookup(&self, token: u64) -> Option<SocketLocation> {
-        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries[Self::shard_index(token)]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         entries.get(&token).map(|entry| entry.loc)
     }
 
     pub(super) fn lookup_with_kind(&self, token: u64) -> Option<(SocketLocation, Option<bool>)> {
-        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries[Self::shard_index(token)]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         entries.get(&token).map(|entry| (entry.loc, entry.is_datagram))
     }
 
-    /// Capture placements into caller-owned scratch under one directory read.
+    /// Capture placements into caller-owned scratch under brief per-shard reads.
     /// The callback must only record the observation, never take a shard lock
     /// or publish work. Shard operations revalidate the token after this ends.
     pub(super) fn visit_locations(
@@ -99,14 +112,16 @@ impl SocketDirectory {
         tokens: impl IntoIterator<Item = u64>,
         mut visit: impl FnMut(usize, Option<SocketLocation>),
     ) {
-        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         for (index, token) in tokens.into_iter().enumerate() {
-            visit(index, entries.get(&token).map(|entry| entry.loc));
+            let loc = self.lookup(token);
+            visit(index, loc);
         }
     }
 
     pub(super) fn contains(&self, token: u64) -> bool {
-        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries[Self::shard_index(token)]
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         entries.contains_key(&token)
     }
 
@@ -124,7 +139,9 @@ impl SocketDirectory {
         if token == 0 {
             return Err(libc::EAGAIN);
         }
-        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries[Self::shard_index(token)]
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.inet_count.load(Ordering::Relaxed) >= MAX_INET_SOCKETS {
             return Err(libc::ENFILE);
         }
@@ -138,16 +155,17 @@ impl SocketDirectory {
                 is_datagram: None,
             },
         );
-        // ORDERING: serialized under `entries` write lock.
+        // ORDERING: Release pairs with capacity/count readers.
         self.inet_count.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     pub(super) fn remove(&self, token: u64) -> Option<SocketLocation> {
-        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries[Self::shard_index(token)]
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let removed = entries.remove(&token)?.loc;
         match removed {
-            // ORDERING: serialized under `entries` write lock.
             SocketLocation::Inet(_) => {
                 self.inet_count.fetch_sub(1, Ordering::Release);
             }
@@ -158,15 +176,40 @@ impl SocketDirectory {
         Some(removed)
     }
 
-    /// Runs `f` while holding the directory write lock so socket insertion
-    /// into the directory and target shard is atomic against concurrent lookups.
+    /// Runs `f` while holding ONLY the directory shard owning `token` so
+    /// unrelated socket lookups on other shards do not stall behind Shard 0.
+    pub(super) fn with_write_for<R>(
+        &self,
+        token: u64,
+        f: impl FnOnce(&mut DirectoryWrite<'_>) -> R,
+    ) -> R {
+        let shard_idx = Self::shard_index(token);
+        let entries = self.entries[shard_idx]
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut writer = DirectoryWrite {
+            inner: DirectoryWriteInner::Single { shard_idx, entries },
+            inet_count: &self.inet_count,
+            netlink_count: &self.netlink_count,
+        };
+        f(&mut writer)
+    }
+
+    /// Acquires every directory shard in ascending index order for multi-token
+    /// test fixtures. Production single-token paths use [`with_write_for`].
+    #[cfg(test)]
     pub(super) fn with_write<R>(
         &self,
         f: impl FnOnce(&mut DirectoryWrite<'_>) -> R,
     ) -> R {
-        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        let guards: [std::sync::RwLockWriteGuard<'_, HashMap<u64, DirectoryEntry>>;
+            DIRECTORY_SHARDS] = core::array::from_fn(|idx| {
+            self.entries[idx]
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
         let mut writer = DirectoryWrite {
-            entries: &mut entries,
+            inner: DirectoryWriteInner::All(guards),
             inet_count: &self.inet_count,
             netlink_count: &self.netlink_count,
         };
@@ -174,15 +217,50 @@ impl SocketDirectory {
     }
 }
 
+enum DirectoryWriteInner<'a> {
+    Single {
+        shard_idx: usize,
+        entries: std::sync::RwLockWriteGuard<'a, HashMap<u64, DirectoryEntry>>,
+    },
+    #[cfg(test)]
+    All([std::sync::RwLockWriteGuard<'a, HashMap<u64, DirectoryEntry>>; DIRECTORY_SHARDS]),
+}
+
 pub(super) struct DirectoryWrite<'a> {
-    entries: &'a mut HashMap<u64, DirectoryEntry>,
+    inner: DirectoryWriteInner<'a>,
     inet_count: &'a AtomicUsize,
     netlink_count: &'a AtomicUsize,
 }
 
 impl DirectoryWrite<'_> {
+    #[inline]
+    fn map_for(&self, token: u64) -> &HashMap<u64, DirectoryEntry> {
+        let idx = SocketDirectory::shard_index(token);
+        match &self.inner {
+            DirectoryWriteInner::Single { shard_idx, entries } => {
+                debug_assert_eq!(idx, *shard_idx, "DirectoryWrite::Single accessed foreign token shard");
+                entries
+            }
+            #[cfg(test)]
+            DirectoryWriteInner::All(shards) => &shards[idx],
+        }
+    }
+
+    #[inline]
+    fn map_for_mut(&mut self, token: u64) -> &mut HashMap<u64, DirectoryEntry> {
+        let idx = SocketDirectory::shard_index(token);
+        match &mut self.inner {
+            DirectoryWriteInner::Single { shard_idx, entries } => {
+                debug_assert_eq!(idx, *shard_idx, "DirectoryWrite::Single mutated foreign token shard");
+                entries
+            }
+            #[cfg(test)]
+            DirectoryWriteInner::All(shards) => &mut shards[idx],
+        }
+    }
+
     pub(super) fn contains(&self, token: u64) -> bool {
-        self.entries.contains_key(&token)
+        self.map_for(token).contains_key(&token)
     }
 
     pub(super) fn inet_capacity_available(&self) -> bool {
@@ -195,7 +273,7 @@ impl DirectoryWrite<'_> {
 
     pub(super) fn insert_inet(&mut self, token: u64, shard_id: usize) {
         if self
-            .entries
+            .map_for_mut(token)
             .insert(
                 token,
                 DirectoryEntry {
@@ -205,14 +283,13 @@ impl DirectoryWrite<'_> {
             )
             .is_none()
         {
-            // ORDERING: serialized under `entries` write lock.
             self.inet_count.fetch_add(1, Ordering::Release);
         }
     }
 
     pub(super) fn insert_inet_kind(&mut self, token: u64, shard_id: usize, is_datagram: bool) {
         if self
-            .entries
+            .map_for_mut(token)
             .insert(
                 token,
                 DirectoryEntry {
@@ -222,14 +299,13 @@ impl DirectoryWrite<'_> {
             )
             .is_none()
         {
-            // ORDERING: serialized under `entries` write lock.
             self.inet_count.fetch_add(1, Ordering::Release);
         }
     }
 
     pub(super) fn insert_netlink(&mut self, token: u64) {
         if self
-            .entries
+            .map_for_mut(token)
             .insert(
                 token,
                 DirectoryEntry {
@@ -239,13 +315,12 @@ impl DirectoryWrite<'_> {
             )
             .is_none()
         {
-            // ORDERING: serialized under `entries` write lock.
             self.netlink_count.fetch_add(1, Ordering::Release);
         }
     }
 
     pub(super) fn set_inet_shard(&mut self, token: u64, shard_id: usize) {
-        if let Some(entry) = self.entries.get_mut(&token) {
+        if let Some(entry) = self.map_for_mut(token).get_mut(&token) {
             if matches!(entry.loc, SocketLocation::Inet(_)) {
                 entry.loc = SocketLocation::Inet(shard_id);
             }
@@ -253,9 +328,8 @@ impl DirectoryWrite<'_> {
     }
 
     pub(super) fn remove(&mut self, token: u64) -> Option<SocketLocation> {
-        let removed = self.entries.remove(&token)?.loc;
+        let removed = self.map_for_mut(token).remove(&token)?.loc;
         match removed {
-            // ORDERING: serialized under `entries` write lock.
             SocketLocation::Inet(_) => {
                 self.inet_count.fetch_sub(1, Ordering::Release);
             }
@@ -526,31 +600,39 @@ pub(super) fn assert_no_shard_held(op: &str) {
 }
 
 pub(super) struct FlowRouteTable {
-    routes: RwLock<HashMap<FlowKey, usize>>,
+    routes: RwLock<Arc<HashMap<FlowKey, usize>>>,
 }
 
 impl FlowRouteTable {
     pub(super) fn new() -> Self {
         Self {
-            routes: RwLock::new(HashMap::new()),
+            routes: RwLock::new(Arc::new(HashMap::new())),
         }
     }
 
-    pub(super) fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<FlowKey, usize>> {
+    pub(super) fn read(&self) -> std::sync::RwLockReadGuard<'_, Arc<HashMap<FlowKey, usize>>> {
         assert_no_shard_held("FlowRouteTable::read");
         self.routes.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Clones an immutable `Arc` snapshot of the current flow-route map in O(1)
+    /// and immediately drops the `RwLock` read guard so Shard 0's packet turn
+    /// never blocks `insert`/`remove` writers on data shards `1..N`.
+    pub(super) fn snapshot(&self) -> Arc<HashMap<FlowKey, usize>> {
+        assert_no_shard_held("FlowRouteTable::snapshot");
+        Arc::clone(&self.routes.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(super) fn insert(&self, key: FlowKey, shard_id: usize) {
         assert_no_shard_held("FlowRouteTable::insert");
         let mut routes = self.routes.write().unwrap_or_else(PoisonError::into_inner);
-        routes.insert(key, shard_id);
+        Arc::make_mut(&mut *routes).insert(key, shard_id);
     }
 
     pub(super) fn remove(&self, key: &FlowKey) {
         assert_no_shard_held("FlowRouteTable::remove");
         let mut routes = self.routes.write().unwrap_or_else(PoisonError::into_inner);
-        routes.remove(key);
+        Arc::make_mut(&mut *routes).remove(key);
     }
 }
 
@@ -1025,8 +1107,9 @@ impl PostUnlockWork {
                 .routes
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            let map = Arc::make_mut(&mut *routes);
             for key in &self.retired_flows {
-                routes.remove(key);
+                map.remove(key);
             }
         }
         if !self.cross_shard_tx.is_empty() {
@@ -1234,10 +1317,36 @@ impl ShardCluster {
         cluster
     }
 
-    /// Publish directory and Shard 0 storage as one installation, but
-    /// finish the exact recorded readiness and worker signals AFTER the
-    /// directory writer releases. The result may be an error: work already
-    /// recorded by a shard guard must still settle on that path.
+    /// Publish directory (scoped to `token`'s shard) and Shard 0 storage as
+    /// one installation, finishing recorded readiness/worker signals AFTER the
+    /// directory writer releases.
+    pub(super) fn install_unpublished_inet_for<R, E>(
+        &self,
+        token: u64,
+        initial_token: Option<u64>,
+        mut mark: impl FnMut(usize),
+        install: impl FnOnce(&mut DirectoryWrite<'_>, &mut NetStateGuard<'_>) -> Result<R, E>,
+    ) -> (Result<R, E>, Option<u64>) {
+        let (result, mut signals) = self.directory.with_write_for(token, |dir| {
+            mark(0); // directory acquired
+            let mut state = self.lock_shard(0);
+            mark(1); // shard acquired
+            let result = install(dir, &mut state);
+            mark(2); // socket metadata/backing settled
+            let signals = state.defer_notifications();
+            mark(3); // shard released and transport work finished
+            (result, signals)
+        });
+        mark(4); // directory released
+        let initial_generation = if result.is_ok() {
+            initial_token.and_then(|token| signals.defer_initial_generation(token))
+        } else { None };
+        signals.finish(self);
+        mark(5); // all non-folded signals delivered
+        (result, initial_generation)
+    }
+
+    #[cfg(test)]
     pub(super) fn install_unpublished_inet<R, E>(
         &self,
         initial_token: Option<u64>,
@@ -1268,8 +1377,14 @@ impl ShardCluster {
     }
 
     /// Reads the flow-route table outside any `ShardState` lock.
-    pub(super) fn read_flow_routes(&self) -> std::sync::RwLockReadGuard<'_, HashMap<FlowKey, usize>> {
+    pub(super) fn read_flow_routes(&self) -> std::sync::RwLockReadGuard<'_, Arc<HashMap<FlowKey, usize>>> {
         self.flow_routes.read()
+    }
+
+    /// Snapshots the flow-route table outside any `ShardState` lock so Shard 0
+    /// does not hold the `RwLock` across a full packet turn.
+    pub(super) fn snapshot_flow_routes(&self) -> Arc<HashMap<FlowKey, usize>> {
+        self.flow_routes.snapshot()
     }
 
     /// Inserts a flow route outside any `ShardState` lock.

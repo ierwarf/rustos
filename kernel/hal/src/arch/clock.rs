@@ -20,7 +20,7 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
-use spin::Mutex;
+use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 
 use super::clock_protocol::{
     self, FEMTOSECONDS_PER_NANOSECOND, FEMTOSECONDS_PER_SECOND, MAX_TSC_HZ, MIN_TSC_HZ,
@@ -149,7 +149,8 @@ pub struct TscAdmissionFacts {
     pub calibrated_frequency_hz: Option<u64>,
 }
 
-static TSC_FACTS: Mutex<TscAdmissionFacts> = Mutex::new(TscAdmissionFacts {
+static TSC_FACTS: TrackedSpinLock<TscAdmissionFacts, { LockClass::HalFirmware as u8 }> =
+    TrackedSpinLock::new(TscAdmissionFacts {
     invariant_supported: false,
     cpuid_frequency_hz: None,
     calibrated_frequency_hz: None,

@@ -25,12 +25,32 @@ pub(crate) fn arm_input_waiter(task_id: u64) -> bool {
     if task_id == 0 {
         return false;
     }
-    with_input_waiters(|waiters| {
-        if !waiters.contains(&task_id) {
+    // Pre-grow outside the IRQ-masked spinlock so `INPUT_WAITERS` never invokes
+    // the heap allocator (or drops an old Vec buffer) while holding a raw lock.
+    let mut spare: Vec<u64> = Vec::new();
+    loop {
+        let needed = with_input_waiters(|waiters| {
+            if waiters.contains(&task_id) {
+                return 0;
+            }
+            if waiters.len() == waiters.capacity() {
+                if spare.capacity() <= waiters.len() {
+                    return waiters.len().saturating_mul(2).max(16);
+                }
+                spare.clear();
+                spare.extend_from_slice(waiters.as_slice());
+                core::mem::swap(&mut spare, waiters);
+            }
             waiters.push(task_id);
+            0
+        });
+        if needed == 0 {
+            return true;
         }
-        true
-    })
+        if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+            return false;
+        }
+    }
 }
 
 pub(crate) fn disarm_input_waiter(task_id: u64) -> bool {

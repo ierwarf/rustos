@@ -301,7 +301,7 @@ pub fn call_vfs_path_query(request: &VfsIpcRequest) -> LinuxResult<VfsServiceRes
                 });
             }
             Some(super::super::vfs_path_cache::LookupHit::Heap(raw)) => {
-                let response = decode_vfs_reply(request.op, raw)?;
+                let response = decode_vfs_reply(request.op, raw.to_vec())?;
                 ensure_vfs_status(&response)?;
                 return Ok(response);
             }

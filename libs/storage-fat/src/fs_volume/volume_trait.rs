@@ -1,25 +1,22 @@
 //! `storage_core::fs::FsVolume` trait implementation for `FatVolume`.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::cmp::min;
 
 use fatfs::{FileAttributes, Read, Seek, SeekFrom, Write};
 use storage_core::fs::{
-    dos_attrs, CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsError, FsMetadata,
-    FsNodeKind, FsOpenOptions, FsStatFs, FsTimestamp, FsVolume,
+    CasePolicy, FsCapabilities, FsCreateAttrs, FsDirEntry, FsError, FsMetadata, FsNodeKind,
+    FsOpenOptions, FsStatFs, FsTimestamp, FsVolume,
 };
 use storage_core::{BlockDevice, StorageError};
 
 use super::{
-    append_canonical, entry_to_metadata, is_orphan_dir_name, map_fat_error,
-    node_id_for_canonical, read_symlink_target_from_entry, root_metadata, timestamp_to_date,
-    timestamp_to_datetime, validate_fat_symlink_target, FAT_MAX_NAME_LEN, FAT_SYMLINK_MAGIC,
-    MSDOS_SUPER_MAGIC, ZERO_FILL_CHUNK,
+    append_canonical, is_orphan_dir_name, map_fat_error, node_id_for_canonical,
+    read_symlink_target_from_entry, timestamp_to_date, timestamp_to_datetime,
+    validate_fat_symlink_target, FAT_MAX_NAME_LEN, FAT_SYMLINK_MAGIC, MSDOS_SUPER_MAGIC,
 };
 use crate::{
-    check_dir_walk, normalize_fat_path_cow, split_parent_child, FatVolume, WarmDirLookup,
-    FILE_READ_CHUNK_CAP,
+    check_dir_walk, normalize_fat_path_cow, split_parent_child, FatVolume, FILE_READ_CHUNK_CAP,
 };
 
 impl<D: BlockDevice + Send + 'static> FsVolume for FatVolume<D> {

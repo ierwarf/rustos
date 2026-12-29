@@ -7,8 +7,9 @@
 //! - **Lifecycle:** Validate/arm, pin the exact mapping generation, atomically
 //!   compare-and-register, commit, wake/requeue/timeout/signal, remove, and
 //!   exit cleanup.
-//! - **Concurrency:** Exact mapping state is retained before the futex owner;
-//!   queue growth may allocate, but no policy IPC enters that transaction.
+//! - **Concurrency:** Exact mapping state is retained before the futex shard
+//!   owner; waiter storage is sharded into cache-padded per-bucket locks,
+//!   grows outside raw spinlocks, and never calls policy IPC in the transaction.
 //! - **Failure:** Lost-wake races, timeout, signal, requeue overlap, exec,
 //!   task exit, and bounded owner-death traversal converge without stale waiters.
 //! - **Forbidden:** No syscalld hot-path call, unbounded robust-list walk,
@@ -16,12 +17,15 @@
 //! - **Evidence:** `futex-wait-lifecycle`.
 use super::*;
 use crate::arch::rtc::Deadline;
+use nucleus_core::util::cache_padded::CachePadded;
 use nucleus_core::util::lockdep::{LockClass, TrackedSpinLock};
 use x86_64::VirtAddr;
 
 const ROBUST_LIST_HEAD_SIZE: u64 = 24;
 const ROBUST_LIST_LIMIT: usize = 2_048;
 const ROBUST_CMPXCHG_RETRY_LIMIT: usize = 64;
+const FUTEX_WAKE_OP_CAS_RETRY_LIMIT: usize = 64;
+const FUTEX_WAKE_OP_OUTER_RETRY_LIMIT: usize = 64;
 const FUTEX_WAITERS_BIT: u32 = 0x8000_0000;
 const FUTEX_OWNER_DIED_BIT: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
@@ -48,20 +52,60 @@ struct FutexWaiter {
     bitset: u32,
 }
 
-const FUTEX_KEY_BUCKETS: usize = 128;
+const FUTEX_SHARD_COUNT: usize = 64;
 const FUTEX_TASK_BUCKETS: usize = 64;
 const FUTEX_EMPTY: u32 = u32::MAX;
 
 static FUTEX_TASK_BUCKET_COUNTS: [core::sync::atomic::AtomicU32; FUTEX_TASK_BUCKETS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; FUTEX_TASK_BUCKETS];
+/// Bit `i` is set iff shard `i` currently holds at least one live waiter.
+static FUTEX_SHARD_NONEMPTY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Incremented under both ascending shard locks on every cross-shard requeue so
+/// `take_futex_waiter` can detect a task moving across shards during its scan.
+static FUTEX_REQUEUE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn futex_shard_index(key: FutexKey) -> usize {
+    let h = match key {
+        FutexKey::Private {
+            mm_generation,
+            address_space_root,
+            uaddr,
+        } => {
+            mm_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ address_space_root.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ uaddr.wrapping_mul(0x94D0_49BB_1331_11EB)
+        }
+        FutexKey::Shared { backing } => match backing {
+            multitask::SharedFutexBackingKey::Memfd {
+                object_id,
+                byte_offset,
+            } => {
+                object_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ byte_offset.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            }
+            multitask::SharedFutexBackingKey::SharedRegion {
+                region_id,
+                byte_offset,
+            } => {
+                region_id.wrapping_mul(0x94D0_49BB_1331_11EB)
+                    ^ byte_offset.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }
+        },
+    };
+    ((h ^ (h >> 32)) as usize) & (FUTEX_SHARD_COUNT - 1)
+}
+
+#[inline]
+fn futex_task_bucket(task_id: u64) -> usize {
+    (task_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 6)) as usize
+}
 
 #[derive(Clone, Copy)]
 struct FutexSlot {
     waiter: FutexWaiter,
-    key_prev: u32,
-    key_next: u32,
-    task_prev: u32,
-    task_next: u32,
+    prev: u32,
+    next: u32,
     free_next: u32,
 }
 
@@ -76,164 +120,148 @@ impl FutexSlot {
             task_id: 0,
             bitset: 0,
         },
-        key_prev: FUTEX_EMPTY,
-        key_next: FUTEX_EMPTY,
-        task_prev: FUTEX_EMPTY,
-        task_next: FUTEX_EMPTY,
+        prev: FUTEX_EMPTY,
+        next: FUTEX_EMPTY,
         free_next: FUTEX_EMPTY,
     };
 }
 
-struct FutexWaiterTable {
+struct FutexShard {
     slots: alloc::vec::Vec<FutexSlot>,
-    key_buckets: [u32; FUTEX_KEY_BUCKETS],
-    task_buckets: [u32; FUTEX_TASK_BUCKETS],
+    head: u32,
     free_head: u32,
+    live_count: usize,
+    free_count: usize,
 }
 
-impl FutexWaiterTable {
+impl FutexShard {
     const fn new() -> Self {
         Self {
             slots: alloc::vec::Vec::new(),
-            key_buckets: [FUTEX_EMPTY; FUTEX_KEY_BUCKETS],
-            task_buckets: [FUTEX_EMPTY; FUTEX_TASK_BUCKETS],
+            head: FUTEX_EMPTY,
             free_head: FUTEX_EMPTY,
+            live_count: 0,
+            free_count: 0,
         }
     }
 
     #[inline]
-    fn key_bucket(key: FutexKey) -> usize {
-        let h = match key {
-            FutexKey::Private {
-                mm_generation,
-                address_space_root,
-                uaddr,
-            } => {
-                mm_generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ address_space_root.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                    ^ uaddr.wrapping_mul(0x94D0_49BB_1331_11EB)
-            }
-            FutexKey::Shared { backing } => match backing {
-                multitask::SharedFutexBackingKey::Memfd {
-                    object_id,
-                    byte_offset,
-                } => {
-                    object_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        ^ byte_offset.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                }
-                multitask::SharedFutexBackingKey::SharedRegion {
-                    region_id,
-                    byte_offset,
-                } => {
-                    region_id.wrapping_mul(0x94D0_49BB_1331_11EB)
-                        ^ byte_offset.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                }
-            },
+    fn available_without_alloc(&self) -> usize {
+        self.free_count
+            .saturating_add(self.slots.capacity().saturating_sub(self.slots.len()))
+    }
+
+    fn link_slot(&mut self, shard_idx: usize, slot: u32, waiter: FutexWaiter) {
+        let head = self.head;
+        self.slots[slot as usize] = FutexSlot {
+            waiter,
+            prev: FUTEX_EMPTY,
+            next: head,
+            free_next: FUTEX_EMPTY,
         };
-        ((h ^ (h >> 32)) as usize) & (FUTEX_KEY_BUCKETS - 1)
-    }
-
-    #[inline]
-    fn task_bucket(task_id: u64) -> usize {
-        (task_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 6)) as usize
-    }
-
-    fn link_key(&mut self, slot: u32, key: FutexKey) {
-        let b = Self::key_bucket(key);
-        let head = self.key_buckets[b];
-        self.slots[slot as usize].key_prev = FUTEX_EMPTY;
-        self.slots[slot as usize].key_next = head;
         if head != FUTEX_EMPTY {
-            self.slots[head as usize].key_prev = slot;
+            self.slots[head as usize].prev = slot;
         }
-        self.key_buckets[b] = slot;
+        self.head = slot;
+        self.live_count += 1;
+        if self.live_count == 1 {
+            // ORDERING: Release publishes nonempty shard bit after linking.
+            FUTEX_SHARD_NONEMPTY.fetch_or(1u64 << shard_idx, core::sync::atomic::Ordering::Release);
+        }
+        let tb = futex_task_bucket(waiter.task_id);
+        // ORDERING: Release publishes task-bucket occupancy after linking.
+        FUTEX_TASK_BUCKET_COUNTS[tb].fetch_add(1, core::sync::atomic::Ordering::Release);
     }
 
-    fn unlink_key(&mut self, slot: u32, key: FutexKey) {
-        let b = Self::key_bucket(key);
-        let prev = self.slots[slot as usize].key_prev;
-        let next = self.slots[slot as usize].key_next;
-        if prev != FUTEX_EMPTY {
-            self.slots[prev as usize].key_next = next;
+    fn remove_slot(&mut self, shard_idx: usize, slot: u32) -> FutexWaiter {
+        let entry = self.slots[slot as usize];
+        if entry.prev != FUTEX_EMPTY {
+            self.slots[entry.prev as usize].next = entry.next;
         } else {
-            self.key_buckets[b] = next;
+            self.head = entry.next;
         }
-        if next != FUTEX_EMPTY {
-            self.slots[next as usize].key_prev = prev;
+        if entry.next != FUTEX_EMPTY {
+            self.slots[entry.next as usize].prev = entry.prev;
         }
-        self.slots[slot as usize].key_prev = FUTEX_EMPTY;
-        self.slots[slot as usize].key_next = FUTEX_EMPTY;
-    }
-
-    fn link_task(&mut self, slot: u32, task_id: u64) {
-        let b = Self::task_bucket(task_id);
-        let head = self.task_buckets[b];
-        self.slots[slot as usize].task_prev = FUTEX_EMPTY;
-        self.slots[slot as usize].task_next = head;
-        if head != FUTEX_EMPTY {
-            self.slots[head as usize].task_prev = slot;
-        }
-        self.task_buckets[b] = slot;
-        // ORDERING: publish this task-bucket occupancy after linking its slot.
-        FUTEX_TASK_BUCKET_COUNTS[b].fetch_add(1, core::sync::atomic::Ordering::Release);
-    }
-
-    fn unlink_task(&mut self, slot: u32, task_id: u64) {
-        let b = Self::task_bucket(task_id);
-        let prev = self.slots[slot as usize].task_prev;
-        let next = self.slots[slot as usize].task_next;
-        if prev != FUTEX_EMPTY {
-            self.slots[prev as usize].task_next = next;
-        } else {
-            self.task_buckets[b] = next;
-        }
-        if next != FUTEX_EMPTY {
-            self.slots[next as usize].task_prev = prev;
-        }
-        self.slots[slot as usize].task_prev = FUTEX_EMPTY;
-        self.slots[slot as usize].task_next = FUTEX_EMPTY;
-        // ORDERING: publish reduced occupancy only after unlinking the slot.
-        FUTEX_TASK_BUCKET_COUNTS[b].fetch_sub(1, core::sync::atomic::Ordering::Release);
-    }
-
-    fn remove_slot(&mut self, slot: u32) {
-        let waiter = self.slots[slot as usize].waiter;
-        self.unlink_key(slot, waiter.key);
-        self.unlink_task(slot, waiter.task_id);
+        self.slots[slot as usize].prev = FUTEX_EMPTY;
+        self.slots[slot as usize].next = FUTEX_EMPTY;
         self.slots[slot as usize].free_next = self.free_head;
         self.free_head = slot;
+        self.free_count += 1;
+        self.live_count -= 1;
+        if self.live_count == 0 {
+            // ORDERING: Release clears nonempty bit only after last slot unlinks.
+            FUTEX_SHARD_NONEMPTY
+                .fetch_and(!(1u64 << shard_idx), core::sync::atomic::Ordering::Release);
+        }
+        let tb = futex_task_bucket(entry.waiter.task_id);
+        // ORDERING: Release publishes reduced occupancy after unlinking.
+        FUTEX_TASK_BUCKET_COUNTS[tb].fetch_sub(1, core::sync::atomic::Ordering::Release);
+        entry.waiter
     }
 
-    fn insert(&mut self, waiter: FutexWaiter) -> Result<(), i64> {
-        let _ = self.take_task(waiter.task_id);
+    /// Inserts `waiter` without invoking the heap allocator while locked.
+    /// Returns `Ok(())` on success, or `Err(needed_cap)` when `spare` must be
+    /// grown outside the lock before retrying.
+    fn try_insert_with_spare(
+        &mut self,
+        shard_idx: usize,
+        waiter: FutexWaiter,
+        spare: &mut alloc::vec::Vec<FutexSlot>,
+    ) -> Result<(), usize> {
+        let _ = self.take_task(shard_idx, waiter.task_id);
         let slot = if self.free_head != FUTEX_EMPTY {
             let slot = self.free_head;
             self.free_head = self.slots[slot as usize].free_next;
+            self.free_count -= 1;
             slot
         } else {
-            let Ok(slot) = u32::try_from(self.slots.len()) else {
-                return Err(LINUX_ENOMEM);
-            };
-            if slot == FUTEX_EMPTY || self.slots.try_reserve(1).is_err() {
-                return Err(LINUX_ENOMEM);
+            if self.slots.len() == self.slots.capacity() {
+                if spare.capacity() <= self.slots.len() {
+                    return Err(self.slots.len().saturating_mul(2).max(16));
+                }
+                spare.clear();
+                spare.extend_from_slice(self.slots.as_slice());
+                core::mem::swap(&mut self.slots, spare);
             }
+            let slot = self.slots.len() as u32;
             self.slots.push(FutexSlot::EMPTY);
             slot
         };
-        self.slots[slot as usize].waiter = waiter;
-        self.slots[slot as usize].free_next = FUTEX_EMPTY;
-        self.link_key(slot, waiter.key);
-        self.link_task(slot, waiter.task_id);
+        self.link_slot(shard_idx, slot, waiter);
         Ok(())
     }
 
-    fn take_task(&mut self, task_id: u64) -> bool {
-        let mut cursor = self.task_buckets[Self::task_bucket(task_id)];
+    /// Ensures this shard can accept `extra` additional inserts without
+    /// allocating, swapping in `spare` if needed.
+    fn ensure_capacity_with_spare(
+        &mut self,
+        extra: usize,
+        spare: &mut alloc::vec::Vec<FutexSlot>,
+    ) -> Result<(), usize> {
+        if self.available_without_alloc() >= extra {
+            return Ok(());
+        }
+        let needed_len = self
+            .slots
+            .len()
+            .saturating_add(extra.saturating_sub(self.free_count));
+        if spare.capacity() < needed_len {
+            return Err(needed_len.next_power_of_two().max(16));
+        }
+        spare.clear();
+        spare.extend_from_slice(self.slots.as_slice());
+        core::mem::swap(&mut self.slots, spare);
+        Ok(())
+    }
+
+    fn take_task(&mut self, shard_idx: usize, task_id: u64) -> bool {
+        let mut cursor = self.head;
         let mut removed = false;
         while cursor != FUTEX_EMPTY {
-            let next = self.slots[cursor as usize].task_next;
+            let next = self.slots[cursor as usize].next;
             if self.slots[cursor as usize].waiter.task_id == task_id {
-                self.remove_slot(cursor);
+                let _ = self.remove_slot(shard_idx, cursor);
                 removed = true;
             }
             cursor = next;
@@ -241,8 +269,9 @@ impl FutexWaiterTable {
         removed
     }
 
-    fn select_requeue(
+    fn select_same_shard(
         &mut self,
+        shard_idx: usize,
         from_key: FutexKey,
         to_key: FutexKey,
         max_wake: usize,
@@ -256,21 +285,17 @@ impl FutexWaiterTable {
         let mut wake_count = 0usize;
         let mut requeue_count = 0usize;
         let max_wake = max_wake.min(task_ids.len());
-        let mut cursor = self.key_buckets[Self::key_bucket(from_key)];
+        let mut cursor = self.head;
         while cursor != FUTEX_EMPTY {
-            let next = self.slots[cursor as usize].key_next;
+            let next = self.slots[cursor as usize].next;
             let waiter = self.slots[cursor as usize].waiter;
             if waiter.key == from_key && (waiter.bitset & bitset) != 0 {
                 if wake_count < max_wake {
                     task_ids[wake_count] = waiter.task_id;
-                    self.remove_slot(cursor);
+                    let _ = self.remove_slot(shard_idx, cursor);
                     wake_count += 1;
                 } else if requeue_count < max_requeue {
-                    if from_key != to_key {
-                        self.unlink_key(cursor, from_key);
-                        self.slots[cursor as usize].waiter.key = to_key;
-                        self.link_key(cursor, to_key);
-                    }
+                    self.slots[cursor as usize].waiter.key = to_key;
                     requeue_count += 1;
                 } else {
                     break;
@@ -279,6 +304,57 @@ impl FutexWaiterTable {
             cursor = next;
         }
         (wake_count, requeue_count)
+    }
+
+    fn select_requeue_to_peer(
+        &mut self,
+        from_idx: usize,
+        to_shard: &mut Self,
+        to_idx: usize,
+        from_key: FutexKey,
+        to_key: FutexKey,
+        max_wake: usize,
+        max_requeue: usize,
+        bitset: u32,
+        task_ids: &mut [u64],
+        to_spare: &mut alloc::vec::Vec<FutexSlot>,
+    ) -> Result<(usize, usize), usize> {
+        if max_wake == 0 && max_requeue == 0 {
+            return Ok((0, 0));
+        }
+        let max_wake = max_wake.min(task_ids.len());
+        let requeue_bound = max_requeue.min(self.live_count);
+        if requeue_bound != 0 {
+            to_shard.ensure_capacity_with_spare(requeue_bound, to_spare)?;
+        }
+        let mut wake_count = 0usize;
+        let mut requeue_count = 0usize;
+        let mut cursor = self.head;
+        while cursor != FUTEX_EMPTY {
+            let next = self.slots[cursor as usize].next;
+            let waiter = self.slots[cursor as usize].waiter;
+            if waiter.key == from_key && (waiter.bitset & bitset) != 0 {
+                if wake_count < max_wake {
+                    task_ids[wake_count] = waiter.task_id;
+                    let _ = self.remove_slot(from_idx, cursor);
+                    wake_count += 1;
+                } else if requeue_count < max_requeue {
+                    let mut moved = self.remove_slot(from_idx, cursor);
+                    moved.key = to_key;
+                    let inserted = to_shard.try_insert_with_spare(to_idx, moved, to_spare);
+                    debug_assert!(inserted.is_ok(), "pre-sized destination shard must not fail");
+                    requeue_count += 1;
+                } else {
+                    break;
+                }
+            }
+            cursor = next;
+        }
+        if requeue_count != 0 {
+            // ORDERING: Release publishes cross-shard move while both shards are locked.
+            FUTEX_REQUEUE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Release);
+        }
+        Ok((wake_count, requeue_count))
     }
 }
 
@@ -325,8 +401,20 @@ impl WakeTaskBuf {
     }
 }
 
-static FUTEX_WAITERS: TrackedSpinLock<FutexWaiterTable, { LockClass::FutexWaiter as u8 }> =
-    TrackedSpinLock::new(FutexWaiterTable::new());
+static FUTEX_SHARDS: [CachePadded<TrackedSpinLock<FutexShard, { LockClass::FutexWaiter as u8 }>>;
+    FUTEX_SHARD_COUNT] =
+    [const { CachePadded::new(TrackedSpinLock::new(FutexShard::new())) }; FUTEX_SHARD_COUNT];
+
+fn reserve_spare_slots(spare: &mut alloc::vec::Vec<FutexSlot>, cap: usize) -> Result<(), i64> {
+    if cap >= FUTEX_EMPTY as usize {
+        return Err(LINUX_ENOMEM);
+    }
+    if spare.capacity() < cap {
+        spare.clear();
+        spare.try_reserve_exact(cap).map_err(|_| LINUX_ENOMEM)?;
+    }
+    Ok(())
+}
 
 // Futex opcode/flag admission is part of the scheduler wait/wake substrate.
 // Keep it local and allocation-free: putting a synchronous policy-service
@@ -874,49 +962,84 @@ fn futex_wait(
         // insertion. Holding a `ProcessObjectPin` across
         // `commit_block_current_task_and_yield()` leaks it permanently if this
         // thread is retired while sleeping, wedging process reaping at job limit.
-        let registration = {
-            let bound = current_futex_binding();
-            match bound {
-                Err(errno) => Err(errno),
-                Ok((bound_task_id, bound_root, retained)) => {
-                    if bound_task_id != task_id || bound_root != address_space_root {
-                        Err(LINUX_EINTR)
-                    } else {
-                        retained
-                            .try_with_process_state(|process_state| {
-                                assert_eq!(
-                                    process_state.address_space().root_phys().as_u64(),
-                                    address_space_root,
-                                    "futex invariant: scheduler and retained process disagree on address-space root"
-                                );
-                                let key = if private {
-                                    // The exact mm generation and address are the identity; the
-                                    // atomic load below admits the entire readable word. Do not
-                                    // require writable memory or walk the same private page twice.
-                                    private_futex_key(process_state, address_space_root, uaddr)
-                                } else {
-                                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?
-                                };
-                                // Linearization point: the retained process state protects this
-                                // mapping while the atomic compare and waiter publication run in
-                                // the same futex transaction. WAKE cannot pass between them.
-                                let mut waiters = FUTEX_WAITERS.lock();
-                                let actual = process_state
-                                    .address_space()
-                                    .atomic_load_user_u32(uaddr)
-                                    .map_err(user_pointer_error_to_linux_errno)?;
-                                if actual != expected {
-                                    return Err(LINUX_EAGAIN);
-                                }
-                                waiters.insert(FutexWaiter {
-                                    key,
-                                    task_id,
-                                    bitset,
+        // Avoid double-locking the waiter shard when the deadline is already
+        // expired: compare the word and return EAGAIN or ETIMEDOUT directly.
+        let already_expired = deadline_at.is_some_and(|deadline| deadline.reached());
+        let mut spare_slots: alloc::vec::Vec<FutexSlot> = alloc::vec::Vec::new();
+        let registration = loop {
+            let attempt: Result<Result<(), usize>, i64> = {
+                let bound = current_futex_binding();
+                match bound {
+                    Err(errno) => Err(errno),
+                    Ok((bound_task_id, bound_root, retained)) => {
+                        if bound_task_id != task_id || bound_root != address_space_root {
+                            Err(LINUX_EINTR)
+                        } else {
+                            retained
+                                .try_with_process_state(|process_state| {
+                                    assert_eq!(
+                                        process_state.address_space().root_phys().as_u64(),
+                                        address_space_root,
+                                        "futex invariant: scheduler and retained process disagree on address-space root"
+                                    );
+                                    let key = if private {
+                                        // The exact mm generation and address are the identity; the
+                                        // atomic load below admits the entire readable word. Do not
+                                        // require writable memory or walk the same private page twice.
+                                        private_futex_key(process_state, address_space_root, uaddr)
+                                    } else {
+                                        futex_read_key_for_process_state(
+                                            process_state,
+                                            address_space_root,
+                                            uaddr,
+                                            op,
+                                        )?
+                                    };
+                                    if already_expired {
+                                        let actual = process_state
+                                            .address_space()
+                                            .atomic_load_user_u32(uaddr)
+                                            .map_err(user_pointer_error_to_linux_errno)?;
+                                        if actual != expected {
+                                            return Err(LINUX_EAGAIN);
+                                        }
+                                        return Err(LINUX_ETIMEDOUT);
+                                    }
+                                    let shard_idx = futex_shard_index(key);
+                                    // Linearization point: the retained process state protects this
+                                    // mapping while the atomic compare and waiter publication run in
+                                    // the same futex shard transaction. WAKE cannot pass between them.
+                                    let mut waiters = FUTEX_SHARDS[shard_idx].lock();
+                                    let actual = process_state
+                                        .address_space()
+                                        .atomic_load_user_u32(uaddr)
+                                        .map_err(user_pointer_error_to_linux_errno)?;
+                                    if actual != expected {
+                                        return Err(LINUX_EAGAIN);
+                                    }
+                                    Ok(waiters.try_insert_with_spare(
+                                        shard_idx,
+                                        FutexWaiter {
+                                            key,
+                                            task_id,
+                                            bitset,
+                                        },
+                                        &mut spare_slots,
+                                    ))
                                 })
-                            })
-                            .unwrap_or(Err(LINUX_EINTR))
+                                .unwrap_or(Err(LINUX_EINTR))
+                        }
                     }
                 }
+            };
+            match attempt {
+                Ok(Ok(())) => break Ok(()),
+                Ok(Err(needed)) => {
+                    if let Err(errno) = reserve_spare_slots(&mut spare_slots, needed) {
+                        break Err(errno);
+                    }
+                }
+                Err(errno) => break Err(errno),
             }
         };
         if let Err(errno) = registration {
@@ -1124,40 +1247,46 @@ fn futex_wake_op(
     let (_, address_space_root, retained) = current_futex_binding()?;
     let mut task_ids1 = WakeTaskBuf::new();
     let mut task_ids2 = WakeTaskBuf::new();
+    enum WakeOpAttempt {
+        Done(usize, usize),
+        GrowBuf(usize, usize),
+        CasContended,
+    }
+    let mut cas_yields = 0usize;
     let (wake1, wake2) = loop {
         let attempt = retained
             .try_with_process_state(|process_state| {
                 let key1 =
-                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?;
+                    futex_read_key_for_process_state(process_state, address_space_root, uaddr, op)?;
                 let key2 =
                     futex_key_for_process_state(process_state, address_space_root, uaddr2, op)?;
-                let mut waiters = FUTEX_WAITERS.lock();
-                let bound = waiters.slots.len();
-                if !task_ids1.covers(max_wake1, bound) || !task_ids2.covers(max_wake2, bound) {
-                    return Ok(Err(bound));
-                }
-                let mut oldval = process_state
-                    .address_space()
-                    .atomic_load_user_u32(uaddr2)
-                    .map_err(address_space_error_to_linux_errno)?;
-                loop {
-                    let newval = match decoded.op {
-                        0 => decoded.oparg as u32,
-                        1 => oldval.wrapping_add(decoded.oparg as u32),
-                        2 => oldval | (decoded.oparg as u32),
-                        3 => oldval & !(decoded.oparg as u32),
-                        _ => oldval ^ (decoded.oparg as u32),
-                    };
-                    match process_state
+                let shard1 = futex_shard_index(key1);
+                let shard2 = futex_shard_index(key2);
+                let cas_uaddr2 = || -> Result<Option<u32>, i64> {
+                    let mut oldval = process_state
                         .address_space()
-                        .atomic_compare_exchange_user_u32(uaddr2, oldval, newval)
-                        .map_err(address_space_error_to_linux_errno)?
-                    {
-                        Ok(_) => break,
-                        Err(observed) => oldval = observed,
+                        .atomic_load_user_u32(uaddr2)
+                        .map_err(address_space_error_to_linux_errno)?;
+                    for _ in 0..FUTEX_WAKE_OP_CAS_RETRY_LIMIT {
+                        let newval = match decoded.op {
+                            0 => decoded.oparg as u32,
+                            1 => oldval.wrapping_add(decoded.oparg as u32),
+                            2 => oldval | (decoded.oparg as u32),
+                            3 => oldval & !(decoded.oparg as u32),
+                            _ => oldval ^ (decoded.oparg as u32),
+                        };
+                        match process_state
+                            .address_space()
+                            .atomic_compare_exchange_user_u32(uaddr2, oldval, newval)
+                            .map_err(address_space_error_to_linux_errno)?
+                        {
+                            Ok(_) => return Ok(Some(oldval)),
+                            Err(observed) => oldval = observed,
+                        }
                     }
-                }
-                let cond = match decoded.cmp {
+                    Ok(None)
+                };
+                let eval_cond = |oldval: u32| match decoded.cmp {
                     0 => (oldval as i32) == decoded.cmparg,
                     1 => (oldval as i32) != decoded.cmparg,
                     2 => (oldval as i32) < decoded.cmparg,
@@ -1165,7 +1294,66 @@ fn futex_wake_op(
                     4 => (oldval as i32) > decoded.cmparg,
                     _ => (oldval as i32) >= decoded.cmparg,
                 };
-                let (wake1, _) = waiters.select_requeue(
+                if shard1 == shard2 {
+                    let mut waiters = FUTEX_SHARDS[shard1].lock();
+                    let bound = waiters.live_count;
+                    if !task_ids1.covers(max_wake1, bound) || !task_ids2.covers(max_wake2, bound) {
+                        return Ok(WakeOpAttempt::GrowBuf(bound, bound));
+                    }
+                    let Some(oldval) = cas_uaddr2()? else {
+                        return Ok(WakeOpAttempt::CasContended);
+                    };
+                    let cond = eval_cond(oldval);
+                    let (wake1, _) = waiters.select_same_shard(
+                        shard1,
+                        key1,
+                        key1,
+                        max_wake1,
+                        0,
+                        linux_abi::FUTEX_BITSET_MATCH_ANY,
+                        task_ids1.as_mut_slice(),
+                    );
+                    let wake2 = if cond {
+                        waiters
+                            .select_same_shard(
+                                shard2,
+                                key2,
+                                key2,
+                                max_wake2,
+                                0,
+                                linux_abi::FUTEX_BITSET_MATCH_ANY,
+                                task_ids2.as_mut_slice(),
+                            )
+                            .0
+                    } else {
+                        0
+                    };
+                    return Ok::<_, i64>(WakeOpAttempt::Done(wake1, wake2));
+                }
+                let (lo, hi) = if shard1 < shard2 {
+                    (shard1, shard2)
+                } else {
+                    (shard2, shard1)
+                };
+                let (mut lo_guard, mut hi_guard) = TrackedSpinLock::lock_ordered_pair::<
+                    { LockClass::FutexWaiterPeer as u8 },
+                >(&*FUTEX_SHARDS[lo], &*FUTEX_SHARDS[hi]);
+                let (w1, w2): (&mut FutexShard, &mut FutexShard) = if shard1 < shard2 {
+                    (&mut *lo_guard, &mut *hi_guard)
+                } else {
+                    (&mut *hi_guard, &mut *lo_guard)
+                };
+                let bound1 = w1.live_count;
+                let bound2 = w2.live_count;
+                if !task_ids1.covers(max_wake1, bound1) || !task_ids2.covers(max_wake2, bound2) {
+                    return Ok(WakeOpAttempt::GrowBuf(bound1, bound2));
+                }
+                let Some(oldval) = cas_uaddr2()? else {
+                    return Ok(WakeOpAttempt::CasContended);
+                };
+                let cond = eval_cond(oldval);
+                let (wake1, _) = w1.select_same_shard(
+                    shard1,
                     key1,
                     key1,
                     max_wake1,
@@ -1174,27 +1362,34 @@ fn futex_wake_op(
                     task_ids1.as_mut_slice(),
                 );
                 let wake2 = if cond {
-                    waiters
-                        .select_requeue(
-                            key2,
-                            key2,
-                            max_wake2,
-                            0,
-                            linux_abi::FUTEX_BITSET_MATCH_ANY,
-                            task_ids2.as_mut_slice(),
-                        )
-                        .0
+                    w2.select_same_shard(
+                        shard2,
+                        key2,
+                        key2,
+                        max_wake2,
+                        0,
+                        linux_abi::FUTEX_BITSET_MATCH_ANY,
+                        task_ids2.as_mut_slice(),
+                    )
+                    .0
                 } else {
                     0
                 };
-                Ok::<_, i64>(Ok((wake1, wake2)))
+                Ok::<_, i64>(WakeOpAttempt::Done(wake1, wake2))
             })
             .ok_or(LINUX_EINTR)??;
         match attempt {
-            Ok(counts) => break counts,
-            Err(bound) => {
-                task_ids1.grow(max_wake1, bound)?;
-                task_ids2.grow(max_wake2, bound)?;
+            WakeOpAttempt::Done(w1, w2) => break (w1, w2),
+            WakeOpAttempt::GrowBuf(b1, b2) => {
+                task_ids1.grow(max_wake1, b1)?;
+                task_ids2.grow(max_wake2, b2)?;
+            }
+            WakeOpAttempt::CasContended => {
+                cas_yields += 1;
+                if cas_yields >= FUTEX_WAKE_OP_OUTER_RETRY_LIMIT {
+                    return Err(LINUX_EAGAIN);
+                }
+                multitask::yield_now();
             }
         }
     };
@@ -1218,16 +1413,69 @@ fn futex_requeue_inner(
     let max_requeue = futex_int_count(max_requeue)?;
     let (_, address_space_root, retained) = current_futex_binding()?;
     let mut task_ids = WakeTaskBuf::new();
+    let mut to_spare: alloc::vec::Vec<FutexSlot> = alloc::vec::Vec::new();
+    enum RequeueAttempt {
+        Done(usize, usize),
+        GrowWakeBuf(usize),
+        GrowDestShard(usize),
+    }
     let (wake_count, requeued) = loop {
         let attempt = retained
             .try_with_process_state(|process_state| {
-                let from_key =
-                    futex_key_for_process_state(process_state, address_space_root, uaddr, op)?;
-                let to_key =
-                    futex_key_for_process_state(process_state, address_space_root, uaddr2, op)?;
-                let mut waiters = FUTEX_WAITERS.lock();
-                // Compare and commit under the same waiter lock. If the table
-                // outgrew the scratch buffer, retry without changing any waiter.
+                let from_key = futex_read_key_for_process_state(
+                    process_state,
+                    address_space_root,
+                    uaddr,
+                    op,
+                )?;
+                let to_key = futex_read_key_for_process_state(
+                    process_state,
+                    address_space_root,
+                    uaddr2,
+                    op,
+                )?;
+                let from_idx = futex_shard_index(from_key);
+                let to_idx = futex_shard_index(to_key);
+                if from_idx == to_idx {
+                    let mut waiters = FUTEX_SHARDS[from_idx].lock();
+                    if let Some(expected) = expected {
+                        let actual = process_state
+                            .address_space()
+                            .atomic_load_user_u32(uaddr)
+                            .map_err(address_space_error_to_linux_errno)?;
+                        if actual != expected {
+                            return Err(LINUX_EAGAIN);
+                        }
+                    }
+                    let bound = waiters.live_count;
+                    if !task_ids.covers(max_wake, bound) {
+                        return Ok(RequeueAttempt::GrowWakeBuf(bound));
+                    }
+                    let (w, r) = waiters.select_same_shard(
+                        from_idx,
+                        from_key,
+                        to_key,
+                        max_wake,
+                        max_requeue,
+                        linux_abi::FUTEX_BITSET_MATCH_ANY,
+                        task_ids.as_mut_slice(),
+                    );
+                    return Ok::<_, i64>(RequeueAttempt::Done(w, r));
+                }
+                let (lo, hi) = if from_idx < to_idx {
+                    (from_idx, to_idx)
+                } else {
+                    (to_idx, from_idx)
+                };
+                let (mut lo_guard, mut hi_guard) = TrackedSpinLock::lock_ordered_pair::<
+                    { LockClass::FutexWaiterPeer as u8 },
+                >(&*FUTEX_SHARDS[lo], &*FUTEX_SHARDS[hi]);
+                let (from_shard, to_shard): (&mut FutexShard, &mut FutexShard) =
+                    if from_idx < to_idx {
+                        (&mut *lo_guard, &mut *hi_guard)
+                    } else {
+                        (&mut *hi_guard, &mut *lo_guard)
+                    };
                 if let Some(expected) = expected {
                     let actual = process_state
                         .address_space()
@@ -1237,23 +1485,31 @@ fn futex_requeue_inner(
                         return Err(LINUX_EAGAIN);
                     }
                 }
-                let bound = waiters.slots.len();
+                let bound = from_shard.live_count;
                 if !task_ids.covers(max_wake, bound) {
-                    return Ok(Err(bound));
+                    return Ok(RequeueAttempt::GrowWakeBuf(bound));
                 }
-                Ok::<_, i64>(Ok(waiters.select_requeue(
+                match from_shard.select_requeue_to_peer(
+                    from_idx,
+                    to_shard,
+                    to_idx,
                     from_key,
                     to_key,
                     max_wake,
                     max_requeue,
                     linux_abi::FUTEX_BITSET_MATCH_ANY,
                     task_ids.as_mut_slice(),
-                )))
+                    &mut to_spare,
+                ) {
+                    Ok((w, r)) => Ok::<_, i64>(RequeueAttempt::Done(w, r)),
+                    Err(needed) => Ok(RequeueAttempt::GrowDestShard(needed)),
+                }
             })
             .ok_or(LINUX_EINTR)??;
         match attempt {
-            Ok(counts) => break counts,
-            Err(bound) => task_ids.grow(max_wake, bound)?,
+            RequeueAttempt::Done(w, r) => break (w, r),
+            RequeueAttempt::GrowWakeBuf(bound) => task_ids.grow(max_wake, bound)?,
+            RequeueAttempt::GrowDestShard(needed) => reserve_spare_slots(&mut to_spare, needed)?,
         }
     };
     let woken = wake_selected_futex_tasks(task_ids.as_slice(), wake_count);
@@ -1283,6 +1539,30 @@ fn private_futex_key(
         mm_generation: process_state.futex_namespace_id(),
         address_space_root,
         uaddr,
+    }
+}
+
+/// Resolves a futex key for read-only operations (`FUTEX_WAIT`, `FUTEX_WAKE`,
+/// `FUTEX_REQUEUE`, `FUTEX_WAKE_OP` `uaddr1`). Requires only readable access so
+/// read-only mappings work and post-fork COW pages are not split unnecessarily.
+fn futex_read_key_for_process_state(
+    process_state: &multitask::UserProcessState,
+    address_space_root: u64,
+    uaddr: u64,
+    op: u64,
+) -> Result<FutexKey, i64> {
+    process_state
+        .address_space()
+        .validate_futex_read_word(uaddr)
+        .map_err(address_space_error_to_linux_errno)?;
+    let private = private_futex_key(process_state, address_space_root, uaddr);
+    if op & linux_abi::FUTEX_PRIVATE_FLAG != 0 {
+        return Ok(private);
+    }
+    match process_state.shared_futex_backing_key(uaddr) {
+        Ok(backing) => Ok(FutexKey::Shared { backing }),
+        Err(paging::AddressSpaceError::NotMapped) => Ok(private),
+        Err(err) => Err(address_space_error_to_linux_errno(err)),
     }
 }
 
@@ -1363,16 +1643,114 @@ fn current_futex_wake_key(uaddr: u64, op: u64) -> Result<FutexKey, i64> {
                     .map_err(address_space_error_to_linux_errno)?;
                 Ok(private_futex_key(process_state, address_space_root, uaddr))
             } else {
-                futex_key_for_process_state(process_state, address_space_root, uaddr, op)
+                futex_read_key_for_process_state(process_state, address_space_root, uaddr, op)
             }
         })
         .ok_or(LINUX_EINTR)?
 }
 
 #[cfg(test)]
+struct FutexWaiterTable {
+    shards: [FutexShard; FUTEX_SHARD_COUNT],
+}
+
+#[cfg(test)]
+impl FutexWaiterTable {
+    const fn new() -> Self {
+        Self {
+            shards: [const { FutexShard::new() }; FUTEX_SHARD_COUNT],
+        }
+    }
+
+    fn shard_slots_len(&self, key: FutexKey) -> usize {
+        self.shards[futex_shard_index(key)].slots.len()
+    }
+
+    fn insert(&mut self, waiter: FutexWaiter) -> Result<(), i64> {
+        let _ = self.take_task(waiter.task_id);
+        let idx = futex_shard_index(waiter.key);
+        let mut spare = alloc::vec::Vec::new();
+        loop {
+            match self.shards[idx].try_insert_with_spare(idx, waiter, &mut spare) {
+                Ok(()) => return Ok(()),
+                Err(needed) => reserve_spare_slots(&mut spare, needed)?,
+            }
+        }
+    }
+
+    fn take_task(&mut self, task_id: u64) -> bool {
+        let mut removed = false;
+        for (idx, shard) in self.shards.iter_mut().enumerate() {
+            if shard.take_task(idx, task_id) {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    fn select_requeue(
+        &mut self,
+        from_key: FutexKey,
+        to_key: FutexKey,
+        max_wake: usize,
+        max_requeue: usize,
+        bitset: u32,
+        task_ids: &mut [u64],
+    ) -> (usize, usize) {
+        let from_idx = futex_shard_index(from_key);
+        let to_idx = futex_shard_index(to_key);
+        if from_idx == to_idx {
+            return self.shards[from_idx].select_same_shard(
+                from_idx,
+                from_key,
+                to_key,
+                max_wake,
+                max_requeue,
+                bitset,
+                task_ids,
+            );
+        }
+        let mut to_spare = alloc::vec::Vec::new();
+        loop {
+            let (from_shard, to_shard) = if from_idx < to_idx {
+                let (left, right) = self.shards.split_at_mut(to_idx);
+                (&mut left[from_idx], &mut right[0])
+            } else {
+                let (left, right) = self.shards.split_at_mut(from_idx);
+                (&mut right[0], &mut left[to_idx])
+            };
+            match from_shard.select_requeue_to_peer(
+                from_idx,
+                to_shard,
+                to_idx,
+                from_key,
+                to_key,
+                max_wake,
+                max_requeue,
+                bitset,
+                task_ids,
+                &mut to_spare,
+            ) {
+                Ok(res) => return res,
+                Err(needed) => reserve_spare_slots(&mut to_spare, needed).expect("test reserve"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn register_futex_waiter(waiter: FutexWaiter) -> Result<(), i64> {
-    let mut waiters = FUTEX_WAITERS.lock();
-    waiters.insert(waiter)
+    let shard_idx = futex_shard_index(waiter.key);
+    let mut spare = alloc::vec::Vec::new();
+    loop {
+        let res = FUTEX_SHARDS[shard_idx]
+            .lock()
+            .try_insert_with_spare(shard_idx, waiter, &mut spare);
+        match res {
+            Ok(()) => return Ok(()),
+            Err(needed) => reserve_spare_slots(&mut spare, needed)?,
+        }
+    }
 }
 
 fn clear_futex_waiter(task_id: u64) {
@@ -1384,30 +1762,44 @@ pub(crate) fn cleanup_retired_task_waiter(task_id: u64) -> bool {
 }
 
 fn take_futex_waiter(task_id: u64) -> bool {
-    let tb = FutexWaiterTable::task_bucket(task_id);
+    let tb = futex_task_bucket(task_id);
     // ORDERING: consume the task-bucket hint for a task cleaning up its own
     // wait or an already-retired task. Neither can register concurrently.
     // This does not authorize an empty-key WAKE fast path.
     if FUTEX_TASK_BUCKET_COUNTS[tb].load(core::sync::atomic::Ordering::Acquire) == 0 {
         return false;
     }
-    let mut waiters = FUTEX_WAITERS.lock();
-    waiters.take_task(task_id)
+    loop {
+        // ORDERING: Acquire pairs with cross-shard requeue's Release bump.
+        let seq = FUTEX_REQUEUE_SEQ.load(core::sync::atomic::Ordering::Acquire);
+        let mut mask = FUTEX_SHARD_NONEMPTY.load(core::sync::atomic::Ordering::Acquire);
+        while mask != 0 {
+            let shard_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if FUTEX_SHARDS[shard_idx].lock().take_task(shard_idx, task_id) {
+                return true;
+            }
+        }
+        if FUTEX_REQUEUE_SEQ.load(core::sync::atomic::Ordering::Acquire) == seq {
+            return false;
+        }
+    }
 }
 
 fn wake_futex_waiters(key: FutexKey, max_wake: usize, bitset: u32) -> usize {
     if max_wake == 0 {
         return 0;
     }
-    // Even an empty result must serialize with WAIT's compare-and-insert.
-    // A waiter in another mm can hold this lock with no slot published yet;
-    // an unlocked empty-count observation would miss that waiter.
+    let shard_idx = futex_shard_index(key);
+    // Even an empty result must serialize with WAIT's compare-and-insert on
+    // this key's shard. A waiter in another mm can hold this shard lock with
+    // no slot published yet; an unlocked empty-count observation would miss it.
     if max_wake <= INLINE_WAKE_CAP {
         let mut task_ids = [0_u64; INLINE_WAKE_CAP];
         let wake_count = {
-            let mut waiters = FUTEX_WAITERS.lock();
+            let mut waiters = FUTEX_SHARDS[shard_idx].lock();
             waiters
-                .select_requeue(key, key, max_wake, 0, bitset, &mut task_ids)
+                .select_same_shard(shard_idx, key, key, max_wake, 0, bitset, &mut task_ids)
                 .0
         };
         let mut woken = 0usize;
@@ -1425,15 +1817,16 @@ fn wake_futex_waiters(key: FutexKey, max_wake: usize, bitset: u32) -> usize {
 
 #[cold]
 fn wake_futex_waiters_many(key: FutexKey, max_wake: usize, bitset: u32) -> usize {
+    let shard_idx = futex_shard_index(key);
     let mut remaining = max_wake;
     let mut woken = 0usize;
     while remaining != 0 {
         let mut task_ids = [0_u64; 64];
         let take = remaining.min(task_ids.len());
         let wake_count = {
-            let mut waiters = FUTEX_WAITERS.lock();
+            let mut waiters = FUTEX_SHARDS[shard_idx].lock();
             waiters
-                .select_requeue(key, key, take, 0, bitset, &mut task_ids)
+                .select_same_shard(shard_idx, key, key, take, 0, bitset, &mut task_ids)
                 .0
         };
         if wake_count == 0 {

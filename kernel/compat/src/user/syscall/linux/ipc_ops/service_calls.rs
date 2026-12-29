@@ -114,8 +114,23 @@ pub(in crate::user::syscall::linux) fn call_linux_syscall_fast_endpoint(
     note_syscalld_call_from_vfsd(request);
     let (caller_process_id, caller_task_id) =
         multitask::current_user_log_ids().ok_or(LINUX_EINVAL)?;
+    let inline_eligible = if request.len()
+        >= core::mem::size_of::<rustos_user_abi::syscall::Win32CompatBulkHeader>()
+        && request[..4] == rustos_user_abi::syscall::WIN32_COMPAT_BULK_MAGIC.to_le_bytes()
+    {
+        // SAFETY: length >= size_of::<Win32CompatBulkHeader>() was checked above.
+        let hdr = unsafe {
+            core::ptr::read_unaligned(
+                request.as_ptr().cast::<rustos_user_abi::syscall::Win32CompatBulkHeader>(),
+            )
+        };
+        hdr.receive_thread_eligible()
+    } else {
+        true
+    };
     note_fast_ipc(IpcFastCounter::AdmissionAttempt);
-    if response_capacity <= kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES
+    if inline_eligible
+        && response_capacity <= kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES
         && let Some(response) =
         try_fast_ipc_call_bytes::<{ kernel_ipc_runtime::api::IPC_FAST_INLINE_BYTES }>(
             endpoint,
@@ -423,6 +438,34 @@ impl ReplyAuthority {
     pub(in crate::user::syscall::linux) const fn admits_rendezvous(self) -> bool {
         matches!(self, Self::ReceiveThread)
     }
+}
+
+/// Whether a Ring 3 `SYS_RUSTOS_IPC_CALL` / `SYS_RUSTOS_IPC_REGISTER_CALL`
+/// targeting `service_id` is guaranteed to reply from its exact receive thread
+/// and therefore may use the task-pinned fast rendezvous frame.
+pub(in crate::user::syscall::linux) fn user_service_call_admits_rendezvous(
+    service_id: u64,
+    request: &[u8],
+) -> bool {
+    if !service_replies_on_receive_thread(service_id) {
+        return false;
+    }
+    if service_id == linux_abi::IPC_SERVICE_VFSD {
+        if vfs_detached_library_deadline_ns(service_id, request).is_some() {
+            return false;
+        }
+        if request.len() >= 4 {
+            let op = u16::from_le_bytes([request[2], request[3]]);
+            if matches!(
+                op,
+                rustos_user_abi::syscall::VFS_IPC_OP_FSYNC
+                    | rustos_user_abi::syscall::VFS_IPC_OP_PREAD64
+            ) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Services whose receive loops reply from the thread that received the

@@ -38,7 +38,7 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinGuard<'_, T, CLASS> {
             // The class check and the zeroing store are validation for host,
             // test and hardening builds: shipping images keep the length (it is
             // enforcement state) and the preemption depth.
-            #[cfg(any(not(rustos_boot_image), rustos_lock_phase_profile))]
+            #[cfg(any(not(rustos_boot_image), rustos_lock_phase_profile, debug_assertions))]
             {
                 assert!(len != 0, "lock-class release without acquisition");
                 let top = stack.classes[len - 1];
@@ -52,7 +52,7 @@ impl<T: ?Sized, const CLASS: u8> TrackedSpinGuard<'_, T, CLASS> {
             stack.len = len - 1;
         });
         let observed = cpu_counter::dec(&CPU_LOCK_STATE[cpu].preempt_disable_depth);
-        #[cfg(any(not(rustos_boot_image), rustos_lock_phase_profile))]
+        #[cfg(any(not(rustos_boot_image), rustos_lock_phase_profile, debug_assertions))]
         assert!(observed != 0, "raw-spin preemption depth underflow");
         let _ = observed;
     }

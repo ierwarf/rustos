@@ -5,9 +5,11 @@ extern crate alloc;
 extern crate std;
 
 use alloc::borrow::Cow;
+#[cfg(test)]
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
+#[cfg(test)]
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod civil_date;
@@ -28,8 +30,10 @@ mod park_mutex;
 pub use park_mutex::{FnPark, Park, ParkGuard, ParkMutex};
 mod read_map;
 pub use read_map::{FatReadView, FatReadSource, MappedReadOutcome};
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(test)]
 use core::cmp::min;
 use core::convert::TryFrom;
 

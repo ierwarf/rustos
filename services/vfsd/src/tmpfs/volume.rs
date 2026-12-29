@@ -13,10 +13,8 @@
 //!   exposing stale bytes after shrink-then-grow.
 //! - **Evidence:** `tmpfs::tests` host unit suite and `kfs_tmpfs_span` proof.
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use rustos_svc_runtime::park_mutex::ParkMutex as Mutex;
 
@@ -27,9 +25,9 @@ use storage_core::fs::{
 
 use super::state::read_dir_locked;
 use super::{
-    check_name, pages, split_path, Body, DirLink, Node, PathComponents, SharedFrames,
-    SharedFramesFactory, State, TmpFs, TmpFsConfig, CHUNK, ROOT_NODE, TMPFS_BLOCK_SIZE,
-    TMPFS_MAGIC, TMPFS_MAX_FILE_SIZE, TMPFS_NAME_MAX, TMPFS_SYMLINK_MAX,
+    pages, split_path, Body, DirLink, Node, PathComponents, SharedFramesFactory, State, TmpFs,
+    TmpFsConfig, CHUNK, ROOT_NODE, TMPFS_BLOCK_SIZE, TMPFS_MAGIC, TMPFS_MAX_FILE_SIZE,
+    TMPFS_NAME_MAX, TMPFS_SYMLINK_MAX,
 };
 use crate::tmpfs_span;
 

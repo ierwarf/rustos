@@ -392,7 +392,8 @@ struct RawRtcDateTime {
 /// sequence, so two CPUs (`clock_gettime` can run on any of them) would
 /// otherwise read each other's selected register. Callers hold local
 /// interrupts off, so the holder cannot be preempted by the RTC handler.
-static CMOS_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static CMOS_LOCK: TrackedSpinLock<(), { LockClass::HalFirmware as u8 }> =
+    TrackedSpinLock::new(());
 
 fn cmos_read(reg: u8) -> u8 {
     // SAFETY: 0x70/0x71 are the architectural CMOS index/data ports; callers

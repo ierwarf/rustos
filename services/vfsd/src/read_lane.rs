@@ -21,7 +21,7 @@ use super::state_storage::{execute_pread_plan_once, PreadPlan};
 use super::EAGAIN;
 
 const WORKERS: usize = 4;
-const SLOTS: usize = 8;
+const SLOTS: usize = 32;
 
 pub(super) struct ReadJob {
     pub(super) reply_cap: u64,

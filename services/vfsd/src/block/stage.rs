@@ -16,29 +16,27 @@
 
 use alloc::format;
 use core::mem::size_of;
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
-    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, IpcCallWithHandlesArgs,
-    StoragedBulkReadResponse, StoragedBulkWriteRequest, StoragedBulkWriteResponse,
+    CommercialMaxProtocolRequest, CommercialMaxProtocolResponse, IpcCallWithHandlesArgs, StoragedBulkWriteRequest, StoragedBulkWriteResponse,
     BLOCK_BROKER_MAX_IO_BYTES, COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_READ_STAGED,
     COMMERCIAL_MAX_STORAGED_OP_DVM_BLOCK_WRITE_BULK,
     COMMERCIAL_MAX_STORAGED_OP_REGISTER_READ_STAGE,
-    COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE, STORAGED_BULK_WRITE_PAYLOAD_CAPACITY,
+    COMMERCIAL_MAX_STORAGED_OP_REGISTER_WRITE_STAGE,
     STORAGED_READ_STAGE_BYTES, STORAGED_READ_STAGE_SLOTS, STORAGED_READ_STAGE_SLOT_BYTES,
     STORAGED_WRITE_STAGE_BYTES, SYS_RUSTOS_IPC_CALL, SYS_RUSTOS_IPC_CALL_WITH_HANDLES,
 };
 use storage_core::BlockWrite;
 
-use super::transfer::{bulk_read_eagain_backoff_ms, submit_storage_mutation_once, BULK_READ_EAGAIN_MAX_RETRIES};
+use super::transfer::submit_storage_mutation_once;
 use super::{
-    call_storaged_at, lookup_storaged_endpoint, note_storage_ready, retry_with_fresh_endpoint,
+    lookup_storaged_endpoint, note_storage_ready,
     should_log_storage_failure, stamped_end_ns, storage_request, storaged_endpoint,
     BULK_READ_CALLS, BULK_READ_MAX_NS, BULK_READ_NS, STORAGED_ENDPOINT,
 };
-use super::super::{EAGAIN, EINVAL, EIO, ENODEV, ENOMEM, ENOSYS, ETIMEDOUT};
+use super::super::{EAGAIN, EINVAL, EIO, ENOMEM, ETIMEDOUT};
 
 pub(crate) enum StagedCallError {
     Unavailable,
@@ -260,12 +258,39 @@ impl ReadStage {
     }
 }
 
-fn get_or_init_read_stage() -> Option<alloc::sync::Arc<ReadStage>> {
-    let mut guard = READ_STAGE.try_lock()?;
-    if let Some(stage) = guard.as_ref() {
-        return Some(alloc::sync::Arc::clone(stage));
+/// Serializes one-shot read-stage creation without holding `READ_STAGE` across
+/// the synchronous `storaged` handle-transfer IPC so `retire_read_stage` never
+/// parks behind an RPC.
+static READ_STAGE_INIT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ReadStageInitGuard;
+impl Drop for ReadStageInitGuard {
+    fn drop(&mut self) {
+        READ_STAGE_INIT_IN_FLIGHT.store(false, Ordering::Release);
     }
+}
+
+fn get_or_init_read_stage() -> Option<alloc::sync::Arc<ReadStage>> {
+    {
+        let guard = READ_STAGE.lock();
+        if let Some(stage) = guard.as_ref() {
+            return Some(alloc::sync::Arc::clone(stage));
+        }
+    }
+    if READ_STAGE_INIT_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let _init_guard = ReadStageInitGuard;
+    // Perform handle-transfer IPC outside `READ_STAGE` so concurrent
+    // `retire_read_stage()` never blocks on `storaged`.
     let stage = ReadStage::create_and_register().ok()?;
+    let mut guard = READ_STAGE.lock();
+    if let Some(existing) = guard.as_ref() {
+        return Some(alloc::sync::Arc::clone(existing));
+    }
     *guard = Some(alloc::sync::Arc::clone(&stage));
     Some(stage)
 }
