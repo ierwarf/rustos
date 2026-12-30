@@ -21,11 +21,12 @@ use super::super::{
     bulk_read_worker,
     checkpoint_handle_key,
     control_profile, cursor_mutation_prepared, debug_line, early_system,
-    has_proc_snapshot, storage_owner, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES,
+    has_proc_snapshot, Metadata, RemoteHandle, RemoteKind, VfsState, DEFAULT_BLOCK_SIZE, EACCES,
     EBADF, EBUSY, EINVAL, EIO, EISDIR, ENODEV, ENOENT, ENXIO,
     EOPNOTSUPP, EOVERFLOW, ESPIPE, ESTALE,
 };
 use alloc::format;
+use alloc::vec::Vec;
 use rustos_user_abi::linux as linux_abi;
 use rustos_user_abi::syscall::{
     VfsFileIdentityWire, VfsIpcRequest,
@@ -392,8 +393,7 @@ impl VfsState {
             response.status = EINVAL;
             return;
         }
-        let mut storage = lock_vfs_storage();
-        let metadata = match storage.metadata(path) {
+        let metadata = match super::super::state_storage::path_metadata(path) {
             Ok(metadata) if metadata.kind == RemoteKind::File => metadata,
             Ok(_) => {
                 response.status = EISDIR;
@@ -406,48 +406,37 @@ impl VfsState {
         };
         // Identity first: refusal for a non-volume file is data, not an error,
         // because the pager also reads its own (bootstrap-image) manifest here.
-        let (identity, attested) = match storage.file_identity(path, metadata.len) {
-            Ok(identity) if identity.allows_demand_map() => {
-                (identity, 1)
-            }
-            Ok(_) | Err(EOPNOTSUPP | ENOENT | EIO | EINVAL) => (VfsFileIdentityWire::default(), 0),
-            Err(errno) => {
-                response.status = errno;
-                return;
+        let (identity, attested) = {
+            let mut storage = lock_vfs_storage();
+            match storage.file_identity(path, metadata.len) {
+                Ok(identity) if identity.allows_demand_map() => (identity, 1),
+                Ok(_) | Err(EOPNOTSUPP | ENOENT | EIO | EINVAL) => {
+                    (VfsFileIdentityWire::default(), 0)
+                }
+                Err(errno) => {
+                    response.status = errno;
+                    return;
+                }
             }
         };
         let count = span.bounded_count(metadata.len);
         let read = if count == 0 {
             0
         } else {
-            let file_len = metadata.len;
-            match storage.read_file_slice_into_with_drain(
+            let mut readahead_buf = Vec::new();
+            match super::super::state_storage::read_open_path_unlocked(
+                0,
                 path,
-                file_len,
+                metadata.len,
+                request.pid,
+                0,
+                false,
+                false,
                 span.offset,
                 library_read_output(response, count),
-                false,
+                &mut readahead_buf,
             ) {
-                Ok(Some(read)) => read,
-                Ok(None) => {
-                    drop(storage);
-                    let _drain = storage_owner::lock_drain_gate();
-                    storage = lock_vfs_storage();
-                    match storage.read_file_slice_into_with_drain(
-                        path,
-                        file_len,
-                        span.offset,
-                        library_read_output(response, count),
-                        true,
-                    ) {
-                        Ok(Some(read)) => read,
-                        Ok(None) => unreachable!("drain_held=true must finish library read"),
-                        Err(errno) => {
-                            response.status = errno;
-                            return;
-                        }
-                    }
-                }
+                Ok(read) => read,
                 Err(errno) => {
                     response.status = errno;
                     return;

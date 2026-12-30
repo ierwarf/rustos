@@ -250,10 +250,12 @@ impl RenderFile {
             match fence.poll() {
                 FenceState::Pending => return Ok(()),
                 FenceState::Signaled { .. } => {
-                    let _ = self.inner.lock().pending_execs.pop_front();
+                    let popped = self.inner.lock().pending_execs.pop_front();
+                    drop(popped);
                 }
                 FenceState::Failed { errno: code } => {
-                    let _ = self.inner.lock().pending_execs.pop_front();
+                    let popped = self.inner.lock().pending_execs.pop_front();
+                    drop(popped);
                     self.lose(!fence.is_unavailable());
                     return Err(errno(i64::from(code).saturating_abs().max(1)));
                 }

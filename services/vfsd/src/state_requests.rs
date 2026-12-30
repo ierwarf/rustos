@@ -161,7 +161,7 @@ impl VfsState {
                             return response;
                         }
                     };
-                    match lock_vfs_storage().metadata(path.as_str()) {
+                    match super::state_storage::path_metadata(path.as_str()) {
                         Ok(metadata) => {
                             response.value0 = metadata.inode;
                             response.value1 = metadata.len;

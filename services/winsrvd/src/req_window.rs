@@ -412,7 +412,9 @@ fn read_info(ctx: &Ctx, window: &Window, offset: i32, size: u32) -> Result<u64, 
         GWLP_USERDATA => value(w::info + wi::user_data),
         offset if offset >= 0 => {
             let (offset, size) = (offset as usize, size as usize);
-            if size == 0 || size > 8 || offset.checked_add(size).is_none_or(|end| end > window.win_extra) {
+            if !matches!(size, 1 | 2 | 4 | 8)
+                || offset.checked_add(size).is_none_or(|end| end > window.win_extra)
+            {
                 return Err(win32_error(ERROR_INVALID_INDEX));
             }
             ctx.session.read_bytes(window.shm.0, w::extra + offset, size)
@@ -490,7 +492,8 @@ pub fn set_window_info(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> 
                     1 => p.u8(at, new as u8),
                     2 => p.u16(at, new as u16),
                     4 => p.u32(at, new as u32),
-                    _ => p.u64(at, new),
+                    8 => p.u64(at, new),
+                    _ => unreachable!("read_info validated width in {{1, 2, 4, 8}}"),
                 }
                 if is_wndproc {
                     p.u32(w::ansi, ansi);
@@ -719,9 +722,24 @@ pub fn get_window_text(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     reply
 }
 
-fn property_atom(ctx: &mut Ctx, atom: u16, name: &[u8]) -> Option<u16> {
+const MAX_WINDOW_PROPS: usize = 1024;
+
+fn find_property_atom(ctx: &Ctx, atom: u16, name: &[u8]) -> Option<u16> {
     if atom != 0 {
         return Some(atom);
+    }
+    if name.len() % 2 != 0 {
+        return None;
+    }
+    ctx.find_atom_for_name(&units(name))
+}
+
+fn alloc_property_atom(ctx: &mut Ctx, atom: u16, name: &[u8]) -> Option<u16> {
+    if atom != 0 {
+        return Some(atom);
+    }
+    if name.len() % 2 != 0 {
+        return None;
     }
     ctx.atom_for_name(&units(name))
 }
@@ -729,8 +747,8 @@ fn property_atom(ctx: &mut Ctx, atom: u16, name: &[u8]) -> Option<u16> {
 pub fn get_window_property(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     use g::get_window_property as f;
     let handle = request.u32_at(f::req::window);
-    let atom = property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data);
     let Some(window) = ctx.windows.get(&handle) else { return invalid_window() };
+    let atom = find_property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data);
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     let data = atom.and_then(|atom| window.props.iter().find(|(a, _)| *a == atom)).map_or(0, |(_, data)| *data);
     reply.set_u64(f::rep::data, data);
@@ -740,14 +758,22 @@ pub fn get_window_property(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
 pub fn set_window_property(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     use g::set_window_property as f;
     let handle = request.u32_at(f::req::window);
-    let Some(atom) = property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data) else {
+    if !ctx.windows.contains_key(&handle) {
+        return invalid_window();
+    }
+    let Some(atom) = alloc_property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data) else {
         return Reply::status(win32_error(ERROR_NOT_ENOUGH_MEMORY));
     };
     let data = request.u64_at(f::req::data);
     let Some(window) = ctx.windows.get_mut(&handle) else { return invalid_window() };
     match window.props.iter_mut().find(|(a, _)| *a == atom) {
         Some(slot) => slot.1 = data,
-        None => window.props.push((atom, data)),
+        None => {
+            if window.props.len() >= MAX_WINDOW_PROPS {
+                return Reply::status(win32_error(ERROR_NOT_ENOUGH_MEMORY));
+            }
+            window.props.push((atom, data));
+        }
     }
     Reply::status(wire::STATUS_SUCCESS)
 }
@@ -755,7 +781,10 @@ pub fn set_window_property(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
 pub fn remove_window_property(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     use g::remove_window_property as f;
     let handle = request.u32_at(f::req::window);
-    let atom = property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data);
+    if !ctx.windows.contains_key(&handle) {
+        return invalid_window();
+    }
+    let atom = find_property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data);
     let Some(window) = ctx.windows.get_mut(&handle) else { return invalid_window() };
     let mut reply = Reply::status(wire::STATUS_SUCCESS);
     if let Some(index) = atom.and_then(|atom| window.props.iter().position(|(a, _)| *a == atom)) {
@@ -840,8 +869,21 @@ pub fn get_class_windows(ctx: &mut Ctx, request: &Request<'_>) -> Reply {
     use g::get_class_windows as f;
     let parent = request.u32_at(f::req::parent);
     let child = request.u32_at(f::req::child);
-    let atom = property_atom(ctx, request.u32_at(f::req::atom) as u16, request.data);
     let Some(parent_window) = ctx.windows.get(&parent) else { return invalid_window() };
+    let raw_atom = request.u32_at(f::req::atom) as u16;
+    let filter_supplied = raw_atom != 0 || !request.data.is_empty();
+    let atom = if filter_supplied {
+        match find_property_atom(ctx, raw_atom, request.data) {
+            Some(atom) => Some(atom),
+            None => {
+                let mut reply = Reply::status(wire::STATUS_SUCCESS);
+                reply.set_u32(f::rep::count, 0);
+                return reply;
+            }
+        }
+    } else {
+        None
+    };
     let mut after = child == 0;
     let mut out = Vec::new();
     for &handle in &parent_window.children {
@@ -920,6 +962,48 @@ mod tests {
         assert_eq!(ctx.windows[&parent].children, vec![0x26, 0x22, 0x24]);
         restack(&mut ctx, 0x26, 0x22);
         assert_eq!(ctx.windows[&parent].children, vec![0x22, 0x26, 0x24]);
+    }
+
+    #[test]
+    fn read_info_rejects_non_power_of_two_extra_widths() {
+        let mut ctx = Ctx::for_test();
+        let shm = ctx
+            .session
+            .create_object(g::shm::window_shm::SIZE + 16)
+            .expect("window shm");
+        let mut win = test_window(0x30, 0, vec![]);
+        win.shm = shm;
+        win.win_extra = 16;
+        for bad_size in [0, 3, 5, 6, 7, 9] {
+            assert!(
+                read_info(&ctx, &win, 0, bad_size).is_err(),
+                "width {bad_size} must be rejected to prevent SHM OOB writes"
+            );
+        }
+        for ok_size in [1, 2, 4, 8] {
+            assert!(
+                read_info(&ctx, &win, 0, ok_size).is_ok(),
+                "valid width {ok_size} should succeed"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_property_queries_do_not_allocate_atoms_and_enforce_bounds() {
+        let mut ctx = Ctx::for_test();
+        let win = 0x40;
+        ctx.windows.insert(win, test_window(win, 0, vec![]));
+        let name: Vec<u16> = "PropThatDoesNotExist".encode_utf16().collect();
+        let name_bytes: Vec<u8> = name.iter().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(find_property_atom(&ctx, 0, &name_bytes), None);
+        // Oversized atom names (> MAX_ATOM_LEN) must be rejected.
+        let too_long = vec![b'A' as u16; Ctx::MAX_ATOM_LEN + 1];
+        assert_eq!(ctx.atom_for_name(&too_long), None);
+        // `failure_loggable` caps map cardinality.
+        for key in 0..400_u32 {
+            let _ = ctx.failure_loggable(usize::MAX, key);
+        }
+        assert!(!ctx.failure_loggable(usize::MAX, 9999));
     }
 
     fn test_window(handle: UserHandle, parent: UserHandle, children: Vec<UserHandle>) -> Window {

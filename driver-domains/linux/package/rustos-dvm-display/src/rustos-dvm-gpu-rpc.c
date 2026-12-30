@@ -882,6 +882,9 @@ static void *prime_server_thread(void *argument)
 
                 if (cfd < 0)
                     break;
+                const struct timeval io_timeout = { .tv_sec = 2, .tv_usec = 0 };
+                (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+                (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
                 bool placed = false;
                 for (unsigned i = 0; i < MAX_PRIME_CLIENTS; ++i) {
                     if (clients[i] < 0) {
@@ -1749,11 +1752,15 @@ static int pool_setup(uint64_t *capsets)
     window.node = pool.node;
     if (checked_ioctl(share_fd, RUSTOS_GPU_SHARE_IOC_SET_WINDOW, &window) != 0) {
         fprintf(stderr, TAG ": share module refused the pool window: %s\n", strerror(errno));
+        close(share_fd);
+        share_fd = -1;
         return -EINVAL;
     }
     if (pool_virtio_requested()) {
         if (find_render_node(capsets) != 0) {
             fprintf(stderr, TAG ": no virtio-gpu render node with a virgl capset for pool mode\n");
+            close(share_fd);
+            share_fd = -1;
             return -ENODEV;
         }
         pool_virtio = true;
@@ -1767,6 +1774,8 @@ static int pool_setup(uint64_t *capsets)
                 ""
 #endif
         );
+        close(share_fd);
+        share_fd = -1;
         return -ENODEV;
     }
     pool_mode = true;

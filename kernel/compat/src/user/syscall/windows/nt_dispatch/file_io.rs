@@ -1041,6 +1041,8 @@ pub(super) fn nt_query_information_file(frame: &SyscallFrame) -> u64 {
     }
 }
 
+const MAX_DELETE_ON_CLOSE_FDS: usize = 4096;
+
 pub(super) static DELETE_ON_CLOSE_FDS: nucleus_core::util::lockdep::TrackedSpinLock<
     Vec<(u64, u64)>,
     { nucleus_core::util::lockdep::LockClass::Win32DeleteOnClose as u8 },
@@ -1052,42 +1054,48 @@ pub(in crate::user::syscall::windows) fn current_win32_pid() -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn set_delete_on_close_fd(fd: u64, delete: bool) {
+pub(super) fn set_delete_on_close_fd(fd: u64, delete: bool) -> Result<(), u64> {
     let pid = current_win32_pid();
     if !delete {
         DELETE_ON_CLOSE_FDS
             .lock()
             .retain(|&(p, f)| !(p == pid && f == fd));
-        return;
+        return Ok(());
     }
     let mut spare: Vec<(u64, u64)> = Vec::new();
-    loop {
-        let needed = {
+    let result = loop {
+        let attempt = {
             let mut guard = DELETE_ON_CLOSE_FDS.lock();
             guard.retain(|&(p, f)| !(p == pid && f == fd));
-            if guard.len() == guard.capacity() {
+            if guard.len() >= MAX_DELETE_ON_CLOSE_FDS {
+                Err(STATUS_NO_MEMORY)
+            } else if guard.len() == guard.capacity() {
                 if spare.capacity() <= guard.len() {
-                    guard.len().saturating_mul(2).max(16)
+                    Ok(guard.len().saturating_mul(2).clamp(16, MAX_DELETE_ON_CLOSE_FDS))
                 } else {
                     spare.clear();
                     spare.extend_from_slice(guard.as_slice());
                     core::mem::swap(&mut spare, &mut guard);
                     guard.push((pid, fd));
-                    0
+                    Ok(0)
                 }
             } else {
                 guard.push((pid, fd));
-                0
+                Ok(0)
             }
         };
-        if needed == 0 {
-            break;
+        match attempt {
+            Ok(0) => break Ok(()),
+            Err(status) => break Err(status),
+            Ok(needed) => {
+                if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+                    break Err(STATUS_NO_MEMORY);
+                }
+            }
         }
-        if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
-            break;
-        }
-    }
+    };
     drop(spare);
+    result
 }
 
 // Win32 byte-range lock table lives in Ring 3 `syscalld::win32_compat`.
@@ -1247,26 +1255,92 @@ pub(super) fn dll_negative_cache_insert(pid: u64, path: &str) {
     if pid == 0 {
         return;
     }
-    let mut cache = DLL_NEGATIVE_CACHE.lock();
-    if cache.iter().any(|(p, cached)| *p == pid && cached == path) {
-        return;
+    let mut entry = Some((pid, String::from(path)));
+    let mut spare: Vec<(u64, String)> = Vec::new();
+    let mut evicted: Option<(u64, String)> = None;
+    loop {
+        let needed = {
+            let mut cache = DLL_NEGATIVE_CACHE.lock();
+            if cache.iter().any(|(p, cached)| *p == pid && cached == path) {
+                0
+            } else if cache.len() >= DLL_NEGATIVE_CACHE_MAX {
+                evicted = Some(cache.remove(0));
+                if let Some(item) = entry.take() {
+                    cache.push(item);
+                }
+                DLL_NEGATIVE_CACHE_COUNT
+                    .store(cache.len(), core::sync::atomic::Ordering::Release);
+                0
+            } else if cache.len() == cache.capacity() {
+                if spare.capacity() <= cache.len() {
+                    cache
+                        .len()
+                        .saturating_mul(2)
+                        .clamp(16, DLL_NEGATIVE_CACHE_MAX)
+                } else {
+                    spare.clear();
+                    spare.append(&mut cache);
+                    core::mem::swap(&mut spare, &mut cache);
+                    if let Some(item) = entry.take() {
+                        cache.push(item);
+                    }
+                    DLL_NEGATIVE_CACHE_COUNT
+                        .store(cache.len(), core::sync::atomic::Ordering::Release);
+                    0
+                }
+            } else {
+                if let Some(item) = entry.take() {
+                    cache.push(item);
+                }
+                DLL_NEGATIVE_CACHE_COUNT
+                    .store(cache.len(), core::sync::atomic::Ordering::Release);
+                0
+            }
+        };
+        if needed == 0 {
+            break;
+        }
+        if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+            break;
+        }
     }
-    if cache.len() >= DLL_NEGATIVE_CACHE_MAX {
-        cache.remove(0);
-    }
-    cache.push((pid, String::from(path)));
-    DLL_NEGATIVE_CACHE_COUNT.store(cache.len(), core::sync::atomic::Ordering::Release);
+    drop(evicted);
+    drop(spare);
+    drop(entry);
 }
 
 pub(super) fn dll_negative_cache_clear_pid(pid: u64) {
     if pid == 0 || DLL_NEGATIVE_CACHE_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let mut cache = DLL_NEGATIVE_CACHE.lock();
-    let before = cache.len();
-    cache.retain(|(p, _)| *p != pid);
-    if cache.len() != before {
-        DLL_NEGATIVE_CACHE_COUNT.store(cache.len(), core::sync::atomic::Ordering::Release);
+    loop {
+        let mut removed: [Option<(u64, String)>; 32] = [const { None }; 32];
+        let mut count = 0usize;
+        let mut more = false;
+        {
+            let mut cache = DLL_NEGATIVE_CACHE.lock();
+            let mut i = 0;
+            while i < cache.len() {
+                if cache[i].0 == pid {
+                    if count == removed.len() {
+                        more = true;
+                        break;
+                    }
+                    removed[count] = Some(cache.swap_remove(i));
+                    count += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if count > 0 {
+                DLL_NEGATIVE_CACHE_COUNT
+                    .store(cache.len(), core::sync::atomic::Ordering::Release);
+            }
+        }
+        drop(removed);
+        if !more {
+            break;
+        }
     }
 }
 
@@ -1442,7 +1516,9 @@ pub(super) fn nt_set_information_file(frame: &SyscallFrame) -> u64 {
             if current_vfs_path_and_is_dir(fd).is_none() {
                 return STATUS_INVALID_HANDLE;
             }
-            set_delete_on_close_fd(fd, delete_file != 0);
+            if let Err(status) = set_delete_on_close_fd(fd, delete_file != 0) {
+                return status;
+            }
             write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }
@@ -1555,7 +1631,9 @@ pub(super) fn nt_set_information_file(frame: &SyscallFrame) -> u64 {
             if current_vfs_path_and_is_dir(fd).is_none() {
                 return STATUS_INVALID_HANDLE;
             }
-            set_delete_on_close_fd(fd, flags & 1 != 0);
+            if let Err(status) = set_delete_on_close_fd(fd, flags & 1 != 0) {
+                return status;
+            }
             write_io_status(io_status_ptr, STATUS_SUCCESS, 0);
             STATUS_SUCCESS
         }

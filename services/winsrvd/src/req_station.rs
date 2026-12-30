@@ -84,24 +84,38 @@ fn find_winstation(ctx: &Ctx, name: &[u16]) -> Option<usize> {
     ctx.winstations.iter().position(|winsta| utf16_lower(&winsta.name) == key)
 }
 
+const MAX_WINSTATIONS: usize = 64;
+const MAX_DESKTOPS: usize = 64;
+const MAX_STATION_NAME_UNITS: usize = 255;
+
 pub fn create_winstation(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Reply {
     let Some(attr) = parse_objattr(request.data) else { return nt_name_invalid() };
+    let name = leaf(&attr.name);
+    if name.len() > MAX_STATION_NAME_UNITS {
+        return nt_name_invalid();
+    }
     let existing = find_winstation(ctx, &attr.name);
     if existing.is_some() && attr.attributes & OBJ_OPENIF == 0 {
         return Reply::status(wire::STATUS_OBJECT_NAME_COLLISION);
     }
-    let index = existing.unwrap_or_else(|| {
-        ctx.winstations.push(Winstation {
-            name: leaf(&attr.name).to_vec(),
-            flags: 0,
-            desktops: Vec::new(),
-            monitors: Vec::new(),
-            monitor_serial: 1,
-            clipboard: Clipboard::default(),
-            input_desktop: None,
-        });
-        ctx.winstations.len() - 1
-    });
+    let index = match existing {
+        Some(index) => index,
+        None => {
+            if ctx.winstations.len() >= MAX_WINSTATIONS {
+                return Reply::status(wire::STATUS_NO_MEMORY);
+            }
+            ctx.winstations.push(Winstation {
+                name: name.to_vec(),
+                flags: 0,
+                desktops: Vec::new(),
+                monitors: Vec::new(),
+                monitor_serial: 1,
+                clipboard: Clipboard::default(),
+                input_desktop: None,
+            });
+            ctx.winstations.len() - 1
+        }
+    };
     open_handle(ctx, caller, ObjRef::Winsta(index), g::create_winstation::rep::handle)
 }
 
@@ -187,6 +201,9 @@ pub fn set_thread_desktop(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) 
 }
 
 fn new_desktop(ctx: &mut Ctx, winsta: usize, name: Vec<u16>) -> Result<usize, u32> {
+    if ctx.desktops.len() >= MAX_DESKTOPS {
+        return Err(wire::STATUS_NO_MEMORY);
+    }
     let Some(shm) = ctx.session.create_object(g::shm::desktop_shm::SIZE) else {
         return Err(wire::STATUS_NO_MEMORY);
     };
@@ -227,6 +244,9 @@ fn find_desktop(ctx: &Ctx, winsta: usize, name: &[u16]) -> Option<usize> {
 
 pub fn create_desktop(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> Reply {
     let Some(attr) = parse_objattr(request.data) else { return nt_name_invalid() };
+    if leaf(&attr.name).len() > MAX_STATION_NAME_UNITS {
+        return nt_name_invalid();
+    }
     let Some(winsta) = ctx
         .processes
         .get(&caller.pid)

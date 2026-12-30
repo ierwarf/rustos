@@ -252,10 +252,14 @@ pub mod block {
         crate::io::dvm_block::disarm_waiter(task_id)
     }
 
-    pub struct DvmCmpSleepGuard(#[allow(dead_code)] crate::io::dvm_block::CmpSleepGuard);
+    pub struct DvmCmpSleepGuard {
+        _guard: crate::io::dvm_block::CmpSleepGuard,
+    }
 
     pub fn arm_dvm_cmp_sleep() -> DvmCmpSleepGuard {
-        DvmCmpSleepGuard(crate::io::dvm_block::arm_cmp_sleep())
+        DvmCmpSleepGuard {
+            _guard: crate::io::dvm_block::arm_cmp_sleep(),
+        }
     }
 
     pub fn dvm_completion_producer_hint() -> Option<u64> {

@@ -44,6 +44,21 @@ struct MmOpGuard {
     target: MmTarget,
 }
 
+fn wake_mm_op_waiters(retained: &multitask::RetainedCurrentUserProcessState) {
+    let mut batch = [0_u64; 16];
+    loop {
+        let count = retained
+            .try_with_process_state_mut(|state| state.drain_mm_op_waiters(&mut batch))
+            .unwrap_or(0);
+        if count == 0 {
+            break;
+        }
+        for &tid in &batch[..count] {
+            let _ = multitask::wake_task(tid);
+        }
+    }
+}
+
 impl MmOpGuard {
     fn acquire_with<R>(
         f: impl FnOnce(MmTarget, &mut multitask::UserProcessState) -> Result<R, i64>,
@@ -55,16 +70,33 @@ impl MmOpGuard {
         }
         let mut f = Some(f);
         loop {
+            #[cfg(not(test))]
+            let task_id = multitask::current_task_id();
+            #[cfg(not(test))]
+            let armed = task_id.is_some() && multitask::arm_block_current_task();
+
+            let mut need_wake_waiters = false;
             let attempt = retained
                 .try_with_process_state_mut(|state| {
                     if !state.try_begin_mm_op() {
+                        #[cfg(not(test))]
+                        if armed {
+                            if let Some(tid) = task_id {
+                                state.register_mm_op_waiter(tid);
+                            }
+                        }
                         return Ok(None);
+                    }
+                    #[cfg(not(test))]
+                    if let Some(tid) = task_id {
+                        state.unregister_mm_op_waiter(tid);
                     }
                     state.ensure_mmap_layout_initialized();
                     let Some((process_generation, mm_generation)) =
                         retained.live_identity_generations()
                     else {
                         state.finish_mm_op();
+                        need_wake_waiters = true;
                         return Err(LINUX_ESRCH);
                     };
                     let target = MmTarget {
@@ -74,18 +106,43 @@ impl MmOpGuard {
                     };
                     let Some(callback) = f.take() else {
                         state.finish_mm_op();
+                        need_wake_waiters = true;
                         return Err(LINUX_EIO);
                     };
                     match callback(target, state) {
                         Ok(value) => Ok(Some((target, value))),
                         Err(errno) => {
                             state.finish_mm_op();
+                            need_wake_waiters = true;
                             Err(errno)
                         }
                     }
-                })
-                .ok_or(LINUX_ESRCH)??;
+                });
+            if need_wake_waiters {
+                wake_mm_op_waiters(&retained);
+            }
+            let attempt = match attempt {
+                Some(Ok(val)) => val,
+                Some(Err(errno)) => {
+                    #[cfg(not(test))]
+                    if armed {
+                        let _ = multitask::cancel_block_current_task();
+                    }
+                    return Err(errno);
+                }
+                None => {
+                    #[cfg(not(test))]
+                    if armed {
+                        let _ = multitask::cancel_block_current_task();
+                    }
+                    return Err(LINUX_ESRCH);
+                }
+            };
             if let Some((target, value)) = attempt {
+                #[cfg(not(test))]
+                if armed {
+                    let _ = multitask::cancel_block_current_task();
+                }
                 return Ok((
                     Self {
                         retained: core::mem::ManuallyDrop::new(retained),
@@ -93,6 +150,20 @@ impl MmOpGuard {
                     },
                     value,
                 ));
+            }
+            #[cfg(not(test))]
+            if armed {
+                let res = multitask::commit_block_current_task_and_yield();
+                if let Some(tid) = task_id {
+                    let _ = retained.try_with_process_state_mut(|state| {
+                        state.unregister_mm_op_waiter(tid);
+                    });
+                }
+                if res.is_none() {
+                    let _ = multitask::cancel_block_current_task();
+                    return Err(LINUX_ESRCH);
+                }
+                continue;
             }
             multitask::yield_now();
         }
@@ -129,6 +200,7 @@ impl MmOpGuard {
             f(state);
             state.finish_mm_op();
         });
+        wake_mm_op_waiters(&retained);
     }
 }
 
@@ -140,6 +212,7 @@ impl Drop for MmOpGuard {
         let _ = retained.try_with_process_state_mut(|state| {
             state.finish_mm_op();
         });
+        wake_mm_op_waiters(&retained);
     }
 }
 

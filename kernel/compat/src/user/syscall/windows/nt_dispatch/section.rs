@@ -809,8 +809,11 @@ pub(super) fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
         rollback_win32_view_range(pid, expected, base, mapped_len);
         return status;
     }
-    if win32_protect & PAGE_GUARD != 0 {
-        let _ = multitask::update_guard_pages_for_process(pid, base, base + mapped_len, true);
+    if win32_protect & PAGE_GUARD != 0
+        && !multitask::update_guard_pages_for_process(pid, base, base + mapped_len, true)
+    {
+        rollback_win32_view_range(pid, expected, base, mapped_len);
+        return STATUS_NO_MEMORY;
     }
     // Remember which file this view shows: a volume-backed view is a private
     // copy, so the address alone cannot say two views are of one file.
@@ -822,8 +825,12 @@ pub(super) fn nt_map_view_of_section(frame: &SyscallFrame, is_ex: bool) -> u64 {
         });
     }
 
-    let _ = write_user_u64(base_ptr, base);
-    let _ = write_user_u64(view_size_ptr, mapped_len);
+    if write_user_u64(base_ptr, base) != STATUS_SUCCESS
+        || write_user_u64(view_size_ptr, mapped_len) != STATUS_SUCCESS
+    {
+        rollback_win32_view_range(pid, expected, base, mapped_len);
+        return STATUS_INVALID_PARAMETER;
+    }
     STATUS_SUCCESS
 }
 

@@ -20,6 +20,7 @@ use rustos_user_abi::syscall::{
 const RENDER_MAX_TOTAL_CONTEXTS: usize = 64;
 const RENDER_MAX_CONTEXTS_PER_OWNER: u32 = 16;
 const RENDER_MAX_BUFFER_OBJECTS: u32 = 4096;
+const RENDER_MAX_TRACKED_OWNERS: usize = 1024;
 const RENDER_MAX_GPU_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const RENDER_MAX_VISIBLE_BYTES: u64 = 512 * 1024 * 1024;
 const RENDER_MAX_INFLIGHT: u32 = 64;
@@ -179,10 +180,11 @@ impl RenderPolicyManager {
             response.status = libc::ENOMEM;
             return;
         }
-        let owner_state = *state
+        let owner_state = state
             .owners
-            .entry(owner)
-            .or_insert_with(OwnerState::shared_default);
+            .get(&owner)
+            .copied()
+            .unwrap_or_else(OwnerState::shared_default);
         if owner_state.quarantined || owner_state.grant.tier != Tier::Shared {
             response.status = libc::EACCES;
             return;
@@ -196,10 +198,25 @@ impl RenderPolicyManager {
             response.status = libc::ENOMEM;
             return;
         }
-        let lease_token = state.mint_lease_token();
-        if let Some(entry) = state.owners.get_mut(&owner) {
-            entry.active_contexts = entry.active_contexts.saturating_add(1);
+        if !state.owners.contains_key(&owner) && state.owners.len() >= RENDER_MAX_TRACKED_OWNERS {
+            let default_grant = OwnerState::shared_default().grant;
+            state.owners.retain(|_, st| {
+                st.active_contexts > 0
+                    || st.quarantined
+                    || st.strikes > 0
+                    || st.grant != default_grant
+            });
+            if state.owners.len() >= RENDER_MAX_TRACKED_OWNERS {
+                response.status = libc::ENOMEM;
+                return;
+            }
         }
+        let lease_token = state.mint_lease_token();
+        let entry = state
+            .owners
+            .entry(owner)
+            .or_insert_with(OwnerState::shared_default);
+        entry.active_contexts = entry.active_contexts.saturating_add(1);
         state.leases.insert(lease_token, ActiveLease { owner, context_id });
 
         response.status = 0;
@@ -223,6 +240,8 @@ impl RenderPolicyManager {
             return libc::EINVAL;
         }
         let strike_limit = state.strikes.limit;
+        let default_grant = OwnerState::shared_default().grant;
+        let mut prune_owner = false;
         if let Some(owner_state) = state.owners.get_mut(&lease.owner) {
             owner_state.active_contexts = owner_state.active_contexts.saturating_sub(1);
             if had_fault {
@@ -232,6 +251,16 @@ impl RenderPolicyManager {
                     owner_state.grant.tier = Tier::None;
                 }
             }
+            if owner_state.active_contexts == 0
+                && !owner_state.quarantined
+                && owner_state.strikes == 0
+                && owner_state.grant == default_grant
+            {
+                prune_owner = true;
+            }
+        }
+        if prune_owner {
+            state.owners.remove(&lease.owner);
         }
         0
     }
@@ -367,5 +396,19 @@ mod tests {
         // Reused PID with a fresh generation is an independent process and admitted.
         let fresh_gen = mgr.handle(&open_req(20, 6, 11), 20, 120, 0x17);
         assert_eq!(fresh_gen.status, 0);
+    }
+
+    #[test]
+    fn clean_release_prunes_idle_default_owners_without_leaking() {
+        let mgr = RenderPolicyManager::new();
+        for gen in 1..=128_u32 {
+            let pid = 1000 + u64::from(gen);
+            let admit = mgr.handle(&open_req(pid, u64::from(gen), gen), pid, pid + 100, 0x17);
+            assert_eq!(admit.status, 0);
+            let rel = mgr.handle(&close_req(admit.lease_token, gen, false), pid, pid + 100, 0x17);
+            assert_eq!(rel.status, 0);
+        }
+        let state = mgr.inner.lock().unwrap();
+        assert!(state.owners.is_empty(), "clean releases must prune idle default owners");
     }
 }

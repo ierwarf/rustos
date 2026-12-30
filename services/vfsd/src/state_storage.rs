@@ -255,6 +255,26 @@ pub(super) fn check_parent(storage: &mut VfsStorage, path: &str, request: &VfsIp
     Ok(())
 }
 
+/// Unlocked equivalent of [`check_parent`] for callers outside `VFS_STORAGE`.
+/// Uses [`path_metadata`] so `devmgrd` IPC and per-mount media metadata probes
+/// never hold the global storage gate.
+pub(super) fn check_parent_unlocked(
+    path: &str,
+    request: &VfsIpcRequest,
+    victim: bool,
+) -> Result<(), i32> {
+    let dir = path_metadata(parent_for_permission(path))?;
+    if dir.kind != RemoteKind::Directory {
+        return Err(ENOTDIR);
+    }
+    check_metadata_permission(dir, request, 3, false)?;
+    if victim {
+        let child = path_metadata(path)?;
+        check_sticky_victim(dir, child, request)?;
+    }
+    Ok(())
+}
+
 /// Both paths were resolved with the normal traversal and credentials. The
 /// receive owner holds the storage gate across these checks and the mutation,
 /// so the exact same parent and its checked mode cannot change between them.

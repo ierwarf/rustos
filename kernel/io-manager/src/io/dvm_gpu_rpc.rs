@@ -1354,14 +1354,69 @@ pub(crate) fn flush_prime_releases() {
             }
         }
         if requeue {
-            let mut queue = PENDING_PRIME_RELEASES.lock();
-            if queue.len() < MAX_PENDING_PRIME_RELEASES {
-                queue.push_front((expected_generation, export_id));
-                PENDING_PRIME_RELEASE_COUNT.store(queue.len(), Ordering::Release);
-            }
+            push_release_deque_no_alloc(
+                &PENDING_PRIME_RELEASES,
+                &PENDING_PRIME_RELEASE_COUNT,
+                MAX_PENDING_PRIME_RELEASES,
+                (expected_generation, export_id),
+                true,
+            );
             break;
         }
     }
+}
+
+/// Pushes `item` into a bounded `VecDeque` guarded by a raw `TrackedSpinLock`
+/// without allocating inside the lock (grows a spare `VecDeque` outside and
+/// swaps under lock when full). Returns `false` if already at `max_len` or OOM.
+fn push_release_deque_no_alloc<T: Copy, const CLASS: u8>(
+    lock: &TrackedSpinLock<VecDeque<T>, CLASS>,
+    count: &core::sync::atomic::AtomicUsize,
+    max_len: usize,
+    item: T,
+    front: bool,
+) -> bool {
+    let mut spare: VecDeque<T> = VecDeque::new();
+    let pushed = loop {
+        let needed = {
+            let mut queue = lock.lock();
+            if queue.len() >= max_len {
+                break false;
+            }
+            if queue.len() == queue.capacity() {
+                if spare.capacity() <= queue.len() {
+                    queue.len().saturating_mul(2).clamp(16, max_len)
+                } else {
+                    spare.clear();
+                    spare.append(&mut queue);
+                    core::mem::swap(&mut spare, &mut queue);
+                    if front {
+                        queue.push_front(item);
+                    } else {
+                        queue.push_back(item);
+                    }
+                    count.store(queue.len(), Ordering::Release);
+                    break true;
+                }
+            } else {
+                if front {
+                    queue.push_front(item);
+                } else {
+                    queue.push_back(item);
+                }
+                count.store(queue.len(), Ordering::Release);
+                break true;
+            }
+        };
+        if spare
+            .try_reserve_exact(needed.saturating_sub(spare.len()))
+            .is_err()
+        {
+            break false;
+        }
+    };
+    drop(spare);
+    pushed
 }
 
 fn enqueue_prime_release_into(
@@ -1398,10 +1453,14 @@ fn enqueue_prime_release_into(
 }
 
 fn queue_prime_release(provider_generation: u64, export_id: u64) {
-    let mut queue = PENDING_PRIME_RELEASES.lock();
-    if queue.len() >= MAX_PENDING_PRIME_RELEASES {
+    if !push_release_deque_no_alloc(
+        &PENDING_PRIME_RELEASES,
+        &PENDING_PRIME_RELEASE_COUNT,
+        MAX_PENDING_PRIME_RELEASES,
+        (provider_generation, export_id),
+        false,
+    ) {
         let dropped = DROPPED_PRIME_RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
-        drop(queue);
         if dropped <= 16 {
             nucleus_core::debug::write_debugcon_only_line(
                 alloc::format!(
@@ -1410,10 +1469,7 @@ fn queue_prime_release(provider_generation: u64, export_id: u64) {
                 .as_bytes(),
             );
         }
-        return;
     }
-    queue.push_back((provider_generation, export_id));
-    PENDING_PRIME_RELEASE_COUNT.store(queue.len(), Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1524,9 +1580,13 @@ pub(crate) fn flush_pool_releases() {
             }
         }
         if requeue {
-            let mut queue = PENDING_POOL_RELEASES.lock();
-            queue.push_front(release);
-            PENDING_POOL_RELEASE_COUNT.store(queue.len(), Ordering::Release);
+            push_release_deque_no_alloc(
+                &PENDING_POOL_RELEASES,
+                &PENDING_POOL_RELEASE_COUNT,
+                MAX_PENDING_POOL_RELEASES,
+                release,
+                true,
+            );
             break;
         }
     }
@@ -1535,20 +1595,20 @@ pub(crate) fn flush_pool_releases() {
 /// Queue a non-blocking pool release. Safe to invoke from any context that
 /// may take a spin lock.
 pub(crate) fn enqueue_pool_release(release: PoolRelease) {
-    {
-        let mut queue = PENDING_POOL_RELEASES.lock();
-        if queue.len() >= MAX_PENDING_POOL_RELEASES {
-            let dropped = DROPPED_POOL_RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
-            drop(queue);
-            if dropped <= 16 {
-                nucleus_core::debug::write_debugcon_only_line(
-                    alloc::format!("dvm-gpu-rpc: dropped pool release total={dropped}").as_bytes(),
-                );
-            }
-            return;
+    if !push_release_deque_no_alloc(
+        &PENDING_POOL_RELEASES,
+        &PENDING_POOL_RELEASE_COUNT,
+        MAX_PENDING_POOL_RELEASES,
+        release,
+        false,
+    ) {
+        let dropped = DROPPED_POOL_RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped <= 16 {
+            nucleus_core::debug::write_debugcon_only_line(
+                alloc::format!("dvm-gpu-rpc: dropped pool release total={dropped}").as_bytes(),
+            );
         }
-        queue.push_back(release);
-        PENDING_POOL_RELEASE_COUNT.store(queue.len(), Ordering::Release);
+        return;
     }
     flush_pool_releases();
 }

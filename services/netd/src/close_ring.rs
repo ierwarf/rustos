@@ -235,6 +235,7 @@ fn publish_completion(
 ) {
     let hdr = ring.header();
     let mut spins = 0_usize;
+    let mut sleep_ticks = 0_u32;
     loop {
         retire_acked_closes(hdr, pending_retires, last_retired_cq_head);
         if let Some((tail, idx)) = hdr.cq_push_slot() {
@@ -256,6 +257,12 @@ fn publish_completion(
             // timing(backoff): yield while Ring 0 consumes a temporarily full `close_cq`.
             thread::yield_now();
         } else {
+            // Periodically re-kick Ring 0 while `close_cq` stays full so a
+            // missed wake edge cannot wedge the close-reap thread.
+            if sleep_ticks % 16 == 0 {
+                let _ = packet_provider::call_packet_broker(NET_BROKER_OP_CLOSE_RING_WAKE, 0, 0);
+            }
+            sleep_ticks = sleep_ticks.wrapping_add(1);
             // timing(backoff): pause while Ring 0 drains a temporarily full `close_cq`.
             thread::sleep(CQ_FULL_BACKOFF);
         }

@@ -60,6 +60,8 @@ struct LocalDirWatch {
     /// `(action, backslash_normalized_full_path, rel_start_offset)` so
     /// `notify_local_dir_change` allocates once outside the spinlock.
     events: VecDeque<(u32, Arc<str>, usize)>,
+    /// Synchronous `NtNotifyChangeDirectoryFile` waiters parked on this watch.
+    sync_waiters: Vec<u64>,
     overflowed: bool,
 }
 
@@ -290,6 +292,7 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
     let win_path: Arc<str> = Arc::from(path.replace('/', "\\"));
     let mut handle_wakes: Vec<(u64, u64)> = Vec::with_capacity(8);
     let mut alert_tids: Vec<u64> = Vec::with_capacity(8);
+    let mut sync_wake_tids: Vec<u64> = Vec::with_capacity(8);
     let mut events_to_signal: Vec<Arc<Win32SyncObject>> = Vec::with_capacity(8);
     let mut matched: Vec<(u64, u64)> = Vec::with_capacity(8);
     {
@@ -303,6 +306,11 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
                     watch.events.push_back((action, win_path.clone(), rel_start));
                 } else {
                     watch.overflowed = true;
+                }
+                while let Some(tid) = watch.sync_waiters.pop() {
+                    if sync_wake_tids.len() < sync_wake_tids.capacity() {
+                        sync_wake_tids.push(tid);
+                    }
                 }
                 matched.push((watch.pid, watch.fd));
             }
@@ -326,6 +334,9 @@ pub(super) fn notify_local_dir_change(path: &str, action: u32, filter: u32) {
         }
     }
     drop(win_path);
+    for tid in sync_wake_tids {
+        let _ = multitask::wake_task(tid);
+    }
     for ev in events_to_signal {
         let _ = sync::modify_event_object(&ev, true, false);
     }
@@ -536,6 +547,11 @@ pub(super) fn forget_process(pid: u64) {
         sync_counts(&state);
     }
     drop(dropped_pending);
+    for watch in &dropped_watches {
+        for &tid in &watch.sync_waiters {
+            let _ = multitask::wake_task(tid);
+        }
+    }
     drop(dropped_watches);
 }
 
@@ -597,6 +613,7 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 filter,
                 watch_tree,
                 events: VecDeque::new(),
+                sync_waiters: Vec::new(),
                 overflowed: false,
             });
             let mut old_dir_path = None;
@@ -676,39 +693,79 @@ pub(super) fn nt_notify_change_directory_file(frame: &SyscallFrame) -> u64 {
                 sync_counts(&state);
                 return STATUS_PENDING;
             }
+            let mut taken = Vec::with_capacity(16);
             loop {
                 if cur_tid == 0 || !multitask::is_user_task_alive(cur_tid) {
                     return STATUS_CANCELLED;
                 }
-                let mut taken = Vec::with_capacity(16);
-                let ready_overflowed = {
+                let armed = multitask::arm_block_current_task();
+                if !armed {
+                    return STATUS_CANCELLED;
+                }
+                taken.clear();
+                let wait_outcome = {
                     let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
                     if let Some(watch) = state
                         .local_watches
                         .iter_mut()
                         .find(|w| w.pid == cur_pid && w.fd == fd)
-                        && (!watch.events.is_empty() || watch.overflowed)
                     {
-                        Some(take_local_events_locked(watch, max_payload, &mut taken))
+                        if !watch.events.is_empty() || watch.overflowed {
+                            watch.sync_waiters.retain(|&id| id != cur_tid);
+                            Ok(Some(take_local_events_locked(
+                                watch,
+                                max_payload,
+                                &mut taken,
+                            )))
+                        } else {
+                            if !watch.sync_waiters.contains(&cur_tid)
+                                && watch.sync_waiters.len() < 64
+                            {
+                                watch.sync_waiters.push(cur_tid);
+                            }
+                            Ok(None)
+                        }
                     } else {
-                        None
+                        Err(())
                     }
                 };
-                if let Some(ov) = ready_overflowed {
-                    let res = serialize_taken_local_events(taken, max_payload, ov);
-                    let (iosb_status, _) = deliver_poll_result_to_current_user(
-                        &res,
-                        buffer,
-                        buffer_size,
-                        io_status_ptr,
-                        None,
-                        0,
-                        0,
-                        cur_tid,
-                    );
-                    return iosb_status;
+                match wait_outcome {
+                    Ok(Some(ov)) => {
+                        let _ = multitask::cancel_block_current_task();
+                        let res = serialize_taken_local_events(taken, max_payload, ov);
+                        let (iosb_status, _) = deliver_poll_result_to_current_user(
+                            &res,
+                            buffer,
+                            buffer_size,
+                            io_status_ptr,
+                            None,
+                            0,
+                            0,
+                            cur_tid,
+                        );
+                        return iosb_status;
+                    }
+                    Err(()) => {
+                        let _ = multitask::cancel_block_current_task();
+                        return STATUS_CANCELLED;
+                    }
+                    Ok(None) => {}
                 }
-                crate::arch::rtc::sleep(10);
+                let committed = multitask::commit_block_current_task_and_yield();
+                {
+                    let mut state = WIN32_PENDING_DIR_NOTIFIES.lock();
+                    if let Some(watch) = state
+                        .local_watches
+                        .iter_mut()
+                        .find(|w| w.pid == cur_pid && w.fd == fd)
+                    {
+                        watch.sync_waiters.retain(|&id| id != cur_tid);
+                    }
+                }
+                if committed.is_none() || !multitask::is_user_task_alive(cur_tid) {
+                    let _ = multitask::cancel_block_current_task();
+                    return STATUS_CANCELLED;
+                }
             }
         }
         Ok(None) => {}

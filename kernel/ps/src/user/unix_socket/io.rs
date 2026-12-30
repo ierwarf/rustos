@@ -351,7 +351,26 @@ impl UnixSocketHandle {
             }
         };
 
-        let mut ch = channel.state.lock();
+        let mut peek_buf: Vec<u8> = Vec::new();
+        let mut ch = loop {
+            let ch = channel.state.lock();
+            if peek && ch.socket_type == UnixSocketType::SeqPacket {
+                if let Some(front) = ch.sides[side].recv_queue.front() {
+                    let copy_len = front.data.len().min(max_len);
+                    if peek_buf.capacity() < copy_len {
+                        drop(ch);
+                        if peek_buf
+                            .try_reserve_exact(copy_len.saturating_sub(peek_buf.len()))
+                            .is_err()
+                        {
+                            return Err(UnixSocketError::NoMemory);
+                        }
+                        continue;
+                    }
+                }
+            }
+            break ch;
+        };
         let socket_type = ch.socket_type;
         let peer_side = 1 - side;
         let peer_closed_or_shut = ch.sides[peer_side].closed || ch.sides[peer_side].shut_wr;
@@ -381,15 +400,20 @@ impl UnixSocketHandle {
                     });
                 };
                 let copy_len = front.data.len().min(max_len);
+                peek_buf.clear();
+                peek_buf.extend_from_slice(&front.data[..copy_len]);
+                let original_len = front.data.len();
+                let creds = if ch.sides[side].passcred {
+                    front.creds
+                } else {
+                    None
+                };
+                drop(ch);
                 return Ok(UnixReceivedMessage {
-                    data: front.data[..copy_len].to_vec(),
-                    original_len: front.data.len(),
+                    data: peek_buf,
+                    original_len,
                     rights: Vec::new(),
-                    creds: if ch.sides[side].passcred {
-                        front.creds
-                    } else {
-                        None
-                    },
+                    creds,
                     sender_addr: UnixAddress::Unnamed,
                     wake: None,
                 });
@@ -615,7 +639,28 @@ impl UnixSocketHandle {
         max_len: usize,
         peek: bool,
     ) -> Result<UnixReceivedMessage, UnixSocketError> {
-        let mut state = self.endpoint.state.lock();
+        let mut peek_buf: Vec<u8> = Vec::new();
+        let mut state = loop {
+            let state = self.endpoint.state.lock();
+            if peek {
+                if let EndpointRole::Dgram { recv_queue, .. } = &state.role {
+                    if let Some(front) = recv_queue.front() {
+                        let copy_len = front.data.len().min(max_len);
+                        if peek_buf.capacity() < copy_len {
+                            drop(state);
+                            if peek_buf
+                                .try_reserve_exact(copy_len.saturating_sub(peek_buf.len()))
+                                .is_err()
+                            {
+                                return Err(UnixSocketError::NoMemory);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            break state;
+        };
         let passcred = state.options.passcred;
         let EndpointRole::Dgram {
             recv_queue,
@@ -650,12 +695,18 @@ impl UnixSocketHandle {
                 });
             };
             let copy_len = front.data.len().min(max_len);
+            peek_buf.clear();
+            peek_buf.extend_from_slice(&front.data[..copy_len]);
+            let original_len = front.data.len();
+            let creds = if passcred { front.creds } else { None };
+            let sender_addr = front.sender_addr.clone();
+            drop(state);
             return Ok(UnixReceivedMessage {
-                data: front.data[..copy_len].to_vec(),
-                original_len: front.data.len(),
+                data: peek_buf,
+                original_len,
                 rights: Vec::new(),
-                creds: if passcred { front.creds } else { None },
-                sender_addr: front.sender_addr.clone(),
+                creds,
+                sender_addr,
                 wake: None,
             });
         }

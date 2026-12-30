@@ -995,11 +995,17 @@ pub(super) fn nt_set_information_job_object(frame: &SyscallFrame) -> u64 {
                 };
                 Some(Arc::downgrade(&port))
             };
-            let mut jobs = WIN32_JOBS.lock();
-            let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
-                return STATUS_INVALID_HANDLE;
+            let new_iocp = port_weak.map(|w| (w, key));
+            let old_iocp = {
+                let mut jobs = WIN32_JOBS.lock();
+                let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
+                    drop(jobs);
+                    drop(new_iocp);
+                    return STATUS_INVALID_HANDLE;
+                };
+                core::mem::replace(&mut job.iocp, new_iocp)
             };
-            job.iocp = port_weak.map(|w| (w, key));
+            drop(old_iocp);
             STATUS_SUCCESS
         }
         INFO_SECURITY_LIMIT | INFO_CPU_RATE_CONTROL => STATUS_SUCCESS,
@@ -1007,9 +1013,13 @@ pub(super) fn nt_set_information_job_object(frame: &SyscallFrame) -> u64 {
     }
 }
 
-pub(super) fn assign_inherited_job_if_any(parent_pid: u64, child_pid: u64, proc_flags: u64) {
+pub(super) fn assign_inherited_job_if_any(
+    parent_pid: u64,
+    child_pid: u64,
+    proc_flags: u64,
+) -> Result<(), u64> {
     if WIN32_JOB_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+        return Ok(());
     }
     const PROCESS_CREATE_FLAGS_BREAKAWAY: u64 = 0x0000_0001;
     const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
@@ -1021,15 +1031,20 @@ pub(super) fn assign_inherited_job_if_any(parent_pid: u64, child_pid: u64, proc_
             .map(|j| (j.id, j.limit_flags))
     };
     let Some((job_id, limit_flags)) = parent_job else {
-        return;
+        return Ok(());
     };
     if (limit_flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0 {
-        return;
+        return Ok(());
     }
     if (proc_flags & PROCESS_CREATE_FLAGS_BREAKAWAY) != 0
         && (limit_flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0
     {
-        return;
+        return Ok(());
     }
-    let _ = assign_pid_to_job_id(job_id, child_pid);
+    let status = assign_pid_to_job_id(job_id, child_pid);
+    if status == STATUS_SUCCESS {
+        Ok(())
+    } else {
+        Err(status)
+    }
 }

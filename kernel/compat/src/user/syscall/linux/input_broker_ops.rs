@@ -96,10 +96,16 @@ struct InputReadPermit {
     outcome: TrackedSpinLock<InputReadOutcome, { LockClass::CompatInputReadOutcome as u8 }>,
 }
 
+const MAX_INPUT_READS: usize = 1024;
+
 // There is one permit per in-flight Linux sys_read attempt; no service/raw
-// IPC code can allocate these. No map lock is held while copying or sleeping.
-static INPUT_READS: TrackedSpinLock<BTreeMap<u64, Arc<InputReadPermit>>, { LockClass::CompatInputReads as u8 }> =
-    TrackedSpinLock::new(BTreeMap::new());
+// IPC code can allocate these. Flat `Vec` with outside-lock pre-reserve
+// guarantees zero heap allocation or drop inside `without_interrupts` + raw
+// `TrackedSpinLock`.
+static INPUT_READS: TrackedSpinLock<
+    Vec<(u64, Arc<InputReadPermit>)>,
+    { LockClass::CompatInputReads as u8 },
+> = TrackedSpinLock::new(Vec::new());
 static NEXT_INPUT_READ: AtomicU64 = AtomicU64::new(1);
 
 pub(in crate::user::syscall::linux) struct InputReadAttempt(Arc<InputReadPermit>);
@@ -128,10 +134,51 @@ impl InputReadAttempt {
             request: *request, source, provider, destination, reader: mm.identity(), deadline,
             outcome: TrackedSpinLock::new(InputReadOutcome::Pending),
         });
-        let replaced = x86_64::instructions::interrupts::without_interrupts(|| {
-            INPUT_READS.lock().insert(request.read_permit, Arc::clone(&permit))
-        });
+        let mut entry = Some((request.read_permit, Arc::clone(&permit)));
+        let mut spare: Vec<(u64, Arc<InputReadPermit>)> = Vec::new();
+        let mut replaced: Option<Arc<InputReadPermit>> = None;
+        let result = loop {
+            let attempt = x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut table = INPUT_READS.lock();
+                if let Some((_, slot)) = table.iter_mut().find(|(id, _)| *id == request.read_permit) {
+                    if let Some((_, fresh)) = entry.take() {
+                        replaced = Some(core::mem::replace(slot, fresh));
+                    }
+                    return Ok(0usize);
+                }
+                if table.len() >= MAX_INPUT_READS {
+                    return Err(LINUX_ENOMEM);
+                }
+                if table.len() == table.capacity() {
+                    if spare.capacity() <= table.len() {
+                        return Ok(table.len().saturating_mul(2).clamp(16, MAX_INPUT_READS));
+                    }
+                    spare.clear();
+                    spare.append(&mut table);
+                    core::mem::swap(&mut spare, &mut table);
+                }
+                if let Some(item) = entry.take() {
+                    table.push(item);
+                }
+                Ok(0usize)
+            });
+            match attempt {
+                Ok(0) => break Ok(()),
+                Err(errno) => break Err(errno),
+                Ok(needed) => {
+                    if spare
+                        .try_reserve_exact(needed.saturating_sub(spare.len()))
+                        .is_err()
+                    {
+                        break Err(LINUX_ENOMEM);
+                    }
+                }
+            }
+        };
         drop(replaced);
+        drop(spare);
+        drop(entry);
+        result?;
         Ok(Self(permit))
     }
 
@@ -148,8 +195,13 @@ impl InputReadAttempt {
 impl Drop for InputReadAttempt {
     fn drop(&mut self) {
         self.retire();
+        let permit_id = self.0.request.read_permit;
         let retired = x86_64::instructions::interrupts::without_interrupts(|| {
-            INPUT_READS.lock().remove(&self.0.request.read_permit)
+            let mut table = INPUT_READS.lock();
+            table
+                .iter()
+                .position(|(id, _)| *id == permit_id)
+                .map(|idx| table.swap_remove(idx))
         });
         drop(retired);
     }
@@ -184,7 +236,11 @@ pub(super) fn syscall_linux_rustos_input_read_commit_broker(args_ptr: u64) -> u6
             return Err(LINUX_EINVAL);
         }
         let permit = x86_64::instructions::interrupts::without_interrupts(|| {
-            INPUT_READS.lock().get(&request.read_permit).cloned()
+            INPUT_READS
+                .lock()
+                .iter()
+                .find(|(id, _)| *id == request.read_permit)
+                .map(|(_, permit)| Arc::clone(permit))
         }).ok_or(LINUX_ESTALE)?;
         let caller = multitask::current_user_snapshot().ok_or(LINUX_ESRCH)?;
         if permit.request != *request

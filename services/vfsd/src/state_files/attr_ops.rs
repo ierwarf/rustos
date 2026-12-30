@@ -16,8 +16,7 @@
 //! - **Evidence:** `vfsd::tests`, `vfs-open-description-recovery`, and `fsync_decoupling_tests`.
 
 use super::super::state_storage::{
-    check_owner, check_parent,
-    credentials,
+    check_owner, check_parent_unlocked, credentials, path_metadata,
 };
 use super::super::{
     util,
@@ -385,13 +384,14 @@ impl VfsState {
                 return;
             }
             let (mount_id, node) = (handle.mount_id, handle.node);
+            if let Err(errno) = check_parent_unlocked(&new_path, request, false) {
+                response.status = errno;
+                return;
+            }
             let mut storage = lock_vfs_storage();
             response.status = match storage.node_metadata(mount_id, node) {
                 Ok(meta) if meta.fs.is_some_and(|fs| !vfsd::permissions::hardlink_source_allowed(fs, creds)) => EPERM,
-                Ok(_) => match check_parent(&mut storage, &new_path, request, false) {
-                    Ok(()) => storage.link_node_path(mount_id, node, &new_path),
-                    Err(errno) => errno,
-                },
+                Ok(_) => storage.link_node_path(mount_id, node, &new_path),
                 Err(errno) => errno,
             };
             drop(storage);
@@ -412,16 +412,27 @@ impl VfsState {
                 return;
             }
         };
-        let mut storage = lock_vfs_storage();
-        response.status = match storage.metadata(old_path.as_str()) {
-            Ok(meta) if meta.kind == RemoteKind::Directory => EPERM,
-            Ok(meta) if meta.fs.is_some_and(|fs| !vfsd::permissions::hardlink_source_allowed(fs, creds)) => EPERM,
-            Ok(_) => match check_parent(&mut storage, &new_path, request, false) {
-                Ok(()) => storage.link_paths(&old_path, &new_path),
-                Err(errno) => errno,
-            },
-            Err(errno) => errno,
+        let old_meta = match path_metadata(old_path.as_str()) {
+            Ok(meta) => meta,
+            Err(errno) => {
+                response.status = errno;
+                return;
+            }
         };
+        if old_meta.kind == RemoteKind::Directory
+            || old_meta
+                .fs
+                .is_some_and(|fs| !vfsd::permissions::hardlink_source_allowed(fs, creds))
+        {
+            response.status = EPERM;
+            return;
+        }
+        if let Err(errno) = check_parent_unlocked(&new_path, request, false) {
+            response.status = errno;
+            return;
+        }
+        let mut storage = lock_vfs_storage();
+        response.status = storage.link_paths(&old_path, &new_path);
         drop(storage);
         if response.status == 0 {
             self.emit_inotify(&new_path, linux_abi::IN_CREATE, false);

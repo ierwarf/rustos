@@ -759,6 +759,131 @@ fn create_demand_object(
     }
 }
 
+static DEMAND_FILL_WAITERS: nucleus_core::util::lockdep::TrackedSpinLock<
+    [u64; 64],
+    { nucleus_core::util::lockdep::LockClass::CompatWaitset as u8 },
+> = nucleus_core::util::lockdep::TrackedSpinLock::new([0; 64]);
+static DEMAND_FILL_WAITER_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+fn register_demand_waiter(task_id: u64) -> bool {
+    let mut slots = DEMAND_FILL_WAITERS.lock();
+    if slots.contains(&task_id) {
+        return true;
+    }
+    if let Some(slot) = slots.iter_mut().find(|id| **id == 0) {
+        *slot = task_id;
+        let count = slots.iter().filter(|&&id| id != 0).count();
+        DEMAND_FILL_WAITER_COUNT.store(count, core::sync::atomic::Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+fn unregister_demand_waiter(task_id: u64) {
+    if DEMAND_FILL_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut slots = DEMAND_FILL_WAITERS.lock();
+    let mut changed = false;
+    for slot in slots.iter_mut() {
+        if *slot == task_id {
+            *slot = 0;
+            changed = true;
+        }
+    }
+    if changed {
+        let count = slots.iter().filter(|&&id| id != 0).count();
+        DEMAND_FILL_WAITER_COUNT.store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn wake_demand_fill_waiters() {
+    if DEMAND_FILL_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let to_wake = {
+        let mut slots = DEMAND_FILL_WAITERS.lock();
+        let taken = *slots;
+        slots.fill(0);
+        DEMAND_FILL_WAITER_COUNT.store(0, core::sync::atomic::Ordering::Release);
+        taken
+    };
+    for tid in to_wake {
+        if tid != 0 {
+            let _ = multitask::wake_task(tid);
+        }
+    }
+}
+
+fn wait_for_demand_fill_progress(
+    object: u64,
+    from: u64,
+    end: u64,
+    started_ns: u64,
+    deadline: CallerDeadline,
+) -> Option<Result<GapClaim, crate::library_cache::LibraryError>> {
+    let elapsed_ns = crate::arch::clock::monotonic_nanos().saturating_sub(started_ns);
+    if elapsed_ns > DEMAND_FILL_WAIT_NS {
+        return None;
+    }
+    let caller_rem_ms = deadline.remaining_ms().ok()?;
+    let fill_rem_ms = (DEMAND_FILL_WAIT_NS - elapsed_ns).div_ceil(1_000_000).max(1);
+    let wait_ms = caller_rem_ms.map_or(fill_rem_ms, |c| c.min(fill_rem_ms)).max(1);
+
+    let Some(task_id) = multitask::current_task_id() else {
+        multitask::yield_now();
+        return Some(
+            REGISTRY
+                .lock()
+                .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES),
+        );
+    };
+    if !multitask::arm_block_current_task() {
+        return None;
+    }
+    if !register_demand_waiter(task_id) {
+        let _ = multitask::cancel_block_current_task();
+        crate::arch::rtc::sleep(1);
+        return Some(
+            REGISTRY
+                .lock()
+                .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES),
+        );
+    }
+    // Recheck after registering as waiter so a concurrent fill completion
+    // cannot slip between `claim_gap` and parking.
+    let recheck = REGISTRY
+        .lock()
+        .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES);
+    drain_retired_frame_sources(16);
+    if !matches!(recheck, Ok(GapClaim::Wait { .. })) {
+        unregister_demand_waiter(task_id);
+        let _ = multitask::cancel_block_current_task();
+        return Some(recheck);
+    }
+    let sleep_deadline = crate::arch::rtc::Deadline::after_millis(wait_ms);
+    if !crate::arch::rtc::arm_sleep_waiter_until(task_id, sleep_deadline) {
+        unregister_demand_waiter(task_id);
+        let _ = multitask::cancel_block_current_task();
+        multitask::yield_now();
+        return Some(
+            REGISTRY
+                .lock()
+                .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES),
+        );
+    }
+    let _ = multitask::commit_block_current_task_and_yield();
+    crate::arch::rtc::disarm_sleep_waiter(task_id);
+    unregister_demand_waiter(task_id);
+    Some(
+        REGISTRY
+            .lock()
+            .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES),
+    )
+}
+
 /// Makes pages `[first_page, first_page + pages)` of a demand object resident.
 ///
 /// Missing pages are claimed in runs, read from vfsd into a scratch buffer and
@@ -787,10 +912,10 @@ fn fill_demand_pages(
     let mut from = first_page;
     let mut buffer: Vec<u8> = Vec::new();
     let started = crate::arch::clock::monotonic_nanos();
+    let mut claim = REGISTRY
+        .lock()
+        .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES);
     loop {
-        let claim = REGISTRY
-            .lock()
-            .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES);
         // A claim may have evicted another demand object; drain retired slots
         // outside the lock before checking free memory or supplying new frames.
         drain_retired_frame_sources(16);
@@ -798,14 +923,13 @@ fn fill_demand_pages(
             Ok(GapClaim::Done) => return true,
             Ok(GapClaim::Wait { resume }) => {
                 from = resume;
-                if crate::arch::clock::monotonic_nanos().saturating_sub(started)
-                    > DEMAND_FILL_WAIT_NS
-                    || deadline.remaining_ms().is_err()
-                {
+                let Some(next_claim) =
+                    wait_for_demand_fill_progress(object, from, end, started, deadline)
+                else {
                     demand_decline(6, 0);
                     return false;
-                }
-                multitask::yield_now();
+                };
+                claim = next_claim;
             }
             Ok(GapClaim::Run {
                 start,
@@ -822,11 +946,16 @@ fn fill_demand_pages(
                     );
                 if !filled {
                     REGISTRY.lock().unclaim(object, start, run);
+                    wake_demand_fill_waiters();
                     if !admitted {
                         demand_decline(7, 0);
                     }
                     return false;
                 }
+                wake_demand_fill_waiters();
+                claim = REGISTRY
+                    .lock()
+                    .claim_gap(&KernelSources, object, from, end, DEMAND_FILL_RUN_PAGES);
             }
             Err(error) => {
                 demand_decline(8, library_error_detail(error));

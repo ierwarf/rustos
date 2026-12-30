@@ -770,9 +770,9 @@ tokens = [
 path = "kernel/compat/src/user/syscall/linux/service_ops/futex_thread.rs"
 tokens = [
     "fn futex_wait(",
-    "let mut waiters = FUTEX_WAITERS.lock();",
+    "let mut waiters = FUTEX_SHARDS[shard_idx].lock();",
     ".atomic_load_user_u32(uaddr)",
-    "waiters.insert(FutexWaiter {",
+    "waiters.try_insert_with_spare(",
     "commit_block_current_task_and_yield()",
 ]
 
@@ -780,11 +780,11 @@ tokens = [
 path = "kernel/compat/src/user/syscall/linux/service_ops/futex_thread.rs"
 tokens = [
     "fn futex_requeue_inner(",
-    "let mut waiters = FUTEX_WAITERS.lock();",
+    "let mut waiters = FUTEX_SHARDS[from_idx].lock();",
     ".atomic_load_user_u32(uaddr)",
     "if actual != expected",
     "if !task_ids.covers(max_wake, bound)",
-    "waiters.select_requeue(",
+    "waiters.select_same_shard(",
     "wake_selected_futex_tasks(task_ids.as_slice(), wake_count)",
 ]
 
@@ -3788,4 +3788,4 @@ tokens = [
 # READ permit and provider-owner/epoch check live in the kernel commit broker.
 [[required_sequences]]
 path = "kernel/compat/src/user/syscall/linux/input_broker_ops.rs"
-tokens = ["pub(super) fn syscall_linux_rustos_input_read_commit_broker(", "require_capability_and_read_args(ServiceCapability::InputPolicy, args_ptr)?", "get(&request.read_permit)", "permit.request != *request", "permit.provider.0 != caller.process_id()", "live_service_endpoint_owner_and_epoch(IPC_SERVICE_INPUTD) != Some(permit.provider)", "ipc_sender_ids_for_task(request.tid)", "permit.deadline.reached()", "with_process_state_by_generation_mut("]
+tokens = ["pub(super) fn syscall_linux_rustos_input_read_commit_broker(", "require_capability_and_read_args(ServiceCapability::InputPolicy, args_ptr)?", ".find(|(id, _)| *id == request.read_permit)", "permit.request != *request", "permit.provider.0 != caller.process_id()", "live_service_endpoint_owner_and_epoch(IPC_SERVICE_INPUTD) != Some(permit.provider)", "ipc_sender_ids_for_task(request.tid)", "permit.deadline.reached()", "with_process_state_by_generation_mut("]

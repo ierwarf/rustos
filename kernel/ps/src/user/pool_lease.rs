@@ -354,8 +354,7 @@ impl GpuPool {
                     for taken in first..index {
                         self.clear_claim(taken);
                     }
-                    let claimed: Vec<GpuPoolExtent> = extents[..done].to_vec();
-                    self.release_claims(window, &claimed);
+                    self.release_claims(window, &extents[..done]);
                     return Err(PoolError::Overlap);
                 }
             }

@@ -530,6 +530,9 @@ static int prime_connect(struct rustos_gpu_runtime *runtime) {
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
+    const struct timeval io_timeout = {.tv_sec = 2, .tv_usec = 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", GPU_PRIME_SOCKET_PATH);
@@ -579,18 +582,35 @@ static int prime_rpc(struct rustos_gpu_runtime *runtime, uint64_t req0, uint64_t
         do {
             n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
         } while (n < 0 && errno == EINTR);
+        if (n >= 0) {
+            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
+                 cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+                    cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                    const size_t fd_bytes = cmsg->cmsg_len - CMSG_LEN(0);
+                    const size_t fd_count = fd_bytes / sizeof(int);
+                    for (size_t i = 0; i < fd_count; ++i) {
+                        int received_fd = -1;
+                        memcpy(&received_fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(received_fd));
+                        if (received_fd < 0)
+                            continue;
+                        if (dmabuf_fd < 0 && n == (ssize_t)sizeof(resp)) {
+                            dmabuf_fd = received_fd;
+                        } else {
+                            close(received_fd);
+                        }
+                    }
+                }
+            }
+        }
         if (n != (ssize_t)sizeof(resp)) {
+            if (dmabuf_fd >= 0) {
+                close(dmabuf_fd);
+                dmabuf_fd = -1;
+            }
             close(runtime->prime_sock_fd);
             runtime->prime_sock_fd = -1;
             continue;
-        }
-        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
-             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-                cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-                memcpy(&dmabuf_fd, CMSG_DATA(cmsg), sizeof(dmabuf_fd));
-                break;
-            }
         }
         if (resp.status != 0 || (expect_fd && dmabuf_fd < 0)) {
             if (dmabuf_fd >= 0)

@@ -16,7 +16,7 @@
 //! - **Evidence:** `vfsd::tests`, `vfs-open-description-recovery`, and `fsync_decoupling_tests`.
 
 use super::super::state_storage::{
-    self, check_parent, check_rename_permissions,
+    self, check_parent_unlocked, check_rename_permissions, path_metadata,
 };
 use super::super::{
     checkpoint_handle_key, cursor_mutation_prepared, storage_owner, RemoteKind, VfsState,
@@ -87,12 +87,12 @@ impl VfsState {
             return;
         }
         let remove_dir = (request.flags & linux_abi::AT_REMOVEDIR as u32) != 0;
-        let check_rollback = |storage: &mut storage_owner::VfsStorage| -> Result<(), i32> {
+        let check_rollback_unlocked = || -> Result<(), i32> {
             // A delayed bind rollback may not unlink a replacement inode.
             if request.arg1 == 0 || request.arg2 == 0 {
                 return Err(EINVAL);
             }
-            match storage.metadata(path.as_str()) {
+            match path_metadata(path.as_str()) {
                 Ok(metadata) if vfsd::socket_rollback_matches(
                     (request.arg1, request.arg2),
                     (metadata.dev, metadata.fs.map_or(0, |fs| fs.node_id)),
@@ -102,19 +102,20 @@ impl VfsState {
                 Err(errno) => Err(errno),
             }
         };
-        let mut storage = lock_vfs_storage();
-        if !storage.can_skip_parent_perm_check(&path) {
-            if let Err(e) = check_parent(&mut storage, &path, request, true) {
+        let skip_parent_check = lock_vfs_storage().can_skip_parent_perm_check(&path);
+        if !skip_parent_check {
+            if let Err(e) = check_parent_unlocked(&path, request, true) {
                 response.status = e;
                 return;
             }
         }
         if rollback {
-            if let Err(e) = check_rollback(&mut storage) {
+            if let Err(e) = check_rollback_unlocked() {
                 response.status = e;
                 return;
             }
         }
+        let mut storage = lock_vfs_storage();
         let mut pre_ctx = if self.inotify.total_watch_count() > 0 {
             Some(storage.inotify_path_context_locked(path.as_str()))
         } else {
@@ -136,22 +137,24 @@ impl VfsState {
                             return;
                         }
                     }
-                    let mut storage = lock_vfs_storage();
                     // Dropping storage invalidated the parent/sticky check, the
                     // socket rollback identity check, and the inotify context.
-                    // Recheck them under the drain gate before unlinking.
-                    let perm = if storage.can_skip_parent_perm_check(&path) {
+                    // Recheck them outside `VFS_STORAGE` under the drain gate.
+                    let skip_retry_parent = lock_vfs_storage().can_skip_parent_perm_check(&path);
+                    let perm = if skip_retry_parent {
                         Ok(())
                     } else {
-                        check_parent(&mut storage, &path, request, true)
+                        check_parent_unlocked(&path, request, true)
                     };
-                    match perm.and_then(|()| {
+                    let recheck = perm.and_then(|()| {
                         if rollback {
-                            check_rollback(&mut storage)
+                            check_rollback_unlocked()
                         } else {
                             Ok(())
                         }
-                    }) {
+                    });
+                    let mut storage = lock_vfs_storage();
+                    match recheck {
                         Err(e) => (
                             state_storage::UnlinkOutcome {
                                 status: e,

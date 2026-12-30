@@ -203,6 +203,8 @@ struct DeadRenderContext {
     ctx_ring_slot: Option<u32>,
 }
 
+const MAX_DEAD_CONTEXTS: usize = 4096;
+
 /// DVM contexts whose owning file was dropped and still need `CONTEXT_DESTROY`
 /// plus Ring3 lease/strike accounting in `devmgrd`.
 static DEAD_CONTEXTS: nucleus_core::util::lockdep::TrackedSpinLock<
@@ -254,12 +256,16 @@ pub(in crate::user::sysops) fn queue_dead_context_with_ring(
         };
         let mut spare: Vec<DeadRenderContext> = Vec::new();
         let mut item = Some(item);
+        let mut dropped_reason: Option<(&'static str, u64)> = None;
         loop {
             let needed = {
                 let mut queue = DEAD_CONTEXTS.lock();
-                if queue.len() == queue.capacity() {
+                if queue.len() >= MAX_DEAD_CONTEXTS {
+                    dropped_reason = Some(("dead_contexts_cap", queue.len() as u64));
+                    0
+                } else if queue.len() == queue.capacity() {
                     if spare.capacity() <= queue.len() {
-                        queue.len().saturating_mul(2).max(16)
+                        queue.len().saturating_mul(2).clamp(16, MAX_DEAD_CONTEXTS)
                     } else {
                         spare.clear();
                         spare.append(&mut queue);
@@ -278,10 +284,14 @@ pub(in crate::user::sysops) fn queue_dead_context_with_ring(
                 break;
             }
             if spare.try_reserve_exact(needed.saturating_sub(spare.len())).is_err() {
+                dropped_reason = Some(("dead_contexts_oom", needed as u64));
                 break;
             }
         }
         drop(spare);
+        if let Some((kind, current)) = dropped_reason {
+            log_quota_refusal(kind, current, MAX_DEAD_CONTEXTS as u64, 1);
+        }
         crate::multitask::kick_service_cleanup();
     }
 }

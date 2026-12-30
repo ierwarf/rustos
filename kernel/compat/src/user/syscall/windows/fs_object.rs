@@ -319,21 +319,35 @@ pub(super) fn normalize_pipe_path(raw_name: &str) -> Option<String> {
 }
 
 pub(super) fn forget_process(pid: u64) {
-    let dropped: Vec<multitask::PipeHandle> = {
-        let mut reg = WIN32_NAMED_PIPES.lock();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < reg.len() {
-            if reg[i].pid == pid {
-                out.push(reg.swap_remove(i).peer);
-            } else {
-                i += 1;
+    loop {
+        let mut dropped: [Option<NamedPipeEntry>; 16] = [const { None }; 16];
+        let mut count = 0usize;
+        let mut more = false;
+        {
+            let mut reg = WIN32_NAMED_PIPES.lock();
+            let mut i = 0;
+            while i < reg.len() {
+                if reg[i].pid == pid {
+                    if count == dropped.len() {
+                        more = true;
+                        break;
+                    }
+                    dropped[count] = Some(reg.swap_remove(i));
+                    count += 1;
+                } else {
+                    i += 1;
+                }
             }
         }
-        out
-    };
-    for peer in dropped {
-        local_fd::release_pipe(&peer, true);
+        for slot in dropped.iter_mut().take(count) {
+            if let Some(entry) = slot.take() {
+                local_fd::release_pipe(&entry.peer, true);
+                drop(entry);
+            }
+        }
+        if !more {
+            break;
+        }
     }
 }
 
@@ -343,13 +357,15 @@ pub(super) fn open_pending_named_pipe(
     handle_ptr: u64,
     io_status_ptr: u64,
 ) -> Option<u64> {
-    let peer = {
+    let entry = {
         let mut reg = WIN32_NAMED_PIPES.lock();
         let idx = reg
             .iter()
             .position(|entry| entry.pid == pid && entry.name == pipe_key)?;
-        reg.swap_remove(idx).peer
+        reg.swap_remove(idx)
     };
+    let NamedPipeEntry { peer, name, .. } = entry;
+    drop(name);
     let fd = match local_fd::kernel_install_pipe_handle(peer, false) {
         Ok(fd) => fd,
         Err(errno) => {

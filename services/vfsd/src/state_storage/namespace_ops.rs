@@ -30,7 +30,8 @@ use vfsd::mount_table::CacheKey;
 
 
 use super::{
-    check_metadata_permission, check_parent, dirty_drain_might_have_pages, with_active_shared_path_files, OpenRenameRetarget, RenameOutcome, UnlinkOutcome,
+    check_metadata_permission, check_parent_unlocked, dirty_drain_might_have_pages,
+    with_active_shared_path_files, OpenRenameRetarget, RenameOutcome, UnlinkOutcome,
 };
 
 impl VfsStorage {
@@ -100,6 +101,12 @@ impl VfsStorage {
         attrs: FsCreateAttrs,
         request: &VfsIpcRequest,
     ) -> i32 {
+        let is_tmpfs = super::super::storage_owner::lock_vfs_storage().tmpfs_owns(abs_path);
+        if !is_tmpfs {
+            if let Err(errno) = check_parent_unlocked(abs_path, request, false) {
+                return errno;
+            }
+        }
         let plan = {
             let mut storage = super::super::storage_owner::lock_vfs_storage();
             if storage.tmpfs_owns(abs_path) {
@@ -123,8 +130,6 @@ impl VfsStorage {
                 if let Err(errno) = check_metadata_permission(dir, request, 2, false) {
                     return errno;
                 }
-            } else if let Err(errno) = check_parent(&mut storage, abs_path, request, false) {
-                return errno;
             }
             if storage.is_virtual_path(abs_path) {
                 return EROFS;

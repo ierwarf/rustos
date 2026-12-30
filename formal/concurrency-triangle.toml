@@ -72,9 +72,9 @@ model = "futex-waiter-lifecycle/FutexWaiterLifecycle"
 source = "kernel/compat/src/user/syscall/linux/service_ops/futex_thread.rs"
 source_symbol = "futex_wait"
 source_anchors = [
-  "let mut waiters = FUTEX_WAITERS.lock();",
+  "let mut waiters = FUTEX_SHARDS[shard_idx].lock();",
   ".atomic_load_user_u32(uaddr)",
-  "waiters.insert(FutexWaiter {",
+  "waiters.try_insert_with_spare(",
 ]
 invariant = "FUTEX_WAIT comparison and waiter publication share one bucket transaction that a store plus WAKE cannot pass"
 loom_test = "futex_compare_and_waiter_publication_have_one_linearization_point"
@@ -1151,7 +1151,7 @@ herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["self.aperture.completion_entry(self.completion_consumer),\n                    record.as_mut_ptr(),", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET), self.completion_consumer);"] },
-  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t consumer = load64(OFF_CMP_CONSUMER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "store64(OFF_CMP_PRODUCER, producer + 1U);"] },
+  { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t consumer = load64(OFF_CMP_CONSUMER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "store64_wb(OFF_CMP_PRODUCER, producer + 1U);"] },
 ]
 
 [[atomic_edge]]
@@ -1173,7 +1173,7 @@ herd_mutant = "formal/litmus/rc11/gpu_rpc_request_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
   { source = "kernel/io-manager/src/io/dvm_gpu_rpc/custody.rs", text = ["word.store(value, Ordering::Release);"] },
-  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["state: PendingState::Staging,", "fill(slot_slice).map_err(GpuRpcClosureError::Caller)?;", "inner.pending[index].state = PendingState::Waiting;\n                    set_waiter(index, task);\n                    inner.publish_request(&record);\n                    staging.armed = false;", "WAITERS[index].store(task, Ordering::Release);\n    if task != 0 {\n        WAITERS_MASK.fetch_or(1u64 << index, Ordering::Release);", "core::ptr::copy_nonoverlapping(record.as_ptr(), entry, record.len())", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
+  { source = "kernel/io-manager/src/io/dvm_gpu_rpc.rs", text = ["state: PendingState::Staging,", "fill(slot_slice).map_err(GpuRpcClosureError::Caller)?;", "inner.pending[index].state = PendingState::Waiting;\n                    inner.publish_request(&record);\n                    staging.armed = false;", "WAITERS[index].store(task, Ordering::Release);\n    if task != 0 {\n        WAITERS_MASK.fetch_or(1u64 << index, Ordering::Release);", "core::ptr::copy_nonoverlapping(record.as_ptr(), entry, record.len())", "publish_cursor(self.aperture.word64(DVM_GPU_RPC_TRANSPORT_REQUEST_PRODUCER_OFFSET), self.request_producer);"] },
   { source = "driver-domains/linux/package/rustos-dvm-display/src/rustos-dvm-gpu-rpc.c", text = ["const uint64_t producer = load64(OFF_REQ_PRODUCER);", "__atomic_load_n((uint64_t *)(void *)(base + offset), __ATOMIC_ACQUIRE)", "enqueue(&request);"] },
 ]
 
@@ -1488,7 +1488,7 @@ herd_test = "formal/litmus/rc11/vfs_bulk_lanes_slot_publish.litmus"
 herd_mutant = "formal/litmus/rc11/vfs_bulk_lanes_slot_publish.mutant.litmus"
 herd_cat = "rc11.cat"
 source_anchors = [
-  { source = "services/vfsd/src/bulk_lanes_slot.rs", text = ["self.job\n            .store(core::ptr::from_ref(job).cast_mut(), Ordering::Relaxed);", "self.state.fetch_or(PUBLISHED, Ordering::Release);", "self.state\n                .compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)", "self.job.load(Ordering::Acquire)"] },
+  { source = "services/vfsd/src/bulk_lanes_slot.rs", text = ["self.job\n            .store(core::ptr::from_ref(job).cast_mut(), Ordering::Relaxed);", "self.state.fetch_or(PUBLISHED, Ordering::Release);", "self\n                .state\n                .compare_exchange(state, state + 1, Ordering::AcqRel, Ordering::Acquire)", "self.job.load(Ordering::Acquire)"] },
 ]
 
 [[atomic_edge]]

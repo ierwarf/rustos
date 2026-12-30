@@ -507,7 +507,9 @@ pub(super) fn dispatch_wine_nt_syscall_inner(frame: &mut SyscallFrame, api: Wine
             nt_lock_or_unlock_virtual_memory(arg0, arg1, arg2)
         }
         WineNtApi::NtFlushVirtualMemory | WineNtApi::NtFlushInstructionCache => {
-            let _ = admit_syscalld(&request);
+            if let Err(err) = admit_syscalld(&request) {
+                return err;
+            }
             STATUS_SUCCESS
         }
         WineNtApi::NtOpenFile | WineNtApi::NtCreateFile => {

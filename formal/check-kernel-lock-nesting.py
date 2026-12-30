@@ -48,8 +48,18 @@ RAW_ALLOC_RE = re.compile(
     r"Box::new|"
     r"Vec::with_capacity|"
     r"String::from|"
-    r"String::with_capacity"
+    r"String::with_capacity|"
+    r"to_vec|"
+    r"to_string|"
+    r"to_owned"
     r")\s*\("
+)
+
+# Statement-end temporary drop trap: `let _ = LOCK.lock()....pop_front();` drops
+# the returned value BEFORE the temporary `MutexGuard` is released!
+INLINE_LOCK_DISCARD_DROP_RE = re.compile(
+    r"\blet\s+_\s*=\s*(?P<expr>[^;{}]+?)\.lock\s*\(\s*\)\s*\."
+    r"[^;{}]*\b(?:pop_front|pop_back|pop|remove|take|clear)\s*\("
 )
 
 # Known non-raw (sleepable) lock type declarations in kernel/.
@@ -242,6 +252,15 @@ def scan_source(rel_path: str, raw_src: str) -> list[str]:
                         f"while raw guard `{gname}` (from line {gline}) is live"
                     )
 
+        # Check statement-end drop-order trap on inline raw `.lock().remove/pop(...)`.
+        dm_inline = INLINE_LOCK_DISCARD_DROP_RE.search(line)
+        if dm_inline and not is_sleepable_lock_expr(rel_path, dm_inline.group("expr"), sleepable_names):
+            findings.append(
+                f"{rel_path}:{line_no}: `let _ = <raw_lock>.lock().pop/remove(...)` "
+                f"drops the popped value while the temporary lock guard is still held; "
+                f"bind to a local and drop after the statement"
+            )
+
         # Check new raw lock bindings.
         for lm in LOCK_BIND_RE.finditer(line):
             gname = lm.group("guard")
@@ -289,8 +308,15 @@ def self_test() -> int:
         let _s = alloc::format!("x");
     }
     """
+    bad_inline_drop = """
+    static STATE: TrackedSpinLock<Vec<String>, 1> = TrackedSpinLock::new(Vec::new());
+    fn bad_inline_drop_fn() {
+        let _ = STATE.lock().pop();
+    }
+    """
     assert scan_source("bad.rs", bad), "expected violation for raw lock -> mmio::map"
     assert scan_source("bad_alloc.rs", bad_alloc), "expected violation for raw lock -> alloc::format!"
+    assert scan_source("bad_inline_drop.rs", bad_inline_drop), "expected violation for inline lock discard drop"
     assert not scan_source("good_sleep.rs", good_sleep), "SleepLock should be allowed"
     assert not scan_source("good_drop.rs", good_dropped), "dropped guard should be allowed"
     print("check-kernel-lock-nesting: self-test passed")

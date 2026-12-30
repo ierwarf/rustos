@@ -510,6 +510,18 @@ pub(crate) enum ExecutableSnapshotAdmission {
         request_id: u64,
         max_bytes: u64,
     },
+    DvmProbe {
+        path: String,
+        rel_path: String,
+        mount_id: u64,
+        cache_key: CacheKey,
+        volume: alloc::sync::Arc<dyn storage_core::fs::FsVolume>,
+        read_map_source: alloc::sync::Arc<dyn vfsd::mount_table::ReadMapSupport>,
+        storage_epoch: u64,
+        mount_generation: u64,
+        request_id: u64,
+        max_bytes: u64,
+    },
 }
 
 
@@ -660,6 +672,49 @@ pub(crate) fn open_executable_snapshot(
             return Ok(open);
         },
         ExecutableSnapshotAdmission::Read(plan) => plan,
+        ExecutableSnapshotAdmission::DvmProbe {
+            path,
+            rel_path,
+            mount_id,
+            cache_key,
+            volume,
+            read_map_source,
+            storage_epoch,
+            mount_generation,
+            request_id,
+            max_bytes,
+        } => {
+            if control.cancelled() { return Err(125); }
+            if budget_expired(deadline, monotonic_nanos()) { return Err(ETIMEDOUT); }
+            let meta = volume.metadata(rel_path.as_str()).map_err(vfsd::map_fs_error)?;
+            if meta.kind != storage_core::FsNodeKind::File {
+                return Err(super::EISDIR);
+            }
+            if meta.len == 0 || meta.len > max_bytes {
+                return Err(if meta.len == 0 { super::ENOEXEC } else { EOVERFLOW });
+            }
+            let file_len = usize::try_from(meta.len).map_err(|_| EOVERFLOW)?;
+            let map = read_map_source
+                .plan_read(rel_path.as_str(), vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES)
+                .map_err(super::state_storage::map_range_error)?;
+            if map.len() != meta.len {
+                return Err(EIO);
+            }
+            ExecutableSnapshotPlan {
+                path,
+                mount_id,
+                cache_key,
+                file_len,
+                read_map: Some(alloc::sync::Arc::new(map)),
+                immutable_lease: None,
+                metadata_len: meta.len,
+                verbose: true,
+                backing: ExecutableSnapshotBacking::DvmVolume,
+                storage_epoch,
+                request_id,
+                mount_generation,
+            }
+        }
         ExecutableSnapshotAdmission::Immutable { lease, request_id, max_bytes } => {
             if control.cancelled() { return Err(125); }
             if budget_expired(deadline, monotonic_nanos()) { return Err(ETIMEDOUT); }

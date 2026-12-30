@@ -18,7 +18,7 @@
 
 use super::super::{
     close_fd, duplicate_snapshot_fd,
-    early_system, ExecutableSnapshot, RemoteKind, EAGAIN, EINVAL, EIO, EISDIR, ENOEXEC, EOPNOTSUPP, EOVERFLOW, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES,
+    early_system, ExecutableSnapshot, EAGAIN, EINVAL, EIO, ENOEXEC, EOPNOTSUPP, EOVERFLOW, EXECUTABLE_SNAPSHOT_CACHE_BUDGET_BYTES,
 };
 use alloc::string::String;
 use rustos_svc_runtime::ipc;
@@ -39,9 +39,6 @@ use vfsd::{
 };
 
 use rustos_user_abi::syscall::ProductExecutableSnapshotEvidence;
-
-
-use super::shared_backing::map_range_error;
 
 impl VfsStorage {
     pub(crate) fn plan_executable_snapshot(
@@ -70,18 +67,19 @@ impl VfsStorage {
             return Err(EINVAL);
         }
         let path = normalize_absolute_path("/", raw_path)?;
-        let early_system_owned = early_system::file_len(path.as_str())?.is_some();
+        let early_system_len = early_system::file_len(path.as_str())?;
+        let early_system_owned = early_system_len.is_some();
 
         self.invalidate_caches_if_remounted();
         let mut immutable_lease = if early_system_owned { None } else {
             ImmutableFatReadLease::admit(self, path.as_str()).ok()
         };
-        let (mount_id, rel_path, cache_key, read_map_source) = if early_system_owned {
-            (0_u64, String::new(), (0_u64, path.clone()), None)
+        let (mount_id, rel_path, cache_key, volume, read_map_source) = if early_system_owned {
+            (0_u64, String::new(), (0_u64, path.clone()), None, None)
         } else if let Some(lease) = immutable_lease.as_ref() {
-            (lease.mount_id, String::new(), lease.key.clone(), None)
+            (lease.mount_id, String::new(), lease.key.clone(), None, None)
         } else {
-            let (mid, rel, key, _pk, caps, is_immutable, _vol, rms) = self.resolve_mount(path.as_str())?;
+            let (mid, rel, key, _pk, caps, is_immutable, vol, rms) = self.resolve_mount(path.as_str())?;
             if caps.posix_nodes() {
                 // A mutable memory file must never be sealed into the
                 // mount-generation snapshot cache.
@@ -92,7 +90,7 @@ impl VfsStorage {
             if is_immutable && caps.read_only {
                 immutable_lease = ImmutableFatReadLease::admit(self, path.as_str()).ok();
             }
-            (mid, rel, key, rms)
+            (mid, rel, key, Some(vol), rms)
         };
         if let Some(snapshot) = self.executable_snapshot_cache.get_mut(&cache_key) {
             self.executable_snapshot_cache_seq =
@@ -117,52 +115,49 @@ impl VfsStorage {
                 max_bytes: request.max_bytes,
             });
         }
-        let metadata = self.metadata(path.as_str())?;
-        if metadata.kind != RemoteKind::File {
-            return Err(EISDIR);
-        }
-        if metadata.len == 0 || metadata.len > request.max_bytes {
-            return Err(if metadata.len == 0 { ENOEXEC } else { EOVERFLOW });
-        }
-        let file_len = usize::try_from(metadata.len).map_err(|_| EOVERFLOW)?;
-        let product_interactive_snapshot = path == "/partitions/C/apps/wayclick/wayclick.elf";
-        let backing = if early_system_owned {
-            ExecutableSnapshotBacking::EarlySystem
-        } else {
-            ExecutableSnapshotBacking::DvmVolume
-        };
-        let storage_epoch = match backing {
-            ExecutableSnapshotBacking::EarlySystem => 0,
-            ExecutableSnapshotBacking::DvmVolume => {
-                if self.dvm_storage_epoch == 0 {
-                    return Err(EIO);
-                }
-                self.dvm_storage_epoch
+        if let Some(metadata_len) = early_system_len {
+            if metadata_len == 0 || metadata_len > request.max_bytes {
+                return Err(if metadata_len == 0 { ENOEXEC } else { EOVERFLOW });
             }
-        };
+            let file_len = usize::try_from(metadata_len).map_err(|_| EOVERFLOW)?;
+            let product_interactive_snapshot = path == "/partitions/C/apps/wayclick/wayclick.elf";
+            let request_id = next_executable_snapshot_request_id()?;
+            return Ok(ExecutableSnapshotAdmission::Read(ExecutableSnapshotPlan {
+                path,
+                mount_id,
+                cache_key,
+                file_len,
+                read_map: None,
+                immutable_lease: None,
+                metadata_len,
+                verbose: product_interactive_snapshot,
+                backing: ExecutableSnapshotBacking::EarlySystem,
+                storage_epoch: 0,
+                request_id,
+                mount_generation: self.mount_generation,
+            }));
+        }
+        if self.dvm_storage_epoch == 0 {
+            return Err(EIO);
+        }
+        let volume = volume.ok_or(EOPNOTSUPP)?;
+        let read_map_source = read_map_source.ok_or(EOPNOTSUPP)?;
         let request_id = next_executable_snapshot_request_id()?;
-        let read_map = if backing == ExecutableSnapshotBacking::DvmVolume {
-            let rms = read_map_source.ok_or(EOPNOTSUPP)?;
-            let map = rms
-                .plan_read(rel_path.as_str(), vfsd::snapshot_budget::SNAPSHOT_MAP_BYTES)
-                .map_err(map_range_error)?;
-            if map.len() != metadata.len { return Err(EIO); }
-            Some(alloc::sync::Arc::new(map))
-        } else { None };
-        Ok(ExecutableSnapshotAdmission::Read(ExecutableSnapshotPlan {
+        // Defer per-mount `volume.metadata` and `read_map_source.plan_read`
+        // until after `VFS_STORAGE` is released so disk I/O never stalls other
+        // workers behind the global storage gate.
+        Ok(ExecutableSnapshotAdmission::DvmProbe {
             path,
+            rel_path,
             mount_id,
             cache_key,
-            file_len,
-            read_map,
-            immutable_lease: None,
-            metadata_len: metadata.len,
-            verbose: !early_system_owned || product_interactive_snapshot,
-            backing,
-            storage_epoch,
-            request_id,
+            volume,
+            read_map_source,
+            storage_epoch: self.dvm_storage_epoch,
             mount_generation: self.mount_generation,
-        }))
+            request_id,
+            max_bytes: request.max_bytes,
+        })
     }
 
     /// Only the epoch check requires namespace ownership; detached device I/O

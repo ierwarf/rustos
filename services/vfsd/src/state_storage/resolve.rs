@@ -96,7 +96,7 @@ impl VfsState {
     }
 
     pub(crate) fn chdir(&mut self, pid: u64, path: &str) -> i32 {
-        match lock_vfs_storage().metadata(path) {
+        match super::path_metadata(path) {
             Ok(metadata) if metadata.kind == RemoteKind::Directory => {
                 self.cwd.set_path(pid, path).err().unwrap_or(0)
             }

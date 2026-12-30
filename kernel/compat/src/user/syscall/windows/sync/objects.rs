@@ -68,7 +68,7 @@ fn kind_of(object: &Win32SyncObject) -> SyncKind {
 const MAX_WIN32_NAMED_SYNC: usize = 1024;
 
 static WIN32_NAMED_SYNC: TrackedSpinLock<
-    BTreeMap<String, Weak<Win32SyncObject>>,
+    BTreeMap<Arc<str>, Weak<Win32SyncObject>>,
     { LockClass::CompatWaitset as u8 },
 > = TrackedSpinLock::new(BTreeMap::new());
 
@@ -89,47 +89,81 @@ pub(super) fn create_object(
     kind: SyncKind,
     make: impl FnOnce(Option<String>) -> Arc<Win32SyncObject>,
 ) -> Result<Arc<Win32SyncObject>, u64> {
-    let Some(key) = name else {
+    let Some(key_string) = name else {
         return Ok(make(None));
     };
-    // Built before the registry lock so allocation of the object stays outside
-    // it; discarded below when an existing object wins.
-    let fresh = make(Some(key.clone()));
-    let mut reaped_entries: Vec<(String, Weak<Win32SyncObject>)> = Vec::new();
-    let mut named = WIN32_NAMED_SYNC.lock();
-    if let Some(existing) = named.get(&key).and_then(Weak::upgrade) {
-        drop(named);
-        return if kind_of(&existing) == kind {
-            Ok(existing)
-        } else {
-            Err(STATUS_INVALID_HANDLE)
-        };
-    }
-    if !named.contains_key(&key) && named.len() >= MAX_WIN32_NAMED_SYNC {
-        // Reap dead `Weak` keys only when the ceiling is reached, moving
-        // removed keys out to drop outside the spinlock.
-        let mut dead_keys: Vec<String> = Vec::new();
-        for (name_key, weak) in named.iter() {
-            if weak.strong_count() == 0 {
-                dead_keys.push(name_key.clone());
-            }
-        }
-        for dead in dead_keys {
-            if let Some(entry) = named.remove_entry(&dead) {
-                reaped_entries.push(entry);
-            }
-        }
-        if named.len() >= MAX_WIN32_NAMED_SYNC {
+    // Built before the registry lock so allocation of the object and key stays
+    // outside it; discarded below when an existing object wins.
+    let key: Arc<str> = Arc::from(key_string.as_str());
+    let fresh = make(Some(key_string));
+    let mut dead_keys: Vec<Arc<str>> = Vec::new();
+    let mut reaped_entries: Vec<(Arc<str>, Weak<Win32SyncObject>)> = Vec::new();
+    loop {
+        let mut named = WIN32_NAMED_SYNC.lock();
+        if let Some(existing) = named.get(key.as_ref()).and_then(Weak::upgrade) {
             drop(named);
+            drop(dead_keys);
             drop(reaped_entries);
-            return Err(STATUS_NO_MEMORY);
+            return if kind_of(&existing) == kind {
+                Ok(existing)
+            } else {
+                Err(STATUS_INVALID_HANDLE)
+            };
         }
+        if !named.contains_key(key.as_ref()) && named.len() >= MAX_WIN32_NAMED_SYNC {
+            let dead_count = named
+                .values()
+                .filter(|weak| weak.strong_count() == 0)
+                .count();
+            if dead_count == 0 {
+                drop(named);
+                drop(dead_keys);
+                drop(reaped_entries);
+                return Err(STATUS_NO_MEMORY);
+            }
+            if dead_keys.capacity() < dead_count || reaped_entries.capacity() < dead_count {
+                drop(named);
+                if dead_keys
+                    .try_reserve_exact(dead_count.saturating_sub(dead_keys.len()))
+                    .is_err()
+                    || reaped_entries
+                        .try_reserve_exact(dead_count.saturating_sub(reaped_entries.len()))
+                        .is_err()
+                {
+                    return Err(STATUS_NO_MEMORY);
+                }
+                continue;
+            }
+            // Reap dead `Weak` keys without heap allocation or drop under the
+            // spinlock (`Arc::clone` only bumps a refcount; all drops happen
+            // after `drop(named)`).
+            dead_keys.clear();
+            for (name_key, weak) in named.iter() {
+                if weak.strong_count() == 0 && dead_keys.len() < dead_keys.capacity() {
+                    dead_keys.push(Arc::clone(name_key));
+                }
+            }
+            for dead in dead_keys.iter() {
+                if reaped_entries.len() < reaped_entries.capacity()
+                    && let Some(entry) = named.remove_entry(dead.as_ref())
+                {
+                    reaped_entries.push(entry);
+                }
+            }
+            if named.len() >= MAX_WIN32_NAMED_SYNC {
+                drop(named);
+                drop(dead_keys);
+                drop(reaped_entries);
+                return Err(STATUS_NO_MEMORY);
+            }
+        }
+        let old = named.insert(key, Arc::downgrade(&fresh));
+        drop(named);
+        drop(dead_keys);
+        drop(reaped_entries);
+        drop(old);
+        return Ok(fresh);
     }
-    let old = named.insert(key, Arc::downgrade(&fresh));
-    drop(named);
-    drop(reaped_entries);
-    drop(old);
-    Ok(fresh)
 }
 
 pub(super) fn open_object(name: Option<String>, kind: SyncKind) -> Result<Arc<Win32SyncObject>, u64> {
@@ -138,7 +172,7 @@ pub(super) fn open_object(name: Option<String>, kind: SyncKind) -> Result<Arc<Wi
     };
     let named = WIN32_NAMED_SYNC.lock();
     named
-        .get(&key)
+        .get(key.as_str())
         .and_then(Weak::upgrade)
         .filter(|object| kind_of(object) == kind)
         .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)

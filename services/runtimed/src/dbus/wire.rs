@@ -383,20 +383,23 @@ pub(super) fn read_dbus_string(endian: u8, buf: &[u8], pos: &mut usize) -> Resul
 
 pub(super) fn read_dbus_str<'a>(endian: u8, buf: &'a [u8], pos: &mut usize) -> Result<&'a str, &'static str> {
     *pos = align_up(*pos, 4);
-    if *pos + 4 > buf.len() {
+    let len_end = pos.checked_add(4).ok_or("truncated string length")?;
+    if len_end > buf.len() {
         return Err("truncated string length");
     }
-    let len = read_u32(endian, &buf[*pos..*pos + 4]) as usize;
-    *pos += 4;
-    if *pos + len + 1 > buf.len() {
+    let len = read_u32(endian, &buf[*pos..len_end]) as usize;
+    *pos = len_end;
+    let nul_pos = pos.checked_add(len).ok_or("truncated string bytes")?;
+    let end = nul_pos.checked_add(1).ok_or("truncated string bytes")?;
+    if end > buf.len() {
         return Err("truncated string bytes");
     }
-    let bytes = &buf[*pos..*pos + len];
-    if buf[*pos + len] != 0 || bytes.contains(&0) {
+    let bytes = &buf[*pos..nul_pos];
+    if buf[nul_pos] != 0 || bytes.contains(&0) {
         return Err("invalid string termination");
     }
     let s = std::str::from_utf8(bytes).map_err(|_| "invalid utf8")?;
-    *pos += len + 1;
+    *pos = end;
     Ok(s)
 }
 

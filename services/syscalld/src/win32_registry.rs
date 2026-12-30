@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 use rustos_user_abi::platform::{layout, WindowsPlatform};
 use rustos_user_abi::registry_seed::{self, paths, Data, Scope};
 use rustos_user_abi::windows::{
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY,
+    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 use rustos_svc_runtime::park_mutex::ParkMutex;
@@ -32,6 +32,13 @@ const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
 const REG_LINK: u32 = 6;
 const REG_MULTI_SZ: u32 = 7;
+
+const MAX_REGISTRY_KEYS: usize = 4096;
+const MAX_VALUES_PER_KEY: usize = 256;
+const MAX_VALUE_BYTES: usize = 1024 * 1024;
+const MAX_TOTAL_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KEY_PATH_LEN: usize = 1024;
+const MAX_VALUE_NAME_LEN: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RegValue {
@@ -51,6 +58,7 @@ struct RegistryStore {
     initialized: bool,
     keys: BTreeMap<String, RegKey>,
     symlinks: BTreeMap<String, (String, String)>,
+    total_value_bytes: usize,
 }
 
 impl RegistryStore {
@@ -59,6 +67,7 @@ impl RegistryStore {
             initialized: false,
             keys: BTreeMap::new(),
             symlinks: BTreeMap::new(),
+            total_value_bytes: 0,
         }
     }
 
@@ -190,6 +199,32 @@ impl RegistryStore {
         }
     }
 
+    fn count_missing_keys(&self, path: &str) -> usize {
+        let mut cur = String::new();
+        let mut missing = 0usize;
+        for part in path.split('\\').filter(|s| !s.is_empty()) {
+            cur.push('\\');
+            cur.push_str(part);
+            let norm = cur.to_ascii_lowercase();
+            if !self.keys.contains_key(&norm) {
+                missing += 1;
+            }
+        }
+        missing
+    }
+
+    fn try_ensure_key(&mut self, path: &str) -> Result<(), u64> {
+        if path.len() > MAX_KEY_PATH_LEN {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let missing = self.count_missing_keys(path);
+        if self.keys.len().saturating_add(missing) > MAX_REGISTRY_KEYS {
+            return Err(STATUS_NO_MEMORY);
+        }
+        self.ensure_key(path);
+        Ok(())
+    }
+
     fn ensure_key(&mut self, path: &str) {
         let mut cur = String::new();
         let mut parent_norm: Option<String> = None;
@@ -244,11 +279,56 @@ impl RegistryStore {
         self.set_raw(path, name, REG_DWORD, value.to_le_bytes().to_vec());
     }
 
+    fn try_set_raw(
+        &mut self,
+        path: &str,
+        name: &str,
+        kind: u32,
+        data: Vec<u8>,
+    ) -> Result<(), u64> {
+        if path.len() > MAX_KEY_PATH_LEN || name.len() > MAX_VALUE_NAME_LEN {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if data.len() > MAX_VALUE_BYTES {
+            return Err(STATUS_NO_MEMORY);
+        }
+        let norm = path.to_ascii_lowercase();
+        let name_norm = name.to_ascii_lowercase();
+        let existing_len = self
+            .keys
+            .get(&norm)
+            .and_then(|k| k.values.get(&name_norm))
+            .map_or(0, |v| v.data.len());
+        let is_new_value = self
+            .keys
+            .get(&norm)
+            .is_none_or(|k| !k.values.contains_key(&name_norm));
+        if is_new_value
+            && self
+                .keys
+                .get(&norm)
+                .is_some_and(|k| k.values.len() >= MAX_VALUES_PER_KEY)
+        {
+            return Err(STATUS_NO_MEMORY);
+        }
+        let next_total = self
+            .total_value_bytes
+            .saturating_sub(existing_len)
+            .saturating_add(data.len());
+        if next_total > MAX_TOTAL_REGISTRY_BYTES {
+            return Err(STATUS_NO_MEMORY);
+        }
+        self.try_ensure_key(path)?;
+        self.set_raw(path, name, kind, data);
+        Ok(())
+    }
+
     fn set_raw(&mut self, path: &str, name: &str, kind: u32, data: Vec<u8>) {
         self.ensure_key(path);
         let norm = path.to_ascii_lowercase();
+        let new_len = data.len();
         if let Some(key) = self.keys.get_mut(&norm) {
-            key.values.insert(
+            let prev = key.values.insert(
                 name.to_ascii_lowercase(),
                 RegValue {
                     name: String::from(name),
@@ -256,6 +336,11 @@ impl RegistryStore {
                     data,
                 },
             );
+            let old_len = prev.map_or(0, |v| v.data.len());
+            self.total_value_bytes = self
+                .total_value_bytes
+                .saturating_sub(old_len)
+                .saturating_add(new_len);
         }
     }
 
@@ -548,7 +633,9 @@ pub fn open_or_create_key(
         };
         (STATUS_SUCCESS, 0, canonical.into_bytes())
     } else {
-        reg.ensure_key(&path);
+        if let Err(status) = reg.try_ensure_key(&path) {
+            return (status, 0, Vec::new());
+        }
         let canonical = reg
             .keys
             .get(&norm)
@@ -569,8 +656,10 @@ pub fn set_value(kind: u32, payload: &[u8]) -> u64 {
     let mut reg = WIN32_REGISTRY.lock();
     reg.ensure_seeded();
     WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
-    reg.set_raw(path, name, kind, data.to_vec());
-    STATUS_SUCCESS
+    match reg.try_set_raw(path, name, kind, data.to_vec()) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(status) => status,
+    }
 }
 
 /// Payload: `[u32 path_len][path_utf8][name_utf8]`.
@@ -652,7 +741,9 @@ pub fn delete_key(path: &str) -> u64 {
     reg.ensure_seeded();
     WIN32_REGISTRY_SEEDED.store(true, Ordering::Release);
     let norm = path.to_ascii_lowercase();
-    if reg.keys.remove(&norm).is_some() {
+    if let Some(removed) = reg.keys.remove(&norm) {
+        let freed: usize = removed.values.values().map(|v| v.data.len()).sum();
+        reg.total_value_bytes = reg.total_value_bytes.saturating_sub(freed);
         if let Some(parent_norm) = parent_norm_of(&norm) {
             if let Some(parent) = reg.keys.get_mut(parent_norm) {
                 parent.children.remove(&norm);
@@ -677,7 +768,8 @@ pub fn delete_value(payload: &[u8]) -> u64 {
     let Some(key) = reg.keys.get_mut(&path.to_ascii_lowercase()) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    if key.values.remove(&name.to_ascii_lowercase()).is_some() {
+    if let Some(removed) = key.values.remove(&name.to_ascii_lowercase()) {
+        reg.total_value_bytes = reg.total_value_bytes.saturating_sub(removed.data.len());
         STATUS_SUCCESS
     } else {
         STATUS_OBJECT_NAME_NOT_FOUND
@@ -837,5 +929,39 @@ mod tests {
         let dbl = "\\Registry\\Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current\\\\System\\Video\\Sources\\output0";
         store.set_raw(link, "SymbolicLinkValue", REG_LINK, utf16_bytes(dbl));
         assert_eq!(store.resolve_symlink_chain(link), Ok(String::from(target)));
+    }
+
+    #[test]
+    fn registry_enforces_value_size_and_per_key_caps() {
+        let mut store = RegistryStore::new();
+        assert_eq!(
+            store.try_set_raw(
+                "\\Registry\\Machine\\Software\\CapTest",
+                "TooBig",
+                REG_BINARY,
+                vec![0_u8; MAX_VALUE_BYTES + 1],
+            ),
+            Err(STATUS_NO_MEMORY)
+        );
+        for idx in 0..MAX_VALUES_PER_KEY {
+            assert_eq!(
+                store.try_set_raw(
+                    "\\Registry\\Machine\\Software\\CapTest",
+                    &format!("v{idx}"),
+                    REG_DWORD,
+                    vec![1, 2, 3, 4],
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            store.try_set_raw(
+                "\\Registry\\Machine\\Software\\CapTest",
+                "overflow",
+                REG_DWORD,
+                vec![1, 2, 3, 4],
+            ),
+            Err(STATUS_NO_MEMORY)
+        );
     }
 }

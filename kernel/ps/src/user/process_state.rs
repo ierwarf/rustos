@@ -98,6 +98,7 @@ pub struct UserMmState {
     pub(super) vmas: UserVmaMap,
     pub(super) mmap_next_initialized: bool,
     pub(super) mm_op_busy: bool,
+    pub(super) mm_op_waiters: Vec<u64>,
 }
 
 

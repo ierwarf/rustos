@@ -260,5 +260,6 @@ pub(super) fn clear_stale_pending_for_test() {
 
 #[cfg(test)]
 pub(super) fn clear_pending_for_test() {
-    let _ = MAILBOX.lock().pending.take();
+    let old = MAILBOX.lock().pending.take();
+    drop(old);
 }

@@ -78,6 +78,7 @@ impl UserProcessState {
             vmas: UserVmaMap::new(),
             mmap_next_initialized: false,
             mm_op_busy: false,
+            mm_op_waiters: Vec::new(),
         });
         mm.address_space.set_mapping_meter(mm.mapping_kmem.clone());
 
@@ -166,6 +167,32 @@ impl UserProcessState {
             self.mm.mm_op_busy = true;
             true
         }
+    }
+
+    pub fn register_mm_op_waiter(&mut self, task_id: u64) {
+        const MAX_MM_OP_WAITERS: usize = 256;
+        if task_id != 0
+            && !self.mm.mm_op_waiters.contains(&task_id)
+            && self.mm.mm_op_waiters.len() < MAX_MM_OP_WAITERS
+        {
+            self.mm.mm_op_waiters.push(task_id);
+        }
+    }
+
+    pub fn unregister_mm_op_waiter(&mut self, task_id: u64) {
+        self.mm.mm_op_waiters.retain(|&id| id != task_id);
+    }
+
+    pub fn drain_mm_op_waiters(&mut self, out: &mut [u64; 16]) -> usize {
+        let mut count = 0usize;
+        while count < out.len() {
+            let Some(tid) = self.mm.mm_op_waiters.pop() else {
+                break;
+            };
+            out[count] = tid;
+            count += 1;
+        }
+        count
     }
 
     pub fn finish_mm_op(&mut self) {
@@ -396,6 +423,7 @@ impl UserProcessState {
             vmas: self.mm.vmas.clone(),
             mmap_next_initialized: self.mm.mmap_next_initialized,
             mm_op_busy: false,
+            mm_op_waiters: Vec::new(),
         });
         mm.address_space.set_mapping_meter(mm.mapping_kmem.clone());
         let local = self.fork_clone_vfork_local(false, exec_path_override);
@@ -461,6 +489,7 @@ impl UserProcessState {
             vmas,
             mmap_next_initialized: _,
             mm_op_busy: _,
+            mm_op_waiters: _,
         } = *self.mm;
         let UserProcessLocal {
             linux_sigactions,

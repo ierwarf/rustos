@@ -691,7 +691,10 @@ pub(in crate::user::syscall::windows) fn nt_create_user_process(frame: &SyscallF
         .next()
         .unwrap_or(child_pid);
 
-    super::super::job::assign_inherited_job_if_any(cur_pid, child_pid, proc_flags);
+    if let Err(status) = super::super::job::assign_inherited_job_if_any(cur_pid, child_pid, proc_flags) {
+        super::super::job::terminate_foreign_process(child_pid, 1);
+        return status;
+    }
 
     let create_suspended = (thread_flags & CREATE_SUSPENDED_THREAD) != 0;
     let allocated_handles = multitask::with_current_user_process_state_mut(|_, _, st| {

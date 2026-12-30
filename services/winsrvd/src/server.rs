@@ -308,11 +308,19 @@ impl Ctx {
         fresh
     }
 
-    /// True for the first few times `(id, error)` fails, bounding diagnostics.
+    /// True for the first few times `(id, error)` fails, bounding diagnostics
+    /// and table cardinality against client-controlled keys.
     pub fn failure_loggable(&mut self, id: usize, error: u32) -> bool {
-        let count = self.failures.entry((id, error)).or_insert(0);
-        *count += 1;
-        *count <= 4
+        const MAX_FAILURE_LOG_KEYS: usize = 256;
+        if let Some(count) = self.failures.get_mut(&(id, error)) {
+            *count = count.saturating_add(1);
+            return *count <= 4;
+        }
+        if self.failures.len() >= MAX_FAILURE_LOG_KEYS {
+            return false;
+        }
+        self.failures.insert((id, error), 1);
+        true
     }
 
     pub fn thread_attached(&mut self, pid: u32, tid: u32) {
@@ -371,11 +379,31 @@ impl Ctx {
 
     // ----- atoms -----
 
+    /// Maximum length in UTF-16 code units for a registered atom name.
+    pub const MAX_ATOM_LEN: usize = 255;
+
+    /// Read-only atom lookup: returns an integer atom or an already-registered
+    /// atom without allocating a new slot.
+    pub fn find_atom_for_name(&self, name: &[u16]) -> Option<u16> {
+        if let Some(atom) = integer_atom(name) {
+            return Some(atom);
+        }
+        if name.is_empty() || name.len() > Self::MAX_ATOM_LEN {
+            return None;
+        }
+        let key = utf16_lower(name);
+        self.atoms.get(&key).copied()
+    }
+
     /// The atom of a class or property name: integer atoms pass through, any
-    /// other name gets a stable atom in `0xC000..`.
+    /// other valid name (`1..=MAX_ATOM_LEN` UTF-16 units) gets a stable atom
+    /// in `0xC000..`.
     pub fn atom_for_name(&mut self, name: &[u16]) -> Option<u16> {
         if let Some(atom) = integer_atom(name) {
             return Some(atom);
+        }
+        if name.is_empty() || name.len() > Self::MAX_ATOM_LEN {
+            return None;
         }
         let key = utf16_lower(name);
         if let Some(atom) = self.atoms.get(&key) {

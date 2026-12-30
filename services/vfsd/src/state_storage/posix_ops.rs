@@ -94,11 +94,11 @@ impl VfsStorage {
         attrs: FsCreateAttrs,
         request: &rustos_user_abi::syscall::VfsIpcRequest,
     ) -> i32 {
+        if let Err(errno) = super::check_parent_unlocked(link_abs, request, false) {
+            return errno;
+        }
         let plan = {
             let mut storage = lock_vfs_storage();
-            if let Err(errno) = super::check_parent(&mut storage, link_abs, request, false) {
-                return errno;
-            }
             if storage.is_virtual_path(link_abs) {
                 return EROFS;
             }
@@ -140,9 +140,9 @@ impl VfsStorage {
         if kind == VfsMknodKind::Device {
             return Err(EPERM);
         }
+        super::check_parent_unlocked(abs_path, request, false)?;
         let (mount_generation, mount, rel_path, key, parent_key, volume) = {
             let mut storage = lock_vfs_storage();
-            super::check_parent(&mut storage, abs_path, request, false)?;
             if storage.is_virtual_path(abs_path) {
                 return Err(EROFS);
             }

@@ -207,7 +207,9 @@ fn read_class_field(ctx: &Ctx, class: &Class, offset: i32, size: u32) -> Result<
     use g::shm::class_shm as cs;
     if offset >= 0 {
         let (off, sz) = (offset as usize, size as usize);
-        if sz == 0 || sz > 8 || off.checked_add(sz).is_none_or(|end| end > class.cls_extra as usize) {
+        if !matches!(sz, 1 | 2 | 4 | 8)
+            || off.checked_add(sz).is_none_or(|end| end > class.cls_extra as usize)
+        {
             return Err(win32_error(ERROR_INVALID_INDEX));
         }
         return Ok(ctx.session.read_bytes(class.shm.0, cs::extra + off, sz));
@@ -272,7 +274,8 @@ pub fn set_class_info(ctx: &mut Ctx, caller: Caller, request: &Request<'_>) -> R
             1 => p.u8(cs::extra + off, new_info as u8),
             2 => p.u16(cs::extra + off, new_info as u16),
             4 => p.u32(cs::extra + off, new_info as u32),
-            _ => p.u64(cs::extra + off, new_info),
+            8 => p.u64(cs::extra + off, new_info),
+            _ => unreachable!("read_class_field validated size in {{1, 2, 4, 8}}"),
         });
     } else {
         let Some((at, width)) = class_field(offset) else {

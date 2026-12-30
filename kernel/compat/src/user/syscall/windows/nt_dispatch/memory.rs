@@ -101,8 +101,15 @@ pub(in crate::user::syscall::windows) fn alloc_win32_private_range(
                     .map_zeroed_user_pages_at(VirtAddr::new(candidate), pages, pte_flags)
                     .map_err(|_| STATUS_NO_MEMORY)?;
             }
-            if commit && is_guard {
-                let _ = multitask::update_guard_pages_for_process(pid, candidate, end, true);
+            if commit && is_guard
+                && !multitask::update_guard_pages_for_process(pid, candidate, end, true)
+            {
+                if !demand_published {
+                    let _ = st
+                        .address_space_mut()
+                        .unmap_present_user_pages_at(VirtAddr::new(candidate), pages);
+                }
+                return Err(STATUS_NO_MEMORY);
             }
             st.win32_objects_mut().vmas.insert(Win32MappedView {
                 base: candidate,
@@ -466,12 +473,14 @@ pub(super) fn nt_allocate_virtual_memory(
                         }
                     }
                 }
-                let _ = multitask::update_guard_pages_for_process(
+                if !multitask::update_guard_pages_for_process(
                     pid,
                     aligned_base,
                     target_end,
                     is_guard,
-                );
+                ) {
+                    return Err(STATUS_NO_MEMORY);
+                }
                 process_state
                     .win32_objects_mut()
                     .vmas
@@ -564,8 +573,15 @@ pub(super) fn nt_allocate_virtual_memory(
                     .map_zeroed_user_pages_at(VirtAddr::new(aligned_base), page_count, page_flags)
                     .map_err(|_| STATUS_NO_MEMORY)?;
             }
-            if commit && is_guard {
-                let _ = multitask::update_guard_pages_for_process(pid, aligned_base, end, true);
+            if commit && is_guard
+                && !multitask::update_guard_pages_for_process(pid, aligned_base, end, true)
+            {
+                if !demand_published {
+                    let _ = process_state
+                        .address_space_mut()
+                        .unmap_present_user_pages_at(VirtAddr::new(aligned_base), page_count);
+                }
+                return Err(STATUS_NO_MEMORY);
             }
             process_state.win32_objects_mut().vmas.insert(Win32MappedView {
                 base: aligned_base,
@@ -878,17 +894,19 @@ pub(super) fn nt_free_virtual_memory(
                     {
                         let pages = usize::try_from(m.size / PAGE_SIZE).unwrap_or(0);
                         if pages > 0 {
-                            let _ = state
+                            state
                                 .address_space_mut()
-                                .unmap_present_user_pages_at(VirtAddr::new(m.base), pages);
+                                .unmap_present_user_pages_at(VirtAddr::new(m.base), pages)
+                                .map_err(|_| multitask::PagerVmaError::Malformed)?;
                         }
                     }
                 } else {
                     let pages = usize::try_from(release_size / PAGE_SIZE).unwrap_or(0);
                     if pages > 0 {
-                        let _ = state
+                        state
                             .address_space_mut()
-                            .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages);
+                            .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages)
+                            .map_err(|_| multitask::PagerVmaError::Malformed)?;
                     }
                 }
                 Ok(())
@@ -907,8 +925,11 @@ pub(super) fn nt_free_virtual_memory(
         if unmap_res.is_err() {
             return STATUS_INVALID_PARAMETER;
         }
-        let _ = write_user_u64(base_ptr, aligned_base);
-        let _ = write_user_u64(region_size_ptr, release_size);
+        if write_user_u64(base_ptr, aligned_base) != STATUS_SUCCESS
+            || write_user_u64(region_size_ptr, release_size) != STATUS_SUCCESS
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -938,9 +959,10 @@ pub(super) fn nt_free_virtual_memory(
         };
         let ok = multitask::with_current_user_process_state_mut(|_, _, process_state| {
             if !pager_had_region {
-                let _ = process_state
+                process_state
                     .address_space_mut()
-                    .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages);
+                    .unmap_present_user_pages_at(VirtAddr::new(aligned_base), pages)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
             }
             let _ = multitask::update_guard_pages_for_process(pid, aligned_base, decommit_end, false);
             process_state
@@ -950,13 +972,16 @@ pub(super) fn nt_free_virtual_memory(
                     v.state = MEM_RESERVE as u32;
                     v.protect = 0;
                 });
-        })
-        .is_some();
-        if !ok {
+            Ok::<(), u64>(())
+        });
+        if !matches!(ok, Some(Ok(()))) {
             return STATUS_INVALID_PARAMETER;
         }
-        let _ = write_user_u64(base_ptr, aligned_base);
-        let _ = write_user_u64(region_size_ptr, aligned_size);
+        if write_user_u64(base_ptr, aligned_base) != STATUS_SUCCESS
+            || write_user_u64(region_size_ptr, aligned_size) != STATUS_SUCCESS
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
         return STATUS_SUCCESS;
     }
     STATUS_INVALID_PARAMETER
@@ -1172,7 +1197,9 @@ pub(super) fn nt_protect_virtual_memory(
                 .protect_user_pages_at(VirtAddr::new(aligned_base), pages, flags)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
         }
-        let _ = multitask::update_guard_pages_for_process(pid, aligned_base, end_aligned, is_guard);
+        if !multitask::update_guard_pages_for_process(pid, aligned_base, end_aligned, is_guard) {
+            return Err(STATUS_NO_MEMORY);
+        }
         process_state
             .win32_objects_mut()
             .vmas
@@ -1188,10 +1215,12 @@ pub(super) fn nt_protect_virtual_memory(
     };
     match inner {
         Ok(prev) => {
-            let _ = write_user_u64(base_ptr, aligned_base);
-            let _ = write_user_u64(size_ptr, aligned_size);
-            if old_protect_ptr != 0 {
-                let _ = write_user_u32_checked(old_protect_ptr, prev);
+            if write_user_u64(base_ptr, aligned_base) != STATUS_SUCCESS
+                || write_user_u64(size_ptr, aligned_size) != STATUS_SUCCESS
+                || (old_protect_ptr != 0
+                    && write_user_u32_checked(old_protect_ptr, prev) != STATUS_SUCCESS)
+            {
+                return STATUS_INVALID_PARAMETER;
             }
             STATUS_SUCCESS
         }

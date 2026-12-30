@@ -53,6 +53,8 @@ impl UnixNamespace {
     }
 }
 
+const MAX_UNIX_NAMESPACE_ENTRIES: usize = 1024;
+
 static UNIX_NAMESPACE: TrackedSpinLock<UnixNamespace, { LockClass::UnixSocketNamespace as u8 }> =
     TrackedSpinLock::new(UnixNamespace::new());
 
@@ -61,21 +63,77 @@ fn namespace_insert(
     token: u64,
     endpoint: Weak<UnixSocketEndpoint>,
 ) -> Result<(), UnixSocketError> {
-    let stale_weak = {
+    let mut reaped_entries: Vec<(UnixNamespaceKey, NamespaceEntry)> = Vec::new();
+    let mut dead_keys: Vec<UnixNamespaceKey> = Vec::new();
+    let mut entry = Some((key, NamespaceEntry { token, endpoint }));
+    let stale_weak = loop {
         let mut ns = UNIX_NAMESPACE.lock();
-        if let Some(existing) = ns.entries.get(&key) {
+        let key_ref = &entry.as_ref().expect("entry").0;
+        if let Some(existing) = ns.entries.get(key_ref) {
             if existing.endpoint.strong_count() > 0 {
-                // Drop `endpoint` outside the lock.
                 drop(ns);
-                drop(endpoint);
+                drop(reaped_entries);
+                drop(dead_keys);
+                drop(entry);
                 return Err(UnixSocketError::AddressInUse);
             }
-            ns.entries.insert(key, NamespaceEntry { token, endpoint })
-        } else {
-            ns.entries.insert(key, NamespaceEntry { token, endpoint })
+            let (k, v) = entry.take().expect("entry");
+            break ns.entries.insert(k, v);
         }
+        if ns.entries.len() >= MAX_UNIX_NAMESPACE_ENTRIES {
+            let dead_count = ns
+                .entries
+                .values()
+                .filter(|existing| existing.endpoint.strong_count() == 0)
+                .count();
+            if dead_count == 0 {
+                drop(ns);
+                drop(reaped_entries);
+                drop(dead_keys);
+                drop(entry);
+                return Err(UnixSocketError::NoMemory);
+            }
+            if dead_keys.capacity() < dead_count || reaped_entries.capacity() < dead_count {
+                drop(ns);
+                if dead_keys
+                    .try_reserve_exact(dead_count.saturating_sub(dead_keys.len()))
+                    .is_err()
+                    || reaped_entries
+                        .try_reserve_exact(dead_count.saturating_sub(reaped_entries.len()))
+                        .is_err()
+                {
+                    drop(entry);
+                    return Err(UnixSocketError::NoMemory);
+                }
+                continue;
+            }
+            dead_keys.clear();
+            for (existing_key, existing) in ns.entries.iter() {
+                if existing.endpoint.strong_count() == 0 && dead_keys.len() < dead_keys.capacity() {
+                    dead_keys.push(existing_key.clone());
+                }
+            }
+            for dead in dead_keys.iter() {
+                if reaped_entries.len() < reaped_entries.capacity()
+                    && let Some(removed) = ns.entries.remove_entry(dead)
+                {
+                    reaped_entries.push(removed);
+                }
+            }
+            if ns.entries.len() >= MAX_UNIX_NAMESPACE_ENTRIES {
+                drop(ns);
+                drop(reaped_entries);
+                drop(dead_keys);
+                drop(entry);
+                return Err(UnixSocketError::NoMemory);
+            }
+        }
+        let (k, v) = entry.take().expect("entry");
+        break ns.entries.insert(k, v);
     };
     drop(stale_weak);
+    drop(reaped_entries);
+    drop(dead_keys);
     Ok(())
 }
 

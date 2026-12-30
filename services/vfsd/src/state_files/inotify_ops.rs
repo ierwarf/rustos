@@ -215,13 +215,10 @@ impl VfsState {
             }
         };
         // inotify_add_watch(2): read access to the target is required.
-        {
-            let mut storage = lock_vfs_storage();
-            if let Ok(meta) = storage.metadata(resolved.as_str()) {
-                if let Err(errno) = check_metadata_permission(meta, request, 4, false) {
-                    response.status = errno;
-                    return;
-                }
+        if let Ok(meta) = super::super::state_storage::path_metadata(resolved.as_str()) {
+            if let Err(errno) = check_metadata_permission(meta, request, 4, false) {
+                response.status = errno;
+                return;
             }
         }
         let target = match lock_vfs_storage()

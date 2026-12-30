@@ -401,5 +401,6 @@ pub(crate) fn unbind_remote(remote_id: u64) {
     if remote_id == 0 {
         return;
     }
-    let _ = CACHE.lock().bindings.remove(&remote_id);
+    let removed = CACHE.lock().bindings.remove(&remote_id);
+    let _ = removed;
 }
