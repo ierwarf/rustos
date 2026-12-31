@@ -193,3 +193,16 @@ pub(super) const fn prime_scanout_format_matches(virgl_format: u32, pixel_format
         _ => false,
     }
 }
+
+/// Admitted 32-bpp linear scanout pixel formats for native byte-oriented PRIME
+/// BOs (such as `amdgpu` GEM objects whose 2D geometry is supplied by Wayland
+/// `zwp_linux_dmabuf_v1` and checked against `prime.size_bytes()`).
+pub(super) const fn native_prime_scanout_format_valid(pixel_format: u32) -> bool {
+    matches!(
+        pixel_format,
+        PIXEL_FORMAT_BGRA8888
+            | PIXEL_FORMAT_BGRX8888
+            | PIXEL_FORMAT_RGBA8888
+            | PIXEL_FORMAT_RGBX8888
+    )
+}

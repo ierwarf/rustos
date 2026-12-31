@@ -25,7 +25,7 @@
 //! unless the quantum has actually expired.
 
 use core::arch::x86_64::{__cpuid, _mm_mfence, _rdtsc};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use x86_64::registers::model_specific::Msr;
 
@@ -72,6 +72,17 @@ static DEVICE_WAKE_EDGE: [nucleus_core::util::cache_padded::CachePadded<AtomicU6
 /// needs no kick: the programmed edge re-reads the registry.
 static BSP_EDGE_NANOS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether each CPU has suppressed its periodic quantum tick for tickless idle
+/// (`NO_HZ_IDLE`). Written and cleared exclusively on the owning CPU while
+/// interrupts are disabled.
+static IDLE_TICK_STOPPED: [nucleus_core::util::cache_padded::CachePadded<AtomicBool>; MAX_SUPPORTED_CPUS] =
+    [const { nucleus_core::util::cache_padded::CachePadded::new(AtomicBool::new(false)) }; MAX_SUPPORTED_CPUS];
+
+/// Active BSP tickless-idle ceiling (nanoseconds) while `IDLE_TICK_STOPPED[0]`
+/// is set; used by `rearm_bsp_for_registry` when an AP kicks the BSP with an
+/// earlier sleeper deadline.
+static BSP_IDLE_HORIZON_NANOS: AtomicU64 = AtomicU64::new(0);
+
 /// Admits and arms this CPU's clockevent. The caller runs with interrupts
 /// masked on the CPU it names (BSP before its scheduler starts, an AP before
 /// it publishes Online).
@@ -115,6 +126,10 @@ pub fn init_current_cpu() -> bool {
     // configuration and before this CPU can publish Online.
     QUANTUM_END[logical_index].store(end, Ordering::Release);
     DEVICE_WAKE_EDGE[logical_index].store(0, Ordering::Relaxed);
+    IDLE_TICK_STOPPED[logical_index].store(false, Ordering::Relaxed);
+    if logical_index == 0 {
+        BSP_IDLE_HORIZON_NANOS.store(0, Ordering::Relaxed);
+    }
     program_next_edge(logical_index, now, tsc_hz, false);
     true
 }
@@ -158,7 +173,124 @@ pub fn arm_next_edge() {
     // A clockevent has provided the requested safe point. If the scheduler
     // could not run here, kernel-ps still owns its durable reschedule request.
     DEVICE_WAKE_EDGE[logical_index].store(0, Ordering::Relaxed);
+    IDLE_TICK_STOPPED[logical_index].store(false, Ordering::Relaxed);
+    if logical_index == 0 {
+        BSP_IDLE_HORIZON_NANOS.store(0, Ordering::Relaxed);
+    }
     program_next_edge(logical_index, now, tsc_hz, true);
+}
+
+/// Suppresses this idle CPU's periodic `QUANTUM_NANOS` clockevent right before
+/// `enable_and_hlt()` (`NO_HZ_IDLE`) so KVM/host CPUs can enter deep C-states
+/// (C3/CC6/PC6) without waking 250 times per second per vCPU.
+///
+/// - **APs (`cpu != 0`):** disarm `IA32_TSC_DEADLINE` completely (`write 0`);
+///   only a reschedule/TLB IPI or device IRQ wakes the AP.
+/// - **BSP (`cpu == 0`):** arm a single one-shot edge for the earliest of
+///   `rtc::next_service_nanos()` and `now + max_idle_nanos` (or keep the
+///   ordinary quantum when `bsp_max_idle_nanos` is `None` or a sleeper is
+///   already due within one quantum). Any AP registering an earlier sleeper
+///   observes `BSP_EDGE_NANOS` via the SeqCst `registry_edge` protocol and
+///   kicks the BSP with `TIMER_KICK_IPI_VECTOR`.
+///
+/// Must be called with interrupts disabled (`IF=0`) immediately before
+/// `enable_and_hlt()`.
+pub fn enter_tickless_idle(bsp_max_idle_nanos: Option<u64>) {
+    if x86_64::instructions::interrupts::are_enabled() {
+        return;
+    }
+    let cpu = nucleus_core::util::lockdep::current_cpu_index();
+    if cpu >= MAX_SUPPORTED_CPUS {
+        return;
+    }
+    if QUANTUM_END[cpu].load(Ordering::Acquire) == 0
+        || DEVICE_WAKE_EDGE[cpu].load(Ordering::Relaxed) != 0
+    {
+        return;
+    }
+    if cpu != 0 {
+        IDLE_TICK_STOPPED[cpu].store(true, Ordering::Relaxed);
+        // Intel SDM Vol 3A §11.5.4.1 / AMD APM: writing 0 disarms TSC-deadline.
+        write_deadline(0);
+        return;
+    }
+    let Some(max_idle_nanos) = bsp_max_idle_nanos else {
+        return;
+    };
+    if max_idle_nanos <= QUANTUM_NANOS {
+        return;
+    }
+    let Some(tsc_hz) = super::clock::invariant_tsc_frequency_hz() else {
+        return;
+    };
+    // SAFETY: CPUID admission proved invariant TSC + TSC-deadline exist.
+    let now = unsafe { _rdtsc() };
+    program_bsp_idle_edge(now, tsc_hz, max_idle_nanos);
+}
+
+/// Restores this CPU's periodic preemption quantum when leaving tickless idle.
+/// Must be called with interrupts disabled (`IF=0`). Fast-path no-op whenever
+/// tickless idle is not active on this CPU.
+pub fn exit_tickless_idle() {
+    let cpu = nucleus_core::util::lockdep::current_cpu_index();
+    if cpu >= MAX_SUPPORTED_CPUS || !IDLE_TICK_STOPPED[cpu].load(Ordering::Relaxed) {
+        return;
+    }
+    IDLE_TICK_STOPPED[cpu].store(false, Ordering::Relaxed);
+    if cpu == 0 {
+        BSP_IDLE_HORIZON_NANOS.store(0, Ordering::Relaxed);
+    }
+    let Some(tsc_hz) = super::clock::invariant_tsc_frequency_hz() else {
+        return;
+    };
+    // SAFETY: CPUID admission proved invariant TSC + TSC-deadline exist.
+    let now = unsafe { _rdtsc() };
+    refresh_quantum_end_from_now(cpu, now, tsc_hz);
+    program_next_edge(cpu, now, tsc_hz, false);
+}
+
+fn refresh_quantum_end_from_now(cpu: usize, now: u64, tsc_hz: u64) {
+    if let Some(next) = cycles_for_nanos(QUANTUM_NANOS, tsc_hz).and_then(|q| now.checked_add(q)) {
+        QUANTUM_END[cpu].store(next, Ordering::Release);
+    }
+}
+
+fn choose_bsp_idle_wait_nanos(
+    max_idle_nanos: u64,
+    next_registry_due: Option<u64>,
+    now_nanos: u64,
+) -> Option<u64> {
+    if max_idle_nanos <= QUANTUM_NANOS {
+        return None;
+    }
+    let wait = match next_registry_due {
+        Some(due) => registry_wait_nanos(due, now_nanos, false).min(max_idle_nanos),
+        None => max_idle_nanos,
+    };
+    (wait > QUANTUM_NANOS).then_some(wait)
+}
+
+fn program_bsp_idle_edge(now: u64, tsc_hz: u64, max_idle_nanos: u64) {
+    registry_edge::begin_rearm(&BSP_EDGE_NANOS);
+    let now_nanos = super::rtc::monotonic_nanos();
+    let next_due = super::rtc::next_service_nanos();
+    if let Some(wait) = choose_bsp_idle_wait_nanos(max_idle_nanos, next_due, now_nanos)
+        && let Some(deadline) = cycles_for_nanos(wait, tsc_hz).and_then(|c| now.checked_add(c))
+    {
+        BSP_IDLE_HORIZON_NANOS.store(max_idle_nanos, Ordering::Relaxed);
+        IDLE_TICK_STOPPED[0].store(true, Ordering::Relaxed);
+        // ORDERING: Release publishes the extended BSP edge to AP registry
+        // writers; `begin_rearm` above already executed the paired SeqCst fence.
+        BSP_EDGE_NANOS.store(now_nanos.saturating_add(wait).max(1), Ordering::Release);
+        write_deadline(deadline);
+        return;
+    }
+    IDLE_TICK_STOPPED[0].store(false, Ordering::Relaxed);
+    BSP_IDLE_HORIZON_NANOS.store(0, Ordering::Relaxed);
+    if QUANTUM_END[0].load(Ordering::Acquire) <= now {
+        refresh_quantum_end_from_now(0, now, tsc_hz);
+    }
+    program_next_edge(0, now, tsc_hz, false);
 }
 
 /// Bring the next ordinary local clockevent forward. Kernel-ps calls this
@@ -175,6 +307,14 @@ pub fn request_local_device_wake_edge() {
         let Some(hz) = super::clock::invariant_tsc_frequency_hz() else { return };
         // SAFETY: this CPU initialized its calibrated TSC-deadline clockevent.
         let now = unsafe { _rdtsc() };
+        if IDLE_TICK_STOPPED[cpu].swap(false, Ordering::Relaxed) {
+            if cpu == 0 {
+                BSP_IDLE_HORIZON_NANOS.store(0, Ordering::Relaxed);
+            }
+            if QUANTUM_END[cpu].load(Ordering::Acquire) <= now {
+                refresh_quantum_end_from_now(cpu, now, hz);
+            }
+        }
         if let Some(due) = cycles_for_nanos(RETRY_EDGE_NANOS, hz).and_then(|cycles| now.checked_add(cycles)) {
             edge.store(due, Ordering::Relaxed);
             program_next_edge(cpu, now, hz, false);
@@ -222,6 +362,11 @@ fn rearm_bsp_for_registry() {
     };
     // SAFETY: only reached after the BSP clockevent admitted the TSC-deadline MSR.
     let now = unsafe { _rdtsc() };
+    if IDLE_TICK_STOPPED[0].load(Ordering::Relaxed) {
+        let horizon = BSP_IDLE_HORIZON_NANOS.load(Ordering::Relaxed);
+        program_bsp_idle_edge(now, tsc_hz, horizon);
+        return;
+    }
     program_next_edge(0, now, tsc_hz, false);
 }
 
@@ -349,5 +494,34 @@ mod tests {
         assert_eq!(nanos_for_cycles(12_000_000, 3_000_000_000), 4_000_000);
         assert_eq!(nanos_for_cycles(u64::MAX, 1), u64::MAX);
         assert_eq!(nanos_for_cycles(0, 3_000_000_000), 0);
+    }
+
+    #[test]
+    fn bsp_tickless_idle_wait_respects_horizon_and_earlier_sleeper() {
+        use super::{QUANTUM_NANOS, choose_bsp_idle_wait_nanos};
+        // No sleeper -> sleep up to the idle horizon.
+        assert_eq!(choose_bsp_idle_wait_nanos(250_000_000, None, 1_000), Some(250_000_000));
+        // Distant sleeper -> capped by idle horizon.
+        assert_eq!(
+            choose_bsp_idle_wait_nanos(250_000_000, Some(900_000_000), 100_000_000),
+            Some(250_000_000)
+        );
+        // Intermediate sleeper -> exact distance to sleeper.
+        assert_eq!(
+            choose_bsp_idle_wait_nanos(250_000_000, Some(150_000_000), 100_000_000),
+            Some(50_000_000)
+        );
+        // Sleeper within one quantum -> keep ordinary quantum timer.
+        assert_eq!(
+            choose_bsp_idle_wait_nanos(250_000_000, Some(100_000_000 + QUANTUM_NANOS), 100_000_000),
+            None
+        );
+        // Overdue sleeper -> keep ordinary quantum timer.
+        assert_eq!(
+            choose_bsp_idle_wait_nanos(250_000_000, Some(99_000_000), 100_000_000),
+            None
+        );
+        // Horizon at or below one quantum -> never enter tickless idle.
+        assert_eq!(choose_bsp_idle_wait_nanos(QUANTUM_NANOS, None, 1_000), None);
     }
 }

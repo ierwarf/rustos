@@ -223,7 +223,19 @@ impl VirtgpuPrimeCapability {
             self.remove_seqs(&signaled_seqs);
         }
         match active.len() {
-            0 => SyncFileHandle::completed(name, max_ts, charge_group),
+            0 => {
+                // Linux `sync_file` callers (notably Chromium `ui/gfx/gpu_fence.cc`)
+                // treat a signaled fence with `timestamp_ns == 0` as a broken
+                // timestamp and spam ERROR logs on every frame. Stamp an idle
+                // dma-buf export with the current monotonic clock when no prior
+                // signaled fence carried a timestamp.
+                let ts = if max_ts != 0 {
+                    max_ts
+                } else {
+                    crate::arch::clock::monotonic_nanos().max(1)
+                };
+                SyncFileHandle::completed(name, ts, charge_group)
+            }
             1 => active.pop(),
             _ => SyncFileHandle::pending(name, Arc::new(FenceGroup(active)), charge_group),
         }

@@ -41,6 +41,9 @@ macro_rules! raw_usize {
     };
 }
 
+pub const KCMP_FILE: u64 = 0;
+pub const KCMP_TYPES: u64 = 8;
+
 raw_u64! {
     SYS_READ = linux::__NR_read;
     SYS_WRITE = linux::__NR_write;
@@ -228,6 +231,7 @@ raw_u64! {
     SYS_PKEY_MPROTECT = linux::__NR_pkey_mprotect;
     SYS_PKEY_ALLOC = linux::__NR_pkey_alloc;
     SYS_PKEY_FREE = linux::__NR_pkey_free;
+    SYS_KCMP = linux::__NR_kcmp;
     TFD_CLOEXEC = linux::TFD_CLOEXEC;
     TFD_NONBLOCK = linux::TFD_NONBLOCK;
     TFD_TIMER_ABSTIME = linux::TFD_TIMER_ABSTIME;

@@ -75,6 +75,9 @@ mkdir "$staging/src"
 tar -xJf "$source_tar" -C "$staging/src" --strip-components=1
 patch -d "$staging/src" -p1 --batch --forward < "$patch_file"
 patch -d "$staging/src" -p1 --batch --forward < "$root/tools/cloud-hypervisor/debugcon-page.patch"
+patch -d "$staging/src" -p1 --batch --forward < "$root/tools/cloud-hypervisor/iommufd-pmem-dma.patch"
+patch -d "$staging/src" -p1 --batch --forward < "$root/tools/cloud-hypervisor/acpi-vfct-table.patch"
+patch -d "$staging/src" -p1 --batch --forward < "$root/tools/cloud-hypervisor/memory-zone-addr.patch"
 (
     cd "$staging/src"
     CARGO_TARGET_DIR="$target" cargo +1.96.0 build --locked --offline --release \

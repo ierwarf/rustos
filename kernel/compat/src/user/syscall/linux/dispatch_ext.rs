@@ -264,6 +264,92 @@ pub(super) fn dispatch(
         linux_abi::SYS_SETSID => {
             syscall_linux_syscalld_u64_getter(SYSCALL_OFFLOAD_OP_LINUX_SETSID, 0)
         }
+        linux_abi::SYS_KCMP => syscall_linux_kcmp(rdi, rsi, rdx, r10, r8),
         _ => return None,
     })
+}
+
+fn kcmp_order(a: (u8, u8, u64), b: (u8, u8, u64)) -> u64 {
+    match a.cmp(&b) {
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Less => 1,
+        core::cmp::Ordering::Greater => 2,
+    }
+}
+
+/// Linux `kcmp(2)` — supports same-process `KCMP_FILE` open-file-description
+/// comparison used by `libdrm`'s `os_same_file_description()` so Mesa/GBM/EGL
+/// deduplicate `dup()`'d DRM render fds into one shared `amdgpu_device`.
+fn syscall_linux_kcmp(pid1: u64, pid2: u64, cmp_type: u64, idx1: u64, idx2: u64) -> u64 {
+    let pid1 = pid1 as i64;
+    let pid2 = pid2 as i64;
+    if pid1 <= 0 || pid2 <= 0 {
+        return linux_errno(LINUX_ESRCH);
+    }
+    let Some(current_pid) = multitask::current_user_process_id() else {
+        return linux_errno(LINUX_ESRCH);
+    };
+    if pid1 as u64 != current_pid || pid2 as u64 != current_pid {
+        return linux_errno(LINUX_EPERM);
+    }
+    let cmp_type_signed = cmp_type as i64;
+    if cmp_type_signed < 0 || (cmp_type_signed as u64) >= linux_abi::KCMP_TYPES {
+        return linux_errno(LINUX_EINVAL);
+    }
+    if cmp_type_signed as u64 != linux_abi::KCMP_FILE {
+        return linux_errno(LINUX_EOPNOTSUPP);
+    }
+    if idx1 > i32::MAX as u64 || idx2 > i32::MAX as u64 {
+        return linux_errno(LINUX_EBADF);
+    }
+    let result = multitask::with_current_user_process_state(|_, _, state| {
+        let e1 = state.handles().get_entry(idx1).ok_or(LINUX_EBADF)?;
+        let e2 = state.handles().get_entry(idx2).ok_or(LINUX_EBADF)?;
+        Ok(kcmp_order(
+            e1.handle().open_description_key(),
+            e2.handle().open_description_key(),
+        ))
+    });
+    match result {
+        Some(Ok(ord)) => ord,
+        Some(Err(err)) => linux_errno(err),
+        None => linux_errno(LINUX_ESRCH),
+    }
+}
+
+#[cfg(test)]
+mod kcmp_tests {
+    use super::*;
+    use crate::user::handles::{KernelHandle, RemoteVfsHandle, RemoteVfsHandleKind};
+    use rustos_user_abi::syscall::VFS_DEVICE_ACCESS_DRM_RENDER;
+
+    #[test]
+    fn kcmp_file_matches_dup_and_orders_distinct_opens() {
+        let open1 = RemoteVfsHandle::new_with_epoch(
+            101,
+            RemoteVfsHandleKind::Device,
+            "/dev/dri/renderD128".into(),
+            0,
+            VFS_DEVICE_ACCESS_DRM_RENDER,
+            1,
+        )
+        .unwrap();
+        let dup1 = open1.clone();
+        let open2 = RemoteVfsHandle::new_with_epoch(
+            102,
+            RemoteVfsHandleKind::Device,
+            "/dev/dri/renderD128".into(),
+            0,
+            VFS_DEVICE_ACCESS_DRM_RENDER,
+            1,
+        )
+        .unwrap();
+        let k1 = KernelHandle::RemoteVfs(open1).open_description_key();
+        let k1_dup = KernelHandle::RemoteVfs(dup1).open_description_key();
+        let k2 = KernelHandle::RemoteVfs(open2).open_description_key();
+        assert_eq!(kcmp_order(k1, k1_dup), 0);
+        let fwd = kcmp_order(k1, k2);
+        let rev = kcmp_order(k2, k1);
+        assert!(matches!((fwd, rev), (1, 2) | (2, 1)));
+    }
 }

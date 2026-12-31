@@ -48,6 +48,33 @@
 #define RUSTOS_GUI_PIXEL_REGION_BYTES (512ULL * 1024ULL * 1024ULL)
 #define RUSTOS_APP_REGION_PHYS 0x120000000ULL
 #define RUSTOS_APP_REGION_BYTES (512ULL * 1024ULL * 1024ULL)
+
+static u64 pixel_region_phys = RUSTOS_GUI_PIXEL_REGION_PHYS;
+module_param(pixel_region_phys, ullong, 0444);
+MODULE_PARM_DESC(pixel_region_phys, "Guest physical base of the 512 MiB display pixel pmem window");
+
+static inline u64 rustos_dvm_pixel_region_phys(void)
+{
+	return pixel_region_phys;
+}
+
+static inline u64 rustos_dvm_app_region_phys(void)
+{
+	return pixel_region_phys + RUSTOS_GUI_PIXEL_REGION_BYTES;
+}
+
+static bool rustos_dvm_pmem_base_valid(void)
+{
+	u64 end;
+
+	if (pixel_region_phys < RUSTOS_GUI_PIXEL_REGION_PHYS ||
+	    (pixel_region_phys & ((2ULL * 1024ULL * 1024ULL) - 1ULL)))
+		return false;
+	return !check_add_overflow(pixel_region_phys,
+				   RUSTOS_GUI_PIXEL_REGION_BYTES +
+				   RUSTOS_APP_REGION_BYTES,
+				   &end);
+}
 #define RUSTOS_APP_REQUEST_SEQUENCE 2200
 #define RUSTOS_APP_REQUEST_KIND 2208
 #define RUSTOS_APP_REQUEST_RECORD 2216
@@ -348,11 +375,11 @@ static long rustos_dvm_dmabuf_ioctl(struct file *file, unsigned int command,
 			kfree(export);
 			return -ENODEV;
 		}
-		export->phys = RUSTOS_GUI_PIXEL_REGION_PHYS + state->gpu_atlas_offset +
+		export->phys = rustos_dvm_pixel_region_phys() + state->gpu_atlas_offset +
 			       request.slot * state->gpu_atlas_slot_bytes;
 		export->bytes = state->gpu_atlas_slot_bytes;
 	} else {
-		export->phys = RUSTOS_GUI_PIXEL_REGION_PHYS + RUSTOS_GUI_POOL_HEADER_BYTES +
+		export->phys = rustos_dvm_pixel_region_phys() + RUSTOS_GUI_POOL_HEADER_BYTES +
 			       request.slot * state->slot_bytes;
 		export->bytes = state->slot_bytes;
 	}
@@ -623,7 +650,7 @@ static long rustos_dvm_app_take(struct rustos_dvm_ivshmem *state, unsigned long 
 	end = offset + rustos_dvm_read_le64(event.record + 40);
 	if (event.kind == RUSTOS_APP_REVOKE) {
 		list_for_each_entry(app, &state->app_exports, link) {
-			u64 app_offset = app->phys - RUSTOS_APP_REGION_PHYS;
+			u64 app_offset = app->phys - rustos_dvm_app_region_phys();
 
 			if (!memcmp(app->record, event.record, sizeof(event.record))) {
 				/* A replay after transport replacement retargets the
@@ -658,7 +685,7 @@ static long rustos_dvm_app_take(struct rustos_dvm_ivshmem *state, unsigned long 
 		goto reply;
 	}
 	list_for_each_entry(other, &state->app_exports, link) {
-		u64 other_offset = other->phys - RUSTOS_APP_REGION_PHYS;
+		u64 other_offset = other->phys - rustos_dvm_app_region_phys();
 		if (offset < other_offset + other->bytes && other_offset < end) {
 			err = -EBUSY;
 			goto reply;
@@ -670,7 +697,7 @@ static long rustos_dvm_app_take(struct rustos_dvm_ivshmem *state, unsigned long 
 		goto reply;
 	}
 	app->state = state;
-	app->phys = RUSTOS_APP_REGION_PHYS + offset;
+	app->phys = rustos_dvm_app_region_phys() + offset;
 	app->bytes = end - offset;
 	memcpy(app->record, event.record, sizeof(app->record));
 	app->pgmap = get_dev_pagemap(PHYS_PFN(app->phys), NULL);
@@ -736,9 +763,9 @@ static bool rustos_dvm_copy_pixels(struct rustos_dvm_ivshmem *state,
 	u64 end;
 
 	if (!state || !state->pixels || !destination || !bytes ||
-	    physical < RUSTOS_GUI_PIXEL_REGION_PHYS)
+	    physical < rustos_dvm_pixel_region_phys())
 		return false;
-	offset = physical - RUSTOS_GUI_PIXEL_REGION_PHYS;
+	offset = physical - rustos_dvm_pixel_region_phys();
 	if (check_add_overflow(offset, (u64)bytes, &end) ||
 	    end > RUSTOS_GUI_PIXEL_REGION_BYTES)
 		return false;
@@ -786,7 +813,7 @@ static bool rustos_dvm_valid_gpu_acquire(
 			       &command_phys) ||
 	    check_add_overflow(command_phys, state->gpu_command_offset,
 			       &command_phys) ||
-	    check_add_overflow(command_phys, RUSTOS_GUI_PIXEL_REGION_PHYS,
+	    check_add_overflow(command_phys, rustos_dvm_pixel_region_phys(),
 			       &command_phys))
 		return false;
 	if (!rustos_dvm_copy_pixels(state, command_phys, command,
@@ -1238,7 +1265,7 @@ static bool rustos_dvm_valid_gpu_completion_record(
 			       &command_phys) ||
 	    check_add_overflow(command_phys, state->gpu_command_offset,
 			       &command_phys) ||
-	    check_add_overflow(command_phys, RUSTOS_GUI_PIXEL_REGION_PHYS,
+	    check_add_overflow(command_phys, rustos_dvm_pixel_region_phys(),
 			       &command_phys))
 		return false;
 	if (!rustos_dvm_copy_pixels(state, command_phys, command,
@@ -1436,6 +1463,8 @@ static int rustos_dvm_ivshmem_is_gui_pool(struct pci_dev *pdev)
 	resource_size_t region_bytes;
 	int result = -ENODEV;
 
+	if (!rustos_dvm_pmem_base_valid())
+		return -EINVAL;
 	region_bytes = pci_resource_len(pdev, RUSTOS_IVSHMEM_SHARED_BAR);
 	if (region_bytes < RUSTOS_GUI_POOL_HEADER_BYTES)
 		return -ENODEV;
@@ -1443,7 +1472,7 @@ static int rustos_dvm_ivshmem_is_gui_pool(struct pci_dev *pdev)
 	if (!header)
 		return -ENOMEM;
 	memcpy_fromio(bytes, header, sizeof(bytes));
-	pixel_header = memremap(RUSTOS_GUI_PIXEL_REGION_PHYS,
+	pixel_header = memremap(rustos_dvm_pixel_region_phys(),
 				sizeof(pixel_bytes), MEMREMAP_WB);
 	if (pixel_header) {
 		memcpy(pixel_bytes, pixel_header, sizeof(pixel_bytes));
@@ -1502,13 +1531,13 @@ static int rustos_dvm_ivshmem_probe(struct pci_dev *pdev,
 	state = devm_kzalloc(&pdev->dev, sizeof(*state), GFP_KERNEL);
 	if (!state)
 		return -ENOMEM;
-	if (!devm_request_mem_region(&pdev->dev, RUSTOS_GUI_PIXEL_REGION_PHYS,
+	if (!devm_request_mem_region(&pdev->dev, rustos_dvm_pixel_region_phys(),
 				     RUSTOS_GUI_PIXEL_REGION_BYTES,
 				     "rustos-dvm-display-pixels"))
 		return -EBUSY;
 	state->pixel_pgmap.type = MEMORY_DEVICE_GENERIC;
-	state->pixel_pgmap.range.start = RUSTOS_GUI_PIXEL_REGION_PHYS;
-	state->pixel_pgmap.range.end = RUSTOS_GUI_PIXEL_REGION_PHYS +
+	state->pixel_pgmap.range.start = rustos_dvm_pixel_region_phys();
+	state->pixel_pgmap.range.end = rustos_dvm_pixel_region_phys() +
 		RUSTOS_GUI_PIXEL_REGION_BYTES - 1U;
 	state->pixel_pgmap.nr_range = 1;
 	state->pixel_pgmap.owner = state;
@@ -1517,11 +1546,11 @@ static int rustos_dvm_ivshmem_probe(struct pci_dev *pdev,
 		return PTR_ERR(state->pixels);
 	mutex_init(&state->app_lock);
 	INIT_LIST_HEAD(&state->app_exports);
-	if (devm_request_mem_region(&pdev->dev, RUSTOS_APP_REGION_PHYS,
+	if (devm_request_mem_region(&pdev->dev, rustos_dvm_app_region_phys(),
 				    RUSTOS_APP_REGION_BYTES, "rustos-dvm-app-buffers")) {
 		state->app_pgmap.type = MEMORY_DEVICE_GENERIC;
-		state->app_pgmap.range.start = RUSTOS_APP_REGION_PHYS;
-		state->app_pgmap.range.end = RUSTOS_APP_REGION_PHYS + RUSTOS_APP_REGION_BYTES - 1;
+		state->app_pgmap.range.start = rustos_dvm_app_region_phys();
+		state->app_pgmap.range.end = rustos_dvm_app_region_phys() + RUSTOS_APP_REGION_BYTES - 1;
 		state->app_pgmap.nr_range = 1;
 		state->app_pgmap.owner = state;
 		state->app_pixels = devm_memremap_pages(&pdev->dev, &state->app_pgmap);
@@ -1589,7 +1618,7 @@ static int rustos_dvm_ivshmem_probe(struct pci_dev *pdev,
 	state->uio.mem[0].name = "rustos-gui-surface-pixels-wb-ro";
 	state->uio.mem[0].memtype = UIO_MEM_PHYS;
 	state->uio.mem[0].addr =
-		RUSTOS_GUI_PIXEL_REGION_PHYS + RUSTOS_GUI_POOL_HEADER_BYTES;
+		rustos_dvm_pixel_region_phys() + RUSTOS_GUI_POOL_HEADER_BYTES;
 	state->uio.mem[0].size =
 		RUSTOS_GUI_PIXEL_REGION_BYTES - RUSTOS_GUI_POOL_HEADER_BYTES;
 	state->uio.priv = state;

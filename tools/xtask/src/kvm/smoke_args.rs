@@ -69,6 +69,10 @@ struct SmokeOptions {
     physical_gpu_bdf: Option<String>,
     physical_gpu_firmware: Option<PathBuf>,
     physical_usb_bdf: Option<String>,
+    vfio_devices: Vec<String>,
+    wifi_config: Option<PathBuf>,
+    no_network: bool,
+    no_host_gpu: bool,
     /// Scale the interactive GTK window to fit the host screen instead of
     /// showing the guest at 1:1. Only the operator-owned `kvm-run` session
     /// sets it; smoke and the FPS proof keep the exact 1:1 presentation.
@@ -202,6 +206,10 @@ where
         physical_gpu_bdf: None,
         physical_gpu_firmware: None,
         physical_usb_bdf: None,
+        vfio_devices: Vec::new(),
+        wifi_config: None,
+        no_network: false,
+        no_host_gpu: false,
         fit_host_window: false,
         ipcbench_probe: None,
         oom_hog: false,
@@ -363,6 +371,17 @@ where
                 }
                 options.physical_usb_bdf = Some(next_value(&mut args, &arg)?);
             }
+            "--vfio-device" => {
+                options.vfio_devices.push(next_value(&mut args, &arg)?);
+            }
+            "--wifi-config" => {
+                if options.wifi_config.is_some() {
+                    bail!("--wifi-config was supplied more than once");
+                }
+                options.wifi_config = Some(PathBuf::from(next_value(&mut args, &arg)?));
+            }
+            "--no-network" => options.no_network = true,
+            "--no-host-gpu" => options.no_host_gpu = true,
             "--job-policy-probe" => options.job_policy_probe = true,
             "--oom-hog" => options.oom_hog = true,
             "--oom-hog-job-limit" => {

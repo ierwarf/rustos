@@ -241,7 +241,14 @@ fn describe(
     }
     let (status, timestamp_ns) = match fence.poll_state() {
         FenceState::Pending => (0, 0),
-        FenceState::Signaled { timestamp_ns } => (1, timestamp_ns),
+        FenceState::Signaled { timestamp_ns } => {
+            let ts = if timestamp_ns != 0 {
+                timestamp_ns
+            } else {
+                crate::arch::rtc::monotonic_nanos().max(1)
+            };
+            (1, ts)
+        }
         FenceState::Failed { errno } => (-errno.saturating_abs().max(1), 0),
     };
     let detail = (info.num_fences != 0).then(|| SyncFenceInfo {
@@ -432,6 +439,20 @@ mod tests {
             describe(&fence, SyncFileInfo { pad: 1, ..probe }),
             Err(LINUX_EINVAL)
         ));
+        // A signaled fence with zero timestamp must still report a non-zero
+        // timestamp so Chromium's `ui/gfx/gpu_fence.cc` accepts it cleanly.
+        let zero_ts = SyncFileHandle::completed(wire_name(b"dmabuf"), 0, None).unwrap();
+        let (_, zero_details) = describe(
+            &zero_ts,
+            SyncFileInfo {
+                num_fences: 1,
+                ..probe
+            },
+        )
+        .unwrap();
+        let zero_details = zero_details.unwrap();
+        assert_eq!(zero_details.status, 1);
+        assert!(zero_details.timestamp_ns > 0);
     }
 
     #[test]

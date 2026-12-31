@@ -8,14 +8,28 @@
 # 0x0c0330). HID itself is built in. No assigned controller is the normal
 # virtual-device case and must not fail boot.
 start() {
+    found_xhci=0
     for device in /sys/bus/pci/devices/*; do
         [ -r "$device/class" ] && [ -r "$device/modalias" ] || continue
         [ "$(cat "$device/class")" = "0x0c0330" ] || continue
+        found_xhci=1
         [ -L "$device/driver" ] && continue
         modprobe "$(cat "$device/modalias")" || {
             echo "rustos-dvm-usb: no signed driver for assigned xHCI controller $(basename "$device")" >&2
             return 1
         }
+    done
+    [ "$found_xhci" -eq 1 ] || return 0
+    # Allow USB enumeration behind newly bound xHCI controllers so vendor HID
+    # (e.g. ASUS ITE 8910, Logitech) and USB-Ethernet dongles receive their
+    # signed modalias drivers before input/net relays start.
+    sleep 0.3
+    for bus in usb hid; do
+        for dev in /sys/bus/"$bus"/devices/*; do
+            [ -r "$dev/modalias" ] || continue
+            [ -L "$dev/driver" ] && continue
+            modprobe -q "$(cat "$dev/modalias")" 2>/dev/null || true
+        done
     done
 }
 

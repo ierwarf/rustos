@@ -1,0 +1,116 @@
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -1155,6 +1155,11 @@
+     #[cfg(feature = "ivshmem")]
+     // ivshmem devices
+     ivshmem_devices: Vec<Arc<Mutex<devices::IvshmemDevice>>>,
++
++    // virtio-pmem backing regions `(gpa, size, host_va, readonly)` mapped into
++    // IOMMUFD IOAS so passthrough devices (e.g. physical GPU DMA-BUF scanout)
++    // can DMA directly from/to shared display and app-buffer pmem windows.
++    pmem_dma_regions: Vec<(u64, u64, usize, bool)>,
+ }
+ 
+ // Claims the part of [base, end) that falls inside the allocator.
+@@ -1498,6 +1503,7 @@
+             fw_cfg: None,
+             #[cfg(feature = "ivshmem")]
+             ivshmem_devices: Vec::new(),
++            pmem_dma_regions: Vec::new(),
+             _acpi_cpu_hotplug_controller: acpi_cpu_hotplug_controller,
+         };
+ 
+@@ -3723,6 +3729,7 @@
+                 },
+         )
+         .map_err(DeviceManagerError::NewMmapRegion)?;
++        let pmem_host_va = mmap_region.as_ptr() as usize;
+         let mapping = GuestRegion::from_mmap(
+             mmap_region,
+             GuestAddress(region_base),
+@@ -3737,6 +3744,12 @@
+         mapping
+             .register()
+             .map_err(DeviceManagerError::RegisterGuestRegion)?;
++        self.pmem_dma_regions.push((
++            region_base,
++            region_size,
++            pmem_host_va,
++            pmem_cfg.readonly,
++        ));
+ 
+         let virtio_pmem_device = Arc::new(Mutex::new(
+             virtio_devices::Pmem::new(
+@@ -4781,6 +4794,72 @@
+                             .map_err(|e| DeviceManagerError::VfioDmaMap(e, gpa, region.len()))?;
+                     }
+                 }
++
++                // Also map virtio-pmem backing regions into the IOMMUFD IOAS
++                // (preserving readonly vs read-write permissions) so physical
++                // GPUs and other VFIO devices can DMA from/to shared pmem
++                // display and app-buffer windows.
++                #[cfg(feature = "kvm")]
++                if !self.pmem_dma_regions.is_empty()
++                    && let Ok(vfio_iommufd) = (Arc::clone(&vfio_context.ops)
++                        as Arc<dyn Any + Send + Sync>)
++                        .downcast::<VfioIommufd>()
++                {
++                    const IOMMU_IOAS_MAP: libc::Ioctl = 0x3b85;
++                    const IOMMU_IOAS_MAP_FIXED_IOVA: u32 = 1 << 0;
++                    const IOMMU_IOAS_MAP_WRITEABLE: u32 = 1 << 1;
++                    const IOMMU_IOAS_MAP_READABLE: u32 = 1 << 2;
++
++                    #[repr(C)]
++                    struct IommuIoasMap {
++                        size: u32,
++                        flags: u32,
++                        ioas_id: u32,
++                        reserved: u32,
++                        user_va: u64,
++                        length: u64,
++                        iova: u64,
++                    }
++
++                    let iommufd_raw = vfio_iommufd.iommufd().as_raw_fd();
++                    let ioas_id = vfio_iommufd.ioas().id();
++                    for &(gpa, size, host_va, readonly) in &self.pmem_dma_regions {
++                        let mut flags = IOMMU_IOAS_MAP_FIXED_IOVA | IOMMU_IOAS_MAP_READABLE;
++                        if !readonly {
++                            flags |= IOMMU_IOAS_MAP_WRITEABLE;
++                        }
++                        let req = IommuIoasMap {
++                            size: std::mem::size_of::<IommuIoasMap>() as u32,
++                            flags,
++                            ioas_id,
++                            reserved: 0,
++                            user_va: host_va as u64,
++                            length: size,
++                            iova: gpa,
++                        };
++                        // SAFETY: `iommufd_raw` is a live `/dev/iommu` fd owned by
++                        // `vfio_iommufd`, `req` matches Linux UAPI `struct iommu_ioas_map`,
++                        // and `[host_va..host_va+size)` is backed by the virtio-pmem
++                        // `GuestRegion` owned by `DeviceManager`.
++                        let ret = unsafe { libc::ioctl(iommufd_raw, IOMMU_IOAS_MAP, &req) };
++                        if ret < 0 {
++                            let err = io::Error::last_os_error();
++                            return Err(DeviceManagerError::VfioDmaMap(
++                                ExternalDmaMappingError::Map {
++                                    iova: gpa,
++                                    gpa,
++                                    size,
++                                    source: Box::new(err),
++                                },
++                                gpa,
++                                size,
++                            ));
++                        }
++                        info!(
++                            "Mapped virtio-pmem into IOMMUFD IOAS {ioas_id}: gpa={gpa:#x} size={size:#x} readonly={readonly}"
++                        );
++                    }
++                }
+             }
+ 
+             for virtio_mem_device in self.virtio_mem_devices.iter() {

@@ -219,13 +219,21 @@ fn spawn_rustos_guest(
     });
     readiness.validate(smp_evidence.as_ref())?;
     let rustos_ram_mib = rustos_guest_memory_mib(options)?;
+    let dvm_cpus = dvm_vcpu_count();
+    let rustos_cpus_arg = match auto_vcpu_affinity_args(rustos_vcpus, dvm_cpus) {
+        Some((rustos_aff, _)) => {
+            println!("xtask: RustOS vCPU affinity={rustos_aff}");
+            format!("boot={rustos_vcpus},affinity={rustos_aff}")
+        }
+        None => format!("boot={rustos_vcpus}"),
+    };
     println!("xtask: RustOS guest RAM={rustos_ram_mib} MiB");
     let mut rustos_command = Command::new(&bins.vmm);
     rustos_command
         .arg("--cpus")
-        .arg(format!("boot={rustos_vcpus}"))
+        .arg(&rustos_cpus_arg)
         .arg("--memory")
-        .arg(format!("size={rustos_ram_mib}M"))
+        .arg(format!("size={rustos_ram_mib}M,thp=on"))
         .arg("--console")
         .arg("off")
         .arg("--firmware")
@@ -454,16 +462,35 @@ fn spawn_dvm_guest(
     if options.gpu_render_selftest {
         dvm_append.push_str(GPU_RENDER_SELFTEST_BOOT_ARG);
     }
+    let has_vfio = options.physical_gpu_bdf.is_some()
+        || options.physical_usb_bdf.is_some()
+        || !options.vfio_devices.is_empty();
+    let pool_fixed_addr = (has_vfio && layout.gpu_pool.is_some())
+        .then_some(GPU_POOL_DVM_VFIO_FIXED_ADDR);
+    let dvm_pmem_base = match (pool_fixed_addr, layout.gpu_pool.as_ref()) {
+        (Some(base), Some(pool)) => {
+            let pool_end = base
+                .checked_add(pool.bytes)
+                .context("DVM fixed GPU pool GPA overflow")?;
+            driver_domain_protocol::dvm_pmem_base(pool_end)
+                .context("DVM fixed GPU pool exceeds supported virtio-pmem base range")?
+        }
+        _ => dvm_pmem_base_for(layout.dvm_ram_mib)?,
+    };
     if let Some(pool) = layout.gpu_pool.as_ref() {
         dvm_append.push_str(&gpu_pool_dvm_cmdline(
             gpu_pool_gpa_for(rustos_guest_memory_mib(options)?)?,
             pool.bytes,
         ));
-        if !options.gpu_pool_probe
+        if options.physical_gpu_bdf.is_none()
+            && !options.gpu_pool_probe
             && std::env::var("RUSTOS_DVM_GPU_POOL_MODE").as_deref() != Ok("sim")
         {
             dvm_append.push_str(" rustos_gpu_pool_virtio=1");
         }
+    }
+    if dvm_pmem_base != GPU_POOL_DVM_VFIO_FIXED_ADDR {
+        dvm_append.push_str(&format!(" rustos.dvm.pmem_base={dvm_pmem_base:#x}"));
     }
     if guest_display == GuestDisplay::DvmGtk {
         let render_node =
@@ -475,16 +502,48 @@ fn spawn_dvm_guest(
         );
         dvm_command.env("DRI_PRIME", dri_prime);
     }
-    let dvm_cpus = std::env::var("KVM_DVM_VCPUS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|count| (2..=8).contains(count))
-        .unwrap_or(4);
-    println!("xtask: Linux DVM RAM={} MiB vCPUs={dvm_cpus} (excluding any GPU pool)", layout.dvm_ram_mib);
+    let dvm_cpus = dvm_vcpu_count();
+    let dvm_cpus_arg = match auto_vcpu_affinity_args(options.rustos_vcpus, dvm_cpus) {
+        Some((_, dvm_aff)) => {
+            println!("xtask: Linux DVM vCPU affinity={dvm_aff}");
+            format!("boot={dvm_cpus},affinity={dvm_aff}")
+        }
+        None => format!("boot={dvm_cpus}"),
+    };
+    println!(
+        "xtask: Linux DVM RAM={} MiB vCPUs={dvm_cpus} display={}x{} (excluding any GPU pool)",
+        layout.dvm_ram_mib, layout.display_geometry.width, layout.display_geometry.height
+    );
+    let mut fw_cfg_items = format!(
+        "items=[name=opt/rustos/dvm-control-secret,file={}",
+        ch_option_path(&layout.dvm_control_secret)?
+    );
+    if let Some(wifi_cfg) = options.wifi_config.as_deref() {
+        let canonical = validate_wifi_config(wifi_cfg)?;
+        fw_cfg_items.push_str(&format!(
+            ":name=opt/rustos/wifi.conf,file={}",
+            ch_option_path(&canonical)?
+        ));
+    }
+    fw_cfg_items.push(']');
+    let vfct_canonical = options
+        .physical_gpu_firmware
+        .as_deref()
+        .map(std::fs::canonicalize)
+        .transpose()?;
+    if let Some(platform_arg) = dvm_platform_arg(has_vfio, vfct_canonical.as_deref())? {
+        dvm_command.arg("--platform").arg(platform_arg);
+    }
     dvm_command
         .arg("--cpus")
-        .arg(format!("boot={dvm_cpus}"))
-        .args(gpu_pool_dvm_memory_args(passt_socket.is_some(), layout.gpu_pool.as_ref(), layout.dvm_ram_mib, dvm_cpus)?)
+        .arg(&dvm_cpus_arg)
+        .args(gpu_pool_dvm_memory_args(
+            passt_socket.is_some(),
+            layout.gpu_pool.as_ref(),
+            layout.dvm_ram_mib,
+            dvm_cpus,
+            pool_fixed_addr,
+        )?)
         .arg("--console")
         .arg("off")
         .arg("--kernel")
@@ -505,19 +564,19 @@ fn spawn_dvm_guest(
             ch_option_path(vsock_base)?
         ))
         .arg("--fw-cfg-config")
-        .arg(format!(
-            "items=[name=opt/rustos/dvm-control-secret,file={}]",
-            ch_option_path(&layout.dvm_control_secret)?
-        ));
+        .arg(&fw_cfg_items);
     append_dvm_network_device(&mut dvm_command, guest_display, passt_socket);
-    if !append_dvm_virtual_gpu(
-        &mut dvm_command,
-        guest_display,
-        layout.display_geometry,
-        host_render_node,
-        (guest_display == GuestDisplay::DvmGtk).then_some(layout.dvm_gpu_scanout_socket.as_path()),
-        Some(layout.dvm_gpu_screendump_socket.as_path()),
-    ) {
+    if !options.no_host_gpu
+        && !append_dvm_virtual_gpu(
+            &mut dvm_command,
+            guest_display,
+            layout.display_geometry,
+            host_render_node,
+            (guest_display == GuestDisplay::DvmGtk)
+                .then_some(layout.dvm_gpu_scanout_socket.as_path()),
+            Some(layout.dvm_gpu_screendump_socket.as_path()),
+        )
+    {
         let bdf = options
             .physical_gpu_bdf
             .as_deref()
@@ -531,8 +590,14 @@ fn spawn_dvm_guest(
         )?;
         append_physical_gpu(&mut dvm_command, profile, bdf, &firmware);
     }
+    let mut assigned_bdfs = std::collections::BTreeSet::new();
+    if let Some(bdf) = options.physical_gpu_bdf.as_deref() {
+        assigned_bdfs.insert(canonical_pci_bdf(bdf)?);
+    }
     if let Some(bdf) = options.physical_usb_bdf.as_deref() {
-        append_physical_usb(&mut dvm_command, &canonical_pci_bdf(bdf)?);
+        let canonical = canonical_pci_bdf(bdf)?;
+        assigned_bdfs.insert(canonical.clone());
+        append_physical_usb(&mut dvm_command, &canonical);
     } else {
         append_dvm_input_devices(
             &mut dvm_command,
@@ -540,6 +605,12 @@ fn spawn_dvm_guest(
             Some(layout.dvm_kbd_socket.as_path()),
             Some(layout.dvm_tablet_socket.as_path()),
         );
+    }
+    for (idx, raw_bdf) in options.vfio_devices.iter().enumerate() {
+        let canonical = canonical_pci_bdf(raw_bdf)?;
+        if assigned_bdfs.insert(canonical.clone()) {
+            append_vfio_device(&mut dvm_command, idx, &canonical);
+        }
     }
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -556,20 +627,19 @@ fn spawn_dvm_guest(
             .as_deref()
             .context("GUI-DVM control region missing")?;
         append_dvm_display_doorbell(&mut dvm_command, ctrl_region, doorbell, 1);
-        append_dvm_display_pixels(
+        append_dvm_display_pixels_at(
             &mut dvm_command,
             layout
                 .gui_dvm_pixels
                 .as_deref()
                 .context("GUI-DVM control exists without a pixel backend")?,
             true,
-            layout.dvm_ram_mib,
-        )?;
-        append_dvm_app_buffer_aperture(
+            dvm_pmem_base,
+        );
+        append_dvm_app_buffer_aperture_at(
             &mut dvm_command,
             layout.gui_dvm_app_buffers.as_deref().context("GUI-DVM app-buffer backend missing")?,
-            false,
-            layout.dvm_ram_mib,
+            dvm_pmem_base,
         )?;
     }
     append_dvm_network_ivshmem(&mut dvm_command, layout, 1);
@@ -680,19 +750,27 @@ fn append_dvm_virtual_storage(command: &mut Command, disk: &Path) {
         .arg(dvm_storage_device_arg(disk, true));
 }
 
+fn append_dvm_display_pixels_at(
+    command: &mut Command,
+    path: &Path,
+    read_only: bool,
+    pmem_base: u64,
+) {
+    command.arg("--pmem").arg(format!(
+        "file={},size={},readonly={},addr={pmem_base}",
+        path.display(),
+        DVM_DISPLAY_REGION_BYTES,
+        if read_only { "on" } else { "off" },
+    ));
+}
+
 fn append_dvm_display_pixels(
     command: &mut Command,
     path: &Path,
     read_only: bool,
     guest_mib: u64,
 ) -> Result<()> {
-    command.arg("--pmem").arg(format!(
-        "file={},size={},readonly={},addr={}",
-        path.display(),
-        DVM_DISPLAY_REGION_BYTES,
-        if read_only { "on" } else { "off" },
-        dvm_pmem_base_for(guest_mib)?
-    ));
+    append_dvm_display_pixels_at(command, path, read_only, dvm_pmem_base_for(guest_mib)?);
     Ok(())
 }
 
@@ -706,13 +784,12 @@ fn append_dvm_writable_virtual_storage(command: &mut Command, disk: &Path, extra
     }
 }
 
-fn append_dvm_app_buffer_aperture(
+fn append_dvm_app_buffer_aperture_at(
     command: &mut Command,
     path: &Path,
-    _prealloc: bool,
-    guest_mib: u64,
+    pmem_base: u64,
 ) -> Result<()> {
-    let phys_addr = driver_domain_protocol::dvm_app_buffer_phys_addr(dvm_pmem_base_for(guest_mib)?)
+    let phys_addr = driver_domain_protocol::dvm_app_buffer_phys_addr(pmem_base)
         .context("RAM size is outside the supported app-buffer window range")?;
     command.arg("--pmem").arg(format!(
         "file={},size={},readonly=off,addr={phys_addr}",
@@ -722,10 +799,25 @@ fn append_dvm_app_buffer_aperture(
     Ok(())
 }
 
+fn append_dvm_app_buffer_aperture(
+    command: &mut Command,
+    path: &Path,
+    _prealloc: bool,
+    guest_mib: u64,
+) -> Result<()> {
+    append_dvm_app_buffer_aperture_at(command, path, dvm_pmem_base_for(guest_mib)?)
+}
+
 fn append_physical_usb(command: &mut Command, bdf: &str) {
     command
         .arg("--device")
         .arg(format!("path=/sys/bus/pci/devices/{bdf},iommu=off,id=vfio-usb"));
+}
+
+fn append_vfio_device(command: &mut Command, index: usize, bdf: &str) {
+    command.arg("--device").arg(format!(
+        "path=/sys/bus/pci/devices/{bdf},iommu=off,id=vfio-dev-{index}"
+    ));
 }
 
 fn append_physical_gpu(
@@ -735,9 +827,34 @@ fn append_physical_gpu(
     _firmware: &Path,
 ) {
     let _ = profile;
-    command
-        .arg("--device")
-        .arg(format!("path=/sys/bus/pci/devices/{bdf},iommu=off,id=vfio-gpu"));
+    // Pin guest PCI slot 00:08.0 so the relocated ACPI VFCT image header
+    // (bus=0, dev=8, fn=0) matches `amdgpu_acpi_vfct_bios()`.
+    command.arg("--device").arg(format!(
+        "path=/sys/bus/pci/devices/{bdf},iommu=off,id=vfio-gpu,pci_device_id=8"
+    ));
+}
+
+/// Build Cloud Hypervisor's `--platform` option for the Linux DVM.
+/// - Enables IOMMUFD (VFIO cdev) with `vfio_p2p_dma=off` when assigning real
+///   PCI devices so Cloud Hypervisor does not attempt `IOMMU_IOAS_MAP` on
+///   VFIO BAR MMIO pointers (`VM_PFNMAP` -> `EFAULT` on Linux 6.12).
+/// - Appends `acpi_table=<vfct>` so Cloud Hypervisor installs the relocated
+///   AMD `VFCT` table directly in the guest ACPI XSDT (Linux's initrd
+///   `CONFIG_ACPI_TABLE_UPGRADE` allowlist does not include `VFCT`).
+fn dvm_platform_arg(has_vfio: bool, vfct_path: Option<&Path>) -> Result<Option<String>> {
+    let mut parts = Vec::new();
+    if has_vfio {
+        parts.push("iommufd=on".to_string());
+        parts.push("vfio_p2p_dma=off".to_string());
+    }
+    if let Some(path) = vfct_path {
+        parts.push(format!("acpi_table={}", ch_option_path(path)?));
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join(",")))
+    }
 }
 
 fn append_dvm_network_ivshmem(command: &mut Command, layout: &KvmLayout, peer: u8) {
@@ -1722,6 +1839,151 @@ fn validate_kernel_stack_guard_fault_log(log: &str) -> Result<Option<String>> {
     Ok(Some(line.trim().to_owned()))
 }
 
+fn dvm_vcpu_count() -> u32 {
+    std::env::var("KVM_DVM_VCPUS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|count| (2..=8).contains(count))
+        .unwrap_or(4)
+}
+
+fn parse_cpu_list(spec: &str) -> Vec<u32> {
+    let mut cpus = Vec::new();
+    for part in spec.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            if let (Ok(s), Ok(e)) = (start.trim().parse::<u32>(), end.trim().parse::<u32>()) {
+                if s <= e {
+                    cpus.extend(s..=e);
+                }
+            }
+        } else if let Ok(cpu) = part.parse::<u32>() {
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+fn host_cpu_cores_from_sysfs() -> Vec<Vec<u32>> {
+    let online = fs::read_to_string("/sys/devices/system/cpu/online")
+        .ok()
+        .map(|s| parse_cpu_list(&s))
+        .filter(|list| !list.is_empty())
+        .unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cores = Vec::new();
+    for cpu in &online {
+        if !seen.insert(*cpu) {
+            continue;
+        }
+        let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        let mut group = fs::read_to_string(&sib_path)
+            .ok()
+            .map(|s| parse_cpu_list(&s))
+            .unwrap_or_default();
+        group.retain(|c| online.binary_search(c).is_ok());
+        if group.is_empty() {
+            group.push(*cpu);
+        }
+        for c in &group {
+            seen.insert(*c);
+        }
+        cores.push(group);
+    }
+    cores.sort_by_key(|g| g[0]);
+    cores
+}
+
+fn format_ch_affinity(host_cpus: &[u32]) -> String {
+    let entries: Vec<String> = host_cpus
+        .iter()
+        .enumerate()
+        .map(|(vcpu, host)| format!("{vcpu}@[{host}]"))
+        .collect();
+    format!("[{}]", entries.join(","))
+}
+
+/// Computes non-overlapping Cloud Hypervisor vCPU affinity maps for RustOS and
+/// the Linux DVM so vCPUs stop migrating across L2 caches and SMT siblings
+/// stop needlessly waking RustOS core 0 (BSP) out of CC6/C3.
+fn compute_vcpu_affinity_plan(
+    cores: &[Vec<u32>],
+    rustos_vcpus: usize,
+    dvm_vcpus: usize,
+) -> Option<(String, String)> {
+    if rustos_vcpus == 0 || dvm_vcpus == 0 {
+        return None;
+    }
+    let total_logical: usize = cores.iter().map(Vec::len).sum();
+    if total_logical < rustos_vcpus + dvm_vcpus {
+        return None;
+    }
+    let mut rustos_hosts = Vec::with_capacity(rustos_vcpus);
+    let mut used = std::collections::BTreeSet::new();
+    for core in cores {
+        if rustos_hosts.len() == rustos_vcpus {
+            break;
+        }
+        rustos_hosts.push(core[0]);
+        used.insert(core[0]);
+    }
+    if rustos_hosts.len() < rustos_vcpus {
+        for core in cores {
+            for &cpu in core.iter().skip(1) {
+                if rustos_hosts.len() == rustos_vcpus {
+                    break;
+                }
+                if used.insert(cpu) {
+                    rustos_hosts.push(cpu);
+                }
+            }
+        }
+    }
+    let mut dvm_hosts = Vec::with_capacity(dvm_vcpus);
+    // Prefer completely idle physical cores first; otherwise place DVM on the
+    // highest-numbered cores' SMT siblings so RustOS BSP/core 0 stays isolated.
+    for core in cores {
+        if dvm_hosts.len() == dvm_vcpus {
+            break;
+        }
+        if used.insert(core[0]) {
+            dvm_hosts.push(core[0]);
+        }
+    }
+    if dvm_hosts.len() < dvm_vcpus {
+        let mut high_siblings = Vec::new();
+        for core in cores.iter().rev() {
+            for &cpu in core.iter().skip(1) {
+                if high_siblings.len() + dvm_hosts.len() == dvm_vcpus {
+                    break;
+                }
+                if used.insert(cpu) {
+                    high_siblings.push(cpu);
+                }
+            }
+        }
+        high_siblings.sort_unstable();
+        dvm_hosts.extend(high_siblings);
+    }
+    if rustos_hosts.len() != rustos_vcpus || dvm_hosts.len() != dvm_vcpus {
+        return None;
+    }
+    Some((format_ch_affinity(&rustos_hosts), format_ch_affinity(&dvm_hosts)))
+}
+
+fn auto_vcpu_affinity_args(rustos_vcpus: u8, dvm_vcpus: u32) -> Option<(String, String)> {
+    if std::env::var("KVM_VCPU_AFFINITY").as_deref() != Ok("auto") {
+        return None;
+    }
+    let cores = host_cpu_cores_from_sysfs();
+    compute_vcpu_affinity_plan(&cores, usize::from(rustos_vcpus), dvm_vcpus as usize)
+}
+
 #[cfg(test)]
 mod input_relay_tests {
     use super::*;
@@ -1792,5 +2054,40 @@ mod input_relay_tests {
         );
         drop(sender);
         assert!(poll_input_relay(&receiver, &mut None).is_err());
+    }
+
+    #[test]
+    fn vcpu_affinity_plan_isolates_rustos_primaries_and_keeps_dvm_off_bsp() {
+        // 8-core / 16-thread Zen 4 topology (Zephyrus G14)
+        let zen4_8c16t: Vec<Vec<u32>> = (0..8).map(|c| vec![c, c + 8]).collect();
+        let (rustos, dvm) = compute_vcpu_affinity_plan(&zen4_8c16t, 8, 4).unwrap();
+        assert_eq!(
+            rustos,
+            "[0@[0],1@[1],2@[2],3@[3],4@[4],5@[5],6@[6],7@[7]]"
+        );
+        assert_eq!(dvm, "[0@[12],1@[13],2@[14],3@[15]]");
+
+        // 12-core / 24-thread machine gives RustOS and DVM disjoint physical cores
+        let cores_12c: Vec<Vec<u32>> = (0..12).map(|c| vec![c, c + 12]).collect();
+        let (rustos, dvm) = compute_vcpu_affinity_plan(&cores_12c, 8, 4).unwrap();
+        assert_eq!(
+            rustos,
+            "[0@[0],1@[1],2@[2],3@[3],4@[4],5@[5],6@[6],7@[7]]"
+        );
+        assert_eq!(dvm, "[0@[8],1@[9],2@[10],3@[11]]");
+
+        // Small nested VM skips pinning instead of oversubscribing
+        let nested_4c: Vec<Vec<u32>> = (0..4).map(|c| vec![c]).collect();
+        assert!(compute_vcpu_affinity_plan(&nested_4c, 2, 4).is_none());
+        let nested_6c: Vec<Vec<u32>> = (0..6).map(|c| vec![c]).collect();
+        let (rustos, dvm) = compute_vcpu_affinity_plan(&nested_6c, 2, 4).unwrap();
+        assert_eq!(rustos, "[0@[0],1@[1]]");
+        assert_eq!(dvm, "[0@[2],1@[3],2@[4],3@[5]]");
+    }
+
+    #[test]
+    fn parse_cpu_list_handles_ranges_and_commas() {
+        assert_eq!(parse_cpu_list("0,8\n"), vec![0, 8]);
+        assert_eq!(parse_cpu_list("0-3,6-7"), vec![0, 1, 2, 3, 6, 7]);
     }
 }

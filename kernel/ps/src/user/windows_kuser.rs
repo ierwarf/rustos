@@ -192,6 +192,14 @@ pub fn tick() {
     refresh();
 }
 
+/// Whether any Windows process has materialized `KUSER_SHARED_DATA`.
+/// Used by BSP tickless idle to keep standard 15.6 ms `TickCount` cadence
+/// only when a Windows consumer actually exists.
+#[cfg(not(test))]
+pub(crate) fn is_active() -> bool {
+    PAGE.frame().is_some()
+}
+
 /// Identity token of the page for `ImmutableBacking`: the mapping holds nothing
 /// to release because the frame lives for the life of the kernel.
 pub struct PageHold;

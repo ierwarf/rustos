@@ -605,10 +605,18 @@ fn handle_gpu_submit(
                 Some(KernelHandle::VirtgpuPrime(prime)) => prime.clone(),
                 _ => return Err(DeviceError::InvalidArgument),
             };
-            if prime.provider_generation() != active_generation
-                || (ext.width, ext.height, ext.stride_bytes) != (prime.width(), prime.height(), prime.stride())
-                || !prime_scanout_format_matches(prime.virgl_format(), ext.pixel_format)
-            {
+            let is_native_byte_prime = prime.width() == 0
+                && prime.height() == 0
+                && prime.stride() == 0
+                && prime.virgl_format() == 0;
+            let layout_matches = if is_native_byte_prime {
+                bounds::native_prime_scanout_format_valid(ext.pixel_format)
+            } else {
+                (ext.width, ext.height, ext.stride_bytes)
+                    == (prime.width(), prime.height(), prime.stride())
+                    && prime_scanout_format_matches(prime.virgl_format(), ext.pixel_format)
+            };
+            if prime.provider_generation() != active_generation || !layout_matches {
                 return Err(DeviceError::InvalidArgument);
             }
             if required_bytes > prime.size_bytes() {
@@ -711,6 +719,12 @@ mod tests {
         assert!(!prime_scanout_format_matches(134, DVM_GPU_PIXEL_FORMAT_RGBA8888));
         assert!(!prime_scanout_format_matches(1, DVM_GPU_PIXEL_FORMAT_RGBA8888));
         assert!(!prime_scanout_format_matches(0, DVM_GPU_PIXEL_FORMAT_BGRA8888));
+        assert!(bounds::native_prime_scanout_format_valid(DVM_GPU_PIXEL_FORMAT_BGRA8888));
+        assert!(bounds::native_prime_scanout_format_valid(DVM_GPU_PIXEL_FORMAT_BGRX8888));
+        assert!(bounds::native_prime_scanout_format_valid(DVM_GPU_PIXEL_FORMAT_RGBA8888));
+        assert!(bounds::native_prime_scanout_format_valid(DVM_GPU_PIXEL_FORMAT_RGBX8888));
+        assert!(!bounds::native_prime_scanout_format_valid(0));
+        assert!(!bounds::native_prime_scanout_format_valid(5));
     }
 
     #[test]

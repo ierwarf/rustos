@@ -40,7 +40,7 @@ const FENCE_FAILED: u8 = 3;
 /// `poll`/`epoll`) share this object. It polls/waits non-retiringly and releases
 /// the kernel scoreboard slot exactly once when the terminal state is latched
 /// (or on `Drop` if never latched).
-pub(super) struct SharedGpuFence {
+pub(in crate::user::sysops) struct SharedGpuFence {
     generation: u64,
     ticket: u64,
     state: AtomicU8,
@@ -50,7 +50,7 @@ pub(super) struct SharedGpuFence {
 }
 
 impl SharedGpuFence {
-    pub(super) fn new(generation: u64, ticket: u64) -> Self {
+    pub(in crate::user::sysops) fn new(generation: u64, ticket: u64) -> Self {
         Self {
             generation,
             ticket,

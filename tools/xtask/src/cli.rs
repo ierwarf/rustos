@@ -69,6 +69,23 @@ enum XtaskCommand {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
+    /// Assemble a standalone bootable 3-partition GPT raw USB appliance image
+    /// (FAT32 ESP + ext4 RUSTOS_L0 + FAT32 RUSTOS_DATA) without root privileges.
+    #[command(name = "build-usb-gpt")]
+    BuildUsbGpt {
+        #[arg(long, value_name = "IMG")]
+        output: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        esp_dir: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        esp_mib: u64,
+        #[arg(long, value_name = "IMG")]
+        l0_ext4: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[arg(long, default_value_t = 1800)]
+        data_mib: u64,
+    },
     #[command(name = "dev-plan")]
     DevPlan,
     /// Check source-level operation costs on reviewed OS hot paths; no guest runs.
@@ -140,6 +157,29 @@ enum XtaskCommand {
         /// binding is never changed.
         #[arg(long = "physical-usb", value_name = "BDF")]
         physical_usb: Option<String>,
+        /// Bare-metal mode: assign a pre-bound physical GPU to the DVM and use
+        /// its native KMS scanout instead of the virtual GTK window.
+        #[arg(long = "physical-gpu", value_name = "BDF", requires = "gpu_firmware")]
+        physical_gpu: Option<String>,
+        /// Owner-private relocated AMD VFCT ACPI table produced by
+        /// `rustos-hostd prepare-amd-vfct`.
+        #[arg(long = "gpu-firmware", value_name = "PATH", requires = "physical_gpu")]
+        gpu_firmware: Option<PathBuf>,
+        /// Additional pre-bound vfio-pci devices (Wi-Fi, Ethernet, extra xHCI
+        /// USB controllers) to assign to the DVM in bulk. Repeatable.
+        #[arg(long = "vfio-device", value_name = "BDF")]
+        vfio_devices: Vec<String>,
+        /// Optional owner-private wpa_supplicant.conf exposed to the DVM via
+        /// fw_cfg (`opt/rustos/wifi.conf`).
+        #[arg(long = "wifi-config", value_name = "PATH")]
+        wifi_config: Option<PathBuf>,
+        /// Run without the interactive GTK display viewer (headless mode).
+        #[arg(long = "headless")]
+        headless: bool,
+        /// Omit the host `passt` / virtual `virtio-net` backend (used on
+        /// bare-metal when the DVM owns a physical NIC or offline nested KVM).
+        #[arg(long = "no-network")]
+        no_network: bool,
         /// Show the guest at 1:1 instead of scaling it to fit the QEMU window.
         /// By default the interactive window scales so the whole desktop fits
         /// a host screen smaller than the guest's display.
@@ -395,6 +435,16 @@ pub(crate) fn run() -> Result<()> {
             auto,
             dry_run,
         }) => build::clean(&config, stale, scratch, auto, dry_run),
+        Some(XtaskCommand::BuildUsbGpt {
+            output,
+            esp_dir,
+            esp_mib,
+            l0_ext4,
+            data_dir,
+            data_mib,
+        }) => crate::disk_image::write_usb_appliance_gpt_image(
+            &output, &esp_dir, esp_mib, &l0_ext4, &data_dir, data_mib,
+        ),
         Some(XtaskCommand::DevPlan) => unreachable!("dev-plan returned before loading config"),
         Some(XtaskCommand::CostCheck { .. }) => {
             unreachable!("cost-check returned before loading config")
@@ -417,6 +467,12 @@ pub(crate) fn run() -> Result<()> {
             rustos_vcpus,
             no_auto_verify,
             physical_usb,
+            physical_gpu,
+            gpu_firmware,
+            vfio_devices,
+            wifi_config,
+            headless,
+            no_network,
             actual_size,
             writable_storage,
             os_disk,
@@ -431,6 +487,12 @@ pub(crate) fn run() -> Result<()> {
                 rustos_vcpus,
                 !no_auto_verify,
                 physical_usb,
+                physical_gpu,
+                gpu_firmware,
+                vfio_devices,
+                wifi_config,
+                headless,
+                no_network,
                 !actual_size,
                 writable_storage || os_disk.is_some() || !disks.is_empty(),
                 os_disk,

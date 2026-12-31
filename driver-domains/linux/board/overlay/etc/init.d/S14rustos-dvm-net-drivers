@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+
+# Starts after S13rustos-dvm-usb and before S48rustos-dvm-net. Admits signed
+# modular kernel drivers for any assigned physical PCI network controllers
+# (class 0x02*: Ethernet 0x0200* and Wi-Fi 0x0280*, e.g. MediaTek MT7925,
+# Intel iwlwifi, Realtek rtw89/r8169, Intel e1000e/igb/igc). Virtual-only
+# boots have virtio-net built in and succeed with no action.
+
+is_virtio_net() {
+    iface=$1
+    [ -L "/sys/class/net/$iface/device/driver" ] || return 1
+    drv=$(basename "$(readlink -f "/sys/class/net/$iface/device/driver")")
+    [ "$drv" = "virtio_net" ]
+}
+
+bring_up_physical_uplinks() {
+    # Wait up to 10 s for asynchronous Wi-Fi firmware initialization (e.g.
+    # mt7925e, iwlwifi, rtw89) to register netdevs under /sys/class/net.
+    tries=0
+    found=0
+    while [ "$tries" -lt 100 ]; do
+        for iface_dir in /sys/class/net/*; do
+            [ -d "$iface_dir" ] || continue
+            iface=$(basename "$iface_dir")
+            case "$iface" in
+                lo|rustos0|sit*|tun*|tap*) continue ;;
+            esac
+            if ! is_virtio_net "$iface"; then
+                found=1
+                break
+            fi
+        done
+        [ "$found" -eq 1 ] && break
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+
+    if [ "$found" -eq 0 ]; then
+        echo "rustos-dvm-uplink: no physical network interface appeared within 10 s"
+        return 0
+    fi
+
+    mkdir -p /run/rustos-dvm && chmod 0700 /run/rustos-dvm
+    wifi_cfg=/sys/firmware/qemu_fw_cfg/by_name/opt/rustos/wifi.conf/raw
+    # Note: sysfs qemu_fw_cfg `raw` bin_attribute reports st_size=0 in stat(2),
+    # so test readability (`-r`), copy to tmpfs first, then test `-s` on the
+    # tmpfs copy.
+    if [ -r "$wifi_cfg" ]; then
+        tr -d '\r' < "$wifi_cfg" > /run/rustos-dvm/wpa_supplicant.conf 2>/dev/null || true
+        chmod 0600 /run/rustos-dvm/wpa_supplicant.conf
+    fi
+
+    for iface_dir in /sys/class/net/*; do
+        [ -d "$iface_dir" ] || continue
+        iface=$(basename "$iface_dir")
+        case "$iface" in
+            lo|rustos0|sit*|tun*|tap*) continue ;;
+        esac
+        is_virtio_net "$iface" && continue
+
+        ip link set "$iface" up 2>/dev/null || true
+        if [ -d "$iface_dir/wireless" ]; then
+            if [ -s /run/rustos-dvm/wpa_supplicant.conf ] && command -v wpa_supplicant >/dev/null 2>&1; then
+                echo "rustos-dvm-uplink: starting wpa_supplicant on Wi-Fi interface $iface"
+                wpa_supplicant -D nl80211 -i "$iface" -c /run/rustos-dvm/wpa_supplicant.conf </dev/null >/dev/console 2>&1 &
+                udhcpc -i "$iface" -b -R -t 5 -T 2 -A 3 -p "/run/rustos-dvm/udhcpc-$iface.pid" \
+                    -s /etc/rustos-dvm/udhcpc.script >/dev/null 2>&1 || true
+            else
+                echo "rustos-dvm-uplink: Wi-Fi interface $iface is UP (place wifi.conf in RUSTOS_DATA to auto-connect)"
+            fi
+        else
+            echo "rustos-dvm-uplink: starting DHCP client on physical Ethernet $iface"
+            udhcpc -i "$iface" -b -R -t 5 -T 2 -A 3 -p "/run/rustos-dvm/udhcpc-$iface.pid" \
+                -s /etc/rustos-dvm/udhcpc.script >/dev/null 2>&1 || true
+        fi
+    done
+}
+
+start() {
+    has_physical_nic=0
+    for device in /sys/bus/pci/devices/*; do
+        [ -r "$device/class" ] && [ -r "$device/modalias" ] || continue
+        class=$(cat "$device/class")
+        case "$class" in
+            0x02*) ;;
+            *) continue ;;
+        esac
+        has_physical_nic=1
+        if [ ! -L "$device/driver" ]; then
+            modprobe "$(cat "$device/modalias")" || {
+                echo "rustos-dvm-net-drivers: failed to load signed driver for $(basename "$device") class=$class" >&2
+                continue
+            }
+        fi
+    done
+
+    if [ "$has_physical_nic" -eq 1 ]; then
+        # Admit signed TAP + IPv4 NAT modules so rustos-dvm-net can expose the
+        # standard 10.0.2.2 gateway / 10.0.2.3 DNS contract over any Wi-Fi/LAN.
+        modprobe tun 2>/dev/null || true
+        modprobe iptable_nat 2>/dev/null || true
+        modprobe xt_MASQUERADE 2>/dev/null || true
+        bring_up_physical_uplinks </dev/null >/dev/console 2>&1 &
+    fi
+}
+
+case "$1" in
+    start) start ;;
+    stop|restart|reload) ;;
+    *) echo "usage: $0 {start|stop|restart|reload}" >&2; exit 1 ;;
+esac

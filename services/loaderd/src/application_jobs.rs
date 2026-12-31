@@ -569,8 +569,8 @@ mod tests {
     }
     const NONE: ApplicationRequest = ApplicationRequest::NONE;
     /// Default grant at T_budget = 192 (process budget = 48, 4 GiB RAM):
-    /// threads = 192 / 8 = 24, processes = 48 / 16 = 3.
-    const DEFAULT_LIMITS: Limits = Limits { processes: 3, threads: 24, memory_pages: 3 * 2 * GIB_PAGES };
+    /// threads = 192 / 16 = 12, processes = 48 / 16 = 3.
+    const DEFAULT_LIMITS: Limits = Limits { processes: 3, threads: 12, memory_pages: 3 * 2 * GIB_PAGES };
 
     #[test]
     fn limit_proof_only_tightens_the_explicit_hog_and_is_off_by_default() {
@@ -590,7 +590,7 @@ mod tests {
         ]);
         let prepared = state.prepare(&NONE, ProbePages(LOADER_APPLICATION_LIMIT_PROBE_PAGES), &mut jobs).unwrap();
         assert_eq!(prepared.limits.memory_pages, LOADER_APPLICATION_LIMIT_PROBE_PAGES);
-        assert_eq!((prepared.limits.processes, prepared.limits.threads), (3, 24));
+        assert_eq!((prepared.limits.processes, prepared.limits.threads), (3, 12));
         let mut jobs = fake(vec![
             (JOB_OP_GET_INFO, Ok(usage(80, 0))),
             (JOB_OP_CREATE_CHILD, Ok(info(81, 9))),
@@ -635,11 +635,11 @@ mod tests {
         let mut state = installed();
         let mut jobs = fake(vec![
             (JOB_OP_CREATE_CHILD, Ok(info(80, 8))),
-            (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 12, threads: 96, memory_pages: 12 * 2 * GIB_PAGES }))),
+            (JOB_OP_SET_LIMITS, Ok(in_force(Limits { processes: 12, threads: 48, memory_pages: 12 * 2 * GIB_PAGES }))),
         ]);
         jobs.machine = Machine { ram_pages: 4 * GIB_PAGES, ..machine(1024, 56) };
         let prepared = state.prepare(&NONE, Inherit, &mut jobs).unwrap();
-        assert_eq!((prepared.limits.processes, prepared.limits.threads), (12, 96));
+        assert_eq!((prepared.limits.processes, prepared.limits.threads), (12, 48));
     }
 
     #[test]
@@ -746,19 +746,19 @@ mod tests {
     #[test]
     fn a_retiring_job_keeps_counting_until_it_is_reclaimed() {
         let mut state = installed();
-        state.children.push(Child { retiring: true, ..child(8, 80, 10, 180) });
-        let mut jobs = fake(vec![(JOB_OP_GET_INFO, Ok(usage(80, 180)))]);
+        state.children.push(Child { retiring: true, ..child(8, 80, 10, 184) });
+        let mut jobs = fake(vec![(JOB_OP_GET_INFO, Ok(usage(80, 184)))]);
         let failure = state.prepare(&NONE, Inherit, &mut jobs).unwrap_err();
         let refusal = failure.refusal.unwrap();
-        // The default (24) does not fit beside the retiring Job's 180 of 192.
+        // The default (12) does not fit beside the retiring Job's 184 of 192.
         assert_eq!((failure.errno, refusal.limit, refusal.requested, refusal.available),
-            (11, Limit::ApplicationThreadBudget, 24, 12));
+            (11, Limit::ApplicationThreadBudget, 12, 8));
     }
 
     #[test]
     fn a_parent_job_that_narrows_the_grant_refuses_the_launch_instead_of_clamping() {
         let mut state = installed();
-        let clamped = RustosJobArgs { effective_threads: 20, ..in_force(DEFAULT_LIMITS) };
+        let clamped = RustosJobArgs { effective_threads: 8, ..in_force(DEFAULT_LIMITS) };
         let mut jobs = fake(vec![
             (JOB_OP_CREATE_CHILD, Ok(info(80, 8))),
             (JOB_OP_SET_LIMITS, Ok(clamped)),
@@ -766,7 +766,7 @@ mod tests {
         ]);
         let failure = state.prepare(&NONE, Inherit, &mut jobs).unwrap_err();
         let refusal = failure.refusal.unwrap();
-        assert_eq!((refusal.limit, refusal.requested, refusal.available), (Limit::AncestorJob, 24, 20));
+        assert_eq!((refusal.limit, refusal.requested, refusal.available), (Limit::AncestorJob, 12, 8));
         assert!(state.children.is_empty(), "the Job was retired");
         assert_eq!(jobs.closed, vec![8]);
         assert!(jobs.enforced.is_empty());

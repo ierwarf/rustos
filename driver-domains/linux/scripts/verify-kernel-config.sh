@@ -60,6 +60,7 @@ grep -qx 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"' "$config" || {
 }
 require_enabled CONFIG_DEVTMPFS
 require_enabled CONFIG_DEVTMPFS_MOUNT
+require_builtin CONFIG_ACPI_TABLE_UPGRADE
 require_enabled CONFIG_HIGH_RES_TIMERS
 require_builtin CONFIG_IO_URING
 require_enabled CONFIG_PREEMPT_DYNAMIC
@@ -90,29 +91,43 @@ require_enabled CONFIG_ZONE_DEVICE
 require_enabled CONFIG_DMA_SHARED_BUFFER
 require_enabled CONFIG_SYNC_FILE
 require_enabled CONFIG_INPUT_UINPUT
-# Assigned physical USB input reaches evdev through the generic HID driver
-# only. Vendor families default on while CONFIG_EXPERT is unset, so pin them off.
+# Assigned physical USB input reaches evdev through generic HID plus signed
+# modular vendor HID extensions for real laptops/peripherals.
 require_builtin CONFIG_HID
 require_builtin CONFIG_HID_GENERIC
 require_builtin CONFIG_USB_HID
+require_builtin CONFIG_HID_MULTITOUCH
+require_module CONFIG_HID_ASUS
+require_module CONFIG_HID_ITE
+require_module CONFIG_HID_LOGITECH
+require_module CONFIG_HID_APPLE
+require_module CONFIG_HID_MICROSOFT
+require_module CONFIG_HID_CHERRY
 require_module CONFIG_USB_XHCI_HCD
 require_module CONFIG_USB_XHCI_PCI
 for hid_vendor in \
     CONFIG_HID_A4TECH \
-    CONFIG_HID_APPLE \
     CONFIG_HID_BELKIN \
-    CONFIG_HID_CHERRY \
     CONFIG_HID_CHICONY \
     CONFIG_HID_CYPRESS \
     CONFIG_HID_EZKEY \
-    CONFIG_HID_ITE \
     CONFIG_HID_KENSINGTON \
-    CONFIG_HID_LOGITECH \
-    CONFIG_HID_MICROSOFT \
     CONFIG_HID_MONTEREY \
     CONFIG_HID_REDRAGON; do
     require_disabled "$hid_vendor"
 done
+# Bare-metal real-PC networking stays modular and signed.
+require_module CONFIG_CFG80211
+require_module CONFIG_MAC80211
+require_module CONFIG_MT7925E
+require_module CONFIG_MT7921E
+require_module CONFIG_IWLWIFI
+require_module CONFIG_RTW89
+require_module CONFIG_R8169
+require_module CONFIG_E1000E
+require_module CONFIG_IGC
+require_module CONFIG_USB_RTL8152
+require_module CONFIG_USB_NET_CDCETHER
 require_enabled CONFIG_DRM
 require_enabled CONFIG_DRM_VIRTIO_GPU
 require_module CONFIG_DRM_I915
@@ -140,14 +155,8 @@ require_disabled CONFIG_DRM_VKMS
 require_disabled CONFIG_DRM_SIMPLEDRM
 require_disabled CONFIG_FW_LOADER_USER_HELPER
 for unused_family in \
-    CONFIG_WIRELESS \
-    CONFIG_CFG80211 \
-    CONFIG_MAC80211 \
-    CONFIG_RFKILL \
-    CONFIG_WLAN \
     CONFIG_PCCARD \
     CONFIG_MD \
-    CONFIG_ETHERNET \
     CONFIG_SOUND \
     CONFIG_MEDIA_SUPPORT \
     CONFIG_I2C_HID \

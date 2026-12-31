@@ -802,6 +802,34 @@ impl KernelHandle {
         }
     }
 
+    /// Canonical, non-pointer open-file-description identity key for Linux
+    /// `kcmp(KCMP_FILE)`. Clones created by `dup`/`dup2`/`dup3`/`F_DUPFD` or
+    /// `SCM_RIGHTS` share the exact same key; independent opens differ.
+    pub fn open_description_key(&self) -> (u8, u8, u64) {
+        let variant = match self {
+            Self::Job(_) => 1,
+            Self::Console(_) => 2,
+            Self::Device(_) => 3,
+            Self::Epoll(_) => 4,
+            Self::EventFd(_) => 5,
+            Self::SyncFile(_) => 6,
+            Self::TimerFd(_) => 7,
+            Self::InetSocket(_) => 8,
+            Self::Kcov(_) => 9,
+            Self::Memfd(_) => 10,
+            Self::Pipe(_) => 11,
+            Self::RemoteVfs(_) => 12,
+            Self::KernelVfs(_) => 13,
+            Self::UnixSocket(_) => 14,
+            Self::VfsDirectory(_) => 15,
+            Self::DisplaySurface(_) => 16,
+            Self::DeviceBuffer(_) => 17,
+            Self::VirtgpuPrime(_) => 18,
+        };
+        let token = self.token();
+        (variant, token.owner() as u8, token.object_id())
+    }
+
     #[cfg(test)]
     pub fn console_stream(&self) -> Option<ConsoleStreamKind> {
         match self {

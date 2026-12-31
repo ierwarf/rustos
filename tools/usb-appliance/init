@@ -1,0 +1,661 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Standalone L0 PID 1 init for the RustOS bare-metal USB appliance.
+# Boots minimal KVM + IOMMUFD + VFIO-PCI, stages DVM & RustOS payloads into
+# tmpfs, bulk-assigns all eligible physical hardware (GPU, Wi-Fi/Ethernet,
+# xHCI USB controllers) to the Linux DVM, and launches RustOS via Cloud Hypervisor.
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export LD_LIBRARY_PATH=/lib:/lib64:/usr/lib
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /run /tmp /mnt/l0 /mnt/data
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o size=80%,mode=0755 tmpfs /run
+mount -t tmpfs -o size=25%,mode=1777 tmpfs /tmp
+mount -t tmpfs -o size=50%,mode=1777 tmpfs /dev/shm
+
+# Required by xtask VFIO preflight (>= 4 GiB memlock).
+ulimit -l unlimited
+
+INIT_LOG=""
+log() {
+    echo "rustos-l0: $*"
+    if [ -n "$INIT_LOG" ]; then
+        echo "rustos-l0: $*" >> "$INIT_LOG" 2>/dev/null || true
+    fi
+}
+
+drop_shell() {
+    log "dropping to interactive L0 rescue shell ($*)"
+    exec /bin/sh
+}
+
+parse_cmdline() {
+    MODE=baremetal
+    POWER_MODE=balanced
+    VCPUS=8
+    EXPLICIT_GPU=
+    LOG_SYNC_SEC=5
+    for tok in $(cat /proc/cmdline); do
+        case "$tok" in
+            rustos.mode=*) MODE=${tok#rustos.mode=} ;;
+            rustos.power=*) POWER_MODE=${tok#rustos.power=} ;;
+            rustos.vcpus=*) VCPUS=${tok#rustos.vcpus=} ;;
+            rustos.gpu=*) EXPLICIT_GPU=${tok#rustos.gpu=} ;;
+            rustos.logsync=off|rustos.logsync=0) LOG_SYNC_SEC=0 ;;
+            rustos.logsync=*) LOG_SYNC_SEC=${tok#rustos.logsync=} ;;
+            rustos.display=*x*)
+                disp=${tok#rustos.display=}
+                export RUSTOS_DISPLAY_WIDTH="${disp%x*}"
+                export RUSTOS_DISPLAY_HEIGHT="${disp#*x}"
+                ;;
+        esac
+    done
+    HOST_CPUS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 2)
+    if [ "$VCPUS" -gt "$HOST_CPUS" ]; then
+        VCPUS=$HOST_CPUS
+    fi
+    if [ "$VCPUS" -lt 1 ]; then
+        VCPUS=1
+    fi
+}
+
+find_dev_by_label() {
+    want=$1
+    tries=0
+    while [ "$tries" -lt 30 ]; do
+        for line in $(blkid 2>/dev/null | sed 's/ /|/g'); do
+            dev=$(echo "$line" | cut -d: -f1)
+            case "$line" in
+                *"LABEL=\"$want\""*)
+                    echo "$dev"
+                    return 0
+                    ;;
+            esac
+        done
+        sleep 0.5
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+pci_bdf_for_block_dev() {
+    dev=$1
+    base=$(basename "$dev")
+    # Strip partition suffix (sda2 -> sda, vda2 -> vda, nvme0n1p2 -> nvme0n1)
+    case "$base" in
+        nvme*p[0-9]*) disk=${base%p[0-9]*} ;;
+        *[0-9]) disk=$(echo "$base" | sed 's/[0-9]*$//') ;;
+        *) disk=$base ;;
+    esac
+    sys_path=$(readlink -f "/sys/class/block/$disk/device" 2>/dev/null || true)
+    # Extract the rightmost PCI BDF (0000:xx:xx.x) in the sysfs ancestry.
+    echo "$sys_path" | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]' | tail -n 1
+}
+
+xhci_has_hid_keyboard() {
+    bdf=$1
+    for hid in /sys/bus/usb/devices/*/bInterfaceClass; do
+        [ -r "$hid" ] || continue
+        [ "$(cat "$hid" 2>/dev/null)" = "03" ] || continue
+        full=$(readlink -f "$hid" 2>/dev/null || true)
+        case "$full" in
+            *"/$bdf/"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+bind_vfio_pci() {
+    bdf=$1
+    dev="/sys/bus/pci/devices/$bdf"
+    [ -d "$dev" ] || return 1
+    if [ -L "$dev/driver" ]; then
+        cur=$(basename "$(readlink -f "$dev/driver")")
+        if [ "$cur" = "vfio-pci" ]; then
+            return 0
+        fi
+        echo "$bdf" > "$dev/driver/unbind" 2>/dev/null || return 1
+    fi
+    echo "vfio-pci" > "$dev/driver_override" || return 1
+    echo "$bdf" > /sys/bus/pci/drivers_probe || return 1
+    [ -L "$dev/driver" ] && [ "$(basename "$(readlink -f "$dev/driver")")" = "vfio-pci" ]
+}
+
+direct_region_overlaps_dvm() {
+    case "$1:$2" in
+        0x*:0x*) ;;
+        *) return 0 ;;
+    esac
+    start=$(( $1 ))
+    end=$(( $2 ))
+    # DVM guest RAM is [0, 0x80000000) (2048 MiB) and the fixed GPU pool +
+    # virtio-pmem windows sit in [0x100000000, 0x200000000) (4..8 GiB bound).
+    ram_end=$(( 0x80000000 ))
+    pmem_start=$(( 0x100000000 ))
+    pmem_end=$(( 0x200000000 ))
+    [ "$start" -lt "$ram_end" ] && return 0
+    if [ "$end" -ge "$pmem_start" ] && [ "$start" -lt "$pmem_end" ]; then
+        return 0
+    fi
+    return 1
+}
+
+iommu_group_safe_for_bulk() {
+    bdf=$1
+    gpu_bdf=$2
+    skip_usb_bdf=$3
+    dev="/sys/bus/pci/devices/$bdf"
+    [ -L "$dev/iommu_group" ] || return 1
+    # Check firmware IVRS/RMRR strict 1:1 direct mappings. Only allow bulk
+    # passthrough when L0 opted into iommu.preserve_direct_passthrough=1 AND
+    # every direct region is strictly disjoint from DVM guest RAM and pmem.
+    if [ -r "$dev/iommu_group/reserved_regions" ] &&
+       grep -qE '[[:space:]]direct$' "$dev/iommu_group/reserved_regions" 2>/dev/null; then
+        if ! grep -qw 'iommu.preserve_direct_passthrough=1' /proc/cmdline 2>/dev/null; then
+            log "skipping $bdf: firmware IOMMU direct region requires iommu.preserve_direct_passthrough=1"
+            return 1
+        fi
+        while read -r rstart rend rtype _; do
+            [ "$rtype" = "direct" ] || continue
+            if direct_region_overlaps_dvm "$rstart" "$rend"; then
+                log "skipping $bdf: firmware IOMMU direct region $rstart-$rend overlaps DVM guest memory"
+                return 1
+            fi
+            log "allowing $bdf with preserved 1:1 firmware direct region $rstart-$rend (disjoint from DVM memory)"
+        done < "$dev/iommu_group/reserved_regions"
+    fi
+    for member_path in "$dev/iommu_group/devices"/*; do
+        member=$(basename "$member_path")
+        [ "$member" = "$skip_usb_bdf" ] && return 1
+        [ "$member" = "$gpu_bdf" ] && return 1
+        mclass=$(cat "$member_path/class" 2>/dev/null || echo "0x000000")
+        case "$mclass" in
+            # Never assign storage (protects internal NVMe/SATA OS drives and
+            # S12rustos-dvm-block's exact controller count), bridges, IOMMU,
+            # SMBus, or secondary GPUs.
+            0x01*|0x03*|0x06*|0x0806*|0x0c05*) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+parse_cmdline
+log "boot mode=$MODE vcpus=$VCPUS kernel=$(uname -r)"
+
+if [ "$MODE" = "rescue" ]; then
+    drop_shell "requested via rustos.mode=rescue"
+fi
+
+if [ ! -c /dev/kvm ]; then
+    log "ERROR: /dev/kvm is missing (enable AMD-V / SVM / VT-x in UEFI BIOS)"
+    drop_shell "no /dev/kvm"
+fi
+
+L0_DEV=$(find_dev_by_label RUSTOS_L0) || drop_shell "cannot find RUSTOS_L0 partition"
+DATA_DEV=$(find_dev_by_label RUSTOS_DATA || true)
+BOOT_USB_PCI=$(pci_bdf_for_block_dev "$L0_DEV" || true)
+log "found RUSTOS_L0=$L0_DEV RUSTOS_DATA=${DATA_DEV:-none} boot_pci=${BOOT_USB_PCI:-none}"
+
+# Stage DVM + RustOS read-only payloads into tmpfs so RUSTOS_L0 can be unmounted.
+mount -o ro "$L0_DEV" /mnt/l0 || drop_shell "mount RUSTOS_L0 failed"
+ROOT_DIR=/run/rustos
+BUILD_DIR=/run/rustos/build
+mkdir -p \
+    "$ROOT_DIR/driver-domains/linux/out/artifacts" \
+    "$ROOT_DIR/driver-domains/linux/board/overlay/usr/share/rustos-dvm" \
+    "$ROOT_DIR/formal" \
+    "$ROOT_DIR/config" \
+    "$BUILD_DIR"
+
+log "staging signed Linux DVM and RustOS disk images into tmpfs..."
+(
+    cp -a /mnt/l0/driver-domains/linux/out/artifacts/. "$ROOT_DIR/driver-domains/linux/out/artifacts/" &&
+    cp -a /mnt/l0/driver-domains/linux/sources.lock "$ROOT_DIR/driver-domains/linux/sources.lock" &&
+    cp -a /mnt/l0/driver-domains/linux/board/overlay/usr/share/rustos-dvm/control-plane-v1.env \
+        "$ROOT_DIR/driver-domains/linux/board/overlay/usr/share/rustos-dvm/control-plane-v1.env" &&
+    cp -a /mnt/l0/formal/. "$ROOT_DIR/formal/" &&
+    cp -a /mnt/l0/config/. "$ROOT_DIR/config/" &&
+    cp -a /mnt/l0/build/rustos-esp.img "$BUILD_DIR/rustos-esp.img" &&
+    cp -a /mnt/l0/build/data-image "$BUILD_DIR/data-image" &&
+    cp /mnt/l0/build/dev-storage-epoch-ed25519.key "$BUILD_DIR/dev-storage-epoch-ed25519.key" &&
+    chown 0:0 "$BUILD_DIR/dev-storage-epoch-ed25519.key" &&
+    chmod 0600 "$BUILD_DIR/dev-storage-epoch-ed25519.key"
+) &
+STAGE_META_PID=$!
+log "decompressing rustos-system.img.zst sparsely into tmpfs in parallel..."
+zstd -d -c /mnt/l0/build/rustos-system.img.zst | /bin/pci-prep write-sparse "$BUILD_DIR/rustos-system.img" || drop_shell "decompress system image failed"
+wait "$STAGE_META_PID" || drop_shell "stage DVM/ESP/config failed"
+HAS_OS_TEMPLATE=0
+MEM_TOTAL_KIB=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0)
+if [ "$MODE" != "nested-smoke" ] && [ -f /mnt/l0/build/rustos-os-template.img.zst ] && [ "${MEM_TOTAL_KIB:-0}" -ge 10000000 ]; then
+    log "decompressing bundled C: (rustos-os-template.img.zst) sparsely into tmpfs..."
+    if zstd -d -c /mnt/l0/build/rustos-os-template.img.zst | /bin/pci-prep write-sparse "$BUILD_DIR/rustos-os.img"; then
+        chmod 0600 "$BUILD_DIR/rustos-os.img"
+        HAS_OS_TEMPLATE=1
+        log "staged bundled C: OS disk in tmpfs ($BUILD_DIR/rustos-os.img)"
+    else
+        rm -f "$BUILD_DIR/rustos-os.img"
+        log "warning: failed to decompress rustos-os-template.img.zst; falling back to empty C:"
+    fi
+fi
+umount /mnt/l0
+log "unmounted RUSTOS_L0; all read-only payloads live in RAM"
+
+LOGS_DIR=/run/rustos/logs
+mkdir -p "$LOGS_DIR"
+WIFI_ARG=""
+OS_DISK_ARGS=""
+DATA_MOUNTED=0
+
+if [ -n "$DATA_DEV" ] && mount "$DATA_DEV" /mnt/data 2>/dev/null; then
+    DATA_MOUNTED=1
+    mkdir -p /mnt/data/logs
+    INIT_LOG=/mnt/data/logs/l0-init.log
+    : > "$INIT_LOG"
+    log "mounted RUSTOS_DATA ($DATA_DEV); boot_pci=${BOOT_USB_PCI:-none} mode=$MODE vcpus=$VCPUS"
+    if [ -f /mnt/data/wifi.conf ]; then
+        cp /mnt/data/wifi.conf /run/rustos/wifi.conf
+        chmod 0600 /run/rustos/wifi.conf
+        WIFI_ARG="/run/rustos/wifi.conf"
+        log "staged private wifi.conf from RUSTOS_DATA"
+    else
+        log "no /mnt/data/wifi.conf found (rename wifi.conf.example in RUSTOS_DATA to auto-connect Wi-Fi)"
+    fi
+fi
+
+# Nested KVM / Headless verification mode
+if [ "$MODE" = "nested-smoke" ]; then
+    D3_PARAM=$(cat /sys/module/vfio_pci/parameters/disable_idle_d3 2>/dev/null || echo missing)
+    HPOLL_PARAM=$(cat /sys/module/kvm/parameters/halt_poll_ns 2>/dev/null || echo missing)
+    AVIC_PARAM=$(cat /sys/module/kvm_amd/parameters/avic 2>/dev/null || echo n/a)
+    THP_PARAM=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo missing)
+    IDLE_GOV=$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null || echo missing)
+    log "nested-smoke preflight: /dev/kvm=ok vfio_pci.disable_idle_d3=$D3_PARAM halt_poll_ns=$HPOLL_PARAM avic=$AVIC_PARAM idle_gov=$IDLE_GOV thp=[$THP_PARAM]"
+    export ROOT_DIR BUILD_DIR LOGS_DIR
+    export KVM_CLOUD_HYPERVISOR_BIN=/bin/cloud-hypervisor
+    export KVM_CLOUD_HYPERVISOR_FIRMWARE=/usr/share/cloud-hypervisor/CLOUDHV.fd
+    export KVM_DVM_MEMORY_MIB=2048
+    export KVM_VCPU_AFFINITY=auto
+    export RUSTOS_AUTO_RECLAIM=0
+    if /bin/xtask kvm-smoke \
+        --no-build \
+        --no-auto-verify \
+        --no-network \
+        --no-host-gpu \
+        --storage-dvm-only \
+        --rustos-vcpus 2 \
+        --timeout 120; then
+        log "RUSTOS_USB_NESTED_SMOKE_PASS"
+        RC=0
+    else
+        RC=$?
+        log "RUSTOS_USB_NESTED_SMOKE_FAIL rc=$RC"
+        for f in /run/rustos/build/kvm/rustos-debugcon.log \
+                 /run/rustos/build/kvm/linux-dvm-serial.log \
+                 /run/rustos/build/kvm/rustos-vmm.stderr.log \
+                 /run/rustos/build/kvm/linux-dvm-vmm.stderr.log; do
+            if [ -r "$f" ]; then
+                echo "=== TAIL $f ==="
+                tail -n 40 "$f"
+            fi
+        done
+    fi
+    if [ "$DATA_MOUNTED" -eq 1 ]; then
+        cp -a "$LOGS_DIR/." /mnt/data/logs/ 2>/dev/null || true
+        sync
+        umount /mnt/data 2>/dev/null || true
+    fi
+    poweroff -f
+    exit "$RC"
+fi
+
+# Bare-metal mode: decide whether boot USB controller stays on L0 for persistent
+# RUSTOS_DATA or is also handed off to DVM (baremetal-ram or keyboard sharing).
+RAM_ONLY=0
+if [ "$MODE" = "baremetal-ram" ]; then
+    RAM_ONLY=1
+elif [ -n "$BOOT_USB_PCI" ] && xhci_has_hid_keyboard "$BOOT_USB_PCI"; then
+    log "boot USB shares xHCI $BOOT_USB_PCI with a HID keyboard/mouse; switching to RAM-only so ALL USB controllers pass through to DVM"
+    RAM_ONLY=1
+fi
+
+if [ "$HAS_OS_TEMPLATE" -eq 1 ]; then
+    DEFAULT_DISK_ARGS="--os-disk $BUILD_DIR/rustos-os.img"
+else
+    DEFAULT_DISK_ARGS="--writable-storage"
+fi
+
+if [ "$RAM_ONLY" -eq 1 ]; then
+    if [ "$DATA_MOUNTED" -eq 1 ]; then
+        INIT_LOG=""
+        sync
+        umount /mnt/data 2>/dev/null || true
+        DATA_MOUNTED=0
+    fi
+    SKIP_USB_BDF=""
+    OS_DISK_ARGS="$DEFAULT_DISK_ARGS"
+else
+    if [ "$DATA_MOUNTED" -eq 1 ]; then
+        LOGS_DIR=/mnt/data/logs
+    fi
+    # Keep the 8 GiB sparse OS disk in L0 tmpfs RAM (pure RAM speed, zero USB
+    # 2.0 random-I/O lag or hard-poweroff corruption).
+    OS_DISK_ARGS="$DEFAULT_DISK_ARGS"
+    SKIP_USB_BDF="$BOOT_USB_PCI"
+fi
+
+# 1. Select and prepare primary physical GPU (AMD 1002:1900 HawkPoint/Phoenix)
+GPU_BDF="$EXPLICIT_GPU"
+if [ -z "$GPU_BDF" ]; then
+    for dev in /sys/bus/pci/devices/*; do
+        [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+        if [ "$(cat "$dev/vendor")" = "0x1002" ] && [ "$(cat "$dev/device")" = "0x1900" ]; then
+            GPU_BDF=$(basename "$dev")
+            break
+        fi
+    done
+fi
+if [ -z "$GPU_BDF" ]; then
+    log "ERROR: no certified AMD 1002:1900 physical GPU found (set rustos.gpu=<BDF> or use rescue mode)"
+    drop_shell "no physical GPU"
+fi
+log "preparing physical GPU $GPU_BDF for resetless VFIO passthrough..."
+if [ -w "/sys/bus/pci/devices/$GPU_BDF/reset_method" ]; then
+    printf '\n' > "/sys/bus/pci/devices/$GPU_BDF/reset_method"
+fi
+bind_vfio_pci "$GPU_BDF" || drop_shell "vfio-pci bind failed for GPU $GPU_BDF"
+# Clear PCI_COMMAND.MASTER AFTER vfio-pci binds (matches prepare-physical-amdgpu-vfio-lab.sh).
+/bin/pci-prep clear-bus-master "$GPU_BDF" || drop_shell "pci-prep clear-bus-master failed for $GPU_BDF"
+
+VFCT_PATH=/run/rustos/amd-vfct.bin
+/bin/rustos-hostd prepare-amd-vfct \
+    --vfct /sys/firmware/acpi/tables/VFCT \
+    --bdf "$GPU_BDF" \
+    --output "$VFCT_PATH" || drop_shell "rustos-hostd prepare-amd-vfct failed"
+chmod 0600 "$VFCT_PATH"
+
+# 2. Bulk-discover and bind ALL safe xHCI USB controllers and PCI network
+# controllers (Wi-Fi + Ethernet) for passthrough into the DVM.
+PRIMARY_USB_BDF=""
+EXTRA_VFIO_ARGS=""
+
+for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/class" ] || continue
+    bdf=$(basename "$dev")
+    [ "$bdf" = "$GPU_BDF" ] && continue
+    [ "$bdf" = "$SKIP_USB_BDF" ] && continue
+    class=$(cat "$dev/class")
+    case "$class" in
+        0x0c0330|0x02*)
+            if ! iommu_group_safe_for_bulk "$bdf" "$GPU_BDF" "$SKIP_USB_BDF"; then
+                log "skipping $bdf (class=$class): shares IOMMU group with protected host device"
+                continue
+            fi
+            # Bind every member of this safe IOMMU group to vfio-pci.
+            group_ok=1
+            for member_path in "$dev/iommu_group/devices"/*; do
+                member=$(basename "$member_path")
+                if ! bind_vfio_pci "$member"; then
+                    log "warning: failed to bind $member to vfio-pci; skipping $bdf"
+                    group_ok=0
+                    break
+                fi
+            done
+            [ "$group_ok" -eq 1 ] || continue
+            if [ "$class" = "0x0c0330" ] && [ -z "$PRIMARY_USB_BDF" ]; then
+                PRIMARY_USB_BDF="$bdf"
+                log "bulk-pass primary xHCI USB -> DVM: $bdf"
+            else
+                for member_path in "$dev/iommu_group/devices"/*; do
+                    member=$(basename "$member_path")
+                    case " $EXTRA_VFIO_ARGS " in
+                        *" $member "*) ;;
+                        *)
+                            EXTRA_VFIO_ARGS="$EXTRA_VFIO_ARGS --vfio-device $member"
+                            log "bulk-pass PCI device -> DVM: $member (class=$class)"
+                            ;;
+                    esac
+                done
+            fi
+            ;;
+    esac
+done
+
+# 2.5. Apply host power/thermal policy and runtime-suspend unused host PCI
+# devices (including any unattached discrete GPU + its PCIe root port for D3cold).
+configure_host_power() {
+    gpu_bdf=$1
+    skip_usb_bdf=$2
+    gpu_slot=${gpu_bdf%.*}
+
+    if [ -w /sys/firmware/acpi/platform_profile ]; then
+        case "$POWER_MODE" in
+            quiet) want_prof="quiet low-power balanced" ;;
+            performance) want_prof="performance balanced" ;;
+            *) want_prof="balanced quiet" ;;
+        esac
+        avail=$(cat /sys/firmware/acpi/platform_profile_choices 2>/dev/null || true)
+        for p in $want_prof; do
+            case " $avail " in
+                *" $p "*)
+                    echo "$p" > /sys/firmware/acpi/platform_profile 2>/dev/null || true
+                    break
+                    ;;
+            esac
+        done
+    fi
+
+    case "$POWER_MODE" in
+        quiet)
+            want_epp="power balance_power"
+            want_boost=0
+            ;;
+        performance)
+            want_epp="balance_performance performance"
+            want_boost=1
+            ;;
+        *)
+            want_epp="balance_power power"
+            want_boost=1
+            ;;
+    esac
+    for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$policy" ] || continue
+        if [ -w "$policy/scaling_governor" ]; then
+            echo powersave > "$policy/scaling_governor" 2>/dev/null || true
+        fi
+        if [ -w "$policy/energy_performance_preference" ]; then
+            avail=$(cat "$policy/energy_performance_available_preferences" 2>/dev/null || true)
+            for epp in $want_epp; do
+                case " $avail " in
+                    *" $epp "*)
+                        echo "$epp" > "$policy/energy_performance_preference" 2>/dev/null || true
+                        break
+                        ;;
+                esac
+            done
+        fi
+        if [ -w "$policy/boost" ]; then
+            echo "$want_boost" > "$policy/boost" 2>/dev/null || true
+        fi
+    done
+    if [ -w /sys/devices/system/cpu/cpufreq/boost ]; then
+        echo "$want_boost" > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || true
+    fi
+    if [ -w /sys/module/pcie_aspm/parameters/policy ]; then
+        echo powersave > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    fi
+
+    dgpu_bridges=""
+    for dev in /sys/bus/pci/devices/*; do
+        [ -d "$dev" ] || continue
+        bdf=$(basename "$dev")
+        [ "$bdf" = "$gpu_bdf" ] && continue
+        [ "$bdf" = "$skip_usb_bdf" ] && continue
+        case "$bdf" in
+            "$gpu_slot".*) continue ;;
+        esac
+        if [ -L "$dev/driver" ]; then
+            drv=$(basename "$(readlink -f "$dev/driver")")
+            [ "$drv" = "vfio-pci" ] && continue
+        fi
+        class=$(cat "$dev/class" 2>/dev/null || echo "0x000000")
+        case "$class" in
+            0x03*)
+                slot=${bdf%.*}
+                for func in /sys/bus/pci/devices/"$slot".*; do
+                    [ -d "$func" ] || continue
+                    [ -L "$func/driver" ] && continue
+                    [ -w "$func/power/wakeup" ] && echo disabled > "$func/power/wakeup" 2>/dev/null || true
+                    [ -w "$func/d3cold_allowed" ] && echo 1 > "$func/d3cold_allowed" 2>/dev/null || true
+                    [ -w "$func/power/control" ] && echo auto > "$func/power/control" 2>/dev/null || true
+                done
+                parent=$(basename "$(dirname "$(readlink -f "$dev")")")
+                if [ -d "/sys/bus/pci/devices/$parent" ]; then
+                    [ -w "/sys/bus/pci/devices/$parent/d3cold_allowed" ] && echo 1 > "/sys/bus/pci/devices/$parent/d3cold_allowed" 2>/dev/null || true
+                    [ -w "/sys/bus/pci/devices/$parent/power/control" ] && echo auto > "/sys/bus/pci/devices/$parent/power/control" 2>/dev/null || true
+                    dgpu_bridges="$dgpu_bridges ${parent}@${bdf}"
+                fi
+                ;;
+            0x01*|0x04*|0x08*|0x0c05*|0x10*|0x11*|0x13*)
+                [ -w "$dev/power/control" ] && echo auto > "$dev/power/control" 2>/dev/null || true
+                ;;
+        esac
+    done
+
+    if [ -n "$dgpu_bridges" ]; then
+        sleep 0.3
+    fi
+    prof=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo n/a)
+    pdrv=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || echo n/a)
+    pgov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo n/a)
+    pepp=$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo n/a)
+    pbst=$(cat /sys/devices/system/cpu/cpu0/cpufreq/boost 2>/dev/null || echo n/a)
+    hpoll=$(cat /sys/module/kvm/parameters/halt_poll_ns 2>/dev/null || echo n/a)
+    avic=$(cat /sys/module/kvm_amd/parameters/avic 2>/dev/null || echo n/a)
+    thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo n/a)
+    igov=$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null || echo n/a)
+    cstates=$(for cs in /sys/devices/system/cpu/cpu0/cpuidle/state*/name; do [ -r "$cs" ] && cat "$cs"; done | tr '\n' ',')
+    temps=""
+    for hw in /sys/class/hwmon/hwmon*/name; do
+        [ -r "$hw" ] || continue
+        hname=$(cat "$hw" 2>/dev/null)
+        hdir=$(dirname "$hw")
+        if [ -r "$hdir/temp1_input" ]; then
+            mc=$(cat "$hdir/temp1_input" 2>/dev/null || echo 0)
+            temps="$temps ${hname}=$((mc / 1000))C"
+        fi
+    done
+    log "power: mode=$POWER_MODE profile=$prof cpufreq=${pdrv}/${pgov} epp=$pepp boost=$pbst halt_poll_ns=$hpoll avic=$avic idle_gov=$igov thp=[$thp] cstates=${cstates%,} temps=${temps# }"
+    for pair in $dgpu_bridges; do
+        br=${pair%%@*}
+        dg=${pair#*@}
+        dg_st=$(cat "/sys/bus/pci/devices/$dg/power_state" 2>/dev/null || echo "?")
+        dg_rt=$(cat "/sys/bus/pci/devices/$dg/power/runtime_status" 2>/dev/null || echo "?")
+        br_st=$(cat "/sys/bus/pci/devices/$br/power_state" 2>/dev/null || echo "?")
+        br_rt=$(cat "/sys/bus/pci/devices/$br/power/runtime_status" 2>/dev/null || echo "?")
+        log "power: unused dGPU $dg state=$dg_st/$dg_rt bridge $br state=$br_st/$br_rt"
+    done
+}
+
+configure_host_power "$GPU_BDF" "$SKIP_USB_BDF"
+
+export ROOT_DIR BUILD_DIR LOGS_DIR
+export KVM_CLOUD_HYPERVISOR_BIN=/bin/cloud-hypervisor
+export KVM_CLOUD_HYPERVISOR_FIRMWARE=/usr/share/cloud-hypervisor/CLOUDHV.fd
+export KVM_DVM_MEMORY_MIB=2048
+export KVM_VCPU_AFFINITY=auto
+export RUSTOS_AUTO_RECLAIM=0
+# On 16+ GiB bare-metal machines, give RustOS 8 GiB RAM (instead of 4 GiB) so
+# desktop Chrome tabs (YouTube, WebGL, Discord) have comfortable headroom while
+# keeping tmpfs, 2 GiB DVM, and 1 GiB GPU pool well below physical RAM.
+if [ -z "${KVM_RUSTOS_MEMORY_MIB:-}" ] && [ "${MEM_TOTAL_KIB:-0}" -ge 16000000 ]; then
+    export KVM_RUSTOS_MEMORY_MIB=8192
+fi
+
+set -- /bin/xtask kvm-run \
+    --no-auto-verify \
+    --no-network \
+    --rustos-vcpus "$VCPUS" \
+    --physical-gpu "$GPU_BDF" \
+    --gpu-firmware "$VFCT_PATH"
+
+if [ -n "$PRIMARY_USB_BDF" ]; then
+    set -- "$@" --physical-usb "$PRIMARY_USB_BDF"
+fi
+if [ -n "$WIFI_ARG" ]; then
+    set -- "$@" --wifi-config "$WIFI_ARG"
+fi
+if [ -n "$OS_DISK_ARGS" ]; then
+    # shellcheck disable=SC2086
+    set -- "$@" $OS_DISK_ARGS
+fi
+if [ -n "$EXTRA_VFIO_ARGS" ]; then
+    # shellcheck disable=SC2086
+    set -- "$@" $EXTRA_VFIO_ARGS
+fi
+
+sync_kvm_logs() {
+    for f in rustos-debugcon.log rustos-serial.log linux-dvm-serial.log \
+             rustos-vmm.stderr.log linux-dvm-vmm.stderr.log failure-summary.json; do
+        if [ -r "$BUILD_DIR/kvm/$f" ]; then
+            cp "$BUILD_DIR/kvm/$f" "$LOGS_DIR/$f" 2>/dev/null || true
+        fi
+    done
+    if [ -r /run/rustos/l0-boot.log ]; then
+        cp /run/rustos/l0-boot.log "$LOGS_DIR/l0-boot.log" 2>/dev/null || true
+    fi
+    dmesg > "$LOGS_DIR/l0-dmesg.log" 2>/dev/null || true
+}
+
+log "launching RustOS bare-metal DVM topology: $*"
+if [ "$DATA_MOUNTED" -eq 1 ]; then
+    dmesg > "$LOGS_DIR/l0-dmesg.log" 2>/dev/null || true
+    sync
+    # Run xtask writing stdout/stderr to tmpfs (/run/rustos/l0-boot.log) so
+    # interactive desktop use has zero USB 2.0 I/O stalls. `pci-prep sync-logs-loop`
+    # appends only newly written bytes every 15 s (per-file fdatasync, never
+    # global sync), so runtime/Chrome logs survive even hard power-off with
+    # zero UI stutter; ACPI Power Button also flushes immediately and powers off.
+    "$@" > /run/rustos/l0-boot.log 2>&1 &
+    XTASK_PID=$!
+    LOG_SYNC_PID=""
+    INTERVAL_SEC="${LOG_SYNC_SEC:-5}"
+    if [ "$INTERVAL_SEC" -gt 0 ] 2>/dev/null; then
+        /bin/pci-prep sync-logs-loop "$BUILD_DIR/kvm" /run/rustos/l0-boot.log "$LOGS_DIR" "$INTERVAL_SEC" >> "$INIT_LOG" 2>&1 &
+        LOG_SYNC_PID=$!
+    else
+        log "periodic USB log sync disabled (rustos.logsync=0); logs will flush on power button or clean exit"
+    fi
+    (
+        if /bin/pci-prep watch-power-button >> "$INIT_LOG" 2>&1; then
+            log "ACPI power button pressed; flushing runtime logs to RUSTOS_DATA/logs..."
+            sync_kvm_logs
+            sync
+            kill -TERM "$XTASK_PID" 2>/dev/null || true
+            sleep 1
+            sync_kvm_logs
+            sync
+            umount /mnt/data 2>/dev/null || true
+            poweroff -f
+        fi
+    ) &
+    PWR_WATCH_PID=$!
+    wait "$XTASK_PID"
+    RC=$?
+    kill ${LOG_SYNC_PID:+"$LOG_SYNC_PID"} "$PWR_WATCH_PID" 2>/dev/null || true
+    wait ${LOG_SYNC_PID:+"$LOG_SYNC_PID"} "$PWR_WATCH_PID" 2>/dev/null || true
+    sync_kvm_logs
+    sync
+    umount /mnt/data 2>/dev/null || true
+else
+    "$@"
+    RC=$?
+fi
+
+log "RustOS session exited rc=$RC"
+drop_shell "session exited rc=$RC (type 'poweroff -f' or 'reboot -f')"

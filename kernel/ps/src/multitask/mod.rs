@@ -278,7 +278,32 @@ pub fn idle_wait_iteration() {
             return;
         }
         let sleep_start = crate::arch::clock::monotonic_nanos();
+        // Suppress periodic 4 ms LAPIC ticks while idle (NO_HZ_IDLE) once this
+        // CPU has delivered its boot-time first clockevent: APs disarm the
+        // deadline MSR completely until an IPI/IRQ arrives, and the BSP sleeps
+        // until the earliest of the next sleeper deadline or its coarse idle
+        // horizon (15.6 ms if a Windows KUSER_SHARED_DATA consumer exists, else
+        // 250 ms; kept at 4 ms if pager-fault refill is pending).
+        const BSP_IDLE_TICK_BACKSTOP_NANOS: u64 = 250_000_000;
+        const BSP_IDLE_TICK_WINDOWS_KUSER_NANOS: u64 = 15_625_000;
+        if scheduler_initialized() && irq::first_clockevent_recorded(cpu) {
+            let bsp_horizon = if cpu == 0 {
+                if kernel_mm::api::frame_capability::pager_fault_frame_refill_requested() {
+                    None
+                } else if crate::user::windows_kuser::is_active() {
+                    Some(BSP_IDLE_TICK_WINDOWS_KUSER_NANOS)
+                } else {
+                    Some(BSP_IDLE_TICK_BACKSTOP_NANOS)
+                }
+            } else {
+                None
+            };
+            crate::arch::timer::enter_tickless_idle(bsp_horizon);
+        }
         x86_64::instructions::interrupts::enable_and_hlt();
+        x86_64::instructions::interrupts::without_interrupts(
+            crate::arch::timer::exit_tickless_idle,
+        );
         if scheduler_initialized() {
             scheduler::idle_poll::record_idle_hlt_sleep(cpu, sleep_start);
         }

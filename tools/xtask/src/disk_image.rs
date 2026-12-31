@@ -544,6 +544,179 @@ pub(crate) fn sync_c_drive_dir(disk: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+const LINUX_FILESYSTEM_PART_GUID: [u8; 16] = [
+    0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
+];
+
+fn copy_host_dir_into_fat32(
+    file: &mut std::fs::File,
+    partition: &Partition,
+    source_dir: &Path,
+) -> Result<()> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for entry in walkdir::WalkDir::new(source_dir) {
+        let entry = entry?;
+        let rel = entry
+            .path()
+            .strip_prefix(source_dir)?
+            .to_str()
+            .context("non-UTF-8 path in FAT32 staging directory")?
+            .replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            dirs.push(rel);
+        } else if entry.file_type().is_file() {
+            files.push((entry.into_path(), rel));
+        }
+    }
+    dirs.sort();
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let slice = PartitionFileSlice::new(file, partition.offset(), partition.bytes());
+    let mut io = fatfs::StdIoWrapper::new(slice);
+    fatfs::Seek::seek(&mut io, fatfs::SeekFrom::Start(0))?;
+    let fs = fatfs::FileSystem::new(io, fatfs::FsOptions::new())
+        .with_context(|| format!("mount FAT32 partition {}", partition.name))?;
+    {
+        let root = fs.root_dir();
+        for dir in &dirs {
+            let mut cur = String::new();
+            for component in dir.split('/') {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(component);
+                let _ = root.create_dir(&cur);
+            }
+        }
+        let mut buf = vec![0_u8; 256 * 1024];
+        for (source, rel) in files {
+            ensure_fat_parent_dirs(&root, &rel)?;
+            let mut dst = root
+                .create_file(&rel)
+                .with_context(|| format!("create {}/{rel}", partition.name))?;
+            dst.truncate()?;
+            let mut src = std::fs::File::open(&source)
+                .with_context(|| format!("open {}", source.display()))?;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                fatfs::Write::write_all(&mut dst, &buf[..n])?;
+            }
+            fatfs::Write::flush(&mut dst)?;
+        }
+    }
+    fs.unmount()?;
+    Ok(())
+}
+
+/// Build a standalone bootable 3-partition GPT raw USB appliance image:
+///   P1: FAT32 EFI System Partition (`RUSTOS_ESP`) holding GRUB2 + L0 kernel/initramfs
+///   P2: ext4 Linux filesystem (`RUSTOS_L0`) holding DVM + RustOS payloads
+///   P3: FAT32 writable data/logs partition (`RUSTOS_DATA`)
+pub(crate) fn write_usb_appliance_gpt_image(
+    output: &Path,
+    esp_dir: &Path,
+    esp_mib: u64,
+    l0_ext4_image: &Path,
+    data_dir: &Path,
+    data_mib: u64,
+) -> Result<()> {
+    let l0_bytes = fs::metadata(l0_ext4_image)
+        .with_context(|| format!("stat L0 ext4 image {}", l0_ext4_image.display()))?
+        .len();
+    if l0_bytes == 0 || !l0_bytes.is_multiple_of(MIB) {
+        bail!(
+            "L0 ext4 image {} must be a non-empty multiple of 1 MiB (got {} bytes)",
+            l0_ext4_image.display(),
+            l0_bytes
+        );
+    }
+    let esp_blocks = esp_mib * (MIB / SECTOR_BYTES);
+    let l0_blocks = l0_bytes / SECTOR_BYTES;
+    let data_blocks = data_mib * (MIB / SECTOR_BYTES);
+
+    let p1 = Partition {
+        type_guid: EFI_SYSTEM_PART_GUID,
+        guid: random_guid()?,
+        start_lba: FIRST_PARTITION_LBA,
+        blocks: esp_blocks,
+        name: String::from("RUSTOS_ESP"),
+        attributes: 0,
+    };
+    let p2 = Partition {
+        type_guid: LINUX_FILESYSTEM_PART_GUID,
+        guid: random_guid()?,
+        start_lba: p1.end_lba() + 1,
+        blocks: l0_blocks,
+        name: String::from("RUSTOS_L0"),
+        attributes: 0,
+    };
+    let p3 = Partition {
+        type_guid: BASIC_DATA_PART_GUID,
+        guid: random_guid()?,
+        start_lba: p2.end_lba() + 1,
+        blocks: data_blocks,
+        name: String::from("RUSTOS_DATA"),
+        attributes: 0,
+    };
+    let partitions = [p1, p2, p3];
+    let total_bytes = disk_blocks(partitions[2].end_lba()) * SECTOR_BYTES;
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let staging = output.with_extension("img.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&staging)
+        .with_context(|| format!("create USB GPT staging image {}", staging.display()))?;
+    file.set_len(total_bytes)?;
+
+    write_tables(&mut file, random_guid()?, &partitions)?;
+    format_fat32(&mut file, &partitions[0], *b"RUSTOS_ESP ", 0x5255_5301)?;
+    copy_host_dir_into_fat32(&mut file, &partitions[0], esp_dir)?;
+
+    {
+        let mut src = std::fs::File::open(l0_ext4_image)
+            .with_context(|| format!("open L0 ext4 image {}", l0_ext4_image.display()))?;
+        let mut offset = partitions[1].offset();
+        let mut buf = vec![0_u8; 1024 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all_at(&buf[..n], offset)?;
+            offset += n as u64;
+        }
+    }
+
+    format_fat32(&mut file, &partitions[2], *b"RUSTOS_DATA", 0x5255_5303)?;
+    copy_host_dir_into_fat32(&mut file, &partitions[2], data_dir)?;
+
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&staging, output)?;
+    println!(
+        "xtask: wrote standalone USB GPT image {} ({} MiB: ESP {} MiB, RUSTOS_L0 {} MiB, RUSTOS_DATA {} MiB)",
+        output.display(),
+        total_bytes / MIB,
+        esp_mib,
+        l0_bytes / MIB,
+        data_mib,
+    );
+    Ok(())
+}
+
 /// Zeroes `len` bytes at `offset`, as a hole when the filesystem can.
 fn clear_range(file: &std::fs::File, offset: u64, len: u64) -> Result<()> {
     // SAFETY: `file` is an open regular file for the call.

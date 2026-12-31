@@ -167,7 +167,12 @@ impl DispatchEntry {
         };
         let user = receipt.returns_to_user();
         let slot = receipt.slot();
-        self.selected = Some((slot, scheduler::dispatcher::selected_is_idle(slot)));
+        let is_idle = scheduler::dispatcher::selected_is_idle(slot);
+        #[cfg(not(test))]
+        if !is_idle {
+            crate::arch::timer::exit_tickless_idle();
+        }
+        self.selected = Some((slot, is_idle));
         user
     }
 }

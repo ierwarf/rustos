@@ -221,6 +221,8 @@ fn arg_kinds(nr: u64) -> [Kind; 6] {
         SYS_SCHED_SETPARAM => [S, W, W, W, W, W],
         // int fd, mmsghdr*, unsigned int vlen, unsigned int flags, timespec*
         SYS_SENDMMSG | SYS_RECVMMSG => [S, W, U, U, W, W],
+        // pid_t pid1, pid_t pid2, int type, unsigned long idx1, unsigned long idx2
+        SYS_KCMP => [S, S, S, W, W, W],
         _ => [W; 6],
     }
 }

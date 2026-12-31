@@ -504,7 +504,8 @@ fn run_one_smoke_unarchived(
     let artifacts = verify_dvm_artifacts(config)?;
     phase("smoke-dvm-artifacts-verified");
     let guest_display = smoke_guest_display(&options)?;
-    let bins = require_cloud_hypervisor(config, guest_display)?;
+    let need_passt = guest_display != GuestDisplay::Physical && !options.no_network;
+    let bins = require_cloud_hypervisor(config, guest_display, need_passt)?;
     let dvm_tcp = if options.dvm_net_bench && !options.dry_run {
         Some(DvmTcpBench::start(options.timeout.saturating_add(Duration::from_secs(30)))?)
     } else {
@@ -518,6 +519,10 @@ fn run_one_smoke_unarchived(
     }
     if options.physical_usb_bdf.is_some() {
         validate_physical_usb_inputs(&options)?;
+    }
+    validate_extra_vfio_devices(&options)?;
+    if let Some(wifi_cfg) = options.wifi_config.as_deref() {
+        validate_wifi_config(wifi_cfg)?;
     }
 
     if options.dry_run {
@@ -540,7 +545,7 @@ fn run_one_smoke_unarchived(
     let block_doorbell = start_dvm_block_doorbell(&layout)?;
     let network_doorbell = start_dvm_network_doorbell(&layout)?;
     start_dvm_gpu_rpc_doorbell(&layout)?;
-    let host_render_node = if guest_display != GuestDisplay::Physical {
+    let host_render_node = if guest_display != GuestDisplay::Physical && !options.no_host_gpu {
         Some(require_host_render_node()?)
     } else {
         None
@@ -793,6 +798,7 @@ fn run_one_smoke_unarchived(
     // storage-ready scenario. Replaying it through the positive product trace
     // would either fabricate readiness or reject an otherwise valid fault run.
     if !options.expect_block_flush_fault
+        && !options.no_host_gpu
         && let Some(enforce_deadlines) = runtime_trace_deadlines
     {
         crate::formal_contracts::record_kvm_runtime_trace(
@@ -1025,12 +1031,19 @@ fn select_smoke_guest_display(options: &SmokeOptions, host_has_gui: bool) -> Res
 /// closes the DVM QEMU window or interrupts it. Acceptance is still enforced
 /// when the session closes; a slow but progressing debug boot is not killed by
 /// an arbitrary startup deadline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn kvm_run_command(
     config: &Config,
     build_image: bool,
     rustos_vcpus: u8,
     auto_verify: bool,
     physical_usb_bdf: Option<String>,
+    physical_gpu_bdf: Option<String>,
+    physical_gpu_firmware: Option<PathBuf>,
+    vfio_devices: Vec<String>,
+    wifi_config: Option<PathBuf>,
+    headless: bool,
+    no_network: bool,
     fit_host_window: bool,
     writable_storage: bool,
     os_disk: Option<PathBuf>,
@@ -1053,7 +1066,15 @@ pub(crate) fn kvm_run_command(
     let started_at = Instant::now();
     let artifacts = verify_dvm_artifacts(config)?;
     log_kvm_start_phase("verified-dvm-artifacts", started_at);
-    let bins = require_cloud_hypervisor(config, GuestDisplay::DvmGtk)?;
+    let guest_display = if physical_gpu_bdf.is_some() {
+        GuestDisplay::Physical
+    } else if headless {
+        GuestDisplay::Headless
+    } else {
+        GuestDisplay::DvmGtk
+    };
+    let need_passt = guest_display != GuestDisplay::Physical && !no_network;
+    let bins = require_cloud_hypervisor(config, guest_display, need_passt)?;
     log_kvm_start_phase("resolved-cloud-hypervisor", started_at);
     let options = SmokeOptions {
         dry_run: false,
@@ -1092,9 +1113,13 @@ pub(crate) fn kvm_run_command(
         smp_formal_profile_override: None,
         smp_ring3_qualification: false,
         smp_evidence_cohort: None,
-        physical_gpu_bdf: None,
-        physical_gpu_firmware: None,
+        physical_gpu_bdf,
+        physical_gpu_firmware,
         physical_usb_bdf,
+        vfio_devices,
+        wifi_config,
+        no_network,
+        no_host_gpu: false,
         fit_host_window,
         ipcbench_probe: None,
         oom_hog: false,
@@ -1137,8 +1162,15 @@ pub(crate) fn kvm_run_command(
             DVM_BLOCK_READY_MARKER.to_owned(),
         ],
     };
+    if options.physical_gpu_bdf.is_some() {
+        validate_physical_gpu_inputs(&options)?;
+    }
     if options.physical_usb_bdf.is_some() {
         validate_physical_usb_inputs(&options)?;
+    }
+    validate_extra_vfio_devices(&options)?;
+    if let Some(wifi_cfg) = options.wifi_config.as_deref() {
+        validate_wifi_config(wifi_cfg)?;
     }
     // This is the interactive path: an unsealed profile means someone edited
     // the tree and pressed run. Sealing takes minutes and the boot claims no
@@ -1159,8 +1191,16 @@ pub(crate) fn kvm_run_command(
     }
     let layout = prepare_layout(config, &options, None)?;
     log_kvm_start_phase("prepared-kvm-layout", started_at);
-    let host_render_node = require_host_render_node()?;
-    log_kvm_start_phase("verified-render-node", started_at);
+    if options.physical_gpu_bdf.is_some() {
+        claim_physical_gpu_launch(&layout, &options)?;
+    }
+    let host_render_node = if guest_display != GuestDisplay::Physical {
+        let node = require_host_render_node()?;
+        log_kvm_start_phase("verified-render-node", started_at);
+        Some(node)
+    } else {
+        None
+    };
     let input_doorbell = start_dvm_input_doorbell(&layout)?;
     log_kvm_start_phase("started-input-doorbell", started_at);
     let input_relay_gate = Arc::new(AtomicBool::new(false));
@@ -1190,8 +1230,8 @@ pub(crate) fn kvm_run_command(
         &artifacts,
         &layout,
         &options,
-        GuestDisplay::DvmGtk,
-        Some(&host_render_node),
+        guest_display,
+        host_render_node.as_deref(),
         &vsock_base,
         &expected_dvm_pid,
         &dvm_sidecars,

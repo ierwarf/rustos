@@ -187,6 +187,78 @@ int main(void) {
 
     close(tx_normal[0]); close(tx_normal[1]);
     close(tx_gso[0]); close(tx_gso[1]);
+
+    /* Verify transparent L2 MAC NAT for physical Ethernet/Wi-Fi uplinks. */
+    const uint8_t phys_mac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    uint8_t arp[42] = {0};
+    memset(arp, 0xff, 6);
+    memcpy(arp + 6, RUSTOS_GUEST_MAC, 6);
+    arp[12] = 0x08; arp[13] = 0x06;
+    memcpy(arp + 22, RUSTOS_GUEST_MAC, 6);
+    translate_tx_frame(arp, sizeof(arp), phys_mac);
+    assert(memcmp(arp + 6, phys_mac, 6) == 0);
+    assert(memcmp(arp + 22, phys_mac, 6) == 0);
+
+    uint8_t arp_reply[42] = {0};
+    memcpy(arp_reply, phys_mac, 6);
+    arp_reply[12] = 0x08; arp_reply[13] = 0x06;
+    memcpy(arp_reply + 32, phys_mac, 6);
+    translate_rx_frame(arp_reply, sizeof(arp_reply), phys_mac);
+    assert(memcmp(arp_reply, RUSTOS_GUEST_MAC, 6) == 0);
+    assert(memcmp(arp_reply + 32, RUSTOS_GUEST_MAC, 6) == 0);
+
+    /* Verify TAP gateway framing (bare-metal NAT mode) over SOCK_DGRAM pair. */
+    int tap_pair[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, tap_pair) == 0);
+    struct raw_endpoint tap = { .fd = tap_pair[1], .tx_gso_fd = -1, .is_tap = 1 };
+    net.tx_tail = 0; put32(memory + TX_TAIL, 0); put32(memory + TX_HEAD, 1);
+    volatile uint8_t *ts0 = slot(memory, TX_RING, 0);
+    const uint8_t tap_frame[] = { 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02 };
+    frame_to_shared(ts0 + 4, tap_frame, sizeof(tap_frame));
+    put32(ts0, sizeof(tap_frame));
+    drain_tx(&tap, &net);
+    assert(net.tx_tail == 1);
+    assert(read(tap_pair[0], rx_buf, sizeof(rx_buf)) == (ssize_t)sizeof(tap_frame));
+    assert(memcmp(rx_buf, tap_frame, sizeof(tap_frame)) == 0);
+
+    net.rx_head = 0; put32(memory + RX_HEAD, 0); put32(memory + RX_TAIL, 0);
+    assert(write(tap_pair[0], oversized, sizeof(oversized)) == (ssize_t)sizeof(oversized));
+    assert(write(tap_pair[0], tap_frame, sizeof(tap_frame)) == (ssize_t)sizeof(tap_frame));
+    drain_rx(&tap, &net);
+    assert(net.rx_head == 1);
+    assert(le32(memory + RX_RING) == sizeof(tap_frame));
+    assert(memcmp(memory + RX_RING + 4, tap_frame, sizeof(tap_frame)) == 0);
+    close(tap_pair[0]);
+    close(tap_pair[1]);
+
+    /* Verify resolv.conf parser skips loopback and guest subnet, picks real DNS. */
+    struct in_addr ns = {0};
+    assert(resolve_upstream_dns_from_text("nameserver 127.0.0.53\nnameserver 10.0.2.3\nnameserver 192.168.0.1\n", &ns) == 0);
+    assert(ntohl(ns.s_addr) == 0xc0a80001U);
+    assert(resolve_upstream_dns_from_text("nameserver 127.0.0.1\nnameserver 10.0.2.2\n", &ns) != 0);
+
+    /* Verify IPT_SO_SET_REPLACE NAT table layout matches Linux x_tables alignment. */
+    uint8_t nat_buf[2048];
+    struct xt_counters dummy_cnt[4] = {0};
+    const unsigned int nat_hooks =
+        (1U << NF_INET_PRE_ROUTING) | (1U << NF_INET_LOCAL_IN) |
+        (1U << NF_INET_LOCAL_OUT) | (1U << NF_INET_POST_ROUTING);
+    size_t nat_sz = build_nat_masquerade_table(nat_buf, sizeof(nat_buf), "rustos0", nat_hooks, 4U, dummy_cnt);
+    assert(nat_sz > sizeof(struct ipt_replace));
+    const struct ipt_replace *repl = (const struct ipt_replace *)nat_buf;
+    assert(strcmp(repl->name, "nat") == 0);
+    assert(repl->num_entries == 6U);
+    assert(repl->hook_entry[NF_INET_POST_ROUTING] < repl->underflow[NF_INET_POST_ROUTING]);
+    const struct ipt_entry *masq_e = (const struct ipt_entry *)((const uint8_t *)repl->entries + repl->hook_entry[NF_INET_POST_ROUTING]);
+    assert(masq_e->ip.src.s_addr == htonl(0x0a000200U));
+    assert(masq_e->ip.smsk.s_addr == htonl(0xffffff00U));
+    assert(strcmp(masq_e->ip.outiface, "rustos0") == 0);
+    assert(masq_e->ip.invflags == IPT_INV_VIA_OUT);
+    const struct xt_entry_target *masq_t = (const struct xt_entry_target *)((const uint8_t *)masq_e + masq_e->target_offset);
+    assert(strcmp(masq_t->u.user.name, "MASQUERADE") == 0);
+    assert(masq_t->u.user.target_size ==
+           XT_ALIGN(sizeof(struct xt_entry_target)) + XT_ALIGN(sizeof(struct nf_nat_ipv4_multi_range_compat)));
+
     free(memory);
     return 0;
 }

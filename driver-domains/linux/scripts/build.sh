@@ -312,6 +312,21 @@ config_change_preserves_host_toolchain() {
                     # anything and must not invalidate the release toolchain.
                     if (key == "BR2_PACKAGE_RUSTOS_DVM_DISPLAY_GPU_POOL_SIM" &&
                         after[key] == "n") continue
+                    # Enabling an admitted menuconfig leaf exposes its disabled
+                    # child booleans (`# BR2_PACKAGE_<PARENT>_... is not set`).
+                    # Recording those disabled defaults installs nothing and
+                    # must not invalidate the cached host toolchain.
+                    if (after[key] == "n") {
+                        is_admitted_subopt = 0
+                        for (parent in admitted) {
+                            if (after[parent] == "y" &&
+                                index(key, parent "_") == 1) {
+                                is_admitted_subopt = 1
+                                break
+                            }
+                        }
+                        if (is_admitted_subopt) continue
+                    }
                     if (!(key in admitted) || after[key] != "y") exit 1
                 }
             }
@@ -344,6 +359,12 @@ selftest_config_cache_policy() {
         'BR2_TOOLCHAIN_BUILDROOT_MUSL=y' >"$desired"
     config_change_preserves_host_toolchain "$previous" "$desired" \
         || die "additive package selection did not preserve the cache"
+    printf '%s\n' \
+        'BR2_PACKAGE_ACPID=y' \
+        '# BR2_PACKAGE_ACPID_EXTRA is not set' \
+        'BR2_TOOLCHAIN_BUILDROOT_MUSL=y' >"$desired"
+    config_change_preserves_host_toolchain "$previous" "$desired" \
+        || die "disabled sub-option of admitted package did not preserve the cache"
     if config_change_preserves_host_toolchain "$desired" "$previous"; then
         die "package removal incorrectly preserved the cache"
     fi

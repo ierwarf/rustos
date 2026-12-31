@@ -1699,10 +1699,122 @@ static int consume_pointer_event(struct pointer_state *state, const struct input
     return 0;
 }
 
+#define MAX_EXTRA_INPUT_DEVS 14U
+#define INPUT_HOTPLUG_RESCAN_NS (2000000000ULL)
+
+struct extra_input_dev {
+    int fd;
+    int event_index;
+    int is_keyboard;
+    int is_pointer;
+    struct pointer_state pointer;
+};
+
+static int extra_input_contains_index(const struct extra_input_dev *extras, size_t count,
+                                      int primary_kbd_idx, int primary_ptr_idx, int event_index) {
+    size_t i;
+    if (event_index == primary_kbd_idx || event_index == primary_ptr_idx) {
+        return 1;
+    }
+    for (i = 0; i < count; i++) {
+        if (extras[i].event_index == event_index) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void scan_extra_input_devices(struct extra_input_dev *extras, size_t *count,
+                                     int primary_kbd_idx, int primary_ptr_idx,
+                                     uint64_t *rejected_mask) {
+    unsigned int index;
+    for (index = 0; index < INPUT_EVENT_LIMIT && *count < MAX_EXTRA_INPUT_DEVS; index++) {
+        char path[64];
+        struct stat st;
+        int fd;
+        int is_kbd;
+        int is_ptr;
+        if (extra_input_contains_index(extras, *count, primary_kbd_idx, primary_ptr_idx,
+                                       (int)index)) {
+            continue;
+        }
+        if (snprintf(path, sizeof(path), "/dev/input/event%u", index) >= (int)sizeof(path)) {
+            continue;
+        }
+        if (stat(path, &st) != 0) {
+            /* Node absent or unplugged: clear cached rejection so a future
+             * hotplugged device reusing this index gets probed once. */
+            if (index < 64U) {
+                *rejected_mask &= ~(1ULL << index);
+            }
+            continue;
+        }
+        if (index < 64U && ((*rejected_mask & (1ULL << index)) != 0ULL)) {
+            /* Already probed and non-kbd/non-pointer (e.g., Consumer/System
+             * Control on a shared USB receiver). Never re-open/close it on a
+             * timer: usbhid_open()/close() submits and kills URBs on the same
+             * receiver and stalls live mouse reports. */
+            continue;
+        }
+        fd = open_input_device_index(index);
+        if (fd < 0) {
+            continue;
+        }
+        if (input_device_name_matches(fd, INPUT_SELFTEST_NAME)) {
+            close(fd);
+            if (index < 64U) {
+                *rejected_mask |= (1ULL << index);
+            }
+            continue;
+        }
+        is_kbd = input_device_matches(fd, INPUT_DEVICE_KEYBOARD);
+        is_ptr = input_device_matches(fd, INPUT_DEVICE_POINTER);
+        if (!is_kbd && !is_ptr) {
+            close(fd);
+            if (index < 64U) {
+                *rejected_mask |= (1ULL << index);
+            }
+            continue;
+        }
+        memset(&extras[*count], 0, sizeof(extras[*count]));
+        extras[*count].fd = fd;
+        extras[*count].event_index = (int)index;
+        extras[*count].is_keyboard = is_kbd;
+        extras[*count].is_pointer = is_ptr;
+        if (is_ptr && pointer_state_configure(&extras[*count].pointer, fd) != 0) {
+            extras[*count].is_pointer = 0;
+            if (!is_kbd) {
+                close(fd);
+                if (index < 64U) {
+                    *rejected_mask |= (1ULL << index);
+                }
+                continue;
+            }
+        }
+        (*count)++;
+    }
+}
+
+static void close_extra_input_devices(struct extra_input_dev *extras, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        if (extras[i].fd >= 0) {
+            close(extras[i].fd);
+            extras[i].fd = -1;
+        }
+    }
+}
+
 static int stream_input_devices(int control_fd, int keyboard_fd, int pointer_fd,
+                                int primary_kbd_idx, int primary_ptr_idx,
                                 unsigned int request_id, struct input_selftest *selftest) {
-    struct pollfd pollfds[3];
+    struct pollfd pollfds[3U + MAX_EXTRA_INPUT_DEVS];
     struct pointer_state pointer = {0};
+    struct extra_input_dev extras[MAX_EXTRA_INPUT_DEVS];
+    size_t extra_count = 0;
+    uint64_t next_rescan_ns = 0;
+    uint64_t rejected_mask = 0;
+    int multi_enabled = !selftest->enabled;
     if (keyboard_fd < 0 || pointer_fd < 0) {
         errno = EINVAL;
         return -1;
@@ -1710,101 +1822,189 @@ static int stream_input_devices(int control_fd, int keyboard_fd, int pointer_fd,
     if (pointer_state_configure(&pointer, pointer_fd) != 0) {
         return -1;
     }
-    pollfds[0].fd = keyboard_fd;
-    pollfds[0].events = POLLIN;
-    pollfds[1].fd = pointer_fd;
-    pollfds[1].events = POLLIN;
-    pollfds[2].fd = control_fd;
-    pollfds[2].events = POLLIN | POLLRDHUP;
+    if (multi_enabled) {
+        scan_extra_input_devices(extras, &extra_count, primary_kbd_idx, primary_ptr_idx,
+                                 &rejected_mask);
+        if (monotonic_time_ns(&next_rescan_ns) == 0) {
+            next_rescan_ns += INPUT_HOTPLUG_RESCAN_NS;
+        }
+    }
     for (;;) {
         int ready;
         int timeout_ms;
         int selftest_timeout_ms;
-        unsigned int index;
+        size_t i;
+        nfds_t nfds = (nfds_t)(3U + extra_count);
+        pollfds[0].fd = keyboard_fd;
+        pollfds[0].events = POLLIN;
         pollfds[0].revents = 0;
+        pollfds[1].fd = pointer_fd;
+        pollfds[1].events = POLLIN;
         pollfds[1].revents = 0;
+        pollfds[2].fd = control_fd;
+        pollfds[2].events = POLLIN | POLLRDHUP;
         pollfds[2].revents = 0;
+        for (i = 0; i < extra_count; i++) {
+            pollfds[3U + i].fd = extras[i].fd;
+            pollfds[3U + i].events = POLLIN;
+            pollfds[3U + i].revents = 0;
+        }
         timeout_ms = pointer_flush_timeout_ms(&pointer);
+        for (i = 0; i < extra_count; i++) {
+            if (extras[i].is_pointer) {
+                int extra_t = pointer_flush_timeout_ms(&extras[i].pointer);
+                if (extra_t >= 0 && (timeout_ms < 0 || extra_t < timeout_ms)) {
+                    timeout_ms = extra_t;
+                }
+            }
+        }
         selftest_timeout_ms = input_selftest_timeout_ms(selftest);
         if (selftest_timeout_ms >= 0 &&
             (timeout_ms < 0 || timeout_ms > selftest_timeout_ms)) {
             timeout_ms = selftest_timeout_ms;
         }
-        ready = poll(pollfds, 3, timeout_ms);
+        if (multi_enabled && (timeout_ms < 0 || timeout_ms > 2000)) {
+            timeout_ms = 2000;
+        }
+        ready = poll(pollfds, nfds, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            close_extra_input_devices(extras, extra_count);
             return -1;
         }
         if (pollfds[2].revents != 0) {
+            close_extra_input_devices(extras, extra_count);
             errno = ECONNRESET;
             return -1;
         }
         /* Cadence is independent of poll idleness: unrelated keyboard,
          * pointer, or control wakeups cannot starve the proof stream. */
         if (input_selftest_emit_cycle(selftest) != 0) {
+            close_extra_input_devices(extras, extra_count);
             return -1;
         }
-        if (ready == 0) {
-            if (pointer.pending && pointer_flush_timeout_ms(&pointer) == 0) {
-                if (send_pointer_packet(control_fd, request_id, &pointer) != 0) {
+        if (ready > 0) {
+            unsigned int index;
+            for (index = 0; index < 2U; index++) {
+                struct input_event event;
+                uint8_t pointer_mask;
+                ssize_t bytes;
+                if ((pollfds[index].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    close_extra_input_devices(extras, extra_count);
+                    errno = EIO;
                     return -1;
                 }
-                continue;
-            }
-            continue;
-        }
-        for (index = 0; index < 2; index++) {
-            struct input_event event;
-            uint8_t pointer_mask;
-            ssize_t bytes;
-            if ((pollfds[index].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                errno = EIO;
-                return -1;
-            }
-            if ((pollfds[index].revents & POLLIN) == 0) {
-                continue;
-            }
-            bytes = read(pollfds[index].fd, &event, sizeof(event));
-            if (bytes != (ssize_t)sizeof(event)) {
-                if (bytes < 0 && (errno == EINTR || errno == EAGAIN)) {
+                if ((pollfds[index].revents & POLLIN) == 0) {
                     continue;
                 }
-                return -1;
+                bytes = read(pollfds[index].fd, &event, sizeof(event));
+                if (bytes != (ssize_t)sizeof(event)) {
+                    if (bytes < 0 && (errno == EINTR || errno == EAGAIN)) {
+                        continue;
+                    }
+                    close_extra_input_devices(extras, extra_count);
+                    return -1;
+                }
+                if (event.type == EV_SYN && event.code == SYN_DROPPED) {
+                    close_extra_input_devices(extras, extra_count);
+                    errno = EOVERFLOW;
+                    return -1;
+                }
+                if (index == 0U) {
+                    /* A composite evdev node is opened once for keyboard and once
+                     * for pointer state. Pointer buttons must travel only through
+                     * the pointer packet: duplicating them as keys both changes
+                     * the RustOS input ABI and can exceed L0's bounded frame rate.
+                     */
+                    if (event.type == EV_KEY &&
+                        pointer_button_mask(event.code, &pointer_mask) != 0 &&
+                        send_keyboard_event(control_fd, request_id, &event) != 0) {
+                        close_extra_input_devices(extras, extra_count);
+                        return -1;
+                    }
+                } else {
+                    if (consume_pointer_event(&pointer, &event) != 0) {
+                        close_extra_input_devices(extras, extra_count);
+                        return -1;
+                    }
+                    if (pointer.buttons_changed &&
+                        (!pointer.absolute_mode ||
+                         (event.type == EV_SYN && event.code == SYN_REPORT)) &&
+                        send_pointer_packet(control_fd, request_id, &pointer) != 0) {
+                        close_extra_input_devices(extras, extra_count);
+                        return -1;
+                    }
+                }
             }
-            if (event.type == EV_SYN && event.code == SYN_DROPPED) {
-                errno = EOVERFLOW;
-                return -1;
-            }
-            if (index == 0) {
-                /* A composite evdev node is opened once for keyboard and once
-                 * for pointer state. Pointer buttons must travel only through
-                 * the pointer packet: duplicating them as keys both changes
-                 * the RustOS input ABI and can exceed L0's bounded frame rate.
-                 */
-                if (event.type == EV_KEY &&
-                    pointer_button_mask(event.code, &pointer_mask) != 0 &&
-                    send_keyboard_event(control_fd, request_id, &event) != 0) {
-                    return -1;
+            for (i = 0; i < extra_count; ) {
+                short revents = pollfds[3U + i].revents;
+                if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    close(extras[i].fd);
+                    extras[i] = extras[extra_count - 1U];
+                    pollfds[3U + i] = pollfds[3U + extra_count - 1U];
+                    extra_count--;
+                    continue;
                 }
-            } else {
-                if (consume_pointer_event(&pointer, &event) != 0) {
-                    return -1;
+                if ((revents & POLLIN) != 0) {
+                    struct input_event event;
+                    uint8_t pointer_mask;
+                    ssize_t bytes = read(extras[i].fd, &event, sizeof(event));
+                    if (bytes != (ssize_t)sizeof(event)) {
+                        if (bytes < 0 && (errno == EINTR || errno == EAGAIN)) {
+                            i++;
+                            continue;
+                        }
+                        close(extras[i].fd);
+                        extras[i] = extras[extra_count - 1U];
+                        pollfds[3U + i] = pollfds[3U + extra_count - 1U];
+                        extra_count--;
+                        continue;
+                    }
+                    if (extras[i].is_keyboard && event.type == EV_KEY &&
+                        pointer_button_mask(event.code, &pointer_mask) != 0) {
+                        if (send_keyboard_event(control_fd, request_id, &event) != 0) {
+                            close_extra_input_devices(extras, extra_count);
+                            return -1;
+                        }
+                    } else if (extras[i].is_pointer) {
+                        if (consume_pointer_event(&extras[i].pointer, &event) == 0 &&
+                            extras[i].pointer.buttons_changed &&
+                            (!extras[i].pointer.absolute_mode ||
+                             (event.type == EV_SYN && event.code == SYN_REPORT))) {
+                            if (send_pointer_packet(control_fd, request_id, &extras[i].pointer) != 0) {
+                                close_extra_input_devices(extras, extra_count);
+                                return -1;
+                            }
+                        }
+                    }
                 }
-                if (pointer.buttons_changed &&
-                    (!pointer.absolute_mode ||
-                     (event.type == EV_SYN && event.code == SYN_REPORT)) &&
-                    send_pointer_packet(control_fd, request_id, &pointer) != 0) {
-                    return -1;
-                }
+                i++;
             }
         }
         /* Busy evdev queues must not postpone a pending coalesced motion
          * packet indefinitely just because poll never times out. */
         if (pointer.pending && pointer_flush_timeout_ms(&pointer) == 0 &&
             send_pointer_packet(control_fd, request_id, &pointer) != 0) {
+            close_extra_input_devices(extras, extra_count);
             return -1;
+        }
+        for (i = 0; i < extra_count; i++) {
+            if (extras[i].is_pointer && extras[i].pointer.pending &&
+                pointer_flush_timeout_ms(&extras[i].pointer) == 0 &&
+                send_pointer_packet(control_fd, request_id, &extras[i].pointer) != 0) {
+                close_extra_input_devices(extras, extra_count);
+                return -1;
+            }
+        }
+        if (multi_enabled) {
+            uint64_t now_ns = 0;
+            if (monotonic_time_ns(&now_ns) == 0 && now_ns >= next_rescan_ns) {
+                scan_extra_input_devices(extras, &extra_count, primary_kbd_idx, primary_ptr_idx,
+                                         &rejected_mask);
+                next_rescan_ns = now_ns + INPUT_HOTPLUG_RESCAN_NS;
+            }
         }
     }
 }
@@ -1992,7 +2192,8 @@ static int serve_connection(int fd, const struct control_contract *contract,
                         fprintf(stderr, "rustos-dvm-agent: input selftest stream armed\n");
                         fflush(stderr);
                     }
-                    if (stream_input_devices(fd, keyboard_fd, pointer_fd, id, selftest) == 0) {
+                    if (stream_input_devices(fd, keyboard_fd, pointer_fd, keyboard_index,
+                                             pointer_index, id, selftest) == 0) {
                         errno = EIO;
                     }
                     stream_errno = errno;

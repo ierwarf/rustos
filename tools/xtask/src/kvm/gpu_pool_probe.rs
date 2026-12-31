@@ -38,6 +38,10 @@ const GPU_POOL_DVM_NODE: u32 = 1;
 /// Hypervisor names them.
 const GPU_POOL_DVM_RAM_ZONE: &str = "ram0";
 const GPU_POOL_DVM_POOL_ZONE: &str = "gpupool";
+/// Fixed DVM guest-physical base for the GPU pool when physical VFIO devices
+/// are attached: places NUMA node 1 at 4 GiB so `[2 GiB..4 GiB)` stays empty
+/// and never collides with 32-bit firmware IOMMU direct regions (IVMD/RMRR).
+const GPU_POOL_DVM_VFIO_FIXED_ADDR: u64 = 0x1_0000_0000;
 /// How the lane tells the DVM kernel where the window sits in RustOS physical
 /// address space (hex, `0x` prefixed) and how large it is. The DVM publishes
 /// its own `DvmGpuPoolDescriptor`; the host checks it against these values.
@@ -173,27 +177,35 @@ fn gpu_pool_rustos_pmem_arg(pool: &GpuPoolLayout, gpa: u64) -> Result<String> {
 /// DVM side: node 0 is its ordinary RAM and node 1 a memory zone backed by the
 /// same file with `shared=on`, so both VMMs map one set of host pages. With a
 /// pool the plain `--memory` size becomes 0 and the zones carry all RAM.
+/// When `pool_fixed_addr` is set (physical VFIO lanes), the pool zone is placed
+/// at that explicit guest-physical address above 4 GiB so low RAM ends at
+/// `ram_mib` and never collides with 32-bit firmware IOMMU direct regions.
 fn gpu_pool_dvm_memory_args(
     ram_shared: bool,
     pool: Option<&GpuPoolLayout>,
     ram_mib: u64,
     dvm_cpus: u32,
+    pool_fixed_addr: Option<u64>,
 ) -> Result<Vec<String>> {
     let ram_shared_option = if ram_shared { ",shared=on" } else { "" };
     let Some(pool) = pool else {
         return Ok(vec![
             "--memory".to_owned(),
-            format!("size={ram_mib}M{ram_shared_option}"),
+            format!("size={ram_mib}M{ram_shared_option},thp=on"),
         ]);
     };
     let last_cpu = dvm_cpus.saturating_sub(1);
+    let addr_option = match pool_fixed_addr {
+        Some(addr) => format!(",addr={addr:#x}"),
+        None => String::new(),
+    };
     Ok(vec![
         "--memory".to_owned(),
-        "size=0".to_owned(),
+        "size=0,thp=on".to_owned(),
         "--memory-zone".to_owned(),
         format!("id={GPU_POOL_DVM_RAM_ZONE},size={ram_mib}M{ram_shared_option}"),
         format!(
-            "id={GPU_POOL_DVM_POOL_ZONE},size={}M,file={},shared=on",
+            "id={GPU_POOL_DVM_POOL_ZONE},size={}M,file={},shared=on{addr_option}",
             pool.bytes / (1024 * 1024),
             ch_option_path(&pool.file)?
         ),
@@ -835,11 +847,11 @@ mod gpu_pool_probe_tests {
         // Without a pool the DVM keeps its single `--memory` argument.
         for mib in [1024, 2048, 4096] {
             for (shared, suffix) in [(false, ""), (true, ",shared=on")] {
-                assert_eq!(gpu_pool_dvm_memory_args(shared, None, mib, 2).unwrap(),
+                assert_eq!(gpu_pool_dvm_memory_args(shared, None, mib, 2, None).unwrap(),
                     ["--memory".to_owned(), format!("size={mib}M{suffix}")]);
             }
         }
-        let args = gpu_pool_dvm_memory_args(true, Some(&pool), 1024, 2).unwrap();
+        let args = gpu_pool_dvm_memory_args(true, Some(&pool), 1024, 2, None).unwrap();
         assert_eq!(
             args,
             [
@@ -853,7 +865,14 @@ mod gpu_pool_probe_tests {
                 "guest_numa_id=1,distances=[0@20],memory_zones=gpupool",
             ]
         );
-        assert!(gpu_pool_dvm_memory_args(false, Some(&pool), 1024, 2).unwrap()[3] == "id=ram0,size=1024M");
+        assert!(gpu_pool_dvm_memory_args(false, Some(&pool), 1024, 2, None).unwrap()[3] == "id=ram0,size=1024M");
+        let fixed_args =
+            gpu_pool_dvm_memory_args(false, Some(&pool), 2048, 4, Some(GPU_POOL_DVM_VFIO_FIXED_ADDR))
+                .unwrap();
+        assert_eq!(
+            fixed_args[4],
+            "id=gpupool,size=256M,file=/dev/shm/x/gpu-pool.pmem,shared=on,addr=0x100000000"
+        );
         assert_eq!(
             gpu_pool_dvm_cmdline(0x1_c000_0000, POOL),
             " rustos_gpu_pool_window=0x1c0000000,0x10000000"

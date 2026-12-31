@@ -104,6 +104,16 @@ pub fn software_schedule_interrupt_handler_addr() -> u64 {
     crate::lowlevel::interrupts::software_schedule_interrupt_handler_addr()
 }
 
+/// Whether `cpu` has already delivered its first LAPIC clockevent.
+/// Tickless idle waits for this once-per-boot milestone so SMP readiness
+/// proof observes every online CPU's initial clockevent before disarming.
+#[cfg(not(test))]
+pub(in crate::multitask) fn first_clockevent_recorded(cpu: usize) -> bool {
+    CPU_FIRST_CLOCKEVENT_RECORDED
+        .get(cpu)
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn current_cpu_index() -> usize {
     let logical_index = nucleus_core::util::lockdep::current_cpu_index();
     assert!(

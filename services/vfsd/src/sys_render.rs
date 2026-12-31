@@ -62,6 +62,13 @@ impl RenderIdentity {
     fn slot_name(&self) -> String {
         format!("{:04x}:{:02x}:{:02x}.{}", self.domain, self.bus, self.dev, self.func)
     }
+
+    /// Bus subsystem under `/sys/bus` matching the DVM's real render device:
+    /// virtio-gpu (`0x1af4`) reports `virtio`; physical PCI GPUs (e.g. AMD
+    /// `0x1002`) report `pci` so libdrm/Mesa select native `radeonsi`.
+    fn bus_name(&self) -> &'static str {
+        if self.vendor_id == 0x1af4 { "virtio" } else { "pci" }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,22 +93,50 @@ fn file(text: String) -> Option<SysNode> {
     Some(SysNode::File(text.into_bytes()))
 }
 
+/// Whether `slot` has the canonical lowercase PCI slot form `dddd:bb:dd.f`.
+fn is_pci_slot_component(slot: &str) -> bool {
+    let b = slot.as_bytes();
+    if b.len() != 12 || b[4] != b':' || b[7] != b':' || b[10] != b'.' {
+        return false;
+    }
+    let is_lower_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    b[0..4].iter().all(|&c| is_lower_hex(c))
+        && b[5..7].iter().all(|&c| is_lower_hex(c))
+        && b[8..10].iter().all(|&c| is_lower_hex(c))
+        && (b'0'..=b'7').contains(&b[11])
+}
+
 /// Whether `path` names a regular file of the render-node tree, independent of
 /// whether the worker is ready (existence then comes from [`lookup`]).
 pub fn is_file_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix(NODE_DIR) else {
-        return false;
-    };
-    matches!(
-        rest,
-        "/uevent"
-            | "/device/uevent"
-            | "/device/vendor"
-            | "/device/device"
-            | "/device/subsystem_vendor"
-            | "/device/subsystem_device"
-            | "/device/revision"
-    )
+    if let Some(rest) = path.strip_prefix(NODE_DIR) {
+        return matches!(
+            rest,
+            "/uevent"
+                | "/device/uevent"
+                | "/device/vendor"
+                | "/device/device"
+                | "/device/subsystem_vendor"
+                | "/device/subsystem_device"
+                | "/device/revision"
+        );
+    }
+    if let Some(rest) = path.strip_prefix("/sys/bus/pci/devices/") {
+        if let Some((slot, attr)) = rest.split_once('/') {
+            return is_pci_slot_component(slot)
+                && matches!(
+                    attr,
+                    "uevent"
+                        | "vendor"
+                        | "device"
+                        | "subsystem_vendor"
+                        | "subsystem_device"
+                        | "revision"
+                        | "class"
+                );
+        }
+    }
+    false
 }
 
 /// Looks `path` up in the render-node tree. With no identity only the empty
@@ -111,15 +146,62 @@ pub fn lookup(path: &str, identity: Option<&RenderIdentity>) -> Option<SysNode> 
     match path {
         "/sys/dev" => return dir(&[("char", Dir)]),
         "/sys/bus" => {
-            return if identity.is_some() { dir(&[("virtio", Dir)]) } else { dir(&[]) };
+            return match identity {
+                Some(id) => dir(&[(id.bus_name(), Dir)]),
+                None => dir(&[]),
+            };
         }
-        "/sys/bus/virtio" if identity.is_some() => return dir(&[]),
+        "/sys/bus/virtio" if identity.is_some_and(|id| id.bus_name() == "virtio") => {
+            return dir(&[]);
+        }
+        "/sys/bus/pci" if identity.is_some_and(|id| id.bus_name() == "pci") => {
+            return dir(&[("devices", Dir)]);
+        }
+        "/sys/bus/pci/devices" if identity.is_some_and(|id| id.bus_name() == "pci") => {
+            let slot = identity?.slot_name();
+            return Some(SysNode::Dir(alloc::vec![(slot, Dir)]));
+        }
         "/sys/dev/char" => {
             return if identity.is_some() { dir(&[("226:128", Dir)]) } else { dir(&[]) };
         }
         _ => {}
     }
     let identity = identity?;
+    if identity.bus_name() == "pci" {
+        if let Some(rest) = path.strip_prefix("/sys/bus/pci/devices/") {
+            let slot = identity.slot_name();
+            let after_slot = rest.strip_prefix(slot.as_str())?;
+            return match after_slot {
+                "" => dir(&[
+                    ("drm", Dir),
+                    ("uevent", File),
+                    ("vendor", File),
+                    ("device", File),
+                    ("subsystem_vendor", File),
+                    ("subsystem_device", File),
+                    ("revision", File),
+                    ("class", File),
+                ]),
+                "/drm" => dir(&[("renderD128", Dir)]),
+                "/drm/renderD128" => dir(&[]),
+                "/uevent" => file(format!(
+                    "PCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={}\n",
+                    identity.vendor_id,
+                    identity.device_id,
+                    identity.subvendor_id,
+                    identity.subdevice_id,
+                    slot
+                )),
+                "/vendor" => file(format!("{:#06x}\n", identity.vendor_id)),
+                "/device" => file(format!("{:#06x}\n", identity.device_id)),
+                "/subsystem_vendor" => file(format!("{:#06x}\n", identity.subvendor_id)),
+                "/subsystem_device" => file(format!("{:#06x}\n", identity.subdevice_id)),
+                "/revision" => file(format!("{:#04x}\n", identity.revision)),
+                "/class" => file(String::from("0x030000\n")),
+                _ => None,
+            };
+        }
+    }
     let rest = path.strip_prefix(NODE_DIR)?;
     match rest {
         "" => dir(&[("uevent", File), ("device", Dir)]),
@@ -136,7 +218,7 @@ pub fn lookup(path: &str, identity: Option<&RenderIdentity>) -> Option<SysNode> 
         ]),
         "/device/drm" => dir(&[("renderD128", Dir)]),
         "/device/drm/renderD128" => dir(&[]),
-        "/device/subsystem" => Some(SysNode::Symlink(String::from("/sys/bus/virtio"))),
+        "/device/subsystem" => Some(SysNode::Symlink(format!("/sys/bus/{}", identity.bus_name()))),
         "/device/uevent" => file(format!(
             "PCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={}\n",
             identity.vendor_id,
@@ -243,6 +325,60 @@ mod tests {
         assert_eq!(lookup("/sys/dev/char/226:128", None), None);
         assert_eq!(lookup("/sys/dev/char/226:128/device/vendor", None), None);
         assert_eq!(lookup("/sys/bus/virtio", None), None);
+        assert_eq!(lookup("/sys/bus/pci", None), None);
         assert_eq!(lookup("/sys/dev/char/226:129", Some(&identity())), None);
+    }
+
+    #[test]
+    fn physical_amd_gpu_identity_reports_pci_bus() {
+        let amd = RenderIdentity {
+            vendor_id: 0x1002,
+            device_id: 0x1900,
+            subvendor_id: 0x1043,
+            subdevice_id: 0x1d4d,
+            domain: 0,
+            bus: 0,
+            dev: 8,
+            func: 0,
+            revision: 0x05,
+        };
+        assert_eq!(
+            lookup("/sys/bus", Some(&amd)),
+            Some(SysNode::Dir(alloc::vec![(String::from("pci"), SysKind::Dir)]))
+        );
+        assert_eq!(
+            lookup("/sys/bus/pci", Some(&amd)),
+            Some(SysNode::Dir(alloc::vec![(String::from("devices"), SysKind::Dir)]))
+        );
+        assert_eq!(
+            lookup("/sys/bus/pci/devices", Some(&amd)),
+            Some(SysNode::Dir(alloc::vec![(String::from("0000:00:08.0"), SysKind::Dir)]))
+        );
+        assert_eq!(
+            lookup("/sys/bus/pci/devices/0000:00:08.0/vendor", Some(&amd)),
+            Some(SysNode::File(b"0x1002\n".to_vec()))
+        );
+        assert_eq!(
+            lookup("/sys/bus/pci/devices/0000:00:08.0/device", Some(&amd)),
+            Some(SysNode::File(b"0x1900\n".to_vec()))
+        );
+        assert_eq!(
+            lookup("/sys/bus/pci/devices/0000:00:08.0/class", Some(&amd)),
+            Some(SysNode::File(b"0x030000\n".to_vec()))
+        );
+        assert!(is_file_path("/sys/bus/pci/devices/0000:00:08.0/vendor"));
+        assert!(is_file_path("/sys/bus/pci/devices/0000:00:08.0/class"));
+        assert!(!is_file_path("/sys/bus/pci/devices/0000:00:08.0/drm"));
+        assert_eq!(lookup("/sys/bus/virtio", Some(&amd)), None);
+        assert_eq!(
+            lookup("/sys/dev/char/226:128/device/subsystem", Some(&amd)),
+            Some(SysNode::Symlink(String::from("/sys/bus/pci")))
+        );
+        assert_eq!(
+            lookup("/sys/dev/char/226:128/device/uevent", Some(&amd)),
+            Some(SysNode::File(
+                b"PCI_ID=1002:1900\nPCI_SUBSYS_ID=1043:1D4D\nPCI_SLOT_NAME=0000:00:08.0\n".to_vec()
+            ))
+        );
     }
 }

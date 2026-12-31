@@ -1,0 +1,393 @@
+--- a/vmm/src/vm_config.rs	2026-12-30 23:30:27.772266614 +0900
++++ b/vmm/src/vm_config.rs	2026-12-30 23:30:28.864599629 +0900
+@@ -273,6 +273,8 @@
+     pub reserve: Option<bool>,
+     #[serde(default)]
+     pub mergeable: bool,
++    #[serde(default)]
++    pub addr: Option<u64>,
+ }
+ 
+ impl ApplyLandlock for MemoryZoneConfig {
+--- a/vmm/src/config.rs	2026-12-30 23:30:27.772872212 +0900
++++ b/vmm/src/config.rs	2026-12-30 23:30:28.865856951 +0900
+@@ -1222,7 +1222,7 @@
+         host_numa_node=<node_id>,\
+         id=<zone_identifier>,hotplug_size=<hotpluggable_memory_size>,\
+         hotplugged_size=<hotplugged_memory_size>,\
+-        prefault=on|off,reserve=on|off\"";
++        prefault=on|off,reserve=on|off,addr=<guest_physical_address>\"";
+ }
+ 
+ impl MemoryConfig {
+@@ -1319,7 +1319,8 @@
+                     .add("hotplugged_size")
+                     .add("prefault")
+                     .add("reserve")
+-                    .add("mergeable");
++                    .add("mergeable")
++                    .add("addr");
+                 parser.parse(memory_zone).map_err(Error::ParseMemoryZone)?;
+ 
+                 let id = parser.get("id").ok_or(Error::ParseMemoryZoneIdMissing)?;
+@@ -1369,6 +1370,25 @@
+                     .map_err(Error::ParseMemoryZone)?
+                     .unwrap_or(Toggle(mergeable))
+                     .0;
++                let addr = match parser.get("addr") {
++                    Some(raw) => {
++                        let parsed = if let Some(hex) =
++                            raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
++                        {
++                            u64::from_str_radix(hex, 16)
++                        } else {
++                            raw.parse::<u64>()
++                        }
++                        .map_err(|_| {
++                            Error::ParseMemoryZone(OptionParserError::Conversion(
++                                "addr".to_string(),
++                                raw,
++                            ))
++                        })?;
++                        Some(parsed)
++                    }
++                    None => None,
++                };
+ 
+                 zones.push(MemoryZoneConfig {
+                     id,
+@@ -1383,6 +1403,7 @@
+                     prefault,
+                     reserve,
+                     mergeable,
++                    addr,
+                 });
+             }
+             Some(zones)
+--- a/vmm/src/memory_manager.rs	2026-11-20 07:50:31.000000000 +0900
++++ b/vmm/src/memory_manager.rs	2026-12-30 23:30:28.866748276 +0900
+@@ -790,138 +790,208 @@
+         slot_allocator: &Arc<MemorySlotAllocator>,
+         log_dirty: bool,
+     ) -> Result<(Vec<Arc<GuestRegion>>, MemoryZones), Error> {
+-        let mut zone_iter = zones.iter();
++        if zones.is_empty() {
++            return Err(Error::MissingMemoryZones);
++        }
++        let (fixed_zones, seq_zones): (Vec<&MemoryZoneConfig>, Vec<&MemoryZoneConfig>) =
++            zones.iter().partition(|z| z.addr.is_some());
+         let mut mem_regions = Vec::new();
+-        let mut zone = zone_iter.next().ok_or(Error::MissingMemoryZones)?;
+-        let mut zone_align_size = memory_zone_get_align_size(zone)?;
+-        let mut zone_offset = 0u64;
+         let mut memory_zones = HashMap::new();
+ 
+-        if !is_aligned(zone.size, zone_align_size) {
+-            return Err(Error::MisalignedMemorySize);
+-        }
++        if let Some((&first_zone, rest_zones)) = seq_zones.split_first() {
++            let mut zone_iter = rest_zones.iter().copied();
++            let mut zone = first_zone;
++            let mut zone_align_size = memory_zone_get_align_size(zone)?;
++            let mut zone_offset = 0u64;
+ 
+-        // Add zone id to the list of memory zones.
+-        memory_zones.insert(
+-            zone.id.clone(),
+-            MemoryZone::new(zone.shared, zone.hugepages, zone_align_size, zone.mergeable),
+-        );
++            if !is_aligned(zone.size, zone_align_size) {
++                return Err(Error::MisalignedMemorySize);
++            }
+ 
+-        for ram_region in ram_regions.iter() {
+-            let mut ram_region_offset = 0;
+-            let mut exit = false;
+-
+-            loop {
+-                let mut ram_region_consumed = false;
+-                let mut pull_next_zone = false;
+-
+-                let ram_region_available_size =
+-                    align_down(ram_region.1 as u64 - ram_region_offset, zone_align_size);
+-                if ram_region_available_size == 0 {
+-                    break;
+-                }
+-                let zone_sub_size = zone.size - zone_offset;
++            // Add zone id to the list of memory zones.
++            memory_zones.insert(
++                zone.id.clone(),
++                MemoryZone::new(zone.shared, zone.hugepages, zone_align_size, zone.mergeable),
++            );
+ 
+-                let file_offset = zone_offset;
+-                let region_start = ram_region
+-                    .0
+-                    .checked_add(ram_region_offset)
+-                    .ok_or(Error::GuestAddressOverFlow)?;
+-                let region_size = if zone_sub_size <= ram_region_available_size {
+-                    if zone_sub_size == ram_region_available_size {
+-                        ram_region_consumed = true;
++            for ram_region in ram_regions.iter() {
++                let mut ram_region_offset = 0;
++                let mut exit = false;
++
++                loop {
++                    let mut ram_region_consumed = false;
++                    let mut pull_next_zone = false;
++
++                    let ram_region_available_size =
++                        align_down(ram_region.1 as u64 - ram_region_offset, zone_align_size);
++                    if ram_region_available_size == 0 {
++                        break;
+                     }
++                    let zone_sub_size = zone.size - zone_offset;
+ 
+-                    ram_region_offset += zone_sub_size;
+-                    pull_next_zone = true;
+-
+-                    zone_sub_size
+-                } else {
+-                    zone_offset += ram_region_available_size;
+-                    ram_region_consumed = true;
++                    let file_offset = zone_offset;
++                    let region_start = ram_region
++                        .0
++                        .checked_add(ram_region_offset)
++                        .ok_or(Error::GuestAddressOverFlow)?;
++                    let region_size = if zone_sub_size <= ram_region_available_size {
++                        if zone_sub_size == ram_region_available_size {
++                            ram_region_consumed = true;
++                        }
+ 
+-                    ram_region_available_size
+-                };
++                        ram_region_offset += zone_sub_size;
++                        pull_next_zone = true;
+ 
+-                info!(
+-                    "create ram region for zone {}, region_start: {:#x}, region_size: {:#x}",
+-                    zone.id,
+-                    region_start.raw_value(),
+-                    region_size
+-                );
+-                let region = MemoryManager::create_ram_region(
+-                    &zone.file,
+-                    file_offset,
+-                    region_start,
+-                    region_size as usize,
+-                    zone.reserve.unwrap_or(zone.hugepages),
+-                    zone.shared,
+-                    zone.hugepages,
+-                    zone.hugepage_size,
+-                    zone.host_numa_node,
+-                    None,
+-                    thp,
+-                    Arc::clone(vm),
+-                    Arc::clone(slot_allocator),
+-                    zone.mergeable,
+-                    log_dirty,
+-                    hypervisor::MemoryVisibility::Private,
+-                )?;
+-
+-                // Add region to the list of regions associated with the
+-                // current memory zone.
+-                if let Some(memory_zone) = memory_zones.get_mut(&zone.id) {
+-                    memory_zone.regions.push(Arc::clone(&region));
+-                }
+-
+-                mem_regions.push(region);
+-
+-                if pull_next_zone {
+-                    // Get the next zone and reset the offset.
+-                    zone_offset = 0;
+-                    if let Some(z) = zone_iter.next() {
+-                        zone = z;
++                        zone_sub_size
+                     } else {
+-                        exit = true;
+-                        break;
+-                    }
+-                    zone_align_size = memory_zone_get_align_size(zone)?;
+-                    if !is_aligned(zone.size, zone_align_size) {
+-                        return Err(Error::MisalignedMemorySize);
++                        zone_offset += ram_region_available_size;
++                        ram_region_consumed = true;
++
++                        ram_region_available_size
++                    };
++
++                    info!(
++                        "create ram region for zone {}, region_start: {:#x}, region_size: {:#x}",
++                        zone.id,
++                        region_start.raw_value(),
++                        region_size
++                    );
++                    let region = MemoryManager::create_ram_region(
++                        &zone.file,
++                        file_offset,
++                        region_start,
++                        region_size as usize,
++                        zone.reserve.unwrap_or(zone.hugepages),
++                        zone.shared,
++                        zone.hugepages,
++                        zone.hugepage_size,
++                        zone.host_numa_node,
++                        None,
++                        thp,
++                        Arc::clone(vm),
++                        Arc::clone(slot_allocator),
++                        zone.mergeable,
++                        log_dirty,
++                        hypervisor::MemoryVisibility::Private,
++                    )?;
++
++                    // Add region to the list of regions associated with the
++                    // current memory zone.
++                    if let Some(memory_zone) = memory_zones.get_mut(&zone.id) {
++                        memory_zone.regions.push(Arc::clone(&region));
+                     }
+ 
+-                    // Check if zone id already exist. In case it does, throw
+-                    // an error as we need unique identifiers. Otherwise, add
+-                    // the new zone id to the list of memory zones.
+-                    if memory_zones.contains_key(&zone.id) {
+-                        error!(
+-                            "Memory zone identifier '{}' found more than once. \
+-                            It must be unique",
+-                            zone.id,
++                    mem_regions.push(region);
++
++                    if pull_next_zone {
++                        // Get the next zone and reset the offset.
++                        zone_offset = 0;
++                        if let Some(z) = zone_iter.next() {
++                            zone = z;
++                        } else {
++                            exit = true;
++                            break;
++                        }
++                        zone_align_size = memory_zone_get_align_size(zone)?;
++                        if !is_aligned(zone.size, zone_align_size) {
++                            return Err(Error::MisalignedMemorySize);
++                        }
++
++                        // Check if zone id already exist. In case it does, throw
++                        // an error as we need unique identifiers. Otherwise, add
++                        // the new zone id to the list of memory zones.
++                        if memory_zones.contains_key(&zone.id) {
++                            error!(
++                                "Memory zone identifier '{}' found more than once. \
++                                It must be unique",
++                                zone.id,
++                            );
++                            return Err(Error::DuplicateZoneId);
++                        }
++                        memory_zones.insert(
++                            zone.id.clone(),
++                            MemoryZone::new(
++                                zone.shared,
++                                zone.hugepages,
++                                zone_align_size,
++                                zone.mergeable,
++                            ),
+                         );
+-                        return Err(Error::DuplicateZoneId);
+                     }
+-                    memory_zones.insert(
+-                        zone.id.clone(),
+-                        MemoryZone::new(
+-                            zone.shared,
+-                            zone.hugepages,
+-                            zone_align_size,
+-                            zone.mergeable,
+-                        ),
+-                    );
++
++                    if ram_region_consumed {
++                        break;
++                    }
+                 }
+ 
+-                if ram_region_consumed {
++                if exit {
+                     break;
+                 }
+             }
++        }
+ 
+-            if exit {
+-                break;
++        for zone in fixed_zones {
++            let base_addr = zone.addr.expect("partitioned fixed zone");
++            let zone_align_size = memory_zone_get_align_size(zone)?;
++            if !is_aligned(zone.size, zone_align_size) || !is_aligned(base_addr, zone_align_size) {
++                return Err(Error::MisalignedMemorySize);
++            }
++            let end_addr = base_addr
++                .checked_add(zone.size)
++                .ok_or(Error::GuestAddressOverFlow)?;
++            let in_ram_region = ram_regions.iter().any(|(start, len)| {
++                let r_start = start.raw_value();
++                let r_end = r_start.saturating_add(*len as u64);
++                base_addr >= r_start && end_addr <= r_end
++            });
++            if !in_ram_region {
++                error!(
++                    "Fixed memory zone '{}' [{:#x}..{:#x}) lies outside arch RAM ranges",
++                    zone.id, base_addr, end_addr
++                );
++                return Err(Error::InvalidMemoryParameters);
++            }
++            if memory_zones.contains_key(&zone.id) {
++                error!(
++                    "Memory zone identifier '{}' found more than once. \
++                    It must be unique",
++                    zone.id,
++                );
++                return Err(Error::DuplicateZoneId);
++            }
++            memory_zones.insert(
++                zone.id.clone(),
++                MemoryZone::new(zone.shared, zone.hugepages, zone_align_size, zone.mergeable),
++            );
++            info!(
++                "create fixed ram region for zone {}, region_start: {:#x}, region_size: {:#x}",
++                zone.id, base_addr, zone.size
++            );
++            let region = MemoryManager::create_ram_region(
++                &zone.file,
++                0,
++                GuestAddress(base_addr),
++                zone.size as usize,
++                zone.reserve.unwrap_or(zone.hugepages),
++                zone.shared,
++                zone.hugepages,
++                zone.hugepage_size,
++                zone.host_numa_node,
++                None,
++                thp,
++                Arc::clone(vm),
++                Arc::clone(slot_allocator),
++                zone.mergeable,
++                log_dirty,
++                hypervisor::MemoryVisibility::Private,
++            )?;
++            if let Some(memory_zone) = memory_zones.get_mut(&zone.id) {
++                memory_zone.regions.push(Arc::clone(&region));
+             }
++            mem_regions.push(region);
+         }
+ 
++        mem_regions.sort_by_key(|r| r.start_addr());
+         Ok((mem_regions, memory_zones))
+     }
+ 
+@@ -2123,6 +2193,7 @@
+                 prefault: config.prefault,
+                 reserve: config.reserve,
+                 mergeable: config.mergeable,
++                addr: None,
+             }];
+ 
+             Ok((config.size, zones, allow_mem_hotplug))

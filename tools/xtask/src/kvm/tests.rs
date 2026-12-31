@@ -21,7 +21,7 @@ mod tests {
         append_dvm_writable_virtual_storage, dvm_storage_capacity_sectors,
         dvm_storage_header_geometry_matches,
         append_physical_gpu, append_physical_usb, causal_tail, claim_physical_gpu_launch_in,
-        dvm_shmem_backing_dir,
+        dvm_platform_arg, dvm_shmem_backing_dir,
         dvm_block_header_matches_ready_generation, dvm_display_failure, dvm_display_provider_ready,
         dvm_display_relay_meets_fps, dvm_display_relay_ready, dvm_gpu_compositor_ready,
         dvm_gpu_device, dvm_physical_frames_ready, dvm_pointer_device,
@@ -1317,9 +1317,38 @@ uiserver: slow loop iter_ms=51 wayland_ms=0 present_ms=51 console_windows=1 wayl
             args,
             [
                 "--device",
-                "path=/sys/bus/pci/devices/0000:65:00.0,iommu=off,id=vfio-gpu",
+                "path=/sys/bus/pci/devices/0000:65:00.0,iommu=off,id=vfio-gpu,pci_device_id=8",
             ]
         );
+    }
+
+    #[test]
+    fn dvm_platform_arg_configures_iommufd_and_vfct_acpi_table() {
+        assert_eq!(dvm_platform_arg(false, None).unwrap(), None);
+        assert_eq!(
+            dvm_platform_arg(true, None).unwrap().as_deref(),
+            Some("iommufd=on,vfio_p2p_dma=off")
+        );
+        assert_eq!(
+            dvm_platform_arg(true, Some(Path::new("/run/rustos/amd-vfct.bin")))
+                .unwrap()
+                .as_deref(),
+            Some("iommufd=on,vfio_p2p_dma=off,acpi_table=/run/rustos/amd-vfct.bin")
+        );
+    }
+
+    #[test]
+    fn boot_params_screen_info_extracts_efi_gop_geometry() {
+        let mut buf = [0u8; 0x20];
+        buf[0x0f] = 0x70; // VIDEO_TYPE_EFI
+        buf[0x12..0x14].copy_from_slice(&2880u16.to_le_bytes());
+        buf[0x14..0x16].copy_from_slice(&1800u16.to_le_bytes());
+        assert_eq!(
+            DisplayGeometry::parse_boot_params_screen_info(&buf),
+            Some((2880, 1800))
+        );
+        buf[0x0f] = 0x10; // VIDEO_TYPE_MDA (not linear framebuffer)
+        assert_eq!(DisplayGeometry::parse_boot_params_screen_info(&buf), None);
     }
 
     #[test]

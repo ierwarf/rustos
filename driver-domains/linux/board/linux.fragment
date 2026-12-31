@@ -18,6 +18,7 @@ CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_FW_LOADER=y
 CONFIG_FW_CFG_SYSFS=y
+CONFIG_ACPI_TABLE_UPGRADE=y
 CONFIG_CRYPTO_HMAC=y
 CONFIG_CRYPTO_SHA256=y
 CONFIG_CRYPTO_USER_API=y
@@ -105,42 +106,80 @@ CONFIG_SATA_AHCI=m
 CONFIG_BLK_DEV_NVME=m
 CONFIG_USB=y
 CONFIG_USB_XHCI_HCD=m
+CONFIG_USB_XHCI_PCI=m
 CONFIG_USB_STORAGE=m
-# A physical USB keyboard or pointer behind an assigned xHCI controller must
-# reach the evdev stream. Keep the HID stack built in and minimal: the generic
-# driver covers keyboards and pointers, so the vendor families that default on
-# while CONFIG_EXPERT is unset stay disabled.
+CONFIG_USB_UAS=m
+# Physical USB keyboards, pointers, and vendor HID devices (e.g. ASUS ITE 8910,
+# Logitech Unifying/Bolt, Apple, Microsoft, Cherry, multitouch) behind assigned
+# xHCI controllers reach the DVM agent's evdev stream. Keep core HID built in
+# and vendor-specific HID extensions modular and signed.
 CONFIG_HID=y
 CONFIG_HID_GENERIC=y
 CONFIG_USB_HID=y
+CONFIG_HID_MULTITOUCH=y
+CONFIG_HID_ASUS=m
+CONFIG_HID_ITE=m
+CONFIG_HID_LOGITECH=m
+CONFIG_HID_LOGITECH_DJ=m
+CONFIG_HID_LOGITECH_HIDPP=m
+CONFIG_HID_APPLE=m
+CONFIG_HID_MICROSOFT=m
+CONFIG_HID_CHERRY=m
 # CONFIG_HID_A4TECH is not set
-# CONFIG_HID_APPLE is not set
 # CONFIG_HID_BELKIN is not set
-# CONFIG_HID_CHERRY is not set
 # CONFIG_HID_CHICONY is not set
 # CONFIG_HID_CYPRESS is not set
 # CONFIG_HID_EZKEY is not set
-# CONFIG_HID_ITE is not set
 # CONFIG_HID_KENSINGTON is not set
-# CONFIG_HID_LOGITECH is not set
-# CONFIG_HID_MICROSOFT is not set
 # CONFIG_HID_MONTEREY is not set
 # CONFIG_HID_REDRAGON is not set
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
 
+# Bare-metal real-PC networking (Zephyrus G14 MT7925 Wi-Fi 7, Intel AX/BE Wi-Fi,
+# Realtek rtw89 Wi-Fi, wired Realtek/Intel Ethernet, and USB-C Ethernet/tether).
+# Every physical NIC driver stays modular and RSA-SHA256 signed so the DVM
+# loads only the exact modalias closure matching assigned PCI/USB hardware.
+CONFIG_RFKILL=m
+CONFIG_WIRELESS=y
+CONFIG_CFG80211=m
+CONFIG_MAC80211=m
+CONFIG_CRYPTO_ARC4=m
+CONFIG_CRYPTO_CMAC=m
+CONFIG_CRYPTO_CCM=m
+CONFIG_CRYPTO_GCM=m
+CONFIG_CRYPTO_MICHAEL_MIC=m
+CONFIG_WLAN=y
+CONFIG_WLAN_VENDOR_MEDIATEK=y
+CONFIG_MT76_CORE=m
+CONFIG_MT7921E=m
+CONFIG_MT7925E=m
+CONFIG_WLAN_VENDOR_INTEL=y
+CONFIG_IWLWIFI=m
+CONFIG_IWLMVM=m
+CONFIG_WLAN_VENDOR_REALTEK=y
+CONFIG_RTW89=m
+CONFIG_RTW89_8852BE=m
+CONFIG_RTW89_8852CE=m
+CONFIG_RTW89_8922AE=m
+CONFIG_ETHERNET=y
+CONFIG_NET_VENDOR_REALTEK=y
+CONFIG_R8169=m
+CONFIG_NET_VENDOR_INTEL=y
+CONFIG_E1000E=m
+CONFIG_IGB=m
+CONFIG_IGC=m
+CONFIG_USB_NET_DRIVERS=y
+CONFIG_USB_USBNET=m
+CONFIG_USB_RTL8152=m
+CONFIG_USB_NET_AX88179_178A=m
+CONFIG_USB_NET_CDCETHER=m
+CONFIG_USB_NET_RNDIS_HOST=m
+
 # This image is a sealed driver-domain appliance, not a general-purpose Linux
-# distribution. Keep only the virtio and assigned-device paths above. These
-# broad arch-defconfig families otherwise compile hundreds of unrelated
-# drivers into ring 3, enlarge the initramfs, and expose dormant guest ABIs.
-# CONFIG_WIRELESS is not set
-# CONFIG_CFG80211 is not set
-# CONFIG_MAC80211 is not set
-# CONFIG_RFKILL is not set
-# CONFIG_WLAN is not set
+# distribution. Keep unrelated legacy/host-only families disabled.
 # CONFIG_PCCARD is not set
 # CONFIG_MD is not set
-# CONFIG_ETHERNET is not set
 # CONFIG_SOUND is not set
 # CONFIG_MEDIA_SUPPORT is not set
 # CONFIG_I2C_HID is not set

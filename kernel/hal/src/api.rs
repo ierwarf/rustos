@@ -57,7 +57,10 @@ pub mod arch {
     }
 
     pub mod timer {
-        pub use crate::arch::timer::{QUANTUM_NANOS, arm_next_edge, init_current_cpu, request_local_device_wake_edge};
+        pub use crate::arch::timer::{
+            QUANTUM_NANOS, arm_next_edge, enter_tickless_idle, exit_tickless_idle,
+            init_current_cpu, request_local_device_wake_edge,
+        };
     }
 
     pub mod tls {

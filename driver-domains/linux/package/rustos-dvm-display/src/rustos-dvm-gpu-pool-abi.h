@@ -127,6 +127,7 @@ struct rustos_gpu_share_stats {
 #define RUSTOS_GPU_RPC_FLAG_CTX_RINGS (1U << 4)
 #define RUSTOS_GPU_RPC_OP_CTX_RING_ATTACH 19U
 #define RUSTOS_GPU_RPC_OP_CTX_RING_DETACH 20U
+#define RUSTOS_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE 21U
 
 #define RUSTOS_GPU_RPC_CTX_RINGS_OFFSET 0x03100000ULL
 #define RUSTOS_GPU_RPC_CTX_RING_COUNT 64U
@@ -161,28 +162,79 @@ struct rustos_gpu_share_stats {
 #define RUSTOS_DRM_AMDGPU_GEM_CREATE 0x00U
 #define RUSTOS_DRM_AMDGPU_GEM_MMAP 0x01U
 #define RUSTOS_DRM_AMDGPU_CTX 0x02U
+#define RUSTOS_DRM_AMDGPU_BO_LIST 0x03U
 #define RUSTOS_DRM_AMDGPU_CS 0x04U
 #define RUSTOS_DRM_AMDGPU_INFO 0x05U
+#define RUSTOS_DRM_AMDGPU_GEM_METADATA 0x06U
+#define RUSTOS_DRM_AMDGPU_GEM_WAIT_IDLE 0x07U
 #define RUSTOS_DRM_AMDGPU_GEM_VA 0x08U
 #define RUSTOS_DRM_AMDGPU_WAIT_CS 0x09U
+#define RUSTOS_DRM_AMDGPU_GEM_OP 0x10U
+#define RUSTOS_DRM_AMDGPU_WAIT_FENCES 0x12U
+#define RUSTOS_DRM_AMDGPU_VM 0x13U
+#define RUSTOS_DRM_AMDGPU_FENCE_TO_HANDLE 0x14U
 
 #define RUSTOS_DRM_SYNCOBJ_CREATE 0xbfU
 #define RUSTOS_DRM_SYNCOBJ_DESTROY 0xc0U
 #define RUSTOS_DRM_SYNCOBJ_HANDLE_TO_FD 0xc1U
 #define RUSTOS_DRM_SYNCOBJ_FD_TO_HANDLE 0xc2U
+#define RUSTOS_DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE (1U << 0)
 #define RUSTOS_DRM_SYNCOBJ_WAIT 0xc3U
 #define RUSTOS_DRM_SYNCOBJ_RESET 0xc4U
 #define RUSTOS_DRM_SYNCOBJ_SIGNAL 0xc5U
+#define RUSTOS_DRM_SYNCOBJ_TRANSFER 0xccU
 
-#define RUSTOS_AMDGPU_INFO_ACCEL_WORKING 0x03U
-#define RUSTOS_AMDGPU_INFO_HW_IP_INFO 0x06U
+#define RUSTOS_AMDGPU_INFO_ACCEL_WORKING 0x00U
+#define RUSTOS_AMDGPU_INFO_HW_IP_INFO 0x02U
+#define RUSTOS_AMDGPU_INFO_HW_IP_COUNT 0x03U
+#define RUSTOS_AMDGPU_INFO_TIMESTAMP 0x05U
 #define RUSTOS_AMDGPU_INFO_FW_VERSION 0x0eU
+#define RUSTOS_AMDGPU_INFO_NUM_BYTES_MOVED 0x0fU
+#define RUSTOS_AMDGPU_INFO_VRAM_USAGE 0x10U
+#define RUSTOS_AMDGPU_INFO_GTT_USAGE 0x11U
+#define RUSTOS_AMDGPU_INFO_GDS_CONFIG 0x13U
+#define RUSTOS_AMDGPU_INFO_VRAM_GTT 0x14U
+#define RUSTOS_AMDGPU_INFO_READ_MMR_REG 0x15U
 #define RUSTOS_AMDGPU_INFO_DEV_INFO 0x16U
+#define RUSTOS_AMDGPU_INFO_VIS_VRAM_USAGE 0x17U
+#define RUSTOS_AMDGPU_INFO_NUM_EVICTIONS 0x18U
 #define RUSTOS_AMDGPU_INFO_MEMORY 0x19U
+#define RUSTOS_AMDGPU_INFO_SENSOR 0x1dU
+#define RUSTOS_AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS 0x1eU
+#define RUSTOS_AMDGPU_INFO_VRAM_LOST_COUNTER 0x1fU
+#define RUSTOS_AMDGPU_INFO_VIDEO_CAPS 0x21U
+#define RUSTOS_AMDGPU_INFO_MAX_IBS 0x22U
+#define RUSTOS_AMDGPU_INFO_GPUVM_FAULT 0x23U
+#define RUSTOS_AMDGPU_INFO_UQ_FW_AREAS 0x24U
+
+#define RUSTOS_AMDGPU_CHUNK_ID_IB 0x01U
+#define RUSTOS_AMDGPU_CHUNK_ID_FENCE 0x02U
+#define RUSTOS_AMDGPU_CHUNK_ID_DEPENDENCIES 0x03U
+#define RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_IN 0x04U
+#define RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_OUT 0x05U
+#define RUSTOS_AMDGPU_CHUNK_ID_BO_HANDLES 0x06U
+#define RUSTOS_AMDGPU_CHUNK_ID_SCHEDULED_DEPENDENCIES 0x07U
+#define RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT 0x08U
+#define RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL 0x09U
+#define RUSTOS_AMDGPU_CHUNK_ID_CP_GFX_SHADOW 0x0aU
+
+#define RUSTOS_AMDGPU_BO_LIST_OP_CREATE 0U
+#define RUSTOS_AMDGPU_BO_LIST_OP_DESTROY 1U
+#define RUSTOS_AMDGPU_BO_LIST_OP_UPDATE 2U
+#define RUSTOS_AMDGPU_GEM_OP_GET_GEM_CREATE_INFO 0U
+#define RUSTOS_AMDGPU_GEM_OP_SET_PLACEMENT 1U
+#define RUSTOS_AMDGPU_VA_OP_CLEAR 3U
+#define RUSTOS_AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ 0U
 
 #define RUSTOS_GPU_POOL_MAX_SYNCOBJ_WAIT_HANDLES 12U
 #define RUSTOS_GPU_POOL_MAX_SYNCOBJ_ARRAY_HANDLES 16U
 #define RUSTOS_GPU_POOL_MAX_INLINE_INFO_BYTES 96U
+#define RUSTOS_GPU_POOL_MAX_INFO_BYTES 4096U
+#define RUSTOS_GPU_POOL_MAX_MMR_COUNT 32U
+#define RUSTOS_GPU_POOL_MAX_CS_CHUNKS 32U
+#define RUSTOS_GPU_POOL_MAX_CS_BYTES (256U * 1024U)
+#define RUSTOS_GPU_POOL_MAX_BO_LIST_ENTRIES 4096U
+#define RUSTOS_GPU_POOL_MAX_WAIT_FENCES 64U
 
 #define RUSTOS_AMDGPU_GEM_DOMAIN_CPU 0x1ULL
 #define RUSTOS_AMDGPU_GEM_DOMAIN_GTT 0x2ULL
@@ -290,6 +342,14 @@ struct rustos_syncobj_destroy {
 	__u32 pad;
 };
 
+/* struct drm_syncobj_handle (Linux 6.12 uapi): 16 bytes. */
+struct rustos_syncobj_handle {
+	__u32 handle;
+	__u32 flags;
+	__s32 fd;
+	__u32 pad;
+};
+
 /* struct drm_syncobj_wait: 40 bytes. */
 struct rustos_syncobj_wait {
 	__u64 handles;
@@ -305,6 +365,98 @@ struct rustos_syncobj_wait {
 struct rustos_syncobj_array {
 	__u64 handles;
 	__u32 count_handles;
+	__u32 pad;
+};
+
+/* struct drm_syncobj_transfer: 32 bytes. */
+struct rustos_syncobj_transfer {
+	__u32 src_handle;
+	__u32 dst_handle;
+	__u64 src_point;
+	__u64 dst_point;
+	__u32 flags;
+	__u32 pad;
+};
+
+/* struct drm_amdgpu_bo_list_in / union drm_amdgpu_bo_list: 24 bytes. */
+struct rustos_amdgpu_bo_list_in {
+	__u32 operation;
+	__u32 list_handle;
+	__u32 bo_number;
+	__u32 bo_info_size;
+	__u64 bo_info_ptr;
+};
+
+/* struct drm_amdgpu_bo_list_entry: 8 bytes. */
+struct rustos_amdgpu_bo_list_entry {
+	__u32 bo_handle;
+	__u32 bo_priority;
+};
+
+/* struct drm_amdgpu_cs_chunk (Linux uapi): 16 bytes. */
+struct rustos_amdgpu_cs_chunk {
+	__u32 chunk_id;
+	__u32 length_dw;
+	__u64 chunk_data;
+};
+
+/* Wire header preceding each flattened chunk inside an AMDGPU_CS payload. */
+struct rustos_amdgpu_wire_chunk_hdr {
+	__u32 chunk_id;
+	__u32 payload_bytes;
+};
+
+/* struct drm_amdgpu_gem_metadata: 288 bytes (value struct, no pointers). */
+struct rustos_amdgpu_gem_metadata {
+	__u32 handle;
+	__u32 op;
+	__u64 flags;
+	__u64 tiling_info;
+	__u32 data_size_bytes;
+	__u32 data[64];
+};
+
+/* union drm_amdgpu_gem_wait_idle: 16 bytes. */
+struct rustos_amdgpu_gem_wait_idle {
+	__u32 handle;
+	__u32 flags;
+	__u64 timeout;
+};
+
+/* struct drm_amdgpu_gem_op: 16 bytes. */
+struct rustos_amdgpu_gem_op {
+	__u32 handle;
+	__u32 op;
+	__u64 value;
+};
+
+/* struct drm_amdgpu_fence: 24 bytes. */
+struct rustos_amdgpu_fence {
+	__u32 ctx_id;
+	__u32 ip_type;
+	__u32 ip_instance;
+	__u32 ring;
+	__u64 seq_no;
+};
+
+/* union drm_amdgpu_wait_fences: 24 bytes. */
+struct rustos_amdgpu_wait_fences {
+	__u64 fences;
+	__u32 fence_count;
+	__u32 wait_all;
+	__u64 timeout_ns;
+};
+
+/* union drm_amdgpu_vm: 8 bytes. */
+struct rustos_amdgpu_vm {
+	__u32 op;
+	__u32 flags;
+};
+
+/* union drm_amdgpu_fence_to_handle: 32 bytes. */
+struct rustos_amdgpu_fence_to_handle {
+	struct rustos_amdgpu_fence fence;
+	__u32 what;
 	__u32 pad;
 };
 

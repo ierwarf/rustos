@@ -16,7 +16,11 @@ struct CloudHypervisorBins {
     passt: Option<PathBuf>,
 }
 
-fn require_cloud_hypervisor(config: &Config, display: GuestDisplay) -> Result<CloudHypervisorBins> {
+fn require_cloud_hypervisor(
+    config: &Config,
+    display: GuestDisplay,
+    need_passt: bool,
+) -> Result<CloudHypervisorBins> {
     if !config.cloud_hypervisor_bin.is_file() {
         bail!(
             "missing Cloud Hypervisor binary {}; run `tools/build-cloud-hypervisor.sh`",
@@ -40,7 +44,7 @@ fn require_cloud_hypervisor(config: &Config, display: GuestDisplay) -> Result<Cl
     } else {
         None
     };
-    let passt = if display != GuestDisplay::Physical {
+    let passt = if display != GuestDisplay::Physical && need_passt {
         if !config.kvm_passt_bin.is_file() {
             bail!(
                 "missing DVM passt binary {}; run `tools/kvm-passt/build.sh`",
@@ -57,6 +61,90 @@ fn require_cloud_hypervisor(config: &Config, display: GuestDisplay) -> Result<Cl
         display_viewer,
         passt,
     })
+}
+
+/// Validate extra pre-bound vfio-pci devices (Wi-Fi, Ethernet, additional xHCI
+/// USB controllers) assigned in bulk on bare-metal boots. Storage controllers
+/// (`0x01*`) and PCI/host bridges (`0x06*`) are always refused so host OS drives
+/// and the DVM block relay's exact controller count remain protected.
+fn validate_extra_vfio_devices(options: &SmokeOptions) -> Result<()> {
+    if options.vfio_devices.is_empty() {
+        return Ok(());
+    }
+    let mut assigned = std::collections::BTreeSet::new();
+    if let Some(bdf) = options.physical_gpu_bdf.as_deref() {
+        assigned.insert(canonical_pci_bdf(bdf)?);
+    }
+    if let Some(bdf) = options.physical_usb_bdf.as_deref() {
+        assigned.insert(canonical_pci_bdf(bdf)?);
+    }
+    let mut extras = Vec::with_capacity(options.vfio_devices.len());
+    for raw in &options.vfio_devices {
+        let bdf = canonical_pci_bdf(raw)?;
+        assigned.insert(bdf.clone());
+        extras.push(bdf);
+    }
+    require_direct_rw_character_device(Path::new("/dev/iommu"), "IOMMUFD")?;
+    for bdf in &extras {
+        let device = Path::new("/sys/bus/pci/devices").join(bdf);
+        let class = fs::read_to_string(device.join("class"))
+            .with_context(|| format!("cannot read PCI class of --vfio-device {bdf}"))?;
+        let class = class.trim();
+        if class.starts_with("0x01") || class.starts_with("0x06") {
+            bail!(
+                "--vfio-device refuses storage/bridge PCI class {class} at {bdf} to protect host disks and root topology"
+            );
+        }
+        let driver = std::fs::canonicalize(device.join("driver")).with_context(|| {
+            format!("--vfio-device {bdf} must be pre-bound to vfio-pci")
+        })?;
+        if driver.file_name() != Some(OsStr::new("vfio-pci")) {
+            bail!(
+                "--vfio-device {bdf} must be pre-bound to vfio-pci: driver={}",
+                driver.display()
+            );
+        }
+        let group = std::fs::canonicalize(device.join("iommu_group"))
+            .with_context(|| format!("cannot resolve iommu_group for {bdf}"))?;
+        for entry in std::fs::read_dir(group.join("devices"))? {
+            let member = entry?.file_name().into_string().map_err(|_| {
+                anyhow::anyhow!("non-UTF-8 PCI member in IOMMU group of {bdf}")
+            })?;
+            if !assigned.contains(&member) {
+                bail!(
+                    "--vfio-device {bdf} shares an IOMMU group with unassigned device {member}; assign the entire group or exclude it"
+                );
+            }
+        }
+        let vfio_cdev = vfio_device_cdev_path(&device)?;
+        require_direct_rw_character_device(&vfio_cdev, "VFIO device cdev")?;
+    }
+    Ok(())
+}
+
+fn validate_wifi_config(path: &Path) -> Result<PathBuf> {
+    let owner = std::fs::metadata("/proc/self")?.uid();
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect --wifi-config {}", path.display()))?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_file()
+        || metadata.uid() != owner
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.len() == 0
+        || metadata.len() > 64 * 1024
+    {
+        bail!(
+            "--wifi-config must be a non-empty owner-private (0600) regular file <= 64 KiB: {}",
+            path.display()
+        );
+    }
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("canonicalize --wifi-config {}", path.display()))?;
+    let label = canonical.to_string_lossy();
+    if label.contains([',', ':', '\n', '\r']) {
+        bail!("--wifi-config path contains characters forbidden by fw_cfg");
+    }
+    Ok(canonical)
 }
 
 /// Lab-only: one already vfio-bound xHCI controller is assigned to the DVM so a

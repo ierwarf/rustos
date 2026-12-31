@@ -89,7 +89,19 @@ for required in \
     libata \
     sd_mod \
     nvme \
-    nvme-core; do
+    nvme-core \
+    xhci-pci \
+    hid-asus \
+    hid-ite \
+    mt7925e \
+    mt7921e \
+    iwlwifi \
+    rtw89_core \
+    r8169 \
+    e1000e \
+    igc \
+    r8152 \
+    cdc_ether; do
     find "$modules" -type f -name "$required.ko*" -print -quit | grep -q . || {
         echo "rustos-linux-dvm: required signed device module missing: $required" >&2
         exit 1

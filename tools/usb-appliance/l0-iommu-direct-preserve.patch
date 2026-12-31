@@ -1,0 +1,294 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Preserve firmware-mandated IOMMU_RESV_DIRECT 1:1 mappings across VFIO/IOMMUFD
+# passthrough when opted in via iommu.preserve_direct_passthrough=1.
+# Keeps each require_direct IOMMU group in its own dedicated HWPT and fails
+# closed (-EEXIST) if any firmware direct range overlaps guest memory.
+
+--- a/drivers/iommu/iommu-priv.h
++++ b/drivers/iommu/iommu-priv.h
+@@ -28,6 +28,7 @@
+ 
+ int iommu_group_replace_domain(struct iommu_group *group,
+ 			       struct iommu_domain *new_domain);
++bool iommu_group_requires_direct(struct iommu_group *group);
+ 
+ int iommu_device_register_bus(struct iommu_device *iommu,
+ 			      const struct iommu_ops *ops,
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -42,6 +42,7 @@
+ 
+ static unsigned int iommu_def_domain_type __read_mostly;
+ static bool iommu_dma_strict __read_mostly = IS_ENABLED(CONFIG_IOMMU_DEFAULT_DMA_STRICT);
++static bool iommu_preserve_direct_passthrough __read_mostly;
+ static u32 iommu_cmd_line __read_mostly;
+ 
+ struct iommu_group {
+@@ -706,6 +707,12 @@
+ }
+ early_param("iommu.strict", iommu_dma_setup);
+ 
++static int __init iommu_preserve_direct_setup(char *str)
++{
++	return kstrtobool(str, &iommu_preserve_direct_passthrough);
++}
++early_param("iommu.preserve_direct_passthrough", iommu_preserve_direct_setup);
++
+ void iommu_set_dma_strict(void)
+ {
+ 	iommu_dma_strict = true;
+@@ -1154,6 +1161,137 @@
+ 	return ret;
+ }
+ 
++static bool __iommu_group_requires_direct(struct iommu_group *group)
++{
++	struct group_device *gdev;
++
++	lockdep_assert_held(&group->mutex);
++	for_each_group_device(group, gdev) {
++		if (gdev->dev->iommu && gdev->dev->iommu->require_direct)
++			return true;
++	}
++	return false;
++}
++
++bool iommu_group_requires_direct(struct iommu_group *group)
++{
++	bool requires;
++
++	mutex_lock(&group->mutex);
++	requires = __iommu_group_requires_direct(group);
++	mutex_unlock(&group->mutex);
++	return requires;
++}
++EXPORT_SYMBOL_NS_GPL(iommu_group_requires_direct, IOMMUFD_INTERNAL);
++
++/*
++ * Preserve firmware-mandated IOMMU_RESV_DIRECT 1:1 mappings in an unmanaged
++ * paging domain (blocking or VFIO/IOMMUFD passthrough domain). Fail closed
++ * with -EEXIST if any page in the firmware direct range is already mapped to
++ * a different physical address (e.g. overlapping guest RAM).
++ */
++static int iommu_map_device_direct_regions(struct iommu_domain *domain,
++					   struct device *dev)
++{
++	struct iommu_resv_region *entry;
++	struct list_head mappings;
++	unsigned long pg_size;
++	bool mapped_any = false;
++	int ret = 0;
++
++	if (domain->type != IOMMU_DOMAIN_UNMANAGED)
++		return -EINVAL;
++
++	pg_size = domain->pgsize_bitmap ? 1UL << __ffs(domain->pgsize_bitmap) : 0;
++	if (WARN_ON_ONCE(!pg_size))
++		return -EINVAL;
++
++	INIT_LIST_HEAD(&mappings);
++	iommu_get_resv_regions(dev, &mappings);
++
++	/* Pass 1: fail closed before touching page tables if any overlap exists. */
++	list_for_each_entry(entry, &mappings, list) {
++		dma_addr_t start, end, addr;
++
++		if (entry->type != IOMMU_RESV_DIRECT || !entry->length)
++			continue;
++
++		start = ALIGN_DOWN(entry->start, pg_size);
++		end = ALIGN(entry->start + entry->length, pg_size);
++		if (end <= start) {
++			ret = -EINVAL;
++			goto out;
++		}
++
++		for (addr = start; addr < end; addr += pg_size) {
++			phys_addr_t phys_addr = iommu_iova_to_phys(domain, addr);
++
++			if (phys_addr && phys_addr != addr) {
++				dev_err(dev,
++					"Firmware direct IOMMU region [0x%llx-0x%llx] overlaps existing mapping at 0x%llx -> %pa; refusing passthrough\n",
++					(unsigned long long)start,
++					(unsigned long long)(end - 1),
++					(unsigned long long)addr, &phys_addr);
++				ret = -EEXIST;
++				goto out;
++			}
++		}
++	}
++
++	/* Pass 2: install missing 1:1 mappings (idempotent if already 1:1). */
++	list_for_each_entry(entry, &mappings, list) {
++		dma_addr_t start, end, addr;
++		size_t map_size = 0;
++		bool entry_mapped = false;
++
++		if (entry->type != IOMMU_RESV_DIRECT || !entry->length)
++			continue;
++
++		start = ALIGN_DOWN(entry->start, pg_size);
++		end = ALIGN(entry->start + entry->length, pg_size);
++
++		for (addr = start; addr <= end; addr += pg_size) {
++			phys_addr_t phys_addr;
++
++			if (addr == end)
++				goto map_end;
++
++			phys_addr = iommu_iova_to_phys(domain, addr);
++			if (!phys_addr) {
++				map_size += pg_size;
++				continue;
++			}
++
++map_end:
++			if (map_size) {
++				ret = iommu_map(domain, addr - map_size,
++						addr - map_size, map_size,
++						entry->prot, GFP_KERNEL);
++				if (ret)
++					goto out;
++				mapped_any = true;
++				entry_mapped = true;
++				map_size = 0;
++			}
++		}
++
++		if (entry_mapped) {
++			dev_info(dev,
++				 "Preserved 1:1 firmware direct IOMMU mapping [0x%llx-0x%llx] prot=0x%x\n",
++				 (unsigned long long)start,
++				 (unsigned long long)(end - 1),
++				 entry->prot);
++		}
++	}
++
++	if (mapped_any)
++		iommu_flush_iotlb_all(domain);
++
++out:
++	iommu_put_resv_regions(dev, &mappings);
++	return ret;
++}
++
+ /* This is undone by __iommu_group_free_device() */
+ static struct group_device *iommu_group_alloc_device(struct iommu_group *group,
+ 						     struct device *dev)
+@@ -2252,17 +2390,30 @@
+ 
+ 	/*
+ 	 * If the device requires IOMMU_RESV_DIRECT then we cannot allow
+-	 * the blocking domain to be attached as it does not contain the
+-	 * required 1:1 mapping. This test effectively excludes the device
+-	 * being used with iommu_group_claim_dma_owner() which will block
+-	 * vfio and iommufd as well.
+-	 */
+-	if (dev->iommu->require_direct &&
+-	    (new_domain->type == IOMMU_DOMAIN_BLOCKED ||
+-	     new_domain == group->blocking_domain)) {
+-		dev_warn(dev,
+-			 "Firmware has requested this device have a 1:1 IOMMU mapping, rejecting configuring the device without a 1:1 mapping. Contact your platform vendor.\n");
+-		return -EINVAL;
++	 * an unmapped blocking domain to be attached as it drops the required
++	 * 1:1 mapping. When iommu.preserve_direct_passthrough=1 is opted in,
++	 * unmanaged paging domains (including a direct-preserving blocking
++	 * domain and dedicated IOMMUFD HWPTs) install and retain the exact
++	 * 1:1 firmware mapping and fail closed on any address conflict.
++	 */
++	if (dev->iommu->require_direct) {
++		if (new_domain->type == IOMMU_DOMAIN_BLOCKED ||
++		    (!iommu_preserve_direct_passthrough &&
++		     new_domain == group->blocking_domain)) {
++			dev_warn(dev,
++				 "Firmware has requested this device have a 1:1 IOMMU mapping, rejecting configuring the device without a 1:1 mapping. Contact your platform vendor.\n");
++			return -EINVAL;
++		}
++		if (iommu_preserve_direct_passthrough &&
++		    new_domain->type == IOMMU_DOMAIN_UNMANAGED) {
++			ret = iommu_map_device_direct_regions(new_domain, dev);
++			if (ret) {
++				dev_warn(dev,
++					 "Failed to preserve 1:1 firmware direct IOMMU mapping (%d)\n",
++					 ret);
++				return ret;
++			}
++		}
+ 	}
+ 
+ 	if (dev->iommu->attach_deferred) {
+@@ -3167,6 +3318,29 @@
+ 	if (group->blocking_domain)
+ 		return 0;
+ 
++	if (iommu_preserve_direct_passthrough &&
++	    __iommu_group_requires_direct(group)) {
++		struct group_device *gdev;
++
++		domain = __iommu_group_domain_alloc(group,
++						    IOMMU_DOMAIN_UNMANAGED);
++		if (IS_ERR(domain))
++			return PTR_ERR(domain);
++		for_each_group_device(group, gdev) {
++			if (gdev->dev->iommu &&
++			    gdev->dev->iommu->require_direct) {
++				int ret = iommu_map_device_direct_regions(
++					domain, gdev->dev);
++				if (ret) {
++					iommu_domain_free(domain);
++					return ret;
++				}
++			}
++		}
++		group->blocking_domain = domain;
++		return 0;
++	}
++
+ 	domain = __iommu_group_domain_alloc(group, IOMMU_DOMAIN_BLOCKED);
+ 	if (IS_ERR(domain)) {
+ 		/*
+--- a/drivers/iommu/iommufd/iommufd_private.h
++++ b/drivers/iommu/iommufd/iommufd_private.h
+@@ -302,6 +302,7 @@
+ 	struct iommufd_hw_pagetable common;
+ 	struct iommufd_ioas *ioas;
+ 	bool auto_domain : 1;
++	bool dedicated_direct : 1;
+ 	bool enforce_cache_coherency : 1;
+ 	bool msi_cookie : 1;
+ 	bool nest_parent : 1;
+--- a/drivers/iommu/iommufd/device.c
++++ b/drivers/iommu/iommufd/device.c
+@@ -678,16 +678,23 @@
+ 	struct iommufd_hw_pagetable *destroy_hwpt;
+ 	struct iommufd_hwpt_paging *hwpt_paging;
+ 	struct iommufd_hw_pagetable *hwpt;
++	bool group_requires_direct =
++		iommu_group_requires_direct(idev->igroup->group);
+ 
+ 	/*
+ 	 * There is no differentiation when domains are allocated, so any domain
+ 	 * that is willing to attach to the device is interchangeable with any
+-	 * other.
++	 * other. Groups requiring firmware 1:1 direct mappings stay isolated in
++	 * their own dedicated HWPT so other devices never gain access to those
++	 * firmware regions and detach immediately frees the mapping.
+ 	 */
+ 	mutex_lock(&ioas->mutex);
+ 	list_for_each_entry(hwpt_paging, &ioas->hwpt_list, hwpt_item) {
+ 		if (!hwpt_paging->auto_domain)
+ 			continue;
++		if ((hwpt_paging->dedicated_direct || group_requires_direct) &&
++		    READ_ONCE(idev->igroup->hwpt) != &hwpt_paging->common)
++			continue;
+ 
+ 		hwpt = &hwpt_paging->common;
+ 		if (!iommufd_lock_obj(&hwpt->obj))
+@@ -727,6 +734,7 @@
+ 	}
+ 
+ 	hwpt_paging->auto_domain = true;
++	hwpt_paging->dedicated_direct = group_requires_direct;
+ 	*pt_id = hwpt->obj.id;
+ 
+ 	iommufd_object_finalize(idev->ictx, &hwpt->obj);

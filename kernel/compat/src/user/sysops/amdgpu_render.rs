@@ -39,16 +39,20 @@
 //!   `WB`/`WC` cache attribute into `pool_lease` and `kernel-mm`.
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use driver_domain_protocol as wire;
 use kernel_io_manager::api::gpu_rpc::{self, CtxInlineIoctl, CtxRing, GpuRpcError};
 use kernel_ps::api::pool_lease::{self, LeaseId, PoolError};
 
-use super::device::DeviceSysopError;
+use crate::multitask;
+use crate::user::handles::{KernelHandle, VirtgpuPrimeCapability};
+use crate::user::linux as linux_abi;
+
+use super::device::{DeviceSysopError, read_current_struct, write_current_struct};
 use super::render_node::{RenderMapTarget, RenderMapping, RenderMappingHold, RenderPolicyGrant};
 use super::usermem;
-use super::virtgpu_render::{errno, queue_dead_context_with_ring, rpc_error};
+use super::virtgpu_render::{SharedGpuFence, errno, queue_dead_context_with_ring, rpc_error};
 
 const EIO: i64 = 5;
 const EAGAIN: i64 = 11;
@@ -56,6 +60,7 @@ const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const ENODEV: i64 = 19;
 const EINVAL: i64 = 22;
+const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const ESTALE: i64 = 116;
 const EOPNOTSUPP: i64 = 95;
@@ -68,17 +73,68 @@ const MAP_OFFSET_MASK: u64 = (1 << MAP_OFFSET_SHIFT) - 1;
 const GEM_CREATE_BYTES: usize = 32;
 const GEM_HANDLE_BYTES: usize = 8;
 const AMDGPU_CTX_BYTES: usize = 16;
+const AMDGPU_BO_LIST_BYTES: usize = 24;
+const AMDGPU_BO_LIST_ENTRY_BYTES: usize = 8;
+const AMDGPU_GEM_METADATA_BYTES: usize = 288;
+const AMDGPU_GEM_WAIT_IDLE_BYTES: usize = 16;
 const AMDGPU_GEM_VA_BYTES: usize = 64;
 const AMDGPU_CS_BYTES: usize = 24;
+const AMDGPU_CS_CHUNK_BYTES: usize = 16;
+const AMDGPU_WIRE_CHUNK_HDR_BYTES: usize = 8;
 const AMDGPU_WAIT_CS_BYTES: usize = 32;
 const AMDGPU_INFO_BYTES: usize = 32;
+const AMDGPU_GEM_OP_BYTES: usize = 16;
+const AMDGPU_FENCE_BYTES: usize = 24;
+const AMDGPU_WAIT_FENCES_BYTES: usize = 24;
+const AMDGPU_VM_BYTES: usize = 8;
+const AMDGPU_FENCE_TO_HANDLE_BYTES: usize = 32;
 const SYNCOBJ_CREATE_BYTES: usize = 8;
 const SYNCOBJ_DESTROY_BYTES: usize = 8;
+const SYNCOBJ_HANDLE_V1_BYTES: usize = 16;
+const SYNCOBJ_HANDLE_V2_BYTES: usize = 24;
 const SYNCOBJ_WAIT_BYTES: usize = 40;
 const SYNCOBJ_ARRAY_BYTES: usize = 16;
+const SYNCOBJ_TRANSFER_BYTES: usize = 32;
+const DRM_CLIENT_BYTES: usize = 40;
 const MAX_FORWARDED_BYTES: usize = 64;
 const MAX_CACHED_SHARE_BUF: usize = 256 * 1024;
 const MAX_STASHED_REPLIES: usize = wire::DVM_GPU_RPC_CTX_RING_DEPTH as usize;
+
+const DRM_CAP_PRIME: u64 = 0x05;
+const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x06;
+const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+const DRM_CAP_SYNCOBJ: u64 = 0x13;
+const DRM_PRIME_CAP_IMPORT: u64 = 0x01;
+const DRM_PRIME_CAP_EXPORT: u64 = 0x02;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmVersion {
+    version_major: i32,
+    version_minor: i32,
+    version_patchlevel: i32,
+    name_len: u64,
+    name: u64,
+    date_len: u64,
+    date: u64,
+    desc_len: u64,
+    desc: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmGetCap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ContextInit {
@@ -242,6 +298,26 @@ pub(super) fn pool_errno(error: PoolError) -> i64 {
     }
 }
 
+static REFUSED_IOCTL_LOGS: AtomicU32 = AtomicU32::new(0);
+const MAX_REFUSED_IOCTL_LOGS: u32 = 16;
+
+fn log_refused_ioctl(code: u32, detail: u64, err: &DeviceSysopError) {
+    if REFUSED_IOCTL_LOGS.fetch_add(1, Ordering::Relaxed) < MAX_REFUSED_IOCTL_LOGS {
+        let code_errno = match err {
+            DeviceSysopError::Errno(e) => *e,
+            DeviceSysopError::InvalidArgument => EINVAL,
+            DeviceSysopError::Unsupported => ENOTTY,
+            _ => EIO,
+        };
+        nucleus_core::debug::write_debugcon_only_line(
+            alloc::format!(
+                "amdgpu-render: ioctl failed code={code:#010x} detail={detail:#x} errno={code_errno}"
+            )
+            .as_bytes(),
+        );
+    }
+}
+
 /// Handle the native UAPI subset for an already pinned, admitted description.
 /// No coarse per-file serializer is held: waits and submissions run concurrently.
 pub(super) fn ioctl(file: &RenderFile, _process_id: u64, request: u64, arg: u64) -> Result<u64, DeviceSysopError> {
@@ -251,26 +327,101 @@ pub(super) fn ioctl(file: &RenderFile, _process_id: u64, request: u64, arg: u64)
     if file.inner.lock().lost && code != wire::DRM_IOCTL_GEM_CLOSE {
         return Err(errno(EIO));
     }
-    match code {
+    let result = match code {
+        wire::DRM_IOCTL_VERSION_QUERY => ioctl_version(arg),
+        wire::DRM_IOCTL_GET_CLIENT => ioctl_get_client(arg),
+        wire::DRM_IOCTL_GET_CAP => ioctl_get_cap(arg),
         wire::DRM_IOCTL_GEM_CLOSE => file.gem_close(arg),
+        wire::DRM_IOCTL_PRIME_HANDLE_TO_FD => file.prime_handle_to_fd(arg),
+        wire::DRM_IOCTL_PRIME_FD_TO_HANDLE => file.prime_fd_to_handle(arg),
         wire::DRM_IOCTL_AMDGPU_GEM_CREATE => file.gem_create(arg),
         wire::DRM_IOCTL_AMDGPU_GEM_MMAP => file.gem_mmap(arg),
         wire::DRM_IOCTL_AMDGPU_CTX => file.forward_value_ioctl(code, arg, AMDGPU_CTX_BYTES, true),
-        wire::DRM_IOCTL_AMDGPU_GEM_VA => file.amdgpu_gem_va(arg),
+        wire::DRM_IOCTL_AMDGPU_BO_LIST => file.amdgpu_bo_list(arg),
+        wire::DRM_IOCTL_AMDGPU_GEM_METADATA => file.amdgpu_gem_metadata(arg),
+        wire::DRM_IOCTL_AMDGPU_GEM_WAIT_IDLE => {
+            file.forward_value_ioctl(code, arg, AMDGPU_GEM_WAIT_IDLE_BYTES, true)
+        }
+        wire::DRM_IOCTL_AMDGPU_GEM_VA | wire::DRM_IOCTL_AMDGPU_GEM_VA_IOWR => file.amdgpu_gem_va(arg),
         wire::DRM_IOCTL_AMDGPU_CS => file.amdgpu_cs(arg),
         wire::DRM_IOCTL_AMDGPU_WAIT_CS => file.forward_value_ioctl(code, arg, AMDGPU_WAIT_CS_BYTES, true),
         wire::DRM_IOCTL_AMDGPU_INFO => file.amdgpu_info(arg),
+        wire::DRM_IOCTL_AMDGPU_GEM_OP => file.amdgpu_gem_op(arg),
+        wire::DRM_IOCTL_AMDGPU_WAIT_FENCES => file.amdgpu_wait_fences(arg),
+        wire::DRM_IOCTL_AMDGPU_VM => file.forward_value_ioctl(code, arg, AMDGPU_VM_BYTES, true),
+        wire::DRM_IOCTL_AMDGPU_FENCE_TO_HANDLE => file.amdgpu_fence_to_handle(arg),
         wire::DRM_IOCTL_SYNCOBJ_CREATE => file.forward_value_ioctl(code, arg, SYNCOBJ_CREATE_BYTES, true),
         wire::DRM_IOCTL_SYNCOBJ_DESTROY => file.forward_value_ioctl(code, arg, SYNCOBJ_DESTROY_BYTES, true),
         wire::DRM_IOCTL_SYNCOBJ_WAIT => file.syncobj_wait(arg),
         wire::DRM_IOCTL_SYNCOBJ_RESET => file.syncobj_array(code, arg),
         wire::DRM_IOCTL_SYNCOBJ_SIGNAL => file.syncobj_array(code, arg),
-        wire::DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD | wire::DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => {
-            Err(errno(EOPNOTSUPP))
+        wire::DRM_IOCTL_SYNCOBJ_TRANSFER => {
+            file.forward_value_ioctl(code, arg, SYNCOBJ_TRANSFER_BYTES, true)
         }
+        wire::DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => file.syncobj_handle_to_fd(arg, SYNCOBJ_HANDLE_V2_BYTES),
+        wire::DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD_V1 => file.syncobj_handle_to_fd(arg, SYNCOBJ_HANDLE_V1_BYTES),
+        wire::DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => file.syncobj_fd_to_handle(arg, SYNCOBJ_HANDLE_V2_BYTES),
+        wire::DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE_V1 => file.syncobj_fd_to_handle(arg, SYNCOBJ_HANDLE_V1_BYTES),
         code if is_sim_ioctl(code) && gpu_rpc::pool_sim() => file.forward_sim(code, arg),
         _ => Err(errno(ENOTTY)),
+    };
+    if let Err(ref err) = result {
+        // Ignore expected wait timeouts (`ETIME`/`EAGAIN`) and simulator fault-injection probes.
+        if !gpu_rpc::pool_sim() && !matches!(err, DeviceSysopError::Errno(62 | 11)) {
+            log_refused_ioctl(code, 0, err);
+        }
     }
+    result
+}
+
+fn ioctl_version(arg: u64) -> Result<u64, DeviceSysopError> {
+    let mut version = read_current_struct::<DrmVersion>(arg)?;
+    let (major, minor, patch, name, date, desc): (i32, i32, i32, &[u8], &[u8], &[u8]) =
+        if gpu_rpc::pool_sim() {
+            (1, 0, 0, b"rustos_gpu_pool_sim", b"20260101", b"RustOS GPU pool simulator")
+        } else {
+            (3, 61, 0, b"amdgpu", b"20150101", b"AMD GPU")
+        };
+    version.version_major = major;
+    version.version_minor = minor;
+    version.version_patchlevel = patch;
+    for (ptr, len, value) in [
+        (version.name, version.name_len, name),
+        (version.date, version.date_len, date),
+        (version.desc, version.desc_len, desc),
+    ] {
+        let count = usize::try_from(len).unwrap_or(usize::MAX).min(value.len());
+        if ptr != 0 && count != 0 {
+            usermem::write_current_user_bytes(ptr, &value[..count]).map_err(user_error)?;
+        }
+    }
+    version.name_len = name.len() as u64;
+    version.date_len = date.len() as u64;
+    version.desc_len = desc.len() as u64;
+    write_current_struct(arg, &version)?;
+    Ok(0)
+}
+
+fn ioctl_get_client(arg: u64) -> Result<u64, DeviceSysopError> {
+    let mut raw = [0u8; DRM_CLIENT_BYTES];
+    read_user_bytes(arg, &mut raw)?;
+    // Preserve `idx` at offset 0..4; mark render-node client authenticated (`auth = 1`).
+    raw[4..].fill(0);
+    raw[4..8].copy_from_slice(&1i32.to_le_bytes());
+    write_user_bytes(arg, &raw)?;
+    Ok(0)
+}
+
+fn ioctl_get_cap(arg: u64) -> Result<u64, DeviceSysopError> {
+    let mut cap = read_current_struct::<DrmGetCap>(arg)?;
+    cap.value = match cap.capability {
+        DRM_CAP_PRIME if gpu_rpc::pool_ready() => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
+        DRM_CAP_TIMESTAMP_MONOTONIC | DRM_CAP_ADDFB2_MODIFIERS | DRM_CAP_SYNCOBJ => 1,
+        // Timeline syncobjs stay disabled so Mesa winsys uses binary syncobjs.
+        _ => 0,
+    };
+    write_current_struct(arg, &cap)?;
+    Ok(0)
 }
 
 fn is_sim_ioctl(code: u32) -> bool {
@@ -290,10 +441,43 @@ fn is_allowed_info_query(query: u32) -> bool {
     matches!(
         query,
         wire::AMDGPU_INFO_ACCEL_WORKING
+            | wire::AMDGPU_INFO_TIMESTAMP
             | wire::AMDGPU_INFO_HW_IP_INFO
+            | wire::AMDGPU_INFO_HW_IP_COUNT
             | wire::AMDGPU_INFO_FW_VERSION_QUERY
+            | wire::AMDGPU_INFO_NUM_BYTES_MOVED
+            | wire::AMDGPU_INFO_VRAM_USAGE
+            | wire::AMDGPU_INFO_GTT_USAGE
+            | wire::AMDGPU_INFO_GDS_CONFIG
+            | wire::AMDGPU_INFO_VRAM_GTT
+            | wire::AMDGPU_INFO_READ_MMR_REG
             | wire::AMDGPU_INFO_DEV_INFO
+            | wire::AMDGPU_INFO_VIS_VRAM_USAGE
+            | wire::AMDGPU_INFO_NUM_EVICTIONS
             | wire::AMDGPU_INFO_MEMORY
+            | wire::AMDGPU_INFO_SENSOR
+            | wire::AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS
+            | wire::AMDGPU_INFO_VRAM_LOST_COUNTER
+            | wire::AMDGPU_INFO_VIDEO_CAPS
+            | wire::AMDGPU_INFO_MAX_IBS
+            | wire::AMDGPU_INFO_GPUVM_FAULT
+            | wire::AMDGPU_INFO_UQ_FW_AREAS
+    )
+}
+
+fn is_allowed_cs_chunk_id(chunk_id: u32) -> bool {
+    matches!(
+        chunk_id,
+        wire::AMDGPU_CHUNK_ID_IB
+            | wire::AMDGPU_CHUNK_ID_FENCE
+            | wire::AMDGPU_CHUNK_ID_DEPENDENCIES
+            | wire::AMDGPU_CHUNK_ID_SYNCOBJ_IN
+            | wire::AMDGPU_CHUNK_ID_SYNCOBJ_OUT
+            | wire::AMDGPU_CHUNK_ID_BO_HANDLES
+            | wire::AMDGPU_CHUNK_ID_SCHEDULED_DEPENDENCIES
+            | wire::AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT
+            | wire::AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL
+            | wire::AMDGPU_CHUNK_ID_CP_GFX_SHADOW
     )
 }
 
@@ -306,6 +490,76 @@ impl RenderFile {
         }
     }
 
+    /// One channel call returning `(reply, observed_generation, ticket)` for
+    /// fence-granting ops such as `OP_SYNCOBJ_EXPORT_SYNC_FILE`.
+    fn rpc_with_ticket(
+        &self,
+        op: u16,
+        args: [u64; 12],
+        payload: &[u8],
+        response: &mut [u8],
+    ) -> Result<(gpu_rpc::GpuRpcReply, u64, u64), DeviceSysopError> {
+        let expected_generation = {
+            let inner = self.inner.lock();
+            if inner.lost {
+                return Err(errno(EIO));
+            }
+            inner.provider_generation.unwrap_or(0)
+        };
+        let call = match gpu_rpc::submit_for_generation(
+            expected_generation,
+            self.context,
+            op,
+            args,
+            payload,
+            response.len(),
+        ) {
+            Ok(call) => call,
+            Err(error) => {
+                match error {
+                    GpuRpcError::Invalid | GpuRpcError::NoFenceCredit => {}
+                    GpuRpcError::Unavailable => self.lose(false),
+                    GpuRpcError::Timeout | GpuRpcError::Protocol => self.lose(true),
+                }
+                return Err(rpc_error(error));
+            }
+        };
+        let ticket = call.ticket();
+        let (reply, observed) = match gpu_rpc::wait_for_generation(call, response) {
+            Ok(result) => result,
+            Err(error) => {
+                match error {
+                    GpuRpcError::Invalid | GpuRpcError::NoFenceCredit => {}
+                    GpuRpcError::Unavailable => self.lose(false),
+                    GpuRpcError::Timeout | GpuRpcError::Protocol => self.lose(true),
+                }
+                return Err(rpc_error(error));
+            }
+        };
+        {
+            let mut inner = self.inner.lock();
+            match inner.provider_generation {
+                None => inner.provider_generation = Some(observed),
+                Some(generation) if generation != observed => {
+                    inner.lost = true;
+                    drop(inner);
+                    if reply.status == wire::DVM_GPU_RPC_STATUS_OK
+                        && op == wire::DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE
+                        && reply.results[0] == 1
+                    {
+                        gpu_rpc::fence_release(ticket);
+                    }
+                    return Err(errno(ENODEV));
+                }
+                Some(_) => {}
+            }
+        }
+        if reply.status != wire::DVM_GPU_RPC_STATUS_OK {
+            return Err(errno(i64::from(reply.status).saturating_abs()));
+        }
+        Ok((reply, observed, ticket))
+    }
+
     /// One channel call under the enclosing ioctl's operation ownership.
     /// Returns the provider generation the reply was produced under.
     fn rpc(
@@ -315,39 +569,7 @@ impl RenderFile {
         payload: &[u8],
         response: &mut [u8],
     ) -> Result<(gpu_rpc::GpuRpcReply, u64), DeviceSysopError> {
-        let expected_generation = {
-            let inner = self.inner.lock();
-            if inner.lost {
-                return Err(errno(EIO));
-            }
-            inner.provider_generation.unwrap_or(0)
-        };
-        let (reply, observed) =
-            match gpu_rpc::call_for_generation(expected_generation, self.context, op, args, payload, response) {
-                Ok(result) => result,
-                Err(error) => {
-                    match error {
-                        GpuRpcError::Invalid | GpuRpcError::NoFenceCredit => {}
-                        GpuRpcError::Unavailable => self.lose(false),
-                        GpuRpcError::Timeout | GpuRpcError::Protocol => self.lose(true),
-                    }
-                    return Err(rpc_error(error));
-                }
-            };
-        {
-            let mut inner = self.inner.lock();
-            match inner.provider_generation {
-                None => inner.provider_generation = Some(observed),
-                Some(generation) if generation != observed => {
-                    inner.lost = true;
-                    return Err(errno(ENODEV));
-                }
-                Some(_) => {}
-            }
-        }
-        if reply.status != wire::DVM_GPU_RPC_STATUS_OK {
-            return Err(errno(i64::from(reply.status).saturating_abs()));
-        }
+        let (reply, observed, _) = self.rpc_with_ticket(op, args, payload, response)?;
         Ok((reply, observed))
     }
 
@@ -666,24 +888,245 @@ impl RenderFile {
         Ok(0)
     }
 
-    /// `AMDGPU_CS`: only pointer-free (`num_chunks == 0 && chunks == 0`)
-    /// submissions are admitted here; non-zero user pointers are refused.
+    /// `AMDGPU_CS`: marshals up to `DVM_GPU_POOL_MAX_CS_CHUNKS` pointer-free
+    /// chunks (including two-level `BO_HANDLES` entry tables) into a flat wire
+    /// payload; user pointers are never forwarded to the DVM.
     fn amdgpu_cs(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut raw = [0u8; AMDGPU_CS_BYTES];
         read_user_bytes(arg, &mut raw)?;
-        let num_chunks = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let num_chunks = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
         let chunks_ptr = u64::from_le_bytes(raw[16..24].try_into().unwrap());
-        if num_chunks != 0 || chunks_ptr != 0 {
+        if num_chunks == 0 {
+            if chunks_ptr != 0 {
+                return Err(errno(EINVAL));
+            }
+            let mut out = [0u8; AMDGPU_CS_BYTES];
+            let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_CS, &raw, &mut out)?;
+            write_user_bytes(arg, &out[..produced])?;
+            return Ok(0);
+        }
+        if num_chunks > wire::DVM_GPU_POOL_MAX_CS_CHUNKS || chunks_ptr == 0 {
             return Err(errno(EINVAL));
         }
+        let mut ptr_bytes = [0u8; wire::DVM_GPU_POOL_MAX_CS_CHUNKS * 8];
+        read_user_bytes(chunks_ptr, &mut ptr_bytes[..num_chunks * 8])?;
+
+        let mut wire_req = Vec::new();
+        wire_req.try_reserve(AMDGPU_CS_BYTES + num_chunks * 64).map_err(|_| errno(ENOMEM))?;
+        let mut hdr = raw;
+        hdr[16..24].fill(0);
+        wire_req.extend_from_slice(&hdr);
+
+        for i in 0..num_chunks {
+            let chunk_ptr = u64::from_le_bytes(ptr_bytes[i * 8..(i + 1) * 8].try_into().unwrap());
+            if chunk_ptr == 0 {
+                return Err(errno(EINVAL));
+            }
+            let mut chunk = [0u8; AMDGPU_CS_CHUNK_BYTES];
+            read_user_bytes(chunk_ptr, &mut chunk)?;
+            let chunk_id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let length_dw = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let chunk_data_ptr = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            if !is_allowed_cs_chunk_id(chunk_id) || length_dw == 0 || chunk_data_ptr == 0 {
+                return Err(errno(EINVAL));
+            }
+            let chunk_bytes = usize::try_from(u64::from(length_dw).checked_mul(4).ok_or(errno(EINVAL))?)
+                .map_err(|_| errno(EINVAL))?;
+            if chunk_bytes > wire::DVM_GPU_POOL_MAX_CS_BYTES {
+                return Err(errno(EINVAL));
+            }
+            if chunk_id == wire::AMDGPU_CHUNK_ID_BO_HANDLES {
+                if chunk_bytes != AMDGPU_BO_LIST_BYTES {
+                    return Err(errno(EINVAL));
+                }
+                let mut bo_list = [0u8; AMDGPU_BO_LIST_BYTES];
+                read_user_bytes(chunk_data_ptr, &mut bo_list)?;
+                let bo_number = u32::from_le_bytes(bo_list[8..12].try_into().unwrap()) as usize;
+                let bo_info_size = u32::from_le_bytes(bo_list[12..16].try_into().unwrap()) as usize;
+                let bo_info_ptr = u64::from_le_bytes(bo_list[16..24].try_into().unwrap());
+                if bo_info_size != AMDGPU_BO_LIST_ENTRY_BYTES
+                    || bo_number > wire::DVM_GPU_POOL_MAX_BO_LIST_ENTRIES
+                    || (bo_number != 0 && bo_info_ptr == 0)
+                {
+                    return Err(errno(EINVAL));
+                }
+                let entries_bytes = bo_number
+                    .checked_mul(AMDGPU_BO_LIST_ENTRY_BYTES)
+                    .ok_or(errno(EINVAL))?;
+                let payload_bytes = AMDGPU_BO_LIST_BYTES
+                    .checked_add(entries_bytes)
+                    .ok_or(errno(EINVAL))?;
+                let aligned_payload = (payload_bytes + 7) & !7;
+                let new_len = wire_req
+                    .len()
+                    .checked_add(AMDGPU_WIRE_CHUNK_HDR_BYTES)
+                    .and_then(|v| v.checked_add(aligned_payload))
+                    .ok_or(errno(EINVAL))?;
+                if new_len > wire::DVM_GPU_POOL_MAX_CS_BYTES {
+                    return Err(errno(EINVAL));
+                }
+                wire_req.try_reserve(new_len - wire_req.len()).map_err(|_| errno(ENOMEM))?;
+                wire_req.extend_from_slice(&chunk_id.to_le_bytes());
+                wire_req.extend_from_slice(&(payload_bytes as u32).to_le_bytes());
+                bo_list[16..24].fill(0);
+                wire_req.extend_from_slice(&bo_list);
+                let start = wire_req.len();
+                wire_req.resize(start + aligned_payload - AMDGPU_BO_LIST_BYTES, 0);
+                if entries_bytes != 0 {
+                    read_user_bytes(bo_info_ptr, &mut wire_req[start..start + entries_bytes])?;
+                }
+            } else {
+                let aligned_payload = (chunk_bytes + 7) & !7;
+                let new_len = wire_req
+                    .len()
+                    .checked_add(AMDGPU_WIRE_CHUNK_HDR_BYTES)
+                    .and_then(|v| v.checked_add(aligned_payload))
+                    .ok_or(errno(EINVAL))?;
+                if new_len > wire::DVM_GPU_POOL_MAX_CS_BYTES {
+                    return Err(errno(EINVAL));
+                }
+                wire_req.try_reserve(new_len - wire_req.len()).map_err(|_| errno(ENOMEM))?;
+                wire_req.extend_from_slice(&chunk_id.to_le_bytes());
+                wire_req.extend_from_slice(&(chunk_bytes as u32).to_le_bytes());
+                let start = wire_req.len();
+                wire_req.resize(start + aligned_payload, 0);
+                read_user_bytes(chunk_data_ptr, &mut wire_req[start..start + chunk_bytes])?;
+            }
+        }
         let mut out = [0u8; AMDGPU_CS_BYTES];
-        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_CS, &raw, &mut out)?;
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_CS, &wire_req, &mut out)?;
         write_user_bytes(arg, &out[..produced])?;
         Ok(0)
     }
 
-    /// `AMDGPU_INFO`: allowlists non-register queries, zeroes `return_pointer`
-    /// on the wire, and copies the bounded DVM response back to user memory.
+    /// `AMDGPU_BO_LIST`: flattens `bo_info_ptr` entries inline behind the
+    /// 24-byte header (`bo_info_ptr = 0` on the wire).
+    fn amdgpu_bo_list(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_BO_LIST_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let op = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let bo_number = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let bo_info_size = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let bo_info_ptr = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let mut wire_req = Vec::new();
+        let mut hdr = raw;
+        hdr[16..24].fill(0);
+        match op {
+            wire::AMDGPU_BO_LIST_OP_DESTROY => {
+                wire_req.extend_from_slice(&hdr);
+            }
+            wire::AMDGPU_BO_LIST_OP_CREATE | wire::AMDGPU_BO_LIST_OP_UPDATE => {
+                if bo_info_size != AMDGPU_BO_LIST_ENTRY_BYTES
+                    || bo_number > wire::DVM_GPU_POOL_MAX_BO_LIST_ENTRIES
+                    || (bo_number != 0 && bo_info_ptr == 0)
+                {
+                    return Err(errno(EINVAL));
+                }
+                let entries_bytes = bo_number
+                    .checked_mul(AMDGPU_BO_LIST_ENTRY_BYTES)
+                    .ok_or(errno(EINVAL))?;
+                let total = AMDGPU_BO_LIST_BYTES + entries_bytes;
+                if total > wire::DVM_GPU_POOL_MAX_CS_BYTES {
+                    return Err(errno(EINVAL));
+                }
+                wire_req.try_reserve_exact(total).map_err(|_| errno(ENOMEM))?;
+                wire_req.extend_from_slice(&hdr);
+                wire_req.resize(total, 0);
+                if entries_bytes != 0 {
+                    read_user_bytes(bo_info_ptr, &mut wire_req[AMDGPU_BO_LIST_BYTES..total])?;
+                }
+            }
+            _ => return Err(errno(EINVAL)),
+        }
+        let mut out = [0u8; AMDGPU_BO_LIST_BYTES];
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_BO_LIST, &wire_req, &mut out)?;
+        write_user_bytes(arg, &out[..produced])?;
+        Ok(0)
+    }
+
+    /// `AMDGPU_GEM_METADATA`: 288-byte value struct (uses heap slot).
+    fn amdgpu_gem_metadata(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut input = [0u8; AMDGPU_GEM_METADATA_BYTES];
+        read_user_bytes(arg, &mut input)?;
+        let mut output = [0u8; AMDGPU_GEM_METADATA_BYTES];
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_GEM_METADATA, &input, &mut output)?;
+        write_user_bytes(arg, &output[..produced])?;
+        Ok(0)
+    }
+
+    /// `AMDGPU_GEM_OP`: `GET_GEM_CREATE_INFO` reads 32 bytes into user `value`
+    /// pointer; `SET_PLACEMENT` passes a domain bitmask value directly.
+    fn amdgpu_gem_op(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_GEM_OP_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let op = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let value = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        match op {
+            wire::AMDGPU_GEM_OP_GET_GEM_CREATE_INFO => {
+                if value == 0 {
+                    return Err(errno(EINVAL));
+                }
+                let mut wire_req = raw;
+                wire_req[8..16].fill(0);
+                let mut out = [0u8; GEM_CREATE_BYTES];
+                let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_GEM_OP, &wire_req, &mut out)?;
+                write_user_bytes(value, &out[..produced])?;
+                Ok(0)
+            }
+            wire::AMDGPU_GEM_OP_SET_PLACEMENT => {
+                let _ = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_GEM_OP, &raw, &mut [])?;
+                Ok(0)
+            }
+            _ => Err(errno(EINVAL)),
+        }
+    }
+
+    /// `AMDGPU_WAIT_FENCES`: flattens up to `DVM_GPU_POOL_MAX_WAIT_FENCES`
+    /// 24-byte `drm_amdgpu_fence` structs inline after the 24-byte header.
+    fn amdgpu_wait_fences(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_WAIT_FENCES_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let fences_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let fence_count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        if fence_count == 0 || fence_count > wire::DVM_GPU_POOL_MAX_WAIT_FENCES || fences_ptr == 0 {
+            return Err(errno(EINVAL));
+        }
+        let array_bytes = fence_count * AMDGPU_FENCE_BYTES;
+        let total = AMDGPU_WAIT_FENCES_BYTES + array_bytes;
+        let mut wire_req = Vec::new();
+        wire_req.try_reserve_exact(total).map_err(|_| errno(ENOMEM))?;
+        let mut hdr = raw;
+        hdr[0..8].fill(0);
+        wire_req.extend_from_slice(&hdr);
+        wire_req.resize(total, 0);
+        read_user_bytes(fences_ptr, &mut wire_req[AMDGPU_WAIT_FENCES_BYTES..total])?;
+        let mut out = [0u8; AMDGPU_WAIT_FENCES_BYTES];
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_WAIT_FENCES, &wire_req, &mut out)?;
+        write_user_bytes(arg, &out[..produced])?;
+        Ok(0)
+    }
+
+    /// `AMDGPU_FENCE_TO_HANDLE`: admits `GET_SYNCOBJ` (handle-only, no fd).
+    fn amdgpu_fence_to_handle(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; AMDGPU_FENCE_TO_HANDLE_BYTES];
+        read_user_bytes(arg, &mut raw)?;
+        let what = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let pad = u32::from_le_bytes(raw[28..32].try_into().unwrap());
+        if pad != 0 {
+            return Err(errno(EINVAL));
+        }
+        if what != wire::AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ {
+            return Err(errno(EOPNOTSUPP));
+        }
+        let mut out = [0u8; AMDGPU_FENCE_TO_HANDLE_BYTES];
+        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_FENCE_TO_HANDLE, &raw, &mut out)?;
+        write_user_bytes(arg, &out[..produced])?;
+        Ok(0)
+    }
+
+    /// `AMDGPU_INFO`: allowlists admitted queries (up to 4 KiB via heap slot,
+    /// fast inline ctx ring for `<= 96` B), zeroes `return_pointer` on the
+    /// wire, and copies the bounded DVM response back to user memory.
     fn amdgpu_info(&self, arg: u64) -> Result<u64, DeviceSysopError> {
         let mut raw = [0u8; AMDGPU_INFO_BYTES];
         read_user_bytes(arg, &mut raw)?;
@@ -693,13 +1136,244 @@ impl RenderFile {
         if !is_allowed_info_query(query) {
             return Err(errno(EOPNOTSUPP));
         }
-        if return_ptr == 0 || return_size == 0 || return_size > wire::DVM_GPU_POOL_MAX_INLINE_INFO_BYTES {
+        if return_ptr == 0 || return_size == 0 || return_size > wire::DVM_GPU_POOL_MAX_INFO_BYTES {
             return Err(errno(EINVAL));
         }
+        if query == wire::AMDGPU_INFO_READ_MMR_REG {
+            let count = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+            let flags = u32::from_le_bytes(raw[28..32].try_into().unwrap());
+            if count == 0
+                || count > wire::DVM_GPU_POOL_MAX_MMR_COUNT
+                || flags != 0
+                || return_size != (count as usize) * 4
+            {
+                return Err(errno(EINVAL));
+            }
+        }
         raw[0..8].fill(0);
-        let mut out = [0u8; wire::DVM_GPU_POOL_MAX_INLINE_INFO_BYTES];
-        let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_INFO, &raw, &mut out[..return_size])?;
-        write_user_bytes(return_ptr, &out[..produced])?;
+        if return_size <= wire::DVM_GPU_POOL_MAX_INLINE_INFO_BYTES {
+            let mut out = [0u8; wire::DVM_GPU_POOL_MAX_INLINE_INFO_BYTES];
+            let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_INFO, &raw, &mut out[..return_size])?;
+            write_user_bytes(return_ptr, &out[..produced])?;
+        } else {
+            let mut out = Vec::new();
+            out.try_reserve_exact(return_size).map_err(|_| errno(ENOMEM))?;
+            out.resize(return_size, 0);
+            let produced = self.drm_ioctl(wire::DRM_IOCTL_AMDGPU_INFO, &raw, &mut out[..return_size])?;
+            write_user_bytes(return_ptr, &out[..produced])?;
+        }
+        Ok(0)
+    }
+
+    /// `DRM_IOCTL_PRIME_HANDLE_TO_FD` (A2): exports a DVM-owned `amdgpu` BO as
+    /// an unforgeable `VirtgpuPrimeCapability` fd (`zwp_linux_dmabuf_v1` + DVM
+    /// compositor import on the same physical GPU).
+    fn prime_handle_to_fd(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut req = read_current_struct::<DrmPrimeHandle>(arg)?;
+        let allowed_flags = linux_abi::O_CLOEXEC | linux_abi::O_RDWR;
+        if req.handle == 0 || (u64::from(req.flags) & !allowed_flags) != 0 {
+            return Err(errno(EINVAL));
+        }
+        let bo_bytes = self
+            .inner
+            .lock()
+            .objects
+            .get(&req.handle)
+            .map(|o| o.bytes)
+            .ok_or(errno(EINVAL))?;
+        self.ensure_context()?;
+        let mut args = [0; 12];
+        args[0] = u64::from(req.handle);
+        args[1] = u64::from(req.flags);
+        let (reply, provider_generation) =
+            self.rpc(wire::DVM_GPU_RPC_OP_PRIME_EXPORT, args, &[], &mut [])?;
+        let export_id = reply.results[0];
+        let size_bytes = reply.results[1];
+        if export_id == 0 || size_bytes < bo_bytes {
+            if export_id != 0 {
+                gpu_rpc::enqueue_prime_release(provider_generation, export_id);
+            }
+            return Err(errno(EIO));
+        }
+        let Some(capability) = VirtgpuPrimeCapability::new(
+            provider_generation,
+            export_id,
+            size_bytes,
+            0,
+            0,
+            0,
+            0,
+            gpu_rpc::enqueue_prime_release,
+        ) else {
+            gpu_rpc::enqueue_prime_release(provider_generation, export_id);
+            return Err(errno(EIO));
+        };
+        let open_flags = linux_abi::O_RDWR | (u64::from(req.flags) & linux_abi::O_CLOEXEC);
+        let installed = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            process_state
+                .handles_mut()
+                .install_with_open_flags(KernelHandle::VirtgpuPrime(capability), open_flags)
+        });
+        let fd = match installed {
+            Some(Some(fd)) => fd,
+            Some(None) => return Err(errno(EMFILE)),
+            None => return Err(DeviceSysopError::Unsupported),
+        };
+        let result = i32::try_from(fd).map_err(|_| errno(EMFILE)).and_then(|fd| {
+            req.fd = fd;
+            write_current_struct(arg, &req)
+        });
+        if let Err(err) = result {
+            let _ = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+                let _ = process_state.handles_mut().close(fd);
+            });
+            return Err(err);
+        }
+        Ok(0)
+    }
+
+    /// `DRM_IOCTL_PRIME_FD_TO_HANDLE` (A2): imports a `VirtgpuPrimeCapability`
+    /// fd back into this `amdgpu` DRM file context.
+    fn prime_fd_to_handle(&self, arg: u64) -> Result<u64, DeviceSysopError> {
+        let mut req = read_current_struct::<DrmPrimeHandle>(arg)?;
+        if req.fd < 0 {
+            return Err(errno(EINVAL));
+        }
+        let prime = multitask::with_current_user_process_state_mut(|_, _, process_state| {
+            match process_state.handles().get(req.fd as u64) {
+                Some(KernelHandle::VirtgpuPrime(prime)) => Some(prime.clone()),
+                _ => None,
+            }
+        })
+        .flatten()
+        .ok_or(errno(EINVAL))?;
+        self.ensure_context()?;
+        {
+            let inner = self.inner.lock();
+            if let Some(expected) = inner.provider_generation
+                && expected != prime.provider_generation()
+            {
+                return Err(errno(ESTALE));
+            }
+        }
+        let mut args = [0; 12];
+        args[0] = prime.export_id();
+        args[1] = prime.provider_generation();
+        let (reply, _) = self.rpc(wire::DVM_GPU_RPC_OP_PRIME_IMPORT, args, &[], &mut [])?;
+        let bo_handle = u32::try_from(reply.results[0]).map_err(|_| errno(EIO))?;
+        let size_bytes = reply.results[1];
+        let bytes = round_up_page(size_bytes)
+            .filter(|b| *b != 0 && *b <= wire::DVM_GPU_POOL_MAX_BO_BYTES)
+            .ok_or(errno(EIO))?;
+        if bo_handle == 0 || u64::from(bo_handle) << MAP_OFFSET_SHIFT > i64::MAX as u64 {
+            return Err(errno(EIO));
+        }
+        // Linux `drm_gem_prime_fd_to_handle` returns the existing per-file GEM
+        // handle without incrementing `handle_count` when the BO is already
+        // open on this DRM file (userspace `libdrm` shares one device via
+        // `SYS_kcmp(KCMP_FILE)`). Do not invent an extra kernel refcount that
+        // would outlive the DVM's single `DRM_IOCTL_GEM_CLOSE`.
+        let already_known = self.inner.lock().objects.contains_key(&bo_handle);
+        if !already_known {
+            let mut inner = self.inner.lock();
+            if let Err(err) = inner.admit_resource(bytes) {
+                drop(inner);
+                let mut close_raw = [0u8; GEM_HANDLE_BYTES];
+                close_raw[0..4].copy_from_slice(&bo_handle.to_le_bytes());
+                let _ = self.drm_ioctl(wire::DRM_IOCTL_GEM_CLOSE, &close_raw, &mut []);
+                return Err(err);
+            }
+            inner.objects.insert(bo_handle, BufferObject { bytes, lease: None, sharing: false });
+        }
+        req.handle = bo_handle;
+        if let Err(err) = write_current_struct(arg, &req) {
+            if !already_known {
+                let mut close_raw = [0u8; GEM_HANDLE_BYTES];
+                close_raw[0..4].copy_from_slice(&bo_handle.to_le_bytes());
+                let _ = self.drm_ioctl(wire::DRM_IOCTL_GEM_CLOSE, &close_raw, &mut []);
+                let mut inner = self.inner.lock();
+                if inner.objects.remove(&bo_handle).is_some() {
+                    inner.gpu_bytes = inner.gpu_bytes.saturating_sub(bytes);
+                }
+            }
+            return Err(err);
+        }
+        Ok(0)
+    }
+
+    /// `DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD`: exports a binary syncobj's fence as an
+    /// async `sync_file` fd (`EXPORT_SYNC_FILE`), backed by the DVM fence
+    /// watcher (`OP_SYNCOBJ_EXPORT_SYNC_FILE` + `OP_FENCE_SIGNAL`). Accepts both
+    /// 16-byte (Linux <= 6.12) and 24-byte (Linux 6.13+ with `point == 0`) UAPI.
+    fn syncobj_handle_to_fd(&self, arg: u64, struct_bytes: usize) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; SYNCOBJ_HANDLE_V2_BYTES];
+        read_user_bytes(arg, &mut raw[..struct_bytes])?;
+        let handle = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let pad = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        let point = if struct_bytes >= SYNCOBJ_HANDLE_V2_BYTES {
+            u64::from_le_bytes(raw[16..24].try_into().unwrap())
+        } else {
+            0
+        };
+        if handle == 0 || pad != 0 || point != 0 {
+            return Err(errno(EINVAL));
+        }
+        if flags != wire::DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE {
+            return Err(errno(if flags == 0 { EOPNOTSUPP } else { EINVAL }));
+        }
+        self.ensure_context()?;
+        let mut args = [0u64; 12];
+        args[0] = u64::from(handle);
+        let (reply, observed, ticket) = self.rpc_with_ticket(
+            wire::DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE,
+            args,
+            &[],
+            &mut [],
+        )?;
+        if reply.results[0] != 1 {
+            self.lose(true);
+            return Err(errno(EIO));
+        }
+        let fence = alloc::sync::Arc::new(SharedGpuFence::new(observed, ticket));
+        crate::user::syscall::linux::export_pending_virtgpu_fence(fence, |fd| {
+            raw[8..12].copy_from_slice(&fd.to_le_bytes());
+            write_user_bytes(arg, &raw[..struct_bytes]).map_err(|_| EFAULT)
+        })
+        .map_err(errno)?;
+        Ok(0)
+    }
+
+    /// `DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE`: imports a `sync_file` fd into a binary
+    /// syncobj (`IMPORT_SYNC_FILE`) by waiting for the fence to signal and then
+    /// signaling the DVM syncobj handle.
+    fn syncobj_fd_to_handle(&self, arg: u64, struct_bytes: usize) -> Result<u64, DeviceSysopError> {
+        let mut raw = [0u8; SYNCOBJ_HANDLE_V2_BYTES];
+        read_user_bytes(arg, &mut raw[..struct_bytes])?;
+        let handle = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let fd = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let pad = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        let point = if struct_bytes >= SYNCOBJ_HANDLE_V2_BYTES {
+            u64::from_le_bytes(raw[16..24].try_into().unwrap())
+        } else {
+            0
+        };
+        if handle == 0 || fd < 0 || pad != 0 || point != 0 {
+            return Err(errno(EINVAL));
+        }
+        if flags != wire::DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE {
+            return Err(errno(if flags == 0 { EOPNOTSUPP } else { EINVAL }));
+        }
+        let is_sync = crate::user::syscall::linux::wait_virtgpu_sync_file(fd).map_err(errno)?;
+        if !is_sync {
+            return Err(errno(EINVAL));
+        }
+        let mut signal_wire = [0u8; SYNCOBJ_ARRAY_BYTES + 4];
+        signal_wire[8..12].copy_from_slice(&1u32.to_le_bytes());
+        signal_wire[SYNCOBJ_ARRAY_BYTES..SYNCOBJ_ARRAY_BYTES + 4]
+            .copy_from_slice(&handle.to_le_bytes());
+        let _ = self.drm_ioctl(wire::DRM_IOCTL_SYNCOBJ_SIGNAL, &signal_wire, &mut [])?;
         Ok(0)
     }
 
@@ -1174,7 +1848,12 @@ mod tests {
         assert!(!is_sim_ioctl(0xc040_6444));
         assert!(is_allowed_info_query(wire::AMDGPU_INFO_DEV_INFO));
         assert!(is_allowed_info_query(wire::AMDGPU_INFO_MEMORY));
-        assert!(!is_allowed_info_query(0x09)); // READ_MMR_REG refused
+        assert!(is_allowed_info_query(wire::AMDGPU_INFO_READ_MMR_REG));
+        assert!(is_allowed_info_query(wire::AMDGPU_INFO_VIDEO_CAPS));
+        assert!(!is_allowed_info_query(0x1b)); // VBIOS image query stays refused
+        assert!(is_allowed_cs_chunk_id(wire::AMDGPU_CHUNK_ID_IB));
+        assert!(is_allowed_cs_chunk_id(wire::AMDGPU_CHUNK_ID_BO_HANDLES));
+        assert!(!is_allowed_cs_chunk_id(0xff));
     }
 
     fn grant(max_objects: usize, gpu: u64, visible: u64) -> RenderPolicyGrant {

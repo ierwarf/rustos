@@ -53,6 +53,7 @@
 #include <linux/mutex.h>
 #include <linux/nodemask.h>
 #include <linux/overflow.h>
+#include <linux/pci.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -96,6 +97,17 @@ static u64 rustos_releases;
 static u64 rustos_refused;
 static u64 rustos_pages_outside;
 static u64 rustos_node_fallbacks;
+
+/*
+ * Optional NUMA node steering for assigned physical AMD display GPUs (A0p).
+ * When set before `modprobe amdgpu`, `set_dev_node()` steers `amdgpu` TTM GTT
+ * allocations (`alloc_pages_node(dev_to_node(adev->dev), ...)`) straight into
+ * the shared NUMA node 1 pool window while keeping PCI segment 0 and ACPI VFCT
+ * intact.
+ */
+static int gpu_pool_node = -1;
+module_param(gpu_pool_node, int, 0444);
+MODULE_PARM_DESC(gpu_pool_node, "NUMA node to steer physical AMD display PCI devices to (-1 disables)");
 
 static struct miscdevice rustos_share_misc;
 
@@ -647,6 +659,20 @@ static int __init rustos_share_init(void)
 	if (!rustos_dma_ready) {
 		misc_deregister(&rustos_share_misc);
 		return -EIO;
+	}
+	if (gpu_pool_node >= 0 && gpu_pool_node < MAX_NUMNODES &&
+	    node_online(gpu_pool_node)) {
+		struct pci_dev *pdev = NULL;
+
+		for_each_pci_dev(pdev) {
+			if (pdev->vendor == PCI_VENDOR_ID_ATI &&
+			    (pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY) {
+				set_dev_node(&pdev->dev, gpu_pool_node);
+				dev_info(&pdev->dev,
+					 "rustos_gpu_share: steered PCI display device to NUMA node %d\n",
+					 gpu_pool_node);
+			}
+		}
 	}
 	return 0;
 }

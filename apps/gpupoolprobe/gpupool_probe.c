@@ -50,9 +50,9 @@
 #define DRM_COMMAND_BASE 0x40
 #define AMDGPU_GEM_DOMAIN_GTT 0x2ULL
 #define AMDGPU_GEM_CREATE_CPU_GTT_USWC (1ULL << 2)
-#define AMDGPU_INFO_ACCEL_WORKING 0x03U
+#define AMDGPU_INFO_ACCEL_WORKING 0x00U
 #define AMDGPU_INFO_MEMORY 0x19U
-#define AMDGPU_INFO_READ_MMR_REG 0x09U
+#define AMDGPU_INFO_VBIOS 0x1bU
 
 union amdgpu_gem_create {
     struct { uint64_t bo_size, alignment, domains, domain_flags; } in;
@@ -1412,15 +1412,15 @@ static int phase_p8(int *fdp, char *detail, size_t detail_len) {
         (void)gem_close(fd, handle);
         FAIL("info-memory", (long long)mem_info[0], 0);
     }
-    /* Register read query must be refused. */
+    /* Disallowed VBIOS info query must be refused. */
     memset(&info, 0, sizeof(info));
     info.return_pointer = (uintptr_t)&working;
     info.return_size = sizeof(working);
-    info.query = AMDGPU_INFO_READ_MMR_REG;
+    info.query = AMDGPU_INFO_VBIOS;
     if (ioctl_retry(fd, IOCTL_AMDGPU_INFO, &info) == 0) {
         munmap((void *)map, 16 * PAGE);
         (void)gem_close(fd, handle);
-        FAIL("info-mmr-accepted", 0, 0);
+        FAIL("info-vbios-accepted", 0, 0);
     }
 
     memset(&ctx, 0, sizeof(ctx));

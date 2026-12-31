@@ -202,10 +202,33 @@ impl DisplayGeometry {
         None
     }
 
+    fn parse_boot_params_screen_info(data: &[u8]) -> Option<(u32, u32)> {
+        // Linux x86_64 `struct screen_info` sits at offset 0 of `/sys/kernel/boot_params/data`.
+        // `orig_video_isVGA` is at 0x0f (`0x70` = VIDEO_TYPE_EFI, `0x23` = VIDEO_TYPE_VLFB),
+        // `lfb_width` is u16 LE at 0x12, and `lfb_height` is u16 LE at 0x14.
+        if data.len() < 0x16 {
+            return None;
+        }
+        let is_vga = data[0x0f];
+        if is_vga != 0x70 && is_vga != 0x23 {
+            return None;
+        }
+        let width = u32::from(u16::from_le_bytes([data[0x12], data[0x13]]));
+        let height = u32::from(u16::from_le_bytes([data[0x14], data[0x15]]));
+        if (640..=7680).contains(&width) && (480..=4320).contains(&height) {
+            Some((width, height))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
     fn detect_host_in(drm_dir: &Path) -> Self {
-        let Ok(entries) = std::fs::read_dir(drm_dir) else {
-            return Self::default();
-        };
+        Self::detect_host_drm_in(drm_dir).unwrap_or_default()
+    }
+
+    fn detect_host_drm_in(drm_dir: &Path) -> Option<Self> {
+        let entries = std::fs::read_dir(drm_dir).ok()?;
         let mut candidates: Vec<(u8, String, PathBuf)> = entries
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
@@ -234,14 +257,35 @@ impl DisplayGeometry {
             if let Ok(modes) = std::fs::read_to_string(path.join("modes"))
                 && let Some((w, h)) = Self::parse_drm_mode(&modes)
             {
-                return Self::from_dimensions(w, h);
+                return Some(Self::from_dimensions(w, h));
             }
         }
-        Self::default()
+        None
     }
 
     fn detect_host() -> Self {
-        Self::detect_host_in(Path::new("/sys/class/drm"))
+        if let (Ok(w), Ok(h)) = (
+            std::env::var("RUSTOS_DISPLAY_WIDTH"),
+            std::env::var("RUSTOS_DISPLAY_HEIGHT"),
+        ) && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+            && (640..=7680).contains(&w)
+            && (480..=4320).contains(&h)
+        {
+            return Self::from_dimensions(w, h);
+        }
+        if let Some(geom) = Self::detect_host_drm_in(Path::new("/sys/class/drm")) {
+            return geom;
+        }
+        // Minimal bare-metal L0 kernels intentionally omit DRM/efifb so the
+        // physical GPU passes cleanly to the DVM; fall back to UEFI GOP
+        // `screen_info` from `/sys/kernel/boot_params/data` so the display
+        // aperture matches a real panel mode offered by the eDP connector.
+        if let Ok(boot_params) = std::fs::read("/sys/kernel/boot_params/data")
+            && let Some((w, h)) = Self::parse_boot_params_screen_info(&boot_params)
+        {
+            return Self::from_dimensions(w, h);
+        }
+        Self::default()
     }
 }
 // Keep the KVM proof topology identical to the supervised physical-display

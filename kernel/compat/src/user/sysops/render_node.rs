@@ -77,6 +77,11 @@ pub(crate) fn admit(remote: &RemoteVfsHandle, flags: u64) -> Result<(), i64> {
         return Err(ENODEV);
     }
     reap_closed();
+    if amdgpu_render::backend_selected() {
+        // Wait for window verification & WINDOW_QUIESCENT publication so a
+        // concurrent first render open never hits transient BO_SHARE -EAGAIN.
+        amdgpu_render::pump_wait();
+    }
     let context = virtgpu_render::allocate_context_id().ok_or(ENOMEM)?;
     let grant = authorize_render_open_via_devmgrd(flags, context)?;
     if grant.rights & DEVMGRD_DEVICE_RIGHT_IOCTL == 0 {

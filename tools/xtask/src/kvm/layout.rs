@@ -106,12 +106,14 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
     // Any physical VFIO device makes QEMU map every file-backed guest memory
     // region into its IOMMUFD IOAS, which write-pins it, so those backings must
     // be on tmpfs whether the device is a GPU surface or a USB controller.
-    let display_backing_dir =
-        if options.gui_dvm_surfaces || options.physical_usb_bdf.is_some() {
-            Some(create_dma_pinnable_display_directory()?)
-        } else {
-            None
-        };
+    let has_vfio = options.physical_usb_bdf.is_some()
+        || options.physical_gpu_bdf.is_some()
+        || !options.vfio_devices.is_empty();
+    let display_backing_dir = if options.gui_dvm_surfaces || has_vfio {
+        Some(create_dma_pinnable_display_directory()?)
+    } else {
+        None
+    };
     let display_geometry = DisplayGeometry::detect_host();
     let gui_dvm_surfaces = if let Some(directory) = display_backing_dir
         .as_ref()
@@ -139,11 +141,11 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
         (None, None)
     };
     // The GPU pool: one tmpfs file mapped by RustOS as a virtio-pmem window
-    // and by the DVM as its NUMA node 1 memory zone (docs/ai/chrome-gpu-a0v-pool-window.md).
-    // Used by both `--gpu-pool-probe` (native/sim) and virtual virtio-gpu
-    // `--dvm-gpu-rpc` so BOs map directly via `BO_SHARE` instead of shadow copies.
+    // and by the DVM as its NUMA node 1 memory zone (docs/ai/chrome-gpu-a0v-pool-window.md,
+    // docs/ai/chrome-gpu-amdgpu-tunnel-design.md). Used by `--gpu-pool-probe`,
+    // virtual virtio-gpu `--dvm-gpu-rpc`, and physical AMD GPU `--physical-gpu`.
     let gpu_pool = if options.gpu_pool_probe
-        || (options.dvm_gpu_rpc && options.gui_dvm_surfaces && options.physical_gpu_bdf.is_none())
+        || (options.dvm_gpu_rpc && options.gui_dvm_surfaces)
     {
         let directory = display_backing_dir
             .as_ref()
@@ -153,7 +155,7 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
             options.gpu_pool_mib,
             rustos_ram_mib,
             dvm_ram_mib,
-            options.gui_dvm_surfaces,
+            options.gui_dvm_surfaces && !has_vfio,
             available_fs_mib(directory.path()),
         )?;
         println!(
@@ -174,7 +176,7 @@ fn prepare_layout(config: &Config, options: &SmokeOptions, dvm_tcp_peer: Option<
     // controller is attached, which requires pinnable tmpfs backings.
     let shmem_dir = dvm_shmem_backing_dir(
         display_backing_dir.as_ref().map(TempDir::path),
-        options.physical_usb_bdf.is_some(),
+        has_vfio,
         &run_dir,
     );
     let (dvm_network_shmem, dvm_network_doorbell) = if options.dvm_network_shmem {

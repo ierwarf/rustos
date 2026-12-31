@@ -426,8 +426,9 @@ static int display_scheduler_enter(struct display_scheduler_guard *guard) {
 /* A doorbell is an edge with no retained state. While serving, also rescan the
  * invitation words on a bounded timer so a lost or coalesced edge delays a
  * frame by at most this long instead of wedging the relay until the next
- * unrelated interrupt. */
-#define DISPLAY_UIO_RESCAN_MS 20
+ * unrelated interrupt. Normal frames arrive 1:1 via UIO MSI-X IRQ, so the
+ * idle safety-net period stays coarse (250 ms = 4 Hz) to preserve host C3/PC6. */
+#define DISPLAY_UIO_RESCAN_MS 250
 /* Safety net for a lost/coalesced MSI-X edge only; normal frames arrive via
  * UIO IRQ (verified 1:1 `irqs == frames`). 1 ms caused premature timeouts
  * between `invitation` write and IRQ delivery under heavy host CPU load. */

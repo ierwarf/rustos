@@ -153,6 +153,17 @@ gpu_pool_virtio_requested() {
     grep -q 'rustos_gpu_pool_virtio=1' /proc/cmdline 2>/dev/null
 }
 
+dvm_pmem_base_arg() {
+    for tok in $(cat /proc/cmdline 2>/dev/null); do
+        case "$tok" in
+            rustos.dvm.pmem_base=0x*)
+                echo "pixel_region_phys=${tok#rustos.dvm.pmem_base=}"
+                return 0
+                ;;
+        esac
+    done
+}
+
 load_gpu_pool_modules() {
     modprobe rustos_dvm_gpu_share || return 1
     if ! gpu_pool_virtio_requested &&
@@ -163,6 +174,12 @@ load_gpu_pool_modules() {
 
 start_relays() {
     mkdir -p "$run_dir" && chmod 0700 "$run_dir" || return 1
+    # Physical AMD GPU pool steering (A0p): bind AMD display PCI devices to
+    # NUMA node 1 BEFORE `modprobe amdgpu` initializes its TTM pool so GTT
+    # allocations land inside the shared pool window.
+    if gpu_pool_requested && ! gpu_pool_virtio_requested; then
+        modprobe rustos_dvm_gpu_share gpu_pool_node=1 || true
+    fi
     # The Ethernet relay is independent. The display relay is admitted only
     # after the fixed-header MSI-X adapter is bound; generic UIO/INTx is not a
     # compatibility path because it cannot receive ivshmem doorbells. Do not
@@ -204,7 +221,9 @@ start_relays() {
         stop_relay gpu
         return 1
     fi
-    if modprobe rustos_dvm_ivshmem_uio; then
+    pmem_base_opt=$(dvm_pmem_base_arg)
+    # shellcheck disable=SC2086
+    if modprobe rustos_dvm_ivshmem_uio $pmem_base_opt; then
         start_relay display /usr/libexec/rustos-dvm-display
     else
         echo "rustos-dvm: display MSI-X UIO module unavailable; refusing display relay" >&2

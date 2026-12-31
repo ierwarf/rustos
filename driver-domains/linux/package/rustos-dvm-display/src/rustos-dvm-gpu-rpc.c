@@ -117,6 +117,7 @@
 #define OP_POOL_RELEASE_GENERATION 18U
 #define OP_CTX_RING_ATTACH 19U
 #define OP_CTX_RING_DETACH 20U
+#define OP_SYNCOBJ_EXPORT_SYNC_FILE 21U
 #define CONTEXT_NATIVE 0U
 #define NO_SLOT 0xffffffffU
 #define TRANSFER_IOCTL 1U
@@ -171,10 +172,12 @@ struct context_resource {
     uint32_t stride;
     uint32_t size;
     /* Native backend: page-rounded BO size, whether the BO may be shared
-     * (GTT-only, CPU-accessible, within the BO limit), and USWC attribute. */
+     * (GTT-only, CPU-accessible, within the BO limit), USWC attribute, and
+     * whether VM_ALWAYS_VALID was stripped so dma-buf export succeeds. */
     uint64_t bytes;
     bool shareable;
     bool write_combine;
+    bool stripped_vm_always_valid;
     /* Whole-object CPU mapping kept for TRANSFER_COPY until the handle leaves
      * the table. Remapping per chunk cost a MAP ioctl, a fresh first-touch
      * fault per page and an munmap shootdown on every 1 MiB of 4K video. */
@@ -209,6 +212,7 @@ struct context {
 
 struct prime_export {
     bool used;
+    bool write_combine;
     uint64_t export_id;
     uint64_t generation;
     int dmabuf_fd;
@@ -701,6 +705,7 @@ static int prime_register(int dmabuf_fd, uint64_t size_bytes, const struct conte
                 next_prime_export_id = 1ULL;
             prime_exports[i] = (struct prime_export){
                 .used = true,
+                .write_combine = meta->write_combine,
                 .export_id = export_id,
                 .generation = current_generation,
                 .dmabuf_fd = dmabuf_fd,
@@ -1110,7 +1115,9 @@ static void *fence_thread(void *argument)
         }
         pthread_mutex_unlock(&fence_lock);
 
-        int timeout_ms = 250;
+        /* When no fences are in flight, block indefinitely on fence_wake
+         * instead of waking 4 times/sec while idle. */
+        int timeout_ms = (count > 1U) ? 250 : -1;
         if (count > 1U && poll_until_ns != 0ULL && now_ns() < poll_until_ns)
             timeout_ms = 0;
         const int ready = poll(polls, count, timeout_ms);
@@ -1350,15 +1357,24 @@ static int op_execbuffer(struct context *context, const struct request *request,
 #define IOCTL_AMDGPU_GEM_CREATE 0xc0206440U
 #define IOCTL_AMDGPU_GEM_MMAP 0xc0086441U
 #define IOCTL_AMDGPU_CTX 0xc0106442U
+#define IOCTL_AMDGPU_BO_LIST 0xc0186443U
 #define IOCTL_AMDGPU_CS 0xc0186444U
 #define IOCTL_AMDGPU_INFO 0x40206445U
+#define IOCTL_AMDGPU_GEM_METADATA 0xc1206446U
+#define IOCTL_AMDGPU_GEM_WAIT_IDLE 0xc0106447U
 #define IOCTL_AMDGPU_GEM_VA 0x40406448U
 #define IOCTL_AMDGPU_WAIT_CS 0xc0206449U
+#define IOCTL_AMDGPU_GEM_OP 0xc0106450U
+#define IOCTL_AMDGPU_WAIT_FENCES 0xc0186452U
+#define IOCTL_AMDGPU_VM 0xc0086453U
+#define IOCTL_AMDGPU_FENCE_TO_HANDLE 0xc0206454U
 #define IOCTL_SYNCOBJ_CREATE 0xc00864bfU
 #define IOCTL_SYNCOBJ_DESTROY 0xc00864c0U
+#define IOCTL_SYNCOBJ_HANDLE_TO_FD 0xc01064c1U
 #define IOCTL_SYNCOBJ_WAIT 0xc02864c3U
 #define IOCTL_SYNCOBJ_RESET 0xc01064c4U
 #define IOCTL_SYNCOBJ_SIGNAL 0xc01064c5U
+#define IOCTL_SYNCOBJ_TRANSFER 0xc02064ccU
 #define IOCTL_GEM_CLOSE 0x40086409U
 #define IOCTL_SIM_FILL 0xc0186470U
 #define IOCTL_SIM_VERIFY 0xc0206471U
@@ -1377,28 +1393,53 @@ _Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_MMAP, 
 _Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_CTX, struct rustos_amdgpu_ctx) ==
                    IOCTL_AMDGPU_CTX,
                "CTX request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_BO_LIST, struct rustos_amdgpu_bo_list_in) ==
+                   IOCTL_AMDGPU_BO_LIST,
+               "BO_LIST request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_CS, struct rustos_amdgpu_cs) ==
                    IOCTL_AMDGPU_CS,
                "CS request code");
 _Static_assert(_IOW('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_INFO, struct rustos_amdgpu_info) ==
                    IOCTL_AMDGPU_INFO,
                "INFO request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_METADATA, struct rustos_amdgpu_gem_metadata) ==
+                   IOCTL_AMDGPU_GEM_METADATA,
+               "GEM_METADATA request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_WAIT_IDLE, struct rustos_amdgpu_gem_wait_idle) ==
+                   IOCTL_AMDGPU_GEM_WAIT_IDLE,
+               "GEM_WAIT_IDLE request code");
 _Static_assert(_IOW('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_VA, struct rustos_amdgpu_gem_va) ==
                    IOCTL_AMDGPU_GEM_VA,
                "GEM_VA request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_WAIT_CS, struct rustos_amdgpu_wait_cs) ==
                    IOCTL_AMDGPU_WAIT_CS,
                "WAIT_CS request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_GEM_OP, struct rustos_amdgpu_gem_op) ==
+                   IOCTL_AMDGPU_GEM_OP,
+               "GEM_OP request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_WAIT_FENCES, struct rustos_amdgpu_wait_fences) ==
+                   IOCTL_AMDGPU_WAIT_FENCES,
+               "WAIT_FENCES request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_VM, struct rustos_amdgpu_vm) ==
+                   IOCTL_AMDGPU_VM,
+               "VM request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_DRM_AMDGPU_FENCE_TO_HANDLE, struct rustos_amdgpu_fence_to_handle) ==
+                   IOCTL_AMDGPU_FENCE_TO_HANDLE,
+               "FENCE_TO_HANDLE request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_CREATE, struct rustos_syncobj_create) == IOCTL_SYNCOBJ_CREATE,
                "SYNCOBJ_CREATE request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_DESTROY, struct rustos_syncobj_destroy) == IOCTL_SYNCOBJ_DESTROY,
                "SYNCOBJ_DESTROY request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_HANDLE_TO_FD, struct rustos_syncobj_handle) == IOCTL_SYNCOBJ_HANDLE_TO_FD,
+               "SYNCOBJ_HANDLE_TO_FD request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_WAIT, struct rustos_syncobj_wait) == IOCTL_SYNCOBJ_WAIT,
                "SYNCOBJ_WAIT request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_RESET, struct rustos_syncobj_array) == IOCTL_SYNCOBJ_RESET,
                "SYNCOBJ_RESET request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_SIGNAL, struct rustos_syncobj_array) == IOCTL_SYNCOBJ_SIGNAL,
                "SYNCOBJ_SIGNAL request code");
+_Static_assert(_IOWR('d', RUSTOS_DRM_SYNCOBJ_TRANSFER, struct rustos_syncobj_transfer) == IOCTL_SYNCOBJ_TRANSFER,
+               "SYNCOBJ_TRANSFER request code");
 _Static_assert(DRM_IOCTL_GEM_CLOSE == IOCTL_GEM_CLOSE, "GEM_CLOSE request code");
 _Static_assert(_IOWR('d', RUSTOS_DRM_COMMAND_BASE + RUSTOS_SIM_NR_FILL, struct rustos_sim_fill) == IOCTL_SIM_FILL,
                "FILL request code");
@@ -1980,10 +2021,15 @@ static int pool_lease_op(const struct request *request, uint64_t *results)
 }
 
 /* Rewrite an application's GEM_CREATE into what the pool can serve.
- * Preserves AMDGPU_GEM_CREATE_CPU_GTT_USWC so RustOS maps the exact same
- * write-combining attribute through IA32_PAT slot 4. */
+ * Any CPU-accessible BO (`NO_CPU_ACCESS == 0`) may later be mapped into RustOS
+ * via `BO_SHARE` -> `drmPrimeHandleToFD` -> `rustos_dvm_gpu_share`: place it
+ * in GTT (NUMA node 1 pool) and strip `AMDGPU_GEM_CREATE_VM_ALWAYS_VALID`
+ * (which Linux `amdgpu_gem_prime_export` rejects with `-EPERM`), recording
+ * `stripped_vm_always_valid` so `AMDGPU_CS` automatically validates it on every
+ * submission. GPU-only `NO_CPU_ACCESS` BOs stay natively in VRAM with
+ * `VM_ALWAYS_VALID` intact. */
 static int pool_rewrite_gem_create(struct rustos_amdgpu_gem_create *create, uint64_t *bytes, bool *shareable,
-                                   bool *write_combine)
+                                   bool *write_combine, bool *stripped_vm_always_valid)
 {
     uint64_t flags = create->domain_flags;
     uint64_t domains = create->domains;
@@ -1998,25 +2044,240 @@ static int pool_rewrite_gem_create(struct rustos_amdgpu_gem_create *create, uint
         ((flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) != 0U &&
          (flags & RUSTOS_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0U))
         return -EINVAL;
-    /* A buffer the CPU must reach lives in GTT: VRAM pages are never pool pages. */
-    if ((flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) != 0U)
+    *bytes = (create->bo_size + RUSTOS_GPU_POOL_PAGE_BYTES - 1U) & ~(RUSTOS_GPU_POOL_PAGE_BYTES - 1U);
+    if ((flags & RUSTOS_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) == 0U) {
         domains = RUSTOS_AMDGPU_GEM_DOMAIN_GTT;
+        *stripped_vm_always_valid = (flags & RUSTOS_AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0U;
+        flags &= ~(RUSTOS_AMDGPU_GEM_CREATE_VM_ALWAYS_VALID | RUSTOS_AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS);
+        *shareable = *bytes <= RUSTOS_GPU_POOL_MAX_BO_BYTES;
+        *write_combine = *shareable && (flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_GTT_USWC) != 0U;
+    } else {
+        *stripped_vm_always_valid = false;
+        *shareable = false;
+        *write_combine = false;
+    }
     create->domains = domains;
     create->domain_flags = flags;
-    *bytes = (create->bo_size + RUSTOS_GPU_POOL_PAGE_BYTES - 1U) & ~(RUSTOS_GPU_POOL_PAGE_BYTES - 1U);
-    *shareable = domains == RUSTOS_AMDGPU_GEM_DOMAIN_GTT && (flags & RUSTOS_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) == 0U &&
-                 *bytes <= RUSTOS_GPU_POOL_MAX_BO_BYTES;
-    *write_combine = *shareable && (flags & RUSTOS_AMDGPU_GEM_CREATE_CPU_GTT_USWC) != 0U;
     return 0;
 }
 
 static bool pool_info_query_allowed(uint32_t query)
 {
-    return query == RUSTOS_AMDGPU_INFO_ACCEL_WORKING ||
-           query == RUSTOS_AMDGPU_INFO_HW_IP_INFO ||
-           query == RUSTOS_AMDGPU_INFO_FW_VERSION ||
-           query == RUSTOS_AMDGPU_INFO_DEV_INFO ||
-           query == RUSTOS_AMDGPU_INFO_MEMORY;
+    switch (query) {
+    case RUSTOS_AMDGPU_INFO_ACCEL_WORKING:
+    case RUSTOS_AMDGPU_INFO_TIMESTAMP:
+    case RUSTOS_AMDGPU_INFO_HW_IP_INFO:
+    case RUSTOS_AMDGPU_INFO_HW_IP_COUNT:
+    case RUSTOS_AMDGPU_INFO_FW_VERSION:
+    case RUSTOS_AMDGPU_INFO_NUM_BYTES_MOVED:
+    case RUSTOS_AMDGPU_INFO_VRAM_USAGE:
+    case RUSTOS_AMDGPU_INFO_GTT_USAGE:
+    case RUSTOS_AMDGPU_INFO_GDS_CONFIG:
+    case RUSTOS_AMDGPU_INFO_VRAM_GTT:
+    case RUSTOS_AMDGPU_INFO_READ_MMR_REG:
+    case RUSTOS_AMDGPU_INFO_DEV_INFO:
+    case RUSTOS_AMDGPU_INFO_VIS_VRAM_USAGE:
+    case RUSTOS_AMDGPU_INFO_NUM_EVICTIONS:
+    case RUSTOS_AMDGPU_INFO_MEMORY:
+    case RUSTOS_AMDGPU_INFO_SENSOR:
+    case RUSTOS_AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS:
+    case RUSTOS_AMDGPU_INFO_VRAM_LOST_COUNTER:
+    case RUSTOS_AMDGPU_INFO_VIDEO_CAPS:
+    case RUSTOS_AMDGPU_INFO_MAX_IBS:
+    case RUSTOS_AMDGPU_INFO_GPUVM_FAULT:
+    case RUSTOS_AMDGPU_INFO_UQ_FW_AREAS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool pool_cs_chunk_id_allowed(uint32_t chunk_id)
+{
+    switch (chunk_id) {
+    case RUSTOS_AMDGPU_CHUNK_ID_IB:
+    case RUSTOS_AMDGPU_CHUNK_ID_FENCE:
+    case RUSTOS_AMDGPU_CHUNK_ID_DEPENDENCIES:
+    case RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_IN:
+    case RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_OUT:
+    case RUSTOS_AMDGPU_CHUNK_ID_BO_HANDLES:
+    case RUSTOS_AMDGPU_CHUNK_ID_SCHEDULED_DEPENDENCIES:
+    case RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT:
+    case RUSTOS_AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL:
+    case RUSTOS_AMDGPU_CHUNK_ID_CP_GFX_SHADOW:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool pool_cmd_is_wait(uint32_t cmd)
+{
+    return cmd == IOCTL_AMDGPU_WAIT_CS || cmd == IOCTL_AMDGPU_GEM_WAIT_IDLE ||
+           cmd == IOCTL_AMDGPU_WAIT_FENCES || cmd == IOCTL_SYNCOBJ_WAIT;
+}
+
+/* Reconstruct pointer-based Linux `DRM_IOCTL_AMDGPU_CS` from the flattened
+ * pointer-free wire payload, validating all referenced BO handles and merging
+ * any live `stripped_vm_always_valid` BOs of `context` into `BO_HANDLES`. */
+static int pool_exec_amdgpu_cs(struct context *context, uint8_t *wire, uint32_t wire_len,
+                               struct rustos_amdgpu_cs *cs_out)
+{
+    struct rustos_amdgpu_cs cs;
+    struct rustos_amdgpu_cs_chunk chunks[RUSTOS_GPU_POOL_MAX_CS_CHUNKS + 1U];
+    uint64_t chunk_ptrs[RUSTOS_GPU_POOL_MAX_CS_CHUNKS + 1U];
+    struct rustos_amdgpu_bo_list_in bo_list_hdr;
+    struct rustos_amdgpu_bo_list_entry *merged_bos = NULL;
+    uint32_t merged_count = 0U;
+    int bo_handles_chunk_idx = -1;
+    uint32_t total_chunks = 0U;
+    size_t cursor = sizeof(cs);
+    int result;
+
+    if (wire_len < sizeof(cs))
+        return -EINVAL;
+    memcpy(&cs, wire, sizeof(cs));
+    if (cs.chunks != 0U || cs.num_chunks > RUSTOS_GPU_POOL_MAX_CS_CHUNKS)
+        return -EINVAL;
+    if (cs.num_chunks == 0U && wire_len != sizeof(cs))
+        return -EINVAL;
+    memset(chunks, 0, sizeof(chunks));
+    memset(&bo_list_hdr, 0, sizeof(bo_list_hdr));
+
+    for (uint32_t i = 0U; i < cs.num_chunks; ++i) {
+        struct rustos_amdgpu_wire_chunk_hdr hdr;
+        size_t aligned_len;
+        uint8_t *payload;
+
+        if (cursor + sizeof(hdr) > wire_len)
+            return -EINVAL;
+        memcpy(&hdr, wire + cursor, sizeof(hdr));
+        cursor += sizeof(hdr);
+        if (!pool_cs_chunk_id_allowed(hdr.chunk_id) || hdr.payload_bytes == 0U ||
+            (hdr.payload_bytes & 3U) != 0U || hdr.payload_bytes > RUSTOS_GPU_POOL_MAX_CS_BYTES)
+            return -EINVAL;
+        aligned_len = ((size_t)hdr.payload_bytes + 7U) & ~(size_t)7U;
+        if (aligned_len > wire_len - cursor)
+            return -EINVAL;
+        payload = wire + cursor;
+        cursor += aligned_len;
+
+        if (hdr.chunk_id == RUSTOS_AMDGPU_CHUNK_ID_BO_HANDLES) {
+            if (bo_handles_chunk_idx >= 0 || hdr.payload_bytes < sizeof(struct rustos_amdgpu_bo_list_in))
+                return -EINVAL;
+            memcpy(&bo_list_hdr, payload, sizeof(bo_list_hdr));
+            if (bo_list_hdr.bo_info_ptr != 0U ||
+                bo_list_hdr.bo_info_size != sizeof(struct rustos_amdgpu_bo_list_entry) ||
+                bo_list_hdr.bo_number > RUSTOS_GPU_POOL_MAX_BO_LIST_ENTRIES ||
+                (size_t)hdr.payload_bytes !=
+                    sizeof(bo_list_hdr) + (size_t)bo_list_hdr.bo_number * sizeof(struct rustos_amdgpu_bo_list_entry))
+                return -EINVAL;
+            const struct rustos_amdgpu_bo_list_entry *entries =
+                (const struct rustos_amdgpu_bo_list_entry *)(const void *)(payload + sizeof(bo_list_hdr));
+            for (uint32_t j = 0U; j < bo_list_hdr.bo_number; ++j) {
+                struct context_resource meta;
+
+                if (!context_find_resource(context, entries[j].bo_handle, &meta))
+                    return -ENOENT;
+            }
+            bo_list_hdr.bo_info_ptr = (uint64_t)(uintptr_t)entries;
+            chunks[i].chunk_id = hdr.chunk_id;
+            chunks[i].length_dw = (uint32_t)(sizeof(bo_list_hdr) / 4U);
+            chunks[i].chunk_data = (uint64_t)(uintptr_t)&bo_list_hdr;
+            bo_handles_chunk_idx = (int)i;
+        } else {
+            if (hdr.chunk_id == RUSTOS_AMDGPU_CHUNK_ID_FENCE) {
+                uint32_t fence_bo = 0U;
+                struct context_resource meta;
+
+                if (hdr.payload_bytes < 8U)
+                    return -EINVAL;
+                memcpy(&fence_bo, payload, sizeof(fence_bo));
+                if (!context_find_resource(context, fence_bo, &meta))
+                    return -ENOENT;
+            }
+            chunks[i].chunk_id = hdr.chunk_id;
+            chunks[i].length_dw = hdr.payload_bytes / 4U;
+            chunks[i].chunk_data = (uint64_t)(uintptr_t)payload;
+        }
+        chunk_ptrs[i] = (uint64_t)(uintptr_t)&chunks[i];
+    }
+    if (cursor != wire_len)
+        return -EINVAL;
+    total_chunks = cs.num_chunks;
+
+    /* Merge any live BOs whose VM_ALWAYS_VALID flag was stripped so Linux
+     * amdgpu validates them into the VM on every submission. */
+    if (cs.bo_list_handle == 0U && cs.num_chunks > 0U) {
+        size_t extra_max = 0U;
+
+        for (size_t i = 0U; i < context->res_count; ++i)
+            if (context->res_table[i].stripped_vm_always_valid)
+                extra_max++;
+        if (extra_max > 0U) {
+            const uint32_t orig_count = bo_handles_chunk_idx >= 0 ? bo_list_hdr.bo_number : 0U;
+            const struct rustos_amdgpu_bo_list_entry *orig_entries =
+                orig_count > 0U ? (const struct rustos_amdgpu_bo_list_entry *)(uintptr_t)bo_list_hdr.bo_info_ptr
+                                : NULL;
+            const size_t cap = (size_t)orig_count + extra_max;
+
+            if (cap > RUSTOS_GPU_POOL_MAX_BO_LIST_ENTRIES)
+                return -ENOSPC;
+            merged_bos = malloc(cap * sizeof(*merged_bos));
+            if (merged_bos == NULL)
+                return -ENOMEM;
+            if (orig_count > 0U)
+                memcpy(merged_bos, orig_entries, (size_t)orig_count * sizeof(*merged_bos));
+            merged_count = orig_count;
+            for (size_t i = 0U; i < context->res_count; ++i) {
+                if (!context->res_table[i].stripped_vm_always_valid)
+                    continue;
+                const uint32_t h = context->res_table[i].bo_handle;
+                bool dup = false;
+
+                for (uint32_t j = 0U; j < orig_count; ++j) {
+                    if (merged_bos[j].bo_handle == h) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    merged_bos[merged_count].bo_handle = h;
+                    merged_bos[merged_count].bo_priority = 0U;
+                    merged_count++;
+                }
+            }
+            if (bo_handles_chunk_idx >= 0) {
+                bo_list_hdr.bo_number = merged_count;
+                bo_list_hdr.bo_info_ptr = (uint64_t)(uintptr_t)merged_bos;
+            } else if (merged_count > 0U) {
+                bo_list_hdr.operation = RUSTOS_AMDGPU_BO_LIST_OP_CREATE;
+                bo_list_hdr.list_handle = 0U;
+                bo_list_hdr.bo_number = merged_count;
+                bo_list_hdr.bo_info_size = sizeof(struct rustos_amdgpu_bo_list_entry);
+                bo_list_hdr.bo_info_ptr = (uint64_t)(uintptr_t)merged_bos;
+                chunks[total_chunks].chunk_id = RUSTOS_AMDGPU_CHUNK_ID_BO_HANDLES;
+                chunks[total_chunks].length_dw = (uint32_t)(sizeof(bo_list_hdr) / 4U);
+                chunks[total_chunks].chunk_data = (uint64_t)(uintptr_t)&bo_list_hdr;
+                chunk_ptrs[total_chunks] = (uint64_t)(uintptr_t)&chunks[total_chunks];
+                total_chunks++;
+            }
+        }
+    }
+
+    cs.num_chunks = total_chunks;
+    cs.chunks = total_chunks > 0U ? (uint64_t)(uintptr_t)chunk_ptrs : 0U;
+    result = checked_ioctl(context->fd, IOCTL_AMDGPU_CS, &cs);
+    free(merged_bos);
+    if (result == 0) {
+        const uint64_t count = ++context->execbuffers;
+
+        if ((count & (count - 1U)) == 0U)
+            fprintf(stderr, TAG ": native context %u amdgpu_cs=%llu resources=%llu\n", context->id,
+                    (unsigned long long)count, (unsigned long long)context->resources);
+        *cs_out = cs;
+    }
+    return result;
 }
 
 #ifdef RUSTOS_DVM_GPU_POOL_SIM
@@ -2028,21 +2289,24 @@ static bool pool_is_sim_cmd(uint32_t cmd)
 }
 #endif
 
-static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
+static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd, bool caller_holds_serial,
                               const uint8_t *in_buf, uint32_t in_len,
                               uint8_t *out_buf, uint32_t out_cap,
                               uint32_t *out_len)
 {
-    uint8_t buffer[RUSTOS_GPU_RPC_INLINE_CMP_MAX_BYTES];
+    uint8_t stack_buf[RUSTOS_GPU_RPC_INLINE_CMP_MAX_BYTES];
+    uint8_t *heap_buf = NULL;
+    uint8_t *buffer = stack_buf;
     size_t size = 0U;
     bool reply = true;
     bool variable_in = false;
     bool needs_handle = false;
+    bool custom_reply = false;
     uint32_t handle = 0U;
     int result;
 
     *out_len = 0U;
-    memset(buffer, 0, sizeof(buffer));
+    memset(stack_buf, 0, sizeof(stack_buf));
 
     /* Explicit whitelist: GEM_USERPTR and arbitrary user pointers are refused. */
     switch (cmd) {
@@ -2056,19 +2320,47 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
     case IOCTL_AMDGPU_CTX:
         size = sizeof(struct rustos_amdgpu_ctx);
         break;
+    case IOCTL_AMDGPU_BO_LIST:
+        size = sizeof(struct rustos_amdgpu_bo_list_in);
+        variable_in = true;
+        break;
+    case IOCTL_AMDGPU_GEM_METADATA:
+        size = sizeof(struct rustos_amdgpu_gem_metadata);
+        needs_handle = true;
+        break;
+    case IOCTL_AMDGPU_GEM_WAIT_IDLE:
+        size = sizeof(struct rustos_amdgpu_gem_wait_idle);
+        needs_handle = true;
+        break;
     case IOCTL_AMDGPU_GEM_VA:
         size = sizeof(struct rustos_amdgpu_gem_va);
         reply = false;
-        needs_handle = true;
         break;
     case IOCTL_AMDGPU_CS:
         size = sizeof(struct rustos_amdgpu_cs);
+        variable_in = true;
         break;
     case IOCTL_AMDGPU_WAIT_CS:
         size = sizeof(struct rustos_amdgpu_wait_cs);
         break;
     case IOCTL_AMDGPU_INFO:
         size = sizeof(struct rustos_amdgpu_info);
+        custom_reply = true;
+        break;
+    case IOCTL_AMDGPU_GEM_OP:
+        size = sizeof(struct rustos_amdgpu_gem_op);
+        needs_handle = true;
+        custom_reply = true;
+        break;
+    case IOCTL_AMDGPU_WAIT_FENCES:
+        size = sizeof(struct rustos_amdgpu_wait_fences);
+        variable_in = true;
+        break;
+    case IOCTL_AMDGPU_VM:
+        size = sizeof(struct rustos_amdgpu_vm);
+        break;
+    case IOCTL_AMDGPU_FENCE_TO_HANDLE:
+        size = sizeof(struct rustos_amdgpu_fence_to_handle);
         break;
     case IOCTL_SYNCOBJ_CREATE:
         size = sizeof(struct rustos_syncobj_create);
@@ -2085,6 +2377,9 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         size = sizeof(struct rustos_syncobj_array);
         reply = false;
         variable_in = true;
+        break;
+    case IOCTL_SYNCOBJ_TRANSFER:
+        size = sizeof(struct rustos_syncobj_transfer);
         break;
     case IOCTL_GEM_CLOSE:
         size = 8U;
@@ -2121,18 +2416,32 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
     if (!pool_sim && pool_is_sim_cmd(cmd))
         return -EOPNOTSUPP;
 #endif
-    if (in_len > sizeof(buffer) || (variable_in ? in_len < size : in_len != size))
+    if (in_len > RUSTOS_GPU_POOL_MAX_CS_BYTES || (variable_in ? in_len < size : in_len != size))
         return -EINVAL;
-    if (cmd != IOCTL_AMDGPU_INFO && (reply ? out_cap < size : out_cap != 0U))
+    if (!custom_reply && (reply ? out_cap < size : out_cap != 0U))
         return -EINVAL;
     /* Deep copy so peer cannot mutate validated fields during ioctl. */
+    if (in_len > sizeof(stack_buf)) {
+        heap_buf = malloc(in_len);
+        if (heap_buf == NULL)
+            return -ENOMEM;
+        buffer = heap_buf;
+    }
     memcpy(buffer, in_buf, in_len);
     if (needs_handle) {
         struct context_resource meta;
+        bool found;
 
         memcpy(&handle, buffer, sizeof(handle));
-        if (!context_find_resource(context, handle, &meta))
+        if (!caller_holds_serial)
+            pthread_mutex_lock(&context->serial);
+        found = context_find_resource(context, handle, &meta);
+        if (!caller_holds_serial)
+            pthread_mutex_unlock(&context->serial);
+        if (!found) {
+            free(heap_buf);
             return -ENOENT;
+        }
     }
 
     switch (cmd) {
@@ -2142,17 +2451,21 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         uint64_t bytes = 0;
         bool shareable = false;
         bool write_combine = false;
+        bool stripped_vm_always_valid = false;
 
         memcpy(&create, buffer, sizeof(create));
-        result = pool_rewrite_gem_create(&create, &bytes, &shareable, &write_combine);
+        result = pool_rewrite_gem_create(&create, &bytes, &shareable, &write_combine,
+                                         &stripped_vm_always_valid);
         if (result != 0)
-            return result;
-        if (context->res_count >= MAX_CONTEXT_RESOURCES)
-            return -ENOSPC;
+            goto out;
+        if (context->res_count >= MAX_CONTEXT_RESOURCES) {
+            result = -ENOSPC;
+            goto out;
+        }
         memcpy(buffer, &create, sizeof(create));
         result = checked_ioctl(context->fd, cmd, buffer);
         if (result != 0)
-            return result;
+            goto out;
         memcpy(&handle, buffer, sizeof(handle));
         memset(&item, 0, sizeof(item));
         item.bo_handle = handle;
@@ -2160,11 +2473,13 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         item.bytes = bytes;
         item.shareable = shareable;
         item.write_combine = write_combine;
+        item.stripped_vm_always_valid = stripped_vm_always_valid;
         if (handle == 0U || context_record_resource(context, &item) != 0) {
             struct drm_gem_close close_request = { .handle = handle };
 
             (void)checked_ioctl(context->fd, DRM_IOCTL_GEM_CLOSE, &close_request);
-            return handle == 0U ? -EIO : -ENOMEM;
+            result = handle == 0U ? -EIO : -ENOMEM;
+            goto out;
         }
         context->resources++;
         break;
@@ -2173,42 +2488,169 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         struct rustos_amdgpu_gem_mmap mmap_request;
 
         memcpy(&mmap_request, buffer, sizeof(mmap_request));
-        if (mmap_request.pad != 0U)
-            return -EINVAL;
+        if (mmap_request.pad != 0U) {
+            result = -EINVAL;
+            goto out;
+        }
         result = checked_ioctl(context->fd, cmd, buffer);
         if (result != 0)
-            return result;
+            goto out;
+        break;
+    }
+    case IOCTL_AMDGPU_BO_LIST: {
+        struct rustos_amdgpu_bo_list_in bl;
+
+        memcpy(&bl, buffer, sizeof(bl));
+        if (bl.bo_info_ptr != 0U) {
+            result = -EINVAL;
+            goto out;
+        }
+        if (bl.operation == RUSTOS_AMDGPU_BO_LIST_OP_DESTROY) {
+            if (in_len != sizeof(bl)) {
+                result = -EINVAL;
+                goto out;
+            }
+        } else if (bl.operation == RUSTOS_AMDGPU_BO_LIST_OP_CREATE ||
+                   bl.operation == RUSTOS_AMDGPU_BO_LIST_OP_UPDATE) {
+            if (bl.bo_info_size != sizeof(struct rustos_amdgpu_bo_list_entry) ||
+                bl.bo_number > RUSTOS_GPU_POOL_MAX_BO_LIST_ENTRIES ||
+                in_len != sizeof(bl) + bl.bo_number * sizeof(struct rustos_amdgpu_bo_list_entry)) {
+                result = -EINVAL;
+                goto out;
+            }
+            const struct rustos_amdgpu_bo_list_entry *entries =
+                (const struct rustos_amdgpu_bo_list_entry *)(const void *)(buffer + sizeof(bl));
+            for (uint32_t j = 0U; j < bl.bo_number; ++j) {
+                struct context_resource meta;
+
+                if (!context_find_resource(context, entries[j].bo_handle, &meta)) {
+                    result = -ENOENT;
+                    goto out;
+                }
+            }
+            if (bl.bo_number > 0U)
+                bl.bo_info_ptr = (uint64_t)(uintptr_t)entries;
+        } else {
+            result = -EINVAL;
+            goto out;
+        }
+        result = checked_ioctl(context->fd, cmd, &bl);
+        if (result != 0)
+            goto out;
+        memcpy(buffer, &bl, sizeof(bl));
         break;
     }
     case IOCTL_AMDGPU_CS: {
-        struct rustos_amdgpu_cs cs;
+        struct rustos_amdgpu_cs cs_out;
 
-        memcpy(&cs, buffer, sizeof(cs));
-        if (cs.num_chunks != 0U || cs.chunks != 0U)
-            return -EINVAL;
-        result = checked_ioctl(context->fd, cmd, buffer);
+        memset(&cs_out, 0, sizeof(cs_out));
+        result = pool_exec_amdgpu_cs(context, buffer, in_len, &cs_out);
         if (result != 0)
-            return result;
+            goto out;
+        memcpy(buffer, &cs_out, sizeof(cs_out));
         break;
     }
     case IOCTL_AMDGPU_INFO: {
         struct rustos_amdgpu_info info;
-        uint8_t info_out[RUSTOS_GPU_POOL_MAX_INLINE_INFO_BYTES];
+        uint8_t info_out[RUSTOS_GPU_POOL_MAX_INFO_BYTES];
 
         memcpy(&info, buffer, sizeof(info));
-        if (!pool_info_query_allowed(info.query))
-            return -EOPNOTSUPP;
+        if (!pool_info_query_allowed(info.query)) {
+            result = -EOPNOTSUPP;
+            goto out;
+        }
         if (info.return_pointer != 0U || info.return_size == 0U ||
-            info.return_size > sizeof(info_out) || out_cap < info.return_size)
-            return -EINVAL;
-        memset(info_out, 0, sizeof(info_out));
+            info.return_size > sizeof(info_out) || out_cap < info.return_size) {
+            result = -EINVAL;
+            goto out;
+        }
+        if (info.query == RUSTOS_AMDGPU_INFO_READ_MMR_REG) {
+            const uint32_t count = (uint32_t)(info.param0 >> 32);
+            const uint32_t flags = (uint32_t)(info.param1 >> 32);
+
+            if (count == 0U || count > RUSTOS_GPU_POOL_MAX_MMR_COUNT ||
+                flags != 0U || info.return_size != count * 4U) {
+                result = -EINVAL;
+                goto out;
+            }
+        }
+        memset(info_out, 0, info.return_size);
         info.return_pointer = (uintptr_t)info_out;
         result = checked_ioctl(context->fd, cmd, &info);
+        if (result == 0) {
+            memcpy(out_buf, info_out, info.return_size);
+            *out_len = info.return_size;
+        }
+        goto out;
+    }
+    case IOCTL_AMDGPU_GEM_OP: {
+        struct rustos_amdgpu_gem_op gem_op;
+
+        memcpy(&gem_op, buffer, sizeof(gem_op));
+        if (gem_op.op == RUSTOS_AMDGPU_GEM_OP_GET_GEM_CREATE_INFO) {
+            struct rustos_amdgpu_gem_create create_info;
+
+            if (gem_op.value != 0U || out_cap < sizeof(create_info)) {
+                result = -EINVAL;
+                goto out;
+            }
+            memset(&create_info, 0, sizeof(create_info));
+            gem_op.value = (uintptr_t)&create_info;
+            result = checked_ioctl(context->fd, cmd, &gem_op);
+            if (result == 0) {
+                memcpy(out_buf, &create_info, sizeof(create_info));
+                *out_len = (uint32_t)sizeof(create_info);
+            }
+            goto out;
+        } else if (gem_op.op == RUSTOS_AMDGPU_GEM_OP_SET_PLACEMENT) {
+            if (out_cap != 0U || gem_op.value == 0U ||
+                (gem_op.value & ~(RUSTOS_AMDGPU_GEM_DOMAIN_GTT | RUSTOS_AMDGPU_GEM_DOMAIN_VRAM)) != 0U) {
+                result = -EINVAL;
+                goto out;
+            }
+            struct context_resource meta;
+            if (context_find_resource(context, gem_op.handle, &meta) && meta.shareable)
+                gem_op.value = RUSTOS_AMDGPU_GEM_DOMAIN_GTT;
+            result = checked_ioctl(context->fd, cmd, &gem_op);
+            goto out;
+        } else {
+            result = -EINVAL;
+            goto out;
+        }
+    }
+    case IOCTL_AMDGPU_WAIT_FENCES: {
+        struct rustos_amdgpu_wait_fences wf;
+
+        memcpy(&wf, buffer, sizeof(wf));
+        if (wf.fences != 0U || wf.fence_count == 0U ||
+            wf.fence_count > RUSTOS_GPU_POOL_MAX_WAIT_FENCES ||
+            in_len != sizeof(wf) + wf.fence_count * sizeof(struct rustos_amdgpu_fence)) {
+            result = -EINVAL;
+            goto out;
+        }
+        wf.fences = (uint64_t)(uintptr_t)(buffer + sizeof(wf));
+        result = checked_ioctl(context->fd, cmd, &wf);
         if (result != 0)
-            return result;
-        memcpy(out_buf, info_out, info.return_size);
-        *out_len = info.return_size;
-        return 0;
+            goto out;
+        memcpy(buffer, &wf, sizeof(wf));
+        break;
+    }
+    case IOCTL_AMDGPU_FENCE_TO_HANDLE: {
+        struct rustos_amdgpu_fence_to_handle fth;
+
+        memcpy(&fth, buffer, sizeof(fth));
+        if (fth.pad != 0U) {
+            result = -EINVAL;
+            goto out;
+        }
+        if (fth.what != RUSTOS_AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ) {
+            result = -EOPNOTSUPP;
+            goto out;
+        }
+        result = checked_ioctl(context->fd, cmd, buffer);
+        if (result != 0)
+            goto out;
+        break;
     }
     case IOCTL_SYNCOBJ_WAIT: {
         struct rustos_syncobj_wait wait_req;
@@ -2217,13 +2659,15 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         memcpy(&wait_req, buffer, sizeof(wait_req));
         if (wait_req.handles != 0U || wait_req.count_handles == 0U ||
             wait_req.count_handles > RUSTOS_GPU_POOL_MAX_SYNCOBJ_WAIT_HANDLES ||
-            in_len != size + wait_req.count_handles * sizeof(uint32_t))
-            return -EINVAL;
+            in_len != size + wait_req.count_handles * sizeof(uint32_t)) {
+            result = -EINVAL;
+            goto out;
+        }
         memcpy(handles, buffer + size, wait_req.count_handles * sizeof(uint32_t));
         wait_req.handles = (uintptr_t)handles;
         result = checked_ioctl(context->fd, cmd, &wait_req);
         if (result != 0)
-            return result;
+            goto out;
         wait_req.handles = 0U;
         memcpy(buffer, &wait_req, sizeof(wait_req));
         break;
@@ -2236,38 +2680,58 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         memcpy(&arr, buffer, sizeof(arr));
         if (arr.handles != 0U || arr.count_handles == 0U ||
             arr.count_handles > RUSTOS_GPU_POOL_MAX_SYNCOBJ_ARRAY_HANDLES ||
-            in_len != size + arr.count_handles * sizeof(uint32_t))
-            return -EINVAL;
+            in_len != size + arr.count_handles * sizeof(uint32_t)) {
+            result = -EINVAL;
+            goto out;
+        }
         memcpy(handles, buffer + size, arr.count_handles * sizeof(uint32_t));
         arr.handles = (uintptr_t)handles;
-        return checked_ioctl(context->fd, cmd, &arr);
+        result = checked_ioctl(context->fd, cmd, &arr);
+        goto out;
     }
     case IOCTL_GEM_CLOSE: {
         uint32_t pad;
 
         memcpy(&pad, buffer + 4, sizeof(pad));
-        if (pad != 0U)
-            return -EINVAL;
+        if (pad != 0U) {
+            result = -EINVAL;
+            goto out;
+        }
         result = checked_ioctl(context->fd, cmd, buffer);
         if (result == 0)
             context_remove_resource(context, handle);
-        return result;
+        goto out;
     }
     case IOCTL_AMDGPU_CTX:
+    case IOCTL_AMDGPU_GEM_METADATA:
+    case IOCTL_AMDGPU_GEM_WAIT_IDLE:
     case IOCTL_AMDGPU_WAIT_CS:
+    case IOCTL_AMDGPU_VM:
     case IOCTL_SYNCOBJ_CREATE:
     case IOCTL_SYNCOBJ_DESTROY:
+    case IOCTL_SYNCOBJ_TRANSFER:
         result = checked_ioctl(context->fd, cmd, buffer);
         if (result != 0)
-            return result;
+            goto out;
         break;
     case IOCTL_AMDGPU_GEM_VA: {
         struct rustos_amdgpu_gem_va va;
 
         memcpy(&va, buffer, sizeof(va));
-        if (va.num_syncobj_handles != 0U || va.input_fence_syncobj_handles != 0U)
-            return -EINVAL;
-        return checked_ioctl(context->fd, cmd, buffer);
+        if (va.num_syncobj_handles != 0U || va.input_fence_syncobj_handles != 0U) {
+            result = -EINVAL;
+            goto out;
+        }
+        if (va.handle != 0U || va.operation != RUSTOS_AMDGPU_VA_OP_CLEAR) {
+            struct context_resource meta;
+
+            if (!context_find_resource(context, va.handle, &meta)) {
+                result = -ENOENT;
+                goto out;
+            }
+        }
+        result = checked_ioctl(context->fd, cmd, buffer);
+        goto out;
     }
 #ifdef RUSTOS_DVM_GPU_POOL_SIM
     case IOCTL_SIM_RESTART_WORKER: {
@@ -2282,8 +2746,10 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
         struct rustos_sim_u64 mode;
 
         memcpy(&mode, buffer, sizeof(mode));
-        if (mode.value > SIM_FAULT_MODES)
-            return -EINVAL;
+        if (mode.value > SIM_FAULT_MODES) {
+            result = -EINVAL;
+            goto out;
+        }
         atomic_store(&armed_fault, mode.value);
         break;
     }
@@ -2294,27 +2760,37 @@ static int pool_drm_ioctl_buf(struct context *context, uint32_t cmd,
     case IOCTL_SIM_POISON_FREED:
         result = checked_ioctl(context->fd, cmd, buffer);
         if (result != 0)
-            return result;
+            goto out;
         break;
 #endif
     default:
-        return -EOPNOTSUPP;
+        result = -EOPNOTSUPP;
+        goto out;
     }
     if (reply) {
         memcpy(out_buf, buffer, size);
         *out_len = (uint32_t)size;
     }
-    return 0;
+    result = 0;
+out:
+    if (result != 0 && !pool_sim && result != -ETIME && result != -EAGAIN) {
+        static _Atomic unsigned pool_err_logs = 0U;
+        if (atomic_fetch_add(&pool_err_logs, 1U) < 16U)
+            fprintf(stderr, TAG ": pool_drm_ioctl cmd=0x%08x err=%d\n", cmd, result);
+    }
+    free(heap_buf);
+    return result;
 }
 
-static int pool_drm_ioctl(struct context *context, const struct request *request, uint32_t *payload_bytes)
+static int pool_drm_ioctl(struct context *context, bool caller_holds_serial,
+                          const struct request *request, uint32_t *payload_bytes)
 {
     const uint32_t cmd = (uint32_t)request->args[0];
 
     if (request->slot == NO_SLOT)
         return -EINVAL;
     uint8_t *slot = slot_pointer(request->slot);
-    return pool_drm_ioctl_buf(context, cmd, slot, request->payload_bytes,
+    return pool_drm_ioctl_buf(context, cmd, caller_holds_serial, slot, request->payload_bytes,
                               slot, request->response_capacity, payload_bytes);
 }
 
@@ -2427,8 +2903,101 @@ static int op_ctx_ring_detach(struct context *context, const struct request *req
     return status;
 }
 
-static int pool_dispatch(struct context *context, const struct request *request, uint64_t *results,
-                         uint32_t *payload_bytes)
+static int pool_prime_export(struct context *context, const struct request *request, uint64_t *results)
+{
+    const uint32_t bo_handle = (uint32_t)request->args[0];
+    const uint32_t prime_flags = (uint32_t)request->args[1];
+    struct context_resource meta;
+    int dmabuf_fd = -1;
+    int result;
+
+    if (request->args[0] == 0U || request->args[0] > UINT32_MAX ||
+        request->args[1] > UINT32_MAX ||
+        (prime_flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) != 0U)
+        return -EINVAL;
+    if (!context_find_resource(context, bo_handle, &meta))
+        return -ENOENT;
+    errno = 0;
+    result = libdrm_err(drmPrimeHandleToFD(context->fd, bo_handle, DRM_CLOEXEC | DRM_RDWR, &dmabuf_fd));
+    if (result == 0 && dmabuf_fd < 0)
+        result = -EIO;
+    if (result != 0)
+        return result;
+    const off_t end = lseek(dmabuf_fd, 0, SEEK_END);
+    const uint64_t size_bytes = end > 0 ? (uint64_t)end : meta.bytes;
+    uint64_t export_id = 0U;
+
+    if (end > 0)
+        (void)lseek(dmabuf_fd, 0, SEEK_SET);
+    if (size_bytes == 0ULL) {
+        close(dmabuf_fd);
+        return -EINVAL;
+    }
+    result = prime_register(dmabuf_fd, size_bytes, &meta, &export_id);
+    if (result != 0) {
+        close(dmabuf_fd);
+        return result;
+    }
+    results[0] = export_id;
+    results[1] = size_bytes;
+    results[2] = meta.width;
+    results[3] = meta.height;
+    results[4] = meta.stride;
+    results[5] = meta.format;
+    return 0;
+}
+
+static int pool_prime_import(struct context *context, const struct request *request, uint64_t *results)
+{
+    struct prime_export meta = { 0 };
+    int dup_fd = -1;
+    uint32_t bo_handle = 0U;
+    int result;
+
+    result = prime_dup_fd(request->args[0], request->args[1], &meta, &dup_fd);
+    if (result != 0)
+        return result;
+    errno = 0;
+    result = libdrm_err(drmPrimeFDToHandle(context->fd, dup_fd, &bo_handle));
+    close(dup_fd);
+    if (result == 0 && bo_handle == 0U)
+        result = -EIO;
+    if (result != 0)
+        return result;
+    struct context_resource existing;
+    const bool already_open = context_find_resource(context, bo_handle, &existing);
+
+    if (!already_open) {
+        const uint64_t rounded = (meta.size_bytes + RUSTOS_GPU_POOL_PAGE_BYTES - 1ULL) &
+                                 ~(RUSTOS_GPU_POOL_PAGE_BYTES - 1ULL);
+        const struct context_resource item = {
+            .bo_handle = bo_handle,
+            .size = rounded > UINT32_MAX ? UINT32_MAX : (uint32_t)rounded,
+            .bytes = rounded,
+            .shareable = rounded <= RUSTOS_GPU_POOL_MAX_BO_BYTES,
+            .write_combine = meta.write_combine,
+        };
+        if (context_record_resource(context, &item) != 0) {
+            struct drm_gem_close close_request = { .handle = bo_handle };
+
+            (void)checked_ioctl(context->fd, DRM_IOCTL_GEM_CLOSE, &close_request);
+            return -ENOMEM;
+        }
+        context->resources++;
+    }
+    results[0] = bo_handle;
+    results[1] = meta.size_bytes;
+    results[2] = meta.width;
+    results[3] = meta.height;
+    results[4] = meta.stride;
+    results[5] = meta.format;
+    results[6] = 0U;
+    return 0;
+}
+
+static int pool_dispatch(struct context *context, bool caller_holds_serial,
+                         const struct request *request, uint64_t *results,
+                         uint32_t *payload_bytes, int *fence_fd_out)
 {
     switch (request->op) {
     case OP_CONTEXT_CREATE:
@@ -2448,13 +3017,37 @@ static int pool_dispatch(struct context *context, const struct request *request,
         }
         return 0;
     case OP_DRM_IOCTL:
-        return context->native ? pool_drm_ioctl(context, request, payload_bytes) : -EBADF;
+        return context->native ? pool_drm_ioctl(context, caller_holds_serial, request, payload_bytes) : -EBADF;
     case OP_BO_SHARE:
         return context->native ? pool_bo_share(context, request, results, payload_bytes) : -EBADF;
+    case OP_PRIME_EXPORT:
+        return context->native ? pool_prime_export(context, request, results) : -EBADF;
+    case OP_PRIME_IMPORT:
+        return context->native ? pool_prime_import(context, request, results) : -EBADF;
     case OP_CTX_RING_ATTACH:
         return context->native ? op_ctx_ring_attach(context, request, results) : -EBADF;
     case OP_CTX_RING_DETACH:
         return context->native ? op_ctx_ring_detach(context, request) : -EBADF;
+    case OP_SYNCOBJ_EXPORT_SYNC_FILE: {
+        if (!context->native)
+            return -EBADF;
+        if (request->args[0] == 0U || request->args[0] > UINT32_MAX)
+            return -EINVAL;
+        struct rustos_syncobj_handle req = {
+            .handle = (uint32_t)request->args[0],
+            .flags = RUSTOS_DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+            .fd = -1,
+            .pad = 0U,
+        };
+        const int r = checked_ioctl(context->fd, IOCTL_SYNCOBJ_HANDLE_TO_FD, &req);
+        if (r != 0)
+            return r;
+        if (req.fd < 0)
+            return -EIO;
+        *fence_fd_out = req.fd;
+        results[0] = 1U;
+        return 0;
+    }
     default:
         return -EOPNOTSUPP;
     }
@@ -2576,7 +3169,7 @@ static void execute(const struct request *request, bool parallel_copy)
         uint8_t rsp[RECORD_BYTES];
         uint32_t out_len = 0U;
         const uint32_t cmd = (uint32_t)request->args[0];
-        const bool is_wait_cmd = (cmd == IOCTL_AMDGPU_WAIT_CS || cmd == IOCTL_SYNCOBJ_WAIT);
+        const bool is_wait_cmd = pool_cmd_is_wait(cmd);
 
         memset(rsp, 0, sizeof(rsp));
         context = context_acquire(request->context, false);
@@ -2585,7 +3178,7 @@ static void execute(const struct request *request, bool parallel_copy)
         }
         if (!is_wait_cmd)
             pthread_mutex_lock(&context->serial);
-        result = pool_drm_ioctl_buf(context, cmd, request->inline_req, request->payload_bytes,
+        result = pool_drm_ioctl_buf(context, cmd, !is_wait_cmd, request->inline_req, request->payload_bytes,
                                     rsp + 32U, request->response_capacity, &out_len);
         if (!is_wait_cmd)
             pthread_mutex_unlock(&context->serial);
@@ -2622,13 +3215,23 @@ static void execute(const struct request *request, bool parallel_copy)
         complete(request, request->op == OP_BO_SHARE ? -ENOENT : -ENOMEM, 0, results, 0);
         return;
     }
-    const bool take_serial = request->op != OP_WAIT && !parallel_copy;
+    const bool pool_wait = pool_mode && request->op == OP_DRM_IOCTL &&
+                           pool_cmd_is_wait((uint32_t)request->args[0]);
+    const bool take_serial = request->op != OP_WAIT && !pool_wait && !parallel_copy;
     if (take_serial)
         pthread_mutex_lock(&context->serial);
 
-    if (pool_mode)
-        result = pool_dispatch(context, request, results, &payload_bytes);
-    else
+    if (pool_mode) {
+        if (request->op == OP_SYNCOBJ_EXPORT_SYNC_FILE) {
+            fence_slot = fence_reserve(request->context, request->ticket);
+            if (fence_slot < 0)
+                result = fence_slot;
+            else
+                result = pool_dispatch(context, take_serial, request, results, &payload_bytes, &fence_fd);
+        } else {
+            result = pool_dispatch(context, take_serial, request, results, &payload_bytes, &fence_fd);
+        }
+    } else
     switch (request->op) {
     case OP_GETPARAM: {
         uint64_t value = 0;
@@ -2889,7 +3492,7 @@ static void execute(const struct request *request, bool parallel_copy)
 
 static bool known_request_op(uint16_t op)
 {
-    return (op >= OP_GETPARAM && op <= OP_WAIT) || (op >= OP_PRIME_EXPORT && op <= OP_CTX_RING_DETACH);
+    return (op >= OP_GETPARAM && op <= OP_WAIT) || (op >= OP_PRIME_EXPORT && op <= OP_SYNCOBJ_EXPORT_SYNC_FILE);
 }
 
 static bool request_valid(const struct request *request)
@@ -2949,6 +3552,11 @@ static bool request_valid(const struct request *request)
             if (request->args[i] != 0U)
                 return false;
         return !uses_slot && request->args[0] < RUSTOS_GPU_RPC_CTX_RING_COUNT;
+    case OP_SYNCOBJ_EXPORT_SYNC_FILE:
+        for (unsigned i = 1; i < 12U; ++i)
+            if (request->args[i] != 0U)
+                return false;
+        return !uses_slot && request->args[0] != 0U && request->args[0] <= UINT32_MAX;
     case OP_PRIME_EXPORT:
         return !uses_slot && request->args[0] != 0U && request->args[0] <= UINT32_MAX &&
                request->args[1] <= UINT32_MAX;
@@ -3004,7 +3612,8 @@ static struct job classify_job(const struct request *request)
     memset(&j, 0, sizeof(j));
     j.req = *request;
     j.is_wait = request->op == OP_WAIT ||
-                (request->from_ctx_ring && (cmd == IOCTL_AMDGPU_WAIT_CS || cmd == IOCTL_SYNCOBJ_WAIT));
+                ((request->from_ctx_ring || (pool_mode && request->op == OP_DRM_IOCTL)) &&
+                 pool_cmd_is_wait(cmd));
     j.is_global = request->op == OP_PRIME_RELEASE || request->op == OP_BO_UNSHARE ||
                   request->op == OP_POOL_RELEASE_GENERATION;
     if (!pool_mode &&
@@ -3190,13 +3799,19 @@ static bool pool_cmd_nonblocking(uint32_t cmd)
     case IOCTL_AMDGPU_GEM_MMAP:
     case IOCTL_GEM_CLOSE:
     case IOCTL_AMDGPU_CTX:
+    case IOCTL_AMDGPU_BO_LIST:
+    case IOCTL_AMDGPU_GEM_METADATA:
     case IOCTL_AMDGPU_GEM_VA:
     case IOCTL_AMDGPU_CS:
     case IOCTL_AMDGPU_INFO:
+    case IOCTL_AMDGPU_GEM_OP:
+    case IOCTL_AMDGPU_VM:
+    case IOCTL_AMDGPU_FENCE_TO_HANDLE:
     case IOCTL_SYNCOBJ_CREATE:
     case IOCTL_SYNCOBJ_DESTROY:
     case IOCTL_SYNCOBJ_RESET:
     case IOCTL_SYNCOBJ_SIGNAL:
+    case IOCTL_SYNCOBJ_TRANSFER:
         return true;
     default:
         return false;
@@ -3206,7 +3821,8 @@ static bool pool_cmd_nonblocking(uint32_t cmd)
 static bool inline_can_run_op(const struct request *req)
 {
     if (pool_mode) {
-        if (req->op == OP_CONTEXT_CREATE)
+        if (req->op == OP_CONTEXT_CREATE || req->op == OP_PRIME_EXPORT || req->op == OP_PRIME_IMPORT ||
+            req->op == OP_SYNCOBJ_EXPORT_SYNC_FILE)
             return true;
         if (req->op == OP_DRM_IOCTL)
             return pool_cmd_nonblocking((uint32_t)req->args[0]);
@@ -3365,7 +3981,7 @@ static bool ctx_has_nonwait_job(uint32_t ctx)
 
 static bool ctx_cmd_needs_worker(uint32_t cmd)
 {
-    if (cmd == IOCTL_AMDGPU_WAIT_CS || cmd == IOCTL_SYNCOBJ_WAIT ||
+    if (pool_cmd_is_wait(cmd) ||
         cmd == IOCTL_AMDGPU_GEM_CREATE || cmd == IOCTL_GEM_CLOSE)
         return true;
 #ifdef RUSTOS_DVM_GPU_POOL_SIM
@@ -3475,7 +4091,7 @@ static unsigned drain_ctx_rings(bool set_suppressed)
                 wreq.from_ctx_ring = true;
                 memcpy(wreq.inline_req, rec + 40U, in_len);
                 enqueue(&wreq);
-                if (cmd != IOCTL_AMDGPU_WAIT_CS && cmd != IOCTL_SYNCOBJ_WAIT)
+                if (!pool_cmd_is_wait(cmd))
                     offloaded_nonwait = true;
                 continue;
             }
@@ -3483,7 +4099,7 @@ static unsigned drain_ctx_rings(bool set_suppressed)
             memset(rsp, 0, sizeof(rsp));
             if (valid) {
                 pthread_mutex_lock(&ctx->serial);
-                status = pool_drm_ioctl_buf(ctx, cmd, rec + 40U, in_len, rsp + 32U, out_cap, &out_len);
+                status = pool_drm_ioctl_buf(ctx, cmd, true, rec + 40U, in_len, rsp + 32U, out_cap, &out_len);
                 pthread_mutex_unlock(&ctx->serial);
             }
             const uint16_t cmp_op = op;
@@ -3819,8 +4435,10 @@ int main(void)
             poll_until_ns = now_ns() + idle_poll_ns;
             continue;
         }
-        /* A coalesced or lost doorbell must only add latency, never wedge. */
-        if (poll(&poll_fd, 1, 50) > 0 && (poll_fd.revents & POLLIN)) {
+        /* A coalesced or lost doorbell must only add latency, never wedge;
+         * normal RPCs wake immediately via UIO IRQ, so keep the idle fallback
+         * coarse (250 ms = 4 Hz) to let the host enter deep C-states. */
+        if (poll(&poll_fd, 1, 250) > 0 && (poll_fd.revents & POLLIN)) {
             uint32_t events;
 
             (void)!read(uio_fd, &events, sizeof(events));

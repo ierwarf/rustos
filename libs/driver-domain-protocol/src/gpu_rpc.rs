@@ -252,6 +252,10 @@ pub const DVM_GPU_RPC_OP_POOL_RELEASE_GENERATION: u16 = 18;
 pub const DVM_GPU_RPC_OP_CTX_RING_ATTACH: u16 = 19;
 /// Detach a per-context lock-free SPSC ring slot (`args[0]` = slot index).
 pub const DVM_GPU_RPC_OP_CTX_RING_DETACH: u16 = 20;
+/// Export a binary DRM syncobj handle (`args[0]`) as an async Linux `sync_file`
+/// watched by the DVM fence thread (`results[0] == 1` grants `OP_FENCE_SIGNAL`
+/// for this request's `ticket`).
+pub const DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE: u16 = 21;
 
 /// A completion `status` is a negated Linux errno (0 = success).
 pub const DVM_GPU_RPC_STATUS_OK: i32 = 0;
@@ -319,7 +323,7 @@ fn known_request_op(op: u16) -> bool {
     matches!(
         op,
         DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_WAIT
-            | DVM_GPU_RPC_OP_PRIME_EXPORT..=DVM_GPU_RPC_OP_CTX_RING_DETACH
+            | DVM_GPU_RPC_OP_PRIME_EXPORT..=DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE
     )
 }
 
@@ -424,6 +428,12 @@ impl DvmGpuRpcRequest {
                     && self.args[0] < u64::from(DVM_GPU_RPC_CTX_RING_COUNT)
                     && self.args[1..].iter().all(|word| *word == 0)
             }
+            DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE => {
+                !uses_slot
+                    && self.args[0] != 0
+                    && self.args[0] <= u64::from(u32::MAX)
+                    && self.args[1..].iter().all(|word| *word == 0)
+            }
             _ => true,
         }
     }
@@ -473,7 +483,7 @@ impl DvmGpuRpcCompletion {
     pub fn is_valid(&self) -> bool {
         let known = matches!(
             self.op,
-            DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_CTX_RING_DETACH
+            DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE
         );
         known
             && self.flags == 0
@@ -811,7 +821,7 @@ impl DvmGpuRpcInlineCompletion {
         let ticket = get_u64(bytes, 8)?;
         let status = get_u32(bytes, 16)? as i32;
         let payload_bytes = get_u32(bytes, 20)?;
-        let known = matches!(op, DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_CTX_RING_DETACH);
+        let known = matches!(op, DVM_GPU_RPC_OP_GETPARAM..=DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE);
         if !known
             || (flags & !DVM_GPU_RPC_REC_FLAG_INLINE) != 0
             || context == 0
@@ -1028,7 +1038,23 @@ mod tests {
         assert!(completion(DVM_GPU_RPC_OP_WAIT, -4096).encode().is_none());
         assert!(completion(DVM_GPU_RPC_OP_WAIT, i32::MIN).encode().is_none());
         assert!(completion(0, 0).encode().is_none());
-        assert!(completion(DVM_GPU_RPC_OP_CTX_RING_DETACH + 1, 0).encode().is_none());
+        assert!(completion(DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE + 1, 0).encode().is_none());
+        let syncobj_export = DvmGpuRpcRequest {
+            op: DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE,
+            flags: 0,
+            context: 1,
+            ticket: 78,
+            slot: DVM_GPU_RPC_NO_SLOT,
+            payload_bytes: 0,
+            response_capacity: 0,
+            args: [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(
+            DvmGpuRpcRequest::decode(&syncobj_export.encode().unwrap()),
+            Some(syncobj_export)
+        );
+        assert!(DvmGpuRpcRequest { args: [0; 12], ..syncobj_export }.encode().is_none());
+        assert!(DvmGpuRpcRequest { args: [u64::from(u32::MAX) + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], ..syncobj_export }.encode().is_none());
         let prime_export = DvmGpuRpcRequest {
             op: DVM_GPU_RPC_OP_PRIME_EXPORT,
             flags: 0,

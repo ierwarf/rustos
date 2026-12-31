@@ -35,7 +35,8 @@ use driver_domain_protocol::{
     DVM_GPU_RPC_TRANSPORT_POOL_OFFSET, DVM_GPU_RPC_TRANSPORT_RUSTOS_EPOCH_OFFSET,
     DVM_GPU_RPC_TRANSPORT_WINDOW_QUIESCENT_OFFSET, DvmGpuPoolDescriptor, DVM_GPU_RPC_NO_SLOT,
     DVM_GPU_RPC_OP_EXECBUFFER, DVM_GPU_RPC_OP_FENCE_SIGNAL, DVM_GPU_RPC_OP_PRIME_EXPORT,
-    DVM_GPU_RPC_OP_PRIME_RELEASE, DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES,
+    DVM_GPU_RPC_OP_PRIME_RELEASE, DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE,
+    DVM_GPU_RPC_TRANSPORT_APERTURE_BYTES,
     DVM_GPU_RPC_TRANSPORT_CAPSET_MASK_OFFSET, DVM_GPU_RPC_TRANSPORT_CMP_DOORBELL_SUPPRESSED_OFFSET,
     DVM_GPU_RPC_TRANSPORT_COMPLETION_CONSUMER_OFFSET,
     DVM_GPU_RPC_TRANSPORT_COMPLETION_PRODUCER_OFFSET,
@@ -1640,6 +1641,12 @@ pub(crate) fn call_for_generation(
     wait_for_generation(call, response)
 }
 
+/// Operations whose successful reply (`results[0] == 1`) grants an async
+/// `OP_FENCE_SIGNAL` completion on the kernel scoreboard.
+const fn op_uses_fence(op: u16) -> bool {
+    matches!(op, DVM_GPU_RPC_OP_EXECBUFFER | DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE)
+}
+
 /// A published request whose completion its submitter still owns. Waiting
 /// consumes it; dropping it unwaited abandons the entry, which keeps its slot
 /// until the exact late completion, as for a timed-out call.
@@ -1653,6 +1660,12 @@ pub struct GpuRpcCall {
     generation: u64,
     deadline: crate::arch::rtc::Deadline,
     owned: bool,
+}
+
+impl GpuRpcCall {
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
 }
 
 struct StagingGuard {
@@ -1673,7 +1686,7 @@ impl Drop for StagingGuard {
         if inner.pending[self.index].ticket == self.ticket
             && inner.pending[self.index].state == PendingState::Staging
         {
-            if self.op == DVM_GPU_RPC_OP_EXECBUFFER {
+            if op_uses_fence(self.op) {
                 inner.retire_fence(self.ticket);
             }
             inner.finish_call(self.index, self.slot);
@@ -1712,7 +1725,7 @@ impl Drop for GpuRpcCall {
         }
         match entry.state {
             PendingState::Done => {
-                if self.op == DVM_GPU_RPC_OP_EXECBUFFER {
+                if op_uses_fence(self.op) {
                     inner.retire_fence(self.ticket);
                 }
                 inner.finish_call(self.index, self.slot);
@@ -1860,7 +1873,7 @@ fn submit_with_fill_policy<E>(
                     }
                     return Err(GpuRpcClosureError::Rpc(GpuRpcError::Invalid));
                 };
-                let fence = if op == DVM_GPU_RPC_OP_EXECBUFFER {
+                let fence = if op_uses_fence(op) {
                     match inner.reserve_fence(ticket, context) {
                         Ok(index) => Some(index),
                         Err(error) => {
@@ -2025,7 +2038,7 @@ fn try_take_settled<E>(
     if inner.generation() != Some(active_generation) {
         if inner.pending[index].state == PendingState::Done {
             clear_waiter(index);
-            if op == DVM_GPU_RPC_OP_EXECBUFFER {
+            if op_uses_fence(op) {
                 inner.retire_fence(ticket);
             }
             inner.finish_call(index, slot);
@@ -2051,7 +2064,7 @@ fn try_take_settled<E>(
     if completion.status == 0 && completion.payload_bytes != 0 {
         let bytes = completion.payload_bytes as usize;
         if slot == DVM_GPU_RPC_NO_SLOT || bytes > response_capacity as usize {
-            if op == DVM_GPU_RPC_OP_EXECBUFFER {
+            if op_uses_fence(op) {
                 inner.retire_fence(ticket);
             }
             inner.finish_call(index, slot);
@@ -2835,6 +2848,59 @@ mod tests {
         assert_eq!(inner.fence_result(generation, ticket + 1), Ok(Some(0)));
         harness.base().word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).store(0, Ordering::Release);
         assert_eq!(inner.fence_result(generation, ticket + 1), Err(GpuRpcError::Unavailable));
+    }
+
+    #[test]
+    fn syncobj_export_sync_file_grants_and_signals_async_fence() {
+        let (mut harness, mut inner) = Harness::new();
+        harness.peer_mark_ready(0);
+        harness.base().word32(DVM_GPU_RPC_TRANSPORT_FLAGS_OFFSET).store(
+            DVM_GPU_RPC_FLAG_DVM_READY | DVM_GPU_RPC_FLAG_POOL_READY,
+            Ordering::Release,
+        );
+        let generation = inner.generation().unwrap();
+        let ticket = inner.next_ticket;
+        inner.next_ticket += 1;
+        let index = inner.free_pending().unwrap();
+        let fence_slot = inner.reserve_fence(ticket, 7).unwrap();
+        let mut args = [0u64; 12];
+        args[0] = 9;
+        let request = DvmGpuRpcRequest {
+            op: DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE,
+            flags: 0,
+            context: 7,
+            ticket,
+            slot: DVM_GPU_RPC_NO_SLOT,
+            payload_bytes: 0,
+            response_capacity: 0,
+            args,
+        };
+        inner.set_pending(index, Pending {
+            state: PendingState::Waiting,
+            ticket,
+            op: DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE,
+            context: 7,
+            slot: DVM_GPU_RPC_NO_SLOT,
+            generation,
+            fence: Some(fence_slot),
+            completion: None,
+        });
+        inner.publish_request(&request.encode().unwrap());
+        let peer_req = harness.peer_take_request();
+        assert_eq!(peer_req.op, DVM_GPU_RPC_OP_SYNCOBJ_EXPORT_SYNC_FILE);
+        let mut granted = [0u64; 12];
+        granted[0] = 1;
+        harness.peer_complete(reply_for(&peer_req, 0, granted));
+        inner.drain_completions(|_| {}).unwrap();
+        assert_eq!(inner.fence_result(generation, ticket), Ok(None));
+        harness.peer_complete(DvmGpuRpcCompletion {
+            op: DVM_GPU_RPC_OP_FENCE_SIGNAL,
+            ..reply_for(&peer_req, 0, [0; 12])
+        });
+        inner.drain_completions(|_| {}).unwrap();
+        assert_eq!(inner.fence_result(generation, ticket), Ok(Some(0)));
+        inner.retire_fence(ticket);
+        assert_eq!(inner.fences[fence_slot].state, FenceState::Free);
     }
 
     #[test]
